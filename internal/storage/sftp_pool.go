@@ -88,15 +88,9 @@ func (p *sftpPool) put(c sftpConn, opErr error) {
 		return
 	}
 	p.mu.Lock()
-	_, wasActive := p.active[c]
 	delete(p.active, c)
 	if p.closed {
 		p.mu.Unlock()
-		// When closeAll() already drained active, it closed c; only close
-		// here if c was somehow still marked active.
-		if wasActive {
-			_ = c.Close()
-		}
 		return
 	}
 	if opErr != nil {

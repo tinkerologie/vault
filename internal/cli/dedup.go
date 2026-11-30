@@ -96,9 +96,8 @@ type dedupContext struct {
 // openDedupContext is the shared setup for both subcommands: it opens the
 // SQLite database, loads the destination row, asserts dedup is enabled,
 // reads the server key from disk, builds the storage adapter, and opens
-// the dedup repo. The returned cleanup closes the database (the storage
-// Adapter interface has no Close — adapters that hold resources clean up
-// on GC / inside individual operations).
+// the dedup repo. The returned cleanup closes both the storage adapter and
+// the database.
 func openDedupContext(dbPath, keyPath string) (*dedupContext, func(), error) {
 	if dedupDestID == 0 {
 		return nil, nil, fmt.Errorf("--dest is required")
