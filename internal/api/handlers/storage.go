@@ -1193,6 +1193,7 @@ func (h *StorageHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
+	defer storage.CloseAdapter(adapter)
 
 	rc, err := adapter.Read(filePath)
 	if err != nil {

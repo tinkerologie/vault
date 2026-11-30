@@ -273,10 +273,11 @@ func (n *NFSAdapter) unmountLocked() {
 	}
 	if err := unmountExport(n.mountDir); err != nil {
 		log.Printf("Warning: nfs unmount %s failed: %v", n.mountDir, err)
-	}
-	if err := os.Remove(n.mountDir); err != nil && !os.IsNotExist(err) {
+		n.stale = append(n.stale, n.mountDir)
+	} else if err := os.Remove(n.mountDir); err != nil && !os.IsNotExist(err) {
 		log.Printf("Warning: nfs cleanup %s failed: %v", n.mountDir, err)
 	}
+	n.mountDir = ""
 	n.mounted = false
 	n.local = nil
 }

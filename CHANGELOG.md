@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Encrypted incremental and differential container backups no longer leak SFTP connections or leave temporary NFS mounts behind, `SFTPAdapter.Close()` closes active pooled connections, `NFSAdapter.Close()` tracks and retries failed unmounts, and storage file downloads and CLI dedup cleanup close their adapters (#721, #722).
 - Pages that fail to load show an error with Retry instead of an empty or "all clear" state (#681).
 - Links to a History run open it even when it is beyond the first page, or say when it no longer exists (#720).
 - Editing a manual-only job no longer schedules it daily at 2:00, and schedule times between the half-hour slots are kept (#682).

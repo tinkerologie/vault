@@ -17,6 +17,7 @@ type sftpPool struct {
 	sem    chan struct{}
 	mu     sync.Mutex
 	idle   []sftpConn
+	active map[sftpConn]struct{}
 	closed bool
 	done   chan struct{} // closed by closeAll to unblock waiters in get
 }
@@ -25,7 +26,12 @@ func newSFTPPool(size int, dial func() (sftpConn, error)) *sftpPool {
 	if size < 1 {
 		size = 1
 	}
-	return &sftpPool{dial: dial, sem: make(chan struct{}, size), done: make(chan struct{})}
+	return &sftpPool{
+		dial:   dial,
+		sem:    make(chan struct{}, size),
+		active: make(map[sftpConn]struct{}),
+		done:   make(chan struct{}),
+	}
 }
 
 // get borrows a connection, blocking until a slot frees. It returns
@@ -46,9 +52,15 @@ func (p *sftpPool) get() (sftpConn, error) {
 		return nil, errSFTPPoolClosed
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		<-p.sem
+		return nil, errSFTPPoolClosed
+	}
 	if n := len(p.idle); n > 0 {
 		c := p.idle[n-1]
 		p.idle = p.idle[:n-1]
+		p.active[c] = struct{}{}
 		p.mu.Unlock()
 		return c, nil
 	}
@@ -58,6 +70,15 @@ func (p *sftpPool) get() (sftpConn, error) {
 		<-p.sem
 		return nil, err
 	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		<-p.sem
+		_ = c.Close()
+		return nil, errSFTPPoolClosed
+	}
+	p.active[c] = struct{}{}
+	p.mu.Unlock()
 	return c, nil
 }
 
@@ -66,12 +87,19 @@ func (p *sftpPool) put(c sftpConn, opErr error) {
 	if c == nil {
 		return
 	}
-	if opErr != nil {
-		_ = c.Close()
+	p.mu.Lock()
+	_, wasActive := p.active[c]
+	delete(p.active, c)
+	if p.closed {
+		p.mu.Unlock()
+		// When closeAll() already drained active, it closed c; only close
+		// here if c was somehow still marked active.
+		if wasActive {
+			_ = c.Close()
+		}
 		return
 	}
-	p.mu.Lock()
-	if p.closed {
+	if opErr != nil {
 		p.mu.Unlock()
 		_ = c.Close()
 		return
@@ -81,7 +109,7 @@ func (p *sftpPool) put(c sftpConn, opErr error) {
 }
 
 // closeAll closes the pool: it signals waiters via done (once), then closes all
-// idle connections. Idempotent.
+// idle and active connections. Idempotent.
 func (p *sftpPool) closeAll() {
 	p.mu.Lock()
 	if p.closed {
@@ -90,10 +118,15 @@ func (p *sftpPool) closeAll() {
 	}
 	p.closed = true
 	close(p.done)
-	idle := p.idle
+	toClose := make([]sftpConn, 0, len(p.idle)+len(p.active))
+	toClose = append(toClose, p.idle...)
+	for c := range p.active {
+		toClose = append(toClose, c)
+	}
 	p.idle = nil
+	p.active = nil
 	p.mu.Unlock()
-	for _, c := range idle {
+	for _, c := range toClose {
 		_ = c.Close()
 	}
 }

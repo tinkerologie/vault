@@ -2,7 +2,10 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 )
@@ -170,5 +173,58 @@ func TestNFSMount_BadHostReturnsError(t *testing.T) {
 	if err := a.mount(); err == nil {
 		a.unmount()
 		t.Skip("unexpected mount success; environment has live NFS at 127.0.0.1")
+	}
+}
+
+func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
+	origUnmount := unmountExport
+	t.Cleanup(func() { unmountExport = origUnmount })
+
+	mountDir := filepath.Join(t.TempDir(), "vault-nfs-stale")
+	if err := os.MkdirAll(mountDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	unmountExport = func(dir string) error {
+		calls++
+		if calls == 1 {
+			return errors.New("device or resource busy")
+		}
+		return nil
+	}
+
+	a := &NFSAdapter{
+		mountDir: mountDir,
+		local:    NewLocalAdapter(mountDir),
+		mounted:  true,
+	}
+
+	// First Close: umount fails, so mountDir must remain in stale and on disk.
+	if err := a.Close(); err != nil {
+		t.Fatalf("first Close error = %v", err)
+	}
+	if a.mounted || a.mountDir != "" || a.local != nil {
+		t.Fatalf("adapter state not reset after first Close: mounted=%v mountDir=%q local=%v", a.mounted, a.mountDir, a.local)
+	}
+	if len(a.stale) != 1 || a.stale[0] != mountDir {
+		t.Fatalf("stale = %v, want [%q]", a.stale, mountDir)
+	}
+	if _, err := os.Stat(mountDir); err != nil {
+		t.Fatalf("mountDir should not be removed when umount fails: %v", err)
+	}
+
+	// Second Close: retries stale unmount, succeeds, clears stale, and removes dir.
+	if err := a.Close(); err != nil {
+		t.Fatalf("second Close error = %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("unmountExport calls = %d, want 2", calls)
+	}
+	if len(a.stale) != 0 {
+		t.Errorf("stale = %v, want empty after retry", a.stale)
+	}
+	if _, err := os.Stat(mountDir); !os.IsNotExist(err) {
+		t.Errorf("mountDir %q should have been removed after unmount succeeded (err=%v)", mountDir, err)
 	}
 }

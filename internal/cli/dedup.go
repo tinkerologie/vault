@@ -145,6 +145,7 @@ func openDedupContext(dbPath, keyPath string) (*dedupContext, func(), error) {
 
 	repo, err := dedup.OpenRepo(database, adapter, dest.ID, serverKey)
 	if err != nil {
+		storage.CloseAdapter(adapter)
 		database.Close()
 		if errors.Is(err, dedup.ErrServerKeyMismatch) {
 			return nil, nil, fmt.Errorf("open dedup repo: %s is not the vault.key this destination was created with; point --key at the original vault.key, or restore the database from the Recovery wizard with your backup password: %w", keyPath, err)
@@ -159,6 +160,7 @@ func openDedupContext(dbPath, keyPath string) (*dedupContext, func(), error) {
 		destID:  dest.ID,
 	}
 	cleanup := func() {
+		storage.CloseAdapter(adapter)
 		database.Close()
 	}
 	return ctx, cleanup, nil
