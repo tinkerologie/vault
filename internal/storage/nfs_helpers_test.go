@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestNewNFSAdapter_RejectsShellMetaChars locks in the injection guard
@@ -182,62 +184,111 @@ func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
 		unmountExport = origUnmount
 		pendingNFSMu.Lock()
 		pendingNFSUnmounts = nil
+		pendingNFSCleaning = false
 		pendingNFSMu.Unlock()
 	})
 	pendingNFSMu.Lock()
 	pendingNFSUnmounts = nil
+	pendingNFSCleaning = false
 	pendingNFSMu.Unlock()
 
-	mountDir := filepath.Join(t.TempDir(), "vault-nfs-stale")
-	if err := os.MkdirAll(mountDir, 0o750); err != nil {
-		t.Fatal(err)
+	tmpRoot := t.TempDir()
+	mountDirA := filepath.Join(tmpRoot, "vault-nfs-stale")
+	mountDirB := filepath.Join(tmpRoot, "vault-nfs-healthy")
+	for _, d := range []string{mountDirA, mountDirB} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	var calls int
+	var callsA atomic.Int32
+	retryStarted := make(chan struct{})
+	releaseRetry := make(chan struct{})
 	unmountExport = func(dir string) error {
-		calls++
-		// Fail on first Close() and on first retry, then succeed on second retry.
-		if calls <= 2 {
+		if dir == mountDirB {
+			return nil
+		}
+		n := callsA.Add(1)
+		if n == 2 {
+			close(retryStarted)
+			<-releaseRetry
+		}
+		// Fail on first Close() and on first background retry, then succeed.
+		if n <= 2 {
 			return errors.New("device or resource busy")
 		}
 		return nil
 	}
 
 	a := &NFSAdapter{
-		mountDir: mountDir,
-		local:    NewLocalAdapter(mountDir),
+		mountDir: mountDirA,
+		local:    NewLocalAdapter(mountDirA),
 		mounted:  true,
 	}
 
-	// First Close: umount fails, so mountDir must remain queued and on disk.
+	// First Close: umount fails, so mountDirA must remain queued and on disk.
 	if err := a.Close(); err != nil {
 		t.Fatalf("first Close error = %v", err)
 	}
 	if a.mounted || a.mountDir != "" || a.local != nil {
 		t.Fatalf("adapter state not reset after first Close: mounted=%v mountDir=%q local=%v", a.mounted, a.mountDir, a.local)
 	}
-	if _, err := os.Stat(mountDir); err != nil {
-		t.Fatalf("mountDir should not be removed when umount fails: %v", err)
+	if _, err := os.Stat(mountDirA); err != nil {
+		t.Fatalf("mountDirA should not be removed when umount fails: %v", err)
 	}
 	// Drop the original adapter completely to prove retry ownership outlives it.
 	a = nil
 
-	// Second Close on a new adapter: retries A's pending mount, fails again, keeps it queued.
-	b := &NFSAdapter{}
-	if err := b.Close(); err != nil {
-		t.Fatalf("second adapter Close error = %v", err)
+	// Second Close on a healthy adapter: triggers background retry of mountDirA,
+	// but must return promptly without waiting for mountDirA's blocked unmount.
+	b := &NFSAdapter{
+		mountDir: mountDirB,
+		local:    NewLocalAdapter(mountDirB),
+		mounted:  true,
 	}
-	if _, err := os.Stat(mountDir); err != nil {
-		t.Fatalf("mountDir should stay on disk when retry fails: %v", err)
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- b.Close() }()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("healthy adapter Close error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseRetry)
+		t.Fatal("healthy adapter Close blocked on unrelated pending unmount")
+	}
+	if _, err := os.Stat(mountDirB); !os.IsNotExist(err) {
+		t.Errorf("healthy mountDirB %q should have been removed (err=%v)", mountDirB, err)
 	}
 
-	// Third Close (another distinct adapter): retry succeeds, clears pending list, removes dir.
-	c := &NFSAdapter{}
-	if err := c.Close(); err != nil {
-		t.Fatalf("third adapter Close error = %v", err)
+	<-retryStarted
+	// A duplicate trigger while the worker is already in flight must be a no-op.
+	triggerPendingNFSCleanup()
+	close(releaseRetry)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		pendingNFSMu.Lock()
+		cleaning := pendingNFSCleaning
+		pendingNFSMu.Unlock()
+		if !cleaning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for background pending NFS cleanup")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if calls != 3 {
-		t.Errorf("unmountExport calls = %d, want 3", calls)
+
+	if _, err := os.Stat(mountDirA); err != nil {
+		t.Fatalf("mountDirA should stay on disk when background retry fails: %v", err)
+	}
+
+	// Subsequent CleanupPendingNFSMounts succeeds, clears the queue, and removes dir.
+	CleanupPendingNFSMounts()
+	if callsA.Load() != 3 {
+		t.Errorf("unmountExport(mountDirA) calls = %d, want 3", callsA.Load())
 	}
 	pendingNFSMu.Lock()
 	remaining := len(pendingNFSUnmounts)
@@ -245,7 +296,7 @@ func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
 	if remaining != 0 {
 		t.Errorf("pendingNFSUnmounts = %d, want 0 after retry", remaining)
 	}
-	if _, err := os.Stat(mountDir); !os.IsNotExist(err) {
-		t.Errorf("mountDir %q should have been removed after unmount succeeded (err=%v)", mountDir, err)
+	if _, err := os.Stat(mountDirA); !os.IsNotExist(err) {
+		t.Errorf("mountDirA %q should have been removed after unmount succeeded (err=%v)", mountDirA, err)
 	}
 }

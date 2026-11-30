@@ -51,10 +51,11 @@ const nfsWaitDelay = 5 * time.Second
 
 // Process-wide list of temporary NFS mount directories whose unmount failed on
 // Close, so a later adapter Close or explicit CleanupPendingNFSMounts call can
-// retry them even after the original NFSAdapter instance is discarded.
+// retry them asynchronously even after the original NFSAdapter instance is discarded.
 var (
 	pendingNFSMu       sync.Mutex
 	pendingNFSUnmounts []string
+	pendingNFSCleaning bool
 )
 
 func recordPendingNFSUnmount(dir string) {
@@ -85,9 +86,7 @@ func CleanupPendingNFSMounts() {
 			still = append(still, dir)
 			continue
 		}
-		if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
-			log.Printf("Warning: nfs cleanup %s failed: %v", dir, err)
-		}
+		_ = os.Remove(dir)
 	}
 	if len(still) > 0 {
 		pendingNFSMu.Lock()
@@ -98,6 +97,27 @@ func CleanupPendingNFSMounts() {
 		}
 		pendingNFSMu.Unlock()
 	}
+}
+
+// triggerPendingNFSCleanup runs at most one background sweep of
+// pendingNFSUnmounts so an unrelated stalled NFS server cannot block a
+// healthy destination's Close() or 15s TestConnection() preflight.
+func triggerPendingNFSCleanup() {
+	pendingNFSMu.Lock()
+	if pendingNFSCleaning || len(pendingNFSUnmounts) == 0 {
+		pendingNFSMu.Unlock()
+		return
+	}
+	pendingNFSCleaning = true
+	pendingNFSMu.Unlock()
+	go func() {
+		defer func() {
+			pendingNFSMu.Lock()
+			pendingNFSCleaning = false
+			pendingNFSMu.Unlock()
+		}()
+		CleanupPendingNFSMounts()
+	}()
 }
 
 func runNFSCommand(timeout time.Duration, name string, args ...string) ([]byte, error) {
@@ -302,10 +322,10 @@ func (n *NFSAdapter) abortMount(dir string, cause error) error {
 }
 
 // unmount removes the NFS mount and cleans up the temporary directory. It
-// also retries earlier failed unmounts across adapter lifetimes as well as
-// mount points a refused mount could not unmount on this adapter.
+// also schedules a background retry for earlier failed unmounts across adapter
+// lifetimes as well as retrying refused mounts on this adapter.
 func (n *NFSAdapter) unmount() {
-	CleanupPendingNFSMounts()
+	triggerPendingNFSCleanup()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.unmountLocked()
