@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -365,18 +366,22 @@ func (s *SFTPAdapter) Read(path string) (io.ReadCloser, error) {
 // the *sftp.Client directly) lets the close correctly signal op-success so the
 // connection is reused.
 type sftpReadCloser struct {
-	file *sftp.File
-	pool *sftpPool
-	conn sftpConn
+	file      *sftp.File
+	pool      *sftpPool
+	conn      sftpConn
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (r *sftpReadCloser) Read(p []byte) (int, error) { return r.file.Read(p) }
 func (r *sftpReadCloser) Close() error {
-	fileErr := r.file.Close()
-	// Return the connection to the pool. We treat a file-close error as a
-	// connection-level error to be safe (the remote state is uncertain).
-	r.pool.put(r.conn, fileErr)
-	return fileErr
+	r.closeOnce.Do(func() {
+		r.closeErr = r.file.Close()
+		// Return the connection to the pool. We treat a file-close error as a
+		// connection-level error to be safe (the remote state is uncertain).
+		r.pool.put(r.conn, r.closeErr)
+	})
+	return r.closeErr
 }
 
 // ReadRange opens a length-limited slice of path starting at offset. Like

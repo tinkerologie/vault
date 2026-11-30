@@ -5275,6 +5275,18 @@ func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.Stora
 	return paths
 }
 
+// closeChainReader pairs a decoded reader with its underlying storage reader
+// so closing the returned ReadCloser releases both.
+type closeChainReader struct {
+	io.Reader
+	outer io.Closer
+	inner io.Closer
+}
+
+func (r closeChainReader) Close() error {
+	return errors.Join(r.outer.Close(), r.inner.Close())
+}
+
 // loadParentVolumeListingPaths reads the parent restore point's volumes.json
 // manifest and each backed-up volume's effective-listing sidecar, returning a
 // map keyed by mount source host path -> volume-relative paths. Used by classic
@@ -5291,7 +5303,10 @@ func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db
 		return nil, nil
 	}
 	defer storage.CloseAdapter(adapter)
+	return r.loadParentVolumeListingPathsWithAdapter(adapter, parentRP, itemName, passphrase)
+}
 
+func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string) (map[string][]string, map[string]string) {
 	itemPrefix := path.Join(parentRP.StoragePath, itemName)
 	entries, err := adapter.List(itemPrefix)
 	if err != nil {
@@ -5341,7 +5356,7 @@ func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db
 			_ = rc.Close()
 			return nil, false
 		}
-		return dec, true
+		return closeChainReader{Reader: dec, outer: dec, inner: rc}, true
 	}
 
 	// volumes.json maps each backed-up volume's source host path to its

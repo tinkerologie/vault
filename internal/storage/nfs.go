@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,77 @@ var (
 
 // nfsWaitDelay bounds the wait for a helper's output after it was killed.
 const nfsWaitDelay = 5 * time.Second
+
+// Process-wide list of temporary NFS mount directories whose unmount failed on
+// Close, so a later adapter Close or explicit CleanupPendingNFSMounts call can
+// retry them asynchronously even after the original NFSAdapter instance is discarded.
+var (
+	pendingNFSMu       sync.Mutex
+	pendingNFSUnmounts []string
+	pendingNFSCleaning bool
+)
+
+func recordPendingNFSUnmount(dir string) {
+	if dir == "" {
+		return
+	}
+	pendingNFSMu.Lock()
+	if !slices.Contains(pendingNFSUnmounts, dir) {
+		pendingNFSUnmounts = append(pendingNFSUnmounts, dir)
+	}
+	pendingNFSMu.Unlock()
+}
+
+// CleanupPendingNFSMounts retries unmounting any temporary NFS mount points
+// whose unmount previously failed, removing their directories once unmounted.
+func CleanupPendingNFSMounts() {
+	pendingNFSMu.Lock()
+	dirs := pendingNFSUnmounts
+	pendingNFSUnmounts = nil
+	pendingNFSMu.Unlock()
+	if len(dirs) == 0 {
+		return
+	}
+	var still []string
+	for _, dir := range dirs {
+		if err := unmountExport(dir); err != nil {
+			log.Printf("Warning: nfs unmount %s failed: %v", dir, err)
+			still = append(still, dir)
+			continue
+		}
+		_ = os.Remove(dir)
+	}
+	if len(still) > 0 {
+		pendingNFSMu.Lock()
+		for _, dir := range still {
+			if !slices.Contains(pendingNFSUnmounts, dir) {
+				pendingNFSUnmounts = append(pendingNFSUnmounts, dir)
+			}
+		}
+		pendingNFSMu.Unlock()
+	}
+}
+
+// triggerPendingNFSCleanup runs at most one background sweep of
+// pendingNFSUnmounts so an unrelated stalled NFS server cannot block a
+// healthy destination's Close() or 15s TestConnection() preflight.
+func triggerPendingNFSCleanup() {
+	pendingNFSMu.Lock()
+	if pendingNFSCleaning || len(pendingNFSUnmounts) == 0 {
+		pendingNFSMu.Unlock()
+		return
+	}
+	pendingNFSCleaning = true
+	pendingNFSMu.Unlock()
+	go func() {
+		defer func() {
+			pendingNFSMu.Lock()
+			pendingNFSCleaning = false
+			pendingNFSMu.Unlock()
+		}()
+		CleanupPendingNFSMounts()
+	}()
+}
 
 func runNFSCommand(timeout time.Duration, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -250,8 +322,10 @@ func (n *NFSAdapter) abortMount(dir string, cause error) error {
 }
 
 // unmount removes the NFS mount and cleans up the temporary directory. It
-// also retries mount points a refused mount could not unmount.
+// also schedules a background retry for earlier failed unmounts across adapter
+// lifetimes as well as retrying refused mounts on this adapter.
 func (n *NFSAdapter) unmount() {
+	triggerPendingNFSCleanup()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.unmountLocked()
@@ -273,10 +347,11 @@ func (n *NFSAdapter) unmountLocked() {
 	}
 	if err := unmountExport(n.mountDir); err != nil {
 		log.Printf("Warning: nfs unmount %s failed: %v", n.mountDir, err)
-	}
-	if err := os.Remove(n.mountDir); err != nil && !os.IsNotExist(err) {
+		recordPendingNFSUnmount(n.mountDir)
+	} else if err := os.Remove(n.mountDir); err != nil && !os.IsNotExist(err) {
 		log.Printf("Warning: nfs cleanup %s failed: %v", n.mountDir, err)
 	}
+	n.mountDir = ""
 	n.mounted = false
 	n.local = nil
 }

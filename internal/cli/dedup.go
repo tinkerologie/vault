@@ -96,9 +96,8 @@ type dedupContext struct {
 // openDedupContext is the shared setup for both subcommands: it opens the
 // SQLite database, loads the destination row, asserts dedup is enabled,
 // reads the server key from disk, builds the storage adapter, and opens
-// the dedup repo. The returned cleanup closes the database (the storage
-// Adapter interface has no Close — adapters that hold resources clean up
-// on GC / inside individual operations).
+// the dedup repo. The returned cleanup closes both the storage adapter and
+// the database.
 func openDedupContext(dbPath, keyPath string) (*dedupContext, func(), error) {
 	if dedupDestID == 0 {
 		return nil, nil, fmt.Errorf("--dest is required")
@@ -145,6 +144,7 @@ func openDedupContext(dbPath, keyPath string) (*dedupContext, func(), error) {
 
 	repo, err := dedup.OpenRepo(database, adapter, dest.ID, serverKey)
 	if err != nil {
+		storage.CloseAdapter(adapter)
 		database.Close()
 		if errors.Is(err, dedup.ErrServerKeyMismatch) {
 			return nil, nil, fmt.Errorf("open dedup repo: %s is not the vault.key this destination was created with; point --key at the original vault.key, or restore the database from the Recovery wizard with your backup password: %w", keyPath, err)
@@ -159,6 +159,7 @@ func openDedupContext(dbPath, keyPath string) (*dedupContext, func(), error) {
 		destID:  dest.ID,
 	}
 	cleanup := func() {
+		storage.CloseAdapter(adapter)
 		database.Close()
 	}
 	return ctx, cleanup, nil

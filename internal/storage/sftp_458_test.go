@@ -595,7 +595,7 @@ func TestSFTP458_PoolEdgeCases(t *testing.T) {
 	}
 	p.closeAll()
 	p.put(c, nil) // returned after close => closed, not pooled
-	if !c.(*fakeSFTPConn).closed {
+	if !c.(*fakeSFTPConn).isClosed() {
 		t.Error("conn returned after closeAll should be closed")
 	}
 

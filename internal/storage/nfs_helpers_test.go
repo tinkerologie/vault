@@ -2,9 +2,14 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestNewNFSAdapter_RejectsShellMetaChars locks in the injection guard
@@ -170,5 +175,128 @@ func TestNFSMount_BadHostReturnsError(t *testing.T) {
 	if err := a.mount(); err == nil {
 		a.unmount()
 		t.Skip("unexpected mount success; environment has live NFS at 127.0.0.1")
+	}
+}
+
+func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
+	origUnmount := unmountExport
+	t.Cleanup(func() {
+		unmountExport = origUnmount
+		pendingNFSMu.Lock()
+		pendingNFSUnmounts = nil
+		pendingNFSCleaning = false
+		pendingNFSMu.Unlock()
+	})
+	pendingNFSMu.Lock()
+	pendingNFSUnmounts = nil
+	pendingNFSCleaning = false
+	pendingNFSMu.Unlock()
+
+	tmpRoot := t.TempDir()
+	mountDirA := filepath.Join(tmpRoot, "vault-nfs-stale")
+	mountDirB := filepath.Join(tmpRoot, "vault-nfs-healthy")
+	for _, d := range []string{mountDirA, mountDirB} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var callsA atomic.Int32
+	retryStarted := make(chan struct{})
+	releaseRetry := make(chan struct{})
+	unmountExport = func(dir string) error {
+		if dir == mountDirB {
+			return nil
+		}
+		n := callsA.Add(1)
+		if n == 2 {
+			close(retryStarted)
+			<-releaseRetry
+		}
+		// Fail on first Close() and on first background retry, then succeed.
+		if n <= 2 {
+			return errors.New("device or resource busy")
+		}
+		return nil
+	}
+
+	a := &NFSAdapter{
+		mountDir: mountDirA,
+		local:    NewLocalAdapter(mountDirA),
+		mounted:  true,
+	}
+
+	// First Close: umount fails, so mountDirA must remain queued and on disk.
+	if err := a.Close(); err != nil {
+		t.Fatalf("first Close error = %v", err)
+	}
+	if a.mounted || a.mountDir != "" || a.local != nil {
+		t.Fatalf("adapter state not reset after first Close: mounted=%v mountDir=%q local=%v", a.mounted, a.mountDir, a.local)
+	}
+	if _, err := os.Stat(mountDirA); err != nil {
+		t.Fatalf("mountDirA should not be removed when umount fails: %v", err)
+	}
+	// Drop the original adapter completely to prove retry ownership outlives it.
+	a = nil
+
+	// Second Close on a healthy adapter: triggers background retry of mountDirA,
+	// but must return promptly without waiting for mountDirA's blocked unmount.
+	b := &NFSAdapter{
+		mountDir: mountDirB,
+		local:    NewLocalAdapter(mountDirB),
+		mounted:  true,
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- b.Close() }()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("healthy adapter Close error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseRetry)
+		t.Fatal("healthy adapter Close blocked on unrelated pending unmount")
+	}
+	if _, err := os.Stat(mountDirB); !os.IsNotExist(err) {
+		t.Errorf("healthy mountDirB %q should have been removed (err=%v)", mountDirB, err)
+	}
+
+	<-retryStarted
+	// A duplicate trigger while the worker is already in flight must be a no-op.
+	triggerPendingNFSCleanup()
+	close(releaseRetry)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		pendingNFSMu.Lock()
+		cleaning := pendingNFSCleaning
+		pendingNFSMu.Unlock()
+		if !cleaning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for background pending NFS cleanup")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if _, err := os.Stat(mountDirA); err != nil {
+		t.Fatalf("mountDirA should stay on disk when background retry fails: %v", err)
+	}
+
+	// Subsequent CleanupPendingNFSMounts succeeds, clears the queue, and removes dir.
+	CleanupPendingNFSMounts()
+	if callsA.Load() != 3 {
+		t.Errorf("unmountExport(mountDirA) calls = %d, want 3", callsA.Load())
+	}
+	pendingNFSMu.Lock()
+	remaining := len(pendingNFSUnmounts)
+	pendingNFSMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("pendingNFSUnmounts = %d, want 0 after retry", remaining)
+	}
+	if _, err := os.Stat(mountDirA); !os.IsNotExist(err) {
+		t.Errorf("mountDirA %q should have been removed after unmount succeeded (err=%v)", mountDirA, err)
 	}
 }
