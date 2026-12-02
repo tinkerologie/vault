@@ -45,27 +45,27 @@ func TestOpenWithOptions_DedupDBPlacementAndWAL(t *testing.T) {
 	// Dedup DB must contain dedup_packs and dedup_chunks and use WAL + pragmas.
 	for _, tbl := range []string{"dedup_packs", "dedup_chunks"} {
 		var name string
-		if err := d.QueryRowDedup("SELECT name FROM sqlite_master WHERE type='table' AND name=?", tbl).Scan(&name); err != nil {
+		if err := d.QueryRowDedup(t.Context(), "SELECT name FROM sqlite_master WHERE type='table' AND name=?", []any{tbl}, &name); err != nil {
 			t.Errorf("dedup.db missing table %s: %v", tbl, err)
 		}
 	}
 
 	var mode string
-	if err := d.QueryRowDedup("PRAGMA journal_mode").Scan(&mode); err != nil {
+	if err := d.QueryRowDedup(t.Context(), "PRAGMA journal_mode", nil, &mode); err != nil {
 		t.Fatal(err)
 	}
 	if mode != "wal" {
 		t.Errorf("dedup.db journal_mode = %q, want wal", mode)
 	}
 	var fk int
-	if err := d.QueryRowDedup("PRAGMA foreign_keys").Scan(&fk); err != nil {
+	if err := d.QueryRowDedup(t.Context(), "PRAGMA foreign_keys", nil, &fk); err != nil {
 		t.Fatal(err)
 	}
 	if fk != 1 {
 		t.Errorf("dedup.db foreign_keys = %d, want 1", fk)
 	}
 	var busy int
-	if err := d.QueryRowDedup("PRAGMA busy_timeout").Scan(&busy); err != nil {
+	if err := d.QueryRowDedup(t.Context(), "PRAGMA busy_timeout", nil, &busy); err != nil {
 		t.Fatal(err)
 	}
 	if busy != 30000 {
@@ -418,8 +418,8 @@ func TestDedupDB_OpenOptionsAndWithoutDedup(t *testing.T) {
 	if _, _, _, err := noDedup.LocateDedupChunk(destID, []byte("c1")); !errors.Is(err, ErrDedupDBNotConfigured) {
 		t.Errorf("LocateDedupChunk err = %v, want ErrDedupDBNotConfigured", err)
 	}
-	if err := noDedup.QueryRowDedup("SELECT 1").Scan(new(int)); !errors.Is(err, sql.ErrNoRows) {
-		t.Errorf("QueryRowDedup on WithoutDedup err = %v, want sql.ErrNoRows", err)
+	if err := noDedup.QueryRowDedup(t.Context(), "SELECT 1", nil, new(int)); !errors.Is(err, ErrDedupDBNotConfigured) {
+		t.Errorf("QueryRowDedup on WithoutDedup err = %v, want ErrDedupDBNotConfigured", err)
 	}
 	if err := noDedup.UpsertDedupPack(DedupPack{ID: "p1", StorageID: destID}); !errors.Is(err, ErrDedupDBNotConfigured) {
 		t.Errorf("UpsertDedupPack err = %v, want ErrDedupDBNotConfigured", err)
@@ -491,7 +491,7 @@ func TestDedupDB_HandleFailureRollbackAndIntegrityErrors(t *testing.T) {
 	// Closing underlying dedup reader causes reader ops to error.
 	h := d.dedupHandles.Load()
 	_ = h.reader.Close()
-	if err := integrityCheckSQLDB(h.reader); err == nil {
+	if err := integrityCheckSQLDB(t.Context(), h.reader); err == nil {
 		t.Error("expected integrityCheckSQLDB error on closed handle")
 	}
 	if _, err := d.HasDedupPacks(context.Background(), destID); err == nil {

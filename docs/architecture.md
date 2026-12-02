@@ -85,9 +85,9 @@ To survive Unraid's USB-backed boot (where writing every commit to flash would w
 
 1. **Working DB** — `/var/local/vault/vault.db` (in tmpfs. Vault does not write it directly to flash)
 2. **Primary snapshot** — `<discovered cache pool>/.vault/vault.db` (**Configuration Snapshot** on disk)
-3. **USB shadow** — `/boot/config/plugins/vault/vault.db.backup` (optional; enabled by default via `USB_BACKUP_ENABLED` in `vault.cfg` / `usb_backup_enabled` in settings, preflighted against FAT32's `4 GiB - 1` limit and `artifact + 64 MiB` free space, and refreshed after config changes via the `SetConfigChangeHook` pathway)
+3. **USB shadow** — `/boot/config/plugins/vault/vault.db.backup` (optional, enabled by default via `USB_BACKUP_ENABLED` in `vault.cfg` and `usb_backup_enabled` in settings). Vault preflights `vfat`/`msdos` (`< 4 GiB - 1`) and `artifact + 64 MiB` free space, and refreshes it via `SetConfigChangeHook`.
 
-At startup, Vault selects the valid database copy with the newest modification time. It examines the primary snapshot, default cache snapshot, rotated copies, USB-direct database, and (when `USB_BACKUP_ENABLED` is `true`) the USB shadow. If no copy passes its checks, Vault creates a new database. After verified non-fresh Hybrid restoration persists the pool **Configuration Snapshot** (and USB shadow when enabled), Vault cleans up retired `vault.db.migrated` artifacts from `/boot`.
+At startup, Vault selects the valid database copy with the newest modification time. It examines the primary snapshot, default cache snapshot, rotated copies, USB-direct database, and (when `USB_BACKUP_ENABLED` is `true`) the USB shadow. If no copy passes its checks, Vault creates a new database. After verified non-fresh Hybrid restoration persists the required copies, Vault cleans up retired `vault.db.migrated` artifacts from `/boot`.
 
 The modification time prevents an older cache snapshot from replacing a newer USB-direct database (issue #241). On array stop or reboot, `event/stopping_svcs` stops the daemon so the final flush can complete. When the array starts, `event/started` starts the daemon if necessary.
 

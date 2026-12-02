@@ -35,11 +35,7 @@ cleanup as cancellation and is returned to the caller.
    anomaly trend ticker. Drain the anomaly evaluator after its producers
    finish. Join remaining Runner work, including storage cleanups, probes,
    finalization and stall watchdogs. Cancel pending adaptive rechecks.
-5. Cancel queued configuration flushes and join any flush in progress (also
-   performed at the pre-drain flush boundary). Write the final snapshot if
-   the database changed or destinations moved since the pre-drain flush
-   (skipping the USB shadow when `usb_backup_enabled` is `false`). Join the
-   heartbeat before the CLI closes the database and releases the maintenance lock.
+5. Cancel queued configuration flushes and join any flush in progress. Vault also runs this drain at the pre-drain flush boundary. If the database changed or destinations moved since the pre-drain flush, write the final snapshot. Skip the USB shadow when `usb_backup_enabled` is `false`. Join the heartbeat before the CLI closes the database and releases the maintenance lock.
 
 The HTTP listener cannot account for hijacked WebSockets. The hub owns
 upgrades and both pumps. Stop releases blocked broadcast producers, and

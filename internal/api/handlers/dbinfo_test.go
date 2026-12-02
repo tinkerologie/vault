@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,7 @@ type restoreInfoMockSnapshotManager struct {
 
 func (m *restoreInfoMockSnapshotManager) SnapshotPath() string        { return m.snapshotPath }
 func (m *restoreInfoMockSnapshotManager) DefaultSnapshotPath() string { return "/default/vault.db" }
-func (m *restoreInfoMockSnapshotManager) SetSnapshotPath(p string) (*db.SnapshotMigration, error) {
+func (m *restoreInfoMockSnapshotManager) SetSnapshotPathContext(_ context.Context, p string) (*db.SnapshotMigration, error) {
 	m.snapshotPath = p
 	return nil, nil
 }
@@ -29,11 +30,14 @@ func (m *restoreInfoMockSnapshotManager) RestorationSource() *db.RestorationInfo
 	return m.info
 }
 func (m *restoreInfoMockSnapshotManager) USBBackupEnabled() bool { return true }
-func (m *restoreInfoMockSnapshotManager) SetUSBBackupEnabled(bool) db.FlushResult {
+func (m *restoreInfoMockSnapshotManager) SetUSBBackupEnabledContext(context.Context, bool) db.FlushResult {
 	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
 }
 func (m *restoreInfoMockSnapshotManager) SetUSBBackupPolicy(bool) {}
-func (m *restoreInfoMockSnapshotManager) FlushToUSBResult() db.FlushResult {
+func (m *restoreInfoMockSnapshotManager) FlushToUSBResultContext(context.Context) db.FlushResult {
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
+func (m *restoreInfoMockSnapshotManager) RefreshUSBBackupContext(context.Context) db.FlushResult {
 	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
 }
 

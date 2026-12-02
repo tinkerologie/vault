@@ -111,6 +111,11 @@ type SnapshotManager struct {
 	// saveMu keeps a save, its envelope and its rotated copy together, so
 	// overlapping saves cannot pair one save's bytes with another's envelope.
 	saveMu sync.Mutex
+
+	// Test-only synchronization hooks invoked right before acquiring mutexes.
+	beforeSaveMuLock  func()
+	beforeWriteMuLock func()
+	beforeUSBMuLock   func()
 }
 
 // SnapshotMigration reports the outcome of moving the database to a new
@@ -223,7 +228,16 @@ func (sm *SnapshotManager) SetUSBBackupPolicy(enabled bool) {
 // and temporary files from the boot device. Enabling forces an immediate flush
 // bypassing the throttle interval.
 func (sm *SnapshotManager) SetUSBBackupEnabled(enabled bool) FlushResult {
+	return sm.SetUSBBackupEnabledContext(context.Background(), enabled)
+}
+
+// SetUSBBackupEnabledContext enables or disables the USB shadow copy at runtime
+// while propagating ctx to any immediate flush.
+func (sm *SnapshotManager) SetUSBBackupEnabledContext(ctx context.Context, enabled bool) FlushResult {
 	if !enabled {
+		if sm.beforeUSBMuLock != nil {
+			sm.beforeUSBMuLock()
+		}
 		sm.usbMu.Lock()
 		defer sm.usbMu.Unlock()
 		sm.mu.Lock()
@@ -239,6 +253,14 @@ func (sm *SnapshotManager) SetUSBBackupEnabled(enabled bool) FlushResult {
 			}
 		}
 		return FlushResult{ShadowOutcome: USBShadowDisabled}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return FlushResult{
+			ShadowOutcome: USBShadowFailed,
+			ShadowErr:     err,
+			ShadowReason:  err.Error(),
+		}
 	}
 
 	sm.usbMu.Lock()
@@ -257,7 +279,7 @@ func (sm *SnapshotManager) SetUSBBackupEnabled(enabled bool) FlushResult {
 			ShadowReason:  "USB backup path is not configured",
 		}
 	}
-	return sm.FlushToUSBResult()
+	return sm.FlushToUSBResultContext(ctx)
 }
 
 // RetireUSBBackupArtifacts removes any owned USB shadow and temp files from
@@ -394,14 +416,21 @@ func statValidated(p string) (os.FileInfo, error) {
 	return os.Stat(p)
 }
 
-// SetSnapshotPath changes the snapshot path at runtime and immediately saves
-// a fresh snapshot at the new location. If newPath is empty, the default
-// snapshot path is used. This ensures the target location has up-to-date data.
 // SetSnapshotPath points the manager at newPath (empty selects the default),
 // writes a current snapshot there and retires the previous location. The
 // returned SnapshotMigration describes that move, or is nil when there was
 // nothing to move (first configuration, or the path did not change).
 func (sm *SnapshotManager) SetSnapshotPath(newPath string) (*SnapshotMigration, error) {
+	return sm.SetSnapshotPathContext(context.Background(), newPath)
+}
+
+// SetSnapshotPathContext points the manager at newPath (empty selects the
+// default), writes a current snapshot there honoring ctx, and retires the
+// previous location.
+func (sm *SnapshotManager) SetSnapshotPathContext(ctx context.Context, newPath string) (*SnapshotMigration, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if newPath == "" {
 		newPath = sm.defaultSnapshotPath
 	}
@@ -420,13 +449,15 @@ func (sm *SnapshotManager) SetSnapshotPath(newPath string) (*SnapshotMigration, 
 
 	sm.saveMu.Lock()
 	defer sm.saveMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	sm.mu.Lock()
 	oldPath := sm.snapshotPath
 	workingDedupDir := sm.workingDedupDir
 	sm.mu.Unlock()
 
-	ctx := context.Background()
 	// Save a fresh snapshot to the new location before switching active state.
 	if err := sm.saveSnapshotToPathLocked(ctx, validPath); err != nil {
 		return nil, fmt.Errorf("saving initial snapshot at new path: %w", err)
@@ -603,6 +634,9 @@ func (sm *SnapshotManager) SaveSnapshot() error {
 func (sm *SnapshotManager) SaveSnapshotContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if sm.beforeSaveMuLock != nil {
+		sm.beforeSaveMuLock()
 	}
 	sm.saveMu.Lock()
 	defer sm.saveMu.Unlock()
@@ -877,6 +911,9 @@ func (sm *SnapshotManager) backupWorkingDBToPathContext(ctx context.Context, des
 
 	// One writer per destination at a time — overlapping flush/ticker/
 	// post-backup saves must not interleave writes into the same temp file.
+	if sm.beforeWriteMuLock != nil {
+		sm.beforeWriteMuLock()
+	}
 	sm.writeMu.Lock()
 	defer sm.writeMu.Unlock()
 
@@ -975,10 +1012,27 @@ func (sm *SnapshotManager) FlushToUSB() error {
 // FlushToUSBResult saves the primary snapshot and forces an unthrottled USB
 // shadow attempt, returning separate outcomes for the pool snapshot and shadow.
 func (sm *SnapshotManager) FlushToUSBResult() FlushResult {
-	snapErr := sm.SaveSnapshot()
-	outcome, reason, usbErr := sm.saveUSBBackupWithOutcome(context.Background(), true, snapErr == nil)
+	return sm.FlushToUSBResultContext(context.Background())
+}
+
+// FlushToUSBResultContext saves the primary snapshot and forces an unthrottled
+// USB shadow attempt honoring ctx.
+func (sm *SnapshotManager) FlushToUSBResultContext(ctx context.Context) FlushResult {
+	snapErr := sm.SaveSnapshotContext(ctx)
+	outcome, reason, usbErr := sm.saveUSBBackupWithOutcome(ctx, true, snapErr == nil)
 	return FlushResult{
 		SnapshotErr:   snapErr,
+		ShadowOutcome: outcome,
+		ShadowErr:     usbErr,
+		ShadowReason:  reason,
+	}
+}
+
+// RefreshUSBBackupContext forces an unthrottled USB shadow copy from the
+// current primary snapshot without re-saving or rotating the pool snapshot.
+func (sm *SnapshotManager) RefreshUSBBackupContext(ctx context.Context) FlushResult {
+	outcome, reason, usbErr := sm.saveUSBBackupWithOutcome(ctx, true, true)
+	return FlushResult{
 		ShadowOutcome: outcome,
 		ShadowErr:     usbErr,
 		ShadowReason:  reason,
@@ -1034,6 +1088,24 @@ type shutdownBaseline struct {
 	snapshotPath     string
 	usbBackupPath    string
 	usbBackupEnabled bool
+}
+
+func (b *shutdownBaseline) matchesLocked(sm *SnapshotManager) bool {
+	if b == nil || sm == nil || b.db == nil {
+		return false
+	}
+	return sm.db == b.db &&
+		b.db.reopenGeneration() == b.reopenGen &&
+		sm.destGen == b.destGen &&
+		sm.snapshotPath == b.snapshotPath &&
+		sm.usbBackupPath == b.usbBackupPath &&
+		sm.usbBackupEnabled == b.usbBackupEnabled
+}
+
+func (sm *SnapshotManager) baselineMatches(b *shutdownBaseline) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return b.matchesLocked(sm)
 }
 
 func (b *shutdownBaseline) close() {
@@ -1147,22 +1219,7 @@ func (sm *SnapshotManager) FlushBeforeShutdown() error {
 		return flushErr
 	}
 
-	sm.mu.Lock()
-	stillValid := sm.db == database &&
-		database.reopenGeneration() == reopenGen &&
-		sm.destGen == destGen &&
-		sm.snapshotPath == snapPath &&
-		sm.usbBackupPath == usbPath &&
-		sm.usbBackupEnabled == usbEnabled
-	sm.mu.Unlock()
-
-	if !stillValid {
-		_ = obsConn.Close()
-		_ = obsDB.Close()
-		return nil
-	}
-
-	sm.shutdownBaseline = &shutdownBaseline{
+	candidate := &shutdownBaseline{
 		db:               database,
 		reopenGen:        reopenGen,
 		destGen:          destGen,
@@ -1173,6 +1230,13 @@ func (sm *SnapshotManager) FlushBeforeShutdown() error {
 		usbBackupPath:    usbPath,
 		usbBackupEnabled: usbEnabled,
 	}
+
+	if !sm.baselineMatches(candidate) {
+		candidate.close()
+		return nil
+	}
+
+	sm.shutdownBaseline = candidate
 	return nil
 }
 
@@ -1181,15 +1245,7 @@ func (sm *SnapshotManager) canSkipShutdownFlush(baseline *shutdownBaseline) bool
 		return false
 	}
 
-	sm.mu.Lock()
-	matches := sm.db == baseline.db &&
-		baseline.db.reopenGeneration() == baseline.reopenGen &&
-		sm.destGen == baseline.destGen &&
-		sm.snapshotPath == baseline.snapshotPath &&
-		sm.usbBackupPath == baseline.usbBackupPath &&
-		sm.usbBackupEnabled == baseline.usbBackupEnabled
-	sm.mu.Unlock()
-	if !matches {
+	if !sm.baselineMatches(baseline) {
 		return false
 	}
 
@@ -1201,15 +1257,7 @@ func (sm *SnapshotManager) canSkipShutdownFlush(baseline *shutdownBaseline) bool
 		return false
 	}
 
-	sm.mu.Lock()
-	stillMatches := sm.db == baseline.db &&
-		baseline.db.reopenGeneration() == baseline.reopenGen &&
-		sm.destGen == baseline.destGen &&
-		sm.snapshotPath == baseline.snapshotPath &&
-		sm.usbBackupPath == baseline.usbBackupPath &&
-		sm.usbBackupEnabled == baseline.usbBackupEnabled
-	sm.mu.Unlock()
-	return stillMatches
+	return sm.baselineMatches(baseline)
 }
 
 // Close cancels queued flushes, joins in-flight writes and conditionally
@@ -1501,22 +1549,6 @@ func retireUSBShadowArtifacts(usbPath string) error {
 	}
 	dir := filepath.Dir(validPath)
 	base := filepath.Base(validPath)
-	if _, err := os.Lstat(dir); os.IsNotExist(err) {
-		return nil
-	}
-	resolvedDir, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("resolving USB backup directory %s: %w", dir, err)
-	}
-	root, err := safepath.OpenPinnedDir(resolvedDir)
-	if err != nil {
-		return fmt.Errorf("opening USB backup directory %s: %w", resolvedDir, err)
-	}
-	defer root.Close()
-
 	targets := []string{
 		base,
 		base + ".tmp",
@@ -1527,21 +1559,11 @@ func retireUSBShadowArtifacts(usbPath string) error {
 		base + ".tmp-shm",
 		base + ".tmp-journal",
 	}
-	var errs []error
-	removed := 0
-	for _, name := range targets {
-		if err := root.Remove(name); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("removing %s: %w", filepath.Join(dir, name), err))
-			}
-			continue
-		}
-		removed++
-	}
+	removed, err := safepath.RemoveAllowlistedFiles(dir, targets)
 	if removed > 0 {
 		log.Printf("Removed %d USB shadow artifact(s) from %s", removed, dir)
 	}
-	return errors.Join(errs...)
+	return err
 }
 
 // IntegrityCheck runs PRAGMA integrity_check on the working database.

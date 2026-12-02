@@ -988,23 +988,6 @@ func cleanupMigratedUSBArtifacts(dbPath string) {
 		return
 	}
 	dir := filepath.Dir(absPath)
-	if _, err := os.Lstat(dir); os.IsNotExist(err) {
-		return
-	}
-	resolvedDir, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			log.Printf("Warning: resolving %s for migrated artifact cleanup: %v", dir, err)
-		}
-		return
-	}
-	root, err := safepath.OpenPinnedDir(resolvedDir)
-	if err != nil {
-		log.Printf("Warning: opening %s for migrated artifact cleanup: %v", resolvedDir, err)
-		return
-	}
-	defer root.Close()
-
 	migratedBase := filepath.Base(absPath) + ".migrated"
 	targets := []string{
 		migratedBase,
@@ -1015,15 +998,9 @@ func cleanupMigratedUSBArtifacts(dbPath string) {
 		migratedBase + ".tmp",
 		migratedBase + ".auth.tmp",
 	}
-	removed := 0
-	for _, name := range targets {
-		if err := root.Remove(name); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				log.Printf("Warning: removing retired artifact %s: %v", filepath.Join(dir, name), err)
-			}
-			continue
-		}
-		removed++
+	removed, err := safepath.RemoveAllowlistedFiles(dir, targets)
+	if err != nil {
+		log.Printf("Warning: removing retired artifacts in %s: %v", dir, err)
 	}
 	if removed > 0 {
 		log.Printf("Cleaned up %d retired migrated artifact(s) from %s", removed, dir)

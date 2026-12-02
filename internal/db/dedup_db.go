@@ -379,15 +379,12 @@ func (d *DB) ExecDedup(query string, args ...any) (sql.Result, error) {
 	return w.Exec(query, args...)
 }
 
-// QueryRowDedup executes a read query returning a single row against dedup.db.
-func (d *DB) QueryRowDedup(query string, args ...any) *sql.Row {
-	d.dedupMu.RLock()
-	r, err := d.dedupReaderLocked()
-	d.dedupMu.RUnlock()
-	if err != nil {
-		return d.writer().QueryRow("SELECT 1 WHERE 0")
-	}
-	return r.QueryRow(query, args...)
+// QueryRowDedup executes a single-row read query against dedup.db and scans
+// the result into dest while holding the dedup reader lock.
+func (d *DB) QueryRowDedup(ctx context.Context, query string, args []any, dest ...any) error {
+	return d.withDedupReader(func(r *sql.DB) error {
+		return r.QueryRowContext(ctx, query, args...).Scan(dest...)
+	})
 }
 
 // HasDedupPacks reports whether dedup.db currently has at least one pack
@@ -420,9 +417,9 @@ func (d *DB) deleteDedupIndexForStorage(storageDestID int64) error {
 
 const settingDedupVacuumPending = "dedup_vacuum_pending"
 
-func tableExistsInSQLDB(db *sql.DB, name string) (bool, error) {
+func tableExistsInSQLDB(ctx context.Context, db *sql.DB, name string) (bool, error) {
 	var found string
-	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&found)
+	err := db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -432,8 +429,8 @@ func tableExistsInSQLDB(db *sql.DB, name string) (bool, error) {
 	return true, nil
 }
 
-func columnExistsInSQLDB(db *sql.DB, table, column string) (bool, error) {
-	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+func columnExistsInSQLDB(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
 	if err != nil {
 		return false, err
 	}
@@ -457,20 +454,20 @@ func columnExistsInSQLDB(db *sql.DB, table, column string) (bool, error) {
 	return false, rows.Err()
 }
 
-func countTableRows(db *sql.DB, table string) (int64, error) {
+func countTableRows(ctx context.Context, db *sql.DB, table string) (int64, error) {
 	var n int64
-	err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n)
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n)
 	return n, err
 }
 
 func (d *DB) migrateLegacyDedup(ctx context.Context) error {
 	primaryWriter := d.writer()
 
-	hasPacks, err := tableExistsInSQLDB(primaryWriter, "dedup_packs")
+	hasPacks, err := tableExistsInSQLDB(ctx, primaryWriter, "dedup_packs")
 	if err != nil {
 		return fmt.Errorf("check legacy dedup_packs: %w", err)
 	}
-	hasChunks, err := tableExistsInSQLDB(primaryWriter, "dedup_chunks")
+	hasChunks, err := tableExistsInSQLDB(ctx, primaryWriter, "dedup_chunks")
 	if err != nil {
 		return fmt.Errorf("check legacy dedup_chunks: %w", err)
 	}
@@ -478,12 +475,12 @@ func (d *DB) migrateLegacyDedup(ctx context.Context) error {
 	if hasPacks || hasChunks {
 		var packsCount, chunksCount int64
 		if hasPacks {
-			if packsCount, err = countTableRows(primaryWriter, "dedup_packs"); err != nil {
+			if packsCount, err = countTableRows(ctx, primaryWriter, "dedup_packs"); err != nil {
 				return fmt.Errorf("count legacy dedup_packs: %w", err)
 			}
 		}
 		if hasChunks {
-			if chunksCount, err = countTableRows(primaryWriter, "dedup_chunks"); err != nil {
+			if chunksCount, err = countTableRows(ctx, primaryWriter, "dedup_chunks"); err != nil {
 				return fmt.Errorf("count legacy dedup_chunks: %w", err)
 			}
 		}
@@ -492,7 +489,7 @@ func (d *DB) migrateLegacyDedup(ctx context.Context) error {
 		if movedRows {
 			hasPendingCol := false
 			if hasPacks {
-				if hasPendingCol, err = columnExistsInSQLDB(primaryWriter, "dedup_packs", "pending_delete"); err != nil {
+				if hasPendingCol, err = columnExistsInSQLDB(ctx, primaryWriter, "dedup_packs", "pending_delete"); err != nil {
 					return fmt.Errorf("inspect legacy dedup_packs columns: %w", err)
 				}
 			}
@@ -735,7 +732,7 @@ func (d *DB) MoveDedupDB(ctx context.Context, newPath string) (*SnapshotMigratio
 			_ = removeValidated(absNew)
 			return "", false, fmt.Errorf("open target dedup.db: %w", err)
 		}
-		if err := integrityCheckSQLDB(newH.reader); err != nil {
+		if err := integrityCheckSQLDB(ctx, newH.reader); err != nil {
 			_ = closeHandles(newH)
 			_ = removeValidated(absNew)
 			return "", false, fmt.Errorf("verify target dedup.db: %w", err)
@@ -768,9 +765,9 @@ func (d *DB) MoveDedupDB(ctx context.Context, newPath string) (*SnapshotMigratio
 	return mig, nil
 }
 
-func integrityCheckSQLDB(r *sql.DB) error {
+func integrityCheckSQLDB(ctx context.Context, r *sql.DB) error {
 	var res string
-	if err := r.QueryRow(`PRAGMA integrity_check`).Scan(&res); err != nil {
+	if err := r.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&res); err != nil {
 		return err
 	}
 	if res != "ok" {

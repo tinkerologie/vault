@@ -50,7 +50,7 @@ func TestDeleteDedupState(t *testing.T) {
 		if table == "dedup_gc_runs" {
 			err = d.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE storage_id = ?", id).Scan(&n)
 		} else {
-			err = d.QueryRowDedup("SELECT COUNT(*) FROM "+table+" WHERE storage_id = ?", id).Scan(&n)
+			err = d.QueryRowDedup(t.Context(), "SELECT COUNT(*) FROM "+table+" WHERE storage_id = ?", []any{id}, &n)
 		}
 		if err != nil {
 			t.Fatalf("count %s: %v", table, err)

@@ -64,8 +64,11 @@ func TestDedupSchemaMigration(t *testing.T) {
 			t.Errorf("primary vault.db should not contain table %q (err=%v)", table, err)
 		}
 		err = database.QueryRowDedup(
-			"SELECT name FROM sqlite_master WHERE type='table' AND name=?", table,
-		).Scan(&name)
+			t.Context(),
+			"SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+			[]any{table},
+			&name,
+		)
 		if err == sql.ErrNoRows {
 			t.Errorf("dedup table %q not created in dedup.db", table)
 		} else if err != nil {

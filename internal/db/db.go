@@ -347,7 +347,7 @@ func (d *DB) Reopen() error {
 
 const (
 	vacuumMinReclaimBytes    int64 = 16 << 20 // 16 MiB
-	vacuumMinFreelistPercent int64 = 20       // 20%
+	vacuumMinFreelistPercent int64 = 10       // 10%
 )
 
 // Vacuum reclaims free space in the database file unconditionally.
@@ -362,7 +362,7 @@ func (d *DB) VacuumContext(ctx context.Context) error {
 }
 
 // VacuumIfNeeded runs VACUUM when SQLite reports at least 16 MiB of
-// reclaimable freelist space and at least 20% free pages. It returns true
+// reclaimable freelist space and at least 10% free pages. It returns true
 // when VACUUM ran.
 func (d *DB) VacuumIfNeeded(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {

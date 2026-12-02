@@ -3,6 +3,7 @@ package handlers
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"io"
@@ -457,7 +458,7 @@ type mockSnapshotManager struct {
 
 func (m *mockSnapshotManager) SnapshotPath() string        { return m.snapshotPath }
 func (m *mockSnapshotManager) DefaultSnapshotPath() string { return "/default/vault.db" }
-func (m *mockSnapshotManager) SetSnapshotPath(p string) (*db.SnapshotMigration, error) {
+func (m *mockSnapshotManager) SetSnapshotPathContext(_ context.Context, p string) (*db.SnapshotMigration, error) {
 	m.snapshotPath = p
 	return nil, nil
 }
@@ -469,7 +470,7 @@ func (m *mockSnapshotManager) USBBackupEnabled() bool {
 	}
 	return *m.usbBackupEnabled
 }
-func (m *mockSnapshotManager) SetUSBBackupEnabled(enabled bool) db.FlushResult {
+func (m *mockSnapshotManager) SetUSBBackupEnabledContext(_ context.Context, enabled bool) db.FlushResult {
 	m.usbBackupEnabled = &enabled
 	if !enabled {
 		return db.FlushResult{ShadowOutcome: db.USBShadowDisabled}
@@ -477,7 +478,13 @@ func (m *mockSnapshotManager) SetUSBBackupEnabled(enabled bool) db.FlushResult {
 	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
 }
 func (m *mockSnapshotManager) SetUSBBackupPolicy(enabled bool) { m.usbBackupEnabled = &enabled }
-func (m *mockSnapshotManager) FlushToUSBResult() db.FlushResult {
+func (m *mockSnapshotManager) FlushToUSBResultContext(context.Context) db.FlushResult {
+	if !m.USBBackupEnabled() {
+		return db.FlushResult{ShadowOutcome: db.USBShadowDisabled}
+	}
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
+func (m *mockSnapshotManager) RefreshUSBBackupContext(context.Context) db.FlushResult {
 	if !m.USBBackupEnabled() {
 		return db.FlushResult{ShadowOutcome: db.USBShadowDisabled}
 	}

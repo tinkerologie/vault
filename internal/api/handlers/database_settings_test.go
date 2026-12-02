@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -467,6 +468,134 @@ func TestSetDatabaseSettings_CombinedPathAndToggle(t *testing.T) {
 		t.Errorf("cfg SNAPSHOT_PATH = %q, want %q", got, newSnap)
 	}
 
+	// Verify only a single rotated copy was created (no redundant second SaveSnapshot).
+	rotatedEntries, err := os.ReadDir(filepath.Join(newDir, "rotated"))
+	if err != nil {
+		t.Fatalf("readdir rotated: %v", err)
+	}
+	if len(rotatedEntries) != 1 {
+		t.Errorf("rotated entry count = %d, want 1 (redundant SaveSnapshot ran?)", len(rotatedEntries))
+	}
+
+	// Verify the USB shadow reflects the new snapshot_path_override.
+	usbCheckDB, err := db.OpenWithoutDedup(usbPath)
+	if err != nil {
+		t.Fatalf("open usb shadow: %v", err)
+	}
+	defer usbCheckDB.Close()
+	if got, _ := usbCheckDB.GetSetting("snapshot_path_override", ""); got != newSnap {
+		t.Errorf("usb shadow snapshot_path_override = %q, want %q", got, newSnap)
+	}
+
 	// Ensure unused errors import check is avoided if needed.
 	_ = errors.New
+}
+
+func TestSetDatabaseSettings_CombinedPathAndEnableRollbackOnApplyError(t *testing.T) {
+	t.Parallel()
+	h, sm, cfgPath, snapPath, usbPath := newHybridTestSettingsHandler(t)
+	_ = sm.SetUSBBackupEnabled(false)
+
+	const prevOverride = ""
+	if err := sm.SaveSnapshot(); err != nil {
+		t.Fatalf("initial SaveSnapshot: %v", err)
+	}
+
+	// Force SetSnapshotPathContext to fail during online backup while passing
+	// handler pre-checks: badDir exists, but badSnap+".tmp" is a non-empty dir.
+	badDir, err := os.MkdirTemp("/tmp", "vault-734-fail-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(badDir) })
+	badSnap := filepath.Join(badDir, "vault.db")
+	if err := os.MkdirAll(filepath.Join(badSnap+".tmp", "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"snapshot_path":      badSnap,
+		"usb_backup_enabled": true,
+	})
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["snapshot_path"] != snapPath {
+		t.Errorf("resp snapshot_path = %v, want %q", resp["snapshot_path"], snapPath)
+	}
+	if resp["snapshot_path_override"] != prevOverride {
+		t.Errorf("resp snapshot_path_override = %v, want %q", resp["snapshot_path_override"], prevOverride)
+	}
+	if resp["usb_backup_enabled"] != true {
+		t.Errorf("resp usb_backup_enabled = %v, want true", resp["usb_backup_enabled"])
+	}
+	mig, _ := resp["migration"].(map[string]any)
+	if mig == nil || !strings.Contains(mig["warning"].(string), "could not be written") {
+		t.Errorf("expected migration warning, got %v", resp["migration"])
+	}
+
+	if got, _ := h.db.GetSetting("snapshot_path_override", ""); got != prevOverride {
+		t.Errorf("working DB snapshot_path_override = %q, want %q", got, prevOverride)
+	}
+	if got := config.ReadCfgValue(cfgPath, "SNAPSHOT_PATH", ""); got == badSnap {
+		t.Errorf("cfg SNAPSHOT_PATH = %q, must not persist rejected path", got)
+	}
+	if got := config.ReadCfgValue(cfgPath, config.USBBackupEnabledCfgKey, ""); got != "true" {
+		t.Errorf("cfg USB_BACKUP_ENABLED = %q, want true", got)
+	}
+
+	// Neither the old pool snapshot nor the refreshed USB shadow may contain the rejected override.
+	for _, artifact := range []struct {
+		name string
+		path string
+	}{
+		{name: "old pool snapshot", path: snapPath},
+		{name: "refreshed USB shadow", path: usbPath},
+	} {
+		checkDB, openErr := db.OpenWithoutDedup(artifact.path)
+		if openErr != nil {
+			t.Fatalf("open %s (%s): %v", artifact.name, artifact.path, openErr)
+		}
+		got, err := checkDB.GetSetting("snapshot_path_override", "")
+		_ = checkDB.Close()
+		if err != nil {
+			t.Fatalf("read %s setting: %v", artifact.name, err)
+		}
+		if got != prevOverride {
+			t.Errorf("%s snapshot_path_override = %q, want %q (rejected override leaked)", artifact.name, got, prevOverride)
+		}
+	}
+}
+
+func TestSetDatabaseSettings_PropagatesCanceledContext(t *testing.T) {
+	t.Parallel()
+	h, sm, _, _, usbPath := newHybridTestSettingsHandler(t)
+	_ = sm.SetUSBBackupEnabled(false)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":true}`)).WithContext(ctx)
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if warn, _ := resp["usb_backup_warning"].(string); !strings.Contains(warn, context.Canceled.Error()) {
+		t.Errorf("usb_backup_warning = %q, want context canceled error", warn)
+	}
+	if _, err := os.Stat(usbPath); !os.IsNotExist(err) {
+		t.Errorf("USB shadow should not be written on canceled context")
+	}
 }

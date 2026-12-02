@@ -66,9 +66,9 @@ func TestShouldVacuumPagesBoundaries(t *testing.T) {
 		{name: "zero pages", freelist: 0, pageCount: 0, pageSize: ps, want: false},
 		{name: "zero freelist", freelist: 0, pageCount: 10000, pageSize: ps, want: false},
 		{name: "just below 16 MiB despite 50%", freelist: minPagesFor16MiB - 1, pageCount: (minPagesFor16MiB - 1) * 2, pageSize: ps, want: false},
-		{name: "exact 16 MiB and exact 20%", freelist: minPagesFor16MiB, pageCount: minPagesFor16MiB * 5, pageSize: ps, want: true},
-		{name: "above 16 MiB but just below 20%", freelist: minPagesFor16MiB, pageCount: minPagesFor16MiB*5 + 1, pageSize: ps, want: false},
-		{name: "above both thresholds", freelist: minPagesFor16MiB * 2, pageCount: minPagesFor16MiB * 5, pageSize: ps, want: true},
+		{name: "exact 16 MiB and exact 10%", freelist: minPagesFor16MiB, pageCount: minPagesFor16MiB * 10, pageSize: ps, want: true},
+		{name: "above 16 MiB but just below 10%", freelist: minPagesFor16MiB, pageCount: minPagesFor16MiB*10 + 1, pageSize: ps, want: false},
+		{name: "above both thresholds", freelist: minPagesFor16MiB * 2, pageCount: minPagesFor16MiB * 10, pageSize: ps, want: true},
 	}
 
 	for _, tc := range tests {
@@ -119,7 +119,7 @@ func TestVacuumIfNeeded(t *testing.T) {
 		// Seed ~22 MiB (5500 * 4 KiB) and delete ~20 MiB (keep 500 rows).
 		seedAndDeletePayload(t, d, 5500, 500)
 		freeBefore, pagesBefore, pageSize := readDBPageStats(t, d)
-		if freeBefore*pageSize < 16<<20 || freeBefore*100 < pagesBefore*20 {
+		if freeBefore*pageSize < 16<<20 || freeBefore*100 < pagesBefore*10 {
 			t.Fatalf("test premise unmet: freelist=%d pages=%d pageSize=%d", freeBefore, pagesBefore, pageSize)
 		}
 

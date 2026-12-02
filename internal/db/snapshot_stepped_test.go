@@ -280,32 +280,40 @@ func TestSaveSnapshotContextCancellationPreservesPreviousArtifact(t *testing.T) 
 
 	// Context canceled while waiting on saveMu: once the holder unlocks, the
 	// waiter rechecks ctx.Err() and aborts without writing a snapshot.
+	enteringSaveMu := make(chan struct{})
+	sm.beforeSaveMuLock = func() { close(enteringSaveMu) }
 	sm.saveMu.Lock()
 	lockCtx, lockCancel := context.WithCancel(t.Context())
 	lockErr := make(chan error, 1)
 	go func() {
 		lockErr <- sm.SaveSnapshotContext(lockCtx)
 	}()
-	time.Sleep(10 * time.Millisecond)
+	<-enteringSaveMu
 	lockCancel()
 	sm.saveMu.Unlock()
 	if err := <-lockErr; !errors.Is(err, context.Canceled) {
+		sm.beforeSaveMuLock = nil
 		t.Fatalf("SaveSnapshotContext while saveMu held = %v, want context.Canceled", err)
 	}
+	sm.beforeSaveMuLock = nil
 
 	// Context canceled while waiting on writeMu.
+	enteringWriteMu := make(chan struct{})
+	sm.beforeWriteMuLock = func() { close(enteringWriteMu) }
 	sm.writeMu.Lock()
 	writeLockCtx, writeLockCancel := context.WithCancel(t.Context())
 	writeLockErr := make(chan error, 1)
 	go func() {
 		writeLockErr <- sm.backupWorkingDBToPathContext(writeLockCtx, snapPath)
 	}()
-	time.Sleep(10 * time.Millisecond)
+	<-enteringWriteMu
 	writeLockCancel()
 	sm.writeMu.Unlock()
 	if err := <-writeLockErr; !errors.Is(err, context.Canceled) {
+		sm.beforeWriteMuLock = nil
 		t.Fatalf("backupWorkingDBToPathContext while writeMu held = %v, want context.Canceled", err)
 	}
+	sm.beforeWriteMuLock = nil
 }
 
 func TestSaveSnapshotPinnedReaderPASSIVECheckpoint(t *testing.T) {

@@ -313,16 +313,19 @@ func TestSnapshotManager_DisableSerializesWithQueuedWriter(t *testing.T) {
 		_ = sm.FlushToUSB()
 	}()
 
+	enteringUSBMu := make(chan struct{})
+	sm.beforeUSBMuLock = func() { close(enteringUSBMu) }
+
 	<-inProbe
 	disableDone := make(chan FlushResult, 1)
 	go func() {
 		disableDone <- sm.SetUSBBackupEnabled(false)
 	}()
-	// Give SetUSBBackupEnabled a moment to block on usbMu before releasing probe.
-	time.Sleep(15 * time.Millisecond)
+	<-enteringUSBMu
 	close(releaseProbe)
 
 	res := <-disableDone
+	sm.beforeUSBMuLock = nil
 	wg.Wait()
 	if res.ShadowErr != nil {
 		t.Fatalf("disable error: %v", res.ShadowErr)
