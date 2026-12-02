@@ -28,6 +28,14 @@ func (m *restoreInfoMockSnapshotManager) LastSnapshot() time.Time { return time.
 func (m *restoreInfoMockSnapshotManager) RestorationSource() *db.RestorationInfo {
 	return m.info
 }
+func (m *restoreInfoMockSnapshotManager) USBBackupEnabled() bool { return true }
+func (m *restoreInfoMockSnapshotManager) SetUSBBackupEnabled(bool) db.FlushResult {
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
+func (m *restoreInfoMockSnapshotManager) SetUSBBackupPolicy(bool) {}
+func (m *restoreInfoMockSnapshotManager) FlushToUSBResult() db.FlushResult {
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
 
 // TestGetDatabaseInfo_WithRestorationSource drives the RestorationSource
 // branch with "usb_backup" so the degraded flag is set on the response.

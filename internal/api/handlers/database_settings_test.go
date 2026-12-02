@@ -1,0 +1,472 @@
+package handlers
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tinkerologie/vault/internal/config"
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/fsstat"
+)
+
+func newHybridTestSettingsHandler(t *testing.T) (*SettingsHandler, *db.SnapshotManager, string, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "working", "vault.db")
+	if err := os.MkdirAll(filepath.Dir(dbFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(dbFile)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	snapPath := filepath.Join(dir, "pool", ".vault", "vault.db")
+	usbPath := filepath.Join(dir, "boot", "vault.db.backup")
+	cfgPath := filepath.Join(dir, "boot", "vault.cfg")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sm := db.NewSnapshotManager(database, snapPath, snapPath)
+	sm.ConfigureUSBBackup(usbPath, true)
+
+	h := NewSettingsHandler(database, make([]byte, 32))
+	h.SetSnapshotManager(sm)
+	h.SetCfgPath(cfgPath)
+	return h, sm, cfgPath, snapPath, usbPath
+}
+
+func TestGetDatabaseInfo_USBBackupEnabledDefaultAndDisabled(t *testing.T) {
+	t.Parallel()
+
+	// Legacy USB mode defaults to true.
+	hLegacy := newTestSettingsHandler(t)
+	w := httptest.NewRecorder()
+	hLegacy.GetDatabaseInfo(w, httptest.NewRequest(http.MethodGet, "/api/v1/settings/database", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("legacy status = %d", w.Code)
+	}
+	var legacyResp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &legacyResp); err != nil {
+		t.Fatal(err)
+	}
+	if legacyResp["usb_backup_enabled"] != true {
+		t.Fatalf("legacy usb_backup_enabled = %v, want true", legacyResp["usb_backup_enabled"])
+	}
+
+	// Hybrid mode reflects SnapshotManager state.
+	h, sm, _, _, _ := newHybridTestSettingsHandler(t)
+	w = httptest.NewRecorder()
+	h.GetDatabaseInfo(w, httptest.NewRequest(http.MethodGet, "/api/v1/settings/database", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("hybrid status = %d", w.Code)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["usb_backup_enabled"] != true {
+		t.Fatalf("hybrid usb_backup_enabled = %v, want true", resp["usb_backup_enabled"])
+	}
+
+	_ = sm.SetUSBBackupEnabled(false)
+	w = httptest.NewRecorder()
+	h.GetDatabaseInfo(w, httptest.NewRequest(http.MethodGet, "/api/v1/settings/database", nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["usb_backup_enabled"] != false {
+		t.Fatalf("disabled hybrid usb_backup_enabled = %v, want false", resp["usb_backup_enabled"])
+	}
+}
+
+func TestUpdate_RejectsProtectedUSBBackupEnabled(t *testing.T) {
+	t.Parallel()
+	h := newTestSettingsHandler(t)
+	w := httptest.NewRecorder()
+	h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"usb_backup_enabled":"false"}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestSetDatabaseSettings_ValidationAndNoSideEffects(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		hybrid bool
+		body   string
+	}{
+		{name: "empty object", hybrid: true, body: `{}`},
+		{name: "null toggle", hybrid: true, body: `{"usb_backup_enabled":null}`},
+		{name: "string toggle", hybrid: true, body: `{"usb_backup_enabled":"false"}`},
+		{name: "numeric toggle", hybrid: true, body: `{"usb_backup_enabled":0}`},
+		{name: "null snapshot_path", hybrid: true, body: `{"snapshot_path":null}`},
+		{name: "toggle outside hybrid mode", hybrid: false, body: `{"usb_backup_enabled":false}`},
+		{name: "invalid snapshot_path with valid toggle", hybrid: true, body: `{"snapshot_path":"/etc/passwd","usb_backup_enabled":false}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var h *SettingsHandler
+			var cfgPath string
+			var sm *db.SnapshotManager
+			if tc.hybrid {
+				h, sm, cfgPath, _, _ = newHybridTestSettingsHandler(t)
+			} else {
+				h = newTestSettingsHandler(t)
+				cfgPath = filepath.Join(t.TempDir(), "vault.cfg")
+				h.SetCfgPath(cfgPath)
+			}
+
+			w := httptest.NewRecorder()
+			h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(tc.body)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+			}
+			if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+				t.Errorf("vault.cfg should not be created on rejected request")
+			}
+			if v, _ := h.db.GetSetting("usb_backup_enabled", ""); v != "" {
+				t.Errorf("sqlite usb_backup_enabled = %q, want empty", v)
+			}
+			if sm != nil && !sm.USBBackupEnabled() {
+				t.Errorf("SnapshotManager USBBackupEnabled changed on rejected request")
+			}
+		})
+	}
+}
+
+func TestSetDatabaseSettings_ToggleDisableAndEnableLifecycle(t *testing.T) {
+	t.Parallel()
+	h, sm, cfgPath, snapPath, usbPath := newHybridTestSettingsHandler(t)
+
+	// Seed an initial pool snapshot, USB shadow, and custom snapshot override.
+	customDir, err := os.MkdirTemp("/tmp", "vault-734-snap-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(customDir) })
+	customSnap := filepath.Join(customDir, "vault.db")
+	if err := h.db.SetSetting("snapshot_path_override", customSnap); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteCfgValue(cfgPath, "SNAPSHOT_PATH", customSnap); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.SaveSnapshotAndUSBBackup(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(usbPath+".tmp", []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = snapPath
+
+	configChanged := 0
+	h.SetConfigChangeHook(func() { configChanged++ })
+
+	// 1. Disable USB backup (omitting snapshot_path must preserve SNAPSHOT_PATH).
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":false}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("disable status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["usb_backup_enabled"] != false {
+		t.Fatalf("usb_backup_enabled = %v, want false", resp["usb_backup_enabled"])
+	}
+	if resp["snapshot_path_override"] != customSnap {
+		t.Fatalf("snapshot_path_override = %v, want %q preserved", resp["snapshot_path_override"], customSnap)
+	}
+	if got := config.ReadCfgValue(cfgPath, config.USBBackupEnabledCfgKey, ""); got != "false" {
+		t.Fatalf("cfg USB_BACKUP_ENABLED = %q, want false", got)
+	}
+	if got := config.ReadCfgValue(cfgPath, "SNAPSHOT_PATH", ""); got != customSnap {
+		t.Fatalf("cfg SNAPSHOT_PATH = %q, want %q preserved", got, customSnap)
+	}
+	if got, _ := h.db.GetSetting("usb_backup_enabled", ""); got != "false" {
+		t.Fatalf("db usb_backup_enabled = %q, want false", got)
+	}
+	if _, err := os.Stat(usbPath); !os.IsNotExist(err) {
+		t.Errorf("usb shadow still exists after disable")
+	}
+	if _, err := os.Stat(usbPath + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("usb shadow .tmp still exists after disable")
+	}
+
+	// 2. Re-enable USB backup: immediately writes a fresh shadow copy.
+	w = httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":true}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable status = %d, body=%s", w.Code, w.Body.String())
+	}
+	resp = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["usb_backup_enabled"] != true {
+		t.Fatalf("usb_backup_enabled = %v, want true", resp["usb_backup_enabled"])
+	}
+	if _, hasWarn := resp["usb_backup_warning"]; hasWarn {
+		t.Fatalf("unexpected warning on clean enable: %v", resp["usb_backup_warning"])
+	}
+	if _, err := os.Stat(usbPath); err != nil {
+		t.Errorf("fresh USB shadow not written on re-enable: %v", err)
+	}
+	if got := config.ReadCfgValue(cfgPath, config.USBBackupEnabledCfgKey, ""); got != "true" {
+		t.Fatalf("cfg USB_BACKUP_ENABLED = %q, want true", got)
+	}
+	if configChanged != 2 {
+		t.Errorf("configChangeHook calls = %d, want 2", configChanged)
+	}
+}
+
+func TestSetDatabaseSettings_EnableWarningOnPreflightSkip(t *testing.T) {
+	t.Parallel()
+	h, sm, cfgPath, _, usbPath := newHybridTestSettingsHandler(t)
+	_ = sm.SetUSBBackupEnabled(false)
+	sm.SetUSBStatFSFunc(func(string) (fsstat.FilesystemInfo, error) {
+		return fsstat.FilesystemInfo{FreeBytes: 1024, IsFAT: true, FSType: "vfat/msdos"}, nil
+	})
+
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":true}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["usb_backup_enabled"] != true {
+		t.Fatalf("usb_backup_enabled = %v, want true", resp["usb_backup_enabled"])
+	}
+	warn, _ := resp["usb_backup_warning"].(string)
+	if warn == "" {
+		t.Fatal("expected usb_backup_warning when immediate shadow refresh is skipped")
+	}
+	if got := config.ReadCfgValue(cfgPath, config.USBBackupEnabledCfgKey, ""); got != "true" {
+		t.Fatalf("cfg USB_BACKUP_ENABLED = %q, want true", got)
+	}
+	if _, err := os.Stat(usbPath); !os.IsNotExist(err) {
+		t.Errorf("skipped shadow write created %s", usbPath)
+	}
+}
+
+func TestSetDatabaseSettings_CfgFailureAndSQLiteRollback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cfg write failure makes no SQLite or runtime change", func(t *testing.T) {
+		t.Parallel()
+		h, sm, _, _, usbPath := newHybridTestSettingsHandler(t)
+		if err := sm.FlushToUSB(); err != nil {
+			t.Fatal(err)
+		}
+		// Point cfgPath inside a file so WriteCfgValue fails.
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h.SetCfgPath(filepath.Join(blocker, "vault.cfg"))
+
+		w := httptest.NewRecorder()
+		h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":false}`)))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
+		}
+		if !sm.USBBackupEnabled() {
+			t.Error("SnapshotManager USBBackupEnabled changed despite cfg error")
+		}
+		if _, err := os.Stat(usbPath); err != nil {
+			t.Errorf("USB shadow removed despite cfg error: %v", err)
+		}
+		if v, _ := h.db.GetSetting("usb_backup_enabled", ""); v != "" {
+			t.Errorf("SQLite setting written despite cfg error: %q", v)
+		}
+	})
+
+	t.Run("sqlite write failure rolls back vault.cfg", func(t *testing.T) {
+		t.Parallel()
+		h, sm, cfgPath, _, _ := newHybridTestSettingsHandler(t)
+		origCfg := "PORT=24085\nUSB_BACKUP_ENABLED=true\n"
+		if err := os.WriteFile(cfgPath, []byte(origCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		failSettingKey458(t, h.db, "usb_backup_enabled")
+
+		w := httptest.NewRecorder()
+		h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":false}`)))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
+		}
+		gotCfg, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotCfg, []byte(origCfg)) {
+			t.Fatalf("vault.cfg not rolled back: got %q, want %q", string(gotCfg), origCfg)
+		}
+		if !sm.USBBackupEnabled() {
+			t.Error("SnapshotManager changed despite SQLite rollback")
+		}
+	})
+
+	t.Run("sqlite write failure removes newly created vault.cfg on rollback", func(t *testing.T) {
+		t.Parallel()
+		h, sm, cfgPath, _, _ := newHybridTestSettingsHandler(t)
+		// cfgPath does not exist initially.
+		failSettingKey458(t, h.db, "usb_backup_enabled")
+
+		w := httptest.NewRecorder()
+		h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":false}`)))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
+		}
+		if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+			t.Fatalf("newly created vault.cfg should be removed on rollback, err=%v", err)
+		}
+		if !sm.USBBackupEnabled() {
+			t.Error("SnapshotManager changed despite SQLite rollback")
+		}
+	})
+}
+
+func TestSetDatabaseSettings_DisableWarningAndEnableFailedWarning(t *testing.T) {
+	t.Parallel()
+
+	t.Run("disable warning when shadow removal fails", func(t *testing.T) {
+		t.Parallel()
+		h, _, _, _, usbPath := newHybridTestSettingsHandler(t)
+		// Create a non-empty directory at usbPath so root.Remove fails.
+		if err := os.MkdirAll(filepath.Join(usbPath, "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":false}`)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if warn, _ := resp["usb_backup_warning"].(string); !strings.Contains(warn, "removing existing shadow files failed") {
+			t.Fatalf("usb_backup_warning = %q, want removal failure warning", warn)
+		}
+	})
+
+	t.Run("enable warning when shadow write fails", func(t *testing.T) {
+		t.Parallel()
+		h, sm, _, _, _ := newHybridTestSettingsHandler(t)
+		_ = sm.SetUSBBackupEnabled(false)
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sm.ConfigureUSBBackup(filepath.Join(blocker, "vault.db.backup"), false)
+
+		w := httptest.NewRecorder()
+		h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":true}`)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if warn, _ := resp["usb_backup_warning"].(string); !strings.Contains(warn, "immediate shadow refresh failed") {
+			t.Fatalf("usb_backup_warning = %q, want immediate shadow refresh failure warning", warn)
+		}
+	})
+
+	t.Run("combined path and disable", func(t *testing.T) {
+		t.Parallel()
+		h, sm, cfgPath, _, usbPath := newHybridTestSettingsHandler(t)
+		if err := sm.FlushToUSB(); err != nil {
+			t.Fatal(err)
+		}
+		newDir, err := os.MkdirTemp("/tmp", "vault-734-comb-dis-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(newDir) })
+		newSnap := filepath.Join(newDir, "vault.db")
+		body, _ := json.Marshal(map[string]any{
+			"snapshot_path":      newSnap,
+			"usb_backup_enabled": false,
+		})
+		w := httptest.NewRecorder()
+		h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+		}
+		if sm.USBBackupEnabled() {
+			t.Error("expected USBBackupEnabled=false")
+		}
+		if _, err := os.Stat(usbPath); !os.IsNotExist(err) {
+			t.Errorf("USB shadow still exists after combined disable")
+		}
+		if got := config.ReadCfgValue(cfgPath, config.USBBackupEnabledCfgKey, ""); got != "false" {
+			t.Errorf("cfg USB_BACKUP_ENABLED = %q, want false", got)
+		}
+		h.SetCfgPath("")
+	})
+}
+
+func TestSetDatabaseSettings_CombinedPathAndToggle(t *testing.T) {
+	t.Parallel()
+	h, sm, cfgPath, _, usbPath := newHybridTestSettingsHandler(t)
+	_ = sm.SetUSBBackupEnabled(false)
+
+	newDir, err := os.MkdirTemp("/tmp", "vault-734-combined-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(newDir) })
+	newSnap := filepath.Join(newDir, "vault.db")
+
+	body, _ := json.Marshal(map[string]any{
+		"snapshot_path":      newSnap,
+		"usb_backup_enabled": true,
+	})
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	if sm.SnapshotPath() != newSnap {
+		t.Errorf("SnapshotPath = %q, want %q", sm.SnapshotPath(), newSnap)
+	}
+	if !sm.USBBackupEnabled() {
+		t.Error("USBBackupEnabled = false, want true")
+	}
+	if _, err := os.Stat(newSnap); err != nil {
+		t.Errorf("new snapshot missing: %v", err)
+	}
+	if _, err := os.Stat(usbPath); err != nil {
+		t.Errorf("USB shadow missing after combined enable: %v", err)
+	}
+	if got := config.ReadCfgValue(cfgPath, config.USBBackupEnabledCfgKey, ""); got != "true" {
+		t.Errorf("cfg USB_BACKUP_ENABLED = %q, want true", got)
+	}
+	if got := config.ReadCfgValue(cfgPath, "SNAPSHOT_PATH", ""); got != newSnap {
+		t.Errorf("cfg SNAPSHOT_PATH = %q, want %q", got, newSnap)
+	}
+
+	// Ensure unused errors import check is avoided if needed.
+	_ = errors.New
+}

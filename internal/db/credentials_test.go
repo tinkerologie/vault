@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/crypto"
+	"github.com/tinkerologie/vault/internal/fsstat"
 )
 
 var (
@@ -606,5 +608,57 @@ func TestSealPersistentCopiesCoversDefaultCacheWithCustomSnapshotPath(t *testing
 		if fileHasSecret(t, p) {
 			t.Errorf("%s still holds plaintext", p)
 		}
+	}
+}
+
+func TestSealPersistentCopiesRetainsMarkerWhenEnabledShadowSkipped(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(filepath.Join(dir, "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	seedPlaintext(t, d)
+
+	snapDir := filepath.Join(dir, "snap")
+	usbDir := filepath.Join(dir, "usb")
+	if err := os.MkdirAll(usbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	usb := filepath.Join(usbDir, "vault.db.backup")
+
+	sm := NewSnapshotManager(d, filepath.Join(snapDir, "vault.db"), filepath.Join(snapDir, "vault.db"))
+	sm.SetUSBBackupPath(usb)
+	if err := sm.FlushToUSB(); err != nil {
+		t.Fatal(err)
+	}
+	// Record the pre-seal plaintext shadow bytes so we verify preflight skip leaves it untouched.
+	priorShadow, err := os.ReadFile(usb)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d.SetCredentialKey(credKeyA)
+	if _, err := d.SealSecretsAtRest(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate low free space on USB boot drive: shadow refresh skips safely.
+	sm.SetUSBStatFSFunc(func(string) (fsstat.FilesystemInfo, error) {
+		return fsstat.FilesystemInfo{FreeBytes: 1024, IsFAT: true, FSType: "vfat/msdos"}, nil
+	})
+
+	if err := d.SealPersistentCopies(context.Background(), sm, []string{usb}); err == nil {
+		t.Fatal("expected error when enabled USB shadow refresh is skipped")
+	}
+	if v, _ := d.GetSetting(settingSealScrubPending, ""); v != "1" {
+		t.Fatalf("pending marker cleared despite skipped enabled shadow: %q", v)
+	}
+	afterShadow, err := os.ReadFile(usb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(priorShadow, afterShadow) {
+		t.Fatal("skipped USB shadow was modified directly by SealPersistentCopies")
 	}
 }

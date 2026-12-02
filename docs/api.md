@@ -233,8 +233,8 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 | POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)       |
 | GET    | `/settings/staging`                | Staging directory info                                                                                 |
 | PUT    | `/settings/staging`                | Override the staging directory                                                                         |
-| GET    | `/settings/database`               | Database snapshot settings                                                                             |
-| PUT    | `/settings/database`               | Update database snapshot settings                                                                      |
+| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)             |
+| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                       |
 | POST   | `/settings/discord/test`           | Test the Discord webhook                                                                               |
 | GET    | `/settings/api-key`                | API key status (configured / not configured)                                                           |
 | GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                  |

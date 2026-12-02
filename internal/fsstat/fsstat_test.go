@@ -48,3 +48,19 @@ func TestSameFilesystem(t *testing.T) {
 		t.Fatalf("SameFilesystem(invalid second path) = %v, %v", same, err)
 	}
 }
+
+func TestStatFilesystemReportsCapacityForTempDir(t *testing.T) {
+	info, err := StatFilesystem(t.TempDir())
+	if err != nil {
+		t.Fatalf("StatFilesystem: %v", err)
+	}
+	if info.FreeBytes == 0 {
+		t.Fatalf("StatFilesystem FreeBytes = 0, want > 0")
+	}
+}
+
+func TestStatFilesystemMissingPathFails(t *testing.T) {
+	if _, err := StatFilesystem(t.TempDir() + "/does-not-exist"); err == nil {
+		t.Fatal("StatFilesystem on a missing path returned no error")
+	}
+}

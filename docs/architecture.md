@@ -84,10 +84,10 @@ Database opening applies the base schema and idempotent column/data migrations. 
 To survive Unraid's USB-backed boot (where writing every commit to flash would wear the drive), the daemon runs in _hybrid_ mode by default:
 
 1. **Working DB** — `/var/local/vault/vault.db` (in tmpfs. Vault does not write it directly to flash)
-2. **Primary snapshot** — `<discovered cache pool>/.vault/vault.db` (primary copy on disk)
-3. **USB shadow** — `/boot/config/plugins/vault/vault.db.backup` (refreshed after config changes via the `SetConfigChangeHook` pathway, so the flash copy stays current without per-row writes)
+2. **Primary snapshot** — `<discovered cache pool>/.vault/vault.db` (**Configuration Snapshot** on disk)
+3. **USB shadow** — `/boot/config/plugins/vault/vault.db.backup` (optional; enabled by default via `USB_BACKUP_ENABLED` in `vault.cfg` / `usb_backup_enabled` in settings, preflighted against FAT32's `4 GiB - 1` limit and `artifact + 64 MiB` free space, and refreshed after config changes via the `SetConfigChangeHook` pathway)
 
-At startup, Vault selects the valid database copy with the newest modification time. It examines the primary snapshot, default cache snapshot, rotated copies, USB-direct database, and USB shadow. If no copy passes its checks, Vault creates a new database.
+At startup, Vault selects the valid database copy with the newest modification time. It examines the primary snapshot, default cache snapshot, rotated copies, USB-direct database, and (when `USB_BACKUP_ENABLED` is `true`) the USB shadow. If no copy passes its checks, Vault creates a new database. After verified non-fresh Hybrid restoration persists the pool **Configuration Snapshot** (and USB shadow when enabled), Vault cleans up retired `vault.db.migrated` artifacts from `/boot`.
 
 The modification time prevents an older cache snapshot from replacing a newer USB-direct database (issue #241). On array stop or reboot, `event/stopping_svcs` stops the daemon so the final flush can complete. When the array starts, `event/started` starts the daemon if necessary.
 

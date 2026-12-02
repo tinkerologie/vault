@@ -3,6 +3,7 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,25 @@ import (
 
 // DefaultCfgPath is the standard location of vault.cfg on Unraid.
 const DefaultCfgPath = "/boot/config/plugins/vault/vault.cfg"
+
+// USBBackupEnabledCfgKey is the vault.cfg key controlling whether Hybrid mode
+// maintains the USB flash shadow copy (vault.db.backup).
+const USBBackupEnabledCfgKey = "USB_BACKUP_ENABLED"
+
+// ReadUSBBackupEnabled reads USB_BACKUP_ENABLED from vault.cfg. Missing or
+// empty values default to true; invalid values log a warning and default to true.
+func ReadUSBBackupEnabled(path string) bool {
+	raw := strings.ToLower(strings.TrimSpace(ReadCfgValue(path, USBBackupEnabledCfgKey, "")))
+	switch raw {
+	case "", "true":
+		return true
+	case "false":
+		return false
+	default:
+		log.Printf("Warning: invalid %s value %q in %s; defaulting to true", USBBackupEnabledCfgKey, raw, path)
+		return true
+	}
+}
 
 // ReadCfg reads the shell-sourceable vault.cfg file and returns a key-value map.
 // Lines are expected in KEY=VALUE format (values optionally quoted).
