@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
@@ -95,5 +96,32 @@ func TestDaemonWorkersWaitForRestoreRequestExpiryBeforeFinalSnapshot(t *testing.
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("final snapshot missing after expiry joined: %v", err)
 		}
+	})
+}
+
+func TestRunPeriodicSnapshotsSavesOnTick(t *testing.T) {
+	d := openTestDB(t)
+	path := filepath.Join(t.TempDir(), "periodic.db")
+	sm := db.NewSnapshotManager(d, path, path)
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runPeriodicSnapshots(ctx, sm)
+		}()
+
+		time.Sleep(30 * time.Minute)
+		synctest.Wait()
+
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("expected periodic snapshot at %s after 30m tick: %v", path, err)
+		}
+
+		cancel()
+		<-done
 	})
 }

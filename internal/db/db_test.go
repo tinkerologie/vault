@@ -256,10 +256,26 @@ func TestConnectionPragmas(t *testing.T) {
 	}
 
 	var jsl int
-	if err := d.QueryRow("PRAGMA journal_size_limit").Scan(&jsl); err != nil {
+	if err := d.writer().QueryRow("PRAGMA journal_size_limit").Scan(&jsl); err != nil {
 		t.Fatal(err)
 	}
 	if jsl != 67108864 {
-		t.Errorf("journal_size_limit = %d, want 67108864", jsl)
+		t.Errorf("writer journal_size_limit = %d, want 67108864", jsl)
+	}
+
+	var wBusy int
+	if err := d.writer().QueryRow("PRAGMA busy_timeout").Scan(&wBusy); err != nil {
+		t.Fatal(err)
+	}
+	if wBusy != 30000 {
+		t.Errorf("writer busy_timeout = %d, want 30000", wBusy)
+	}
+
+	var wFK int
+	if err := d.writer().QueryRow("PRAGMA foreign_keys").Scan(&wFK); err != nil {
+		t.Fatal(err)
+	}
+	if wFK != 1 {
+		t.Errorf("writer foreign_keys = %d, want 1", wFK)
 	}
 }

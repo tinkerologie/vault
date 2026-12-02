@@ -70,8 +70,13 @@ func TestDatabaseBackupIncludesCommittedWAL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			conn, err := database.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
 			var busy, frames, checkpointed int
-			err = database.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed)
+			err = conn.QueryRowContext(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed)
+			_ = conn.Close()
 			if err != nil || busy != 1 || frames <= checkpointed {
 				t.Fatalf("expected committed WAL frames behind a busy checkpoint: %d %d %d, error=%v", busy, frames, checkpointed, err)
 			}
