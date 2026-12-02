@@ -567,8 +567,12 @@ var daemonCmd = &cobra.Command{
 			// in RAM, and rc.vault's SIGKILL escalation 15 s later
 			// (extended to 45 s in this same fix) would kill the
 			// process before snapshotMgr.Close() ran (issue #108).
+			// FlushBeforeShutdown cancels queued debounced flushes and
+			// records a pre-flush data_version baseline so
+			// snapshotMgr.Close() skips a redundant second flush if no
+			// database writes commit during drain.
 			srv.SetPreShutdownHook(func() {
-				if err := snapshotMgr.FlushToUSB(); err != nil {
+				if err := snapshotMgr.FlushBeforeShutdown(); err != nil {
 					log.Printf("Warning: pre-shutdown USB flush failed: %v", err)
 				}
 			})
