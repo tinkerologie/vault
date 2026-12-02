@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/fsstat"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"modernc.org/sqlite"
 )
@@ -23,19 +25,64 @@ import (
 // retained under <snapshot_dir>/rotated/. Older files are pruned.
 const rotatedSnapshotsKept = 7
 
+const (
+	// fat32MaxFileSize is FAT32/vfat/msdos's 4 GiB - 1 byte single-file limit.
+	fat32MaxFileSize uint64 = (1 << 32) - 1
+	// usbShadowFreeHeadroomBytes reserves 64 MiB safety headroom above the
+	// shadow artifact size on the target boot filesystem.
+	usbShadowFreeHeadroomBytes uint64 = 64 << 20
+)
+
+// USBShadowOutcome describes what happened to the USB shadow during a flush.
+type USBShadowOutcome int
+
+const (
+	USBShadowWritten USBShadowOutcome = iota
+	USBShadowDisabled
+	USBShadowSkipped
+	USBShadowThrottled
+	USBShadowFailed
+)
+
+// FlushResult reports the separate outcomes of persisting the primary pool
+// Configuration Snapshot and the optional USB shadow copy.
+type FlushResult struct {
+	SnapshotErr   error
+	ShadowOutcome USBShadowOutcome
+	ShadowErr     error
+	ShadowReason  string
+}
+
+type usbPreflightSkipError struct {
+	reason string
+}
+
+func (e *usbPreflightSkipError) Error() string {
+	return e.reason
+}
+
 // SnapshotManager handles SQLite backup/restore between the working database
 // and a persistent snapshot file on disk.
 type SnapshotManager struct {
 	db                  *DB
 	snapshotPath        string
 	defaultSnapshotPath string // default path used when override is cleared.
-	usbBackupPath       string // USB flash shadow copy path (empty = disabled).
+	usbBackupPath       string // USB flash shadow copy path.
+	usbBackupEnabled    bool   // whether USB shadow writes are enabled.
 	auth                *SnapshotAuth
 	lastSnapshot        time.Time
 	lastUSBBackup       time.Time
 	usbMinInterval      time.Duration // minimum interval between USB writes.
 	restorationInfo     *RestorationInfo
 	mu                  sync.Mutex
+
+	usbStatFS     func(string) (fsstat.FilesystemInfo, error)
+	usbSourceSize func(string) (int64, error)
+
+	// usbMu serialises USB shadow eligibility changes, preflight checks,
+	// shadow publication, and disable-time removal so a queued writer cannot
+	// recreate a shadow after disable returns.
+	usbMu sync.Mutex
 
 	// flushPending guards ScheduleFlush so a burst of config changes coalesces
 	// into a single background flush. flushDebounce is the coalescing window.
@@ -89,11 +136,28 @@ func NewSnapshotManager(database *DB, snapshotPath, defaultPath string) *Snapsho
 		usbMinInterval:      1 * time.Hour,
 		flushDebounce:       2 * time.Second,
 		flushStop:           make(chan struct{}),
+		usbStatFS:           fsstat.StatFilesystem,
+		usbSourceSize:       statRegularFileSize,
 	}
 }
 
-// SetUSBBackupPath enables the USB shadow backup at the given path.
+func statRegularFileSize(path string) (int64, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return fi.Size(), nil
+}
+
+// SetUSBBackupPath enables the USB shadow backup at the given path (empty disables it).
 func (sm *SnapshotManager) SetUSBBackupPath(path string) {
+	sm.ConfigureUSBBackup(path, path != "")
+}
+
+// ConfigureUSBBackup configures the USB shadow target path and whether USB
+// shadow persistence is enabled. Keeping the path while disabled allows
+// runtime re-enabling without restarting the daemon.
+func (sm *SnapshotManager) ConfigureUSBBackup(path string, enabled bool) {
 	if path != "" {
 		validPath, err := validateSnapshotPath(path)
 		if err != nil {
@@ -102,9 +166,120 @@ func (sm *SnapshotManager) SetUSBBackupPath(path string) {
 		}
 		path = validPath
 	}
+	sm.usbMu.Lock()
+	defer sm.usbMu.Unlock()
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.usbBackupPath = path
+	sm.usbBackupEnabled = enabled && path != ""
+}
+
+// USBBackupEnabled reports whether USB shadow persistence is currently active.
+func (sm *SnapshotManager) USBBackupEnabled() bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.usbBackupEnabled && sm.usbBackupPath != ""
+}
+
+// USBBackupPath returns the active USB shadow path, or empty when disabled.
+func (sm *SnapshotManager) USBBackupPath() string {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if !sm.usbBackupEnabled {
+		return ""
+	}
+	return sm.usbBackupPath
+}
+
+func (sm *SnapshotManager) configuredUSBBackupPath() string {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.usbBackupPath
+}
+
+// SetUSBBackupPolicy updates the runtime USB shadow eligibility flag without
+// performing disk I/O. Useful when applying combined path and toggle updates.
+func (sm *SnapshotManager) SetUSBBackupPolicy(enabled bool) {
+	sm.usbMu.Lock()
+	defer sm.usbMu.Unlock()
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.usbBackupEnabled = enabled && sm.usbBackupPath != ""
+}
+
+// SetUSBBackupEnabled enables or disables the USB shadow copy at runtime.
+// Disabling serializes with any in-flight USB writers and deletes owned shadow
+// and temporary files from the boot device. Enabling forces an immediate flush
+// bypassing the throttle interval.
+func (sm *SnapshotManager) SetUSBBackupEnabled(enabled bool) FlushResult {
+	if !enabled {
+		sm.usbMu.Lock()
+		defer sm.usbMu.Unlock()
+		sm.mu.Lock()
+		sm.usbBackupEnabled = false
+		usbPath := sm.usbBackupPath
+		sm.mu.Unlock()
+		if err := retireUSBShadowArtifacts(usbPath); err != nil {
+			return FlushResult{
+				ShadowOutcome: USBShadowDisabled,
+				ShadowErr:     err,
+				ShadowReason:  fmt.Sprintf("removing USB shadow files at %s: %v", usbPath, err),
+			}
+		}
+		return FlushResult{ShadowOutcome: USBShadowDisabled}
+	}
+
+	sm.usbMu.Lock()
+	sm.mu.Lock()
+	usbPath := sm.usbBackupPath
+	if usbPath != "" {
+		sm.usbBackupEnabled = true
+	}
+	sm.mu.Unlock()
+	sm.usbMu.Unlock()
+
+	if usbPath == "" {
+		return FlushResult{
+			ShadowOutcome: USBShadowDisabled,
+			ShadowReason:  "USB backup path is not configured",
+		}
+	}
+	return sm.FlushToUSBResult()
+}
+
+// RetireUSBBackupArtifacts removes any owned USB shadow and temp files from
+// the configured USB backup path without changing policy.
+func (sm *SnapshotManager) RetireUSBBackupArtifacts() error {
+	sm.usbMu.Lock()
+	defer sm.usbMu.Unlock()
+	sm.mu.Lock()
+	usbPath := sm.usbBackupPath
+	sm.mu.Unlock()
+	return retireUSBShadowArtifacts(usbPath)
+}
+
+// SetUSBStatFSFunc overrides the target filesystem probe used before USB shadow
+// writes. Passing nil restores fsstat.StatFilesystem.
+func (sm *SnapshotManager) SetUSBStatFSFunc(fn func(string) (fsstat.FilesystemInfo, error)) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if fn == nil {
+		sm.usbStatFS = fsstat.StatFilesystem
+		return
+	}
+	sm.usbStatFS = fn
+}
+
+// SetUSBSourceSizeFunc overrides the source file sizer used during USB shadow
+// preflight. Passing nil restores os.Stat sizing.
+func (sm *SnapshotManager) SetUSBSourceSizeFunc(fn func(string) (int64, error)) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if fn == nil {
+		sm.usbSourceSize = statRegularFileSize
+		return
+	}
+	sm.usbSourceSize = fn
 }
 
 // SetRestorationInfo records which source was used for DB restoration.
@@ -702,13 +877,26 @@ func (sm *SnapshotManager) RestoreFromSnapshot() error {
 // The USB backup is attempted even if the primary snapshot fails, since the
 // USB backup copies directly from the working in-memory DB.
 //
-// A nil return guarantees BOTH persistent copies were durably updated —
-// callers gate destructive follow-ups (e.g. retiring the USB live DB after
-// hybrid restoration) on that guarantee.
+// Intentional USB skips (disabled or preflight-rejected due to FAT32 ceiling or
+// insufficient free space) are reported as nil error here so regular pool
+// flushes continue succeeding; callers that require a confirmed USB write
+// (startup cleanup, credential scrub, re-enable feedback) use FlushToUSBResult.
 func (sm *SnapshotManager) FlushToUSB() error {
+	res := sm.FlushToUSBResult()
+	return errors.Join(res.SnapshotErr, res.ShadowErr)
+}
+
+// FlushToUSBResult saves the primary snapshot and forces an unthrottled USB
+// shadow attempt, returning separate outcomes for the pool snapshot and shadow.
+func (sm *SnapshotManager) FlushToUSBResult() FlushResult {
 	snapErr := sm.SaveSnapshot()
-	usbErr := sm.saveUSBBackup(true, snapErr == nil)
-	return errors.Join(snapErr, usbErr)
+	outcome, reason, usbErr := sm.saveUSBBackupWithOutcome(context.Background(), true, snapErr == nil)
+	return FlushResult{
+		SnapshotErr:   snapErr,
+		ShadowOutcome: outcome,
+		ShadowErr:     usbErr,
+		ShadowReason:  reason,
+	}
 }
 
 // ScheduleFlush asynchronously flushes the working DB to the primary snapshot
@@ -779,11 +967,12 @@ func (sm *SnapshotManager) SaveSnapshotAndUSBBackupContext(ctx context.Context) 
 	return snapErr
 }
 
-func (sm *SnapshotManager) saveUSBBackup(force, fromSnapshot bool) error {
-	return sm.saveUSBBackupContext(context.Background(), force, fromSnapshot)
+func (sm *SnapshotManager) saveUSBBackupContext(ctx context.Context, force, fromSnapshot bool) error {
+	_, _, err := sm.saveUSBBackupWithOutcome(ctx, force, fromSnapshot)
+	return err
 }
 
-// saveUSBBackupContext writes a shadow copy of the database to USB flash.
+// saveUSBBackupWithOutcome writes a shadow copy of the database to USB flash.
 // If force is false, the write is throttled to usbMinInterval to reduce flash wear.
 //
 // When fromSnapshot is true (the primary snapshot save in the same flush
@@ -793,71 +982,184 @@ func (sm *SnapshotManager) saveUSBBackup(force, fromSnapshot bool) error {
 // USB writes can never make the shadow silently newer — so the boot-time
 // freshest-source selection (issue #241) sees an exact mtime tie and reports
 // the primary as the restore source. When the primary save failed, the shadow
-// is captured from the live working DB instead and keeps its own newer mtime,
-// so it correctly outranks the stale primary on the next boot.
-func (sm *SnapshotManager) saveUSBBackupContext(ctx context.Context, force, fromSnapshot bool) error {
+// is captured from the live working DB via a staged standalone backup first so
+// WAL contents are measured before preflighting the boot filesystem.
+func (sm *SnapshotManager) saveUSBBackupWithOutcome(ctx context.Context, force, fromSnapshot bool) (USBShadowOutcome, string, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return USBShadowFailed, err.Error(), err
 	}
+
+	sm.usbMu.Lock()
+	defer sm.usbMu.Unlock()
+
 	sm.mu.Lock()
+	enabled := sm.usbBackupEnabled
 	usbPath := sm.usbBackupPath
 	snapshotPath := sm.snapshotPath
 	lastBackup := sm.lastUSBBackup
 	interval := sm.usbMinInterval
 	sm.mu.Unlock()
 
-	if usbPath == "" {
-		return nil // shadow disabled — nothing to persist
+	if !enabled || usbPath == "" {
+		return USBShadowDisabled, "", nil
 	}
 
 	validPath, err := validateSnapshotPath(usbPath)
 	if err != nil {
 		log.Printf("Warning: invalid USB backup path: %v", err)
-		return fmt.Errorf("invalid USB backup path: %w", err)
+		return USBShadowFailed, err.Error(), fmt.Errorf("invalid USB backup path: %w", err)
 	}
 
 	if !force && !lastBackup.IsZero() && time.Since(lastBackup) < interval {
-		return nil // throttled — deliberate skip, not a failure
+		return USBShadowThrottled, "", nil
 	}
 
 	if err := os.MkdirAll(filepath.Dir(validPath), 0o750); err != nil {
 		log.Printf("Warning: failed to create USB backup directory: %v", err)
-		return fmt.Errorf("create USB backup directory: %w", err)
+		return USBShadowFailed, err.Error(), fmt.Errorf("create USB backup directory: %w", err)
 	}
 
 	if fromSnapshot {
 		// No live-DB fallback here: a mutation committed after the successful
 		// primary save would give the shadow divergent content with a newer
 		// mtime — the exact hazard the artifact copy exists to prevent. On
-		// failure keep the previous shadow; the next flush retries.
+		// failure or preflight skip keep the previous shadow; the next flush retries.
 		if err := sm.copySnapshotArtifact(snapshotPath, validPath); err != nil {
+			var skipErr *usbPreflightSkipError
+			if errors.As(err, &skipErr) {
+				log.Printf("Warning: skipping USB shadow backup to %s: %s — keeping previous USB shadow", validPath, skipErr.reason)
+				return USBShadowSkipped, skipErr.reason, nil
+			}
 			log.Printf("Warning: USB backup copy from snapshot failed: %v — keeping previous USB shadow", err)
-			return fmt.Errorf("USB backup copy from snapshot: %w", err)
+			return USBShadowFailed, err.Error(), fmt.Errorf("USB backup copy from snapshot: %w", err)
 		}
-		sm.mu.Lock()
-		sm.lastUSBBackup = time.Now()
-		sm.mu.Unlock()
-		log.Printf("USB shadow backup saved to %s", validPath)
-		return nil
-	}
-
-	// Atomic write (temp + rename) so a crash mid-save never corrupts the
-	// USB safety-net copy (issue #182).
-	if err := sm.backupWorkingDBToPathContext(ctx, validPath); err != nil {
-		log.Printf("Warning: USB backup failed: %v", err)
-		return fmt.Errorf("USB backup: %w", err)
+	} else {
+		if err := sm.backupWorkingDBToUSBWithPreflight(ctx, validPath); err != nil {
+			var skipErr *usbPreflightSkipError
+			if errors.As(err, &skipErr) {
+				log.Printf("Warning: skipping USB shadow backup to %s: %s — keeping previous USB shadow", validPath, skipErr.reason)
+				return USBShadowSkipped, skipErr.reason, nil
+			}
+			log.Printf("Warning: USB backup failed: %v", err)
+			return USBShadowFailed, err.Error(), fmt.Errorf("USB backup: %w", err)
+		}
 	}
 
 	sm.mu.Lock()
 	sm.lastUSBBackup = time.Now()
 	sm.mu.Unlock()
 	log.Printf("USB shadow backup saved to %s", validPath)
+	return USBShadowWritten, "", nil
+}
+
+// preflightUSBShadow checks the standalone artifact size and target parent
+// filesystem capacity/type before touching any temp or destination file on USB.
+func (sm *SnapshotManager) preflightUSBShadow(srcPath, destPath string) error {
+	sm.mu.Lock()
+	statFS := sm.usbStatFS
+	sourceSizer := sm.usbSourceSize
+	sm.mu.Unlock()
+	if statFS == nil {
+		statFS = fsstat.StatFilesystem
+	}
+	if sourceSizer == nil {
+		sourceSizer = statRegularFileSize
+	}
+
+	rawSize, err := sourceSizer(srcPath)
+	if err != nil {
+		return &usbPreflightSkipError{
+			reason: fmt.Sprintf("unable to inspect source size for %s: %v", srcPath, err),
+		}
+	}
+	if rawSize < 0 {
+		return &usbPreflightSkipError{
+			reason: fmt.Sprintf("invalid negative source size %d for %s", rawSize, srcPath),
+		}
+	}
+	sourceSize := uint64(rawSize)
+
+	destDir := filepath.Dir(destPath)
+	fsInfo, err := statFS(destDir)
+	if err != nil {
+		return &usbPreflightSkipError{
+			reason: fmt.Sprintf("unable to inspect filesystem for %s: %v", destDir, err),
+		}
+	}
+
+	if fsInfo.IsFAT && sourceSize >= fat32MaxFileSize {
+		return &usbPreflightSkipError{
+			reason: fmt.Sprintf("database size (%d bytes) reaches FAT32 single-file limit (%d bytes) on %s", sourceSize, fat32MaxFileSize, destDir),
+		}
+	}
+
+	if sourceSize > math.MaxUint64-usbShadowFreeHeadroomBytes || fsInfo.FreeBytes < sourceSize+usbShadowFreeHeadroomBytes {
+		return &usbPreflightSkipError{
+			reason: fmt.Sprintf("insufficient free space on %s (%d bytes free, need %d bytes + %d MiB headroom)", destDir, fsInfo.FreeBytes, sourceSize, usbShadowFreeHeadroomBytes>>20),
+		}
+	}
+	return nil
+}
+
+// backupWorkingDBToUSBWithPreflight builds a standalone SQLite Online Backup
+// artifact on the working filesystem first so WAL contents are included in the
+// preflight size check before writing to the boot device.
+func (sm *SnapshotManager) backupWorkingDBToUSBWithPreflight(ctx context.Context, dest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	validDest, err := validateSnapshotPath(dest)
+	if err != nil {
+		return fmt.Errorf("validating backup destination: %w", err)
+	}
+
+	stageBase := ""
+	if dbPath := sm.db.Path(); dbPath != "" && dbPath != ":memory:" {
+		stageBase = filepath.Dir(dbPath)
+	}
+	stageDir, err := os.MkdirTemp(stageBase, "vault-usb-stage-*")
+	if err != nil && stageBase != "" {
+		stageDir, err = os.MkdirTemp("", "vault-usb-stage-*")
+	}
+	if err != nil {
+		return fmt.Errorf("creating USB shadow staging directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stageDir) }()
+
+	stageFile := filepath.Join(stageDir, "vault.db")
+	if err := sm.db.BackupToFile(ctx, stageFile); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := sm.preflightUSBShadow(stageFile, validDest); err != nil {
+		return err
+	}
+
+	sm.writeMu.Lock()
+	defer sm.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	tmp := validDest + ".tmp"
+	_ = removeValidated(tmp)
+	if err := copyFile(stageFile, tmp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("copy staged USB backup: %w", err)
+	}
+	if err := os.Rename(tmp, validDest); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("activating snapshot: %w", err)
+	}
 	return nil
 }
 
 // copySnapshotArtifact byte-copies the just-written primary snapshot file to
 // dest (temp + rename, preserving the snapshot's mtime) so the USB shadow is
-// exactly the snapshot the same flush produced. See saveUSBBackup.
+// exactly the snapshot the same flush produced. See saveUSBBackupWithOutcome.
 func (sm *SnapshotManager) copySnapshotArtifact(snapshotPath, dest string) error {
 	validSnap, err := validateSnapshotPath(snapshotPath)
 	if err != nil {
@@ -880,6 +1182,12 @@ func (sm *SnapshotManager) copySnapshotArtifact(snapshotPath, dest string) error
 	if err != nil {
 		return fmt.Errorf("stat snapshot source: %w", err)
 	}
+	if _, err := os.Stat(filepath.Dir(dest)); err != nil {
+		return fmt.Errorf("stat USB backup directory: %w", err)
+	}
+	if err := sm.preflightUSBShadow(validSnap, dest); err != nil {
+		return err
+	}
 
 	tmp := dest + ".tmp"
 	_ = removeValidated(tmp)
@@ -895,6 +1203,61 @@ func (sm *SnapshotManager) copySnapshotArtifact(snapshotPath, dest string) error
 		return fmt.Errorf("activating USB copy: %w", err)
 	}
 	return nil
+}
+
+// retireUSBShadowArtifacts removes strictly allowlisted USB shadow and temp
+// filenames owned by Vault inside the validated parent directory.
+func retireUSBShadowArtifacts(usbPath string) error {
+	if usbPath == "" {
+		return nil
+	}
+	validPath, err := validateSnapshotPath(usbPath)
+	if err != nil {
+		return fmt.Errorf("validating USB backup path: %w", err)
+	}
+	dir := filepath.Dir(validPath)
+	base := filepath.Base(validPath)
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return nil
+	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("resolving USB backup directory %s: %w", dir, err)
+	}
+	root, err := safepath.OpenPinnedDir(resolvedDir)
+	if err != nil {
+		return fmt.Errorf("opening USB backup directory %s: %w", resolvedDir, err)
+	}
+	defer root.Close()
+
+	targets := []string{
+		base,
+		base + ".tmp",
+		base + "-wal",
+		base + "-shm",
+		base + "-journal",
+		base + ".tmp-wal",
+		base + ".tmp-shm",
+		base + ".tmp-journal",
+	}
+	var errs []error
+	removed := 0
+	for _, name := range targets {
+		if err := root.Remove(name); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("removing %s: %w", filepath.Join(dir, name), err))
+			}
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		log.Printf("Removed %d USB shadow artifact(s) from %s", removed, dir)
+	}
+	return errors.Join(errs...)
 }
 
 // IntegrityCheck runs PRAGMA integrity_check on the working database.

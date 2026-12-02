@@ -296,6 +296,7 @@ export const api = {
   getStagingInfo: () => request('GET', '/settings/staging'),
   getDatabaseInfo: () => request('GET', '/settings/database'),
   setSnapshotPath: (path) => request('PUT', '/settings/database', { snapshot_path: path }),
+  setUSBBackupEnabled: (enabled) => request('PUT', '/settings/database', { usb_backup_enabled: Boolean(enabled) }),
   setStagingOverride: (override) => request('PUT', '/settings/staging', { override }),
 
   // Appdata

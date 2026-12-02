@@ -113,6 +113,7 @@ const routes = [
   ['getStagingInfo', () => api.getStagingInfo(), 'GET', '/api/v1/settings/staging'],
   ['getDatabaseInfo', () => api.getDatabaseInfo(), 'GET', '/api/v1/settings/database'],
   ['setSnapshotPath', () => api.setSnapshotPath('/snap'), 'PUT', '/api/v1/settings/database', { snapshot_path: '/snap' }],
+  ['setUSBBackupEnabled', () => api.setUSBBackupEnabled(false), 'PUT', '/api/v1/settings/database', { usb_backup_enabled: false }],
   ['setStagingOverride', () => api.setStagingOverride('/tmp'), 'PUT', '/api/v1/settings/staging', { override: '/tmp' }],
   ['getAppdataPath', () => api.getAppdataPath(), 'GET', '/api/v1/settings/appdata'],
   ['setAppdataPath', () => api.setAppdataPath('/ad'), 'PUT', '/api/v1/settings/appdata', { path: '/ad' }],
