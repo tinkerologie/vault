@@ -5,7 +5,6 @@
 [![Go Version](https://img.shields.io/badge/go-1.27-00ADD8?logo=go)](https://go.dev/)
 [![Svelte](https://img.shields.io/badge/svelte-5-FF3E00?logo=svelte&logoColor=white)](https://svelte.dev/)
 [![codecov](https://codecov.io/gh/tinkerologie/vault/graph/badge.svg?token=agzVe2CQxE)](https://codecov.io/gh/tinkerologie/vault)
-![CodeRabbit Pull Request Reviews](https://img.shields.io/coderabbit/prs/github/tinkerologie/vault?utm_source=oss&utm_medium=github&utm_campaign=tinkerologie%2Fvault&labelColor=171717&color=FF570A&link=https%3A%2F%2Fcoderabbit.ai&label=CodeRabbit+Reviews)
 [![License](https://img.shields.io/github/license/tinkerologie/vault)](https://github.com/tinkerologie/vault/blob/main/LICENSE)
 
 Vault is a backup and restore daemon for [Unraid](https://unraid.net/) servers.
