@@ -676,4 +676,84 @@ describe('poll mode', () => {
     await vi.advanceTimersByTimeAsync(10000)
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it('polls /storage in poll mode and emits storage_health and config_changed on changes (#729)', async () => {
+    vi.useFakeTimers()
+    try {
+      await loadWs({ liveMode: 'poll' })
+      const seen = []
+      ws.onWsMessage((m) => seen.push(m))
+
+      const unhealthy = {
+        id: 1,
+        name: 'NFS',
+        last_health_check_status: 'failed',
+        last_health_check_at: '2026-12-02T03:30:00Z',
+        last_health_check_error: 'offline',
+        breaker_state: 'open',
+      }
+      const healthy = {
+        ...unhealthy,
+        last_health_check_status: 'ok',
+        last_health_check_at: '2026-12-02T04:00:00Z',
+        last_health_check_error: '',
+        breaker_state: 'closed',
+      }
+      const snapshots = [
+        [unhealthy],
+        [unhealthy],
+        [healthy],
+        [],
+      ]
+      fetchMock.mockImplementation(async (url) => {
+        if (String(url).includes('/storage')) {
+          const next = snapshots.shift()
+          if (next === undefined) return jsonResponse({}, false, 500)
+          return jsonResponse(next)
+        }
+        if (String(url).includes('/anomalies')) return jsonResponse({ anomalies: [] })
+        if (String(url).includes('/mounts')) return jsonResponse([])
+        return jsonResponse({ active: false, queue: [] })
+      })
+
+      ws.connectWs()
+      const stepWindow = async () => { await vi.advanceTimersByTimeAsync(15 * 2000) }
+
+      // First window seeds baseline without firing spurious reloads.
+      await stepWindow()
+      expect(seen.filter((m) => m.type === 'storage_health')).toEqual([])
+
+      // Unchanged storage emits nothing.
+      await stepWindow()
+      expect(seen.filter((m) => m.type === 'storage_health')).toEqual([])
+
+      // Changed health/breaker emits storage_health.
+      await stepWindow()
+      expect(seen.filter((m) => m.type === 'storage_health')).toEqual([
+        {
+          type: 'storage_health',
+          storage_dest_id: 1,
+          status: 'ok',
+          error: '',
+          last_health_check: '2026-12-02T04:00:00Z',
+        },
+      ])
+
+      // Removed destination emits config_changed for storage.
+      seen.length = 0
+      await stepWindow()
+      expect(seen.filter((m) => m.type === 'config_changed')).toEqual([
+        { type: 'config_changed', entity: 'storage' },
+      ])
+
+      // Failed /storage poll is ignored gracefully.
+      seen.length = 0
+      await stepWindow()
+      expect(seen.filter((m) => m.type === 'storage_health' || m.type === 'config_changed')).toEqual([])
+
+      ws.disconnectWs()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

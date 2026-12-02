@@ -218,3 +218,26 @@ func TestProxyRefusesAssistantKeyBeforeForwarding(t *testing.T) {
 		t.Fatalf("proxy result = %q", out)
 	}
 }
+
+func TestIsLongRequestSelectorMatchesStorageHealthCheck(t *testing.T) {
+	cases := []struct {
+		method, path string
+		want         string
+	}{
+		{"POST", "/api/v1/storage/1/health-check", "true"},
+		{"post", "/api/v1/storage/42/health-check?foo=bar", "true"},
+		{"GET", "/api/v1/storage/1/health-check", "false"},
+		{"POST", "/api/v1/storage/1/test", "false"},
+		{"POST", "/api/v1/storage/1/capacity-check", "false"},
+		{"POST", "/api/v1/storage/0/health-check", "false"},
+		{"POST", "/api/v1/storage/abc/health-check", "false"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			got := strings.TrimSpace(runPHP(t, fmt.Sprintf("vault_is_long_request(%q, %q)", tc.method, tc.path)))
+			if got != tc.want {
+				t.Errorf("vault_is_long_request(%q, %q) = %s, want %s", tc.method, tc.path, got, tc.want)
+			}
+		})
+	}
+}

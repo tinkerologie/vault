@@ -172,7 +172,7 @@ type Runner struct {
 	// resolvePassphrase already returns from memory; nothing new is exposed.
 	escrowMu        sync.Mutex
 	escrowed        map[int64]string
-	snapshotManager *db.SnapshotManager
+	snapshotManager atomic.Pointer[db.SnapshotManager]
 	// backupDatabaseSnapshot makes snapshot failures deterministic in tests.
 	backupDatabaseSnapshot func(context.Context, string) error
 	backgroundWork         sync.WaitGroup
@@ -699,11 +699,15 @@ func (h *heartbeatAdapter) Write(p string, reader io.Reader) error {
 }
 
 // SetSnapshotManager sets the snapshot manager used to persist the database
-// to the cache drive after successful backup jobs.
+// to the cache drive after successful backup jobs and health transitions.
 func (r *Runner) SetSnapshotManager(sm *db.SnapshotManager) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.snapshotManager = sm
+	r.snapshotManager.Store(sm)
+}
+
+func (r *Runner) scheduleSnapshotFlush() {
+	if sm := r.snapshotManager.Load(); sm != nil {
+		sm.ScheduleFlush()
+	}
 }
 
 // SetEvaluator wires an anomaly evaluator into the runner. After each
@@ -2128,6 +2132,15 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		switch status {
 		case "completed", "partial":
 			r.breaker.RecordSuccess(r.db, freshDest)
+			if itemsDone > 0 && freshDest.LastHealthCheckStatus == "failed" {
+				recovered, recErr := r.db.MarkHealthRecoveredByBackup(dest.ID, jobStart)
+				if recErr != nil {
+					log.Printf("runner: job %d: failed to clear stale unhealthy status for dest %d: %v", jobID, dest.ID, recErr)
+				} else if recovered {
+					r.broadcastStorageHealth(dest.ID, "ok", "")
+					r.scheduleSnapshotFlush()
+				}
+			}
 		case "failed":
 			r.breaker.RecordFailure(r.db, freshDest)
 		}
@@ -2245,9 +2258,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		})
 
 		// Persist database to cache drive and USB backup after successful backup.
-		// r.mu is already held by RunJob (line 289), so access snapshotManager
-		// directly without re-locking. Wrapped with a hard timeout (Fix #112).
-		sm := r.snapshotManager
+		// Wrapped with a hard timeout (Fix #112).
+		sm := r.snapshotManager.Load()
 		if sm != nil {
 			// Local file I/O only — no cancellable seam, so the ctx is unused.
 			r.runFinalizationStep("snapshot-usb", jobID, runID, finalizeSnapshotTimeout, func(context.Context) {

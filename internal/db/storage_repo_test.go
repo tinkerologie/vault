@@ -431,3 +431,124 @@ func TestDedupAggregatesLogicalBytesIncludesMultiItem(t *testing.T) {
 		t.Errorf("LogicalBytes = %d, want 3000 (multi-item NULL-manifest RP must be counted)", agg.LogicalBytes)
 	}
 }
+
+func TestMarkHealthRecoveredByBackup(t *testing.T) {
+	d := setupTestDB(t)
+	id, err := d.CreateStorageDestination(StorageDestination{
+		Name: "recover-dest", Type: "local", Config: `{"path":"/tmp/recover"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed a failed health check in the past; a run starting later clears it.
+	if err := d.UpdateStorageDestinationHealth(id, "failed", "disk offline"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(
+		`UPDATE storage_destinations SET last_health_check_at = datetime('now', '-5 minutes') WHERE id = ?`, id,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := d.MarkHealthRecoveredByBackup(id, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("MarkHealthRecoveredByBackup: %v", err)
+	}
+	if !recovered {
+		t.Fatal("expected recovered=true for stale failed destination")
+	}
+	got, err := d.GetStorageDestination(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastHealthCheckStatus != "ok" {
+		t.Errorf("status = %q, want ok", got.LastHealthCheckStatus)
+	}
+	if got.LastHealthCheckError != "" {
+		t.Errorf("error = %q, want empty", got.LastHealthCheckError)
+	}
+	if got.LastHealthCheckAt == nil {
+		t.Error("expected last_health_check_at to be populated")
+	}
+
+	// 2. Repeated call on an already-ok destination is idempotent and returns false.
+	recoveredAgain, err := d.MarkHealthRecoveredByBackup(id, time.Now().UTC().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("second MarkHealthRecoveredByBackup: %v", err)
+	}
+	if recoveredAgain {
+		t.Error("expected recovered=false when destination is already ok")
+	}
+
+	// 3. A failed health check newer than runStartedAt must be preserved.
+	if err := d.UpdateStorageDestinationHealth(id, "failed", "new check failed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(
+		`UPDATE storage_destinations SET last_health_check_at = datetime('now', '+5 minutes') WHERE id = ?`, id,
+	); err != nil {
+		t.Fatal(err)
+	}
+	recoveredNewer, err := d.MarkHealthRecoveredByBackup(id, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("MarkHealthRecoveredByBackup with newer check: %v", err)
+	}
+	if recoveredNewer {
+		t.Error("expected recovered=false when a newer failed check exists")
+	}
+	got, err = d.GetStorageDestination(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastHealthCheckStatus != "failed" || got.LastHealthCheckError != "new check failed" {
+		t.Errorf("got status=%q err=%q, want failed/'new check failed'", got.LastHealthCheckStatus, got.LastHealthCheckError)
+	}
+
+	// 3b. A failed health check recorded in the exact same second as runStartedAt must be preserved.
+	runStart := time.Now().UTC().Truncate(time.Second)
+	sameSecond := runStart.Format("2006-01-02 15:04:05")
+	if _, err := d.Exec(
+		`UPDATE storage_destinations SET last_health_check_status = 'failed', last_health_check_error = 'same-second check', last_health_check_at = ? WHERE id = ?`,
+		sameSecond, id,
+	); err != nil {
+		t.Fatal(err)
+	}
+	recoveredSameSecond, err := d.MarkHealthRecoveredByBackup(id, runStart.Add(500*time.Millisecond))
+	if err != nil {
+		t.Fatalf("MarkHealthRecoveredByBackup same-second: %v", err)
+	}
+	if recoveredSameSecond {
+		t.Error("expected recovered=false when failed check occurred within the same second as runStartedAt")
+	}
+	got, err = d.GetStorageDestination(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastHealthCheckStatus != "failed" || got.LastHealthCheckError != "same-second check" {
+		t.Errorf("got status=%q err=%q, want failed/'same-second check'", got.LastHealthCheckStatus, got.LastHealthCheckError)
+	}
+
+	// 4. Null last_health_check_at with failed status also recovers.
+	if _, err := d.Exec(
+		`UPDATE storage_destinations SET last_health_check_at = NULL, last_health_check_status = 'failed', last_health_check_error = 'stale' WHERE id = ?`, id,
+	); err != nil {
+		t.Fatal(err)
+	}
+	recoveredNull, err := d.MarkHealthRecoveredByBackup(id, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("MarkHealthRecoveredByBackup with null timestamp: %v", err)
+	}
+	if !recoveredNull {
+		t.Error("expected recovered=true when last_health_check_at is NULL")
+	}
+
+	// 5. Missing destination ID returns false, nil.
+	recoveredMissing, err := d.MarkHealthRecoveredByBackup(999999, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("MarkHealthRecoveredByBackup missing id: %v", err)
+	}
+	if recoveredMissing {
+		t.Error("expected recovered=false for missing destination id")
+	}
+}

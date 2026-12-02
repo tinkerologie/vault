@@ -173,7 +173,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Put("/{id}", storageH.Update)
 			r.With(guardReplicaFileCleanup(s.config.ReadOnly)).Delete("/{id}", storageH.Delete)
 			r.Post("/{id}/test", storageH.TestConnection)
-			r.Post("/{id}/health-check", storageH.HealthCheck)
+			r.With(ExtendWriteDeadline(handlers.StorageHealthCheckWriteTimeout)).Post("/{id}/health-check", storageH.HealthCheck)
 			r.Post("/{id}/capacity-check", storageH.RefreshCapacity)
 			r.With(guardReplica(s.config.ReadOnly)).Post("/{id}/breaker/close", storageH.CloseBreaker)
 			r.Post("/{id}/scan-orphans", storageH.ScanOrphans)

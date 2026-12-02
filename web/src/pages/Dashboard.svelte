@@ -135,11 +135,11 @@
         liveStartTime = null
         scheduleDashboardReload()
       }
-      if (msg.type === 'config_changed' || msg.type === 'job_runs_acknowledged') {
-        // Storage / job / replication CRUD changes the inputs to the
-        // 3-2-1 compliance widget, the protection-status panel, and the
-        // recovery plan. Re-fetch so derived UI stays current without a
-        // page reload. Run acknowledgement also changes the health summary.
+      if (msg.type === 'config_changed' || msg.type === 'job_runs_acknowledged' || msg.type === 'storage_health') {
+        // Storage / job / replication CRUD or storage_health changes the inputs
+        // to the 3-2-1 compliance widget, the protection-status panel, and the
+        // recovery plan / unhealthy storage banner. Re-fetch so derived UI
+        // stays current without a page reload.
         scheduleDashboardReload()
       }
     })

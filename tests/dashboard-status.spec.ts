@@ -600,3 +600,75 @@ test('an open Dashboard refreshes when another client acknowledges a run', async
   await expect(title(page)).toHaveText('Backups healthy');
   await expect(banner(page).getByRole('link', { name: 'Review cancelled runs' })).toHaveCount(0);
 });
+
+test('clicking Test on an Unhealthy destination clears the badge and the Dashboard banner (#729)', async ({ page }) => {
+  const storage = createInitialMockStorage().map((dest, i) =>
+    i === 0
+      ? {
+          ...dest,
+          name: 'Offline NAS',
+          last_health_check_status: 'failed',
+          last_health_check_error: 'mount failed: stale handle',
+          last_health_check_at: '2026-10-06T02:00:00Z',
+          breaker_state: 'closed',
+        }
+      : dest,
+  );
+  await open(page, { ...HEALTHY, storage });
+
+  await expect(title(page)).toHaveText('Needs attention');
+  await expect(banner(page)).toContainText('Storage "Offline NAS" is unhealthy');
+
+  await banner(page).getByRole('link', { name: 'Check storage' }).click();
+  await expect(h1(page, 'Storage Destinations')).toBeVisible();
+  await expect(page.getByText('Unhealthy')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Test: Offline NAS' }).click();
+  await expect(page.getByText('Healthy')).toBeVisible();
+  await expect(page.getByText('Unhealthy')).toHaveCount(0);
+
+  await page.goto('/#/');
+  await expect(title(page)).toHaveText('Backups healthy');
+  await expect(banner(page)).not.toContainText('is unhealthy');
+});
+
+test('an open Dashboard refreshes live when storage_health arrives over WebSocket (#729)', async ({ page }) => {
+  let storage = createInitialMockStorage().map((dest, i) =>
+    i === 0
+      ? {
+          ...dest,
+          name: 'Offline NAS',
+          last_health_check_status: 'failed',
+          last_health_check_error: 'disk offline',
+          last_health_check_at: '2026-10-06T02:00:00Z',
+          breaker_state: 'closed',
+        }
+      : dest,
+  );
+  let socket: WebSocketRoute | undefined;
+  await setupVaultMockApi(page, HEALTHY);
+  await page.routeWebSocket('**/api/v1/ws', (ws) => { socket = ws; });
+  await page.route(/\/api\/v1\/storage$/, (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    return route.fulfill(json(storage));
+  });
+
+  await page.goto('/#/');
+  await expect(title(page)).toHaveText('Needs attention');
+  await expect(banner(page)).toContainText('Storage "Offline NAS" is unhealthy');
+  await expect.poll(() => socket).toBeDefined();
+
+  storage = storage.map((dest, i) =>
+    i === 0 ? { ...dest, last_health_check_status: 'ok', last_health_check_error: '' } : dest,
+  );
+  socket!.send(JSON.stringify({
+    type: 'storage_health',
+    storage_dest_id: 1,
+    status: 'ok',
+    error: '',
+    last_health_check: '2026-12-02T03:30:00Z',
+  }));
+
+  await expect(title(page)).toHaveText('Backups healthy');
+  await expect(banner(page)).not.toContainText('is unhealthy');
+});

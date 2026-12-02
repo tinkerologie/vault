@@ -26,7 +26,7 @@
   let showModal = $state(false)
   let editing = $state(null)
   let browseDest = $state(null)
-  let testing = $state(null)
+  let testingIds = $state(new SvelteSet())
   let testResults = $state(new SvelteMap())
   let toast = $state({ message: '', type: 'info', key: 0 })
   let confirmDelete = $state({ show: false, id: 0, name: '', deleteFiles: false, jobCount: 0 })
@@ -157,7 +157,12 @@
   onMount(() => {
     loadData()
     const unsub = onWsMessage((msg) => {
-      if (msg.type === 'job_run_completed' || msg.type === 'import_completed') {
+      if (
+        msg.type === 'job_run_completed' ||
+        msg.type === 'import_completed' ||
+        msg.type === 'storage_health' ||
+        (msg.type === 'config_changed' && (!msg.entity || msg.entity === 'storage'))
+      ) {
         loadData()
       }
       // Refresh the affected card immediately after a GC run instead of
@@ -252,10 +257,29 @@
     breakerBusy = next
     try {
       await api.closeBreaker(id)
-      showToast('Breaker reset – destination re-enabled', 'success')
-      await loadData()
     } catch (e) {
       showToast(`Reset failed: ${e.message}`, 'error')
+      const after = new SvelteSet(breakerBusy)
+      after.delete(id)
+      breakerBusy = after
+      return
+    }
+    try {
+      try {
+        const hc = await api.healthCheckStorage(id)
+        if (hc?.status === 'ok') {
+          testResults.set(id, { success: true, error: '' })
+          showToast('Breaker reset – destination re-enabled', 'success')
+        } else {
+          const err = hc?.error || 'unknown error'
+          testResults.set(id, { success: false, error: err })
+          showToast(`Breaker reset, but health check failed: ${err}`, 'error')
+        }
+      } catch (hcErr) {
+        testResults.set(id, { success: false, error: hcErr.message })
+        showToast(`Breaker reset, but health check failed: ${hcErr.message}`, 'error')
+      }
+      await loadData()
     } finally {
       const after = new SvelteSet(breakerBusy)
       after.delete(id)
@@ -291,30 +315,39 @@
     }
   }
 
+  let loadGeneration = 0
+
   async function loadData() {
+    const gen = ++loadGeneration
     loading = true
     try {
-      destinations = (await api.listStorage()) || []
+      const list = (await api.listStorage()) || []
+      if (gen !== loadGeneration) return
+      destinations = list
       loadError = ''
       // Load dependent job counts for each storage
       const counts = new SvelteMap()
-      await Promise.all(destinations.map(async (d) => {
+      await Promise.all(list.map(async (d) => {
         try {
           const result = await api.getDependentJobs(d.id)
           counts.set(d.id, result?.job_count || 0)
         } catch { /* ignore */ counts.set(d.id, 0) }
       }))
+      if (gen !== loadGeneration) return
       depCounts = counts
       refreshDedupStats()
       refreshTrajectories()
     } catch (e) {
+      if (gen !== loadGeneration) return
       // Surface the failure as an error state (not a silent empty list that
       // looks like "no storage configured") when we have nothing to show.
       const msg = e.message || 'Failed to load storage destinations'
       loadError = msg
       showToast(msg, 'error')
     } finally {
-      loading = false
+      if (gen === loadGeneration) {
+        loading = false
+      }
     }
   }
 
@@ -456,20 +489,44 @@
   }
 
   async function testConnection(id) {
-    testing = id
+    if (testingIds.has(id)) return
+    const next = new SvelteSet(testingIds)
+    next.add(id)
+    testingIds = next
+    const replica = isReplicaMode()
     try {
-      const result = await api.testStorage(id)
-      testResults.set(id, result)
-      if (result.success) {
-        showToast('Connection successful!', 'success')
+      if (replica) {
+        const result = await api.testStorage(id)
+        testResults.set(id, result)
+        if (result.success) {
+          showToast('Connection successful!', 'success')
+        } else {
+          showToast(`Connection failed: ${result.error}`, 'error')
+        }
       } else {
-        showToast(`Connection failed: ${result.error}`, 'error')
+        const result = await api.healthCheckStorage(id)
+        const ok = result?.status === 'ok'
+        const error = result?.error || ''
+        testResults.set(id, { success: ok, error })
+        if (ok) {
+          showToast('Connection successful!', 'success')
+        } else {
+          showToast(`Connection failed: ${error || 'health check failed'}`, 'error')
+        }
       }
     } catch (e) {
       showToast(e.message, 'error')
       testResults.set(id, { success: false, error: e.message })
     } finally {
-      testing = null
+      try {
+        if (!replica) {
+          await loadData()
+        }
+      } finally {
+        const after = new SvelteSet(testingIds)
+        after.delete(id)
+        testingIds = after
+      }
     }
   }
 
@@ -790,14 +847,14 @@
             {/if}
             <button
               onclick={() => testConnection(dest.id)}
-              disabled={testing === dest.id}
-              aria-label="{testing === dest.id ? 'Testing…' : tr ? (tr.success ? 'Connected' : 'Failed') : 'Test'}: {dest.name}"
+              disabled={testingIds.has(dest.id)}
+              aria-label="{testingIds.has(dest.id) ? 'Testing…' : tr ? (tr.success ? 'Connected' : 'Failed') : 'Test'}: {dest.name}"
               class="ml-auto shrink-0 text-xs px-2.5 py-1 rounded-full font-medium transition-colors whitespace-nowrap min-w-[88px] text-center inline-flex items-center justify-center gap-1
                 {tr
                   ? (tr.success ? 'bg-success/10 text-success hover:bg-success/20' : 'bg-danger/10 text-danger hover:bg-danger/20')
                   : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}"
             >
-              {#if testing === dest.id}
+              {#if testingIds.has(dest.id)}
                 Testing…
               {:else if tr}
                 {#if tr.success}<svg aria-hidden="true" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d={ICONS.check}/></svg> Connected{:else}<svg aria-hidden="true" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.close}/></svg> Failed{/if}

@@ -31,10 +31,14 @@ let pollTicks = 0
 let knownAnomalies = new Map()
 let anomalyPollInFlight = false
 let mountPollInFlight = false
+/** Storage destination health/breaker snapshots at the last poll, by id. @type {Record<string, string> | null} */
+let knownStorageHealth = null
+let storageHealthPollInFlight = false
 // Mounts are started by hand, so someone is usually watching: every 10 s.
 const MOUNT_POLL_EVERY = 5
-// /runner/status polls every 2 s, so this checks anomalies every 30 s.
+// /runner/status polls every 2 s, so these check every 30 s.
 const ANOMALY_POLL_EVERY = 15
+const STORAGE_HEALTH_POLL_EVERY = 15
 // The API's largest page, and a default window that would hide older open ones.
 const ANOMALY_POLL_LIMIT = 500
 const ANOMALY_POLL_MAX_PAGES = 20
@@ -228,12 +232,66 @@ async function pollMounts() {
   }
 }
 
+/** Stands in for storage_health and config_changed WS events in poll mode. */
+async function pollStorageHealth() {
+  if (storageHealthPollInFlight) return
+  storageHealthPollInFlight = true
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), ANOMALY_POLL_TIMEOUT_MS)
+  try {
+    const { url, options } = buildApiRequest('GET', '/storage')
+    const res = await fetch(url, { ...options, signal: controller.signal })
+    noteUnauthorized(res)
+    if (!res.ok) return
+    const list = await res.json()
+    if (!Array.isArray(list)) return
+
+    const next = Object.create(null)
+    for (const d of list) {
+      next[String(d.id)] = JSON.stringify([
+        d.last_health_check_status || '',
+        d.last_health_check_at || '',
+        d.last_health_check_error || '',
+        d.breaker_state || '',
+      ])
+    }
+    if (knownStorageHealth === null) {
+      knownStorageHealth = next
+      return
+    }
+
+    const removed = Object.keys(knownStorageHealth).some((id) => !(id in next))
+    for (const d of list) {
+      const key = String(d.id)
+      if (knownStorageHealth[key] !== next[key]) {
+        emitMessage({
+          type: 'storage_health',
+          storage_dest_id: d.id,
+          status: d.last_health_check_status || '',
+          error: d.last_health_check_error || '',
+          last_health_check: d.last_health_check_at || '',
+        })
+      }
+    }
+    if (removed) {
+      emitMessage({ type: 'config_changed', entity: 'storage' })
+    }
+    knownStorageHealth = next
+  } catch {
+    // Best-effort: the next check catches up.
+  } finally {
+    clearTimeout(timer)
+    storageHealthPollInFlight = false
+  }
+}
+
 async function pollRunnerStatus() {
   if (!pollEnabled) return
 
   pollTicks++
   if (pollTicks % MOUNT_POLL_EVERY === 0) void pollMounts()
   if (pollTicks % ANOMALY_POLL_EVERY === 0) void pollAnomalies()
+  if (pollTicks % STORAGE_HEALTH_POLL_EVERY === 0) void pollStorageHealth()
 
   try {
     const { url, options } = buildApiRequest('GET', '/runner/status')
@@ -301,6 +359,7 @@ function startPolling() {
   pollEnabled = true
   if (pollTimer) return
   previousStatus = null
+  knownStorageHealth = null
   status = 'polling'
   void pollRunnerStatus()
 }
@@ -385,6 +444,7 @@ export function disconnectWs() {
   pollTimer = null
   pollEnabled = false
   previousStatus = null
+  knownStorageHealth = null
   reconnectAttempts = 0
   if (ws) {
     ws.onclose = null

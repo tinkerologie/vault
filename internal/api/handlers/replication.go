@@ -36,6 +36,14 @@ const RestorePointContentsWriteTimeout = 120 * time.Second
 // storage round trips, which can outlast ServerWriteTimeout.
 const DedupRewrapWriteTimeout = 120 * time.Second
 
+// StorageHealthCheckWriteTimeout is the write deadline for
+// POST /storage/{id}/health-check (#729): a slow connectivity probe (up to 30s)
+// followed by a synchronous capacity probe (up to 60s) can outlast
+// ServerWriteTimeout. Layer order: daemon 120 s < Unraid PHP proxy 125 s
+// (VAULT_HTTP_TIMEOUT_CONTENTS in plugin/pages/include/api.php) < browser
+// 130 s (LONG_REQUEST_TIMEOUT_MS in web/src/lib/api.js).
+const StorageHealthCheckWriteTimeout = 120 * time.Second
+
 // RestorePointContentsHandlerTimeout bounds the contents handler itself, one
 // probeTimeoutHeadroom ahead of RestorePointContentsWriteTimeout, so an
 // over-long listing is answered with a clean timeout error instead of a

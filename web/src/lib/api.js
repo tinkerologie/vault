@@ -152,8 +152,11 @@ export const api = {
   getHistoryTrend: (period = '30d', metric = 'size') =>
     request('GET', `/history/trend?period=${encodeURIComponent(period)}&metric=${encodeURIComponent(metric)}`),
   // Manually trigger a storage destination health check; returns
-  // {status: "ok"|"failed", error: string}.
-  healthCheckStorage: (id) => request('POST', `/storage/${id}/health-check`),
+  // {status: "ok"|"failed", error: string}. Uses the long-route timeout
+  // because a slow connectivity probe (30s) + capacity probe (60s) can
+  // exceed the default 15s timeout (#729).
+  healthCheckStorage: (id) =>
+    request('POST', `/storage/${id}/health-check`, null, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
   // Orphan GC: scan returns {orphans, total_bytes}; delete consumes a
   // paths array that must still be orphaned (server re-checks).
   scanStorageOrphans: (id) => request('POST', `/storage/${id}/scan-orphans`),

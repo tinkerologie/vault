@@ -232,3 +232,13 @@ describe('downloadStorageFile', () => {
     await expect(api.downloadStorageFile(1, 'a')).rejects.toThrow('HTTP 404')
   })
 })
+
+describe('healthCheckStorage', () => {
+  it('posts to /storage/{id}/health-check and returns status/error', async () => {
+    fetchMock.mockResolvedValueOnce(respond({ status: 'ok', error: '' }))
+    await expect(api.healthCheckStorage(9)).resolves.toEqual({ status: 'ok', error: '' })
+    const call = lastCall()
+    expect(call.url).toBe('/api/v1/storage/9/health-check')
+    expect(call.method).toBe('POST')
+  })
+})

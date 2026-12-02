@@ -381,6 +381,25 @@ describe('restore-point contents timeout (issue #449)', () => {
     await assertion
   })
 
+  it('waits past 15 s and aborts at 130 s for healthCheckStorage', async () => {
+    vi.useFakeTimers()
+    const fetch = stubHangingFetch()
+
+    const pending = api.healthCheckStorage(7)
+    let settled = false
+    pending.then(() => { settled = true }, () => { settled = true })
+
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(settled).toBe(false)
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/storage/7/health-check')
+    expect(fetch.mock.calls[0][1].method).toBe('POST')
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(false)
+
+    const assertion = expect(pending).rejects.toThrow('Request timed out')
+    await vi.advanceTimersByTimeAsync(130000 - 15000)
+    await assertion
+  })
+
   it('keeps the 15 s default for other requests', async () => {
     vi.useFakeTimers()
     stubHangingFetch()
