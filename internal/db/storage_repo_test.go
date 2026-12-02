@@ -505,6 +505,30 @@ func TestMarkHealthRecoveredByBackup(t *testing.T) {
 		t.Errorf("got status=%q err=%q, want failed/'new check failed'", got.LastHealthCheckStatus, got.LastHealthCheckError)
 	}
 
+	// 3b. A failed health check recorded in the exact same second as runStartedAt must be preserved.
+	runStart := time.Now().UTC().Truncate(time.Second)
+	sameSecond := runStart.Format("2006-01-02 15:04:05")
+	if _, err := d.Exec(
+		`UPDATE storage_destinations SET last_health_check_status = 'failed', last_health_check_error = 'same-second check', last_health_check_at = ? WHERE id = ?`,
+		sameSecond, id,
+	); err != nil {
+		t.Fatal(err)
+	}
+	recoveredSameSecond, err := d.MarkHealthRecoveredByBackup(id, runStart.Add(500*time.Millisecond))
+	if err != nil {
+		t.Fatalf("MarkHealthRecoveredByBackup same-second: %v", err)
+	}
+	if recoveredSameSecond {
+		t.Error("expected recovered=false when failed check occurred within the same second as runStartedAt")
+	}
+	got, err = d.GetStorageDestination(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastHealthCheckStatus != "failed" || got.LastHealthCheckError != "same-second check" {
+		t.Errorf("got status=%q err=%q, want failed/'same-second check'", got.LastHealthCheckStatus, got.LastHealthCheckError)
+	}
+
 	// 4. Null last_health_check_at with failed status also recovers.
 	if _, err := d.Exec(
 		`UPDATE storage_destinations SET last_health_check_at = NULL, last_health_check_status = 'failed', last_health_check_error = 'stale' WHERE id = ?`, id,

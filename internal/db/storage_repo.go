@@ -131,7 +131,7 @@ func (d *DB) MarkHealthRecoveredByBackup(id int64, runStartedAt time.Time) (bool
 		     last_health_check_at = CURRENT_TIMESTAMP
 		 WHERE id = ?
 		   AND last_health_check_status = 'failed'
-		   AND (last_health_check_at IS NULL OR datetime(last_health_check_at) <= datetime(?))`,
+		   AND (last_health_check_at IS NULL OR datetime(last_health_check_at) < datetime(?))`,
 		id, cutoff,
 	)
 	if err != nil {

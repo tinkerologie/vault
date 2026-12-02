@@ -55,8 +55,9 @@ func sftpClientOptions() []sftp.ClientOption {
 // existing connect() path leaked the *ssh.Client because callers only closed
 // the *sftp.Client; this struct fixes that.
 type sftpConnection struct {
-	ssh  *ssh.Client
-	sftp *sftp.Client
+	ssh     *ssh.Client
+	sftp    *sftp.Client
+	netConn net.Conn
 }
 
 // Close closes the SFTP session and the underlying SSH transport.
@@ -191,7 +192,7 @@ func dialSFTP(addr string, config *ssh.ClientConfig, timeout time.Duration) (*sf
 		return nil, fmt.Errorf("sftp client: %w", err)
 	}
 	_ = conn.SetDeadline(time.Time{})
-	return &sftpConnection{ssh: sshConn, sftp: sftpClient}, nil
+	return &sftpConnection{ssh: sshConn, sftp: sftpClient, netConn: conn}, nil
 }
 
 func (s *SFTPAdapter) fullPath(path string, allowRoot bool) (string, error) {
@@ -568,11 +569,29 @@ func (s *SFTPAdapter) GetCapacity(ctx context.Context) (_ Capacity, retErr error
 		return Capacity{}, fmt.Errorf("sftp: dial: %w", err)
 	}
 	defer func() { s.pool.put(conn, retErr) }()
-	client := conn.(*sftpConnection).sftp
+	sc := conn.(*sftpConnection)
+	client := sc.sftp
+	if sc.netConn != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			_ = sc.netConn.SetDeadline(dl)
+		}
+		stop := context.AfterFunc(ctx, func() {
+			_ = sc.netConn.SetDeadline(time.Now())
+		})
+		defer func() {
+			stop()
+			if retErr == nil {
+				_ = sc.netConn.SetDeadline(time.Time{})
+			}
+		}()
+	}
 
 	probedAt := time.Now().UTC()
 	st, err := client.StatVFS(s.basePathOrRoot())
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Capacity{}, fmt.Errorf("sftp: statvfs: %w", ctxErr)
+		}
 		// statvfs@openssh.com unsupported by this server. Log once at
 		// the daemon and return a zero-Total Capacity so the UI shows
 		// "no quota reported" rather than a hard failure.
