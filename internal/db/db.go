@@ -40,21 +40,11 @@ type DB struct {
 }
 
 // writer returns the current serialized writer handle.
-func (d *DB) writer() *sql.DB {
-	if h := d.handles.Load(); h != nil {
-		return h.writer
-	}
-	return nil
-}
+func (d *DB) writer() *sql.DB { return d.handles.Load().writer }
 
 // reader returns the current read-only WAL pool handle (or the writer handle
 // when running in-memory or without WAL).
-func (d *DB) reader() *sql.DB {
-	if h := d.handles.Load(); h != nil {
-		return h.reader
-	}
-	return nil
-}
+func (d *DB) reader() *sql.DB { return d.handles.Load().reader }
 
 // Thin forwarders for the *sql.DB methods the codebase calls. Read queries
 // route through the WAL reader pool when available; writes, transactions,
@@ -100,11 +90,7 @@ func (d *DB) Close() error {
 	d.lifecycleMu.Lock()
 	defer d.lifecycleMu.Unlock()
 
-	h := d.handles.Load()
-	if h == nil {
-		return nil
-	}
-	return closeHandles(h)
+	return closeHandles(d.handles.Load())
 }
 
 func closeHandles(h *dbHandles) error {
@@ -332,18 +318,14 @@ func (d *DB) VacuumIfNeeded(ctx context.Context) (bool, error) {
 	}
 	defer conn.Close()
 
-	var freelistCount, pageCount, pageSize int64
-	if err := conn.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freelistCount); err != nil {
-		return false, fmt.Errorf("read freelist_count: %w", err)
-	}
-	if err := conn.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
-		return false, fmt.Errorf("read page_count: %w", err)
-	}
-	if err := conn.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
-		return false, fmt.Errorf("read page_size: %w", err)
+	var stats [3]int64
+	for i, pragma := range []string{"freelist_count", "page_count", "page_size"} {
+		if err := conn.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&stats[i]); err != nil {
+			return false, fmt.Errorf("read %s: %w", pragma, err)
+		}
 	}
 
-	if !shouldVacuumPages(freelistCount, pageCount, pageSize) {
+	if !shouldVacuumPages(stats[0], stats[1], stats[2]) {
 		return false, nil
 	}
 	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {

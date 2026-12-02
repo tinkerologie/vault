@@ -371,22 +371,18 @@ func (sm *SnapshotManager) SaveSnapshotContext(ctx context.Context) error {
 		return fmt.Errorf("create snapshot directory: %w", err)
 	}
 
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
 	// Best-effort PASSIVE WAL checkpoint so frames flow into main.db without
 	// blocking concurrent WAL readers or waiting on pinned read snapshots.
 	// The Online Backup API copies any remaining committed WAL frames.
 	if conn, cerr := sm.db.Conn(ctx); cerr == nil {
-		if _, ckErr := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`); ckErr != nil {
-			if ctx.Err() != nil {
-				_ = conn.Close()
-				return ctx.Err()
-			}
+		_, ckErr := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if ckErr != nil {
 			log.Printf("snapshot: wal_checkpoint(PASSIVE) failed: %v (continuing)", ckErr)
 		}
-		_ = conn.Close()
 	} else if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -843,10 +839,6 @@ func (sm *SnapshotManager) saveUSBBackupContext(ctx context.Context, force, from
 		sm.mu.Unlock()
 		log.Printf("USB shadow backup saved to %s", validPath)
 		return nil
-	}
-
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 
 	// Atomic write (temp + rename) so a crash mid-save never corrupts the

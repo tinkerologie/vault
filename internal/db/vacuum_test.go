@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -148,6 +150,19 @@ func TestVacuumIfNeeded(t *testing.T) {
 		d := closedTestDB(t)
 		if vacuumed, err := d.VacuumIfNeeded(t.Context()); err == nil || vacuumed {
 			t.Fatalf("VacuumIfNeeded on closed DB = (%v, %v), want (false, error)", vacuumed, err)
+		}
+	})
+
+	t.Run("honors canceled context", func(t *testing.T) {
+		d, err := Open(filepath.Join(t.TempDir(), "cancel.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if vacuumed, err := d.VacuumIfNeeded(ctx); !errors.Is(err, context.Canceled) || vacuumed {
+			t.Fatalf("VacuumIfNeeded(canceled) = (%v, %v), want (false, context.Canceled)", vacuumed, err)
 		}
 	})
 }

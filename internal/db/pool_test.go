@@ -223,6 +223,40 @@ func TestNonWALAndReaderFailureFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("reader pool ping failure falls back to writer", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wal-ping-fallback.db")
+		dsn, err := writerDSN(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		missingRoDSN, err := sqliteFileURI(filepath.Join(t.TempDir(), "does-not-exist.db"), "mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := openWithWriterDSN(path, dsn, func(string) (*sql.DB, error) {
+			return sql.Open("sqlite", missingRoDSN)
+		})
+		if err != nil {
+			t.Fatalf("openWithWriterDSN: %v", err)
+		}
+		defer d.Close()
+
+		if d.reader() != d.writer() {
+			t.Fatalf("expected failed reader ping to fall back to writer handle")
+		}
+	})
+
+	t.Run("query-parameterized memory URI shares single handle", func(t *testing.T) {
+		d, err := Open("file:memdb_test?mode=memory&cache=shared")
+		if err != nil {
+			t.Fatalf("Open memory URI: %v", err)
+		}
+		defer d.Close()
+		if d.reader() != d.writer() {
+			t.Fatalf("expected memory URI to share single handle")
+		}
+	})
+
 	t.Run("repeated Close and Reopen leave shared DB usable", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "reopen.db")
 		d, err := Open(path)
@@ -248,6 +282,13 @@ func TestNonWALAndReaderFailureFallback(t *testing.T) {
 		}
 		if d.reader() == d.writer() {
 			t.Fatalf("expected reopened WAL DB to have distinct reader pool")
+		}
+	})
+
+	t.Run("zero-value DB Close is a no-op", func(t *testing.T) {
+		var zero DB
+		if err := zero.Close(); err != nil {
+			t.Fatalf("zero Close() = %v", err)
 		}
 	})
 }

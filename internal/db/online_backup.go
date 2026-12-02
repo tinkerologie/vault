@@ -3,11 +3,9 @@ package db
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 
 	"modernc.org/sqlite"
 )
@@ -52,12 +50,11 @@ func (d *DB) BackupToFile(ctx context.Context, dest string) (err error) {
 	}
 
 	// Escape URI delimiters in filenames so SQLite opens the reserved file.
-	path := filepath.ToSlash(dest)
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	uri, err := sqliteFileURI(dest, "mode=rw")
+	if err != nil {
+		return fmt.Errorf("resolving database snapshot URI: %w", err)
 	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw"}
-	if err := d.onlineBackup(ctx, uri.String(), backupPagesPerStep); err != nil {
+	if err := d.onlineBackup(ctx, uri, backupPagesPerStep); err != nil {
 		return fmt.Errorf("creating database snapshot: %w", err)
 	}
 	return nil

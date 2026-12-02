@@ -258,6 +258,54 @@ func TestSaveSnapshotContextCancellationPreservesPreviousArtifact(t *testing.T) 
 	if err := sm.SaveSnapshotAndUSBBackupContext(preCanceled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled SaveSnapshotAndUSBBackupContext = %v, want context.Canceled", err)
 	}
+	if err := sm.saveUSBBackupContext(preCanceled, true, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled saveUSBBackupContext = %v, want context.Canceled", err)
+	}
+	if err := sm.backupWorkingDBToPathContext(preCanceled, snapPath); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled backupWorkingDBToPathContext = %v, want context.Canceled", err)
+	}
+
+	// Context canceled while waiting for occupied writer connection during checkpoint.
+	conn, err := d.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer waitCancel()
+	if err := sm.SaveSnapshotContext(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+		_ = conn.Close()
+		t.Fatalf("SaveSnapshotContext while writer held = %v, want context.DeadlineExceeded", err)
+	}
+	_ = conn.Close()
+
+	// Context canceled while waiting on saveMu: once the holder unlocks, the
+	// waiter rechecks ctx.Err() and aborts without writing a snapshot.
+	sm.saveMu.Lock()
+	lockCtx, lockCancel := context.WithCancel(t.Context())
+	lockErr := make(chan error, 1)
+	go func() {
+		lockErr <- sm.SaveSnapshotContext(lockCtx)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	lockCancel()
+	sm.saveMu.Unlock()
+	if err := <-lockErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("SaveSnapshotContext while saveMu held = %v, want context.Canceled", err)
+	}
+
+	// Context canceled while waiting on writeMu.
+	sm.writeMu.Lock()
+	writeLockCtx, writeLockCancel := context.WithCancel(t.Context())
+	writeLockErr := make(chan error, 1)
+	go func() {
+		writeLockErr <- sm.backupWorkingDBToPathContext(writeLockCtx, snapPath)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	writeLockCancel()
+	sm.writeMu.Unlock()
+	if err := <-writeLockErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("backupWorkingDBToPathContext while writeMu held = %v, want context.Canceled", err)
+	}
 }
 
 func TestSaveSnapshotPinnedReaderPASSIVECheckpoint(t *testing.T) {
