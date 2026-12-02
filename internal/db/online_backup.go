@@ -6,10 +6,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"modernc.org/sqlite"
 )
+
+const backupPagesPerStep int32 = 256
 
 // BackupToFile writes a standalone SQLite snapshot to a new file in a
 // caller-owned private directory. The caller owns publication and cleanup.
@@ -54,8 +57,7 @@ func (d *DB) BackupToFile(ctx context.Context, dest string) (err error) {
 		path = "/" + path
 	}
 	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw"}
-	const pagesPerStep = 256
-	if err := d.onlineBackup(ctx, uri.String(), pagesPerStep); err != nil {
+	if err := d.onlineBackup(ctx, uri.String(), backupPagesPerStep); err != nil {
 		return fmt.Errorf("creating database snapshot: %w", err)
 	}
 	return nil
@@ -88,7 +90,13 @@ func (d *DB) onlineBackup(ctx context.Context, dest string, pagesPerStep int32) 
 				err = finishErr
 			}
 		}()
-		return copyOnlineBackupPages(ctx, pagesPerStep, backup.Step)
+		return copyOnlineBackupPages(ctx, pagesPerStep, func(pages int32) (bool, error) {
+			more, stepErr := backup.Step(pages)
+			if stepErr == nil && d.afterBackupStep != nil {
+				d.afterBackupStep(more)
+			}
+			return more, stepErr
+		})
 	})
 }
 
@@ -101,5 +109,6 @@ func copyOnlineBackupPages(ctx context.Context, pagesPerStep int32, step func(in
 		if err != nil || !more {
 			return err
 		}
+		runtime.Gosched()
 	}
 }

@@ -2261,9 +2261,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// Wrapped with a hard timeout (Fix #112).
 		sm := r.snapshotManager.Load()
 		if sm != nil {
-			// Local file I/O only — no cancellable seam, so the ctx is unused.
-			r.runFinalizationStep("snapshot-usb", jobID, runID, finalizeSnapshotTimeout, func(context.Context) {
-				if err := sm.SaveSnapshotAndUSBBackup(); err != nil {
+			r.runFinalizationStep("snapshot-usb", jobID, runID, finalizeSnapshotTimeout, func(stepCtx context.Context) {
+				if err := sm.SaveSnapshotAndUSBBackupContext(stepCtx); err != nil {
 					log.Printf("runner: snapshot save error: %v", err)
 				}
 			})

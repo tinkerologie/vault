@@ -340,8 +340,21 @@ func (sm *SnapshotManager) LastSnapshot() time.Time {
 // SaveSnapshot copies the working DB to the snapshot path using the SQLite
 // backup API.
 func (sm *SnapshotManager) SaveSnapshot() error {
+	return sm.SaveSnapshotContext(context.Background())
+}
+
+// SaveSnapshotContext copies the working DB to the snapshot path using the
+// stepped SQLite online backup API, honoring cooperative cancellation between
+// 256-page batches and before publication.
+func (sm *SnapshotManager) SaveSnapshotContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sm.saveMu.Lock()
 	defer sm.saveMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sm.mu.Lock()
 	snapshotPath := sm.snapshotPath
 	sm.mu.Unlock()
@@ -358,26 +371,32 @@ func (sm *SnapshotManager) SaveSnapshot() error {
 		return fmt.Errorf("create snapshot directory: %w", err)
 	}
 
-	// Checkpoint the WAL so the resulting snapshot is self-contained.
-	// TRUNCATE: backfill all frames to main.db, then shrink the WAL file
-	// to 0 bytes. Safe to run here because SaveSnapshot is not on a hot
-	// path. Failure is logged but does not block the snapshot — the
-	// Online Backup API copies WAL frames correctly even without an
-	// explicit checkpoint.
-	if conn, cerr := sm.db.Conn(context.Background()); cerr == nil {
-		if _, ckErr := conn.ExecContext(context.Background(), `PRAGMA wal_checkpoint(TRUNCATE)`); ckErr != nil {
-			log.Printf("snapshot: wal_checkpoint(TRUNCATE) failed: %v (continuing)", ckErr)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Best-effort PASSIVE WAL checkpoint so frames flow into main.db without
+	// blocking concurrent WAL readers or waiting on pinned read snapshots.
+	// The Online Backup API copies any remaining committed WAL frames.
+	if conn, cerr := sm.db.Conn(ctx); cerr == nil {
+		if _, ckErr := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`); ckErr != nil {
+			if ctx.Err() != nil {
+				_ = conn.Close()
+				return ctx.Err()
+			}
+			log.Printf("snapshot: wal_checkpoint(PASSIVE) failed: %v (continuing)", ckErr)
 		}
 		_ = conn.Close()
+	} else if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	// Atomic write: temp file + rename so a crash mid-save can never
 	// corrupt the previous good snapshot (issue #182).
-	if err := sm.backupWorkingDBToPath(validPath); err != nil {
+	if err := sm.backupWorkingDBToPathContext(ctx, validPath); err != nil {
 		return fmt.Errorf("save snapshot: %w", err)
 	}
-	// Without its envelope the snapshot would be refused at the next boot, so
-	// the failure belongs to the caller.
+	// Primary publication has succeeded; finish authentication and bookkeeping.
 	if auth := sm.SnapshotAuth(); auth != nil {
 		if err := auth.Sign(validPath); err != nil {
 			return fmt.Errorf("authenticate snapshot: %w", err)
@@ -585,6 +604,13 @@ func pruneRotatedIn(rotated *os.Root, display string) {
 // corrupted the previous good copy — the disaster-recovery snapshot itself
 // (issue #182).
 func (sm *SnapshotManager) backupWorkingDBToPath(dest string) error {
+	return sm.backupWorkingDBToPathContext(context.Background(), dest)
+}
+
+func (sm *SnapshotManager) backupWorkingDBToPathContext(ctx context.Context, dest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Callers pass already-validated paths, but re-validate here so this
 	// function is safe standalone AND so the CodeQL go/path-injection
 	// sanitiser barrier (see validateSnapshotPath godoc) fires on every
@@ -601,10 +627,18 @@ func (sm *SnapshotManager) backupWorkingDBToPath(dest string) error {
 	sm.writeMu.Lock()
 	defer sm.writeMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	tmp := dest + ".tmp"
 	_ = removeValidated(tmp)
 
-	if err := sm.db.onlineBackup(context.Background(), tmp, -1); err != nil {
+	if err := sm.db.onlineBackup(ctx, tmp, backupPagesPerStep); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -739,12 +773,25 @@ func (sm *SnapshotManager) Close() error {
 // passed, also writes a throttled USB shadow copy.
 // The USB backup is attempted even if the primary snapshot fails.
 func (sm *SnapshotManager) SaveSnapshotAndUSBBackup() error {
-	snapErr := sm.SaveSnapshot()
-	_ = sm.saveUSBBackup(false, snapErr == nil) // throttled; failures are logged
+	return sm.SaveSnapshotAndUSBBackupContext(context.Background())
+}
+
+// SaveSnapshotAndUSBBackupContext saves the primary snapshot with cooperative
+// cancellation and, unless canceled, also writes a throttled USB shadow copy.
+func (sm *SnapshotManager) SaveSnapshotAndUSBBackupContext(ctx context.Context) error {
+	snapErr := sm.SaveSnapshotContext(ctx)
+	if snapErr != nil && ctx.Err() != nil {
+		return snapErr
+	}
+	_ = sm.saveUSBBackupContext(ctx, false, snapErr == nil) // throttled; failures are logged
 	return snapErr
 }
 
-// saveUSBBackup writes a shadow copy of the database to USB flash.
+func (sm *SnapshotManager) saveUSBBackup(force, fromSnapshot bool) error {
+	return sm.saveUSBBackupContext(context.Background(), force, fromSnapshot)
+}
+
+// saveUSBBackupContext writes a shadow copy of the database to USB flash.
 // If force is false, the write is throttled to usbMinInterval to reduce flash wear.
 //
 // When fromSnapshot is true (the primary snapshot save in the same flush
@@ -756,7 +803,10 @@ func (sm *SnapshotManager) SaveSnapshotAndUSBBackup() error {
 // the primary as the restore source. When the primary save failed, the shadow
 // is captured from the live working DB instead and keeps its own newer mtime,
 // so it correctly outranks the stale primary on the next boot.
-func (sm *SnapshotManager) saveUSBBackup(force, fromSnapshot bool) error {
+func (sm *SnapshotManager) saveUSBBackupContext(ctx context.Context, force, fromSnapshot bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sm.mu.Lock()
 	usbPath := sm.usbBackupPath
 	snapshotPath := sm.snapshotPath
@@ -799,9 +849,13 @@ func (sm *SnapshotManager) saveUSBBackup(force, fromSnapshot bool) error {
 		return nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// Atomic write (temp + rename) so a crash mid-save never corrupts the
 	// USB safety-net copy (issue #182).
-	if err := sm.backupWorkingDBToPath(validPath); err != nil {
+	if err := sm.backupWorkingDBToPathContext(ctx, validPath); err != nil {
 		log.Printf("Warning: USB backup failed: %v", err)
 		return fmt.Errorf("USB backup: %w", err)
 	}
