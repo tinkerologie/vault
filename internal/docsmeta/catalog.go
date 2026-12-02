@@ -49,6 +49,7 @@ var AppSettings = []SettingDoc{
 	{"history_retention_days", "int", "365", "Number of days to keep the history of job runs.", GroupGeneral},
 	{"log_level", "string", "info", "Minimum log level for the daemon. The values are debug, info, warn, and error.", GroupGeneral},
 	{"snapshot_path_override", "string", "", "Directory for temporary filesystem snapshots. An empty value uses the default directory.", GroupGeneral},
+	{"usb_backup_enabled", "bool", "true", "If true, Hybrid mode maintains a USB flash shadow copy of the Configuration Snapshot on the boot device.", GroupGeneral},
 	{"staging_dir_override", "string", "", "Directory for temporary archives before upload. An empty value uses the default directory.", GroupGeneral},
 	{"appdata_path", "string", "/mnt/user/appdata", "Path to the Unraid appdata share that contains the Docker container configurations.", GroupGeneral},
 	{"storage_verbose_logging", "bool", "false", "If true, storage adapters log each storage operation.", GroupGeneral},

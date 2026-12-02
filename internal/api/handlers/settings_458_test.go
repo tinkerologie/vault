@@ -48,6 +48,14 @@ func (m *snapMgr458) SetSnapshotPath(string) (*db.SnapshotMigration, error) {
 }
 func (m *snapMgr458) LastSnapshot() time.Time                { return time.Time{} }
 func (m *snapMgr458) RestorationSource() *db.RestorationInfo { return nil }
+func (m *snapMgr458) USBBackupEnabled() bool                 { return true }
+func (m *snapMgr458) SetUSBBackupEnabled(bool) db.FlushResult {
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
+func (m *snapMgr458) SetUSBBackupPolicy(bool) {}
+func (m *snapMgr458) FlushToUSBResult() db.FlushResult {
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
 
 func TestSettingsSetSnapshotPath458(t *testing.T) {
 	t.Parallel()

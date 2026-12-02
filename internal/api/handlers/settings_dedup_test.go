@@ -37,7 +37,7 @@ func TestSetSnapshotPath_FailedApplyDoesNotPersistBootCfgOrOverride(t *testing.T
 		t.Fatal(err)
 	}
 
-	h.SetCfgPathForTest(cfgPath)
+	h.SetCfgPath(cfgPath)
 	h.SetSnapshotManager(&snapMgr458{err: errors.New("disk full")})
 
 	body := `{"snapshot_path":"` + filepath.Join(newDir, "vault.db") + `"}`

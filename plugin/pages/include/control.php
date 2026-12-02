@@ -131,26 +131,32 @@ switch ($action) {
         break;
 
     case 'reset-config':
-        // Reset vault.cfg to defaults, preserving SERVICE and SNAPSHOT_PATH.
+        // Reset vault.cfg to defaults, preserving SERVICE, SNAPSHOT_PATH, and USB_BACKUP_ENABLED.
         $service = 'yes';
         $snapshot = '';
+        $usbBackup = 'true';
         if (file_exists($CONFIG)) {
             $ini = @parse_ini_file($CONFIG, false, INI_SCANNER_RAW);
             if (is_array($ini)) {
                 $service = $ini['SERVICE'] ?? 'yes';
                 $snapshot = $ini['SNAPSHOT_PATH'] ?? '';
+                $usbBackup = $ini['USB_BACKUP_ENABLED'] ?? 'true';
             }
         }
         // Constrain SERVICE to an allowlist.
         if (!in_array($service, ['yes', 'no'], true)) {
             $service = 'yes';
         }
+        // Constrain USB_BACKUP_ENABLED to a strict true/false allowlist.
+        if (!in_array($usbBackup, ['true', 'false'], true)) {
+            $usbBackup = 'true';
+        }
         // Sanitize SNAPSHOT_PATH: only allow absolute paths with safe characters.
         // Reject leading dots to prevent hidden directory creation.
         $snapshot = preg_replace('/[^a-zA-Z0-9_\-\/. ]/', '', $snapshot);
         $snapshot = ltrim($snapshot, '.');
         // Write values in single quotes to prevent shell expansion when sourced.
-        $content = "SERVICE='{$service}'\nPORT='24085'\nBIND_ADDRESS='127.0.0.1'\nSNAPSHOT_PATH='{$snapshot}'\n";
+        $content = "SERVICE='{$service}'\nPORT='24085'\nBIND_ADDRESS='127.0.0.1'\nSNAPSHOT_PATH='{$snapshot}'\nUSB_BACKUP_ENABLED='{$usbBackup}'\n";
         $written = file_put_contents($CONFIG, $content, LOCK_EX);
         if ($written === false) {
             http_response_code(500);

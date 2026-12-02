@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,17 +27,23 @@ import (
 	"github.com/tinkerologie/vault/internal/tempdir"
 )
 
+type databaseSnapshotManager interface {
+	SnapshotPath() string
+	DefaultSnapshotPath() string
+	SetSnapshotPath(string) (*db.SnapshotMigration, error)
+	LastSnapshot() time.Time
+	RestorationSource() *db.RestorationInfo
+	USBBackupEnabled() bool
+	SetUSBBackupEnabled(bool) db.FlushResult
+	SetUSBBackupPolicy(bool)
+	FlushToUSBResult() db.FlushResult
+}
+
 // SettingsHandler handles global application settings.
 type SettingsHandler struct {
-	db              *db.DB
-	serverKey       []byte // AES-256 key for sealing secrets at rest.
-	snapshotManager interface {
-		SnapshotPath() string
-		DefaultSnapshotPath() string
-		SetSnapshotPath(string) (*db.SnapshotMigration, error)
-		LastSnapshot() time.Time
-		RestorationSource() *db.RestorationInfo
-	}
+	db                   *db.DB
+	serverKey            []byte // AES-256 key for sealing secrets at rest.
+	snapshotManager      databaseSnapshotManager
 	diagnosticsCollector *diagnostics.Collector
 	onConfigChange       ConfigChangeHook
 	onScheduleReload     ScheduleReloader
@@ -44,26 +51,29 @@ type SettingsHandler struct {
 	onMemoryLimitChange  func(int64)
 	cfgPath              string
 	logLevelMu           sync.Mutex
+	databaseMu           sync.Mutex
 }
 
 // NewSettingsHandler creates a new SettingsHandler.
 func NewSettingsHandler(database *db.DB, serverKey []byte) *SettingsHandler {
-	return &SettingsHandler{db: database, serverKey: serverKey, cfgPath: config.DefaultCfgPath}
+	return &SettingsHandler{
+		db:        database,
+		serverKey: serverKey,
+		cfgPath:   config.DefaultCfgPath,
+	}
 }
 
-// SetCfgPathForTest overrides the vault.cfg path used by SetSnapshotPath in tests.
-func (h *SettingsHandler) SetCfgPathForTest(path string) {
+// SetCfgPath sets the vault.cfg path persisted by database location and USB
+// shadow settings updates. Defaults to config.DefaultCfgPath when empty.
+func (h *SettingsHandler) SetCfgPath(path string) {
+	if path == "" {
+		path = config.DefaultCfgPath
+	}
 	h.cfgPath = path
 }
 
 // SetSnapshotManager sets the snapshot manager used by the database info endpoint.
-func (h *SettingsHandler) SetSnapshotManager(sm interface {
-	SnapshotPath() string
-	DefaultSnapshotPath() string
-	SetSnapshotPath(string) (*db.SnapshotMigration, error)
-	LastSnapshot() time.Time
-	RestorationSource() *db.RestorationInfo
-}) {
+func (h *SettingsHandler) SetSnapshotManager(sm databaseSnapshotManager) {
 	h.snapshotManager = sm
 }
 
@@ -155,6 +165,12 @@ func (h *SettingsHandler) databaseInfo() map[string]any {
 	override, _ := h.db.GetSetting("snapshot_path_override", docsmeta.DefaultFor("snapshot_path_override"))
 	info["snapshot_path_override"] = override
 
+	usbBackupEnabled, _ := h.db.GetSettingBool("usb_backup_enabled", docsmeta.DefaultBool("usb_backup_enabled"))
+	if h.snapshotManager != nil {
+		usbBackupEnabled = h.snapshotManager.USBBackupEnabled()
+	}
+	info["usb_backup_enabled"] = usbBackupEnabled
+
 	if h.snapshotManager != nil {
 		snapPath := h.snapshotManager.SnapshotPath()
 		info["mode"] = "hybrid"
@@ -185,22 +201,61 @@ func (h *SettingsHandler) databaseInfo() map[string]any {
 	return info
 }
 
-// SetSnapshotPath sets or clears the snapshot path override.
-// Changes are applied immediately — a fresh snapshot is saved at the new
-// location so that the next daemon restart sees up-to-date data.
+// SetSnapshotPath sets or clears the snapshot path override and/or updates the
+// Hybrid-mode USB flash shadow backup toggle.
+// Changes are applied immediately — a fresh snapshot or shadow update is
+// executed so that the next daemon restart sees up-to-date data.
 //
 //	PUT /api/v1/settings/database
 func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		SnapshotPath string `json:"snapshot_path"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil || raw == nil {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
 
-	if req.SnapshotPath != "" {
-		normalizedPath, err := normalizeConfigurablePath(req.SnapshotPath)
+	rawSnap, hasSnap := raw["snapshot_path"]
+	rawUSB, hasUSB := raw["usb_backup_enabled"]
+	if !hasSnap && !hasUSB {
+		respondError(w, http.StatusBadRequest, "snapshot_path or usb_backup_enabled is required")
+		return
+	}
+
+	var snapPath string
+	if hasSnap {
+		if bytes.Equal(bytes.TrimSpace(rawSnap), []byte("null")) {
+			respondError(w, http.StatusBadRequest, "snapshot_path must be a string")
+			return
+		}
+		if err := json.Unmarshal(rawSnap, &snapPath); err != nil {
+			respondError(w, http.StatusBadRequest, "snapshot_path must be a string")
+			return
+		}
+	}
+
+	var usbEnabled bool
+	if hasUSB {
+		trimmed := bytes.TrimSpace(rawUSB)
+		switch string(trimmed) {
+		case "true":
+			usbEnabled = true
+		case "false":
+			usbEnabled = false
+		default:
+			respondError(w, http.StatusBadRequest, "usb_backup_enabled must be a boolean")
+			return
+		}
+		if h.snapshotManager == nil {
+			respondError(w, http.StatusBadRequest, "usb_backup_enabled can only be changed in Hybrid mode")
+			return
+		}
+	}
+
+	h.databaseMu.Lock()
+	defer h.databaseMu.Unlock()
+
+	if hasSnap && snapPath != "" {
+		normalizedPath, err := normalizeConfigurablePath(snapPath)
 		if err != nil {
 			respondError(w, http.StatusBadRequest, err.Error())
 			return
@@ -219,61 +274,148 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 			respondError(w, http.StatusBadRequest, "parent directory does not exist")
 			return
 		}
-		req.SnapshotPath = normalizedPath
+		snapPath = normalizedPath
 	}
 
-	prevOverride, _ := h.db.GetSetting("snapshot_path_override", "")
-	if err := h.db.SetSetting("snapshot_path_override", req.SnapshotPath); err != nil {
-		respondInternalError(w, err)
-		return
+	cfgPath := h.cfgPath
+	if cfgPath == "" {
+		cfgPath = config.DefaultCfgPath
 	}
 
-	// Apply the path change to the running snapshot manager immediately so
-	// that a fresh snapshot is written at the new location. This eliminates
-	// the stale-snapshot problem where the old location retains outdated data.
 	var (
-		migration *db.SnapshotMigration
-		applyErr  error
+		origCfg      []byte
+		origExisted  bool
+		prevDBUSB    string
+		prevOverride string
 	)
-	if h.snapshotManager != nil {
-		migration, applyErr = h.snapshotManager.SetSnapshotPath(req.SnapshotPath)
+	if hasUSB {
+		if b, err := os.ReadFile(cfgPath); err == nil { // #nosec G304 — cfgPath is DefaultCfgPath or daemon-injected cfg path
+			origCfg = b
+			origExisted = true
+		} else if !os.IsNotExist(err) {
+			respondInternalError(w, fmt.Errorf("reading vault.cfg before update: %w", err))
+			return
+		}
+		prevDBUSB, _ = h.db.GetSetting("usb_backup_enabled", "")
+
+		valStr := strconv.FormatBool(usbEnabled)
+		if err := config.WriteCfgValue(cfgPath, config.USBBackupEnabledCfgKey, valStr); err != nil {
+			respondInternalError(w, fmt.Errorf("persisting %s to vault.cfg: %w", config.USBBackupEnabledCfgKey, err))
+			return
+		}
+		if err := h.db.SetSetting("usb_backup_enabled", valStr); err != nil {
+			rollbackCfgFile(cfgPath, origCfg, origExisted)
+			respondInternalError(w, err)
+			return
+		}
+	}
+
+	if hasSnap {
+		prevOverride, _ = h.db.GetSetting("snapshot_path_override", "")
+		if err := h.db.SetSetting("snapshot_path_override", snapPath); err != nil {
+			if hasUSB {
+				rollbackCfgFile(cfgPath, origCfg, origExisted)
+				if rbErr := h.db.SetSetting("usb_backup_enabled", prevDBUSB); rbErr != nil {
+					log.Printf("Warning: failed to roll back usb_backup_enabled in SQLite: %v", rbErr)
+				}
+			}
+			respondInternalError(w, err)
+			return
+		}
+	}
+
+	var (
+		migration  *db.SnapshotMigration
+		applyErr   error
+		usbWarning string
+	)
+	switch {
+	case hasUSB && !hasSnap:
+		res := h.snapshotManager.SetUSBBackupEnabled(usbEnabled)
+		usbWarning = usbBackupWarningFromFlush(res, usbEnabled)
+	case hasSnap && !hasUSB:
+		if h.snapshotManager != nil {
+			migration, applyErr = h.snapshotManager.SetSnapshotPath(snapPath)
+		}
+	case hasSnap && hasUSB:
+		if !usbEnabled {
+			res := h.snapshotManager.SetUSBBackupEnabled(false)
+			usbWarning = usbBackupWarningFromFlush(res, false)
+			migration, applyErr = h.snapshotManager.SetSnapshotPath(snapPath)
+		} else {
+			h.snapshotManager.SetUSBBackupPolicy(true)
+			migration, applyErr = h.snapshotManager.SetSnapshotPath(snapPath)
+			res := h.snapshotManager.FlushToUSBResult()
+			usbWarning = usbBackupWarningFromFlush(res, true)
+		}
+	}
+	if hasSnap {
 		if applyErr != nil {
 			log.Printf("Warning: failed to apply snapshot path change at runtime: %v", applyErr)
 			if rbErr := h.db.SetSetting("snapshot_path_override", prevOverride); rbErr != nil {
 				log.Printf("Warning: failed to roll back snapshot_path_override: %v", rbErr)
 			}
+		} else {
+			// Persist the effective snapshot path to vault.cfg on USB flash so that
+			// the daemon can read it before restoring the database on next reboot.
+			if err := config.WriteCfgValue(cfgPath, "SNAPSHOT_PATH", snapPath); err != nil {
+				log.Printf("Warning: failed to persist SNAPSHOT_PATH to vault.cfg: %v", err)
+			}
 		}
 	}
-
-	if applyErr == nil {
-		cfgPath := h.cfgPath
-		if cfgPath == "" {
-			cfgPath = config.DefaultCfgPath
-		}
-		// Persist the effective snapshot path to vault.cfg on USB flash so that
-		// the daemon can read it before restoring the database on next reboot.
-		if err := config.WriteCfgValue(cfgPath, "SNAPSHOT_PATH", req.SnapshotPath); err != nil {
-			log.Printf("Warning: failed to persist SNAPSHOT_PATH to vault.cfg: %v", err)
-		}
+	if usbWarning != "" {
+		log.Printf("Warning: %s", usbWarning)
 	}
 
 	h.notifyConfigChange()
 
-	// Report the migration outcome alongside the updated state so the UI can
-	// confirm the database actually moved, rather than only that the setting
-	// was saved. A runtime failure is surfaced here rather than as an error
-	// status: the preference was stored, but the data did not move.
+	// Report the migration / USB shadow outcome alongside the updated state.
 	info := h.databaseInfo()
 	switch {
 	case applyErr != nil:
 		info["migration"] = &db.SnapshotMigration{
-			To:      req.SnapshotPath,
+			To:      snapPath,
 			Warning: "the database could not be written to the new location; it remains at the previous one",
 		}
 	case migration != nil:
 		info["migration"] = migration
 	}
+	if usbWarning != "" {
+		info["usb_backup_warning"] = usbWarning
+	}
 	respondJSON(w, http.StatusOK, info)
+}
+
+func rollbackCfgFile(cfgPath string, origCfg []byte, origExisted bool) {
+	if !origExisted {
+		if err := os.Remove(cfgPath); err != nil && !os.IsNotExist(err) {
+			log.Printf("Warning: failed to remove vault.cfg during rollback: %v", err)
+		}
+		return
+	}
+	if err := os.WriteFile(cfgPath, origCfg, 0o600); err != nil { // #nosec G703 — cfgPath is DefaultCfgPath or daemon-injected cfg path
+		log.Printf("Warning: failed to restore vault.cfg during rollback: %v", err)
+	}
+}
+
+func usbBackupWarningFromFlush(res db.FlushResult, enabling bool) string {
+	if !enabling {
+		if res.ShadowErr != nil {
+			return fmt.Sprintf("USB flash backup was disabled, but removing existing shadow files failed: %v", res.ShadowErr)
+		}
+		return ""
+	}
+	switch res.ShadowOutcome {
+	case db.USBShadowSkipped:
+		if res.ShadowReason != "" {
+			return "USB flash backup enabled, but immediate shadow copy was skipped: " + res.ShadowReason
+		}
+		return "USB flash backup enabled, but immediate shadow copy was skipped"
+	case db.USBShadowFailed:
+		return fmt.Sprintf("USB flash backup enabled, but immediate shadow refresh failed: %v", res.ShadowErr)
+	default:
+		return ""
+	}
 }
 
 // List returns all settings as a JSON object.
@@ -335,6 +477,7 @@ var protectedSettingKeys = map[string]bool{
 	// Path settings are validated by PUT /settings/database, /settings/staging
 	// and /settings/appdata. Later code treats them as authorized locations.
 	"snapshot_path_override": true,
+	"usb_backup_enabled":     true,
 	"staging_dir_override":   true,
 	"appdata_path":           true,
 	// The vault.key copy record and the loaded key's fingerprint are written

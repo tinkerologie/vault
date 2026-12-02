@@ -318,7 +318,7 @@ func TestSaveUSBBackup_NoLiveFallbackWhenArtifactCopyFails(t *testing.T) {
 	usbPath := filepath.Join(dir, "usb", "vault.db.backup")
 	sm.SetUSBBackupPath(usbPath)
 
-	if err := sm.saveUSBBackup(true, true); err == nil {
+	if err := sm.saveUSBBackupContext(t.Context(), true, true); err == nil {
 		t.Error("expected an artifact-copy error from saveUSBBackup, got nil")
 	}
 

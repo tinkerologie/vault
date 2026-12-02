@@ -10,3 +10,11 @@ type Usage struct {
 	Total uint64
 	Free  uint64
 }
+
+// FilesystemInfo describes caller-available free space and whether the target
+// filesystem enforces FAT32/MSDOS single-file limits (vfat/msdos).
+type FilesystemInfo struct {
+	FreeBytes uint64
+	IsFAT     bool
+	FSType    string
+}
