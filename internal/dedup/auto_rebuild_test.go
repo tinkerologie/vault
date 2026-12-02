@@ -1,0 +1,442 @@
+package dedup
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/storage"
+)
+
+type countingIndexAdapter struct {
+	mu       sync.Mutex
+	inner    storage.Adapter
+	listHits atomic.Int64
+	failRead func(path string) error
+	wrote    atomic.Bool
+}
+
+func (a *countingIndexAdapter) Write(path string, r io.Reader) error {
+	a.wrote.Store(true)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inner.Write(path, r)
+}
+
+func (a *countingIndexAdapter) Read(path string) (io.ReadCloser, error) {
+	if a.failRead != nil {
+		if err := a.failRead(path); err != nil {
+			return nil, err
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inner.Read(path)
+}
+
+func (a *countingIndexAdapter) ReadRange(path string, off, n int64) (io.ReadCloser, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inner.ReadRange(path, off, n)
+}
+
+func (a *countingIndexAdapter) Delete(path string) error {
+	a.wrote.Store(true)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inner.Delete(path)
+}
+
+func (a *countingIndexAdapter) List(prefix string) ([]storage.FileInfo, error) {
+	if prefix == indexRootPath {
+		a.listHits.Add(1)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inner.List(prefix)
+}
+
+func (a *countingIndexAdapter) Stat(path string) (storage.FileInfo, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inner.Stat(path)
+}
+
+func (a *countingIndexAdapter) TestConnection() error { return nil }
+
+func (a *countingIndexAdapter) GetCapacity(ctx context.Context) (storage.Capacity, error) {
+	return storage.Capacity{Source: "counting"}, nil
+}
+
+func (a *countingIndexAdapter) WriteFrom(path string, open func() (io.ReadCloser, error)) error {
+	a.wrote.Store(true)
+	return a.inner.WriteFrom(path, open)
+}
+
+func TestOpenRepo_AutoRebuildOnEmptyCacheAndSkipsWhenPopulated(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, err := db.OpenWithOptions(filepath.Join(dir, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "d1", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := bytes.Repeat([]byte{0x42}, SecretSize)
+	adapter := NewFakeAdapter()
+	repo, err := InitRepo(d, adapter, destID, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.EnsurePassphraseEscrow("secret-pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	c1 := bytes.Repeat([]byte("chunk-one-"), 512)
+	c2 := bytes.Repeat([]byte("chunk-two-"), 512)
+	id1, err := repo.Put(c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	id2, err := repo.Put(c2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a brand new DB with an empty dedup.db against the same storage.
+	dir2 := t.TempDir()
+	d2, err := db.OpenWithOptions(filepath.Join(dir2, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir2, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+
+	dest2ID, err := d2.CreateStorageDestination(db.StorageDestination{Name: "d1", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	counting := &countingIndexAdapter{inner: adapter}
+	reopened, err := OpenRepo(d2, counting, dest2ID, sk)
+	if err != nil {
+		t.Fatalf("OpenRepo auto-rebuild: %v", err)
+	}
+	if counting.wrote.Load() {
+		t.Fatal("OpenRepo auto-rebuild wrote to storage; must be read-only")
+	}
+	if counting.listHits.Load() != 1 {
+		t.Errorf("index list hits = %d, want 1", counting.listHits.Load())
+	}
+	if !reopened.Has(id1) || !reopened.Has(id2) {
+		t.Fatal("chunks missing after OpenRepo auto-rebuild")
+	}
+	got1, err := reopened.ReadAndVerify(id1)
+	if err != nil || !bytes.Equal(got1, c1) {
+		t.Fatalf("ReadAndVerify(id1) failed: %v", err)
+	}
+
+	// Subsequent OpenRepo on populated dedup.db must NOT list _vault/index/.
+	counting.listHits.Store(0)
+	if _, err := OpenRepo(d2, counting, dest2ID, sk); err != nil {
+		t.Fatalf("second OpenRepo: %v", err)
+	}
+	if counting.listHits.Load() != 0 {
+		t.Errorf("second OpenRepo listed index %d times, want 0", counting.listHits.Load())
+	}
+
+	// OpenRepoFromEscrow also triggers auto-rebuild on an empty dedup.db.
+	dir3 := t.TempDir()
+	d3, err := db.OpenWithOptions(filepath.Join(dir3, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir3, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d3.Close()
+	dest3ID, err := d3.CreateStorageDestination(db.StorageDestination{Name: "d1", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	escrowed, err := OpenRepoFromEscrow(d3, adapter, dest3ID, "secret-pass")
+	if err != nil {
+		t.Fatalf("OpenRepoFromEscrow auto-rebuild: %v", err)
+	}
+	if !escrowed.Has(id2) {
+		t.Fatal("OpenRepoFromEscrow did not auto-rebuild chunks")
+	}
+}
+
+func TestOpenRepo_EmptyInitializedRepoAndTransactionalRetry(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, err := db.OpenWithOptions(filepath.Join(dir, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "empty", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := bytes.Repeat([]byte{0x55}, SecretSize)
+	adapter := NewFakeAdapter()
+	r, err := InitRepo(d, adapter, destID, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty repo (no _vault/index yet) opens cleanly without error.
+	if _, err := OpenRepo(d, adapter, destID, sk); err != nil {
+		t.Fatalf("OpenRepo on empty initialized repo: %v", err)
+	}
+
+	// Flush 2 packs so _vault/index has 2 blobs.
+	c1 := bytes.Repeat([]byte("a-"), 2048)
+	c2 := bytes.Repeat([]byte("b-"), 2048)
+	id1, err := r.Put(c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.EnsurePassphraseEscrow("test-pass"); err != nil {
+		t.Fatal(err)
+	}
+	id2, err := r.Put(c2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.EnsurePassphraseEscrow("test-pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear dedup.db, then fail reading the second index blob mid-replay.
+	if err := d.DropDedupState(destID); err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	faulty := &countingIndexAdapter{
+		inner: adapter,
+		failRead: func(path string) error {
+			if path != repoConfigPath && reads.Add(1) == 2 {
+				return errors.New("transient blob read error")
+			}
+			return nil
+		},
+	}
+	if _, err := OpenRepo(d, faulty, destID, sk); err == nil {
+		t.Fatal("expected OpenRepo error on mid-replay read failure")
+	}
+
+	// Transactional rollback must leave 0 packs so the next retry runs and succeeds.
+	has, err := d.HasDedupPacks(context.Background(), destID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has {
+		t.Fatal("failed replay left partial pack rows in dedup.db")
+	}
+
+	// Retry without fault succeeds and recovers both chunks.
+	recovered, err := OpenRepo(d, adapter, destID, sk)
+	if err != nil {
+		t.Fatalf("retry OpenRepo: %v", err)
+	}
+	if !recovered.Has(id1) || !recovered.Has(id2) {
+		t.Fatal("chunks missing after retry OpenRepo")
+	}
+
+	// Missing index error vs non-NotExist error: missing _vault/index is ok,
+	// whereas a hard list error must propagate.
+	errAdapter := &autoRebuildListErrAdapter{FakeAdapter: adapter, listErr: errors.New("io error")}
+	if err := d.DropDedupState(destID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenRepo(d, errAdapter, destID, sk); err == nil {
+		t.Fatal("expected list error to propagate")
+	}
+	errAdapter.listErr = fs.ErrNotExist
+	if _, err := OpenRepo(d, errAdapter, destID, sk); err != nil {
+		t.Fatalf("expected NotExist index list to succeed as empty repo, got: %v", err)
+	}
+}
+
+func TestOpenRepo_ConcurrentAutoRebuildSerializes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, err := db.OpenWithOptions(filepath.Join(dir, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "conc", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := bytes.Repeat([]byte{0x77}, SecretSize)
+	adapter := NewFakeAdapter()
+	r, err := InitRepo(d, adapter, destID, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, err := r.Put(bytes.Repeat([]byte("conc-"), 1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.EnsurePassphraseEscrow("test-pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a fresh DB against the same storage and race 8 concurrent OpenRepo calls.
+	dir2 := t.TempDir()
+	d2, err := db.OpenWithOptions(filepath.Join(dir2, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir2, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	dest2ID, err := d2.CreateStorageDestination(db.StorageDestination{Name: "conc", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	counting := &countingIndexAdapter{inner: adapter}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() {
+			repo, err := OpenRepo(d2, counting, dest2ID, sk)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !repo.Has(id1) {
+				errs <- errors.New("missing chunk after concurrent OpenRepo")
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := counting.listHits.Load(); got != 1 {
+		t.Errorf("concurrent OpenRepo listed index %d times, want 1", got)
+	}
+}
+
+func TestOpenRepoWithoutAutoRebuild_SkipsIndexListing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, err := db.OpenWithOptions(filepath.Join(dir, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "d1", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := bytes.Repeat([]byte{0x33}, SecretSize)
+	adapter := NewFakeAdapter()
+	r, err := InitRepo(d, adapter, destID, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, err := r.Put(bytes.Repeat([]byte("skip-"), 1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.EnsurePassphraseEscrow("test-pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a fresh DB with empty dedup.db via OpenRepoWithoutAutoRebuild.
+	dir2 := t.TempDir()
+	d2, err := db.OpenWithOptions(filepath.Join(dir2, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir2, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	dest2ID, err := d2.CreateStorageDestination(db.StorageDestination{Name: "d1", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	counting := &countingIndexAdapter{inner: adapter}
+	noRebuild, err := OpenRepoWithoutAutoRebuild(d2, counting, dest2ID, sk)
+	if err != nil {
+		t.Fatalf("OpenRepoWithoutAutoRebuild: %v", err)
+	}
+	if counting.listHits.Load() != 0 {
+		t.Errorf("OpenRepoWithoutAutoRebuild listed index %d times, want 0", counting.listHits.Load())
+	}
+	if noRebuild.Has(id1) {
+		t.Error("expected empty dedup.db without auto-rebuild to report Has(id1) == false")
+	}
+
+	// OpenRepoFromEscrow propagates ensureIndexPopulated errors cleanly (e.g. WithoutDedup).
+	noDedup, err := db.OpenWithoutDedup(filepath.Join(dir2, "no-dedup.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noDedup.Close()
+	if _, err := OpenRepoFromEscrow(noDedup, adapter, dest2ID, "test-pass"); !errors.Is(err, db.ErrDedupDBNotConfigured) {
+		t.Errorf("OpenRepoFromEscrow err = %v, want ErrDedupDBNotConfigured", err)
+	}
+}
+
+type autoRebuildListErrAdapter struct {
+	*FakeAdapter
+	listErr error
+}
+
+func (f *autoRebuildListErrAdapter) List(prefix string) ([]storage.FileInfo, error) {
+	if prefix == indexRootPath && f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.FakeAdapter.List(prefix)
+}

@@ -298,6 +298,9 @@ func (d *DB) DeleteStorageDestination(id int64) error {
 	if _, err := tx.Exec("DELETE FROM storage_destinations WHERE id = ?", id); err != nil {
 		return fmt.Errorf("delete storage destination: delete row: %w", err)
 	}
+	if err := d.deleteDedupIndexForStorage(id); err != nil {
+		return fmt.Errorf("delete storage destination: purge dedup index: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("delete storage destination: commit: %w", err)
 	}
@@ -363,19 +366,24 @@ func (d *DB) DisableJobsByStorageDestID(storageDestID int64) (int, error) {
 // inheriting stale pack/chunk references. The destination row itself is left
 // intact. (issue #143)
 func (d *DB) DeleteDedupState(storageDestID int64) error {
+	if err := d.WithDedupTx(context.Background(), func(tx *sql.Tx) error {
+		// Delete chunks before packs so the operation succeeds whether or not
+		// SQLite foreign-key cascades are enabled in this connection.
+		if _, err := tx.Exec("DELETE FROM dedup_chunks WHERE storage_id = ?", storageDestID); err != nil {
+			return fmt.Errorf("delete dedup state: delete chunks: %w", err)
+		}
+		if _, err := tx.Exec("DELETE FROM dedup_packs WHERE storage_id = ?", storageDestID); err != nil {
+			return fmt.Errorf("delete dedup state: delete packs: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	tx, err := d.Begin()
 	if err != nil {
-		return fmt.Errorf("delete dedup state: begin transaction: %w", err)
+		return fmt.Errorf("delete dedup state: begin primary transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after a successful Commit
-	// Delete chunks before packs so the operation succeeds whether or not
-	// SQLite foreign-key cascades are enabled in this connection.
-	if _, err := tx.Exec("DELETE FROM dedup_chunks WHERE storage_id = ?", storageDestID); err != nil {
-		return fmt.Errorf("delete dedup state: delete chunks: %w", err)
-	}
-	if _, err := tx.Exec("DELETE FROM dedup_packs WHERE storage_id = ?", storageDestID); err != nil {
-		return fmt.Errorf("delete dedup state: delete packs: %w", err)
-	}
 	if _, err := tx.Exec("DELETE FROM dedup_gc_runs WHERE storage_id = ?", storageDestID); err != nil {
 		return fmt.Errorf("delete dedup state: delete gc runs: %w", err)
 	}
@@ -438,11 +446,13 @@ type DedupChunk struct {
 
 // UpsertDedupPack inserts a pack row; idempotent — duplicate IDs are ignored.
 func (d *DB) UpsertDedupPack(p DedupPack) error {
-	_, err := d.Exec(`
+	return d.withDedupWriter(func(w *sql.DB) error {
+		_, err := w.Exec(`
         INSERT OR IGNORE INTO dedup_packs (id, storage_id, path, size_bytes, chunk_count, created_at)
         VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-		p.ID, p.StorageID, p.Path, p.SizeBytes, p.ChunkCount)
-	return err
+			p.ID, p.StorageID, p.Path, p.SizeBytes, p.ChunkCount)
+		return err
+	})
 }
 
 // UpsertDedupChunk inserts a chunk-to-pack mapping; idempotent.
@@ -453,7 +463,8 @@ func (d *DB) UpsertDedupChunk(c DedupChunk) error {
 	// content into a fresh pack — without this the mapping would stay on the
 	// doomed pack, and deleting it would cascade the row away and strand the
 	// backup that just wrote the replacement.
-	_, err := d.Exec(`
+	return d.withDedupWriter(func(w *sql.DB) error {
+		_, err := w.Exec(`
         INSERT INTO dedup_chunks (chunk_id, storage_id, pack_id, offset, length)
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(storage_id, chunk_id) DO UPDATE SET
@@ -465,8 +476,9 @@ func (d *DB) UpsertDedupChunk(c DedupChunk) error {
              WHERE p.storage_id     = dedup_chunks.storage_id
                AND p.id             = dedup_chunks.pack_id
                AND p.pending_delete <> 0)`,
-		c.ChunkID, c.StorageID, c.PackID, c.Offset, c.Length)
-	return err
+			c.ChunkID, c.StorageID, c.PackID, c.Offset, c.Length)
+		return err
+	})
 }
 
 // ReplaceDedupPack upserts a pack row using REPLACE semantics — used only by
@@ -475,29 +487,33 @@ func (d *DB) UpsertDedupChunk(c DedupChunk) error {
 // location). The live-write path uses UpsertDedupPack (INSERT OR IGNORE),
 // because crash-retry writes identical bytes and identity is correct.
 func (d *DB) ReplaceDedupPack(p DedupPack) error {
-	_, err := d.Exec(`
+	return d.withDedupWriter(func(w *sql.DB) error {
+		_, err := w.Exec(`
         INSERT INTO dedup_packs (id, storage_id, path, size_bytes, chunk_count, created_at)
         VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(id) DO UPDATE SET
             path        = excluded.path,
             size_bytes  = excluded.size_bytes,
             chunk_count = excluded.chunk_count`,
-		p.ID, p.StorageID, p.Path, p.SizeBytes, p.ChunkCount)
-	return err
+			p.ID, p.StorageID, p.Path, p.SizeBytes, p.ChunkCount)
+		return err
+	})
 }
 
 // ReplaceDedupChunk upserts a chunk row using REPLACE semantics (see
 // ReplaceDedupPack). Used only by the rebuild path.
 func (d *DB) ReplaceDedupChunk(c DedupChunk) error {
-	_, err := d.Exec(`
+	return d.withDedupWriter(func(w *sql.DB) error {
+		_, err := w.Exec(`
         INSERT INTO dedup_chunks (chunk_id, storage_id, pack_id, offset, length)
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(storage_id, chunk_id) DO UPDATE SET
             pack_id = excluded.pack_id,
             offset  = excluded.offset,
             length  = excluded.length`,
-		c.ChunkID, c.StorageID, c.PackID, c.Offset, c.Length)
-	return err
+			c.ChunkID, c.StorageID, c.PackID, c.Offset, c.Length)
+		return err
+	})
 }
 
 // HasDedupChunk returns true if the destination already stores this chunk.
@@ -509,7 +525,8 @@ func (d *DB) HasDedupChunk(storageID int64, chunkID []byte) (bool, error) {
 	// so a RebuildFromStorage would drop those chunks and leave that backup
 	// unrestorable. NOT EXISTS rather than a join so a chunk with no pack row
 	// still reports present, as before.
-	err := d.QueryRow(`
+	err := d.withDedupReader(func(r *sql.DB) error {
+		return r.QueryRow(`
 		SELECT 1 FROM dedup_chunks c
 		 WHERE c.storage_id=? AND c.chunk_id=?
 		   AND NOT EXISTS (
@@ -517,7 +534,8 @@ func (d *DB) HasDedupChunk(storageID int64, chunkID []byte) (bool, error) {
 		          WHERE p.storage_id = c.storage_id
 		            AND p.id = c.pack_id
 		            AND p.pending_delete <> 0)`,
-		storageID, chunkID).Scan(&one)
+			storageID, chunkID).Scan(&one)
+	})
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -533,11 +551,13 @@ func (d *DB) LocateDedupChunk(storageID int64, chunkID []byte) (packPath string,
 }
 
 func (d *DB) LocateDedupChunkContext(ctx context.Context, storageID int64, chunkID []byte) (packPath string, offset, length int64, err error) {
-	err = d.QueryRowContext(ctx, `
+	err = d.withDedupReader(func(r *sql.DB) error {
+		return r.QueryRowContext(ctx, `
         SELECT p.path, c.offset, c.length
           FROM dedup_chunks c JOIN dedup_packs p ON c.pack_id = p.id
          WHERE c.storage_id=? AND c.chunk_id=?`,
-		storageID, chunkID).Scan(&packPath, &offset, &length)
+			storageID, chunkID).Scan(&packPath, &offset, &length)
+	})
 	return
 }
 
@@ -559,34 +579,39 @@ func (d *DB) LocateDedupChunksContext(ctx context.Context, storageID int64, chun
 	}
 	const batchSize = 500
 	out := make([]DedupChunkLocation, 0, len(chunkIDs))
-	for start := 0; start < len(chunkIDs); start += batchSize {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		end := start + batchSize
-		if end > len(chunkIDs) {
-			end = len(chunkIDs)
-		}
-		batch := chunkIDs[start:end]
-		placeholders := "?" + strings.Repeat(",?", len(batch)-1)
-		args := make([]any, 0, 1+len(batch))
-		args = append(args, storageID)
-		for _, cid := range batch {
-			args = append(args, cid)
-		}
-		query := `
+	if err := d.withDedupReader(func(r *sql.DB) error {
+		for start := 0; start < len(chunkIDs); start += batchSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			end := start + batchSize
+			if end > len(chunkIDs) {
+				end = len(chunkIDs)
+			}
+			batch := chunkIDs[start:end]
+			placeholders := "?" + strings.Repeat(",?", len(batch)-1)
+			args := make([]any, 0, 1+len(batch))
+			args = append(args, storageID)
+			for _, cid := range batch {
+				args = append(args, cid)
+			}
+			query := `
         SELECT c.chunk_id, p.path, c.offset, c.length
           FROM dedup_chunks c JOIN dedup_packs p ON c.pack_id = p.id
          WHERE c.storage_id=? AND c.chunk_id IN (` + placeholders + `)` // #nosec G202 -- only placeholders are concatenated
-		if err := d.locateDedupChunkBatch(ctx, query, args, &out); err != nil {
-			return nil, err
+			if err := locateDedupChunkBatch(ctx, r, query, args, &out); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-func (d *DB) locateDedupChunkBatch(ctx context.Context, query string, args []any, out *[]DedupChunkLocation) error {
-	rows, err := d.QueryContext(ctx, query, args...)
+func locateDedupChunkBatch(ctx context.Context, r *sql.DB, query string, args []any, out *[]DedupChunkLocation) error {
+	rows, err := r.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -618,16 +643,21 @@ type DedupAggregates struct {
 // already have verified the destination is dedup-enabled.
 func (d *DB) DedupAggregates(storageID int64) (DedupAggregates, error) {
 	var agg DedupAggregates
-	var phys sql.NullInt64
-	if err := d.QueryRow(`
+	if err := d.withDedupReader(func(r *sql.DB) error {
+		var phys sql.NullInt64
+		if err := r.QueryRow(`
         SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
           FROM dedup_packs WHERE storage_id=?`, storageID).Scan(&agg.TotalPacks, &phys); err != nil {
-		return agg, fmt.Errorf("aggregate packs: %w", err)
-	}
-	agg.PhysicalBytes = phys.Int64
-	if err := d.QueryRow(`
+			return fmt.Errorf("aggregate packs: %w", err)
+		}
+		agg.PhysicalBytes = phys.Int64
+		if err := r.QueryRow(`
         SELECT COUNT(*) FROM dedup_chunks WHERE storage_id=?`, storageID).Scan(&agg.TotalChunks); err != nil {
-		return agg, fmt.Errorf("aggregate chunks: %w", err)
+			return fmt.Errorf("aggregate chunks: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return agg, err
 	}
 	// Logical = sum of per-restore-point byte counts for dedup runs. The
 	// runner persists this on restore_points.size_bytes at backup time, so
@@ -654,13 +684,10 @@ func (d *DB) DedupAggregates(storageID int64) (DedupAggregates, error) {
 }
 
 // DropDedupState wipes all SQLite dedup rows for one destination.
-// Used by RebuildFromStorage (Task 5) and `vault dedup repair` (Task 14).
+// Used by `vault dedup repair` and tests.
 // Does NOT touch the on-storage pack/index blobs.
 func (d *DB) DropDedupState(storageID int64) error {
-	if _, err := d.Exec(`DELETE FROM dedup_chunks WHERE storage_id=?`, storageID); err != nil {
-		return err
-	}
-	if _, err := d.Exec(`DELETE FROM dedup_packs  WHERE storage_id=?`, storageID); err != nil {
+	if err := d.deleteDedupIndexForStorage(storageID); err != nil {
 		return err
 	}
 	if _, err := d.Exec(`DELETE FROM dedup_gc_runs WHERE storage_id=?`, storageID); err != nil {
@@ -669,22 +696,85 @@ func (d *DB) DropDedupState(storageID int64) error {
 	return nil
 }
 
+// RebuildDedupDestinationIndex atomically replaces dedup_packs and
+// dedup_chunks for storageID inside a single dedup.db transaction, preserving
+// dedup_gc_runs in vault.db. If fn returns an error, the transaction rolls back
+// so an interrupted replay never leaves a partial index.
+func (d *DB) RebuildDedupDestinationIndex(
+	ctx context.Context,
+	storageID int64,
+	fn func(replacePack func(DedupPack) error, replaceChunk func(DedupChunk) error) error,
+) error {
+	return d.WithDedupTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM dedup_chunks WHERE storage_id=?`, storageID); err != nil {
+			return fmt.Errorf("clear dedup chunks: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM dedup_packs WHERE storage_id=?`, storageID); err != nil {
+			return fmt.Errorf("clear dedup packs: %w", err)
+		}
+		packStmt, err := tx.PrepareContext(ctx, `
+        INSERT INTO dedup_packs (id, storage_id, path, size_bytes, chunk_count, created_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(id) DO UPDATE SET
+            path        = excluded.path,
+            size_bytes  = excluded.size_bytes,
+            chunk_count = excluded.chunk_count`)
+		if err != nil {
+			return fmt.Errorf("prepare replace pack: %w", err)
+		}
+		defer packStmt.Close()
+
+		chunkStmt, err := tx.PrepareContext(ctx, `
+        INSERT INTO dedup_chunks (chunk_id, storage_id, pack_id, offset, length)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(storage_id, chunk_id) DO UPDATE SET
+            pack_id = excluded.pack_id,
+            offset  = excluded.offset,
+            length  = excluded.length`)
+		if err != nil {
+			return fmt.Errorf("prepare replace chunk: %w", err)
+		}
+		defer chunkStmt.Close()
+
+		replacePack := func(p DedupPack) error {
+			if _, err := packStmt.ExecContext(ctx, p.ID, p.StorageID, p.Path, p.SizeBytes, p.ChunkCount); err != nil {
+				return fmt.Errorf("dedup: replace pack: %w", err)
+			}
+			return nil
+		}
+		replaceChunk := func(c DedupChunk) error {
+			if _, err := chunkStmt.ExecContext(ctx, c.ChunkID, c.StorageID, c.PackID, c.Offset, c.Length); err != nil {
+				return fmt.Errorf("dedup: replace chunk: %w", err)
+			}
+			return nil
+		}
+		return fn(replacePack, replaceChunk)
+	})
+}
+
 // ListDedupPacks returns every pack registered for a destination.
 func (d *DB) ListDedupPacks(storageID int64) ([]DedupPack, error) {
-	rows, err := d.Query(`SELECT id, storage_id, path, size_bytes, chunk_count, COALESCE(pending_delete, 0) FROM dedup_packs WHERE storage_id=?`, storageID)
+	var out []DedupPack
+	err := d.withDedupReader(func(r *sql.DB) error {
+		rows, err := r.Query(`SELECT id, storage_id, path, size_bytes, chunk_count, COALESCE(pending_delete, 0) FROM dedup_packs WHERE storage_id=?`, storageID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		out = []DedupPack{}
+		for rows.Next() {
+			var p DedupPack
+			if err := rows.Scan(&p.ID, &p.StorageID, &p.Path, &p.SizeBytes, &p.ChunkCount, &p.DeleteState); err != nil {
+				return err
+			}
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []DedupPack{}
-	for rows.Next() {
-		var p DedupPack
-		if err := rows.Scan(&p.ID, &p.StorageID, &p.Path, &p.SizeBytes, &p.ChunkCount, &p.DeleteState); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // DeleteDedupPack removes a pack row and (via FK ON DELETE CASCADE) all its
@@ -698,8 +788,10 @@ func (d *DB) ListDedupPacks(storageID int64) ([]DedupPack, error) {
 // last. RebuildFromStorage collects tombstoned pack IDs up front and skips
 // their adds instead — see the comment there.
 func (d *DB) DeleteDedupPack(storageID int64, packID string) error {
-	_, err := d.Exec(`DELETE FROM dedup_packs WHERE storage_id=? AND id=?`, storageID, packID)
-	return err
+	return d.withDedupWriter(func(w *sql.DB) error {
+		_, err := w.Exec(`DELETE FROM dedup_packs WHERE storage_id=? AND id=?`, storageID, packID)
+		return err
+	})
 }
 
 // Pack retirement states, stored in dedup_packs.pending_delete. GC advances a
@@ -726,29 +818,38 @@ const (
 // on a retry cannot regress a row that already reached PackTombstoned and make
 // the next sweep write a second tombstone. Idempotent for the same state.
 func (d *DB) SetDedupPackDeleteState(storageID int64, packID string, state int) error {
-	_, err := d.Exec(
-		`UPDATE dedup_packs SET pending_delete=?
+	return d.withDedupWriter(func(w *sql.DB) error {
+		_, err := w.Exec(
+			`UPDATE dedup_packs SET pending_delete=?
 		  WHERE storage_id=? AND id=? AND COALESCE(pending_delete, 0) < ?`,
-		state, storageID, packID, state)
-	return err
+			state, storageID, packID, state)
+		return err
+	})
 }
 
 // ListDedupChunksByPack returns every chunk row inside one pack.
 func (d *DB) ListDedupChunksByPack(storageID int64, packID string) ([]DedupChunk, error) {
-	rows, err := d.Query(`SELECT chunk_id, storage_id, pack_id, offset, length FROM dedup_chunks WHERE storage_id=? AND pack_id=?`, storageID, packID)
+	var out []DedupChunk
+	err := d.withDedupReader(func(r *sql.DB) error {
+		rows, err := r.Query(`SELECT chunk_id, storage_id, pack_id, offset, length FROM dedup_chunks WHERE storage_id=? AND pack_id=?`, storageID, packID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		out = []DedupChunk{}
+		for rows.Next() {
+			var c DedupChunk
+			if err := rows.Scan(&c.ChunkID, &c.StorageID, &c.PackID, &c.Offset, &c.Length); err != nil {
+				return err
+			}
+			out = append(out, c)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []DedupChunk{}
-	for rows.Next() {
-		var c DedupChunk
-		if err := rows.Scan(&c.ChunkID, &c.StorageID, &c.PackID, &c.Offset, &c.Length); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // RepointDedupChunks updates pack_id / offset / length for a batch of
@@ -761,34 +862,26 @@ func (d *DB) RepointDedupChunks(storageID int64, updates []DedupChunk) error {
 	if len(updates) == 0 {
 		return nil
 	}
-	tx, err := d.Begin()
-	if err != nil {
-		return fmt.Errorf("repoint chunks begin: %w", err)
-	}
-	stmt, err := tx.Prepare(`UPDATE dedup_chunks SET pack_id=?, offset=?, length=? WHERE storage_id=? AND chunk_id=?`)
-	if err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("repoint chunks prepare: %w", err)
-	}
-	defer stmt.Close()
-	for _, c := range updates {
-		res, err := stmt.Exec(c.PackID, c.Offset, c.Length, storageID, c.ChunkID)
+	return d.WithDedupTx(context.Background(), func(tx *sql.Tx) error {
+		stmt, err := tx.Prepare(`UPDATE dedup_chunks SET pack_id=?, offset=?, length=? WHERE storage_id=? AND chunk_id=?`)
 		if err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("repoint chunk %x: %w", c.ChunkID, err)
+			return fmt.Errorf("repoint chunks prepare: %w", err)
 		}
-		// A zero-row UPDATE means the chunk row doesn't exist (stale or
-		// wrong chunkID). The caller will then delete the old pack and
-		// lose the chunk forever, so surface this as a hard error and
-		// roll back the whole batch rather than silently succeeding.
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			_ = tx.Rollback()
-			return fmt.Errorf("repoint chunk %x: no matching row (storage %d)", c.ChunkID, storageID)
+		defer stmt.Close()
+		for _, c := range updates {
+			res, err := stmt.Exec(c.PackID, c.Offset, c.Length, storageID, c.ChunkID)
+			if err != nil {
+				return fmt.Errorf("repoint chunk %x: %w", c.ChunkID, err)
+			}
+			// A zero-row UPDATE means the chunk row doesn't exist (stale or
+			// wrong chunkID). The caller will then delete the old pack and
+			// lose the chunk forever, so surface this as a hard error and
+			// roll back the whole batch rather than silently succeeding.
+			n, _ := res.RowsAffected()
+			if n == 0 {
+				return fmt.Errorf("repoint chunk %x: no matching row (storage %d)", c.ChunkID, storageID)
+			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("repoint chunks commit: %w", err)
-	}
-	return nil
+		return nil
+	})
 }

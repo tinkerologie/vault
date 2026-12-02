@@ -42,12 +42,18 @@ type SettingsHandler struct {
 	onScheduleReload     ScheduleReloader
 	onLogLevelChange     func(string)
 	onMemoryLimitChange  func(int64)
+	cfgPath              string
 	logLevelMu           sync.Mutex
 }
 
 // NewSettingsHandler creates a new SettingsHandler.
 func NewSettingsHandler(database *db.DB, serverKey []byte) *SettingsHandler {
-	return &SettingsHandler{db: database, serverKey: serverKey}
+	return &SettingsHandler{db: database, serverKey: serverKey, cfgPath: config.DefaultCfgPath}
+}
+
+// SetCfgPathForTest overrides the vault.cfg path used by SetSnapshotPath in tests.
+func (h *SettingsHandler) SetCfgPathForTest(path string) {
+	h.cfgPath = path
 }
 
 // SetSnapshotManager sets the snapshot manager used by the database info endpoint.
@@ -216,15 +222,10 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 		req.SnapshotPath = normalizedPath
 	}
 
+	prevOverride, _ := h.db.GetSetting("snapshot_path_override", "")
 	if err := h.db.SetSetting("snapshot_path_override", req.SnapshotPath); err != nil {
 		respondInternalError(w, err)
 		return
-	}
-
-	// Persist the effective snapshot path to vault.cfg on USB flash so that
-	// the daemon can read it before restoring the database on next reboot.
-	if err := config.WriteCfgValue(config.DefaultCfgPath, "SNAPSHOT_PATH", req.SnapshotPath); err != nil {
-		log.Printf("Warning: failed to persist SNAPSHOT_PATH to vault.cfg: %v", err)
 	}
 
 	// Apply the path change to the running snapshot manager immediately so
@@ -238,6 +239,21 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 		migration, applyErr = h.snapshotManager.SetSnapshotPath(req.SnapshotPath)
 		if applyErr != nil {
 			log.Printf("Warning: failed to apply snapshot path change at runtime: %v", applyErr)
+			if rbErr := h.db.SetSetting("snapshot_path_override", prevOverride); rbErr != nil {
+				log.Printf("Warning: failed to roll back snapshot_path_override: %v", rbErr)
+			}
+		}
+	}
+
+	if applyErr == nil {
+		cfgPath := h.cfgPath
+		if cfgPath == "" {
+			cfgPath = config.DefaultCfgPath
+		}
+		// Persist the effective snapshot path to vault.cfg on USB flash so that
+		// the daemon can read it before restoring the database on next reboot.
+		if err := config.WriteCfgValue(cfgPath, "SNAPSHOT_PATH", req.SnapshotPath); err != nil {
+			log.Printf("Warning: failed to persist SNAPSHOT_PATH to vault.cfg: %v", err)
 		}
 	}
 

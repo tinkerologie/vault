@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -61,7 +62,11 @@ func (d *DB) BackupToFile(ctx context.Context, dest string) (err error) {
 }
 
 func (d *DB) onlineBackup(ctx context.Context, dest string, pagesPerStep int32) error {
-	conn, err := d.Conn(ctx)
+	return onlineBackupSQLDB(ctx, d.writer(), dest, pagesPerStep, d.afterBackupStep)
+}
+
+func onlineBackupSQLDB(ctx context.Context, sqlDB *sql.DB, dest string, pagesPerStep int32, afterStep func(bool)) error {
+	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire connection: %w", err)
 	}
@@ -89,8 +94,8 @@ func (d *DB) onlineBackup(ctx context.Context, dest string, pagesPerStep int32) 
 		}()
 		return copyOnlineBackupPages(ctx, pagesPerStep, func(pages int32) (bool, error) {
 			more, stepErr := backup.Step(pages)
-			if stepErr == nil && d.afterBackupStep != nil {
-				d.afterBackupStep(more)
+			if stepErr == nil && afterStep != nil {
+				afterStep(more)
 			}
 			return more, stepErr
 		})

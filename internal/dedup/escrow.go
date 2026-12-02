@@ -140,6 +140,9 @@ func OpenRepoFromEscrow(d *db.DB, a storage.Adapter, storageID int64, passphrase
 	}
 	r := buildRepo(d, a, storageID, master, cfg.UUID)
 	r.viaEscrow = true
+	if err := ensureIndexPopulated(r); err != nil {
+		return nil, err
+	}
 	return r, nil
 }
 

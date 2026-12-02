@@ -234,7 +234,7 @@ func SealCopy(path string, key []byte) error {
 		}
 		return err
 	}
-	copyDB, err := Open(path)
+	copyDB, err := OpenWithoutDedup(path)
 	if err != nil {
 		return err
 	}

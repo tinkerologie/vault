@@ -53,7 +53,7 @@ func TestDedupRepairExplainsKeyMismatch(t *testing.T) {
 	prev := dedupDestID
 	dedupDestID = destID
 	t.Cleanup(func() { dedupDestID = prev })
-	_, cleanup, err := openDedupContext(dbPath, wrongKey)
+	_, cleanup, err := openDedupContext(dbPath, wrongKey, true)
 	if cleanup != nil {
 		cleanup()
 	}

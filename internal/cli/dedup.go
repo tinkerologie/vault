@@ -18,6 +18,7 @@ import (
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
+	"github.com/tinkerologie/vault/internal/unraid"
 )
 
 // defaultDedupDBPath mirrors the daemon's --db default so the CLI works
@@ -93,17 +94,50 @@ type dedupContext struct {
 	destID  int64
 }
 
+// resolveCLIDedupDBPath resolves the active dedup.db path using the same
+// boot-config and mounted-pool policy as the daemon, while keeping non-/boot
+// test/custom --db directories self-contained when no pool is mounted.
+func resolveCLIDedupDBPath(dbPath, keyPath string) string {
+	cfgPath := filepath.Join(filepath.Dir(dbPath), "vault.cfg")
+	if _, err := os.Stat(cfgPath); err != nil && keyPath != "" {
+		alt := filepath.Join(filepath.Dir(keyPath), "vault.cfg")
+		if _, altErr := os.Stat(alt); altErr == nil {
+			cfgPath = alt
+		}
+	}
+
+	if pool := unraid.PreferredPool(); pool != "" && checkCacheMount(pool) == cacheMounted {
+		defaultSnapPath := filepath.Join(pool, ".vault", "vault.db")
+		snapPath := snapshotPathFromCfg(cfgPath, defaultSnapPath)
+		if p, err := db.ResolveDedupDBPath(snapPath, hybridWorkingDir); err == nil {
+			return p
+		}
+	}
+
+	if db.IsBootPath(dbPath) {
+		if p, err := db.ResolveDedupDBPath("", hybridWorkingDir); err == nil {
+			return p
+		}
+	}
+	return filepath.Join(filepath.Dir(dbPath), "dedup.db")
+}
+
 // openDedupContext is the shared setup for both subcommands: it opens the
-// SQLite database, loads the destination row, asserts dedup is enabled,
-// reads the server key from disk, builds the storage adapter, and opens
-// the dedup repo. The returned cleanup closes both the storage adapter and
-// the database.
-func openDedupContext(dbPath, keyPath string) (*dedupContext, func(), error) {
+// SQLite database (with dedup.db resolved via daemon policy), loads the
+// destination row, asserts dedup is enabled, reads the server key from disk,
+// builds the storage adapter, and opens the dedup repo. The returned cleanup
+// closes both the storage adapter and the database.
+func openDedupContext(dbPath, keyPath string, autoRebuild bool) (*dedupContext, func(), error) {
 	if dedupDestID == 0 {
 		return nil, nil, fmt.Errorf("--dest is required")
 	}
 
-	database, err := db.Open(dbPath)
+	dedupPath := resolveCLIDedupDBPath(dbPath, keyPath)
+	if _, statErr := os.Stat(dbPath); statErr == nil && !db.IsBootPath(dedupPath) {
+		_ = os.MkdirAll(filepath.Dir(dedupPath), 0o750)
+	}
+
+	database, err := db.OpenWithOptions(dbPath, db.OpenOptions{DedupPath: dedupPath})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open db %s: %w", dbPath, err)
 	}
@@ -142,7 +176,12 @@ func openDedupContext(dbPath, keyPath string) (*dedupContext, func(), error) {
 		return nil, nil, fmt.Errorf("build storage adapter: %w", err)
 	}
 
-	repo, err := dedup.OpenRepo(database, adapter, dest.ID, serverKey)
+	var repo *dedup.Repo
+	if autoRebuild {
+		repo, err = dedup.OpenRepo(database, adapter, dest.ID, serverKey)
+	} else {
+		repo, err = dedup.OpenRepoWithoutAutoRebuild(database, adapter, dest.ID, serverKey)
+	}
 	if err != nil {
 		storage.CloseAdapter(adapter)
 		database.Close()
@@ -188,7 +227,7 @@ func runDedupRepair(_ *cobra.Command, _ []string) error {
 	}
 	defer lock.Release()
 
-	ctx, cleanup, err := openDedupContext(dedupRepairDBVal, dedupRepairKey)
+	ctx, cleanup, err := openDedupContext(dedupRepairDBVal, dedupRepairKey, false)
 	if err != nil {
 		return err
 	}
@@ -212,7 +251,7 @@ func runDedupGC(_ *cobra.Command, _ []string) error {
 	}
 	defer lock.Release()
 
-	ctx, cleanup, err := openDedupContext(dedupGCDBVal, dedupGCKey)
+	ctx, cleanup, err := openDedupContext(dedupGCDBVal, dedupGCKey, true)
 	if err != nil {
 		return err
 	}

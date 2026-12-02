@@ -176,7 +176,7 @@ func discoverUninstallCleanupState(cfg uninstallCleanupConfig) (uninstallCleanup
 			continue
 		}
 
-		database, openErr := db.Open(candidate)
+		database, openErr := db.OpenWithoutDedup(candidate)
 		if openErr != nil {
 			warnings = append(warnings, fmt.Sprintf("open %s: %v", candidate, openErr))
 			continue
@@ -431,8 +431,39 @@ func removeSnapshotArtifacts(path string, orphanSidecars bool) error {
 			return fmt.Errorf("remove %s: %w", filepath.Join(dir, candidate), err)
 		}
 	}
+	// Also remove Vault's pool-backed dedup.db and its sidecars if present in the
+	// snapshot directory, verifying magic bytes before removing dedup.db.
+	if name != "dedup.db" {
+		removeSiblingDedupArtifacts(root, dir, orphanSidecars)
+	}
 	pruneEmpty(dir)
 	return nil
+}
+
+func removeSiblingDedupArtifacts(root *os.Root, dir string, orphanSidecars bool) {
+	const dedupName = "dedup.db"
+	f, err := root.Open(dedupName)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if !orphanSidecars {
+			return
+		}
+	case err != nil:
+		return
+	default:
+		header := make([]byte, len(sqliteMagic))
+		_, readErr := io.ReadFull(f, header)
+		_ = f.Close()
+		if readErr != nil || string(header) != sqliteMagic {
+			log.Printf("cleanup-uninstall: keeping %s: not a SQLite database", filepath.Join(dir, dedupName))
+			return
+		}
+	}
+	for _, candidate := range []string{dedupName, dedupName + "-wal", dedupName + "-shm", dedupName + "-journal"} {
+		if err := root.Remove(candidate); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("cleanup-uninstall: remove %s: %v", filepath.Join(dir, candidate), err)
+		}
+	}
 }
 
 func removeAll(path string) error {

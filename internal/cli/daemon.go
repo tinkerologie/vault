@@ -195,7 +195,7 @@ var daemonCmd = &cobra.Command{
 					if err := os.MkdirAll(filepath.Dir(snapshotPath), 0o750); err != nil {
 						return fmt.Errorf("creating snapshot directory: %w", err)
 					}
-					tmpDB, err := db.Open(dbPath)
+					tmpDB, err := db.OpenWithoutDedup(dbPath)
 					if err != nil {
 						return fmt.Errorf("opening USB database for migration: %w", err)
 					}
@@ -276,7 +276,25 @@ var daemonCmd = &cobra.Command{
 			}
 		}
 
-		database, err := db.Open(actualDBPath)
+		var (
+			database  *db.DB
+			dedupPath string
+		)
+		if hybridMode {
+			// Keep initial pre-restoration handle cache-free; dedup.db is opened
+			// and any legacy rows are migrated only after restoreWithFallback
+			// selects and restores the authoritative vault.db.
+			database, err = db.OpenWithoutDedup(actualDBPath)
+		} else {
+			if mkErr := os.MkdirAll(hybridWorkingDir, 0o750); mkErr != nil {
+				return fmt.Errorf("creating dedup working directory: %w", mkErr)
+			}
+			dedupPath, err = db.ResolveDedupDBPath("", hybridWorkingDir)
+			if err != nil {
+				return fmt.Errorf("resolving dedup database path: %w", err)
+			}
+			database, err = db.OpenWithOptions(actualDBPath, db.OpenOptions{DedupPath: dedupPath})
+		}
 		if err != nil {
 			return err
 		}
@@ -303,8 +321,13 @@ var daemonCmd = &cobra.Command{
 			log.Printf("Database restoration: source=%s, path=%s (%s)",
 				restorationInfo.Source, restorationInfo.Path, restorationInfo.Reason)
 
+			dedupPath, err = db.ResolveDedupDBPath(snapshotPath, hybridWorkingDir)
+			if err != nil {
+				return fmt.Errorf("resolving dedup database path: %w", err)
+			}
+
 			_ = database.Close()
-			database, err = db.Open(actualDBPath)
+			database, err = db.OpenWithOptions(actualDBPath, db.OpenOptions{DedupPath: dedupPath})
 			if err != nil {
 				return fmt.Errorf("re-opening database after snapshot restore: %w", err)
 			}
@@ -318,6 +341,7 @@ var daemonCmd = &cobra.Command{
 			snapshotMgr = db.NewSnapshotManager(database, snapshotPath, defaultSnapPath)
 			snapshotMgr.SetSnapshotAuth(snapshotAuth)
 			snapshotMgr.SetUSBBackupPath(usbBackupPath)
+			snapshotMgr.SetWorkingDedupDir(hybridWorkingDir)
 			snapshotMgr.SetRestorationInfo(restorationInfo)
 
 			// Refresh the USB safety-net immediately after a successful
@@ -856,7 +880,7 @@ func restoreUSBPrimaryFromBackup(src, dst string) error {
 	if err := copyFile(src, tmp); err != nil {
 		return fmt.Errorf("copying USB backup to temp file: %w", err)
 	}
-	vdb, err := db.Open(tmp)
+	vdb, err := db.OpenWithoutDedup(tmp)
 	if err != nil {
 		return fmt.Errorf("opening USB backup copy for validation: %w", err)
 	}
