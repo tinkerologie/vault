@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -90,9 +91,16 @@ type SnapshotManager struct {
 	flushDebounce time.Duration
 	flushMu       sync.Mutex
 	flushStop     chan struct{}
+	flushStopOnce sync.Once
 	flushWorkers  sync.WaitGroup
 	closeOnce     sync.Once
 	closeErr      error
+
+	// destGen tracks destination/policy mutations under mu so shutdown
+	// deduplication invalidates if paths or USB policy change mid-drain.
+	destGen          uint64
+	shutdownMu       sync.Mutex
+	shutdownBaseline *shutdownBaseline
 
 	// writeMu serialises backupWorkingDBToPath: the debounced flush, the
 	// periodic ticker, and post-backup finalization can overlap, and two
@@ -172,6 +180,7 @@ func (sm *SnapshotManager) ConfigureUSBBackup(path string, enabled bool) {
 	defer sm.mu.Unlock()
 	sm.usbBackupPath = path
 	sm.usbBackupEnabled = enabled && path != ""
+	sm.destGen++
 }
 
 // USBBackupEnabled reports whether USB shadow persistence is currently active.
@@ -205,6 +214,7 @@ func (sm *SnapshotManager) SetUSBBackupPolicy(enabled bool) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	sm.usbBackupEnabled = enabled && sm.usbBackupPath != ""
+	sm.destGen++
 }
 
 // SetUSBBackupEnabled enables or disables the USB shadow copy at runtime.
@@ -217,6 +227,7 @@ func (sm *SnapshotManager) SetUSBBackupEnabled(enabled bool) FlushResult {
 		defer sm.usbMu.Unlock()
 		sm.mu.Lock()
 		sm.usbBackupEnabled = false
+		sm.destGen++
 		usbPath := sm.usbBackupPath
 		sm.mu.Unlock()
 		if err := retireUSBShadowArtifacts(usbPath); err != nil {
@@ -234,6 +245,7 @@ func (sm *SnapshotManager) SetUSBBackupEnabled(enabled bool) FlushResult {
 	usbPath := sm.usbBackupPath
 	if usbPath != "" {
 		sm.usbBackupEnabled = true
+		sm.destGen++
 	}
 	sm.mu.Unlock()
 	sm.usbMu.Unlock()
@@ -400,6 +412,7 @@ func (sm *SnapshotManager) SetSnapshotPath(newPath string) (*SnapshotMigration, 
 	sm.mu.Lock()
 	oldPath := sm.snapshotPath
 	sm.snapshotPath = validPath
+	sm.destGen++
 	sm.mu.Unlock()
 
 	// Save a fresh snapshot to the new location so it is never stale.
@@ -905,8 +918,9 @@ func (sm *SnapshotManager) FlushToUSBResult() FlushResult {
 // mutations (job/storage/settings CRUD) return immediately instead of waiting
 // on slow flash I/O — deleting several jobs in a row no longer serialises N
 // multi-second flushes on the request path, which made the daemon appear
-// unresponsive (issue #143). Durability is still guaranteed on shutdown by the
-// synchronous FlushToUSB in the pre-shutdown hook and Close.
+// unresponsive (issue #143). Durability is still guaranteed on shutdown by
+// FlushBeforeShutdown in the pre-shutdown hook (which cancels queued debounce
+// timers and joins in-flight flushes) and the conditional final flush in Close.
 func (sm *SnapshotManager) ScheduleFlush() {
 	sm.flushMu.Lock()
 	defer sm.flushMu.Unlock()
@@ -937,13 +951,210 @@ func (sm *SnapshotManager) ScheduleFlush() {
 	})
 }
 
-// Close cancels queued flushes, joins in-flight writes and persists the final DB.
-func (sm *SnapshotManager) Close() error {
-	sm.closeOnce.Do(func() {
+type shutdownBaseline struct {
+	db               *DB
+	reopenGen        uint64
+	destGen          uint64
+	observerDB       *sql.DB
+	observerConn     *sql.Conn
+	dataVersion      int64
+	snapshotPath     string
+	usbBackupPath    string
+	usbBackupEnabled bool
+}
+
+func (b *shutdownBaseline) close() {
+	if b == nil {
+		return
+	}
+	if b.observerConn != nil {
+		_ = b.observerConn.Close()
+		b.observerConn = nil
+	}
+	if b.observerDB != nil {
+		_ = b.observerDB.Close()
+		b.observerDB = nil
+	}
+}
+
+func openShutdownObserver(database *DB) (*sql.DB, *sql.Conn, int64, error) {
+	if database == nil {
+		return nil, nil, 0, errors.New("database is nil")
+	}
+	dbPath := database.Path()
+	if isMemoryDB(dbPath) || strings.HasPrefix(strings.ToLower(dbPath), "file:") {
+		return nil, nil, 0, errors.New("shutdown observer requires a file-backed database")
+	}
+	const observerQuery = "mode=ro" +
+		"&_pragma=query_only(ON)" +
+		"&_pragma=busy_timeout(30000)"
+	dsn, err := sqliteFileURI(dbPath, observerQuery)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	obsDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	obsDB.SetMaxOpenConns(1)
+	obsDB.SetMaxIdleConns(1)
+
+	ctx := context.Background()
+	conn, err := obsDB.Conn(ctx)
+	if err != nil {
+		_ = obsDB.Close()
+		return nil, nil, 0, err
+	}
+	var version int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA main.data_version").Scan(&version); err != nil {
+		_ = conn.Close()
+		_ = obsDB.Close()
+		return nil, nil, 0, err
+	}
+	return obsDB, conn, version, nil
+}
+
+func (sm *SnapshotManager) stopFlushWorkers() {
+	sm.flushStopOnce.Do(func() {
 		sm.flushMu.Lock()
 		close(sm.flushStop)
 		sm.flushMu.Unlock()
-		sm.flushWorkers.Wait()
+	})
+	sm.flushWorkers.Wait()
+}
+
+// FlushBeforeShutdown cancels queued debounced flushes, joins any in-flight
+// debounced flush, and synchronously writes the pre-drain snapshot and USB
+// shadow (when enabled). For file-backed databases, it samples
+// PRAGMA main.data_version on a separate read-only connection before flushing so
+// Close can skip a redundant second FlushToUSB when no database commits or
+// destination changes occur during worker drain.
+func (sm *SnapshotManager) FlushBeforeShutdown() error {
+	sm.stopFlushWorkers()
+
+	sm.shutdownMu.Lock()
+	defer sm.shutdownMu.Unlock()
+
+	if sm.shutdownBaseline != nil {
+		sm.shutdownBaseline.close()
+		sm.shutdownBaseline = nil
+	}
+
+	sm.mu.Lock()
+	database := sm.db
+	snapPath := sm.snapshotPath
+	usbPath := sm.usbBackupPath
+	usbEnabled := sm.usbBackupEnabled
+	destGen := sm.destGen
+	sm.mu.Unlock()
+
+	var (
+		obsDB     *sql.DB
+		obsConn   *sql.Conn
+		ver       int64
+		reopenGen uint64
+		obsReady  bool
+	)
+	if database != nil {
+		reopenGen = database.reopenGeneration()
+		if d, c, v, err := openShutdownObserver(database); err == nil {
+			obsDB, obsConn, ver, obsReady = d, c, v, true
+		}
+	}
+
+	res := sm.FlushToUSBResult()
+	flushErr := errors.Join(res.SnapshotErr, res.ShadowErr)
+	if flushErr != nil || !obsReady {
+		if obsConn != nil {
+			_ = obsConn.Close()
+		}
+		if obsDB != nil {
+			_ = obsDB.Close()
+		}
+		return flushErr
+	}
+
+	sm.mu.Lock()
+	stillValid := sm.db == database &&
+		database.reopenGeneration() == reopenGen &&
+		sm.destGen == destGen &&
+		sm.snapshotPath == snapPath &&
+		sm.usbBackupPath == usbPath &&
+		sm.usbBackupEnabled == usbEnabled
+	sm.mu.Unlock()
+
+	if !stillValid {
+		_ = obsConn.Close()
+		_ = obsDB.Close()
+		return nil
+	}
+
+	sm.shutdownBaseline = &shutdownBaseline{
+		db:               database,
+		reopenGen:        reopenGen,
+		destGen:          destGen,
+		observerDB:       obsDB,
+		observerConn:     obsConn,
+		dataVersion:      ver,
+		snapshotPath:     snapPath,
+		usbBackupPath:    usbPath,
+		usbBackupEnabled: usbEnabled,
+	}
+	return nil
+}
+
+func (sm *SnapshotManager) canSkipShutdownFlush(baseline *shutdownBaseline) bool {
+	if baseline == nil || baseline.observerConn == nil || baseline.db == nil {
+		return false
+	}
+
+	sm.mu.Lock()
+	matches := sm.db == baseline.db &&
+		baseline.db.reopenGeneration() == baseline.reopenGen &&
+		sm.destGen == baseline.destGen &&
+		sm.snapshotPath == baseline.snapshotPath &&
+		sm.usbBackupPath == baseline.usbBackupPath &&
+		sm.usbBackupEnabled == baseline.usbBackupEnabled
+	sm.mu.Unlock()
+	if !matches {
+		return false
+	}
+
+	var currentVersion int64
+	if err := baseline.observerConn.QueryRowContext(context.Background(), "PRAGMA main.data_version").Scan(&currentVersion); err != nil {
+		return false
+	}
+	if currentVersion != baseline.dataVersion {
+		return false
+	}
+
+	sm.mu.Lock()
+	stillMatches := sm.db == baseline.db &&
+		baseline.db.reopenGeneration() == baseline.reopenGen &&
+		sm.destGen == baseline.destGen &&
+		sm.snapshotPath == baseline.snapshotPath &&
+		sm.usbBackupPath == baseline.usbBackupPath &&
+		sm.usbBackupEnabled == baseline.usbBackupEnabled
+	sm.mu.Unlock()
+	return stillMatches
+}
+
+// Close cancels queued flushes, joins in-flight writes and conditionally
+// persists the final DB (skipping a redundant FlushToUSB when
+// FlushBeforeShutdown already captured an identical database state).
+func (sm *SnapshotManager) Close() error {
+	sm.closeOnce.Do(func() {
+		sm.stopFlushWorkers()
+
+		sm.shutdownMu.Lock()
+		baseline := sm.shutdownBaseline
+		sm.shutdownBaseline = nil
+		sm.shutdownMu.Unlock()
+		defer baseline.close()
+
+		if sm.canSkipShutdownFlush(baseline) {
+			return
+		}
 		sm.closeErr = sm.FlushToUSB()
 	})
 	return sm.closeErr

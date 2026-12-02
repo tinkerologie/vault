@@ -4,7 +4,9 @@ Icon="shield"
 Markdown="false"
 ---
 <?php
-require_once '/usr/local/emhttp/plugins/vault/include/api.php';
+if (!function_exists('vault_service_status')) {
+    require_once '/usr/local/emhttp/plugins/vault/include/api.php';
+}
 
 // Ensure $var is available (Unraid's emhttpd normally pre-populates it for .page files).
 if (!isset($var)) {
@@ -19,10 +21,18 @@ $bind_esc = htmlspecialchars($bind, ENT_QUOTES, 'UTF-8');
 $mdns    = trim((string) ($cfg['MDNS_ADVERTISE'] ?? 'yes'), " \t\n\r\0\x0B\"'") === 'no' ? 'no' : 'yes';
 $local_ips = vault_get_local_ips();
 
-// Check if daemon is actually running via health endpoint.
-$health  = vault_get('/health');
-$running = !empty($health) && ($health['status'] ?? '') === 'ok';
-$version = $health['version'] ?? '';
+// Check daemon state (running, starting, stopped) via shared helper.
+$service_status   = vault_service_status();
+$state            = $service_status['state'] ?? 'stopped';
+$running          = $state === 'running';
+$starting         = $state === 'starting';
+$version          = $service_status['version'] ?? '';
+$orb_class        = $running ? 'green-orb' : ($starting ? 'yellow-orb' : 'grey-orb');
+$status_label     = $running ? 'RUNNING' : ($starting ? 'STARTING…' : 'STOPPED');
+$btn_value        = $running ? 'Stop' : 'Start';
+$btn_action       = $running ? 'stop' : 'start';
+$btn_disabled     = $starting ? ' disabled' : '';
+$restart_disabled = !$running ? ' disabled' : '';
 
 $proxy_url = '/plugins/vault/include/app.php#/';
 $nav_link  = trim((string) ($cfg['NAV_LINK'] ?? ''), " \t\n\r\0\x0B\"'") === 'yes'; // cfg values are RAW-scanned and quoted
@@ -39,8 +49,14 @@ $nav_link  = trim((string) ($cfg['NAV_LINK'] ?? ''), " \t\n\r\0\x0B\"'") === 'ye
 .vault-status-text.running {
     color: var(--green-500, green);
 }
+.vault-status-text.starting {
+    color: var(--amber-500, #f59e0b);
+}
 .vault-status-text.stopped {
     color: var(--red-500, red);
+}
+.vault-status .yellow-orb {
+    color: var(--amber-500, #f59e0b);
 }
 .vault-webui-link {
     display: inline-flex;
@@ -108,11 +124,11 @@ $nav_link  = trim((string) ($cfg['NAV_LINK'] ?? ''), " \t\n\r\0\x0B\"'") === 'ye
 
 <div class="vault-status">
     <strong>Status:</strong>
-    <i id="vault-status-orb" class="fa fa-circle <?= $running ? 'green-orb' : 'grey-orb' ?>"></i>
-    <span id="vault-status-text" class="vault-status-text <?= $running ? 'running' : 'stopped' ?>">
-        <?= $running ? 'RUNNING' : 'STOPPED' ?>
+    <i id="vault-status-orb" class="fa fa-circle <?= $orb_class ?>"></i>
+    <span id="vault-status-text" class="vault-status-text <?= htmlspecialchars($state, ENT_QUOTES, 'UTF-8') ?>">
+        <?= $status_label ?>
     </span>
-    <span id="vault-version" style="margin-left: 6px; font-size: 0.85em; color: var(--gray-500, #888); display: <?= ($running && $version) ? 'inline' : 'none' ?>;"><?php if ($version): ?>v<?= htmlspecialchars($version) ?><?php endif; ?></span>
+    <span id="vault-version" style="margin-left: 6px; font-size: 0.85em; color: var(--gray-500, #888); display: <?= ($running && $version !== '') ? 'inline' : 'none' ?>;"><?php if ($running && $version !== ''): ?>v<?= htmlspecialchars($version, ENT_QUOTES, 'UTF-8') ?><?php endif; ?></span>
 
     <div id="vault-webui" style="display: <?= $running ? 'block' : 'none' ?>;">
         <a href="<?= htmlspecialchars($proxy_url, ENT_QUOTES, 'UTF-8') ?>" target="_blank"
@@ -123,13 +139,8 @@ $nav_link  = trim((string) ($cfg['NAV_LINK'] ?? ''), " \t\n\r\0\x0B\"'") === 'ye
     </div>
 
     <div style="margin-top: 10px;">
-        <?php if ($running): ?>
-            <input type="button" id="vault-btn-startstop" value="Stop" onclick="serviceControl('stop')">
-            <input type="button" id="vault-btn-restart" value="Restart" onclick="serviceControl('restart')">
-        <?php else: ?>
-            <input type="button" id="vault-btn-startstop" value="Start" onclick="serviceControl('start')">
-            <input type="button" id="vault-btn-restart" value="Restart" onclick="serviceControl('restart')" disabled>
-        <?php endif; ?>
+        <input type="button" id="vault-btn-startstop" value="<?= $btn_value ?>" onclick="serviceControl('<?= $btn_action ?>')"<?= $btn_disabled ?>>
+        <input type="button" id="vault-btn-restart" value="Restart" onclick="serviceControl('restart')"<?= $restart_disabled ?>>
     </div>
     <div id="vault-control-error" style="display: none; margin-top: 8px; color: var(--red-500, #c0392b); font-size: 0.9em;"></div>
 </div>
@@ -236,6 +247,220 @@ Adds a <strong>Backups</strong> entry to the Unraid top navigation bar that open
 <div id="vault-navlink-status" style="display: none; margin-top: 4px; font-size: 0.9em; color: var(--gray-500, #888);"></div>
 
 <script>
+var VAULT_CSRF_TOKEN = <?=json_encode($var['csrf_token'] ?? '')?>;
+var VAULT_POLL_INTERVAL_MS = 1200;
+var VAULT_STATUS_TIMEOUT_MS = 10000;
+var vaultPollTimer = null;
+var vaultActivePollXhr = null;
+var vaultActiveActionXhr = null;
+var vaultPollGen = 0;
+
+function stopVaultStatusPolling() {
+    vaultPollGen++;
+    if (vaultPollTimer !== null) {
+        clearTimeout(vaultPollTimer);
+        vaultPollTimer = null;
+    }
+    if (vaultActivePollXhr !== null) {
+        try { vaultActivePollXhr.abort(); } catch (e) { /* ignore */ }
+        vaultActivePollXhr = null;
+    }
+}
+
+function getVaultControlElements() {
+    return {
+        btn: document.getElementById('vault-btn-startstop'),
+        restartBtn: document.getElementById('vault-btn-restart'),
+        orb: document.getElementById('vault-status-orb'),
+        statusText: document.getElementById('vault-status-text'),
+        webui: document.getElementById('vault-webui'),
+        version: document.getElementById('vault-version'),
+        errorEl: document.getElementById('vault-control-error'),
+        applyStatus: document.getElementById('vault-apply-status')
+    };
+}
+
+function currentVaultServiceState() {
+    var statusText = document.getElementById('vault-status-text');
+    if (!statusText || !statusText.classList) return 'stopped';
+    if (statusText.classList.contains('running')) return 'running';
+    if (statusText.classList.contains('starting')) return 'starting';
+    return 'stopped';
+}
+
+function parseVaultServiceState(data) {
+    if (!data || typeof data !== 'object') return null;
+    if (data.state === 'running' || data.state === 'starting' || data.state === 'stopped') {
+        return data.state;
+    }
+    if (typeof data.running === 'boolean') {
+        return data.running ? 'running' : 'stopped';
+    }
+    return null;
+}
+
+function showVaultControlError(msg) {
+    var errorEl = document.getElementById('vault-control-error');
+    if (!errorEl) return;
+    errorEl.textContent = msg;
+    errorEl.style.display = 'block';
+}
+
+function clearVaultControlError() {
+    var errorEl = document.getElementById('vault-control-error');
+    if (!errorEl) return;
+    errorEl.textContent = '';
+    errorEl.style.display = 'none';
+}
+
+function applyVaultServiceState(state, versionText) {
+    var els = getVaultControlElements();
+    if (state === 'running') {
+        if (els.orb) els.orb.className = 'fa fa-circle green-orb';
+        if (els.statusText) {
+            els.statusText.textContent = 'RUNNING';
+            els.statusText.className = 'vault-status-text running';
+        }
+        if (els.webui) els.webui.style.display = 'block';
+        if (els.version) {
+            if (typeof versionText === 'string' && versionText !== '') {
+                els.version.textContent = 'v' + versionText;
+                els.version.style.display = 'inline';
+            } else if (els.version.textContent !== '') {
+                els.version.style.display = 'inline';
+            } else {
+                els.version.style.display = 'none';
+            }
+        }
+        if (els.btn) {
+            els.btn.value = 'Stop';
+            els.btn.onclick = function() { serviceControl('stop'); };
+            els.btn.disabled = false;
+        }
+        if (els.restartBtn) els.restartBtn.disabled = false;
+        return;
+    }
+
+    if (state === 'starting') {
+        if (els.orb) els.orb.className = 'fa fa-circle yellow-orb';
+        if (els.statusText) {
+            els.statusText.textContent = 'STARTING…';
+            els.statusText.className = 'vault-status-text starting';
+        }
+        if (els.webui) els.webui.style.display = 'none';
+        if (els.version) els.version.style.display = 'none';
+        if (els.btn) els.btn.disabled = true;
+        if (els.restartBtn) els.restartBtn.disabled = true;
+        return;
+    }
+
+    if (els.orb) els.orb.className = 'fa fa-circle grey-orb';
+    if (els.statusText) {
+        els.statusText.textContent = 'STOPPED';
+        els.statusText.className = 'vault-status-text stopped';
+    }
+    if (els.webui) els.webui.style.display = 'none';
+    if (els.version) els.version.style.display = 'none';
+    if (els.btn) {
+        els.btn.value = 'Start';
+        els.btn.onclick = function() { serviceControl('start'); };
+        els.btn.disabled = false;
+    }
+    if (els.restartBtn) els.restartBtn.disabled = true;
+}
+
+function startVaultStatusPoll(opts) {
+    opts = opts || {};
+    stopVaultStatusPolling();
+    var gen = vaultPollGen;
+    var graceLeft = typeof opts.graceStopped === 'number' ? opts.graceStopped : 0;
+
+    function scheduleNext() {
+        if (gen !== vaultPollGen) return;
+        vaultPollTimer = setTimeout(runPoll, VAULT_POLL_INTERVAL_MS);
+    }
+
+    function runPoll() {
+        if (gen !== vaultPollGen) return;
+        vaultPollTimer = null;
+
+        var poll = new XMLHttpRequest();
+        vaultActivePollXhr = poll;
+        poll.open('POST', '/plugins/vault/include/control.php', true);
+        poll.timeout = VAULT_STATUS_TIMEOUT_MS;
+        poll.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+        poll.ontimeout = function() {
+            if (gen !== vaultPollGen) return;
+            vaultActivePollXhr = null;
+            scheduleNext();
+        };
+        poll.onerror = function() {
+            if (gen !== vaultPollGen) return;
+            vaultActivePollXhr = null;
+            scheduleNext();
+        };
+        poll.onreadystatechange = function() {
+            if (poll.readyState !== 4) return;
+            if (gen !== vaultPollGen) return;
+            vaultActivePollXhr = null;
+
+            if (poll.status !== 200) {
+                scheduleNext();
+                return;
+            }
+            var d = null;
+            try {
+                d = JSON.parse(poll.responseText);
+            } catch (e) {
+                scheduleNext();
+                return;
+            }
+            var st = parseVaultServiceState(d);
+            if (!st) {
+                scheduleNext();
+                return;
+            }
+
+            var applyStatus = document.getElementById('vault-apply-status');
+            if (st === 'running') {
+                applyVaultServiceState('running', d.version);
+                if (applyStatus) applyStatus.style.display = 'none';
+                clearVaultControlError();
+                return;
+            }
+
+            if (st === 'starting') {
+                graceLeft = 0;
+                applyVaultServiceState('starting');
+                scheduleNext();
+                return;
+            }
+
+            if (graceLeft > 0) {
+                graceLeft--;
+                scheduleNext();
+                return;
+            }
+
+            applyVaultServiceState('stopped');
+            if (applyStatus) applyStatus.style.display = 'none';
+            if (opts.expectLive) {
+                var errorEl = document.getElementById('vault-control-error');
+                if (!opts.preserveExistingError || !errorEl || !errorEl.textContent) {
+                    showVaultControlError(opts.stoppedError || 'Vault daemon stopped during startup. Check the Vault log for details.');
+                }
+            }
+        };
+        poll.send('action=status&csrf_token=' + encodeURIComponent(VAULT_CSRF_TOKEN));
+    }
+
+    if (opts.immediate) {
+        runPoll();
+    } else {
+        scheduleNext();
+    }
+}
+
 function resetDefaults() {
     if (!confirm('Reset Vault configuration to defaults?')) return;
     var xhr = new XMLHttpRequest();
@@ -250,7 +475,7 @@ function resetDefaults() {
             }
         }
     };
-    xhr.send('action=reset-config&csrf_token=' + encodeURIComponent(<?=json_encode($var['csrf_token'] ?? '')?>));
+    xhr.send('action=reset-config&csrf_token=' + encodeURIComponent(VAULT_CSRF_TOKEN));
 }
 
 function toggleNavLink(cb) {
@@ -283,91 +508,38 @@ function toggleNavLink(cb) {
         }
         setTimeout(function() { location.reload(); }, 800);
     };
-    xhr.send('action=navlink&enabled=' + enabled + '&csrf_token=' + encodeURIComponent(<?=json_encode($var['csrf_token'] ?? '')?>));
+    xhr.send('action=navlink&enabled=' + enabled + '&csrf_token=' + encodeURIComponent(VAULT_CSRF_TOKEN));
 }
 
 function serviceControl(action) {
-    var btn = document.getElementById('vault-btn-startstop');
-    var restartBtn = document.getElementById('vault-btn-restart');
-    var orb = document.getElementById('vault-status-orb');
-    var statusText = document.getElementById('vault-status-text');
-    var webui = document.getElementById('vault-webui');
-    var version = document.getElementById('vault-version');
-    var errorEl = document.getElementById('vault-control-error');
+    stopVaultStatusPolling();
+    if (vaultActiveActionXhr !== null) {
+        try { vaultActiveActionXhr.abort(); } catch (e) { /* ignore */ }
+        vaultActiveActionXhr = null;
+    }
+    var actionGen = vaultPollGen;
+    var els = getVaultControlElements();
+    var prevState = currentVaultServiceState();
 
-    // Capture pre-action state so we can preserve it on failure rather than
-    // pretending the action succeeded (issue #71).
-    var wasRunning = statusText && statusText.classList.contains('running');
-
-    function showError(msg) {
-        if (!errorEl) return;
-        errorEl.textContent = msg;
-        errorEl.style.display = 'block';
-    }
-    function clearError() {
-        if (!errorEl) return;
-        errorEl.textContent = '';
-        errorEl.style.display = 'none';
-    }
-    function applyRunningState(running) {
-        if (running) {
-            orb.className = 'fa fa-circle green-orb';
-            statusText.textContent = 'RUNNING';
-            statusText.className = 'vault-status-text running';
-            webui.style.display = 'block';
-            if (version) version.style.display = 'inline';
-            btn.value = 'Stop';
-            btn.onclick = function() { serviceControl('stop'); };
-            if (restartBtn) restartBtn.disabled = false;
-        } else {
-            orb.className = 'fa fa-circle grey-orb';
-            statusText.textContent = 'STOPPED';
-            statusText.className = 'vault-status-text stopped';
-            webui.style.display = 'none';
-            if (version) version.style.display = 'none';
-            btn.value = 'Start';
-            btn.onclick = function() { serviceControl('start'); };
-            if (restartBtn) restartBtn.disabled = true;
-        }
-    }
-    function pollStatus() {
-        // Re-query the daemon a moment later to confirm the action's real
-        // outcome – the immediate response can race the daemon shutdown/start.
-        var poll = new XMLHttpRequest();
-        poll.open('POST', '/plugins/vault/include/control.php', true);
-        poll.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
-        poll.onreadystatechange = function() {
-            if (poll.readyState !== 4) return;
-            if (poll.status === 200) {
-                try {
-                    var d = JSON.parse(poll.responseText);
-                    if (typeof d.running === 'boolean') applyRunningState(d.running);
-                } catch(e) { /* keep current state */ }
-            }
-            btn.disabled = false;
-            if (restartBtn) restartBtn.disabled = !(statusText && statusText.classList.contains('running'));
-        };
-        poll.send('action=status&csrf_token=' + encodeURIComponent(<?=json_encode($var['csrf_token'] ?? '')?>));
-    }
-
-    clearError();
-    btn.disabled = true;
-    if (restartBtn) restartBtn.disabled = true;
+    clearVaultControlError();
+    if (els.btn) els.btn.disabled = true;
+    if (els.restartBtn) els.restartBtn.disabled = true;
 
     var xhr = new XMLHttpRequest();
+    vaultActiveActionXhr = xhr;
     xhr.open('POST', '/plugins/vault/include/control.php', true);
     xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
     xhr.onreadystatechange = function() {
         if (xhr.readyState !== 4) return;
+        if (actionGen !== vaultPollGen) return;
+        vaultActiveActionXhr = null;
 
         // Conservative on failure: keep the pre-action state and surface an
         // error rather than mis-reporting STOPPED when the daemon is still
         // running (issue #71).
         if (xhr.status !== 200) {
-            applyRunningState(wasRunning);
-            showError('Vault service control failed (HTTP ' + xhr.status + '). The daemon state is unchanged.');
-            btn.disabled = false;
-            if (restartBtn) restartBtn.disabled = !wasRunning;
+            applyVaultServiceState(prevState);
+            showVaultControlError('Vault service control failed (HTTP ' + xhr.status + '). The daemon state is unchanged.');
             return;
         }
 
@@ -375,26 +547,39 @@ function serviceControl(action) {
         try {
             data = JSON.parse(xhr.responseText);
         } catch(e) {
-            applyRunningState(wasRunning);
-            showError('Unexpected response from Vault service control.');
-            btn.disabled = false;
-            if (restartBtn) restartBtn.disabled = !wasRunning;
+            applyVaultServiceState(prevState);
+            showVaultControlError('Unexpected response from Vault service control.');
             return;
         }
 
-        if (data && data.success === false) {
-            showError(data.error || 'Vault service control reported a failure.');
+        var hasActionError = !!(data && data.success === false);
+        if (hasActionError) {
+            showVaultControlError(data.error || 'Vault service control reported a failure.');
         }
 
-        if (data && typeof data.running === 'boolean') {
-            applyRunningState(data.running);
+        var nextState = parseVaultServiceState(data) || prevState;
+        applyVaultServiceState(nextState, data ? data.version : undefined);
+
+        if (action === 'start' || action === 'restart') {
+            if (hasActionError && nextState === 'stopped') {
+                return;
+            }
+            startVaultStatusPoll({
+                immediate: false,
+                expectLive: true,
+                preserveExistingError: hasActionError,
+                stoppedError: 'Vault daemon stopped during startup. Check the Vault log for details.'
+            });
+            return;
         }
 
-        // Confirm with a follow-up status query (~1.2s) – this is the
-        // ground-truth check used by the page-load path (/api/v1/health).
-        setTimeout(pollStatus, 1200);
+        // Confirm stop with a follow-up status check (~1.2s).
+        startVaultStatusPoll({
+            immediate: false,
+            expectLive: false
+        });
     };
-    xhr.send('action=' + action + '&csrf_token=' + encodeURIComponent(<?=json_encode($var['csrf_token'] ?? '')?>));
+    xhr.send('action=' + action + '&csrf_token=' + encodeURIComponent(VAULT_CSRF_TOKEN));
 }
 
 // After applying a config change (port / bind address), apply.sh restarts the
@@ -404,67 +589,13 @@ function serviceControl(action) {
 // if it failed to come back up, e.g. the chosen port is already in use
 // (issue #124).
 function pollAfterApply(attempts) {
-    // ~12 polls × 3s ≈ 36s. A restart that takes the hybrid DB-restore path can
-    // need ~15-20s to bind and serve health; a shorter window would report a
-    // false STOPPED until the user refreshes (issues #124, #139).
     if (attempts === undefined) attempts = 12;
-
-    var orb = document.getElementById('vault-status-orb');
-    var statusText = document.getElementById('vault-status-text');
-    var webui = document.getElementById('vault-webui');
-    var version = document.getElementById('vault-version');
-    var errorEl = document.getElementById('vault-control-error');
-    var startStop = document.getElementById('vault-btn-startstop');
-    var restartBtn = document.getElementById('vault-btn-restart');
-    var applyStatus = document.getElementById('vault-apply-status');
-
-    function render(running) {
-        // The apply finished – the orb/error now carry the outcome, so the
-        // transient "Restarting…" note is no longer needed.
-        if (applyStatus) applyStatus.style.display = 'none';
-        if (orb) orb.className = 'fa fa-circle ' + (running ? 'green-orb' : 'grey-orb');
-        if (statusText) {
-            statusText.textContent = running ? 'RUNNING' : 'STOPPED';
-            statusText.className = 'vault-status-text ' + (running ? 'running' : 'stopped');
-        }
-        if (webui) webui.style.display = running ? 'block' : 'none';
-        if (version && !running) version.style.display = 'none';
-        if (startStop) {
-            startStop.value = running ? 'Stop' : 'Start';
-            startStop.onclick = (function(r) { return function() { serviceControl(r ? 'stop' : 'start'); }; })(running);
-        }
-        if (restartBtn) restartBtn.disabled = !running;
-        if (errorEl) {
-            if (running) {
-                errorEl.textContent = '';
-                errorEl.style.display = 'none';
-            } else {
-                errorEl.textContent = 'Vault daemon is not running after applying the configuration. The chosen port may be invalid or already in use – check the Vault log, then revert the port or pick another.';
-                errorEl.style.display = 'block';
-            }
-        }
-    }
-
-    var poll = new XMLHttpRequest();
-    poll.open('POST', '/plugins/vault/include/control.php', true);
-    poll.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
-    poll.onreadystatechange = function() {
-        if (poll.readyState !== 4) return;
-        var running = false;
-        if (poll.status === 200) {
-            try { running = !!JSON.parse(poll.responseText).running; } catch(e) { /* treat as down */ }
-        }
-        // The restart (graceful stop + start) can take a few seconds; only
-        // conclude the daemon is down after exhausting the retry budget.
-        if (running) {
-            render(true);
-        } else if (attempts > 1) {
-            setTimeout(function() { pollAfterApply(attempts - 1); }, 3000);
-        } else {
-            render(false);
-        }
-    };
-    poll.send('action=status&csrf_token=' + encodeURIComponent(<?=json_encode($var['csrf_token'] ?? '')?>));
+    startVaultStatusPoll({
+        immediate: true,
+        expectLive: true,
+        graceStopped: attempts,
+        stoppedError: 'Vault daemon is not running after applying the configuration. The chosen port may be invalid or already in use – check the Vault log, then revert the port or pick another.'
+    });
 }
 
 (function() {
@@ -476,42 +607,53 @@ function pollAfterApply(attempts) {
         // the reloaded page can surface the result inline (handled below),
         // co-located with the form instead of as raw script output above the
         // footer. apply.sh only restarts the daemon when it was already
-        // running, so record that to decide whether to poll for a restart.
-        var statusText = document.getElementById('vault-status-text');
-        var wasRunning = !!(statusText && statusText.classList.contains('running'));
+        // running/starting, so record that to decide whether to poll for a restart.
+        var state = currentVaultServiceState();
+        var wasLive = state === 'running' || state === 'starting';
         try {
-            sessionStorage.setItem('vaultApply', JSON.stringify({ t: Date.now(), wasRunning: wasRunning }));
+            sessionStorage.setItem('vaultApply', JSON.stringify({ t: Date.now(), wasRunning: wasLive }));
         } catch (e) { /* sessionStorage unavailable – skip inline feedback */ }
     });
 })();
 
+window.addEventListener('beforeunload', stopVaultStatusPolling);
+window.addEventListener('pagehide', stopVaultStatusPolling);
+
 // On the reload that follows an Apply, surface the outcome inline next to the
-// form rather than as Unraid's raw progress output near the footer.
+// form rather than as Unraid's raw progress output near the footer. Also
+// automatically begin polling whenever the page renders in STARTING… (#735).
 (function() {
-    var raw;
-    try { raw = sessionStorage.getItem('vaultApply'); } catch (e) { return; }
-    if (!raw) return;
-    try { sessionStorage.removeItem('vaultApply'); } catch (e) { /* ignore */ }
+    var handledApply = false;
+    var raw = null;
+    try { raw = sessionStorage.getItem('vaultApply'); } catch (e) { raw = null; }
+    if (raw) {
+        try { sessionStorage.removeItem('vaultApply'); } catch (e) { /* ignore */ }
+        try {
+            var info = JSON.parse(raw);
+            if (info && (Date.now() - info.t) <= 30000) {
+                var applyStatus = document.getElementById('vault-apply-status');
+                if (info.wasRunning) {
+                    handledApply = true;
+                    if (applyStatus) {
+                        applyStatus.textContent = '↻ Applying configuration – restarting daemon…';
+                        applyStatus.style.display = 'block';
+                    }
+                    pollAfterApply(12);
+                } else if (applyStatus) {
+                    applyStatus.textContent = 'Configuration saved.';
+                    applyStatus.style.display = 'block';
+                    setTimeout(function() { applyStatus.style.display = 'none'; }, 4000);
+                }
+            }
+        } catch (e) { /* ignore malformed sessionStorage */ }
+    }
 
-    var info;
-    try { info = JSON.parse(raw); } catch (e) { return; }
-    if (!info || (Date.now() - info.t) > 30000) return; // stale – ignore
-
-    var applyStatus = document.getElementById('vault-apply-status');
-    if (info.wasRunning) {
-        if (applyStatus) {
-            applyStatus.textContent = '↻ Applying configuration – restarting daemon…';
-            applyStatus.style.display = 'block';
-        }
-        // apply.sh restarted the daemon; confirm it came back up. This clears
-        // the note on success or shows a clear error if it failed (issue #124).
-        pollAfterApply(12);
-    } else if (applyStatus) {
-        // Daemon was stopped, so apply.sh only saved the config – nothing to
-        // poll for.
-        applyStatus.textContent = 'Configuration saved.';
-        applyStatus.style.display = 'block';
-        setTimeout(function() { applyStatus.style.display = 'none'; }, 4000);
+    if (!handledApply && currentVaultServiceState() === 'starting') {
+        startVaultStatusPoll({
+            immediate: false,
+            expectLive: true,
+            stoppedError: 'Vault daemon stopped during startup. Check the Vault log for details.'
+        });
     }
 })();
 </script>
