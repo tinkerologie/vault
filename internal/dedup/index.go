@@ -2,6 +2,7 @@ package dedup
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -78,6 +79,45 @@ func (idx *Index) Has(chunkID ID) bool {
 // Used by Repo.Get to compose a single adapter.ReadRange call.
 func (idx *Index) Locate(chunkID ID) (packPath string, offset int64, length int64, err error) {
 	return idx.db.LocateDedupChunk(idx.storageID, chunkID[:])
+}
+
+// ChunkLocation holds the storage pack path and byte range for a dedup chunk.
+type ChunkLocation struct {
+	ID       ID
+	PackPath string
+	Offset   int64
+	Length   int64
+}
+
+// LocateBatch resolves pack locations for all given chunk IDs in batched
+// queries. Chunks absent from the index are omitted from the returned map.
+func (idx *Index) LocateBatch(ctx context.Context, ids []ID) (map[ID]ChunkLocation, error) {
+	out := make(map[ID]ChunkLocation, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rawIDs := make([][]byte, len(ids))
+	for i := range ids {
+		rawIDs[i] = ids[i][:]
+	}
+	rows, err := idx.db.LocateDedupChunksContext(ctx, idx.storageID, rawIDs)
+	if err != nil {
+		return nil, fmt.Errorf("dedup: batch locate chunks: %w", err)
+	}
+	for _, row := range rows {
+		if len(row.ChunkID) != len(ID{}) {
+			continue
+		}
+		var id ID
+		copy(id[:], row.ChunkID)
+		out[id] = ChunkLocation{
+			ID:       id,
+			PackPath: row.PackPath,
+			Offset:   row.Offset,
+			Length:   row.Length,
+		}
+	}
+	return out, nil
 }
 
 // Register inserts the pack and its chunks into the SQLite tables.

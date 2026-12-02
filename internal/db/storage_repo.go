@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -538,6 +539,68 @@ func (d *DB) LocateDedupChunkContext(ctx context.Context, storageID int64, chunk
          WHERE c.storage_id=? AND c.chunk_id=?`,
 		storageID, chunkID).Scan(&packPath, &offset, &length)
 	return
+}
+
+// DedupChunkLocation identifies the pack path and byte slice for a located dedup chunk.
+type DedupChunkLocation struct {
+	ChunkID  []byte
+	PackPath string
+	Offset   int64
+	Length   int64
+}
+
+// LocateDedupChunksContext resolves pack locations for a batch of chunk IDs
+// in bounded SQLite IN-clause batches so verification does not issue N serial
+// point queries on the single-connection DB pool. Missing chunks are omitted
+// from the returned slice.
+func (d *DB) LocateDedupChunksContext(ctx context.Context, storageID int64, chunkIDs [][]byte) ([]DedupChunkLocation, error) {
+	if len(chunkIDs) == 0 {
+		return nil, nil
+	}
+	const batchSize = 500
+	out := make([]DedupChunkLocation, 0, len(chunkIDs))
+	for start := 0; start < len(chunkIDs); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := start + batchSize
+		if end > len(chunkIDs) {
+			end = len(chunkIDs)
+		}
+		batch := chunkIDs[start:end]
+		placeholders := "?" + strings.Repeat(",?", len(batch)-1)
+		args := make([]any, 0, 1+len(batch))
+		args = append(args, storageID)
+		for _, cid := range batch {
+			args = append(args, cid)
+		}
+		query := `
+        SELECT c.chunk_id, p.path, c.offset, c.length
+          FROM dedup_chunks c JOIN dedup_packs p ON c.pack_id = p.id
+         WHERE c.storage_id=? AND c.chunk_id IN (` + placeholders + `)` // #nosec G202 -- only placeholders are concatenated
+		if err := d.locateDedupChunkBatch(ctx, query, args, &out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (d *DB) locateDedupChunkBatch(ctx context.Context, query string, args []any, out *[]DedupChunkLocation) error {
+	rows, err := d.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var loc DedupChunkLocation
+		var rawID []byte
+		if err := rows.Scan(&rawID, &loc.PackPath, &loc.Offset, &loc.Length); err != nil {
+			return err
+		}
+		loc.ChunkID = append([]byte(nil), rawID...)
+		*out = append(*out, loc)
+	}
+	return rows.Err()
 }
 
 // DedupAggregates is the source-of-truth stats snapshot for one destination,

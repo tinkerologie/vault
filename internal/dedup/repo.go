@@ -2,6 +2,7 @@ package dedup
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -114,15 +115,18 @@ type Repo struct {
 	packer *Packer
 
 	// mu serialises Put / Flush so the packer (which is not safe for
-	// concurrent Add) sees a single writer. It also guards `pending`.
+	// concurrent Add) sees a single writer. It also guards `pending` and
+	// `sessionWritten*`.
 	mu sync.Mutex
 	// pending tracks chunk IDs that have been Add()'d to the packer but not
 	// yet flushed to the index. Without this set, two Puts with identical
 	// plaintext that happen before the first Flush would both queue into
 	// the pack — inflating TotalChunks and wasting space. Cleared in the
 	// onFlush callback after the index records the pack.
-	pending      map[ID]struct{}
-	lastFlushErr error
+	pending              map[ID]struct{}
+	sessionWrittenSet    map[ID]struct{}
+	sessionWrittenChunks []ID
+	lastFlushErr         error
 
 	// statsMu guards the LogicalBytes session counter — written in Put(), read by SessionLogicalBytes().
 	statsMu sync.RWMutex
@@ -238,14 +242,15 @@ func readRepoConfig(a storage.Adapter) (repoConfig, []byte, error) {
 func buildRepo(d *db.DB, a storage.Adapter, storageID int64, master []byte, uuid string) *Repo {
 	masterCopy := append([]byte(nil), master...)
 	r := &Repo{
-		db:           d,
-		adapter:      a,
-		storageID:    storageID,
-		uuid:         uuid,
-		master:       masterCopy,
-		chunkHashKey: DeriveChunkHashKey(masterCopy),
-		splitterKey:  DeriveSplitterSecret(masterCopy),
-		pending:      make(map[ID]struct{}),
+		db:                d,
+		adapter:           a,
+		storageID:         storageID,
+		uuid:              uuid,
+		master:            masterCopy,
+		chunkHashKey:      DeriveChunkHashKey(masterCopy),
+		splitterKey:       DeriveSplitterSecret(masterCopy),
+		pending:           make(map[ID]struct{}),
+		sessionWrittenSet: make(map[ID]struct{}),
 	}
 	r.idx = NewIndex(d, a, storageID)
 	r.packer = NewPacker(a, masterCopy, packsRoot, func(info PackInfo) {
@@ -276,6 +281,10 @@ func buildRepo(d *db.DB, a storage.Adapter, storageID int64, master []byte, uuid
 		}
 		for _, e := range info.Entries {
 			delete(r.pending, e.ID)
+			if _, seen := r.sessionWrittenSet[e.ID]; !seen {
+				r.sessionWrittenSet[e.ID] = struct{}{}
+				r.sessionWrittenChunks = append(r.sessionWrittenChunks, e.ID)
+			}
 		}
 		r.statsMu.Lock()
 		r.stats.TotalPacks++
@@ -436,6 +445,25 @@ func (r *Repo) ReadAndVerify(id ID) ([]byte, error) {
 // Stat packs without decrypting chunk bodies.
 func (r *Repo) LocateForVerify(id ID) (packPath string, offset, length int64, err error) {
 	return r.idx.Locate(id)
+}
+
+// LocateBatchForVerify resolves pack locations for a set of chunk IDs in
+// batched SQLite queries so verify paths avoid per-chunk DB round-trips.
+func (r *Repo) LocateBatchForVerify(ctx context.Context, ids []ID) (map[ID]ChunkLocation, error) {
+	return r.idx.LocateBatch(ctx, ids)
+}
+
+// SessionWrittenChunks returns a copy of the chunk IDs durably flushed to
+// storage during this Repo instance's lifetime.
+func (r *Repo) SessionWrittenChunks() []ID {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sessionWrittenChunks) == 0 {
+		return nil
+	}
+	out := make([]ID, len(r.sessionWrittenChunks))
+	copy(out, r.sessionWrittenChunks)
+	return out
 }
 
 // Flush forces any pending pack to upload, then surfaces any deferred
