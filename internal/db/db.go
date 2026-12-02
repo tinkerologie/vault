@@ -30,6 +30,7 @@ type dbHandles struct {
 type DB struct {
 	handles            atomic.Pointer[dbHandles]
 	dedupHandles       atomic.Pointer[dbHandles]
+	reopenGen          atomic.Uint64
 	lifecycleMu        sync.Mutex
 	dedupMu            sync.RWMutex
 	path               string
@@ -95,6 +96,7 @@ func (d *DB) Close() error {
 	d.lifecycleMu.Lock()
 	defer d.lifecycleMu.Unlock()
 
+	d.reopenGen.Add(1)
 	d.dedupMu.Lock()
 	dedupErr := closeHandles(d.dedupHandles.Swap(nil))
 	d.dedupMu.Unlock()
@@ -121,6 +123,13 @@ func closeHandles(h *dbHandles) error {
 // Path returns the filesystem path of the database.
 func (d *DB) Path() string {
 	return d.path
+}
+
+func (d *DB) reopenGeneration() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.reopenGen.Load()
 }
 
 func isMemoryDB(path string) bool {
@@ -315,6 +324,7 @@ func (d *DB) Reopen() error {
 		return fmt.Errorf("reopening database: %w", err)
 	}
 	old := d.handles.Swap(nd.handles.Load())
+	d.reopenGen.Add(1)
 	if old != nil {
 		_ = closeHandles(old)
 	}
