@@ -49,9 +49,9 @@ func TestReclaimDedupAfterJobDeleteLastJobRemovesRepo(t *testing.T) {
 	}
 	// Seed a dedup index row; no jobs reference the destination, so the
 	// just-deleted job was the last one.
-	if _, err := database.Exec(
-		`INSERT INTO dedup_packs (id, storage_id, path, size_bytes, chunk_count) VALUES (?,?,?,?,?)`,
-		"p1", destID, "_vault/packs/p1", 10, 1); err != nil {
+	if err := database.UpsertDedupPack(db.DedupPack{
+		ID: "p1", StorageID: destID, Path: "_vault/packs/p1", SizeBytes: 10, ChunkCount: 1,
+	}); err != nil {
 		t.Fatalf("seed pack: %v", err)
 	}
 
@@ -76,11 +76,11 @@ func TestReclaimDedupAfterJobDeleteLastJobRemovesRepo(t *testing.T) {
 		t.Errorf("Delete(%q) was called on the shared root — DB backups would be destroyed (#183)", dedup.RepoRoot)
 	}
 
-	var n int
-	if err := database.QueryRow("SELECT COUNT(*) FROM dedup_packs WHERE storage_id = ?", destID).Scan(&n); err != nil {
-		t.Fatalf("count packs: %v", err)
+	packs, err := database.ListDedupPacks(destID)
+	if err != nil {
+		t.Fatalf("list packs: %v", err)
 	}
-	if n != 0 {
-		t.Errorf("dedup_packs rows after last-job delete = %d, want 0", n)
+	if len(packs) != 0 {
+		t.Errorf("dedup_packs rows after last-job delete = %d, want 0", len(packs))
 	}
 }

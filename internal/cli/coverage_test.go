@@ -134,7 +134,7 @@ func TestOpenDedupContext_MissingDestID(t *testing.T) {
 	t.Cleanup(func() { dedupDestID = prev })
 	dedupDestID = 0
 
-	_, _, err := openDedupContext("/some/path/vault.db", "/some/path/vault.key")
+	_, _, err := openDedupContext("/some/path/vault.db", "/some/path/vault.key", true)
 	if err == nil {
 		t.Fatal("expected error for missing --dest, got nil")
 	}
@@ -157,7 +157,7 @@ func TestOpenDedupContext_BadDBPath(t *testing.T) {
 	// GetStorageDestination instead of exercising the open-db branch
 	// (and would leak ?_journal_mode=WAL&… in the test directory).
 	badPath := filepath.Join(t.TempDir(), "missing-parent", "vault.db")
-	_, _, err := openDedupContext(badPath, "")
+	_, _, err := openDedupContext(badPath, "", true)
 	if err == nil {
 		t.Fatal("expected open-db error, got nil")
 	}
@@ -190,7 +190,7 @@ func TestOpenDedupContext_DestNotDedupEnabled(t *testing.T) {
 	_ = database.Close()
 	dedupDestID = destID
 
-	_, _, err = openDedupContext(dbPath, filepath.Join(dir, "missing.key"))
+	_, _, err = openDedupContext(dbPath, filepath.Join(dir, "missing.key"), true)
 	if err == nil {
 		t.Fatal("expected not-dedup-enabled error, got nil")
 	}
@@ -242,7 +242,7 @@ func TestOpenDedupContext_HappyPath(t *testing.T) {
 	_ = database.Close()
 
 	dedupDestID = destID
-	ctx, cleanup, err := openDedupContext(dbPath, keyPath)
+	ctx, cleanup, err := openDedupContext(dbPath, keyPath, true)
 	if err != nil {
 		t.Fatalf("openDedupContext err = %v", err)
 	}

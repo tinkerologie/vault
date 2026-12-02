@@ -50,7 +50,16 @@ func runMountCmd(cmd *cobra.Command, args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	database, err := db.Open(mountDBVal)
+	scratchDir, err := os.MkdirTemp("", "vault-mount-cache-*")
+	if err != nil {
+		return fmt.Errorf("create mount cache directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(scratchDir) }()
+
+	database, err := db.OpenWithOptions(mountDBVal, db.OpenOptions{
+		DedupPath:          filepath.Join(scratchDir, "dedup.db"),
+		SkipDedupMigration: true,
+	})
 	if err != nil {
 		return fmt.Errorf("open db %s: %w", mountDBVal, err)
 	}

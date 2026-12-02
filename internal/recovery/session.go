@@ -121,14 +121,11 @@ func (s *Session) dedupRepo() (*dedup.Repo, error) {
 	}
 	// The server key first; without it (or with another server's key) the
 	// backup passphrase opens the repository through its escrow (#451).
+	// OpenRepo / OpenRepoFromEscrow automatically rebuilds the empty scratch
+	// dedup.db from _vault/index/ on storage.
 	repo, err := runner.OpenDedupRepoWithFallback(s.db, s.adapter, s.destID, s.serverKey, s.passphrase)
 	if err != nil {
 		return nil, fmt.Errorf("open dedup repository: pass --key with the vault.key from the server that made these backups, or the backup passphrase that was set when they ran: %w", err)
-	}
-	// A repository that has never stored a pack has no index folder yet;
-	// that is an empty index, not an error.
-	if err := dedup.NewIndex(s.db, s.adapter, s.destID).RebuildFromStorage(); err != nil && !storage.IsNotExist(err) {
-		return nil, fmt.Errorf("rebuild dedup index from storage: %w", err)
 	}
 	s.repo = repo
 	return repo, nil

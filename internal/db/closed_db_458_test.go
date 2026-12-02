@@ -266,7 +266,7 @@ func TestSetDedupPackDeleteState_458(t *testing.T) {
 		t.Fatal(err)
 	}
 	var state int
-	if err := d.QueryRow("SELECT pending_delete FROM dedup_packs WHERE storage_id = ? AND id = ?", destID, "p1").Scan(&state); err != nil {
+	if err := d.QueryRowDedup("SELECT pending_delete FROM dedup_packs WHERE storage_id = ? AND id = ?", destID, "p1").Scan(&state); err != nil {
 		t.Fatal(err)
 	}
 	if state != PackTombstoned {

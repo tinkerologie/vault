@@ -11,19 +11,20 @@ import (
 func TestRepoMidTransactionErrors_458(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name string
-		drop string
-		call func(d *DB) error
+		name  string
+		drop  string
+		dedup bool
+		call  func(d *DB) error
 	}{
 		{name: "DeleteStorageDestination/replication", drop: "replication_sources", call: func(d *DB) error { return d.DeleteStorageDestination(1) }},
-		{name: "DeleteDedupState/chunks", drop: "dedup_chunks", call: func(d *DB) error { return d.DeleteDedupState(1) }},
-		{name: "DeleteDedupState/packs", drop: "dedup_packs", call: func(d *DB) error { return d.DeleteDedupState(1) }},
+		{name: "DeleteDedupState/chunks", drop: "dedup_chunks", dedup: true, call: func(d *DB) error { return d.DeleteDedupState(1) }},
+		{name: "DeleteDedupState/packs", drop: "dedup_packs", dedup: true, call: func(d *DB) error { return d.DeleteDedupState(1) }},
 		{name: "DeleteDedupState/gc", drop: "dedup_gc_runs", call: func(d *DB) error { return d.DeleteDedupState(1) }},
-		{name: "DropDedupState/packs", drop: "dedup_packs", call: func(d *DB) error { return d.DropDedupState(1) }},
+		{name: "DropDedupState/packs", drop: "dedup_packs", dedup: true, call: func(d *DB) error { return d.DropDedupState(1) }},
 		{name: "DropDedupState/gc", drop: "dedup_gc_runs", call: func(d *DB) error { return d.DropDedupState(1) }},
-		{name: "DedupAggregates/chunks", drop: "dedup_chunks", call: func(d *DB) error { _, err := d.DedupAggregates(1); return err }},
+		{name: "DedupAggregates/chunks", drop: "dedup_chunks", dedup: true, call: func(d *DB) error { _, err := d.DedupAggregates(1); return err }},
 		{name: "DedupAggregates/logical", drop: "restore_points", call: func(d *DB) error { _, err := d.DedupAggregates(1); return err }},
-		{name: "RepointDedupChunks/prepare", drop: "dedup_chunks", call: func(d *DB) error {
+		{name: "RepointDedupChunks/prepare", drop: "dedup_chunks", dedup: true, call: func(d *DB) error {
 			return d.RepointDedupChunks(1, []DedupChunk{{ChunkID: []byte{1}}})
 		}},
 		{name: "CreateActivityLog/insert", drop: "activity_log", call: func(d *DB) error {
@@ -38,7 +39,13 @@ func TestRepoMidTransactionErrors_458(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := setupTestDB(t)
-			if _, err := d.Exec("DROP TABLE " + tc.drop); err != nil {
+			var err error
+			if tc.dedup {
+				_, err = d.ExecDedup("DROP TABLE " + tc.drop)
+			} else {
+				_, err = d.Exec("DROP TABLE " + tc.drop)
+			}
+			if err != nil {
 				t.Fatalf("drop %s: %v", tc.drop, err)
 			}
 			if err := tc.call(d); err == nil {

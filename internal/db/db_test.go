@@ -54,16 +54,22 @@ func TestDedupSchemaMigration(t *testing.T) {
 	}
 	defer database.Close()
 
-	// 1. dedup_packs and dedup_chunks tables must exist.
+	// 1. dedup_packs and dedup_chunks tables must exist in dedup.db, not vault.db.
 	for _, table := range []string{"dedup_packs", "dedup_chunks"} {
 		var name string
 		err := database.QueryRow(
 			"SELECT name FROM sqlite_master WHERE type='table' AND name=?", table,
 		).Scan(&name)
+		if err != sql.ErrNoRows {
+			t.Errorf("primary vault.db should not contain table %q (err=%v)", table, err)
+		}
+		err = database.QueryRowDedup(
+			"SELECT name FROM sqlite_master WHERE type='table' AND name=?", table,
+		).Scan(&name)
 		if err == sql.ErrNoRows {
-			t.Errorf("table %q not created", table)
+			t.Errorf("dedup table %q not created in dedup.db", table)
 		} else if err != nil {
-			t.Errorf("lookup table %q: %v", table, err)
+			t.Errorf("lookup dedup table %q: %v", table, err)
 		}
 	}
 

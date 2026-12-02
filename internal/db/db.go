@@ -28,10 +28,15 @@ type dbHandles struct {
 // behind an atomic pointer so Reopen can swap both pools in place without a
 // data race against concurrent queries.
 type DB struct {
-	handles     atomic.Pointer[dbHandles]
-	reopenGen   atomic.Uint64
-	lifecycleMu sync.Mutex
-	path        string
+	handles            atomic.Pointer[dbHandles]
+	dedupHandles       atomic.Pointer[dbHandles]
+	reopenGen          atomic.Uint64
+	lifecycleMu        sync.Mutex
+	dedupMu            sync.RWMutex
+	path               string
+	dedupPath          string
+	withoutDedup       bool
+	skipDedupMigration bool
 	// credKey is the vault.key used to seal config secrets (credentials.go).
 	credKey atomic.Pointer[[]byte]
 	// Tests can set this before starting a writer to pause it at commit.
@@ -92,7 +97,12 @@ func (d *DB) Close() error {
 	defer d.lifecycleMu.Unlock()
 
 	d.reopenGen.Add(1)
-	return closeHandles(d.handles.Load())
+	d.dedupMu.Lock()
+	dedupErr := closeHandles(d.dedupHandles.Swap(nil))
+	d.dedupMu.Unlock()
+
+	primaryErr := closeHandles(d.handles.Load())
+	return errors.Join(primaryErr, dedupErr)
 }
 
 func closeHandles(h *dbHandles) error {
@@ -185,13 +195,34 @@ func openReaderPool(path string, openFn func(string) (*sql.DB, error)) (*sql.DB,
 }
 
 func Open(path string) (*DB, error) {
+	return OpenWithOptions(path, OpenOptions{})
+}
+
+// OpenWithoutDedup opens only the primary vault.db without opening or
+// migrating dedup.db. Used for snapshot inspection, validation, and sealing.
+func OpenWithoutDedup(path string) (*DB, error) {
+	return OpenWithOptions(path, OpenOptions{WithoutDedup: true})
+}
+
+// OpenWithOptions opens the primary vault.db and initializes dedup.db according
+// to opts.
+func OpenWithOptions(path string, opts OpenOptions) (*DB, error) {
 	dsn, err := writerDSN(path)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	return openWithWriterDSN(path, dsn, func(dsn string) (*sql.DB, error) {
+	d, err := openWithWriterDSN(path, dsn, func(dsn string) (*sql.DB, error) {
 		return sql.Open("sqlite", dsn)
 	})
+	if err != nil {
+		return nil, err
+	}
+	d.skipDedupMigration = opts.SkipDedupMigration
+	if err := d.initDedup(opts); err != nil {
+		_ = closeHandles(d.handles.Load())
+		return nil, err
+	}
+	return d, nil
 }
 
 func openWithWriterDSN(path, dsn string, openReaderFn func(string) (*sql.DB, error)) (*DB, error) {
@@ -279,7 +310,15 @@ func openWithWriterDSN(path, dsn string, openReaderFn func(string) (*sql.DB, err
 // atomic). Fallback if this misbehaves in practice: a restart endpoint.
 func (d *DB) Reopen() error {
 	d.lifecycleMu.Lock()
-	nd, err := Open(d.path)
+	d.dedupMu.RLock()
+	opts := OpenOptions{
+		DedupPath:          d.dedupPath,
+		WithoutDedup:       d.withoutDedup,
+		SkipDedupMigration: d.skipDedupMigration,
+	}
+	d.dedupMu.RUnlock()
+
+	nd, err := OpenWithOptions(d.path, opts)
 	if err != nil {
 		d.lifecycleMu.Unlock()
 		return fmt.Errorf("reopening database: %w", err)
@@ -288,6 +327,13 @@ func (d *DB) Reopen() error {
 	d.reopenGen.Add(1)
 	if old != nil {
 		_ = closeHandles(old)
+	}
+	d.dedupMu.Lock()
+	oldDedup := d.dedupHandles.Swap(nd.dedupHandles.Load())
+	d.dedupPath = nd.dedupPath
+	d.dedupMu.Unlock()
+	if oldDedup != nil {
+		_ = closeHandles(oldDedup)
 	}
 	d.lifecycleMu.Unlock()
 

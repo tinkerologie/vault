@@ -23,11 +23,11 @@ func TestDeleteDedupState(t *testing.T) {
 
 	seed := func(id int64, tag string) {
 		t.Helper()
-		if _, err := d.Exec(`INSERT INTO dedup_packs (id, storage_id, path, size_bytes, chunk_count) VALUES (?,?,?,?,?)`,
+		if _, err := d.ExecDedup(`INSERT INTO dedup_packs (id, storage_id, path, size_bytes, chunk_count) VALUES (?,?,?,?,?)`,
 			"pack-"+tag, id, "_vault/packs/"+tag, 10, 1); err != nil {
 			t.Fatalf("seed pack %s: %v", tag, err)
 		}
-		if _, err := d.Exec(`INSERT INTO dedup_chunks (chunk_id, storage_id, pack_id, offset, length) VALUES (?,?,?,?,?)`,
+		if _, err := d.ExecDedup(`INSERT INTO dedup_chunks (chunk_id, storage_id, pack_id, offset, length) VALUES (?,?,?,?,?)`,
 			[]byte("chunk-"+tag), id, "pack-"+tag, 0, 10); err != nil {
 			t.Fatalf("seed chunk %s: %v", tag, err)
 		}
@@ -46,7 +46,13 @@ func TestDeleteDedupState(t *testing.T) {
 	count := func(table string, id int64) int {
 		t.Helper()
 		var n int
-		if err := d.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE storage_id = ?", id).Scan(&n); err != nil {
+		var err error
+		if table == "dedup_gc_runs" {
+			err = d.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE storage_id = ?", id).Scan(&n)
+		} else {
+			err = d.QueryRowDedup("SELECT COUNT(*) FROM "+table+" WHERE storage_id = ?", id).Scan(&n)
+		}
+		if err != nil {
 			t.Fatalf("count %s: %v", table, err)
 		}
 		return n

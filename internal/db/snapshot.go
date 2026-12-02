@@ -70,6 +70,7 @@ type SnapshotManager struct {
 	defaultSnapshotPath string // default path used when override is cleared.
 	usbBackupPath       string // USB flash shadow copy path.
 	usbBackupEnabled    bool   // whether USB shadow writes are enabled.
+	workingDedupDir     string // RAM fallback dir for dedup.db when snapshot dir is under /boot.
 	auth                *SnapshotAuth
 	lastSnapshot        time.Time
 	lastUSBBackup       time.Time
@@ -294,6 +295,14 @@ func (sm *SnapshotManager) SetUSBSourceSizeFunc(fn func(string) (int64, error)) 
 	sm.usbSourceSize = fn
 }
 
+// SetWorkingDedupDir configures the RAM working directory used as a fallback
+// for dedup.db when a configured snapshot path is under /boot.
+func (sm *SnapshotManager) SetWorkingDedupDir(dir string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.workingDedupDir = dir
+}
+
 // SetRestorationInfo records which source was used for DB restoration.
 func (sm *SnapshotManager) SetRestorationInfo(info *RestorationInfo) {
 	sm.mu.Lock()
@@ -409,20 +418,77 @@ func (sm *SnapshotManager) SetSnapshotPath(newPath string) (*SnapshotMigration, 
 		return nil, fmt.Errorf("creating snapshot directory: %w", err)
 	}
 
+	sm.saveMu.Lock()
+	defer sm.saveMu.Unlock()
+
 	sm.mu.Lock()
 	oldPath := sm.snapshotPath
-	sm.snapshotPath = validPath
-	sm.destGen++
+	workingDedupDir := sm.workingDedupDir
 	sm.mu.Unlock()
 
-	// Save a fresh snapshot to the new location so it is never stale.
-	if err := sm.SaveSnapshot(); err != nil {
+	ctx := context.Background()
+	// Save a fresh snapshot to the new location before switching active state.
+	if err := sm.saveSnapshotToPathLocked(ctx, validPath); err != nil {
 		return nil, fmt.Errorf("saving initial snapshot at new path: %w", err)
 	}
 
+	var dedupMig *SnapshotMigration
+	if sm.db != nil {
+		curDedup := sm.db.DedupPath()
+		if curDedup != "" && !isMemoryDB(curDedup) {
+			targetDedup := targetDedupPathForSnapshot(validPath, curDedup, workingDedupDir)
+			var dedupErr error
+			dedupMig, dedupErr = sm.db.MoveDedupDB(ctx, targetDedup)
+			if dedupErr != nil {
+				if oldPath != validPath {
+					_ = removeValidated(validPath)
+					if sm.SnapshotAuth() != nil {
+						_ = removeValidated(envelopePath(validPath))
+					}
+				}
+				return nil, fmt.Errorf("moving dedup database to new path: %w", dedupErr)
+			}
+		}
+	}
+
+	sm.mu.Lock()
+	sm.snapshotPath = validPath
+	sm.destGen++
+	sm.lastSnapshot = time.Now()
+	sm.mu.Unlock()
+
+	// Rotation is best-effort; failure must not surface to the caller.
+	sm.rotateSnapshot()
+
 	// The new location now holds current data, so the old one can be retired:
 	// changing the database location moves it rather than leaving a copy.
-	return sm.retireSnapshotArtifacts(oldPath, validPath), nil
+	mig := sm.retireSnapshotArtifacts(oldPath, validPath)
+	if dedupMig != nil {
+		if mig == nil {
+			mig = dedupMig
+		} else {
+			mig.FilesRetired += dedupMig.FilesRetired
+			if !dedupMig.Completed {
+				mig.Completed = false
+				if mig.Warning != "" {
+					mig.Warning += "; " + dedupMig.Warning
+				} else {
+					mig.Warning = dedupMig.Warning
+				}
+			}
+		}
+	}
+	return mig, nil
+}
+
+func targetDedupPathForSnapshot(validPath, curDedup, workingDedupDir string) string {
+	if !IsBootPath(filepath.Dir(validPath)) {
+		return filepath.Join(filepath.Dir(validPath), "dedup.db")
+	}
+	if workingDedupDir != "" {
+		return filepath.Join(workingDedupDir, "dedup.db")
+	}
+	return curDedup
 }
 
 // retireSnapshotArtifacts deletes the snapshot files Vault owns at oldPath
@@ -547,6 +613,20 @@ func (sm *SnapshotManager) SaveSnapshotContext(ctx context.Context) error {
 	snapshotPath := sm.snapshotPath
 	sm.mu.Unlock()
 
+	if err := sm.saveSnapshotToPathLocked(ctx, snapshotPath); err != nil {
+		return err
+	}
+
+	sm.mu.Lock()
+	sm.lastSnapshot = time.Now()
+	sm.mu.Unlock()
+
+	// Rotation is best-effort; failure must not surface to the caller.
+	sm.rotateSnapshot()
+	return nil
+}
+
+func (sm *SnapshotManager) saveSnapshotToPathLocked(ctx context.Context, snapshotPath string) error {
 	validPath, err := validateSnapshotPath(snapshotPath)
 	if err != nil {
 		return fmt.Errorf("validating snapshot path: %w", err)
@@ -586,13 +666,6 @@ func (sm *SnapshotManager) SaveSnapshotContext(ctx context.Context) error {
 			return fmt.Errorf("authenticate snapshot: %w", err)
 		}
 	}
-
-	sm.mu.Lock()
-	sm.lastSnapshot = time.Now()
-	sm.mu.Unlock()
-
-	// Rotation is best-effort; failure must not surface to the caller.
-	sm.rotateSnapshot()
 	return nil
 }
 
