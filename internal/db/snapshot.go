@@ -598,15 +598,11 @@ func pruneRotatedIn(rotated *os.Root, display string) {
 	}
 }
 
-// backupWorkingDBToPath runs the SQLite Online Backup API against a sibling
-// temp file and renames it into place only after Finish succeeds. Writing
-// the destination in place meant a crash / power loss / ENOSPC mid-save
+// backupWorkingDBToPathContext runs the SQLite Online Backup API against a
+// sibling temp file and renames it into place only after Finish succeeds.
+// Writing the destination in place meant a crash / power loss / ENOSPC mid-save
 // corrupted the previous good copy — the disaster-recovery snapshot itself
 // (issue #182).
-func (sm *SnapshotManager) backupWorkingDBToPath(dest string) error {
-	return sm.backupWorkingDBToPathContext(context.Background(), dest)
-}
-
 func (sm *SnapshotManager) backupWorkingDBToPathContext(ctx context.Context, dest string) error {
 	if err := ctx.Err(); err != nil {
 		return err
