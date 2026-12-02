@@ -70,9 +70,12 @@ can route them through the dedup repo on dedup-enabled destinations.
 
 SQLite with WAL mode and busy timeout. Pure Go driver via `modernc.org/sqlite` (no CGO).
 
-```go
-sql.Open("sqlite", path+"?_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=journal_size_limit(67108864)")
-```
+For file-backed WAL databases, `db.Open` separates connections into two pools:
+
+- **Writer pool** (`MaxOpenConns(1)`, `_txlock=immediate`, `_pragma=busy_timeout(30000)`, `_pragma=journal_mode(WAL)`, `_pragma=foreign_keys(ON)`, `_pragma=journal_size_limit(67108864)`) — serializes writes, transactions, health pings, and raw online backup/restore connections.
+- **Reader pool** (`MaxOpenConns(4)`, `mode=ro`, `_pragma=query_only(ON)`, `_pragma=busy_timeout(30000)`, `_pragma=foreign_keys(ON)`) — serves concurrent `Query*` and `QueryRow*` reads without blocking behind writes or stepped snapshot backups.
+
+For `:memory:` databases, non-WAL filesystems, or if the read-only pool fails to open, `db.Open` falls back to sharing the single writer handle.
 
 Database opening applies the base schema and idempotent column/data migrations. See [database opening](../internal/db/db.go) and [migrations](../internal/db/migrations.go) for the current schema and upgrade behavior.
 

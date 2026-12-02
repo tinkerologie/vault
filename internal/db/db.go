@@ -303,10 +303,63 @@ func (d *DB) Reopen() error {
 	return nil
 }
 
-// Vacuum reclaims free space in the database file.
+const (
+	vacuumMinReclaimBytes    int64 = 16 << 20 // 16 MiB
+	vacuumMinFreelistPercent int64 = 20       // 20%
+)
+
+// Vacuum reclaims free space in the database file unconditionally.
 func (d *DB) Vacuum() error {
-	_, err := d.Exec("VACUUM")
+	return d.VacuumContext(context.Background())
+}
+
+// VacuumContext reclaims free space in the database file unconditionally.
+func (d *DB) VacuumContext(ctx context.Context) error {
+	_, err := d.ExecContext(ctx, "VACUUM")
 	return err
+}
+
+// VacuumIfNeeded runs VACUUM when SQLite reports at least 16 MiB of
+// reclaimable freelist space and at least 20% free pages. It returns true
+// when VACUUM ran.
+func (d *DB) VacuumIfNeeded(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return false, fmt.Errorf("acquire connection for vacuum check: %w", err)
+	}
+	defer conn.Close()
+
+	var freelistCount, pageCount, pageSize int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freelistCount); err != nil {
+		return false, fmt.Errorf("read freelist_count: %w", err)
+	}
+	if err := conn.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
+		return false, fmt.Errorf("read page_count: %w", err)
+	}
+	if err := conn.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+		return false, fmt.Errorf("read page_size: %w", err)
+	}
+
+	if !shouldVacuumPages(freelistCount, pageCount, pageSize) {
+		return false, nil
+	}
+	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
+		return false, fmt.Errorf("vacuum database: %w", err)
+	}
+	return true, nil
+}
+
+func shouldVacuumPages(freelistCount, pageCount, pageSize int64) bool {
+	if pageCount <= 0 || freelistCount <= 0 || pageSize <= 0 {
+		return false
+	}
+	if freelistCount*pageSize < vacuumMinReclaimBytes {
+		return false
+	}
+	return freelistCount*100 >= pageCount*vacuumMinFreelistPercent
 }
 
 // IntegrityCheck runs PRAGMA integrity_check and returns nil if the

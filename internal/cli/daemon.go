@@ -439,9 +439,11 @@ var daemonCmd = &cobra.Command{
 			log.Printf("Warning: failed to cap run logs: %v", err)
 		}
 
-		// Reclaim disk space after all cleanup operations.
-		if err := database.Vacuum(); err != nil {
+		// Reclaim disk space after cleanup when freelist pages exceed threshold.
+		if vacuumed, err := database.VacuumIfNeeded(cmd.Context()); err != nil {
 			log.Printf("Warning: failed to vacuum database: %v", err)
+		} else if vacuumed {
+			log.Println("Compacted database at startup (VACUUM)")
 		}
 
 		// Clean up staging directories left behind by crashed backup/restore runs.
