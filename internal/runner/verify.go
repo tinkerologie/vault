@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -220,9 +222,10 @@ func (r *Runner) runVerifyLoop(verifyID int64, rp db.RestorePoint, mode VerifyMo
 
 // runVerifyLoopDedup verifies a dedup restore point. Quick mode reads the
 // manifest, collects the unique set of pack files referenced by every chunk,
-// and Stats each pack (no decryption, cheap). Deep mode range-reads every
-// chunk, AEAD-decrypts it, and recomputes its content ID to detect bit rot
-// or tampering on the pack store.
+// and Stats each pack (no decryption, cheap). Deep mode batch-locates every
+// chunk in the closure, streams each referenced pack sequentially once,
+// AEAD-decrypts each target chunk, and recomputes its content ID to detect bit
+// rot or tampering on the pack store.
 //
 // Progress events use the same `verify_progress` / `verify_complete` shape
 // as the classic loop so the WebSocket UI consumer needs no branching.
@@ -266,6 +269,7 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 		filesFailed  int
 		bytesRead    int64
 		failures     []string
+		quickPacks   map[string]struct{}
 	)
 
 	// totalUnits is what the UI shows as the denominator on the progress bar.
@@ -273,17 +277,27 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 	totalUnits := 0
 	switch mode {
 	case VerifyModeQuick:
-		seen := map[string]struct{}{}
+		locs, locErr := repo.LocateBatchForVerify(context.Background(), allChunks)
+		if locErr != nil {
+			r.finishVerify(verifyID, "failed", fmt.Sprintf("locate chunks: %v", locErr))
+			return
+		}
+		quickPacks = make(map[string]struct{})
 		for _, cid := range allChunks {
-			packPath, _, _, locErr := repo.LocateForVerify(cid)
-			if locErr != nil {
+			loc, ok := locs[cid]
+			if !ok {
+				filesFailed++
+				failures = append(failures, fmt.Sprintf("locate chunk %x: %v", cid[:8], sql.ErrNoRows))
 				continue
 			}
-			seen[packPath] = struct{}{}
+			quickPacks[loc.PackPath] = struct{}{}
 		}
-		totalUnits = len(seen)
+		totalUnits = len(quickPacks)
 	case VerifyModeDeep:
 		totalUnits = len(allChunks)
+	default:
+		r.finishVerify(verifyID, "failed", fmt.Sprintf("unknown verify mode: %s", mode))
+		return
 	}
 
 	r.broadcast(map[string]any{
@@ -310,20 +324,7 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 
 	switch mode {
 	case VerifyModeQuick:
-		// Gather unique packs referenced by every chunk in the closure.
-		// LocateForVerify returns the pack path for each chunk ID; we
-		// dedupe and Stat each pack exactly once.
-		packs := map[string]struct{}{}
-		for _, cid := range allChunks {
-			packPath, _, _, locErr := repo.LocateForVerify(cid)
-			if locErr != nil {
-				filesFailed++
-				failures = append(failures, fmt.Sprintf("locate chunk %x: %v", cid[:8], locErr))
-				continue
-			}
-			packs[packPath] = struct{}{}
-		}
-		for p := range packs {
+		for p := range quickPacks {
 			if _, statErr := adapter.Stat(p); statErr != nil {
 				filesFailed++
 				failures = append(failures, fmt.Sprintf("stat pack %s: %v", p, statErr))
@@ -336,27 +337,27 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 		}
 
 	case VerifyModeDeep:
-		// For every chunk in the closure: range-read from its pack, decrypt
-		// (AEAD tag verifies authenticity), and recompute the content ID.
-		// Any failure increments filesFailed but the loop continues so we
-		// report every bad chunk, not just the first.
-		for _, cid := range allChunks {
-			body, verifyErr := repo.ReadAndVerify(cid)
-			if verifyErr != nil {
+		// Batch-locate all chunks in the closure, group by pack sorted by
+		// offset, and stream each pack sequentially once. FailFast is false
+		// so we report every missing or corrupt chunk across the closure.
+		_, verifyErr := repo.VerifyChunks(context.Background(), allChunks, dedup.VerifyOptions{
+			FailFast: false,
+			OnChunkVerified: func(_ dedup.ID, plaintextBytes int64, _ int64) {
+				bytesRead += plaintextBytes
+				filesChecked++
+				if filesChecked%50 == 0 {
+					emitProgress()
+				}
+			},
+			OnFailure: func(cid dedup.ID, err error) {
 				filesFailed++
-				failures = append(failures, fmt.Sprintf("chunk %x: %v", cid[:8], verifyErr))
-				continue
-			}
-			bytesRead += int64(len(body))
-			filesChecked++
-			if filesChecked%50 == 0 {
-				emitProgress()
-			}
+				failures = append(failures, fmt.Sprintf("chunk %x: %v", cid[:8], err))
+			},
+		})
+		if verifyErr != nil {
+			filesFailed++
+			failures = append(failures, fmt.Sprintf("verify chunks: %v", verifyErr))
 		}
-
-	default:
-		r.finishVerify(verifyID, "failed", fmt.Sprintf("unknown verify mode: %s", mode))
-		return
 	}
 
 	// Final progress flush so the row's counters match the totals we report.

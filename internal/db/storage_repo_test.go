@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -550,5 +552,63 @@ func TestMarkHealthRecoveredByBackup(t *testing.T) {
 	}
 	if recoveredMissing {
 		t.Error("expected recovered=false for missing destination id")
+	}
+}
+
+func TestLocateDedupChunksContext(t *testing.T) {
+	d := setupTestDB(t)
+	destID, err := d.CreateStorageDestination(StorageDestination{Name: "batch-locate", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty input returns nil without querying.
+	empty, err := d.LocateDedupChunksContext(context.Background(), destID, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty LocateDedupChunksContext = (%v, %v), want (nil, nil)", empty, err)
+	}
+
+	// Create 2 packs and >500 chunks to exercise multi-batch IN clauses.
+	for _, p := range []DedupPack{
+		{ID: "pack-a", StorageID: destID, Path: "_vault/packs/aa/pack-a", SizeBytes: 1000, ChunkCount: 300},
+		{ID: "pack-b", StorageID: destID, Path: "_vault/packs/bb/pack-b", SizeBytes: 1000, ChunkCount: 300},
+	} {
+		if err := d.UpsertDedupPack(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const total = 550
+	queryIDs := make([][]byte, 0, total+1)
+	for i := 0; i < total; i++ {
+		cid := []byte(fmt.Sprintf("chunk-%04d-padding-to-32-bytes!!", i))
+		packID := "pack-a"
+		if i%2 == 1 {
+			packID = "pack-b"
+		}
+		if err := d.UpsertDedupChunk(DedupChunk{
+			ChunkID: cid, StorageID: destID, PackID: packID,
+			Offset: int64(i * 100), Length: 90,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		queryIDs = append(queryIDs, cid)
+	}
+	// Include one missing chunk ID; it should be omitted without failing.
+	queryIDs = append(queryIDs, []byte("missing-chunk-id-000000000000000"))
+
+	locs, err := d.LocateDedupChunksContext(context.Background(), destID, queryIDs)
+	if err != nil {
+		t.Fatalf("LocateDedupChunksContext: %v", err)
+	}
+	if len(locs) != total {
+		t.Fatalf("located %d chunks, want %d", len(locs), total)
+	}
+
+	// Cancelled context aborts immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := d.LocateDedupChunksContext(ctx, destID, queryIDs[:5]); err == nil {
+		t.Fatal("expected error for cancelled context")
 	}
 }

@@ -21,3 +21,5 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 - [0008: Give daemon workers one shutdown owner](0008-daemon-runtime-shutdown.md)
 
 - [0009: Require operator approval for MCP restores](0009-operator-approved-mcp-restores.md)
+
+- [0010: Scope post-backup deduplicated verification to session writes](0010-post-backup-vs-scheduled-dedup-verification.md)

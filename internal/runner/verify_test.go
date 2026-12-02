@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/ws"
 )
@@ -415,5 +417,118 @@ func TestVerifyDedupMultiItemDeep(t *testing.T) {
 	}
 	if run.BytesRead <= 0 {
 		t.Fatalf("multi-item deep verify bytes_read = %d, want > 0", run.BytesRead)
+	}
+}
+
+func TestVerifyDedupDeepPackSequentialAndMultiCorruption(t *testing.T) {
+	storageDir := t.TempDir()
+	srcDir := t.TempDir()
+	for i := 0; i < 4; i++ {
+		name := filepath.Join(srcDir, string(rune('a'+i))+".txt")
+		body := bytes.Repeat([]byte{byte('A' + i)}, 4096)
+		if err := os.WriteFile(name, body, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	d, err := db.Open(filepath.Join(t.TempDir(), "vault.db"))
+	if err != nil {
+		t.Fatalf("db open: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	serverKey := bytes.Repeat([]byte{0xee}, 32)
+	hub := ws.NewHub()
+	go hub.Run()
+	r := New(d, hub, serverKey)
+
+	destCfg, _ := json.Marshal(map[string]string{"path": storageDir})
+	destID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name: "dedup-deep-seq", Type: "local", Config: string(destCfg), DedupEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("create dest: %v", err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "dedup-deep-seq-job", StorageDestID: destID, BackupTypeChain: "full", Enabled: true})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	s, _ := json.Marshal(map[string]any{"path": srcDir})
+	if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "src", Settings: string(s)}); err != nil {
+		t.Fatalf("add item: %v", err)
+	}
+
+	r.RunJob(jobID)
+	rps, err := d.ListRestorePoints(jobID)
+	if err != nil || len(rps) != 1 {
+		t.Fatalf("list restore points: err=%v len=%d", err, len(rps))
+	}
+	rp := rps[0]
+
+	// Verify pack-sequential behavior via Repo.VerifyChunks with a counting adapter.
+	localAdapter := storage.NewLocalAdapter(storageDir)
+	ca := newRunnerCountingAdapter(localAdapter)
+	repo, err := dedup.OpenRepo(d, ca, destID, serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mID dedup.ID
+	copy(mID[:], rp.ManifestID)
+	manifestChunks, dataChunks, err := engine.WalkManifestClosure(repo, []dedup.ID{mID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allChunks := append(append([]dedup.ID{}, manifestChunks...), dataChunks...)
+	ca.Reset()
+	sum, err := repo.VerifyChunks(context.Background(), allChunks, dedup.VerifyOptions{FailFast: false})
+	if err != nil {
+		t.Fatalf("VerifyChunks: %v", err)
+	}
+	if sum.ChunksChecked != len(allChunks) || sum.PacksRead != 1 {
+		t.Fatalf("VerifyChunks summary = %+v, want %d chunks across 1 pack", sum, len(allChunks))
+	}
+	packRel, _, _, err := repo.LocateForVerify(dataChunks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads, ranges := ca.Counts(packRel)
+	if reads != 1 || ranges != 0 {
+		t.Fatalf("pack %s reads=%d readRanges=%d, want (1, 0)", packRel, reads, ranges)
+	}
+
+	// Clean RunVerify deep check passes with exact chunk count and bytes_read.
+	verifyID, err := r.RunVerify(rp, VerifyModeDeep)
+	if err != nil {
+		t.Fatalf("RunVerify deep: %v", err)
+	}
+	cleanRun := waitForVerifyCompletion(t, d, verifyID, 30*time.Second)
+	if cleanRun.Status != "passed" || cleanRun.FilesChecked != len(allChunks) || cleanRun.FilesFailed != 0 || cleanRun.BytesRead != sum.PlaintextBytes {
+		t.Fatalf("clean RunVerify deep = %+v, want checked=%d bytes=%d", cleanRun, len(allChunks), sum.PlaintextBytes)
+	}
+
+	// Corrupt 2 distinct data chunks in the pack and verify RunVerify reports BOTH.
+	packPath := filepath.Join(storageDir, packRel)
+	raw, err := os.ReadFile(packPath) // #nosec G304 — test-local path
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cid := range dataChunks[:2] {
+		_, off, length, lErr := repo.LocateForVerify(cid)
+		if lErr != nil {
+			t.Fatal(lErr)
+		}
+		raw[int(off)+1+int(length)/2] ^= 0xff
+	}
+	if err := os.WriteFile(packPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	verifyID2, err := r.RunVerify(rp, VerifyModeDeep)
+	if err != nil {
+		t.Fatalf("RunVerify deep multi-corrupt: %v", err)
+	}
+	corruptRun := waitForVerifyCompletion(t, d, verifyID2, 30*time.Second)
+	if corruptRun.Status != "failed" || corruptRun.FilesFailed != 2 || corruptRun.FilesChecked != len(allChunks)-2 {
+		t.Fatalf("corrupt RunVerify deep = %+v, want failed with 2 failing chunks", corruptRun)
 	}
 }

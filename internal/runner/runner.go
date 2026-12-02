@@ -3315,10 +3315,9 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 
 	verified := false
 	if verify {
-		engine.ReportDetail(ctx, item.Name, engine.ProgressDetail{Phase: engine.PhaseVerifying})
 		verifyPhase := r.beginPhase(runID, item.Name, "verify")
 		readBefore := repo.SessionStats().ReadBytes
-		err := r.verifyChunkedItem(ctx, runID, item, repo, manifestID)
+		err := r.verifyChunkedItem(ctx, runID, item, repo, manifestID, progress)
 		verifyPhase.end(err, map[string]any{"bytes_read": repo.SessionStats().ReadBytes - readBefore})
 		if err != nil {
 			return nil, nil, err
@@ -3393,48 +3392,93 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 // to report, so it reports the fact instead of inventing checksum data.
 const metaDedupVerified = "dedup_verified"
 
-// verifyChunkedItem re-reads every chunk the item's manifest depends on and
-// re-hashes it. This is the dedup path's answer to verify_backup, which until
-// issue #382 was silently a no-op on dedup destinations: the setting was
-// honoured for classic tar uploads and quietly ignored for chunked ones.
-//
-// A mismatch fails the item, matching the classic path. Detecting corruption
-// now — while the source data is still on disk and the operator is watching —
-// is the whole point; finding it months later during a restore is not a
-// verification, it is a data-loss report.
-func (r *Runner) verifyChunkedItem(ctx context.Context, runID int64, item engine.BackupItem, repo *dedup.Repo, manifestID dedup.ID) error {
-	manifestChunks, dataChunks, err := engine.WalkManifestClosure(repo, []dedup.ID{manifestID})
+// verifyChunkedItem confirms the newly created manifest closure is readable
+// from storage and pack-sequentially verifies every manifest chunk plus every
+// chunk newly flushed to storage during this Repo session (O(delta)), leaving
+// historical carried-forward pack checks to scheduled/manual Restore Point
+// verification. Live byte and chunk progress is emitted under PhaseVerifying.
+func (r *Runner) verifyChunkedItem(ctx context.Context, runID int64, item engine.BackupItem, repo *dedup.Repo, manifestID dedup.ID, progress func(name string, pct int, msg string)) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("verify %s: %w", item.Name, err)
+	}
+
+	engine.ReportDetail(ctx, item.Name, engine.ProgressDetail{Phase: engine.PhaseVerifying})
+
+	manifestChunks, _, err := engine.WalkManifestClosure(repo, []dedup.ID{manifestID})
 	if err != nil {
 		return fmt.Errorf("verify %s: walking manifest: %w", item.Name, err)
 	}
 
-	var bytesRead int64
-	checked := 0
-	for _, cid := range append(append([]dedup.ID{}, manifestChunks...), dataChunks...) {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		body, vErr := repo.ReadAndVerify(cid)
-		if vErr != nil {
-			return fmt.Errorf("verify %s: chunk %x: %w", item.Name, cid[:8], vErr)
-		}
-		bytesRead += int64(len(body))
-		checked++
+	sessionChunks := repo.SessionWrittenChunks()
+	targetChunks := make([]dedup.ID, 0, len(manifestChunks)+len(sessionChunks))
+	targetChunks = append(targetChunks, manifestChunks...)
+	targetChunks = append(targetChunks, sessionChunks...)
 
-		// Heartbeat the stall watchdog so a large read-back on slow storage
-		// does not trigger a false stall-cancel (issue #110, #382).
-		r.lastProgressMu.Lock()
-		r.lastProgress = time.Now()
-		r.lastProgressMu.Unlock()
+	var (
+		bytesDone     int64
+		bytesTotal    int64
+		filesDone     int64
+		filesTotal    int64
+		lastBroadcast time.Time
+		failedChunkID dedup.ID
+		hasFailedID   bool
+	)
+
+	reportVerify := func() {
+		engine.ReportDetail(ctx, item.Name, engine.ProgressDetail{
+			Phase:      engine.PhaseVerifying,
+			BytesDone:  bytesDone,
+			BytesTotal: bytesTotal,
+			FilesDone:  filesDone,
+			FilesTotal: filesTotal,
+		})
+	}
+
+	summary, err := repo.VerifyChunks(ctx, targetChunks, dedup.VerifyOptions{
+		FailFast: true,
+		OnPlan: func(totalChunks int64, totalStoredBytes int64) {
+			filesTotal = totalChunks
+			bytesTotal = totalStoredBytes
+			reportVerify()
+		},
+		OnChunkVerified: func(_ dedup.ID, _ int64, storedBytes int64) {
+			filesDone++
+			bytesDone += storedBytes
+			reportVerify()
+
+			// Heartbeat the stall watchdog so a large read-back on slow storage
+			// does not trigger a false stall-cancel (issue #110, #382).
+			r.lastProgressMu.Lock()
+			r.lastProgress = time.Now()
+			r.lastProgressMu.Unlock()
+
+			if progress != nil && time.Since(lastBroadcast) >= time.Second {
+				lastBroadcast = time.Now()
+				progress(item.Name, -1, fmt.Sprintf("Verifying %s (%d/%d chunks)", item.Name, filesDone, filesTotal))
+			}
+		},
+		OnFailure: func(id dedup.ID, _ error) {
+			if !hasFailedID {
+				failedChunkID = id
+				hasFailedID = true
+			}
+		},
+	})
+	if err != nil {
+		if hasFailedID {
+			return fmt.Errorf("verify %s: chunk %x: %w", item.Name, failedChunkID[:8], err)
+		}
+		return fmt.Errorf("verify %s: %w", item.Name, err)
 	}
 
 	r.runLog(runID, runLogLevelInfo,
-		fmt.Sprintf("Verified %s: %d chunks re-read and re-hashed (%s)",
-			item.Name, checked, format.Bytes(float64(bytesRead))),
+		fmt.Sprintf("Verified %s: %d chunks across %d pack(s) re-read and re-hashed (%s)",
+			item.Name, summary.ChunksChecked, summary.PacksRead, format.Bytes(float64(summary.PlaintextBytes))),
 		map[string]any{
 			"item_name":  item.Name,
-			"chunks":     checked,
-			"bytes_read": bytesRead,
+			"chunks":     summary.ChunksChecked,
+			"packs":      summary.PacksRead,
+			"bytes_read": summary.PlaintextBytes,
 		})
 	return nil
 }
