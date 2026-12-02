@@ -118,6 +118,32 @@ func (d *DB) UpdateStorageDestinationHealth(id int64, status, errMsg string) err
 	return err
 }
 
+// MarkHealthRecoveredByBackup promotes a destination from "failed" to "ok"
+// after a qualifying backup run writes data to it, provided no newer health
+// check ran after runStartedAt. Returns true only when the row transitioned
+// from "failed" to "ok" so callers know whether to broadcast storage_health.
+func (d *DB) MarkHealthRecoveredByBackup(id int64, runStartedAt time.Time) (bool, error) {
+	cutoff := runStartedAt.UTC().Format("2006-01-02 15:04:05")
+	res, err := d.Exec(
+		`UPDATE storage_destinations
+		 SET last_health_check_status = 'ok',
+		     last_health_check_error = '',
+		     last_health_check_at = CURRENT_TIMESTAMP
+		 WHERE id = ?
+		   AND last_health_check_status = 'failed'
+		   AND (last_health_check_at IS NULL OR datetime(last_health_check_at) <= datetime(?))`,
+		id, cutoff,
+	)
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
 // CapacityRecord is the flat data type passed to UpdateStorageDestinationCapacity.
 // It mirrors storage.Capacity but lives in the db package so internal/db does
 // not import internal/storage (which has adapter implementations that are

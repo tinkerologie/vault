@@ -69,6 +69,11 @@ export interface MockStorageDestination {
   dedup_enabled?: boolean;
   backup_database_enabled?: boolean;
   stage_beside_destination?: boolean;
+  last_health_check_at?: string;
+  last_health_check_status?: string;
+  last_health_check_error?: string;
+  breaker_state?: string;
+  breaker_opened_at?: string;
   capacity?: { free_bytes: number; total_bytes: number };
 }
 
@@ -866,6 +871,27 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    const storageHealthCheckMatch = path.match(/\/storage\/(\d+)\/health-check$/);
+    if (storageHealthCheckMatch && method === 'POST') {
+      const id = Number(storageHealthCheckMatch[1]);
+      const dest = storageList.find((d) => d.id === id);
+      if (!dest) {
+        return route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'not found' }),
+        });
+      }
+      dest.last_health_check_status = 'ok';
+      dest.last_health_check_error = '';
+      dest.last_health_check_at = new Date().toISOString();
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'ok', error: '' }),
+      });
+    }
+
     const storageCapMatch = path.match(/\/storage\/(\d+)\/capacity-check$/);
     if (storageCapMatch && method === 'POST') {
       return route.fulfill({
@@ -879,6 +905,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
 
     const storageBreakerMatch = path.match(/\/storage\/(\d+)\/breaker\/close$/);
     if (storageBreakerMatch && method === 'POST') {
+      const id = Number(storageBreakerMatch[1]);
+      const dest = storageList.find((d) => d.id === id);
+      if (dest) {
+        dest.breaker_state = 'closed';
+        dest.breaker_opened_at = undefined;
+      }
       return route.fulfill({
         status: 204,
         body: '',

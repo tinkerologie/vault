@@ -436,3 +436,17 @@ describe('attentionHref (#693)', () => {
     expect(attentionHref(input)).toBe(href)
   })
 })
+
+describe('unhealthyStorage (#729)', () => {
+  it('flags failed health with closed breaker as unhealthy', () => {
+    expect(unhealthyStorage([{ name: 'NAS', last_health_check_status: 'failed', breaker_state: 'closed' }])).toEqual(['NAS'])
+  })
+
+  it('treats ok health with closed breaker as healthy', () => {
+    expect(unhealthyStorage([{ name: 'NAS', last_health_check_status: 'ok', breaker_state: 'closed' }])).toEqual([])
+  })
+
+  it('flags ok health with open breaker as unhealthy', () => {
+    expect(unhealthyStorage([{ name: 'NAS', last_health_check_status: 'ok', breaker_state: 'open' }])).toEqual(['NAS'])
+  })
+})

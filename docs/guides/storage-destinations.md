@@ -214,6 +214,12 @@ After filling in the fields, always click **Test connection** before saving. Wha
 
 If the test fails, correct the problem before you save. An S3 or SMB test can pass on a read-only bucket or share because the test does not write data.
 
+### Re-verifying a Saved Destination
+
+- **Test (Storage card)** — on the primary daemon, clicking **Test** on a saved destination runs a persisted health check (`POST /api/v1/storage/{id}/health-check`), updates the `Healthy` / `Unhealthy` badge immediately, refreshes capacity on success, and clears the Dashboard `Needs attention` banner once reachable. In read-only replica mode, **Test** runs a stateless connectivity probe without mutating primary state.
+- **Reset breaker** — closes an open circuit breaker and immediately runs a persisted health check so a recovered destination clears both `Breaker open` and `Unhealthy` in one click.
+- **Completed Backup Runs** — a `completed` or `partial` backup run that backs up at least one item automatically clears a prior stale `Unhealthy` status for that destination.
+
 ---
 
 ## Importing Existing Backups

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -1416,6 +1417,8 @@ func TestStorageHealthCheck_Local(t *testing.T) {
 	t.Parallel()
 	h, destID := newDedupStorageHandler(t, false)
 	idStr := strconv.FormatInt(destID, 10)
+	hookCalls := 0
+	h.SetConfigChangeHook(func() { hookCalls++ })
 
 	w := httptest.NewRecorder()
 	h.HealthCheck(w, reqWithID(http.MethodPost, "/api/v1/storage/"+idStr+"/health-check", idStr, nil))
@@ -1426,8 +1429,138 @@ func TestStorageHealthCheck_Local(t *testing.T) {
 	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if resp["status"] == nil {
-		t.Error("response missing 'status' field")
+	if resp["status"] != "ok" {
+		t.Errorf("status = %v, want \"ok\"", resp["status"])
+	}
+	if resp["error"] != "" {
+		t.Errorf("error = %v, want \"\"", resp["error"])
+	}
+	if hookCalls != 1 {
+		t.Errorf("config change hook calls = %d, want 1", hookCalls)
+	}
+}
+
+func TestStorageHealthCheck_Unreachable(t *testing.T) {
+	t.Parallel()
+	h, _ := newDedupStorageHandler(t, false)
+	missing := filepath.Join(t.TempDir(), "missing-health-target")
+	cfg, _ := json.Marshal(map[string]string{"path": missing})
+	badID, err := h.db.CreateStorageDestination(db.StorageDestination{
+		Name:   "unreachable",
+		Type:   "local",
+		Config: string(cfg),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookCalls := 0
+	h.SetConfigChangeHook(func() { hookCalls++ })
+	idStr := strconv.FormatInt(badID, 10)
+
+	w := httptest.NewRecorder()
+	h.HealthCheck(w, reqWithID(http.MethodPost, "/api/v1/storage/"+idStr+"/health-check", idStr, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["status"] != "failed" {
+		t.Errorf("status = %v, want \"failed\"", resp["status"])
+	}
+	if errMsg, _ := resp["error"].(string); errMsg == "" {
+		t.Error("expected non-empty error message for unreachable destination")
+	}
+	if hookCalls != 1 {
+		t.Errorf("config change hook calls = %d, want 1", hookCalls)
+	}
+}
+
+func TestStorageHealthCheck_NilRunnerReturns503(t *testing.T) {
+	t.Parallel()
+	d := newTestDB(t)
+	cfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	destID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name:   "nil-runner",
+		Type:   "local",
+		Config: string(cfg),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewStorageHandler(d, nil, nil)
+	idStr := strconv.FormatInt(destID, 10)
+
+	w := httptest.NewRecorder()
+	h.HealthCheck(w, reqWithID(http.MethodPost, "/api/v1/storage/"+idStr+"/health-check", idStr, nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestStorageCloseBreaker_SuccessNotifiesAndBroadcasts(t *testing.T) {
+	t.Parallel()
+	d := newTestDB(t)
+	cfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	destID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name:   "breaker-close-test",
+		Type:   "local",
+		Config: string(cfg),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.OpenBreaker(destID, 3); err != nil {
+		t.Fatal(err)
+	}
+
+	hub := ws.NewHub()
+	go hub.Run()
+	t.Cleanup(hub.Stop)
+	r := runner.New(d, hub, nil)
+	h := NewStorageHandler(d, r, nil)
+
+	hookCalls := 0
+	h.SetConfigChangeHook(func() { hookCalls++ })
+
+	// Subscribe to the runner's hub to verify config_changed ("storage").
+	wsSrv := httptest.NewServer(http.HandlerFunc(hub.HandleWS))
+	t.Cleanup(wsSrv.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(wsSrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial hub: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+
+	idStr := strconv.FormatInt(destID, 10)
+	w := httptest.NewRecorder()
+	h.CloseBreaker(w, reqWithID(http.MethodPost, "/api/v1/storage/"+idStr+"/breaker/close", idStr, nil))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204; body: %s", w.Code, w.Body.String())
+	}
+	if hookCalls != 1 {
+		t.Errorf("config change hook calls = %d, want 1", hookCalls)
+	}
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read ws broadcast: %v", err)
+	}
+	var ev map[string]any
+	if err := json.Unmarshal(data, &ev); err != nil {
+		t.Fatalf("unmarshal ws broadcast: %v", err)
+	}
+	if ev["type"] != "config_changed" || ev["entity"] != "storage" {
+		t.Errorf("ws broadcast = %+v, want type=config_changed entity=storage", ev)
+	}
+	got, err := h.db.GetStorageDestination(destID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BreakerState != "closed" {
+		t.Errorf("BreakerState = %q, want closed", got.BreakerState)
 	}
 }
 

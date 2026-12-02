@@ -10,11 +10,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/api/handlers"
+	"github.com/tinkerologie/vault/internal/db"
 )
 
 // deadlineRecorder is a ResponseWriter that records the deadlines an
@@ -202,5 +205,37 @@ func TestExtendWriteDeadlineLogsUnexpectedErrorAndServes(t *testing.T) {
 	}
 	if strings.Contains(got, "item=x") {
 		t.Fatalf("log leaked the query string: %q", got)
+	}
+}
+
+// TestStorageHealthCheckRouteExtendsWriteDeadline verifies that POST
+// /api/v1/storage/{id}/health-check is registered with ExtendWriteDeadline using
+// StorageHealthCheckWriteTimeout (120s).
+func TestStorageHealthCheckRouteExtendsWriteDeadline(t *testing.T) {
+	database := testDB(t)
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "deadline-test",
+		Type:   "local",
+		Config: `{"path":"` + filepath.ToSlash(t.TempDir()) + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(database, ServerConfig{Addr: ":0"})
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := asLocal(httptest.NewRequest(http.MethodPost, "/api/v1/storage/"+strconv.FormatInt(destID, 10)+"/health-check", nil))
+
+	before := time.Now()
+	srv.router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	if rec.write.IsZero() {
+		t.Fatal("SetWriteDeadline was not called on POST /api/v1/storage/{id}/health-check")
+	}
+	if rec.write.Before(before.Add(handlers.StorageHealthCheckWriteTimeout)) || rec.write.After(time.Now().Add(handlers.StorageHealthCheckWriteTimeout)) {
+		t.Errorf("write deadline = %v, want ≈ now+%v", rec.write, handlers.StorageHealthCheckWriteTimeout)
 	}
 }

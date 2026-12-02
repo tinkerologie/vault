@@ -469,6 +469,8 @@ func (h *StorageHandler) CloseBreaker(w http.ResponseWriter, r *http.Request) {
 	log.Printf("breaker: manually closed for dest id=%d", id) // #nosec G706 //nolint:gosec // id is parsed via strconv.ParseInt — already a validated int64
 	_ = dest                                                  // dest fetched only to verify existence
 	w.WriteHeader(http.StatusNoContent)
+	h.broadcastConfigChange("storage")
+	h.notifyConfigChange()
 }
 
 // HealthCheck is the manual-trigger sibling of the scheduler's daily
@@ -486,7 +488,12 @@ func (h *StorageHandler) HealthCheck(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
+	if h.runner == nil {
+		respondError(w, http.StatusServiceUnavailable, "runner not configured")
+		return
+	}
 	status, errMsg := h.runner.CheckStorageDestination(dest)
+	h.notifyConfigChange()
 	respondJSON(w, http.StatusOK, map[string]any{
 		"status": status,
 		"error":  errMsg,

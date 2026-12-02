@@ -66,13 +66,16 @@ func (r *Runner) RunHealthChecks() {
 	for _, dest := range dests {
 		r.checkOneStorage(dest)
 	}
+	r.scheduleSnapshotFlush()
 }
 
 // CheckStorageDestination runs a one-shot health check against a single
 // destination. Used by the API "Check now" button on the Storage page.
 // Returns (status, errorMessage). Always persists the result.
 func (r *Runner) CheckStorageDestination(dest db.StorageDestination) (string, string) {
-	return r.checkOneStorage(dest)
+	status, errMsg := r.checkOneStorage(dest)
+	r.scheduleSnapshotFlush()
+	return status, errMsg
 }
 
 func (r *Runner) checkOneStorage(dest db.StorageDestination) (string, string) {

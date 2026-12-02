@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Recovered storage destinations no longer stay marked `Unhealthy` or keep the Dashboard `Needs attention` banner until the `03:30` daily health check: saved-card **Test** runs a persisted health check, **Reset breaker** re-checks health immediately, completed or partial backup runs that write items clear stale `failed` status, and `storage_health` WebSocket updates refresh both views live (#729).
 - Encrypted incremental and differential container backups no longer leak SFTP connections or leave temporary NFS mounts behind, `SFTPAdapter.Close()` closes active pooled connections, `NFSAdapter.Close()` tracks and retries failed unmounts, and storage file downloads and CLI dedup cleanup close their adapters (#721, #722).
 - Pages that fail to load show an error with Retry instead of an empty or "all clear" state (#681).
 - Links to a History run open it even when it is beyond the first page, or say when it no longer exists (#720).

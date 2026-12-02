@@ -195,29 +195,29 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 
 ## Storage
 
-| Method | Endpoint                       | Description                                                                                                                         |
-| ------ | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/storage`                     | List storage destinations (credentials redacted in the response)                                                                    |
-| POST   | `/storage`                     | Add a storage destination. Vault validates the configuration and removes secrets from the response                                  |
-| GET    | `/storage/{id}`                | Get storage destination (redacted)                                                                                                  |
-| PUT    | `/storage/{id}`                | Update specified fields. Vault rejects changes to `type` and `dedup_enabled`                                                        |
-| DELETE | `/storage/{id}`                | Delete a destination. Set `?force=true` to permit deletion with dependent jobs. Set `?deleteFiles=true` to also delete backup files |
-| POST   | `/storage/{id}/test`           | Test storage connection                                                                                                             |
-| POST   | `/storage/{id}/health-check`   | Run the storage health probe (used by the Dashboard health widget)                                                                  |
-| POST   | `/storage/{id}/capacity-check` | Refresh used / total / free capacity (broadcasts `storage_capacity_updated` over WS)                                                |
-| POST   | `/storage/{id}/breaker/close`  | Manually close the destination circuit breaker — clears sticky failure state                                                        |
-| POST   | `/storage/{id}/scan-orphans`   | Scan storage for orphaned files (no matching restore point)                                                                         |
-| POST   | `/storage/{id}/delete-orphans` | Delete files that `scan-orphans` found. Vault reports an error for each path during a backup, import, or sync                       |
-| GET    | `/storage/{id}/dedup-stats`    | Dedup repo statistics (chunks, packs, logical/physical bytes, dedup ratio)                                                          |
-| POST   | `/storage/{id}/gc`             | Run mark-and-sweep GC on the destination's dedup repo                                                                               |
-| POST   | `/storage/{id}/scan`           | Scan storage for importable backups. Send `passphrase` in the JSON body. Vault returns `400` if the query string contains it        |
-| POST   | `/storage/{id}/import`         | Import backups discovered during scan (preserves dedup manifest IDs)                                                                |
-| GET    | `/storage/{id}/db-backups`     | List Vault database backups found under `_vault/` on the destination (newest first)                                                 |
-| POST   | `/storage/{id}/restore-db`     | Restore the Vault database from a `_vault/` backup — see body fields below                                                          |
-| POST   | `/storage/dedup-keys/rewrap`   | After a recovery, re-seal dedup destinations with this server's key using the backup passphrase — see below                         |
-| GET    | `/storage/{id}/jobs`           | Returns `{ jobs: [{id, name}], job_count: N }` — dependent-job list                                                                 |
-| GET    | `/storage/{id}/list`           | List files under a storage path                                                                                                     |
-| GET    | `/storage/{id}/files`          | Download a file from storage                                                                                                        |
+| Method | Endpoint                       | Description                                                                                                                                                                                                                                       |
+| ------ | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/storage`                     | List storage destinations (credentials redacted in the response)                                                                                                                                                                                  |
+| POST   | `/storage`                     | Add a storage destination. Vault validates the configuration and removes secrets from the response                                                                                                                                                |
+| GET    | `/storage/{id}`                | Get storage destination (redacted)                                                                                                                                                                                                                |
+| PUT    | `/storage/{id}`                | Update specified fields. Vault rejects changes to `type` and `dedup_enabled`                                                                                                                                                                      |
+| DELETE | `/storage/{id}`                | Delete a destination. Set `?force=true` to permit deletion with dependent jobs. Set `?deleteFiles=true` to also delete backup files                                                                                                               |
+| POST   | `/storage/{id}/test`           | Test storage connection (stateless connectivity probe; returns `{"success": bool, "error"?: string}`)                                                                                                                                             |
+| POST   | `/storage/{id}/health-check`   | Run and persist the storage health probe (`{"status": "ok"\|"failed", "error": string}`, 120s write deadline; broadcasts `storage_health` over WS). Also cleared automatically when a `completed` or `partial` Backup Run writes `items_done > 0` |
+| POST   | `/storage/{id}/capacity-check` | Refresh used / total / free capacity (broadcasts `storage_capacity_updated` over WS)                                                                                                                                                              |
+| POST   | `/storage/{id}/breaker/close`  | Manually close the destination circuit breaker — clears sticky failure state and broadcasts `config_changed` (`entity: "storage"`)                                                                                                                |
+| POST   | `/storage/{id}/scan-orphans`   | Scan storage for orphaned files (no matching restore point)                                                                                                                                                                                       |
+| POST   | `/storage/{id}/delete-orphans` | Delete files that `scan-orphans` found. Vault reports an error for each path during a backup, import, or sync                                                                                                                                     |
+| GET    | `/storage/{id}/dedup-stats`    | Dedup repo statistics (chunks, packs, logical/physical bytes, dedup ratio)                                                                                                                                                                        |
+| POST   | `/storage/{id}/gc`             | Run mark-and-sweep GC on the destination's dedup repo                                                                                                                                                                                             |
+| POST   | `/storage/{id}/scan`           | Scan storage for importable backups. Send `passphrase` in the JSON body. Vault returns `400` if the query string contains it                                                                                                                      |
+| POST   | `/storage/{id}/import`         | Import backups discovered during scan (preserves dedup manifest IDs)                                                                                                                                                                              |
+| GET    | `/storage/{id}/db-backups`     | List Vault database backups found under `_vault/` on the destination (newest first)                                                                                                                                                               |
+| POST   | `/storage/{id}/restore-db`     | Restore the Vault database from a `_vault/` backup — see body fields below                                                                                                                                                                        |
+| POST   | `/storage/dedup-keys/rewrap`   | After a recovery, re-seal dedup destinations with this server's key using the backup passphrase — see below                                                                                                                                       |
+| GET    | `/storage/{id}/jobs`           | Returns `{ jobs: [{id, name}], job_count: N }` — dependent-job list                                                                                                                                                                               |
+| GET    | `/storage/{id}/list`           | List files under a storage path                                                                                                                                                                                                                   |
+| GET    | `/storage/{id}/files`          | Download a file from storage                                                                                                                                                                                                                      |
 
 ## Settings
 
@@ -467,6 +467,7 @@ Connect to `/api/v1/ws` for real-time event streaming. Events include:
 - `job_state` — backup or restore lifecycle transitions
 - `runner_queue` — current and queued jobs
 - `config_changed` — emitted after any CRUD mutation (jobs, storage, settings, replication) so dashboards refresh derived state
+- `storage_health` — emitted when a destination health check or backup-run recovery updates persisted health (`storage_dest_id`, `status`, `error`, `last_health_check`)
 - `import_completed` — emitted after a successful Storage → Import run
 
 ### Progress
