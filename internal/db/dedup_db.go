@@ -137,7 +137,7 @@ func normalizeAndValidateDedupDBPath(dedupPath, primaryPath string) (string, err
 	if trimmed == "" {
 		return "", errors.New("dedup db path must not be empty")
 	}
-	if slices.Contains(strings.Split(filepath.ToSlash(trimmed), "/"), "..") || strings.Contains(trimmed, "..") {
+	if slices.Contains(strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }), "..") {
 		return "", fmt.Errorf("dedup db path %q must not contain traversal components", dedupPath)
 	}
 	cleaned, err := filepath.Abs(filepath.Clean(trimmed))

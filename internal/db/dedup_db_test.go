@@ -140,9 +140,19 @@ func TestValidateDedupDBPath_RejectsBootSymlinksAndCollisions(t *testing.T) {
 		t.Error("expected error for symlinked parent resolving to /boot")
 	}
 
-	// Reject traversal and control chars.
+	// Reject traversal and control chars, while allowing ".." inside a directory name.
 	if err := ValidateDedupDBPath(dir+"/../dedup.db", primary); err == nil {
 		t.Error("expected error for .. traversal")
+	}
+	if err := ValidateDedupDBPath(filepath.Join(dir, `..\dedup.db`), primary); err == nil {
+		t.Error("expected error for backslash .. traversal")
+	}
+	dotDir := filepath.Join(dir, "Test..Subtest")
+	if err := os.MkdirAll(dotDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateDedupDBPath(filepath.Join(dotDir, "dedup.db"), primary); err != nil {
+		t.Errorf("expected directory name with .. substring to be allowed, got: %v", err)
 	}
 	if err := ValidateDedupDBPath(filepath.Join(dir, "bad\ndedup.db"), primary); err == nil {
 		t.Error("expected error for control character")
