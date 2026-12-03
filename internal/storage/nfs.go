@@ -305,7 +305,11 @@ func (n *NFSAdapter) mountLockedContext(ctx context.Context) error {
 		return fmt.Errorf("nfs: mount %s failed: %w\n%s", source, mountErr, strings.TrimSpace(string(out)))
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return n.abortMount(dir, fmt.Errorf("nfs: mount %s canceled: %w", source, ctxErr))
+		// Move unmount off the canceled caller's path; triggerPendingNFSCleanup
+		// tries once in the background and retains failed unmounts for retry.
+		recordPendingNFSUnmount(dir)
+		triggerPendingNFSCleanup()
+		return fmt.Errorf("nfs: mount %s canceled: %w", source, ctxErr)
 	}
 
 	basePath := dir

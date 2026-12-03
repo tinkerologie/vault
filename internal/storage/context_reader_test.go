@@ -1514,10 +1514,13 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 		pendingNFSMu.Unlock()
 	})
 
-	// Case 1: ctx cancels right as mountExportContext succeeds (nil err) and unmount fails once -> queued in stale & unmounted on Close().
+	// Case 1: ctx cancels right as mountExportContext succeeds (nil err): caller returns
+	// immediately without waiting on slow unmount, while background cleanup retries failures.
 	t.Run("mountExportContext completes as ctx cancels", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
-		var unmounted []string
+		unmountStarted := make(chan struct{})
+		releaseUnmount := make(chan struct{})
+		unmounted := make(chan string, 2)
 		unmountAttempts := 0
 		mountExport = nil
 		mountExportContext = func(context.Context, ...string) ([]byte, error) {
@@ -1527,9 +1530,11 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 		unmountExport = func(dir string) error {
 			unmountAttempts++
 			if unmountAttempts == 1 {
+				close(unmountStarted)
+				<-releaseUnmount
 				return errors.New("busy")
 			}
-			unmounted = append(unmounted, dir)
+			unmounted <- dir
 			return nil
 		}
 
@@ -1537,17 +1542,34 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer func() { _ = a.Close() }()
 		if _, err := a.ListContext(ctx, ""); !errors.Is(err, context.Canceled) {
 			t.Fatalf("ListContext err = %v, want context.Canceled", err)
 		}
-		if len(a.stale) != 1 {
-			t.Fatalf("stale = %v, want 1 refused mount retained for retry", a.stale)
+		// ListContext returned before releaseUnmount closed; now let background unmount fail.
+		<-unmountStarted
+		close(releaseUnmount)
+
+		// Wait until failed unmount is retained in pendingNFSUnmounts, then retry via CleanupPendingNFSMounts.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			pendingNFSMu.Lock()
+			n := len(pendingNFSUnmounts)
+			cleaning := pendingNFSCleaning
+			pendingNFSMu.Unlock()
+			if n > 0 && !cleaning {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
-		if err := a.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		if len(unmounted) != 1 {
-			t.Fatalf("expected Close to retry and unmount refused mount, got %v", unmounted)
+		CleanupPendingNFSMounts()
+		select {
+		case dir := <-unmounted:
+			if dir == "" {
+				t.Fatal("expected non-empty dir")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for CleanupPendingNFSMounts retry")
 		}
 	})
 
