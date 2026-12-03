@@ -124,8 +124,8 @@ func TestSFTPGetCapacityRespectsContextDeadline(t *testing.T) {
 	port, fp := startStallingSFTPServer(t)
 
 	adapter, err := NewSFTPAdapter(SFTPConfig{
-		Host:               "127.0.0.1",
-		Port:               port,
+		Host:     "127.0.0.1",
+		Port:     port,
 		User:     sftp458User,
 		Password: sftp458Password,
 		HostKey:  fp,
@@ -154,8 +154,8 @@ func TestSFTPGetCapacityClearsDeadlineOnSuccess(t *testing.T) {
 	t.Parallel()
 	srv := startSFTP458Server(t)
 	adapter, err := NewSFTPAdapter(SFTPConfig{
-		Host:               "127.0.0.1",
-		Port:               srv.port,
+		Host:     "127.0.0.1",
+		Port:     srv.port,
 		User:     sftp458User,
 		Password: sftp458Password,
 		HostKey:  srv.fingerprint,
