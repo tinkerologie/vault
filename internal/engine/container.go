@@ -302,6 +302,10 @@ var devicePrefixes = []string{
 	"/run",
 }
 
+// systemPathSkipReason is the skip reason for a bind mount whose host source
+// lies in a protected system tree (see safepath.IsProtectedSystemPath).
+const systemPathSkipReason = "protected host system path"
+
 // shouldSkipVolumeFiltered returns (skip bool, reason string, overridable bool) for an
 // Unraid bind mount or named volume. It skips known shared data paths and non-appdata volumes.
 //
@@ -345,6 +349,16 @@ func shouldSkipVolumeFiltered(source string, mountType string, appdataOnly bool,
 	// Named volumes are container application data by definition (Docker Compose stacks, etc.).
 	if mountType == "volume" || strings.HasPrefix(norm, "/var/lib/docker/volumes/") {
 		return false, "", false
+	}
+
+	// Host system files a container bind-mounts (/etc/localtime, /etc/timezone,
+	// /var/run/docker.sock, ...) lie in the protected trees no backup may read.
+	// They are skipped outright, whatever appdataOnly or included_mounts say,
+	// so the run never reaches the folder path policy that would otherwise fail
+	// the whole container (issue #742). Pure path check: the decision is made
+	// before anything touches the mount on disk.
+	if safepath.IsProtectedSystemPath(norm) {
+		return true, systemPathSkipReason, false
 	}
 
 	// Always back up appdata volumes matching effective prefixes.
@@ -850,24 +864,19 @@ func isMountForceIncluded(included []string, destination string) bool {
 }
 
 // extractAppdataOnly parses the appdata_only setting for a container backup
-// item. When true (the default for new jobs created after issue #317), non-appdata
-// mounts are excluded by default unless explicitly force-included. When false or
-// absent (legacy jobs), all mounts not matching skipPrefixes are included.
+// item. When true, non-appdata mounts are excluded unless explicitly
+// force-included. It is true unless the item explicitly opts out with false,
+// "false" or "0": the job wizard classifies every item as appdata-only, and
+// items saved without the key (before #317, or through the API, MCP or an
+// import) must be backed up the way the wizard shows them (issue #742).
 func extractAppdataOnly(settings map[string]any) bool {
-	if settings == nil {
-		return false
-	}
-	raw, ok := settings["appdata_only"]
-	if !ok || raw == nil {
-		return false
-	}
-	switch v := raw.(type) {
+	switch v := settings["appdata_only"].(type) {
 	case bool:
 		return v
 	case string:
-		return strings.EqualFold(v, "true") || v == "1"
+		return !strings.EqualFold(v, "false") && v != "0"
 	}
-	return false
+	return true
 }
 
 // extractAppdataPath parses the appdata_path setting injected into item.Settings

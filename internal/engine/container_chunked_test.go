@@ -110,7 +110,7 @@ func TestBackupChunked_DifferentialProducesCompleteManifest(t *testing.T) {
 	fullID, err := fh.BackupChunked(context.Background(), BackupItem{
 		Name:     "test",
 		Type:     "container",
-		Settings: map[string]any{"id": "abc123"},
+		Settings: map[string]any{"appdata_only": false, "id": "abc123"},
 	}, r, nil, noopProgress)
 	if err != nil {
 		t.Fatalf("full BackupChunked() error = %v", err)
@@ -154,6 +154,7 @@ func TestBackupChunked_DifferentialProducesCompleteManifest(t *testing.T) {
 		Name: "test",
 		Type: "container",
 		Settings: map[string]any{
+			"appdata_only":  false,
 			"id":            "abc123",
 			"changed_since": changedSince.UTC().Format(time.RFC3339),
 		},
@@ -242,7 +243,7 @@ func TestBackupChunked_NewVolumeChunkedFully(t *testing.T) {
 	fullID, err := (&ContainerHandler{cli: fullMock}).BackupChunked(context.Background(), BackupItem{
 		Name:     "test",
 		Type:     "container",
-		Settings: map[string]any{"id": "abc123"},
+		Settings: map[string]any{"appdata_only": false, "id": "abc123"},
 	}, r, nil, noopProgress)
 	if err != nil {
 		t.Fatalf("full BackupChunked() error = %v", err)
@@ -292,6 +293,7 @@ func TestBackupChunked_NewVolumeChunkedFully(t *testing.T) {
 		Name: "test",
 		Type: "container",
 		Settings: map[string]any{
+			"appdata_only":  false,
 			"id":            "abc123",
 			"changed_since": changedSince.UTC().Format(time.RFC3339),
 		},
@@ -420,7 +422,7 @@ func TestBackupChunked_UnchangedVolumeCarryForward(t *testing.T) {
 				writeFile(t, fullVol, "old.txt")
 				pinOld(t, fullVol, []string{"old.txt"})
 				fullID, err := (&ContainerHandler{cli: chunkedMockWithVolume(t, fullVol)}).BackupChunked(context.Background(), BackupItem{
-					Name: "test", Type: "container", Settings: map[string]any{"id": "abc123"},
+					Name: "test", Type: "container", Settings: map[string]any{"appdata_only": false, "id": "abc123"},
 				}, r, nil, noopProgress)
 				if err != nil {
 					t.Fatalf("full BackupChunked() error = %v", err)
@@ -448,6 +450,7 @@ func TestBackupChunked_UnchangedVolumeCarryForward(t *testing.T) {
 			manifestID, err := (&ContainerHandler{cli: chunkedMockWithVolume(t, diffVol)}).BackupChunked(context.Background(), BackupItem{
 				Name: "test", Type: "container",
 				Settings: map[string]any{
+					"appdata_only":  false,
 					"id":            "abc123",
 					"changed_since": reference.UTC().Format(time.RFC3339),
 				},
@@ -542,7 +545,7 @@ func TestBackupChunked_StopRestartBehaviour(t *testing.T) {
 			defer cleanup()
 
 			h := &ContainerHandler{cli: mock}
-			settings := map[string]any{"id": "abc123"}
+			settings := map[string]any{"appdata_only": false, "id": "abc123"}
 			if tc.noStop {
 				settings["no_stop"] = true
 			}
@@ -621,7 +624,7 @@ func TestBackupChunked_RestartsOnBackupError(t *testing.T) {
 	item := BackupItem{
 		Name:     "fail-test",
 		Type:     "container",
-		Settings: map[string]any{"id": "fail-id"},
+		Settings: map[string]any{"appdata_only": false, "id": "fail-id"},
 	}
 
 	// BackupChunked should fail because the mount source doesn't exist,
@@ -719,6 +722,7 @@ func TestBackupChunked_DifferentialStopBehaviour(t *testing.T) {
 				Name: "test",
 				Type: "container",
 				Settings: map[string]any{
+					"appdata_only":  false,
 					"id":            "abc123",
 					"changed_since": reference.UTC().Format(time.RFC3339),
 				},
@@ -776,7 +780,8 @@ func TestBackupChunked_AllMountsExcluded(t *testing.T) {
 		Name: "all-excluded",
 		Type: "container",
 		Settings: map[string]any{
-			"id": "abc123",
+			"appdata_only": false,
+			"id":           "abc123",
 			// newRunningMock's only eligible mount is /data.
 			"exclude_paths": []any{"/data"},
 		},
@@ -882,7 +887,7 @@ func TestBackupChunkedStopDecisionPrevAware(t *testing.T) {
 			fullID, err := (&ContainerHandler{cli: fullMock}).BackupChunked(context.Background(), BackupItem{
 				Name:     "test",
 				Type:     "container",
-				Settings: map[string]any{"id": "abc123"},
+				Settings: map[string]any{"appdata_only": false, "id": "abc123"},
 			}, r, nil, noopProgress)
 			if err != nil {
 				t.Fatalf("full BackupChunked() error = %v", err)
@@ -930,6 +935,7 @@ func TestBackupChunkedStopDecisionPrevAware(t *testing.T) {
 				Name: "test",
 				Type: "container",
 				Settings: map[string]any{
+					"appdata_only":  false,
 					"id":            "abc123",
 					"changed_since": changedSince.UTC().Format(time.RFC3339),
 				},
@@ -1092,7 +1098,7 @@ func TestBackupChunked_SingleFileAndSocketMounts(t *testing.T) {
 	manifestID, err := h.BackupChunked(context.Background(), BackupItem{
 		Name:     "ts",
 		Type:     "container",
-		Settings: map[string]any{"id": "abc123"},
+		Settings: map[string]any{"appdata_only": false, "id": "abc123"},
 	}, repo, nil, noopProgress)
 	if err != nil {
 		t.Fatalf("BackupChunked() error = %v", err)

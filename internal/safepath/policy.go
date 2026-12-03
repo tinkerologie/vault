@@ -83,16 +83,31 @@ func CheckVMNVRAMTarget(p string) (string, error) {
 // backups; every other protected system tree, and any ancestor of one, is not.
 func CheckFolderLocation(p string) (string, error) {
 	return checkPolicy(p, "folder path", "choose a location under /mnt or /boot", func(c string) bool {
-		for _, tree := range protectedStorageTrees {
-			if tree == flashRoot {
-				continue
-			}
-			if c == tree || isStrictDescendantPath(tree, c) || isStrictDescendantPath(c, tree) {
-				return false
-			}
-		}
-		return true
+		return !inProtectedSystemTree(c)
 	})
+}
+
+// IsProtectedSystemPath reports whether p, as written, is a protected host
+// system tree other than the flash drive (/etc, /usr, /var/lib, ...), lies
+// beneath one, or is an ancestor of one: exactly the paths CheckFolderLocation
+// refuses before it resolves symlinks. It does no I/O, so a classifier can use
+// it to skip such a path before anything touches it on disk (issue #742).
+func IsProtectedSystemPath(p string) bool {
+	return inProtectedSystemTree(canonicalAlias(filepath.Clean(p)))
+}
+
+// inProtectedSystemTree is the protected-tree rule shared by
+// CheckFolderLocation and IsProtectedSystemPath; c must be cleaned.
+func inProtectedSystemTree(c string) bool {
+	for _, tree := range protectedStorageTrees {
+		if tree == flashRoot {
+			continue
+		}
+		if c == tree || isStrictDescendantPath(tree, c) || isStrictDescendantPath(c, tree) {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckStageCleanupLocation authorizes a staging directory for recursive cleanup:

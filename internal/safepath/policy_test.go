@@ -373,3 +373,24 @@ func TestRemoveAllowlistedFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestIsProtectedSystemPath(t *testing.T) {
+	t.Parallel()
+	for _, p := range []string{"/", "/etc", "/etc/timezone", "/etc/localtime", "/usr/share/zoneinfo", "/var/log/nginx", "/var/lib/docker/image", "/var/run/docker.sock", "/root/.ssh", "/var", "/private/etc/localtime", "/etc/../etc/passwd"} {
+		if !IsProtectedSystemPath(p) {
+			t.Errorf("IsProtectedSystemPath(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"/boot", "/boot/config/plugins/x", "/mnt/user/appdata/gitea", "/mnt/disks/ssd/x", "/opt/data", "/tmp/x", "/srv/x", "/etcetera/x", "/variable"} {
+		if IsProtectedSystemPath(p) {
+			t.Errorf("IsProtectedSystemPath(%q) = true, want false", p)
+		}
+	}
+	// It is the same rule CheckFolderLocation applies, so the two cannot drift.
+	for _, p := range []string{"/etc/timezone", "/usr/local", "/var", "/mnt/user/share", "/boot", "/opt/data"} {
+		_, err := CheckFolderLocation(p)
+		if refused := err != nil; refused != IsProtectedSystemPath(p) {
+			t.Errorf("%q: CheckFolderLocation refused=%v, IsProtectedSystemPath=%v", p, refused, IsProtectedSystemPath(p))
+		}
+	}
+}
