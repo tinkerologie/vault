@@ -310,8 +310,22 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 // bits so Restore can recreate them with the same mode. Empty files produce
 // a manifest entry with zero chunks (not an error).
 func (h *FolderHandler) BackupChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, safepath.CheckFolderLocation)
+}
+
+// backupMountChunked chunks one container mount for ContainerHandler. The
+// source is authorized as a container mount source, which also admits a
+// named volume's data directory under /var/lib/docker (issue #746). It is
+// unexported so a folder item, which users configure, can never reach it.
+func (h *FolderHandler) backupMountChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, checkContainerMountSource)
+}
+
+// backupChunkedWithPolicy authorizes the item's path with policy, then chunks
+// it and writes its manifest.
+func (h *FolderHandler) backupChunkedWithPolicy(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc, policy func(string) (string, error)) (dedup.ID, error) {
 	if p, _ := item.Settings["path"].(string); p != "" {
-		if _, err := safepath.CheckFolderLocation(p); err != nil {
+		if _, err := policy(p); err != nil {
 			return dedup.ID{}, fmt.Errorf("refusing to back up: %w", err)
 		}
 	}

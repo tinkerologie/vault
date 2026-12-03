@@ -87,6 +87,23 @@ func CheckFolderLocation(p string) (string, error) {
 	})
 }
 
+// CheckContainerMountSource authorizes a container mount source as a backup
+// source: anywhere CheckFolderLocation allows, or a Docker named volume's data
+// directory (/var/lib/docker/volumes/<name>/_data). Only the container engine
+// may use it; folder items keep CheckFolderLocation, so a user cannot point
+// one at Docker's tree (issue #746).
+func CheckContainerMountSource(p string) (string, error) {
+	return checkPolicy(p, "container mount source", "choose a location under /mnt or /boot, or a named volume", func(c string) bool {
+		return !inProtectedSystemTree(c) || isDockerVolumeData(c)
+	})
+}
+
+// IsDockerVolumeData reports whether p, as written, is a Docker named volume's
+// data directory or lies inside one. It cleans p and does no I/O.
+func IsDockerVolumeData(p string) bool {
+	return filepath.IsAbs(p) && isDockerVolumeData(canonicalAlias(filepath.Clean(p)))
+}
+
 // IsProtectedSystemPath reports whether p, as written, is a protected host
 // system tree other than the flash drive (/etc, /usr, /var/lib, ...), lies
 // beneath one, or is an ancestor of one: exactly the paths CheckFolderLocation

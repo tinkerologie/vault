@@ -326,19 +326,31 @@ var devicePrefixes = []string{
 	"/run",
 }
 
+// checkContainerMountSource authorizes a container mount source before the
+// dedup path chunks it. A variable so tests can observe the decision: a named
+// volume's real data directory cannot be created outside a Docker host.
+var checkContainerMountSource = safepath.CheckContainerMountSource
+
 // isNamedVolumeMount reports whether a mount is a Docker named volume, whose
 // data lives under /var/lib/docker and is backed up despite that protected
-// tree. norm must be cleaned.
+// tree: Docker reports it as a volume, or its source is a volume's _data
+// directory. A bind of the volume tree itself or of a volume's parent
+// directory is not (issue #746). norm must be cleaned.
 func isNamedVolumeMount(norm, mountType string) bool {
-	return mountType == "volume" || strings.HasPrefix(norm, "/var/lib/docker/volumes/")
+	return mountType == "volume" || safepath.IsDockerVolumeData(norm)
 }
 
 // resolvesIntoProtectedTree reports whether a mount that the classifier let
 // through only reaches a protected system tree once its symlinks are resolved
-// (an appdata symlink to /etc). Named volumes are exempt, as they are in
-// shouldSkipVolumeFiltered (issue #742).
+// (an appdata symlink to /etc). A Docker-managed volume, and any mount that
+// resolves into named volume data, is exempt as in shouldSkipVolumeFiltered
+// (issues #742, #746); a bind whose source merely sits in a volume is judged
+// by where it resolves.
 func resolvesIntoProtectedTree(mnt container.MountPoint, resolved string) bool {
-	return !isNamedVolumeMount(filepath.Clean(mnt.Source), string(mnt.Type)) && safepath.IsProtectedSystemPath(resolved)
+	if mnt.Type == "volume" || safepath.IsDockerVolumeData(resolved) {
+		return false
+	}
+	return safepath.IsProtectedSystemPath(resolved)
 }
 
 // systemPathSkipReason is the skip reason for a bind mount whose host source
@@ -2968,7 +2980,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 							"exclude_paths": mapExclusionsToVolume(exclusions, mnt.Destination),
 						},
 					}
-					volManifestID, vErr := fh.BackupChunked(ctx, volItem, repo, nil, progress)
+					volManifestID, vErr := fh.backupMountChunked(ctx, volItem, repo, nil, progress)
 					if vErr != nil {
 						return fmt.Errorf("backup unchanged volume %s: %w", mnt.Destination, vErr)
 					}
@@ -2991,7 +3003,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 			if volParent != nil {
 				volItem.Settings["changed_since"] = item.Settings["changed_since"]
 			}
-			volManifestID, vErr := fh.BackupChunked(ctx, volItem, repo, volParent, progress)
+			volManifestID, vErr := fh.backupMountChunked(ctx, volItem, repo, volParent, progress)
 			if vErr != nil {
 				return fmt.Errorf("backup volume %s: %w", mnt.Destination, vErr)
 			}
