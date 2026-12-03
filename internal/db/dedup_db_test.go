@@ -593,3 +593,329 @@ func TestMoveDedupDB_SymlinkIdentityNoOp(t *testing.T) {
 		t.Fatalf("HasDedupChunk after symlink no-op = (%v, %v), want (true, nil)", has, err)
 	}
 }
+
+func TestDedupDB_SameLocationAndErrorBranches(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d1 := filepath.Join(dir, "a", "dedup.db")
+	d2 := filepath.Join(dir, "b", "dedup.db")
+	if err := os.MkdirAll(filepath.Dir(d1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(d2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d1, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(d1, d2); err != nil {
+		t.Fatal(err)
+	}
+	if !SameDedupDBLocation(d1, d2) {
+		t.Errorf("SameDedupDBLocation hardlinked files = false, want true")
+	}
+
+	// OpenWithOptions rejects invalid dedup path and /boot implicit sibling.
+	if _, err := OpenWithOptions(filepath.Join(dir, "vault.db"), OpenOptions{DedupPath: dir + "/../bad/dedup.db"}); err == nil {
+		t.Error("expected OpenWithOptions error on traversal dedup path")
+	}
+	if _, err := OpenWithOptions("/boot/config/plugins/vault/vault.db", OpenOptions{}); err == nil {
+		t.Error("expected OpenWithOptions error when /boot primary DB omits DedupPath")
+	}
+	blocking := filepath.Join(dir, "file-dir")
+	if err := os.WriteFile(blocking, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openDedupHandles(filepath.Join(blocking, "dedup.db")); err == nil {
+		t.Error("expected openDedupHandles error when parent is a file")
+	}
+
+	// deleteDedupIndexForStorage returns nil when WithoutDedup and errors when writer closed.
+	noDedup, err := OpenWithoutDedup(filepath.Join(dir, "nodedup.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noDedup.Close()
+	if err := noDedup.deleteDedupIndexForStorage(1); err != nil {
+		t.Errorf("deleteDedupIndexForStorage on WithoutDedup = %v, want nil", err)
+	}
+
+	dbWithDedup, err := OpenWithOptions(filepath.Join(dir, "withdedup.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbWithDedup.Close()
+	destID, err := dbWithDedup.CreateStorageDestination(StorageDestination{Name: "d1", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbWithDedup.UpsertDedupPack(DedupPack{ID: "p1", StorageID: destID, Path: "_vault/packs/p1", SizeBytes: 10, ChunkCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// RebuildDedupDestinationIndexIfEmpty is a no-op when packs already exist.
+	called := false
+	if err := dbWithDedup.RebuildDedupDestinationIndexIfEmpty(t.Context(), destID, func(func(DedupPack) error, func(DedupChunk) error) error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("RebuildDedupDestinationIndexIfEmpty: %v", err)
+	}
+	if called {
+		t.Error("RebuildDedupDestinationIndexIfEmpty should not replay when destination already has packs")
+	}
+
+	_ = dbWithDedup.dedupHandles.Load().writer.Close()
+	if err := dbWithDedup.deleteDedupIndexForStorage(destID); err == nil {
+		t.Error("expected deleteDedupIndexForStorage error when dedup writer is closed")
+	}
+
+	// nil stagedDedupMove helpers and MoveDedupDB after Close() are safe no-ops.
+	var nilMove *stagedDedupMove
+	if oldP, newP := nilMove.commit(); oldP != "" || newP != "" {
+		t.Errorf("nil commit = (%q, %q), want empty", oldP, newP)
+	}
+	nilMove.abort()
+
+	dbMoveClosed, err := OpenWithOptions(filepath.Join(dir, "closed-move.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache2", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dbMoveClosed.Close()
+	if mig, err := dbMoveClosed.MoveDedupDB(t.Context(), filepath.Join(dir, "cache3", "dedup.db")); err != nil || mig != nil {
+		t.Errorf("MoveDedupDB after Close = (%+v, %v), want (nil, nil)", mig, err)
+	}
+
+	// deleteDedupIndexForStorage error inside tx (DELETE FROM dedup_packs fails when table dropped).
+	dbDrop, err := OpenWithOptions(filepath.Join(dir, "drop-pack.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache4", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbDrop.Close()
+	if _, err := dbDrop.ExecDedup("DROP TABLE dedup_packs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbDrop.deleteDedupIndexForStorage(1); err == nil {
+		t.Error("expected deleteDedupIndexForStorage error when dedup_packs table is missing")
+	}
+
+	// completePendingDedupVacuum returns nil when settingDedupVacuumPending != "1".
+	if err := dbDrop.SetSetting(settingDedupVacuumPending, "0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbDrop.completePendingDedupVacuum(t.Context()); err != nil {
+		t.Errorf("completePendingDedupVacuum(0) = %v, want nil", err)
+	}
+
+	// ListDedupPacks scan error and RebuildDedupDestinationIndexIfEmpty closed error.
+	dbScan, err := OpenWithOptions(filepath.Join(dir, "scan-err.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache5", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbScan.Close()
+	if _, err := dbScan.ExecDedup("INSERT INTO dedup_packs (id, storage_id, path, size_bytes, chunk_count) VALUES ('bad', 1, 'p', 'not-int', 1)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbScan.ListDedupPacks(1); err == nil {
+		t.Error("expected ListDedupPacks scan error on non-integer size_bytes")
+	}
+	_ = dbDrop.dedupHandles.Load().writer.Close()
+	if err := dbDrop.RebuildDedupDestinationIndexIfEmpty(t.Context(), 1, func(func(DedupPack) error, func(DedupChunk) error) error { return nil }); err == nil {
+		t.Error("expected RebuildDedupDestinationIndexIfEmpty error on closed dedup writer")
+	}
+
+	// deleteDedupIndexForStorage error on first statement (dedup_chunks missing).
+	dbNoChunks, err := OpenWithOptions(filepath.Join(dir, "no-chunks.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache6", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbNoChunks.Close()
+	if _, err := dbNoChunks.ExecDedup("DROP TABLE dedup_chunks"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbNoChunks.deleteDedupIndexForStorage(1); err == nil {
+		t.Error("expected deleteDedupIndexForStorage error when dedup_chunks table is missing")
+	}
+
+	// MoveDedupDB into a read-only parent directory (new subdir) fails at mkdirAllValidated.
+	if os.Geteuid() != 0 {
+		roParent := filepath.Join(dir, "ro-parent")
+		if err := os.MkdirAll(roParent, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(roParent, 0o755) }()
+		if _, err := dbNoChunks.MoveDedupDB(t.Context(), filepath.Join(roParent, "sub", "dedup.db")); err == nil {
+			t.Error("expected MoveDedupDB error when creating subdirectory under read-only parent")
+		}
+	}
+
+	// completePendingDedupVacuum returns error when context is canceled.
+	if err := dbNoChunks.SetSetting(settingDedupVacuumPending, "1"); err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := dbNoChunks.completePendingDedupVacuum(cctx); err == nil {
+		t.Error("expected completePendingDedupVacuum error with canceled context")
+	}
+
+	// columnExistsInSQLDB error on closed DB.
+	_ = dbDrop.dedupHandles.Load().reader.Close()
+	if _, err := columnExistsInSQLDB(t.Context(), dbDrop.dedupHandles.Load().reader, "dedup_packs", "pending_delete"); err == nil {
+		t.Error("expected columnExistsInSQLDB error on closed DB")
+	}
+
+	// cleanupLegacyDedupTables error when trigger aborts DELETE on non-empty table.
+	if _, err := dbNoChunks.Exec(`CREATE TABLE dedup_packs (id TEXT PRIMARY KEY); INSERT INTO dedup_packs (id) VALUES ('x'); CREATE TRIGGER block_del_packs BEFORE DELETE ON dedup_packs BEGIN SELECT RAISE(ABORT, 'blocked'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbNoChunks.cleanupLegacyDedupTables(t.Context(), true, false, false); err == nil {
+		t.Error("expected cleanupLegacyDedupTables error when DELETE trigger aborts")
+	}
+
+	// rebuildDedupDestinationIndex error paths via triggers / dropped tables.
+	dbReb, err := OpenWithOptions(filepath.Join(dir, "reb-err.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache7", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbReb.Close()
+	if err := dbReb.UpsertDedupPack(DedupPack{ID: "p1", StorageID: 1, Path: "p", SizeBytes: 1, ChunkCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbReb.UpsertDedupChunk(DedupChunk{ChunkID: []byte("c1"), StorageID: 1, PackID: "p1", Offset: 0, Length: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbReb.ExecDedup(`CREATE TRIGGER blk_ins_pack BEFORE INSERT ON dedup_packs BEGIN SELECT RAISE(ABORT, 'ins-pack'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbReb.RebuildDedupDestinationIndex(t.Context(), 1, func(replacePack func(DedupPack) error, _ func(DedupChunk) error) error {
+		return replacePack(DedupPack{ID: "p2", StorageID: 1, Path: "p2", SizeBytes: 1, ChunkCount: 1})
+	}); err == nil {
+		t.Error("expected replacePack error")
+	}
+	if _, err := dbReb.ExecDedup(`CREATE TRIGGER blk_del_pack BEFORE DELETE ON dedup_packs BEGIN SELECT RAISE(ABORT, 'del-pack'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbReb.RebuildDedupDestinationIndex(t.Context(), 1, func(func(DedupPack) error, func(DedupChunk) error) error { return nil }); err == nil {
+		t.Error("expected clear dedup_packs error")
+	}
+	if _, err := dbReb.ExecDedup(`CREATE TRIGGER blk_del_chunk BEFORE DELETE ON dedup_chunks BEGIN SELECT RAISE(ABORT, 'del-chunk'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbReb.RebuildDedupDestinationIndex(t.Context(), 1, func(func(DedupPack) error, func(DedupChunk) error) error { return nil }); err == nil {
+		t.Error("expected clear dedup_chunks error")
+	}
+	if _, err := dbReb.ExecDedup(`DROP TRIGGER blk_del_chunk; DROP TRIGGER blk_del_pack; DROP TABLE dedup_chunks;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbReb.RebuildDedupDestinationIndex(t.Context(), 1, func(func(DedupPack) error, func(DedupChunk) error) error { return nil }); err == nil {
+		t.Error("expected prepare replace chunk error when dedup_chunks dropped")
+	}
+	if _, err := dbReb.ExecDedup(`DROP TABLE dedup_packs;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbReb.RebuildDedupDestinationIndexIfEmpty(t.Context(), 1, func(func(DedupPack) error, func(DedupChunk) error) error { return nil }); err == nil {
+		t.Error("expected check existing dedup packs error when dedup_packs dropped")
+	}
+	if err := dbReb.RebuildDedupDestinationIndex(t.Context(), 1, func(func(DedupPack) error, func(DedupChunk) error) error { return nil }); err == nil {
+		t.Error("expected clear dedup chunks error when dedup_chunks dropped")
+	}
+
+	// openDedupHandles fails on read-only non-initialized dedup.db file.
+	if os.Geteuid() != 0 {
+		roDedupFile := filepath.Join(dir, "ro-dedup.db")
+		if err := os.WriteFile(roDedupFile, []byte{}, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openDedupHandles(roDedupFile); err == nil {
+			t.Error("expected openDedupHandles error on read-only 0-byte file")
+		}
+	}
+
+	// completePendingDedupVacuum errors: VACUUM inside open transaction and trigger blocking DELETE on settings.
+	dbVac, err := OpenWithOptions(filepath.Join(dir, "vac-err.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache8", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbVac.Close()
+	if err := dbVac.SetSetting(settingDedupVacuumPending, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbVac.Exec(`CREATE TRIGGER blk_del_vac BEFORE DELETE ON settings WHEN OLD.key = 'dedup_vacuum_pending' BEGIN SELECT RAISE(ABORT, 'del-vac'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbVac.completePendingDedupVacuum(t.Context()); err == nil {
+		t.Error("expected completePendingDedupVacuum error when DELETE trigger blocks clearing marker")
+	}
+	if _, err := dbVac.Exec(`DROP TRIGGER blk_del_vac`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbVac.Exec(`PRAGMA query_only = ON`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbVac.completePendingDedupVacuum(t.Context()); err == nil {
+		t.Error("expected completePendingDedupVacuum error when query_only=ON")
+	}
+	_, _ = dbVac.Exec(`PRAGMA query_only = OFF`)
+
+	// migrateLegacyDedup propagates cleanupLegacyDedupTables error and copyLegacyDedupRows ATTACH error.
+	if err := dbNoChunks.migrateLegacyDedup(t.Context()); err == nil {
+		t.Error("expected migrateLegacyDedup error when cleanupLegacyDedupTables trigger aborts")
+	}
+	dbAttachErr := &DB{path: filepath.Join(dir, "missing-dir", "vault.db")}
+	dbAttachErr.dedupHandles.Store(dbVac.dedupHandles.Load())
+	dbAttachErr.handles.Store(dbVac.handles.Load())
+	if err := dbAttachErr.copyLegacyDedupRows(t.Context(), false, false, false); err == nil {
+		t.Error("expected copyLegacyDedupRows ATTACH error on missing directory primary path")
+	}
+
+	// deleteDedupIndexForStorage error on DELETE FROM dedup_packs (with dedup_packs intact).
+	dbPackTrig, err := OpenWithOptions(filepath.Join(dir, "pack-trig.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache9", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbPackTrig.Close()
+	if err := dbPackTrig.UpsertDedupPack(DedupPack{ID: "px", StorageID: 1, Path: "p", SizeBytes: 1, ChunkCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbPackTrig.ExecDedup(`CREATE TRIGGER blk_del_pack_2 BEFORE DELETE ON dedup_packs BEGIN SELECT RAISE(ABORT, 'pack-del'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbPackTrig.deleteDedupIndexForStorage(1); err == nil {
+		t.Error("expected deleteDedupIndexForStorage error when dedup_packs delete trigger aborts")
+	}
+
+	// migrateLegacyDedup propagates cleanupLegacyDedupTables error when settings marker insert aborts.
+	dbMigClean, err := OpenWithOptions(filepath.Join(dir, "mig-clean.db"), OpenOptions{
+		DedupPath: filepath.Join(dir, "cache10", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbMigClean.Close()
+	if _, err := dbMigClean.Exec(`
+		CREATE TABLE dedup_packs (id TEXT PRIMARY KEY, storage_id INTEGER NOT NULL, path TEXT NOT NULL, size_bytes INTEGER NOT NULL, chunk_count INTEGER NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, pending_delete INTEGER DEFAULT 0);
+		INSERT INTO dedup_packs (id, storage_id, path, size_bytes, chunk_count) VALUES ('p-mig', 1, 'p', 1, 1);
+		CREATE TRIGGER blk_vac_marker BEFORE INSERT ON settings WHEN NEW.key = 'dedup_vacuum_pending' BEGIN SELECT RAISE(ABORT, 'marker-blk'); END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbMigClean.migrateLegacyDedup(t.Context()); err == nil {
+		t.Error("expected migrateLegacyDedup error when vacuum marker trigger aborts")
+	}
+}

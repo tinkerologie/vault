@@ -599,7 +599,7 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Query().Get("path")
 	}
 
-	manifests, err := h.runner.ScanStorageManifests(dest, req.Passphrase)
+	manifests, err := h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
 	if err != nil {
 		respondInternalError(w, err)
 		return

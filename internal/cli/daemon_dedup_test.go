@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -347,4 +348,137 @@ func TestDaemonStartup_USBRestoreRetiresStalePoolDedupDB(t *testing.T) {
 	if err := rawDedup.QueryRow("SELECT COUNT(*) FROM dedup_packs WHERE id = 'p-stale-pool'").Scan(&cnt); err != nil || cnt != 0 {
 		t.Fatalf("stale pool dedup pack count = %d (err=%v), want 0 after USB restore", cnt, err)
 	}
+}
+
+func TestDaemonStartup_HybridRetiresPoolDedupAfterUSBDirectSession(t *testing.T) {
+	e := newDaemonEnv458(t)
+	pool := e.mountPool(t, "cache", true)
+
+	cfgPath := filepath.Join(filepath.Dir(e.dbPath), "vault.cfg")
+	if err := config.WriteCfgValue(cfgPath, "ALLOW_UNSIGNED_SNAPSHOT", "yes"); err != nil {
+		t.Fatal(err)
+	}
+
+	poolSnap := filepath.Join(pool, ".vault", "vault.db")
+	poolDedup := filepath.Join(pool, ".vault", "dedup.db")
+	if err := os.MkdirAll(filepath.Dir(poolSnap), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a stale pool dedup.db from before the USB-direct session.
+	stalePoolDB, err := db.OpenWithOptions(poolSnap, db.OpenOptions{DedupPath: poolDedup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destID, err := stalePoolDB.CreateStorageDestination(db.StorageDestination{
+		Name: "d1", Type: "local", Config: "{}", DedupEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stalePoolDB.UpsertDedupPack(db.DedupPack{
+		ID: "p-stale-pool", StorageID: destID, Path: "_vault/packs/p-stale-pool", SizeBytes: 256, ChunkCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Record last_dedup_db_path as /var/local/vault/dedup.db (from a USB-direct session)
+	// in the snapshot restored as "primary" so reconciliation triggers even when
+	// restorationInfo.Source is not a usb_* source.
+	if err := stalePoolDB.SetSetting(db.SettingLastDedupDBPath, "/var/local/vault/dedup.db"); err != nil {
+		t.Fatal(err)
+	}
+	_ = stalePoolDB.Close()
+
+	if err := e.run(t); err != nil {
+		t.Fatalf("daemon RunE: %v", err)
+	}
+
+	// Stale pool dedup.db must have been retired before reopening.
+	rawDedup, err := sql.Open("sqlite", poolDedup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDedup.Close()
+	var cnt int
+	if err := rawDedup.QueryRow("SELECT COUNT(*) FROM dedup_packs WHERE id = 'p-stale-pool'").Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("stale pool dedup pack count = %d (err=%v), want 0 after USB-direct path reconciliation", cnt, err)
+	}
+
+	// Updated snapshot must now record poolDedup as last_dedup_db_path.
+	checkSnap, err := db.OpenWithoutDedup(poolSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer checkSnap.Close()
+	if got, _ := checkSnap.GetSetting(db.SettingLastDedupDBPath, ""); got != poolDedup {
+		t.Errorf("restored snapshot %s = %q, want %q", db.SettingLastDedupDBPath, got, poolDedup)
+	}
+
+	// Non-hybrid daemon run records hybridWorkingDir/dedup.db as last_dedup_db_path.
+	eNonHybrid := newDaemonEnv458(t)
+	seedLegacyBootDBForDaemonTest(t, eNonHybrid.dbPath)
+	if err := eNonHybrid.run(t); err != nil {
+		t.Fatalf("non-hybrid daemon RunE: %v", err)
+	}
+	nonHybridDB, err := db.OpenWithoutDedup(eNonHybrid.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nonHybridDB.Close()
+	wantWorkingDedup := filepath.Join(hybridWorkingDir, "dedup.db")
+	if got, _ := nonHybridDB.GetSetting(db.SettingLastDedupDBPath, ""); got != wantWorkingDedup {
+		t.Errorf("non-hybrid %s = %q, want %q", db.SettingLastDedupDBPath, got, wantWorkingDedup)
+	}
+
+	// Edge branches for helpers.
+	retireStaleDedupDB("")
+	retireStaleDedupDB(":memory:")
+	retireStaleDedupDB("/bad/../dedup.db")
+	// Non-empty directory at dedup.db triggers RemoveAllowlistedFiles error log branch.
+	errDir := filepath.Join(t.TempDir(), "dedup-err")
+	if err := os.MkdirAll(filepath.Join(errDir, "dedup.db", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	retireStaleDedupDB(filepath.Join(errDir, "dedup.db"))
+
+	reconcileLastDedupDBPath(nil)
+	noDedupDB, err := db.OpenWithoutDedup(filepath.Join(t.TempDir(), "nodedup.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconcileLastDedupDBPath(noDedupDB)
+	_ = noDedupDB.Close()
+
+	closedDedupDB, err := db.OpenWithOptions(filepath.Join(t.TempDir(), "closed.db"), db.OpenOptions{
+		DedupPath: filepath.Join(t.TempDir(), "cache", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closedDedupDB.Close()
+	reconcileUSBBackupSetting(closedDedupDB, true)
+	reconcileLastDedupDBPath(closedDedupDB)
+
+	// CLI dedup helpers: canceled context, commandContext with cmd.Context(), empty hybridWorkingDir fallback.
+	resetDedupFlags458(t)
+	dedupDestID = 1
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := openDedupContext(cctx, filepath.Join(t.TempDir(), "v.db"), "", "", false); err == nil {
+		t.Error("expected openDedupContext error with canceled context")
+	}
+	cmdWithCtx := rootCmd
+	cmdWithCtx.SetContext(cctx)
+	if gotCtx := commandContext(cmdWithCtx); gotCtx != cctx {
+		t.Error("expected commandContext to return cmd.Context()")
+	}
+	cmdWithCtx.SetContext(nil)
+
+	prevWD := hybridWorkingDir
+	hybridWorkingDir = ""
+	dbFallback := filepath.Join(t.TempDir(), "vault.db")
+	if got := resolveCLIDedupDBPath(dbFallback, ""); got != filepath.Join(filepath.Dir(dbFallback), "dedup.db") {
+		t.Errorf("resolveCLIDedupDBPath empty working dir = %q", got)
+	}
+	hybridWorkingDir = prevWD
 }

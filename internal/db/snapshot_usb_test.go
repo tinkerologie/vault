@@ -476,3 +476,260 @@ func TestCopySnapshotArtifactContext_Cancellation(t *testing.T) {
 		t.Errorf("existing USB shadow mtime altered on cancel: got=%v want=%v (err=%v)", fi.ModTime(), priorTime, err)
 	}
 }
+
+func TestUSBShadowErrorBranchesAndRefresh(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d := setupTestDB(t)
+	snapPath := filepath.Join(dir, "pool", "vault.db")
+	usbPath := filepath.Join(dir, "boot", "vault.db.backup")
+	if err := os.MkdirAll(filepath.Dir(snapPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(usbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sm := NewSnapshotManager(d, snapPath, snapPath)
+	sm.ConfigureUSBBackup(usbPath, true)
+	sm.SetUSBStatFSFunc(func(string) (fsstat.FilesystemInfo, error) {
+		return fsstat.FilesystemInfo{FreeBytes: 1 << 30}, nil
+	})
+
+	// statRegularFileSize on missing path returns error.
+	if _, err := statRegularFileSize(filepath.Join(dir, "missing.db")); err == nil {
+		t.Error("expected error from statRegularFileSize on missing file")
+	}
+
+	// usbPreflightSkipError.Error() returns reason.
+	skipErr := &usbPreflightSkipError{reason: "custom reason"}
+	if skipErr.Error() != "custom reason" {
+		t.Errorf("usbPreflightSkipError.Error() = %q, want custom reason", skipErr.Error())
+	}
+
+	// copySnapshotArtifactContext validation and missing source errors.
+	if err := sm.copySnapshotArtifactContext(t.Context(), "/bad/../snap.db", usbPath); err == nil {
+		t.Error("expected error for traversal snapshot source")
+	}
+	if err := sm.copySnapshotArtifactContext(t.Context(), snapPath, "/bad/../usb.db"); err == nil {
+		t.Error("expected error for traversal USB dest")
+	}
+	if err := sm.copySnapshotArtifactContext(t.Context(), snapPath, usbPath); err == nil {
+		t.Error("expected error when snapshot source does not exist")
+	}
+	// Missing dest directory after snapshot exists.
+	if err := sm.SaveSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.copySnapshotArtifactContext(t.Context(), snapPath, filepath.Join(dir, "no-such-dir", "vault.db.backup")); err == nil {
+		t.Error("expected error when USB backup parent directory does not exist")
+	}
+
+	// RefreshUSBBackupContext writes shadow from snapshot and handles canceled ctx.
+	res := sm.RefreshUSBBackupContext(t.Context())
+	if res.ShadowOutcome != USBShadowWritten || res.ShadowErr != nil {
+		t.Fatalf("RefreshUSBBackupContext = %+v, want USBShadowWritten", res)
+	}
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cRes := sm.RefreshUSBBackupContext(cctx)
+	if cRes.ShadowOutcome != USBShadowFailed || !errors.Is(cRes.ShadowErr, context.Canceled) {
+		t.Fatalf("RefreshUSBBackupContext(canceled) = %+v, want USBShadowFailed", cRes)
+	}
+
+	// backupWorkingDBToUSBWithPreflight validation, cancel, and rename failure branches.
+	if err := sm.backupWorkingDBToUSBWithPreflight(cctx, usbPath); !errors.Is(err, context.Canceled) {
+		t.Errorf("backupWorkingDBToUSBWithPreflight(canceled) = %v, want context.Canceled", err)
+	}
+	if err := sm.backupWorkingDBToUSBWithPreflight(t.Context(), "/bad/../usb.db"); err == nil {
+		t.Error("expected error for traversal dest")
+	}
+	// Make usbPath a non-empty directory so renameValidated(tmp, validDest) fails.
+	_ = os.Remove(usbPath)
+	if err := os.MkdirAll(filepath.Join(usbPath, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.backupWorkingDBToUSBWithPreflight(t.Context(), usbPath); err == nil {
+		t.Error("expected rename error when destination is a non-empty directory")
+	}
+
+	// SetUSBBackupEnabledContext(canceled, true) and SaveSnapshotAndUSBBackupContext(canceled).
+	if res := sm.SetUSBBackupEnabledContext(cctx, true); res.ShadowOutcome != USBShadowFailed || !errors.Is(res.ShadowErr, context.Canceled) {
+		t.Errorf("SetUSBBackupEnabledContext(canceled, true) = %+v, want USBShadowFailed", res)
+	}
+	if err := sm.SaveSnapshotAndUSBBackupContext(cctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("SaveSnapshotAndUSBBackupContext(canceled) = %v, want context.Canceled", err)
+	}
+
+	// copyFileContext error branches: pre-canceled ctx, missing src, directory src (Read error), cancel after last chunk.
+	if err := copyFileContext(cctx, filepath.Join(dir, "nope.db"), filepath.Join(dir, "out.db"), nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("expected copyFileContext canceled error, got %v", err)
+	}
+	if err := copyFileContext(t.Context(), filepath.Join(dir, "nope.db"), filepath.Join(dir, "out.db"), nil); err == nil {
+		t.Error("expected copyFileContext error on missing src")
+	}
+	if err := copyFileContext(t.Context(), dir, filepath.Join(dir, "out.db"), nil); err == nil {
+		t.Error("expected copyFileContext error when src is a directory")
+	}
+	smallSrc := filepath.Join(dir, "small.bin")
+	if err := os.WriteFile(smallSrc, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eofCtx, eofCancel := context.WithCancel(t.Context())
+	if err := copyFileContext(eofCtx, smallSrc, filepath.Join(dir, "eof.bin"), func() {
+		eofCancel()
+	}); !errors.Is(err, context.Canceled) {
+		t.Errorf("copyFileContext cancel after chunk = %v, want context.Canceled", err)
+	}
+
+	// backupWorkingDBToPathContext canceled right after onlineBackup finishes.
+	bckCtx, bckCancel := context.WithCancel(t.Context())
+	d.afterBackupStep = func(more bool) {
+		if !more {
+			bckCancel()
+		}
+	}
+	if err := sm.backupWorkingDBToPathContext(bckCtx, filepath.Join(dir, "pool", "canceled-after-step.db")); !errors.Is(err, context.Canceled) {
+		t.Errorf("backupWorkingDBToPathContext post-backup cancel = %v, want context.Canceled", err)
+	}
+	d.afterBackupStep = nil
+
+	// backupWorkingDBToUSBWithPreflight canceled after onlineBackup and during chunk copy.
+	usbFile := filepath.Join(dir, "boot", "clean.backup")
+	d.afterBackupStep = func(more bool) {
+		if !more {
+			bckCancel()
+		}
+	}
+	if err := sm.backupWorkingDBToUSBWithPreflight(bckCtx, usbFile); !errors.Is(err, context.Canceled) {
+		t.Errorf("backupWorkingDBToUSBWithPreflight post-backup cancel = %v, want context.Canceled", err)
+	}
+	d.afterBackupStep = nil
+
+	usbChunkCtx, usbChunkCancel := context.WithCancel(t.Context())
+	sm.afterUSBChunkCopy = func() { usbChunkCancel() }
+	if err := sm.backupWorkingDBToUSBWithPreflight(usbChunkCtx, usbFile); !errors.Is(err, context.Canceled) {
+		t.Errorf("backupWorkingDBToUSBWithPreflight chunk cancel = %v, want context.Canceled", err)
+	}
+	sm.afterUSBChunkCopy = nil
+
+	// copyFileContext openFileValidated error (parent is a file) and backupWorkingDBToUSBWithPreflight
+	// stageBase fallback when working DB dir is read-only.
+	fileParent := filepath.Join(dir, "copy-file-parent")
+	if err := os.WriteFile(fileParent, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFileContext(t.Context(), smallSrc, filepath.Join(fileParent, "out.bin"), nil); err == nil {
+		t.Error("expected copyFileContext error when dst parent is a file")
+	}
+	if os.Geteuid() != 0 {
+		roWorkDir := filepath.Join(dir, "ro-work")
+		if err := os.MkdirAll(roWorkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dRO, err := OpenWithoutDedup(filepath.Join(roWorkDir, "vault.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dRO.Close()
+		smRO := NewSnapshotManager(dRO, snapPath, snapPath)
+		smRO.ConfigureUSBBackup(filepath.Join(dir, "boot", "ro-fallback.backup"), true)
+		smRO.SetUSBStatFSFunc(func(string) (fsstat.FilesystemInfo, error) {
+			return fsstat.FilesystemInfo{FreeBytes: 1 << 30}, nil
+		})
+		if err := os.Chmod(roWorkDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(roWorkDir, 0o755) }()
+		if err := smRO.backupWorkingDBToUSBWithPreflight(t.Context(), filepath.Join(dir, "boot", "ro-fallback.backup")); err != nil {
+			t.Errorf("backupWorkingDBToUSBWithPreflight stageBase fallback = %v, want nil", err)
+		}
+		_ = os.Chmod(roWorkDir, 0o755)
+	}
+
+	// saveUSBBackupWithOutcome mkdirAllValidated failure and fromSnapshot=false non-skip error.
+	smFail := NewSnapshotManager(d, snapPath, snapPath)
+	smFail.ConfigureUSBBackup(filepath.Join(fileParent, "vault.db.backup"), true)
+	if out, _, err := smFail.saveUSBBackupWithOutcome(t.Context(), true, true); out != USBShadowFailed || err == nil {
+		t.Errorf("mkdirAllValidated failure = (%v, %v), want USBShadowFailed", out, err)
+	}
+	// fromSnapshot=false with non-empty dir at usbPath triggers USBShadowFailed.
+	if out, _, err := sm.saveUSBBackupWithOutcome(t.Context(), true, false); out != USBShadowFailed || err == nil {
+		t.Errorf("fromSnapshot=false dir blocker = (%v, %v), want USBShadowFailed", out, err)
+	}
+
+	// copySnapshotArtifactContext when dest is a non-empty directory fails at renameValidated.
+	if err := sm.copySnapshotArtifactContext(t.Context(), snapPath, usbPath); err == nil {
+		t.Error("expected copySnapshotArtifactContext rename error when dest is a non-empty dir")
+	}
+
+	// fromSnapshot=false preflight skip returns USBShadowSkipped.
+	smSkip := NewSnapshotManager(d, snapPath, snapPath)
+	smSkip.ConfigureUSBBackup(filepath.Join(dir, "boot", "skip-working.backup"), true)
+	smSkip.SetUSBStatFSFunc(func(string) (fsstat.FilesystemInfo, error) {
+		return fsstat.FilesystemInfo{FreeBytes: 128, IsFAT: true}, nil
+	})
+	if out, _, err := smSkip.saveUSBBackupWithOutcome(t.Context(), true, false); out != USBShadowSkipped || err != nil {
+		t.Errorf("fromSnapshot=false preflight skip = (%v, %v), want (USBShadowSkipped, nil)", out, err)
+	}
+
+	// Canceled context while waiting on writeMu in backupWorkingDBToUSBWithPreflight & copySnapshotArtifactContext.
+	smW := NewSnapshotManager(d, snapPath, snapPath)
+	smW.ConfigureUSBBackup(filepath.Join(dir, "boot", "wait.backup"), true)
+	smW.SetUSBStatFSFunc(func(string) (fsstat.FilesystemInfo, error) {
+		return fsstat.FilesystemInfo{FreeBytes: 1 << 30}, nil
+	})
+	for _, tc := range []struct {
+		name string
+		fn   func(context.Context) error
+	}{
+		{"backupWorkingDBToUSBWithPreflight", func(c context.Context) error {
+			return smW.backupWorkingDBToUSBWithPreflight(c, filepath.Join(dir, "boot", "w1.backup"))
+		}},
+		{"copySnapshotArtifactContext", func(c context.Context) error {
+			return smW.copySnapshotArtifactContext(c, snapPath, filepath.Join(dir, "boot", "w2.backup"))
+		}},
+	} {
+		wctx, wcancel := context.WithCancel(t.Context())
+		smW.writeMu.Lock()
+		started := make(chan struct{})
+		errCh := make(chan error, 1)
+		go func() {
+			close(started)
+			errCh <- tc.fn(wctx)
+		}()
+		<-started
+		time.Sleep(15 * time.Millisecond)
+		wcancel()
+		smW.writeMu.Unlock()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Errorf("%s canceled while waiting on writeMu = %v, want context.Canceled", tc.name, err)
+		}
+	}
+
+	// preflightUSBShadow defaults nil usbStatFS/usbSourceSize and saveUSBBackupWithOutcome rejects invalid usbBackupPath.
+	smDef := NewSnapshotManager(d, snapPath, snapPath)
+	smDef.SetUSBStatFSFunc(nil)
+	smDef.SetUSBSourceSizeFunc(nil)
+	smDef.usbStatFS = nil
+	smDef.usbSourceSize = nil
+	_ = smDef.preflightUSBShadow(snapPath, filepath.Join(dir, "boot", "def.backup"))
+	smDef.mu.Lock()
+	smDef.usbBackupPath = "/bad/../usb.db"
+	smDef.usbBackupEnabled = true
+	smDef.mu.Unlock()
+	if out, _, err := smDef.saveUSBBackupWithOutcome(t.Context(), true, true); out != USBShadowFailed || err == nil {
+		t.Errorf("invalid usbBackupPath = (%v, %v), want USBShadowFailed", out, err)
+	}
+
+	// backupWorkingDBToUSBWithPreflight fails at BackupToFile when DB is closed.
+	dClosedUSB, err := OpenWithoutDedup(filepath.Join(dir, "closed-usb.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dClosedUSB.Close()
+	smClosedUSB := NewSnapshotManager(dClosedUSB, snapPath, snapPath)
+	if err := smClosedUSB.backupWorkingDBToUSBWithPreflight(t.Context(), filepath.Join(dir, "boot", "closed.backup")); err == nil {
+		t.Error("expected BackupToFile error on closed DB")
+	}
+}

@@ -366,6 +366,10 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 		}
 		return h.snapshotManager.SetSnapshotPathContext(ctx, snapPath)
 	}
+	prevUSBEnabled := false
+	if h.snapshotManager != nil {
+		prevUSBEnabled = h.snapshotManager.USBBackupEnabled()
+	}
 	switch {
 	case hasUSB && !hasSnap:
 		res := h.snapshotManager.SetUSBBackupEnabledContext(ctx, usbEnabled)
@@ -373,14 +377,10 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 	case hasSnap && !hasUSB:
 		migration, applyErr = applySnapshotMove()
 	case hasSnap && hasUSB:
-		if !usbEnabled {
-			res := h.snapshotManager.SetUSBBackupEnabledContext(ctx, false)
-			usbWarning = usbBackupWarningFromFlush(res, false)
-			migration, applyErr = applySnapshotMove()
-		} else {
+		if usbEnabled {
 			h.snapshotManager.SetUSBBackupPolicy(true)
-			migration, applyErr = applySnapshotMove()
 		}
+		migration, applyErr = applySnapshotMove()
 	}
 	if hasSnap {
 		var commitErr *db.SnapshotCommitError
@@ -402,6 +402,9 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 				if rbErr := h.db.SetSetting("usb_backup_enabled", prevDBUSB); rbErr != nil {
 					log.Printf("Warning: failed to roll back usb_backup_enabled in SQLite: %v", rbErr)
 				}
+				if h.snapshotManager != nil {
+					h.snapshotManager.SetUSBBackupPolicy(prevUSBEnabled)
+				}
 			}
 			respondInternalError(w, fmt.Errorf("persisting SNAPSHOT_PATH to vault.cfg: %w", cfgPersistErr))
 			return
@@ -415,6 +418,15 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 				res := h.snapshotManager.FlushToUSBResultContext(ctx)
 				usbWarning = usbBackupWarningFromFlush(res, true)
 			}
+			if hasUSB && !usbEnabled {
+				rollbackCfgFile(cfgPath, origCfg, origExisted)
+				if rbErr := h.db.SetSetting("usb_backup_enabled", prevDBUSB); rbErr != nil {
+					log.Printf("Warning: failed to roll back usb_backup_enabled in SQLite: %v", rbErr)
+				}
+			}
+		} else if hasUSB && !usbEnabled {
+			res := h.snapshotManager.SetUSBBackupEnabledContext(ctx, false)
+			usbWarning = usbBackupWarningFromFlush(res, false)
 		} else if hasUSB && usbEnabled {
 			res := h.snapshotManager.RefreshUSBBackupContext(ctx)
 			usbWarning = usbBackupWarningFromFlush(res, true)

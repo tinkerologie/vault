@@ -623,5 +623,60 @@ func TestSnapshotManager_ShutdownFallbacksAndInvalidations(t *testing.T) {
 		if got := statFSCount.Load(); got != 3 {
 			t.Fatalf("usbStatFS calls = %d, want 3 when observer fails", got)
 		}
+
+		// openShutdownObserver rejects :memory:, file: URI, and missing DB files;
+		// nil baseline matchesLocked returns false.
+		memDB, err := Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer memDB.Close()
+		if _, _, _, err := openShutdownObserver(memDB); err == nil {
+			t.Error("expected openShutdownObserver error for :memory: DB")
+		}
+		if _, _, _, err := openShutdownObserver(&DB{path: "file:foo.db"}); err == nil {
+			t.Error("expected openShutdownObserver error for file: URI DB")
+		}
+		if _, _, _, err := openShutdownObserver(&DB{path: filepath.Join(t.TempDir(), "missing.db")}); err == nil {
+			t.Error("expected openShutdownObserver error for missing DB file")
+		}
+		var nilBaseline *shutdownBaseline
+		if nilBaseline.matchesLocked(sm) {
+			t.Error("expected nil baseline matchesLocked to return false")
+		}
+		// Non-SQLite file causes PRAGMA main.data_version to fail inside openShutdownObserver.
+		garbageDB := filepath.Join(dir, "garbage.db")
+		if err := os.WriteFile(garbageDB, []byte("not-sqlite-at-all"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := openShutdownObserver(&DB{path: garbageDB}); err == nil {
+			t.Error("expected openShutdownObserver error on corrupt non-SQLite file")
+		}
+
+		// FlushBeforeShutdown discards baseline if policy mutates mid-flush.
+		dMut, err := Open(filepath.Join(dir, "mut.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dMut.Close()
+		smMut := NewSnapshotManager(dMut, filepath.Join(dir, "mut-pool", "vault.db"), filepath.Join(dir, "mut-pool", "vault.db"))
+		smMut.ConfigureUSBBackup(filepath.Join(dir, "mut-boot", "vault.db.backup"), true)
+		smMut.SetUSBStatFSFunc(func(string) (fsstat.FilesystemInfo, error) {
+			return fsstat.FilesystemInfo{FreeBytes: 1 << 30}, nil
+		})
+		smMut.afterUSBChunkCopy = func() {
+			smMut.mu.Lock()
+			smMut.destGen++
+			smMut.mu.Unlock()
+		}
+		if err := smMut.FlushBeforeShutdown(); err != nil {
+			t.Fatalf("FlushBeforeShutdown mid-mutation: %v", err)
+		}
+		smMut.afterUSBChunkCopy = nil
+		smMut.shutdownMu.Lock()
+		if smMut.shutdownBaseline != nil {
+			t.Error("expected shutdownBaseline to be discarded when policy mutated mid-flush")
+		}
+		smMut.shutdownMu.Unlock()
 	})
 }

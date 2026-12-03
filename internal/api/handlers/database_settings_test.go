@@ -697,3 +697,308 @@ func TestSetDatabaseSettings_VaultCfgWriteFailurePreservesOldRecoveryCopies(t *t
 		t.Errorf("failed target dedup.db left behind")
 	}
 }
+
+type commitOverrideSnapshotManager struct {
+	*db.SnapshotManager
+	onCommit func(func() error) error
+}
+
+func (m *commitOverrideSnapshotManager) SetSnapshotPathWithCommitContext(ctx context.Context, newPath string, commitFn func() error) (*db.SnapshotMigration, error) {
+	return m.SnapshotManager.SetSnapshotPathWithCommitContext(ctx, newPath, func() error {
+		if m.onCommit != nil {
+			return m.onCommit(commitFn)
+		}
+		return commitFn()
+	})
+}
+
+func TestSetDatabaseSettings_CombinedPathAndDisableRollbackOnCfgFailure(t *testing.T) {
+	t.Parallel()
+	h, sm, cfgPath, snapPath, usbPath := newHybridTestSettingsHandler(t)
+	if err := os.WriteFile(cfgPath, []byte("USB_BACKUP_ENABLED=true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.SetSetting("usb_backup_enabled", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.FlushToUSB(); err != nil {
+		t.Fatal(err)
+	}
+	usbContentBefore, err := os.ReadFile(usbPath)
+	if err != nil {
+		t.Fatalf("read initial USB shadow: %v", err)
+	}
+
+	h.SetSnapshotManager(&commitOverrideSnapshotManager{
+		SnapshotManager: sm,
+		onCommit: func(func() error) error {
+			return errors.New("simulated SNAPSHOT_PATH write failure")
+		},
+	})
+
+	newDir, err := os.MkdirTemp("/tmp", "vault-comb-dis-cfgfail-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(newDir) })
+	newSnap := filepath.Join(newDir, "vault.db")
+
+	body, _ := json.Marshal(map[string]any{
+		"snapshot_path":      newSnap,
+		"usb_backup_enabled": false,
+	})
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(body)))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
+	}
+
+	if !sm.USBBackupEnabled() {
+		t.Error("USBBackupEnabled() = false, want true after cfg commit failure")
+	}
+	if sm.SnapshotPath() != snapPath {
+		t.Errorf("SnapshotPath() = %q, want %q", sm.SnapshotPath(), snapPath)
+	}
+	usbContentAfter, err := os.ReadFile(usbPath)
+	if err != nil {
+		t.Fatalf("existing vault.db.backup deleted despite cfg commit failure: %v", err)
+	}
+	if !bytes.Equal(usbContentAfter, usbContentBefore) {
+		t.Errorf("vault.db.backup modified despite rollback")
+	}
+	if got := config.ReadCfgValue(cfgPath, config.USBBackupEnabledCfgKey, ""); got != "true" {
+		t.Errorf("cfg USB_BACKUP_ENABLED = %q, want true", got)
+	}
+	if got, _ := h.db.GetSetting("usb_backup_enabled", ""); got != "true" {
+		t.Errorf("sqlite usb_backup_enabled = %q, want true", got)
+	}
+	if _, err := os.Stat(newSnap); !os.IsNotExist(err) {
+		t.Errorf("staged snapshot %s left behind after failure", newSnap)
+	}
+}
+
+func TestSetDatabaseSettings_CombinedPathAndDisableRollbackOnApplyError(t *testing.T) {
+	t.Parallel()
+	h, sm, cfgPath, snapPath, usbPath := newHybridTestSettingsHandler(t)
+	if err := os.WriteFile(cfgPath, []byte("USB_BACKUP_ENABLED=true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.SetSetting("usb_backup_enabled", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.FlushToUSB(); err != nil {
+		t.Fatal(err)
+	}
+
+	badDir, err := os.MkdirTemp("/tmp", "vault-comb-dis-applyfail-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(badDir) })
+	badSnap := filepath.Join(badDir, "vault.db")
+	if err := os.MkdirAll(filepath.Join(badSnap+".tmp", "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"snapshot_path":      badSnap,
+		"usb_backup_enabled": false,
+	})
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	if !sm.USBBackupEnabled() {
+		t.Error("USBBackupEnabled() = false, want true when SetSnapshotPath fails")
+	}
+	if sm.SnapshotPath() != snapPath {
+		t.Errorf("SnapshotPath() = %q, want %q", sm.SnapshotPath(), snapPath)
+	}
+	if _, err := os.Stat(usbPath); err != nil {
+		t.Errorf("existing vault.db.backup removed despite SetSnapshotPath failure: %v", err)
+	}
+	if got := config.ReadCfgValue(cfgPath, config.USBBackupEnabledCfgKey, ""); got != "true" {
+		t.Errorf("cfg USB_BACKUP_ENABLED = %q, want true", got)
+	}
+	if got, _ := h.db.GetSetting("usb_backup_enabled", ""); got != "true" {
+		t.Errorf("sqlite usb_backup_enabled = %q, want true", got)
+	}
+}
+
+func TestSetDatabaseSettings_CombinedPathAndEnableRollbackPolicyOnCfgFailure(t *testing.T) {
+	t.Parallel()
+	h, sm, cfgPath, _, _ := newHybridTestSettingsHandler(t)
+	_ = sm.SetUSBBackupEnabled(false)
+	if err := os.WriteFile(cfgPath, []byte("USB_BACKUP_ENABLED=false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.SetSetting("usb_backup_enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
+
+	h.SetSnapshotManager(&commitOverrideSnapshotManager{
+		SnapshotManager: sm,
+		onCommit: func(func() error) error {
+			return errors.New("simulated SNAPSHOT_PATH write failure")
+		},
+	})
+
+	newDir, err := os.MkdirTemp("/tmp", "vault-comb-en-cfgfail-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(newDir) })
+	newSnap := filepath.Join(newDir, "vault.db")
+
+	body, _ := json.Marshal(map[string]any{
+		"snapshot_path":      newSnap,
+		"usb_backup_enabled": true,
+	})
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(body)))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
+	}
+	if sm.USBBackupEnabled() {
+		t.Error("USBBackupEnabled() = true, want false restored by SetUSBBackupPolicy(prevUSBEnabled)")
+	}
+}
+
+func TestSetDatabaseSettings_ErrorBranchesAndHelpers(t *testing.T) {
+	t.Parallel()
+
+	// Invalid JSON type for snapshot_path and invalid location rejected, and lazy databaseMu initialization works.
+	h, _, cfgPath, _, _ := newHybridTestSettingsHandler(t)
+	h.databaseMu = nil
+	wType := httptest.NewRecorder()
+	h.SetSnapshotPath(wType, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"snapshot_path":123}`)))
+	if wType.Code != http.StatusBadRequest {
+		t.Fatalf("non-string snapshot_path status = %d, want 400", wType.Code)
+	}
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"snapshot_path":"/etc/passwd"}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid snapshot_path status = %d, want 400", w.Code)
+	}
+	if h.databaseMu == nil {
+		t.Error("expected databaseMu to stay non-nil")
+	}
+
+	// snapshot_path_override write error rolls back vault.cfg and usb_backup_enabled.
+	origCfg := "USB_BACKUP_ENABLED=true\n"
+	if err := os.WriteFile(cfgPath, []byte(origCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.SetSetting("usb_backup_enabled", "true"); err != nil {
+		t.Fatal(err)
+	}
+	failSettingKey458(t, h.db, "snapshot_path_override")
+	newDir, err := os.MkdirTemp("/tmp", "vault-override-fail-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(newDir) })
+	body, _ := json.Marshal(map[string]any{
+		"snapshot_path":      filepath.Join(newDir, "vault.db"),
+		"usb_backup_enabled": false,
+	})
+	w2 := httptest.NewRecorder()
+	h.SetSnapshotPath(w2, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(body)))
+	if w2.Code != http.StatusInternalServerError {
+		t.Fatalf("override write error status = %d, want 500", w2.Code)
+	}
+	if got, _ := os.ReadFile(cfgPath); string(got) != origCfg {
+		t.Errorf("vault.cfg not rolled back on override failure: %q", string(got))
+	}
+	if got, _ := h.db.GetSetting("usb_backup_enabled", ""); got != "true" {
+		t.Errorf("usb_backup_enabled not rolled back on override failure: %q", got)
+	}
+
+	// rollbackCfgFile logs cleanly when target is an unwritable non-empty directory.
+	dirCfg := filepath.Join(t.TempDir(), "cfg-dir")
+	if err := os.MkdirAll(filepath.Join(dirCfg, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rollbackCfgFile(dirCfg, nil, false)
+	rollbackCfgFile(dirCfg, []byte("x=1\n"), true)
+
+	// usbBackupWarningFromFlush default skip message without custom reason.
+	if got := usbBackupWarningFromFlush(db.FlushResult{ShadowOutcome: db.USBShadowSkipped}, true); got != "USB flash backup enabled, but immediate shadow copy was skipped" {
+		t.Errorf("usbBackupWarningFromFlush empty reason = %q", got)
+	}
+
+	// Rollback warning paths when SQLite triggers block rollback updates after failure.
+	hRB, smRB, cfgRB, _, _ := newHybridTestSettingsHandler(t)
+	if err := os.WriteFile(cfgRB, []byte("USB_BACKUP_ENABLED=true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := hRB.db.SetSetting("usb_backup_enabled", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hRB.db.SetSetting("snapshot_path_override", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hRB.db.Exec(`
+		CREATE TRIGGER block_override_rb BEFORE UPDATE ON settings WHEN NEW.key = 'snapshot_path_override' AND NEW.value = '' BEGIN SELECT RAISE(ABORT, 'rb-override'); END;
+		CREATE TRIGGER block_usb_rb BEFORE UPDATE ON settings WHEN NEW.key = 'usb_backup_enabled' AND NEW.value = 'true' BEGIN SELECT RAISE(ABORT, 'rb-usb'); END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger cfgPersistErr rollback warnings (lines 398-399, 403-404).
+	hRB.SetSnapshotManager(&commitOverrideSnapshotManager{
+		SnapshotManager: smRB,
+		onCommit: func(func() error) error {
+			return errors.New("cfg commit err")
+		},
+	})
+	rbDir, err := os.MkdirTemp("/tmp", "vault-rb-warn-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rbDir) })
+	rbBody, _ := json.Marshal(map[string]any{
+		"snapshot_path":      filepath.Join(rbDir, "vault.db"),
+		"usb_backup_enabled": false,
+	})
+	wRB1 := httptest.NewRecorder()
+	hRB.SetSnapshotPath(wRB1, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(rbBody)))
+	if wRB1.Code != http.StatusInternalServerError {
+		t.Fatalf("cfgPersistErr status = %d, want 500", wRB1.Code)
+	}
+
+	// Trigger applyErr rollback warnings (lines 416, 424-425).
+	hRB.SetSnapshotManager(smRB)
+	badApplyDir, err := os.MkdirTemp("/tmp", "vault-rb-apply-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(badApplyDir) })
+	badApplySnap := filepath.Join(badApplyDir, "vault.db")
+	if err := os.MkdirAll(filepath.Join(badApplySnap+".tmp", "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rbBody2, _ := json.Marshal(map[string]any{
+		"snapshot_path":      badApplySnap,
+		"usb_backup_enabled": false,
+	})
+	wRB2 := httptest.NewRecorder()
+	hRB.SetSnapshotPath(wRB2, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(rbBody2)))
+	if wRB2.Code != http.StatusOK {
+		t.Fatalf("applyErr status = %d, want 200", wRB2.Code)
+	}
+
+	// WriteCfgValue failure when cfgPath is read-only (0o444).
+	if os.Geteuid() != 0 {
+		hRO, _, cfgRO, _, _ := newHybridTestSettingsHandler(t)
+		if err := os.WriteFile(cfgRO, []byte("USB_BACKUP_ENABLED=true\n"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(cfgRO, 0o600) }()
+		wRO := httptest.NewRecorder()
+		hRO.SetSnapshotPath(wRO, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(`{"usb_backup_enabled":false}`)))
+		if wRO.Code != http.StatusInternalServerError {
+			t.Fatalf("ro cfg file status = %d, want 500", wRO.Code)
+		}
+	}
+}

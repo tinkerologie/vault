@@ -549,4 +549,146 @@ func TestOpenRepoContext_CancellationAndConcurrentPackRace(t *testing.T) {
 		t.Errorf("explicit RebuildFromStorageContext did not replace index with on-storage blobs (concurrent=%v id1=%v)",
 			rebuilt.Has(concurrentID), rebuilt.Has(id1))
 	}
+
+	// 5. Direct rebuildFromEntries / forEachIndexEntry cancellation and error branches.
+	if err := idx.rebuildFromEntries(preCtx, nil, false); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-cancelled rebuildFromEntries err = %v, want context.Canceled", err)
+	}
+	entries, err := adapter.List(indexRootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.forEachIndexEntry(preCtx, entries, func(indexEntry) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-cancelled forEachIndexEntry err = %v, want context.Canceled", err)
+	}
+
+	// Mid-line scan cancellation inside forEachIndexEntry.
+	lineCtx, lineCancel := context.WithCancel(t.Context())
+	if err := idx.forEachIndexEntry(lineCtx, entries, func(indexEntry) error {
+		lineCancel()
+		return nil
+	}); err != nil && !errors.Is(err, context.Canceled) {
+		t.Errorf("mid-scan cancel forEachIndexEntry err = %v", err)
+	}
+
+	// ensureIndexPopulated propagates List errors when dedup.db is empty.
+	if err := d.DropDedupState(destID); err != nil {
+		t.Fatal(err)
+	}
+	listErrRepo := &Repo{
+		db:        d,
+		adapter:   &listFailAdapter{Adapter: adapter, err: errors.New("list boom")},
+		storageID: destID,
+	}
+	if err := ensureIndexPopulated(t.Context(), listErrRepo); err == nil {
+		t.Error("expected ensureIndexPopulated error when adapter.List fails")
+	}
+
+	// rebuildFromEntries propagates replacePack/replaceChunk callback errors on closed dedup writer.
+	dClosed, err := db.OpenWithOptions(filepath.Join(t.TempDir(), "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(t.TempDir(), "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dClosed.Close()
+	if err := ensureIndexPopulated(t.Context(), &Repo{db: dClosed, adapter: adapter, storageID: destID}); err == nil {
+		t.Error("expected ensureIndexPopulated error on closed DB")
+	}
+
+	// Double-check under lockAutoRebuild: if another goroutine populates dedup.db
+	// before ensureIndexPopulated acquires lockAutoRebuild, it returns nil without listing.
+	dRace, err := db.OpenWithOptions(filepath.Join(t.TempDir(), "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(t.TempDir(), "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dRace.Close()
+	raceDestID, err := dRace.CreateStorageDestination(db.StorageDestination{Name: "r", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := lockAutoRebuild(dRace, raceDestID)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ensureIndexPopulated(t.Context(), &Repo{
+			db:        dRace,
+			adapter:   &listFailAdapter{Adapter: adapter, err: errors.New("must not list")},
+			storageID: raceDestID,
+		})
+	}()
+	// Populate while lock is held.
+	if err := dRace.UpsertDedupPack(db.DedupPack{
+		ID: "p-race-winner", StorageID: raceDestID, Path: "_vault/packs/p-race", SizeBytes: 10, ChunkCount: 1,
+	}); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+	if err := <-errCh; err != nil {
+		t.Errorf("ensureIndexPopulated after concurrent populate = %v, want nil", err)
+	}
+
+	// Pre-canceled context to ensureIndexPopulated and canceled context while waiting on lockAutoRebuild.
+	if err := ensureIndexPopulated(preCtx, &Repo{db: dRace, adapter: adapter, storageID: raceDestID}); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-canceled ensureIndexPopulated = %v, want context.Canceled", err)
+	}
+	dWait, err := db.OpenWithOptions(filepath.Join(t.TempDir(), "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(t.TempDir(), "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dWait.Close()
+	waitDestID, err := dWait.CreateStorageDestination(db.StorageDestination{Name: "w", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockWait := lockAutoRebuild(dWait, waitDestID)
+	wCtx, wCancel := context.WithCancel(t.Context())
+	waitErrCh := make(chan error, 1)
+	go func() {
+		waitErrCh <- ensureIndexPopulated(wCtx, &Repo{db: dWait, adapter: adapter, storageID: waitDestID})
+	}()
+	wCancel()
+	unlockWait()
+	if err := <-waitErrCh; !errors.Is(err, context.Canceled) {
+		t.Errorf("ensureIndexPopulated canceled while waiting on lock = %v, want context.Canceled", err)
+	}
+
+	// rebuildFromEntries replacePack and replaceChunk callback errors via triggers.
+	dTrig, err := db.OpenWithOptions(filepath.Join(t.TempDir(), "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(t.TempDir(), "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dTrig.Close()
+	trigDestID, err := dTrig.CreateStorageDestination(db.StorageDestination{Name: "t", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trigIdx := NewIndex(dTrig, adapter, trigDestID)
+	if _, err := dTrig.ExecDedup(`CREATE TRIGGER blk_pack_ins BEFORE INSERT ON dedup_packs BEGIN SELECT RAISE(ABORT, 'pack-blk'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := trigIdx.RebuildFromStorageContext(t.Context()); err == nil {
+		t.Error("expected RebuildFromStorageContext error when dedup_packs insert trigger aborts")
+	}
+	if _, err := dTrig.ExecDedup(`DROP TRIGGER blk_pack_ins; CREATE TRIGGER blk_chunk_ins BEFORE INSERT ON dedup_chunks BEGIN SELECT RAISE(ABORT, 'chunk-blk'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := trigIdx.RebuildFromStorageContext(t.Context()); err == nil {
+		t.Error("expected RebuildFromStorageContext error when dedup_chunks insert trigger aborts")
+	}
+}
+
+type listFailAdapter struct {
+	storage.Adapter
+	err error
+}
+
+func (a *listFailAdapter) List(prefix string) ([]storage.FileInfo, error) {
+	return nil, a.err
 }

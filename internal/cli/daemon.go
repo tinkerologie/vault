@@ -291,6 +291,9 @@ var daemonCmd = &cobra.Command{
 			return err
 		}
 		defer func() { _ = database.Close() }() // #nosec G104 — best-effort close at shutdown
+		if !hybridMode {
+			reconcileLastDedupDBPath(database)
+		}
 
 		// The closure reads database when called: hybrid mode replaces it below.
 		storage.SetHostKeyPinner(durableHostKeyPinner(func() *db.DB { return database }, func() error {
@@ -318,14 +321,25 @@ var daemonCmd = &cobra.Command{
 				return fmt.Errorf("resolving dedup database path: %w", err)
 			}
 
-			// If startup restored from a USB source, a pre-existing pool dedup.db
-			// predates the USB-direct session and is stale. Retire it before
-			// opening so ensureIndexPopulated rebuilds cleanly from storage.
-			if restorationInfo != nil {
+			// If startup restored from a USB source, or if the restored vault.db
+			// was last opened against a different dedup.db (e.g. a USB-direct
+			// session using /var/local/vault/dedup.db), any pre-existing pool
+			// dedup.db is stale. Retire it before reopening so
+			// ensureIndexPopulated rebuilds cleanly from storage.
+			shouldRetireStaleDedup := false
+			if restorationInfo != nil && restorationInfo.Source != "fresh" {
 				switch restorationInfo.Source {
 				case "usb_direct", "usb_backup", "usb", "usb-live", "usb-backup":
-					retireStaleDedupDB(dedupPath)
+					shouldRetireStaleDedup = true
 				}
+				if !shouldRetireStaleDedup {
+					if prevDedup, gerr := database.GetSetting(db.SettingLastDedupDBPath, ""); gerr == nil && prevDedup != "" && !db.SameDedupDBLocation(prevDedup, dedupPath) {
+						shouldRetireStaleDedup = true
+					}
+				}
+			}
+			if shouldRetireStaleDedup {
+				retireStaleDedupDB(dedupPath)
 			}
 
 			_ = database.Close()
@@ -338,6 +352,7 @@ var daemonCmd = &cobra.Command{
 			// authoritative vault.cfg boot policy so restoring an older DB
 			// cannot undo an operator's opt-out.
 			reconcileUSBBackupSetting(database, usbBackupEnabled)
+			reconcileLastDedupDBPath(database)
 
 			// Re-create the snapshot manager with the final DB handle.
 			// vault.cfg is the sole authority for the snapshot path — no
@@ -1003,6 +1018,22 @@ func reconcileUSBBackupSetting(database *db.DB, enabled bool) {
 	}
 	if err := database.SetSetting("usb_backup_enabled", want); err != nil {
 		log.Printf("Warning: reconciling usb_backup_enabled setting: %v", err)
+	}
+}
+
+func reconcileLastDedupDBPath(database *db.DB) {
+	if database == nil {
+		return
+	}
+	want := database.DedupPath()
+	if want == "" {
+		return
+	}
+	if cur, err := database.GetSetting(db.SettingLastDedupDBPath, ""); err == nil && cur == want {
+		return
+	}
+	if err := database.SetSetting(db.SettingLastDedupDBPath, want); err != nil {
+		log.Printf("Warning: recording %s setting: %v", db.SettingLastDedupDBPath, err)
 	}
 }
 

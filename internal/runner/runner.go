@@ -7299,6 +7299,14 @@ func manifestVersionTooNew(m map[string]any) (int, bool) {
 // and returns metadata about each discovered backup run. Optional passphrase
 // allows decrypting age-encrypted manifests during discovery (issue #325).
 func (r *Runner) ScanStorageManifests(dest db.StorageDestination, passphrase ...string) ([]map[string]any, error) {
+	return r.ScanStorageManifestsContext(context.Background(), dest, passphrase...)
+}
+
+// ScanStorageManifestsContext is the context-aware form of ScanStorageManifests.
+func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.StorageDestination, passphrase ...string) ([]map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var pass string
 	if len(passphrase) > 0 {
 		pass = passphrase[0]
@@ -7310,7 +7318,7 @@ func (r *Runner) ScanStorageManifests(dest db.StorageDestination, passphrase ...
 	}
 	defer storage.CloseAdapter(adapter)
 
-	return ScanManifests(adapter, r.db, dest.ID, r.serverKey, pass)
+	return ScanManifestsContext(ctx, adapter, r.db, dest.ID, r.serverKey, pass)
 }
 
 // ScanManifests is the adapter-level core of ScanStorageManifests. It needs no
@@ -7318,6 +7326,15 @@ func (r *Runner) ScanStorageManifests(dest db.StorageDestination, passphrase ...
 // through its own read-only adapter. d and destID are only used to open the
 // dedup repository that decrypts dedup manifest envelopes.
 func ScanManifests(adapter storage.Adapter, d *db.DB, destID int64, serverKey []byte, pass string) ([]map[string]any, error) {
+	return ScanManifestsContext(context.Background(), adapter, d, destID, serverKey, pass)
+}
+
+// ScanManifestsContext is the context-aware form of ScanManifests, propagating
+// ctx to dedup repository auto-rebuilds and canceling between manifest walks.
+func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB, destID int64, serverKey []byte, pass string) ([]map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Every dedup manifest on a destination shares one repository; open it
 	// once. With a mismatched server key the escrow fallback costs a scrypt
 	// derivation, which must not be paid per manifest.
@@ -7328,7 +7345,7 @@ func ScanManifests(adapter storage.Adapter, d *db.DB, destID int64, serverKey []
 	)
 	openDedup := func() (*dedup.Repo, error) {
 		if !dedupDone {
-			dedupRepo, dedupErr = OpenDedupRepoWithFallback(d, adapter, destID, serverKey, pass)
+			dedupRepo, dedupErr = OpenDedupRepoWithFallbackContext(ctx, d, adapter, destID, serverKey, pass)
 			dedupDone = true
 		}
 		return dedupRepo, dedupErr
@@ -7348,6 +7365,9 @@ func ScanManifests(adapter storage.Adapter, d *db.DB, destID int64, serverKey []
 	// walk reads whatever directory names it finds and never parses them, so
 	// both layouts are discovered without a migration.
 	for _, jobDir := range topEntries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !jobDir.IsDir {
 			continue
 		}
@@ -7357,6 +7377,9 @@ func ScanManifests(adapter storage.Adapter, d *db.DB, destID int64, serverKey []
 			continue
 		}
 		for _, runDir := range runEntries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if !runDir.IsDir {
 				continue
 			}

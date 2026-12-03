@@ -527,4 +527,40 @@ func TestLegacyDedupMigration_CrashRetryAndConflictFailClosed(t *testing.T) {
 			t.Fatal("expected error migrating incompatible legacy dedup_chunks schema")
 		}
 	})
+
+	t.Run("copyLegacyDedupRows closed dedup writer and trigger abort errors", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		vaultPath := filepath.Join(dir, "vault.db")
+		dedupPath := filepath.Join(dir, "pool", "dedup.db")
+
+		createLegacyVaultFixture(t, vaultPath, true, 1, 1)
+		d, err := OpenWithOptions(vaultPath, OpenOptions{DedupPath: dedupPath, SkipDedupMigration: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+
+		// 1. Insert trigger on dedup_chunks aborts copyLegacyDedupRows inside migrateLegacyDedup.
+		if _, err := d.ExecDedup(`CREATE TRIGGER blk_ins_chunk BEFORE INSERT ON dedup_chunks BEGIN SELECT RAISE(ABORT, 'chunk-ins'); END;`); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.migrateLegacyDedup(t.Context()); err == nil {
+			t.Error("expected migrateLegacyDedup error when dedup_chunks insert trigger aborts")
+		}
+
+		// 2. Insert trigger on dedup_packs aborts copyLegacyDedupRows.
+		if _, err := d.ExecDedup(`DROP TRIGGER blk_ins_chunk; CREATE TRIGGER blk_ins_pack BEFORE INSERT ON dedup_packs BEGIN SELECT RAISE(ABORT, 'pack-ins'); END;`); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.migrateLegacyDedup(t.Context()); err == nil {
+			t.Error("expected migrateLegacyDedup error when dedup_packs insert trigger aborts")
+		}
+
+		// 3. Closed dedup writer fails dedupW.Conn(ctx).
+		_ = d.dedupHandles.Load().writer.Close()
+		if err := d.copyLegacyDedupRows(t.Context(), true, true, true); err == nil {
+			t.Error("expected copyLegacyDedupRows error when dedup writer is closed")
+		}
+	})
 }

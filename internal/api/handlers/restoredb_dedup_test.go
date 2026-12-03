@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/runner"
+	"github.com/tinkerologie/vault/internal/ws"
 )
 
 func TestRestoreDB_ResetsFreshDedupCacheAndPreservesOnRollback(t *testing.T) {
@@ -220,4 +223,78 @@ func TestRestoreDBAndSetSnapshotPath_ShareMaintenanceLock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("SetSnapshotPath did not complete after MaintenanceLock release")
 	}
+}
+
+func TestRestoreDB_StatDedupErrorAndScanCanceled(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dedup.db stat permission error aborts restore and rolls back", func(t *testing.T) {
+		t.Parallel()
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		workingDir := t.TempDir()
+		dedupDir := filepath.Join(t.TempDir(), "pool")
+		if err := os.MkdirAll(dedupDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		d, err := db.OpenWithOptions(filepath.Join(workingDir, "vault.db"), db.OpenOptions{
+			DedupPath: filepath.Join(dedupDir, "dedup.db"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.Close() })
+		storageDir := t.TempDir()
+		destID, err := d.CreateStorageDestination(db.StorageDestination{
+			Name: "restore-stat-err", Type: "local", Config: fmt.Sprintf(`{"path":%q}`, storageDir),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hub := ws.NewHub()
+		go hub.Run()
+		r := runner.New(d, hub, make([]byte, 32))
+		h := NewStorageHandler(d, r, make([]byte, 32))
+
+		if err := h.db.SetSetting("stat_err_marker", "before"); err != nil {
+			t.Fatal(err)
+		}
+		snapPath := writePlaintextDBFixture(t, storageDir, "_vault/vault.db.latest.db")
+
+		if err := os.Chmod(dedupDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dedupDir, 0o755) })
+
+		w := httptest.NewRecorder()
+		h.RestoreDB(w, reqWithID(http.MethodPost, "/api/v1/storage/{id}/restore-db", strconv.FormatInt(destID, 10), []byte(fmt.Sprintf(`{"storage_path": %q}`, snapPath))))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body = %s", w.Code, w.Body.String())
+		}
+		_ = os.Chmod(dedupDir, 0o755)
+		checkDB, err := db.OpenWithoutDedup(h.db.Path())
+		if err != nil {
+			t.Fatalf("reopen primary DB on disk: %v", err)
+		}
+		defer checkDB.Close()
+		if got, err := checkDB.GetSetting("stat_err_marker", ""); err != nil || got != "before" {
+			t.Errorf("vault.db not rolled back: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("Scan honors canceled request context", func(t *testing.T) {
+		t.Parallel()
+		h, destID, _ := newFileBackedStorageHandler(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("id", strconv.FormatInt(destID, 10))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/storage/{id}/scan", nil).WithContext(context.WithValue(ctx, chi.RouteCtxKey, rctx))
+		w := httptest.NewRecorder()
+		h.Scan(w, req)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("Scan with canceled context status = %d, want 500; body = %s", w.Code, w.Body.String())
+		}
+	})
 }

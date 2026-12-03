@@ -351,4 +351,25 @@ func TestRemoveAllowlistedFiles(t *testing.T) {
 			t.Fatalf("removed = %d, want 1 (good.tmp should still be removed)", removed)
 		}
 	})
+
+	t.Run("ignores broken symlink directory and rejects symlinked parent", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		broken := filepath.Join(dir, "broken-link")
+		if err := os.Symlink(filepath.Join(dir, "missing-target"), broken); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := RemoveAllowlistedFiles(broken, []string{"a.tmp"}); err != nil || n != 0 {
+			t.Fatalf("broken symlink dir = (%d, %v), want (0, nil)", n, err)
+		}
+
+		// File instead of directory causes OpenPinnedDir error.
+		fileTarget := filepath.Join(dir, "not-a-dir")
+		if err := os.WriteFile(fileTarget, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RemoveAllowlistedFiles(fileTarget, []string{"a.tmp"}); err == nil {
+			t.Error("expected error when dir is a regular file")
+		}
+	})
 }

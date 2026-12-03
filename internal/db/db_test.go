@@ -288,3 +288,29 @@ func TestConnectionPragmas(t *testing.T) {
 		t.Errorf("writer foreign_keys = %d, want 1", wFK)
 	}
 }
+
+func TestDBHelpers_MemoryAndReaderDSN(t *testing.T) {
+	t.Parallel()
+	if !isMemoryDB("file:memdb1?mode=memory&cache=shared") {
+		t.Error("expected file:...?mode=memory to be treated as memory DB")
+	}
+	if _, err := readerDSN(":memory:"); err == nil {
+		t.Error("expected readerDSN error for :memory:")
+	}
+	if got, err := readerDSN("file:/tmp/test.db?mode=rw&_pragma=busy_timeout(1000)"); err != nil || got == "" {
+		t.Errorf("readerDSN(file URI) = (%q, %v)", got, err)
+	}
+	if _, err := openReaderPool(":memory:", func(string) (*sql.DB, error) { return nil, nil }); err == nil {
+		t.Error("expected openReaderPool error for :memory:")
+	}
+	if _, err := openReaderPool(filepath.Join(t.TempDir(), "x.db"), func(string) (*sql.DB, error) {
+		return nil, os.ErrInvalid
+	}); err == nil {
+		t.Error("expected openReaderPool error when openFn fails")
+	}
+	if _, err := openReaderPool(filepath.Join(t.TempDir(), "missing.db"), func(dsn string) (*sql.DB, error) {
+		return sql.Open("sqlite", dsn)
+	}); err == nil {
+		t.Error("expected openReaderPool ping error on missing DB")
+	}
+}

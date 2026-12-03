@@ -638,25 +638,52 @@ func (sm *SnapshotManager) SetSnapshotPathWithCommitContext(ctx context.Context,
 		return nil, fmt.Errorf("validating snapshot path: %w", err)
 	}
 
+	var (
+		targetDedup   string
+		prevLastDedup string
+		updatedLast   bool
+	)
+	if sm.db != nil && curDedup != "" && !isMemoryDB(curDedup) {
+		candidate := targetDedupPathForSnapshot(validPath, curDedup, workingDedupDir)
+		absTarget, err := normalizeAndValidateDedupDBPath(candidate, sm.db.Path())
+		if err != nil {
+			return nil, fmt.Errorf("moving dedup database to new path: %w", err)
+		}
+		if !sameDedupDBLocation(curDedup, absTarget) {
+			targetDedup = absTarget
+			prevLastDedup, _ = sm.db.GetSetting(SettingLastDedupDBPath, "")
+			if err := sm.db.SetSetting(SettingLastDedupDBPath, absTarget); err != nil {
+				return nil, fmt.Errorf("recording target dedup database path: %w", err)
+			}
+			updatedLast = true
+		}
+	}
+	rollbackLastDedup := func() {
+		if updatedLast && sm.db != nil {
+			if rbErr := sm.db.SetSetting(SettingLastDedupDBPath, prevLastDedup); rbErr != nil {
+				log.Printf("Warning: rolling back %s: %v", SettingLastDedupDBPath, rbErr)
+			}
+			updatedLast = false
+		}
+	}
+
 	if err := mkdirAllValidated(filepath.Dir(validPath), 0o750); err != nil {
+		rollbackLastDedup()
 		return nil, fmt.Errorf("creating snapshot directory: %w", err)
 	}
 
 	// Save a fresh snapshot to the new location before switching active state.
 	if err := sm.saveSnapshotToPathLocked(ctx, validPath); err != nil {
+		rollbackLastDedup()
 		return nil, fmt.Errorf("saving initial snapshot at new path: %w", err)
 	}
 
-	var (
-		oldDedupPath string
-		newDedupPath string
-		dedupMoved   bool
-	)
-	if sm.db != nil && curDedup != "" && !isMemoryDB(curDedup) {
-		targetDedup := targetDedupPathForSnapshot(validPath, curDedup, workingDedupDir)
+	var dedupStage *stagedDedupMove
+	if targetDedup != "" {
 		var dedupErr error
-		oldDedupPath, newDedupPath, dedupMoved, dedupErr = sm.db.moveDedupDBStage(ctx, targetDedup)
+		dedupStage, dedupErr = sm.db.prepareDedupDBMove(ctx, targetDedup)
 		if dedupErr != nil {
+			rollbackLastDedup()
 			if oldPath != validPath {
 				_ = removeValidated(validPath)
 				if sm.SnapshotAuth() != nil {
@@ -666,6 +693,12 @@ func (sm *SnapshotManager) SetSnapshotPathWithCommitContext(ctx context.Context,
 			return nil, fmt.Errorf("moving dedup database to new path: %w", dedupErr)
 		}
 	}
+	committed := false
+	defer func() {
+		if !committed && dedupStage != nil {
+			dedupStage.abort()
+		}
+	}()
 
 	sm.mu.Lock()
 	sm.snapshotPath = validPath
@@ -681,11 +714,11 @@ func (sm *SnapshotManager) SetSnapshotPathWithCommitContext(ctx context.Context,
 			sm.destGen++
 			sm.mu.Unlock()
 
-			if dedupMoved {
-				if _, rbErr := sm.db.MoveDedupDB(context.Background(), oldDedupPath); rbErr != nil {
-					log.Printf("Warning: rolling back dedup.db move to %s: %v", oldDedupPath, rbErr)
-				}
+			if dedupStage != nil {
+				dedupStage.abort()
+				dedupStage = nil
 			}
+			rollbackLastDedup()
 			if oldPath != validPath {
 				_ = removeValidated(validPath)
 				_ = removeValidated(validPath + ".tmp")
@@ -696,6 +729,17 @@ func (sm *SnapshotManager) SetSnapshotPathWithCommitContext(ctx context.Context,
 			return nil, &SnapshotCommitError{Err: commitErr}
 		}
 	}
+
+	var (
+		oldDedupPath string
+		newDedupPath string
+		dedupMoved   bool
+	)
+	if dedupStage != nil {
+		oldDedupPath, newDedupPath = dedupStage.commit()
+		dedupMoved = true
+	}
+	committed = true
 
 	// Rotation is best-effort; failure must not surface to the caller.
 	sm.rotateSnapshot()
