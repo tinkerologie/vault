@@ -200,8 +200,31 @@ func InitRepo(d *db.DB, a storage.Adapter, storageID int64, serverKey []byte) (*
 
 // OpenRepo opens an existing dedup repository at the destination. Returns
 // an error (and no Repo) on missing config, unsupported version, or
-// unsealing failure (wrong serverKey).
+// unsealing failure (wrong serverKey). When dedup.db has 0 packs for this
+// destination while _vault/index/ holds index blobs, it automatically
+// rebuilds dedup.db from storage so Restore, Verification, and Incremental
+// Backup work transparently after Disaster Recovery.
 func OpenRepo(d *db.DB, a storage.Adapter, storageID int64, serverKey []byte) (*Repo, error) {
+	return OpenRepoContext(context.Background(), d, a, storageID, serverKey)
+}
+
+// OpenRepoContext opens an existing dedup repository honoring ctx cancellation
+// during automatic index rebuilds.
+func OpenRepoContext(ctx context.Context, d *db.DB, a storage.Adapter, storageID int64, serverKey []byte) (*Repo, error) {
+	return openRepoWithKey(ctx, d, a, storageID, serverKey, true)
+}
+
+// OpenRepoWithoutAutoRebuild opens an existing dedup repository without
+// triggering automatic index replay. Used by explicit `vault dedup repair` so
+// repair forces exactly one replay.
+func OpenRepoWithoutAutoRebuild(d *db.DB, a storage.Adapter, storageID int64, serverKey []byte) (*Repo, error) {
+	return openRepoWithKey(context.Background(), d, a, storageID, serverKey, false)
+}
+
+func openRepoWithKey(ctx context.Context, d *db.DB, a storage.Adapter, storageID int64, serverKey []byte, autoRebuild bool) (*Repo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cfg, _, err := readRepoConfig(a)
 	if err != nil {
 		return nil, err
@@ -212,7 +235,76 @@ func OpenRepo(d *db.DB, a storage.Adapter, storageID int64, serverKey []byte) (*
 		// same to AES-GCM, so callers present it as "restore your key".
 		return nil, fmt.Errorf("dedup: unseal master (wrong serverKey?): %w: %w", ErrServerKeyMismatch, err)
 	}
-	return buildRepo(d, a, storageID, master, cfg.UUID), nil
+	r := buildRepo(d, a, storageID, master, cfg.UUID)
+	if autoRebuild {
+		if err := ensureIndexPopulated(ctx, r); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+type rebuildLockKey struct {
+	db        *db.DB
+	storageID int64
+}
+
+var rebuildLocks sync.Map // rebuildLockKey -> *sync.Mutex
+
+func lockAutoRebuild(d *db.DB, storageID int64) func() {
+	v, _ := rebuildLocks.LoadOrStore(rebuildLockKey{db: d, storageID: storageID}, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// ensureIndexPopulated automatically replays _vault/index/ into dedup.db when
+// opening an initialized repository whose dedup.db currently holds 0 packs for
+// the destination.
+func ensureIndexPopulated(ctx context.Context, r *Repo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	hasPacks, err := r.db.HasDedupPacks(ctx, r.storageID)
+	if err != nil {
+		return fmt.Errorf("dedup: check index cache: %w", err)
+	}
+	if hasPacks {
+		return nil
+	}
+
+	unlock := lockAutoRebuild(r.db, r.storageID)
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	hasPacks, err = r.db.HasDedupPacks(ctx, r.storageID)
+	if err != nil {
+		return fmt.Errorf("dedup: check index cache: %w", err)
+	}
+	if hasPacks {
+		return nil
+	}
+
+	entries, err := r.adapter.List(indexRootPath)
+	if err != nil {
+		if storage.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("dedup: list storage index: %w", err)
+	}
+	hasIndexBlob := false
+	for _, e := range entries {
+		if !e.IsDir {
+			hasIndexBlob = true
+			break
+		}
+	}
+	if !hasIndexBlob {
+		return nil
+	}
+	return r.idx.rebuildFromEntries(ctx, entries, true)
 }
 
 // readRepoConfig reads and validates the repository header, returning it with

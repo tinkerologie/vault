@@ -61,14 +61,21 @@ func installFaultAdapter(r *Repo) *gcFaultAdapter {
 // injecting a DB failure at an exact step without any production seam.
 func trigger(t *testing.T, r *Repo, name, spec string) {
 	t.Helper()
-	if _, err := r.db.Exec(`CREATE TRIGGER ` + name + ` ` + spec + ` BEGIN SELECT RAISE(ABORT, 'injected ` + name + `'); END`); err != nil {
+	stmt := `CREATE TRIGGER ` + name + ` ` + spec + ` BEGIN SELECT RAISE(ABORT, 'injected ` + name + `'); END`
+	var err error
+	if strings.Contains(spec, "dedup_gc_runs") {
+		_, err = r.db.Exec(stmt)
+	} else {
+		_, err = r.db.ExecDedup(stmt)
+	}
+	if err != nil {
 		t.Fatalf("create trigger %s: %v", name, err)
 	}
 }
 
 func dropTrigger(t *testing.T, r *Repo, name string) {
 	t.Helper()
-	if _, err := r.db.Exec(`DROP TRIGGER ` + name); err != nil {
+	if _, err := r.db.ExecDedup(`DROP TRIGGER ` + name); err != nil {
 		t.Fatalf("drop trigger %s: %v", name, err)
 	}
 }
@@ -147,14 +154,14 @@ func TestGC458_ListFailuresAndMissingManifest(t *testing.T) {
 		t.Errorf("unknown live manifest: %v", err)
 	}
 
-	if _, err := r.db.Exec(`ALTER TABLE dedup_chunks RENAME TO dedup_chunks_hidden`); err != nil {
+	if _, err := r.db.ExecDedup(`ALTER TABLE dedup_chunks RENAME TO dedup_chunks_hidden`); err != nil {
 		t.Fatal(err)
 	}
 	res, err := RunGC(r, nil, GCOptions{})
 	if err != nil || !hasErr(res, "list chunks for pack") {
 		t.Errorf("chunk list failure: %v %v", res.Errors, err)
 	}
-	if _, err := r.db.Exec(`ALTER TABLE dedup_packs RENAME TO dedup_packs_hidden`); err != nil {
+	if _, err := r.db.ExecDedup(`ALTER TABLE dedup_packs RENAME TO dedup_packs_hidden`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := RunGC(r, nil, GCOptions{}); err == nil || !strings.Contains(err.Error(), "list packs") {

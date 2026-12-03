@@ -2,14 +2,16 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
+	"runtime"
 
 	"modernc.org/sqlite"
 )
+
+const backupPagesPerStep int32 = 256
 
 // BackupToFile writes a standalone SQLite snapshot to a new file in a
 // caller-owned private directory. The caller owns publication and cleanup.
@@ -49,20 +51,22 @@ func (d *DB) BackupToFile(ctx context.Context, dest string) (err error) {
 	}
 
 	// Escape URI delimiters in filenames so SQLite opens the reserved file.
-	path := filepath.ToSlash(dest)
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	uri, err := sqliteFileURI(dest, "mode=rw")
+	if err != nil {
+		return fmt.Errorf("resolving database snapshot URI: %w", err)
 	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw"}
-	const pagesPerStep = 256
-	if err := d.onlineBackup(ctx, uri.String(), pagesPerStep); err != nil {
+	if err := d.onlineBackup(ctx, uri, backupPagesPerStep); err != nil {
 		return fmt.Errorf("creating database snapshot: %w", err)
 	}
 	return nil
 }
 
 func (d *DB) onlineBackup(ctx context.Context, dest string, pagesPerStep int32) error {
-	conn, err := d.Conn(ctx)
+	return onlineBackupSQLDB(ctx, d.writer(), dest, pagesPerStep, d.afterBackupStep)
+}
+
+func onlineBackupSQLDB(ctx context.Context, sqlDB *sql.DB, dest string, pagesPerStep int32, afterStep func(bool)) error {
+	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire connection: %w", err)
 	}
@@ -88,7 +92,13 @@ func (d *DB) onlineBackup(ctx context.Context, dest string, pagesPerStep int32) 
 				err = finishErr
 			}
 		}()
-		return copyOnlineBackupPages(ctx, pagesPerStep, backup.Step)
+		return copyOnlineBackupPages(ctx, pagesPerStep, func(pages int32) (bool, error) {
+			more, stepErr := backup.Step(pages)
+			if stepErr == nil && afterStep != nil {
+				afterStep(more)
+			}
+			return more, stepErr
+		})
 	})
 }
 
@@ -101,5 +111,6 @@ func copyOnlineBackupPages(ctx context.Context, pagesPerStep int32, step func(in
 		if err != nil || !more {
 			return err
 		}
+		runtime.Gosched()
 	}
 }

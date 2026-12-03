@@ -120,17 +120,17 @@ func TestPruneRotatedBranches_458(t *testing.T) {
 func TestBackupWorkingDBToPathErrors_458(t *testing.T) {
 	sm, dir := newSnapshotTestManager(t)
 
-	if err := sm.backupWorkingDBToPath("/x/../y.db"); err == nil {
+	if err := sm.backupWorkingDBToPathContext(t.Context(), "/x/../y.db"); err == nil {
 		t.Error("traversal dest should fail")
 	}
 	// Backup into a missing directory fails in NewBackup / Step.
-	if err := sm.backupWorkingDBToPath(filepath.Join(dir, "nope", "sub", "v.db")); err == nil {
+	if err := sm.backupWorkingDBToPathContext(t.Context(), filepath.Join(dir, "nope", "sub", "v.db")); err == nil {
 		t.Error("missing parent dir should fail")
 	}
 	// Rename onto a non-empty directory fails after a successful backup.
 	dest := filepath.Join(dir, "occupied")
 	nonEmptyDir(t, dest)
-	err := sm.backupWorkingDBToPath(dest)
+	err := sm.backupWorkingDBToPathContext(t.Context(), dest)
 	if err == nil || !strings.Contains(err.Error(), "activating snapshot") {
 		t.Errorf("rename failure = %v", err)
 	}
@@ -142,7 +142,7 @@ func TestBackupWorkingDBToPathErrors_458(t *testing.T) {
 	if err := sm.db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := sm.backupWorkingDBToPath(filepath.Join(dir, "after-close.db")); err == nil {
+	if err := sm.backupWorkingDBToPathContext(t.Context(), filepath.Join(dir, "after-close.db")); err == nil {
 		t.Error("closed DB should fail")
 	}
 }
@@ -154,27 +154,27 @@ func TestCopySnapshotArtifactErrors_458(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := sm.copySnapshotArtifact("/a/../b", filepath.Join(dir, "d")); err == nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), "/a/../b", filepath.Join(dir, "d")); err == nil {
 		t.Error("bad source should fail")
 	}
-	if err := sm.copySnapshotArtifact(src, "/a/../b"); err == nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), src, "/a/../b"); err == nil {
 		t.Error("bad dest should fail")
 	}
-	if err := sm.copySnapshotArtifact(filepath.Join(dir, "missing.db"), filepath.Join(dir, "d")); err == nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), filepath.Join(dir, "missing.db"), filepath.Join(dir, "d")); err == nil {
 		t.Error("missing source should fail")
 	}
-	if err := sm.copySnapshotArtifact(src, filepath.Join(dir, "nodir", "d")); err == nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), src, filepath.Join(dir, "nodir", "d")); err == nil {
 		t.Error("missing dest dir should fail")
 	}
 	occupied := filepath.Join(dir, "occupied")
 	nonEmptyDir(t, occupied)
-	if err := sm.copySnapshotArtifact(src, occupied); err == nil || !strings.Contains(err.Error(), "activating USB copy") {
+	if err := sm.copySnapshotArtifactContext(t.Context(), src, occupied); err == nil || !strings.Contains(err.Error(), "activating USB copy") {
 		t.Errorf("rename failure = %v", err)
 	}
 
 	// Happy path copies bytes.
 	dst := filepath.Join(dir, "usb.db")
-	if err := sm.copySnapshotArtifact(src, dst); err != nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), src, dst); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(dst)

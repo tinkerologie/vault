@@ -203,7 +203,7 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 		if opts.Raw {
 			return errors.New("--raw applies to classic backups only; dedup backups have no archives to copy")
 		}
-		repo, err := s.dedupRepo()
+		repo, err := s.dedupRepoContext(ctx)
 		if err != nil {
 			return err
 		}

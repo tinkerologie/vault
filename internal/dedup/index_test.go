@@ -106,7 +106,7 @@ func TestIndexRebuildFromStorage(t *testing.T) {
 	}
 
 	// Wipe DB state, then rebuild from storage.
-	if err := idx.dropDBState(); err != nil {
+	if err := idx.db.DropDedupState(idx.storageID); err != nil {
 		t.Fatal(err)
 	}
 	if idx.Has(id) {
@@ -133,7 +133,7 @@ func TestRebuildAppliesTombstone(t *testing.T) {
 	if err := idx.AppendTombstone(info.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := idx.dropDBState(); err != nil {
+	if err := idx.db.DropDedupState(idx.storageID); err != nil {
 		t.Fatal(err)
 	}
 	if err := idx.RebuildFromStorage(); err != nil {
@@ -163,7 +163,7 @@ func TestRebuildLastWriterWinsForMovedChunk(t *testing.T) {
 	if err := idx.AppendTombstone(oldInfo.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := idx.dropDBState(); err != nil {
+	if err := idx.db.DropDedupState(idx.storageID); err != nil {
 		t.Fatal(err)
 	}
 	if err := idx.RebuildFromStorage(); err != nil {

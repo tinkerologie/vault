@@ -557,7 +557,7 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 	if mID, isDedup := runner.ResolveItemManifestID(rp, itemName); isDedup {
 		// One repo open serves the item manifest and every volume
 		// sub-manifest it points at.
-		getManifest, closeSession, err := h.runner.OpenDedupManifests(dest)
+		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(r.Context(), dest)
 		if err != nil {
 			if errors.Is(err, dedup.ErrServerKeyMismatch) {
 				respondDedupKeyMismatch(w)
@@ -589,7 +589,7 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 			respondError(w, http.StatusNotFound, "restore chain is incomplete; file browsing is unavailable for this restore point")
 			return
 		}
-		h.respondMergedChainContents(w, chain, dest, itemName, itemType, archiveName)
+		h.respondMergedChainContents(r.Context(), w, chain, dest, itemName, itemType, archiveName)
 		return
 	}
 
@@ -639,7 +639,7 @@ var errIndexEncryptedNoPassphrase = errors.New("index is encrypted but no passph
 // conclusively shows the item was not captured by that step; a missing or
 // unreadable index otherwise fails the request (fail closed) so the wizard
 // falls back to whole-item restore instead of presenting a partial file list.
-func (h *JobHandler) respondMergedChainContents(w http.ResponseWriter, chain []db.RestorePoint, dest db.StorageDestination, itemName, itemType, archiveName string) {
+func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.ResponseWriter, chain []db.RestorePoint, dest db.StorageDestination, itemName, itemType, archiveName string) {
 	var adapter storage.Adapter
 	getAdapter := func() (storage.Adapter, error) {
 		if adapter == nil {
@@ -672,7 +672,7 @@ func (h *JobHandler) respondMergedChainContents(w http.ResponseWriter, chain []d
 		if i == len(chain)-1 {
 			stepArchive = archiveName
 		}
-		idx, err := h.itemIndexForPoint(getAdapter, step, dest, itemName, itemType, stepArchive)
+		idx, err := h.itemIndexForPoint(ctx, getAdapter, step, dest, itemName, itemType, stepArchive)
 		if err != nil {
 			if errors.Is(err, errIndexEncryptedNoPassphrase) {
 				respondError(w, http.StatusFailedDependency, errIndexEncryptedNoPassphrase.Error())
@@ -747,9 +747,9 @@ func (h *JobHandler) itemType(jobID int64, rp db.RestorePoint, itemName string) 
 // itemIndexForPoint fetches one restore point's index for an item: the dedup
 // manifest for chunked points, otherwise the tar-index sidecar (decrypting
 // .age sidecars with the configured passphrase).
-func (h *JobHandler) itemIndexForPoint(getAdapter func() (storage.Adapter, error), rp db.RestorePoint, dest db.StorageDestination, itemName, itemType, archiveName string) (engine.TarIndex, error) {
+func (h *JobHandler) itemIndexForPoint(ctx context.Context, getAdapter func() (storage.Adapter, error), rp db.RestorePoint, dest db.StorageDestination, itemName, itemType, archiveName string) (engine.TarIndex, error) {
 	if mID, isDedup := runner.ResolveItemManifestID(rp, itemName); isDedup {
-		getManifest, closeSession, err := h.runner.OpenDedupManifests(dest)
+		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(ctx, dest)
 		if err != nil {
 			return engine.TarIndex{}, err
 		}

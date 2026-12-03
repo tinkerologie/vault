@@ -108,7 +108,7 @@ func runPeriodicSnapshots(ctx context.Context, snapshots *db.SnapshotManager) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := snapshots.SaveSnapshotAndUSBBackup(); err != nil {
+			if err := snapshots.SaveSnapshotAndUSBBackupContext(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("Warning: periodic snapshot save failed: %v", err)
 			}
 		}

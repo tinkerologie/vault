@@ -149,6 +149,10 @@
   let databaseInfo = $state(null)
   let snapshotPathInput = $state('')
   let snapshotPathSaving = $state(false)
+  let usbBackupSaving = $state(false)
+  let usbBackupEnabled = $derived(databaseInfo?.usb_backup_enabled !== false)
+  let usbBackupWarning = $state('')
+  let usbBackupError = $state('')
 
   // History retention state
   let historyRetention = $state('365')
@@ -477,10 +481,13 @@
   }
 
   async function saveSnapshotPath() {
+    if (readOnly || snapshotPathSaving || usbBackupSaving) return
     snapshotPathSaving = true
     const sent = sending('database')
     try {
       databaseInfo = await api.setSnapshotPath(snapshotPathInput)
+      usbBackupWarning = databaseInfo?.usb_backup_warning || ''
+      usbBackupError = ''
       const override = databaseInfo?.snapshot_path_override || ''
       const { text, tone } = snapshotMigrationMessage(
         databaseInfo,
@@ -496,11 +503,14 @@
   }
 
   async function resetSnapshotPath() {
+    if (readOnly || snapshotPathSaving || usbBackupSaving) return
     snapshotPathInput = ''
     snapshotPathSaving = true
     const sent = sending('database')
     try {
       databaseInfo = await api.setSnapshotPath('')
+      usbBackupWarning = databaseInfo?.usb_backup_warning || ''
+      usbBackupError = ''
       const { text, tone } = snapshotMigrationMessage(databaseInfo, 'Snapshot path reset to default')
       settleSave('database', sent)
       showToast(text, tone)
@@ -508,6 +518,33 @@
       showToast(e.message, 'error')
     } finally {
       snapshotPathSaving = false
+    }
+  }
+
+  async function toggleUSBBackup(next) {
+    if (readOnly || usbBackupSaving || snapshotPathSaving) return
+    usbBackupSaving = true
+    usbBackupError = ''
+    try {
+      const updated = await api.setUSBBackupEnabled(next)
+      databaseInfo = updated
+      if (updated?.usb_backup_warning) {
+        usbBackupWarning = updated.usb_backup_warning
+        showToast(updated.usb_backup_warning, 'warning')
+      } else {
+        usbBackupWarning = ''
+        showToast(
+          updated?.usb_backup_enabled !== false
+            ? 'USB flash backup enabled'
+            : 'USB flash backup disabled',
+          'success',
+        )
+      }
+    } catch (e) {
+      usbBackupError = e?.message || 'Failed to update USB flash backup setting'
+      showToast(usbBackupError, 'error')
+    } finally {
+      usbBackupSaving = false
     }
   }
 
@@ -2519,6 +2556,33 @@
           {/if}
         </div>
         {#if databaseInfo.mode === 'hybrid' && !isReplicaMode()}
+        <div class="px-5 py-4 border-t border-border flex items-start justify-between gap-4">
+          <div class="space-y-1">
+            <div class="flex items-center gap-1.5">
+              <span class="text-sm font-medium text-text">USB flash backup</span>
+              <Tooltip label="USB flash backup" text="Keeps a shadow copy (vault.db.backup) on the boot flash drive for pool-loss recovery. Your mounted pool Configuration Snapshot and any remote Database Backups are stored separately." />
+            </div>
+            <p class="text-xs text-text-muted">
+              Keep a shadow copy on the boot flash drive. Disabling removes the boot-device recovery copy (<code class="font-mono">vault.db.backup</code>), while your mounted pool Configuration Snapshot and any remote Database Backups remain separate.
+            </p>
+            {#if usbBackupSaving}
+              <p class="text-xs text-text-muted flex items-center gap-1.5"><InlineSpinner /> Updating USB flash backup…</p>
+            {/if}
+            {#if usbBackupWarning}
+              <p class="text-xs text-hue-amber" role="status">{usbBackupWarning}</p>
+            {/if}
+            {#if usbBackupError}
+              <p class="text-xs text-danger" role="alert">{usbBackupError}</p>
+            {/if}
+          </div>
+          <Switch
+            size="md"
+            checked={usbBackupEnabled}
+            onchange={toggleUSBBackup}
+            disabled={usbBackupSaving || snapshotPathSaving || readOnly}
+            label="Toggle USB flash backup"
+          />
+        </div>
         <div class="px-5 py-4 border-t border-border">
           <span class="text-xs text-text-muted block mb-1.5">Custom save location <Tooltip label="Custom save location" text="Overrides where the persistent database snapshot is saved." /></span>
           <p class="text-xs text-text-dim mb-2">Choose where the persistent database copy is stored. Defaults to SSD cache. ZFS zpools are also available as high-performance locations.</p>
@@ -2529,14 +2593,14 @@
                    click rather than a side effect of confirming a folder. -->
               <PathBrowser bind:value={snapshotPathInput} includeZfs={true} />
             </div>
-            <button onclick={saveSnapshotPath} aria-describedby={dirty.database ? 'unsaved-database' : undefined} disabled={snapshotPathSaving || !snapshotPathInput} class="px-3 py-2 bg-vault text-on-vault text-sm rounded-lg hover:bg-vault-dark disabled:opacity-50 transition-colors shrink-0 flex items-center gap-2">
+            <button onclick={saveSnapshotPath} aria-describedby={dirty.database ? 'unsaved-database' : undefined} disabled={snapshotPathSaving || usbBackupSaving || !snapshotPathInput} class="px-3 py-2 bg-vault text-on-vault text-sm rounded-lg hover:bg-vault-dark disabled:opacity-50 transition-colors shrink-0 flex items-center gap-2">
               {#if snapshotPathSaving}<InlineSpinner />{/if}
               Apply
             </button>
           </div>
           {@render unsavedNote(dirty.database, 'database', 'mt-2')}
           {#if databaseInfo.snapshot_path_override}
-            <button onclick={resetSnapshotPath} disabled={snapshotPathSaving} class="mt-2 text-xs text-vault-text hover:underline">
+            <button onclick={resetSnapshotPath} disabled={snapshotPathSaving || usbBackupSaving} class="mt-2 text-xs text-vault-text hover:underline disabled:opacity-50">
               Reset to default
             </button>
           {/if}

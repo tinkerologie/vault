@@ -232,7 +232,7 @@ func TestRunDedupRepair458_RebuildsSeededIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{`DELETE FROM dedup_chunks`, `DELETE FROM dedup_packs`} {
-		if _, err := d.Exec(q); err != nil {
+		if _, err := d.ExecDedup(q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -309,7 +309,7 @@ func TestOpenDedupContext458_Errors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dedupDestID = tc.dest
-			_, cleanup, err := openDedupContext(tc.dbPath, tc.key)
+			_, cleanup, err := openDedupContext(t.Context(), tc.dbPath, tc.key, "", true)
 			if cleanup != nil {
 				cleanup()
 			}

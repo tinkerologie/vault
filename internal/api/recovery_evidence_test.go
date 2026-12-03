@@ -321,7 +321,7 @@ func TestDeduplicatedEvidenceProbesOnlyRequiredPackMetadata(t *testing.T) {
 		packSize.Store(tc.size)
 		requests.Store(0)
 		if tc.changeIndex != "" {
-			if _, err := d.Exec(tc.changeIndex); err != nil {
+			if _, err := d.ExecDedup(tc.changeIndex); err != nil {
 				t.Fatal(err)
 			}
 		}

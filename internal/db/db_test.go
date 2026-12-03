@@ -54,16 +54,25 @@ func TestDedupSchemaMigration(t *testing.T) {
 	}
 	defer database.Close()
 
-	// 1. dedup_packs and dedup_chunks tables must exist.
+	// 1. dedup_packs and dedup_chunks tables must exist in dedup.db, not vault.db.
 	for _, table := range []string{"dedup_packs", "dedup_chunks"} {
 		var name string
 		err := database.QueryRow(
 			"SELECT name FROM sqlite_master WHERE type='table' AND name=?", table,
 		).Scan(&name)
+		if err != sql.ErrNoRows {
+			t.Errorf("primary vault.db should not contain table %q (err=%v)", table, err)
+		}
+		err = database.QueryRowDedup(
+			t.Context(),
+			"SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+			[]any{table},
+			&name,
+		)
 		if err == sql.ErrNoRows {
-			t.Errorf("table %q not created", table)
+			t.Errorf("dedup table %q not created in dedup.db", table)
 		} else if err != nil {
-			t.Errorf("lookup table %q: %v", table, err)
+			t.Errorf("lookup dedup table %q: %v", table, err)
 		}
 	}
 
@@ -256,10 +265,52 @@ func TestConnectionPragmas(t *testing.T) {
 	}
 
 	var jsl int
-	if err := d.QueryRow("PRAGMA journal_size_limit").Scan(&jsl); err != nil {
+	if err := d.writer().QueryRow("PRAGMA journal_size_limit").Scan(&jsl); err != nil {
 		t.Fatal(err)
 	}
 	if jsl != 67108864 {
-		t.Errorf("journal_size_limit = %d, want 67108864", jsl)
+		t.Errorf("writer journal_size_limit = %d, want 67108864", jsl)
+	}
+
+	var wBusy int
+	if err := d.writer().QueryRow("PRAGMA busy_timeout").Scan(&wBusy); err != nil {
+		t.Fatal(err)
+	}
+	if wBusy != 30000 {
+		t.Errorf("writer busy_timeout = %d, want 30000", wBusy)
+	}
+
+	var wFK int
+	if err := d.writer().QueryRow("PRAGMA foreign_keys").Scan(&wFK); err != nil {
+		t.Fatal(err)
+	}
+	if wFK != 1 {
+		t.Errorf("writer foreign_keys = %d, want 1", wFK)
+	}
+}
+
+func TestDBHelpers_MemoryAndReaderDSN(t *testing.T) {
+	t.Parallel()
+	if !isMemoryDB("file:memdb1?mode=memory&cache=shared") {
+		t.Error("expected file:...?mode=memory to be treated as memory DB")
+	}
+	if _, err := readerDSN(":memory:"); err == nil {
+		t.Error("expected readerDSN error for :memory:")
+	}
+	if got, err := readerDSN("file:/tmp/test.db?mode=rw&_pragma=busy_timeout(1000)"); err != nil || got == "" {
+		t.Errorf("readerDSN(file URI) = (%q, %v)", got, err)
+	}
+	if _, err := openReaderPool(":memory:", func(string) (*sql.DB, error) { return nil, nil }); err == nil {
+		t.Error("expected openReaderPool error for :memory:")
+	}
+	if _, err := openReaderPool(filepath.Join(t.TempDir(), "x.db"), func(string) (*sql.DB, error) {
+		return nil, os.ErrInvalid
+	}); err == nil {
+		t.Error("expected openReaderPool error when openFn fails")
+	}
+	if _, err := openReaderPool(filepath.Join(t.TempDir(), "missing.db"), func(dsn string) (*sql.DB, error) {
+		return sql.Open("sqlite", dsn)
+	}); err == nil {
+		t.Error("expected openReaderPool ping error on missing DB")
 	}
 }

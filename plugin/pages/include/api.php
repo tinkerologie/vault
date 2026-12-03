@@ -1,7 +1,9 @@
 <?php
 // --- Config helpers ---
 
-$VAULT_CFG = '/boot/config/plugins/vault/vault.cfg';
+$VAULT_CFG = $VAULT_CFG ?? '/boot/config/plugins/vault/vault.cfg';
+$VAULT_PIDFILE = $VAULT_PIDFILE ?? '/var/run/vault.pid';
+$VAULT_PROC_ROOT = $VAULT_PROC_ROOT ?? '/proc';
 
 $VAULT_DEFAULTS = [
     'PORT' => '24085',
@@ -351,4 +353,79 @@ function vault_get($endpoint) { return vault_api('GET', $endpoint); }
 function vault_post($endpoint, $data = null) { return vault_api('POST', $endpoint, $data); }
 function vault_put($endpoint, $data) { return vault_api('PUT', $endpoint, $data); }
 function vault_delete($endpoint) { return vault_api('DELETE', $endpoint); }
+
+// --- Service readiness helpers ---
+
+function vault_is_live_daemon_pid($pidFile = null, $procRoot = null) {
+    $pidFile = $pidFile ?? ($GLOBALS['VAULT_PIDFILE'] ?? '/var/run/vault.pid');
+    $procRoot = $procRoot ?? ($GLOBALS['VAULT_PROC_ROOT'] ?? '/proc');
+
+    if (!is_string($pidFile) || $pidFile === '' || !is_file($pidFile) || !is_readable($pidFile)) {
+        return false;
+    }
+    $raw = @file_get_contents($pidFile);
+    if ($raw === false) {
+        return false;
+    }
+    $pidStr = trim($raw);
+    if (preg_match('/^[1-9][0-9]*$/', $pidStr) !== 1) {
+        return false;
+    }
+
+    $statPath = rtrim((string) $procRoot, '/') . '/' . $pidStr . '/stat';
+    if (!is_file($statPath) || !is_readable($statPath)) {
+        return false;
+    }
+    $stat = @file_get_contents($statPath);
+    if ($stat === false || $stat === '') {
+        return false;
+    }
+
+    // Parse "<pid> (<comm>) <state> ..." using outer parentheses because comm may contain spaces or ')'.
+    $open = strpos($stat, '(');
+    $close = strrpos($stat, ')');
+    if ($open === false || $close === false || $close <= $open) {
+        return false;
+    }
+
+    $comm = substr($stat, $open + 1, $close - $open - 1);
+    if ($comm !== 'vault') {
+        return false;
+    }
+
+    $rest = ltrim(substr($stat, $close + 1));
+    if ($rest === '') {
+        return false;
+    }
+    return !in_array($rest[0], ['Z', 'X', 'x'], true);
+}
+
+function vault_service_status($pidFile = null, $procRoot = null) {
+    $res = vault_http_request('GET', '/api/v1/health', null, ['Accept: application/json']);
+    if ($res['ok'] && $res['status'] >= 200 && $res['status'] < 300) {
+        $health = json_decode($res['body'], true);
+        if (is_array($health) && (($health['status'] ?? '') === 'ok')) {
+            $status = [
+                'state' => 'running',
+                'running' => true,
+            ];
+            if (isset($health['version']) && is_string($health['version']) && $health['version'] !== '') {
+                $status['version'] = $health['version'];
+            }
+            return $status;
+        }
+    }
+
+    if (vault_is_live_daemon_pid($pidFile, $procRoot)) {
+        return [
+            'state' => 'starting',
+            'running' => false,
+        ];
+    }
+
+    return [
+        'state' => 'stopped',
+        'running' => false,
+    ];
+}
 ?>

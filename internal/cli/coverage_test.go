@@ -134,7 +134,7 @@ func TestOpenDedupContext_MissingDestID(t *testing.T) {
 	t.Cleanup(func() { dedupDestID = prev })
 	dedupDestID = 0
 
-	_, _, err := openDedupContext("/some/path/vault.db", "/some/path/vault.key")
+	_, _, err := openDedupContext(t.Context(), "/some/path/vault.db", "/some/path/vault.key", "", true)
 	if err == nil {
 		t.Fatal("expected error for missing --dest, got nil")
 	}
@@ -143,12 +143,22 @@ func TestOpenDedupContext_MissingDestID(t *testing.T) {
 	}
 }
 
+func withTempHybridWorkingDir(t *testing.T) string {
+	t.Helper()
+	prev := hybridWorkingDir
+	dir := filepath.Join(t.TempDir(), "working")
+	hybridWorkingDir = dir
+	t.Cleanup(func() { hybridWorkingDir = prev })
+	return dir
+}
+
 // TestOpenDedupContext_BadDBPath drives the db.Open failure.
 func TestOpenDedupContext_BadDBPath(t *testing.T) {
 	// not parallel: dedupDestID is package-global.
 	prev := dedupDestID
 	t.Cleanup(func() { dedupDestID = prev })
 	dedupDestID = 1
+	withTempHybridWorkingDir(t)
 
 	// A path inside a non-existent parent makes db.Open's Ping fail with
 	// "unable to open database file". Passing "" here would NOT work —
@@ -157,7 +167,7 @@ func TestOpenDedupContext_BadDBPath(t *testing.T) {
 	// GetStorageDestination instead of exercising the open-db branch
 	// (and would leak ?_journal_mode=WAL&… in the test directory).
 	badPath := filepath.Join(t.TempDir(), "missing-parent", "vault.db")
-	_, _, err := openDedupContext(badPath, "")
+	_, _, err := openDedupContext(t.Context(), badPath, "", "", true)
 	if err == nil {
 		t.Fatal("expected open-db error, got nil")
 	}
@@ -172,6 +182,7 @@ func TestOpenDedupContext_BadDBPath(t *testing.T) {
 func TestOpenDedupContext_DestNotDedupEnabled(t *testing.T) {
 	prev := dedupDestID
 	t.Cleanup(func() { dedupDestID = prev })
+	withTempHybridWorkingDir(t)
 
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "vault.db")
@@ -190,7 +201,7 @@ func TestOpenDedupContext_DestNotDedupEnabled(t *testing.T) {
 	_ = database.Close()
 	dedupDestID = destID
 
-	_, _, err = openDedupContext(dbPath, filepath.Join(dir, "missing.key"))
+	_, _, err = openDedupContext(t.Context(), dbPath, filepath.Join(dir, "missing.key"), "", true)
 	if err == nil {
 		t.Fatal("expected not-dedup-enabled error, got nil")
 	}
@@ -205,6 +216,7 @@ func TestOpenDedupContext_DestNotDedupEnabled(t *testing.T) {
 func TestOpenDedupContext_HappyPath(t *testing.T) {
 	prev := dedupDestID
 	t.Cleanup(func() { dedupDestID = prev })
+	withTempHybridWorkingDir(t)
 
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "vault.db")
@@ -242,7 +254,7 @@ func TestOpenDedupContext_HappyPath(t *testing.T) {
 	_ = database.Close()
 
 	dedupDestID = destID
-	ctx, cleanup, err := openDedupContext(dbPath, keyPath)
+	ctx, cleanup, err := openDedupContext(t.Context(), dbPath, keyPath, "", true)
 	if err != nil {
 		t.Fatalf("openDedupContext err = %v", err)
 	}
@@ -265,6 +277,7 @@ func TestOpenDedupContext_HappyPath(t *testing.T) {
 // code paths can re-open it.
 func dedupTestEnv(t *testing.T) (dbPath, keyPath string, destID int64) {
 	t.Helper()
+	withTempHybridWorkingDir(t)
 	dir := t.TempDir()
 	dbPath = filepath.Join(dir, "vault.db")
 	keyPath = filepath.Join(dir, "vault.key")

@@ -140,29 +140,6 @@ func (idx *Index) Register(info PackInfo) error {
 	return nil
 }
 
-// registerForRebuild mirrors Register but uses REPLACE (ON CONFLICT DO UPDATE)
-// semantics so a later add-line for the same chunk (e.g. compaction moving a
-// chunk to a new pack) wins over an earlier one. Only called by
-// RebuildFromStorage; the live-write Register path keeps INSERT OR IGNORE for
-// crash-retry idempotency.
-func (idx *Index) registerForRebuild(info PackInfo) error {
-	if err := idx.db.ReplaceDedupPack(db.DedupPack{
-		ID: info.ID, StorageID: idx.storageID, Path: info.Path,
-		SizeBytes: info.SizeBytes, ChunkCount: info.ChunkCount,
-	}); err != nil {
-		return fmt.Errorf("dedup: replace pack: %w", err)
-	}
-	for _, e := range info.Entries {
-		if err := idx.db.ReplaceDedupChunk(db.DedupChunk{
-			ChunkID: e.ID[:], StorageID: idx.storageID, PackID: info.ID,
-			Offset: e.Offset, Length: e.Length,
-		}); err != nil {
-			return fmt.Errorf("dedup: replace chunk: %w", err)
-		}
-	}
-	return nil
-}
-
 // AppendStorageIndex writes a JSONL entry for this pack to the next
 // sequence-numbered blob under _vault/index/. The blob contains a single
 // indexEntry per file (one line). RebuildFromStorage concatenates them in
@@ -202,12 +179,6 @@ func (idx *Index) AppendTombstone(packID string) error {
 	return idx.adapter.Write(path.Join(indexRootPath, name), strings.NewReader(string(line)))
 }
 
-// dropDBState wipes ONLY the SQLite-side state. Used by RebuildFromStorage.
-// Package-private — callers outside this package should use RebuildFromStorage.
-func (idx *Index) dropDBState() error {
-	return idx.db.DropDedupState(idx.storageID)
-}
-
 // RebuildFromStorage wipes the SQLite tables for this destination and
 // re-populates them from the on-storage JSONL blobs. Used by:
 //   - `vault dedup repair --dest=X` (Task 14)
@@ -235,21 +206,37 @@ func (idx *Index) dropDBState() error {
 // Safe because pack IDs are random (see Packer.Flush), never content-derived,
 // so a tombstoned ID is never legitimately reused by a later pack.
 func (idx *Index) RebuildFromStorage() error {
-	if err := idx.dropDBState(); err != nil {
+	return idx.RebuildFromStorageContext(context.Background())
+}
+
+// RebuildFromStorageContext wipes the SQLite tables for this destination and
+// re-populates them from the on-storage JSONL blobs, honoring ctx cancellation
+// before storage reads and inside the replay transaction.
+func (idx *Index) RebuildFromStorageContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	entries, err := idx.adapter.List(indexRootPath)
 	if err != nil {
 		return fmt.Errorf("dedup: list index: %w", err)
 	}
+	return idx.rebuildFromEntries(ctx, entries, false)
+}
+
+func (idx *Index) rebuildFromEntries(ctx context.Context, entries []storage.FileInfo, onlyIfEmpty bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Sorted for deterministic replay and error reporting only — the result no
 	// longer depends on this order.
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	sorted := make([]storage.FileInfo, len(entries))
+	copy(sorted, entries)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
 
 	// Pass 1: which packs were deleted? Only pack IDs are retained, so memory
 	// stays flat regardless of repository size.
 	tombstoned := make(map[string]struct{})
-	if err := idx.forEachIndexEntry(entries, func(e indexEntry) error {
+	if err := idx.forEachIndexEntry(ctx, sorted, func(e indexEntry) error {
 		if e.Tombstone != "" {
 			tombstoned[e.Tombstone] = struct{}{}
 		}
@@ -258,21 +245,41 @@ func (idx *Index) RebuildFromStorage() error {
 		return err
 	}
 
-	// Pass 2: apply the adds that survived.
-	return idx.forEachIndexEntry(entries, func(e indexEntry) error {
-		// Tombstone lines carry zero-valued add fields (no chunks, blank pack
-		// ID). Check this branch first so we never act on those zero values as
-		// an add.
-		if e.Tombstone != "" {
+	// Pass 2: atomically replace dedup_packs and dedup_chunks inside a single
+	// dedup.db transaction (preserving dedup_gc_runs in vault.db) so an
+	// interrupted replay rolls back completely and never suppresses a retry.
+	// Auto-rebuild passes onlyIfEmpty=true so a concurrent first-pack backup
+	// registration committed while blobs were being read is never wiped.
+	rebuildFn := idx.db.RebuildDedupDestinationIndex
+	if onlyIfEmpty {
+		rebuildFn = idx.db.RebuildDedupDestinationIndexIfEmpty
+	}
+	return rebuildFn(ctx, idx.storageID, func(
+		replacePack func(db.DedupPack) error,
+		replaceChunk func(db.DedupChunk) error,
+	) error {
+		return idx.forEachIndexEntry(ctx, sorted, func(e indexEntry) error {
+			if e.Tombstone != "" {
+				return nil
+			}
+			if _, dead := tombstoned[e.PackID]; dead {
+				return nil
+			}
+			if err := replacePack(db.DedupPack{
+				ID: e.PackID, StorageID: idx.storageID, Path: e.PackPath,
+				SizeBytes: e.SizeBytes, ChunkCount: e.ChunkCount,
+			}); err != nil {
+				return err
+			}
+			for _, c := range e.Chunks {
+				if err := replaceChunk(db.DedupChunk{
+					ChunkID: c.ID[:], StorageID: idx.storageID, PackID: e.PackID,
+					Offset: c.Offset, Length: c.Length,
+				}); err != nil {
+					return err
+				}
+			}
 			return nil
-		}
-		if _, dead := tombstoned[e.PackID]; dead {
-			return nil
-		}
-		return idx.registerForRebuild(PackInfo{
-			ID: e.PackID, Path: e.PackPath,
-			SizeBytes: e.SizeBytes, ChunkCount: e.ChunkCount,
-			Entries: e.Chunks,
 		})
 	})
 }
@@ -280,8 +287,11 @@ func (idx *Index) RebuildFromStorage() error {
 // forEachIndexEntry reads each index blob in turn and invokes fn once per
 // JSONL line. Shared by both RebuildFromStorage passes so the read, scan, and
 // close handling exists in one place.
-func (idx *Index) forEachIndexEntry(entries []storage.FileInfo, fn func(indexEntry) error) error {
+func (idx *Index) forEachIndexEntry(ctx context.Context, entries []storage.FileInfo, fn func(indexEntry) error) error {
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if e.IsDir {
 			continue
 		}
@@ -292,6 +302,10 @@ func (idx *Index) forEachIndexEntry(entries []storage.FileInfo, fn func(indexEnt
 		sc := bufio.NewScanner(rc)
 		sc.Buffer(make([]byte, 0, 1<<16), 16<<20) // allow large lines (manifests can be large)
 		for sc.Scan() {
+			if err := ctx.Err(); err != nil {
+				_ = rc.Close()
+				return err
+			}
 			var entry indexEntry
 			if err := json.Unmarshal(sc.Bytes(), &entry); err != nil {
 				_ = rc.Close()

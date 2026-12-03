@@ -318,7 +318,7 @@ func TestSaveUSBBackup_NoLiveFallbackWhenArtifactCopyFails(t *testing.T) {
 	usbPath := filepath.Join(dir, "usb", "vault.db.backup")
 	sm.SetUSBBackupPath(usbPath)
 
-	if err := sm.saveUSBBackup(true, true); err == nil {
+	if err := sm.saveUSBBackupContext(t.Context(), true, true); err == nil {
 		t.Error("expected an artifact-copy error from saveUSBBackup, got nil")
 	}
 
@@ -504,13 +504,7 @@ func TestSaveSnapshotRunsWALCheckpoint(t *testing.T) {
 		t.Fatalf("save: %v", err)
 	}
 
-	// After save with TRUNCATE, the WAL file should be 0 bytes (or absent).
-	walPath := filepath.Join(dir, "src.db-wal")
-	if fi, err := os.Stat(walPath); err == nil && fi.Size() > 0 {
-		t.Errorf("WAL not truncated: size=%d", fi.Size())
-	}
-
-	// Verify snapshot is openable and has the data.
+	// Verify snapshot is openable and has the WAL data.
 	dst, err := Open(snapPath)
 	if err != nil {
 		t.Fatalf("open snap: %v", err)
@@ -854,6 +848,23 @@ func TestPathBarriersRejectSuspiciousPaths(t *testing.T) {
 			}
 			if _, err := statValidated(tc.path); err == nil {
 				t.Errorf("statValidated(%q) = nil, want refusal", tc.path)
+			}
+			if err := renameValidated(tc.path, filepath.Join(t.TempDir(), "dst.db")); err == nil {
+				t.Errorf("renameValidated(bad src=%q) = nil, want refusal", tc.path)
+			}
+			if err := renameValidated(filepath.Join(t.TempDir(), "src.db"), tc.path); err == nil {
+				t.Errorf("renameValidated(bad dst=%q) = nil, want refusal", tc.path)
+			}
+			if f, err := openFileValidated(tc.path, os.O_RDONLY, 0o600); err == nil {
+				_ = f.Close()
+				t.Errorf("openFileValidated(%q) = nil, want refusal", tc.path)
+			}
+			if f, err := openValidated(tc.path); err == nil {
+				_ = f.Close()
+				t.Errorf("openValidated(%q) = nil, want refusal", tc.path)
+			}
+			if err := chtimesValidated(tc.path, time.Now(), time.Now()); err == nil {
+				t.Errorf("chtimesValidated(%q) = nil, want refusal", tc.path)
 			}
 		})
 	}

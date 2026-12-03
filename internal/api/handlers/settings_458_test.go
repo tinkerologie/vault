@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -20,7 +21,9 @@ import (
 func settingsHandler458(t *testing.T, key []byte) (*SettingsHandler, *db.DB) {
 	t.Helper()
 	d := newTestDB(t)
-	return NewSettingsHandler(d, key), d
+	h := NewSettingsHandler(d, key)
+	h.SetCfgPath(filepath.Join(t.TempDir(), "vault.cfg"))
+	return h, d
 }
 
 // failSettingKey458 makes writes of one settings key fail.
@@ -43,11 +46,22 @@ type snapMgr458 struct {
 
 func (m *snapMgr458) SnapshotPath() string        { return "/x/vault.db" }
 func (m *snapMgr458) DefaultSnapshotPath() string { return "/x/vault.db" }
-func (m *snapMgr458) SetSnapshotPath(string) (*db.SnapshotMigration, error) {
+func (m *snapMgr458) SetSnapshotPathContext(context.Context, string) (*db.SnapshotMigration, error) {
 	return m.mig, m.err
 }
 func (m *snapMgr458) LastSnapshot() time.Time                { return time.Time{} }
 func (m *snapMgr458) RestorationSource() *db.RestorationInfo { return nil }
+func (m *snapMgr458) USBBackupEnabled() bool                 { return true }
+func (m *snapMgr458) SetUSBBackupEnabledContext(context.Context, bool) db.FlushResult {
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
+func (m *snapMgr458) SetUSBBackupPolicy(bool) {}
+func (m *snapMgr458) FlushToUSBResultContext(context.Context) db.FlushResult {
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
+func (m *snapMgr458) RefreshUSBBackupContext(context.Context) db.FlushResult {
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
 
 func TestSettingsSetSnapshotPath458(t *testing.T) {
 	t.Parallel()

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -109,8 +110,14 @@ var daemonCmd = &cobra.Command{
 			defaultSnapPath string
 		)
 
-		// Determine the vault.cfg path (same directory as the DB flag).
+		// Determine the vault.cfg path (same directory as the DB flag) and read
+		// the boot-time USB shadow preference before any candidate selection.
 		cfgPath := filepath.Join(filepath.Dir(dbPath), "vault.cfg")
+		usbBackupEnabled := config.ReadUSBBackupEnabled(cfgPath)
+		effectiveUSBBackupPath := ""
+		if usbBackupEnabled {
+			effectiveUSBBackupPath = usbBackupPath
+		}
 
 		// Pool detection with retry — Unraid's boot sequence can launch
 		// plugins before the array/pool drives are fully mounted. Without
@@ -195,7 +202,7 @@ var daemonCmd = &cobra.Command{
 					if err := os.MkdirAll(filepath.Dir(snapshotPath), 0o750); err != nil {
 						return fmt.Errorf("creating snapshot directory: %w", err)
 					}
-					tmpDB, err := db.Open(dbPath)
+					tmpDB, err := db.OpenWithoutDedup(dbPath)
 					if err != nil {
 						return fmt.Errorf("opening USB database for migration: %w", err)
 					}
@@ -211,19 +218,7 @@ var daemonCmd = &cobra.Command{
 						return fmt.Errorf("migrating USB database to snapshot: %w", err)
 					}
 					_ = tmpDB.Close()
-
-					// Preserve the USB DB as a backup instead of deleting it.
-					// This provides a fallback if the cache drive is unavailable on next boot.
-					if err := os.Rename(dbPath, usbBackupPath); err != nil {
-						log.Printf("Warning: failed to preserve USB database as backup: %v", err)
-						// Fall back to removal if rename fails.
-						if rmErr := os.Remove(dbPath); rmErr != nil {
-							log.Printf("Warning: failed to remove migrated USB database: %v", rmErr)
-						}
-					} else {
-						log.Printf("USB database migrated and preserved as backup: %s", usbBackupPath)
-					}
-					_ = os.Remove(dbPath + ".migrated")
+					log.Printf("Seeded pool snapshot %s from USB database %s", snapshotPath, dbPath)
 				}
 			}
 
@@ -231,44 +226,41 @@ var daemonCmd = &cobra.Command{
 		} else {
 			// Non-hybrid (USB-direct) restoration fallback. If the
 			// primary DB at /boot/.../vault.db is missing — typical
-			// after a hybrid-mode first-run migration renamed it to
-			// vault.db.backup, then the pool drive failed to mount on
-			// a later boot (e.g. Unraid upgrade restart) — but the USB
-			// safety-net backup exists, copy it back into place BEFORE
-			// db.Open creates a fresh empty schema. Without this step,
-			// db.Open would silently produce a brand-new empty database
-			// and every saved job, destination, and setting would be
-			// invisible to the running daemon, exactly matching the
-			// "configuration lost after Unraid upgrade/restart" symptom
-			// (issue #108).
+			// after a hybrid-mode first-run migration retired it — but the USB
+			// safety-net backup exists and USB shadow backups are enabled, copy
+			// it back into place BEFORE db.Open creates a fresh empty schema.
+			// When USB_BACKUP_ENABLED=false, do not promote leftover shadow
+			// artifacts; keep the live USB database available directly.
 			primaryExists := false
 			if fi, err := os.Stat(actualDBPath); err == nil && fi.Size() > 0 {
 				primaryExists = true
 			}
 			backupExists := false
 			var backupSize int64
-			if fi, err := os.Stat(usbBackupPath); err == nil && fi.Size() > 0 {
-				backupExists = true
-				backupSize = fi.Size()
+			if effectiveUSBBackupPath != "" {
+				if fi, err := os.Stat(effectiveUSBBackupPath); err == nil && fi.Size() > 0 {
+					backupExists = true
+					backupSize = fi.Size()
+				}
 			}
 			if !primaryExists && backupExists {
 				log.Printf("Non-hybrid mode: primary DB %s missing or empty; restoring from USB backup %s (%d bytes)",
-					actualDBPath, usbBackupPath, backupSize)
-				if err := restoreUSBPrimaryFromBackup(usbBackupPath, actualDBPath); err != nil {
+					actualDBPath, effectiveUSBBackupPath, backupSize)
+				if err := restoreUSBPrimaryFromBackup(effectiveUSBBackupPath, actualDBPath); err != nil {
 					log.Printf("Warning: USB backup restore failed: %v — daemon will start with a fresh database", err)
 				} else {
-					log.Printf("Configuration restored from USB backup at %s", usbBackupPath)
+					log.Printf("Configuration restored from USB backup at %s", effectiveUSBBackupPath)
 				}
 			} else if primaryExists && backupExists &&
-				newestDBMtime(usbBackupPath) > newestDBMtime(actualDBPath) {
+				newestDBMtime(effectiveUSBBackupPath) > newestDBMtime(actualDBPath) {
 				// A leftover live DB from an older USB-direct session must not
 				// shadow a newer USB backup: serving it would run this session
 				// on stale configuration, and its mtime would advance as the
 				// daemon writes, letting stale state outrank newer snapshots
 				// on the next hybrid boot (issue #241 review).
 				log.Printf("Non-hybrid mode: USB backup %s is newer than live DB %s; restoring from backup",
-					usbBackupPath, actualDBPath)
-				if err := restoreUSBPrimaryFromBackup(usbBackupPath, actualDBPath); err != nil {
+					effectiveUSBBackupPath, actualDBPath)
+				if err := restoreUSBPrimaryFromBackup(effectiveUSBBackupPath, actualDBPath); err != nil {
 					log.Printf("Warning: USB backup restore failed: %v — continuing with existing live DB", err)
 				}
 			} else if !primaryExists && !backupExists {
@@ -276,11 +268,32 @@ var daemonCmd = &cobra.Command{
 			}
 		}
 
-		database, err := db.Open(actualDBPath)
+		var (
+			database  *db.DB
+			dedupPath string
+		)
+		if hybridMode {
+			// Keep initial pre-restoration handle cache-free; dedup.db is opened
+			// and any legacy rows are migrated only after restoreWithFallback
+			// selects and restores the authoritative vault.db.
+			database, err = db.OpenWithoutDedup(actualDBPath)
+		} else {
+			if mkErr := os.MkdirAll(hybridWorkingDir, 0o750); mkErr != nil {
+				return fmt.Errorf("creating dedup working directory: %w", mkErr)
+			}
+			dedupPath, err = db.ResolveDedupDBPath("", hybridWorkingDir)
+			if err != nil {
+				return fmt.Errorf("resolving dedup database path: %w", err)
+			}
+			database, err = db.OpenWithOptions(actualDBPath, db.OpenOptions{DedupPath: dedupPath})
+		}
 		if err != nil {
 			return err
 		}
 		defer func() { _ = database.Close() }() // #nosec G104 — best-effort close at shutdown
+		if !hybridMode {
+			reconcileLastDedupDBPath(database)
+		}
 
 		// The closure reads database when called: hybrid mode replaces it below.
 		storage.SetHostKeyPinner(durableHostKeyPinner(func() *db.DB { return database }, func() error {
@@ -298,16 +311,48 @@ var daemonCmd = &cobra.Command{
 			}
 			snapshotMgr = db.NewSnapshotManager(database, snapshotPath, defaultSnapPath)
 			snapshotMgr.SetSnapshotAuth(snapshotAuth)
-			restorationInfo := restoreWithFallback(snapshotMgr, snapshotPath, defaultSnapPath, dbPath, usbBackupPath)
+			restorationInfo := restoreWithFallback(snapshotMgr, snapshotPath, defaultSnapPath, dbPath, effectiveUSBBackupPath)
 			snapshotMgr.SetRestorationInfo(restorationInfo)
 			log.Printf("Database restoration: source=%s, path=%s (%s)",
 				restorationInfo.Source, restorationInfo.Path, restorationInfo.Reason)
 
+			dedupPath, err = db.ResolveDedupDBPath(snapshotPath, hybridWorkingDir)
+			if err != nil {
+				return fmt.Errorf("resolving dedup database path: %w", err)
+			}
+
+			// If startup restored from a USB source, or if the restored vault.db
+			// was last opened against a different dedup.db (e.g. a USB-direct
+			// session using /var/local/vault/dedup.db), any pre-existing pool
+			// dedup.db is stale. Retire it before reopening so
+			// ensureIndexPopulated rebuilds cleanly from storage.
+			shouldRetireStaleDedup := false
+			if restorationInfo != nil && restorationInfo.Source != "fresh" {
+				switch restorationInfo.Source {
+				case "usb_direct", "usb_backup", "usb", "usb-live", "usb-backup":
+					shouldRetireStaleDedup = true
+				}
+				if !shouldRetireStaleDedup {
+					if prevDedup, gerr := database.GetSetting(db.SettingLastDedupDBPath, ""); gerr == nil && prevDedup != "" && !db.SameDedupDBLocation(prevDedup, dedupPath) {
+						shouldRetireStaleDedup = true
+					}
+				}
+			}
+			if shouldRetireStaleDedup {
+				retireStaleDedupDB(dedupPath)
+			}
+
 			_ = database.Close()
-			database, err = db.Open(actualDBPath)
+			database, err = db.OpenWithOptions(actualDBPath, db.OpenOptions{DedupPath: dedupPath})
 			if err != nil {
 				return fmt.Errorf("re-opening database after snapshot restore: %w", err)
 			}
+
+			// Reconcile the restored SQLite usb_backup_enabled setting with the
+			// authoritative vault.cfg boot policy so restoring an older DB
+			// cannot undo an operator's opt-out.
+			reconcileUSBBackupSetting(database, usbBackupEnabled)
+			reconcileLastDedupDBPath(database)
 
 			// Re-create the snapshot manager with the final DB handle.
 			// vault.cfg is the sole authority for the snapshot path — no
@@ -317,33 +362,41 @@ var daemonCmd = &cobra.Command{
 			// existing snapshots are always consistent with vault.cfg.
 			snapshotMgr = db.NewSnapshotManager(database, snapshotPath, defaultSnapPath)
 			snapshotMgr.SetSnapshotAuth(snapshotAuth)
-			snapshotMgr.SetUSBBackupPath(usbBackupPath)
-			snapshotMgr.SetRestorationInfo(restorationInfo)
-
-			// Refresh the USB safety-net immediately after a successful
-			// restoration. The USB backup is normally only written on
-			// graceful shutdown / config mutation; if a previous daemon was
-			// killed (e.g. an old plugin upgrade that didn't stop the
-			// service), the USB backup can be missing or stale. Forcing a
-			// flush here guarantees that even an unclean shutdown later
-			// leaves a current recovery point on the USB flash, so the next
-			// upgrade can never silently fall through to a fresh database
-			// (issue #74).
-			if restorationInfo != nil && restorationInfo.Source != "fresh" {
-				if err := snapshotMgr.FlushToUSB(); err != nil {
-					log.Printf("Warning: initial USB backup flush after restoration failed: %v", err)
-				} else {
-					log.Printf("Refreshed USB backup at %s after restoration from %s",
-						usbBackupPath, restorationInfo.Source)
-					// The live USB DB's state is now captured by the snapshot
-					// pipeline (it either was the restored source or was older
-					// than it). Retire it so a later USB-direct session — whose
-					// maintenance writes advance its mtime without advancing
-					// its content — can never falsely outrank newer snapshots
-					// on a subsequent hybrid boot (issue #241 review).
-					retireUSBLiveDB(dbPath)
+			snapshotMgr.ConfigureUSBBackup(usbBackupPath, usbBackupEnabled)
+			snapshotMgr.SetWorkingDedupDir(hybridWorkingDir)
+			if !usbBackupEnabled {
+				if rmErr := snapshotMgr.RetireUSBBackupArtifacts(); rmErr != nil {
+					log.Printf("Warning: retiring disabled USB shadow backup: %v", rmErr)
 				}
 			}
+			snapshotMgr.SetRestorationInfo(restorationInfo)
+
+			// Refresh the pool Configuration Snapshot and (when enabled) the
+			// USB shadow immediately after a non-fresh, integrity-passing
+			// restoration. Retire the absorbed live USB DB and remove retired
+			// vault.db.migrated artifacts only once both required copies land.
+			if restorationInfo != nil && restorationInfo.Source != "fresh" {
+				res := snapshotMgr.FlushToUSBResult()
+				if res.SnapshotErr != nil {
+					log.Printf("Warning: initial pool snapshot flush after restoration failed: %v", res.SnapshotErr)
+				}
+				if res.ShadowErr != nil {
+					log.Printf("Warning: initial USB backup flush after restoration failed: %v", res.ShadowErr)
+				} else if res.ShadowOutcome == db.USBShadowWritten {
+					log.Printf("Refreshed USB backup at %s after restoration from %s",
+						usbBackupPath, restorationInfo.Source)
+				}
+				shadowSatisfied := !usbBackupEnabled || res.ShadowOutcome == db.USBShadowWritten
+				if res.SnapshotErr == nil && shadowSatisfied {
+					retireUSBLiveDB(dbPath)
+					cleanupMigratedUSBArtifacts(dbPath)
+				} else {
+					log.Printf("Warning: preserving boot recovery copies until persistence gate passes (snapshot_err=%v, usb_enabled=%t, usb_outcome=%d)",
+						res.SnapshotErr, usbBackupEnabled, res.ShadowOutcome)
+				}
+			}
+		} else {
+			reconcileUSBBackupSetting(database, usbBackupEnabled)
 		}
 
 		// Apply configured log level from database settings.
@@ -439,9 +492,11 @@ var daemonCmd = &cobra.Command{
 			log.Printf("Warning: failed to cap run logs: %v", err)
 		}
 
-		// Reclaim disk space after all cleanup operations.
-		if err := database.Vacuum(); err != nil {
+		// Reclaim disk space after cleanup when freelist pages exceed threshold.
+		if vacuumed, err := database.VacuumIfNeeded(cmd.Context()); err != nil {
 			log.Printf("Warning: failed to vacuum database: %v", err)
+		} else if vacuumed {
+			log.Println("Compacted database at startup (VACUUM)")
 		}
 
 		// Clean up staging directories left behind by crashed backup/restore runs.
@@ -479,7 +534,7 @@ var daemonCmd = &cobra.Command{
 			if n > 0 {
 				log.Printf("Sealed secrets at rest in %d row(s)", n)
 			}
-			if copyErr := database.SealPersistentCopies(cmd.Context(), snapshotMgr, persistentDBCopies(dbPath, actualDBPath, usbBackupPath)); copyErr != nil {
+			if copyErr := database.SealPersistentCopies(cmd.Context(), snapshotMgr, persistentDBCopies(dbPath, actualDBPath, effectiveUSBBackupPath)); copyErr != nil {
 				log.Printf("ERROR: sealing older database copies failed, will retry at next start: %v", copyErr)
 			}
 		}
@@ -507,6 +562,7 @@ var daemonCmd = &cobra.Command{
 			}
 		}
 		srv := api.NewServer(database, cfg)
+		srv.SettingsHandler().SetCfgPath(cfgPath)
 		if err := srv.ReconcileRestoreRequests(cmd.Context()); err != nil {
 			log.Printf("Warning: startup Restore Request expiry reconciliation failed: %v", err)
 		}
@@ -560,8 +616,12 @@ var daemonCmd = &cobra.Command{
 			// in RAM, and rc.vault's SIGKILL escalation 15 s later
 			// (extended to 45 s in this same fix) would kill the
 			// process before snapshotMgr.Close() ran (issue #108).
+			// FlushBeforeShutdown cancels queued debounced flushes and
+			// records a pre-flush data_version baseline so
+			// snapshotMgr.Close() skips a redundant second flush if no
+			// database writes commit during drain.
 			srv.SetPreShutdownHook(func() {
-				if err := snapshotMgr.FlushToUSB(); err != nil {
+				if err := snapshotMgr.FlushBeforeShutdown(); err != nil {
 					log.Printf("Warning: pre-shutdown USB flush failed: %v", err)
 				}
 			})
@@ -854,7 +914,7 @@ func restoreUSBPrimaryFromBackup(src, dst string) error {
 	if err := copyFile(src, tmp); err != nil {
 		return fmt.Errorf("copying USB backup to temp file: %w", err)
 	}
-	vdb, err := db.Open(tmp)
+	vdb, err := db.OpenWithoutDedup(tmp)
 	if err != nil {
 		return fmt.Errorf("opening USB backup copy for validation: %w", err)
 	}
@@ -906,6 +966,30 @@ func persistentDBCopies(dbPath, workingPath, usbBackupPath string) []string {
 	return paths
 }
 
+// retireStaleDedupDB removes a pre-existing dedup.db and its SQLite sidecars
+// when hybrid startup restores from USB, forcing a fresh rebuild from storage.
+func retireStaleDedupDB(dedupPath string) {
+	if dedupPath == "" || dedupPath == ":memory:" {
+		return
+	}
+	dir := filepath.Dir(dedupPath)
+	base := filepath.Base(dedupPath)
+	targets := []string{
+		base,
+		base + "-wal",
+		base + "-shm",
+		base + "-journal",
+	}
+	removed, err := safepath.RemoveAllowlistedFiles(dir, targets)
+	if err != nil {
+		log.Printf("Warning: removing stale dedup index %s after USB restoration: %v", dedupPath, err)
+		return
+	}
+	if removed > 0 {
+		log.Printf("Removed stale dedup index (%d file(s)) at %s after USB restoration so index rebuilds from storage", removed, dir)
+	}
+}
+
 // retireUSBLiveDB renames the live USB DB aside (vault.db → vault.db.migrated)
 // and removes its WAL sidecars after a hybrid boot has absorbed its state into
 // the snapshot pipeline. See the call site for why it must not linger.
@@ -920,6 +1004,72 @@ func retireUSBLiveDB(dbPath string) {
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
 	log.Printf("Retired USB live DB to %s.migrated after hybrid restoration", dbPath)
+}
+
+// reconcileUSBBackupSetting ensures the SQLite usb_backup_enabled setting
+// matches the authoritative boot-time vault.cfg policy.
+func reconcileUSBBackupSetting(database *db.DB, enabled bool) {
+	if database == nil {
+		return
+	}
+	want := strconv.FormatBool(enabled)
+	if cur, err := database.GetSetting("usb_backup_enabled", ""); err == nil && cur == want {
+		return
+	}
+	if err := database.SetSetting("usb_backup_enabled", want); err != nil {
+		log.Printf("Warning: reconciling usb_backup_enabled setting: %v", err)
+	}
+}
+
+func reconcileLastDedupDBPath(database *db.DB) {
+	if database == nil {
+		return
+	}
+	want := database.DedupPath()
+	if want == "" {
+		return
+	}
+	if cur, err := database.GetSetting(db.SettingLastDedupDBPath, ""); err == nil && cur == want {
+		return
+	}
+	if err := database.SetSetting(db.SettingLastDedupDBPath, want); err != nil {
+		log.Printf("Warning: recording %s setting: %v", db.SettingLastDedupDBPath, err)
+	}
+}
+
+// cleanupMigratedUSBArtifacts removes retired vault.db.migrated and its known
+// Vault-owned sibling files from the validated boot config directory.
+func cleanupMigratedUSBArtifacts(dbPath string) {
+	if dbPath == "" {
+		return
+	}
+	if slices.Contains(strings.Split(filepath.ToSlash(dbPath), "/"), "..") {
+		log.Printf("Warning: refusing to clean migrated artifacts for suspicious path %q", dbPath)
+		return
+	}
+	absPath, err := filepath.Abs(filepath.Clean(dbPath))
+	if err != nil {
+		log.Printf("Warning: resolving %s for migrated artifact cleanup: %v", dbPath, err)
+		return
+	}
+	dir := filepath.Dir(absPath)
+	migratedBase := filepath.Base(absPath) + ".migrated"
+	targets := []string{
+		migratedBase,
+		migratedBase + ".auth",
+		migratedBase + "-wal",
+		migratedBase + "-shm",
+		migratedBase + "-journal",
+		migratedBase + ".tmp",
+		migratedBase + ".auth.tmp",
+	}
+	removed, err := safepath.RemoveAllowlistedFiles(dir, targets)
+	if err != nil {
+		log.Printf("Warning: removing retired artifacts in %s: %v", dir, err)
+	}
+	if removed > 0 {
+		log.Printf("Cleaned up %d retired migrated artifact(s) from %s", removed, dir)
+	}
 }
 
 // buildAnomalyEvaluator constructs and wires the anomaly Evaluator when the

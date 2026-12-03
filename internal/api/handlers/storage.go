@@ -61,7 +61,7 @@ func (h *StorageHandler) RewrapDedupKeys(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusServiceUnavailable, "runner not configured")
 		return
 	}
-	results, err := h.runner.RewrapDedupKeys(req.Passphrase)
+	results, err := h.runner.RewrapDedupKeysContext(r.Context(), req.Passphrase)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -599,7 +599,7 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Query().Get("path")
 	}
 
-	manifests, err := h.runner.ScanStorageManifests(dest, req.Passphrase)
+	manifests, err := h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -805,9 +805,9 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = tmpFile.Close()
 
-	// Validate the downloaded database. Open catches gross damage; the
-	// integrity check catches corrupt pages that still open fine.
-	testDB, err := db.Open(tmpPath)
+	// Validate the downloaded database cache-free. Open catches gross damage;
+	// the integrity check catches corrupt pages that still open fine.
+	testDB, err := db.OpenWithoutDedup(tmpPath)
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		respondError(w, http.StatusBadRequest, "downloaded file is not a valid Vault database: "+err.Error())
@@ -845,6 +845,8 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	dedupPath := h.db.DedupPath()
+
 	// Close current DB before swapping files. Aborting on close failure avoids
 	// overwriting the live DB while another goroutine still holds it.
 	if err := h.db.Close(); err != nil {
@@ -859,12 +861,23 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 	backupPath := currentPath + ".bak"
 	_ = os.Remove(backupPath) // clear any stale backup
 	backupExists := false
+
+	dedupBackupPath := ""
+	dedupBackupExists := false
+	if dedupPath != "" && !strings.Contains(strings.ToLower(dedupPath), ":memory:") {
+		dedupBackupPath = dedupPath + ".bak"
+		_ = os.Remove(dedupBackupPath)
+	}
+
 	// restoreBackup undoes a failed swap: put the original file back (when we
 	// got far enough to move it) AND reopen the handle — otherwise the daemon
 	// keeps a closed DB and fails every request until a manual restart.
 	restoreBackup := func() {
 		if backupExists {
 			_ = os.Rename(backupPath, currentPath)
+		}
+		if dedupBackupExists {
+			_ = os.Rename(dedupBackupPath, dedupPath)
 		}
 		if err := h.db.Reopen(); err != nil {
 			log.Printf("RestoreDB: reopening DB after failed restore: %v — restart Vault from the plugin page", err)
@@ -930,6 +943,31 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 	_ = os.Remove(currentPath + "-wal")
 	_ = os.Remove(currentPath + "-shm")
 
+	// Rotate the live dedup.db aside so Reopen activates a fresh dedup.db
+	// (importing any legacy rows from the restored backup), while keeping the
+	// previous dedup.db recoverable if Reopen fails.
+	if dedupBackupPath != "" {
+		_ = os.Remove(dedupPath + "-wal")
+		_ = os.Remove(dedupPath + "-shm")
+		_ = os.Remove(dedupPath + "-journal")
+		if _, statErr := os.Stat(dedupPath); statErr == nil {
+			if err := os.Rename(dedupPath, dedupBackupPath); err != nil {
+				_ = os.Remove(currentPath)
+				restoreBackup()
+				_ = os.Remove(tmpPath)
+				respondInternalError(w, fmt.Errorf("backup current dedup.db: %w", err))
+				return
+			}
+			dedupBackupExists = true
+		} else if !os.IsNotExist(statErr) {
+			_ = os.Remove(currentPath)
+			restoreBackup()
+			_ = os.Remove(tmpPath)
+			respondInternalError(w, fmt.Errorf("inspect current dedup.db: %w", statErr))
+			return
+		}
+	}
+
 	// Reopen in-process so the daemon keeps working without a restart. The
 	// .bak safety copy is only dropped once the reopen succeeds — if it
 	// fails, .bak is the pre-restore DB and the only rollback artifact left.
@@ -946,6 +984,9 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 	// Success — drop the safety copy and temp.
 	if backupExists {
 		_ = os.Remove(backupPath)
+	}
+	if dedupBackupExists {
+		_ = os.Remove(dedupBackupPath)
 	}
 	_ = os.Remove(tmpPath)
 
@@ -1248,7 +1289,7 @@ func (h *StorageHandler) GetDedupStats(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "destination is not dedup-enabled")
 		return
 	}
-	stats, err := h.runner.GetDedupStats(dest)
+	stats, err := h.runner.GetDedupStatsContext(r.Context(), dest)
 	if err != nil {
 		respondInternalError(w, err)
 		return

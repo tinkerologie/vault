@@ -70,9 +70,12 @@ can route them through the dedup repo on dedup-enabled destinations.
 
 SQLite with WAL mode and busy timeout. Pure Go driver via `modernc.org/sqlite` (no CGO).
 
-```go
-sql.Open("sqlite", path+"?_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=journal_size_limit(67108864)")
-```
+For file-backed WAL databases, `db.Open` separates connections into two pools:
+
+- **Writer pool** (`MaxOpenConns(1)`, `_txlock=immediate`, `_pragma=busy_timeout(30000)`, `_pragma=journal_mode(WAL)`, `_pragma=foreign_keys(ON)`, `_pragma=journal_size_limit(67108864)`) — serializes writes, transactions, health pings, and raw online backup/restore connections.
+- **Reader pool** (`MaxOpenConns(4)`, `mode=ro`, `_pragma=query_only(ON)`, `_pragma=busy_timeout(30000)`, `_pragma=foreign_keys(ON)`) — serves concurrent `Query*` and `QueryRow*` reads without blocking behind writes or stepped snapshot backups.
+
+For `:memory:` databases, non-WAL filesystems, or if the read-only pool fails to open, `db.Open` falls back to sharing the single writer handle.
 
 Database opening applies the base schema and idempotent column/data migrations. See [database opening](../internal/db/db.go) and [migrations](../internal/db/migrations.go) for the current schema and upgrade behavior.
 
@@ -81,10 +84,10 @@ Database opening applies the base schema and idempotent column/data migrations. 
 To survive Unraid's USB-backed boot (where writing every commit to flash would wear the drive), the daemon runs in _hybrid_ mode by default:
 
 1. **Working DB** — `/var/local/vault/vault.db` (in tmpfs. Vault does not write it directly to flash)
-2. **Primary snapshot** — `<discovered cache pool>/.vault/vault.db` (primary copy on disk)
-3. **USB shadow** — `/boot/config/plugins/vault/vault.db.backup` (refreshed after config changes via the `SetConfigChangeHook` pathway, so the flash copy stays current without per-row writes)
+2. **Primary snapshot** — `<discovered cache pool>/.vault/vault.db` (**Configuration Snapshot** on disk)
+3. **USB shadow** — `/boot/config/plugins/vault/vault.db.backup` (optional, enabled by default via `USB_BACKUP_ENABLED` in `vault.cfg` and `usb_backup_enabled` in settings). Vault preflights `vfat`/`msdos` (`< 4 GiB - 1`) and `artifact + 64 MiB` free space, and refreshes it via `SetConfigChangeHook`.
 
-At startup, Vault selects the valid database copy with the newest modification time. It examines the primary snapshot, default cache snapshot, rotated copies, USB-direct database, and USB shadow. If no copy passes its checks, Vault creates a new database.
+At startup, Vault selects the valid database copy with the newest modification time. It examines the primary snapshot, default cache snapshot, rotated copies, USB-direct database, and (when `USB_BACKUP_ENABLED` is `true`) the USB shadow. If no copy passes its checks, Vault creates a new database. After verified non-fresh Hybrid restoration persists the required copies, Vault cleans up retired `vault.db.migrated` artifacts from `/boot`.
 
 The modification time prevents an older cache snapshot from replacing a newer USB-direct database (issue #241). On array stop or reboot, `event/stopping_svcs` stops the daemon so the final flush can complete. When the array starts, `event/started` starts the daemon if necessary.
 

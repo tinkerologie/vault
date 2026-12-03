@@ -286,3 +286,56 @@ func pinChild(parent *os.Root, name string) (*os.Root, error) {
 	}
 	return child, nil
 }
+
+// RemoveAllowlistedFiles removes only strictly allowlisted single-component
+// filenames from dir through a symlink-safe pinned directory handle. Missing
+// directories or files are ignored. It returns the number of removed files and
+// any joined errors from invalid names or failed removals.
+func RemoveAllowlistedFiles(dir string, allowedNames []string) (int, error) {
+	if strings.TrimSpace(dir) == "" {
+		return 0, nil
+	}
+	if err := RejectControlChars(dir); err != nil {
+		return 0, fmt.Errorf("directory path: %w", err)
+	}
+	if slices.Contains(strings.Split(filepath.ToSlash(dir), "/"), "..") {
+		return 0, fmt.Errorf("refusing to clean suspicious directory %q", dir)
+	}
+	absDir, err := filepath.Abs(filepath.Clean(dir))
+	if err != nil {
+		return 0, fmt.Errorf("resolving directory %s: %w", dir, err)
+	}
+	if _, err := os.Lstat(absDir); os.IsNotExist(err) {
+		return 0, nil
+	}
+	resolvedDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("resolving directory %s: %w", absDir, err)
+	}
+	root, err := OpenPinnedDir(resolvedDir)
+	if err != nil {
+		return 0, fmt.Errorf("opening directory %s: %w", resolvedDir, err)
+	}
+	defer root.Close()
+
+	var errs []error
+	removed := 0
+	for _, rawName := range allowedNames {
+		name, nameErr := NormalizeComponent(rawName)
+		if nameErr != nil {
+			errs = append(errs, fmt.Errorf("invalid allowlisted filename %q: %w", rawName, nameErr))
+			continue
+		}
+		if err := root.Remove(name); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("removing %s: %w", filepath.Join(absDir, name), err))
+			}
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
+}

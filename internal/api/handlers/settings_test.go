@@ -3,6 +3,7 @@ package handlers
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"io"
@@ -33,7 +34,9 @@ func newTestSettingsHandler(t *testing.T) *SettingsHandler {
 	if _, err := rand.Read(key); err != nil {
 		t.Fatalf("random key: %v", err)
 	}
-	return NewSettingsHandler(database, key)
+	h := NewSettingsHandler(database, key)
+	h.SetCfgPath(filepath.Join(t.TempDir(), "vault.cfg"))
+	return h
 }
 
 func TestGetStagingInfo(t *testing.T) {
@@ -447,19 +450,46 @@ func TestGetDiagnosticsNotConfigured(t *testing.T) {
 // SetSnapshotManager / SetConfigChangeHook trivial setters
 // ---------------------------------------------------------------------------
 
-// mockSnapshotManager satisfies the snapshotManager interface used by SettingsHandler.
+// mockSnapshotManager satisfies the databaseSnapshotManager interface used by SettingsHandler.
 type mockSnapshotManager struct {
-	snapshotPath string
+	snapshotPath     string
+	usbBackupEnabled *bool
 }
 
 func (m *mockSnapshotManager) SnapshotPath() string        { return m.snapshotPath }
 func (m *mockSnapshotManager) DefaultSnapshotPath() string { return "/default/vault.db" }
-func (m *mockSnapshotManager) SetSnapshotPath(p string) (*db.SnapshotMigration, error) {
+func (m *mockSnapshotManager) SetSnapshotPathContext(_ context.Context, p string) (*db.SnapshotMigration, error) {
 	m.snapshotPath = p
 	return nil, nil
 }
 func (m *mockSnapshotManager) LastSnapshot() time.Time                { return time.Time{} }
 func (m *mockSnapshotManager) RestorationSource() *db.RestorationInfo { return nil }
+func (m *mockSnapshotManager) USBBackupEnabled() bool {
+	if m.usbBackupEnabled == nil {
+		return true
+	}
+	return *m.usbBackupEnabled
+}
+func (m *mockSnapshotManager) SetUSBBackupEnabledContext(_ context.Context, enabled bool) db.FlushResult {
+	m.usbBackupEnabled = &enabled
+	if !enabled {
+		return db.FlushResult{ShadowOutcome: db.USBShadowDisabled}
+	}
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
+func (m *mockSnapshotManager) SetUSBBackupPolicy(enabled bool) { m.usbBackupEnabled = &enabled }
+func (m *mockSnapshotManager) FlushToUSBResultContext(context.Context) db.FlushResult {
+	if !m.USBBackupEnabled() {
+		return db.FlushResult{ShadowOutcome: db.USBShadowDisabled}
+	}
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
+func (m *mockSnapshotManager) RefreshUSBBackupContext(context.Context) db.FlushResult {
+	if !m.USBBackupEnabled() {
+		return db.FlushResult{ShadowOutcome: db.USBShadowDisabled}
+	}
+	return db.FlushResult{ShadowOutcome: db.USBShadowWritten}
+}
 
 func TestSetSnapshotManager_NoPanic(t *testing.T) {
 	t.Parallel()

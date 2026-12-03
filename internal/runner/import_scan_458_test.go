@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -267,4 +269,82 @@ func TestImportBackupsDecryptedInvalidJSONB458(t *testing.T) {
 func b458LocalAdapter(t *testing.T, dir string) storage.Adapter {
 	t.Helper()
 	return storage.NewLocalAdapter(dir)
+}
+
+func TestRunnerContextCancellationBranchesB458(t *testing.T) {
+	r, d, storageDir := setupTestRunner(t)
+	dest := createLocalDest(t, d, storageDir)
+	b458WriteFile(t, filepath.Join(storageDir, "jobA", "run1", "manifest.json"), `{"version":2,"job_name":"jobA"}`)
+	b458WriteFile(t, filepath.Join(storageDir, "jobB", "run1", "manifest.json"), `{"version":2,"job_name":"jobB"}`)
+
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := r.ScanStorageManifestsContext(cctx, dest); !errors.Is(err, context.Canceled) {
+		t.Errorf("ScanStorageManifestsContext(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := ScanManifestsContext(cctx, b458LocalAdapter(t, storageDir), d, dest.ID, r.serverKey, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("ScanManifestsContext(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := r.openDedupRepoContext(cctx, b458LocalAdapter(t, storageDir), dest); !errors.Is(err, context.Canceled) {
+		t.Errorf("openDedupRepoContext(canceled) = %v, want context.Canceled", err)
+	}
+	dedupDest := db.StorageDestination{Name: "dedup-dest", Type: "local", Config: b458JSON(t, map[string]string{"path": storageDir}), DedupEnabled: true}
+	dedupID, err := d.CreateStorageDestination(dedupDest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dedupDest.ID = dedupID
+	if _, err := r.RewrapDedupKeysContext(cctx, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("RewrapDedupKeysContext(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := r.GetDedupStatsContext(cctx, dedupDest); !errors.Is(err, context.Canceled) {
+		t.Errorf("GetDedupStatsContext(canceled) = %v, want context.Canceled", err)
+	}
+	if _, _, err := r.OpenDedupManifestsContext(cctx, dedupDest); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenDedupManifestsContext(canceled) = %v, want context.Canceled", err)
+	}
+
+	// Cancel mid-walk inside ScanManifestsContext.
+	midCtx, midCancel := context.WithCancel(t.Context())
+	adapter := &cancelOnListAdapter{
+		Adapter: b458LocalAdapter(t, storageDir),
+		onList: func(prefix string) {
+			if prefix == "jobA" {
+				midCancel()
+			}
+		},
+	}
+	if _, err := ScanManifestsContext(midCtx, adapter, d, dest.ID, r.serverKey, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("mid-walk ScanManifestsContext = %v, want context.Canceled", err)
+	}
+	// Cancel right after root listing inside ScanManifestsContext, and verify ScanManifests wrapper.
+	rootCtx, rootCancel := context.WithCancel(t.Context())
+	rootAdapter := &cancelOnListAdapter{
+		Adapter: b458LocalAdapter(t, storageDir),
+		onList: func(prefix string) {
+			if prefix == "" {
+				rootCancel()
+			}
+		},
+	}
+	if _, err := ScanManifestsContext(rootCtx, rootAdapter, d, dest.ID, r.serverKey, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("root-list cancel ScanManifestsContext = %v, want context.Canceled", err)
+	}
+	if got, err := ScanManifests(b458LocalAdapter(t, storageDir), d, dest.ID, r.serverKey, ""); err != nil || len(got) != 2 {
+		t.Errorf("ScanManifests wrapper = (%d, %v), want (2, nil)", len(got), err)
+	}
+}
+
+type cancelOnListAdapter struct {
+	storage.Adapter
+	onList func(string)
+}
+
+func (a *cancelOnListAdapter) List(prefix string) ([]storage.FileInfo, error) {
+	res, err := a.Adapter.List(prefix)
+	if a.onList != nil {
+		a.onList(prefix)
+	}
+	return res, err
 }

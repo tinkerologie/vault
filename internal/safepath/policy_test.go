@@ -287,3 +287,89 @@ func TestCheckStageCleanupLocation(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveAllowlistedFiles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("removes allowlisted files and preserves others", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		for _, name := range []string{"a.tmp", "b.tmp", "keep.txt"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		removed, err := RemoveAllowlistedFiles(dir, []string{"a.tmp", "missing.tmp", "b.tmp"})
+		if err != nil {
+			t.Fatalf("RemoveAllowlistedFiles error = %v", err)
+		}
+		if removed != 2 {
+			t.Fatalf("removed = %d, want 2", removed)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "keep.txt")); err != nil {
+			t.Errorf("keep.txt should remain: %v", err)
+		}
+		for _, gone := range []string{"a.tmp", "b.tmp"} {
+			if _, err := os.Stat(filepath.Join(dir, gone)); !os.IsNotExist(err) {
+				t.Errorf("%s should be removed (err=%v)", gone, err)
+			}
+		}
+	})
+
+	t.Run("handles empty and missing directory", func(t *testing.T) {
+		t.Parallel()
+		if n, err := RemoveAllowlistedFiles("", []string{"a"}); err != nil || n != 0 {
+			t.Fatalf("empty dir = (%d, %v), want (0, nil)", n, err)
+		}
+		if n, err := RemoveAllowlistedFiles(filepath.Join(t.TempDir(), "missing"), []string{"a"}); err != nil || n != 0 {
+			t.Fatalf("missing dir = (%d, %v), want (0, nil)", n, err)
+		}
+	})
+
+	t.Run("rejects traversal, control chars, invalid names, and non-empty dir targets", func(t *testing.T) {
+		t.Parallel()
+		if _, err := RemoveAllowlistedFiles("/bad/../dir", []string{"a"}); err == nil {
+			t.Error("expected error for traversal dir")
+		}
+		if _, err := RemoveAllowlistedFiles("/tmp/bad\ndir", []string{"a"}); err == nil {
+			t.Error("expected error for control char in dir")
+		}
+
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "subdir", "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "good.tmp"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		removed, err := RemoveAllowlistedFiles(dir, []string{"../escape", "sub/file", "subdir", "good.tmp"})
+		if err == nil {
+			t.Fatal("expected joined error for invalid names and non-empty subdir")
+		}
+		if removed != 1 {
+			t.Fatalf("removed = %d, want 1 (good.tmp should still be removed)", removed)
+		}
+	})
+
+	t.Run("ignores broken symlink directory and rejects symlinked parent", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		broken := filepath.Join(dir, "broken-link")
+		if err := os.Symlink(filepath.Join(dir, "missing-target"), broken); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := RemoveAllowlistedFiles(broken, []string{"a.tmp"}); err != nil || n != 0 {
+			t.Fatalf("broken symlink dir = (%d, %v), want (0, nil)", n, err)
+		}
+
+		// File instead of directory causes OpenPinnedDir error.
+		fileTarget := filepath.Join(dir, "not-a-dir")
+		if err := os.WriteFile(fileTarget, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RemoveAllowlistedFiles(fileTarget, []string{"a.tmp"}); err == nil {
+			t.Error("expected error when dir is a regular file")
+		}
+	})
+}

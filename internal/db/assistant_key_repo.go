@@ -49,7 +49,7 @@ func (d *DB) FindAssistantKey(ctx context.Context, digest string) (AssistantKey,
 }
 
 func (d *DB) SetAssistantRestoreGrant(ctx context.Context, id int64, grant string) (AssistantKey, error) {
-	return scanAssistantKey(d.QueryRowContext(ctx, `UPDATE assistant_keys SET restore_request_grant = ? WHERE id = ?
+	return scanAssistantKey(d.writer().QueryRowContext(ctx, `UPDATE assistant_keys SET restore_request_grant = ? WHERE id = ?
 		RETURNING id, name, created_at, restore_request_grant`, grant, id))
 }
 

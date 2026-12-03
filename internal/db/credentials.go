@@ -234,7 +234,7 @@ func SealCopy(path string, key []byte) error {
 		}
 		return err
 	}
-	copyDB, err := Open(path)
+	copyDB, err := OpenWithoutDedup(path)
 	if err != nil {
 		return err
 	}
@@ -266,9 +266,18 @@ func (d *DB) SealPersistentCopies(ctx context.Context, sm *SnapshotManager, extr
 	key := d.credentialKey()
 	var errs []error
 	paths := append([]string(nil), extraPaths...)
+	var hybridUSBShadow string
 	if sm != nil {
-		if err := sm.FlushToUSB(); err != nil {
-			errs = append(errs, fmt.Errorf("flush sealed database: %w", err))
+		hybridUSBShadow = sm.configuredUSBBackupPath()
+		res := sm.FlushToUSBResult()
+		if res.SnapshotErr != nil {
+			errs = append(errs, fmt.Errorf("flush sealed database: %w", res.SnapshotErr))
+		}
+		switch res.ShadowOutcome {
+		case USBShadowFailed:
+			errs = append(errs, fmt.Errorf("flush sealed USB shadow: %w", res.ShadowErr))
+		case USBShadowSkipped:
+			errs = append(errs, fmt.Errorf("flush sealed USB shadow skipped: %s", res.ShadowReason))
 		}
 		// The default cache stays a restore candidate after a custom snapshot
 		// path is set, so its copies count too.
@@ -292,6 +301,11 @@ func (d *DB) SealPersistentCopies(ctx context.Context, sm *SnapshotManager, extr
 		if ctx.Err() != nil {
 			errs = append(errs, ctx.Err())
 			break
+		}
+		// In Hybrid mode the USB shadow is refreshed exclusively through the
+		// preflight-guarded writer above rather than opened directly on /boot.
+		if hybridUSBShadow != "" && p == hybridUSBShadow {
+			continue
 		}
 		// A signed copy is sealed from its verified, WAL-free private copy and
 		// then re-signed, so neither a replaced file nor a planted WAL ends up
@@ -318,8 +332,9 @@ func (d *DB) SealPersistentCopies(ctx context.Context, sm *SnapshotManager, extr
 		return fmt.Errorf("clear seal state: %w", err)
 	}
 	if sm != nil {
-		if err := sm.FlushToUSB(); err != nil {
-			log.Printf("Warning: flush after sealing database copies: %v", err)
+		res := sm.FlushToUSBResult()
+		if res.SnapshotErr != nil || res.ShadowOutcome == USBShadowFailed || res.ShadowOutcome == USBShadowSkipped {
+			log.Printf("Warning: flush after sealing database copies: snapshotErr=%v shadow=%v (%s)", res.SnapshotErr, res.ShadowErr, res.ShadowReason)
 		}
 	}
 	return nil

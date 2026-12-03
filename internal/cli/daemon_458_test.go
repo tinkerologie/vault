@@ -286,15 +286,20 @@ func TestDaemon458_Hybrid_MigratesUSBDB_Graceful(t *testing.T) {
 	}
 }
 
-func TestDaemon458_Hybrid_MigrationRenameFails(t *testing.T) {
+func TestDaemon458_Hybrid_MigrationPreservesLiveDBWhenShadowFails(t *testing.T) {
 	e := newDaemonEnv458(t)
 	e.mountPool(t, "cache", true)
 	seedDB458(t, e.dbPath, nil)
-	// Backup destination's parent does not exist → rename fails → remove fallback.
-	daemonUSBBackupPath = filepath.Join(e.dir, "missing-dir", "vault.db.backup")
+	// Block the USB shadow directory with a regular file so the enabled shadow
+	// write fails and the persistence gate retains the live USB DB.
+	blocker := filepath.Join(e.dir, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	daemonUSBBackupPath = filepath.Join(blocker, "vault.db.backup")
 	_ = e.run(t)
-	if _, err := os.Stat(e.dbPath); !os.IsNotExist(err) {
-		t.Errorf("migrated USB DB should be removed, stat err = %v", err)
+	if _, err := os.Stat(e.dbPath); err != nil {
+		t.Errorf("live USB DB should be retained when enabled shadow write fails, stat err = %v", err)
 	}
 }
 

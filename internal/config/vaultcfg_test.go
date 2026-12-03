@@ -240,3 +240,38 @@ func TestReadCfgFirstRecordWins(t *testing.T) {
 		t.Fatalf("SNAPSHOT_PATH = %q, want the first record", got)
 	}
 }
+
+func TestReadUSBBackupEnabled(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.cfg")
+	if !ReadUSBBackupEnabled(missing) {
+		t.Fatal("missing cfg should default to true")
+	}
+
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{name: "empty file", content: "", want: true},
+		{name: "key absent", content: "PORT=24085\n", want: true},
+		{name: "empty value", content: USBBackupEnabledCfgKey + "=\n", want: true},
+		{name: "true unquoted", content: USBBackupEnabledCfgKey + "=true\n", want: true},
+		{name: "false unquoted", content: USBBackupEnabledCfgKey + "=false\n", want: false},
+		{name: "false single-quoted", content: USBBackupEnabledCfgKey + "='false'\n", want: false},
+		{name: "FALSE uppercase", content: USBBackupEnabledCfgKey + "=\"FALSE\"\n", want: false},
+		{name: "invalid defaults to true", content: USBBackupEnabledCfgKey + "=maybe\n", want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".cfg")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := ReadUSBBackupEnabled(p); got != tc.want {
+				t.Fatalf("ReadUSBBackupEnabled(%q) = %v, want %v", tc.content, got, tc.want)
+			}
+		})
+	}
+}
