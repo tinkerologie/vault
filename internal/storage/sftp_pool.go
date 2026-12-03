@@ -14,13 +14,14 @@ type sftpConn interface {
 }
 
 type sftpPool struct {
-	dial   func() (sftpConn, error)
-	sem    chan struct{}
-	mu     sync.Mutex
-	idle   []sftpConn
-	active map[sftpConn]struct{}
-	closed bool
-	done   chan struct{} // closed by closeAll to unblock waiters in get
+	dial        func() (sftpConn, error)
+	dialContext func(context.Context) (sftpConn, error)
+	sem         chan struct{}
+	mu          sync.Mutex
+	idle        []sftpConn
+	active      map[sftpConn]struct{}
+	closed      bool
+	done        chan struct{} // closed by closeAll to unblock waiters in get
 }
 
 func newSFTPPool(size int, dial func() (sftpConn, error)) *sftpPool {
@@ -33,6 +34,12 @@ func newSFTPPool(size int, dial func() (sftpConn, error)) *sftpPool {
 		active: make(map[sftpConn]struct{}),
 		done:   make(chan struct{}),
 	}
+}
+
+func newSFTPPoolContext(size int, dialContext func(context.Context) (sftpConn, error)) *sftpPool {
+	p := newSFTPPool(size, nil)
+	p.dialContext = dialContext
+	return p
 }
 
 // get borrows a connection, blocking until a slot frees. It returns
@@ -83,9 +90,20 @@ func (p *sftpPool) getContext(ctx context.Context) (sftpConn, error) {
 		return c, nil
 	}
 	p.mu.Unlock()
-	c, err := p.dial()
+	var c sftpConn
+	var err error
+	if p.dialContext != nil {
+		c, err = p.dialContext(ctx)
+	} else {
+		c, err = p.dial()
+	}
 	if err != nil {
 		<-p.sem
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		<-p.sem
+		_ = c.Close()
 		return nil, err
 	}
 	p.mu.Lock()

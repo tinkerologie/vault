@@ -437,3 +437,76 @@ func TestScanManifestsContext_CancelsBlockedStorageCalls(t *testing.T) {
 type scanErrReader struct{ err error }
 
 func (e *scanErrReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestHeartbeatAndRecordedNamesAdapters_ContextReader(t *testing.T) {
+	t.Parallel()
+
+	type ctxKey struct{}
+	var seenReadCtx, seenListCtx context.Context
+	inner := &blockingScanAdapter{
+		Adapter: b458LocalAdapter(t, t.TempDir()),
+		onRead: func(ctx context.Context, path string) (io.ReadCloser, error) {
+			seenReadCtx = ctx
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return io.NopCloser(strings.NewReader("payload")), nil
+		},
+		onList: func(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+			seenListCtx = ctx
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return []storage.FileInfo{{Path: "item"}}, nil
+		},
+	}
+
+	hb := &heartbeatAdapter{Adapter: inner, beat: func(int64) {}}
+	var _ storage.ContextReader = hb
+
+	ctx := context.WithValue(t.Context(), ctxKey{}, "hb-val")
+	rc, err := storage.ReadContext(ctx, hb, "p")
+	if err != nil {
+		t.Fatalf("heartbeatAdapter ReadContext: %v", err)
+	}
+	_ = rc.Close()
+	if seenReadCtx == nil || seenReadCtx.Value(ctxKey{}) != "hb-val" {
+		t.Errorf("heartbeatAdapter did not forward ReadContext caller ctx")
+	}
+
+	files, err := storage.ListContext(ctx, hb, "")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("heartbeatAdapter ListContext = (%+v, %v)", files, err)
+	}
+	if seenListCtx == nil || seenListCtx.Value(ctxKey{}) != "hb-val" {
+		t.Errorf("heartbeatAdapter did not forward ListContext caller ctx")
+	}
+
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := hb.ReadContext(cctx, "p"); !errors.Is(err, context.Canceled) {
+		t.Errorf("heartbeatAdapter ReadContext(cancelled) = %v, want context.Canceled", err)
+	}
+	if _, err := hb.ListContext(cctx, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("heartbeatAdapter ListContext(cancelled) = %v, want context.Canceled", err)
+	}
+
+	// recordedNamesOnly forwards ReadContext and refuses ListContext while honoring cancellation.
+	rno := recordedNamesOnly{Adapter: inner}
+	var _ storage.ContextReader = rno
+	seenReadCtx = nil
+	rc2, err := storage.ReadContext(ctx, rno, "p")
+	if err != nil {
+		t.Fatalf("recordedNamesOnly ReadContext: %v", err)
+	}
+	_ = rc2.Close()
+	if seenReadCtx == nil || seenReadCtx.Value(ctxKey{}) != "hb-val" {
+		t.Errorf("recordedNamesOnly did not forward ReadContext caller ctx")
+	}
+	if _, err := storage.ListContext(ctx, rno, ""); !errors.Is(err, ErrApprovedStorageUnavailable) {
+		t.Errorf("recordedNamesOnly ListContext = %v, want ErrApprovedStorageUnavailable", err)
+	}
+	if _, err := rno.ListContext(cctx, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("recordedNamesOnly ListContext(cancelled) = %v, want context.Canceled", err)
+	}
+}

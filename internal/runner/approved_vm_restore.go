@@ -442,6 +442,21 @@ func (recordedNamesOnly) List(string) ([]storage.FileInfo, error) {
 	return nil, ErrApprovedStorageUnavailable
 }
 
+func (r recordedNamesOnly) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	return storage.ReadContext(ctx, r.Adapter, p)
+}
+
+func (recordedNamesOnly) ListContext(ctx context.Context, _ string) ([]storage.FileInfo, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, ErrApprovedStorageUnavailable
+}
+
+var _ storage.ContextReader = recordedNamesOnly{}
+
 // vmReviewAdapter keeps VM review on SFTP to the recorded names: pkg/sftp
 // reads a whole directory per listing, which folder and Docker review accept
 // within the probe deadline but VM review does not need.

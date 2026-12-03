@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // legacyOnlyAdapter implements Adapter without ContextReader to verify
@@ -945,28 +948,12 @@ func TestMiddleware_ContextReaderForwardingAndCancellation(t *testing.T) {
 		}
 		_ = rcWO.Close()
 
-		// Dynamic (auto) throttle cancels WaitN on ctx cancel too.
-		SetAutoThrottleLimit(125_000)
-		t.Cleanup(func() { SetAutoThrottleLimit(0) })
-		auto := wrapAutoThrottled(inner)
-		actx, acancel := context.WithCancel(t.Context())
-		defer acancel()
-		arc, err := ReadContext(actx, auto, "big")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer arc.Close()
-		if _, err := io.ReadFull(arc, buf); err != nil {
-			t.Fatalf("auto drain burst: %v", err)
-		}
-		time.AfterFunc(20*time.Millisecond, acancel)
-		if _, err := arc.Read(buf); !errors.Is(err, context.Canceled) {
-			t.Errorf("auto throttled Read after burst = %v, want context.Canceled", err)
-		}
 		// Pre-cancelled read on throttledReadCloser itself returns ctx.Err().
-		acancel()
-		if _, err := arc.Read(buf[:8]); !errors.Is(err, context.Canceled) {
-			t.Errorf("throttledReadCloser Read(cancelled) = %v", err)
+		cReadCtx, cReadCancel := context.WithCancel(t.Context())
+		cReadCancel()
+		trc := &throttledReadCloser{rc: io.NopCloser(strings.NewReader("data")), limiter: wrapAutoThrottled(inner).(*throttledAdapter).limiter, ctx: cReadCtx}
+		if _, err := trc.Read(buf[:8]); !errors.Is(err, context.Canceled) {
+			t.Errorf("throttledReadCloser Read(cancelled) = %v, want context.Canceled", err)
 		}
 	})
 
@@ -1039,4 +1026,473 @@ func TestMiddleware_ContextReaderForwardingAndCancellation(t *testing.T) {
 			t.Errorf("metadata ListContext(probeCancel) = %v", err)
 		}
 	})
+}
+
+// TestThrottledAdapter_AutoLimiterContext runs non-parallel because it mutates
+// the process-wide autoLimiter.
+func TestThrottledAdapter_AutoLimiterContext(t *testing.T) {
+	big := bytes.Repeat([]byte("A"), 200_000)
+	inner := &recordingContextAdapter{
+		onRead: func(context.Context, string) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(big)), nil
+		},
+		legacyOnlyAdapter: legacyOnlyAdapter{listFiles: []FileInfo{{Path: "x"}}},
+	}
+
+	SetAutoThrottleLimit(125_000)
+	t.Cleanup(func() { SetAutoThrottleLimit(0) })
+	auto := wrapAutoThrottled(inner)
+	actx, acancel := context.WithCancel(t.Context())
+	defer acancel()
+	arc, err := ReadContext(actx, auto, "big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer arc.Close()
+	buf := make([]byte, 125_000)
+	if _, err := io.ReadFull(arc, buf); err != nil {
+		t.Fatalf("auto drain burst: %v", err)
+	}
+	time.AfterFunc(20*time.Millisecond, acancel)
+	if _, err := arc.Read(buf); !errors.Is(err, context.Canceled) {
+		t.Errorf("auto throttled Read after burst = %v, want context.Canceled", err)
+	}
+	acancel()
+	if _, err := arc.Read(buf[:8]); !errors.Is(err, context.Canceled) {
+		t.Errorf("throttledReadCloser Read(cancelled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestSFTPAdapter_ReadContextCancelRace(t *testing.T) {
+	t.Parallel()
+	srv := startSFTP458Server(t)
+	root := t.TempDir()
+	a := srv.adapter(t, root)
+	defer CloseAdapter(a)
+
+	if err := os.WriteFile(filepath.Join(root, "race.bin"), bytes.Repeat([]byte("R"), 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 40 {
+		ctx, cancel := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if i%2 == 0 {
+				runtime.Gosched()
+			}
+			cancel()
+		})
+		rc, err := a.ReadContext(ctx, "race.bin")
+		if err == nil {
+			_ = rc.Close()
+		}
+		wg.Wait()
+	}
+}
+
+func TestSFTPAdapter_DialContextCancelOnStalledHandshake(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var connsMu sync.Mutex
+	var accepted []net.Conn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connsMu.Lock()
+			accepted = append(accepted, c)
+			connsMu.Unlock()
+		}
+	}()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	a, err := NewSFTPAdapter(SFTPConfig{
+		Host:     "127.0.0.1",
+		Port:     port,
+		User:     sftp458User,
+		Password: sftp458Password,
+		HostKey:  "SHA256:0000000000000000000000000000000000000000000000000000000000000000",
+		BasePath: "/",
+	})
+	if err != nil {
+		t.Fatalf("NewSFTPAdapter: %v", err)
+	}
+	defer CloseAdapter(a)
+
+	for _, op := range []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{
+			name: "ReadContext",
+			call: func(ctx context.Context) error {
+				_, err := a.ReadContext(ctx, "file.bin")
+				return err
+			},
+		},
+		{
+			name: "ListContext",
+			call: func(ctx context.Context) error {
+				_, err := a.ListContext(ctx, "")
+				return err
+			},
+		},
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		start := time.Now()
+		err := op.call(ctx)
+		elapsed := time.Since(start)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s on stalled SSH handshake = %v, want context.DeadlineExceeded", op.name, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("%s took %v to abort stalled SSH handshake, want <= 2s", op.name, elapsed)
+		}
+	}
+}
+
+func TestWebDAVAdapter_MergedContextPreservesNonCancelError(t *testing.T) {
+	t.Parallel()
+	f := newFaultyDAV(t)
+
+	var attempts atomic.Int32
+	f.set(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "flaky.txt") && strings.HasSuffix(r.URL.Path, webDAVManifestSuffix) {
+			if attempts.Add(1) == 1 {
+				// Truncated response body yields io.ErrUnexpectedEOF inside readManifest.
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, buf, err := hj.Hijack()
+					if err == nil {
+						_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{\"version\":1")
+						_ = buf.Flush()
+						_ = conn.Close()
+						return true
+					}
+				}
+			}
+			http.NotFound(w, r)
+			return true
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "flaky.txt") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("recovered-ok"))
+			return true
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "always500.txt") {
+			http.Error(w, "permanent 500", http.StatusInternalServerError)
+			return true
+		}
+		return false
+	})
+
+	optCtx, optCancel := context.WithCancel(t.Context())
+	defer optCancel()
+	raw := f.adapter(t, WebDAVConfig{Username: "u", Password: "p", BasePath: "base"})
+	raw.requestContext = optCtx
+
+	readCtx, readCancel := context.WithCancel(t.Context())
+	defer readCancel()
+	_, err := raw.ReadContext(readCtx, "always500.txt")
+	if err == nil {
+		t.Fatal("expected HTTP 500 error from WebDAV ReadContext")
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatalf("WebDAV ReadContext masked real error as context.Canceled: %v", err)
+	}
+	if !strings.Contains(err.Error(), "500") {
+		t.Errorf("WebDAV ReadContext error = %v, want 500 status preserved", err)
+	}
+	if !isWebDAVRetriable(err) {
+		t.Errorf("isWebDAVRetriable(%v) = false, want true", err)
+	}
+
+	// Retry middleware wrapping an adapter with Options.WebDAVContext must still
+	// see the real transient error (not false context.Canceled) and retry it.
+	retried := withRetry(raw, RetryPolicy{MaxAttempts: 3}, nil)
+	rc, err := ReadContext(readCtx, retried, "flaky.txt")
+	if err != nil {
+		t.Fatalf("retried WebDAV ReadContext with merged ctx: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(got) != "recovered-ok" {
+		t.Errorf("retried body = %q, want recovered-ok", got)
+	}
+	if attempts.Load() != 2 {
+		t.Errorf("flaky.txt manifest GET attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
+	origMountCtx := mountExportContext
+	t.Cleanup(func() { mountExportContext = origMountCtx })
+
+	var calls atomic.Int32
+	entered := make(chan struct{}, 2)
+	mountExportContext = func(ctx context.Context, args ...string) ([]byte, error) {
+		calls.Add(1)
+		entered <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	a, err := NewNFSAdapter(NFSConfig{Host: "127.0.0.1", Export: "/export"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-cancelled context does not invoke mount at all.
+	preCtx, preCancel := context.WithCancel(t.Context())
+	preCancel()
+	if err := a.readyContext(preCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("readyContext(pre-cancelled) = %v, want context.Canceled", err)
+	}
+	if err := a.mountContext(preCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("mountContext(pre-cancelled) = %v, want context.Canceled", err)
+	}
+	if err := a.mountLockedContext(preCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("mountLockedContext(pre-cancelled) = %v, want context.Canceled", err)
+	}
+	if _, err := runNFSCommandContext(preCtx, time.Second, "true"); !errors.Is(err, context.Canceled) {
+		t.Errorf("runNFSCommandContext(pre-cancelled) = %v, want context.Canceled", err)
+	}
+	if calls.Load() != 0 {
+		t.Errorf("mountExportContext calls on pre-cancelled ctx = %d, want 0", calls.Load())
+	}
+
+	// runNFSCommandContext aborts a slow subprocess on ctx cancellation.
+	cmdCtx, cmdCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cmdCancel()
+	if _, err := runNFSCommandContext(cmdCtx, 5*time.Second, "sleep", "30"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("runNFSCommandContext(cancelled) = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Mid-mount cancellation aborts ReadContext and ListContext immediately.
+	for _, op := range []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{
+			name: "ReadContext",
+			call: func(ctx context.Context) error {
+				_, err := a.ReadContext(ctx, "file.bin")
+				return err
+			},
+		},
+		{
+			name: "ListContext",
+			call: func(ctx context.Context) error {
+				_, err := a.ListContext(ctx, "")
+				return err
+			},
+		},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- op.call(ctx) }()
+		<-entered
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("%s during stalled mount = %v, want context.Canceled", op.name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not abort on ctx cancel", op.name)
+		}
+	}
+
+	// Legacy mountExport seam also honors cancellable contexts (both success and cancel).
+	mountExportContext = nil
+	origMount := mountExport
+	t.Cleanup(func() { mountExport = origMount })
+	t.Setenv("TMPDIR", t.TempDir())
+	legacyDir := make(chan string, 1)
+	mountExport = func(args ...string) ([]byte, error) {
+		dir := args[len(args)-1]
+		select {
+		case legacyDir <- dir:
+		default:
+		}
+		return nil, errors.New("refused")
+	}
+	legCtx, legCancel := context.WithCancel(t.Context())
+	defer legCancel()
+	if err := a.readyContext(legCtx); err == nil {
+		t.Error("expected refused mount error from legacy mountExport")
+	}
+	blockEntered := make(chan struct{})
+	blockRelease := make(chan struct{})
+	mountExport = func(args ...string) ([]byte, error) {
+		close(blockEntered)
+		<-blockRelease
+		return nil, errors.New("late")
+	}
+	bCtx, bCancel := context.WithCancel(t.Context())
+	bDone := make(chan error, 1)
+	go func() { bDone <- a.readyContext(bCtx) }()
+	<-blockEntered
+	bCancel()
+	if err := <-bDone; !errors.Is(err, context.Canceled) {
+		t.Errorf("legacy mountExport cancel = %v, want context.Canceled", err)
+	}
+	close(blockRelease)
+}
+
+func TestSFTPAdapter_DialAndOpsCancelBranches(t *testing.T) {
+	t.Parallel()
+
+	// Pre-cancelled dialConnectionContext fails fast.
+	preCtx, preCancel := context.WithCancel(t.Context())
+	preCancel()
+	a0, err := NewSFTPAdapter(SFTPConfig{Host: "127.0.0.1", Port: 1, User: "u", Password: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a0.dialConnectionContext(preCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("dialConnectionContext(preCtx) = %v, want context.Canceled", err)
+	}
+
+	// Stalled SFTP version exchange (after SSH handshake succeeds) aborts on ctx cancel.
+	silentAddr := silentSFTPServer(t)
+	sCtx, sCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer sCancel()
+	if _, err := dialSFTPContext(sCtx, silentAddr, &ssh.ClientConfig{HostKeyCallback: ssh.InsecureIgnoreHostKey()}, 5*time.Second); !errors.Is(err, context.DeadlineExceeded) { // #nosec G106 -- test server
+		t.Errorf("dialSFTPContext on silent SFTP server = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Stalled SFTP Open/ReadDir aborts via bindNetConnDeadline.
+	port, fp := startStallingSFTPServer(t)
+	stalling, err := NewSFTPAdapter(SFTPConfig{
+		Host: "127.0.0.1", Port: port, User: sftp458User, Password: sftp458Password, HostKey: fp, BasePath: "/",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseAdapter(stalling)
+
+	openCtx, openCancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer openCancel()
+	if _, err := stalling.ReadContext(openCtx, "x.bin"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("stalling ReadContext = %v, want context.DeadlineExceeded", err)
+	}
+	listCtx, listCancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer listCancel()
+	if _, err := stalling.ListContext(listCtx, ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("stalling ListContext = %v, want context.DeadlineExceeded", err)
+	}
+
+	// sftpPool.getContext discards connection if ctx cancelled during dial.
+	pool := newSFTPPool(1, func() (sftpConn, error) {
+		return &fakePoolConn{}, nil
+	})
+	dCtx, dCancel := context.WithCancel(t.Context())
+	pool.dial = func() (sftpConn, error) {
+		dCancel()
+		return &fakePoolConn{}, nil
+	}
+	if _, err := pool.getContext(dCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("pool.getContext cancelled mid-dial = %v, want context.Canceled", err)
+	}
+}
+
+func TestWebDAVAdapter_MergedContextListAndManifestCancel(t *testing.T) {
+	t.Parallel()
+	f := newFaultyDAV(t)
+	a := f.adapter(t, WebDAVConfig{Username: "u", Password: "p", BasePath: "base"})
+	if err := a.Write("dir/one.txt", strings.NewReader("alpha")); err != nil {
+		t.Fatal(err)
+	}
+
+	optCtx, optCancel := context.WithCancel(t.Context())
+	defer optCancel()
+	a.requestContext = optCtx
+
+	listCtx, listCancel := context.WithCancel(t.Context())
+	defer listCancel()
+	entries, err := a.ListContext(listCtx, "dir")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("merged ListContext = (%+v, %v)", entries, err)
+	}
+
+	// Cancel while decoding a chunked sidecar manifest in ListContext.
+	chunked := f.adapter(t, WebDAVConfig{Username: "u", Password: "p", BasePath: "base", ChunkSizeMB: 1})
+	if err := chunked.Write("dir/chunked.bin", bytes.NewReader(bytes.Repeat([]byte("Z"), 2*1024*1024))); err != nil {
+		t.Fatal(err)
+	}
+	decCtx, decCancel := context.WithCancel(t.Context())
+	f.set(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, webDAVManifestSuffix) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"version":1`))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			decCancel()
+			return true
+		}
+		return false
+	})
+	if _, err := chunked.ListContext(decCtx, "dir"); !errors.Is(err, context.Canceled) {
+		t.Errorf("ListContext cancelled during manifest decode = %v, want context.Canceled", err)
+	}
+}
+
+func TestMiddleware_AdditionalContextBranches(t *testing.T) {
+	t.Parallel()
+	inner := &recordingContextAdapter{
+		legacyOnlyAdapter: legacyOnlyAdapter{readBody: "ok", listFiles: []FileInfo{{Path: "a"}}},
+	}
+
+	// Direct throttledAdapter.ListContext with pre-cancelled ctx.
+	ta := WrapThrottled(inner, 1).(ContextReader)
+	cctx, ccancel := context.WithCancel(t.Context())
+	ccancel()
+	if _, err := ta.ListContext(cctx, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("throttledAdapter.ListContext(cancelled) = %v", err)
+	}
+
+	// retryAdapter timer backoff & pre-cancelled sleepBackoff.
+	r := withRetry(inner, RetryPolicy{MaxAttempts: 2, BaseDelay: 5 * time.Millisecond, MaxDelay: 10 * time.Millisecond}, nil).(*retryAdapter)
+	if err := r.sleepBackoff(cctx, 5*time.Millisecond); !errors.Is(err, context.Canceled) {
+		t.Errorf("sleepBackoff(preCtx) = %v", err)
+	}
+	if err := r.sleepBackoff(t.Context(), 5*time.Millisecond); err != nil {
+		t.Errorf("sleepBackoff(5ms) = %v", err)
+	}
+	// fn returning ctx.Err() after ctx cancels mid-attempt preserves ctx.Err().
+	midCtx, midCancel := context.WithCancel(t.Context())
+	if err := r.doContext(midCtx, "Op", "p", func() error {
+		midCancel()
+		return context.Canceled
+	}); !errors.Is(err, context.Canceled) {
+		t.Errorf("doContext mid-cancel returning ctx.Err() = %v", err)
+	}
+
+	// metadataAdapter.Read directly delegates to ReadContext(a.ctx, p).
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "m.txt"), []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ma := newMetadataAdapter(NewLocalAdapter(root), Options{MetadataProbeLimit: 5, MetadataProbeContext: t.Context()})
+	rc, err := ma.Read("m.txt")
+	if err != nil {
+		t.Fatalf("metadataAdapter.Read: %v", err)
+	}
+	_ = rc.Close()
 }

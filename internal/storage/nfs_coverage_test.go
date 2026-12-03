@@ -68,7 +68,7 @@ func TestNFSMount_FailingMkdirTemp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewNFSAdapter: %v", err)
 	}
-	if err := a.mount(); err == nil {
+	if err := a.mountContext(context.Background()); err == nil {
 		t.Fatal("expected mount() to fail when MkdirTemp can't create work dir")
 	}
 

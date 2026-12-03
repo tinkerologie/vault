@@ -92,8 +92,8 @@ func NewSFTPAdapter(config SFTPConfig) (*SFTPAdapter, error) {
 		return nil, err
 	}
 	a := &SFTPAdapter{config: config, hostKey: hostKey}
-	a.pool = newSFTPPool(sftpPoolSize, func() (sftpConn, error) {
-		return a.dialConnection()
+	a.pool = newSFTPPoolContext(sftpPoolSize, func(ctx context.Context) (sftpConn, error) {
+		return a.dialConnectionContext(ctx)
 	})
 	return a, nil
 }
@@ -132,7 +132,11 @@ func validateKeyFilePath(path string) (string, error) {
 // combined sftpConnection that owns both. Both halves are closed together when
 // the connection is discarded from the pool, preventing the ssh.Client TCP
 // leak that occurred when callers only closed the *sftp.Client.
-func (s *SFTPAdapter) dialConnection() (*sftpConnection, error) {
+func (s *SFTPAdapter) dialConnectionContext(ctx context.Context) (*sftpConnection, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var authMethods []ssh.AuthMethod
 	if s.config.Password != "" {
 		authMethods = append(authMethods, ssh.Password(s.config.Password))
@@ -160,7 +164,7 @@ func (s *SFTPAdapter) dialConnection() (*sftpConnection, error) {
 	}
 
 	addr := net.JoinHostPort(s.config.Host, fmt.Sprintf("%d", s.config.Port))
-	return dialSFTP(addr, sshConfig, sftpConnectTimeout)
+	return dialSFTPContext(ctx, addr, sshConfig, sftpConnectTimeout)
 }
 
 // sftpConnectTimeout bounds connection setup: TCP connect, SSH handshake and
@@ -170,26 +174,58 @@ func (s *SFTPAdapter) dialConnection() (*sftpConnection, error) {
 // another one.
 const sftpConnectTimeout = 60 * time.Second
 
-// dialSFTP opens the SSH and SFTP sessions under one deadline, which ssh.Dial
-// and sftp.NewClient do not have. It is lifted before the long-lived connection
-// is used.
-func dialSFTP(addr string, config *ssh.ClientConfig, timeout time.Duration) (*sftpConnection, error) {
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+// dialSFTPContext opens the SSH and SFTP sessions under one deadline and honors
+// ctx cancellation during TCP dial and handshake, which ssh.Dial and
+// sftp.NewClient do not have. The deadline is lifted before the long-lived
+// connection is used.
+func dialSFTPContext(ctx context.Context, addr string, config *ssh.ClientConfig, timeout time.Duration) (*sftpConnection, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dialTimeout := 30 * time.Second
+	if timeout > 0 && timeout < dialTimeout {
+		dialTimeout = timeout
+	}
+	conn, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("ssh dial: %w", err)
 	}
 	// A failure here means the socket is closed, which the handshake reports.
 	_ = conn.SetDeadline(time.Now().Add(timeout))
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+		})
+	}
 	c, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
 	if err != nil {
+		if stopCancel != nil {
+			stopCancel()
+		}
 		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("ssh dial: %w", ctxErr)
+		}
 		return nil, fmt.Errorf("ssh dial: %w", err)
 	}
 	sshConn := ssh.NewClient(c, chans, reqs)
 	sftpClient, err := sftp.NewClient(sshConn, sftpClientOptions()...)
 	if err != nil {
+		if stopCancel != nil {
+			stopCancel()
+		}
 		_ = sshConn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("sftp client: %w", ctxErr)
+		}
 		return nil, fmt.Errorf("sftp client: %w", err)
+	}
+	if stopCancel != nil && !stopCancel() {
+		_ = sftpClient.Close()
+		_ = sshConn.Close()
+		return nil, fmt.Errorf("sftp client: %w", ctx.Err())
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return &sftpConnection{ssh: sshConn, sftp: sftpClient, netConn: conn}, nil
@@ -400,9 +436,11 @@ func (s *SFTPAdapter) ReadContext(ctx context.Context, path string) (io.ReadClos
 	}
 	rc := &sftpReadCloser{file: f, pool: s.pool, conn: conn, ctx: ctx}
 	if ctx.Done() != nil {
+		rc.mu.Lock()
 		rc.stopCancel = context.AfterFunc(ctx, func() {
 			_ = rc.Close()
 		})
+		rc.mu.Unlock()
 	}
 	return rc, nil
 }
@@ -416,6 +454,7 @@ type sftpReadCloser struct {
 	pool       *sftpPool
 	conn       sftpConn
 	ctx        context.Context
+	mu         sync.Mutex
 	stopCancel func() bool
 	closeOnce  sync.Once
 	closeErr   error
@@ -439,8 +478,12 @@ func (r *sftpReadCloser) Read(p []byte) (int, error) {
 }
 
 func (r *sftpReadCloser) Close() error {
-	if r.stopCancel != nil {
-		r.stopCancel()
+	r.mu.Lock()
+	stop := r.stopCancel
+	r.stopCancel = nil
+	r.mu.Unlock()
+	if stop != nil {
+		stop()
 	}
 	r.closeOnce.Do(func() {
 		var ctxErr error
@@ -665,27 +708,41 @@ func (s *SFTPAdapter) TestConnection() (retErr error) {
 // pay for the SSH handshake. pkg/sftp's StatVFS does not take a
 // context; the deadline lives at the dial layer.
 func (s *SFTPAdapter) GetCapacity(ctx context.Context) (_ Capacity, retErr error) {
+	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return Capacity{}, err
 	}
-	conn, err := s.pool.get()
+	conn, err := s.pool.getContext(ctx)
 	if err != nil {
 		return Capacity{}, fmt.Errorf("sftp: dial: %w", err)
 	}
-	defer func() { s.pool.put(conn, retErr) }()
+	var discardConn bool
+	defer func() {
+		putErr := retErr
+		if putErr == nil && discardConn {
+			putErr = ctx.Err()
+			if putErr == nil {
+				putErr = context.Canceled
+			}
+		}
+		s.pool.put(conn, putErr)
+	}()
 	sc := conn.(*sftpConnection)
 	client := sc.sftp
-	if sc.netConn != nil {
-		if dl, ok := ctx.Deadline(); ok {
-			_ = sc.netConn.SetDeadline(dl)
-		}
+	if sc.netConn != nil && ctx.Done() != nil {
 		stop := context.AfterFunc(ctx, func() {
 			_ = sc.netConn.SetDeadline(time.Now())
 		})
 		defer func() {
-			stop()
-			if retErr == nil {
-				_ = sc.netConn.SetDeadline(time.Time{})
+			if stop() {
+				if retErr == nil {
+					_ = sc.netConn.SetDeadline(time.Time{})
+				}
+			} else {
+				// AfterFunc fired (or is firing) SetDeadline(time.Now()); do
+				// not clear the deadline concurrently or return the connection
+				// to the idle pool.
+				discardConn = true
 			}
 		}()
 	}

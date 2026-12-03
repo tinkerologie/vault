@@ -26,13 +26,12 @@ type NFSConfig struct {
 	Options  string `json:"options"`   // Extra mount options, e.g. "nolock,soft".
 }
 
-// mountExport and unmountExport run the system mount commands. They are
-// variables only so tests can stand in for a real NFS server.
+// mountExport, mountExportContext, and unmountExport run the system mount
+// commands. They are variables only so tests can stand in for a real NFS server.
 var (
-	mountExport = func(args ...string) ([]byte, error) {
-		return runNFSCommand(nfsMountTimeout, "mount", args...)
-	}
-	unmountExport = func(dir string) error {
+	mountExport        func(args ...string) ([]byte, error)
+	mountExportContext func(ctx context.Context, args ...string) ([]byte, error)
+	unmountExport      = func(dir string) error {
 		_, err := runNFSCommand(nfsUnmountTimeout, "umount", dir)
 		return err
 	}
@@ -121,13 +120,24 @@ func triggerPendingNFSCleanup() {
 }
 
 func runNFSCommand(timeout time.Duration, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return runNFSCommandContext(context.Background(), timeout, name, args...)
+}
+
+func runNFSCommandContext(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...) // #nosec G204 //nolint:gosec // fixed command; args validated in NewNFSAdapter or a vault-controlled temp dir
+	cmd := exec.CommandContext(cmdCtx, name, args...) // #nosec G204 //nolint:gosec // fixed command; args validated in NewNFSAdapter or a vault-controlled temp dir
 	cmd.WaitDelay = nfsWaitDelay
 	out, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		return out, fmt.Errorf("%s timed out after %s: %w", name, timeout, ctx.Err())
+	if parentErr := ctx.Err(); parentErr != nil {
+		return out, parentErr
+	}
+	if cmdCtx.Err() != nil {
+		return out, fmt.Errorf("%s timed out after %s: %w", name, timeout, cmdCtx.Err())
 	}
 	return out, err
 }
@@ -179,14 +189,18 @@ func NewNFSAdapter(config NFSConfig) (*NFSAdapter, error) {
 // errNFSClosed is returned to a mount call that Close overtook.
 var errNFSClosed = errors.New("nfs: adapter was closed while mounting")
 
-func (n *NFSAdapter) mount() error {
+func (n *NFSAdapter) mountContext(ctx context.Context) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	n.stateMu.Lock()
 	n.mounting++
 	n.stateMu.Unlock()
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	err := n.mountLocked()
+	err := n.mountLockedContext(ctx)
 
 	n.stateMu.Lock()
 	n.mounting--
@@ -204,9 +218,12 @@ func (n *NFSAdapter) mount() error {
 	return err
 }
 
-func (n *NFSAdapter) mountLocked() error {
+func (n *NFSAdapter) mountLockedContext(ctx context.Context) error {
 	if n.mounted {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// The share is mounted at a fresh directory under the OS temp dir, and
@@ -232,9 +249,37 @@ func (n *NFSAdapter) mountLocked() error {
 	args = append(args, "-o", strings.Join(opts, ","))
 	args = append(args, source, dir)
 
-	if out, err := mountExport(args...); err != nil {
+	var out []byte
+	var mountErr error
+	switch {
+	case mountExportContext != nil:
+		out, mountErr = mountExportContext(ctx, args...)
+	case mountExport != nil:
+		if ctx.Done() == nil {
+			out, mountErr = mountExport(args...)
+		} else {
+			type mountResult struct {
+				out []byte
+				err error
+			}
+			ch := make(chan mountResult, 1)
+			go func() {
+				o, e := mountExport(args...)
+				ch <- mountResult{o, e}
+			}()
+			select {
+			case <-ctx.Done():
+				mountErr = ctx.Err()
+			case res := <-ch:
+				out, mountErr = res.out, res.err
+			}
+		}
+	default:
+		out, mountErr = runNFSCommandContext(ctx, nfsMountTimeout, "mount", args...)
+	}
+	if mountErr != nil {
 		_ = os.Remove(dir)
-		return fmt.Errorf("nfs: mount %s failed: %w\n%s", source, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("nfs: mount %s failed: %w\n%s", source, mountErr, strings.TrimSpace(string(out)))
 	}
 
 	basePath := dir
@@ -268,7 +313,18 @@ func (n *NFSAdapter) mountLocked() error {
 // can replace the base with a symlink after the first mount, so the mount-time
 // check alone does not hold for the adapter's lifetime.
 func (n *NFSAdapter) ready() error {
-	if err := n.mount(); err != nil {
+	return n.readyContext(context.Background())
+}
+
+func (n *NFSAdapter) readyContext(ctx context.Context) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := n.mountContext(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	n.mu.Lock()
@@ -376,7 +432,7 @@ func (n *NFSAdapter) ReadContext(ctx context.Context, path string) (io.ReadClose
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := n.ready(); err != nil {
+	if err := n.readyContext(ctx); err != nil {
 		return nil, err
 	}
 	return n.local.ReadContext(ctx, path)
@@ -405,7 +461,7 @@ func (n *NFSAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := n.ready(); err != nil {
+	if err := n.readyContext(ctx); err != nil {
 		return nil, err
 	}
 	return n.local.ListContext(ctx, prefix)
@@ -449,7 +505,7 @@ func (n *NFSAdapter) Close() error {
 // directly to the wrapped LocalAdapter, which calls unix.Statfs on
 // the mount point. The share is mounted on demand if it is not already.
 func (n *NFSAdapter) GetCapacity(ctx context.Context) (Capacity, error) {
-	if err := n.ready(); err != nil {
+	if err := n.readyContext(ctx); err != nil {
 		return Capacity{}, err
 	}
 	return n.local.GetCapacity(ctx)

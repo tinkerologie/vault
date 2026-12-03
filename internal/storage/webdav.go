@@ -906,6 +906,9 @@ func (w *WebDAVAdapter) Read(p string) (io.ReadCloser, error) {
 func (w *WebDAVAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
 	merged, cleanup := mergeContext(ctx, w.requestContext)
 	if err := merged.Err(); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return nil, err
 	}
 	full, err := w.fullPath(p, false)
@@ -918,10 +921,11 @@ func (w *WebDAVAdapter) ReadContext(ctx context.Context, p string) (io.ReadClose
 	c := w.clientWithContext(merged)
 	manifest, found, err := w.readManifest(c, full)
 	if err != nil {
+		ctxErr := merged.Err()
 		if cleanup != nil {
 			cleanup()
 		}
-		if ctxErr := merged.Err(); ctxErr != nil {
+		if ctxErr != nil {
 			return nil, fmt.Errorf("webdav: read %s: %w", full, ctxErr)
 		}
 		return nil, err
@@ -932,10 +936,11 @@ func (w *WebDAVAdapter) ReadContext(ctx context.Context, p string) (io.ReadClose
 	} else {
 		rc, err = c.ReadStream(full)
 		if err != nil {
+			ctxErr := merged.Err()
 			if cleanup != nil {
 				cleanup()
 			}
-			if ctxErr := merged.Err(); ctxErr != nil {
+			if ctxErr != nil {
 				return nil, fmt.Errorf("webdav: read %s: %w", full, ctxErr)
 			}
 			return nil, fmt.Errorf("webdav: read %s: %w", full, err)
@@ -1187,6 +1192,9 @@ func (w *WebDAVAdapter) ListContext(ctx context.Context, prefix string) ([]FileI
 				decodeErr := bounded.DecodeJSON(rc, bounded.ManifestBytes, &manifest)
 				_ = rc.Close()
 				if decodeErr != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return nil, fmt.Errorf("webdav: decode chunk manifest %s: %w", manifestPath, ctxErr)
+					}
 					return nil, fmt.Errorf("webdav: decode chunk manifest %s: %w", manifestPath, decodeErr)
 				}
 				if manifest.Version == webDAVManifestVersion && manifest.Path != "" {

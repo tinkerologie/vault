@@ -103,7 +103,7 @@ func (a *metadataAdapter) ListContext(ctx context.Context, prefix string) ([]Fil
 	case *LocalAdapter:
 		return provider.listBounded(merged, prefix, a.limit)
 	case *NFSAdapter:
-		if err := provider.ready(); err != nil {
+		if err := provider.readyContext(merged); err != nil {
 			return nil, err
 		}
 		return provider.local.listBounded(merged, prefix, a.limit)

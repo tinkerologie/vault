@@ -698,6 +698,16 @@ func (h *heartbeatAdapter) Write(p string, reader io.Reader) error {
 	return h.Adapter.Write(p, &countingReader{reader: reader, onRead: h.beat})
 }
 
+func (h *heartbeatAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	return storage.ReadContext(ctx, h.Adapter, p)
+}
+
+func (h *heartbeatAdapter) ListContext(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+	return storage.ListContext(ctx, h.Adapter, prefix)
+}
+
+var _ storage.ContextReader = (*heartbeatAdapter)(nil)
+
 // SetSnapshotManager sets the snapshot manager used to persist the database
 // to the cache drive after successful backup jobs and health transitions.
 func (r *Runner) SetSnapshotManager(sm *db.SnapshotManager) {

@@ -171,7 +171,7 @@ func TestNFSMountRejectsProtectedTempDir514(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := n.mount(); err == nil || !strings.Contains(err.Error(), "unsafe mount location") {
+	if err := n.mountContext(context.Background()); err == nil || !strings.Contains(err.Error(), "unsafe mount location") {
 		t.Fatalf("mount = %v, want unsafe mount location", err)
 	}
 	if n.mounted || n.mountDir != "" {
@@ -198,7 +198,7 @@ func TestNFSMountRejectsSymlinkedBasePath514(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := n.mount(); err == nil || !strings.Contains(err.Error(), "protected") {
+	if err := n.mountContext(context.Background()); err == nil || !strings.Contains(err.Error(), "protected") {
 		t.Fatalf("mount = %v, want a protected-path refusal", err)
 	}
 	if n.mounted || unmounted == "" {
@@ -210,7 +210,7 @@ func TestNFSMountRejectsSymlinkedBasePath514(t *testing.T) {
 		return nil, os.Mkdir(filepath.Join(args[len(args)-1], "vault"), 0o755)
 	}
 	ok, _ := NewNFSAdapter(NFSConfig{Host: "nas.invalid", Export: "/export", Version: "4", BasePath: "vault"})
-	if err := ok.mount(); err != nil || !ok.mounted {
+	if err := ok.mountContext(context.Background()); err != nil || !ok.mounted {
 		t.Fatalf("safe mount = %v (mounted %v)", err, ok.mounted)
 	}
 	ok.unmount()
@@ -240,7 +240,7 @@ func TestNFSRefusedMountUnmountFailureIsRetried514(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = n.mount()
+	err = n.mountContext(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "protected") || !strings.Contains(err.Error(), "after refused mount") {
 		t.Fatalf("mount = %v, want the refusal and the unmount failure", err)
 	}
@@ -287,7 +287,7 @@ func TestNFSMountRejectsBaseEscapingExport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := n.mount(); err == nil || !strings.Contains(err.Error(), "outside the mounted export") {
+		if err := n.mountContext(context.Background()); err == nil || !strings.Contains(err.Error(), "outside the mounted export") {
 			t.Fatalf("%s: mount = %v", base, err)
 		}
 		if n.mounted || unmounted == "" {
@@ -299,7 +299,7 @@ func TestNFSMountRejectsBaseEscapingExport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := n.mount(); err != nil {
+		if err := n.mountContext(context.Background()); err != nil {
 			t.Fatalf("%q: legitimate base refused: %v", base, err)
 		}
 		n.unmount()
