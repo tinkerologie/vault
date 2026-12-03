@@ -106,3 +106,69 @@ func TestReviewClassicChainDeliberateSkipIsConfigurationOnly742(t *testing.T) {
 		})
 	}
 }
+
+// One host source bound at two destinations, only one of them excluded: the
+// skip belongs to that destination alone, and the other must still restore
+// (issue #742 review).
+func TestDeliberatelySkippedMatchesDestination742(t *testing.T) {
+	t.Parallel()
+	manifest := []volumeManifestEntry{
+		{Index: 0, Source: "/mnt/cache/appdata/app", Destination: "/cache", BackedUp: false, SkipReason: "matches exclusion pattern"},
+		{Index: 1, Source: "/mnt/cache/appdata/app", Destination: "/config", BackedUp: true, Archive: "volume_x.tar"},
+		{Index: 2, Source: "/mnt/user/data", Destination: "/data", BackedUp: false, SkipReason: skipReasonUnchanged},
+		{Index: 3, Source: "/mnt/user/old", BackedUp: false, SkipReason: "non-appdata path"},
+	}
+	for _, tc := range []struct {
+		source, dest string
+		want         bool
+	}{
+		{"/mnt/cache/appdata/app", "/cache", true},
+		{"/mnt/cache/appdata/app", "/config", false},
+		{"/mnt/cache/appdata/app", "/config/", false},
+		{"/mnt/user/data", "/data", false},
+		{"/mnt/user/old", "/old", false}, // no destination recorded: not provably this mount's skip
+		{"/mnt/user/new", "/new", false},
+	} {
+		if got := deliberatelySkipped(manifest, tc.source, tc.dest); got != tc.want {
+			t.Errorf("deliberatelySkipped(%s -> %s) = %v, want %v", tc.source, tc.dest, got, tc.want)
+		}
+	}
+}
+
+func TestContainerRestoreSharedSourceOneExcluded742(t *testing.T) {
+	t.Parallel()
+	fx := newRestoreFixture458(t, false)
+	manifestPath := filepath.Join(fx.sourceDir, "volumes.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []volumeManifestEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatal(err)
+	}
+	// Prepend an excluded entry for the same source at another destination,
+	// so a source-only lookup finds it first.
+	entries = append([]volumeManifestEntry{{Index: 9, Source: fx.volDir, Destination: "/cache", BackedUp: false, SkipReason: "matches exclusion pattern"}}, entries...)
+	data, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile458(t, manifestPath, string(data))
+
+	f, d := newRestoreDaemon458()
+	d.existing = false
+	h := &ContainerHandler{cli: f}
+	dest := t.TempDir()
+	item := BackupItem{Name: "app", Settings: map[string]any{"restore_destination": dest}}
+	if err := h.Restore(sameServerRestore(t), item, fx.sourceDir, noopProgress); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	normDest, err := normalizeRestorePath(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile458(t, filepath.Join(normDest, filepath.Base(fx.volDir), "a.txt")); got != "alpha" {
+		t.Errorf("/config a.txt = %q, want restored", got)
+	}
+}

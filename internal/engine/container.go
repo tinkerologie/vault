@@ -274,13 +274,24 @@ func resolveVolumeArchive(sourceDir, manifestArchive, source string, legacyIndex
 // because nothing in it changed: its data lives in an earlier step.
 const skipReasonUnchanged = "unchanged since reference"
 
-// deliberatelySkipped reports whether the restore point recorded a volume as
-// skipped on purpose — non-appdata, a protected path, an exclusion — rather
-// than unchanged. Such a volume has no data in this point, so an archive an
-// earlier chain step left behind for it must not be restored over live data
-// (issue #742).
-func deliberatelySkipped(entry volumeManifestEntry, found bool) bool {
-	return found && !entry.BackedUp && entry.SkipReason != "" && entry.SkipReason != skipReasonUnchanged
+// deliberatelySkipped reports whether the restore point recorded the mount at
+// source -> destination as skipped on purpose — non-appdata, a protected
+// path, an exclusion — rather than unchanged. Such a mount has no data in
+// this point, so an archive an earlier chain step left behind for it must not
+// be restored over live data (issue #742).
+//
+// The entry must match the destination as well as the source: one host
+// source can be bound at two destinations with only one excluded, and the
+// other must still restore. An entry that recorded no destination is never
+// taken as proof of a skip.
+func deliberatelySkipped(manifest []volumeManifestEntry, source, destination string) bool {
+	dest := filepath.Clean(destination)
+	for _, me := range manifest {
+		if me.Source == source && me.Destination != "" && filepath.Clean(me.Destination) == dest {
+			return !me.BackedUp && me.SkipReason != "" && me.SkipReason != skipReasonUnchanged
+		}
+	}
+	return false
 }
 
 // findVolumeManifestEntry resolves the manifest entry for a mount, preferring
@@ -1935,7 +1946,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		// fix are still index-named, hence the fallbacks.
 		savedEntry, entryFound := findVolumeManifestEntry(savedManifest, mount.Source, i)
 
-		if deliberatelySkipped(savedEntry, entryFound) {
+		if deliberatelySkipped(savedManifest, mount.Source, mount.Destination) {
 			log.Printf("engine: restore: skipping volume %s (was excluded: %s)", mount.Source, savedEntry.SkipReason)
 			continue
 		}
