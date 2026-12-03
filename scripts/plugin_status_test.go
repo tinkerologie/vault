@@ -207,15 +207,21 @@ func TestVaultServiceStatus(t *testing.T) {
 
 	if runtime.GOOS == "linux" {
 		t.Run("real linux procfs with disposable vault process", func(t *testing.T) {
-			sleepBin, err := exec.LookPath("sleep")
-			if err != nil {
-				t.Skip("sleep binary not found")
-			}
-			vaultProc := filepath.Join(t.TempDir(), "vault")
-			if err := os.Symlink(sleepBin, vaultProc); err != nil {
+			// Compile a tiny Go binary named "vault" instead of symlinking
+			// /usr/bin/sleep: on distros using coreutils multicall binaries,
+			// /proc/<pid>/stat reports the target binary's comm ("coreutils")
+			// rather than the symlink basename.
+			tmpDir := t.TempDir()
+			srcPath := filepath.Join(tmpDir, "main.go")
+			if err := os.WriteFile(srcPath, []byte("package main\n\nimport \"time\"\n\nfunc main() { time.Sleep(30 * time.Second) }\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command(vaultProc, "30")
+			vaultProc := filepath.Join(tmpDir, "vault")
+			buildCmd := exec.Command("go", "build", "-o", vaultProc, srcPath)
+			if out, err := buildCmd.CombinedOutput(); err != nil {
+				t.Fatalf("build disposable vault binary: %v\n%s", err, string(out))
+			}
+			cmd := exec.Command(vaultProc)
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}

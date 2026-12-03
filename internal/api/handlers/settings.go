@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -41,6 +42,10 @@ type databaseSnapshotManager interface {
 	RefreshUSBBackupContext(context.Context) db.FlushResult
 }
 
+type snapshotPathCommitter interface {
+	SetSnapshotPathWithCommitContext(context.Context, string, func() error) (*db.SnapshotMigration, error)
+}
+
 // SettingsHandler handles global application settings.
 type SettingsHandler struct {
 	db                   *db.DB
@@ -53,15 +58,24 @@ type SettingsHandler struct {
 	onMemoryLimitChange  func(int64)
 	cfgPath              string
 	logLevelMu           sync.Mutex
-	databaseMu           sync.Mutex
+	databaseMu           *sync.Mutex
 }
 
 // NewSettingsHandler creates a new SettingsHandler.
 func NewSettingsHandler(database *db.DB, serverKey []byte) *SettingsHandler {
 	return &SettingsHandler{
-		db:        database,
-		serverKey: serverKey,
-		cfgPath:   config.DefaultCfgPath,
+		db:         database,
+		serverKey:  serverKey,
+		cfgPath:    config.DefaultCfgPath,
+		databaseMu: &sync.Mutex{},
+	}
+}
+
+// SetMaintenanceLock shares StorageHandler's restore lifecycle lock so
+// database location updates never race with an in-flight RestoreDB swap.
+func (h *SettingsHandler) SetMaintenanceLock(mu *sync.Mutex) {
+	if mu != nil {
+		h.databaseMu = mu
 	}
 }
 
@@ -253,6 +267,9 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if h.databaseMu == nil {
+		h.databaseMu = &sync.Mutex{}
+	}
 	h.databaseMu.Lock()
 	defer h.databaseMu.Unlock()
 
@@ -268,6 +285,10 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 			normalizedPath = filepath.Join(normalizedPath, "vault.db")
 		}
 		if _, err := safepath.CheckSnapshotLocation(normalizedPath); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := db.CheckSnapshotDedupCollision(normalizedPath, h.db.DedupPath()); err != nil {
 			respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -328,29 +349,64 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 
 	ctx := r.Context()
 	var (
-		migration  *db.SnapshotMigration
-		applyErr   error
-		usbWarning string
+		migration     *db.SnapshotMigration
+		applyErr      error
+		cfgPersistErr error
+		usbWarning    string
 	)
+	commitSnapshotCfg := func() error {
+		return config.WriteCfgValue(cfgPath, "SNAPSHOT_PATH", snapPath)
+	}
+	applySnapshotMove := func() (*db.SnapshotMigration, error) {
+		if h.snapshotManager == nil {
+			return nil, nil
+		}
+		if committer, ok := h.snapshotManager.(snapshotPathCommitter); ok {
+			return committer.SetSnapshotPathWithCommitContext(ctx, snapPath, commitSnapshotCfg)
+		}
+		return h.snapshotManager.SetSnapshotPathContext(ctx, snapPath)
+	}
 	switch {
 	case hasUSB && !hasSnap:
 		res := h.snapshotManager.SetUSBBackupEnabledContext(ctx, usbEnabled)
 		usbWarning = usbBackupWarningFromFlush(res, usbEnabled)
 	case hasSnap && !hasUSB:
-		if h.snapshotManager != nil {
-			migration, applyErr = h.snapshotManager.SetSnapshotPathContext(ctx, snapPath)
-		}
+		migration, applyErr = applySnapshotMove()
 	case hasSnap && hasUSB:
 		if !usbEnabled {
 			res := h.snapshotManager.SetUSBBackupEnabledContext(ctx, false)
 			usbWarning = usbBackupWarningFromFlush(res, false)
-			migration, applyErr = h.snapshotManager.SetSnapshotPathContext(ctx, snapPath)
+			migration, applyErr = applySnapshotMove()
 		} else {
 			h.snapshotManager.SetUSBBackupPolicy(true)
-			migration, applyErr = h.snapshotManager.SetSnapshotPathContext(ctx, snapPath)
+			migration, applyErr = applySnapshotMove()
 		}
 	}
 	if hasSnap {
+		var commitErr *db.SnapshotCommitError
+		if errors.As(applyErr, &commitErr) {
+			cfgPersistErr = commitErr.Err
+			applyErr = nil
+		} else if applyErr == nil {
+			if _, ok := h.snapshotManager.(snapshotPathCommitter); !ok {
+				cfgPersistErr = commitSnapshotCfg()
+			}
+		}
+
+		if cfgPersistErr != nil {
+			if rbErr := h.db.SetSetting("snapshot_path_override", prevOverride); rbErr != nil {
+				log.Printf("Warning: failed to roll back snapshot_path_override: %v", rbErr)
+			}
+			if hasUSB {
+				rollbackCfgFile(cfgPath, origCfg, origExisted)
+				if rbErr := h.db.SetSetting("usb_backup_enabled", prevDBUSB); rbErr != nil {
+					log.Printf("Warning: failed to roll back usb_backup_enabled in SQLite: %v", rbErr)
+				}
+			}
+			respondInternalError(w, fmt.Errorf("persisting SNAPSHOT_PATH to vault.cfg: %w", cfgPersistErr))
+			return
+		}
+
 		if applyErr != nil {
 			log.Printf("Warning: failed to apply snapshot path change at runtime: %v", applyErr)
 			if rbErr := h.db.SetSetting("snapshot_path_override", prevOverride); rbErr != nil {
@@ -359,16 +415,9 @@ func (h *SettingsHandler) SetSnapshotPath(w http.ResponseWriter, r *http.Request
 				res := h.snapshotManager.FlushToUSBResultContext(ctx)
 				usbWarning = usbBackupWarningFromFlush(res, true)
 			}
-		} else {
-			// Persist the effective snapshot path to vault.cfg on USB flash so that
-			// the daemon can read it before restoring the database on next reboot.
-			if err := config.WriteCfgValue(cfgPath, "SNAPSHOT_PATH", snapPath); err != nil {
-				log.Printf("Warning: failed to persist SNAPSHOT_PATH to vault.cfg: %v", err)
-			}
-			if hasUSB && usbEnabled {
-				res := h.snapshotManager.RefreshUSBBackupContext(ctx)
-				usbWarning = usbBackupWarningFromFlush(res, true)
-			}
+		} else if hasUSB && usbEnabled {
+			res := h.snapshotManager.RefreshUSBBackupContext(ctx)
+			usbWarning = usbBackupWarningFromFlush(res, true)
 		}
 	}
 	if usbWarning != "" {

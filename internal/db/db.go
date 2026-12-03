@@ -137,7 +137,17 @@ func isMemoryDB(path string) bool {
 		return true
 	}
 	lower := strings.ToLower(path)
-	return strings.Contains(lower, ":memory:") || strings.Contains(lower, "mode=memory")
+	if strings.Contains(lower, ":memory:") || strings.Contains(lower, "mode=memory") {
+		return true
+	}
+	if strings.HasPrefix(lower, "file:") {
+		if u, err := url.Parse(path); err == nil {
+			if strings.EqualFold(u.Query().Get("mode"), "memory") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func sqliteFileURI(path, rawQuery string) (string, error) {
@@ -172,12 +182,44 @@ func writerDSN(path string) (string, error) {
 	return sqliteFileURI(path, writerQuery)
 }
 
-func openReaderPool(path string, openFn func(string) (*sql.DB, error)) (*sql.DB, error) {
+func readerDSN(path string) (string, error) {
 	const readerQuery = "mode=ro" +
 		"&_pragma=query_only(ON)" +
 		"&_pragma=busy_timeout(30000)" +
 		"&_pragma=foreign_keys(ON)"
-	dsn, err := sqliteFileURI(path, readerQuery)
+	if isMemoryDB(path) {
+		return "", errors.New("reader pool does not support in-memory databases")
+	}
+	if strings.HasPrefix(strings.ToLower(path), "file:") {
+		u, err := url.Parse(path)
+		if err != nil {
+			return "", fmt.Errorf("parse database file URI: %w", err)
+		}
+		var kept []string
+		if u.RawQuery != "" {
+			for _, part := range strings.Split(u.RawQuery, "&") {
+				if part == "" {
+					continue
+				}
+				key, _, _ := strings.Cut(part, "=")
+				if unescaped, uerr := url.QueryUnescape(key); uerr == nil {
+					key = unescaped
+				}
+				if strings.EqualFold(key, "mode") {
+					continue
+				}
+				kept = append(kept, part)
+			}
+		}
+		kept = append(kept, readerQuery)
+		u.RawQuery = strings.Join(kept, "&")
+		return u.String(), nil
+	}
+	return sqliteFileURI(path, readerQuery)
+}
+
+func openReaderPool(path string, openFn func(string) (*sql.DB, error)) (*sql.DB, error) {
+	dsn, err := readerDSN(path)
 	if err != nil {
 		return nil, err
 	}

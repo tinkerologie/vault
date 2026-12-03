@@ -5,10 +5,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/logx"
 )
 
@@ -285,4 +288,54 @@ func TestRoutes_SettingsUpdate_LogLevelHook(t *testing.T) {
 		t.Errorf("expected logx level to update to debug, got %q", logx.LevelString())
 	}
 	logx.SetLevelString("info")
+}
+
+func TestRoutes_SettingsAndStorageShareMaintenanceLock(t *testing.T) {
+	t.Parallel()
+	database := testDB(t)
+	srv := NewServer(database, ServerConfig{Addr: ":0", ReadOnly: false})
+
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name: "local", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Locking StorageHandler.MaintenanceLock() must block /api/v1/storage/{id}/restore-db
+	// AND serialize PUT /api/v1/settings/database because routes.go wires the shared lock.
+	srv.storageHandler.MaintenanceLock().Lock()
+	defer srv.storageHandler.MaintenanceLock().Unlock()
+
+	req := asLocal(httptest.NewRequest(http.MethodPost,
+		"/api/v1/storage/"+strconv.FormatInt(destID, 10)+"/restore-db",
+		strings.NewReader(`{"storage_path":"_vault/vault.db"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.router.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("POST restore-db while MaintenanceLock held = %d, want 409; body=%s", w.Code, w.Body.String())
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "vault-route-lock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	done := make(chan int, 1)
+	go func() {
+		sreq := asLocal(httptest.NewRequest(http.MethodPut, "/api/v1/settings/database",
+			strings.NewReader(`{"snapshot_path":"`+filepath.Join(dir, "vault.db")+`"}`)))
+		sreq.Header.Set("Content-Type", "application/json")
+		sw := httptest.NewRecorder()
+		srv.router.ServeHTTP(sw, sreq)
+		done <- sw.Code
+	}()
+
+	select {
+	case code := <-done:
+		t.Fatalf("PUT /settings/database returned %d while MaintenanceLock was held", code)
+	case <-time.After(100 * time.Millisecond):
+	}
 }

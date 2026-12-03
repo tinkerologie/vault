@@ -16,6 +16,7 @@ package dedup
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -130,6 +131,15 @@ func (r *Repo) EnsurePassphraseEscrow(passphrase string) (bool, error) {
 // instead of the server key. Nothing is written: use it to read when
 // vault.key is gone, and RewrapMaster to fix the repository for good.
 func OpenRepoFromEscrow(d *db.DB, a storage.Adapter, storageID int64, passphrase string) (*Repo, error) {
+	return OpenRepoFromEscrowContext(context.Background(), d, a, storageID, passphrase)
+}
+
+// OpenRepoFromEscrowContext opens a repository through its passphrase escrow
+// honoring ctx cancellation during automatic index rebuilds.
+func OpenRepoFromEscrowContext(ctx context.Context, d *db.DB, a storage.Adapter, storageID int64, passphrase string) (*Repo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cfg, _, err := readRepoConfig(a)
 	if err != nil {
 		return nil, err
@@ -140,7 +150,7 @@ func OpenRepoFromEscrow(d *db.DB, a storage.Adapter, storageID int64, passphrase
 	}
 	r := buildRepo(d, a, storageID, master, cfg.UUID)
 	r.viaEscrow = true
-	if err := ensureIndexPopulated(r); err != nil {
+	if err := ensureIndexPopulated(ctx, r); err != nil {
 		return nil, err
 	}
 	return r, nil

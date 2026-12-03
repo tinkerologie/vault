@@ -547,3 +547,49 @@ func TestDedupDB_HandleFailureRollbackAndIntegrityErrors(t *testing.T) {
 		t.Error("expected completePendingDedupVacuum error on closed primary writer")
 	}
 }
+
+func TestMoveDedupDB_SymlinkIdentityNoOp(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dedupPath := filepath.Join(realDir, "dedup.db")
+	d, err := OpenWithOptions(filepath.Join(dir, "vault.db"), OpenOptions{DedupPath: dedupPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	destID, err := d.CreateStorageDestination(StorageDestination{Name: "sym", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertDedupPack(DedupPack{ID: "p-sym", StorageID: destID, Path: "_vault/packs/p-sym", SizeBytes: 64, ChunkCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertDedupChunk(DedupChunk{ChunkID: []byte("c-sym"), StorageID: destID, PackID: "p-sym", Offset: 0, Length: 64}); err != nil {
+		t.Fatal(err)
+	}
+
+	linkDir := filepath.Join(dir, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	mig, err := d.MoveDedupDB(t.Context(), filepath.Join(linkDir, "dedup.db"))
+	if err != nil || mig != nil {
+		t.Fatalf("MoveDedupDB via symlinked parent = (%+v, %v), want (nil, nil)", mig, err)
+	}
+	if d.DedupPath() != dedupPath {
+		t.Errorf("d.DedupPath() = %q, want %q", d.DedupPath(), dedupPath)
+	}
+	if _, err := os.Stat(dedupPath); err != nil {
+		t.Fatalf("live dedup.db deleted by symlink MoveDedupDB: %v", err)
+	}
+	has, err := d.HasDedupChunk(destID, []byte("c-sym"))
+	if err != nil || !has {
+		t.Fatalf("HasDedupChunk after symlink no-op = (%v, %v), want (true, nil)", has, err)
+	}
+}

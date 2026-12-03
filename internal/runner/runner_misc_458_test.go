@@ -138,7 +138,7 @@ func TestRewrapDedupKey458ErrorPaths(t *testing.T) {
 	createNamedLocalDest(t, database, "plain-458", t.TempDir())
 
 	other := runnerWithKey(database, otherServerKey())
-	status, err := other.rewrapDedupKey(dest, "")
+	status, err := other.rewrapDedupKey(t.Context(), dest, "")
 	if status != "locked_needs_passphrase" || err == nil {
 		t.Fatalf("rewrap without passphrase = %q, %v; want locked_needs_passphrase", status, err)
 	}
@@ -152,7 +152,7 @@ func TestRewrapDedupKey458ErrorPaths(t *testing.T) {
 
 	bad := dest
 	bad.Type = "no-such-type"
-	if status, err := other.rewrapDedupKey(bad, "pw"); status != "error" || err == nil {
+	if status, err := other.rewrapDedupKey(t.Context(), bad, "pw"); status != "error" || err == nil {
 		t.Fatalf("bad adapter = %q, %v; want error", status, err)
 	}
 
@@ -162,7 +162,7 @@ func TestRewrapDedupKey458ErrorPaths(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(storageDir, "_vault", "repo.json"), []byte("{garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if status, err := other.rewrapDedupKey(dest, "pw"); status != "error" || err == nil {
+	if status, err := other.rewrapDedupKey(t.Context(), dest, "pw"); status != "error" || err == nil {
 		t.Fatalf("corrupt repo = %q, %v; want error", status, err)
 	}
 	if _, err := other.GetDedupStats(dest); err == nil {

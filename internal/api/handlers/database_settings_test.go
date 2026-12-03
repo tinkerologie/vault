@@ -599,3 +599,101 @@ func TestSetDatabaseSettings_PropagatesCanceledContext(t *testing.T) {
 		t.Errorf("USB shadow should not be written on canceled context")
 	}
 }
+
+func TestSetDatabaseSettings_VaultCfgWriteFailurePreservesOldRecoveryCopies(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	oldDir, err := os.MkdirTemp("/tmp", "vault-cfg-fail-old-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(oldDir) })
+	newDir, err := os.MkdirTemp("/tmp", "vault-cfg-fail-new-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(newDir) })
+
+	oldSnap := filepath.Join(oldDir, "vault.db")
+	oldDedup := filepath.Join(oldDir, "dedup.db")
+	workingDB := filepath.Join(dir, "working", "vault.db")
+	if err := os.MkdirAll(filepath.Dir(workingDB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.OpenWithOptions(workingDB, db.OpenOptions{DedupPath: oldDedup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "d1", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertDedupPack(db.DedupPack{ID: "p-preserve", StorageID: destID, Path: "_vault/packs/p-preserve", SizeBytes: 64, ChunkCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSetting("snapshot_path_override", oldSnap); err != nil {
+		t.Fatal(err)
+	}
+
+	sm := db.NewSnapshotManager(d, oldSnap, oldSnap)
+	if err := sm.SaveSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	rotatedBefore, err := os.ReadDir(filepath.Join(oldDir, "rotated"))
+	if err != nil || len(rotatedBefore) == 0 {
+		t.Fatalf("expected rotated snapshot copy before test (len=%d, err=%v)", len(rotatedBefore), err)
+	}
+
+	// Point cfgPath to an existing directory so config.WriteCfgValue always fails
+	// (including when running as root).
+	unwritableCfg := filepath.Join(dir, "cfg-is-a-dir")
+	if err := os.MkdirAll(unwritableCfg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewSettingsHandler(d, make([]byte, 32))
+	h.SetSnapshotManager(sm)
+	h.SetCfgPath(unwritableCfg)
+
+	newSnap := filepath.Join(newDir, "vault.db")
+	body, _ := json.Marshal(map[string]any{"snapshot_path": newSnap})
+	w := httptest.NewRecorder()
+	h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", bytes.NewReader(body)))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
+	}
+
+	// Old snapshot, rotated copies, and old dedup.db must remain intact.
+	if _, err := os.Stat(oldSnap); err != nil {
+		t.Errorf("old snapshot missing after vault.cfg failure: %v", err)
+	}
+	rotatedAfter, err := os.ReadDir(filepath.Join(oldDir, "rotated"))
+	if err != nil || len(rotatedAfter) != len(rotatedBefore) {
+		t.Errorf("rotated copies disturbed: got %d, want %d (err=%v)", len(rotatedAfter), len(rotatedBefore), err)
+	}
+	if _, err := os.Stat(oldDedup); err != nil {
+		t.Errorf("old dedup.db missing after vault.cfg failure: %v", err)
+	}
+	if d.DedupPath() != oldDedup {
+		t.Errorf("d.DedupPath() = %q, want %q", d.DedupPath(), oldDedup)
+	}
+	if has, err := d.HasDedupPacks(t.Context(), destID); err != nil || !has {
+		t.Errorf("old dedup.db data lost after rollback: has=%v err=%v", has, err)
+	}
+	if sm.SnapshotPath() != oldSnap {
+		t.Errorf("sm.SnapshotPath() = %q, want %q", sm.SnapshotPath(), oldSnap)
+	}
+	if got, _ := d.GetSetting("snapshot_path_override", ""); got != oldSnap {
+		t.Errorf("snapshot_path_override = %q, want %q", got, oldSnap)
+	}
+
+	// Staged new snapshot and dedup.db at the failed destination must be cleaned up.
+	if _, err := os.Stat(newSnap); !os.IsNotExist(err) {
+		t.Errorf("failed target snapshot %s left behind", newSnap)
+	}
+	if _, err := os.Stat(filepath.Join(newDir, "dedup.db")); !os.IsNotExist(err) {
+		t.Errorf("failed target dedup.db left behind")
+	}
+}

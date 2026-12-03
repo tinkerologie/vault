@@ -199,7 +199,7 @@ func (r *Runner) stageApprovedFolderChunks(ctx context.Context, plan ApprovedRes
 	defer storage.CloseAdapter(adapter)
 	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
 	defer stopOnCancel()
-	repo, err := OpenDedupRepoWithFallback(r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
+	repo, err := OpenDedupRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
 	if err != nil {
 		return nil, approvedRestoreStorageError(ctx, err)
 	}

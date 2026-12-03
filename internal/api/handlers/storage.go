@@ -61,7 +61,7 @@ func (h *StorageHandler) RewrapDedupKeys(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusServiceUnavailable, "runner not configured")
 		return
 	}
-	results, err := h.runner.RewrapDedupKeys(req.Passphrase)
+	results, err := h.runner.RewrapDedupKeysContext(r.Context(), req.Passphrase)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -952,10 +952,19 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 		_ = os.Remove(dedupPath + "-journal")
 		if _, statErr := os.Stat(dedupPath); statErr == nil {
 			if err := os.Rename(dedupPath, dedupBackupPath); err != nil {
-				log.Printf("RestoreDB: warning moving dedup.db to backup: %v", err)
-			} else {
-				dedupBackupExists = true
+				_ = os.Remove(currentPath)
+				restoreBackup()
+				_ = os.Remove(tmpPath)
+				respondInternalError(w, fmt.Errorf("backup current dedup.db: %w", err))
+				return
 			}
+			dedupBackupExists = true
+		} else if !os.IsNotExist(statErr) {
+			_ = os.Remove(currentPath)
+			restoreBackup()
+			_ = os.Remove(tmpPath)
+			respondInternalError(w, fmt.Errorf("inspect current dedup.db: %w", statErr))
+			return
 		}
 	}
 
@@ -1280,7 +1289,7 @@ func (h *StorageHandler) GetDedupStats(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "destination is not dedup-enabled")
 		return
 	}
-	stats, err := h.runner.GetDedupStats(dest)
+	stats, err := h.runner.GetDedupStatsContext(r.Context(), dest)
 	if err != nil {
 		respondInternalError(w, err)
 		return

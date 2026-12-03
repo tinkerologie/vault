@@ -309,7 +309,7 @@ func TestOpenDedupContext458_Errors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dedupDestID = tc.dest
-			_, cleanup, err := openDedupContext(tc.dbPath, tc.key, true)
+			_, cleanup, err := openDedupContext(t.Context(), tc.dbPath, tc.key, "", true)
 			if cleanup != nil {
 				cleanup()
 			}

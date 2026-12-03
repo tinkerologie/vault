@@ -55,3 +55,53 @@ func TestSetSnapshotPath_FailedApplyDoesNotPersistBootCfgOrOverride(t *testing.T
 		t.Errorf("vault.cfg SNAPSHOT_PATH = %q, want %q (must not persist failed path)", got, prevSnap)
 	}
 }
+
+func TestSetSnapshotPath_RejectsDedupDBPathCollision(t *testing.T) {
+	t.Parallel()
+	h, sm, cfgPath, prevSnap, _ := newHybridTestSettingsHandler(t)
+	if err := sm.SaveSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.SetSetting("snapshot_path_override", prevSnap); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteCfgValue(cfgPath, "SNAPSHOT_PATH", prevSnap); err != nil {
+		t.Fatal(err)
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "vault-snap-dedup-coll-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	for _, badSnap := range []string{
+		filepath.Join(dir, "dedup.db"),
+		filepath.Join(dir, "dedup.db-wal"),
+		filepath.Join(dir, "dedup.db.tmp"),
+		h.db.DedupPath(),
+	} {
+		if badSnap == "" {
+			continue
+		}
+		body := `{"snapshot_path":"` + badSnap + `"}`
+		w := httptest.NewRecorder()
+		h.SetSnapshotPath(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings/database", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("path %q: status = %d, want 400; body=%s", badSnap, w.Code, w.Body.String())
+		}
+		if _, err := os.Stat(badSnap); !os.IsNotExist(err) && badSnap != h.db.DedupPath() {
+			t.Errorf("rejected path %q was created on disk", badSnap)
+		}
+	}
+
+	if got, _ := h.db.GetSetting("snapshot_path_override", ""); got != prevSnap {
+		t.Errorf("snapshot_path_override = %q, want %q", got, prevSnap)
+	}
+	if got := config.ReadCfgValue(cfgPath, "SNAPSHOT_PATH", ""); got != prevSnap {
+		t.Errorf("vault.cfg SNAPSHOT_PATH = %q, want %q", got, prevSnap)
+	}
+	if sm.SnapshotPath() != prevSnap {
+		t.Errorf("SnapshotPath = %q, want %q", sm.SnapshotPath(), prevSnap)
+	}
+}

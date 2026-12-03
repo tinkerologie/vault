@@ -157,6 +157,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 
 		storageH := handlers.NewStorageHandler(s.db, s.runner, s.config.ServerKey)
 		s.storageHandler = storageH
+		settingsH.SetMaintenanceLock(storageH.MaintenanceLock())
 		storageH.SetScheduleReloadHook(func() error {
 			if s.schedReload != nil {
 				return s.schedReload()

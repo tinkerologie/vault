@@ -207,7 +207,7 @@ func checkPrimaryCollision(dedupCleaned, dedupResolved, primaryPath string) erro
 func openDedupHandles(dedupPath string) (*dbHandles, error) {
 	if !isMemoryDB(dedupPath) {
 		dir := filepath.Dir(dedupPath)
-		if err := os.MkdirAll(dir, 0o750); err != nil {
+		if err := mkdirAllValidated(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("create dedup db directory: %w", err)
 		}
 	}
@@ -666,88 +666,118 @@ func (d *DB) completePendingDedupVacuum(ctx context.Context) error {
 	return nil
 }
 
+func sameDedupDBLocation(oldPath, newPath string) bool {
+	if oldPath == newPath {
+		return true
+	}
+	oldResolved, err1 := safepath.ResolveExistingPrefix(oldPath)
+	newResolved, err2 := safepath.ResolveExistingPrefix(newPath)
+	if err1 == nil && err2 == nil && oldResolved == newResolved {
+		return true
+	}
+	if oldInfo, oerr := os.Stat(oldPath); oerr == nil {
+		if newInfo, nerr := os.Stat(newPath); nerr == nil && os.SameFile(oldInfo, newInfo) {
+			return true
+		}
+	}
+	if filepath.Base(oldPath) == filepath.Base(newPath) {
+		if oldDir, oerr := os.Stat(filepath.Dir(oldPath)); oerr == nil {
+			if newDir, nerr := os.Stat(filepath.Dir(newPath)); nerr == nil && os.SameFile(oldDir, newDir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // MoveDedupDB atomically copies the live dedup.db to newPath (including
 // committed WAL frames), verifies the target, swaps the shared handle in place,
 // closes the old handle, and retires old Vault-owned dedup.db files.
 func (d *DB) MoveDedupDB(ctx context.Context, newPath string) (*SnapshotMigration, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if isMemoryDB(newPath) {
-		return nil, errors.New("cannot move dedup.db to an in-memory database")
-	}
-	absNew, err := normalizeAndValidateDedupDBPath(newPath, d.path)
-	if err != nil {
-		return nil, fmt.Errorf("validate target dedup db path: %w", err)
-	}
-
-	oldPath, moved, err := func() (string, bool, error) {
-		d.dedupMu.Lock()
-		defer d.dedupMu.Unlock()
-
-		oldPath := d.dedupPath
-		oldH := d.dedupHandles.Load()
-		if oldH == nil || oldPath == "" || isMemoryDB(oldPath) || oldPath == absNew {
-			return "", false, nil
-		}
-
-		if err := mkdirAllValidated(filepath.Dir(absNew), 0o750); err != nil {
-			return "", false, fmt.Errorf("create target dedup db directory: %w", err)
-		}
-
-		if _, ckErr := oldH.writer.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); ckErr != nil {
-			log.Printf("dedup move: wal_checkpoint(TRUNCATE) failed: %v (continuing)", ckErr)
-		}
-
-		tmp := absNew + ".tmp"
-		_ = removeValidated(tmp)
-		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- absNew is validated above
-		if err != nil {
-			return "", false, fmt.Errorf("reserve target dedup backup file: %w", err)
-		}
-		if err := f.Close(); err != nil {
-			_ = removeValidated(tmp)
-			return "", false, fmt.Errorf("close target dedup backup file: %w", err)
-		}
-		uri, err := sqliteFileURI(tmp, "mode=rw")
-		if err != nil {
-			return "", false, fmt.Errorf("build target dedup backup URI: %w", err)
-		}
-		if err := onlineBackupSQLDB(ctx, oldH.writer, uri, backupPagesPerStep, nil); err != nil {
-			_ = removeValidated(tmp)
-			return "", false, fmt.Errorf("backup dedup.db to %s: %w", absNew, err)
-		}
-
-		// Remove any stale sidecars at target before activating the clean backup.
-		for _, sidecar := range []string{absNew + "-wal", absNew + "-shm", absNew + "-journal"} {
-			_ = removeValidated(sidecar)
-		}
-		if err := os.Rename(tmp, absNew); err != nil {
-			_ = removeValidated(tmp)
-			return "", false, fmt.Errorf("activate target dedup.db: %w", err)
-		}
-
-		newH, err := openDedupHandles(absNew)
-		if err != nil {
-			_ = removeValidated(absNew)
-			return "", false, fmt.Errorf("open target dedup.db: %w", err)
-		}
-		if err := integrityCheckSQLDB(ctx, newH.reader); err != nil {
-			_ = closeHandles(newH)
-			_ = removeValidated(absNew)
-			return "", false, fmt.Errorf("verify target dedup.db: %w", err)
-		}
-
-		d.dedupHandles.Store(newH)
-		d.dedupPath = absNew
-		_ = closeHandles(oldH)
-		return oldPath, true, nil
-	}()
+	oldPath, absNew, moved, err := d.moveDedupDBStage(ctx, newPath)
 	if err != nil || !moved {
 		return nil, err
 	}
+	return retireDedupFiles(oldPath, absNew), nil
+}
 
-	mig := &SnapshotMigration{From: oldPath, To: absNew, Completed: true}
+func (d *DB) moveDedupDBStage(ctx context.Context, newPath string) (string, string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", false, err
+	}
+	if isMemoryDB(newPath) {
+		return "", "", false, errors.New("cannot move dedup.db to an in-memory database")
+	}
+	absNew, err := normalizeAndValidateDedupDBPath(newPath, d.path)
+	if err != nil {
+		return "", "", false, fmt.Errorf("validate target dedup db path: %w", err)
+	}
+
+	d.dedupMu.Lock()
+	defer d.dedupMu.Unlock()
+
+	oldPath := d.dedupPath
+	oldH := d.dedupHandles.Load()
+	if oldH == nil || oldPath == "" || isMemoryDB(oldPath) || sameDedupDBLocation(oldPath, absNew) {
+		return "", "", false, nil
+	}
+
+	if err := mkdirAllValidated(filepath.Dir(absNew), 0o750); err != nil {
+		return "", "", false, fmt.Errorf("create target dedup db directory: %w", err)
+	}
+
+	if _, ckErr := oldH.writer.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); ckErr != nil {
+		log.Printf("dedup move: wal_checkpoint(TRUNCATE) failed: %v (continuing)", ckErr)
+	}
+
+	tmp := absNew + ".tmp"
+	_ = removeValidated(tmp)
+	f, err := openFileValidated(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", "", false, fmt.Errorf("reserve target dedup backup file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = removeValidated(tmp)
+		return "", "", false, fmt.Errorf("close target dedup backup file: %w", err)
+	}
+	uri, err := sqliteFileURI(tmp, "mode=rw")
+	if err != nil {
+		_ = removeValidated(tmp)
+		return "", "", false, fmt.Errorf("build target dedup backup URI: %w", err)
+	}
+	if err := onlineBackupSQLDB(ctx, oldH.writer, uri, backupPagesPerStep, nil); err != nil {
+		_ = removeValidated(tmp)
+		return "", "", false, fmt.Errorf("backup dedup.db to %s: %w", absNew, err)
+	}
+
+	// Remove any stale sidecars at target before activating the clean backup.
+	for _, sidecar := range []string{absNew + "-wal", absNew + "-shm", absNew + "-journal"} {
+		_ = removeValidated(sidecar)
+	}
+	if err := renameValidated(tmp, absNew); err != nil {
+		_ = removeValidated(tmp)
+		return "", "", false, fmt.Errorf("activate target dedup.db: %w", err)
+	}
+
+	newH, err := openDedupHandles(absNew)
+	if err != nil {
+		_ = removeValidated(absNew)
+		return "", "", false, fmt.Errorf("open target dedup.db: %w", err)
+	}
+	if err := integrityCheckSQLDB(ctx, newH.reader); err != nil {
+		_ = closeHandles(newH)
+		_ = removeValidated(absNew)
+		return "", "", false, fmt.Errorf("verify target dedup.db: %w", err)
+	}
+
+	d.dedupHandles.Store(newH)
+	d.dedupPath = absNew
+	_ = closeHandles(oldH)
+	return oldPath, absNew, true, nil
+}
+
+func retireDedupFiles(oldPath, newPath string) *SnapshotMigration {
+	mig := &SnapshotMigration{From: oldPath, To: newPath, Completed: true}
 	failed := 0
 	for _, p := range []string{oldPath, oldPath + "-wal", oldPath + "-shm", oldPath + "-journal", oldPath + ".tmp"} {
 		switch err := removeValidated(p); {
@@ -762,7 +792,7 @@ func (d *DB) MoveDedupDB(ctx context.Context, newPath string) (*SnapshotMigratio
 		mig.Completed = false
 		mig.Warning = fmt.Sprintf("%d dedup file(s) could not be removed from %s", failed, filepath.Dir(oldPath))
 	}
-	return mig, nil
+	return mig
 }
 
 func integrityCheckSQLDB(ctx context.Context, r *sql.DB) error {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/config"
 	"github.com/tinkerologie/vault/internal/db"
@@ -166,6 +167,13 @@ func TestDaemonStartup_DedupDBPlacementAndMigration(t *testing.T) {
 		if gotNoPool := resolveCLIDedupDBPath("/boot/config/plugins/vault/vault.db", ""); gotNoPool != wantWorking {
 			t.Errorf("resolveCLIDedupDBPath(/boot without pool) = %q, want %q", gotNoPool, wantWorking)
 		}
+		customDB := filepath.Join(t.TempDir(), "custom", "vault.db")
+		if gotCustomNoPool := resolveCLIDedupDBPath(customDB, ""); gotCustomNoPool != wantWorking {
+			t.Errorf("resolveCLIDedupDBPath(custom without pool) = %q, want %q", gotCustomNoPool, wantWorking)
+		}
+		if gotMem := resolveCLIDedupDBPath(":memory:", ""); gotMem != ":memory:" {
+			t.Errorf("resolveCLIDedupDBPath(:memory:) = %q, want :memory:", gotMem)
+		}
 	})
 
 	t.Run("vault dedup repair and gc target pool dedup.db when pool is mounted", func(t *testing.T) {
@@ -266,5 +274,77 @@ func TestRemoveSiblingDedupArtifacts(t *testing.T) {
 	removeSiblingDedupArtifacts(root, dir, true)
 	if _, err := os.Stat(walFile); !os.IsNotExist(err) {
 		t.Errorf("orphan -wal should be removed when orphanSidecars=true: %v", err)
+	}
+}
+
+func TestDaemonStartup_USBRestoreRetiresStalePoolDedupDB(t *testing.T) {
+	e := newDaemonEnv458(t)
+	pool := e.mountPool(t, "cache", true)
+
+	// Allow unsigned stale pool snapshot so restoreWithFallback sees both candidates
+	// and chooses the newer USB-direct live DB by mtime.
+	cfgPath := filepath.Join(filepath.Dir(e.dbPath), "vault.cfg")
+	if err := config.WriteCfgValue(cfgPath, "ALLOW_UNSIGNED_SNAPSHOT", "yes"); err != nil {
+		t.Fatal(err)
+	}
+
+	poolSnap := filepath.Join(pool, ".vault", "vault.db")
+	poolDedup := filepath.Join(pool, ".vault", "dedup.db")
+	if err := os.MkdirAll(filepath.Dir(poolSnap), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an older pool snapshot and a stale pool dedup.db (+ sidecar) from before
+	// the USB-direct session.
+	stalePoolDB, err := db.OpenWithOptions(poolSnap, db.OpenOptions{DedupPath: poolDedup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destID, err := stalePoolDB.CreateStorageDestination(db.StorageDestination{
+		Name: "d1", Type: "local", Config: "{}", DedupEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stalePoolDB.UpsertDedupPack(db.DedupPack{
+		ID: "p-stale-pool", StorageID: destID, Path: "_vault/packs/p-stale-pool", SizeBytes: 256, ChunkCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = stalePoolDB.Close()
+	if err := os.WriteFile(poolDedup+"-wal", []byte("stale-wal"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(poolSnap, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a newer compact USB-direct DB at e.dbPath.
+	usbDB, err := db.OpenWithoutDedup(e.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := usbDB.CreateStorageDestination(db.StorageDestination{
+		Name: "usb-d1", Type: "local", Config: "{}", DedupEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = usbDB.Close()
+
+	if err := e.run(t); err != nil {
+		t.Fatalf("daemon RunE: %v", err)
+	}
+
+	// Stale pre-USB pool dedup.db must have been retired before reopening so it is empty
+	// and ready for ensureIndexPopulated to rebuild from storage.
+	rawDedup, err := sql.Open("sqlite", poolDedup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDedup.Close()
+	var cnt int
+	if err := rawDedup.QueryRow("SELECT COUNT(*) FROM dedup_packs WHERE id = 'p-stale-pool'").Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("stale pool dedup pack count = %d (err=%v), want 0 after USB restore", cnt, err)
 	}
 }

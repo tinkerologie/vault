@@ -116,6 +116,7 @@ type SnapshotManager struct {
 	beforeSaveMuLock  func()
 	beforeWriteMuLock func()
 	beforeUSBMuLock   func()
+	afterUSBChunkCopy func()
 }
 
 // SnapshotMigration reports the outcome of moving the database to a new
@@ -382,38 +383,204 @@ func validateSnapshotPath(path string) (string, error) {
 }
 
 // removeValidated deletes p only when it is an absolute, traversal-free path.
-// The substring ".." check is the barrier CodeQL recognises for
-// go/path-injection (validateSnapshotPath's element-wise check deliberately
-// is not). Stricter than the validator — it would reject a filename like
-// "backups..2026" — but every caller passes internally-derived names
-// (validated-path + ".tmp", rotated/<base>.<timestamp>), so nothing
-// legitimate can hit that edge.
+// Both the direct traversal check and validateSnapshotPath run so CodeQL's
+// go/path-injection sanitizer barrier holds on every caller without rejecting
+// legitimate multi-dot filenames (such as Go's sanitized subtest TempDir names).
 func removeValidated(p string) error {
-	if !filepath.IsAbs(p) || strings.Contains(p, "..") {
+	if !filepath.IsAbs(p) || strings.Contains(p, "../") || strings.Contains(p, "..\\") || strings.HasSuffix(p, "/..") || strings.HasSuffix(p, "\\..") {
 		return fmt.Errorf("refusing to remove suspicious path %q", p)
 	}
-	return os.Remove(p)
+	valid, err := validateSnapshotPath(p)
+	if err != nil {
+		return fmt.Errorf("refusing to remove suspicious path %q: %w", p, err)
+	}
+	if !filepath.IsAbs(valid) || strings.Contains(valid, "../") || strings.Contains(valid, "..\\") || strings.HasSuffix(valid, "/..") || strings.HasSuffix(valid, "\\..") {
+		return fmt.Errorf("refusing to remove suspicious path %q", p)
+	}
+	return os.Remove(valid)
 }
 
 // mkdirAllValidated creates dir only when it is an absolute, traversal-free
-// path. Same barrier, and same reason for it, as removeValidated: the snapshot
-// directory is derived from the operator-configured database location, which
-// reaches this package straight from the settings endpoint.
+// path. Same barrier, and same reason for it, as removeValidated.
 func mkdirAllValidated(dir string, perm os.FileMode) error {
-	if !filepath.IsAbs(dir) || strings.Contains(dir, "..") {
+	if !filepath.IsAbs(dir) || strings.Contains(dir, "../") || strings.Contains(dir, "..\\") || strings.HasSuffix(dir, "/..") || strings.HasSuffix(dir, "\\..") {
 		return fmt.Errorf("refusing to create suspicious path %q", dir)
 	}
-	return os.MkdirAll(dir, perm)
+	valid, err := validateSnapshotPath(dir)
+	if err != nil {
+		return fmt.Errorf("refusing to create suspicious path %q: %w", dir, err)
+	}
+	if !filepath.IsAbs(valid) || strings.Contains(valid, "../") || strings.Contains(valid, "..\\") || strings.HasSuffix(valid, "/..") || strings.HasSuffix(valid, "\\..") {
+		return fmt.Errorf("refusing to create suspicious path %q", dir)
+	}
+	return os.MkdirAll(valid, perm)
 }
 
 // statValidated inspects p only when it is an absolute, traversal-free path.
-// Same barrier as removeValidated — see that comment for why the check is
-// written as a substring test rather than reusing validateSnapshotPath.
 func statValidated(p string) (os.FileInfo, error) {
-	if !filepath.IsAbs(p) || strings.Contains(p, "..") {
+	if !filepath.IsAbs(p) || strings.Contains(p, "../") || strings.Contains(p, "..\\") || strings.HasSuffix(p, "/..") || strings.HasSuffix(p, "\\..") {
 		return nil, fmt.Errorf("refusing to inspect suspicious path %q", p)
 	}
-	return os.Stat(p)
+	valid, err := validateSnapshotPath(p)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to inspect suspicious path %q: %w", p, err)
+	}
+	if !filepath.IsAbs(valid) || strings.Contains(valid, "../") || strings.Contains(valid, "..\\") || strings.HasSuffix(valid, "/..") || strings.HasSuffix(valid, "\\..") {
+		return nil, fmt.Errorf("refusing to inspect suspicious path %q", p)
+	}
+	return os.Stat(valid)
+}
+
+// renameValidated renames src to dst after verifying both paths through
+// validateSnapshotPath and the absolute/traversal-free CodeQL barrier.
+func renameValidated(src, dst string) error {
+	if !filepath.IsAbs(src) || strings.Contains(src, "../") || strings.Contains(src, "..\\") || strings.HasSuffix(src, "/..") || strings.HasSuffix(src, "\\..") {
+		return fmt.Errorf("refusing to rename suspicious source path %q", src)
+	}
+	validSrc, err := validateSnapshotPath(src)
+	if err != nil {
+		return fmt.Errorf("refusing to rename suspicious source path %q: %w", src, err)
+	}
+	if !filepath.IsAbs(validSrc) || strings.Contains(validSrc, "../") || strings.Contains(validSrc, "..\\") || strings.HasSuffix(validSrc, "/..") || strings.HasSuffix(validSrc, "\\..") {
+		return fmt.Errorf("refusing to rename suspicious source path %q", src)
+	}
+	if !filepath.IsAbs(dst) || strings.Contains(dst, "../") || strings.Contains(dst, "..\\") || strings.HasSuffix(dst, "/..") || strings.HasSuffix(dst, "\\..") {
+		return fmt.Errorf("refusing to rename suspicious destination path %q", dst)
+	}
+	validDst, err := validateSnapshotPath(dst)
+	if err != nil {
+		return fmt.Errorf("refusing to rename suspicious destination path %q: %w", dst, err)
+	}
+	if !filepath.IsAbs(validDst) || strings.Contains(validDst, "../") || strings.Contains(validDst, "..\\") || strings.HasSuffix(validDst, "/..") || strings.HasSuffix(validDst, "\\..") {
+		return fmt.Errorf("refusing to rename suspicious destination path %q", dst)
+	}
+	return os.Rename(validSrc, validDst)
+}
+
+func openFileValidated(p string, flag int, perm os.FileMode) (*os.File, error) {
+	if !filepath.IsAbs(p) || strings.Contains(p, "../") || strings.Contains(p, "..\\") || strings.HasSuffix(p, "/..") || strings.HasSuffix(p, "\\..") {
+		return nil, fmt.Errorf("refusing to open suspicious path %q", p)
+	}
+	valid, err := validateSnapshotPath(p)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to open suspicious path %q: %w", p, err)
+	}
+	if !filepath.IsAbs(valid) || strings.Contains(valid, "../") || strings.Contains(valid, "..\\") || strings.HasSuffix(valid, "/..") || strings.HasSuffix(valid, "\\..") {
+		return nil, fmt.Errorf("refusing to open suspicious path %q", p)
+	}
+	return os.OpenFile(valid, flag, perm) // #nosec G304 -- validated above
+}
+
+func openValidated(p string) (*os.File, error) {
+	if !filepath.IsAbs(p) || strings.Contains(p, "../") || strings.Contains(p, "..\\") || strings.HasSuffix(p, "/..") || strings.HasSuffix(p, "\\..") {
+		return nil, fmt.Errorf("refusing to open suspicious path %q", p)
+	}
+	valid, err := validateSnapshotPath(p)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to open suspicious path %q: %w", p, err)
+	}
+	if !filepath.IsAbs(valid) || strings.Contains(valid, "../") || strings.Contains(valid, "..\\") || strings.HasSuffix(valid, "/..") || strings.HasSuffix(valid, "\\..") {
+		return nil, fmt.Errorf("refusing to open suspicious path %q", p)
+	}
+	return os.Open(valid) // #nosec G304 -- validated above
+}
+
+func chtimesValidated(p string, atime, mtime time.Time) error {
+	if !filepath.IsAbs(p) || strings.Contains(p, "../") || strings.Contains(p, "..\\") || strings.HasSuffix(p, "/..") || strings.HasSuffix(p, "\\..") {
+		return fmt.Errorf("refusing to update timestamps on suspicious path %q", p)
+	}
+	valid, err := validateSnapshotPath(p)
+	if err != nil {
+		return fmt.Errorf("refusing to update timestamps on suspicious path %q: %w", p, err)
+	}
+	if !filepath.IsAbs(valid) || strings.Contains(valid, "../") || strings.Contains(valid, "..\\") || strings.HasSuffix(valid, "/..") || strings.HasSuffix(valid, "\\..") {
+		return fmt.Errorf("refusing to update timestamps on suspicious path %q", p)
+	}
+	return os.Chtimes(valid, atime, mtime)
+}
+
+// SnapshotCommitError wraps a failure from the commit callback passed to
+// SetSnapshotPathWithCommitContext after the snapshot and dedup cache were
+// staged, allowing callers to distinguish configuration persistence failures
+// from snapshot write errors.
+type SnapshotCommitError struct {
+	Err error
+}
+
+func (e *SnapshotCommitError) Error() string {
+	return fmt.Sprintf("persisting snapshot path configuration: %v", e.Err)
+}
+
+func (e *SnapshotCommitError) Unwrap() error {
+	return e.Err
+}
+
+// CheckSnapshotDedupCollision rejects snapshot paths whose basename is
+// dedup.db (or a dedup.db sidecar/temp artifact) or whose resolved path
+// collides with curDedupPaths or the target dedup.db path for candidatePath.
+func CheckSnapshotDedupCollision(candidatePath string, curDedupPaths ...string) error {
+	return checkSnapshotDedupCollision(candidatePath, "", curDedupPaths...)
+}
+
+func checkSnapshotDedupCollision(candidatePath, workingDedupDir string, curDedupPaths ...string) error {
+	validSnap, err := validateSnapshotPath(candidatePath)
+	if err != nil {
+		return err
+	}
+	resolvedSnap, err := safepath.ResolveExistingPrefix(validSnap)
+	if err != nil {
+		resolvedSnap = validSnap
+	}
+	base := filepath.Base(validSnap)
+	if base == "dedup.db" || strings.HasPrefix(base, "dedup.db-") || strings.HasPrefix(base, "dedup.db.") {
+		return fmt.Errorf("snapshot path %q cannot use reserved dedup.db filename", candidatePath)
+	}
+	targets := append([]string(nil), curDedupPaths...)
+	if !IsBootPath(filepath.Dir(validSnap)) {
+		targets = append(targets, filepath.Join(filepath.Dir(validSnap), "dedup.db"))
+	} else if workingDedupDir != "" {
+		targets = append(targets, filepath.Join(workingDedupDir, "dedup.db"))
+	}
+	for _, t := range targets {
+		if t == "" || isMemoryDB(t) {
+			continue
+		}
+		if err := checkSnapshotVsDedupCollision(validSnap, resolvedSnap, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkSnapshotVsDedupCollision(snapCleaned, snapResolved, dedupPath string) error {
+	dedupCleaned, err := filepath.Abs(filepath.Clean(dedupPath))
+	if err != nil {
+		return fmt.Errorf("resolve dedup db path: %w", err)
+	}
+	dedupResolved, err := safepath.ResolveExistingPrefix(dedupCleaned)
+	if err != nil {
+		dedupResolved = dedupCleaned
+	}
+	for _, pair := range []struct{ s, d string }{
+		{snapCleaned, dedupCleaned},
+		{snapResolved, dedupResolved},
+	} {
+		if pair.s == pair.d {
+			return fmt.Errorf("snapshot path %q collides with dedup database %q", snapCleaned, dedupCleaned)
+		}
+		if filepath.Dir(pair.s) == filepath.Dir(pair.d) {
+			sBase := filepath.Base(pair.s)
+			dBase := filepath.Base(pair.d)
+			if sBase == dBase ||
+				strings.HasPrefix(sBase, dBase+"-") ||
+				strings.HasPrefix(sBase, dBase+".") ||
+				strings.HasPrefix(dBase, sBase+"-") ||
+				strings.HasPrefix(dBase, sBase+".") {
+				return fmt.Errorf("snapshot basename %q collides with dedup database %q", sBase, dBase)
+			}
+		}
+	}
+	return nil
 }
 
 // SetSnapshotPath points the manager at newPath (empty selects the default),
@@ -428,6 +595,14 @@ func (sm *SnapshotManager) SetSnapshotPath(newPath string) (*SnapshotMigration, 
 // default), writes a current snapshot there honoring ctx, and retires the
 // previous location.
 func (sm *SnapshotManager) SetSnapshotPathContext(ctx context.Context, newPath string) (*SnapshotMigration, error) {
+	return sm.SetSnapshotPathWithCommitContext(ctx, newPath, nil)
+}
+
+// SetSnapshotPathWithCommitContext points the manager at newPath (empty selects
+// the default), writes a current snapshot and stages any dedup.db move, invokes
+// commitFn (e.g. persisting SNAPSHOT_PATH to vault.cfg) BEFORE retiring the old
+// snapshot, rotated copies, or old dedup.db, and rolls back on commitFn failure.
+func (sm *SnapshotManager) SetSnapshotPathWithCommitContext(ctx context.Context, newPath string, commitFn func() error) (*SnapshotMigration, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -443,10 +618,6 @@ func (sm *SnapshotManager) SetSnapshotPathContext(ctx context.Context, newPath s
 		return nil, fmt.Errorf("validating snapshot path: %w", err)
 	}
 
-	if err := mkdirAllValidated(filepath.Dir(validPath), 0o750); err != nil {
-		return nil, fmt.Errorf("creating snapshot directory: %w", err)
-	}
-
 	sm.saveMu.Lock()
 	defer sm.saveMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -455,30 +626,44 @@ func (sm *SnapshotManager) SetSnapshotPathContext(ctx context.Context, newPath s
 
 	sm.mu.Lock()
 	oldPath := sm.snapshotPath
+	oldLastSnapshot := sm.lastSnapshot
 	workingDedupDir := sm.workingDedupDir
 	sm.mu.Unlock()
+
+	curDedup := ""
+	if sm.db != nil {
+		curDedup = sm.db.DedupPath()
+	}
+	if err := checkSnapshotDedupCollision(validPath, workingDedupDir, curDedup); err != nil {
+		return nil, fmt.Errorf("validating snapshot path: %w", err)
+	}
+
+	if err := mkdirAllValidated(filepath.Dir(validPath), 0o750); err != nil {
+		return nil, fmt.Errorf("creating snapshot directory: %w", err)
+	}
 
 	// Save a fresh snapshot to the new location before switching active state.
 	if err := sm.saveSnapshotToPathLocked(ctx, validPath); err != nil {
 		return nil, fmt.Errorf("saving initial snapshot at new path: %w", err)
 	}
 
-	var dedupMig *SnapshotMigration
-	if sm.db != nil {
-		curDedup := sm.db.DedupPath()
-		if curDedup != "" && !isMemoryDB(curDedup) {
-			targetDedup := targetDedupPathForSnapshot(validPath, curDedup, workingDedupDir)
-			var dedupErr error
-			dedupMig, dedupErr = sm.db.MoveDedupDB(ctx, targetDedup)
-			if dedupErr != nil {
-				if oldPath != validPath {
-					_ = removeValidated(validPath)
-					if sm.SnapshotAuth() != nil {
-						_ = removeValidated(envelopePath(validPath))
-					}
+	var (
+		oldDedupPath string
+		newDedupPath string
+		dedupMoved   bool
+	)
+	if sm.db != nil && curDedup != "" && !isMemoryDB(curDedup) {
+		targetDedup := targetDedupPathForSnapshot(validPath, curDedup, workingDedupDir)
+		var dedupErr error
+		oldDedupPath, newDedupPath, dedupMoved, dedupErr = sm.db.moveDedupDBStage(ctx, targetDedup)
+		if dedupErr != nil {
+			if oldPath != validPath {
+				_ = removeValidated(validPath)
+				if sm.SnapshotAuth() != nil {
+					_ = removeValidated(envelopePath(validPath))
 				}
-				return nil, fmt.Errorf("moving dedup database to new path: %w", dedupErr)
 			}
+			return nil, fmt.Errorf("moving dedup database to new path: %w", dedupErr)
 		}
 	}
 
@@ -488,11 +673,42 @@ func (sm *SnapshotManager) SetSnapshotPathContext(ctx context.Context, newPath s
 	sm.lastSnapshot = time.Now()
 	sm.mu.Unlock()
 
+	if commitFn != nil {
+		if commitErr := commitFn(); commitErr != nil {
+			sm.mu.Lock()
+			sm.snapshotPath = oldPath
+			sm.lastSnapshot = oldLastSnapshot
+			sm.destGen++
+			sm.mu.Unlock()
+
+			if dedupMoved {
+				if _, rbErr := sm.db.MoveDedupDB(context.Background(), oldDedupPath); rbErr != nil {
+					log.Printf("Warning: rolling back dedup.db move to %s: %v", oldDedupPath, rbErr)
+				}
+			}
+			if oldPath != validPath {
+				_ = removeValidated(validPath)
+				_ = removeValidated(validPath + ".tmp")
+				if sm.SnapshotAuth() != nil {
+					_ = removeValidated(envelopePath(validPath))
+				}
+			}
+			return nil, &SnapshotCommitError{Err: commitErr}
+		}
+	}
+
 	// Rotation is best-effort; failure must not surface to the caller.
 	sm.rotateSnapshot()
 
-	// The new location now holds current data, so the old one can be retired:
-	// changing the database location moves it rather than leaving a copy.
+	// The new location now holds current data and configuration is persisted,
+	// so the old location can be retired: changing the database location moves
+	// it rather than leaving a copy. Retire old dedup.db files BEFORE
+	// retireSnapshotArtifacts so an old ".vault" directory is empty when
+	// retireSnapshotArtifacts cleans it up.
+	var dedupMig *SnapshotMigration
+	if dedupMoved {
+		dedupMig = retireDedupFiles(oldDedupPath, newDedupPath)
+	}
 	mig := sm.retireSnapshotArtifacts(oldPath, validPath)
 	if dedupMig != nil {
 		if mig == nil {
@@ -669,7 +885,7 @@ func (sm *SnapshotManager) saveSnapshotToPathLocked(ctx context.Context, snapsho
 		return fmt.Errorf("validating snapshot path: %w", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(validPath), 0o750); err != nil {
+	if err := mkdirAllValidated(filepath.Dir(validPath), 0o750); err != nil {
 		return fmt.Errorf("create snapshot directory: %w", err)
 	}
 
@@ -825,21 +1041,58 @@ func copyIntoRoot(from *os.Root, src string, to *os.Root, name string) error {
 	return out.Close()
 }
 
+const usbCopyChunkSize = 256 << 10
+
 func copyFile(src, dst string) error {
-	in, err := os.Open(src) // #nosec G304 — vault-controlled path
+	return copyFileContext(context.Background(), src, dst, nil)
+}
+
+func copyFileContext(ctx context.Context, src, dst string, afterChunk func()) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	in, err := openValidated(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec G304 //nolint:gosec // dst is built from validated snapshotPath + UTC timestamp under <dir>/rotated/ — vault-controlled, not user input
+	out, err := openFileValidated(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	if _, err := io.Copy(out, in); err != nil {
+	buf := make([]byte, usbCopyChunkSize)
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = out.Close()
+			return err
+		}
+		n, readErr := in.Read(buf)
+		if n > 0 {
+			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
+				_ = out.Close()
+				return writeErr
+			}
+			if afterChunk != nil {
+				afterChunk()
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			_ = out.Close()
+			return readErr
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		_ = out.Close()
 		return err
 	}
-	return out.Sync()
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func (sm *SnapshotManager) pruneRotated(dir string) {
@@ -925,15 +1178,15 @@ func (sm *SnapshotManager) backupWorkingDBToPathContext(ctx context.Context, des
 	_ = removeValidated(tmp)
 
 	if err := sm.db.onlineBackup(ctx, tmp, backupPagesPerStep); err != nil {
-		_ = os.Remove(tmp)
+		_ = removeValidated(tmp)
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		_ = os.Remove(tmp)
+		_ = removeValidated(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(tmp)
+	if err := renameValidated(tmp, dest); err != nil {
+		_ = removeValidated(tmp)
 		return fmt.Errorf("activating snapshot: %w", err)
 	}
 	return nil
@@ -1346,7 +1599,7 @@ func (sm *SnapshotManager) saveUSBBackupWithOutcome(ctx context.Context, force, 
 		return USBShadowThrottled, "", nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(validPath), 0o750); err != nil {
+	if err := mkdirAllValidated(filepath.Dir(validPath), 0o750); err != nil {
 		log.Printf("Warning: failed to create USB backup directory: %v", err)
 		return USBShadowFailed, err.Error(), fmt.Errorf("create USB backup directory: %w", err)
 	}
@@ -1356,7 +1609,7 @@ func (sm *SnapshotManager) saveUSBBackupWithOutcome(ctx context.Context, force, 
 		// primary save would give the shadow divergent content with a newer
 		// mtime — the exact hazard the artifact copy exists to prevent. On
 		// failure or preflight skip keep the previous shadow; the next flush retries.
-		if err := sm.copySnapshotArtifact(snapshotPath, validPath); err != nil {
+		if err := sm.copySnapshotArtifactContext(ctx, snapshotPath, validPath); err != nil {
 			var skipErr *usbPreflightSkipError
 			if errors.As(err, &skipErr) {
 				log.Printf("Warning: skipping USB shadow backup to %s: %s — keeping previous USB shadow", validPath, skipErr.reason)
@@ -1478,21 +1731,27 @@ func (sm *SnapshotManager) backupWorkingDBToUSBWithPreflight(ctx context.Context
 
 	tmp := validDest + ".tmp"
 	_ = removeValidated(tmp)
-	if err := copyFile(stageFile, tmp); err != nil {
-		_ = os.Remove(tmp)
+	if err := copyFileContext(ctx, stageFile, tmp, sm.afterUSBChunkCopy); err != nil {
+		_ = removeValidated(tmp)
 		return fmt.Errorf("copy staged USB backup: %w", err)
 	}
-	if err := os.Rename(tmp, validDest); err != nil {
-		_ = os.Remove(tmp)
+	if err := ctx.Err(); err != nil {
+		_ = removeValidated(tmp)
+		return err
+	}
+	if err := renameValidated(tmp, validDest); err != nil {
+		_ = removeValidated(tmp)
 		return fmt.Errorf("activating snapshot: %w", err)
 	}
 	return nil
 }
 
-// copySnapshotArtifact byte-copies the just-written primary snapshot file to
-// dest (temp + rename, preserving the snapshot's mtime) so the USB shadow is
-// exactly the snapshot the same flush produced. See saveUSBBackupWithOutcome.
-func (sm *SnapshotManager) copySnapshotArtifact(snapshotPath, dest string) error {
+// copySnapshotArtifactContext copies the primary snapshot file to dest in
+// bounded chunks, checking ctx between chunks and before activating the file.
+func (sm *SnapshotManager) copySnapshotArtifactContext(ctx context.Context, snapshotPath, dest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	validSnap, err := validateSnapshotPath(snapshotPath)
 	if err != nil {
 		return fmt.Errorf("validating snapshot source: %w", err)
@@ -1507,14 +1766,17 @@ func (sm *SnapshotManager) copySnapshotArtifact(snapshotPath, dest string) error
 
 	sm.writeMu.Lock()
 	defer sm.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Stat under writeMu so the recorded mtime matches the bytes copied —
 	// a concurrent flush cannot swap the snapshot between stat and copy.
-	fi, err := os.Stat(validSnap)
+	fi, err := statValidated(validSnap)
 	if err != nil {
 		return fmt.Errorf("stat snapshot source: %w", err)
 	}
-	if _, err := os.Stat(filepath.Dir(dest)); err != nil {
+	if _, err := statValidated(filepath.Dir(dest)); err != nil {
 		return fmt.Errorf("stat USB backup directory: %w", err)
 	}
 	if err := sm.preflightUSBShadow(validSnap, dest); err != nil {
@@ -1523,15 +1785,23 @@ func (sm *SnapshotManager) copySnapshotArtifact(snapshotPath, dest string) error
 
 	tmp := dest + ".tmp"
 	_ = removeValidated(tmp)
-	if err := copyFile(validSnap, tmp); err != nil {
-		_ = os.Remove(tmp)
+	if err := copyFileContext(ctx, validSnap, tmp, sm.afterUSBChunkCopy); err != nil {
+		_ = removeValidated(tmp)
 		return fmt.Errorf("copy snapshot artifact: %w", err)
 	}
-	if err := os.Chtimes(tmp, fi.ModTime(), fi.ModTime()); err != nil {
+	if err := ctx.Err(); err != nil {
+		_ = removeValidated(tmp)
+		return err
+	}
+	if err := chtimesValidated(tmp, fi.ModTime(), fi.ModTime()); err != nil {
 		log.Printf("Warning: preserving snapshot mtime on USB copy: %v", err)
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(tmp)
+	if err := ctx.Err(); err != nil {
+		_ = removeValidated(tmp)
+		return err
+	}
+	if err := renameValidated(tmp, dest); err != nil {
+		_ = removeValidated(tmp)
 		return fmt.Errorf("activating USB copy: %w", err)
 	}
 	return nil

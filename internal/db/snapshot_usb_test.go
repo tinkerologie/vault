@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"math"
 	"os"
@@ -399,5 +400,79 @@ func TestSnapshotManager_USBAccessorsAndRetirementEdges(t *testing.T) {
 	// Invalid path to retireUSBShadowArtifacts returns validation error.
 	if err := retireUSBShadowArtifacts("/bad/../vault.db.backup"); err == nil {
 		t.Fatal("expected error for traversal path in retireUSBShadowArtifacts")
+	}
+}
+
+func TestCopySnapshotArtifactContext_Cancellation(t *testing.T) {
+	dir := t.TempDir()
+	d := setupTestDB(t)
+	snapPath := filepath.Join(dir, "pool", "vault.db")
+	usbPath := filepath.Join(dir, "boot", "vault.db.backup")
+
+	if err := os.MkdirAll(filepath.Dir(snapPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(usbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a snapshot larger than 2 chunks (>512 KiB) so chunked copy runs multiple iterations.
+	snapPayload := bytes.Repeat([]byte("S"), 600<<10)
+	if err := os.WriteFile(snapPath, snapPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	priorContent := []byte("prior-usb-shadow")
+	if err := os.WriteFile(usbPath, priorContent, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	priorTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(usbPath, priorTime, priorTime); err != nil {
+		t.Fatal(err)
+	}
+
+	sm := NewSnapshotManager(d, snapPath, snapPath)
+	sm.ConfigureUSBBackup(usbPath, true)
+	sm.SetUSBStatFSFunc(func(string) (fsstat.FilesystemInfo, error) {
+		return fsstat.FilesystemInfo{FreeBytes: 1 << 30}, nil
+	})
+
+	// 1. Pre-cancelled context aborts immediately without touching destination or .tmp.
+	preCtx, preCancel := context.WithCancel(t.Context())
+	preCancel()
+	if err := sm.copySnapshotArtifactContext(preCtx, snapPath, usbPath); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled copySnapshotArtifactContext err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(usbPath + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("pre-cancelled copy left temp file behind: %v", err)
+	}
+
+	// 2. Mid-copy cancellation after the first 256 KiB chunk cleans up .tmp and keeps prior USB shadow.
+	midCtx, midCancel := context.WithCancel(t.Context())
+	chunks := 0
+	sm.afterUSBChunkCopy = func() {
+		chunks++
+		if chunks == 1 {
+			midCancel()
+		}
+	}
+	defer func() { sm.afterUSBChunkCopy = nil }()
+
+	outcome, _, err := sm.saveUSBBackupWithOutcome(midCtx, true, true)
+	if outcome != USBShadowFailed || !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-copy cancel = (outcome=%v, err=%v), want (USBShadowFailed, context.Canceled)", outcome, err)
+	}
+	if chunks != 1 {
+		t.Errorf("copied %d chunk(s), want 1 before cancel", chunks)
+	}
+	if _, err := os.Stat(usbPath + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("cancelled copy left temp file behind: %v", err)
+	}
+	got, err := os.ReadFile(usbPath)
+	if err != nil || !bytes.Equal(got, priorContent) {
+		t.Errorf("existing USB shadow altered on cancel: got=%q err=%v", got, err)
+	}
+	fi, err := os.Stat(usbPath)
+	if err != nil || !fi.ModTime().Equal(priorTime) {
+		t.Errorf("existing USB shadow mtime altered on cancel: got=%v want=%v (err=%v)", fi.ModTime(), priorTime, err)
 	}
 }

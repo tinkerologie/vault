@@ -318,6 +318,16 @@ var daemonCmd = &cobra.Command{
 				return fmt.Errorf("resolving dedup database path: %w", err)
 			}
 
+			// If startup restored from a USB source, a pre-existing pool dedup.db
+			// predates the USB-direct session and is stale. Retire it before
+			// opening so ensureIndexPopulated rebuilds cleanly from storage.
+			if restorationInfo != nil {
+				switch restorationInfo.Source {
+				case "usb_direct", "usb_backup", "usb", "usb-live", "usb-backup":
+					retireStaleDedupDB(dedupPath)
+				}
+			}
+
 			_ = database.Close()
 			database, err = db.OpenWithOptions(actualDBPath, db.OpenOptions{DedupPath: dedupPath})
 			if err != nil {
@@ -939,6 +949,30 @@ func persistentDBCopies(dbPath, workingPath, usbBackupPath string) []string {
 		paths = append(paths, usbBackupPath)
 	}
 	return paths
+}
+
+// retireStaleDedupDB removes a pre-existing dedup.db and its SQLite sidecars
+// when hybrid startup restores from USB, forcing a fresh rebuild from storage.
+func retireStaleDedupDB(dedupPath string) {
+	if dedupPath == "" || dedupPath == ":memory:" {
+		return
+	}
+	dir := filepath.Dir(dedupPath)
+	base := filepath.Base(dedupPath)
+	targets := []string{
+		base,
+		base + "-wal",
+		base + "-shm",
+		base + "-journal",
+	}
+	removed, err := safepath.RemoveAllowlistedFiles(dir, targets)
+	if err != nil {
+		log.Printf("Warning: removing stale dedup index %s after USB restoration: %v", dedupPath, err)
+		return
+	}
+	if removed > 0 {
+		log.Printf("Removed stale dedup index (%d file(s)) at %s after USB restoration so index rebuilds from storage", removed, dir)
+	}
 }
 
 // retireUSBLiveDB renames the live USB DB aside (vault.db → vault.db.migrated)

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -291,4 +292,62 @@ func TestNonWALAndReaderFailureFallback(t *testing.T) {
 			t.Fatalf("zero Close() = %v", err)
 		}
 	})
+}
+
+func TestDiskFileURIReaderPool(t *testing.T) {
+	t.Parallel()
+	dbFile := filepath.Join(t.TempDir(), "disk_uri.db")
+	uri := "file:" + filepath.ToSlash(dbFile) + "?cache=shared"
+
+	d, err := Open(uri)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", uri, err)
+	}
+	defer d.Close()
+
+	if d.reader() == d.writer() {
+		t.Fatalf("expected disk file: URI WAL DB to open a distinct read-only reader pool")
+	}
+
+	var qo int
+	if err := d.QueryRow("PRAGMA query_only").Scan(&qo); err != nil || qo != 1 {
+		t.Fatalf("reader PRAGMA query_only = %d (err=%v), want 1", qo, err)
+	}
+	if _, err := d.reader().Exec(`INSERT INTO settings (key, value) VALUES ('ro_uri', 'x')`); err == nil {
+		t.Fatal("reader pool permitted write on disk file: URI")
+	}
+	if err := d.SetSetting("uri_k", "uri_v"); err != nil {
+		t.Fatalf("SetSetting on disk file: URI: %v", err)
+	}
+	if got, err := d.GetSetting("uri_k", ""); err != nil || got != "uri_v" {
+		t.Fatalf("GetSetting = %q (%v), want uri_v", got, err)
+	}
+
+	// Also verify a percent-encoded disk file: URI with special characters (#, ?, space).
+	encodedURI, err := sqliteFileURI(filepath.Join(t.TempDir(), "disk uri #1?.db"), "cache=shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dEnc, err := Open(encodedURI)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", encodedURI, err)
+	}
+	defer dEnc.Close()
+	if dEnc.reader() == dEnc.writer() {
+		t.Fatalf("expected encoded disk file: URI WAL DB to open a distinct read-only reader pool")
+	}
+
+	// Verify readerDSN overrides mode=rw, preserves non-mode params, and rejects memory DBs.
+	gotDSN, err := readerDSN("file:/tmp/example.db?cache=shared&mode=rw")
+	if err != nil {
+		t.Fatalf("readerDSN: %v", err)
+	}
+	if !strings.Contains(gotDSN, "cache=shared") || !strings.Contains(gotDSN, "mode=ro") || strings.Contains(gotDSN, "mode=rw") {
+		t.Errorf("readerDSN = %q, want cache=shared and mode=ro without mode=rw", gotDSN)
+	}
+	for _, mem := range []string{":memory:", "file:memdb?mode=memory&cache=shared", "file:memdb?MODE=MEMORY"} {
+		if _, err := readerDSN(mem); err == nil {
+			t.Errorf("readerDSN(%q) = nil, want rejection for memory DB", mem)
+		}
+	}
 }

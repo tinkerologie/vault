@@ -440,3 +440,113 @@ func (f *autoRebuildListErrAdapter) List(prefix string) ([]storage.FileInfo, err
 	}
 	return f.FakeAdapter.List(prefix)
 }
+
+func TestOpenRepoContext_CancellationAndConcurrentPackRace(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, err := db.OpenWithOptions(filepath.Join(dir, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "ctx-race", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := bytes.Repeat([]byte{0x44}, SecretSize)
+	adapter := NewFakeAdapter()
+	r, err := InitRepo(d, adapter, destID, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, err := r.Put(bytes.Repeat([]byte("chunk-1-"), 1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.EnsurePassphraseEscrow("test-pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-cancelled context aborts OpenRepoContext and OpenRepoFromEscrowContext cleanly.
+	if err := d.DropDedupState(destID); err != nil {
+		t.Fatal(err)
+	}
+	preCtx, preCancel := context.WithCancel(t.Context())
+	preCancel()
+	if _, err := OpenRepoContext(preCtx, d, adapter, destID, sk); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-cancelled OpenRepoContext err = %v, want context.Canceled", err)
+	}
+	if _, err := OpenRepoFromEscrowContext(preCtx, d, adapter, destID, "test-pass"); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-cancelled OpenRepoFromEscrowContext err = %v, want context.Canceled", err)
+	}
+
+	// 2. Mid-replay cancellation during blob read aborts and leaves dedup.db empty.
+	midCtx, midCancel := context.WithCancel(t.Context())
+	midAdapter := &countingIndexAdapter{
+		inner: adapter,
+		failRead: func(path string) error {
+			if path != repoConfigPath {
+				midCancel()
+			}
+			return nil
+		},
+	}
+	if _, err := OpenRepoContext(midCtx, d, midAdapter, destID, sk); !errors.Is(err, context.Canceled) {
+		t.Errorf("mid-replay cancel OpenRepoContext err = %v, want context.Canceled", err)
+	}
+	if has, err := d.HasDedupPacks(t.Context(), destID); err != nil || has {
+		t.Errorf("mid-replay cancel left packs in dedup.db: has=%v err=%v", has, err)
+	}
+
+	// 3. Explicit RebuildFromStorageContext honors cancellation too.
+	idx := NewIndex(d, adapter, destID)
+	if err := idx.RebuildFromStorageContext(preCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-cancelled RebuildFromStorageContext err = %v, want context.Canceled", err)
+	}
+
+	// 4. Concurrent first-pack registration while ensureIndexPopulated reads blobs
+	// must NOT be wiped by the auto-rebuild transaction.
+	concurrentChunk := []byte("concurrent-first-pack-chunk")
+	concurrentID := ChunkID(DeriveChunkHashKey(r.master), concurrentChunk)
+	var injected atomic.Bool
+	raceAdapter := &countingIndexAdapter{
+		inner: adapter,
+		failRead: func(path string) error {
+			if path != repoConfigPath && injected.CompareAndSwap(false, true) {
+				if err := d.UpsertDedupPack(db.DedupPack{
+					ID: "p-concurrent", StorageID: destID, Path: "_vault/packs/p-concurrent",
+					SizeBytes: 128, ChunkCount: 1,
+				}); err != nil {
+					return err
+				}
+				return d.UpsertDedupChunk(db.DedupChunk{
+					ChunkID: concurrentID[:], StorageID: destID, PackID: "p-concurrent",
+					Offset: 0, Length: int64(len(concurrentChunk)),
+				})
+			}
+			return nil
+		},
+	}
+	rebuilt, err := OpenRepoContext(t.Context(), d, raceAdapter, destID, sk)
+	if err != nil {
+		t.Fatalf("OpenRepoContext during concurrent pack registration: %v", err)
+	}
+	if !rebuilt.Has(concurrentID) {
+		t.Fatal("auto-rebuild wiped concurrently registered first pack")
+	}
+
+	// Explicit RebuildFromStorage still performs full replacement from storage.
+	if err := idx.RebuildFromStorageContext(t.Context()); err != nil {
+		t.Fatalf("RebuildFromStorageContext: %v", err)
+	}
+	if rebuilt.Has(concurrentID) || !rebuilt.Has(id1) {
+		t.Errorf("explicit RebuildFromStorageContext did not replace index with on-storage blobs (concurrent=%v id1=%v)",
+			rebuilt.Has(concurrentID), rebuilt.Has(id1))
+	}
+}

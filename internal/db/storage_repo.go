@@ -705,7 +705,38 @@ func (d *DB) RebuildDedupDestinationIndex(
 	storageID int64,
 	fn func(replacePack func(DedupPack) error, replaceChunk func(DedupChunk) error) error,
 ) error {
+	return d.rebuildDedupDestinationIndex(ctx, storageID, false, fn)
+}
+
+// RebuildDedupDestinationIndexIfEmpty behaves like RebuildDedupDestinationIndex
+// except that it re-checks inside the writer transaction whether any pack row
+// already exists for storageID. If a concurrent writer registered a pack while
+// storage index blobs were being read, the replay is skipped rather than
+// wiping the newly registered pack.
+func (d *DB) RebuildDedupDestinationIndexIfEmpty(
+	ctx context.Context,
+	storageID int64,
+	fn func(replacePack func(DedupPack) error, replaceChunk func(DedupChunk) error) error,
+) error {
+	return d.rebuildDedupDestinationIndex(ctx, storageID, true, fn)
+}
+
+func (d *DB) rebuildDedupDestinationIndex(
+	ctx context.Context,
+	storageID int64,
+	onlyIfEmpty bool,
+	fn func(replacePack func(DedupPack) error, replaceChunk func(DedupChunk) error) error,
+) error {
 	return d.WithDedupTx(ctx, func(tx *sql.Tx) error {
+		if onlyIfEmpty {
+			var exists int
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM dedup_packs WHERE storage_id = ?)`, storageID).Scan(&exists); err != nil {
+				return fmt.Errorf("check existing dedup packs: %w", err)
+			}
+			if exists != 0 {
+				return nil
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM dedup_chunks WHERE storage_id=?`, storageID); err != nil {
 			return fmt.Errorf("clear dedup chunks: %w", err)
 		}

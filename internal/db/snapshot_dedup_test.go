@@ -303,3 +303,55 @@ func TestMoveDedupDB_EdgeCasesAndWorkingDedupDir(t *testing.T) {
 		t.Errorf("expected failed target .auth envelope to be removed, stat err = %v", err)
 	}
 }
+
+func TestSetSnapshotPath_RejectsDedupCollisionBeforeWrite(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	oldDir := filepath.Join(dir, "old")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldSnap := filepath.Join(oldDir, "vault.db")
+	customDedup := filepath.Join(dir, "custom-cache", "custom.db")
+
+	d, err := OpenWithOptions(filepath.Join(dir, "working.db"), OpenOptions{DedupPath: customDedup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	sm := NewSnapshotManager(d, oldSnap, oldSnap)
+	if err := sm.SaveSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+
+	newDir := filepath.Join(dir, "new-unused")
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"dedup.db basename", filepath.Join(newDir, "dedup.db")},
+		{"dedup.db-wal sidecar", filepath.Join(newDir, "dedup.db-wal")},
+		{"dedup.db.tmp artifact", filepath.Join(newDir, "dedup.db.tmp")},
+		{"boot dedup.db", "/boot/config/plugins/vault/dedup.db"},
+		{"collides with active custom dedup", customDedup},
+		{"collides with active custom dedup sidecar", customDedup + "-wal"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := sm.SetSnapshotPathContext(t.Context(), tc.path); err == nil {
+				t.Fatalf("expected collision rejection for %q", tc.path)
+			}
+			if sm.SnapshotPath() != oldSnap {
+				t.Errorf("SnapshotPath changed to %q on rejected collision", sm.SnapshotPath())
+			}
+			if d.DedupPath() != customDedup {
+				t.Errorf("DedupPath changed to %q on rejected collision", d.DedupPath())
+			}
+		})
+	}
+	if _, err := os.Stat(newDir); !os.IsNotExist(err) {
+		t.Errorf("rejected collision path created directory %s", newDir)
+	}
+}

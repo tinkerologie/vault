@@ -154,27 +154,27 @@ func TestCopySnapshotArtifactErrors_458(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := sm.copySnapshotArtifact("/a/../b", filepath.Join(dir, "d")); err == nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), "/a/../b", filepath.Join(dir, "d")); err == nil {
 		t.Error("bad source should fail")
 	}
-	if err := sm.copySnapshotArtifact(src, "/a/../b"); err == nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), src, "/a/../b"); err == nil {
 		t.Error("bad dest should fail")
 	}
-	if err := sm.copySnapshotArtifact(filepath.Join(dir, "missing.db"), filepath.Join(dir, "d")); err == nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), filepath.Join(dir, "missing.db"), filepath.Join(dir, "d")); err == nil {
 		t.Error("missing source should fail")
 	}
-	if err := sm.copySnapshotArtifact(src, filepath.Join(dir, "nodir", "d")); err == nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), src, filepath.Join(dir, "nodir", "d")); err == nil {
 		t.Error("missing dest dir should fail")
 	}
 	occupied := filepath.Join(dir, "occupied")
 	nonEmptyDir(t, occupied)
-	if err := sm.copySnapshotArtifact(src, occupied); err == nil || !strings.Contains(err.Error(), "activating USB copy") {
+	if err := sm.copySnapshotArtifactContext(t.Context(), src, occupied); err == nil || !strings.Contains(err.Error(), "activating USB copy") {
 		t.Errorf("rename failure = %v", err)
 	}
 
 	// Happy path copies bytes.
 	dst := filepath.Join(dir, "usb.db")
-	if err := sm.copySnapshotArtifact(src, dst); err != nil {
+	if err := sm.copySnapshotArtifactContext(t.Context(), src, dst); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(dst)

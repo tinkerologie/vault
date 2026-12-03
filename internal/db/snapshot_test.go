@@ -849,6 +849,23 @@ func TestPathBarriersRejectSuspiciousPaths(t *testing.T) {
 			if _, err := statValidated(tc.path); err == nil {
 				t.Errorf("statValidated(%q) = nil, want refusal", tc.path)
 			}
+			if err := renameValidated(tc.path, filepath.Join(t.TempDir(), "dst.db")); err == nil {
+				t.Errorf("renameValidated(bad src=%q) = nil, want refusal", tc.path)
+			}
+			if err := renameValidated(filepath.Join(t.TempDir(), "src.db"), tc.path); err == nil {
+				t.Errorf("renameValidated(bad dst=%q) = nil, want refusal", tc.path)
+			}
+			if f, err := openFileValidated(tc.path, os.O_RDONLY, 0o600); err == nil {
+				_ = f.Close()
+				t.Errorf("openFileValidated(%q) = nil, want refusal", tc.path)
+			}
+			if f, err := openValidated(tc.path); err == nil {
+				_ = f.Close()
+				t.Errorf("openValidated(%q) = nil, want refusal", tc.path)
+			}
+			if err := chtimesValidated(tc.path, time.Now(), time.Now()); err == nil {
+				t.Errorf("chtimesValidated(%q) = nil, want refusal", tc.path)
+			}
 		})
 	}
 

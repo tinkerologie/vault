@@ -8,6 +8,7 @@
 package recovery
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -113,6 +114,10 @@ func (s *Session) IsDedup() bool {
 // repository is opened first: unsealing its master key is cheap and proves
 // --key is right before scanning a possibly large index.
 func (s *Session) dedupRepo() (*dedup.Repo, error) {
+	return s.dedupRepoContext(context.Background())
+}
+
+func (s *Session) dedupRepoContext(ctx context.Context) (*dedup.Repo, error) {
 	if s.repo != nil {
 		return s.repo, nil
 	}
@@ -123,7 +128,7 @@ func (s *Session) dedupRepo() (*dedup.Repo, error) {
 	// backup passphrase opens the repository through its escrow (#451).
 	// OpenRepo / OpenRepoFromEscrow automatically rebuilds the empty scratch
 	// dedup.db from _vault/index/ on storage.
-	repo, err := runner.OpenDedupRepoWithFallback(s.db, s.adapter, s.destID, s.serverKey, s.passphrase)
+	repo, err := runner.OpenDedupRepoWithFallbackContext(ctx, s.db, s.adapter, s.destID, s.serverKey, s.passphrase)
 	if err != nil {
 		return nil, fmt.Errorf("open dedup repository: pass --key with the vault.key from the server that made these backups, or the backup passphrase that was set when they ran: %w", err)
 	}

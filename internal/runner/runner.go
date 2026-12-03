@@ -2518,15 +2518,18 @@ func newHandler(itemType string) (engine.Handler, error) {
 	}
 }
 
-// openDedupRepo opens or initialises the dedup repo for dest. On first
+// openDedupRepoContext opens or initialises the dedup repo for dest. On first
 // backup to a dedup-enabled destination, _vault/repo.json doesn't exist
 // yet — Init creates it. Subsequent calls Open the existing one and
 // unseal the master key with r.serverKey.
 //
 // Caller is responsible for storage.CloseAdapter(adapter) when done.
-func (r *Runner) openDedupRepo(adapter storage.Adapter, dest db.StorageDestination) (*dedup.Repo, error) {
+func (r *Runner) openDedupRepoContext(ctx context.Context, adapter storage.Adapter, dest db.StorageDestination) (*dedup.Repo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, err := adapter.Stat("_vault/repo.json"); err == nil {
-		return r.openExistingDedupRepo(adapter, dest)
+		return r.openExistingDedupRepoContext(ctx, adapter, dest)
 	}
 	return dedup.InitRepo(r.db, adapter, dest.ID, r.serverKey)
 }
@@ -2538,7 +2541,13 @@ func (r *Runner) openDedupRepo(adapter storage.Adapter, dest db.StorageDestinati
 // failure keeps dedup.ErrServerKeyMismatch in its chain, plus the escrow
 // error when a passphrase was tried.
 func OpenDedupRepoWithFallback(d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
-	repo, err := dedup.OpenRepo(d, adapter, destID, serverKey)
+	return OpenDedupRepoWithFallbackContext(context.Background(), d, adapter, destID, serverKey, passphrases...)
+}
+
+// OpenDedupRepoWithFallbackContext is the context-aware form of
+// OpenDedupRepoWithFallback, propagating ctx to automatic index rebuilds.
+func OpenDedupRepoWithFallbackContext(ctx context.Context, d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
+	repo, err := dedup.OpenRepoContext(ctx, d, adapter, destID, serverKey)
 	if err == nil || !errors.Is(err, dedup.ErrServerKeyMismatch) {
 		return repo, err
 	}
@@ -2549,7 +2558,7 @@ func OpenDedupRepoWithFallback(d *db.DB, adapter storage.Adapter, destID int64, 
 			continue
 		}
 		seen[p] = true
-		escrowed, perr := dedup.OpenRepoFromEscrow(d, adapter, destID, p)
+		escrowed, perr := dedup.OpenRepoFromEscrowContext(ctx, d, adapter, destID, p)
 		if perr == nil {
 			return escrowed, nil
 		}
@@ -2564,9 +2573,13 @@ func OpenDedupRepoWithFallback(d *db.DB, adapter storage.Adapter, destID int64, 
 // openExistingDedupRepo is OpenDedupRepoWithFallback with this runner's
 // server key, trying the supplied passphrases and then the configured one.
 func (r *Runner) openExistingDedupRepo(adapter storage.Adapter, dest db.StorageDestination, passphrases ...string) (*dedup.Repo, error) {
+	return r.openExistingDedupRepoContext(context.Background(), adapter, dest, passphrases...)
+}
+
+func (r *Runner) openExistingDedupRepoContext(ctx context.Context, adapter storage.Adapter, dest db.StorageDestination, passphrases ...string) (*dedup.Repo, error) {
 	// A fresh slice: appending to passphrases could write into a caller's
 	// backing array.
-	return OpenDedupRepoWithFallback(r.db, adapter, dest.ID, r.serverKey, slices.Concat(passphrases, []string{r.resolvePassphrase()})...)
+	return OpenDedupRepoWithFallbackContext(ctx, r.db, adapter, dest.ID, r.serverKey, slices.Concat(passphrases, []string{r.resolvePassphrase()})...)
 }
 
 // DedupKeyResult reports what RewrapDedupKeys did for one destination.
@@ -2590,6 +2603,11 @@ type DedupKeyResult struct {
 // the only path that rewrites repo.json, and it runs only when the user asks
 // for a recovery with their backup passphrase.
 func (r *Runner) RewrapDedupKeys(passphrase string) ([]DedupKeyResult, error) {
+	return r.RewrapDedupKeysContext(context.Background(), passphrase)
+}
+
+// RewrapDedupKeysContext is the context-aware form of RewrapDedupKeys.
+func (r *Runner) RewrapDedupKeysContext(ctx context.Context, passphrase string) ([]DedupKeyResult, error) {
 	dests, err := r.db.ListStorageDestinations()
 	if err != nil {
 		return nil, fmt.Errorf("list storage destinations: %w", err)
@@ -2599,8 +2617,11 @@ func (r *Runner) RewrapDedupKeys(passphrase string) ([]DedupKeyResult, error) {
 		if !dest.DedupEnabled {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		res := DedupKeyResult{StorageID: dest.ID, Name: dest.Name}
-		res.Status, err = r.rewrapDedupKey(dest, passphrase)
+		res.Status, err = r.rewrapDedupKey(ctx, dest, passphrase)
 		if err != nil {
 			res.Error = err.Error()
 		}
@@ -2609,7 +2630,7 @@ func (r *Runner) RewrapDedupKeys(passphrase string) ([]DedupKeyResult, error) {
 	return results, nil
 }
 
-func (r *Runner) rewrapDedupKey(dest db.StorageDestination, passphrase string) (string, error) {
+func (r *Runner) rewrapDedupKey(ctx context.Context, dest db.StorageDestination, passphrase string) (string, error) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		return "error", fmt.Errorf("connect: %w", err)
@@ -2621,7 +2642,7 @@ func (r *Runner) rewrapDedupKey(dest db.StorageDestination, passphrase string) (
 		}
 		return "error", err
 	}
-	_, err = dedup.OpenRepo(r.db, adapter, dest.ID, r.serverKey)
+	_, err = dedup.OpenRepoContext(ctx, r.db, adapter, dest.ID, r.serverKey)
 	switch {
 	case err == nil:
 		return "ok", nil
@@ -2717,8 +2738,16 @@ func (r *Runner) recordEscrowConfirmed(dest db.StorageDestination) {
 // this immediately after Add Storage and a 500 there renders as a broken
 // card.
 func (r *Runner) GetDedupStats(dest db.StorageDestination) (dedup.Stats, error) {
+	return r.GetDedupStatsContext(context.Background(), dest)
+}
+
+// GetDedupStatsContext is the context-aware form of GetDedupStats.
+func (r *Runner) GetDedupStatsContext(ctx context.Context, dest db.StorageDestination) (dedup.Stats, error) {
 	if !dest.DedupEnabled {
 		return dedup.Stats{}, fmt.Errorf("destination %q is not dedup-enabled", dest.Name)
+	}
+	if err := ctx.Err(); err != nil {
+		return dedup.Stats{}, err
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
@@ -2731,7 +2760,7 @@ func (r *Runner) GetDedupStats(dest db.StorageDestination) (dedup.Stats, error) 
 		// The handler adds the "enabled": true key.
 		return dedup.Stats{}, nil
 	}
-	repo, err := r.openExistingDedupRepo(adapter, dest)
+	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest)
 	if err != nil {
 		return dedup.Stats{}, fmt.Errorf("open dedup repo: %w", err)
 	}
@@ -2762,14 +2791,22 @@ func (r *Runner) GetDedupManifest(dest db.StorageDestination, manifestID dedup.I
 // master key) every time. That is cheap on local storage but costs a round
 // trip per manifest on SFTP, SMB, and S3.
 func (r *Runner) OpenDedupManifests(dest db.StorageDestination) (func(dedup.ID) (dedup.Manifest, error), func(), error) {
+	return r.OpenDedupManifestsContext(context.Background(), dest)
+}
+
+// OpenDedupManifestsContext is the context-aware form of OpenDedupManifests.
+func (r *Runner) OpenDedupManifestsContext(ctx context.Context, dest db.StorageDestination) (func(dedup.ID) (dedup.Manifest, error), func(), error) {
 	if !dest.DedupEnabled {
 		return nil, nil, fmt.Errorf("destination %q is not dedup-enabled", dest.Name)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		return nil, nil, fmt.Errorf("adapter: %w", err)
 	}
-	repo, err := r.openExistingDedupRepo(adapter, dest)
+	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest)
 	if err != nil {
 		storage.CloseAdapter(adapter)
 		return nil, nil, fmt.Errorf("open dedup repo: %w", err)
@@ -3234,7 +3271,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 		r.lastProgressMu.Unlock()
 	}}
 
-	repo, err := r.openDedupRepo(heartbeat, dest)
+	repo, err := r.openDedupRepoContext(ctx, heartbeat, dest)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open dedup repo: %w", err)
 	}
@@ -5790,7 +5827,7 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	defer storage.CloseAdapter(adapter)
 
 	openRepo := r.beginPhase(reporter.RunID, itemName, "open repository")
-	repo, err := r.openDedupRepo(adapter, dest)
+	repo, err := r.openDedupRepoContext(ctx, adapter, dest)
 	if err != nil {
 		if errors.Is(err, dedup.ErrServerKeyMismatch) {
 			err = fmt.Errorf("open dedup repo: %s: %w", dedup.KeyMismatchHint, err)
@@ -6660,7 +6697,7 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 
 	payloadToWrite := data
 	if dest.DedupEnabled {
-		repo, err := r.openDedupRepo(adapter, dest)
+		repo, err := r.openDedupRepoContext(ctx, adapter, dest)
 		if err != nil {
 			log.Printf("runner: failed to open dedup repo to encrypt manifest: %v", err)
 			return

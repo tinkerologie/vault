@@ -21,7 +21,9 @@ import (
 func settingsHandler458(t *testing.T, key []byte) (*SettingsHandler, *db.DB) {
 	t.Helper()
 	d := newTestDB(t)
-	return NewSettingsHandler(d, key), d
+	h := NewSettingsHandler(d, key)
+	h.SetCfgPath(filepath.Join(t.TempDir(), "vault.cfg"))
+	return h, d
 }
 
 // failSettingKey458 makes writes of one settings key fail.
