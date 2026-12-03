@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"math"
@@ -35,23 +36,40 @@ func withRetry(inner Adapter, p RetryPolicy, diag *DiagStats) Adapter {
 	if p.MaxAttempts <= 1 {
 		p.MaxAttempts = 1
 	}
-	return &retryAdapter{inner: inner, policy: p, sleep: time.Sleep, diag: diag}
+	return &retryAdapter{inner: inner, policy: p, diag: diag}
 }
 
 // do executes fn, retrying on transient errors up to policy.MaxAttempts
 // times. name is the operation ("Read") and object its path ("" for none).
 func (r *retryAdapter) do(name, object string, fn func() error) error {
+	return r.doContext(context.Background(), name, object, fn)
+}
+
+func (r *retryAdapter) doContext(ctx context.Context, name, object string, fn func() error) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	label := name
 	if object != "" {
 		label += " " + object
 	}
 	var err error
 	for attempt := 1; attempt <= r.policy.MaxAttempts; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		err = fn()
 		if err == nil {
 			return nil
 		}
-		if !classify(err) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return err
+			}
+			return ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || !classify(err) {
 			return err
 		}
 		retrying := attempt < r.policy.MaxAttempts
@@ -65,9 +83,32 @@ func (r *retryAdapter) do(name, object string, fn func() error) error {
 		d := r.backoff(attempt)
 		log.Printf("storage: %s failed (attempt %d/%d), retrying in %v: %v",
 			label, attempt, r.policy.MaxAttempts, d.Truncate(time.Millisecond), err)
-		r.sleep(d)
+		if sleepErr := r.sleepBackoff(ctx, d); sleepErr != nil {
+			return sleepErr
+		}
 	}
 	return err
+}
+
+func (r *retryAdapter) sleepBackoff(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.sleep != nil {
+		r.sleep(d)
+		return ctx.Err()
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // jitteredBackoff computes the jittered exponential delay for the given
@@ -109,8 +150,16 @@ func (r *retryAdapter) WriteFrom(p string, open func() (io.ReadCloser, error)) e
 }
 
 func (r *retryAdapter) Read(p string) (io.ReadCloser, error) {
+	return r.ReadContext(context.Background(), p)
+}
+
+func (r *retryAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
 	var rc io.ReadCloser
-	err := r.do("Read", p, func() error { var e error; rc, e = r.inner.Read(p); return e })
+	err := r.doContext(ctx, "Read", p, func() error {
+		var e error
+		rc, e = ReadContext(ctx, r.inner, p)
+		return e
+	})
 	return rc, err
 }
 
@@ -129,8 +178,16 @@ func (r *retryAdapter) Delete(p string) error {
 }
 
 func (r *retryAdapter) List(prefix string) ([]FileInfo, error) {
+	return r.ListContext(context.Background(), prefix)
+}
+
+func (r *retryAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
 	var out []FileInfo
-	err := r.do("List", prefix, func() error { var e error; out, e = r.inner.List(prefix); return e })
+	err := r.doContext(ctx, "List", prefix, func() error {
+		var e error
+		out, e = ListContext(ctx, r.inner, prefix)
+		return e
+	})
 	return out, err
 }
 
@@ -164,3 +221,5 @@ func (r *retryAdapter) Close() error {
 func (r *retryAdapter) RemoveEmptyDir(dir string) error {
 	return forwardRemoveEmptyDir(r.inner, dir)
 }
+
+var _ ContextReader = (*retryAdapter)(nil)

@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Propagate `context.Context` through `storage.ContextReader`, `ReadContext`, and `ListContext` across all storage adapters, middleware wrappers, deduplication index rebuilds, and manifest scans (#744).
 - Protection status is the same on the Dashboard and Disaster Recovery: protected, out of date, pending first backup or unprotected. Out-of-date items are no longer shown as protected. The health score counts only up-to-date items and is labelled Job health, and MCP `get_health_summary` returns the same summary as the REST API (#708, #694).
 - Restores that clear the destination list the restore locations and require typing RESTORE; restores without clearing stay one click (#700).
 - Deleting a job or destination together with its backup files requires typing DELETE (#689).

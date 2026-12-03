@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -45,6 +46,28 @@ func TestReadOnlyAdapterRefusesMutations(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "new.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("WriteFrom created a file: %v", err)
+	}
+
+	// ReadContext / ListContext forward context and metadataReadOnlyAdapter blocks ReadContext.
+	rc, err = storage.ReadContext(t.Context(), a, "keep.txt")
+	if err != nil {
+		t.Fatalf("ReadContext: %v", err)
+	}
+	_ = rc.Close()
+	if entries, err := storage.ListContext(t.Context(), a, ""); err != nil || len(entries) != 1 {
+		t.Fatalf("ListContext = (%+v, %v)", entries, err)
+	}
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := storage.ReadContext(cctx, a, "keep.txt"); !errors.Is(err, context.Canceled) {
+		t.Errorf("ReadContext(cancelled) = %v, want context.Canceled", err)
+	}
+	if _, err := storage.ListContext(cctx, a, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("ListContext(cancelled) = %v, want context.Canceled", err)
+	}
+	meta := metadataReadOnlyAdapter{readOnlyAdapter: a}
+	if _, err := storage.ReadContext(t.Context(), meta, "keep.txt"); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("metadataReadOnlyAdapter ReadContext = %v, want ErrReadOnly", err)
 	}
 }
 

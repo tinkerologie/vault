@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -172,7 +173,7 @@ func TestNFSMount_BadHostReturnsError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.mount(); err == nil {
+	if err := a.mountContext(context.Background()); err == nil {
 		a.unmount()
 		t.Skip("unexpected mount success; environment has live NFS at 127.0.0.1")
 	}

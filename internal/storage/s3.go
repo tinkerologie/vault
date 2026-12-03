@@ -532,6 +532,14 @@ func (a *S3Adapter) WriteFrom(p string, open func() (io.ReadCloser, error)) erro
 }
 
 func (a *S3Adapter) Read(p string) (io.ReadCloser, error) {
+	return a.ReadContext(context.Background(), p)
+}
+
+func (a *S3Adapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key, err := a.keyFor(p, false)
 	if err != nil {
 		return nil, err
@@ -540,17 +548,28 @@ func (a *S3Adapter) Read(p string) (io.ReadCloser, error) {
 	// the returned body — cancelling it before the caller finishes reading
 	// would abort the download. It carries NO deadline (a large object can
 	// legitimately stream for longer than any fixed timer; issue #164);
-	// see ctxStream for the release mechanisms.
-	ctx, cancel := a.ctxStream()
-	out, err := a.client.GetObject(ctx, &s3.GetObjectInput{
+	// see ctxStream for the release mechanisms, plus caller ctx cancellation.
+	streamCtx, cancel := a.ctxStream()
+	stop := context.AfterFunc(ctx, cancel)
+	out, err := a.client.GetObject(streamCtx, &s3.GetObjectInput{
 		Bucket: aws.String(a.config.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
+		stop()
 		cancel()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("s3: get %s: %w", key, ctxErr)
+		}
 		return nil, fmt.Errorf("s3: get %s: %w", key, err)
 	}
-	return &cancelOnCloseReader{ReadCloser: out.Body, cancel: cancel}, nil
+	return &cancelOnCloseReader{
+		ReadCloser: out.Body,
+		cancel: func() {
+			stop()
+			cancel()
+		},
+	}, nil
 }
 
 // cancelOnCloseReader pairs an S3 response body with the context cancel func
@@ -619,6 +638,14 @@ func (a *S3Adapter) Delete(p string) error {
 }
 
 func (a *S3Adapter) List(prefix string) ([]FileInfo, error) {
+	return a.ListContext(context.Background(), prefix)
+}
+
+func (a *S3Adapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key, err := a.keyFor(prefix, true)
 	if err != nil {
 		return nil, err
@@ -628,7 +655,7 @@ func (a *S3Adapter) List(prefix string) ([]FileInfo, error) {
 		key += "/"
 	}
 
-	ctx, cancel := ctxOp()
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	var (
 		out    []FileInfo
@@ -642,13 +669,19 @@ func (a *S3Adapter) List(prefix string) ([]FileInfo, error) {
 		}()
 	)
 	for {
-		page, err := a.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		page, err := a.client.ListObjectsV2(opCtx, &s3.ListObjectsV2Input{
 			Bucket:            aws.String(a.config.Bucket),
 			Prefix:            aws.String(key),
 			ContinuationToken: token,
 			Delimiter:         aws.String("/"),
 		})
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("s3: list %s: %w", key, ctxErr)
+			}
 			return nil, fmt.Errorf("s3: list %s: %w", key, err)
 		}
 
@@ -809,4 +842,7 @@ func (a *S3Adapter) GetCapacity(ctx context.Context) (Capacity, error) {
 	}, nil
 }
 
-var _ Adapter = (*S3Adapter)(nil)
+var (
+	_ Adapter       = (*S3Adapter)(nil)
+	_ ContextReader = (*S3Adapter)(nil)
+)

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -83,7 +84,7 @@ func TestDialSFTP_SetupTimesOut(t *testing.T) {
 	} {
 		done := make(chan error, 1)
 		go func() {
-			_, err := dialSFTP(addr, &ssh.ClientConfig{HostKeyCallback: ssh.InsecureIgnoreHostKey()}, 300*time.Millisecond) // #nosec G106 -- test server
+			_, err := dialSFTPContext(context.Background(), addr, &ssh.ClientConfig{HostKeyCallback: ssh.InsecureIgnoreHostKey()}, 300*time.Millisecond) // #nosec G106 -- test server
 			done <- err
 		}()
 		select {
@@ -115,7 +116,7 @@ func TestNFSClose_DoesNotWaitForStalledMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	mounted := make(chan error, 1)
-	go func() { mounted <- n.mount() }()
+	go func() { mounted <- n.mountContext(context.Background()) }()
 	<-entered
 	closed := make(chan error, 1)
 	go func() { closed <- n.Close() }()
@@ -146,7 +147,7 @@ func TestNFSClose_DoesNotWaitForStalledMount(t *testing.T) {
 	// Only that mount was affected: the adapter can mount again.
 	mountExport = func(...string) ([]byte, error) { return nil, nil }
 	unmountExport = func(string) error { return nil }
-	if err := n.mount(); err != nil {
+	if err := n.mountContext(context.Background()); err != nil {
 		t.Fatalf("mount after close: %v", err)
 	}
 	if err := n.Close(); err != nil {

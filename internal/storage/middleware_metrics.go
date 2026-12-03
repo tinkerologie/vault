@@ -67,8 +67,13 @@ func (m *metricsAdapter) WriteFrom(p string, open func() (io.ReadCloser, error))
 }
 
 func (m *metricsAdapter) Read(p string) (io.ReadCloser, error) {
+	return m.ReadContext(context.Background(), p)
+}
+
+func (m *metricsAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
 	start := time.Now()
-	rc, err := m.inner.Read(p)
+	rc, err := ReadContext(ctx, m.inner, p)
 	m.record("read", start, err)
 	return rc, err
 }
@@ -88,8 +93,13 @@ func (m *metricsAdapter) Delete(p string) error {
 }
 
 func (m *metricsAdapter) List(p string) ([]FileInfo, error) {
+	return m.ListContext(context.Background(), p)
+}
+
+func (m *metricsAdapter) ListContext(ctx context.Context, p string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
 	start := time.Now()
-	out, err := m.inner.List(p)
+	out, err := ListContext(ctx, m.inner, p)
 	m.record("list", start, err)
 	return out, err
 }
@@ -124,3 +134,5 @@ func (m *metricsAdapter) Close() error {
 func (m *metricsAdapter) RemoveEmptyDir(dir string) error {
 	return forwardRemoveEmptyDir(m.inner, dir)
 }
+
+var _ ContextReader = (*metricsAdapter)(nil)

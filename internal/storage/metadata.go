@@ -47,24 +47,72 @@ func (a *metadataAdapter) Close() error {
 	return nil
 }
 
+// mergeContext returns a context cancelled when either parent or extra is
+// cancelled, along with a cleanup func (nil when no derived context was created).
+func mergeContext(parent, extra context.Context) (context.Context, func()) {
+	parent = normalizeContext(parent)
+	if extra == nil || extra.Done() == nil || parent == extra || parent.Err() != nil {
+		return parent, nil
+	}
+	if extra.Err() != nil || parent.Done() == nil {
+		return extra, nil
+	}
+	merged, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(extra, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (a *metadataAdapter) Read(p string) (io.ReadCloser, error) {
+	return a.ReadContext(a.ctx, p)
+}
+
+func (a *metadataAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	merged, cleanup := mergeContext(ctx, a.ctx)
+	if err := merged.Err(); err != nil {
+		return nil, err
+	}
+	rc, err := ReadContext(merged, a.Adapter, p)
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, err
+	}
+	if cleanup == nil {
+		return rc, nil
+	}
+	return &cancelOnCloseReader{ReadCloser: rc, cancel: cleanup}, nil
+}
+
 func (a *metadataAdapter) List(prefix string) ([]FileInfo, error) {
-	if err := a.ctx.Err(); err != nil {
+	return a.ListContext(a.ctx, prefix)
+}
+
+func (a *metadataAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
+	merged, cleanup := mergeContext(ctx, a.ctx)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if err := merged.Err(); err != nil {
 		return nil, err
 	}
 	switch provider := a.Adapter.(type) {
 	case *LocalAdapter:
-		return provider.listBounded(a.ctx, prefix, a.limit)
+		return provider.listBounded(merged, prefix, a.limit)
 	case *NFSAdapter:
-		if err := provider.ready(); err != nil {
+		if err := provider.readyContext(merged); err != nil {
 			return nil, err
 		}
-		return provider.local.listBounded(a.ctx, prefix, a.limit)
+		return provider.local.listBounded(merged, prefix, a.limit)
 	case *S3Adapter:
-		return provider.listBounded(a.ctx, prefix, a.limit)
+		return provider.listBounded(merged, prefix, a.limit)
 	case *SFTPAdapter:
-		return provider.listBounded(a.ctx, prefix, a.limit)
+		return provider.listBounded(merged, prefix, a.limit)
 	case *SMBAdapter:
-		return provider.listBounded(a.ctx, prefix, a.limit)
+		return provider.listBounded(merged, prefix, a.limit)
 	default:
 		// WebDAV listings read split-file sidecars; callers fall back to
 		// recorded names and single-object Stat.
@@ -147,31 +195,14 @@ func boundedEntries(ctx context.Context, prefix string, limit int, entries []os.
 	return out, nil
 }
 
-func (s *SFTPAdapter) listBounded(ctx context.Context, prefix string, limit int) (_ []FileInfo, retErr error) {
-	conn, err := s.pool.get()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { s.pool.put(conn, retErr) }()
-	client := conn.(*sftpConnection).sftp
-	fullPath, err := s.fullPath(prefix, false)
-	if err != nil {
-		return nil, err
-	}
-	if err := verifyRemoteNoSymlinkEscape(client, s.config.BasePath, fullPath); err != nil {
-		return nil, err
-	}
+func (s *SFTPAdapter) listBounded(ctx context.Context, prefix string, limit int) ([]FileInfo, error) {
 	// pkg/sftp v1.13.12 has no count-bounded directory read: ReadDirContext
 	// is the only public READDIR path and reads the whole directory. It
-	// checks ctx between READDIR packets and, when cancelled, returns the
-	// entries read so far, so the bound here is time (the probe deadline)
-	// plus the limit applied after the read.
-	entries, err := client.ReadDirContext(ctx, fullPath)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
-	}
+	// checks ctx between READDIR packets, so the bound here is time (the
+	// probe deadline) plus the limit applied after the read.
+	entries, err := s.readDir(ctx, prefix, false)
 	if err != nil {
-		return nil, wrapSFTPListError(err, fullPath)
+		return nil, err
 	}
 	return boundedEntries(ctx, prefix, limit, entries, remoteJoin)
 }
@@ -312,3 +343,5 @@ func (w *WebDAVAdapter) statBounded(p string, splitSizes bool) (FileInfo, error)
 	}
 	return FileInfo{Path: p, Size: info.Size(), IsDir: info.IsDir()}, nil
 }
+
+var _ ContextReader = (*metadataAdapter)(nil)

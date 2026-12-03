@@ -195,6 +195,14 @@ func (l *LocalAdapter) WriteFrom(path string, open func() (io.ReadCloser, error)
 }
 
 func (l *LocalAdapter) Read(path string) (io.ReadCloser, error) {
+	return l.ReadContext(context.Background(), path)
+}
+
+func (l *LocalAdapter) ReadContext(ctx context.Context, path string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fullPath, err := l.fullPath(path, false)
 	if err != nil {
 		return nil, err
@@ -237,6 +245,14 @@ func (l *LocalAdapter) Delete(path string) error {
 }
 
 func (l *LocalAdapter) List(prefix string) ([]FileInfo, error) {
+	return l.ListContext(context.Background(), prefix)
+}
+
+func (l *LocalAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dir, err := l.fullPath(prefix, true)
 	if err != nil {
 		return nil, err
@@ -247,6 +263,9 @@ func (l *LocalAdapter) List(prefix string) ([]FileInfo, error) {
 	}
 	var files []FileInfo
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue
@@ -350,7 +369,10 @@ func (l *LocalAdapter) RemoveEmptyDir(dir string) error {
 	return os.Remove(full)
 }
 
-var _ Adapter = (*LocalAdapter)(nil)
+var (
+	_ Adapter       = (*LocalAdapter)(nil)
+	_ ContextReader = (*LocalAdapter)(nil)
+)
 
 // writeFailTracker records whether an io.Copy failure came from the
 // destination rather than the source, so a disk-full error is only blamed on

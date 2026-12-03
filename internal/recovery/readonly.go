@@ -21,7 +21,11 @@ type readOnlyAdapter struct {
 	inner storage.Adapter
 }
 
-var _ storage.Adapter = readOnlyAdapter{}
+var (
+	_ storage.Adapter       = readOnlyAdapter{}
+	_ storage.ContextReader = readOnlyAdapter{}
+	_ storage.ContextReader = metadataReadOnlyAdapter{}
+)
 
 func (a readOnlyAdapter) Write(string, io.Reader) error { return ErrReadOnly }
 
@@ -33,12 +37,20 @@ func (a readOnlyAdapter) Delete(string) error { return ErrReadOnly }
 
 func (a readOnlyAdapter) Read(p string) (io.ReadCloser, error) { return a.inner.Read(p) }
 
+func (a readOnlyAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	return storage.ReadContext(ctx, a.inner, p)
+}
+
 func (a readOnlyAdapter) ReadRange(p string, offset, length int64) (io.ReadCloser, error) {
 	return a.inner.ReadRange(p, offset, length)
 }
 
 func (a readOnlyAdapter) List(prefix string) ([]storage.FileInfo, error) {
 	return a.inner.List(prefix)
+}
+
+func (a readOnlyAdapter) ListContext(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+	return storage.ListContext(ctx, a.inner, prefix)
 }
 
 func (a readOnlyAdapter) Stat(p string) (storage.FileInfo, error) { return a.inner.Stat(p) }
@@ -62,6 +74,10 @@ type metadataReadOnlyAdapter struct {
 func (metadataReadOnlyAdapter) TestConnection() error { return ErrReadOnly }
 
 func (metadataReadOnlyAdapter) Read(string) (io.ReadCloser, error) {
+	return nil, ErrReadOnly
+}
+
+func (metadataReadOnlyAdapter) ReadContext(context.Context, string) (io.ReadCloser, error) {
 	return nil, ErrReadOnly
 }
 

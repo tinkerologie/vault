@@ -74,14 +74,22 @@ func (t *throttledAdapter) WriteFrom(p string, open func() (io.ReadCloser, error
 }
 
 func (t *throttledAdapter) Read(p string) (io.ReadCloser, error) {
-	rc, err := t.inner.Read(p)
+	return t.ReadContext(context.Background(), p)
+}
+
+func (t *throttledAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rc, err := ReadContext(ctx, t.inner, p)
 	if err != nil {
 		return nil, err
 	}
 	if t.writeOnly {
 		return rc, nil
 	}
-	return &throttledReadCloser{rc: rc, limiter: t.limiter, dynamic: t.dynamic}, nil
+	return &throttledReadCloser{rc: rc, limiter: t.limiter, dynamic: t.dynamic, ctx: ctx}, nil
 }
 
 func (t *throttledAdapter) ReadRange(p string, offset, length int64) (io.ReadCloser, error) {
@@ -97,7 +105,15 @@ func (t *throttledAdapter) ReadRange(p string, offset, length int64) (io.ReadClo
 
 func (t *throttledAdapter) Delete(p string) error { return t.inner.Delete(p) }
 func (t *throttledAdapter) List(prefix string) ([]FileInfo, error) {
-	return t.inner.List(prefix)
+	return t.ListContext(context.Background(), prefix)
+}
+
+func (t *throttledAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return ListContext(ctx, t.inner, prefix)
 }
 func (t *throttledAdapter) Stat(p string) (FileInfo, error) { return t.inner.Stat(p) }
 func (t *throttledAdapter) TestConnection() error           { return t.inner.TestConnection() }
@@ -114,27 +130,33 @@ type throttledReader struct {
 }
 
 // throttleChunk applies static and/or adaptive limiting to one read's bytes.
-func throttleChunk(n int, limiter *rate.Limiter, dynamic, countUpload bool) {
+func throttleChunk(ctx context.Context, n int, limiter *rate.Limiter, dynamic, countUpload bool) error {
 	if countUpload {
 		autoUploaded.Add(int64(n))
 	}
-	waitPaced(limiter, n)
-	if dynamic {
-		waitPaced(currentAutoLimiter(), n)
+	if err := waitPaced(ctx, limiter, n); err != nil {
+		return err
 	}
+	if dynamic {
+		if err := waitPaced(ctx, currentAutoLimiter(), n); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // waitPaced blocks until the limiter has released n tokens. Reads larger
 // than the burst (e.g. S3's multi-MiB part buffers) are paced in
 // burst-sized chunks — a single WaitN(n > burst) errors immediately in
 // x/time/rate, which would silently let the whole read through unthrottled.
-func waitPaced(lim *rate.Limiter, n int) {
+func waitPaced(ctx context.Context, lim *rate.Limiter, n int) error {
 	if lim == nil || n <= 0 {
-		return
+		return nil
 	}
+	ctx = normalizeContext(ctx)
 	burst := lim.Burst()
 	if burst < 1 {
-		return
+		return nil
 	}
 	for n > 0 {
 		c := min(n, burst)
@@ -142,15 +164,21 @@ func waitPaced(lim *rate.Limiter, n int) {
 		// equals one second of bytes so the very first read after a
 		// quiet period drains the bucket without blocking; sustained
 		// throughput is then capped at the configured rate.
-		_ = lim.WaitN(context.Background(), c)
+		if err := lim.WaitN(ctx, c); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return err
+		}
 		n -= c
 	}
+	return nil
 }
 
 func (tr *throttledReader) Read(p []byte) (int, error) {
 	n, err := tr.r.Read(p)
 	if n > 0 {
-		throttleChunk(n, tr.limiter, tr.dynamic, tr.countUpload)
+		_ = throttleChunk(context.Background(), n, tr.limiter, tr.dynamic, tr.countUpload)
 	}
 	return n, err
 }
@@ -160,12 +188,20 @@ type throttledReadCloser struct {
 	limiter     *rate.Limiter
 	dynamic     bool
 	countUpload bool
+	ctx         context.Context
 }
 
 func (trc *throttledReadCloser) Read(p []byte) (int, error) {
+	if trc.ctx != nil {
+		if err := trc.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := trc.rc.Read(p)
 	if n > 0 {
-		throttleChunk(n, trc.limiter, trc.dynamic, trc.countUpload)
+		if waitErr := throttleChunk(trc.ctx, n, trc.limiter, trc.dynamic, trc.countUpload); waitErr != nil {
+			return n, waitErr
+		}
 	}
 	return n, err
 }
@@ -195,3 +231,5 @@ func (t *throttledAdapter) Close() error {
 func (t *throttledAdapter) RemoveEmptyDir(dir string) error {
 	return forwardRemoveEmptyDir(t.inner, dir)
 }
+
+var _ ContextReader = (*throttledAdapter)(nil)
