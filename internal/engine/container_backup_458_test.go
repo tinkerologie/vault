@@ -55,7 +55,7 @@ func TestContainerBackupDatabaseDump458(t *testing.T) {
 				containertypes.MountPoint{Type: mounttypes.TypeBind, Source: vol, Destination: "/var/lib/postgresql/data"}))
 			installExec(f, tt.script)
 			dest := t.TempDir()
-			item := BackupItem{Name: "db", Settings: map[string]any{"id": "dbid", "database_dump": true, "no_stop": true}}
+			item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
 			res, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, dest, noopProgress)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -107,7 +107,7 @@ func TestContainerBackupVolumeBranches458(t *testing.T) {
 		return client.ContainerInspectResult{Container: c}, nil
 	}
 	dest := t.TempDir()
-	item := BackupItem{Name: "svc", Settings: map[string]any{"id": "stale", "exclude_paths": []any{"/cache"}}}
+	item := BackupItem{Name: "svc", Settings: map[string]any{"appdata_only": false, "id": "stale", "exclude_paths": []any{"/cache"}}}
 	if _, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, dest, noopProgress); err != nil {
 		t.Fatalf("Backup: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestContainerBackupErrors458(t *testing.T) {
 			setup: func(t *testing.T) (*fakeDocker458, string, BackupItem) {
 				blocker := filepath.Join(t.TempDir(), "file")
 				writeFile458(t, blocker, "")
-				return &fakeDocker458{}, filepath.Join(blocker, "dest"), BackupItem{Name: "x", Settings: map[string]any{"id": "x"}}
+				return &fakeDocker458{}, filepath.Join(blocker, "dest"), BackupItem{Name: "x", Settings: map[string]any{"appdata_only": false, "id": "x"}}
 			},
 			wantErr: "creating dest dir",
 		},
@@ -158,7 +158,7 @@ func TestContainerBackupErrors458(t *testing.T) {
 					ID: "x", Name: "/x", Config: &containertypes.Config{Image: "x"}, State: &containertypes.State{},
 					Mounts: []containertypes.MountPoint{{Type: mounttypes.TypeBind, Source: filepath.Join(t.TempDir(), "gone"), Destination: "/data"}},
 				})
-				return f, t.TempDir(), BackupItem{Name: "x", Settings: map[string]any{"id": "x"}}
+				return f, t.TempDir(), BackupItem{Name: "x", Settings: map[string]any{"appdata_only": false, "id": "x"}}
 			},
 			wantErr: "stat volume",
 		},
@@ -171,7 +171,7 @@ func TestContainerBackupErrors458(t *testing.T) {
 				f.imageSave = func(context.Context, []string) (client.ImageSaveResult, error) {
 					return io.NopCloser(io.MultiReader(strings.NewReader("partial"), errReader458{})), nil
 				}
-				return f, t.TempDir(), BackupItem{Name: "x", Settings: map[string]any{"id": "x"}, Compression: CompressionGzip}
+				return f, t.TempDir(), BackupItem{Name: "x", Settings: map[string]any{"appdata_only": false, "id": "x"}, Compression: CompressionGzip}
 			},
 			wantErr: "writing image",
 		},
@@ -217,7 +217,7 @@ func TestContainerBackupTemplateCapture458(t *testing.T) {
 			f := backupFake458(containertypes.InspectResponse{
 				ID: "tid", Name: "/tpl", Config: &containertypes.Config{Image: "tpl"}, State: &containertypes.State{},
 			})
-			settings := map[string]any{"id": "tid"}
+			settings := map[string]any{"appdata_only": false, "id": "tid"}
 			if tt.changedSince != "" {
 				settings["changed_since"] = tt.changedSince
 			}

@@ -23,6 +23,7 @@ func classicUnchangedItem(volSrc string, changedSince time.Time, prevPaths []str
 	return BackupItem{
 		Name: "test", Type: "container",
 		Settings: map[string]any{
+			"appdata_only":              false,
 			"id":                        "abc123",
 			"changed_since":             changedSince.UTC().Format(time.RFC3339),
 			"prev_volume_listing_paths": map[string][]string{volSrc: prevPaths},
@@ -99,7 +100,7 @@ func TestContainerBackupFlagsUnchanged(t *testing.T) {
 		mock := newClassicMock(t, false, volSrc, createdAt)
 		item := BackupItem{
 			Name: "test", Type: "container",
-			Settings:    map[string]any{"id": "abc123"},
+			Settings:    map[string]any{"appdata_only": false, "id": "abc123"},
 			Compression: CompressionNone,
 		}
 		result, err := (&ContainerHandler{cli: mock}).Backup(context.Background(), item, t.TempDir(), noopProgress)
@@ -289,12 +290,13 @@ func TestChunkedManifestUnchangedEndToEnd(t *testing.T) {
 
 	full := backup(t, BackupItem{
 		Name: "test-container", Type: "container",
-		Settings: map[string]any{"id": "deadbeef"},
+		Settings: map[string]any{"appdata_only": false, "id": "deadbeef"},
 	}, nil)
 
 	diffItem := BackupItem{
 		Name: "test-container", Type: "container",
 		Settings: map[string]any{
+			"appdata_only":  false,
 			"id":            "deadbeef",
 			"changed_since": time.Now().Add(-1 * time.Hour).UTC().Format(time.RFC3339),
 		},

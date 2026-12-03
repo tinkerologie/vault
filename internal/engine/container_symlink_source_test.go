@@ -59,7 +59,7 @@ func TestContainerBackupSymlinkedSourceDetectsStaleMtimeNewFile(t *testing.T) {
 	fullDest := t.TempDir()
 	fullItem := BackupItem{
 		Name: "test", Type: "container",
-		Settings:    map[string]any{"id": "abc123"},
+		Settings:    map[string]any{"appdata_only": false, "id": "abc123"},
 		Compression: CompressionNone,
 	}
 	if _, err := (&ContainerHandler{cli: newClassicMock(t, false, link, created)}).
@@ -97,6 +97,7 @@ func TestContainerBackupSymlinkedSourceDetectsStaleMtimeNewFile(t *testing.T) {
 	diffItem := BackupItem{
 		Name: "test", Type: "container",
 		Settings: map[string]any{
+			"appdata_only":              false,
 			"id":                        "abc123",
 			"changed_since":             changedSince.UTC().Format(time.RFC3339),
 			"prev_volume_listing_paths": map[string][]string{link: {"old.txt"}},
@@ -150,6 +151,7 @@ func TestContainerBackupRepointedSymlinkCapturesInFull(t *testing.T) {
 	item := BackupItem{
 		Name: "test", Type: "container",
 		Settings: map[string]any{
+			"appdata_only":              false,
 			"id":                        "abc123",
 			"changed_since":             changedSince.UTC().Format(time.RFC3339),
 			"prev_volume_listing_paths": map[string][]string{link: {"old.txt"}},

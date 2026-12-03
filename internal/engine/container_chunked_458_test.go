@@ -44,7 +44,7 @@ func TestContainerBackupChunkedErrors458(t *testing.T) {
 			t.Parallel()
 			f := backupFake458(dbContainer458(tt.running, tt.restarting))
 			installExec(f, tt.script)
-			item := BackupItem{Name: "db", Settings: map[string]any{"id": "dbid", "database_dump": true}}
+			item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true}}
 			_, err := (&ContainerHandler{cli: f}).BackupChunked(t.Context(), item, newChunkTestRepo(t), nil, nil)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("err = %v, want %q", err, tt.wantErr)
@@ -77,7 +77,7 @@ func TestContainerChunkedDatabaseRoundTrip458(t *testing.T) {
 	rec := installExec(f, execScript{output: muxFrame(1, "CREATE TABLE t();\n")})
 
 	repo := newChunkTestRepo(t)
-	item := BackupItem{Name: "db", Settings: map[string]any{"id": "stale", "database_dump": true, "no_stop": true}}
+	item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "stale", "database_dump": true, "no_stop": true}}
 	id, err := (&ContainerHandler{cli: f}).BackupChunked(t.Context(), item, repo, nil, noopProgress)
 	if err != nil {
 		t.Fatalf("BackupChunked: %v", err)

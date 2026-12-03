@@ -63,7 +63,7 @@ func TestBackupNamesVolumeArchivesByStableKey(t *testing.T) {
 	item := BackupItem{
 		Name:        "test",
 		Type:        "container",
-		Settings:    map[string]any{"id": "abc123"},
+		Settings:    map[string]any{"appdata_only": false, "id": "abc123"},
 		Compression: CompressionNone,
 	}
 

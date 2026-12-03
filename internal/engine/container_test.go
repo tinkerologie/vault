@@ -148,8 +148,18 @@ func TestShouldSkipVolume(t *testing.T) {
 
 		// Other system paths — non-appdata paths soft-skipped by default (issue #317).
 		{"tmp", "/tmp/something", true, "non-appdata path", true},
-		{"etc", "/etc/localtime", true, "non-appdata path", true},
 		{"custom", "/opt/myapp/config", true, "non-appdata path", true},
+
+		// Host system files — outside the backup locations, skipped and
+		// non-overridable so they can never fail the run (issue #742).
+		{"etc localtime", "/etc/localtime", true, systemPathSkipReason, false},
+		{"etc timezone", "/etc/timezone", true, systemPathSkipReason, false},
+		{"docker socket", "/var/run/docker.sock", true, systemPathSkipReason, false},
+		{"usr share", "/usr/share/zoneinfo", true, systemPathSkipReason, false},
+		{"docker image store", "/var/lib/docker/image", true, systemPathSkipReason, false},
+		{"var log", "/var/log/nginx", true, systemPathSkipReason, false},
+		{"usr local", "/usr/local/emhttp", true, systemPathSkipReason, false},
+		{"var ancestor", "/var", true, systemPathSkipReason, false},
 	}
 
 	for _, tt := range tests {
@@ -195,6 +205,13 @@ func TestShouldSkipVolume_Legacy(t *testing.T) {
 		t.Errorf("expected /tmp/something to be included in legacy mode, got skip=%v, reason=%q, overridable=%v", gotSkip, gotReason, gotOverridable)
 	}
 
+	// Host system files stay skipped in legacy mode: the backup may not read
+	// them, so including them would fail the whole container (issue #742).
+	gotSkip, gotReason, gotOverridable = shouldSkipVolumeFiltered("/etc/timezone", "bind", false, appdataPrefixes)
+	if !gotSkip || gotReason != systemPathSkipReason || gotOverridable {
+		t.Errorf("expected /etc/timezone to be skipped non-overridably in legacy mode, got skip=%v, reason=%q, overridable=%v", gotSkip, gotReason, gotOverridable)
+	}
+
 	// Shared data paths are still soft-skipped in legacy mode.
 	gotSkip, gotReason, gotOverridable = shouldSkipVolumeFiltered("/mnt/user/media/movies", "", false, appdataPrefixes)
 	if !gotSkip || !gotOverridable {
@@ -205,8 +222,15 @@ func TestShouldSkipVolume_Legacy(t *testing.T) {
 func TestShouldSkipVolume_NamedVolume(t *testing.T) {
 	t.Parallel()
 
+	// A named volume stays included even when its driver keeps the data
+	// under a protected tree: the system-path skip runs after this check.
+	gotSkip, gotReason, gotOverridable := shouldSkipVolumeFiltered("/var/lib/docker/plugins/abc/propagated-mount/vol", "volume", true, appdataPrefixes)
+	if gotSkip || gotReason != "" || gotOverridable {
+		t.Errorf("expected plugin-backed named volume to be included, got skip=%v, reason=%q, overridable=%v", gotSkip, gotReason, gotOverridable)
+	}
+
 	// Type "volume" is included by default even if path is not under appdata
-	gotSkip, gotReason, gotOverridable := shouldSkipVolumeFiltered("/var/custom/storage", "volume", true, appdataPrefixes)
+	gotSkip, gotReason, gotOverridable = shouldSkipVolumeFiltered("/var/custom/storage", "volume", true, appdataPrefixes)
 	if gotSkip || gotReason != "" || gotOverridable {
 		t.Errorf("expected named volume to be included, got skip=%v, reason=%q, overridable=%v", gotSkip, gotReason, gotOverridable)
 	}
@@ -759,7 +783,7 @@ func TestContainerChunkedBackupCapturesVolumesAndMeta(t *testing.T) {
 	item := BackupItem{
 		Name:     "test-container",
 		Type:     "container",
-		Settings: map[string]any{"id": "deadbeef"},
+		Settings: map[string]any{"appdata_only": false, "id": "deadbeef"},
 	}
 
 	manifestID, err := h.BackupChunked(context.Background(), item, r, nil, nil)
@@ -864,7 +888,7 @@ func TestContainerChunkedBackupIncludesVolumesSkipsTmpfs(t *testing.T) {
 	r, _, cleanup := dedup.NewTestRepoForEngine(t)
 	defer cleanup()
 	h := &ContainerHandler{cli: mock}
-	item := BackupItem{Name: "svc", Type: "container", Settings: map[string]any{"id": "deadbeef"}}
+	item := BackupItem{Name: "svc", Type: "container", Settings: map[string]any{"appdata_only": false, "id": "deadbeef"}}
 	mID, err := h.BackupChunked(context.Background(), item, r, nil, nil)
 	if err != nil {
 		t.Fatalf("BackupChunked() error = %v", err)
@@ -936,6 +960,7 @@ func TestContainerChunkedHonoursExclusions(t *testing.T) {
 		Name: "glances",
 		Type: "container",
 		Settings: map[string]any{
+			"appdata_only":  false,
 			"id":            "deadbeef",
 			"exclude_paths": []string{"/rootfs", "*.log"},
 		},
@@ -1019,7 +1044,8 @@ func TestContainerChunkedAutoSkipAndIncludedMounts(t *testing.T) {
 		Name: "sonarr",
 		Type: "container",
 		Settings: map[string]any{
-			"id": "deadbeef",
+			"appdata_only": false,
+			"id":           "deadbeef",
 		},
 	}
 	mID, err := h.BackupChunked(context.Background(), itemDefault, r, nil, nil)
@@ -1046,6 +1072,7 @@ func TestContainerChunkedAutoSkipAndIncludedMounts(t *testing.T) {
 		Name: "sonarr",
 		Type: "container",
 		Settings: map[string]any{
+			"appdata_only":    false,
 			"id":              "deadbeef",
 			"included_mounts": []string{"/dev/rtc"},
 		},
@@ -1070,6 +1097,7 @@ func TestContainerChunkedAutoSkipAndIncludedMounts(t *testing.T) {
 		Name: "sonarr",
 		Type: "container",
 		Settings: map[string]any{
+			"appdata_only":    false,
 			"id":              "deadbeef",
 			"included_mounts": []string{"/tv"},
 			"excluded_mounts": []string{"/tv"},
@@ -1135,7 +1163,7 @@ func TestContainerChunkedGCKeepsNestedVolumeData(t *testing.T) {
 	r, _, cleanup := dedup.NewTestRepoForEngine(t)
 	defer cleanup()
 	h := &ContainerHandler{cli: mock}
-	item := BackupItem{Name: "svc", Type: "container", Settings: map[string]any{"id": "deadbeef"}}
+	item := BackupItem{Name: "svc", Type: "container", Settings: map[string]any{"appdata_only": false, "id": "deadbeef"}}
 	topID, err := h.BackupChunked(context.Background(), item, r, nil, nil)
 	if err != nil {
 		t.Fatalf("BackupChunked() error = %v", err)
@@ -1474,6 +1502,7 @@ func TestBackupDifferentialStopBehaviour(t *testing.T) {
 				Name: "test",
 				Type: "container",
 				Settings: map[string]any{
+					"appdata_only":  false,
 					"id":            "abc123",
 					"changed_since": reference.UTC().Format(time.RFC3339),
 				},
@@ -1540,7 +1569,7 @@ func TestContainerBackupDifferentialIncludesNewFileWithStaleMtime(t *testing.T) 
 			fullMock := newClassicMock(t, false, volSrc, time.Now().Add(-48*time.Hour).UTC().Format(time.RFC3339Nano))
 			fullItem := BackupItem{
 				Name: "test", Type: "container",
-				Settings:    map[string]any{"id": "abc123"},
+				Settings:    map[string]any{"appdata_only": false, "id": "abc123"},
 				Compression: CompressionNone,
 			}
 			fullDest := t.TempDir()
@@ -1565,6 +1594,7 @@ func TestContainerBackupDifferentialIncludesNewFileWithStaleMtime(t *testing.T) 
 			diffItem := BackupItem{
 				Name: "test", Type: "container",
 				Settings: map[string]any{
+					"appdata_only":  false,
 					"id":            "abc123",
 					"changed_since": changedSince.UTC().Format(time.RFC3339),
 					"prev_volume_listing_paths": map[string][]string{
@@ -1773,6 +1803,7 @@ func TestBackup_AllMountsExplicitlyExcluded_Fails(t *testing.T) {
 		Name: "test-app",
 		Type: "container",
 		Settings: map[string]any{
+			"appdata_only":    false,
 			"id":              "abc123",
 			"excluded_mounts": []string{"/config"},
 		},
@@ -1866,32 +1897,31 @@ func TestEffectiveAppdataPrefixes(t *testing.T) {
 func TestExtractAppdataOnlyAndPath(t *testing.T) {
 	t.Parallel()
 
-	if extractAppdataOnly(nil) {
-		t.Error("expected nil settings to return false")
+	// Absent or unrecognised means appdata-only, the default the job wizard
+	// shows; only an explicit falsy value opts out (issue #742).
+	for _, settings := range []map[string]any{
+		nil,
+		{},
+		{"appdata_only": nil},
+		{"appdata_only": true},
+		{"appdata_only": "true"},
+		{"appdata_only": "TRUE"},
+		{"appdata_only": "1"},
+		{"appdata_only": 123},
+	} {
+		if !extractAppdataOnly(settings) {
+			t.Errorf("extractAppdataOnly(%v) = false, want true", settings)
+		}
 	}
-	if extractAppdataOnly(map[string]any{}) {
-		t.Error("expected empty settings to return false")
-	}
-	if extractAppdataOnly(map[string]any{"appdata_only": nil}) {
-		t.Error("expected nil appdata_only to return false")
-	}
-	if !extractAppdataOnly(map[string]any{"appdata_only": true}) {
-		t.Error("expected bool true to return true")
-	}
-	if extractAppdataOnly(map[string]any{"appdata_only": false}) {
-		t.Error("expected bool false to return false")
-	}
-	if !extractAppdataOnly(map[string]any{"appdata_only": "true"}) {
-		t.Error("expected string true to return true")
-	}
-	if !extractAppdataOnly(map[string]any{"appdata_only": "1"}) {
-		t.Error("expected string 1 to return true")
-	}
-	if extractAppdataOnly(map[string]any{"appdata_only": "false"}) {
-		t.Error("expected string false to return false")
-	}
-	if extractAppdataOnly(map[string]any{"appdata_only": 123}) {
-		t.Error("expected non-string non-bool to return false")
+	for _, settings := range []map[string]any{
+		{"appdata_only": false},
+		{"appdata_only": "false"},
+		{"appdata_only": "False"},
+		{"appdata_only": "0"},
+	} {
+		if extractAppdataOnly(settings) {
+			t.Errorf("extractAppdataOnly(%v) = true, want false", settings)
+		}
 	}
 
 	if extractAppdataPath(nil) != "" {

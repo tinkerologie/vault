@@ -76,7 +76,7 @@ func newRestoreFixture458(t *testing.T, running bool) restoreFixture458 {
 		}},
 	}
 	h := &ContainerHandler{cli: backupMock}
-	item := BackupItem{Name: "app", Settings: map[string]any{"id": "abc123", "no_stop": true}}
+	item := BackupItem{Name: "app", Settings: map[string]any{"appdata_only": false, "id": "abc123", "no_stop": true}}
 	if _, err := h.Backup(t.Context(), item, fx.sourceDir, noopProgress); err != nil {
 		t.Fatalf("fixture Backup: %v", err)
 	}

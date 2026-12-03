@@ -103,6 +103,9 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 	result, err := h.reviewContainerRestore(ctx, item, config, template, nil, destination, clean, hasDump, replay,
 		func(mount mountInfo, i int) (string, error) {
 			entry, found := findVolumeManifestEntry(manifest, mount.Source, i)
+			if deliberatelySkipped(manifest, mount.Source, mount.Destination) {
+				return "configuration_only", nil
+			}
 			for _, base := range volumeArchiveCandidates(entry.Archive, mount.Source, legacyVolumeIndex(entry, found, volumes != nil, i)) {
 				if files[base] {
 					if entry.IsFile {
@@ -112,7 +115,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 				}
 			}
 			if restorableVolume(mount.Type, mount.Name) &&
-				(!found || entry.BackedUp || entry.SkipReason == "" || entry.SkipReason == "unchanged since reference") {
+				(!found || entry.BackedUp || entry.SkipReason == "" || entry.SkipReason == skipReasonUnchanged) {
 				return "", errors.New("required container volume archive is missing")
 			}
 			return "configuration_only", nil

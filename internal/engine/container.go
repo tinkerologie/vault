@@ -270,6 +270,30 @@ func resolveVolumeArchive(sourceDir, manifestArchive, source string, legacyIndex
 	return "", lastErr
 }
 
+// skipReasonUnchanged marks a differential's volume that was not archived
+// because nothing in it changed: its data lives in an earlier step.
+const skipReasonUnchanged = "unchanged since reference"
+
+// deliberatelySkipped reports whether the restore point recorded the mount at
+// source -> destination as skipped on purpose — non-appdata, a protected
+// path, an exclusion — rather than unchanged. Such a mount has no data in
+// this point, so an archive an earlier chain step left behind for it must not
+// be restored over live data (issue #742).
+//
+// The entry must match the destination as well as the source: one host
+// source can be bound at two destinations with only one excluded, and the
+// other must still restore. An entry that recorded no destination is never
+// taken as proof of a skip.
+func deliberatelySkipped(manifest []volumeManifestEntry, source, destination string) bool {
+	dest := filepath.Clean(destination)
+	for _, me := range manifest {
+		if me.Source == source && me.Destination != "" && filepath.Clean(me.Destination) == dest {
+			return !me.BackedUp && me.SkipReason != "" && me.SkipReason != skipReasonUnchanged
+		}
+	}
+	return false
+}
+
 // findVolumeManifestEntry resolves the manifest entry for a mount, preferring
 // the stable key and falling back to the mount index so manifests written
 // before #352 still resolve.
@@ -301,6 +325,25 @@ var devicePrefixes = []string{
 	"/sys",
 	"/run",
 }
+
+// isNamedVolumeMount reports whether a mount is a Docker named volume, whose
+// data lives under /var/lib/docker and is backed up despite that protected
+// tree. norm must be cleaned.
+func isNamedVolumeMount(norm, mountType string) bool {
+	return mountType == "volume" || strings.HasPrefix(norm, "/var/lib/docker/volumes/")
+}
+
+// resolvesIntoProtectedTree reports whether a mount that the classifier let
+// through only reaches a protected system tree once its symlinks are resolved
+// (an appdata symlink to /etc). Named volumes are exempt, as they are in
+// shouldSkipVolumeFiltered (issue #742).
+func resolvesIntoProtectedTree(mnt container.MountPoint, resolved string) bool {
+	return !isNamedVolumeMount(filepath.Clean(mnt.Source), string(mnt.Type)) && safepath.IsProtectedSystemPath(resolved)
+}
+
+// systemPathSkipReason is the skip reason for a bind mount whose host source
+// lies in a protected system tree (see safepath.IsProtectedSystemPath).
+const systemPathSkipReason = "protected host system path"
 
 // shouldSkipVolumeFiltered returns (skip bool, reason string, overridable bool) for an
 // Unraid bind mount or named volume. It skips known shared data paths and non-appdata volumes.
@@ -343,8 +386,18 @@ func shouldSkipVolumeFiltered(source string, mountType string, appdataOnly bool,
 	}
 
 	// Named volumes are container application data by definition (Docker Compose stacks, etc.).
-	if mountType == "volume" || strings.HasPrefix(norm, "/var/lib/docker/volumes/") {
+	if isNamedVolumeMount(norm, mountType) {
 		return false, "", false
+	}
+
+	// Host system files a container bind-mounts (/etc/localtime, /etc/timezone,
+	// /var/run/docker.sock, ...) lie in the protected trees no backup may read.
+	// They are skipped outright, whatever appdataOnly or included_mounts say,
+	// so the run never reaches the folder path policy that would otherwise fail
+	// the whole container (issue #742). Pure path check: the decision is made
+	// before anything touches the mount on disk.
+	if safepath.IsProtectedSystemPath(norm) {
+		return true, systemPathSkipReason, false
 	}
 
 	// Always back up appdata volumes matching effective prefixes.
@@ -773,6 +826,11 @@ func (h *ContainerHandler) ListMounts(ctx context.Context, name string, labelExc
 			continue
 		}
 		skip, reason, overridable := shouldSkipVolumeFiltered(m.Source, string(m.Type), true, prefixes)
+		// The backup also skips a source that only resolves into a protected
+		// tree; say so here rather than offer a mount it will refuse (#742).
+		if (!skip || overridable) && resolvesIntoProtectedTree(m, resolveMountSource(m.Source)) {
+			skip, reason, overridable = true, systemPathSkipReason, false
+		}
 		if len(labelPatterns) > 0 && shouldExcludeMount(labelPatterns, filepath.Clean(m.Destination)) {
 			skip = true
 			reason = "excluded by the container's " + VaultExcludeLabel + " label"
@@ -850,24 +908,19 @@ func isMountForceIncluded(included []string, destination string) bool {
 }
 
 // extractAppdataOnly parses the appdata_only setting for a container backup
-// item. When true (the default for new jobs created after issue #317), non-appdata
-// mounts are excluded by default unless explicitly force-included. When false or
-// absent (legacy jobs), all mounts not matching skipPrefixes are included.
+// item. When true, non-appdata mounts are excluded unless explicitly
+// force-included. It is true unless the item explicitly opts out with false,
+// "false" or "0": the job wizard classifies every item as appdata-only, and
+// items saved without the key (before #317, or through the API, MCP or an
+// import) must be backed up the way the wizard shows them (issue #742).
 func extractAppdataOnly(settings map[string]any) bool {
-	if settings == nil {
-		return false
-	}
-	raw, ok := settings["appdata_only"]
-	if !ok || raw == nil {
-		return false
-	}
-	switch v := raw.(type) {
+	switch v := settings["appdata_only"].(type) {
 	case bool:
 		return v
 	case string:
-		return strings.EqualFold(v, "true") || v == "1"
+		return !strings.EqualFold(v, "false") && v != "0"
 	}
-	return false
+	return true
 }
 
 // extractAppdataPath parses the appdata_path setting injected into item.Settings
@@ -1383,6 +1436,16 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			// cross-run correlation key.
 			resolvedSource := resolveMountSource(mount.Source)
 			entry.ResolvedSource = resolvedSource
+			// A source that only resolves into a protected tree (an appdata
+			// symlink to /etc) gets the same skip as one written that way
+			// (issue #742).
+			if resolvesIntoProtectedTree(mount, resolvedSource) {
+				log.Printf("engine: skipping volume %s for %s: resolves to protected system path %s", mount.Source, item.Name, resolvedSource)
+				entry.BackedUp = false
+				entry.SkipReason = systemPathSkipReason
+				manifest = append(manifest, entry)
+				continue
+			}
 			reuseListing := reuseParentVolumeListing(mount.Source, resolvedSource, prevResolvedBySource)
 			if hasChangedSince && !reuseListing {
 				log.Printf("engine: volume %s resolves to %s, which is not what the parent backup recorded — capturing it in full",
@@ -1405,7 +1468,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				}
 				if !changed {
 					entry.BackedUp = false
-					entry.SkipReason = "unchanged since reference"
+					entry.SkipReason = skipReasonUnchanged
 					manifest = append(manifest, entry)
 					continue
 				}
@@ -1642,6 +1705,10 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 		// the parent's as changed: it is captured in full anyway, and the
 		// container must be stopped for that capture (issue #353).
 		resolved := resolveMountSource(mnt.Source)
+		if resolvesIntoProtectedTree(mnt, resolved) {
+			// Skipped by the backup loop; never walked (issue #742).
+			continue
+		}
 		changed := true
 		if reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
 			var err error
@@ -1878,6 +1945,11 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		// volume's target (issue #352). Restore points written before that
 		// fix are still index-named, hence the fallbacks.
 		savedEntry, entryFound := findVolumeManifestEntry(savedManifest, mount.Source, i)
+
+		if deliberatelySkipped(savedManifest, mount.Source, mount.Destination) {
+			log.Printf("engine: restore: skipping volume %s (was excluded: %s)", mount.Source, savedEntry.SkipReason)
+			continue
+		}
 
 		legacyIndex := legacyVolumeIndex(savedEntry, entryFound, manifestPresent, i)
 
@@ -2811,6 +2883,14 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 			// path, matching the classic path and the effective listing
 			// (issue #353). mnt.Source stays the manifest's key.
 			resolvedSource := resolveMountSource(mnt.Source)
+			// A source that only resolves into a protected tree (an appdata
+			// symlink to /etc) gets the same skip as one written that way
+			// (issue #742).
+			if resolvesIntoProtectedTree(mnt, resolvedSource) {
+				log.Printf("engine: chunked: skipping volume %s for %s: resolves to protected system path %s", mnt.Source, item.Name, resolvedSource)
+				m.Files[key] = dedup.ManifestEntry{Size: volumeSkippedSize}
+				continue
+			}
 
 			// Classify the inode, the same way the classic path does with
 			// os.Lstat — the chunked path assumed every mount was a directory
