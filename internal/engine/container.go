@@ -302,6 +302,21 @@ var devicePrefixes = []string{
 	"/run",
 }
 
+// isNamedVolumeMount reports whether a mount is a Docker named volume, whose
+// data lives under /var/lib/docker and is backed up despite that protected
+// tree. norm must be cleaned.
+func isNamedVolumeMount(norm, mountType string) bool {
+	return mountType == "volume" || strings.HasPrefix(norm, "/var/lib/docker/volumes/")
+}
+
+// resolvesIntoProtectedTree reports whether a mount that the classifier let
+// through only reaches a protected system tree once its symlinks are resolved
+// (an appdata symlink to /etc). Named volumes are exempt, as they are in
+// shouldSkipVolumeFiltered (issue #742).
+func resolvesIntoProtectedTree(mnt container.MountPoint, resolved string) bool {
+	return !isNamedVolumeMount(filepath.Clean(mnt.Source), string(mnt.Type)) && safepath.IsProtectedSystemPath(resolved)
+}
+
 // systemPathSkipReason is the skip reason for a bind mount whose host source
 // lies in a protected system tree (see safepath.IsProtectedSystemPath).
 const systemPathSkipReason = "protected host system path"
@@ -347,7 +362,7 @@ func shouldSkipVolumeFiltered(source string, mountType string, appdataOnly bool,
 	}
 
 	// Named volumes are container application data by definition (Docker Compose stacks, etc.).
-	if mountType == "volume" || strings.HasPrefix(norm, "/var/lib/docker/volumes/") {
+	if isNamedVolumeMount(norm, mountType) {
 		return false, "", false
 	}
 
@@ -787,6 +802,11 @@ func (h *ContainerHandler) ListMounts(ctx context.Context, name string, labelExc
 			continue
 		}
 		skip, reason, overridable := shouldSkipVolumeFiltered(m.Source, string(m.Type), true, prefixes)
+		// The backup also skips a source that only resolves into a protected
+		// tree; say so here rather than offer a mount it will refuse (#742).
+		if (!skip || overridable) && resolvesIntoProtectedTree(m, resolveMountSource(m.Source)) {
+			skip, reason, overridable = true, systemPathSkipReason, false
+		}
 		if len(labelPatterns) > 0 && shouldExcludeMount(labelPatterns, filepath.Clean(m.Destination)) {
 			skip = true
 			reason = "excluded by the container's " + VaultExcludeLabel + " label"
@@ -1392,6 +1412,16 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			// cross-run correlation key.
 			resolvedSource := resolveMountSource(mount.Source)
 			entry.ResolvedSource = resolvedSource
+			// A source that only resolves into a protected tree (an appdata
+			// symlink to /etc) gets the same skip as one written that way
+			// (issue #742).
+			if resolvesIntoProtectedTree(mount, resolvedSource) {
+				log.Printf("engine: skipping volume %s for %s: resolves to protected system path %s", mount.Source, item.Name, resolvedSource)
+				entry.BackedUp = false
+				entry.SkipReason = systemPathSkipReason
+				manifest = append(manifest, entry)
+				continue
+			}
 			reuseListing := reuseParentVolumeListing(mount.Source, resolvedSource, prevResolvedBySource)
 			if hasChangedSince && !reuseListing {
 				log.Printf("engine: volume %s resolves to %s, which is not what the parent backup recorded — capturing it in full",
@@ -1651,6 +1681,10 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 		// the parent's as changed: it is captured in full anyway, and the
 		// container must be stopped for that capture (issue #353).
 		resolved := resolveMountSource(mnt.Source)
+		if resolvesIntoProtectedTree(mnt, resolved) {
+			// Skipped by the backup loop; never walked (issue #742).
+			continue
+		}
 		changed := true
 		if reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
 			var err error
@@ -2820,6 +2854,14 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 			// path, matching the classic path and the effective listing
 			// (issue #353). mnt.Source stays the manifest's key.
 			resolvedSource := resolveMountSource(mnt.Source)
+			// A source that only resolves into a protected tree (an appdata
+			// symlink to /etc) gets the same skip as one written that way
+			// (issue #742).
+			if resolvesIntoProtectedTree(mnt, resolvedSource) {
+				log.Printf("engine: chunked: skipping volume %s for %s: resolves to protected system path %s", mnt.Source, item.Name, resolvedSource)
+				m.Files[key] = dedup.ManifestEntry{Size: volumeSkippedSize}
+				continue
+			}
 
 			// Classify the inode, the same way the classic path does with
 			// os.Lstat — the chunked path assumed every mount was a directory

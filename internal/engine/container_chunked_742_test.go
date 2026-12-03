@@ -20,12 +20,19 @@ import (
 var gitea742Settings = []struct {
 	name     string
 	settings map[string]any
+	// wantOther says whether the ordinary non-appdata mount /other is backed
+	// up: only an explicit appdata_only false includes it.
+	wantOther bool
 }{
-	{"appdata_only absent", map[string]any{}},
-	{"appdata_only true", map[string]any{"appdata_only": true}},
-	{"appdata_only explicitly false", map[string]any{"appdata_only": false}},
-	{"system mounts force-included", map[string]any{"appdata_only": true, "included_mounts": []any{"/etc/localtime", "/etc/timezone"}}},
+	{"appdata_only absent", map[string]any{}, false},
+	{"appdata_only true", map[string]any{"appdata_only": true}, false},
+	{"appdata_only explicitly false", map[string]any{"appdata_only": false}, true},
+	{"system mounts force-included", map[string]any{"appdata_only": true, "included_mounts": []any{"/etc/localtime", "/etc/timezone", "/hostetc", "/etc/hosts"}}, false},
 }
+
+// gitea742Protected are the mounts whose host source is, or resolves into,
+// a protected system tree.
+var gitea742Protected = []string{"/etc/localtime", "/etc/timezone", "/hostetc", "/etc/hosts"}
 
 // gitea742Mock is the reporter's gitea container: one appdata bind mount plus
 // the /etc/localtime and /etc/timezone host files. The host paths are never
@@ -40,6 +47,21 @@ func gitea742Mock(t *testing.T) (*mockDockerClient, string) {
 	if err := os.WriteFile(filepath.Join(dataSrc, "app.ini"), []byte("data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Appdata entries that are symlinks into protected trees: the mount
+	// source looks like appdata, but what the backup would read is /etc.
+	etcDirLink := filepath.Join(appdata, "etc-link")
+	etcFileLink := filepath.Join(appdata, "hosts-link")
+	if err := os.Symlink("/etc", etcDirLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/hosts", etcFileLink); err != nil {
+		t.Fatal(err)
+	}
+	// An ordinary non-appdata mount, outside any protected tree.
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, "o.txt"), []byte("o"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	return &mockDockerClient{
 		inspectResp: client.ContainerInspectResult{
 			Container: containertypes.InspectResponse{
@@ -51,6 +73,9 @@ func gitea742Mock(t *testing.T) (*mockDockerClient, string) {
 					{Type: mounttypes.TypeBind, Source: dataSrc, Destination: "/data"},
 					{Type: mounttypes.TypeBind, Source: "/etc/localtime", Destination: "/etc/localtime"},
 					{Type: mounttypes.TypeBind, Source: "/etc/timezone", Destination: "/etc/timezone"},
+					{Type: mounttypes.TypeBind, Source: etcDirLink, Destination: "/hostetc"},
+					{Type: mounttypes.TypeBind, Source: etcFileLink, Destination: "/etc/hosts"},
+					{Type: mounttypes.TypeBind, Source: other, Destination: "/other"},
 				},
 			},
 		},
@@ -95,10 +120,13 @@ func TestContainerChunkedBackupSkipsSystemPathMounts742(t *testing.T) {
 			if e, ok := m.Files[containerVolPrefix+"/data"]; !ok || e.Size == volumeSkippedSize {
 				t.Errorf("appdata mount /data not backed up: %+v", e)
 			}
-			for _, dest := range []string{"/etc/localtime", "/etc/timezone"} {
+			for _, dest := range gitea742Protected {
 				if e, ok := m.Files[containerVolPrefix+dest]; !ok || e.Size != volumeSkippedSize {
 					t.Errorf("system mount %s not recorded as skipped: %+v (present %v)", dest, e, ok)
 				}
+			}
+			if e := m.Files[containerVolPrefix+"/other"]; (e.Size != volumeSkippedSize) != tc.wantOther {
+				t.Errorf("/other backed up = %v, want %v", e.Size != volumeSkippedSize, tc.wantOther)
 			}
 		})
 	}
@@ -130,10 +158,13 @@ func TestContainerBackupSkipsSystemPathMounts742(t *testing.T) {
 			if !byDest["/data"].BackedUp {
 				t.Errorf("appdata mount /data not backed up: %#v", byDest["/data"])
 			}
-			for _, dest := range []string{"/etc/localtime", "/etc/timezone"} {
+			for _, dest := range gitea742Protected {
 				if e := byDest[dest]; e.BackedUp || e.SkipReason != systemPathSkipReason {
 					t.Errorf("system mount %s = %#v, want skipped with %q", dest, e, systemPathSkipReason)
 				}
+			}
+			if byDest["/other"].BackedUp != tc.wantOther {
+				t.Errorf("/other = %#v, want backed up %v", byDest["/other"], tc.wantOther)
 			}
 		})
 	}
@@ -155,9 +186,32 @@ func TestListMountsSystemPathsNotOverridable742(t *testing.T) {
 	if m := byDest["/data"]; m.AutoSkip {
 		t.Errorf("/data = %+v, want included", m)
 	}
-	for _, dest := range []string{"/etc/localtime", "/etc/timezone"} {
+	for _, dest := range gitea742Protected {
 		if m := byDest[dest]; !m.AutoSkip || m.Overridable || m.SkipReason != systemPathSkipReason {
 			t.Errorf("%s = %+v, want non-overridable %q skip", dest, m, systemPathSkipReason)
+		}
+	}
+}
+
+// A named volume's data lives under /var/lib/docker, a protected tree, so the
+// resolved-path check must exempt it exactly as the classifier does — or every
+// named volume would silently stop being backed up (issue #742).
+func TestResolvesIntoProtectedTree742(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		mnt      containertypes.MountPoint
+		resolved string
+		want     bool
+	}{
+		{containertypes.MountPoint{Type: mounttypes.TypeVolume, Source: "/var/lib/docker/volumes/db/_data"}, "/var/lib/docker/volumes/db/_data", false},
+		{containertypes.MountPoint{Type: mounttypes.TypeVolume, Source: "/var/lib/docker/plugins/p/propagated-mount/v"}, "/var/lib/docker/plugins/p/propagated-mount/v", false},
+		{containertypes.MountPoint{Type: mounttypes.TypeBind, Source: "/var/lib/docker/volumes/db/_data"}, "/var/lib/docker/volumes/db/_data", false},
+		{containertypes.MountPoint{Type: mounttypes.TypeBind, Source: "/mnt/user/appdata/app/etc"}, "/etc", true},
+		{containertypes.MountPoint{Type: mounttypes.TypeBind, Source: "/mnt/user/appdata/app/tz"}, "/usr/share/zoneinfo/UTC", true},
+		{containertypes.MountPoint{Type: mounttypes.TypeBind, Source: "/mnt/user/appdata/app"}, "/mnt/cache/appdata/app", false},
+	} {
+		if got := resolvesIntoProtectedTree(tc.mnt, tc.resolved); got != tc.want {
+			t.Errorf("resolvesIntoProtectedTree(%s %s -> %s) = %v, want %v", tc.mnt.Type, tc.mnt.Source, tc.resolved, got, tc.want)
 		}
 	}
 }
