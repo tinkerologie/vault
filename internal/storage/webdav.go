@@ -309,9 +309,13 @@ func warnPlaintextWebDAV(rawURL string) {
 //
 // Power-users can still cap total request lifetime via TimeoutSeconds.
 func (w *WebDAVAdapter) client() *gowebdav.Client {
+	return w.clientWithContext(w.requestContext)
+}
+
+func (w *WebDAVAdapter) clientWithContext(ctx context.Context) *gowebdav.Client {
 	c := gowebdav.NewAuthClient(w.config.URL, gowebdav.NewAutoAuth(w.config.Username, w.config.Password))
 	c.SetTransport(&mkcolExistsTransport{base: w.guardedTransport()})
-	if ctx := w.requestContext; ctx != nil {
+	if ctx != nil {
 		c.SetInterceptor(func(_ string, req *http.Request) {
 			*req = *req.WithContext(ctx)
 		})
@@ -896,21 +900,49 @@ func (w *WebDAVAdapter) WriteFrom(p string, open func() (io.ReadCloser, error)) 
 }
 
 func (w *WebDAVAdapter) Read(p string) (io.ReadCloser, error) {
+	return w.ReadContext(context.Background(), p)
+}
+
+func (w *WebDAVAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	merged, cleanup := mergeContext(ctx, w.requestContext)
+	if err := merged.Err(); err != nil {
+		return nil, err
+	}
 	full, err := w.fullPath(p, false)
 	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return nil, err
 	}
-	c := w.client()
+	c := w.clientWithContext(merged)
 	manifest, found, err := w.readManifest(c, full)
 	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		if ctxErr := merged.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("webdav: read %s: %w", full, ctxErr)
+		}
 		return nil, err
 	}
+	var rc io.ReadCloser
 	if found {
-		return &webDAVChunkReader{client: c, manifest: manifest}, nil
+		rc = &webDAVChunkReader{client: c, manifest: manifest, ctx: merged}
+	} else {
+		rc, err = c.ReadStream(full)
+		if err != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			if ctxErr := merged.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("webdav: read %s: %w", full, ctxErr)
+			}
+			return nil, fmt.Errorf("webdav: read %s: %w", full, err)
+		}
 	}
-	rc, err := c.ReadStream(full)
-	if err != nil {
-		return nil, fmt.Errorf("webdav: read %s: %w", full, err)
+	if cleanup != nil {
+		return &cancelOnCloseReader{ReadCloser: rc, cancel: cleanup}, nil
 	}
 	return rc, nil
 }
@@ -1105,13 +1137,27 @@ func (w *WebDAVAdapter) Delete(p string) error {
 }
 
 func (w *WebDAVAdapter) List(prefix string) ([]FileInfo, error) {
+	return w.ListContext(context.Background(), prefix)
+}
+
+func (w *WebDAVAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
+	ctx, cleanup := mergeContext(ctx, w.requestContext)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	full, err := w.fullPath(prefix, true)
 	if err != nil {
 		return nil, err
 	}
-	c := w.client()
+	c := w.clientWithContext(ctx)
 	entries, err := c.ReadDir(full)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("webdav: list %s: %w", full, ctxErr)
+		}
 		// Normalise a 404 to fs.ErrNotExist so callers (e.g. cleanup) can treat
 		// an already-deleted directory as success via storage.IsNotExist. The
 		// gowebdav not-found check must run on the raw error here — it does not
@@ -1124,11 +1170,17 @@ func (w *WebDAVAdapter) List(prefix string) ([]FileInfo, error) {
 	out := make([]FileInfo, 0, len(entries))
 	seen := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if isWebDAVSidecarName(e.Name()) {
 			if !e.IsDir() && strings.HasSuffix(e.Name(), webDAVManifestSuffix) {
 				manifestPath := path.Join(full, e.Name())
 				rc, readErr := c.ReadStream(manifestPath)
 				if readErr != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return nil, fmt.Errorf("webdav: read chunk manifest %s: %w", manifestPath, ctxErr)
+					}
 					return nil, fmt.Errorf("webdav: read chunk manifest %s: %w", manifestPath, readErr)
 				}
 				var manifest webDAVChunkManifest
@@ -1216,6 +1268,7 @@ func (w *WebDAVAdapter) TestConnection() error {
 type webDAVChunkReader struct {
 	client      *gowebdav.Client
 	manifest    webDAVChunkManifest
+	ctx         context.Context
 	index       int
 	current     io.ReadCloser
 	currentHash hash.Hash
@@ -1224,6 +1277,11 @@ type webDAVChunkReader struct {
 
 func (r *webDAVChunkReader) Read(p []byte) (int, error) {
 	for {
+		if r.ctx != nil {
+			if err := r.ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
 		if r.current == nil {
 			if r.index >= len(r.manifest.Chunks) {
 				return 0, io.EOF
@@ -1402,4 +1460,7 @@ func extractWebDAVPropInt(body []byte, localName string) (int64, bool) {
 	return n, true
 }
 
-var _ Adapter = (*WebDAVAdapter)(nil)
+var (
+	_ Adapter       = (*WebDAVAdapter)(nil)
+	_ ContextReader = (*WebDAVAdapter)(nil)
+)

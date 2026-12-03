@@ -225,7 +225,7 @@ func openRepoWithKey(ctx context.Context, d *db.DB, a storage.Adapter, storageID
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfg, _, err := readRepoConfig(a)
+	cfg, _, err := readRepoConfigContext(ctx, a)
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +287,7 @@ func ensureIndexPopulated(ctx context.Context, r *Repo) error {
 		return nil
 	}
 
-	entries, err := r.adapter.List(indexRootPath)
+	entries, err := storage.ListContext(ctx, r.adapter, indexRootPath)
 	if err != nil {
 		if storage.IsNotExist(err) {
 			return nil
@@ -310,7 +310,11 @@ func ensureIndexPopulated(ctx context.Context, r *Repo) error {
 // readRepoConfig reads and validates the repository header, returning it with
 // its raw bytes (kept so a rewrite can back the original up verbatim).
 func readRepoConfig(a storage.Adapter) (repoConfig, []byte, error) {
-	rc, err := a.Read(repoConfigPath)
+	return readRepoConfigContext(context.Background(), a)
+}
+
+func readRepoConfigContext(ctx context.Context, a storage.Adapter) (repoConfig, []byte, error) {
+	rc, err := storage.ReadContext(ctx, a, repoConfigPath)
 	if err != nil {
 		return repoConfig{}, nil, fmt.Errorf("dedup: read repo.json: %w", err)
 	}

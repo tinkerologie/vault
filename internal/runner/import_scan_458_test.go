@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -348,3 +349,91 @@ func (a *cancelOnListAdapter) List(prefix string) ([]storage.FileInfo, error) {
 	}
 	return res, err
 }
+
+type blockingScanAdapter struct {
+	storage.Adapter
+	onList func(context.Context, string) ([]storage.FileInfo, error)
+	onRead func(context.Context, string) (io.ReadCloser, error)
+}
+
+func (a *blockingScanAdapter) ListContext(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+	if a.onList != nil {
+		return a.onList(ctx, prefix)
+	}
+	return storage.ListContext(ctx, a.Adapter, prefix)
+}
+
+func (a *blockingScanAdapter) ReadContext(ctx context.Context, path string) (io.ReadCloser, error) {
+	if a.onRead != nil {
+		return a.onRead(ctx, path)
+	}
+	return storage.ReadContext(ctx, a.Adapter, path)
+}
+
+func TestScanManifestsContext_CancelsBlockedStorageCalls(t *testing.T) {
+	r, d, storageDir := setupTestRunner(t)
+	dest := createLocalDest(t, d, storageDir)
+	b458WriteFile(t, filepath.Join(storageDir, "jobA", "run1", "manifest.json"), `{"version":2,"job_name":"jobA"}`)
+
+	// 1. Cancelled while top-level ListContext("") is in flight.
+	topCtx, topCancel := context.WithCancel(t.Context())
+	topAdapter := &blockingScanAdapter{
+		Adapter: b458LocalAdapter(t, storageDir),
+		onList: func(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+			topCancel()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	if _, err := ScanManifestsContext(topCtx, topAdapter, d, dest.ID, r.serverKey, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("ScanManifestsContext blocked root ListContext = %v, want context.Canceled", err)
+	}
+
+	// 2. Cancelled while run-level ListContext("jobA") is in flight (even on last jobDir).
+	runCtx, runCancel := context.WithCancel(t.Context())
+	runAdapter := &blockingScanAdapter{
+		Adapter: b458LocalAdapter(t, storageDir),
+		onList: func(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+			if prefix == "jobA" {
+				runCancel()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return storage.ListContext(ctx, b458LocalAdapter(t, storageDir), prefix)
+		},
+	}
+	if _, err := ScanManifestsContext(runCtx, runAdapter, d, dest.ID, r.serverKey, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("ScanManifestsContext blocked run ListContext = %v, want context.Canceled", err)
+	}
+
+	// 3. Cancelled while ReadContext(manifest.json) is in flight.
+	readCtx, readCancel := context.WithCancel(t.Context())
+	readAdapter := &blockingScanAdapter{
+		Adapter: b458LocalAdapter(t, storageDir),
+		onRead: func(ctx context.Context, path string) (io.ReadCloser, error) {
+			readCancel()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	if _, err := ScanManifestsContext(readCtx, readAdapter, d, dest.ID, r.serverKey, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("ScanManifestsContext blocked ReadContext = %v, want context.Canceled", err)
+	}
+
+	// 4. Cancelled while reading the returned manifest ReadCloser body.
+	bodyCtx, bodyCancel := context.WithCancel(t.Context())
+	bodyAdapter := &blockingScanAdapter{
+		Adapter: b458LocalAdapter(t, storageDir),
+		onRead: func(ctx context.Context, path string) (io.ReadCloser, error) {
+			bodyCancel()
+			return io.NopCloser(&scanErrReader{err: context.Canceled}), nil
+		},
+	}
+	if _, err := ScanManifestsContext(bodyCtx, bodyAdapter, d, dest.ID, r.serverKey, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("ScanManifestsContext body Read failure on cancel = %v, want context.Canceled", err)
+	}
+}
+
+type scanErrReader struct{ err error }
+
+func (e *scanErrReader) Read([]byte) (int, error) { return 0, e.err }

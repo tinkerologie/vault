@@ -340,26 +340,71 @@ func (s *SFTPAdapter) WriteFrom(path string, open func() (io.ReadCloser, error))
 // when the caller closes the ReadCloser. A nil op-error is passed on close
 // because a successful read-to-EOF is not a reason to discard the connection.
 func (s *SFTPAdapter) Read(path string) (io.ReadCloser, error) {
-	conn, err := s.pool.get()
+	return s.ReadContext(context.Background(), path)
+}
+
+// bindNetConnDeadline binds sc.netConn's deadline to ctx for a synchronous SFTP
+// operation. The returned unbind func clears the deadline on clean completion
+// or propagates ctx.Err() into *opErr when ctx ended during the call.
+func bindNetConnDeadline(ctx context.Context, sc *sftpConnection, opErr *error) func() {
+	if sc.netConn == nil || ctx.Done() == nil {
+		return func() {}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = sc.netConn.SetDeadline(time.Now())
+	})
+	return func() {
+		if stop() && *opErr == nil {
+			_ = sc.netConn.SetDeadline(time.Time{})
+		} else if *opErr == nil && ctx.Err() != nil {
+			*opErr = ctx.Err()
+		}
+	}
+}
+
+func (s *SFTPAdapter) ReadContext(ctx context.Context, path string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := s.pool.getContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	client := conn.(*sftpConnection).sftp
+	sc := conn.(*sftpConnection)
+	client := sc.sftp
 	fullPath, err := s.fullPath(path, false)
 	if err != nil {
 		s.pool.put(conn, err)
 		return nil, err
 	}
+	var openErr error
+	unbind := bindNetConnDeadline(ctx, sc, &openErr)
+	var f *sftp.File
 	if err := verifyRemoteNoSymlinkEscape(client, s.config.BasePath, fullPath); err != nil {
-		s.pool.put(conn, nil)
-		return nil, err
+		openErr = err
+	} else {
+		f, openErr = client.Open(fullPath)
 	}
-	f, err := client.Open(fullPath)
-	if err != nil {
-		s.pool.put(conn, err)
-		return nil, err
+	unbind()
+	if openErr != nil {
+		if f != nil {
+			_ = f.Close()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			s.pool.put(conn, ctxErr)
+			return nil, ctxErr
+		}
+		s.pool.put(conn, openErr)
+		return nil, openErr
 	}
-	return &sftpReadCloser{file: f, pool: s.pool, conn: conn}, nil
+	rc := &sftpReadCloser{file: f, pool: s.pool, conn: conn, ctx: ctx}
+	if ctx.Done() != nil {
+		rc.stopCancel = context.AfterFunc(ctx, func() {
+			_ = rc.Close()
+		})
+	}
+	return rc, nil
 }
 
 // sftpReadCloser wraps an open remote file and returns the pooled connection
@@ -367,20 +412,55 @@ func (s *SFTPAdapter) Read(path string) (io.ReadCloser, error) {
 // the *sftp.Client directly) lets the close correctly signal op-success so the
 // connection is reused.
 type sftpReadCloser struct {
-	file      *sftp.File
-	pool      *sftpPool
-	conn      sftpConn
-	closeOnce sync.Once
-	closeErr  error
+	file       *sftp.File
+	pool       *sftpPool
+	conn       sftpConn
+	ctx        context.Context
+	stopCancel func() bool
+	closeOnce  sync.Once
+	closeErr   error
 }
 
-func (r *sftpReadCloser) Read(p []byte) (int, error) { return r.file.Read(p) }
+func (r *sftpReadCloser) Read(p []byte) (int, error) {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			_ = r.Close()
+			return 0, err
+		}
+	}
+	n, err := r.file.Read(p)
+	if err != nil && r.ctx != nil {
+		if ctxErr := r.ctx.Err(); ctxErr != nil {
+			_ = r.Close()
+			return n, ctxErr
+		}
+	}
+	return n, err
+}
+
 func (r *sftpReadCloser) Close() error {
+	if r.stopCancel != nil {
+		r.stopCancel()
+	}
 	r.closeOnce.Do(func() {
+		var ctxErr error
+		if r.ctx != nil {
+			ctxErr = r.ctx.Err()
+		}
+		if ctxErr != nil {
+			if sc, ok := r.conn.(*sftpConnection); ok && sc.netConn != nil {
+				_ = sc.netConn.SetDeadline(time.Now())
+			}
+		}
 		r.closeErr = r.file.Close()
-		// Return the connection to the pool. We treat a file-close error as a
-		// connection-level error to be safe (the remote state is uncertain).
-		r.pool.put(r.conn, r.closeErr)
+		putErr := r.closeErr
+		if putErr == nil {
+			putErr = ctxErr
+		}
+		// Return the connection to the pool. We treat a file-close error or
+		// cancelled context as a connection-level error to be safe (the remote
+		// state is uncertain or the socket deadline was tripped).
+		r.pool.put(r.conn, putErr)
 	})
 	return r.closeErr
 }
@@ -479,28 +559,25 @@ func wrapSFTPListError(err error, fullPath string) error {
 	return fmt.Errorf("sftp: list %s: %w", fullPath, err)
 }
 
-func (s *SFTPAdapter) List(prefix string) (_ []FileInfo, retErr error) {
-	conn, err := s.pool.get()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { s.pool.put(conn, retErr) }()
-	client := conn.(*sftpConnection).sftp
+func (s *SFTPAdapter) List(prefix string) ([]FileInfo, error) {
+	return s.ListContext(context.Background(), prefix)
+}
 
-	fullPath, err := s.fullPath(prefix, true)
-	if err != nil {
+func (s *SFTPAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := verifyRemoteNoSymlinkEscape(client, s.config.BasePath, fullPath); err != nil {
-		return nil, err
-	}
-	entries, err := client.ReadDir(fullPath)
+	entries, err := s.readDir(ctx, prefix, true)
 	if err != nil {
-		return nil, wrapSFTPListError(err, fullPath)
+		return nil, err
 	}
 
 	var files []FileInfo
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		files = append(files, FileInfo{
 			Path:    remoteJoin(prefix, e.Name()),
 			Size:    e.Size(),
@@ -509,6 +586,33 @@ func (s *SFTPAdapter) List(prefix string) (_ []FileInfo, retErr error) {
 		})
 	}
 	return files, nil
+}
+
+func (s *SFTPAdapter) readDir(ctx context.Context, prefix string, allowRoot bool) (_ []os.FileInfo, retErr error) {
+	conn, err := s.pool.getContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { s.pool.put(conn, retErr) }()
+	sc := conn.(*sftpConnection)
+	client := sc.sftp
+
+	fullPath, err := s.fullPath(prefix, allowRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer bindNetConnDeadline(ctx, sc, &retErr)()
+	if err := verifyRemoteNoSymlinkEscape(client, s.config.BasePath, fullPath); err != nil {
+		return nil, err
+	}
+	entries, err := client.ReadDirContext(ctx, fullPath)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if err != nil {
+		return nil, wrapSFTPListError(err, fullPath)
+	}
+	return entries, nil
 }
 
 func (s *SFTPAdapter) Stat(path string) (_ FileInfo, retErr error) {
@@ -662,4 +766,7 @@ func (s *SFTPAdapter) RemoveEmptyDir(dir string) (retErr error) {
 	return client.RemoveDirectory(fullPath)
 }
 
-var _ Adapter = (*SFTPAdapter)(nil)
+var (
+	_ Adapter       = (*SFTPAdapter)(nil)
+	_ ContextReader = (*SFTPAdapter)(nil)
+)

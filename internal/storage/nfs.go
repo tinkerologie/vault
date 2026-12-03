@@ -368,10 +368,18 @@ func (n *NFSAdapter) WriteFrom(path string, open func() (io.ReadCloser, error)) 
 }
 
 func (n *NFSAdapter) Read(path string) (io.ReadCloser, error) {
+	return n.ReadContext(context.Background(), path)
+}
+
+func (n *NFSAdapter) ReadContext(ctx context.Context, path string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := n.ready(); err != nil {
 		return nil, err
 	}
-	return n.local.Read(path)
+	return n.local.ReadContext(ctx, path)
 }
 
 func (n *NFSAdapter) ReadRange(path string, offset, length int64) (io.ReadCloser, error) {
@@ -389,10 +397,18 @@ func (n *NFSAdapter) Delete(path string) error {
 }
 
 func (n *NFSAdapter) List(prefix string) ([]FileInfo, error) {
+	return n.ListContext(context.Background(), prefix)
+}
+
+func (n *NFSAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := n.ready(); err != nil {
 		return nil, err
 	}
-	return n.local.List(prefix)
+	return n.local.ListContext(ctx, prefix)
 }
 
 func (n *NFSAdapter) Stat(path string) (FileInfo, error) {
@@ -449,4 +465,7 @@ func (n *NFSAdapter) RemoveEmptyDir(dir string) error {
 	return n.local.RemoveEmptyDir(dir)
 }
 
-var _ Adapter = (*NFSAdapter)(nil)
+var (
+	_ Adapter       = (*NFSAdapter)(nil)
+	_ ContextReader = (*NFSAdapter)(nil)
+)

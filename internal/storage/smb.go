@@ -92,13 +92,20 @@ func NewSMBAdapter(config SMBConfig) (*SMBAdapter, error) {
 const smbDialTimeout = 30 * time.Second
 
 func (s *SMBAdapter) connect() (smbShare, smbSession, error) {
+	return s.connectContext(context.Background())
+}
+
+func (s *SMBAdapter) connectContext(ctx context.Context) (smbShare, smbSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if s.connectFn != nil {
 		return s.connectFn()
 	}
-	return s.dialSMB()
+	return s.dialSMBContext(ctx)
 }
 
-func (s *SMBAdapter) dialSMB() (smbShare, smbSession, error) {
+func (s *SMBAdapter) dialSMBContext(ctx context.Context) (smbShare, smbSession, error) {
 	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
 
 	d := &smb2.Dialer{
@@ -108,10 +115,10 @@ func (s *SMBAdapter) dialSMB() (smbShare, smbSession, error) {
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), smbDialTimeout)
+	dialCtx, cancel := context.WithTimeout(ctx, smbDialTimeout)
 	defer cancel()
 
-	session, err := d.Dial(ctx, addr)
+	session, err := d.Dial(dialCtx, addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("smb dial: %w", err)
 	}
@@ -177,8 +184,23 @@ func (s *SMBAdapter) WriteFrom(path string, open func() (io.ReadCloser, error)) 
 	return streamWriteFrom(s, path, open)
 }
 
+func shareWithContext(share smbShare, ctx context.Context) smbShare {
+	if scoped, ok := share.(smbContextShare); ok {
+		return scoped.withContext(ctx)
+	}
+	return share
+}
+
 func (s *SMBAdapter) Read(path string) (io.ReadCloser, error) {
-	share, session, err := s.connect()
+	return s.ReadContext(context.Background(), path)
+}
+
+func (s *SMBAdapter) ReadContext(ctx context.Context, path string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	share, session, err := s.connectContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -189,22 +211,40 @@ func (s *SMBAdapter) Read(path string) (io.ReadCloser, error) {
 		_ = session.Logoff()
 		return nil, err
 	}
-	f, err := share.Open(fullPath)
+	scoped := shareWithContext(share, ctx)
+	f, err := scoped.Open(fullPath)
 	if err != nil {
 		_ = share.Umount()
 		_ = session.Logoff()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
-	return &smbReadCloser{file: f, share: share, session: session}, nil
+	return &smbReadCloser{file: f, share: share, session: session, ctx: ctx}, nil
 }
 
 type smbReadCloser struct {
 	file    smbFile
 	share   smbShare
 	session smbSession
+	ctx     context.Context
 }
 
-func (r *smbReadCloser) Read(p []byte) (int, error) { return r.file.Read(p) }
+func (r *smbReadCloser) Read(p []byte) (int, error) {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := r.file.Read(p)
+	if err != nil && r.ctx != nil {
+		if ctxErr := r.ctx.Err(); ctxErr != nil {
+			return n, ctxErr
+		}
+	}
+	return n, err
+}
 func (r *smbReadCloser) Close() error {
 	var errs []error
 	if err := r.file.Close(); err != nil {
@@ -313,7 +353,15 @@ func wrapSMBListError(err error, fullPath string) error {
 }
 
 func (s *SMBAdapter) List(prefix string) ([]FileInfo, error) {
-	share, session, err := s.connect()
+	return s.ListContext(context.Background(), prefix)
+}
+
+func (s *SMBAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	share, session, err := s.connectContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -324,13 +372,19 @@ func (s *SMBAdapter) List(prefix string) ([]FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries, err := share.ReadDir(fullPath)
+	entries, err := shareWithContext(share, ctx).ReadDir(fullPath)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, wrapSMBListError(err, fullPath)
 	}
 
 	var files []FileInfo
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		files = append(files, FileInfo{
 			Path:    filepath.Join(prefix, e.Name()),
 			Size:    e.Size(),
@@ -468,4 +522,7 @@ func (s *SMBAdapter) RemoveEmptyDir(dir string) error {
 	return share.Remove(fullPath)
 }
 
-var _ Adapter = (*SMBAdapter)(nil)
+var (
+	_ Adapter       = (*SMBAdapter)(nil)
+	_ ContextReader = (*SMBAdapter)(nil)
+)

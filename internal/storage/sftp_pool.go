@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"sync"
 )
@@ -38,18 +39,35 @@ func newSFTPPool(size int, dial func() (sftpConn, error)) *sftpPool {
 // errSFTPPoolClosed if the pool is closed while waiting (or already closed),
 // so a backup whose adapter is torn down on cancellation does not block forever.
 func (p *sftpPool) get() (sftpConn, error) {
+	return p.getContext(context.Background())
+}
+
+// getContext borrows a connection while honoring ctx cancellation.
+func (p *sftpPool) getContext(ctx context.Context) (sftpConn, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Fast-path: if the pool is already closed, don't even try to acquire the
 	// semaphore. This makes get() deterministically return an error when called
 	// after closeAll(), regardless of whether a semaphore slot is free.
 	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-p.done:
 		return nil, errSFTPPoolClosed
 	default:
 	}
 	select {
 	case p.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-p.done:
 		return nil, errSFTPPoolClosed
+	}
+	if err := ctx.Err(); err != nil {
+		<-p.sem
+		return nil, err
 	}
 	p.mu.Lock()
 	if p.closed {

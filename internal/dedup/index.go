@@ -216,7 +216,7 @@ func (idx *Index) RebuildFromStorageContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	entries, err := idx.adapter.List(indexRootPath)
+	entries, err := storage.ListContext(ctx, idx.adapter, indexRootPath)
 	if err != nil {
 		return fmt.Errorf("dedup: list index: %w", err)
 	}
@@ -295,7 +295,7 @@ func (idx *Index) forEachIndexEntry(ctx context.Context, entries []storage.FileI
 		if e.IsDir {
 			continue
 		}
-		rc, err := idx.adapter.Read(e.Path)
+		rc, err := storage.ReadContext(ctx, idx.adapter, e.Path)
 		if err != nil {
 			return fmt.Errorf("dedup: read index %s: %w", e.Path, err)
 		}

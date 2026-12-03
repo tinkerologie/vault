@@ -7353,8 +7353,11 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 
 	// List all entries under the storage root.
 	// Empty prefix = destination root for every adapter (S3 rejects ".").
-	topEntries, err := adapter.List("")
+	topEntries, err := storage.ListContext(ctx, adapter, "")
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("listing storage root: %w", err)
 	}
 
@@ -7371,8 +7374,11 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 		if !jobDir.IsDir {
 			continue
 		}
-		runEntries, err := adapter.List(jobDir.Path)
+		runEntries, err := storage.ListContext(ctx, adapter, jobDir.Path)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			log.Printf("runner: scan: failed to list %s: %v", jobDir.Path, err)
 			continue
 		}
@@ -7384,13 +7390,19 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 				continue
 			}
 			manifestPath := runDir.Path + "/manifest.json"
-			rc, err := adapter.Read(manifestPath)
+			rc, err := storage.ReadContext(ctx, adapter, manifestPath)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 				continue // No manifest — skip.
 			}
 			data, err := bounded.ReadAll(rc, bounded.ManifestBytes)
 			_ = rc.Close()
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 				log.Printf("runner: scan: skipping %s: %v", manifestPath, err)
 				continue
 			}

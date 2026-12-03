@@ -65,10 +65,14 @@ type escrowPayload struct {
 // ErrNoPassphraseEscrow when there is none and ErrPassphraseMismatch when
 // passphrase does not open it (or it belongs to another repository).
 func readEscrow(a storage.Adapter, repoUUID, passphrase string) ([]byte, error) {
+	return readEscrowContext(context.Background(), a, repoUUID, passphrase)
+}
+
+func readEscrowContext(ctx context.Context, a storage.Adapter, repoUUID, passphrase string) ([]byte, error) {
 	if passphrase == "" {
 		return nil, ErrNoPassphraseEscrow
 	}
-	rc, err := a.Read(escrowPath)
+	rc, err := storage.ReadContext(ctx, a, escrowPath)
 	if err != nil {
 		if storage.IsNotExist(err) {
 			return nil, ErrNoPassphraseEscrow
@@ -140,11 +144,11 @@ func OpenRepoFromEscrowContext(ctx context.Context, d *db.DB, a storage.Adapter,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfg, _, err := readRepoConfig(a)
+	cfg, _, err := readRepoConfigContext(ctx, a)
 	if err != nil {
 		return nil, err
 	}
-	master, err := readEscrow(a, cfg.UUID, passphrase)
+	master, err := readEscrowContext(ctx, a, cfg.UUID, passphrase)
 	if err != nil {
 		return nil, err
 	}

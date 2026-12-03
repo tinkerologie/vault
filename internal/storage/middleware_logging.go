@@ -52,11 +52,16 @@ func (l *loggingAdapter) WriteFrom(p string, open func() (io.ReadCloser, error))
 }
 
 func (l *loggingAdapter) Read(p string) (io.ReadCloser, error) {
+	return l.ReadContext(context.Background(), p)
+}
+
+func (l *loggingAdapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
 	if !l.enabled {
-		return l.inner.Read(p)
+		return ReadContext(ctx, l.inner, p)
 	}
 	start := time.Now()
-	rc, err := l.inner.Read(p)
+	rc, err := ReadContext(ctx, l.inner, p)
 	l.trace("read", p, start, err)
 	return rc, err
 }
@@ -82,11 +87,16 @@ func (l *loggingAdapter) Delete(p string) error {
 }
 
 func (l *loggingAdapter) List(p string) ([]FileInfo, error) {
+	return l.ListContext(context.Background(), p)
+}
+
+func (l *loggingAdapter) ListContext(ctx context.Context, p string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
 	if !l.enabled {
-		return l.inner.List(p)
+		return ListContext(ctx, l.inner, p)
 	}
 	start := time.Now()
-	out, err := l.inner.List(p)
+	out, err := ListContext(ctx, l.inner, p)
 	l.trace("list", p, start, err)
 	return out, err
 }
@@ -124,3 +134,5 @@ func (l *loggingAdapter) Close() error {
 func (l *loggingAdapter) RemoveEmptyDir(dir string) error {
 	return forwardRemoveEmptyDir(l.inner, dir)
 }
+
+var _ ContextReader = (*loggingAdapter)(nil)

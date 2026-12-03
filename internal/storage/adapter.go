@@ -64,6 +64,50 @@ func (r *rangeReader) Close() error {
 	return r.closer.Close()
 }
 
+// ContextReader is an optional interface implemented by adapters and middleware
+// wrappers that support context-aware Read and List operations. Callers should
+// use storage.ReadContext and storage.ListContext instead of type-asserting
+// directly.
+type ContextReader interface {
+	ReadContext(ctx context.Context, path string) (io.ReadCloser, error)
+	ListContext(ctx context.Context, prefix string) ([]FileInfo, error)
+}
+
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// ReadContext opens path for reading while honoring ctx cancellation. When a
+// implements ContextReader, it delegates to a.ReadContext; otherwise it checks
+// ctx.Err() and falls back to a.Read.
+func ReadContext(ctx context.Context, a Adapter, path string) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cr, ok := a.(ContextReader); ok {
+		return cr.ReadContext(ctx, path)
+	}
+	return a.Read(path)
+}
+
+// ListContext lists entries under prefix while honoring ctx cancellation. When
+// a implements ContextReader, it delegates to a.ListContext; otherwise it
+// checks ctx.Err() and falls back to a.List.
+func ListContext(ctx context.Context, a Adapter, prefix string) ([]FileInfo, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cr, ok := a.(ContextReader); ok {
+		return cr.ListContext(ctx, prefix)
+	}
+	return a.List(prefix)
+}
+
 // CloseAdapter closes an adapter if it implements io.Closer.
 // Safe to call on any Adapter; adapters without resources are no-ops.
 func CloseAdapter(a Adapter) {

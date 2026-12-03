@@ -692,3 +692,120 @@ type listFailAdapter struct {
 func (a *listFailAdapter) List(prefix string) ([]storage.FileInfo, error) {
 	return nil, a.err
 }
+
+type blockingContextAdapter struct {
+	storage.Adapter
+	onList func(context.Context, string) ([]storage.FileInfo, error)
+	onRead func(context.Context, string) (io.ReadCloser, error)
+}
+
+func (a *blockingContextAdapter) ListContext(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+	if a.onList != nil {
+		return a.onList(ctx, prefix)
+	}
+	return storage.ListContext(ctx, a.Adapter, prefix)
+}
+
+func (a *blockingContextAdapter) ReadContext(ctx context.Context, path string) (io.ReadCloser, error) {
+	if a.onRead != nil {
+		return a.onRead(ctx, path)
+	}
+	return storage.ReadContext(ctx, a.Adapter, path)
+}
+
+func TestDedupContext_CancelsBlockedStorageReadAndList(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, err := db.OpenWithOptions(filepath.Join(dir, "vault.db"), db.OpenOptions{
+		DedupPath: filepath.Join(dir, "pool", "dedup.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "blk", Type: "local", Config: "{}", DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := bytes.Repeat([]byte{0x66}, SecretSize)
+	adapter := NewFakeAdapter()
+	r, err := InitRepo(d, adapter, destID, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.EnsurePassphraseEscrow("pw"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Put(bytes.Repeat([]byte("blk-"), 1024)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DropDedupState(destID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. OpenRepoContext cancels while ListContext(_vault/index) blocks.
+	ctxList, cancelList := context.WithCancel(t.Context())
+	blkList := &blockingContextAdapter{
+		Adapter: adapter,
+		onList: func(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+			cancelList()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	if _, err := OpenRepoContext(ctxList, d, blkList, destID, sk); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenRepoContext blocked ListContext = %v, want context.Canceled", err)
+	}
+
+	// 2. OpenRepoContext cancels while ReadContext(_vault/repo.json) blocks.
+	ctxCfg, cancelCfg := context.WithCancel(t.Context())
+	blkCfg := &blockingContextAdapter{
+		Adapter: adapter,
+		onRead: func(ctx context.Context, path string) (io.ReadCloser, error) {
+			if path == repoConfigPath {
+				cancelCfg()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return storage.ReadContext(ctx, adapter, path)
+		},
+	}
+	if _, err := OpenRepoContext(ctxCfg, d, blkCfg, destID, sk); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenRepoContext blocked ReadContext(repo.json) = %v, want context.Canceled", err)
+	}
+
+	// 3. OpenRepoFromEscrowContext cancels while ReadContext(master.escrow.age) blocks.
+	ctxEsc, cancelEsc := context.WithCancel(t.Context())
+	blkEsc := &blockingContextAdapter{
+		Adapter: adapter,
+		onRead: func(ctx context.Context, path string) (io.ReadCloser, error) {
+			if path == escrowPath {
+				cancelEsc()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return storage.ReadContext(ctx, adapter, path)
+		},
+	}
+	if _, err := OpenRepoFromEscrowContext(ctxEsc, d, blkEsc, destID, "pw"); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenRepoFromEscrowContext blocked ReadContext(escrow) = %v, want context.Canceled", err)
+	}
+
+	// 4. RebuildFromStorageContext cancels while ReadContext(index blob) blocks.
+	ctxIdx, cancelIdx := context.WithCancel(t.Context())
+	blkIdx := &blockingContextAdapter{
+		Adapter: adapter,
+		onRead: func(ctx context.Context, path string) (io.ReadCloser, error) {
+			cancelIdx()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	if err := NewIndex(d, blkIdx, destID).RebuildFromStorageContext(ctxIdx); !errors.Is(err, context.Canceled) {
+		t.Errorf("RebuildFromStorageContext blocked ReadContext = %v, want context.Canceled", err)
+	}
+}
