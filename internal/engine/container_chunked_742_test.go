@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	containertypes "github.com/moby/moby/api/types/container"
 	imagetypes "github.com/moby/moby/api/types/image"
@@ -27,7 +28,7 @@ var gitea742Settings = []struct {
 	{"appdata_only absent", map[string]any{}, false},
 	{"appdata_only true", map[string]any{"appdata_only": true}, false},
 	{"appdata_only explicitly false", map[string]any{"appdata_only": false}, true},
-	{"system mounts force-included", map[string]any{"appdata_only": true, "included_mounts": []any{"/etc/localtime", "/etc/timezone", "/hostetc", "/etc/hosts"}}, false},
+	{"system mounts force-included", map[string]any{"appdata_only": true, "included_mounts": []any{"/etc/localtime", "/etc/timezone", "/hostetc", "/etc/hosts", "/othertz"}}, false},
 }
 
 // gitea742Protected are the mounts whose host source is, or resolves into,
@@ -62,6 +63,12 @@ func gitea742Mock(t *testing.T) (*mockDockerClient, string) {
 	if err := os.WriteFile(filepath.Join(other, "o.txt"), []byte("o"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A non-appdata symlink into a protected tree: the wizard would offer it
+	// as an overridable non-appdata mount without the resolved-path check.
+	otherLink := filepath.Join(t.TempDir(), "tz-link")
+	if err := os.Symlink("/etc/hosts", otherLink); err != nil {
+		t.Fatal(err)
+	}
 	return &mockDockerClient{
 		inspectResp: client.ContainerInspectResult{
 			Container: containertypes.InspectResponse{
@@ -76,6 +83,7 @@ func gitea742Mock(t *testing.T) (*mockDockerClient, string) {
 					{Type: mounttypes.TypeBind, Source: etcDirLink, Destination: "/hostetc"},
 					{Type: mounttypes.TypeBind, Source: etcFileLink, Destination: "/etc/hosts"},
 					{Type: mounttypes.TypeBind, Source: other, Destination: "/other"},
+					{Type: mounttypes.TypeBind, Source: otherLink, Destination: "/othertz"},
 				},
 			},
 		},
@@ -125,6 +133,14 @@ func TestContainerChunkedBackupSkipsSystemPathMounts742(t *testing.T) {
 					t.Errorf("system mount %s not recorded as skipped: %+v (present %v)", dest, e, ok)
 				}
 			}
+			// A non-appdata symlink into /etc is skipped either as non-appdata
+			// or, once ticked or in legacy mode, as a protected path.
+			if _, ok := m.Files[containerVolFilePrefix+"/othertz"]; ok {
+				t.Error("/othertz (symlink to /etc/hosts) was backed up")
+			}
+			if e, ok := m.Files[containerVolPrefix+"/othertz"]; !ok || e.Size != volumeSkippedSize {
+				t.Errorf("/othertz not recorded as skipped: %+v (present %v)", e, ok)
+			}
 			if e := m.Files[containerVolPrefix+"/other"]; (e.Size != volumeSkippedSize) != tc.wantOther {
 				t.Errorf("/other backed up = %v, want %v", e.Size != volumeSkippedSize, tc.wantOther)
 			}
@@ -163,6 +179,9 @@ func TestContainerBackupSkipsSystemPathMounts742(t *testing.T) {
 					t.Errorf("system mount %s = %#v, want skipped with %q", dest, e, systemPathSkipReason)
 				}
 			}
+			if byDest["/othertz"].BackedUp {
+				t.Errorf("/othertz (symlink to /etc/hosts) was backed up: %#v", byDest["/othertz"])
+			}
 			if byDest["/other"].BackedUp != tc.wantOther {
 				t.Errorf("/other = %#v, want backed up %v", byDest["/other"], tc.wantOther)
 			}
@@ -186,7 +205,7 @@ func TestListMountsSystemPathsNotOverridable742(t *testing.T) {
 	if m := byDest["/data"]; m.AutoSkip {
 		t.Errorf("/data = %+v, want included", m)
 	}
-	for _, dest := range gitea742Protected {
+	for _, dest := range append(gitea742Protected, "/othertz") {
 		if m := byDest[dest]; !m.AutoSkip || m.Overridable || m.SkipReason != systemPathSkipReason {
 			t.Errorf("%s = %+v, want non-overridable %q skip", dest, m, systemPathSkipReason)
 		}
@@ -212,6 +231,35 @@ func TestResolvesIntoProtectedTree742(t *testing.T) {
 	} {
 		if got := resolvesIntoProtectedTree(tc.mnt, tc.resolved); got != tc.want {
 			t.Errorf("resolvesIntoProtectedTree(%s %s -> %s) = %v, want %v", tc.mnt.Type, tc.mnt.Source, tc.resolved, got, tc.want)
+		}
+	}
+}
+
+// A differential run of a running container pre-scans its volumes to decide
+// whether to stop it. A mount resolving into a protected tree must be left
+// out of that scan as well as the backup (issue #742).
+func TestContainerChunkedDifferentialRunningSkipsSystemPathMounts742(t *testing.T) {
+	mock, appdata := gitea742Mock(t)
+	mock.inspectResp.Container.State = &containertypes.State{Running: true}
+	r, _, cleanup := dedup.NewTestRepoForEngine(t)
+	t.Cleanup(cleanup)
+	h := &ContainerHandler{cli: mock}
+
+	item := gitea742Item(map[string]any{"appdata_only": false, "changed_since": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)}, appdata)
+	mID, err := h.BackupChunked(context.Background(), item, r, nil, nil)
+	if err != nil {
+		t.Fatalf("BackupChunked() error = %v", err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := r.GetManifest(mID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dest := range append(gitea742Protected, "/othertz") {
+		if e, ok := m.Files[containerVolPrefix+dest]; !ok || e.Size != volumeSkippedSize {
+			t.Errorf("system mount %s not recorded as skipped: %+v (present %v)", dest, e, ok)
 		}
 	}
 }
