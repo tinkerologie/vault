@@ -1635,4 +1635,46 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 			t.Fatalf("CleanupPendingNFSMounts dir = %q, want %q", dir2, dir1)
 		}
 	})
+
+	// Case 3: a mount queued while a cleanup sweep is already in flight is picked up in a follow-up pass without retrying failed ones.
+	t.Run("mid-sweep queued mount triggers single follow-up pass", func(t *testing.T) {
+		first := t.TempDir()
+		second := t.TempDir()
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		secondDone := make(chan string, 1)
+		var firstCalls int
+		unmountExport = func(dir string) error {
+			if dir == first {
+				firstCalls++
+				if firstCalls == 1 {
+					close(firstStarted)
+					<-releaseFirst
+				}
+				return errors.New("still busy")
+			}
+			secondDone <- dir
+			return nil
+		}
+
+		recordPendingNFSUnmount(first)
+		triggerPendingNFSCleanup()
+		<-firstStarted
+		// Queue second while first's sweep is active.
+		recordPendingNFSUnmount(second)
+		triggerPendingNFSCleanup()
+		close(releaseFirst)
+
+		select {
+		case got := <-secondDone:
+			if got != second {
+				t.Fatalf("follow-up sweep unmounted %q, want %q", got, second)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for follow-up sweep of mid-sweep queued mount")
+		}
+		if firstCalls != 1 {
+			t.Fatalf("first failed mount retried %d times in same sweep, want 1", firstCalls)
+		}
+	})
 }

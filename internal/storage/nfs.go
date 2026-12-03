@@ -55,6 +55,7 @@ var (
 	pendingNFSMu       sync.Mutex
 	pendingNFSUnmounts []string
 	pendingNFSCleaning bool
+	pendingNFSRescan   bool
 )
 
 func recordPendingNFSUnmount(dir string) {
@@ -64,6 +65,9 @@ func recordPendingNFSUnmount(dir string) {
 	pendingNFSMu.Lock()
 	if !slices.Contains(pendingNFSUnmounts, dir) {
 		pendingNFSUnmounts = append(pendingNFSUnmounts, dir)
+		if pendingNFSCleaning {
+			pendingNFSRescan = true
+		}
 	}
 	pendingNFSMu.Unlock()
 }
@@ -71,15 +75,29 @@ func recordPendingNFSUnmount(dir string) {
 // CleanupPendingNFSMounts retries unmounting any temporary NFS mount points
 // whose unmount previously failed, removing their directories once unmounted.
 func CleanupPendingNFSMounts() {
+	cleanupPendingNFSMounts(nil)
+}
+
+func cleanupPendingNFSMounts(skip map[string]struct{}) {
 	pendingNFSMu.Lock()
-	dirs := pendingNFSUnmounts
-	pendingNFSUnmounts = nil
+	var dirs, deferred []string
+	for _, dir := range pendingNFSUnmounts {
+		if _, seen := skip[dir]; seen {
+			deferred = append(deferred, dir)
+			continue
+		}
+		dirs = append(dirs, dir)
+	}
+	pendingNFSUnmounts = deferred
 	pendingNFSMu.Unlock()
 	if len(dirs) == 0 {
 		return
 	}
 	var still []string
 	for _, dir := range dirs {
+		if skip != nil {
+			skip[dir] = struct{}{}
+		}
 		if err := unmountExport(dir); err != nil {
 			log.Printf("Warning: nfs unmount %s failed: %v", dir, err)
 			still = append(still, dir)
@@ -108,14 +126,21 @@ func triggerPendingNFSCleanup() {
 		return
 	}
 	pendingNFSCleaning = true
+	pendingNFSRescan = false
 	pendingNFSMu.Unlock()
 	go func() {
-		defer func() {
+		seen := make(map[string]struct{})
+		for {
+			cleanupPendingNFSMounts(seen)
 			pendingNFSMu.Lock()
-			pendingNFSCleaning = false
+			if !pendingNFSRescan {
+				pendingNFSCleaning = false
+				pendingNFSMu.Unlock()
+				return
+			}
+			pendingNFSRescan = false
 			pendingNFSMu.Unlock()
-		}()
-		CleanupPendingNFSMounts()
+		}
 	}()
 }
 
