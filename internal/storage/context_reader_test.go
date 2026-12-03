@@ -1496,3 +1496,121 @@ func TestMiddleware_AdditionalContextBranches(t *testing.T) {
 	}
 	_ = rc.Close()
 }
+
+func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
+	origCtxMount := mountExportContext
+	origMount := mountExport
+	origUnmount := unmountExport
+	pendingNFSMu.Lock()
+	origPending := append([]string(nil), pendingNFSUnmounts...)
+	pendingNFSUnmounts = nil
+	pendingNFSMu.Unlock()
+	t.Cleanup(func() {
+		mountExportContext = origCtxMount
+		mountExport = origMount
+		unmountExport = origUnmount
+		pendingNFSMu.Lock()
+		pendingNFSUnmounts = origPending
+		pendingNFSMu.Unlock()
+	})
+
+	// Case 1: ctx cancels right as mountExportContext succeeds (nil err) and unmount fails once -> queued in stale & unmounted on Close().
+	t.Run("mountExportContext completes as ctx cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var unmounted []string
+		unmountAttempts := 0
+		mountExport = nil
+		mountExportContext = func(context.Context, ...string) ([]byte, error) {
+			cancel()
+			return nil, nil
+		}
+		unmountExport = func(dir string) error {
+			unmountAttempts++
+			if unmountAttempts == 1 {
+				return errors.New("busy")
+			}
+			unmounted = append(unmounted, dir)
+			return nil
+		}
+
+		a, err := NewNFSAdapter(NFSConfig{Host: "10.0.0.1", Export: "/srv/vault"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ListContext(ctx, ""); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ListContext err = %v, want context.Canceled", err)
+		}
+		if len(a.stale) != 1 {
+			t.Fatalf("stale = %v, want 1 refused mount retained for retry", a.stale)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if len(unmounted) != 1 {
+			t.Fatalf("expected Close to retry and unmount refused mount, got %v", unmounted)
+		}
+	})
+
+	// Case 2: legacy mountExport finishes nil AFTER <-ctx.Done() -> cleaned asynchronously via unmountExport/pendingNFSUnmounts.
+	t.Run("late mountExport completion after cancel is unmounted", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		started := make(chan struct{})
+		release := make(chan struct{})
+		doneCleanup := make(chan string, 1)
+		mountExportContext = nil
+		mountExport = func(args ...string) ([]byte, error) {
+			close(started)
+			<-release
+			return nil, nil
+		}
+		unmountAttempts := 0
+		unmountExport = func(dir string) error {
+			unmountAttempts++
+			if unmountAttempts == 1 {
+				doneCleanup <- dir
+				return errors.New("still busy")
+			}
+			doneCleanup <- dir
+			return nil
+		}
+
+		a, err := NewNFSAdapter(NFSConfig{Host: "10.0.0.1", Export: "/srv/vault"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = a.Close() }()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, e := a.ListContext(ctx, "")
+			errCh <- e
+		}()
+
+		<-started
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("ListContext err = %v, want context.Canceled", err)
+		}
+		close(release)
+		dir1 := <-doneCleanup
+		if dir1 == "" {
+			t.Fatal("expected late unmount attempt on dir")
+		}
+		// Poll briefly until recordPendingNFSUnmount runs, then CleanupPendingNFSMounts retries it.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			pendingNFSMu.Lock()
+			n := len(pendingNFSUnmounts)
+			pendingNFSMu.Unlock()
+			if n > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		CleanupPendingNFSMounts()
+		dir2 := <-doneCleanup
+		if dir2 != dir1 {
+			t.Fatalf("CleanupPendingNFSMounts dir = %q, want %q", dir2, dir1)
+		}
+	})
+}

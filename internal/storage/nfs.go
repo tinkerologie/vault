@@ -133,6 +133,9 @@ func runNFSCommandContext(ctx context.Context, timeout time.Duration, name strin
 	cmd := exec.CommandContext(cmdCtx, name, args...) // #nosec G204 //nolint:gosec // fixed command; args validated in NewNFSAdapter or a vault-controlled temp dir
 	cmd.WaitDelay = nfsWaitDelay
 	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return out, nil
+	}
 	if parentErr := ctx.Err(); parentErr != nil {
 		return out, parentErr
 	}
@@ -263,13 +266,33 @@ func (n *NFSAdapter) mountLockedContext(ctx context.Context) error {
 				err error
 			}
 			ch := make(chan mountResult, 1)
+			var abortMu sync.Mutex
+			aborted := false
 			go func() {
 				o, e := mountExport(args...)
+				abortMu.Lock()
+				wasAborted := aborted
+				abortMu.Unlock()
+				if wasAborted {
+					if e == nil {
+						if uerr := unmountExport(dir); uerr != nil {
+							recordPendingNFSUnmount(dir)
+						} else {
+							_ = os.Remove(dir)
+						}
+					} else {
+						_ = os.Remove(dir)
+					}
+					return
+				}
 				ch <- mountResult{o, e}
 			}()
 			select {
 			case <-ctx.Done():
-				mountErr = ctx.Err()
+				abortMu.Lock()
+				aborted = true
+				abortMu.Unlock()
+				return fmt.Errorf("nfs: mount %s failed: %w", source, ctx.Err())
 			case res := <-ch:
 				out, mountErr = res.out, res.err
 			}
@@ -280,6 +303,9 @@ func (n *NFSAdapter) mountLockedContext(ctx context.Context) error {
 	if mountErr != nil {
 		_ = os.Remove(dir)
 		return fmt.Errorf("nfs: mount %s failed: %w\n%s", source, mountErr, strings.TrimSpace(string(out)))
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return n.abortMount(dir, fmt.Errorf("nfs: mount %s canceled: %w", source, ctxErr))
 	}
 
 	basePath := dir
