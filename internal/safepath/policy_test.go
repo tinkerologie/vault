@@ -44,6 +44,13 @@ func TestDestinationPolicies(t *testing.T) {
 			[]string{"/", "/etc", "/etc/ssh", "/root/.ssh", "/usr/local", "/var/lib/x", "/var", "/proc/1", "/private/etc/ssh"},
 		},
 		{
+			// A container mount source for a backup: wherever a folder item may
+			// read, plus a named volume's data directory (issue #746).
+			"container mount source", CheckContainerMountSource,
+			[]string{"/mnt/user/appdata/plex", "/boot/config/plugins/foo", "/opt/data", "/var/lib/docker/volumes/db/_data", "/var/lib/docker/volumes/db/_data/sub"},
+			[]string{"/", "/etc", "/etc/hosts", "/var/lib/docker", "/var/lib/docker/volumes", "/var/lib/docker/volumes/db", "/var/lib/docker/volumes/db/other", "/var/lib/docker/image/_data", "/var/lib/x", "/proc/1", "/mnt/user/../../var/lib/docker/volumes/db/_data", "relative/_data"},
+		},
+		{
 			"snapshot", CheckSnapshotLocation,
 			[]string{"/mnt/cache/.vault/vault.db", "/boot/config/plugins/vault/vault.db", "/tmp/s/vault.db"},
 			[]string{"/etc/passwd", "/usr/local/x.db", "/mnt", "/mnt/a\nSNAPSHOT_PATH=/etc/passwd"},
@@ -76,6 +83,27 @@ func TestIsDockerVolumeData(t *testing.T) {
 	} {
 		if got := isDockerVolumeData(p); got != want {
 			t.Errorf("isDockerVolumeData(%q) = %v", p, got)
+		}
+		if got := IsDockerVolumeData(p); got != want {
+			t.Errorf("IsDockerVolumeData(%q) = %v", p, got)
+		}
+	}
+}
+
+// IsDockerVolumeData takes a path as written: it cleans it and maps macOS's
+// /private alias before matching, and never touches the disk.
+func TestIsDockerVolumeDataCleansInput(t *testing.T) {
+	t.Parallel()
+	for p, want := range map[string]bool{
+		"/var/lib/docker/volumes/db/_data/":         true,
+		"/var/lib/docker/volumes//db/_data":         true,
+		"/private/var/lib/docker/volumes/db/_data":  true,
+		"/var/lib/docker/volumes/db/_data/../other": false,
+		"/var/lib/docker/volumes/_data":             false,
+		"var/lib/docker/volumes/db/_data":           false,
+	} {
+		if got := IsDockerVolumeData(p); got != want {
+			t.Errorf("IsDockerVolumeData(%q) = %v, want %v", p, got, want)
 		}
 	}
 }
