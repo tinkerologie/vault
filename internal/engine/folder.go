@@ -313,6 +313,11 @@ func (h *FolderHandler) BackupChunked(ctx context.Context, item BackupItem, repo
 	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, safepath.CheckFolderLocation)
 }
 
+// checkContainerMountSource authorizes a container mount source before
+// backupMountChunked chunks it. A variable so tests can observe the decision:
+// a named volume's real data directory cannot be created outside a Docker host.
+var checkContainerMountSource = safepath.CheckContainerMountSource
+
 // backupMountChunked chunks one container mount for ContainerHandler. The
 // source is authorized as a container mount source, which also admits a
 // named volume's data directory under /var/lib/docker (issue #746). It is

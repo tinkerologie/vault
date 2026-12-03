@@ -269,3 +269,77 @@ func TestListMountsNamedVolumeLookalikes746(t *testing.T) {
 		}
 	}
 }
+
+// volumeLookalikes746 are bind mounts of Docker's volume tree that are not a
+// volume's data: they must be skipped as host system paths even when the
+// user force-includes them. The host paths are never touched.
+var volumeLookalikes746 = []containertypes.MountPoint{
+	{Type: mounttypes.TypeBind, Source: "/var/lib/docker/volumes/demo", Destination: "/volparent"},
+	{Type: mounttypes.TypeBind, Source: "/var/lib/docker/volumes", Destination: "/volumes"},
+}
+
+func lookalike746Item() BackupItem {
+	return BackupItem{Name: "demo", Type: "container", Settings: map[string]any{
+		"id": "deadbeef", "appdata_only": false, "included_mounts": []any{"/volparent", "/volumes"},
+	}}
+}
+
+// A backup run, not just the classifier, leaves the lookalike binds out while
+// still backing up the named volume (issue #746).
+func TestContainerChunkedBackupSkipsVolumeLookalikes746(t *testing.T) {
+	mock, _ := namedVolume746Mock(t)
+	c := &mock.inspectResp.Container
+	c.Mounts = append(c.Mounts, volumeLookalikes746...)
+	r, _, cleanup := dedup.NewTestRepoForEngine(t)
+	t.Cleanup(cleanup)
+	h := &ContainerHandler{cli: mock}
+
+	mID, err := h.BackupChunked(context.Background(), lookalike746Item(), r, nil, nil)
+	if err != nil {
+		t.Fatalf("BackupChunked() error = %v", err)
+	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := r.GetManifest(mID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := m.Files[containerVolPrefix+"/vol"]; !ok || e.Size == volumeSkippedSize {
+		t.Errorf("named volume /vol not backed up: %+v (present %v)", e, ok)
+	}
+	for _, mnt := range volumeLookalikes746 {
+		if e, ok := m.Files[containerVolPrefix+mnt.Destination]; !ok || e.Size != volumeSkippedSize {
+			t.Errorf("lookalike bind %s not recorded as skipped: %+v (present %v)", mnt.Destination, e, ok)
+		}
+	}
+}
+
+func TestContainerBackupSkipsVolumeLookalikes746(t *testing.T) {
+	mock, _ := namedVolume746Mock(t)
+	c := &mock.inspectResp.Container
+	c.Mounts = append(c.Mounts, volumeLookalikes746...)
+	h := &ContainerHandler{cli: mock}
+	destDir := t.TempDir()
+
+	result, err := h.Backup(context.Background(), lookalike746Item(), destDir, func(string, int, string) {})
+	if err != nil || !result.Success {
+		t.Fatalf("Backup() = %+v, %v", result, err)
+	}
+	entries, present, err := readVolumeManifest(destDir)
+	if err != nil || !present {
+		t.Fatalf("readVolumeManifest error = %v, present = %v", err, present)
+	}
+	byDest := map[string]volumeManifestEntry{}
+	for _, e := range entries {
+		byDest[e.Destination] = e
+	}
+	if !byDest["/vol"].BackedUp {
+		t.Errorf("named volume /vol not backed up: %#v", byDest["/vol"])
+	}
+	for _, mnt := range volumeLookalikes746 {
+		if e := byDest[mnt.Destination]; e.BackedUp || e.SkipReason != systemPathSkipReason {
+			t.Errorf("lookalike bind %s = %#v, want skipped with %q", mnt.Destination, e, systemPathSkipReason)
+		}
+	}
+}
