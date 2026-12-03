@@ -270,6 +270,19 @@ func resolveVolumeArchive(sourceDir, manifestArchive, source string, legacyIndex
 	return "", lastErr
 }
 
+// skipReasonUnchanged marks a differential's volume that was not archived
+// because nothing in it changed: its data lives in an earlier step.
+const skipReasonUnchanged = "unchanged since reference"
+
+// deliberatelySkipped reports whether the restore point recorded a volume as
+// skipped on purpose — non-appdata, a protected path, an exclusion — rather
+// than unchanged. Such a volume has no data in this point, so an archive an
+// earlier chain step left behind for it must not be restored over live data
+// (issue #742).
+func deliberatelySkipped(entry volumeManifestEntry, found bool) bool {
+	return found && !entry.BackedUp && entry.SkipReason != "" && entry.SkipReason != skipReasonUnchanged
+}
+
 // findVolumeManifestEntry resolves the manifest entry for a mount, preferring
 // the stable key and falling back to the mount index so manifests written
 // before #352 still resolve.
@@ -1444,7 +1457,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				}
 				if !changed {
 					entry.BackedUp = false
-					entry.SkipReason = "unchanged since reference"
+					entry.SkipReason = skipReasonUnchanged
 					manifest = append(manifest, entry)
 					continue
 				}
@@ -1921,6 +1934,11 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		// volume's target (issue #352). Restore points written before that
 		// fix are still index-named, hence the fallbacks.
 		savedEntry, entryFound := findVolumeManifestEntry(savedManifest, mount.Source, i)
+
+		if deliberatelySkipped(savedEntry, entryFound) {
+			log.Printf("engine: restore: skipping volume %s (was excluded: %s)", mount.Source, savedEntry.SkipReason)
+			continue
+		}
 
 		legacyIndex := legacyVolumeIndex(savedEntry, entryFound, manifestPresent, i)
 
