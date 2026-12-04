@@ -16,6 +16,7 @@
 //     {:else} branch as the console, so the box always exists when it is
 //     clicked.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setStyle } from '../lib/theme.svelte.js'
 import { fireEvent, render, screen } from '@testing-library/svelte'
 import { createFixtureStore } from '../test-support/logs-store.svelte.js'
 import { makeEntries } from '../test-support/logs-entries.js'
@@ -662,6 +663,40 @@ describe('row marking and display', () => {
     await fireEvent.click(filtersBtn)
     await flush()
     expect(filtersBtn.getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('toggles Collapse, Details, Problems, More menu focusout, and Retro terminal header', async () => {
+    setStyle('retro')
+    try {
+      await mountLogs({ entries: makeEntries(2) })
+      expect(document.querySelector('.retro-terminal')).not.toBeNull()
+      expect(document.querySelector('.retro-terminal-bar')?.textContent).toContain('VAULT://LOGS')
+
+      const collapseBtn = screen.getByRole('button', { name: /^Collapse:/ })
+      await fireEvent.click(collapseBtn)
+      await flush()
+      expect(collapseBtn.getAttribute('aria-pressed')).toBe('false')
+
+      const detailsBtn = screen.getByRole('button', { name: /^Details:/ })
+      await fireEvent.click(detailsBtn)
+      await flush()
+      expect(detailsBtn.getAttribute('aria-pressed')).toBe('true')
+
+      const problemsBtn = screen.getByRole('button', { name: 'Problems' })
+      await fireEvent.click(problemsBtn)
+      await flush()
+      expect(problemsBtn.getAttribute('aria-pressed')).toBe('true')
+
+      const moreBtn = screen.getByRole('button', { name: 'More log actions' })
+      await fireEvent.click(moreBtn)
+      await flush()
+      expect(screen.getByRole('menuitem', { name: /Purge all logs/ })).toBeTruthy()
+      await fireEvent.focusOut(moreBtn.parentElement, { relatedTarget: document.body })
+      await flush()
+      expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
+    } finally {
+      setStyle('default')
+    }
   })
 })
 

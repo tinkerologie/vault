@@ -219,7 +219,7 @@ Default light/dark cards use whisper-soft ambient depth (`0 1px 2px rgb(15 23 42
 
 ### Named Rules
 
-**The Flat-By-Default Rule.** Surfaces are flat at rest. A shadow means "this is floating above the page and can be dismissed". Never put one on a card to make it look more important.
+**The Whisper-Soft Depth Rule.** Default light/dark cards use a hairline border and whisper-soft ambient shadow to separate white cards from the cool-slate canvas (`#f4f5f7`), with a 2px hover lift on interactive Dashboard tiles. Heavy elevation (`Overlay`, `Float`) is reserved strictly for floating overlays (dialogs, sheets, toasts). Retro and 1-Bit stay strictly flat.
 
 ## Shapes
 
@@ -259,7 +259,7 @@ Quiet and plain: a small rounded rectangle, a medium-weight 14px label, and a co
 - **Focus:** the global accent outline.
 - **Error:** a danger-coloured border and 12px danger message under the field, linked with `aria-describedby` and `aria-invalid` (being adopted, #688).
 - **Checkboxes and radios:** native, tinted with `accent-vault`.
-- **Switches:** one `Switch` component (`web/src/components/Switch.svelte`): a full-pill 36 × 20px track (44 × 24px with `size="md"`), amber when on, with a `switch-thumb` thumb. It draws its own 3:1 edges: the off track and its thumb in `switch-edge`, the on track in `focus-ring` and the on thumb in `on-vault`. The default is a controlled `button role="switch"` whose caller saves in `onchange`; `native` renders a visually hidden checkbox (for `bind:checked` and `<label for>`), whose focus ring shows on the track. Below 1024px a row switch gets a 44px target.
+- **Switches:** one `Switch` component (`web/src/components/Switch.svelte`): a full-pill 36 × 20px track (44 × 24px with `size="md"`), Guardian Amber (`bg-vault`) with white thumb (`bg-on-vault`) when on, and `bg-switch-off` with `bg-switch-thumb` when off—both meeting 3:1 directly without dark outline rings. The default is a controlled `button role="switch"` whose caller saves in `onchange`; `native` renders a visually hidden checkbox (for `bind:checked` and `<label for>`), whose focus ring shows on the track. Below 1024px a row switch gets a 44px target.
 - **Touch size:** below 1024px every visible text field and select is at least 44px tall (`max-lg:min-h-11`).
 - **Choice cards:** type cards, storage-type cards and radio cards share one selected style (`cardClass()` in `web/src/lib/selectable.js`): a Guardian Amber border over a 10% amber tint, neutral Sunken Grey at rest. A category hue may colour the card's icon, never its selection.
 
@@ -273,7 +273,7 @@ One icon module, `web/src/lib/icons.js`: `ICONS` (close, warning, check, chevron
 
 ### Navigation
 
-- **Sidebar item:** 14px medium, 8px radius, 20px outline icon plus label. Inactive items are Muted Ink, with Sunken Grey and Ink on hover. The active item gets a 10% amber tint, Amber Ink text and `aria-current="page"`, and its pill slides in over 200ms.
+- **Sidebar item:** 14px medium, 8px radius, 20px outline icon (or 16×16 pixel-art icon in Retro) plus label. Inactive items are Muted Ink, with Sunken Slate and Ink on hover. The active item gets a 10% amber tint, Amber Ink text and `aria-current="page"`, with crisp color transition (no opacity-0 blink).
 - **Section labels:** uppercase 12px eyebrows (PROTECT, RECOVER, SYSTEM).
 - **Mobile:** a bottom tab bar of five icon-plus-label items, with the active item in Amber Ink. More opens a sheet listing the rest.
 
@@ -289,8 +289,7 @@ The Dashboard opens with a single verdict banner: "All backups healthy", "Needs 
 
 - Route content fades up 8px over 250ms (ease-out).
 - Dialogs rise 16px from 98% scale over 250ms (`cubic-bezier(0.16, 1, 0.3, 1)`); the backdrop fades in over 200ms.
-- List items stagger by 50ms each, capped at ten.
-- Progress bars shimmer while running.
+- Progress bars shimmer while running; live status dots pulse gently.
 - Exits are faster than entrances (200ms ease-in).
 - Under `prefers-reduced-motion`, every animation and transition completes instantly.
 
@@ -303,7 +302,7 @@ The Dashboard opens with a single verdict banner: "All backups healthy", "Needs 
 - **Do** pair every status colour with a word or icon (The Status Speaks Twice Rule).
 - **Do** use semantic tokens only, and check new UI in all five theme styles in light and dark (the Playwright contrast suite covers each).
 - **Do** show exact values (paths, sizes, counts, times) in tabular figures, and wrap long paths and names rather than overflowing.
-- **Do** keep surfaces flat with 1px hairlines, 8px control radius and 12px container radius.
+- **Do** keep surfaces calm with 1px hairlines, whisper-soft ambient card depth on Default, 8px control radius, and 12px container radius.
 - **Do** inherit Unraid's light or dark mode when embedded, until the user picks a Vault theme.
 - **Do** meet WCAG 2.2 AA: 4.5:1 text, 3:1 for focus rings and control boundaries, 24px minimum targets (44px on touch), and visible labels.
 
@@ -311,9 +310,9 @@ The Dashboard opens with a single verdict banner: "All backups healthy", "Needs 
 
 - **Don't** use amber as decoration: not for headings, resting borders, icons, backgrounds or status meaning.
 - **Don't** show green, "All clear" or a zero when data failed to load or is unknown.
-- **Don't** put shadows on cards or add gradients or glassmorphism to surfaces. Backdrop blur is for the dialog backdrop only.
+- **Don't** add heavy drop shadows, gradients, or glassmorphism to resting cards. Backdrop blur is for the dialog backdrop only.
 - **Don't** set text below 12px or in fixed pixel sizes.
 - **Don't** use raw Tailwind palette classes or hex values in components.
-- **Don't** use emoji as icons; use the 24px outline icon set with `aria-hidden` when decorative.
-- **Don't** put white text on Guardian Amber.
+- **Don't** use emoji as icons; use the 24px outline icon set (or Retro pixel icons) with `aria-hidden` when decorative.
+- **Don't** put dark text on Guardian Amber (`#b85c00`); always pair it with crisp white `on-vault` (`#ffffff`, `4.60:1` WCAG AA).
 - **Don't** add webfonts to the Default style; the system stack is the brand's typeface.
