@@ -28,12 +28,15 @@
     md: { track: 'w-11 h-6', thumb: 'w-5 h-5', on: 'translate-x-5' },
   }
   let dims = $derived(SIZES[size] || SIZES.sm)
-  let trackClass = $derived(`switch-track relative inline-block shrink-0 ${dims.track} rounded-full transition-colors ${checked
-    ? 'bg-vault shadow-[inset_0_0_0_1px_var(--color-focus-ring)]'
-    : 'bg-surface-4 shadow-[inset_0_0_0_1px_var(--color-switch-edge)]'}`)
-  let thumbClass = $derived(`absolute top-0.5 left-0.5 ${dims.thumb} rounded-full bg-switch-thumb transition-transform ${checked
-    ? `${dims.on} shadow-[0_0_0_1px_var(--color-on-vault)]`
-    : 'shadow-[0_0_0_1px_var(--color-switch-edge)]'}`)
+  // Sleek pill switch: the off track (switch-off) and on track (vault) both
+  // clear 3:1 against card surfaces and their thumbs (switch-thumb / on-vault),
+  // eliminating harsh dark outlines while keeping WCAG 2.2 AA in every theme.
+  let trackClass = $derived(`switch-track relative inline-block shrink-0 ${dims.track} rounded-full transition-colors duration-200 ease-out ${checked
+    ? 'bg-vault'
+    : 'bg-switch-off'}`)
+  let thumbClass = $derived(`absolute top-0.5 left-0.5 ${dims.thumb} rounded-full shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${checked
+    ? `${dims.on} bg-on-vault`
+    : 'bg-switch-thumb'}`)
 
   function toggle(/** @type {MouseEvent} */ e) {
     if (stopPropagation) e.stopPropagation()

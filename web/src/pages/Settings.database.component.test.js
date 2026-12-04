@@ -43,7 +43,7 @@ vi.mock('../lib/api.js', () => ({
 }))
 
 async function openDatabaseSettings() {
-  await navigate('/settings')
+  await navigate('/settings/system')
   render(Settings)
   return screen.findByRole('heading', { name: 'Database Location' })
 }

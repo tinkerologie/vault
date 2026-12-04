@@ -75,7 +75,7 @@ const over = (fg, alpha, bg) =>
   '#' + rgb(fg).map((v, i) => Math.round(v * alpha + rgb(bg)[i] * (1 - alpha)).toString(16).padStart(2, '0')).join('')
 
 const SEMANTIC = [
-  'vault', 'vault-dark', 'vault-text', 'vault-light', 'on-vault', 'on-status', 'placeholder', 'focus-ring', 'switch-edge',
+  'vault', 'vault-dark', 'vault-text', 'vault-light', 'on-vault', 'on-status', 'placeholder', 'focus-ring', 'switch-off', 'switch-edge',
   'surface', 'surface-2', 'surface-3', 'surface-4', 'surface-5', 'border', 'border-hover',
   'text', 'text-muted', 'text-dim', 'success', 'danger', 'warning', 'info',
   ...['blue', 'purple', 'emerald', 'cyan', 'amber', 'rose', 'orange'].flatMap((h) => [`hue-${h}`, `hue-${h}-bg`]),
@@ -105,20 +105,21 @@ function paletteShadesInUse() {
 }
 
 /**
- * Focus rings and switches (#684), for every style. A switch track is outlined
- * in switch-edge when off and focus-ring when on; its thumb is ringed in
- * switch-edge on the off track and on-vault on the amber one (app.css).
+ * Focus rings and switches (#684, #749), for every style. The off track
+ * (switch-off) and on track (vault) meet 3:1 directly against card surfaces
+ * and their thumbs (switch-thumb when off, on-vault when on), with no harsh
+ * outline rings needed.
  */
 function controlPairs(c) {
   const list = []
   const add = (label, fg, bg, min) => list.push([label, fg, bg, min])
   for (const s of ['surface', 'surface-2', 'surface-3']) add(`focus ring on ${s}`, c('focus-ring'), c(s), 3)
   for (const s of ['surface', 'surface-2']) {
-    add(`off switch track edge on ${s}`, c('switch-edge'), c(s), 3)
-    add(`on switch track edge on ${s}`, c('focus-ring'), c(s), 3)
+    add(`off switch track on ${s}`, c('switch-off'), c(s), 3)
+    add(`on switch track on ${s}`, c('vault'), c(s), 3)
   }
-  add('off switch thumb ring on its track', c('switch-edge'), c('surface-4'), 3)
-  add('on switch thumb ring on its track', c('on-vault'), c('vault'), 3)
+  add('off switch thumb on its track', c('switch-thumb'), c('switch-off'), 3)
+  add('on switch thumb on its track', c('on-vault'), c('vault'), 3)
   return list
 }
 
@@ -229,12 +230,11 @@ describe('focus ring and switch rules', () => {
     expect(rule('*:focus-visible {')).toMatch(/outline: 2px solid var\(--color-focus-ring\)/)
   })
 
-  it('outlines off tracks and rings thumbs in the one Switch', () => {
+  it('uses high-contrast track and thumb tokens in the one Switch', () => {
     const sw = readFileSync(join(SRC, 'components/Switch.svelte'), 'utf8')
-    expect(sw).toContain("'bg-surface-4 shadow-[inset_0_0_0_1px_var(--color-switch-edge)]'")
-    expect(sw).toContain("'bg-vault shadow-[inset_0_0_0_1px_var(--color-focus-ring)]'")
-    expect(sw).toContain('shadow-[0_0_0_1px_var(--color-on-vault)]')
-    expect(sw).toContain("'shadow-[0_0_0_1px_var(--color-switch-edge)]'")
+    expect(sw).toContain("'bg-switch-off'")
+    expect(sw).toContain("'bg-vault'")
+    expect(sw).toContain('bg-on-vault')
     expect(sw).toContain('bg-switch-thumb')
     // The visually hidden checkbox's focus shows on its track.
     expect(rule('input.peer:focus-visible + .switch-track')).toMatch(/outline: 2px solid var\(--color-focus-ring\)/)

@@ -24,6 +24,7 @@
   import PasswordInput from './PasswordInput.svelte'
   import InlineSpinner from './InlineSpinner.svelte'
   import { ICONS, ITEM_TYPE_ICONS } from '../lib/icons.js'
+  import ItemIcon from './ItemIcon.svelte'
 
   let { jobs = [], onrestore = () => {}, initialJobId = null, initialType = null, initialName = null, onmount = null } = $props()
 
@@ -1550,9 +1551,7 @@
                     <svg aria-hidden="true" class="w-3 h-3 text-on-vault" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d={ICONS.check}/></svg>
                   {/if}
                 </div>
-                <div class="w-7 h-7 rounded-lg bg-surface-3 flex items-center justify-center shrink-0 group-hover:bg-vault/10 transition-colors">
-                  <svg aria-hidden="true" class="w-4 h-4 {itemTypeColor(item.type)}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={itemTypeIcon(item.type)}/></svg>
-                </div>
+                <ItemIcon type={item.type} name={item.name} size="md" class="group-hover:bg-vault/10 transition-colors" />
                 <div class="min-w-0 flex-1">
                   <p class="text-sm font-medium text-text truncate" title={itemDisplayLabel(item)}>{itemDisplayLabel(item)}</p>
                 </div>

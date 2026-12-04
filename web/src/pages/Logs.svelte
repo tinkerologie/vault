@@ -24,6 +24,7 @@
   import { readHashFilters, writeHashFilters } from '../lib/urlFilters.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS } from '../lib/icons.js'
+  import { getStyle } from '../lib/theme.svelte.js'
 
   // Filters live in the hash query (#693): level, category, job and search
   // survive a reload, a shared link and Back.
@@ -64,6 +65,7 @@
   let copiedId = $state(null)
   let confirmPurge = $state(false)
   let purging = $state(false)
+  let moreOpen = $state(false)
   let newCount = $state(0)
   let followOffMarker = null
   let wrap = $state(false) // console-wide line wrapping for message text (#328 round 2)
@@ -71,6 +73,10 @@
   let copiedAll = $state(false) // transient confirmation for copy-all (#328 r3 #14)
   let expanded = $state.raw(new Set()) // entries whose row is open inline (#534)
   let appendingOlder = false // an older batch is landing BELOW the viewport; leave scrollTop alone
+  let mobileFiltersOpen = $state(false) // collapse filter controls behind a toggle on <640px (#749)
+  const activeFilterCount = $derived(
+    (store.levelFilter ? 1 : 0) + (store.category ? 1 : 0) + (store.jobFilter ? 1 : 0) + (store.search ? 1 : 0)
+  )
 
   // Display rows: newest-first, with date separators and consecutive
   // duplicates folded. Pure, so the ordering and collapsing rules are tested
@@ -659,21 +665,23 @@
       <p class="text-sm text-text-muted mt-1">Unified activity and run-log output</p>
     </div>
     <div role="group" aria-label="Log actions" class="flex flex-wrap items-center gap-2 sm:justify-end">
-      <button onclick={toggleWrap} aria-pressed={wrap}
-        class="px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm transition-colors flex items-center gap-1.5 {wrap ? 'text-text border-vault/50' : 'text-text-muted hover:text-text'}" title="Toggle line wrapping">
-        <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h10m-10 6h10M17 15l3-3-3-3"/></svg>
-        Wrap: {wrap ? 'on' : 'off'}
-      </button>
-      <button onclick={toggleCollapse} aria-pressed={collapse}
-        class="px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm transition-colors flex items-center gap-1.5 {collapse ? 'text-text border-vault/50' : 'text-text-muted hover:text-text'}" title="Fold consecutive repeats of the same line into one row (off while Details is on)">
-        <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
-        Collapse: {collapse ? 'on' : 'off'}
-      </button>
-      <button onclick={toggleMeta} aria-pressed={showMeta}
-        class="px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm transition-colors flex items-center gap-1.5 {showMeta ? 'text-text border-vault/50' : 'text-text-muted hover:text-text'}" title="Show the key=value metadata tail on each line">
-        <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg>
-        Details: {showMeta ? 'on' : 'off'}
-      </button>
+      <div class="inline-flex rounded-lg border border-border overflow-hidden bg-surface-3">
+        <button onclick={toggleWrap} aria-pressed={wrap}
+          class="px-3 py-2 text-sm transition-colors flex items-center gap-1.5 {wrap ? 'bg-vault text-on-vault font-medium' : 'text-text-muted hover:text-text'}" title="Toggle line wrapping">
+          <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h10m-10 6h10M17 15l3-3-3-3"/></svg>
+          Wrap: {wrap ? 'on' : 'off'}
+        </button>
+        <button onclick={toggleCollapse} aria-pressed={collapse}
+          class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {collapse ? 'bg-vault text-on-vault font-medium' : 'text-text-muted hover:text-text'}" title="Fold consecutive repeats of the same line into one row (off while Details is on)">
+          <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
+          Collapse: {collapse ? 'on' : 'off'}
+        </button>
+        <button onclick={toggleMeta} aria-pressed={showMeta}
+          class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {showMeta ? 'bg-vault text-on-vault font-medium' : 'text-text-muted hover:text-text'}" title="Show the key=value metadata tail on each line">
+          <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg>
+          Details: {showMeta ? 'on' : 'off'}
+        </button>
+      </div>
       <button onclick={copyAllLogs} disabled={store.filtered.length === 0}
         class="px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text-muted hover:text-text transition-colors flex items-center gap-1.5 disabled:opacity-40" title="Copy all filtered logs">
         {#if copiedAll}
@@ -690,11 +698,34 @@
         Export
       </button>
       {#if !isReplicaMode()}
-        <button onclick={() => confirmPurge = true} disabled={store.entries.length === 0}
-          class="px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text-muted hover:text-danger hover:bg-danger/10 transition-colors flex items-center gap-1.5 disabled:opacity-40" title="Purge all logs">
-          <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.trash}/></svg>
-          Purge
-        </button>
+        <div class="relative" onfocusout={(e) => { if (moreOpen && !confirmPurge && !e.currentTarget.contains(e.relatedTarget)) moreOpen = false }}>
+          <button
+            type="button"
+            onclick={() => { moreOpen = !moreOpen }}
+            onkeydown={(e) => { if (e.key === 'Escape' && moreOpen) { e.preventDefault(); moreOpen = false } }}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            aria-label="More log actions"
+            title="More actions"
+            class="px-2.5 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text-muted hover:text-text transition-colors inline-flex items-center justify-center"
+          >
+            <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01"/></svg>
+          </button>
+          {#if moreOpen}
+            <div role="menu" aria-label="More log actions" class="absolute right-0 mt-1.5 w-44 rounded-lg bg-surface-2 border border-border shadow-lg py-1 z-30">
+              <button
+                type="button"
+                role="menuitem"
+                onclick={() => { moreOpen = false; confirmPurge = true }}
+                disabled={store.entries.length === 0}
+                class="w-full px-3 py-2 text-left text-sm text-danger hover:bg-danger/10 transition-colors flex items-center gap-2 disabled:opacity-40"
+              >
+                <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.trash}/></svg>
+                Purge all logs…
+              </button>
+            </div>
+          {/if}
+        </div>
       {/if}
     </div>
   </div>
@@ -706,75 +737,85 @@
     </div>
   {/if}
 
-  <!-- Filter bar -->
+  <!-- Filter bar: secondary filters collapse behind Filters on <640px (#749) -->
   <div class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4">
     <button type="button" aria-pressed={store.levelFilter === 'problems'}
       onclick={() => handleLevel(store.levelFilter === 'problems' ? '' : 'problems')}
-      class="px-2 py-1 min-h-6 text-xs rounded-md bg-surface-3 border transition-colors {store.levelFilter === 'problems' ? 'border-vault text-text' : 'border-border text-text-muted hover:text-text'}"
+      class="px-2.5 max-sm:px-3 py-1 max-sm:py-2 min-h-6 max-sm:min-h-11 text-xs rounded-md max-sm:rounded-lg border transition-colors {store.levelFilter === 'problems' ? 'bg-vault border-vault text-on-vault font-medium' : 'bg-surface-3 border-border text-text-muted hover:text-text'}"
       title="Show only warnings and errors">
       Problems
     </button>
-    <div class="w-px h-4 bg-border" aria-hidden="true"></div>
-    <label class="flex items-center gap-1.5">
-      <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Level</span>
-      <select
-        value={store.levelFilter}
-        onchange={(e) => handleLevel(e.target.value)}
-        class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.levelFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
-      >
-        {#each levels as lev (lev.value)}
-          <option value={lev.value}>{lev.label}</option>
-        {/each}
-      </select>
-    </label>
-    <div class="w-px h-4 bg-border" aria-hidden="true"></div>
-    <label class="flex items-center gap-1.5">
-      <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Category</span>
-      <select
-        value={store.category}
-        onchange={(e) => handleCategory(e.target.value)}
-        class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.category ? 'border-vault text-text' : ''} max-lg:min-h-11"
-      >
-        {#each categories as cat (cat.value)}
-          <option value={cat.value}>{cat.label}</option>
-        {/each}
-      </select>
-    </label>
-    <div class="w-px h-4 bg-border" aria-hidden="true"></div>
-    <label class="flex items-center gap-1.5">
-      <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Job</span>
-      <select
-        value={store.jobFilter}
-        onchange={(e) => handleJob(e.target.value)}
-        class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.jobFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
-      >
-        <option value="">All</option>
-        {#each store.jobs as jobName (jobName)}
-          <option value={jobName}>{jobName}</option>
-        {/each}
-      </select>
-    </label>
-    <div class="w-px h-4 bg-border" aria-hidden="true"></div>
-    <label class="flex items-center gap-1.5">
-      <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Search</span>
-      <div class="relative">
-        <input
-          type="text"
-          value={store.search}
-          oninput={(e) => { store.setSearchFilter(e.target.value); snapToPresent() }}
-          placeholder="Filter logs…"
-          class="px-2 py-1 pr-6 max-lg:min-h-11 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 w-44 placeholder:text-text-muted {store.search ? 'border-vault text-text' : ''}"
-        />
-        {#if store.search}
-          <button type="button" onclick={() => { store.setSearchFilter(''); snapToPresent() }}
-            class="absolute right-1.5 top-1/2 -translate-y-1/2 text-text-dim hover:text-text text-xs leading-none" title="Clear search" aria-label="Clear search">×</button>
-        {/if}
-      </div>
-    </label>
-    {#if store.category || store.levelFilter || store.jobFilter || store.search}
-      <div class="w-px h-4 bg-border" aria-hidden="true"></div>
+    <button type="button"
+      aria-expanded={mobileFiltersOpen}
+      aria-controls="logs-filter-bar"
+      onclick={() => { mobileFiltersOpen = !mobileFiltersOpen }}
+      class="sm:hidden px-3 py-2 min-h-11 text-xs font-medium rounded-lg bg-surface-3 border transition-colors inline-flex items-center gap-1.5 {mobileFiltersOpen || activeFilterCount > 0 ? 'border-vault text-text' : 'border-border text-text-muted hover:text-text'}">
+      <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z"/></svg>
+      <span>Filters{#if activeFilterCount > 0} ({activeFilterCount}){/if}</span>
+    </button>
+    <div id="logs-filter-bar" class="{mobileFiltersOpen ? 'contents' : 'hidden sm:contents'}">
+      <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>
+      <label class="flex items-center gap-1.5">
+        <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Level</span>
+        <select
+          value={store.levelFilter}
+          onchange={(e) => handleLevel(e.target.value)}
+          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.levelFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
+        >
+          {#each levels as lev (lev.value)}
+            <option value={lev.value}>{lev.label}</option>
+          {/each}
+        </select>
+      </label>
+      <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>
+      <label class="flex items-center gap-1.5">
+        <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Category</span>
+        <select
+          value={store.category}
+          onchange={(e) => handleCategory(e.target.value)}
+          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.category ? 'border-vault text-text' : ''} max-lg:min-h-11"
+        >
+          {#each categories as cat (cat.value)}
+            <option value={cat.value}>{cat.label}</option>
+          {/each}
+        </select>
+      </label>
+      <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>
+      <label class="flex items-center gap-1.5">
+        <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Job</span>
+        <select
+          value={store.jobFilter}
+          onchange={(e) => handleJob(e.target.value)}
+          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.jobFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
+        >
+          <option value="">All</option>
+          {#each store.jobs as jobName (jobName)}
+            <option value={jobName}>{jobName}</option>
+          {/each}
+        </select>
+      </label>
+      <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>
+      <label class="flex items-center gap-1.5">
+        <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Search</span>
+        <div class="relative">
+          <input
+            type="text"
+            value={store.search}
+            oninput={(e) => { store.setSearchFilter(e.target.value); snapToPresent() }}
+            placeholder="Filter logs…"
+            class="px-2 py-1 pr-6 max-lg:min-h-11 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 w-44 placeholder:text-text-muted {store.search ? 'border-vault text-text' : ''}"
+          />
+          {#if store.search}
+            <button type="button" onclick={() => { store.setSearchFilter(''); snapToPresent() }}
+              class="hit-target absolute right-0.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center text-text-dim hover:text-text text-xs leading-none" title="Clear search" aria-label="Clear search">×</button>
+          {/if}
+        </div>
+      </label>
+    </div>
+    {#if activeFilterCount > 0}
+      <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>
       <button type="button" onclick={resetFilters}
-        class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted hover:text-text transition-colors" title="Reset all filters">
+        class="px-2 max-sm:px-3 py-1 max-sm:py-2 max-sm:min-h-11 text-xs rounded-md max-sm:rounded-lg bg-surface-3 border border-border text-text-muted hover:text-text transition-colors" title="Reset all filters">
         Reset filters
       </button>
     {/if}
@@ -822,8 +863,14 @@
         Oldest
       </button>
     {/snippet}
+    {#if getStyle() === 'retro'}
+      <div class="retro-terminal-bar" aria-hidden="true">
+        <span>VAULT://LOGS</span>
+        <span class="font-mono text-xs text-text-muted tabular-nums">{follow ? 'LIVE' : 'PAUSED'} · {store.filtered.length}</span>
+      </div>
+    {/if}
     <!-- Console wrapper: scroll container + fixed overlay buttons -->
-    <div class="relative vault-console-frame" style="max-height: 72vh">
+    <div class="relative vault-console-frame {getStyle() === 'retro' ? 'retro-terminal' : ''}" style="max-height: 72vh">
       {#if embedded}
         <!-- Embedded, the page scrolls past a console at its natural height, so
              the buttons ride zero-height sticky rails at the top and bottom of

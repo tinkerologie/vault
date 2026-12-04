@@ -205,25 +205,27 @@
       </div>
     </div>
 
-    <table class="sr-only">
-      <caption>Backup size by date</caption>
-      <thead>
-        <tr>
-          <th scope="col">Date</th>
-          <th scope="col">Total</th>
-          {#each activeCategories as cat (cat.key)}<th scope="col">{cat.label}</th>{/each}
-        </tr>
-      </thead>
-      <tbody>
-        {#each dataPoints as p, i (i)}
+    <div class="sr-only">
+      <table>
+        <caption>Backup size by date</caption>
+        <thead>
           <tr>
-            <td>{formatDateShort(p.date)}</td>
-            <td>{formatBytes(p.size)}</td>
-            {#each activeCategories as cat (cat.key)}<td>{formatBytes(p.categories[cat.key] || 0)}</td>{/each}
+            <th scope="col">Date</th>
+            <th scope="col">Total</th>
+            {#each activeCategories as cat (cat.key)}<th scope="col">{cat.label}</th>{/each}
           </tr>
-        {/each}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {#each dataPoints as p, i (i)}
+            <tr>
+              <td>{formatDateShort(p.date)}</td>
+              <td>{formatBytes(p.size)}</td>
+              {#each activeCategories as cat (cat.key)}<td>{formatBytes(p.categories[cat.key] || 0)}</td>{/each}
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
 
     <div class="flex items-center justify-between mt-2 text-xs text-text-dim tabular-nums">
       <span>{formatInt(dataPoints.length)} data points</span>

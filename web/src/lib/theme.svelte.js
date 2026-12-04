@@ -78,7 +78,7 @@ function applyTheme() {
     document.documentElement.classList.add(`theme-${style}`)
   }
 
-  // Pixel fonts (Press Start 2P / VT323) are self-hosted @font-face rules in
+  // Pixel fonts (Pixelify Sans / VT323) are self-hosted @font-face rules in
   // app.css. The browser fetches them only when the Retro style's CSS actually
   // selects the family, so there is nothing to load or unload here.
 }

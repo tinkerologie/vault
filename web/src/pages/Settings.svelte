@@ -5,11 +5,9 @@
   import { formatBytes, formatDate, snapshotMigrationMessage } from '../lib/utils.js'
   import { copyText } from '../lib/clipboard.js'
   import { getStyle, setStyle, getMode, setMode, getIsModeLocked } from '../lib/theme.svelte.js'
-  import { isEmbedded } from '../lib/runtime-config.js'
   import { isRemoteKeyClient } from '../lib/auth.svelte.js'
   import ApiKeyLocalOnlyNotice from '../components/ApiKeyLocalOnlyNotice.svelte'
   import AssistantKeys from '../components/AssistantKeys.svelte'
-  import { scrollHostTo } from '../lib/embed.js'
   import Toast from '../components/Toast.svelte'
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import Spinner from '../components/Spinner.svelte'
@@ -41,8 +39,10 @@
   // (#712). '#/settings' and unknown tabs show General.
   const tabs = [
     { id: 'general', label: 'General' },
+    { id: 'engine', label: 'Engine' },
     { id: 'security', label: 'Security' },
     { id: 'notifications', label: 'Notifications' },
+    { id: 'system', label: 'System' },
     { id: 'reference', label: 'Reference' },
   ]
   /** @type {string} */
@@ -55,72 +55,12 @@
     navigate(`/settings/${id}`, { replace })
   }
 
-  // Jump-list for the long General tab (issue #208 / E11). Everyday settings up
-  // front, power-user knobs after; clicking scrolls to the section's card.
-  const generalSections = [
-    { id: 'set-appearance', label: 'Appearance' },
-    { id: 'set-targets', label: 'Backup Targets' },
-    { id: 'set-retry', label: 'Retry Policy' },
-    { id: 'set-throttle', label: 'Upload Throttling' },
-    { id: 'set-dedup', label: 'Dedup' },
-    { id: 'set-anomaly', label: 'Anomaly Detection' },
-    { id: 'set-logging', label: 'Logging' },
-    { id: 'set-history', label: 'History Retention' },
-    { id: 'set-server', label: 'Server Info' },
-    { id: 'set-database', label: 'Database' },
-    { id: 'set-memory', label: 'Memory' },
-    { id: 'set-diagnostics', label: 'Diagnostics' },
-    { id: 'set-about', label: 'About' },
-  ]
   function onTabKeydown(e) {
     const next = tabFromKey(e, tabs.map((t) => t.id), activeTab)
     if (!next) return
     e.preventDefault()
     selectTab(next, { replace: true })
     document.getElementById(`settings-tab-${next}`)?.focus()
-  }
-
-  // Height of the sticky Jump-to bar. Fields and cards scroll clear of it
-  // when focused or jumped to (#715).
-  let stickyHeight = $state(0)
-  // Measured on mount and on resize (the bar wraps at narrow widths). Not
-  // bind:offsetHeight, which needs ResizeObserver.
-  function measureHeight(node) {
-    const measure = () => { stickyHeight = node.offsetHeight }
-    measure()
-    window.addEventListener('resize', measure)
-    return { destroy: () => window.removeEventListener('resize', measure) }
-  }
-
-  function jumpToSetting(id) {
-    const el = document.getElementById(id)
-    if (!el) return
-    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    const stickyBar = el.closest('main')?.querySelector('.sticky')
-    if (isEmbedded()) {
-      // Nothing in the frame scrolls: the host page does.
-      scrollHostTo(el.getBoundingClientRect().top - (stickyBar ? stickyBar.offsetHeight : 0))
-      el.setAttribute('tabindex', '-1')
-      el.focus({ preventScroll: true })
-      return
-    }
-    // Scroll ONLY the <main> scroll container. scrollIntoView() also scrolls the
-    // document — a programmatically-scrollable overflow:hidden box on tall pages
-    // — shoving the whole app up so the sticky Jump-to bar leaves the viewport
-    // and empty space shows below (the Diagnostics-jump bug). Offset by the
-    // sticky bar's height so the target isn't hidden under it.
-    const main = el.closest('main')
-    if (main) {
-      const offset = stickyBar ? stickyBar.offsetHeight : 0
-      const top = main.scrollTop + el.getBoundingClientRect().top - main.getBoundingClientRect().top - offset
-      main.scrollTo({ top: Math.max(0, top), behavior: reduce ? 'auto' : 'smooth' })
-    } else {
-      el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' })
-    }
-    // Move focus so keyboard / screen-reader users land in the target section
-    // (preventScroll so focusing can't re-scroll the document).
-    el.setAttribute('tabindex', '-1')
-    el.focus({ preventScroll: true })
   }
 
   // Encryption state
@@ -1101,6 +1041,16 @@
   ))
   let unsavedSections = $derived(readOnly ? [] : Object.keys(sections).filter((k) => dirty[k]).map((k) => sections[k].label))
   let anyUnsaved = $derived(unsavedSections.length > 0)
+  const TAB_SECTIONS = {
+    general: ['targets', 'retention'],
+    engine: ['retry', 'throttle', 'exclusions', 'dedup', 'anomaly'],
+    security: ['encryption', 'apiKey'],
+    notifications: ['discord', 'webhook', 'gotify', 'ntfy', 'smtp'],
+    system: ['logging', 'memory', 'database'],
+  }
+  function tabHasDirty(tabId) {
+    return !readOnly && (TAB_SECTIONS[tabId] || []).some((k) => dirty[k])
+  }
 
   // Answers the router's leave guard while "Discard changes?" is open.
   /** @type {((leave: boolean) => void) | null} */
@@ -1267,26 +1217,19 @@
           tabindex={activeTab === tab.id ? 0 : -1}
           onclick={() => selectTab(tab.id)}
           onkeydown={onTabKeydown}
-          class="px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap {activeTab === tab.id ? 'border-vault text-vault-text' : 'border-transparent text-text-muted hover:text-text'}"
+          class="px-2.5 sm:px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 {activeTab === tab.id ? 'border-vault text-vault-text' : 'border-transparent text-text-muted hover:text-text'}"
         >
           {tab.label}
+          {#if tabHasDirty(tab.id)}
+            <span class="w-1.5 h-1.5 rounded-full bg-warning" title="Unsaved changes" aria-label="Unsaved changes"></span>
+          {/if}
         </button>
       {/each}
     </div>
 
-    <div role="tabpanel" id="settings-panel-{activeTab}" aria-labelledby="settings-tab-{activeTab}" tabindex="0" class="settings-panel space-y-6" style="--sticky-offset: {activeTab === 'general' ? stickyHeight + 12 : 0}px">
+    <div role="tabpanel" id="settings-panel-{activeTab}" aria-labelledby="settings-tab-{activeTab}" tabindex="0" class="settings-panel space-y-6">
       <!-- === GENERAL TAB === -->
       {#if activeTab === 'general'}
-      <!-- Jump-to bar (#208 / E11) — sticky so long-tab settings stay reachable -->
-      <div use:measureHeight class="sticky top-0 z-10 -mx-1 px-1 py-2 bg-surface/95 backdrop-blur border-b border-border flex flex-wrap items-center gap-2">
-        <span class="text-2xs font-semibold uppercase tracking-wide text-text-muted shrink-0">Jump to</span>
-        {#each generalSections.filter(s => s.id !== 'set-database' || databaseInfo) as sec (sec.id)}
-          <button type="button" onclick={() => jumpToSetting(sec.id)}
-            class="px-2.5 py-1 text-xs font-medium rounded-full border border-border bg-surface-3 text-text-muted hover:border-vault/40 hover:text-text transition-colors whitespace-nowrap shrink-0">
-            {sec.label}
-          </button>
-        {/each}
-      </div>
 
       <!-- Appearance / Theme -->
       <div id="set-appearance" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
@@ -1297,21 +1240,25 @@
           <!-- Theme Style -->
           <div>
             <p id="theme-style-label" class="text-sm text-text-muted mb-2">Theme style</p>
-            <div role="group" aria-labelledby="theme-style-label" class="grid grid-cols-2 sm:grid-cols-3 gap-1 bg-surface-3 rounded-lg p-1 max-w-md">
+            <div role="group" aria-labelledby="theme-style-label" class="flex flex-wrap gap-1.5 bg-surface-3 rounded-lg p-1.5 max-w-xl">
               {#each [
-                { value: 'default', label: 'Default', icon: 'M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01' },
-                { value: '1bit', label: '1-Bit', icon: 'M8 9l4-4 4 4m0 6l-4 4-4-4' },
-                { value: 'retro', label: 'Retro', icon: 'M14 10l-2 1m0 0l-2-1m2 1v2.5M20 7l-2 1m2-1l-2-1m2 1v2.5M14 4l-2-1-2 1M4 7l2-1M4 7l2 1M4 7v2.5M12 21l-2-1m2 1l2-1m-2 1v-2.5M6 18l-2-1v-2.5M18 18l2-1v-2.5' },
-                { value: 'dracula', label: 'Dracula', icon: 'M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z' },
-                { value: 'catppuccin', label: 'Catppuccin', icon: 'M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z' },
+                { value: 'default', label: 'Default', swatches: ['#0f172a', '#b85c00', '#f4f5f7'] },
+                { value: '1bit', label: '1-Bit', swatches: ['#000000', '#ffffff'] },
+                { value: 'retro', label: 'Retro', swatches: ['#111827', '#ffd27a', '#62e070'] },
+                { value: 'dracula', label: 'Dracula', swatches: ['#282a36', '#bd93f9', '#ff79c6'] },
+                { value: 'catppuccin', label: 'Catppuccin', swatches: ['#1e1e2e', '#cba6f7', '#a6e3a1'] },
               ] as opt (opt.value)}
                 <button
                   type="button"
                   onclick={() => setStyle(/** @type {'default'|'1bit'|'retro'|'dracula'|'catppuccin'} */ (opt.value))}
                   aria-pressed={getStyle() === opt.value}
-                  class="flex items-center justify-center gap-1.5 px-3 py-2 text-sm rounded-md transition-all {getStyle() === opt.value ? 'bg-vault text-on-vault font-medium shadow-sm' : 'text-text-muted hover:text-text'}"
+                  class="flex items-center justify-center gap-2 px-3 py-2 max-lg:min-h-11 text-sm rounded-md transition-all {getStyle() === opt.value ? 'bg-vault text-on-vault font-medium shadow-sm' : 'text-text-muted hover:text-text hover:bg-surface-2/60'}"
                 >
-                  <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={opt.icon}/></svg>
+                  <span class="inline-flex items-center -space-x-1 shrink-0" aria-hidden="true">
+                    {#each opt.swatches as hex (hex)}
+                      <span class="w-3 h-3 rounded-full border border-border/80" style="background-color: {hex}"></span>
+                    {/each}
+                  </span>
                   {opt.label}
                 </button>
               {/each}
@@ -1430,6 +1377,11 @@
           </div>
         </div>
       </div>
+
+      {/if}
+
+      <!-- === ENGINE TAB === -->
+      {#if activeTab === 'engine'}
 
       <!-- Retry policy -->
       <div id="set-retry" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
@@ -1721,6 +1673,11 @@
         </div>
       </div>
       {/if}
+
+      {/if}
+
+      <!-- === SYSTEM TAB === -->
+      {#if activeTab === 'system'}
 
       <!-- Storage & Daemon Logging -->
       <div id="set-logging" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
@@ -2324,6 +2281,11 @@
         </div>
       </div>
 
+      {/if}
+
+      <!-- === SYSTEM TAB (cont.) === -->
+      {#if activeTab === 'system'}
+
       <!-- Server Info -->
       <div id="set-server" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
@@ -2506,8 +2468,8 @@
 
       {/if}
 
-      <!-- === GENERAL TAB (cont.) === -->
-      {#if activeTab === 'general'}
+      <!-- === SYSTEM TAB (cont.) === -->
+      {#if activeTab === 'system'}
 
       <!-- Database Location -->
       {#if databaseInfo}
@@ -2744,7 +2706,7 @@
           <h2 class="text-base font-semibold text-text">About Vault</h2>
         </div>
         <div class="p-5">
-          <p class="text-sm text-text-muted leading-relaxed max-w-[70ch]">
+          <p class="text-sm text-text-muted leading-relaxed max-w-[58ch]">
             Vault is a backup and restore manager for Unraid servers. It automates scheduled, encrypted backups of Docker containers, libvirt VMs, plugins, ZFS datasets, and arbitrary folders (including the Unraid flash drive) to a wide range of storage destinations &mdash; local paths, SFTP, SMB/CIFS, NFS, WebDAV, and S3-compatible object stores (AWS S3, Backblaze B2, MinIO, Cloudflare R2, Wasabi).
           </p>
 

@@ -5,6 +5,7 @@ import RestoreRequestReview from './RestoreRequestReview.svelte'
 
 const api = vi.hoisted(() => ({
   listRestoreRequests: vi.fn(),
+  listAssistantKeys: vi.fn(),
   getRestoreRequest: vi.fn(),
 }))
 vi.mock('../lib/api.js', () => ({ api }))
@@ -32,7 +33,18 @@ const request = {
   eligible_for_approval: true,
 }
 
-beforeEach(() => vi.resetAllMocks())
+beforeEach(() => {
+  vi.resetAllMocks()
+  api.listAssistantKeys.mockResolvedValue([{ id: 1, name: 'Recovery advisor' }])
+})
+
+it('hides the panel when no assistant keys or requests exist (#749)', async () => {
+  api.listAssistantKeys.mockResolvedValue([])
+  api.listRestoreRequests.mockResolvedValue({ requests: [] })
+  render(RestoreRequestList)
+  await vi.waitFor(() => expect(api.listAssistantKeys).toHaveBeenCalled())
+  expect(screen.queryByRole('region', { name: 'Pending Restore Requests' })).toBeNull()
+})
 
 it('shows an empty pending state and refreshes the review links', async () => {
   api.listRestoreRequests.mockResolvedValueOnce({ requests: [] })
@@ -58,6 +70,12 @@ it('shows expired request history, retries an error, and loads the next cursor',
   render(RestoreRequestList, { history: true })
   await screen.findByText('Could not load Restore Requests.')
   await fireEvent.click(screen.getByRole('button', { name: 'Refresh requests' }))
+  // History requests collapse by default behind a count disclosure (#749).
+  const toggle = await screen.findByRole('button', { name: /Request history/i })
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  expect(screen.queryByText('expired')).toBeNull()
+  await fireEvent.click(toggle)
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
   await screen.findByText('expired')
   await fireEvent.click(screen.getByRole('button', { name: 'Load more requests' }))
   await screen.findByText('withdrawn')
