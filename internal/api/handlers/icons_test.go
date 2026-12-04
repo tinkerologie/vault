@@ -198,5 +198,36 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 		if rr.Code != http.StatusNotFound {
 			t.Fatalf("expected 404 for missing container dir, got %d", rr.Code)
 		}
+
+		// Subdirectory inside containerIconDirs is skipped during case-insensitive scan,
+		// and readConfinedFile rejects bad component names, missing dirs, and directories.
+		sub := filepath.Join(containerDir, "subdir-icon.png")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := readConfinedFile(containerDir, "../bad", 10); ok {
+			t.Fatal("expected readConfinedFile to reject traversal")
+		}
+		if _, ok := readConfinedFile(filepath.Join(tmp, "missing"), "a.png", 10); ok {
+			t.Fatal("expected readConfinedFile to reject missing dir")
+		}
+		if _, ok := readConfinedFile(containerDir, "subdir-icon.png", 10); ok {
+			t.Fatal("expected readConfinedFile to reject directory")
+		}
+		// VM with missing XML file returns 404.
+		rr = httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest("vm", "MissingXML"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for missing VM XML, got %d", rr.Code)
+		}
+		// VM pointing to missing icon image returns 404.
+		if err := os.WriteFile(filepath.Join(libvirtDir, "BrokenIcon.xml"), []byte(`<domain><metadata><vmtemplate icon="doesnotexist.png"/></metadata></domain>`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rr = httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest("vm", "BrokenIcon"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for VM referencing missing image, got %d", rr.Code)
+		}
 	})
 }

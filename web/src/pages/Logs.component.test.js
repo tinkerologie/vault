@@ -686,11 +686,21 @@ describe('row marking and display', () => {
       await fireEvent.click(problemsBtn)
       await flush()
       expect(problemsBtn.getAttribute('aria-pressed')).toBe('true')
+      expect(screen.getByRole('button', { name: /Filters/ })).toBeTruthy()
 
       const moreBtn = screen.getByRole('button', { name: 'More log actions' })
+      // Escape while menu is closed is a no-op
+      await fireEvent.keyDown(moreBtn, { key: 'Escape' })
       await fireEvent.click(moreBtn)
       await flush()
+      const purgeItem = screen.getByRole('menuitem', { name: /Purge all logs/ })
+      expect(purgeItem).toBeTruthy()
+      // Non-Escape key and focus remaining inside the menu keep it open
+      await fireEvent.keyDown(purgeItem, { key: 'ArrowDown' })
+      await fireEvent.focusOut(moreBtn.parentElement, { relatedTarget: purgeItem })
+      await flush()
       expect(screen.getByRole('menuitem', { name: /Purge all logs/ })).toBeTruthy()
+
       await fireEvent.focusOut(moreBtn.parentElement, { relatedTarget: document.body })
       await flush()
       expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
