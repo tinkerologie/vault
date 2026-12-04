@@ -637,6 +637,30 @@ describe('row marking and display', () => {
     expect(screen.getByTitle('Backup finished').className).toContain('font-medium')
     expect(screen.getByTitle(plain.message).className).not.toContain('font-medium')
   })
+
+  it('tucks Purge inside the More actions menu and toggles mobile Filters', async () => {
+    await mountLogs({ entries: makeEntries(2) })
+    const moreBtn = screen.getByRole('button', { name: 'More log actions' })
+    await fireEvent.click(moreBtn)
+    await flush()
+    const purgeItem = screen.getByRole('menuitem', { name: /Purge all logs/ })
+    expect(purgeItem).toBeTruthy()
+    await fireEvent.keyDown(moreBtn, { key: 'Escape' })
+    await flush()
+    expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
+
+    await fireEvent.click(moreBtn)
+    await flush()
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Purge all logs/ }))
+    await flush()
+    expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
+
+    const filtersBtn = screen.getByRole('button', { name: /^Filters/ })
+    expect(filtersBtn.getAttribute('aria-expanded')).toBe('false')
+    await fireEvent.click(filtersBtn)
+    await flush()
+    expect(filtersBtn.getAttribute('aria-expanded')).toBe('true')
+  })
 })
 
 /** The entries the current fixture store holds, oldest first. */

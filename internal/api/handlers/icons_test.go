@@ -106,4 +106,77 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("alternate image formats and oversized or empty files", func(t *testing.T) {
+		for _, tc := range []struct {
+			file string
+			name string
+			want string
+		}{
+			{"Grafana-icon.webp", "Grafana", "image/webp"},
+			{"Plex-icon.jpg", "Plex", "image/jpeg"},
+			{"Home-icon.svg", "Home", "image/svg+xml"},
+		} {
+			if err := os.WriteFile(filepath.Join(containerDir, tc.file), []byte("img"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			rr := httptest.NewRecorder()
+			h.GetIcon(rr, newIconRequest("container", tc.name))
+			if rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != tc.want {
+				t.Fatalf("%s: got %d (%q), want 200 (%q)", tc.name, rr.Code, rr.Header().Get("Content-Type"), tc.want)
+			}
+		}
+
+		// Empty icon file returns 404.
+		if err := os.WriteFile(filepath.Join(containerDir, "Empty-icon.png"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest("container", "Empty"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for empty icon, got %d", rr.Code)
+		}
+
+		// Oversized icon (>512 KiB) returns 404.
+		big := make([]byte, maxIconBytes+10)
+		if err := os.WriteFile(filepath.Join(containerDir, "Big-icon.png"), big, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rr = httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest("container", "Big"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for oversized icon, got %d", rr.Code)
+		}
+	})
+
+	t.Run("vm xml edge cases and defaults", func(t *testing.T) {
+		// VM XML without icon attribute returns 404.
+		if err := os.WriteFile(filepath.Join(libvirtDir, "NoIcon.xml"), []byte(`<domain><name>NoIcon</name></domain>`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest("vm", "NoIcon"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for VM without icon, got %d", rr.Code)
+		}
+
+		// Default constructor populates standard Unraid directories.
+		def := NewIconHandler()
+		if len(def.containerIconDirs) == 0 || def.vmIconDir == "" || def.libvirtXMLDir == "" {
+			t.Fatalf("NewIconHandler missing default paths: %+v", def)
+		}
+
+		// Empty vmIconDir / libvirtXMLDir returns 404 cleanly.
+		emptyH := &IconHandler{containerIconDirs: []string{filepath.Join(tmp, "missing")}}
+		rr = httptest.NewRecorder()
+		emptyH.GetIcon(rr, newIconRequest("vm", "Fedora"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for empty vm dirs, got %d", rr.Code)
+		}
+		rr = httptest.NewRecorder()
+		emptyH.GetIcon(rr, newIconRequest("container", "MariaDB"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for missing container dir, got %d", rr.Code)
+		}
+	})
 }
