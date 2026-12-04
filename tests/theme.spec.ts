@@ -169,16 +169,18 @@ test.describe('Themed navigation links', () => {
       await page.goto('/#/jobs');
       const active = nav(page).getByRole('link', { name: 'Jobs', exact: true });
       await expect(active).toBeVisible();
-      const paint = await active.evaluate((el) => {
+      const paint = await active.evaluate((el, s) => {
         const probe = document.createElement('i');
-        probe.style.cssText = 'background-color:var(--color-vault);color:var(--color-on-vault)';
+        probe.style.cssText = s === 'retro'
+          ? 'background-color:var(--retro-nav-active-bg);color:var(--retro-nav-active-text)'
+          : 'background-color:var(--color-vault);color:var(--color-on-vault)';
         document.body.append(probe);
         const want = getComputedStyle(probe);
         const got = getComputedStyle(el);
         const result = { bg: got.backgroundColor, fg: got.color, wantBg: want.backgroundColor, wantFg: want.color };
         probe.remove();
         return result;
-      });
+      }, style);
       expect(paint.bg).toBe(paint.wantBg);
       expect(paint.fg).toBe(paint.wantFg);
     });
@@ -197,9 +199,9 @@ test.describe('Themed navigation links', () => {
     await setupVaultMockApi(page);
     await seed(page, 'retro');
     await page.goto('/#/jobs');
-    await expect(nav(page).getByRole('link', { name: 'Storage', exact: true })).toHaveCSS('font-family', /VT323/);
+    await expect(nav(page).getByRole('link', { name: 'Storage', exact: true })).toHaveCSS('font-family', /Pixelify Sans/);
     await page.setViewportSize({ width: 375, height: 700 });
-    await expect(page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('link').first()).toHaveCSS('font-family', /VT323/);
+    await expect(page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('link').first()).toHaveCSS('font-family', /Pixelify Sans/);
   });
 });
 
@@ -303,14 +305,14 @@ test.describe('Pixel fonts', () => {
 
       const files = fonts.map((url) => new URL(url).pathname);
       expect(files.some((file) => /\/vt323-latin[^/]*\.woff2$/.test(file))).toBe(true);
-      expect(files.some((file) => /\/press-start-2p-latin[^/]*\.woff2$/.test(file))).toBe(true);
+      expect(files.some((file) => /\/pixelify-sans-latin[^/]*\.woff2$/.test(file))).toBe(true);
       expect(fonts.every((url) => new URL(url).origin === origin())).toBe(true);
       expect(statuses.length).toBeGreaterThan(0);
       expect(statuses.every((status) => status === 200 || status === 304)).toBe(true);
       expect(foreign).toEqual([]);
 
-      await expect(page.locator('body')).toHaveCSS('font-family', /VT323/);
-      await expect(page.locator('main h1, main h2').first()).toHaveCSS('font-family', /Press Start 2P/);
+      await expect(page.locator('body')).toHaveCSS('font-family', /Pixelify Sans/);
+      await expect(page.locator('main h1, main h2').first()).toHaveCSS('font-family', /Pixelify Sans/);
     });
   }
 
@@ -400,7 +402,7 @@ test.describe('Dracula style', () => {
     await expect(page.locator('html')).not.toHaveClass(/\btheme-/);
     for (const name of ['Light', 'System', 'Dark']) await expect(modeButton(page, name)).toBeEnabled();
     await expect(page.getByText('Dracula is always dark')).toHaveCount(0);
-    expect(await token(page, '--color-vault')).toBe(rgbOf('#f59e0b'));
+    expect(await token(page, '--color-vault')).toBe(rgbOf('#b85c00'));
 
     await page.keyboard.press('Control+Shift+L');
     expect(await stored(page, 'vault-mode')).toBe('system');
@@ -595,7 +597,7 @@ test.describe('Theme before the app starts', () => {
     await page.goto('/', { waitUntil: 'commit' });
     const html = page.locator('html');
     await expect(html).toHaveClass(/\bdark\b/);
-    await expect(html).toHaveCSS('background-color', rgbOf('#111827'));
+    await expect(html).toHaveCSS('background-color', rgbOf('#0f172a'));
     await expect(html).toHaveCSS('color-scheme', 'dark');
   });
 

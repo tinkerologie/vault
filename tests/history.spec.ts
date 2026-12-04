@@ -23,27 +23,25 @@ test.describe('Backup History & Run Inspector', () => {
     await expect(page.locator('main span.badge', { hasText: 'Failed' }).first()).toBeVisible();
   });
 
-  test('filters history by status pills and search query', async ({ page }) => {
+  test('filters history by status dropdown and search query', async ({ page }) => {
     await page.goto('/#/history');
 
     // Filter by "Failed" status
-    const failedPill = page.getByRole('button', { name: 'Failed', exact: true });
-    await expect(failedPill).toBeVisible();
-    await failedPill.click();
+    const statusSelect = page.getByLabel('Filter by status');
+    await expect(statusSelect).toBeVisible();
+    await statusSelect.selectOption('failed');
 
     await expect(page.locator('main span', { hasText: 'VM Backups' }).first()).toBeVisible();
     await expect(page.locator('main span', { hasText: 'Docker & Appdata' })).toHaveCount(0);
 
     // Filter by "Completed" status
-    const completedPill = page.getByRole('button', { name: 'Completed', exact: true });
-    await completedPill.click();
+    await statusSelect.selectOption('completed');
 
     await expect(page.locator('main span', { hasText: 'Docker & Appdata' }).first()).toBeVisible();
     await expect(page.locator('main span', { hasText: 'VM Backups' })).toHaveCount(0);
 
     // Reset status to "All"
-    const allPill = page.getByRole('button', { name: 'All', exact: true }).first();
-    await allPill.click();
+    await statusSelect.selectOption('all');
     await expect(page.locator('main span', { hasText: 'VM Backups' }).first()).toBeVisible();
 
     // Search query
@@ -95,24 +93,23 @@ test('updates review filters on same-page navigation and browser Back and Forwar
     ],
   });
   await page.goto('/#/history?status=failed&review=outstanding');
-  const failed = page.getByRole('button', { name: 'Failed', exact: true });
-  const cancelled = page.getByRole('button', { name: 'Cancelled', exact: true });
+  const statusSelect = page.getByLabel('Filter by status');
   const review = page.getByRole('checkbox', { name: 'Needs review' });
-  await expect(failed).toHaveAttribute('aria-pressed', 'true');
+  await expect(statusSelect).toHaveValue('failed');
   await expect(review).toBeChecked();
   await page.getByRole('checkbox', { name: 'Select run 1 for acknowledgement' }).check();
 
   await page.evaluate(() => { window.location.hash = '/history?status=cancelled'; });
-  await expect(cancelled).toHaveAttribute('aria-pressed', 'true');
+  await expect(statusSelect).toHaveValue('cancelled');
   await expect(review).not.toBeChecked();
   await expect(page.getByRole('checkbox', { name: 'Select run 2 for acknowledgement' })).toBeVisible();
 
   await page.goBack();
-  await expect(failed).toHaveAttribute('aria-pressed', 'true');
+  await expect(statusSelect).toHaveValue('failed');
   await expect(review).toBeChecked();
   await expect(page.getByRole('checkbox', { name: 'Select run 1 for acknowledgement' })).not.toBeChecked();
 
   await page.goForward();
-  await expect(cancelled).toHaveAttribute('aria-pressed', 'true');
+  await expect(statusSelect).toHaveValue('cancelled');
   await expect(review).not.toBeChecked();
 });

@@ -722,7 +722,7 @@
               <button
                 type="button"
                 role="menuitem"
-                onclick={() => { moreOpen = false; confirmPurge = true }}
+                onclick={() => { confirmPurge = true }}
                 disabled={store.entries.length === 0}
                 class="w-full px-3 py-2 text-left text-sm text-danger hover:bg-danger/10 transition-colors flex items-center gap-2 disabled:opacity-40"
               >
@@ -855,7 +855,7 @@
   {:else}
     {#snippet presentButton()}
       <button onclick={jumpToPresent}
-        class="absolute bottom-3 right-3 z-10 px-3 py-1.5 bg-vault/90 hover:bg-vault text-on-vault text-xs font-medium rounded-lg shadow-lg transition-all flex items-center gap-1.5"
+        class="absolute bottom-3 right-3 z-10 px-3 py-1.5 bg-vault hover:bg-vault-dark text-on-vault text-xs font-medium rounded-lg shadow-lg transition-all flex items-center gap-1.5"
         title="Jump to present">
         <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 10l7-7m0 0l7 7m-7-7v18"/></svg>
         {#if newCount > 0}{newCount} new {newCount === 1 ? 'entry' : 'entries'}{:else}Jump to present{/if}
@@ -876,7 +876,7 @@
       </div>
     {/if}
     <!-- Console wrapper: scroll container + fixed overlay buttons -->
-    <div class="relative vault-console-frame {getStyle() === 'retro' ? 'retro-terminal' : ''}" style="max-height: 72vh">
+    <div class="relative vault-console-frame" class:retro-terminal={getStyle() === 'retro'} style="max-height: 72vh">
       {#if embedded}
         <!-- Embedded, the page scrolls past a console at its natural height, so
              the buttons ride zero-height sticky rails at the top and bottom of

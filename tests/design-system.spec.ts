@@ -68,7 +68,7 @@ test.describe('shared components (#698, #710)', () => {
   });
 
   test('a Settings switch toggles and keeps its name and state', async ({ page }) => {
-    await page.goto('/#/settings/general');
+    await page.goto('/#/settings/engine');
     const sw = page.getByRole('switch', { name: 'Toggle adaptive upload throttling' });
     const before = await sw.getAttribute('aria-checked');
     await sw.click();

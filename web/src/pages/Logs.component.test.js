@@ -656,6 +656,11 @@ describe('row marking and display', () => {
     await flush()
     await fireEvent.click(screen.getByRole('menuitem', { name: /Purge all logs/ }))
     await flush()
+    expect(screen.getByRole('dialog', { name: 'Purge All Logs' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await flush()
+    await fireEvent.focusOut(moreBtn.parentElement, { relatedTarget: document.body })
+    await flush()
     expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
 
     const filtersBtn = screen.getByRole('button', { name: /^Filters/ })

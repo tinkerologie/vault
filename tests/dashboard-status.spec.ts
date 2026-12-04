@@ -44,11 +44,9 @@ test.describe('banner states', () => {
     await expect(title(page)).toHaveText('Needs attention');
     await expect(banner(page)).toContainText('3 of 19 items unprotected');
     await expect(banner(page)).not.toContainText(/healthy/i);
-    await expect(healthTile(page)).toContainText('100');
     await expect(healthTile(page)).toContainText('Jobs OK · 3 items in no job');
     await expect(healthTile(page)).not.toContainText(/healthy/i);
-    const stroke = await healthTile(page).locator('circle').nth(1).getAttribute('stroke');
-    expect(stroke).toBe('var(--color-warning)');
+    await expect(healthTile(page).locator('span.rounded-full').first()).toHaveAttribute('style', /var\(--color-warning\)/);
   });
 
   test('failed runs', async ({ page }) => {
@@ -131,7 +129,7 @@ test.describe('banner states', () => {
     await expect(title(page)).toHaveText('Backup health unavailable');
     await expect(banner(page)).not.toContainText(/unprotected/);
     await expect(healthTile(page)).toContainText('Health unavailable');
-    await expect(healthTile(page)).toContainText('–');
+    await expect(healthTile(page)).not.toContainText(/\b0\b/);
     await expect(page.getByText('Protection status unavailable')).toBeVisible();
     await expect(page.getByRole('link', { name: /unprotected →/ })).toHaveCount(0);
   });
@@ -564,7 +562,7 @@ test('reviewed cancellations clear Dashboard attention but stay in History', asy
   });
   await expect(banner(page)).toContainText('2 runs cancelled');
   await banner(page).getByRole('link', { name: 'Review cancelled runs' }).click();
-  await expect(page.getByRole('button', { name: 'Cancelled', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByLabel('Filter by status')).toHaveValue('cancelled');
   const review = page.getByRole('checkbox', { name: 'Needs review' });
   await expect(review).toBeChecked();
   await page.getByRole('button', { name: /Select all needing review \(2\)/ }).click();
@@ -582,7 +580,7 @@ test('reviewed cancellations clear Dashboard attention but stay in History', asy
   await page.goto('/#/');
   await expect(title(page)).toHaveText('Backups healthy');
   await expect(banner(page).getByRole('link', { name: 'Review cancelled runs' })).toHaveCount(0);
-  await expect(healthTile(page)).toContainText('100');
+  await expect(healthTile(page)).toContainText('All backups healthy');
 });
 
 test('an open Dashboard refreshes when another client acknowledges a run', async ({ page }) => {

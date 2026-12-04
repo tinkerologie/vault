@@ -562,16 +562,14 @@ for (const viewport of VIEWPORTS) {
       expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(before);
     });
 
-    test('Settings jump links scroll the parent page', async ({ page }) => {
+    test('Settings tabs switch cleanly inside the embedded frame', async ({ page }) => {
       const frame = await openEmbedded(page, { hash: '#/settings' });
       await expect(h1(frame, 'Settings')).toBeVisible();
       await settledFrameHeight(page);
-      await frame.getByRole('button', { name: 'Appearance', exact: true }).click();
-      await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
-      const target = await frame.locator('#set-appearance').boundingBox();
-      expect(target!.y).toBeGreaterThanOrEqual(0);
-      expect(target!.y).toBeLessThan(viewport.height);
-      await expect(frame.locator('#set-appearance')).toBeFocused();
+      await frame.getByRole('tab', { name: 'System', exact: true }).click();
+      await expect(frame.locator('#set-about')).toBeVisible();
+      await frame.getByRole('tab', { name: 'General', exact: true }).click();
+      await expect(frame.locator('#set-appearance')).toBeVisible();
     });
 
     test('standalone is unchanged', async ({ page }) => {

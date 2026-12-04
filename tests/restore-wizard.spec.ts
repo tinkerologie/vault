@@ -647,6 +647,7 @@ test.describe('Folder Restore Request review', () => {
   test('paginates terminal request history separately from run history', async ({ page }) => {
     await page.goto('/#/history');
     const history = page.getByRole('region', { name: 'Request history' });
+    await history.getByRole('button', { name: /Request history/ }).click();
     await expect(history.getByText('withdrawn fixture', { exact: false })).toBeVisible();
     await history.getByRole('button', { name: 'Load more requests' }).click();
     await expect(history.getByText('expired fixture', { exact: false })).toBeVisible();
@@ -725,6 +726,7 @@ test('native folder approval keeps a busy request pending and follows the linked
   await expect(review.getByText('Folder Restore completed', { exact: true })).toBeVisible();
   await page.goto('/#/history');
   const history = page.getByRole('region', { name: 'Request history' });
+  await history.getByRole('button', { name: /Request history/ }).click();
   await expect(history.getByText(/Restore Run #77/)).toBeVisible();
   await expect(history.getByText(/root/)).toBeVisible();
   await history.getByRole('link', { name: 'archive · Folder backups' }).click();

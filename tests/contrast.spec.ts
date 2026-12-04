@@ -145,15 +145,15 @@ for (const { style, mode, label } of THEMES) {
       await expect(page.locator('main span', { hasText: 'Docker & Appdata' }).first()).toBeVisible();
 
       const main = page.locator('main');
-      await main.getByRole('button', { name: 'Failed', exact: true }).click();
+      await main.getByLabel('Filter by status').selectOption('failed');
       await expect(page.locator('main span', { hasText: 'VM Backups' }).first()).toBeVisible();
       await expectNoContrastViolations(page, `${label} History failed filter`);
-      await main.getByRole('button', { name: 'All', exact: true }).first().click();
+      await main.getByLabel('Filter by status').selectOption('all');
 
       await main.getByRole('button', { name: /^Restores?$/ }).click();
-      await expect(page.getByText('restore', { exact: true }).first()).toBeVisible();
+      await expect(page.getByText('Restore', { exact: true }).first()).toBeVisible();
       await expectNoContrastViolations(page, `${label} History restore runs`);
-      await main.getByRole('button', { name: 'All', exact: true }).nth(1).click();
+      await main.getByRole('button', { name: 'All', exact: true }).first().click();
 
       await page.locator('main svg g[role="img"]').first().hover();
       await expect(page.locator('main .pointer-events-none.bg-surface-3')).toBeVisible();
@@ -290,6 +290,7 @@ for (const { style, mode, label } of THEMES) {
       await expectNoContrastViolations(page, `${label} command palette`);
       await page.keyboard.press('Escape');
 
+      await page.getByRole('tab', { name: 'System', exact: true }).click();
       await page.getByRole('button', { name: /view changelog/i }).click();
       await expect(page.getByText('v2026.09.01').first()).toBeVisible();
       await expectNoContrastViolations(page, `${label} changelog modal`);

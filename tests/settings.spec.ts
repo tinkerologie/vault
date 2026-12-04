@@ -108,7 +108,7 @@ test.describe('Settings Configuration & Management', () => {
   });
 
   test('triggers diagnostics bundle export download', async ({ page }) => {
-    await page.goto('/#/settings');
+    await page.goto('/#/settings/system');
 
     const diagDownloadBtn = page.getByRole('button', { name: /Download Diagnostics/i });
     await expect(diagDownloadBtn).toBeVisible();
@@ -119,7 +119,7 @@ test.describe('Settings Configuration & Management', () => {
   });
 
   test('shows memory statistics and saves the memory limit (#500)', async ({ page }) => {
-    await page.goto('/#/settings');
+    await page.goto('/#/settings/system');
 
     const stats = page.getByTestId('runtime-stats');
     await expect(stats).toContainText('Heap in use');
@@ -160,7 +160,7 @@ test.describe('Settings Configuration & Management', () => {
         }),
       }),
     );
-    await page.goto('/#/settings');
+    await page.goto('/#/settings/system');
 
     await expect(page.getByTestId('runtime-limit')).toContainText('GOMEMLIMIT environment variable');
     await expect(page.getByTestId('memory-env-override')).toBeVisible();
@@ -172,7 +172,7 @@ test.describe('Settings Configuration & Management', () => {
     await page.route('**/api/v1/settings/runtime', (route) =>
       route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'diagnostics not configured' }) }),
     );
-    await page.goto('/#/settings');
+    await page.goto('/#/settings/system');
 
     await expect(page.getByText('Memory statistics are unavailable.')).toBeVisible();
     await page.locator('#set-memory').getByRole('button', { name: 'Refresh' }).click();
@@ -209,7 +209,7 @@ test.describe('Settings Configuration & Management', () => {
     page.on('request', (req) => {
       if (req.method() === 'PUT' && req.url().includes('/api/v1/settings')) puts.push(req.url());
     });
-    await page.goto('/#/settings');
+    await page.goto('/#/settings/system');
 
     await expect(page.getByTestId('runtime-stats')).toBeVisible();
     await expect(page.locator('#memory-limit-mb')).toBeDisabled();

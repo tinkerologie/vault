@@ -153,15 +153,15 @@ test.describe('screen reader polish (#608)', () => {
   test('tooltip triggers stay out of field, heading and disclosure names', async ({ page }) => {
     await page.goto('/#/settings');
     // Reference has no tooltips in this fixture.
-    for (const tab of ['General', 'Notifications', 'Security']) {
+    for (const tab of ['General', 'Engine', 'Notifications', 'Security']) {
       await page.getByRole('tab', { name: tab, exact: true }).click();
       await expectTooltipNamesClean(page.getByRole('tabpanel', { name: tab }), `Settings ${tab}`);
     }
 
-    await page.getByRole('tab', { name: 'General', exact: true }).click();
-    const panel = page.getByRole('tabpanel', { name: 'General' });
+    await page.getByRole('tab', { name: 'Engine', exact: true }).click();
+    const panel = page.getByRole('tabpanel', { name: 'Engine' });
     await expect(panel.getByRole('heading', { name: 'Retry Policy', exact: true })).toBeVisible();
-    await audit(page, 'Settings General');
+    await audit(page, 'Settings Engine');
     // Walk before anything has focus, so Tab starts at the top of the page.
     const walk = await tabWalk(page, page.mainFrame());
     const announced = walk.stops.map((s) => s.announced);
@@ -224,7 +224,7 @@ test.describe('screen reader polish (#608)', () => {
   });
 
   test('an open tooltip stays visible and on top in the embedded view', async ({ page }) => {
-    const frame = await openPresentation(page, 'embedded', '#/settings');
+    const frame = await openPresentation(page, 'embedded', '#/settings/engine');
     const trigger = frame.getByRole('button', { name: 'More info: Max retries', exact: true });
     await trigger.focus();
     const tip = frame.getByRole('tooltip');

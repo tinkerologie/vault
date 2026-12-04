@@ -1243,8 +1243,8 @@
             <div role="group" aria-labelledby="theme-style-label" class="flex flex-wrap gap-1.5 bg-surface-3 rounded-lg p-1.5 max-w-xl">
               {#each [
                 { value: 'default', label: 'Default', swatches: ['#0f172a', '#b85c00', '#f4f5f7'] },
-                { value: '1bit', label: '1-Bit', swatches: ['#000000', '#ffffff'] },
-                { value: 'retro', label: 'Retro', swatches: ['#111827', '#ffd27a', '#62e070'] },
+                { value: '1bit', label: '1-Bit', swatches: ['#000000', '#fcfcfc'] },
+                { value: 'retro', label: 'Retro', swatches: ['#0d1424', '#ffd27a', '#62e070'] },
                 { value: 'dracula', label: 'Dracula', swatches: ['#282a36', '#bd93f9', '#ff79c6'] },
                 { value: 'catppuccin', label: 'Catppuccin', swatches: ['#1e1e2e', '#cba6f7', '#a6e3a1'] },
               ] as opt (opt.value)}
