@@ -1042,11 +1042,11 @@
   let unsavedSections = $derived(readOnly ? [] : Object.keys(sections).filter((k) => dirty[k]).map((k) => sections[k].label))
   let anyUnsaved = $derived(unsavedSections.length > 0)
   const TAB_SECTIONS = {
-    general: ['targets', 'retention'],
+    general: ['appdata', 'staging', 'history'],
     engine: ['retry', 'throttle', 'exclusions', 'dedup', 'anomaly'],
-    security: ['encryption', 'apiKey'],
-    notifications: ['discord', 'webhook', 'gotify', 'ntfy', 'smtp'],
-    system: ['logging', 'memory', 'database'],
+    security: ['encryption'],
+    notifications: ['discord'],
+    system: ['memory', 'database'],
   }
   function tabHasDirty(tabId) {
     return !readOnly && (TAB_SECTIONS[tabId] || []).some((k) => dirty[k])

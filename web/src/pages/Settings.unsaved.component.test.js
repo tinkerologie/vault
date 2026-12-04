@@ -157,5 +157,16 @@ describe('Settings unsaved changes', () => {
       expect(max.value).toBe('6')
       expect(screen.getByText('Unsaved changes')).toBeTruthy()
     })
+
+    it('marks the General tab with an unsaved indicator when a General section is edited', async () => {
+      await openSettings()
+      await navigate('/settings/general')
+      const generalTab = screen.getByRole('tab', { name: /General/ })
+      const path = await screen.findByRole('textbox', { name: 'Path' })
+      await fireEvent.input(path, { target: { value: '/mnt/user/custom-appdata' } })
+      await waitFor(() => {
+        expect(within(generalTab).getByLabelText('Unsaved changes')).toBeTruthy()
+      })
+    })
   })
 })

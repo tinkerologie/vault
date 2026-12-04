@@ -66,6 +66,7 @@
   let confirmPurge = $state(false)
   let purging = $state(false)
   let moreOpen = $state(false)
+  let moreButton = $state(null)
   let newCount = $state(0)
   let followOffMarker = null
   let wrap = $state(false) // console-wide line wrapping for message text (#328 round 2)
@@ -698,11 +699,16 @@
         Export
       </button>
       {#if !isReplicaMode()}
-        <div class="relative" onfocusout={(e) => { if (moreOpen && !confirmPurge && !e.currentTarget.contains(e.relatedTarget)) moreOpen = false }}>
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="relative"
+          onkeydown={(e) => { if (e.key === 'Escape' && moreOpen) { e.preventDefault(); moreOpen = false; moreButton?.focus() } }}
+          onfocusout={(e) => { if (moreOpen && !confirmPurge && !e.currentTarget.contains(e.relatedTarget)) moreOpen = false }}
+        >
           <button
+            bind:this={moreButton}
             type="button"
             onclick={() => { moreOpen = !moreOpen }}
-            onkeydown={(e) => { if (e.key === 'Escape' && moreOpen) { e.preventDefault(); moreOpen = false } }}
             aria-haspopup="menu"
             aria-expanded={moreOpen}
             aria-label="More log actions"

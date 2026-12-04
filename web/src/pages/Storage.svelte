@@ -584,19 +584,19 @@
         {@const tr = testResults.get(dest.id)}
         {@const jobCount = depCounts.get(dest.id) || 0}
         <div class="bg-surface-2 border border-border rounded-xl p-5 hover:border-vault/30 hover:shadow-sm transition-all flex flex-col">
-          <div class="flex items-start justify-between mb-3">
-            <div class="flex items-center gap-3">
-              <div class="w-10 h-10 rounded-lg bg-surface-3 flex items-center justify-center">
+          <div class="flex flex-wrap items-start justify-between gap-2 mb-3">
+            <div class="flex items-center gap-3 min-w-0">
+              <div class="w-10 h-10 rounded-lg bg-surface-3 flex items-center justify-center shrink-0">
                 <svg aria-hidden="true" class="w-5 h-5 {storageColors[dest.type] || 'text-text-muted'}" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={storageIcons[dest.type] || storageIcons.local}/>
                 </svg>
               </div>
-              <div>
-                <h2 class="text-sm font-semibold text-text">{dest.name}</h2>
+              <div class="min-w-0">
+                <h2 class="text-sm font-semibold text-text truncate">{dest.name}</h2>
                 <span class="text-xs text-text-dim uppercase">{dest.type}</span>
               </div>
             </div>
-            <div class="flex items-center gap-1">
+            <div class="flex flex-wrap items-center gap-1">
               <!-- Browse is read-only, so it stays available in replica mode. -->
               <button onclick={() => browseDest = dest} class="flex items-center gap-1 px-2 py-1.5 max-lg:min-h-11 text-xs font-medium text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Browse files" aria-label="Browse destination files: {dest.name}">
                 <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.folder}/></svg>

@@ -952,7 +952,7 @@
           Configured jobs only{#if avgSpeed} · avg {avgSpeed}{/if}
         {:else if avgSpeed}
           avg {avgSpeed}
-        {:else if healthSummary && healthScore >= 80}
+        {:else if currentHealthTone === 'success'}
           Recent runs passing
         {/if}
       </p>

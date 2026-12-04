@@ -1585,7 +1585,7 @@
                 </span>
               </div>
             </div>
-            <div class="flex items-center gap-1 shrink-0 sm:ml-4 max-sm:pt-2 max-sm:border-t max-sm:border-border/60">
+            <div class="flex flex-wrap items-center gap-1 shrink-0 sm:ml-4 max-sm:pt-2 max-sm:border-t max-sm:border-border/60">
               {#if isJobRunningOrQueued(progress, job.id)}
                 {@const isActive = progress.activeRun?.job_id === job.id}
                 <span class="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 max-lg:min-h-11 rounded-lg font-medium bg-info/15 text-info whitespace-nowrap mr-1">

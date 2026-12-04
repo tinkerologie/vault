@@ -97,7 +97,7 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 		}
 	})
 
-	t.Run("path traversal rejected", func(t *testing.T) {
+	t.Run("path traversal and symlinks rejected", func(t *testing.T) {
 		for _, bad := range []string{"../etc/passwd", "..", "a/b", "a\\b", ""} {
 			rr := httptest.NewRecorder()
 			h.GetIcon(rr, newIconRequest("container", bad))
@@ -105,9 +105,23 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 				t.Fatalf("expected 404 for %q, got %d", bad, rr.Code)
 			}
 		}
+
+		// Symlink pointing outside the icon dir must be rejected.
+		outside := filepath.Join(tmp, "secret.png")
+		if err := os.WriteFile(outside, pngBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(containerDir, "Sym-icon.png")); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest("container", "Sym"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for symlinked icon, got %d", rr.Code)
+		}
 	})
 
-	t.Run("alternate image formats and oversized or empty files", func(t *testing.T) {
+	t.Run("raster formats allowed, svg rejected, empty and oversized rejected", func(t *testing.T) {
 		for _, tc := range []struct {
 			file string
 			name string
@@ -115,7 +129,6 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 		}{
 			{"Grafana-icon.webp", "Grafana", "image/webp"},
 			{"Plex-icon.jpg", "Plex", "image/jpeg"},
-			{"Home-icon.svg", "Home", "image/svg+xml"},
 		} {
 			if err := os.WriteFile(filepath.Join(containerDir, tc.file), []byte("img"), 0o644); err != nil {
 				t.Fatal(err)
@@ -127,11 +140,21 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 			}
 		}
 
+		// SVG must be rejected (prevents script execution if opened via proxy.php).
+		if err := os.WriteFile(filepath.Join(containerDir, "Home-icon.svg"), []byte("<svg><script>alert(1)</script></svg>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest("container", "Home"))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for SVG icon, got %d", rr.Code)
+		}
+
 		// Empty icon file returns 404.
 		if err := os.WriteFile(filepath.Join(containerDir, "Empty-icon.png"), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		rr := httptest.NewRecorder()
+		rr = httptest.NewRecorder()
 		h.GetIcon(rr, newIconRequest("container", "Empty"))
 		if rr.Code != http.StatusNotFound {
 			t.Fatalf("expected 404 for empty icon, got %d", rr.Code)
@@ -150,7 +173,6 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 	})
 
 	t.Run("vm xml edge cases and defaults", func(t *testing.T) {
-		// VM XML without icon attribute returns 404.
 		if err := os.WriteFile(filepath.Join(libvirtDir, "NoIcon.xml"), []byte(`<domain><name>NoIcon</name></domain>`), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -160,13 +182,11 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 			t.Fatalf("expected 404 for VM without icon, got %d", rr.Code)
 		}
 
-		// Default constructor populates standard Unraid directories.
 		def := NewIconHandler()
 		if len(def.containerIconDirs) == 0 || def.vmIconDir == "" || def.libvirtXMLDir == "" {
 			t.Fatalf("NewIconHandler missing default paths: %+v", def)
 		}
 
-		// Empty vmIconDir / libvirtXMLDir returns 404 cleanly.
 		emptyH := &IconHandler{containerIconDirs: []string{filepath.Join(tmp, "missing")}}
 		rr = httptest.NewRecorder()
 		emptyH.GetIcon(rr, newIconRequest("vm", "Fedora"))

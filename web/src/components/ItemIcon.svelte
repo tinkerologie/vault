@@ -6,6 +6,7 @@
 
 <script>
   import { buildApiRequest } from '../lib/runtime-config.js'
+  import { getApiKey } from '../lib/auth.svelte.js'
   import { isReplicaMode } from '../lib/api.js'
   import { itemTypeIcon, itemTypeColor } from '../lib/utils.js'
 
@@ -13,8 +14,44 @@
   let { type = '', name = '', size = 'md', class: className = '' } = $props()
 
   let canFetch = $derived(!isReplicaMode() && (type === 'container' || type === 'vm') && Boolean(name))
-  let iconUrl = $derived(canFetch ? buildApiRequest('GET', `/icons/${encodeURIComponent(type)}/${encodeURIComponent(name)}`).url : '')
+  let req = $derived(canFetch ? buildApiRequest('GET', `/icons/${encodeURIComponent(type)}/${encodeURIComponent(name)}`) : null)
+  let iconUrl = $derived(req?.url || '')
+  let needsAuthFetch = $derived(Boolean(req && getApiKey() && req.options?.headers?.['X-API-Key']))
+  let blobUrl = $state('')
   let failed = $derived(!iconUrl || failedIconUrls.has(iconUrl))
+
+  // When connecting directly with an API key, <img> cannot attach X-API-Key,
+  // so fetch the image with req.options and display a revoked-on-cleanup blob URL.
+  $effect(() => {
+    if (!needsAuthFetch || !req || failedIconUrls.has(req.url)) {
+      blobUrl = ''
+      return
+    }
+    const targetUrl = req.url
+    const controller = new AbortController()
+    let activeBlob = ''
+    fetch(targetUrl, { ...req.options, signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return res.blob()
+      })
+      .then((blob) => {
+        if (controller.signal.aborted) return
+        activeBlob = URL.createObjectURL(blob)
+        blobUrl = activeBlob
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return
+        failedIconUrls.add(targetUrl)
+        blobUrl = ''
+      })
+    return () => {
+      controller.abort()
+      if (activeBlob) URL.revokeObjectURL(activeBlob)
+    }
+  })
+
+  let imgSrc = $derived(needsAuthFetch ? blobUrl : iconUrl)
 
   function handleError() {
     if (iconUrl) failedIconUrls.add(iconUrl)
@@ -33,9 +70,9 @@
 </script>
 
 <div class="{boxSize} bg-surface-3 flex items-center justify-center shrink-0 overflow-hidden {className}">
-  {#if iconUrl && !failed}
+  {#if imgSrc && !failed}
     <img
-      src={iconUrl}
+      src={imgSrc}
       alt=""
       aria-hidden="true"
       loading="lazy"

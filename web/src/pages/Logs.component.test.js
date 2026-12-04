@@ -645,9 +645,11 @@ describe('row marking and display', () => {
     await flush()
     const purgeItem = screen.getByRole('menuitem', { name: /Purge all logs/ })
     expect(purgeItem).toBeTruthy()
-    await fireEvent.keyDown(moreBtn, { key: 'Escape' })
+    purgeItem.focus()
+    await fireEvent.keyDown(purgeItem, { key: 'Escape' })
     await flush()
     expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
+    expect(document.activeElement).toBe(moreBtn)
 
     await fireEvent.click(moreBtn)
     await flush()

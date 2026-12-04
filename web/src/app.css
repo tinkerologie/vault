@@ -800,8 +800,8 @@ html.vault-embedded .sticky.bottom-4 { bottom: calc(var(--vault-visible-bottom) 
   font-family: 'Pixelify Sans', ui-monospace, monospace;
 }
 
-/* Stepped 3px pixel-corner panels — cards only, never leaking onto buttons (#618) */
-.theme-retro .bg-surface-2.border:not(button):not(a.inline-flex):not(.btn):not(header):not(nav):not(aside) {
+/* Stepped 3px pixel-corner panels — cards only, never leaking onto buttons or form controls (#618) */
+.theme-retro .bg-surface-2.border:not(button):not(a.inline-flex):not(.btn):not(header):not(nav):not(aside):not(input):not(select):not(textarea) {
   border: 3px solid var(--color-border);
   box-shadow: inset 0 0 0 2px var(--color-surface-3);
   clip-path: polygon(

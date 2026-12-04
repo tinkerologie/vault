@@ -1,21 +1,25 @@
 package handlers
 
 import (
-	"encoding/xml"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/tinkerologie/vault/internal/safepath"
 )
+
+var vmTemplateIconRe = regexp.MustCompile(`<vmtemplate\b[^>]*\bicon=["']([^"']+)["']`)
 
 const maxIconBytes = 512 * 1024 // 512 KiB cap per icon
 
-// IconHandler serves locally cached Unraid container and VM icons.
-// It only reads from fixed, known Unraid icon directories and never performs
-// outbound network fetches.
+// IconHandler serves locally cached Unraid container and VM raster icons.
+// It only reads regular files inside fixed, known Unraid icon directories
+// using safepath confined roots and never performs outbound network fetches.
 type IconHandler struct {
 	containerIconDirs []string
 	vmIconDir         string
@@ -35,49 +39,43 @@ func NewIconHandler() *IconHandler {
 	}
 }
 
-// GetIcon serves a container or VM icon image if present on the host.
+// GetIcon serves a container or VM raster icon image if present on the host.
 //
 //	GET /api/v1/icons/{type}/{name}
 func (h *IconHandler) GetIcon(w http.ResponseWriter, r *http.Request) {
 	itemType := chi.URLParam(r, "type")
-	name := chi.URLParam(r, "name")
+	rawName := chi.URLParam(r, "name")
 
-	if !isSafeIconKey(name) {
+	name, err := safepath.NormalizeComponent(rawName)
+	if err != nil || len(name) > 255 {
 		http.NotFound(w, r)
 		return
 	}
 
-	var iconPath string
+	var dir, fileName string
 	switch itemType {
 	case "container":
-		iconPath = h.findContainerIcon(name)
+		dir, fileName = h.findContainerIcon(name)
 	case "vm":
-		iconPath = h.findVMIcon(name)
+		dir, fileName = h.findVMIcon(name)
 	default:
 		http.NotFound(w, r)
 		return
 	}
 
-	if iconPath == "" {
+	if dir == "" || fileName == "" {
 		http.NotFound(w, r)
 		return
 	}
 
-	contentType := iconContentType(iconPath)
+	contentType := iconContentType(fileName)
 	if contentType == "" {
 		http.NotFound(w, r)
 		return
 	}
 
-	f, err := os.Open(iconPath)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxIconBytes+1))
-	if err != nil || len(data) == 0 || len(data) > maxIconBytes {
+	data, ok := readConfinedFile(dir, fileName, maxIconBytes)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -87,19 +85,12 @@ func (h *IconHandler) GetIcon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.WriteHeader(http.StatusOK)
+	// #nosec G705 -- binary raster image bytes read from confined Unraid icon dir with nosniff + sandbox CSP
 	_, _ = w.Write(data)
 }
 
-func isSafeIconKey(name string) bool {
-	if name == "" || len(name) > 255 {
-		return false
-	}
-	if name == "." || name == ".." || strings.ContainsAny(name, `/\:`+"\x00") || strings.Contains(name, "..") {
-		return false
-	}
-	return true
-}
-
+// iconContentType allows strictly raster image formats (never SVG) so a cached
+// icon can never execute embedded script if opened directly via proxy.php.
 func iconContentType(path string) string {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".png":
@@ -108,86 +99,106 @@ func iconContentType(path string) string {
 		return "image/webp"
 	case ".jpg", ".jpeg":
 		return "image/jpeg"
-	case ".svg":
-		return "image/svg+xml"
 	default:
 		return ""
 	}
 }
 
-var iconExts = []string{".png", ".webp", ".jpg", ".jpeg", ".svg"}
+var iconExts = []string{".png", ".webp", ".jpg", ".jpeg"}
 
-func (h *IconHandler) findContainerIcon(name string) string {
+// readConfinedFile opens dir with os.OpenRoot (confining all lookups to dir),
+// validates fileName with safepath.NormalizeComponent, rejects symlinks and
+// non-regular files, and reads up to maxBytes.
+func readConfinedFile(dir, fileName string, maxBytes int64) ([]byte, bool) {
+	cleanName, err := safepath.NormalizeComponent(fileName)
+	if err != nil {
+		return nil, false
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Lstat(cleanName)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+
+	f, err := root.Open(cleanName)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > maxBytes {
+		return nil, false
+	}
+	return data, true
+}
+
+func (h *IconHandler) findContainerIcon(name string) (string, string) {
 	// Unraid names cached container icons "<ContainerName>-icon.<ext>".
 	lowerTarget := strings.ToLower(name) + "-icon."
 	for _, dir := range h.containerIconDirs {
-		// Fast path: exact case match.
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			continue
+		}
+		// Fast path: exact case match (regular file only, no symlinks).
 		for _, ext := range iconExts {
-			candidate := filepath.Join(dir, name+"-icon"+ext)
-			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-				return candidate
+			candidate := name + "-icon" + ext
+			if info, statErr := root.Lstat(candidate); statErr == nil && info.Mode().IsRegular() {
+				_ = root.Close()
+				return dir, candidate
 			}
 		}
+		_ = root.Close()
+
 		// Fallback: case-insensitive match within the directory.
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
 		for _, entry := range entries {
-			if entry.IsDir() {
+			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			fname := entry.Name()
 			if strings.HasPrefix(strings.ToLower(fname), lowerTarget) && iconContentType(fname) != "" {
-				return filepath.Join(dir, fname)
+				return dir, fname
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
-func (h *IconHandler) findVMIcon(name string) string {
+func (h *IconHandler) findVMIcon(name string) (string, string) {
 	if h.vmIconDir == "" {
-		return ""
+		return "", ""
 	}
-	// First check libvirt domain XML for Unraid's <vmtemplate icon="..."/> metadata.
+	// Check libvirt domain XML for Unraid's <vmtemplate icon="..."/> metadata.
 	if iconFile := h.vmIconFromXML(name); iconFile != "" {
-		base := filepath.Base(iconFile)
-		if isSafeIconKey(base) && iconContentType(base) != "" {
-			candidate := filepath.Join(h.vmIconDir, base)
-			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-				return candidate
-			}
+		cleanBase, err := safepath.NormalizeComponent(filepath.Base(iconFile))
+		if err == nil && iconContentType(cleanBase) != "" {
+			return h.vmIconDir, cleanBase
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func (h *IconHandler) vmIconFromXML(name string) string {
 	if h.libvirtXMLDir == "" {
 		return ""
 	}
-	xmlPath := filepath.Join(h.libvirtXMLDir, name+".xml")
-	f, err := os.Open(xmlPath)
-	if err != nil {
+	data, ok := readConfinedFile(h.libvirtXMLDir, name+".xml", 256*1024)
+	if !ok {
 		return ""
 	}
-	defer func() { _ = f.Close() }()
-
-	dec := xml.NewDecoder(io.LimitReader(f, 256*1024))
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return ""
-		}
-		start, ok := tok.(xml.StartElement)
-		if !ok || start.Name.Local != "vmtemplate" {
-			continue
-		}
-		for _, attr := range start.Attr {
-			if attr.Name.Local == "icon" && attr.Value != "" {
-				return attr.Value
-			}
-		}
+	m := vmTemplateIconRe.FindSubmatch(data)
+	if len(m) < 2 {
+		return ""
 	}
+	return string(m[1])
 }
