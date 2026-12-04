@@ -30,7 +30,7 @@ describe('ItemIcon', () => {
   it('fetches with X-API-Key and uses a blob URL when an API key is configured', async () => {
     setApiKey('test-secret-key')
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(new Blob(['png'], { type: 'image/png' }), { status: 200 }),
+      /** @type {any} */ ({ ok: true, status: 200, blob: async () => new Blob(['png'], { type: 'image/png' }) }),
     )
     const createMock = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:icon-1')
     const revokeMock = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})

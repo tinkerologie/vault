@@ -2,30 +2,30 @@
 name: Vault
 description: Backup and restore for Unraid; calm until it matters.
 colors:
-  guardian-amber: "#f59e0b"
-  guardian-amber-deep: "#d97706"
-  amber-ink: "#92400e"
-  on-amber: "#111827"
-  surface: "#ffffff"
-  surface-raised: "#f9fafb"
-  surface-sunken: "#f3f4f6"
-  surface-hover: "#e5e7eb"
-  surface-strong: "#d1d5db"
-  border: "#e5e7eb"
-  border-hover: "#d1d5db"
-  ink: "#111827"
-  ink-muted: "#4b5563"
-  ink-dim: "#5f6673"
+  guardian-amber: "#b85c00"
+  guardian-amber-deep: "#9c4d00"
+  amber-ink: "#9c4d00"
+  on-amber: "#ffffff"
+  surface: "#f4f5f7"
+  surface-raised: "#ffffff"
+  surface-sunken: "#eef0f4"
+  surface-hover: "#e2e6ed"
+  surface-strong: "#94a3b8"
+  border: "#e2e6ed"
+  border-hover: "#cbd5e1"
+  ink: "#0f172a"
+  ink-muted: "#475569"
+  ink-dim: "#5b6677"
   status-success: "#166534"
   status-danger: "#991b1b"
   status-warning: "#92400e"
   status-info: "#1d4ed8"
-  night-surface: "#111827"
-  night-surface-raised: "#1f2937"
-  night-surface-sunken: "#374151"
-  night-ink: "#f9fafb"
-  night-ink-muted: "#d1d5db"
-  night-ink-dim: "#aeb4be"
+  night-surface: "#0f172a"
+  night-surface-raised: "#1e293b"
+  night-surface-sunken: "#283548"
+  night-ink: "#f8fafc"
+  night-ink-muted: "#cbd5e1"
+  night-ink-dim: "#94a3b8"
   night-success: "#4ade80"
   night-danger: "#fca5a5"
   night-warning: "#fbbf24"
@@ -130,7 +130,7 @@ Density sits in the middle. A set-and-forget owner gets the answer to "am I prot
 
 - Neutral tonal surfaces with 1px borders; one amber accent for action and selection.
 - The system font stack at a compact 14px body; hierarchy from weight and size, never from colour alone.
-- Flat at rest; only overlays (dialogs, toasts, the command palette) float, with a shadow and a blurred backdrop.
+- Subtle ambient card depth on Default light/dark surfaces with whisper-soft lift (`.card-lift`) on interactive Dashboard tiles; overlays (dialogs, toasts, the command palette) float with a stronger shadow and blurred backdrop.
 - Gently rounded: 8px controls, 12px containers, full pills for badges and switches.
 - Every visual decision is a semantic token, so five theme styles (Default, 1-Bit, Retro, Dracula, Catppuccin) can re-skin the whole UI by overriding tokens alone.
 
@@ -140,21 +140,21 @@ A neutral grey world with one warm amber voice and four status colours that alwa
 
 ### Primary
 
-- **Guardian Amber** (#f59e0b): the brand fill. Primary buttons, the active state of segmented controls and filter pills, switches when on, progress bars, the logo tile. The same value is used in light and dark mode.
-- **Deep Amber** (#d97706): the hover and pressed state of Guardian Amber fills.
-- **Amber Ink** (#92400e): amber for small text on light surfaces (active nav label, links, captions, `badge-vault`), about 6.3:1 on the raised surface. In dark mode this role maps back to Guardian Amber.
-- **On Amber** (#111827): the label colour on any amber fill, in both modes. White on amber fails contrast and is not used.
+- **Guardian Amber** (#b85c00): the brand fill. Primary buttons, the active state of segmented controls and filter pills, switches when on, progress bars, the logo tile.
+- **Deep Amber** (#9c4d00): the hover and pressed state of Guardian Amber fills.
+- **Amber Ink** (#9c4d00): amber for small text on light surfaces (active nav label, links, captions, `badge-vault`). In dark mode this role maps to bright amber (`#fbbf24`).
+- **On Amber** (#ffffff): crisp white label colour on any Guardian Amber fill (`4.60:1` WCAG AA), replacing dark-on-amber.
 
 ### Neutral
 
-- **Page White** (#ffffff) / **Night Slate** (#111827): the page background.
-- **Raised Paper** (#f9fafb) / **Night Panel** (#1f2937): cards, the sidebar, dialog panels.
-- **Sunken Grey** (#f3f4f6) / **Night Well** (#374151): inputs, secondary buttons, segmented-control tracks, hover rows.
-- **Hover Grey** (#e5e7eb) and **Strong Grey** (#d1d5db): hover fills, switch tracks when off, dividers that need more weight.
-- **Hairline** (#e5e7eb, hover #d1d5db; dark #374151 / #4b5563): every container's 1px border.
-- **Ink** (#111827) / **Night Ink** (#f9fafb): headings and primary text.
-- **Muted Ink** (#4b5563) / **Night Muted** (#d1d5db): secondary text, descriptions, inactive nav.
-- **Dim Ink** (#5f6673) / **Night Dim** (#aeb4be): meta text such as timestamps and counts. It is still AA, but on the sunken surface use Muted Ink instead.
+- **Canvas Slate** (#f4f5f7) / **Night Slate** (#0f172a): the page background.
+- **Elevated White** (#ffffff) / **Night Panel** (#1e293b): cards, the sidebar, dialog panels.
+- **Sunken Slate** (#eef0f4) / **Night Well** (#283548): inputs, secondary buttons, segmented-control tracks, hover rows.
+- **Hover Slate** (#e2e6ed) and **Strong Slate** (#94a3b8): hover fills, switch tracks when off, dividers that need more weight.
+- **Hairline** (#e2e6ed, hover #cbd5e1; dark #283548 / #334155): every container's 1px border.
+- **Ink** (#0f172a) / **Night Ink** (#f8fafc): headings and primary text.
+- **Muted Ink** (#475569) / **Night Muted** (#cbd5e1): secondary text, descriptions, inactive nav.
+- **Dim Ink** (#5b6677) / **Night Dim** (#94a3b8): meta text such as timestamps and counts. It is still AA, but on the sunken surface use Muted Ink instead.
 
 ### Status
 
@@ -177,7 +177,7 @@ A neutral grey world with one warm amber voice and four status colours that alwa
 
 **Body Font:** the system UI stack (-apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica Neue, Arial, sans-serif)
 **Mono Font:** ui-monospace (SF Mono, Cascadia Code, Fira Code, Consolas) for paths, cron expressions, log lines and IDs
-**Retro only:** Press Start 2P and VT323, self-hosted and loaded only when that style is selected
+**Retro only:** Pixelify Sans (interface headings/labels) and VT323 (monospaced numerals, metrics, and log terminal), self-hosted and loaded only when that style is selected (#618)
 
 **Character:** a single native sans that reads as part of Unraid and the operating system. Hierarchy comes from weight (400 body, 500 labels, 600 titles, 700 page headings) and a short size ladder, not from decorative type.
 
@@ -209,7 +209,7 @@ A neutral grey world with one warm amber voice and four status colours that alwa
 
 ## Elevation & Depth
 
-Flat by default. Structure comes from tonal steps (page, raised, sunken) and 1px hairline borders, never from shadow. Depth is used only for things that float above the page and need to separate from it: dialogs and sheets get a large soft shadow over a 60% black backdrop with an 8px blur, and toasts and tooltips get a small shadow. Hover on a clickable card changes its border towards amber (40% opacity), not its elevation.
+Default light/dark cards use whisper-soft ambient depth (`0 1px 2px rgb(15 23 42 / 0.04)`) to lift elevated white cards off the cool-slate canvas (`#f4f5f7`), paired with 1px hairline borders; interactive Dashboard tiles add a subtle 2px hover lift (`.card-lift`, disabled under `prefers-reduced-motion`). Retro and 1-Bit stay strictly flat with solid pixel borders and no soft shadows. Stronger elevation is reserved for floating overlays: dialogs and sheets get a large soft shadow over a 60% black backdrop with an 8px blur, and toasts and tooltips get a small shadow.
 
 ### Shadow Vocabulary
 
@@ -249,7 +249,7 @@ Quiet and plain: a small rounded rectangle, a medium-weight 14px label, and a co
 
 - **Corner Style:** 12px.
 - **Background:** Raised Paper on the page background; inner rows and wells use Sunken Grey.
-- **Shadow Strategy:** none (see Elevation).
+- **Shadow Strategy:** whisper-soft ambient depth on Default cards; none on Retro/1-Bit (see Elevation).
 - **Border:** 1px Hairline; clickable cards move to amber at 40% on hover.
 - **Internal Padding:** 14–16px for tiles and cards, 24px for dialog bodies; header rows use a bottom hairline.
 
