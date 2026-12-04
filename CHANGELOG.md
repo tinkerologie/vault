@@ -47,6 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 
 - Turning off **USB flash backup** can no longer lose configuration: when a USB-direct boot (pool mounted late) has to start an empty database, Vault marks it, and the next Hybrid boot restores the pool Configuration Snapshot instead of that empty database. A database you emptied yourself is still kept (#751).
+- Restoring a container to a custom location no longer fails when it bind-mounts host system paths such as `/`, `/etc/localtime` or the Docker socket. Those mounts keep their host path, as they are never backed up, and the Restore wizard lists the paths the restore will write (#754).
 - Shutting Vault down during a restore point verification stops it promptly and records the run as cancelled, instead of holding shutdown until the verification finishes (#752).
 - Restores refuse the request instead of skipping the check when Vault can't read a job's items to confirm a removed folder or ZFS item has a destination (#669, #751).
 - Disaster Recovery shows the last backup date in the server's timezone instead of UTC (#751).

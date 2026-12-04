@@ -182,7 +182,11 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 			return
 		}
 		fullPath := path.Join(rp.StoragePath, storageRelPath)
-		result := r.verifyOneFile(adapter, fullPath, want, mode)
+		result := r.verifyOneFile(ctx, adapter, fullPath, want, mode)
+		if ctx.Err() != nil {
+			r.finishVerifyCancelled(verifyID, filesChecked, filesFailed, bytesRead+result.Size)
+			return
+		}
 		filesChecked++
 		bytesRead += result.Size
 		if result.Err != nil {
@@ -437,7 +441,7 @@ func (r *Runner) finishVerifyCancelled(verifyID int64, filesChecked, filesFailed
 
 // verifyOneFile applies the configured mode to a single file. Quick =
 // adapter.Stat + size compare; Deep = adapter.Read + streaming SHA-256.
-func (r *Runner) verifyOneFile(adapter storage.Adapter, storagePath string, want recordedChecksum, mode VerifyMode) VerifyResult {
+func (r *Runner) verifyOneFile(ctx context.Context, adapter storage.Adapter, storagePath string, want recordedChecksum, mode VerifyMode) VerifyResult {
 	info, err := adapter.Stat(storagePath)
 	if err != nil {
 		return VerifyResult{Path: storagePath, Err: fmt.Errorf("stat: %w", err)}
@@ -452,13 +456,13 @@ func (r *Runner) verifyOneFile(adapter storage.Adapter, storagePath string, want
 		return VerifyResult{Path: storagePath, Size: 0}
 	}
 
-	rc, err := adapter.Read(storagePath)
+	rc, err := storage.ReadContext(ctx, adapter, storagePath)
 	if err != nil {
 		return VerifyResult{Path: storagePath, Err: fmt.Errorf("read: %w", err)}
 	}
 	defer rc.Close()
 	hasher := sha256.New()
-	n, copyErr := io.Copy(hasher, rc)
+	n, copyErr := io.Copy(hasher, &verifyCtxReader{ctx: ctx, r: rc})
 	if copyErr != nil {
 		return VerifyResult{Path: storagePath, Size: n, Err: fmt.Errorf("stream: %w", copyErr)}
 	}
@@ -473,6 +477,20 @@ func (r *Runner) verifyOneFile(adapter storage.Adapter, storagePath string, want
 		}
 	}
 	return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: n}
+}
+
+// verifyCtxReader stops a verification read between buffers once ctx is
+// cancelled, so one large file cannot hold shutdown open (#752).
+type verifyCtxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (v *verifyCtxReader) Read(p []byte) (int, error) {
+	if err := v.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return v.r.Read(p)
 }
 
 func (r *Runner) finishVerify(verifyID int64, status, errorSummary string) {

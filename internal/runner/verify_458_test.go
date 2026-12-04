@@ -51,7 +51,7 @@ func c458VerifyResult(t *testing.T, d *db.DB, id int64) db.VerifyRun {
 
 func TestVerifyOneFileStreamErrorC458(t *testing.T) {
 	r, _, _ := setupTestRunner(t)
-	res := r.verifyOneFile(c458StreamErrAdapter{}, "p", recordedChecksum{}, VerifyModeDeep)
+	res := r.verifyOneFile(context.Background(), c458StreamErrAdapter{}, "p", recordedChecksum{}, VerifyModeDeep)
 	if res.Err == nil || !strings.Contains(res.Err.Error(), "stream") {
 		t.Fatalf("want stream error, got %v", res.Err)
 	}

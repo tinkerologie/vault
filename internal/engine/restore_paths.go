@@ -101,6 +101,17 @@ func normalizeRestoreComponent(name string) (string, error) {
 // With one, it goes to restoreDest/<component> where component is the named
 // volume's name or the base of the bind source — matching the bind rewrite
 // recreateAndStartContainer applies, so data and recreated container agree.
+// keepsHostBindSource reports whether a restore to a custom destination keeps
+// a bind mount's original host source in the recreated container. Protected
+// host system paths (/etc/localtime, /var/run/docker.sock, /, ...) are never
+// backed up (#742), so moving them under the destination would hand the
+// container an empty copy, and a source such as / has no name to move (#754).
+// Only the container's configuration keeps the source; restored data is still
+// written under the destination by volumeRestoreTarget.
+func keepsHostBindSource(restoreDest, mountType, source string) bool {
+	return restoreDest != "" && mountType == "bind" && filepath.IsAbs(source) && filepath.Clean(source) == source && safepath.IsProtectedSystemPath(source)
+}
+
 func volumeRestoreTarget(restoreDest, mountType, name, source string) (string, error) {
 	if restoreDest == "" {
 		return source, nil

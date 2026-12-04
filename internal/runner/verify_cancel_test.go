@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,5 +82,18 @@ func TestRunVerifyLoopDedupCancelled(t *testing.T) {
 		id := c458VerifyRow(t, d, rp.ID)
 		r.runVerifyLoopDedup(ctx, id, rp, mode, dest)
 		assertVerifyCancelled(t, d, id)
+	}
+}
+
+func TestVerifyCtxReaderStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	rd := &verifyCtxReader{ctx: ctx, r: strings.NewReader("abcdef")}
+	buf := make([]byte, 3)
+	if n, err := rd.Read(buf); n != 3 || err != nil {
+		t.Fatalf("first read = (%d, %v), want (3, nil)", n, err)
+	}
+	cancel()
+	if _, err := rd.Read(buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read after cancel err = %v, want context.Canceled", err)
 	}
 }
