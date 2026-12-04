@@ -877,6 +877,7 @@ html.vault-embedded .sticky.bottom-4 { bottom: calc(var(--vault-visible-bottom) 
   --color-warning: #f6c64e;
   --color-info: #8cb4f0;
   --color-vault: #ffd27a;
+  --color-vault-dark: #e6b85c;
   --color-vault-text: #ffd27a;
   --color-on-vault: #111827;
 }
