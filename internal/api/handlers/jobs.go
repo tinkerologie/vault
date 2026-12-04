@@ -1814,7 +1814,7 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 	if req.Destination == "" {
 		name, err := removedItemWithoutLocation(id, targets, h.db)
 		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to check restore items")
+			respondInternalError(w, err)
 			return
 		}
 		if name != "" {

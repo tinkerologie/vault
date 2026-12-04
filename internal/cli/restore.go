@@ -108,11 +108,13 @@ func restoreWithFallback(sm *db.SnapshotManager, configuredPath, defaultCachePat
 		return candidates[i].tier < candidates[j].tier
 	})
 
-	// An empty usb_direct DB is deferred behind every other candidate. With the
-	// USB shadow disabled, a USB-direct boot whose pool mounted late finds no
-	// live DB and no backup, so it starts a fresh one; being newest by mtime,
-	// that empty DB would otherwise overwrite the configured pool snapshot on
-	// the next hybrid boot. It stays a last resort if nothing else restores.
+	// A usb_direct DB the daemon created empty, and that was never configured,
+	// is deferred behind every other candidate. With the USB shadow disabled, a
+	// USB-direct boot whose pool mounted late finds no live DB and no backup,
+	// so it starts a fresh one; being newest by mtime, that empty DB would
+	// otherwise overwrite the configured pool snapshot on the next hybrid boot.
+	// A DB the operator emptied on purpose carries no mark and still wins. The
+	// deferred DB stays a last resort if nothing else restores.
 	deferredEmpty := false
 	for i := 0; i < len(candidates); i++ {
 		c := candidates[i]
@@ -132,8 +134,8 @@ func restoreWithFallback(sm *db.SnapshotManager, configuredPath, defaultCachePat
 			continue
 		}
 		if c.label == "usb_direct" && !deferredEmpty && i < len(candidates)-1 {
-			if has, err := sm.HasConfiguration(context.Background()); err == nil && !has {
-				log.Printf("Warning: %s database %s has no jobs or storage destinations; trying older sources first", c.label, c.path)
+			if autoEmpty, err := sm.IsUnconfiguredAutoCreated(context.Background()); err == nil && autoEmpty {
+				log.Printf("Warning: %s database %s was started empty and never configured; trying older sources first", c.label, c.path)
 				deferredEmpty = true
 				candidates = append(candidates, c)
 				continue

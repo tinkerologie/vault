@@ -532,9 +532,10 @@ func TestRestoreWithFallbackSkipsMissingSnapshots(t *testing.T) {
 	}
 }
 
-// makeEmptyUSBLiveDB creates a schema-only live USB DB, as a USB-direct boot
-// with no live DB and no USB backup leaves behind.
-func makeEmptyUSBLiveDB(t *testing.T, dir string) string {
+// makeEmptyUSBLiveDB creates a schema-only live USB DB. autoCreated marks it
+// the way a USB-direct boot with no live DB and no USB backup does; without
+// the mark it stands for a database the operator emptied on purpose.
+func makeEmptyUSBLiveDB(t *testing.T, dir string, autoCreated bool) string {
 	t.Helper()
 	p := filepath.Join(dir, "usb-live", "vault.db")
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -543,6 +544,11 @@ func makeEmptyUSBLiveDB(t *testing.T, dir string) string {
 	d, err := db.Open(p)
 	if err != nil {
 		t.Fatalf("open usb-live: %v", err)
+	}
+	if autoCreated {
+		if err := d.MarkAutoCreatedEmpty(); err != nil {
+			t.Fatalf("mark usb-live: %v", err)
+		}
 	}
 	d.Close()
 	return p
@@ -557,7 +563,7 @@ func TestRestoreWithFallback_EmptyUSBDirectDoesNotOutrankConfiguredSnapshot(t *t
 	dir := t.TempDir()
 
 	primary := makeSnapshotDB(t, dir, "primary", "kept-config")
-	emptyUSBLive := makeEmptyUSBLiveDB(t, dir)
+	emptyUSBLive := makeEmptyUSBLiveDB(t, dir, true)
 	ageTree(t, filepath.Dir(primary), time.Now().Add(-24*time.Hour))
 
 	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
@@ -587,7 +593,7 @@ func TestRestoreWithFallback_EmptyUSBDirectIsLastResort(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
-	emptyUSBLive := makeEmptyUSBLiveDB(t, dir)
+	emptyUSBLive := makeEmptyUSBLiveDB(t, dir, true)
 	corrupt := filepath.Join(dir, "corrupt", "snap.db")
 	if err := os.MkdirAll(filepath.Dir(corrupt), 0o755); err != nil {
 		t.Fatal(err)
@@ -608,5 +614,37 @@ func TestRestoreWithFallback_EmptyUSBDirectIsLastResort(t *testing.T) {
 
 	if info.Source != "usb_direct" {
 		t.Errorf("Source = %q, want usb_direct as the last resort", info.Source)
+	}
+}
+
+// TestRestoreWithFallback_DeliberatelyEmptiedUSBDirectWins: an operator who
+// deleted every job and destination in USB-direct mode left no auto-created
+// mark, so the newer empty database still wins and nothing deleted returns.
+func TestRestoreWithFallback_DeliberatelyEmptiedUSBDirectWins(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	primary := makeSnapshotDB(t, dir, "primary", "deleted-config")
+	emptiedUSBLive := makeEmptyUSBLiveDB(t, dir, false)
+	ageTree(t, filepath.Dir(primary), time.Now().Add(-24*time.Hour))
+
+	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer freshDB.Close()
+
+	sm := db.NewSnapshotManager(freshDB, filepath.Join(dir, "working-snap.db"), filepath.Join(dir, "working-snap.db"))
+	info := restoreWithFallback(sm, primary, "/nonexistent/default.db", emptiedUSBLive, "/nonexistent/usb.db")
+
+	if info.Source != "usb_direct" {
+		t.Errorf("Source = %q, want usb_direct (a deliberately emptied DB must win)", info.Source)
+	}
+	dests, err := freshDB.ListStorageDestinations()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(dests) != 0 {
+		t.Errorf("restored destinations = %+v, want none (deleted records must not return)", dests)
 	}
 }

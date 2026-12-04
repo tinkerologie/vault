@@ -122,7 +122,9 @@ func (r *Runner) RunVerify(rp db.RestorePoint, mode VerifyMode) (int64, error) {
 	}
 	go func() {
 		defer r.markFinish()
-		r.runVerifyLoop(id, rp, mode, dest)
+		ctx, cancel := r.verifyContext()
+		defer cancel()
+		r.runVerifyLoop(ctx, id, rp, mode, dest)
 	}()
 	return id, nil
 }
@@ -134,13 +136,13 @@ func (r *Runner) RunVerify(rp db.RestorePoint, mode VerifyMode) (int64, error) {
 // path: there are no per-file tarballs on storage, just a manifest plus a
 // pack of chunks. The dedup branch is in runVerifyLoopDedup; the classic
 // per-file flow below is unchanged.
-func (r *Runner) runVerifyLoop(verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination) {
+func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination) {
 	// A dedup restore point is identified by either the single-item
 	// manifest_id shortcut OR per-item IDs in metadata.item_manifests
 	// (multi-item jobs). The classic per-file path below has neither and
 	// relies on metadata.checksums instead.
 	if len(restorePointTopManifestIDs(rp)) > 0 {
-		r.runVerifyLoopDedup(verifyID, rp, mode, dest)
+		r.runVerifyLoopDedup(ctx, verifyID, rp, mode, dest)
 		return
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
@@ -175,6 +177,10 @@ func (r *Runner) runVerifyLoop(verifyID int64, rp db.RestorePoint, mode VerifyMo
 		failures     []string
 	)
 	for storageRelPath, want := range expected {
+		if ctx.Err() != nil {
+			r.finishVerifyCancelled(verifyID, filesChecked, filesFailed, bytesRead)
+			return
+		}
 		fullPath := path.Join(rp.StoragePath, storageRelPath)
 		result := r.verifyOneFile(adapter, fullPath, want, mode)
 		filesChecked++
@@ -231,7 +237,7 @@ func (r *Runner) runVerifyLoop(verifyID int64, rp db.RestorePoint, mode VerifyMo
 // as the classic loop so the WebSocket UI consumer needs no branching.
 // `files_checked` reflects packs verified in quick mode and chunks verified
 // in deep mode (chunk granularity is the natural unit for dedup stats).
-func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination) {
+func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("storage adapter: %v", err))
@@ -277,7 +283,11 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 	totalUnits := 0
 	switch mode {
 	case VerifyModeQuick:
-		locs, locErr := repo.LocateBatchForVerify(context.Background(), allChunks)
+		locs, locErr := repo.LocateBatchForVerify(ctx, allChunks)
+		if ctx.Err() != nil {
+			r.finishVerifyCancelled(verifyID, 0, 0, 0)
+			return
+		}
 		if locErr != nil {
 			r.finishVerify(verifyID, "failed", fmt.Sprintf("locate chunks: %v", locErr))
 			return
@@ -325,6 +335,9 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 	switch mode {
 	case VerifyModeQuick:
 		for p := range quickPacks {
+			if ctx.Err() != nil {
+				break
+			}
 			if _, statErr := adapter.Stat(p); statErr != nil {
 				filesFailed++
 				failures = append(failures, fmt.Sprintf("stat pack %s: %v", p, statErr))
@@ -340,7 +353,7 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 		// Batch-locate all chunks in the closure, group by pack sorted by
 		// offset, and stream each pack sequentially once. FailFast is false
 		// so we report every missing or corrupt chunk across the closure.
-		_, verifyErr := repo.VerifyChunks(context.Background(), allChunks, dedup.VerifyOptions{
+		_, verifyErr := repo.VerifyChunks(ctx, allChunks, dedup.VerifyOptions{
 			FailFast: false,
 			OnChunkVerified: func(_ dedup.ID, plaintextBytes int64, _ int64) {
 				bytesRead += plaintextBytes
@@ -354,7 +367,7 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 				failures = append(failures, fmt.Sprintf("chunk %x: %v", cid[:8], err))
 			},
 		})
-		if verifyErr != nil {
+		if verifyErr != nil && ctx.Err() == nil {
 			filesFailed++
 			failures = append(failures, fmt.Sprintf("verify chunks: %v", verifyErr))
 		}
@@ -362,6 +375,10 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 
 	// Final progress flush so the row's counters match the totals we report.
 	emitProgress()
+	if ctx.Err() != nil {
+		r.finishVerifyCancelled(verifyID, filesChecked, filesFailed, bytesRead)
+		return
+	}
 
 	status := "passed"
 	summary := ""
@@ -374,6 +391,44 @@ func (r *Runner) runVerifyLoopDedup(verifyID int64, rp db.RestorePoint, mode Ver
 		"type":          "verify_complete",
 		"verify_run_id": verifyID,
 		"status":        status,
+		"files_checked": filesChecked,
+		"files_failed":  filesFailed,
+		"bytes_read":    bytesRead,
+	})
+}
+
+// verifyCancelledSummary is recorded on a verify run stopped by shutdown.
+const verifyCancelledSummary = "verification stopped because Vault is shutting down"
+
+// verifyContext returns a context that is cancelled when the Runner starts
+// draining, so a long verification stops at shutdown instead of holding
+// Drain open until its deadline (#752).
+func (r *Runner) verifyContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if r.drainStarted == nil {
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-r.drainStarted:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// finishVerifyCancelled records a verify run stopped part-way as cancelled
+// and tells the UI, keeping the counts reached so far.
+func (r *Runner) finishVerifyCancelled(verifyID int64, filesChecked, filesFailed int, bytesRead int64) {
+	if err := r.db.UpdateVerifyRunProgress(verifyID, filesChecked, filesFailed, bytesRead); err != nil {
+		log.Printf("runner: verify progress update failed for run %d: %v", verifyID, err)
+	}
+	r.finishVerify(verifyID, "cancelled", verifyCancelledSummary)
+	r.broadcast(map[string]any{
+		"type":          "verify_complete",
+		"verify_run_id": verifyID,
+		"status":        "cancelled",
 		"files_checked": filesChecked,
 		"files_failed":  filesFailed,
 		"bytes_read":    bytesRead,

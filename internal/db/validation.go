@@ -57,3 +57,51 @@ func (d *DB) ValidateHasConfiguration(ctx context.Context) (*ConfigurationSummar
 	}
 	return summary, nil
 }
+
+// settingAutoCreatedEmpty marks a database that the daemon created empty
+// because no earlier copy was available, as opposed to one the operator
+// emptied. It is cleared once the database gains configuration.
+const settingAutoCreatedEmpty = "auto_created_empty"
+
+// MarkAutoCreatedEmpty records that the daemon started this database empty
+// because no earlier copy could be found.
+func (d *DB) MarkAutoCreatedEmpty() error {
+	if err := d.SetSetting(settingAutoCreatedEmpty, "1"); err != nil {
+		return fmt.Errorf("marking auto-created database: %w", err)
+	}
+	return nil
+}
+
+// ClearAutoCreatedEmptyIfConfigured removes the auto-created mark once the
+// database holds a job or storage destination, so an operator who later
+// deletes everything is treated as having emptied it on purpose.
+func (d *DB) ClearAutoCreatedEmptyIfConfigured(ctx context.Context) error {
+	summary, err := d.ValidateHasConfiguration(ctx)
+	if err != nil {
+		return err
+	}
+	if !summary.HasConfiguration {
+		return nil
+	}
+	if _, err := d.ExecContext(ctx, "DELETE FROM settings WHERE key = ?", settingAutoCreatedEmpty); err != nil {
+		return fmt.Errorf("clearing auto-created database mark: %w", err)
+	}
+	return nil
+}
+
+// IsUnconfiguredAutoCreated reports whether this database was created empty
+// by the daemon and has never been configured since.
+func (d *DB) IsUnconfiguredAutoCreated(ctx context.Context) (bool, error) {
+	mark, err := d.GetSetting(settingAutoCreatedEmpty, "")
+	if err != nil {
+		return false, fmt.Errorf("reading auto-created database mark: %w", err)
+	}
+	if mark != "1" {
+		return false, nil
+	}
+	summary, err := d.ValidateHasConfiguration(ctx)
+	if err != nil {
+		return false, err
+	}
+	return !summary.HasConfiguration, nil
+}

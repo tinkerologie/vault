@@ -182,6 +182,10 @@ var daemonCmd = &cobra.Command{
 			log.Println("Warning: no pool drive detected — database writes go directly to USB flash (increased wear)")
 		}
 
+		// usbStartedEmpty is set when a USB-direct boot has no earlier copy to
+		// open, so db.Open creates an empty database. The mark it leaves lets
+		// the next hybrid boot tell that database from one emptied on purpose.
+		usbStartedEmpty := false
 		if hybridMode {
 			workingDir := hybridWorkingDir
 			if err := os.MkdirAll(workingDir, 0o750); err != nil {
@@ -248,6 +252,7 @@ var daemonCmd = &cobra.Command{
 					actualDBPath, effectiveUSBBackupPath, backupSize)
 				if err := restoreUSBPrimaryFromBackup(effectiveUSBBackupPath, actualDBPath); err != nil {
 					log.Printf("Warning: USB backup restore failed: %v — daemon will start with a fresh database", err)
+					usbStartedEmpty = true
 				} else {
 					log.Printf("Configuration restored from USB backup at %s", effectiveUSBBackupPath)
 				}
@@ -265,6 +270,7 @@ var daemonCmd = &cobra.Command{
 				}
 			} else if !primaryExists && !backupExists {
 				log.Printf("Warning: neither primary DB nor USB backup found — daemon will start with a fresh database (configuration will need to be reconfigured)")
+				usbStartedEmpty = true
 			}
 		}
 
@@ -293,6 +299,7 @@ var daemonCmd = &cobra.Command{
 		defer func() { _ = database.Close() }() // #nosec G104 — best-effort close at shutdown
 		if !hybridMode {
 			reconcileLastDedupDBPath(database)
+			reconcileAutoCreatedMark(database, usbStartedEmpty)
 		}
 
 		// The closure reads database when called: hybrid mode replaces it below.
@@ -1004,6 +1011,20 @@ func retireUSBLiveDB(dbPath string) {
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
 	log.Printf("Retired USB live DB to %s.migrated after hybrid restoration", dbPath)
+}
+
+// reconcileAutoCreatedMark marks a USB-direct database the daemon just
+// created empty, or clears the mark from one that has since been configured.
+func reconcileAutoCreatedMark(database *db.DB, startedEmpty bool) {
+	if startedEmpty {
+		if err := database.MarkAutoCreatedEmpty(); err != nil {
+			log.Printf("Warning: %v", err)
+		}
+		return
+	}
+	if err := database.ClearAutoCreatedEmptyIfConfigured(context.Background()); err != nil {
+		log.Printf("Warning: %v", err)
+	}
 }
 
 // reconcileUSBBackupSetting ensures the SQLite usb_backup_enabled setting
