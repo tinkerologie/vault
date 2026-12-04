@@ -202,27 +202,9 @@ var daemonCmd = &cobra.Command{
 			// yet, copy the USB DB to the snapshot path so it becomes the seed.
 			if _, usbErr := os.Stat(dbPath); usbErr == nil {
 				if _, snapErr := os.Stat(snapshotPath); os.IsNotExist(snapErr) {
-					log.Printf("Migrating USB database %s → snapshot %s", dbPath, snapshotPath)
-					if err := os.MkdirAll(filepath.Dir(snapshotPath), 0o750); err != nil {
-						return fmt.Errorf("creating snapshot directory: %w", err)
+					if err := seedSnapshotFromUSB(dbPath, snapshotPath, defaultSnapPath, cfgPath); err != nil {
+						return err
 					}
-					tmpDB, err := db.OpenWithoutDedup(dbPath)
-					if err != nil {
-						return fmt.Errorf("opening USB database for migration: %w", err)
-					}
-					migrator := db.NewSnapshotManager(tmpDB, snapshotPath, defaultSnapPath)
-					auth, authErr := loadSnapshotAuth(dbPath, cfgPath)
-					if authErr != nil {
-						_ = tmpDB.Close()
-						return authErr
-					}
-					migrator.SetSnapshotAuth(auth)
-					if err := migrator.SaveSnapshot(); err != nil {
-						_ = tmpDB.Close()
-						return fmt.Errorf("migrating USB database to snapshot: %w", err)
-					}
-					_ = tmpDB.Close()
-					log.Printf("Seeded pool snapshot %s from USB database %s", snapshotPath, dbPath)
 				}
 			}
 
@@ -299,7 +281,7 @@ var daemonCmd = &cobra.Command{
 		defer func() { _ = database.Close() }() // #nosec G104 — best-effort close at shutdown
 		if !hybridMode {
 			reconcileLastDedupDBPath(database)
-			reconcileAutoCreatedMark(database, usbStartedEmpty)
+			markAutoCreatedEmpty(database, usbStartedEmpty)
 		}
 
 		// The closure reads database when called: hybrid mode replaces it below.
@@ -1013,16 +995,45 @@ func retireUSBLiveDB(dbPath string) {
 	log.Printf("Retired USB live DB to %s.migrated after hybrid restoration", dbPath)
 }
 
-// reconcileAutoCreatedMark marks a USB-direct database the daemon just
-// created empty, or clears the mark from one that has since been configured.
-func reconcileAutoCreatedMark(database *db.DB, startedEmpty bool) {
-	if startedEmpty {
-		if err := database.MarkAutoCreatedEmpty(); err != nil {
-			log.Printf("Warning: %v", err)
-		}
+// seedSnapshotFromUSB is the hybrid first-run migration: it copies the USB
+// database to the snapshot path so it becomes the seed. An empty USB database
+// the daemon created itself is skipped, so it cannot become a freshly signed
+// primary snapshot that outranks surviving rotated copies (#751);
+// restoreWithFallback still considers it as a last resort.
+func seedSnapshotFromUSB(dbPath, snapshotPath, defaultSnapPath, cfgPath string) error {
+	tmpDB, err := db.OpenWithoutDedup(dbPath)
+	if err != nil {
+		return fmt.Errorf("opening USB database for migration: %w", err)
+	}
+	defer func() { _ = tmpDB.Close() }()
+	if autoEmpty, aeErr := tmpDB.IsUnconfiguredAutoCreated(context.Background()); aeErr == nil && autoEmpty {
+		log.Printf("Not seeding snapshot %s from %s: it was started empty and never configured", snapshotPath, dbPath)
+		return nil
+	}
+	log.Printf("Migrating USB database %s → snapshot %s", dbPath, snapshotPath)
+	if err := os.MkdirAll(filepath.Dir(snapshotPath), 0o750); err != nil {
+		return fmt.Errorf("creating snapshot directory: %w", err)
+	}
+	migrator := db.NewSnapshotManager(tmpDB, snapshotPath, defaultSnapPath)
+	auth, err := loadSnapshotAuth(dbPath, cfgPath)
+	if err != nil {
+		return err
+	}
+	migrator.SetSnapshotAuth(auth)
+	if err := migrator.SaveSnapshot(); err != nil {
+		return fmt.Errorf("migrating USB database to snapshot: %w", err)
+	}
+	log.Printf("Seeded pool snapshot %s from USB database %s", snapshotPath, dbPath)
+	return nil
+}
+
+// markAutoCreatedEmpty marks a USB-direct database the daemon just created
+// empty. Schema triggers clear the mark once it gains configuration.
+func markAutoCreatedEmpty(database *db.DB, startedEmpty bool) {
+	if !startedEmpty {
 		return
 	}
-	if err := database.ClearAutoCreatedEmptyIfConfigured(context.Background()); err != nil {
+	if err := database.MarkAutoCreatedEmpty(); err != nil {
 		log.Printf("Warning: %v", err)
 	}
 }

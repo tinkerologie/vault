@@ -175,17 +175,28 @@ func (work ContainerRestoreWork) backupItem(name string) engine.BackupItem {
 	}}
 }
 
+// stagingAvoidTargets lists the paths a container restore writes, which its
+// staging directory must sit outside. A configuration-only mount receives no
+// backup data, and its host source can be / (a /:/rootfs bind), which no
+// staging directory can sit outside of, so it is left out.
+func stagingAvoidTargets(effects engine.ContainerRestoreEffects) []string {
+	var targets []string
+	if effects.Destination != "" {
+		targets = append(targets, effects.Destination)
+	}
+	for _, volume := range effects.Volumes {
+		if volume.WriteMode == "configuration_only" {
+			continue
+		}
+		targets = append(targets, volume.Target)
+	}
+	return targets
+}
+
 func (work ContainerRestoreWork) restore(ctx context.Context, r *Runner, approved *ApprovedRestore, passphrase string, reporter restoreProgressReporter) error {
 	plan := approved.Plan
 	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
-	var targets []string
-	if work.Reviewed.Effects.Destination != "" {
-		targets = append(targets, work.Reviewed.Effects.Destination)
-	}
-	for _, volume := range work.Reviewed.Effects.Volumes {
-		targets = append(targets, volume.Target)
-	}
-	stage, cleanup, err := tempdir.CreateRestoreDirOutside(stageOverride, targets...)
+	stage, cleanup, err := tempdir.CreateRestoreDirOutside(stageOverride, stagingAvoidTargets(work.Reviewed.Effects)...)
 	if err != nil {
 		return fmt.Errorf("creating container restore staging: %w", err)
 	}

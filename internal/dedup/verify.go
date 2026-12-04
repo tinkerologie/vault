@@ -142,6 +142,10 @@ func (r *Repo) verifyPack(ctx context.Context, packPath string, chunks []ChunkLo
 	}
 
 	rc, err := storage.ReadContext(ctx, r.adapter, packPath)
+	if err != nil && ctx.Err() != nil {
+		// Stopped, not damaged: the chunks in this pack were never checked.
+		return ctx.Err()
+	}
 	if err != nil {
 		readErr := fmt.Errorf("dedup: read pack %s: %w", packPath, err)
 		if opts.FailFast {

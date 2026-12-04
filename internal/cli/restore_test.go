@@ -648,3 +648,64 @@ func TestRestoreWithFallback_DeliberatelyEmptiedUSBDirectWins(t *testing.T) {
 		t.Errorf("restored destinations = %+v, want none (deleted records must not return)", dests)
 	}
 }
+
+// TestRestoreWithFallback_MarkedEmptySnapshotDeferred: an auto-created empty
+// database that reached a snapshot tier is deferred too, so an older
+// configured copy wins (Greptile review on #753).
+func TestRestoreWithFallback_MarkedEmptySnapshotDeferred(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	emptyPrimary := makeEmptyUSBLiveDB(t, dir, true)
+	configured := makeSnapshotDB(t, dir, "cache", "kept-config")
+	ageTree(t, filepath.Dir(configured), time.Now().Add(-24*time.Hour))
+
+	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer freshDB.Close()
+
+	sm := db.NewSnapshotManager(freshDB, filepath.Join(dir, "working-snap.db"), filepath.Join(dir, "working-snap.db"))
+	info := restoreWithFallback(sm, emptyPrimary, configured, "", "/nonexistent/usb.db")
+
+	if info.Source != "default_cache" {
+		t.Errorf("Source = %q, want default_cache (a marked empty primary must not win)", info.Source)
+	}
+}
+
+func TestSeedSnapshotFromUSB(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "vault.cfg")
+	if err := os.WriteFile(cfg, []byte("ALLOW_UNSIGNED_SNAPSHOT=\"yes\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyUSB := makeEmptyUSBLiveDB(t, dir, true)
+	snap := filepath.Join(dir, "pool", "vault.db")
+	if err := seedSnapshotFromUSB(emptyUSB, snap, snap, cfg); err != nil {
+		t.Fatalf("seed from marked empty DB: %v", err)
+	}
+	if _, err := os.Stat(snap); !os.IsNotExist(err) {
+		t.Fatalf("a marked empty USB DB was seeded as the primary snapshot (stat err %v)", err)
+	}
+
+	configured := filepath.Join(dir, "configured", "vault.db")
+	if err := os.MkdirAll(filepath.Dir(configured), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateStorageDestination(db.StorageDestination{Name: "s", Type: "local", Config: `{"path":"/tmp"}`}); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if err := seedSnapshotFromUSB(configured, snap, snap, cfg); err != nil {
+		t.Fatalf("seed from configured DB: %v", err)
+	}
+	if _, err := os.Stat(snap); err != nil {
+		t.Fatalf("configured USB DB was not seeded: %v", err)
+	}
+}

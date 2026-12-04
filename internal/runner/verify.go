@@ -249,7 +249,11 @@ func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.R
 	}
 	defer storage.CloseAdapter(adapter)
 
-	repo, err := r.openExistingDedupRepo(adapter, dest)
+	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest)
+	if ctx.Err() != nil {
+		r.finishVerifyCancelled(verifyID, 0, 0, 0)
+		return
+	}
 	if err != nil {
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("open dedup repo: %v", err))
 		return

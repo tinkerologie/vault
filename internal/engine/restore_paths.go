@@ -106,10 +106,13 @@ func normalizeRestoreComponent(name string) (string, error) {
 // host system paths (/etc/localtime, /var/run/docker.sock, /, ...) are never
 // backed up (#742), so moving them under the destination would hand the
 // container an empty copy, and a source such as / has no name to move (#754).
-// Only the container's configuration keeps the source; restored data is still
-// written under the destination by volumeRestoreTarget.
+// Docker named-volume data (/var/lib/docker/volumes/<name>/_data) is backed
+// up even through a bind, so it still moves. Only the container's
+// configuration keeps the source; restored data is still written under the
+// destination by volumeRestoreTarget.
 func keepsHostBindSource(restoreDest, mountType, source string) bool {
-	return restoreDest != "" && mountType == "bind" && filepath.IsAbs(source) && filepath.Clean(source) == source && safepath.IsProtectedSystemPath(source)
+	return restoreDest != "" && mountType == "bind" && filepath.IsAbs(source) && filepath.Clean(source) == source &&
+		safepath.IsProtectedSystemPath(source) && !safepath.IsDockerVolumeData(source)
 }
 
 func volumeRestoreTarget(restoreDest, mountType, name, source string) (string, error) {

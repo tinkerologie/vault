@@ -373,27 +373,20 @@ func daemonTestDir(t *testing.T) string {
 	return dir
 }
 
-func TestReconcileAutoCreatedMark(t *testing.T) {
+func TestMarkAutoCreatedEmpty(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 
-	reconcileAutoCreatedMark(d, true)
+	markAutoCreatedEmpty(d, false)
+	if got, err := d.IsUnconfiguredAutoCreated(ctx); err != nil || got {
+		t.Fatalf("after a normal start = (%v, %v), want unmarked", got, err)
+	}
+	markAutoCreatedEmpty(d, true)
 	if got, err := d.IsUnconfiguredAutoCreated(ctx); err != nil || !got {
 		t.Fatalf("after empty start = (%v, %v), want marked", got, err)
-	}
-	if _, err := d.CreateStorageDestination(db.StorageDestination{Name: "s", Type: "local", Config: "{}"}); err != nil {
-		t.Fatal(err)
-	}
-	reconcileAutoCreatedMark(d, false)
-	if _, err := d.Exec(`DELETE FROM storage_destinations`); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := d.IsUnconfiguredAutoCreated(ctx); err != nil || got {
-		t.Fatalf("after configure then delete = (%v, %v), want unmarked", got, err)
 	}
 
 	// Errors are logged, not fatal.
 	_ = d.Close()
-	reconcileAutoCreatedMark(d, true)
-	reconcileAutoCreatedMark(d, false)
+	markAutoCreatedEmpty(d, true)
 }

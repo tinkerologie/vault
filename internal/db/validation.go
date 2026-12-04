@@ -60,7 +60,8 @@ func (d *DB) ValidateHasConfiguration(ctx context.Context) (*ConfigurationSummar
 
 // settingAutoCreatedEmpty marks a database that the daemon created empty
 // because no earlier copy was available, as opposed to one the operator
-// emptied. It is cleared once the database gains configuration.
+// emptied. Schema triggers clear it when the first job or storage destination
+// is inserted (see migrations.go).
 const settingAutoCreatedEmpty = "auto_created_empty"
 
 // MarkAutoCreatedEmpty records that the daemon started this database empty
@@ -68,23 +69,6 @@ const settingAutoCreatedEmpty = "auto_created_empty"
 func (d *DB) MarkAutoCreatedEmpty() error {
 	if err := d.SetSetting(settingAutoCreatedEmpty, "1"); err != nil {
 		return fmt.Errorf("marking auto-created database: %w", err)
-	}
-	return nil
-}
-
-// ClearAutoCreatedEmptyIfConfigured removes the auto-created mark once the
-// database holds a job or storage destination, so an operator who later
-// deletes everything is treated as having emptied it on purpose.
-func (d *DB) ClearAutoCreatedEmptyIfConfigured(ctx context.Context) error {
-	summary, err := d.ValidateHasConfiguration(ctx)
-	if err != nil {
-		return err
-	}
-	if !summary.HasConfiguration {
-		return nil
-	}
-	if _, err := d.ExecContext(ctx, "DELETE FROM settings WHERE key = ?", settingAutoCreatedEmpty); err != nil {
-		return fmt.Errorf("clearing auto-created database mark: %w", err)
 	}
 	return nil
 }

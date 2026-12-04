@@ -589,3 +589,17 @@ func TestCtrcovApprovedChunkedContainerRestoreRefusals(t *testing.T) {
 		}
 	})
 }
+
+func TestStagingAvoidTargetsSkipsConfigurationOnly(t *testing.T) {
+	got := stagingAvoidTargets(engine.ContainerRestoreEffects{
+		Destination: "/mnt/user/restore",
+		Volumes: []engine.ContainerVolumeEffect{
+			{Mount: "/config", Target: "/mnt/user/restore/app", WriteMode: "merge"},
+			{Mount: "/rootfs", Target: "/", WriteMode: "configuration_only"},
+		},
+	})
+	want := []string{"/mnt/user/restore", "/mnt/user/restore/app"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("stagingAvoidTargets = %v, want %v (a configuration-only / bind must not block staging)", got, want)
+	}
+}

@@ -17,7 +17,8 @@ func TestKeepsHostBindSource(t *testing.T) {
 		{"/mnt/user/restore", "bind", "/mnt/..", false}, // unclean: still rejected later
 		{"/mnt/user/restore", "bind", "relative/etc", false},
 		{"/mnt/user/restore", "volume", "/var/lib/docker/volumes/x/_data", false},
-		{"", "bind", "/etc/localtime", false}, // in place: nothing is remapped
+		{"/mnt/user/restore", "bind", "/var/lib/docker/volumes/db/_data", false}, // named-volume data is backed up and moves
+		{"", "bind", "/etc/localtime", false},                                    // in place: nothing is remapped
 	}
 	for _, tc := range cases {
 		if got := keepsHostBindSource(tc.dest, tc.typ, tc.source); got != tc.want {
