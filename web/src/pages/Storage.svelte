@@ -537,14 +537,14 @@
 <Toast message={toast.message} type={toast.type} key={toast.key} />
 
 <div>
-  <div class="flex items-center justify-between mb-6">
+  <div class="flex items-center justify-between gap-3 mb-6">
     <div>
       <h1 class="text-2xl font-bold text-text">Storage Destinations</h1>
       <p class="text-sm text-text-muted mt-1">Configure where your backups are stored</p>
     </div>
     {#if destinations.length > 0 && !isReplicaMode()}
-      <button onclick={openCreate} class="btn btn-primary flex items-center gap-2">
-        <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.plus}/></svg>
+      <button onclick={openCreate} class="btn btn-primary flex items-center gap-2 whitespace-nowrap shrink-0">
+        <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.plus}/></svg>
         Add Storage
       </button>
     {/if}
@@ -578,38 +578,40 @@
       drop from N columns to N-1 when the viewport can't fit N×380px;
       cards then stretch via 1fr to fill whatever room is available.
     -->
-    <div class="grid grid-cols-[repeat(auto-fit,minmax(min(380px,100%),1fr))] gap-4 stagger">
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(min(380px,100%),1fr))] gap-4">
       {#each destinations as dest (dest.id)}
         {@const cfg = parseConfig(dest.config)}
         {@const tr = testResults.get(dest.id)}
         {@const jobCount = depCounts.get(dest.id) || 0}
         <div class="bg-surface-2 border border-border rounded-xl p-5 hover:border-vault/30 hover:shadow-sm transition-all flex flex-col">
-          <div class="flex items-start justify-between mb-3">
-            <div class="flex items-center gap-3">
-              <div class="w-10 h-10 rounded-lg bg-surface-3 flex items-center justify-center">
+          <div class="flex flex-wrap items-start justify-between gap-2 mb-3">
+            <div class="flex items-center gap-3 min-w-0">
+              <div class="w-10 h-10 rounded-lg bg-surface-3 flex items-center justify-center shrink-0">
                 <svg aria-hidden="true" class="w-5 h-5 {storageColors[dest.type] || 'text-text-muted'}" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={storageIcons[dest.type] || storageIcons.local}/>
                 </svg>
               </div>
-              <div>
-                <h2 class="text-sm font-semibold text-text">{dest.name}</h2>
+              <div class="min-w-0">
+                <h2 class="text-sm font-semibold text-text truncate">{dest.name}</h2>
                 <span class="text-xs text-text-dim uppercase">{dest.type}</span>
               </div>
             </div>
-            <div class="flex items-center gap-1">
+            <div class="flex flex-wrap items-center gap-1">
               <!-- Browse is read-only, so it stays available in replica mode. -->
-              <button onclick={() => browseDest = dest} class="p-1.5 text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Browse files" aria-label="Browse destination files: {dest.name}">
-                <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.folder}/></svg>
+              <button onclick={() => browseDest = dest} class="flex items-center gap-1 px-2 py-1.5 max-lg:min-h-11 text-xs font-medium text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Browse files" aria-label="Browse destination files: {dest.name}">
+                <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.folder}/></svg>
+                Browse
               </button>
               {#if !isReplicaMode()}
-              <button onclick={() => openImport(dest.id, dest.name)} class="flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Import Backups" aria-label="Import backups: {dest.name}">
+              <button onclick={() => openImport(dest.id, dest.name)} class="flex items-center gap-1 px-2 py-1.5 max-lg:min-h-11 text-xs font-medium text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Import Backups" aria-label="Import backups: {dest.name}">
                 <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"/></svg>
                 Import
               </button>
-              <button onclick={() => openEdit(dest)} class="p-1.5 text-text-muted hover:text-text hover:bg-surface-3 rounded-lg transition-colors" title="Edit" aria-label="Edit storage: {dest.name}">
+              <button onclick={() => openEdit(dest)} class="inline-flex items-center justify-center p-1.5 max-lg:min-h-11 max-lg:min-w-11 text-text-muted hover:text-text hover:bg-surface-3 rounded-lg transition-colors" title="Edit" aria-label="Edit storage: {dest.name}">
                 <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.edit}/></svg>
               </button>
-              <button onclick={() => deleteStorage(dest.id, dest.name)} class="p-1.5 text-text-muted hover:text-danger hover:bg-danger/10 rounded-lg transition-colors" title="Delete" aria-label="Delete storage: {dest.name}">
+              <span class="w-px h-5 bg-border mx-1" aria-hidden="true"></span>
+              <button onclick={() => deleteStorage(dest.id, dest.name)} class="inline-flex items-center justify-center p-1.5 max-lg:min-h-11 max-lg:min-w-11 text-text-muted hover:text-danger hover:bg-danger/10 rounded-lg transition-colors" title="Delete" aria-label="Delete storage: {dest.name}">
                 <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.trash}/></svg>
               </button>
               {/if}
@@ -654,7 +656,7 @@
                   type="button"
                   onclick={() => refreshCapacity(dest.id)}
                   disabled={refreshingCapacityId === dest.id}
-                  class="text-vault-text hover:underline disabled:opacity-50 not-italic"
+                  class="hit-target hit-target-touch text-vault-text hover:underline disabled:opacity-50 not-italic"
                   aria-label="{refreshingCapacityId === dest.id ? 'Checking…' : 'Check now'}: {dest.name}"
                 >
                   {refreshingCapacityId === dest.id ? 'Checking…' : 'Check now'}
@@ -674,18 +676,30 @@
                 </div>
                 {#if dest.capacity.total_bytes > 0}
                   {@const pct = (dest.capacity.used_bytes / dest.capacity.total_bytes) * 100}
-                  <div class="h-2 bg-surface-3 rounded-full overflow-hidden">
+                  <div
+                    class="h-2 rounded-full overflow-hidden vault-meter {pct >= 90 ? 'bg-hue-rose-bg/20' : pct >= 70 ? 'bg-hue-amber-bg/20' : 'bg-hue-emerald-bg/20'}"
+                    data-meter-state={pct >= 90 ? 'danger' : pct >= 70 ? 'warning' : 'ok'}
+                  >
                     <div
-                      class="h-full rounded-full transition-all"
-                      class:bg-vault={pct < 80}
-                      class:bg-hue-amber-bg={pct >= 80 && pct < 90}
+                      class="h-full rounded-full transition-[width] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none vault-meter-fill"
+                      class:bg-hue-emerald-bg={pct < 70}
+                      class:bg-hue-amber-bg={pct >= 70 && pct < 90}
                       class:bg-hue-rose-bg={pct >= 90}
                       style="width: {Math.min(pct, 100).toFixed(1)}%"
                     ></div>
                   </div>
-                  <div class="flex justify-between text-text-muted">
-                    <span>{pct.toFixed(1)}% used</span>
-                    <span>{formatBytes(dest.capacity.free_bytes)} free</span>
+                  <div class="flex justify-between text-text-muted tabular-nums">
+                    <span
+                      class:text-hue-amber={pct >= 70 && pct < 90}
+                      class:text-hue-rose={pct >= 90}
+                      class:font-medium={pct >= 70}
+                    >{pct.toFixed(1)}% used</span>
+                    <span
+                      class:text-hue-emerald={pct < 70}
+                      class:text-hue-amber={pct >= 70 && pct < 90}
+                      class:text-hue-rose={pct >= 90}
+                      class="font-medium"
+                    >{formatBytes(dest.capacity.free_bytes)} free</span>
                   </div>
                 {:else}
                   <div class="text-text-muted italic">
@@ -698,16 +712,16 @@
                     type="button"
                     onclick={() => refreshCapacity(dest.id)}
                     disabled={refreshingCapacityId === dest.id}
-                    class="text-vault-text hover:underline disabled:opacity-50"
+                    class="hit-target hit-target-touch text-vault-text hover:underline disabled:opacity-50"
                     aria-label="{refreshingCapacityId === dest.id ? 'Refreshing…' : 'Refresh'}: {dest.name}"
                   >
                     {refreshingCapacityId === dest.id ? 'Refreshing…' : 'Refresh'}
                   </button>
                 </div>
                 {#if dest.capacity.error}
-                  <div class="text-danger" title={dest.capacity.error}>
-                    ⚠ Last probe failed
-                  </div>
+                  <p class="text-danger text-xs break-words">
+                    Last probe failed: {dest.capacity.error}
+                  </p>
                 {/if}
                 {#if (trajectories.get(dest.id) || []).length >= 2}
                   <div class="pt-1.5">
@@ -750,7 +764,7 @@
                   <!-- Savings bar: filled portion = bytes actually stored, the
                        remainder visualises what dedup avoided writing. -->
                   <div class="h-2 bg-hue-emerald-bg/20 rounded-full overflow-hidden" title="{sum.storedPct.toFixed(1)}% of logical data is physically stored">
-                    <div class="h-full bg-vault rounded-full transition-all" style="width: {sum.storedPct.toFixed(1)}%"></div>
+                    <div class="h-full bg-text-muted rounded-full transition-all" style="width: {sum.storedPct.toFixed(1)}%"></div>
                   </div>
                   <div class="flex justify-between text-text-dim tabular-nums">
                     <span>Stored {sum.storedPct.toFixed(0)}%</span>
@@ -810,9 +824,9 @@
           {/if}
 
           <div class="flex items-center gap-2 pt-3 border-t border-border mt-auto">
-            <span class="text-xs text-text-dim whitespace-nowrap" title={formatDate(dest.created_at)}>{formatDateCompact(dest.created_at)}</span>
+            <span class="text-xs text-text-dim whitespace-nowrap" title={formatDate(dest.created_at)}>Added {formatDateCompact(dest.created_at)}</span>
             {#if jobCount > 0}
-              <span class="text-xs px-2.5 py-1 rounded-full bg-vault/10 text-vault-text font-medium whitespace-nowrap">{jobCount} job{jobCount !== 1 ? 's' : ''}</span>
+              <span class="text-xs px-2.5 py-1 rounded-full bg-surface-3 text-text-muted font-medium whitespace-nowrap tabular-nums">{jobCount} job{jobCount !== 1 ? 's' : ''}</span>
             {:else}
               <span class="text-xs text-text-dim whitespace-nowrap">No jobs</span>
             {/if}

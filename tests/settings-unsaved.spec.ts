@@ -6,15 +6,15 @@ import { setupVaultMockApi } from './mocks/vault-api';
 
 const discard = (page: Page) => page.getByRole('dialog', { name: 'Discard changes?' });
 
-// Arrive on Settings from Jobs, so Back has somewhere to go.
+// Arrive on Settings (Engine tab) from Jobs, so Back has somewhere to go.
 async function openSettings(page: Page) {
   await page.goto('/#/jobs');
   await expect(page.getByRole('heading', { name: 'Jobs', level: 1 })).toBeVisible();
-  await page.goto('/#/settings');
+  await page.goto('/#/settings/engine');
   await expect(page.getByRole('spinbutton', { name: 'Max retries' })).toBeVisible();
 }
 
-// An unsaved Retry Policy edit on General and a Discord edit on Notifications.
+// An unsaved Retry Policy edit on Engine and a Discord edit on Notifications.
 async function editRetryAndDiscord(page: Page) {
   const retry = page.locator('#set-retry');
   await expect(page.getByText('Unsaved changes')).toHaveCount(0);
@@ -36,12 +36,14 @@ async function keepEditing(page: Page, url = /#\/settings\/notifications$/) {
   await discard(page).getByRole('button', { name: 'Keep editing' }).click();
   await expect(discard(page)).toHaveCount(0);
   await expect(page).toHaveURL(url);
-  await page.getByRole('tab', { name: 'Notifications', exact: true }).focus();
+  await page.getByRole('tab', { name: /^Notifications/ }).focus();
   await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
   await expect(page.getByLabel('Bot Username')).toHaveValue('Vault bot');
   await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowRight');
   await expect(page.getByRole('spinbutton', { name: 'Max retries' })).toHaveValue('7');
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
@@ -58,11 +60,11 @@ test.describe('Settings unsaved changes (#719)', () => {
 
     // Back to the previous Settings tab stays on the page: no question.
     await page.goBack();
-    await expect(page).toHaveURL(/#\/settings$/);
+    await expect(page).toHaveURL(/#\/settings\/engine$/);
     await expect(discard(page)).toHaveCount(0);
     await page.goBack();
     await expect(discard(page)).toBeVisible();
-    await keepEditing(page, /#\/settings$/);
+    await keepEditing(page, /#\/settings\/engine$/);
     expect(await page.evaluate(() => history.length)).toBe(length);
 
     // keepEditing's arrow keys left this entry on Notifications; Jobs is next.
@@ -73,7 +75,7 @@ test.describe('Settings unsaved changes (#719)', () => {
   });
 
   test('Forward asks first', async ({ page }) => {
-    await page.goto('/#/settings');
+    await page.goto('/#/settings/engine');
     await expect(page.getByRole('spinbutton', { name: 'Max retries' })).toBeVisible();
     await page.getByRole('navigation').getByRole('link', { name: 'Jobs' }).first().click();
     await expect(page).toHaveURL(/#\/jobs$/);
@@ -83,7 +85,7 @@ test.describe('Settings unsaved changes (#719)', () => {
     // Edit without adding history: arrow keys on the tab list replace the
     // entry, so Jobs stays ahead of us.
     await page.getByRole('spinbutton', { name: 'Max retries' }).fill('7');
-    await page.getByRole('tab', { name: 'General', exact: true }).focus();
+    await page.getByRole('tab', { name: /^Engine/ }).focus();
     await page.keyboard.press('ArrowRight');
     await page.keyboard.press('ArrowRight');
     await expect(page).toHaveURL(/#\/settings\/notifications$/);
@@ -128,12 +130,12 @@ test.describe('Settings unsaved changes (#719)', () => {
     await openSettings(page);
     await editRetryAndDiscord(page);
     await page.getByRole('button', { name: 'Save Discord Settings' }).click();
-    await page.getByRole('tab', { name: 'General', exact: true }).click();
+    await page.getByRole('tab', { name: /^Engine/ }).click();
     await page.getByRole('button', { name: 'Save Retry Policy' }).click();
     await expect(page.getByText('Unsaved changes')).toHaveCount(0);
 
-    // Back through General, Notifications and the tab-less entry to Jobs.
-    for (const url of [/#\/settings\/notifications$/, /#\/settings$/, /#\/jobs$/]) {
+    // Back through Engine, Notifications and the Engine entry to Jobs.
+    for (const url of [/#\/settings\/notifications$/, /#\/settings\/engine$/, /#\/jobs$/]) {
       await page.goBack();
       await expect(page).toHaveURL(url);
     }
@@ -150,8 +152,8 @@ test.describe('Settings unsaved changes (#719)', () => {
     await editor.getByText('Container Mounts & Exclusions', { exact: true }).click();
     await editor.getByRole('link', { name: 'Appdata Path' }).click();
     await expect(page).toHaveURL(/#\/settings\/general$/);
-    const max = page.getByRole('spinbutton', { name: 'Max retries' });
-    await max.fill('7');
+    const retention = page.getByRole('combobox', { name: 'History Retention' });
+    await retention.selectOption('30');
     await expect(page.getByText('Unsaved changes')).toBeVisible();
     const length = await page.evaluate(() => history.length);
 
@@ -161,7 +163,7 @@ test.describe('Settings unsaved changes (#719)', () => {
     await discard(page).getByRole('button', { name: 'Keep editing' }).click();
     await expect(discard(page)).toHaveCount(0);
     await expect(page).toHaveURL(/#\/settings\/general$/);
-    await expect(max).toHaveValue('7');
+    await expect(retention).toHaveValue('30');
     // Settled on Settings: no second question, and no history was added.
     await page.waitForTimeout(300);
     await expect(discard(page)).toHaveCount(0);

@@ -347,6 +347,9 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/folders", discoverH.ListFolders)
 			r.Get("/plugins", discoverH.ListPlugins)
 			r.Get("/zfs", discoverH.ListZFSDatasets)
+
+			iconH := handlers.NewIconHandler()
+			r.Get("/icons/{type}/{name}", iconH.GetIcon)
 		}
 
 		presetsH := handlers.NewPresetsHandler()

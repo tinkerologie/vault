@@ -2,6 +2,10 @@ The retro fonts bundled in this directory are licensed under the SIL Open
 Font License, Version 1.1. Vault self-hosts them so the web UI renders
 identically on a server with no internet access.
 
+  pixelify-sans-*.woff2
+    Copyright 2023 The Pixelify Sans Project Authors (https://github.com/eifetx/Pixelify-Sans)
+    https://fonts.google.com/specimen/Pixelify+Sans
+
   press-start-2p-*.woff2
     Copyright 2012 The Press Start 2P Project Authors (cody@zone38.net), with Reserved Font Name "Press Start 2P".
     https://fonts.google.com/specimen/Press+Start+2P
@@ -10,7 +14,7 @@ identically on a server with no internet access.
     Copyright 2011, The VT323 Project Authors (peter.hull@oikoi.com)
     https://fonts.google.com/specimen/VT323
 
-Both files are the unmodified latin and latin-ext woff2 subsets served by
+All files are the unmodified latin and latin-ext woff2 subsets served by
 Google Fonts. The full license text follows.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.

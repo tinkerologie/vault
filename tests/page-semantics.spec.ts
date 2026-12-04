@@ -334,7 +334,7 @@ test.describe('Page semantics (#529)', () => {
     test('expose tablist, tab and tabpanel roles with roving tabindex', async ({ page }) => {
       await page.goto('/#/settings');
       await expect(page.getByRole('tablist', { name: 'Settings sections' })).toBeVisible();
-      await expect(page.getByRole('tab')).toHaveCount(4);
+      await expect(page.getByRole('tab')).toHaveCount(6);
       await expect(tab(page, 'General')).toHaveAttribute('aria-selected', 'true');
       await expect(tab(page, 'General')).toHaveAttribute('tabindex', '0');
       await expect(tab(page, 'General')).toHaveAttribute('aria-controls', 'settings-panel-general');
@@ -377,13 +377,13 @@ test.describe('Page semantics (#529)', () => {
       await expect(page.getByRole('tabpanel')).toBeFocused();
     });
 
-    test('a click selects, and the section jump still works', async ({ page }) => {
+    test('a click selects tabs and shows their sections', async ({ page }) => {
       await page.goto('/#/settings');
       await tab(page, 'Reference').click();
       await expect(tab(page, 'Reference')).toHaveAttribute('aria-selected', 'true');
       await tab(page, 'General').click();
-      await page.getByRole('button', { name: 'History Retention' }).click();
-      await expect(page.locator('#set-history')).toBeFocused();
+      await expect(tab(page, 'General')).toHaveAttribute('aria-selected', 'true');
+      await expect(page.locator('#set-history')).toBeVisible();
     });
   });
 

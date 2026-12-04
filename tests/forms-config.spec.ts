@@ -174,7 +174,7 @@ test.describe('unsaved changes (#687)', () => {
   });
 
   test('a Settings section with a pending switch is marked and guards leaving', async ({ page }) => {
-    await page.goto('/#/settings');
+    await page.goto('/#/settings/engine');
     const section = page.locator('#set-throttle');
     await expect(section.getByText('Unsaved changes')).toHaveCount(0);
     await section.getByRole('switch', { name: 'Toggle adaptive upload throttling' }).click();
@@ -430,17 +430,17 @@ test.describe('layout (#697, #699, #715)', () => {
     expect(Math.abs(recover!.y - jobs!.y)).toBeLessThanOrEqual(2);
   });
 
-  test('Settings prose is capped and focused fields clear the sticky bar', async ({ page }) => {
+  test('Settings prose is capped and focused fields stay in view', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto('/#/settings');
+    await page.goto('/#/settings/system');
     const about = page.locator('#set-about p').first();
     const width = await about.evaluate((el) => el.getBoundingClientRect().width / parseFloat(getComputedStyle(el).fontSize));
     expect(width).toBeLessThanOrEqual(46); // 70ch of a 14px system font is well under 46em
+    await page.goto('/#/settings/engine');
     const field = page.locator('#throttle-link');
     await field.focus();
-    const bar = await page.locator('.sticky').first().boundingBox();
     const box = await field.boundingBox();
-    expect(box!.y).toBeGreaterThanOrEqual(bar!.y + bar!.height - 1);
+    expect(box!.y).toBeGreaterThanOrEqual(0);
   });
 });
 

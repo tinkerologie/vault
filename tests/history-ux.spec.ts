@@ -91,14 +91,14 @@ test('filters live in the URL and survive reload and Back/Forward', async ({ pag
   await setupVaultMockApi(page);
   await page.goto('/#/history');
   const main = page.locator('main');
-  await main.getByRole('button', { name: 'Failed', exact: true }).click();
+  await main.getByLabel('Filter by status').selectOption('failed');
   await main.getByRole('button', { name: 'Backups', exact: true }).click();
   await page.getByRole('combobox', { name: 'Filter by job' }).selectOption({ label: 'VM Backups' });
   await page.getByRole('textbox', { name: 'Search runs' }).fill('VM');
   await expect(page).toHaveURL(/#\/history\?status=failed&job=2&kind=backup&q=VM$/);
 
   await page.reload();
-  await expect(main.getByRole('button', { name: 'Failed', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(main.getByLabel('Filter by status')).toHaveValue('failed');
   await expect(main.getByRole('button', { name: 'Backups', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('combobox', { name: 'Filter by job' })).toHaveValue('2');
   await expect(page.getByRole('textbox', { name: 'Search runs' })).toHaveValue('VM');
@@ -107,7 +107,7 @@ test('filters live in the URL and survive reload and Back/Forward', async ({ pag
   await expect(page.getByRole('heading', { level: 1 })).not.toHaveText(/History/);
   await page.goBack();
   await expect(page).toHaveURL(/status=failed&job=2&kind=backup&q=VM$/);
-  await expect(main.getByRole('button', { name: 'Failed', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(main.getByLabel('Filter by status')).toHaveValue('failed');
   await expect(page.getByRole('textbox', { name: 'Search runs' })).toHaveValue('VM');
   await page.goForward();
   await expect(page).toHaveURL(/#\/logs$/);
@@ -141,7 +141,7 @@ test('the bulk toolbar appears only once runs are selected', async ({ page }) =>
   await expect(toolbar.getByRole('button', { name: 'Acknowledge selected' })).toBeVisible();
 });
 
-test('at 1440×900 the first runs are above the fold and the request panel is one line', async ({ page }) => {
+test('at 1440×900 the first runs are above the fold and an empty request panel is omitted', async ({ page }) => {
   await setupVaultMockApi(page);
   await withTrend(page);
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -150,10 +150,7 @@ test('at 1440×900 the first runs are above the fold and the request panel is on
   await expect(firstRun).toBeVisible();
   const box = await firstRun.boundingBox();
   expect(box && box.y + box.height).toBeLessThanOrEqual(900);
-  const panel = page.getByRole('region', { name: 'Request history' });
-  await expect(panel).toContainText('No Restore Requests in history.');
-  const height = await panel.evaluate((el) => el.getBoundingClientRect().height);
-  expect(height).toBeLessThanOrEqual(56);
+  await expect(page.getByRole('region', { name: 'Request history' })).toHaveCount(0);
 });
 
 test('Purge lives in the More actions menu and keeps typed confirmation', async ({ page }) => {

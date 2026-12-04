@@ -61,7 +61,15 @@ const CASES: Case[] = [
   { name: 'Delete Storage', hash: '#/storage', opener: (p) => p.getByRole('button', { name: /delete storage/i }).first(), dialog: 'Delete Storage' },
   { name: 'Import Backups', hash: '#/storage', opener: (p) => p.getByRole('button', { name: 'Import backups' }).first(), dialog: /Import Backups/ },
   { name: 'Storage browser', hash: '#/storage', opener: (p) => p.getByRole('button', { name: /browse destination files/i }).first(), dialog: /Browse Local Array Backup/ },
-  { name: 'Purge logs', hash: '#/logs', opener: (p) => p.getByRole('button', { name: /purge/i }).first(), dialog: 'Purge All Logs' },
+  // Purge lives in Logs' More actions menu (#749), which stays open behind
+  // the dialog so focus returns to the menu item.
+  {
+    name: 'Purge logs',
+    hash: '#/logs',
+    prepare: async (p) => { await p.getByRole('button', { name: 'More log actions' }).click(); },
+    opener: (p) => p.getByRole('menuitem', { name: /purge/i }),
+    dialog: 'Purge All Logs',
+  },
   // Purge lives in History's More actions menu (#699), which stays open behind
   // the dialog so focus returns to the menu item.
   {
@@ -105,7 +113,7 @@ const CASES: Case[] = [
   },
   {
     name: 'Changelog',
-    hash: '#/settings',
+    hash: '#/settings/system',
     setup: async (page) => {
       await page.route('**/api/v1/release/changelog', (route) => route.fulfill(json({ releases: [{ version: 'v2026.09.01', date: '2026-09-01', sections: { Fixed: ['Readable text'] } }] })));
     },
@@ -179,7 +187,8 @@ test.describe('Dialog keyboard contract (#528)', () => {
       return route.fallback();
     });
     await page.goto('/#/logs');
-    await page.getByRole('button', { name: /purge/i }).first().click();
+    await page.getByRole('button', { name: 'More log actions' }).click();
+    await page.getByRole('menuitem', { name: /purge/i }).click();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await page.keyboard.press('Escape');

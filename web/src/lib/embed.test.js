@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { getVisibleArea, onVisibleAreaChange, parseViewportMessage, revealFrameTop, scrollHostTo, startEmbeddedPresentation } from './embed.js'
+import { getVisibleArea, onVisibleAreaChange, parseViewportMessage, revealFrameTop, scrollHostTo, setEmbeddedModalOpen, startEmbeddedPresentation } from './embed.js'
 
 const ORIGIN = 'http://tower.test'
 
@@ -205,5 +205,19 @@ describe('visible area (#526)', () => {
     parent.postMessage.mockClear()
     scrollHostTo(10, win)
     expect(parent.postMessage.mock.calls.map(([m]) => m.type)).toEqual(['scroll'])
+  })
+
+  it('notifies the host when a modal opens or closes while embedded', () => {
+    const { win, parent } = fakeWindow()
+    const stop = startEmbeddedPresentation(win)
+    parent.postMessage.mockClear()
+    setEmbeddedModalOpen(true, win)
+    setEmbeddedModalOpen(false, win)
+    expect(parent.postMessage).toHaveBeenCalledWith({ source: 'vault-embed', type: 'modal', open: true }, ORIGIN)
+    expect(parent.postMessage).toHaveBeenCalledWith({ source: 'vault-embed', type: 'modal', open: false }, ORIGIN)
+    stop()
+    parent.postMessage.mockClear()
+    setEmbeddedModalOpen(true, win)
+    expect(parent.postMessage).not.toHaveBeenCalled()
   })
 })

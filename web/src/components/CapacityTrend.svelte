@@ -89,13 +89,20 @@
     }
   }
 
-  // Tone the trend to the same thresholds as the capacity bar.
+  // Tone the trend to the same green → orange → red thresholds as the capacity bar (#749).
   let tone = $derived(
-    !hasQuota ? 'text-vault-text'
-      : latestPct >= 90 ? 'text-danger'
-      : latestPct >= 80 ? 'text-warning'
-      : 'text-vault-text'
+    !hasQuota ? 'text-text-muted'
+      : latestPct >= 90 ? 'text-hue-rose'
+      : latestPct >= 70 ? 'text-hue-amber'
+      : 'text-hue-emerald'
   )
+  // Collapse a healthy, flat 0–100% chart (<50% used and <1% variance) into
+  // a compact runway line instead of a flat horizontal rule pinned to the floor.
+  let isFlatHealthy = $derived.by(() => {
+    if (!hasQuota || points.length < 2 || latestPct >= 50) return false
+    const delta = Math.max(...series) - Math.min(...series)
+    return delta < 1
+  })
   // Runway urgency colour, only meaningful for a quota nearing full.
   let runwayTone = $derived(
     runway.kind === 'full' && runway.days < 30 ? 'text-danger'
@@ -109,6 +116,11 @@
 
 {#if points.length < 2}
   <p class="text-text-dim italic">Not enough history yet for a trend.</p>
+{:else if isFlatHealthy}
+  <div class="flex items-center justify-between text-text-muted">
+    <span>{trendLabel}</span>
+    <span class={runwayTone}>{runwayText(runway)}</span>
+  </div>
 {:else}
   <div class="space-y-1">
     <div class="flex items-center justify-between text-text-muted">
@@ -117,7 +129,7 @@
     </div>
     <svg viewBox="0 0 100 40" preserveAspectRatio="none" class="w-full h-10" role="img"
       aria-label={trendSummary}>
-      <polygon points={paths.area} class="{tone} opacity-10" fill="currentColor" />
+      <polygon points={paths.area} class="{tone} opacity-15" fill="currentColor" />
       <polyline points={paths.line} class={tone} fill="none" stroke="currentColor"
         stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />
     </svg>

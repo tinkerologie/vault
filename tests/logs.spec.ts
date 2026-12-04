@@ -57,7 +57,8 @@ test.describe('Activity Logs & Run Log Viewer', () => {
   test('supports purging logs with confirmation dialog', async ({ page }) => {
     await page.goto('/#/logs');
 
-    const purgeBtn = page.getByRole('button', { name: /purge/i });
+    await page.getByRole('button', { name: 'More log actions' }).click();
+    const purgeBtn = page.getByRole('menuitem', { name: /purge/i });
     await expect(purgeBtn).toBeVisible();
     await purgeBtn.click();
 

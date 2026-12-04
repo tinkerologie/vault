@@ -2,6 +2,7 @@
   import { statusBadge, relTime, formatBytes, runSpeed, formatDurationFromDates, getFailureReason, formatDate } from '../lib/utils.js'
   import { runStatusLabel } from '../lib/statusLabels.js'
   import { ICONS } from '../lib/icons.js'
+  import InlineSpinner from './InlineSpinner.svelte'
 
   let { runs = [], maxItems = 8 } = $props()
 
@@ -81,10 +82,18 @@
           {#each groupRuns as run (run.id)}
             {@const items = getRunItems(run)}
             {@const speed = runSpeed(run)}
+            {@const isRunning = run.status?.toLowerCase() === 'running'}
             <div class="px-5 py-3 flex items-start gap-3">
               <!-- Timeline dot -->
               <div class="mt-1.5 shrink-0">
-                <div class="w-2.5 h-2.5 rounded-full {activityDotClass(run)}"></div>
+                {#if isRunning}
+                  <span class="relative flex h-2.5 w-2.5">
+                    <span class="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-info opacity-60"></span>
+                    <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-info"></span>
+                  </span>
+                {:else}
+                  <div class="w-2.5 h-2.5 rounded-full {activityDotClass(run)}"></div>
+                {/if}
               </div>
               <!-- Content -->
               <div class="flex-1 min-w-0">
@@ -94,7 +103,10 @@
                       <svg aria-hidden="true" class="w-3.5 h-3.5 text-info shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6"/></svg>
                     {/if}
                     <span class="text-sm font-medium text-text truncate">{run.jobName || 'Job'}</span>
-                    <span class="text-xs px-2 py-0.5 rounded-full font-medium shrink-0 {activityStatusClass(run)}">{activityStatusLabel(run)}</span>
+                    <span class="inline-flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full font-medium shrink-0 {activityStatusClass(run)} {isRunning ? 'animate-pulse motion-reduce:animate-none' : ''}">
+                      {#if isRunning}<InlineSpinner size="xs" />{/if}
+                      {activityStatusLabel(run)}
+                    </span>
                   </div>
                   <span class="text-xs text-text-dim shrink-0" title={relTime(run.started_at)}>{formatDate(run.started_at)}</span>
                 </div>

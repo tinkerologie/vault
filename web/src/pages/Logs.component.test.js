@@ -16,6 +16,7 @@
 //     {:else} branch as the console, so the box always exists when it is
 //     clicked.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { setStyle } from '../lib/theme.svelte.js'
 import { fireEvent, render, screen } from '@testing-library/svelte'
 import { createFixtureStore } from '../test-support/logs-store.svelte.js'
 import { makeEntries } from '../test-support/logs-entries.js'
@@ -636,6 +637,105 @@ describe('row marking and display', () => {
     await mountLogs({ entries: [plain, { ...summary, type: 'summary', message: 'Backup finished' }] })
     expect(screen.getByTitle('Backup finished').className).toContain('font-medium')
     expect(screen.getByTitle(plain.message).className).not.toContain('font-medium')
+  })
+
+  it('tucks Purge inside the More actions menu and toggles mobile Filters', async () => {
+    await mountLogs({ entries: makeEntries(2) })
+    const moreBtn = screen.getByRole('button', { name: 'More log actions' })
+    await fireEvent.click(moreBtn)
+    await flush()
+    const purgeItem = screen.getByRole('menuitem', { name: /Purge all logs/ })
+    expect(purgeItem).toBeTruthy()
+    purgeItem.focus()
+    await fireEvent.keyDown(purgeItem, { key: 'Escape' })
+    await flush()
+    expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
+    expect(document.activeElement).toBe(moreBtn)
+
+    await fireEvent.click(moreBtn)
+    await flush()
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Purge all logs/ }))
+    await flush()
+    expect(screen.getByRole('dialog', { name: 'Purge All Logs' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await flush()
+    await fireEvent.focusOut(moreBtn.parentElement, { relatedTarget: document.body })
+    await flush()
+    expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
+
+    const filtersBtn = screen.getByRole('button', { name: /^Filters/ })
+    expect(filtersBtn.getAttribute('aria-expanded')).toBe('false')
+    await fireEvent.click(filtersBtn)
+    await flush()
+    expect(filtersBtn.getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('toggles Collapse, Details, Problems, More menu focusout, and Retro terminal header', async () => {
+    setStyle('retro')
+    try {
+      await mountLogs({ entries: makeEntries(2) })
+      expect(document.querySelector('.retro-terminal')).not.toBeNull()
+      expect(document.querySelector('.retro-terminal-bar')?.textContent).toContain('VAULT://LOGS')
+
+      const collapseBtn = screen.getByRole('button', { name: /^Collapse:/ })
+      await fireEvent.click(collapseBtn)
+      await flush()
+      expect(collapseBtn.getAttribute('aria-pressed')).toBe('false')
+
+      const detailsBtn = screen.getByRole('button', { name: /^Details:/ })
+      await fireEvent.click(detailsBtn)
+      await flush()
+      expect(detailsBtn.getAttribute('aria-pressed')).toBe('true')
+
+      const problemsBtn = screen.getByRole('button', { name: 'Problems' })
+      await fireEvent.click(problemsBtn)
+      await flush()
+      expect(problemsBtn.getAttribute('aria-pressed')).toBe('true')
+      expect(screen.getByRole('button', { name: /Filters/ })).toBeTruthy()
+
+      const moreBtn = screen.getByRole('button', { name: 'More log actions' })
+      // Escape while menu is closed is a no-op
+      await fireEvent.keyDown(moreBtn, { key: 'Escape' })
+      await fireEvent.click(moreBtn)
+      await flush()
+      const purgeItem = screen.getByRole('menuitem', { name: /Purge all logs/ })
+      expect(purgeItem).toBeTruthy()
+      // Non-Escape key and focus remaining inside the menu keep it open
+      await fireEvent.keyDown(purgeItem, { key: 'ArrowDown' })
+      await fireEvent.focusOut(moreBtn.parentElement, { relatedTarget: purgeItem })
+      await flush()
+      expect(screen.getByRole('menuitem', { name: /Purge all logs/ })).toBeTruthy()
+
+      await fireEvent.focusOut(moreBtn.parentElement, { relatedTarget: document.body })
+      await flush()
+      expect(screen.queryByRole('menuitem', { name: /Purge all logs/ })).toBeNull()
+    } finally {
+      setStyle('default')
+    }
+  })
+
+  it('updates Level, Category, Job, and Search filters and shows the active filter count', async () => {
+    const entries = makeEntries(2).map((e) => ({ ...e, category: 'backup', jobName: 'Nightly' }))
+    await mountLogs({ entries })
+    const levelSelect = screen.getByLabelText('Level')
+    const categorySelect = screen.getByLabelText('Category')
+    const jobSelect = screen.getByLabelText('Job')
+    const searchInput = screen.getByPlaceholderText('Filter logs…')
+
+    await fireEvent.change(levelSelect, { target: { value: 'error' } })
+    await fireEvent.change(categorySelect, { target: { value: 'backup' } })
+    await fireEvent.change(jobSelect, { target: { value: 'Nightly' } })
+    await fireEvent.input(searchInput, { target: { value: 'line' } })
+    await flush()
+
+    expect(screen.getByRole('button', { name: /Filters\s*\(4\)/ })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
+    await flush()
+    expect(screen.getByRole('button', { name: /Filters\s*\(3\)/ })).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }))
+    await flush()
+    expect(screen.queryByRole('button', { name: 'Reset filters' })).toBeNull()
   })
 })
 

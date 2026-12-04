@@ -61,18 +61,16 @@ describe('Switch (button)', () => {
     expect(sw.getAttribute('title')).toBe('Only for remote storage')
   })
 
-  it('draws the off and on edges from the switch tokens', () => {
+  it('uses the high-contrast switch track and thumb tokens', () => {
     const { container, rerender } = render(Switch, { label: 'X', checked: false })
     const track = container.querySelector('.switch-track')
     const thumb = track.firstElementChild
-    expect(track.className).toContain('bg-surface-4')
-    expect(track.className).toContain('var(--color-switch-edge)')
+    expect(track.className).toContain('bg-switch-off')
     expect(thumb.className).toContain('bg-switch-thumb')
     expect(track.getAttribute('aria-hidden')).toBe('true')
     return rerender({ checked: true }).then(() => {
       expect(track.className).toContain('bg-vault')
-      expect(track.className).toContain('var(--color-focus-ring)')
-      expect(thumb.className).toContain('var(--color-on-vault)')
+      expect(thumb.className).toContain('bg-on-vault')
     })
   })
 

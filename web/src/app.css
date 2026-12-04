@@ -10,19 +10,19 @@
    ═══════════════════════════════════════════════ */
 
 @font-face {
-  font-family: 'Press Start 2P';
+  font-family: 'Pixelify Sans';
   font-style: normal;
-  font-weight: 400;
+  font-weight: 400 700;
   font-display: swap;
-  src: url('./assets/fonts/press-start-2p-latin.woff2') format('woff2');
+  src: url('./assets/fonts/pixelify-sans-latin.woff2') format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
-  font-family: 'Press Start 2P';
+  font-family: 'Pixelify Sans';
   font-style: normal;
-  font-weight: 400;
+  font-weight: 400 700;
   font-display: swap;
-  src: url('./assets/fonts/press-start-2p-latin-ext.woff2') format('woff2');
+  src: url('./assets/fonts/pixelify-sans-latin-ext.woff2') format('woff2');
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 @font-face {
@@ -62,14 +62,14 @@
   --color-amber-700: #b45309;
   --color-amber-800: #92400e;
   --color-amber-900: #78350f;
-  --color-vault: #f59e0b;
-  --color-vault-dark: #d97706;
-  /* On-light accent for small text/links/captions — amber-800 ~6.3:1 on surface-2 and
-     still AA on the vault/10 and vault/15 tints (WCAG AA).
-     Dark and 1-Bit themes remap this to their own accent below so they stay unchanged. */
-  --color-vault-text: #92400e;
-  /* Label on an accent fill: the amber fill keeps its brand value in both modes. */
-  --color-on-vault: #111827;
+  --color-vault: #b85c00;
+  --color-vault-dark: #9c4d00;
+  --color-vault-light: #f59e0b;
+  /* On-light accent for small text/links/captions — warm golden-amber 5.6:1 on
+     white cards and 5.1:1 on the soft-slate canvas (WCAG AA). */
+  --color-vault-text: #9c4d00;
+  /* Crisp white text on warm golden-amber (#b85c00 -> 4.60:1, #9c4d00 -> 5.6:1). */
+  --color-on-vault: #ffffff;
   /* Label on a success/danger/warning fill. Dark mode's lighter fills need dark text. */
   --color-on-status: #ffffff;
   /* Categorical hues (item and storage types), tuned per mode for text contrast. */
@@ -82,14 +82,14 @@
   --color-hue-orange: var(--color-orange-800);
   /* Input placeholder text; preflight's 50% currentcolor falls below AA. */
   --color-placeholder: var(--color-text-muted);
-  /* Keyboard focus ring (#684). Amber is 2.1:1 on the light surfaces, so light
-     mode uses amber-700 (5:1); every other style maps it back to its accent. */
-  --color-focus-ring: #b45309;
-  /* Edge of an off switch's track and thumb (#684): 3:1 against the card and
-     the pale track. web/src/lib/palette-contrast.test.js checks every style. */
-  --color-switch-edge: var(--color-text-dim);
-  /* Switch thumb: white on the amber and grey tracks; colour-only styles
-     soften it to their own light ink. */
+  /* Keyboard focus ring (#684): 4.60:1 on white cards, 4.24:1 on canvas. */
+  --color-focus-ring: #b85c00;
+  /* Sleek off-switch track: soft cool slate meeting 3:1 against both white
+     cards and the white switch thumb without needing harsh outlines. */
+  --color-switch-off: #7c8798;
+  --color-switch-edge: #7c8798;
+  /* Switch thumb: white on grey tracks; checked thumb uses on-vault so every
+     theme keeps >= 4.5:1 thumb-on-track contrast cleanly. */
   --color-switch-thumb: #ffffff;
   /* Tint bases (#698): the colour behind a categorical chip, icon tile or
      fill, used with an opacity (bg-hue-blue-bg/15) or solid for a bar or dot.
@@ -101,17 +101,17 @@
   --color-hue-amber-bg: var(--color-amber-500);
   --color-hue-rose-bg: var(--color-rose-500);
   --color-hue-orange-bg: var(--color-orange-500);
-  /* Light mode (default) */
-  --color-surface: #ffffff;
-  --color-surface-2: #f9fafb;
-  --color-surface-3: #f3f4f6;
-  --color-surface-4: #e5e7eb;
-  --color-surface-5: #d1d5db;
-  --color-border: #e5e7eb;
-  --color-border-hover: #d1d5db;
-  --color-text: #111827;
-  --color-text-muted: #4b5563;
-  --color-text-dim: #5f6673;
+  /* Light mode (default): soft cool-slate canvas with crisp elevated white cards */
+  --color-surface: #f4f5f7;
+  --color-surface-2: #ffffff;
+  --color-surface-3: #eef0f4;
+  --color-surface-4: #e2e6ed;
+  --color-surface-5: #94a3b8;
+  --color-border: #e2e6ed;
+  --color-border-hover: #cbd5e1;
+  --color-text: #0f172a;
+  --color-text-muted: #475569;
+  --color-text-dim: #5b6677;
   --color-success: #166534;
   --color-danger: #991b1b;
   --color-warning: #92400e;
@@ -120,9 +120,15 @@
 
 /* Dark mode overrides */
 .dark {
-  --color-vault-text: var(--color-vault);
-  --color-focus-ring: var(--color-vault);
-  --color-on-status: #111827;
+  --color-vault: #b85c00;
+  --color-vault-dark: #9c4d00;
+  --color-vault-light: #fbbf24;
+  --color-vault-text: #fbbf24;
+  --color-focus-ring: #fbbf24;
+  --color-on-vault: #ffffff;
+  --color-on-status: #0f172a;
+  --color-switch-off: #64748b;
+  --color-switch-edge: #64748b;
   --color-hue-blue: var(--color-blue-300);
   --color-hue-purple: var(--color-purple-300);
   --color-hue-emerald: var(--color-emerald-300);
@@ -130,16 +136,16 @@
   --color-hue-amber: var(--color-amber-300);
   --color-hue-rose: var(--color-rose-300);
   --color-hue-orange: var(--color-orange-300);
-  --color-surface: #111827;
-  --color-surface-2: #1f2937;
-  --color-surface-3: #374151;
-  --color-surface-4: #4b5563;
-  --color-surface-5: #6b7280;
-  --color-border: #374151;
-  --color-border-hover: #4b5563;
-  --color-text: #f9fafb;
-  --color-text-muted: #d1d5db;
-  --color-text-dim: #aeb4be;
+  --color-surface: #0f172a;
+  --color-surface-2: #1e293b;
+  --color-surface-3: #283548;
+  --color-surface-4: #334155;
+  --color-surface-5: #64748b;
+  --color-border: #334155;
+  --color-border-hover: #475569;
+  --color-text: #f8fafc;
+  --color-text-muted: #cbd5e1;
+  --color-text-dim: #94a3b8;
   --color-success: #4ade80;
   --color-danger: #fca5a5;
   --color-warning: #fbbf24;
@@ -154,6 +160,7 @@
 .theme-1bit {
   --color-vault-text: var(--color-vault);
   --color-focus-ring: var(--color-vault);
+  --color-switch-off: #767676;
   --color-on-vault: #ffffff;
   --color-on-status: #ffffff;
   --color-hue-blue: var(--color-text);
@@ -192,6 +199,7 @@
 .theme-1bit.dark {
   --color-on-vault: #000000;
   --color-on-status: #000000;
+  --color-switch-off: #767676;
   --color-hue-blue-bg: #ffffff;
   --color-hue-purple-bg: #ffffff;
   --color-hue-emerald-bg: #ffffff;
@@ -218,73 +226,102 @@
 }
 
 /* ═══════════════════════════════════════════════
-   RETRO – pixel fonts on solid colour pairs
-   Hue tokens are inherited from the default light and .dark values on purpose;
-   the contrast audit in tests/contrast.spec.ts measures them on these surfaces.
+   RETRO – pixel-art console theme (#618)
+   Deep slate-navy dark / cool slate light with stepped 3px pixel-corner panels,
+   double-outlined stat tiles, Pixelify Sans interface typography + VT323 logs,
+   and WCAG 2.2 AA verified contrast pairs.
    ═══════════════════════════════════════════════ */
 
-/* Retro Light: warm parchment + cartridge red */
+/* Retro Light: crisp slate console + amber gold */
 .theme-retro {
-  --color-focus-ring: var(--color-vault);
-  --color-vault: #b0002c;
-  --color-vault-dark: #8c0022;
-  --color-vault-text: #8c0022;
+  --color-focus-ring: #1d4f9c;
+  --color-switch-off: #5c6a84;
+  --color-switch-thumb: #ffffff;
+  --color-vault: #7a5200;
+  --color-vault-dark: #5c3d00;
+  --color-vault-text: #6b4600;
   --color-on-vault: #ffffff;
   --color-on-status: #ffffff;
-  /* Darker than the default amber hue: its tint sits on parchment here. */
-  --color-hue-amber: var(--color-amber-900);
-  /* Emerald and cyan chips sit on the parchment card fill (surface-3) in the
-     type picker, where the 800 shades fall just under 4.5:1. */
-  --color-hue-emerald: var(--color-emerald-900);
-  --color-hue-cyan: var(--color-cyan-900);
-  /* Tint bases: the Default 500 shades, as before the tokens existed. */
-  --color-hue-blue-bg: var(--color-blue-500);
-  --color-hue-purple-bg: var(--color-purple-500);
-  --color-hue-emerald-bg: var(--color-emerald-500);
-  --color-hue-cyan-bg: var(--color-cyan-500);
-  --color-hue-amber-bg: var(--color-amber-500);
-  --color-hue-rose-bg: var(--color-rose-500);
-  --color-hue-orange-bg: var(--color-orange-500);
-  --color-surface: #f5e6c8;
-  --color-surface-2: #eedcb0;
-  --color-surface-3: #e2cea0;
-  --color-surface-4: #d4bd88;
-  --color-surface-5: #c0a870;
-  --color-border: #6b4226;
-  --color-border-hover: #8b5a30;
-  --color-text: #2a1608;
-  --color-text-muted: #4a2f1a;
-  --color-text-dim: #5a3d26;
-  --color-success: #0f5a17;
-  --color-danger: #8f0024;
-  --color-warning: #6e4200;
-  --color-info: #0b4fa8;
+  --color-hue-blue: #1d4f9c;
+  --color-hue-purple: #5b21b6;
+  --color-hue-emerald: #145c24;
+  --color-hue-cyan: #0e5a6d;
+  --color-hue-amber: #7a5200;
+  --color-hue-rose: #a3231b;
+  --color-hue-orange: #8a3d00;
+  --color-hue-blue-bg: #1d4f9c;
+  --color-hue-purple-bg: #6d28d9;
+  --color-hue-emerald-bg: #145c24;
+  --color-hue-cyan-bg: #0e7490;
+  --color-hue-amber-bg: #b45309;
+  --color-hue-rose-bg: #a3231b;
+  --color-hue-orange-bg: #c2410c;
+  --color-surface: #e9edf3;
+  --color-surface-2: #f7f9fc;
+  --color-surface-3: #e6ebf2;
+  --color-surface-4: #d6deea;
+  --color-surface-5: #c2cde0;
+  --color-border: #5c6a84;
+  --color-border-hover: #3f4d66;
+  --color-text: #172033;
+  --color-text-muted: #44516a;
+  --color-text-dim: #4c5a74;
+  --color-success: #145c24;
+  --color-danger: #a3231b;
+  --color-warning: #7a5200;
+  --color-info: #1d4f9c;
+  --retro-nav-active-bg: #f6d48a;
+  --retro-nav-active-text: #4a3000;
+  --retro-nav-active-border: #7a5200;
+  --retro-terminal-bg: #111827;
+  --retro-terminal-text: #eef2f8;
+  --retro-terminal-border: #5c6a84;
 }
 
-/* Retro Dark: deep navy + arcade gold */
+/* Retro Dark: deep slate-navy console + arcade gold */
 .theme-retro.dark {
-  --color-vault: #f8b800;
-  --color-vault-dark: #d09800;
-  --color-vault-text: #f8b800;
-  --color-hue-amber: var(--color-amber-300);
-  --color-hue-emerald: var(--color-emerald-300);
-  --color-hue-cyan: var(--color-cyan-300);
-  --color-on-vault: #0f0f23;
-  --color-on-status: #0f0f23;
-  --color-surface: #0f0f23;
-  --color-surface-2: #181830;
-  --color-surface-3: #22223a;
-  --color-surface-4: #2e2e48;
-  --color-surface-5: #3a3a58;
-  --color-border: #8a8aaa;
-  --color-border-hover: #a8a8c4;
-  --color-text: #f0e6cc;
-  --color-text-muted: #d0c4a8;
-  --color-text-dim: #b8ad94;
-  --color-success: #5cf064;
-  --color-danger: #ff8aa0;
-  --color-warning: #f8c830;
-  --color-info: #7fd0f0;
+  --color-focus-ring: #ffd27a;
+  --color-vault: #ffd27a;
+  --color-vault-dark: #e6b85c;
+  --color-vault-text: #ffd27a;
+  --color-switch-off: #707e9a;
+  --color-switch-thumb: #111827;
+  --color-hue-blue: #9dc2f7;
+  --color-hue-purple: #c4b5fd;
+  --color-hue-emerald: #62e070;
+  --color-hue-cyan: #67e8f9;
+  --color-hue-amber: #f6c64e;
+  --color-hue-rose: #ff8a80;
+  --color-hue-orange: #fdba74;
+  --color-hue-blue-bg: #8cb4f0;
+  --color-hue-purple-bg: #a78bfa;
+  --color-hue-emerald-bg: #62e070;
+  --color-hue-cyan-bg: #22d3ee;
+  --color-hue-amber-bg: #f6c64e;
+  --color-hue-rose-bg: #ff8a80;
+  --color-hue-orange-bg: #fb923c;
+  --color-on-vault: #111827;
+  --color-on-status: #111827;
+  --color-surface: #111827;
+  --color-surface-2: #1a2336;
+  --color-surface-3: #222c42;
+  --color-surface-4: #2c3852;
+  --color-surface-5: #3a4866;
+  --color-border: #707e9a;
+  --color-border-hover: #8f9db8;
+  --color-text: #eef2f8;
+  --color-text-muted: #aab6ca;
+  --color-text-dim: #9aa8bf;
+  --color-success: #62e070;
+  --color-danger: #ff8a80;
+  --color-warning: #f6c64e;
+  --color-info: #8cb4f0;
+  --retro-nav-active-bg: #5a3f12;
+  --retro-nav-active-text: #ffd27a;
+  --retro-nav-active-border: #ffd27a;
+  --retro-terminal-bg: #0b101b;
+  --retro-terminal-text: #eef2f8;
+  --retro-terminal-border: #707e9a;
 }
 
 /* ═══════════════════════════════════════════════
@@ -315,6 +352,7 @@
   --color-hue-orange: #ffb86c;      /* orange */
   --color-placeholder: var(--color-text-muted);
   --color-focus-ring: var(--color-vault);
+  --color-switch-off: #6272a4;
   --color-switch-edge: var(--color-text-dim);
   --color-surface: #282a36;         /* background */
   --color-surface-2: #21222c;       /* derived: darker background for raised panels */
@@ -359,6 +397,7 @@
   --color-hue-orange: #8e3806;      /* derived: darker peach */
   --color-placeholder: var(--color-text-muted);
   --color-focus-ring: var(--color-vault);
+  --color-switch-off: #7c7f93;
   --color-switch-edge: var(--color-text-dim);
   --color-surface: #eff1f5;         /* base */
   --color-surface-2: #e6e9ef;       /* mantle */
@@ -402,6 +441,7 @@
   --color-hue-orange: #fab387;      /* peach */
   --color-placeholder: var(--color-text-muted);
   --color-focus-ring: var(--color-vault);
+  --color-switch-off: #6c7086;
   --color-switch-edge: var(--color-text-dim);
   --color-surface: #1e1e2e;         /* base */
   --color-surface-2: #181825;       /* mantle */
@@ -524,6 +564,31 @@ html.vault-embedded .sticky.bottom-4 { bottom: calc(var(--vault-visible-bottom) 
   ::placeholder {
     color: var(--color-placeholder);
   }
+  /* Prevent single-word trailing orphans in helper copy (#749). */
+  p {
+    text-wrap: pretty;
+  }
+}
+
+/* Subtle ambient card depth on Default light/dark surfaces — gives crisp white
+   cards soft lift off the slate canvas without heavy shadows. */
+:root:not(.theme-1bit):not(.theme-retro) .bg-surface-2.border.rounded-xl {
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.04), 0 1px 3px rgb(15 23 42 / 0.03);
+}
+:root.dark:not(.theme-1bit):not(.theme-retro) .bg-surface-2.border.rounded-xl {
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+}
+
+/* Tactile hover lift for interactive Dashboard cards (reduced-motion safe). */
+.card-lift {
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease;
+}
+.card-lift:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px -6px rgb(15 23 42 / 0.08), 0 2px 6px -2px rgb(15 23 42 / 0.04);
+}
+:root.dark .card-lift:hover {
+  box-shadow: 0 8px 20px -6px rgb(0 0 0 / 0.45), 0 2px 6px -2px rgb(0 0 0 / 0.3);
 }
 
 /* ═══════════════════════════════════════════════
@@ -667,7 +732,7 @@ html.vault-embedded .sticky.bottom-4 { bottom: calc(var(--vault-visible-bottom) 
 }
 
 /* ═══════════════════════════════════════════════
-   RETRO specific – Press Start 2P + VT323, chunky panels
+   RETRO specific – Pixelify Sans + VT323, stepped 3px pixel-art console (#618)
    These are the only rules that select the pixel fonts, so no other style
    downloads them. Every panel and nav state is a solid colour pair: no scanlines
    or gradients behind text, so measured contrast is the contrast people see.
@@ -675,51 +740,165 @@ html.vault-embedded .sticky.bottom-4 { bottom: calc(var(--vault-visible-bottom) 
 
 .theme-retro,
 .theme-retro body {
-  font-family: 'VT323', 'Courier New', monospace;
+  font-family: 'Pixelify Sans', ui-monospace, 'Courier New', monospace;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
 }
 
-/* Pixel font on headings – scale down because Press Start 2P runs large */
 .theme-retro h1,
 .theme-retro h2,
 .theme-retro h3 {
-  font-family: 'Press Start 2P', monospace;
-  text-transform: uppercase;
-  letter-spacing: 1px;
-  font-size: 0.7em;
-  line-height: 1.8;
+  font-family: 'Pixelify Sans', ui-monospace, monospace;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.theme-retro code,
+.theme-retro pre,
+.theme-retro kbd,
+.theme-retro .font-mono,
+.theme-retro .retro-terminal {
+  font-family: 'VT323', ui-monospace, 'Courier New', monospace;
+}
+
+/* Crisp pixel-mono numerals in Retro so 2/8 and 1/7 are unmistakable (#618) */
+.theme-retro .tabular-nums,
+.theme-retro .text-metric {
+  font-family: 'VT323', ui-monospace, 'Courier New', monospace;
+  letter-spacing: 0.02em;
 }
 
 .theme-retro .btn {
-  font-family: 'VT323', monospace;
-  letter-spacing: 2px;
+  font-family: 'Pixelify Sans', ui-monospace, monospace;
+  font-weight: 600;
+  letter-spacing: 0.06em;
   border-width: 2px;
 }
 .theme-retro .badge {
-  font-family: 'VT323', monospace;
-  letter-spacing: 1px;
+  font-family: 'Pixelify Sans', ui-monospace, monospace;
+  letter-spacing: 0.04em;
   padding: 1px 8px;
 }
 .theme-retro aside nav a {
-  font-family: 'VT323', monospace;
-  letter-spacing: 1px;
+  font-family: 'Pixelify Sans', ui-monospace, monospace;
+  letter-spacing: 0.03em;
+  border: 2px solid transparent;
 }
-.theme-retro th, .theme-retro td { font-family: 'VT323', monospace; }
+.theme-retro aside nav a[aria-current="page"],
+.theme-retro aside nav a[class*="bg-vault"] {
+  background-color: var(--retro-nav-active-bg) !important;
+  color: var(--retro-nav-active-text) !important;
+  border-color: var(--retro-nav-active-border) !important;
+  text-shadow: none !important;
+}
+.theme-retro th, .theme-retro td { font-family: 'Pixelify Sans', ui-monospace, monospace; }
 .theme-retro input, .theme-retro select, .theme-retro textarea {
-  font-family: 'VT323', monospace !important;
+  font-family: 'Pixelify Sans', ui-monospace, monospace !important;
 }
 .theme-retro nav[aria-label="Mobile navigation"] a,
 .theme-retro nav[aria-label="Mobile navigation"] button {
-  font-family: 'VT323', monospace;
+  font-family: 'Pixelify Sans', ui-monospace, monospace;
 }
 
-/* Chunky panels – pixel border with an inset highlight */
-.theme-retro .bg-surface-2 {
+/* Stepped 3px pixel-corner panels — cards only, never leaking onto buttons or form controls (#618) */
+.theme-retro .bg-surface-2.border:not(button):not(a.inline-flex):not(.btn):not(header):not(nav):not(aside):not(input):not(select):not(textarea) {
+  border: 3px solid var(--color-border);
+  box-shadow: inset 0 0 0 2px var(--color-surface-3);
+  clip-path: polygon(
+    3px 0, calc(100% - 3px) 0,
+    calc(100% - 3px) 3px, 100% 3px,
+    100% calc(100% - 3px), calc(100% - 3px) calc(100% - 3px),
+    calc(100% - 3px) 100%, 3px 100%,
+    3px calc(100% - 3px), 0 calc(100% - 3px),
+    0 3px, 3px 3px
+  );
+}
+
+/* Crisp 2px pixel button borders in Retro so actions stay subordinate to cards */
+.theme-retro button.bg-surface-2.border,
+.theme-retro a.bg-surface-2.border.inline-flex,
+.theme-retro button.bg-vault\/10,
+.theme-retro button.bg-surface-3,
+.theme-retro a.bg-surface-3 {
   border: 2px solid var(--color-border);
-  box-shadow:
-    inset 2px 2px 0 var(--color-surface-3),
-    inset -2px -2px 0 var(--color-surface-4);
+  box-shadow: none;
+  clip-path: none;
+}
+
+/* Double-outlined KPI stat tiles on Dashboard */
+.theme-retro .retro-stat-tile {
+  outline: 2px solid var(--color-border);
+  outline-offset: -7px;
+}
+
+/* Block-segmented 3px framed progress meters (#618) */
+.theme-retro .vault-meter {
+  height: 14px !important;
+  border: 2px solid var(--color-border);
+  background: repeating-conic-gradient(var(--color-surface-3) 0% 25%, var(--color-surface) 0% 50%) 0 0 / 6px 6px !important;
+}
+.theme-retro .vault-meter-fill {
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0 6px,
+    var(--color-surface) 6px 8px
+  );
+}
+
+/* Terminal-style Logs frame in Retro (#618) — scope dark tokens onto the
+   whole .retro-terminal wrapper so overlay buttons (Oldest, Jump to present)
+   inherit the dark console palette in Retro Light as well. */
+.theme-retro .retro-terminal-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  background-color: var(--color-surface-3);
+  border: 3px solid var(--color-border);
+  border-bottom: 0;
+  font-family: 'Pixelify Sans', ui-monospace, monospace;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-text);
+}
+.theme-retro .retro-terminal {
+  --color-surface: #0b101b;
+  --color-surface-2: #141c2e;
+  --color-surface-3: #1e2940;
+  --color-surface-4: #2a3754;
+  --color-border: #4b5a78;
+  --color-text: #eef2f8;
+  --color-text-muted: #b8c4d9;
+  --color-text-dim: #9aa8bf;
+  --color-success: #62e070;
+  --color-danger: #ff8a80;
+  --color-warning: #f6c64e;
+  --color-info: #8cb4f0;
+  --color-vault: #ffd27a;
+  --color-vault-dark: #e6b85c;
+  --color-vault-text: #ffd27a;
+  --color-on-vault: #111827;
+}
+.theme-retro .retro-terminal .console-scroll {
+  background-color: #0b101b !important;
+  color: #eef2f8;
+  font-family: 'VT323', ui-monospace, monospace;
+  font-size: 1.05rem;
+  border: 3px solid var(--retro-terminal-border);
+}
+
+/* Finite blinks (<= 5s) in Retro, zero motion under prefers-reduced-motion */
+.theme-retro .animate-ping,
+.theme-retro .animate-pulse {
+  animation-iteration-count: 5;
+}
+@media (prefers-reduced-motion: reduce) {
+  .theme-retro .animate-ping,
+  .theme-retro .animate-pulse {
+    animation: none !important;
+  }
 }
 
 /* Scrollbar */
@@ -870,7 +1049,8 @@ dialog.vault-dialog {
   border: 0;
   background: transparent;
   color: inherit;
-  overflow: auto;
+  overflow: hidden;
+  overscroll-behavior: contain;
   outline: none;
 }
 dialog.vault-dialog[open] {
@@ -908,19 +1088,6 @@ dialog.vault-dialog::backdrop {
   animation: panel-up 0.25s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-/* Stagger children – each child delays by its index */
-.stagger > * { opacity: 0; animation: fade-up 0.3s ease-out both; }
-.stagger > *:nth-child(1) { animation-delay: 0ms; }
-.stagger > *:nth-child(2) { animation-delay: 50ms; }
-.stagger > *:nth-child(3) { animation-delay: 100ms; }
-.stagger > *:nth-child(4) { animation-delay: 150ms; }
-.stagger > *:nth-child(5) { animation-delay: 200ms; }
-.stagger > *:nth-child(6) { animation-delay: 250ms; }
-.stagger > *:nth-child(7) { animation-delay: 300ms; }
-.stagger > *:nth-child(8) { animation-delay: 350ms; }
-.stagger > *:nth-child(9) { animation-delay: 400ms; }
-.stagger > *:nth-child(10) { animation-delay: 450ms; }
-
 /* Progress bar shimmer */
 @keyframes shimmer {
   0% { background-position: -200% 0; }
@@ -930,15 +1097,6 @@ dialog.vault-dialog::backdrop {
   background: linear-gradient(90deg, var(--color-vault) 25%, var(--color-vault-light, #f0b429) 50%, var(--color-vault) 75%);
   background-size: 200% 100%;
   animation: shimmer 1.5s ease-in-out infinite;
-}
-
-/* Sidebar nav active pill slide */
-@keyframes nav-pill {
-  from { opacity: 0; transform: scaleX(0.92); }
-  to { opacity: 1; transform: none; }
-}
-.nav-active {
-  animation: nav-pill 0.2s ease-out both;
 }
 
 /* Toast slide-out (for dismissal) */

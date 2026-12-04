@@ -245,6 +245,16 @@
     confirmPurge = true
   }
 
+  async function cancelActiveRun() {
+    if (!progress.activeRun?.job_id) return
+    try {
+      await api.cancelJob(progress.activeRun.job_id)
+      showToast('Cancellation requested', 'info')
+    } catch (e) {
+      showToast(`Cancel failed: ${e.message}`, 'error')
+    }
+  }
+
   let trendPeriod = $state('30d')
   let trendData = $state({ period: '30d', bucket: 'day', points: [] })
   let trendMetric = $state('size')
@@ -675,6 +685,23 @@
                   <span class="text-xs text-text-muted shrink-0">· {relTime(progress.activeRun.started_at)}</span>
                 {/if}
               </div>
+              {#if !isReplicaMode() && progress.activeRun.run_type !== 'restore' && progress.activeRun.job_id}
+                <div class="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onclick={cancelActiveRun}
+                    disabled={progress.cancelling}
+                    class="px-2.5 py-1 max-lg:min-h-11 text-xs text-danger hover:bg-danger/10 border border-danger/20 rounded-lg transition-colors flex items-center gap-1 disabled:opacity-50"
+                    title="Cancel running backup"
+                    aria-label="Cancel running backup"
+                  >
+                    <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.close}/>
+                    </svg>
+                    {progress.cancelling ? 'Cancelling…' : 'Cancel'}
+                  </button>
+                </div>
+              {/if}
             </div>
           {/if}
           {#each progress.queue as entry (entry.id || entry.job_id + (entry.queued_at || ''))}
@@ -724,22 +751,21 @@
       </div>
     {/if}
 
-    <!-- One summary row: run counts for the current filters beside the Restore
-         Request history, so the run list starts above the fold (#699). -->
-    <div class="flex flex-wrap items-stretch gap-3 mb-4">
-      <dl data-run-summary class="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-xl border border-border bg-surface-2 px-4 py-2 text-sm">
-        <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Total runs</dt><dd class="font-semibold text-text tabular-nums">{formatInt(stats.total)}</dd></div>
-        <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Completed</dt><dd class="font-semibold text-success tabular-nums">{formatInt(stats.success)}</dd></div>
-        <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Failed</dt><dd class="font-semibold {stats.failed > 0 ? 'text-danger' : 'text-text'} tabular-nums">{formatInt(stats.failed)}</dd></div>
-        <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Running</dt><dd class="font-semibold {stats.running > 0 ? 'text-info' : 'text-text'} tabular-nums">{formatInt(stats.running)}</dd></div>
-        <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Total size</dt><dd class="font-semibold text-text tabular-nums">{formatBytes(stats.totalSize)}</dd></div>
-      </dl>
-      {#if !isReplicaMode()}
-        <div class="flex-1 min-w-[16rem] [&>section]:mb-0 [&>section]:h-full"><RestoreRequestList history /></div>
-      {/if}
-    </div>
+    <!-- Compact full-width summary strip (#749): never stretches vertically
+         beside Restore Request history. -->
+    <dl data-run-summary class="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-xl border border-border bg-surface-2 px-4 py-2.5 text-sm mb-4">
+      <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Total runs</dt><dd class="font-semibold text-text tabular-nums">{formatInt(stats.total)}</dd></div>
+      <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Completed</dt><dd class="font-semibold text-success tabular-nums">{formatInt(stats.success)}</dd></div>
+      <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Failed</dt><dd class="font-semibold {stats.failed > 0 ? 'text-danger' : 'text-text'} tabular-nums">{formatInt(stats.failed)}</dd></div>
+      <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Running</dt><dd class="font-semibold {stats.running > 0 ? 'text-info' : 'text-text'} tabular-nums">{formatInt(stats.running)}</dd></div>
+      <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Total size</dt><dd class="font-semibold text-text tabular-nums">{formatBytes(stats.totalSize)}</dd></div>
+    </dl>
 
-    <!-- One filter toolbar (#699). -->
+    {#if !isReplicaMode()}
+      <RestoreRequestList history />
+    {/if}
+
+    <!-- Compact filter toolbar (#699, #749). -->
     <div role="group" aria-label="Filter runs" class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4">
       <!-- Search -->
       <div class="relative flex-1 min-w-[12rem] max-w-xs">
@@ -751,29 +777,27 @@
           class="w-full pl-9 pr-3 py-2 bg-surface-2 border border-border rounded-lg text-sm text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault max-lg:min-h-11" />
       </div>
 
-      <!-- Status filter pills -->
-      <div role="group" aria-label="Filter by status" class="flex items-center gap-1 flex-wrap rounded-lg bg-surface-3 p-0.5">
+      <!-- Status filter dropdown (#749) -->
+      <select bind:value={selectedStatus}
+        aria-label="Filter by status"
+        class="px-3 py-2 bg-surface-2 border border-border rounded-lg text-sm text-text max-lg:min-h-11">
         {#each statusFilters as [val, label] (val)}
-          <button type="button" onclick={() => selectedStatus = val}
-            aria-pressed={selectedStatus === val}
-            class="min-h-[28px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors {selectedStatus === val ? 'bg-vault text-on-vault' : 'text-text-muted hover:text-text hover:bg-surface-4'}">
-            {label}
-          </button>
+          <option value={val}>{val === 'all' ? 'All statuses' : label}</option>
         {/each}
-      </div>
+      </select>
 
       <!-- Run type filter -->
       <div class="flex items-center">
         <div role="group" aria-label="Filter by type" class="flex rounded-lg border border-border overflow-hidden text-xs">
         <button onclick={() => selectedRunType = 'all'}
           aria-pressed={selectedRunType === 'all'}
-          class="px-3 py-1.5 transition-colors {selectedRunType === 'all' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:bg-surface-3'}">All</button>
+          class="px-3 py-1.5 max-lg:min-h-11 transition-colors {selectedRunType === 'all' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:bg-surface-3'}">All</button>
         <button onclick={() => selectedRunType = 'backup'}
           aria-pressed={selectedRunType === 'backup'}
-          class="px-3 py-1.5 transition-colors border-l border-border {selectedRunType === 'backup' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:bg-surface-3'}">Backups</button>
+          class="px-3 py-1.5 max-lg:min-h-11 transition-colors border-l border-border {selectedRunType === 'backup' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:bg-surface-3'}">Backups</button>
         <button onclick={() => selectedRunType = 'restore'}
           aria-pressed={selectedRunType === 'restore'}
-          class="px-3 py-1.5 transition-colors border-l border-border {selectedRunType === 'restore' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:bg-surface-3'}">Restores</button>
+          class="px-3 py-1.5 max-lg:min-h-11 transition-colors border-l border-border {selectedRunType === 'restore' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:bg-surface-3'}">Restores</button>
         </div>
       </div>
 
@@ -790,6 +814,13 @@
         <input type="checkbox" bind:checked={needsReview} bind:this={reviewFilter} class="size-4 accent-vault" />
         Needs review
       </label>
+
+      {#if filtersActive}
+        <button type="button" onclick={clearFilters}
+          class="hit-target text-sm font-medium text-vault-text hover:underline min-h-8">
+          Reset filters
+        </button>
+      {/if}
 
       {#if !isReplicaMode() && reviewableRuns.length > 0 && selectedRunIds.size === 0}
         <button type="button" class="text-sm font-medium text-vault-text hover:underline min-h-8 disabled:opacity-50" onclick={selectAllNeedingReview} disabled={acknowledging}>
@@ -950,9 +981,9 @@
                             </span>
                           {/if}
                           {#if (run.run_type || 'backup') === 'restore'}
-                            <span class="text-xs px-2 py-0.5 rounded-full font-medium bg-hue-purple-bg/15 text-hue-purple">restore</span>
+                            <span class="text-xs px-2 py-0.5 rounded-full font-medium bg-hue-purple-bg/15 text-hue-purple">Restore</span>
                           {:else}
-                            <span class="text-xs px-2 py-0.5 rounded-full font-medium bg-vault/15 text-vault-text">backup</span>
+                            <span class="text-xs px-2 py-0.5 rounded-full font-medium bg-surface-3 text-text-muted">Backup</span>
                           {/if}
                           {#if run.backup_type}
                             <span class="text-xs text-text-dim capitalize">{run.backup_type}</span>

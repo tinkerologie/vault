@@ -4,6 +4,7 @@
 // a deterministic focus target on open, Tab wrapping, and focus restoration when
 // the dialog is removed from the DOM (native restoration only runs on close()).
 import { tick } from 'svelte'
+import { setEmbeddedModalOpen } from './embed.js'
 
 const TABBABLE = 'a[href], button, input, select, textarea, summary, [tabindex]'
 const OPENER_WATCH_MS = 10000
@@ -191,6 +192,7 @@ export function modalDialog(dialog, requestClose) {
   dialog.addEventListener('keydown', onKeydown)
   if (!dialog.open) dialog.showModal()
   stack.push(dialog)
+  setEmbeddedModalOpen(true)
   syncFloating()
   initialTarget(dialog).focus()
   contentObserver.observe(dialog, { childList: true, subtree: true })
@@ -202,6 +204,7 @@ export function modalDialog(dialog, requestClose) {
       dialog.removeEventListener('close', onClose)
       dialog.removeEventListener('keydown', onKeydown)
       stack.splice(stack.indexOf(dialog), 1)
+      setEmbeddedModalOpen(stack.length > 0)
       syncFloating()
       if (dialog.open) dialog.close()
       restoreFocus(opener, topDialog(), document.activeElement)

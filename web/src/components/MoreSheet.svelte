@@ -42,7 +42,7 @@
             data-autofocus={item.path === firstPath ? '' : undefined}
             aria-current={active ? 'page' : undefined}
             class="flex items-center gap-3 px-3 min-h-[44px] rounded-lg text-sm font-medium
-              {active ? 'bg-vault/10 text-vault-text nav-active' : 'text-text-muted hover:text-text hover:bg-surface-3'}">
+              {active ? 'bg-vault/10 text-vault-text' : 'text-text-muted hover:text-text hover:bg-surface-3'}">
             {@render icon(item.icon)}
             {item.label}
           </a>

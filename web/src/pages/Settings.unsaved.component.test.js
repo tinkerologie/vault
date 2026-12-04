@@ -27,7 +27,7 @@ vi.mock('../lib/api.js', () => ({
 }))
 
 async function openSettings() {
-  await navigate('/settings')
+  await navigate('/settings/engine')
   render(Settings)
   return screen.findByRole('spinbutton', { name: 'Max retries' })
 }
@@ -107,7 +107,8 @@ describe('Settings unsaved changes', () => {
 
     it('keeps History Retention unsaved when changed while it saves', async () => {
       await openSettings()
-      const retention = /** @type {HTMLSelectElement} */ (screen.getByRole('combobox', { name: 'History Retention' }))
+      await navigate('/settings/general')
+      const retention = /** @type {HTMLSelectElement} */ (await screen.findByRole('combobox', { name: 'History Retention' }))
       await fireEvent.change(retention, { target: { value: '30' } })
       const release = holdNextSave()
       const save = /** @type {HTMLButtonElement} */ (retention.parentElement?.querySelector('button'))
@@ -122,7 +123,8 @@ describe('Settings unsaved changes', () => {
 
     it('records the default as saved when Appdata Path is reset while the user types', async () => {
       await openSettings()
-      const path = /** @type {HTMLInputElement} */ (screen.getByRole('textbox', { name: 'Path' }))
+      await navigate('/settings/general')
+      const path = /** @type {HTMLInputElement} */ (await screen.findByRole('textbox', { name: 'Path' }))
       await fireEvent.input(path, { target: { value: '/mnt/user/old' } })
       const section = /** @type {HTMLElement} */ (screen.getByRole('heading', { name: /Docker Appdata Path/ }).closest('section, .bg-surface-2, div[class*="rounded"]'))
       await fireEvent.click(within(section).getByRole('button', { name: 'Apply' }))
@@ -154,6 +156,17 @@ describe('Settings unsaved changes', () => {
       await new Promise((r) => setTimeout(r, 0))
       expect(max.value).toBe('6')
       expect(screen.getByText('Unsaved changes')).toBeTruthy()
+    })
+
+    it('marks the General tab with an unsaved indicator when a General section is edited', async () => {
+      await openSettings()
+      await navigate('/settings/general')
+      const generalTab = screen.getByRole('tab', { name: /General/ })
+      const path = await screen.findByRole('textbox', { name: 'Path' })
+      await fireEvent.input(path, { target: { value: '/mnt/user/custom-appdata' } })
+      await waitFor(() => {
+        expect(within(generalTab).getByLabelText('Unsaved changes')).toBeTruthy()
+      })
     })
   })
 })

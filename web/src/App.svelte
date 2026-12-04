@@ -3,7 +3,7 @@
   import { pageTitle } from './lib/routes.js'
   import { createRouteChangeDetector, focusPageHeading } from './lib/focus.js'
   import { connectWs, getWsStatus } from './lib/ws.svelte.js'
-  import { initTheme, getMode, setMode, getIsThemed, getIsModeLocked } from './lib/theme.svelte.js'
+  import { initTheme, getMode, setMode, getStyle, getIsThemed, getIsModeLocked } from './lib/theme.svelte.js'
   import { api, setReplicaMode } from './lib/api.js'
   import { shouldRedirectRoute } from './lib/route-guard.js'
   import { groupBySection, isMobileNavActive, isMoreActive, moreNavItems } from './lib/mobile-nav.js'
@@ -31,7 +31,9 @@
   import CommandPalette from './components/CommandPalette.svelte'
   import MoreSheet from './components/MoreSheet.svelte'
   import EmbeddedNav from './components/EmbeddedNav.svelte'
+  import RetroPixelIcon from './components/RetroPixelIcon.svelte'
   import { ICONS, PAGE_ICONS } from './lib/icons.js'
+  import { RETRO_BRAND_ICON, RETRO_NAV_ICONS } from './lib/retro-icons.js'
 
   // Framed by Unraid's Backups page (#526): no fixed chrome, and the document
   // takes its natural height so the frame can size to it.
@@ -294,7 +296,15 @@
   <aside aria-label="Sidebar" class="hidden lg:flex lg:flex-col w-64 bg-surface-2 border-r border-border shrink-0">
     <!-- Brand -->
     <div class="flex items-center gap-3 px-6 py-5 border-b border-border">
-      {#if getIsThemed()}
+      {#if getStyle() === 'retro'}
+        <div class="w-8 h-8 bg-vault text-on-vault flex items-center justify-center shrink-0">
+          <RetroPixelIcon rects={RETRO_BRAND_ICON} class="w-5 h-5" />
+        </div>
+        <div>
+          <span class="text-lg font-bold text-text tracking-wider uppercase">VAULT</span>
+          <span class="text-xs text-text-dim block -mt-0.5 uppercase tracking-wider">{replicaMode ? 'Replica' : 'Console'}</span>
+        </div>
+      {:else if getIsThemed()}
         <span class="text-text font-mono text-sm tracking-widest">┌─ VAULT ─┐</span>
       {:else}
         <div class="w-8 h-8 bg-vault rounded-lg flex items-center justify-center shrink-0">
@@ -335,8 +345,12 @@
             <a href="#{item.path}"
               aria-current={isActive(item.path) ? 'page' : undefined}
               class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all text-left
-                {isActive(item.path) ? 'bg-vault/10 text-vault-text nav-active' : 'text-text-muted hover:text-text hover:bg-surface-3'}">
-              <svg class="w-5 h-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={item.icon}/></svg>
+                {isActive(item.path) ? 'bg-vault/10 text-vault-text' : 'text-text-muted hover:text-text hover:bg-surface-3'}">
+              {#if getStyle() === 'retro' && RETRO_NAV_ICONS[item.path]}
+                <RetroPixelIcon rects={RETRO_NAV_ICONS[item.path]} class="w-5 h-5 shrink-0" />
+              {:else}
+                <svg class="w-5 h-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={item.icon}/></svg>
+              {/if}
               {item.label}
             </a>
           {/if}
@@ -361,13 +375,26 @@
 
   <!-- Mobile header -->
   <header class="lg:hidden fixed top-0 left-0 right-0 z-40 bg-surface-2 border-b border-border" style:top="var(--vault-banner-offset, 0px)">
-    <div class="flex items-center justify-between px-4 py-3">
+    <div class="flex items-center justify-between px-4 py-2">
       <div class="flex items-center gap-2">
-        <div class="w-7 h-7 bg-vault rounded-lg flex items-center justify-center">
-          <svg class="w-4 h-4 text-on-vault" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.shield}/></svg>
+        <div class="w-7 h-7 bg-vault text-on-vault rounded-lg flex items-center justify-center">
+          {#if getStyle() === 'retro'}
+            <RetroPixelIcon rects={RETRO_BRAND_ICON} class="w-4 h-4" />
+          {:else}
+            <svg class="w-4 h-4 text-on-vault" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.shield}/></svg>
+          {/if}
         </div>
         <span class="text-base font-bold text-text">VAULT</span>
       </div>
+      <button
+        type="button"
+        onclick={() => showCommandPalette = true}
+        aria-label="Search Vault"
+        title="Search"
+        class="inline-flex items-center justify-center min-w-11 min-h-11 -mr-2 text-text-muted hover:text-text rounded-lg transition-colors"
+      >
+        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.search}/></svg>
+      </button>
     </div>
   </header>
   {/if}
@@ -408,11 +435,15 @@
   {#if !embedded}
   <!-- Mobile bottom navigation -->
   <nav class="fixed bottom-0 left-0 right-0 bg-surface-2 border-t border-border flex justify-around py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] z-40 lg:hidden" aria-label="Mobile navigation">
-    {#snippet barItem(/** @type {string} */ icon, /** @type {string} */ label, /** @type {boolean} */ active)}
+    {#snippet barItem(/** @type {string} */ icon, /** @type {string} */ label, /** @type {boolean} */ active, /** @type {string | null} */ path = null)}
       <div class="relative">
-        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-          <path stroke-linecap="round" stroke-linejoin="round" d={icon} />
-        </svg>
+        {#if getStyle() === 'retro' && path && RETRO_NAV_ICONS[path]}
+          <RetroPixelIcon rects={RETRO_NAV_ICONS[path]} class="w-5 h-5" />
+        {:else}
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d={icon} />
+          </svg>
+        {/if}
         {#if active}
           <span class="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-vault"></span>
         {/if}
@@ -428,7 +459,7 @@
           {active ? 'text-vault-text' : 'text-text-muted'}"
         aria-label={item.label}
       >
-        {@render barItem(item.icon, item.label, active)}
+        {@render barItem(item.icon, item.label, active, item.path)}
       </a>
     {/each}
     <button

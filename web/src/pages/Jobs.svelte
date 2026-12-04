@@ -1409,14 +1409,14 @@
 <Toast message={toast.message} type={toast.type} key={toast.key} />
 
 <div>
-  <div class="flex items-center justify-between mb-6">
+  <div class="flex items-center justify-between gap-3 mb-6">
     <div>
       <h1 class="text-2xl font-bold text-text">Backup Jobs</h1>
       <p class="text-sm text-text-muted mt-1">Manage your backup job configurations</p>
     </div>
     {#if !loading && jobs.length > 0}
-      <button onclick={openCreate} class="btn btn-primary flex items-center gap-2">
-        <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.plus}/></svg>
+      <button onclick={openCreate} class="btn btn-primary flex items-center gap-2 whitespace-nowrap shrink-0">
+        <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.plus}/></svg>
         New Job
       </button>
     {/if}
@@ -1435,7 +1435,7 @@
       <div role="group" aria-label="Filter by status" class="flex items-center rounded-lg border border-border bg-surface-3 p-0.5 text-xs">
         {#each [['all', 'All'], ['enabled', 'Enabled'], ['disabled', 'Disabled']] as [val, label] (val)}
           <button type="button" onclick={() => statusFilter = val} aria-pressed={statusFilter === val}
-            class="px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer {statusFilter === val ? 'bg-vault text-on-vault' : 'text-text-muted hover:text-text'}">
+            class="px-2.5 py-1 max-lg:min-h-11 rounded-md font-medium transition-colors cursor-pointer {statusFilter === val ? 'bg-vault text-on-vault' : 'text-text-muted hover:text-text'}">
             {label}
           </button>
         {/each}
@@ -1485,10 +1485,10 @@
       <button type="button" onclick={clearFilters} class="mt-2 text-sm text-vault-text hover:underline cursor-pointer">Clear filters</button>
     </div>
   {:else}
-    <div class="space-y-3 stagger">
+    <div class="space-y-3">
       {#each filteredJobs as job (job.id)}
         <div class="bg-surface-2 border border-border rounded-xl p-5 hover:border-vault/30 hover:shadow-sm transition-all {selectedJobs.has(job.id) ? 'ring-1 ring-vault/40' : ''}">
-          <div class="flex items-start justify-between">
+          <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 sm:gap-0">
             <div class="flex-1 min-w-0">
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <!-- Bulk checkbox -->
@@ -1523,14 +1523,17 @@
                     autofocus
                   />
                 {:else}
-                  <h2 ondblclick={() => startNameEdit(job)} class="text-sm font-semibold text-text truncate cursor-text min-w-0" title="Double-click to rename">
+                  <h2 ondblclick={() => startNameEdit(job)} class="text-sm font-semibold truncate cursor-text min-w-0 {job.enabled ? 'text-text' : 'text-text-muted'}" title="Double-click to rename">
                     {job.name}
                   </h2>
-                  <!-- Keyboard route to the inline rename (#688). -->
-                  <button type="button" onclick={() => startNameEdit(job)}
-                    class="hit-target shrink-0 p-1 text-text-dim hover:text-text rounded-md transition-colors"
-                    aria-label="Rename {job.name}" title="Rename">
-                    <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536M9 13l6.232-6.232a2.5 2.5 0 113.536 3.536L12.536 16.536 9 17l.464-3.536z"/></svg>
+                  <button
+                    type="button"
+                    onclick={() => startNameEdit(job)}
+                    aria-label="Rename {job.name}"
+                    title="Rename job"
+                    class="p-1 rounded text-text-dim hover:text-text hover:bg-surface-3 transition-colors shrink-0"
+                  >
+                    <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
                   </button>
                 {/if}
                 <!-- Anomaly badge for this job (hidden when anomaly detection is off) -->
@@ -1576,7 +1579,7 @@
                   {describeSchedule(job.schedule)}
                 </span>
                 {#if nextRuns[String(job.id)]}
-                  <span class="flex items-center gap-1 text-vault-text font-medium">
+                  <span class="flex items-center gap-1 text-text-muted font-medium">
                     <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.bolt}/></svg>
                     Next: {relTimeUntil(nextRuns[String(job.id)])}
                   </span>
@@ -1591,42 +1594,50 @@
                 </span>
               </div>
             </div>
-            <div class="flex items-center gap-1 shrink-0 ml-4">
+            <div class="flex flex-wrap items-center gap-1 shrink-0 sm:ml-4 max-sm:pt-2 max-sm:border-t max-sm:border-border/60">
               {#if isJobRunningOrQueued(progress, job.id)}
+                {@const isActive = progress.activeRun?.job_id === job.id}
+                <span class="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 max-lg:min-h-11 rounded-lg font-medium bg-info/15 text-info whitespace-nowrap mr-1">
+                  <InlineSpinner size="xs" />
+                  <span>{isActive ? 'Running' : 'Queued'}</span>
+                </span>
                 <button
                   onclick={() => cancelRun(job)}
-                  disabled={progress.cancelling && progress.activeRun?.job_id === job.id}
-                  class="p-2 text-danger hover:bg-danger/10 rounded-lg transition-colors disabled:opacity-50"
-                  title={progress.activeRun?.job_id === job.id ? 'Cancel running backup' : 'Cancel queued backup'}
+                  disabled={progress.cancelling && isActive}
+                  class="inline-flex items-center justify-center p-2 max-lg:min-h-11 max-lg:min-w-11 text-danger hover:bg-danger/10 rounded-lg transition-colors disabled:opacity-50"
+                  title={isActive ? 'Cancel running backup' : 'Cancel queued backup'}
                   aria-label="Cancel backup: {job.name}"
                 >
                   <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 9h6v6H9z"/></svg>
                 </button>
               {:else}
-                <!-- Same Run Now treatment as the Dashboard (#699). -->
+                <!-- Same Run Now treatment as the Dashboard (#699, #749): enabled
+                     jobs carry the amber action tint; disabled jobs stay neutral. -->
                 <button
                   onclick={() => runNow(job)}
                   disabled={runningJob === job.id}
-                  class="flex items-center gap-1.5 text-xs px-3 py-1.5 max-lg:min-h-11 rounded-lg font-medium transition-colors bg-vault/10 text-vault-text hover:bg-vault/20 disabled:opacity-50 mr-1"
+                  class="flex items-center gap-1.5 text-xs px-3 py-1.5 max-lg:min-h-11 rounded-lg font-medium transition-colors disabled:opacity-50 mr-1 whitespace-nowrap {job.enabled ? 'bg-vault/10 text-vault-text hover:bg-vault/20' : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}"
                   aria-label="Run Now: {job.name}"
                 >
                   {#if runningJob === job.id}
                     <InlineSpinner size="xs" />
+                    <span>Running…</span>
                   {:else}
-                    <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.play}/></svg>
+                    <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.play}/></svg>
+                    <span>Run Now</span>
                   {/if}
-                  <span class="max-sm:sr-only">Run Now</span>
                 </button>
               {/if}
-              <button onclick={() => duplicateJob(job)} class="p-2 text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Duplicate" aria-label="Duplicate job: {job.name}">
+              <button onclick={() => duplicateJob(job)} class="inline-flex items-center justify-center p-2 max-lg:min-h-11 max-lg:min-w-11 text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Duplicate" aria-label="Duplicate job: {job.name}">
                 <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.copy}/></svg>
               </button>
-              <button onclick={() => openEdit(job.id)} class="p-2 text-text-muted hover:text-text hover:bg-surface-3 rounded-lg transition-colors" title="Edit" aria-label="Edit job: {job.name}">
-                <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.edit}/></svg>
+              <button onclick={() => openEdit(job.id)} class="inline-flex items-center gap-1 px-2.5 py-1.5 max-lg:min-h-11 text-xs font-medium text-text-muted hover:text-text hover:bg-surface-3 rounded-lg transition-colors whitespace-nowrap" title="Edit" aria-label="Edit job: {job.name}">
+                <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.edit}/></svg>
+                Edit
               </button>
               <!-- Set apart from the other actions so it isn't hit by mistake (#699). -->
               <span class="w-px h-5 bg-border mx-1.5" aria-hidden="true"></span>
-              <button onclick={() => deleteJob(job.id, job.name)} class="p-2 text-text-muted hover:text-danger hover:bg-danger/10 rounded-lg transition-colors" title="Delete" aria-label="Delete job: {job.name}">
+              <button onclick={() => deleteJob(job.id, job.name)} class="inline-flex items-center justify-center p-2 max-lg:min-h-11 max-lg:min-w-11 text-text-muted hover:text-danger hover:bg-danger/10 rounded-lg transition-colors" title="Delete" aria-label="Delete job: {job.name}">
                 <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.trash}/></svg>
               </button>
             </div>

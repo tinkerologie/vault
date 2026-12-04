@@ -136,6 +136,20 @@ export function getVisibleArea(win = window) {
 }
 
 /**
+ * Tells the Unraid host frame whether a modal dialog is open so the outer
+ * page freezes scrolling while the modal is active (prevents scroll-chaining
+ * from pushing tall modals like Edit Job upward out of view).
+ * @param {boolean} open
+ * @param {Window} [win]
+ */
+export function setEmbeddedModalOpen(open, win = window) {
+  if (!stopChannel) return
+  try {
+    postToHost(win, { type: 'modal', open: Boolean(open) })
+  } catch { /* standalone or sandboxed */ }
+}
+
+/**
  * Calls `fn` whenever the host reports a new visible part: the page-level
  * equivalent of a scroll event.
  * @param {() => void} fn

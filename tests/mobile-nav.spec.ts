@@ -152,7 +152,7 @@ test.describe('mobile navigation at 375 px (#530)', () => {
     test('no hamburger remains', async ({ page }) => {
       await expect(page.getByRole('button', { name: 'Toggle menu' })).toHaveCount(0);
       await expect(page.locator('#mobile-menu')).toHaveCount(0);
-      await expect(page.locator('header button')).toHaveCount(0);
+      await expect(page.locator('header button:not([aria-label="Search Vault"])')).toHaveCount(0);
       await expect(page.getByRole('banner').getByText('VAULT')).toBeVisible();
       await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeHidden();
     });
@@ -487,16 +487,19 @@ test.describe('target sizes at 375 px on touch (#530)', () => {
 
   test('fixed Settings actions are at least 24 px tall', async ({ page }) => {
     await setupVaultMockApi(page);
-    await waitForPage(page, '#/settings', 'Settings');
-    const general = [
+    await waitForPage(page, '#/settings/system', 'Settings');
+    const system = [
       page.getByRole('button', { name: 'Download diagnostics bundle' }),
       page.getByRole('link', { name: 'GitHub Repository' }),
       page.getByRole('link', { name: 'Sponsor' }),
-      page.getByRole('button', { name: 'Add retry' }),
     ];
-    for (const control of general) {
+    for (const control of system) {
       expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(24);
     }
+    await page.getByRole('tab', { name: 'Engine', exact: true }).click();
+    const addRetry = page.getByRole('button', { name: 'Add retry' });
+    await expect(addRetry).toBeVisible();
+    expect((await addRetry.boundingBox())!.height).toBeGreaterThanOrEqual(24);
     await page.getByRole('tab', { name: 'Security', exact: true }).click();
     const key = page.getByRole('button', { name: 'Download vault.key' });
     await expect(key).toBeVisible();

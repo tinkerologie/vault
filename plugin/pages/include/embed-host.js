@@ -30,6 +30,7 @@
         if (!data || typeof data !== 'object' || data.source !== CHILD_SOURCE) return null;
         if (data.type === 'size' && isLength(data.height)) return { type: 'size', value: data.height };
         if (data.type === 'scroll' && isLength(data.top)) return { type: 'scroll', value: data.top };
+        if (data.type === 'modal' && typeof data.open === 'boolean') return { type: 'modal', value: data.open };
         return null;
     }
 
@@ -56,6 +57,21 @@
         var lastViewport = '';
         var scheduled = false;
         var hiddenSince = 0;
+        var modalLocked = false;
+        var savedOverflow = '';
+
+        function setModalLock(open) {
+            if (open === modalLocked) return;
+            var rootEl = frame.ownerDocument.documentElement;
+            if (open) {
+                savedOverflow = rootEl.style.overflow;
+                rootEl.style.overflow = 'hidden';
+                modalLocked = true;
+            } else {
+                rootEl.style.overflow = savedOverflow;
+                modalLocked = false;
+            }
+        }
 
         // Filling the viewport when the content is short leaves dialogs room to open.
         function floorHeight() {
@@ -101,6 +117,8 @@
                 contentHeight = message.value;
                 applyHeight();
                 publishViewport();
+            } else if (message.type === 'modal') {
+                setModalLock(message.value);
             } else {
                 scrollFrameTo(message.value);
             }
@@ -113,6 +131,7 @@
 
         // A new document in the frame knows nothing yet, so always tell it.
         function onLoad() {
+            setModalLock(false);
             lastViewport = '';
             publishViewport();
         }

@@ -66,7 +66,7 @@
           {@render stepper()}
         </div>
       {/if}
-      <div class={title ? 'px-6 py-4 overflow-y-auto overflow-x-hidden flex-1' : 'flex flex-col min-h-0 flex-1'}>
+      <div class={title ? 'px-6 py-4 overflow-y-auto overflow-x-hidden overscroll-contain flex-1' : 'flex flex-col min-h-0 flex-1 overscroll-contain'}>
         {@render children?.()}
       </div>
     </div>

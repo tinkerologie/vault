@@ -40,5 +40,5 @@ test('filters in the link that would hide the run are cleared', async ({ page })
   await setupVaultMockApi(page, { historyRuns: runs });
   await page.goto('/#/history?status=failed&run=11');
   await expect(page.locator(runRow(11)).locator('button[aria-expanded="true"]')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Failed', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByLabel('Filter by status')).toHaveValue('all');
 });

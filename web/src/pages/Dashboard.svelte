@@ -5,6 +5,7 @@
   import { onWsMessage } from '../lib/ws.svelte.js'
   import { relTime, relTimeUntil, formatSpeed, formatBytes, largestBackupsByJob, formatInt, formatDate, itemDisplayLabel } from '../lib/utils.js'
   import { getProgress, handleProgressMessage, restoreFromStatus, syncFromStatus } from '../lib/progress.svelte.js'
+  import { isJobRunningOrQueued } from '../lib/job-active.js'
   import Skeleton from '../components/Skeleton.svelte'
   import ItemProgress from '../components/ItemProgress.svelte'
   import Toast from '../components/Toast.svelte'
@@ -22,8 +23,18 @@
   import { progressAnnouncement } from '../lib/progressAnnouncement.js'
   import { runStatusLabel } from '../lib/statusLabels.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
+  import ItemIcon from '../components/ItemIcon.svelte'
   import { ICONS, ITEM_TYPE_ICONS, PAGE_ICONS } from '../lib/icons.js'
   import { sizeTrendClass } from '../lib/outcome-colour.js'
+  import { getStyle } from '../lib/theme.svelte.js'
+
+  // 14 perimeter pixel blocks on a 28x28 grid for the stepped Retro ring gauge (#618).
+  const RETRO_RING_BLOCKS = [
+    [12, 1], [17, 2], [21, 5], [24, 10],
+    [24, 15], [21, 20], [17, 23], [12, 24],
+    [7, 23], [3, 20], [1, 15], [1, 10],
+    [3, 5], [7, 2],
+  ]
 
   let loading = $state(true)
   let error = $state('')
@@ -352,6 +363,17 @@
     } catch { return null }
   }
   const protectionExpanded = $derived(!fullyProtected ? true : (protectionExpandedPref ?? false))
+  let showProtectedItems = $state(false)
+  const needsProtectionItems = $derived(
+    [...protection.groups.container, ...protection.groups.vm, ...protection.groups.folder, ...protection.groups.flash]
+      .filter((it) => it.state !== 'protected')
+  )
+  const protectedGroups = $derived({
+    container: protection.groups.container.filter((it) => it.state === 'protected'),
+    vm: protection.groups.vm.filter((it) => it.state === 'protected'),
+    folder: protection.groups.folder.filter((it) => it.state === 'protected'),
+    flash: protection.groups.flash.filter((it) => it.state === 'protected'),
+  })
   function toggleProtection() {
     const next = !protectionExpanded
     protectionExpandedPref = next
@@ -674,8 +696,31 @@
   const healthScore = $derived(healthSummary?.health_score ?? 0)
   const healthCounts = $derived({ failures: recentFailures, unprotected: knownUnprotected, outOfDate: outOfDateCount, pending: statusCounts.pending, warnings: runOutcomes.warnings, skipped: runOutcomes.skipped, cancelled: runOutcomes.cancelled, unhealthy: unhealthyDests.length, incomplete: statusIncomplete })
   const HEALTH_COLORS = { success: 'var(--color-success)', warning: 'var(--color-warning)', danger: 'var(--color-danger)', unknown: 'var(--color-surface-4)' }
-  const healthColor = $derived(HEALTH_COLORS[healthTone(healthSummary, healthCounts)])
+  const HEALTH_TEXT_CLASSES = { success: 'text-text', warning: 'text-warning', danger: 'text-danger', unknown: 'text-text-dim' }
+  const currentHealthTone = $derived(healthTone(healthSummary, healthCounts))
+  const healthColor = $derived(HEALTH_COLORS[currentHealthTone])
+  const healthScoreClass = $derived(HEALTH_TEXT_CLASSES[currentHealthTone] || 'text-text')
   const healthSummaryText = $derived(healthText(healthSummary, healthCounts))
+
+  // Last 10 runs (oldest -> newest) for inline KPI uptime bars and size sparkline.
+  const kpiRecentRuns = $derived.by(() => {
+    const list = (recentRuns || []).slice(0, 10).reverse()
+    const maxBytes = Math.max(...list.map(r => r.size_bytes || 0), 1)
+    return list.map(r => {
+      const ok = r.status === 'completed' || r.status === 'success'
+      const partial = r.status === 'partial'
+      const failed = r.status === 'failed' || r.status === 'error'
+      const pct = r.size_bytes > 0 ? Math.max(22, Math.round((r.size_bytes / maxBytes) * 100)) : 20
+      return {
+        id: r.id,
+        jobName: r.jobName || `Job #${r.job_id}`,
+        status: r.status,
+        pct,
+        colorCls: ok ? 'bg-success' : partial ? 'bg-warning' : failed ? 'bg-danger' : 'bg-info',
+        title: `${r.jobName || 'Run'}: ${runStatusLabel(r.status)}${r.size_bytes ? ` · ${formatBytes(r.size_bytes)}` : ''}`,
+      }
+    })
+  })
 
 
   // ── Tile catalog + layout ────────────────────────────────────────────────
@@ -862,11 +907,17 @@
 
 <!-- ═══ Tile bodies ═══ -->
 
-<!-- Shared compact metric header: icon chip + uppercase label. Keeps every
-     tile visually consistent and adds the icon richness the flat look lacked. -->
-{#snippet mHead(icon, label)}
+<!-- Shared compact metric header: semantic tinted icon chip + uppercase label. -->
+{#snippet mHead(icon, label, tone = 'neutral')}
+  {@const chipCls = tone === 'emerald' ? 'bg-hue-emerald-bg/15 text-hue-emerald'
+    : tone === 'blue' ? 'bg-hue-blue-bg/15 text-hue-blue'
+    : tone === 'amber' ? 'bg-hue-amber-bg/15 text-hue-amber'
+    : tone === 'rose' ? 'bg-hue-rose-bg/15 text-hue-rose'
+    : tone === 'purple' ? 'bg-hue-purple-bg/15 text-hue-purple'
+    : tone === 'cyan' ? 'bg-hue-cyan-bg/15 text-hue-cyan'
+    : 'bg-surface-3 text-text-muted'}
   <div class="flex items-center gap-2 mb-2.5">
-    <span class="w-6 h-6 rounded-md bg-vault/10 text-vault-text flex items-center justify-center shrink-0">
+    <span class="w-6 h-6 rounded-lg {chipCls} flex items-center justify-center shrink-0">
       <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={icon}/></svg>
     </span>
     <span class="text-2xs font-semibold uppercase tracking-wider text-text-muted truncate">{label}</span>
@@ -881,64 +932,108 @@
 {/snippet}
 
 {#snippet tHealth()}
-  <a href="#/history" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 transition-colors" title="Scored from items in backup jobs and recent runs. View backup history">
-    {@render mHead(CATALOG.health.icon, 'Job health')}
-    <div class="flex items-center gap-3 mt-auto">
-      <div class="relative w-12 h-12 shrink-0">
-        <svg aria-hidden="true" viewBox="0 0 36 36" class="w-full h-full -rotate-90">
-          <circle cx="18" cy="18" r="15" fill="none" stroke="var(--color-surface-4)" stroke-width="4" />
-          <circle cx="18" cy="18" r="15" fill="none" stroke={healthColor} stroke-width="4" stroke-linecap="round"
-            stroke-dasharray={2 * Math.PI * 15} stroke-dashoffset={2 * Math.PI * 15 * (1 - healthScore / 100)} class="transition-all duration-700" />
-        </svg>
-        <div class="absolute inset-0 flex items-center justify-center text-sm font-bold text-text tabular-nums">{healthSummary ? healthScore : '–'}</div>
-      </div>
-      <div class="min-w-0 break-words">
-        <p class="text-xs font-medium text-text">{healthSummaryText}</p>
-        {#if avgSpeed}<p class="text-2xs text-text-dim mt-0.5 tabular-nums">avg {avgSpeed}</p>{/if}
-      </div>
+  {@const headTone = currentHealthTone === 'success' ? 'emerald' : currentHealthTone === 'danger' ? 'rose' : currentHealthTone === 'warning' ? 'amber' : 'neutral'}
+  <a href="#/history" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 card-lift retro-stat-tile" title="Scored from items in backup jobs and recent runs. View backup history">
+    {@render mHead(CATALOG.health.icon, 'Job health', headTone)}
+    <div class="mt-auto min-w-0 break-words">
+      {#if healthSummary && healthScore < 80}
+        <div class="flex items-baseline gap-2">
+          <span class="text-xl font-bold {healthScoreClass} tabular-nums leading-none">{healthScore}</span>
+          <p class="text-xs font-medium text-text">{healthSummaryText}</p>
+        </div>
+      {:else}
+        <div class="flex items-start gap-2">
+          <span aria-hidden="true" class="w-2 h-2 rounded-full mt-1 shrink-0" style="background-color: {healthColor}"></span>
+          <p class="text-sm font-semibold {currentHealthTone === 'success' ? 'text-success' : currentHealthTone === 'danger' ? 'text-danger' : 'text-text'} leading-snug">{healthSummaryText}</p>
+        </div>
+      {/if}
+      <p class="text-2xs text-text-dim mt-1 tabular-nums">
+        {#if hasUnprotectedItems && healthSummary && healthScore >= 80}
+          Configured jobs only{#if avgSpeed} · avg {avgSpeed}{/if}
+        {:else if avgSpeed}
+          avg {avgSpeed}
+        {:else if currentHealthTone === 'success'}
+          Recent runs passing
+        {/if}
+      </p>
+      {#if kpiRecentRuns.length > 0}
+        <div class="mt-2.5" aria-hidden="true">
+          <div class="flex items-center justify-between text-2xs text-text-dim mb-1">
+            <span>Last {kpiRecentRuns.length} runs</span>
+          </div>
+          <div class="flex items-end gap-1 h-2.5">
+            {#each kpiRecentRuns as r (r.id)}
+              <span class="flex-1 h-full rounded-full {r.colorCls} opacity-85 hover:opacity-100 transition-opacity" title={r.title}></span>
+            {/each}
+          </div>
+        </div>
+      {/if}
     </div>
   </a>
 {/snippet}
 
 {#snippet tProtected()}
-  <div class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col">
-    {@render mHead(CATALOG.protected.icon, 'Protected')}
-    <p class="text-metric leading-none font-bold text-text tabular-nums">{protection.known ? formatInt(totalProtected) : '–'}<span class="text-base text-text-dim font-semibold">/{formatInt(totalItems)}</span></p>
-    <div class="h-1.5 bg-surface-4 rounded-full overflow-hidden mt-2.5">
-      <div class="h-full {protectionBar} transition-all duration-500" style="width: {protection.known ? protectionPct : 0}%"></div>
+  {@const ringTone = !protection.known ? 'neutral' : fullyProtected ? 'emerald' : protectionPct >= 50 ? 'amber' : 'rose'}
+  {@const ringStroke = !protection.known ? 'var(--color-surface-4)' : fullyProtected ? 'var(--color-success)' : protectionPct >= 50 ? 'var(--color-warning)' : 'var(--color-danger)'}
+  {@const litBlocks = protection.known ? Math.round((protectionPct / 100) * RETRO_RING_BLOCKS.length) : 0}
+  <div class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col retro-stat-tile">
+    {@render mHead(CATALOG.protected.icon, 'Protected', ringTone)}
+    <div class="flex items-center justify-between gap-3 mt-auto">
+      <div class="min-w-0">
+        <p class="text-metric leading-none font-bold text-text tabular-nums">{protection.known ? formatInt(totalProtected) : '–'}<span class="text-base text-text-dim font-semibold">/{formatInt(totalItems)}</span></p>
+        {#if !protection.known}
+          <p class="text-2xs text-text-dim mt-1.5 font-medium">Protection status unavailable</p>
+        {:else if fullyProtected}
+          <p class="text-2xs text-success mt-1.5 font-medium">All items protected</p>
+        {:else}
+          <!-- Protected means a recent enough Restore Point (#708). Each other state
+               is named, so a short count never reads as "all covered". -->
+          <p class="text-2xs mt-1.5 font-medium flex flex-wrap gap-x-2 tabular-nums">
+            {#if hasUnprotectedItems}<a href="#/jobs" class="text-vault-text hover:underline">{formatInt(unprotectedCount)} unprotected →</a>{/if}
+            {#if outOfDateCount > 0}<a href="#/recovery" class="text-warning hover:underline">{formatInt(outOfDateCount)} out of date →</a>{/if}
+            {#if pendingCount > 0}<span class="text-text-dim">{formatInt(pendingCount)} pending first backup</span>{/if}
+          </p>
+        {/if}
+      </div>
+      <div class="relative {getStyle() === 'retro' ? 'w-14 h-14' : 'w-12 h-12'} shrink-0" aria-hidden="true">
+        {#if getStyle() === 'retro'}
+          <svg aria-hidden="true" viewBox="0 0 28 28" shape-rendering="crispEdges" class="w-full h-full">
+            {#each RETRO_RING_BLOCKS as [bx, by], idx (idx)}
+              <rect x={bx} y={by} width="3" height="3" fill={idx < litBlocks ? ringStroke : 'var(--color-surface-4)'} />
+            {/each}
+          </svg>
+        {:else}
+          <svg aria-hidden="true" viewBox="0 0 36 36" class="w-full h-full -rotate-90">
+            <circle cx="18" cy="18" r="15" fill="none" stroke="var(--color-surface-4)" stroke-width="3.5" />
+            <circle cx="18" cy="18" r="15" fill="none" stroke={ringStroke} stroke-width="3.5" stroke-linecap="round"
+              stroke-dasharray={2 * Math.PI * 15}
+              stroke-dashoffset={2 * Math.PI * 15 * (1 - (protection.known ? protectionPct : 0) / 100)}
+              class="transition-[stroke-dashoffset] duration-700 ease-[cubic-bezier(0.22,1,0.36,1)]" />
+          </svg>
+        {/if}
+        <div class="absolute inset-0 flex items-center justify-center text-2xs font-bold text-text tabular-nums">{protection.known ? `${protectionPct}%` : '–'}</div>
+      </div>
     </div>
-    {#if !protection.known}
-      <p class="text-2xs text-text-dim mt-1.5 font-medium">Protection status unavailable</p>
-    {:else if fullyProtected}
-      <p class="text-2xs text-success mt-1.5 font-medium">All items protected</p>
-    {:else}
-      <!-- Protected means a recent enough Restore Point (#708). Each other state
-           is named, so a short count never reads as "all covered". -->
-      <p class="text-2xs mt-1.5 font-medium flex flex-wrap gap-x-2 tabular-nums">
-        {#if hasUnprotectedItems}<a href="#/jobs" class="text-vault-text hover:underline">{formatInt(unprotectedCount)} unprotected →</a>{/if}
-        {#if outOfDateCount > 0}<a href="#/recovery" class="text-warning hover:underline">{formatInt(outOfDateCount)} out of date →</a>{/if}
-        {#if pendingCount > 0}<span class="text-text-dim">{formatInt(pendingCount)} pending first backup</span>{/if}
-      </p>
-    {/if}
   </div>
 {/snippet}
 
 {#snippet tNextRun()}
-  <a href="#/jobs" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 transition-colors">
-    {@render mHead(CATALOG.nextrun.icon, 'Next run')}
+  <a href="#/jobs" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 card-lift retro-stat-tile">
+    {@render mHead(CATALOG.nextrun.icon, 'Next run', 'blue')}
     {#if soonestNextRun}
       <p class="text-xl font-bold text-text tabular-nums leading-none">{relTimeUntil(soonestNextRun)}</p>
       {#if soonestJob}<p class="text-2xs text-text-dim mt-1 truncate">{soonestJob.name}</p>{/if}
     {:else}
       <p class="text-xl font-bold text-text-dim leading-none">No schedule</p>
     {/if}
-    <p class="text-2xs text-vault-text font-medium mt-auto pt-1.5 tabular-nums">{jobs.length} job{jobs.length === 1 ? '' : 's'} · {enabledJobs.length} enabled</p>
+    <p class="text-2xs text-text-muted font-medium mt-auto pt-1.5 tabular-nums">{jobs.length} job{jobs.length === 1 ? '' : 's'} · {enabledJobs.length} enabled</p>
   </a>
 {/snippet}
 
 {#snippet tLastBackup()}
-  <a href="#/history" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 transition-colors">
-    {@render mHead(CATALOG.lastbackup.icon, 'Last backup')}
+  {@const lastTone = !lastBackup ? 'neutral' : (lastBackup.status === 'completed' || lastBackup.status === 'success') ? 'emerald' : lastBackup.status === 'running' ? 'blue' : lastBackup.status === 'partial' ? 'amber' : (lastBackup.status === 'skipped' || lastBackup.status === 'cancelled') ? 'neutral' : 'rose'}
+  <a href="#/history" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 card-lift retro-stat-tile">
+    {@render mHead(CATALOG.lastbackup.icon, 'Last backup', lastTone)}
     {#if lastBackup}
       {@const ok = lastBackup.status === 'completed' || lastBackup.status === 'success'}
       {@const running = lastBackup.status === 'running'}
@@ -947,12 +1042,15 @@
            comes from the shared helper like every other page's (#694). -->
       {@const neutral = lastBackup.status === 'skipped' || lastBackup.status === 'cancelled'}
       <p class="text-base font-bold flex items-center gap-1.5 {ok ? 'text-success' : running ? 'text-info' : partial ? 'text-warning' : neutral ? 'text-text-muted' : 'text-danger'}">
-        <span class="w-2 h-2 rounded-full shrink-0 {ok ? 'bg-success' : running ? 'bg-info' : partial ? 'bg-warning' : neutral ? 'bg-surface-5' : 'bg-danger'}"></span>
+        <span class="relative flex h-2 w-2 shrink-0">
+          {#if running}<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-info opacity-75"></span>{/if}
+          <span class="relative inline-flex rounded-full h-2 w-2 {ok ? 'bg-success' : running ? 'bg-info' : partial ? 'bg-warning' : neutral ? 'bg-surface-5' : 'bg-danger'}"></span>
+        </span>
         {runStatusLabel(lastBackup.status)}
       </p>
       <p class="text-2xs text-text-muted mt-1 truncate">{lastBackup.jobName} · {relTime(lastBackup.started_at)}</p>
       {#if lastBackup.size_bytes || lastBackup.duration_seconds}
-        <p class="text-2xs text-text-muted mt-auto pt-1 tabular-nums">{formatBytes(lastBackup.size_bytes || 0)}{lastBackup.duration_seconds ? ` · ${fmtDur(lastBackup.duration_seconds)}` : ''}</p>
+        <p class="text-2xs text-text-muted mt-auto pt-1.5 tabular-nums">{formatBytes(lastBackup.size_bytes || 0)}{lastBackup.duration_seconds ? ` · ${fmtDur(lastBackup.duration_seconds)}` : ''}</p>
       {/if}
     {:else}
       <p class="text-base font-bold text-text-dim">No runs yet</p>
@@ -1031,7 +1129,7 @@
 {#snippet tJobs()}
   <div class="bg-surface-2 border border-border rounded-xl">
     <div class="px-4 py-3 border-b border-border flex items-center gap-2">
-      <span class="w-6 h-6 rounded-md bg-vault/10 text-vault-text flex items-center justify-center shrink-0"><svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={CATALOG.jobs.icon}/></svg></span>
+      <span class="w-6 h-6 rounded-lg bg-hue-purple-bg/15 text-hue-purple flex items-center justify-center shrink-0"><svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={CATALOG.jobs.icon}/></svg></span>
       <span class="text-2xs font-semibold uppercase tracking-wider text-text-muted">Backup jobs</span>
       <a href="#/jobs" class="ml-auto text-xs text-vault-text hover:underline font-medium">View all →</a>
     </div>
@@ -1040,9 +1138,11 @@
     {:else}
       <div class="divide-y divide-border">
         {#each jobs.slice(0, 5) as job (job.id)}
+          {@const jobBusy = runningJob === job.id || isJobRunningOrQueued(progress, job.id)}
+          {@const jobActive = runningJob === job.id || progress.activeRun?.job_id === job.id}
           <div class="px-5 py-3 flex items-center justify-between gap-2">
             <div class="min-w-0">
-              <p class="text-sm font-medium text-text truncate">{job.name}</p>
+              <p class="text-sm font-medium truncate {job.enabled ? 'text-text' : 'text-text-muted'}">{job.name}</p>
               <p class="text-xs text-text-dim">{job.enabled ? 'Enabled' : 'Disabled'} · {job.compression || 'none'}</p>
             </div>
             {#if !isReplicaMode()}
@@ -1051,10 +1151,10 @@
                   <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.refresh}/></svg>
                   Restore
                 </a>
-                <button onclick={() => runNow(job)} disabled={runningJob === job.id} aria-label="{runningJob === job.id ? 'Running...' : 'Run Now'}: {job.name}" class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg font-medium transition-colors bg-vault/10 text-vault-text hover:bg-vault/20 disabled:opacity-50">
-                  {#if runningJob === job.id}
+                <button onclick={() => runNow(job)} disabled={jobBusy} aria-label="{jobBusy ? (jobActive ? 'Running...' : 'Queued') : 'Run Now'}: {job.name}" class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg font-medium transition-colors {jobBusy ? 'bg-info/15 text-info cursor-default' : job.enabled ? 'bg-vault/10 text-vault-text hover:bg-vault/20' : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}">
+                  {#if jobBusy}
                     <InlineSpinner size="xs" />
-                    Running...
+                    {jobActive ? 'Running…' : 'Queued'}
                   {:else}
                     <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.play}/></svg>
                     Run Now
@@ -1074,14 +1174,17 @@
   {@const backedUp = it.state === 'protected' || it.state === 'out_of_date'}
   <div class="flex items-center gap-2.5 px-3 py-2 rounded-lg {it.state === 'protected' ? 'bg-success/5' : it.state === 'out_of_date' ? 'bg-warning/5' : 'bg-surface-3'} group" data-protection-state={it.state}>
     <div class="w-2 h-2 rounded-full shrink-0 {protectionDot(it.state)}"></div>
+    {#if it.type === 'container' || it.type === 'vm'}
+      <ItemIcon type={it.type} name={it.name} size="xs" />
+    {/if}
     <!-- The name wraps rather than truncating, and the USB badge drops below it
          when the row is narrow (#715). -->
     <div class="min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
       <span class="text-sm text-text break-words min-w-0">{displayLabel}</span>
-      {#if it.group === 'flash'}<span class="text-2xs px-1.5 py-0.5 rounded bg-hue-amber-bg/15 text-hue-amber font-medium whitespace-nowrap">USB boot drive</span>{/if}
+      {#if it.group === 'flash'}<span class="text-2xs px-1.5 py-0.5 rounded bg-surface-4 text-text-muted font-medium whitespace-nowrap">USB boot drive</span>{/if}
     </div>
     {#if backedUp && !isReplicaMode()}
-      <a href="#/restore?type={it.type}&name={encodeURIComponent(it.name)}" class="opacity-40 hover:opacity-100 focus-visible:opacity-100 p-1 text-vault-text hover:bg-vault/10 rounded transition-all shrink-0" title="Restore {it.name}" aria-label="Restore: {it.name}">
+      <a href="#/restore?type={it.type}&name={encodeURIComponent(it.name)}" class="inline-flex items-center justify-center min-h-[28px] min-w-[28px] max-lg:min-h-11 max-lg:min-w-11 p-1.5 text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-md transition-colors shrink-0" title="Restore {it.name}" aria-label="Restore: {it.name}">
         <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.refresh}/></svg>
       </a>
     {/if}
@@ -1125,7 +1228,7 @@
     <div class="bg-surface-2 border border-border rounded-xl">
       <div class="px-4 py-3 flex items-center justify-between gap-2 flex-wrap {protectionExpanded ? 'border-b border-border' : ''}">
         <div class="flex items-center gap-2 min-w-0 flex-wrap">
-          <span class="w-6 h-6 rounded-md bg-vault/10 text-vault-text flex items-center justify-center shrink-0"><svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={CATALOG.protection.icon}/></svg></span>
+          <span class="w-6 h-6 rounded-lg {fullyProtected ? 'bg-hue-emerald-bg/15 text-hue-emerald' : 'bg-hue-amber-bg/15 text-hue-amber'} flex items-center justify-center shrink-0"><svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={CATALOG.protection.icon}/></svg></span>
           <span class="text-2xs font-semibold uppercase tracking-wider text-text-muted">Protection</span>
           {#if protection.known}
             <span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 {fullyProtected ? 'bg-success/15 text-success' : protectionPct >= 50 ? 'bg-warning/15 text-warning' : 'bg-danger/15 text-danger'}">
@@ -1151,10 +1254,42 @@
             <div class="h-full rounded-full transition-all duration-500 {protectionBar}" style="width: {protection.known ? protectionPct : 0}%"></div>
           </div>
           <div class="space-y-6">
-            {@render protGroup('Containers', 'text-hue-blue', ITEM_TYPE_ICONS.container, protection.groups.container)}
-            {@render protGroup('Virtual Machines', 'text-hue-purple', ITEM_TYPE_ICONS.vm, protection.groups.vm)}
-            {@render protGroup('Folders', 'text-hue-amber', ICONS.folder, protection.groups.folder)}
-            {@render protGroup('Flash Drive', 'text-hue-amber', ITEM_TYPE_ICONS.flash, protection.groups.flash)}
+            {#if needsProtectionItems.length > 0}
+              <div>
+                <div class="flex items-center gap-2 mb-3">
+                  <svg aria-hidden="true" class="w-4 h-4 text-warning" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+                  <h3 class="text-sm font-medium text-text">Needs protection</h3>
+                  <span class="text-xs text-text-dim tabular-nums">{formatInt(needsProtectionItems.length)}</span>
+                </div>
+                <div class="prot-item-grid grid gap-1.5">{#each needsProtectionItems as it (it.key)}{@render protItemRow(it)}{/each}</div>
+              </div>
+              {#if totalProtected > 0}
+                <div class="pt-4 border-t border-border">
+                  <button
+                    type="button"
+                    onclick={() => { showProtectedItems = !showProtectedItems }}
+                    aria-expanded={showProtectedItems}
+                    class="flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
+                  >
+                    <svg aria-hidden="true" class="w-4 h-4 transition-transform {showProtectedItems ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+                    <span>Protected items ({formatInt(totalProtected)})</span>
+                  </button>
+                  {#if showProtectedItems}
+                    <div class="space-y-6 mt-4">
+                      {@render protGroup('Containers', 'text-hue-blue', ITEM_TYPE_ICONS.container, protectedGroups.container)}
+                      {@render protGroup('Virtual Machines', 'text-hue-purple', ITEM_TYPE_ICONS.vm, protectedGroups.vm)}
+                      {@render protGroup('Folders', 'text-text-muted', ICONS.folder, protectedGroups.folder)}
+                      {@render protGroup('Flash Drive', 'text-text-muted', ITEM_TYPE_ICONS.flash, protectedGroups.flash)}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            {:else}
+              {@render protGroup('Containers', 'text-hue-blue', ITEM_TYPE_ICONS.container, protection.groups.container)}
+              {@render protGroup('Virtual Machines', 'text-hue-purple', ITEM_TYPE_ICONS.vm, protection.groups.vm)}
+              {@render protGroup('Folders', 'text-text-muted', ICONS.folder, protection.groups.folder)}
+              {@render protGroup('Flash Drive', 'text-text-muted', ITEM_TYPE_ICONS.flash, protection.groups.flash)}
+            {/if}
           </div>
         </div>
       {/if}
@@ -1170,7 +1305,9 @@
       {@render mHead(CATALOG.storageCombined.icon, 'Storage used')}
       <p class="text-metric leading-none font-bold text-text tabular-nums">{formatBytes(storageCombined.used)}</p>
       <p class="text-2xs text-text-muted mt-1 tabular-nums">of {formatBytes(storageCombined.total)} · {storageCombined.count} target{storageCombined.count === 1 ? '' : 's'}</p>
-      <div class="h-1.5 bg-surface-4 rounded-full overflow-hidden mt-2.5"><div class="h-full bg-vault" style="width: {storageCombined.pct}%"></div></div>
+      <div class="h-2 rounded-full overflow-hidden mt-2.5 vault-meter {storageCombined.pct >= 90 ? 'bg-hue-rose-bg/20' : storageCombined.pct >= 70 ? 'bg-hue-amber-bg/20' : 'bg-hue-emerald-bg/20'}" data-meter-state={storageCombined.pct >= 90 ? 'danger' : storageCombined.pct >= 70 ? 'warning' : 'ok'}>
+        <div class="h-full rounded-full transition-[width] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none vault-meter-fill {storageCombined.pct >= 90 ? 'bg-hue-rose-bg' : storageCombined.pct >= 70 ? 'bg-hue-amber-bg' : 'bg-hue-emerald-bg'}" style="width: {storageCombined.pct}%"></div>
+      </div>
     </a>
   {:else}{@render metricCardEmpty(CATALOG.storageCombined.icon, 'Storage used')}{/if}
 {/snippet}
@@ -1183,8 +1320,10 @@
         {#each storageCaps as s (s.id)}
           {@const pct = s.capacity.total_bytes > 0 ? Math.round((s.capacity.used_bytes || 0) / s.capacity.total_bytes * 100) : 0}
           <div>
-            <div class="flex justify-between text-xs mb-1"><span class="text-text truncate">{s.name}</span><span class="text-text-dim shrink-0 ml-2 tabular-nums">{formatBytes(s.capacity.used_bytes || 0)}</span></div>
-            <div class="h-1.5 bg-surface-4 rounded-full overflow-hidden"><div class="h-full bg-vault" style="width: {pct}%"></div></div>
+            <div class="flex justify-between text-xs mb-1"><span class="text-text truncate">{s.name}</span><span class="text-text-dim shrink-0 ml-2 tabular-nums">{formatBytes(s.capacity.used_bytes || 0)}{#if s.capacity.free_bytes != null} · <span class="{pct >= 90 ? 'text-hue-rose' : pct >= 70 ? 'text-hue-amber' : 'text-hue-emerald'}">{formatBytes(s.capacity.free_bytes)} free</span>{/if}</span></div>
+            <div class="h-2 rounded-full overflow-hidden vault-meter {pct >= 90 ? 'bg-hue-rose-bg/20' : pct >= 70 ? 'bg-hue-amber-bg/20' : 'bg-hue-emerald-bg/20'}" data-meter-state={pct >= 90 ? 'danger' : pct >= 70 ? 'warning' : 'ok'}>
+              <div class="h-full rounded-full transition-[width] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none vault-meter-fill {pct >= 90 ? 'bg-hue-rose-bg' : pct >= 70 ? 'bg-hue-amber-bg' : 'bg-hue-emerald-bg'}" style="width: {pct}%"></div>
+            </div>
           </div>
         {/each}
       </div>
@@ -1309,15 +1448,17 @@
             {/each}
           </div>
         </div>
-        <table class="sr-only">
-          <caption>Backups per day, last 5 weeks</caption>
-          <thead><tr><th scope="col">Day</th><th scope="col">Backed up</th></tr></thead>
-          <tbody>
-            {#each calendarGrid.days.filter(d => !d.future) as d (d.key)}
-              <tr><th scope="row">{d.label}</th><td>{d.bytes ? formatBytes(d.bytes) : 'No backup'}</td></tr>
-            {/each}
-          </tbody>
-        </table>
+        <div class="sr-only">
+          <table>
+            <caption>Backups per day, last 5 weeks</caption>
+            <thead><tr><th scope="col">Day</th><th scope="col">Backed up</th></tr></thead>
+            <tbody>
+              {#each calendarGrid.days.filter(d => !d.future) as d (d.key)}
+                <tr><th scope="row">{d.label}</th><td>{d.bytes ? formatBytes(d.bytes) : 'No backup'}</td></tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
         {#if calendarStats}
           <div class="flex gap-5 sm:gap-6 shrink-0">
             <div>
@@ -1480,7 +1621,10 @@
         <p class="text-sm text-text-muted">{layout.editMode ? 'Arrange your dashboard — drag, add, or remove tiles' : 'Overview of your backup system'}</p>
         {#if health}
           <span class="inline-flex items-center gap-1.5 text-xs text-text-dim">
-            <span class="w-1.5 h-1.5 rounded-full {health.status === 'ok' ? 'bg-success' : 'bg-danger'}"></span>
+            <span class="relative flex h-2 w-2">
+              {#if health.status === 'ok'}<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-success opacity-60"></span>{/if}
+              <span class="relative inline-flex rounded-full h-2 w-2 {health.status === 'ok' ? 'bg-success' : 'bg-danger'}"></span>
+            </span>
             {health.status === 'ok' ? 'Online' : 'Offline'}<!-- The desktop sidebar already shows the version (#715); embedded has no sidebar.
             --><span data-dash-version class="lg:[html:not(.vault-embedded)_&]:hidden"> · v{health.version || '?'}</span>
           </span>
@@ -1607,21 +1751,21 @@
                 </div>
                 <div class="ml-auto flex items-center gap-1 shrink-0">
                   <span class="resize-controls flex items-center gap-1">
-                    <button onclick={() => layout.resize(t.id, t.span, -1, CATALOG[t.id].maxSpan ?? 12)} disabled={t.span <= SPAN_OPTIONS[0]} class="p-1 rounded text-text-muted hover:text-text hover:bg-surface-3 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="Make {t.name} narrower" title="Narrower">
+                    <button onclick={() => layout.resize(t.id, t.span, -1, CATALOG[t.id].maxSpan ?? 12)} disabled={t.span <= SPAN_OPTIONS[0]} class="inline-flex items-center justify-center p-1 max-lg:min-h-11 max-lg:min-w-11 rounded text-text-muted hover:text-text hover:bg-surface-3 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="Make {t.name} narrower" title="Narrower">
                       <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d={ICONS.chevronLeft}/></svg>
                     </button>
-                    <button onclick={() => layout.resize(t.id, t.span, 1, CATALOG[t.id].maxSpan ?? 12)} disabled={t.span >= Math.min(SPAN_OPTIONS[SPAN_OPTIONS.length - 1], CATALOG[t.id].maxSpan ?? 12)} class="p-1 rounded text-text-muted hover:text-text hover:bg-surface-3 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="Make {t.name} wider" title="Wider">
+                    <button onclick={() => layout.resize(t.id, t.span, 1, CATALOG[t.id].maxSpan ?? 12)} disabled={t.span >= Math.min(SPAN_OPTIONS[SPAN_OPTIONS.length - 1], CATALOG[t.id].maxSpan ?? 12)} class="inline-flex items-center justify-center p-1 max-lg:min-h-11 max-lg:min-w-11 rounded text-text-muted hover:text-text hover:bg-surface-3 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="Make {t.name} wider" title="Wider">
                       <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d={ICONS.chevronRight}/></svg>
                     </button>
                     <span class="w-px h-4 bg-border mx-0.5"></span>
                   </span>
-                  <button onclick={() => layout.moveBy(t.id, -1)} disabled={t.idx === 0} class="p-1 rounded text-text-muted hover:text-text hover:bg-surface-3 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="Move {t.name} up" title="Move up">
+                  <button onclick={() => layout.moveBy(t.id, -1)} disabled={t.idx === 0} class="inline-flex items-center justify-center p-1 max-lg:min-h-11 max-lg:min-w-11 rounded text-text-muted hover:text-text hover:bg-surface-3 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="Move {t.name} up" title="Move up">
                     <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d={ICONS.chevronUp}/></svg>
                   </button>
-                  <button onclick={() => layout.moveBy(t.id, 1)} disabled={t.idx === layout.order.length - 1} class="p-1 rounded text-text-muted hover:text-text hover:bg-surface-3 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="Move {t.name} down" title="Move down">
+                  <button onclick={() => layout.moveBy(t.id, 1)} disabled={t.idx === layout.order.length - 1} class="inline-flex items-center justify-center p-1 max-lg:min-h-11 max-lg:min-w-11 rounded text-text-muted hover:text-text hover:bg-surface-3 disabled:opacity-30 disabled:cursor-not-allowed" aria-label="Move {t.name} down" title="Move down">
                     <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d={ICONS.chevronDown}/></svg>
                   </button>
-                  <button onclick={() => layout.remove(t.id)} class="p-1 rounded text-danger hover:bg-danger/10" aria-label="Remove {t.name}" title="Remove tile">
+                  <button onclick={() => layout.remove(t.id)} class="inline-flex items-center justify-center p-1 max-lg:min-h-11 max-lg:min-w-11 rounded text-danger hover:bg-danger/10" aria-label="Remove {t.name}" title="Remove tile">
                     <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d={ICONS.close}/></svg>
                   </button>
                 </div>

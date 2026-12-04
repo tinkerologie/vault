@@ -156,25 +156,27 @@
       </div>
     </div>
 
-    <table class="sr-only">
-      <caption>Job duration trend by date</caption>
-      <thead>
-        <tr>
-          <th scope="col">Date</th>
-          <th scope="col">Average duration</th>
-          <th scope="col">Runs</th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each dataPoints as p, i (i)}
+    <div class="sr-only">
+      <table>
+        <caption>Job duration trend by date</caption>
+        <thead>
           <tr>
-            <td>{formatDateShort(p.date)}</td>
-            <td>{formatDuration(p.duration)}</td>
-            <td>{formatInt(p.runCount)}</td>
+            <th scope="col">Date</th>
+            <th scope="col">Average duration</th>
+            <th scope="col">Runs</th>
           </tr>
-        {/each}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {#each dataPoints as p, i (i)}
+            <tr>
+              <td>{formatDateShort(p.date)}</td>
+              <td>{formatDuration(p.duration)}</td>
+              <td>{formatInt(p.runCount)}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
 
     <div class="flex items-center justify-between mt-2 text-xs text-text-dim tabular-nums">
       <span>{formatInt(dataPoints.length)} data points</span>

@@ -60,10 +60,11 @@ describe('filters in the URL (#693)', () => {
     window.location.hash = '#/history?status=failed&job=1&kind=backup&q=VM'
     render(History)
     await screen.findByText('VM Backups', { selector: 'span' })
-    expect(screen.getByRole('button', { name: 'Failed', pressed: true })).toBeTruthy()
+    expect(/** @type {HTMLSelectElement} */ (screen.getByRole('combobox', { name: 'Filter by status' })).value).toBe('failed')
     expect(screen.getByRole('button', { name: 'Backups', pressed: true })).toBeTruthy()
     expect(/** @type {HTMLSelectElement} */ (screen.getByRole('combobox', { name: 'Filter by job' })).value).toBe('1')
     expect(/** @type {HTMLInputElement} */ (screen.getByRole('textbox', { name: 'Search runs' })).value).toBe('VM')
+    expect(screen.getByRole('button', { name: 'Reset filters' })).toBeTruthy()
   })
 
   it('writes filter changes to the hash without adding history entries', async () => {
@@ -71,11 +72,13 @@ describe('filters in the URL (#693)', () => {
     const length = window.history.length
     render(History)
     await screen.findByText('Docker', { selector: 'span' })
-    await fireEvent.click(screen.getByRole('button', { name: 'Failed' }))
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by status' }), { target: { value: 'failed' } })
     await fireEvent.input(screen.getByRole('textbox', { name: 'Search runs' }), { target: { value: 'VM' } })
     await waitFor(() => expect(window.location.hash).toBe('#/history?status=failed&q=VM'))
     expect(replace).toHaveBeenCalled()
     expect(window.history.length).toBe(length)
+    await fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }))
+    await waitFor(() => expect(window.location.hash).toBe('#/history'))
     replace.mockRestore()
   })
 
@@ -84,7 +87,7 @@ describe('filters in the URL (#693)', () => {
     await screen.findByText('Docker', { selector: 'span' })
     window.location.hash = '#/history?status=completed'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Completed', pressed: true })).toBeTruthy())
+    await waitFor(() => expect(/** @type {HTMLSelectElement} */ (screen.getByRole('combobox', { name: 'Filter by status' })).value).toBe('completed'))
     expect(screen.queryByText('VM Backups', { selector: 'span' })).toBeNull()
   })
 })
@@ -260,7 +263,7 @@ describe('run links (#720)', () => {
     window.location.hash = '#/history?status=failed&run=6'
     render(History)
     await waitFor(() => expect(runButton(6)?.getAttribute('aria-expanded')).toBe('true'))
-    expect(screen.getByRole('button', { name: 'Failed', pressed: false })).toBeTruthy()
+    expect(/** @type {HTMLSelectElement} */ (screen.getByRole('combobox', { name: 'Filter by status' })).value).toBe('all')
   })
 
   it('fetches a run outside the loaded history on its own', async () => {
