@@ -708,6 +708,30 @@ describe('row marking and display', () => {
       setStyle('default')
     }
   })
+
+  it('updates Level, Category, Job, and Search filters and shows the active filter count', async () => {
+    const entries = makeEntries(2).map((e) => ({ ...e, category: 'backup', jobName: 'Nightly' }))
+    await mountLogs({ entries })
+    const levelSelect = screen.getByLabelText('Level')
+    const categorySelect = screen.getByLabelText('Category')
+    const jobSelect = screen.getByLabelText('Job')
+    const searchInput = screen.getByPlaceholderText('Filter logs…')
+
+    await fireEvent.change(levelSelect, { target: { value: 'error' } })
+    await fireEvent.change(categorySelect, { target: { value: 'backup' } })
+    await fireEvent.change(jobSelect, { target: { value: 'Nightly' } })
+    await fireEvent.input(searchInput, { target: { value: 'line' } })
+    await flush()
+
+    expect(screen.getByRole('button', { name: /Filters\s*\(4\)/ })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
+    await flush()
+    expect(screen.getByRole('button', { name: /Filters\s*\(3\)/ })).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }))
+    await flush()
+    expect(screen.queryByRole('button', { name: 'Reset filters' })).toBeNull()
+  })
 })
 
 /** The entries the current fixture store holds, oldest first. */
