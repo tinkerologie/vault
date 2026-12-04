@@ -1886,6 +1886,16 @@ func (sm *SnapshotManager) IntegrityCheck() error {
 	return sm.db.IntegrityCheck()
 }
 
+// HasConfiguration reports whether the working database holds at least one
+// job or storage destination. Convenience for the restore fallback chain.
+func (sm *SnapshotManager) HasConfiguration(ctx context.Context) (bool, error) {
+	summary, err := sm.db.ValidateHasConfiguration(ctx)
+	if err != nil {
+		return false, fmt.Errorf("checking restored configuration: %w", err)
+	}
+	return summary.HasConfiguration, nil
+}
+
 // copySnapshotPrivately validates a snapshot's location and copies it, with its
 // -wal sidecar, through a pinned handle into a daemon-owned private directory.
 // SQLite only takes a pathname, so restoring from this copy means a snapshot path

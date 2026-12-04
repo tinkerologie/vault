@@ -60,6 +60,9 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 		if got := rr.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 			t.Fatalf("expected nosniff header, got %q", got)
 		}
+		if got := rr.Header().Get("Cache-Control"); got != "private, max-age=3600" {
+			t.Fatalf("icons sit behind auth and must not be shared-cacheable, got Cache-Control %q", got)
+		}
 		if got := rr.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
 			t.Fatalf("unexpected CSP header: %q", got)
 		}

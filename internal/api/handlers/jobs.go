@@ -1637,10 +1637,10 @@ func resolveNamedRestoreTargets(jobItems []db.JobItem, point db.RestorePoint, na
 // longer in the job. Its original location comes from the job's item, so
 // restoring it needs an explicit destination (#669). Containers and VMs
 // restore from their saved configuration and don't need one.
-func removedItemWithoutLocation(jobID int64, targets []restoreTarget, database *db.DB) string {
+func removedItemWithoutLocation(jobID int64, targets []restoreTarget, database *db.DB) (string, error) {
 	items, err := database.GetJobItems(jobID)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("loading job items: %w", err)
 	}
 	inJob := make(map[string]bool, len(items))
 	for _, item := range items {
@@ -1648,10 +1648,10 @@ func removedItemWithoutLocation(jobID int64, targets []restoreTarget, database *
 	}
 	for _, t := range targets {
 		if !inJob[t.Name] && (t.Type == "folder" || t.Type == "zfs") {
-			return t.Name
+			return t.Name, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // itemTypeChangedError explains why a restore was refused: the Restore Point
@@ -1812,7 +1812,12 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Destination == "" {
-		if name := removedItemWithoutLocation(id, targets, h.db); name != "" {
+		name, err := removedItemWithoutLocation(id, targets, h.db)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to check restore items")
+			return
+		}
+		if name != "" {
 			respondError(w, http.StatusBadRequest, fmt.Sprintf("%s is no longer in this job, so its original location isn't recorded: choose a restore destination", name))
 			return
 		}

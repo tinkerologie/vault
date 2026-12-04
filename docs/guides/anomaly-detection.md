@@ -76,7 +76,7 @@ Each job can be **Strict**, **Balanced** (default), or **Permissive**. This cont
 | **Balanced**   | Moderate threshold — recommended for most users      |
 | **Permissive** | Only flags large deviations — fewest alerts          |
 
-- Set the **global default** under **Settings → General → Anomaly Detection → Default sensitivity**.
+- Set the **global default** under **Settings → Engine → Anomaly Detection → Default sensitivity**.
 - Override it **per job** on the job's edit form (**Advanced → Anomaly sensitivity**). Leave it on **`(default)`** to follow the global setting.
 
 Changes take effect on the next evaluation — no daemon restart needed.
@@ -115,7 +115,7 @@ Notifications show the same sentence plus a short line of context (e.g. _Based o
 
 ## Notifications
 
-By default, only **critical** anomalies notify (to avoid noise). Configure under **Settings → General → Anomaly Detection → Notify minimum severity** (`Info`, `Warning`, or `Critical`).
+By default, only **critical** anomalies notify (to avoid noise). Configure under **Settings → Engine → Anomaly Detection → Notify minimum severity** (`Info`, `Warning`, or `Critical`).
 
 - Vault suppresses repeat notifications for the same open anomaly.
 - If you dismiss a low-space anomaly and the destination is still low on space, a later check can raise a new anomaly and send another notification.
@@ -125,7 +125,7 @@ By default, only **critical** anomalies notify (to avoid noise). Configure under
 
 ## Turning it off
 
-To disable anomaly detection entirely, toggle **Settings → General → Anomaly Detection → Anomaly detection enabled** off. Existing anomalies are kept but no new ones are raised and the background evaluator stops. Resolved/acknowledged anomalies older than 90 days are pruned automatically.
+To disable anomaly detection entirely, toggle **Settings → Engine → Anomaly Detection → Anomaly detection enabled** off. Existing anomalies are kept but no new ones are raised and the background evaluator stops. Resolved/acknowledged anomalies older than 90 days are pruned automatically.
 
 ---
 

@@ -531,3 +531,82 @@ func TestRestoreWithFallbackSkipsMissingSnapshots(t *testing.T) {
 		t.Fatalf("source = %s", info.Source)
 	}
 }
+
+// makeEmptyUSBLiveDB creates a schema-only live USB DB, as a USB-direct boot
+// with no live DB and no USB backup leaves behind.
+func makeEmptyUSBLiveDB(t *testing.T, dir string) string {
+	t.Helper()
+	p := filepath.Join(dir, "usb-live", "vault.db")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatalf("mkdir usb-live: %v", err)
+	}
+	d, err := db.Open(p)
+	if err != nil {
+		t.Fatalf("open usb-live: %v", err)
+	}
+	d.Close()
+	return p
+}
+
+// TestRestoreWithFallback_EmptyUSBDirectDoesNotOutrankConfiguredSnapshot: with
+// the USB shadow disabled, a hybrid boot retires the live USB DB, so a later
+// USB-direct boot (pool late to mount) starts an empty one. That empty DB is
+// newest by mtime but must not replace the configured pool snapshot.
+func TestRestoreWithFallback_EmptyUSBDirectDoesNotOutrankConfiguredSnapshot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	primary := makeSnapshotDB(t, dir, "primary", "kept-config")
+	emptyUSBLive := makeEmptyUSBLiveDB(t, dir)
+	ageTree(t, filepath.Dir(primary), time.Now().Add(-24*time.Hour))
+
+	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer freshDB.Close()
+
+	sm := db.NewSnapshotManager(freshDB, filepath.Join(dir, "working-snap.db"), filepath.Join(dir, "working-snap.db"))
+	info := restoreWithFallback(sm, primary, "/nonexistent/default.db", emptyUSBLive, "/nonexistent/usb.db")
+
+	if info.Source != "primary" {
+		t.Errorf("Source = %q, want primary (an empty usb_direct DB must not win)", info.Source)
+	}
+	dests, err := freshDB.ListStorageDestinations()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(dests) != 1 || dests[0].Name != "kept-config" {
+		t.Errorf("restored destinations = %+v, want the pool snapshot's config", dests)
+	}
+}
+
+// TestRestoreWithFallback_EmptyUSBDirectIsLastResort: when the empty usb_direct
+// DB is the only restorable source it is still used rather than starting fresh.
+func TestRestoreWithFallback_EmptyUSBDirectIsLastResort(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	emptyUSBLive := makeEmptyUSBLiveDB(t, dir)
+	corrupt := filepath.Join(dir, "corrupt", "snap.db")
+	if err := os.MkdirAll(filepath.Dir(corrupt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corrupt, []byte("not a sqlite database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageTree(t, filepath.Dir(corrupt), time.Now().Add(-24*time.Hour))
+
+	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer freshDB.Close()
+
+	sm := db.NewSnapshotManager(freshDB, filepath.Join(dir, "working-snap.db"), filepath.Join(dir, "working-snap.db"))
+	info := restoreWithFallback(sm, corrupt, "/nonexistent/default.db", emptyUSBLive, "/nonexistent/usb.db")
+
+	if info.Source != "usb_direct" {
+		t.Errorf("Source = %q, want usb_direct as the last resort", info.Source)
+	}
+}
