@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"sort"
+
+	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // maxStoredChunkLen bounds the largest on-disk chunk record VerifyChunks will
@@ -139,7 +141,11 @@ func (r *Repo) verifyPack(ctx context.Context, packPath string, chunks []ChunkLo
 		return err
 	}
 
-	rc, err := r.adapter.Read(packPath)
+	rc, err := storage.ReadContext(ctx, r.adapter, packPath)
+	if err != nil && ctx.Err() != nil {
+		// Stopped, not damaged: the chunks in this pack were never checked.
+		return ctx.Err()
+	}
 	if err != nil {
 		readErr := fmt.Errorf("dedup: read pack %s: %w", packPath, err)
 		if opts.FailFast {

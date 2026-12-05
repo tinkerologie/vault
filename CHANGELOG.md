@@ -6,9 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+## [v2026.12.00] - 2026-12-05
+
 ### Added
 
-- Serve locally cached Unraid container icons (`/var/lib/docker/unraid/images`) and libvirt VM icons (`/usr/local/emhttp/plugins/dynamix.vm.manager/templates/images`) via a read-only `GET /api/v1/icons/{type}/{name}` endpoint, displaying them across the Restore wizard, Jobs item picker, and Dashboard protection list with automatic vector-icon fallback (#749).
+- Serve locally cached Unraid container icons (Docker Manager's icon caches) and libvirt VM icons (the VM Manager template images, resolved from each VM's libvirt XML) as PNG, JPEG or WebP via a read-only `GET /api/v1/icons/{type}/{name}` endpoint, displaying them across the Restore wizard, Jobs item picker, and Dashboard protection list with automatic vector-icon fallback (#749).
 - Add an optional **USB flash backup** toggle (`usb_backup_enabled` / `USB_BACKUP_ENABLED`, default `true`) in Settings and `PUT /api/v1/settings/database`, USB shadow preflight guards for `vfat`/`msdos` (`< 4 GiB - 1`) and `/boot` free space (`artifact + 64 MiB` headroom), and startup cleanup of retired `vault.db.migrated` artifacts once verified pool persistence passes (#734).
 - Stop a running restore from the Restore wizard. The Stop button stops that exact Restore Run, and the result offers View run and Retry failed items (#701).
 - Restore containers, VMs and folders that have left their job, from the Restore Points that still hold them. A folder or ZFS item that has left its job needs a custom destination, because its original location isn't recorded (#669).
@@ -44,8 +46,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Turning off **USB flash backup** can no longer lose configuration: when a USB-direct boot (pool mounted late) has to start an empty database, Vault marks it, and the next Hybrid boot restores the pool Configuration Snapshot instead of that empty database. A database you emptied yourself is still kept (#751).
+- Restoring a container to a custom location no longer fails when it bind-mounts host system paths such as `/`, `/etc/localtime` or the Docker socket. Those mounts keep their host path, as they are never backed up, and the Restore wizard lists the paths the restore will write (#754).
+- Shutting Vault down during a restore point verification stops it promptly and records the run as cancelled, instead of holding shutdown until the verification finishes (#752).
+- Restores refuse the request instead of skipping the check when Vault can't read a job's items to confirm a removed folder or ZFS item has a destination (#669, #751).
+- Disaster Recovery shows the last backup date in the server's timezone instead of UTC (#751).
+- The Anomalies "Turn it on in Settings" link opens the Engine tab, where Anomaly Detection moved (#751).
 - Prevent tall modals such as **Edit Job** from scrolling upward off-screen when reaching the end of the form in Unraid's embedded view by adding `overscroll-behavior: contain` on dialogs/modal bodies and locking parent-window scrolling in `embed-host.js` while a modal is open (#749).
-
 - Mobile layout, motion, Dashboard contrast, and typography polish: remove `.nav-active` opacity-0 blinking and `.stagger` card entrance delays, keep Run Now labelled and enforce 44px touch targets on stacked mobile Jobs rows and Storage card actions (with a divider before Delete and inline probe errors), prevent `+ New Job` and `+ Add Storage` from wrapping, collapse Logs filters behind a mobile Filters toggle without dangling dividers, enlarge and restore contrast on Dashboard Protection restore links, tighten Settings About prose under 80 characters per line, apply `text-wrap: pretty` to helper paragraphs, and wrap screen-reader chart tables in `div.sr-only` (#749).
 - Deduplicated container backups no longer fail on containers with a Docker named volume: the volume's data under `/var/lib/docker/volumes/<name>/_data` is backed up, as the classic backup already did. Folder items still cannot back up Docker's directories, and a bind mount of Docker's volume tree or of a volume's parent folder is skipped as a host system path (#746).
 - Containers that bind-mount host system files such as `/etc/localtime` or `/etc/timezone` back up again instead of failing with "outside the approved locations". Mounts under protected host trees (`/etc`, `/usr`, `/var/lib`, `/var/log`, …) are now always skipped and cannot be ticked in the job wizard. Container items saved without an `appdata_only` setting (jobs from before the appdata-only default, or created through the API, MCP or an import) now back up only appdata mounts and named volumes, as the wizard already showed; tick any other mount under **Container Mounts & Exclusions** to keep backing it up. Restoring a differential no longer brings back an older backup of a mount that restore point skipped (#742).

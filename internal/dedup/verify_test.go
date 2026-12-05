@@ -433,3 +433,39 @@ func TestVerifyChunksEdgeCasesAndBounds(t *testing.T) {
 		t.Fatalf("discardWithCtx short = %v, want ErrUnexpectedEOF", err)
 	}
 }
+
+// cancelOnReadAdapter cancels the verification while a pack is being opened.
+type cancelOnReadAdapter struct {
+	storage.Adapter
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnReadAdapter) Read(string) (io.ReadCloser, error) {
+	c.cancel()
+	return nil, context.Canceled
+}
+
+// TestVerifyChunksCancelledPackOpenIsNotDamage: a pack read stopped by
+// shutdown must not record its unchecked chunks as failed (#752).
+func TestVerifyChunksCancelledPackOpenIsNotDamage(t *testing.T) {
+	_, repo, _, _, _ := setupVerifyTestRepo(t)
+	id, err := repo.Put(bytes.Repeat([]byte{0x44}, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	repo.adapter = &cancelOnReadAdapter{Adapter: repo.adapter, cancel: cancel}
+	failures := 0
+	sum, err := repo.VerifyChunks(ctx, []ID{id}, VerifyOptions{
+		OnFailure: func(ID, error) { failures++ },
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if failures != 0 || sum.ChunksFailed != 0 {
+		t.Fatalf("cancelled pack recorded %d failures (summary %d), want none", failures, sum.ChunksFailed)
+	}
+}

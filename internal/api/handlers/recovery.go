@@ -196,7 +196,7 @@ func (h *RecoveryHandler) GetPlan(w http.ResponseWriter, r *http.Request) {
 		case !si.HasRestorePoint:
 			warnings = append(warnings, si.Name+" has no restore points")
 		case si.OutOfDate:
-			warnings = append(warnings, si.Name+" is out of date: last backed up "+si.LastBackup.Format("Jan 2"))
+			warnings = append(warnings, si.Name+" is out of date: last backed up "+si.LastBackup.Local().Format("Jan 2"))
 		}
 		switch si.Type {
 		case "container":

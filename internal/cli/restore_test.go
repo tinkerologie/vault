@@ -531,3 +531,181 @@ func TestRestoreWithFallbackSkipsMissingSnapshots(t *testing.T) {
 		t.Fatalf("source = %s", info.Source)
 	}
 }
+
+// makeEmptyUSBLiveDB creates a schema-only live USB DB. autoCreated marks it
+// the way a USB-direct boot with no live DB and no USB backup does; without
+// the mark it stands for a database the operator emptied on purpose.
+func makeEmptyUSBLiveDB(t *testing.T, dir string, autoCreated bool) string {
+	t.Helper()
+	p := filepath.Join(dir, "usb-live", "vault.db")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatalf("mkdir usb-live: %v", err)
+	}
+	d, err := db.Open(p)
+	if err != nil {
+		t.Fatalf("open usb-live: %v", err)
+	}
+	if autoCreated {
+		if err := d.MarkAutoCreatedEmpty(); err != nil {
+			t.Fatalf("mark usb-live: %v", err)
+		}
+	}
+	d.Close()
+	return p
+}
+
+// TestRestoreWithFallback_EmptyUSBDirectDoesNotOutrankConfiguredSnapshot: with
+// the USB shadow disabled, a hybrid boot retires the live USB DB, so a later
+// USB-direct boot (pool late to mount) starts an empty one. That empty DB is
+// newest by mtime but must not replace the configured pool snapshot.
+func TestRestoreWithFallback_EmptyUSBDirectDoesNotOutrankConfiguredSnapshot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	primary := makeSnapshotDB(t, dir, "primary", "kept-config")
+	emptyUSBLive := makeEmptyUSBLiveDB(t, dir, true)
+	ageTree(t, filepath.Dir(primary), time.Now().Add(-24*time.Hour))
+
+	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer freshDB.Close()
+
+	sm := db.NewSnapshotManager(freshDB, filepath.Join(dir, "working-snap.db"), filepath.Join(dir, "working-snap.db"))
+	info := restoreWithFallback(sm, primary, "/nonexistent/default.db", emptyUSBLive, "/nonexistent/usb.db")
+
+	if info.Source != "primary" {
+		t.Errorf("Source = %q, want primary (an empty usb_direct DB must not win)", info.Source)
+	}
+	dests, err := freshDB.ListStorageDestinations()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(dests) != 1 || dests[0].Name != "kept-config" {
+		t.Errorf("restored destinations = %+v, want the pool snapshot's config", dests)
+	}
+}
+
+// TestRestoreWithFallback_EmptyUSBDirectIsLastResort: when the empty usb_direct
+// DB is the only restorable source it is still used rather than starting fresh.
+func TestRestoreWithFallback_EmptyUSBDirectIsLastResort(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	emptyUSBLive := makeEmptyUSBLiveDB(t, dir, true)
+	corrupt := filepath.Join(dir, "corrupt", "snap.db")
+	if err := os.MkdirAll(filepath.Dir(corrupt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corrupt, []byte("not a sqlite database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageTree(t, filepath.Dir(corrupt), time.Now().Add(-24*time.Hour))
+
+	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer freshDB.Close()
+
+	sm := db.NewSnapshotManager(freshDB, filepath.Join(dir, "working-snap.db"), filepath.Join(dir, "working-snap.db"))
+	info := restoreWithFallback(sm, corrupt, "/nonexistent/default.db", emptyUSBLive, "/nonexistent/usb.db")
+
+	if info.Source != "usb_direct" {
+		t.Errorf("Source = %q, want usb_direct as the last resort", info.Source)
+	}
+}
+
+// TestRestoreWithFallback_DeliberatelyEmptiedUSBDirectWins: an operator who
+// deleted every job and destination in USB-direct mode left no auto-created
+// mark, so the newer empty database still wins and nothing deleted returns.
+func TestRestoreWithFallback_DeliberatelyEmptiedUSBDirectWins(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	primary := makeSnapshotDB(t, dir, "primary", "deleted-config")
+	emptiedUSBLive := makeEmptyUSBLiveDB(t, dir, false)
+	ageTree(t, filepath.Dir(primary), time.Now().Add(-24*time.Hour))
+
+	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer freshDB.Close()
+
+	sm := db.NewSnapshotManager(freshDB, filepath.Join(dir, "working-snap.db"), filepath.Join(dir, "working-snap.db"))
+	info := restoreWithFallback(sm, primary, "/nonexistent/default.db", emptiedUSBLive, "/nonexistent/usb.db")
+
+	if info.Source != "usb_direct" {
+		t.Errorf("Source = %q, want usb_direct (a deliberately emptied DB must win)", info.Source)
+	}
+	dests, err := freshDB.ListStorageDestinations()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(dests) != 0 {
+		t.Errorf("restored destinations = %+v, want none (deleted records must not return)", dests)
+	}
+}
+
+// TestRestoreWithFallback_MarkedEmptySnapshotDeferred: an auto-created empty
+// database that reached a snapshot tier is deferred too, so an older
+// configured copy wins (Greptile review on #753).
+func TestRestoreWithFallback_MarkedEmptySnapshotDeferred(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	emptyPrimary := makeEmptyUSBLiveDB(t, dir, true)
+	configured := makeSnapshotDB(t, dir, "cache", "kept-config")
+	ageTree(t, filepath.Dir(configured), time.Now().Add(-24*time.Hour))
+
+	freshDB, err := db.Open(filepath.Join(dir, "fresh.db"))
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer freshDB.Close()
+
+	sm := db.NewSnapshotManager(freshDB, filepath.Join(dir, "working-snap.db"), filepath.Join(dir, "working-snap.db"))
+	info := restoreWithFallback(sm, emptyPrimary, configured, "", "/nonexistent/usb.db")
+
+	if info.Source != "default_cache" {
+		t.Errorf("Source = %q, want default_cache (a marked empty primary must not win)", info.Source)
+	}
+}
+
+func TestSeedSnapshotFromUSB(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "vault.cfg")
+	if err := os.WriteFile(cfg, []byte("ALLOW_UNSIGNED_SNAPSHOT=\"yes\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyUSB := makeEmptyUSBLiveDB(t, dir, true)
+	snap := filepath.Join(dir, "pool", "vault.db")
+	if err := seedSnapshotFromUSB(emptyUSB, snap, snap, cfg); err != nil {
+		t.Fatalf("seed from marked empty DB: %v", err)
+	}
+	if _, err := os.Stat(snap); !os.IsNotExist(err) {
+		t.Fatalf("a marked empty USB DB was seeded as the primary snapshot (stat err %v)", err)
+	}
+
+	configured := filepath.Join(dir, "configured", "vault.db")
+	if err := os.MkdirAll(filepath.Dir(configured), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateStorageDestination(db.StorageDestination{Name: "s", Type: "local", Config: `{"path":"/tmp"}`}); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if err := seedSnapshotFromUSB(configured, snap, snap, cfg); err != nil {
+		t.Fatalf("seed from configured DB: %v", err)
+	}
+	if _, err := os.Stat(snap); err != nil {
+		t.Fatalf("configured USB DB was not seeded: %v", err)
+	}
+}

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -50,7 +51,7 @@ func c458VerifyResult(t *testing.T, d *db.DB, id int64) db.VerifyRun {
 
 func TestVerifyOneFileStreamErrorC458(t *testing.T) {
 	r, _, _ := setupTestRunner(t)
-	res := r.verifyOneFile(c458StreamErrAdapter{}, "p", recordedChecksum{}, VerifyModeDeep)
+	res := r.verifyOneFile(context.Background(), c458StreamErrAdapter{}, "p", recordedChecksum{}, VerifyModeDeep)
 	if res.Err == nil || !strings.Contains(res.Err.Error(), "stream") {
 		t.Fatalf("want stream error, got %v", res.Err)
 	}
@@ -85,7 +86,7 @@ func TestRunVerifyLoopClassicFailuresC458(t *testing.T) {
 
 	// Unknown storage type: adapter construction fails.
 	id := c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoop(id, rp, VerifyModeQuick, db.StorageDestination{Type: "bogus", Config: "{}"})
+	r.runVerifyLoop(context.Background(), id, rp, VerifyModeQuick, db.StorageDestination{Type: "bogus", Config: "{}"})
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" || !strings.Contains(run.ErrorSummary, "storage adapter") {
 		t.Fatalf("bogus adapter: %+v", run)
 	}
@@ -94,7 +95,7 @@ func TestRunVerifyLoopClassicFailuresC458(t *testing.T) {
 	id = c458VerifyRow(t, d, rp.ID)
 	bad := rp
 	bad.Metadata = "{not json"
-	r.runVerifyLoop(id, bad, VerifyModeQuick, dest)
+	r.runVerifyLoop(context.Background(), id, bad, VerifyModeQuick, dest)
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" || !strings.Contains(run.ErrorSummary, "parsing recorded checksums") {
 		t.Fatalf("bad metadata: %+v", run)
 	}
@@ -104,7 +105,7 @@ func TestRunVerifyLoopClassicFailuresC458(t *testing.T) {
 	id = c458VerifyRow(t, d, rp.ID)
 	many := rp
 	many.Metadata = `{"checksums":{"item":{"a":"00","b":"00","c":"00","d":"00","e":"00","f":"00"}}}`
-	r.runVerifyLoop(id, many, VerifyModeDeep, dest)
+	r.runVerifyLoop(context.Background(), id, many, VerifyModeDeep, dest)
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" || run.FilesFailed != 6 {
 		t.Fatalf("missing files: %+v", run)
 	}
@@ -123,14 +124,14 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 
 	// Adapter construction fails on the dedup branch.
 	id := c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoop(id, rp, VerifyModeQuick, db.StorageDestination{ID: dest.ID, Type: "bogus", Config: "{}", DedupEnabled: true})
+	r.runVerifyLoop(context.Background(), id, rp, VerifyModeQuick, db.StorageDestination{ID: dest.ID, Type: "bogus", Config: "{}", DedupEnabled: true})
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "storage adapter") {
 		t.Fatalf("bogus adapter: %+v", run)
 	}
 
 	// Unknown mode is rejected after the closure walk.
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(id, rp, VerifyMode("sideways"), dest)
+	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyMode("sideways"), dest)
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "unknown verify mode") {
 		t.Fatalf("unknown mode: %+v", run)
 	}
@@ -140,7 +141,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 	none := rp
 	none.ManifestID = nil
 	none.Metadata = `{"item_manifests":{"x":"zz-not-hex","y":"abcd"}}`
-	r.runVerifyLoopDedup(id, none, VerifyModeQuick, dest)
+	r.runVerifyLoopDedup(context.Background(), id, none, VerifyModeQuick, dest)
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "no manifest IDs") {
 		t.Fatalf("no manifests: %+v", run)
 	}
@@ -150,7 +151,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 	ghost := rp
 	ghost.ManifestID = make([]byte, 32)
 	ghost.Metadata = ""
-	r.runVerifyLoopDedup(id, ghost, VerifyModeQuick, dest)
+	r.runVerifyLoopDedup(context.Background(), id, ghost, VerifyModeQuick, dest)
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "walking manifest closure") {
 		t.Fatalf("ghost manifest: %+v", run)
 	}
@@ -165,7 +166,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 		t.Fatal(err)
 	}
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(id, rp, VerifyModeQuick, dest)
+	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyModeQuick, dest)
 	// The manifest itself lives in a pack, so the closure walk fails first;
 	// either way the run must fail.
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" {
@@ -178,7 +179,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 		t.Fatal(err)
 	}
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(id, rp, VerifyModeQuick, dest)
+	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyModeQuick, dest)
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "open dedup repo") {
 		t.Fatalf("missing repo: %+v", run)
 	}

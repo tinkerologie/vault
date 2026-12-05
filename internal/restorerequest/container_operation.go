@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 
 	"github.com/tinkerologie/vault/internal/engine"
@@ -37,6 +38,7 @@ func (op *Operation) captureContainer(ctx context.Context, r *runner.Runner, pas
 		op.ManualRestoreRequired = true
 		op.Reasons = append(op.Reasons, "manual_restore_required")
 	case err != nil:
+		log.Printf("restorerequest: reviewing container %q restore: %v", op.Item.ItemName, err)
 		op.Reasons = append(op.Reasons, "container_metadata_unusable")
 		return nil
 	}

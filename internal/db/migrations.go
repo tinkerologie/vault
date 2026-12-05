@@ -248,6 +248,14 @@ CREATE TABLE IF NOT EXISTS destination_capacity_samples (
 
 CREATE INDEX IF NOT EXISTS idx_capacity_samples_dest_time ON destination_capacity_samples(dest_id, sampled_at DESC);
 
+-- The first job or storage destination clears the auto_created_empty mark
+-- (settingAutoCreatedEmpty), so a database the operator configures and then
+-- empties is never mistaken for one the daemon started empty (#751).
+CREATE TRIGGER IF NOT EXISTS clear_auto_created_empty_on_job AFTER INSERT ON jobs
+BEGIN DELETE FROM settings WHERE key = 'auto_created_empty'; END;
+CREATE TRIGGER IF NOT EXISTS clear_auto_created_empty_on_storage AFTER INSERT ON storage_destinations
+BEGIN DELETE FROM settings WHERE key = 'auto_created_empty'; END;
+
 -- Add verify_backup column if it does not exist.
 -- SQLite does not support IF NOT EXISTS for ALTER TABLE, so we
 -- attempt the ALTER in Go and silently ignore "duplicate column" errors.

@@ -256,3 +256,15 @@ func TestRestore_RemovedFolderNeedsADestination(t *testing.T) {
 	}
 	h.runner.WaitForBackgroundWork()
 }
+
+// TestRemovedItemWithoutLocation_FailsClosedOnDBError: if the job's items
+// cannot be read, the check must report an error rather than letting a
+// removed folder restore through without a destination (#669).
+func TestRemovedItemWithoutLocation_FailsClosedOnDBError(t *testing.T) {
+	d := newTestDB(t)
+	d.Close()
+	name, err := removedItemWithoutLocation(1, []restoreTarget{{Name: "gone", Type: "folder"}}, d)
+	if err == nil {
+		t.Fatalf("removedItemWithoutLocation on a closed DB = (%q, nil), want an error", name)
+	}
+}

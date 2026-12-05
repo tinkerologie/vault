@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"log"
 	"os"
 	"path/filepath"
@@ -107,7 +108,18 @@ func restoreWithFallback(sm *db.SnapshotManager, configuredPath, defaultCachePat
 		return candidates[i].tier < candidates[j].tier
 	})
 
-	for _, c := range candidates {
+	// A DB the daemon created empty, and that was never configured, is
+	// deferred behind every other candidate. With the USB shadow disabled, a
+	// USB-direct boot whose pool mounted late finds no live DB and no backup,
+	// so it starts a fresh one; being newest by mtime, that empty DB would
+	// otherwise overwrite the configured pool snapshot on the next hybrid boot.
+	// The check covers every tier, because an empty DB can also reach a
+	// snapshot (a first-run seed or an earlier last-resort restore). A DB the
+	// operator emptied on purpose carries no mark and still wins. Each
+	// deferred DB is tried once more, newest first, if nothing else restores.
+	deferred := map[int]bool{}
+	for i := 0; i < len(candidates); i++ {
+		c := candidates[i]
 		source, release, err := restoreSource(auth, c.path, c.tier)
 		if err != nil {
 			log.Printf("Warning: refusing %s snapshot %s: %v", c.label, c.path, err)
@@ -122,6 +134,14 @@ func restoreWithFallback(sm *db.SnapshotManager, configuredPath, defaultCachePat
 		if err := sm.IntegrityCheck(); err != nil {
 			log.Printf("Warning: %s snapshot %s failed integrity check: %v", c.label, c.path, err)
 			continue
+		}
+		if !deferred[i] && i < len(candidates)-1 {
+			if autoEmpty, err := sm.IsUnconfiguredAutoCreated(context.Background()); err == nil && autoEmpty {
+				log.Printf("Warning: %s database %s was started empty and never configured; trying older sources first", c.label, c.path)
+				deferred[len(candidates)] = true
+				candidates = append(candidates, c)
+				continue
+			}
 		}
 		return &db.RestorationInfo{
 			Source: c.label,

@@ -83,7 +83,7 @@ func (h *IconHandler) GetIcon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	// #nosec G705 -- binary raster image bytes read from confined Unraid icon dir with nosniff + sandbox CSP
 	_, _ = w.Write(data)

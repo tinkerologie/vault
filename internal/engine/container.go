@@ -1041,7 +1041,7 @@ func checkVolumeTargetCollisions(restoreDest string, mounts []mountInfo) error {
 		if !backupableMount(m.Type) || !restorableVolume(m.Type, m.Name) {
 			continue
 		}
-		if m.Source == "" || m.Destination == "" {
+		if m.Source == "" || m.Destination == "" || keepsHostBindSource(restoreDest, m.Type, m.Source) {
 			continue
 		}
 		target, err := volumeRestoreTarget(restoreDest, m.Type, m.Name, m.Source)
@@ -2144,7 +2144,9 @@ func containerRestoreBinds(binds []string, restoreDest string) ([]string, []volu
 		rewritten := make([]string, 0, len(binds))
 		for _, bind := range binds {
 			parts := strings.SplitN(bind, ":", 2)
-			if len(parts) == 2 {
+			if len(parts) == 2 && keepsHostBindSource(restoreDest, "bind", parts[0]) {
+				rewritten = append(rewritten, bind)
+			} else if len(parts) == 2 {
 				sourceName, err := normalizeRestoreComponent(filepath.Base(parts[0]))
 				if err != nil {
 					return nil, nil, err

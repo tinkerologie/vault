@@ -1886,6 +1886,13 @@ func (sm *SnapshotManager) IntegrityCheck() error {
 	return sm.db.IntegrityCheck()
 }
 
+// IsUnconfiguredAutoCreated reports whether the working database was created
+// empty by the daemon and never configured. Convenience for the restore
+// fallback chain.
+func (sm *SnapshotManager) IsUnconfiguredAutoCreated(ctx context.Context) (bool, error) {
+	return sm.db.IsUnconfiguredAutoCreated(ctx)
+}
+
 // copySnapshotPrivately validates a snapshot's location and copies it, with its
 // -wal sidecar, through a pinned handle into a daemon-owned private directory.
 // SQLite only takes a pathname, so restoring from this copy means a snapshot path

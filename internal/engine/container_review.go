@@ -247,9 +247,15 @@ func (h *ContainerHandler) reviewContainerRestore(ctx context.Context, item Back
 		if err != nil {
 			return ContainerRestoreReview{}, err
 		}
-		target, err := volumeRestoreTarget(destination, mount.Type, mount.Name, mount.Source)
-		if err != nil {
-			return ContainerRestoreReview{}, err
+		// A protected host bind with no saved data keeps its host source in
+		// the recreated container, as containerRestoreBinds writes it.
+		keepHost := mode == "configuration_only" && keepsHostBindSource(destination, mount.Type, mount.Source)
+		target := mount.Source
+		if !keepHost {
+			target, err = volumeRestoreTarget(destination, mount.Type, mount.Name, mount.Source)
+			if err != nil {
+				return ContainerRestoreReview{}, err
+			}
 		}
 		if destination == "" && mode != "configuration_only" {
 			if err := authorizeVolumeSources([]string{mount.Source}, nil); err != nil {
@@ -268,7 +274,7 @@ func (h *ContainerHandler) reviewContainerRestore(ctx context.Context, item Back
 					return ContainerRestoreReview{}, err
 				}
 			}
-		} else if mode != "configuration_only" || destination != "" {
+		} else if !keepHost && (mode != "configuration_only" || destination != "") {
 			target, err = normalizeRestorePath(target)
 			if err != nil {
 				return ContainerRestoreReview{}, err
@@ -576,7 +582,8 @@ func checkReviewedContainerPathPlan(ctx context.Context, inspect restoreInspect,
 	for _, mount := range inspect.Mounts {
 		for _, volume := range reviewed.review.Effects.Volumes {
 			if volume.Mount != mount.Destination ||
-				(restoreDest == "" && volume.WriteMode == "configuration_only") {
+				(restoreDest == "" && volume.WriteMode == "configuration_only") ||
+				(volume.WriteMode == "configuration_only" && keepsHostBindSource(restoreDest, mount.Type, mount.Source)) {
 				continue
 			}
 			target, err := volumeRestoreTarget(restoreDest, mount.Type, mount.Name, mount.Source)

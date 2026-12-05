@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -163,7 +164,7 @@ func TestVerifyOneFileMissingFile(t *testing.T) {
 	storageDir := t.TempDir()
 	adapter := storage.NewLocalAdapter(storageDir)
 
-	res := r.verifyOneFile(adapter, "no-such-file", recordedChecksum{SHA256: "abc"}, VerifyModeQuick)
+	res := r.verifyOneFile(context.Background(), adapter, "no-such-file", recordedChecksum{SHA256: "abc"}, VerifyModeQuick)
 	if res.Err == nil {
 		t.Error("expected error on missing file")
 	}
@@ -182,7 +183,7 @@ func TestVerifyOneFileSizeMismatch(t *testing.T) {
 	}
 	adapter := storage.NewLocalAdapter(storageDir)
 
-	res := r.verifyOneFile(adapter, "data.bin", recordedChecksum{SHA256: "ignored", Size: 99999}, VerifyModeQuick)
+	res := r.verifyOneFile(context.Background(), adapter, "data.bin", recordedChecksum{SHA256: "ignored", Size: 99999}, VerifyModeQuick)
 	if res.Err == nil {
 		t.Fatal("expected size-mismatch error")
 	}
@@ -204,7 +205,7 @@ func TestVerifyOneFileQuickHappy(t *testing.T) {
 	adapter := storage.NewLocalAdapter(storageDir)
 
 	// Size: 0 in the recorded checksum disables the size check.
-	res := r.verifyOneFile(adapter, "data.bin", recordedChecksum{SHA256: ""}, VerifyModeQuick)
+	res := r.verifyOneFile(context.Background(), adapter, "data.bin", recordedChecksum{SHA256: ""}, VerifyModeQuick)
 	if res.Err != nil {
 		t.Errorf("quick happy path returned err: %v", res.Err)
 	}
@@ -227,7 +228,7 @@ func TestVerifyOneFileDeepChecksumMatch(t *testing.T) {
 	want := hex.EncodeToString(h[:])
 
 	adapter := storage.NewLocalAdapter(storageDir)
-	res := r.verifyOneFile(adapter, "f.bin", recordedChecksum{SHA256: want}, VerifyModeDeep)
+	res := r.verifyOneFile(context.Background(), adapter, "f.bin", recordedChecksum{SHA256: want}, VerifyModeDeep)
 	if res.Err != nil {
 		t.Errorf("expected no err on matching checksum, got %v", res.Err)
 	}
@@ -253,7 +254,7 @@ func TestVerifyOneFileDeepChecksumMismatch(t *testing.T) {
 	bad := sha256.Sum256([]byte("bad"))
 	wrongHex := hex.EncodeToString(bad[:])
 
-	res := r.verifyOneFile(adapter, "f.bin", recordedChecksum{SHA256: wrongHex}, VerifyModeDeep)
+	res := r.verifyOneFile(context.Background(), adapter, "f.bin", recordedChecksum{SHA256: wrongHex}, VerifyModeDeep)
 	if res.Err == nil {
 		t.Fatal("expected checksum-mismatch error")
 	}
@@ -286,7 +287,7 @@ func TestVerifyOneFileDeepReadError(t *testing.T) {
 	t.Parallel()
 	r, _, _ := setupTestRunner(t)
 	a := &readErrorAdapter{statSize: 10}
-	res := r.verifyOneFile(a, "x", recordedChecksum{SHA256: "deadbeef"}, VerifyModeDeep)
+	res := r.verifyOneFile(context.Background(), a, "x", recordedChecksum{SHA256: "deadbeef"}, VerifyModeDeep)
 	if res.Err == nil {
 		t.Fatal("expected error from failing Read")
 	}

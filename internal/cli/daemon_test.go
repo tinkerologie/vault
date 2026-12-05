@@ -372,3 +372,21 @@ func daemonTestDir(t *testing.T) string {
 	})
 	return dir
 }
+
+func TestMarkAutoCreatedEmpty(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+
+	markAutoCreatedEmpty(d, false)
+	if got, err := d.IsUnconfiguredAutoCreated(ctx); err != nil || got {
+		t.Fatalf("after a normal start = (%v, %v), want unmarked", got, err)
+	}
+	markAutoCreatedEmpty(d, true)
+	if got, err := d.IsUnconfiguredAutoCreated(ctx); err != nil || !got {
+		t.Fatalf("after empty start = (%v, %v), want marked", got, err)
+	}
+
+	// Errors are logged, not fatal.
+	_ = d.Close()
+	markAutoCreatedEmpty(d, true)
+}
