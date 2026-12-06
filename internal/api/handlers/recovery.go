@@ -112,6 +112,10 @@ func (h *RecoveryHandler) GetPlan(w http.ResponseWriter, r *http.Request) {
 	classes := health.NewProtectionClassifier(now)
 
 	for _, job := range jobs {
+		// Legacy History Jobs are excluded from current protection status (ADR 0011).
+		if job.IsLegacyHistory() {
+			continue
+		}
 		// Include all jobs regardless of schedule-enabled state: a disabled
 		// schedule does not mean past restore points should disappear from
 		// the recovery plan. We surface protection based on actual restore

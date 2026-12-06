@@ -82,6 +82,12 @@ type Job struct {
 	UpdatedAt          time.Time `json:"updated_at"`
 }
 
+// IsLegacyHistory reports whether this job holds imported legacy migration
+// history rather than scheduled Vault backup work (ADR 0011).
+func (j Job) IsLegacyHistory() bool {
+	return j.JobKind == JobKindLegacyHistory
+}
+
 // EffectiveUploadConcurrency returns the upload concurrency to use, mapping the
 // 0 sentinel ("unset") to the default of 3 and clamping to [1,16].
 func (j Job) EffectiveUploadConcurrency() int {
@@ -189,6 +195,12 @@ type RestorePoint struct {
 	CreatedAt            time.Time `json:"created_at"`
 }
 
+// IsLegacy reports whether this restore point was imported as read-only legacy
+// migration history rather than created by a native Vault backup run (ADR 0011).
+func (rp RestorePoint) IsLegacy() bool {
+	return rp.LegacySource != "" || rp.LegacySetID != 0
+}
+
 type StorageDestination struct {
 	ID                    int64      `json:"id"`
 	Name                  string     `json:"name"`
@@ -227,6 +239,12 @@ type StorageDestination struct {
 	MigrationSource string    `json:"migration_source,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// IsReadOnlyLegacy reports whether this storage destination is a read-only
+// legacy migration source that Vault must never mutate or clean up (ADR 0011).
+func (d StorageDestination) IsReadOnlyLegacy() bool {
+	return d.ReadOnly || d.MigrationSource != ""
 }
 
 type ActivityLogEntry struct {

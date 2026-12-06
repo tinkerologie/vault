@@ -405,4 +405,9 @@ export const api = {
     request('POST', `/migrations/appdata/sessions/${id}/refresh`, null, { timeoutMs: TEST_TIMEOUT_MS }),
   cancelAppdataMigrationOperation: (id) =>
     request('POST', `/migrations/appdata/sessions/${id}/cancel`),
+  importMigrationSets: (id, data) =>
+    request('POST', `/migrations/appdata/sessions/${id}/import`, data, {
+      timeoutMs: TEST_TIMEOUT_MS,
+      acceptConflict: true,
+    }),
 }

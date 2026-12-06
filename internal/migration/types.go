@@ -165,6 +165,7 @@ type SessionSummary struct {
 	SetsIncomplete    int   `json:"sets_incomplete"`
 	SetsFlashOnly     int   `json:"sets_flash_only"`
 	SetsUnavailable   int   `json:"sets_unavailable"`
+	ImportedSetCount  int   `json:"imported_set_count"`
 	ArtifactCount     int   `json:"artifact_count"`
 	ContainerArchives int   `json:"container_archives"`
 	Templates         int   `json:"templates"`

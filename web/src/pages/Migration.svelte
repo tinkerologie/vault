@@ -5,6 +5,7 @@
   import Spinner from '../components/Spinner.svelte'
   import DiscoveryStep from '../components/migration/DiscoveryStep.svelte'
   import InventoryStep from '../components/migration/InventoryStep.svelte'
+  import ImportStep from '../components/migration/ImportStep.svelte'
 
   let loading = $state(true)
   let busy = $state(false)
@@ -12,6 +13,8 @@
   let detectResult = $state(null)
   let sessions = $state([])
   let activeSession = $state(null)
+  let activeStep = $state('inventory')
+  let lastImportResult = $state(null)
 
   async function loadInitial() {
     loading = true
@@ -103,6 +106,26 @@
     }
   }
 
+  async function handleImport(payload) {
+    if (!activeSession) return null
+    busy = true
+    errorMsg = ''
+    try {
+      const res = await api.importMigrationSets(activeSession.id, payload)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      lastImportResult = res
+      await reloadSessionList()
+      return res
+    } catch (err) {
+      errorMsg = err?.message || 'Failed to import legacy backup sets.'
+      return null
+    } finally {
+      busy = false
+    }
+  }
+
   onMount(loadInitial)
 </script>
 
@@ -129,13 +152,41 @@
   {#if loading}
     <Spinner text="Checking for AppData Backup installations..." />
   {:else if activeSession}
-    <InventoryStep
-      session={activeSession}
-      {busy}
-      onRefresh={handleRefresh}
-      onCancel={handleCancel}
-      onBack={() => { activeSession = null; errorMsg = '' }}
-    />
+    <nav aria-label="Migration steps" class="flex flex-wrap items-center gap-2 border-b border-border pb-3">
+      <button
+        type="button"
+        class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {activeStep === 'inventory' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:text-text border border-border'}"
+        onclick={() => { activeStep = 'inventory' }}
+      >
+        1. Inventory
+      </button>
+      <button
+        type="button"
+        class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {activeStep === 'import' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:text-text border border-border'}"
+        onclick={() => { activeStep = 'import' }}
+      >
+        2. Import Legacy History
+      </button>
+    </nav>
+
+    {#if activeStep === 'import'}
+      <ImportStep
+        session={activeSession}
+        {busy}
+        importResult={lastImportResult}
+        onImport={handleImport}
+        onRefresh={handleRefresh}
+        onBack={() => { activeStep = 'inventory' }}
+      />
+    {:else}
+      <InventoryStep
+        session={activeSession}
+        {busy}
+        onRefresh={handleRefresh}
+        onCancel={handleCancel}
+        onBack={() => { activeSession = null; activeStep = 'inventory'; lastImportResult = null; errorMsg = '' }}
+      />
+    {/if}
   {:else}
     <DiscoveryStep
       {detectResult}

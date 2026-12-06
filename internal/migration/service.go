@@ -447,6 +447,13 @@ func (s *Service) syncSessionInventory(
 		}
 	}
 
+	// Keep imported legacy Restore Points in sync with set availability so source
+	// loss marks legacy_available = 0 without deleting records or integrity evidence,
+	// and reconnection restores legacy_available = 1.
+	if err := s.db.SyncLegacyRestorePointsAvailability(ctx, sess.ID); err != nil {
+		return SessionView{}, err
+	}
+
 	// Recompute summary & status from persisted state.
 	view, err := s.hydrateSession(ctx, sess)
 	if err != nil {
@@ -621,6 +628,9 @@ func computeSessionSummary(schedules []ScheduleView, sets []SetView, sessionWarn
 		s.TotalSizeBytes += set.SizeBytes
 		if !set.Available {
 			s.SetsUnavailable++
+		}
+		if set.ImportedRestorePointID != 0 {
+			s.ImportedSetCount++
 		}
 		switch set.SetState {
 		case SetStateOK:
