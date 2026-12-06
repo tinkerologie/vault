@@ -41,6 +41,9 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/cancel"},
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/verify"},
 		{http.MethodGet, "/api/v1/migrations/appdata/sessions/1/artifacts/1/contents"},
+		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-plan"},
+		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-approve"},
+		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-restore"},
 	} {
 		req := asLocal(httptest.NewRequest(tc.method, tc.path, nil))
 		w := serve(replicaSrv, req)
@@ -76,6 +79,9 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/discover"},
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/verify"},
 		{http.MethodGet, "/api/v1/migrations/appdata/sessions/1/artifacts/1/contents"},
+		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-plan"},
+		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-approve"},
+		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-restore"},
 	} {
 		req := boundaryRequest(tc.method, tc.path, remotePeer, lanHost, map[string]string{
 			"X-API-Key": rawAssistantKey,

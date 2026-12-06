@@ -784,11 +784,21 @@ func (d *DB) ListMigrationInPlaceApprovals(ctx context.Context, sessionID int64)
 }
 
 func (d *DB) ConsumeMigrationInPlaceApproval(ctx context.Context, id int64, consumedAt time.Time) error {
-	_, err := d.ExecContext(ctx,
+	res, err := d.ExecContext(ctx,
 		`UPDATE migration_inplace_approvals SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`,
 		consumedAt, id,
 	)
-	return err
+	if err != nil {
+		return fmt.Errorf("consume migration inplace approval: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("consume migration inplace approval rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // UpdateMigrationScheduleLegacyJob links a migration schedule to its durable
