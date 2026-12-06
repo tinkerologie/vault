@@ -16,6 +16,7 @@ import (
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	mcpserver "github.com/tinkerologie/vault/internal/mcp"
 	"github.com/tinkerologie/vault/internal/migration"
@@ -118,7 +119,10 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
-	s.migrationService = migration.NewService(database, cfg.MigrationOptions...)
+	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+1)
+	migOpts = append(migOpts, migration.WithContainerLister(dockerContainerLister{}))
+	migOpts = append(migOpts, cfg.MigrationOptions...)
+	s.migrationService = migration.NewService(database, migOpts...)
 	if !cfg.ReadOnly {
 		dir := cfg.CredentialDir
 		if dir == "" && database.Path() != ":memory:" {
@@ -288,4 +292,31 @@ func respondJSON(w http.ResponseWriter, status int, data any) {
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		log.Printf("Warning: failed to write JSON response: %v", err)
 	}
+}
+
+// dockerContainerLister adapts engine.ContainerHandler to migration.ContainerLister.
+type dockerContainerLister struct{}
+
+func (dockerContainerLister) ListContainers(_ context.Context) ([]migration.ContainerInfo, error) {
+	h, err := engine.NewContainerHandler()
+	if err != nil {
+		return nil, err
+	}
+	items, err := h.ListItems()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]migration.ContainerInfo, 0, len(items))
+	for _, it := range items {
+		id, _ := it.Settings["id"].(string)
+		img, _ := it.Settings["image"].(string)
+		state, _ := it.Settings["state"].(string)
+		out = append(out, migration.ContainerInfo{
+			Name:  it.Name,
+			ID:    id,
+			Image: img,
+			State: state,
+		})
+	}
+	return out, nil
 }

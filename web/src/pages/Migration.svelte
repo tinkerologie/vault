@@ -5,6 +5,7 @@
   import Spinner from '../components/Spinner.svelte'
   import DiscoveryStep from '../components/migration/DiscoveryStep.svelte'
   import InventoryStep from '../components/migration/InventoryStep.svelte'
+  import SettingsReviewStep from '../components/migration/SettingsReviewStep.svelte'
 
   let loading = $state(true)
   let busy = $state(false)
@@ -12,6 +13,8 @@
   let detectResult = $state(null)
   let sessions = $state([])
   let activeSession = $state(null)
+  let activeTab = $state('inventory')
+  let reconstructConflicts = $state([])
 
   async function loadInitial() {
     loading = true
@@ -103,6 +106,40 @@
     }
   }
 
+  async function handleReconstruct(id, payload) {
+    busy = true
+    errorMsg = ''
+    reconstructConflicts = []
+    try {
+      const res = await api.reconstructMigrationJobs(id, payload)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      await reloadSessionList()
+    } catch (err) {
+      if (err?.conflicts?.length) {
+        reconstructConflicts = err.conflicts
+      } else {
+        errorMsg = err?.message || 'Failed to reconstruct Production Jobs.'
+      }
+    } finally {
+      busy = false
+    }
+  }
+
+  async function handleResolveReview(sessionId, reviewId, resolution) {
+    busy = true
+    errorMsg = ''
+    try {
+      activeSession = await api.resolveMigrationReview(sessionId, reviewId, resolution)
+      await reloadSessionList()
+    } catch (err) {
+      errorMsg = err?.message || 'Failed to record review decision.'
+    } finally {
+      busy = false
+    }
+  }
+
   onMount(loadInitial)
 </script>
 
@@ -129,13 +166,45 @@
   {#if loading}
     <Spinner text="Checking for AppData Backup installations..." />
   {:else if activeSession}
-    <InventoryStep
-      session={activeSession}
-      {busy}
-      onRefresh={handleRefresh}
-      onCancel={handleCancel}
-      onBack={() => { activeSession = null; errorMsg = '' }}
-    />
+    <div class="flex flex-wrap items-center gap-2 border-b border-border pb-3" role="tablist" aria-label="Migration workflow steps">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'inventory'}
+        class="btn {activeTab === 'inventory' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => { activeTab = 'inventory' }}
+      >
+        1. Legacy Inventory
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'settings'}
+        class="btn {activeTab === 'settings' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => { activeTab = 'settings' }}
+      >
+        2. Production Jobs & Review
+      </button>
+    </div>
+
+    {#if activeTab === 'settings'}
+      <SettingsReviewStep
+        session={activeSession}
+        {busy}
+        conflicts={reconstructConflicts}
+        onReconstruct={handleReconstruct}
+        onResolveReview={handleResolveReview}
+        onBack={() => { activeTab = 'inventory' }}
+      />
+    {:else}
+      <InventoryStep
+        session={activeSession}
+        {busy}
+        onRefresh={handleRefresh}
+        onCancel={handleCancel}
+        onBack={() => { activeSession = null; activeTab = 'inventory'; reconstructConflicts = []; errorMsg = '' }}
+      />
+    {/if}
   {:else}
     <DiscoveryStep
       {detectResult}
