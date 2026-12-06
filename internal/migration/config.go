@@ -279,7 +279,13 @@ func convertContainerSettings(in map[string]rawContainerSetting) map[string]Cont
 // ParseConfigFile safely reads and parses an AppData Backup config.json file.
 // It rejects symlinks, enforces a size cap, and uses a strict allowlisted schema.
 func ParseConfigFile(path string) (ParsedConfig, error) {
-	info, err := os.Lstat(path)
+	parentRoot, base, err := openPinnedParent(path)
+	if err != nil {
+		return ParsedConfig{}, fmt.Errorf("stat config file: %w", err)
+	}
+	defer parentRoot.Close()
+
+	info, err := parentRoot.Lstat(base)
 	if err != nil {
 		return ParsedConfig{}, fmt.Errorf("stat config file: %w", err)
 	}
@@ -293,7 +299,7 @@ func ParseConfigFile(path string) (ParsedConfig, error) {
 		return ParsedConfig{}, fmt.Errorf("%w: config file exceeds maximum allowed size", ErrInvalidInput)
 	}
 
-	f, err := os.Open(path)
+	f, err := parentRoot.Open(base)
 	if err != nil {
 		return ParsedConfig{}, fmt.Errorf("open config file: %w", err)
 	}

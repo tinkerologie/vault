@@ -397,22 +397,56 @@ func validateAlternateRestoreDestination(raw, setPath, sourceRoot string) (strin
 }
 
 func openPinnedAlternateDestination(cleanDest, setPath, sourceRoot string) (*os.Root, string, error) {
-	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
-		return nil, "", fmt.Errorf("create restore destination: %w", err)
+	// Walk up to the longest existing ancestor, pin it with safepath.OpenPinnedDir,
+	// and create any missing destination segments strictly through os.Root so no
+	// raw user-controlled path is passed to os.MkdirAll.
+	cur := filepath.Clean(cleanDest)
+	var missing []string
+	var existingResolved string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			existingResolved = resolved
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil, "", fmt.Errorf("%w: restore destination ancestor does not exist", ErrInvalidInput)
+		}
+		seg, err := safepath.NormalizeComponent(filepath.Base(cur))
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		}
+		missing = append(missing, seg)
+		cur = parent
 	}
-	resolved, err := filepath.EvalSymlinks(cleanDest)
+
+	root, err := safepath.OpenPinnedDir(existingResolved)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: resolve restore destination: %w", ErrInvalidInput, err)
+		return nil, "", fmt.Errorf("%w: pin restore destination: %w", ErrInvalidInput, err)
 	}
+	resolved := existingResolved
+	for i := len(missing) - 1; i >= 0; i-- {
+		seg := missing[i]
+		if err := root.Mkdir(seg, 0o755); err != nil && !os.IsExist(err) {
+			_ = root.Close()
+			return nil, "", fmt.Errorf("create restore destination: %w", err)
+		}
+		next, err := root.OpenRoot(seg)
+		_ = root.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: open restore destination: %w", ErrInvalidInput, err)
+		}
+		root = next
+		resolved = filepath.Join(resolved, seg)
+	}
+
 	if _, err := safepath.CheckCustomRestoreDestination(resolved); err != nil {
+		_ = root.Close()
 		return nil, "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 	if pathsOverlap(resolved, setPath) || (sourceRoot != "" && pathsOverlap(resolved, sourceRoot)) {
+		_ = root.Close()
 		return nil, "", fmt.Errorf("%w: resolved destination overlaps read-only legacy backup source", ErrInvalidInput)
-	}
-	root, err := safepath.OpenPinnedDir(resolved)
-	if err != nil {
-		return nil, "", fmt.Errorf("%w: pin restore destination: %w", ErrInvalidInput, err)
 	}
 	return root, resolved, nil
 }

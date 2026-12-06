@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -68,6 +69,30 @@ func ValidateLocalPath(raw string) (string, error) {
 	return filepath.Clean(trimmed), nil
 }
 
+// openPinnedParent validates an absolute path, pins its parent directory via
+// safepath.OpenPinnedDir, and returns the pinned parent handle along with the
+// validated single-component leaf name.
+func openPinnedParent(raw string) (*os.Root, string, error) {
+	cleaned, err := ValidateLocalPath(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	dir := filepath.Dir(cleaned)
+	base, err := safepath.NormalizeComponent(filepath.Base(cleaned))
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := safepath.OpenPinnedDir(resolvedDir)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, base, nil
+}
+
 // ValidateConfigPath validates that a manually supplied config.json path exists,
 // is a regular file (not a symlink or directory), and is readable.
 func ValidateConfigPath(raw string) (string, error) {
@@ -75,7 +100,13 @@ func ValidateConfigPath(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Lstat(cleaned)
+	parentRoot, base, err := openPinnedParent(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("%w: config file not accessible: %w", ErrInvalidInput, err)
+	}
+	defer parentRoot.Close()
+
+	info, err := parentRoot.Lstat(base)
 	if err != nil {
 		return "", fmt.Errorf("%w: config file not accessible: %w", ErrInvalidInput, err)
 	}
@@ -95,7 +126,13 @@ func ValidateSourceDir(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Lstat(cleaned)
+	parentRoot, base, err := openPinnedParent(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("%w: source directory not accessible: %w", ErrInvalidInput, err)
+	}
+	defer parentRoot.Close()
+
+	info, err := parentRoot.Lstat(base)
 	if err != nil {
 		return "", fmt.Errorf("%w: source directory not accessible: %w", ErrInvalidInput, err)
 	}
@@ -105,7 +142,12 @@ func ValidateSourceDir(raw string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("%w: source path must be a directory", ErrInvalidInput)
 	}
-	if _, err := os.ReadDir(cleaned); err != nil {
+	dirRoot, err := parentRoot.OpenRoot(base)
+	if err != nil {
+		return "", fmt.Errorf("%w: source directory is not readable: %w", ErrInvalidInput, err)
+	}
+	defer dirRoot.Close()
+	if _, err := fs.ReadDir(dirRoot.FS(), "."); err != nil {
 		return "", fmt.Errorf("%w: source directory is not readable: %w", ErrInvalidInput, err)
 	}
 	return cleaned, nil
@@ -174,7 +216,18 @@ func scanScheduleSource(ctx context.Context, scheduleKey, sourceRoot string) ([]
 		}}, false, nil
 	}
 
-	info, err := os.Lstat(cleaned)
+	parentRoot, base, err := openPinnedParent(cleaned)
+	if err != nil {
+		return nil, []Warning{{
+			Code:     "source_unavailable",
+			Severity: WarningSeverityError,
+			Message:  fmt.Sprintf("Backup source directory %q is currently unavailable.", cleaned),
+			Subject:  scheduleKey,
+		}}, false, nil
+	}
+	defer parentRoot.Close()
+
+	info, err := parentRoot.Lstat(base)
 	if err != nil {
 		return nil, []Warning{{
 			Code:     "source_unavailable",
@@ -192,7 +245,18 @@ func scanScheduleSource(ctx context.Context, scheduleKey, sourceRoot string) ([]
 		}}, false, nil
 	}
 
-	entries, err := os.ReadDir(cleaned)
+	sourceDirRoot, err := parentRoot.OpenRoot(base)
+	if err != nil {
+		return nil, []Warning{{
+			Code:     "source_unreadable",
+			Severity: WarningSeverityError,
+			Message:  fmt.Sprintf("Backup source directory %q could not be read.", cleaned),
+			Subject:  scheduleKey,
+		}}, false, nil
+	}
+	defer sourceDirRoot.Close()
+
+	entries, err := fs.ReadDir(sourceDirRoot.FS(), ".")
 	if err != nil {
 		return nil, []Warning{{
 			Code:     "source_unreadable",
@@ -215,7 +279,7 @@ func scanScheduleSource(ctx context.Context, scheduleKey, sourceRoot string) ([]
 			continue
 		}
 		setPath := filepath.Join(cleaned, name)
-		fi, err := os.Lstat(setPath)
+		fi, err := sourceDirRoot.Lstat(name)
 		if err != nil {
 			warnings = append(warnings, Warning{
 				Code:     "set_unreadable",
@@ -242,7 +306,7 @@ func scanScheduleSource(ctx context.Context, scheduleKey, sourceRoot string) ([]
 			origTS = &utc
 		}
 
-		s, err := scanBackupSetDir(ctx, scheduleKey, name, setPath, origTS, isFailed)
+		s, err := scanBackupSetDir(ctx, sourceDirRoot, scheduleKey, name, setPath, origTS, isFailed)
 		if err != nil {
 			return nil, nil, true, err
 		}
@@ -268,7 +332,7 @@ func scanScheduleSource(ctx context.Context, scheduleKey, sourceRoot string) ([]
 	return sets, warnings, true, nil
 }
 
-func scanBackupSetDir(ctx context.Context, scheduleKey, setName, setPath string, origTS *time.Time, isFailed bool) (scannedSet, error) {
+func scanBackupSetDir(ctx context.Context, sourceDirRoot *os.Root, scheduleKey, setName, setPath string, origTS *time.Time, isFailed bool) (scannedSet, error) {
 	if err := ctx.Err(); err != nil {
 		return scannedSet{}, ErrOperationCancelled
 	}
@@ -280,7 +344,20 @@ func scanBackupSetDir(ctx context.Context, scheduleKey, setName, setPath string,
 		OriginalTimestamp: origTS,
 	}
 
-	entries, err := os.ReadDir(setPath)
+	setRoot, err := sourceDirRoot.OpenRoot(setName)
+	if err != nil {
+		result.SetState = SetStateIncomplete
+		result.Warnings = append(result.Warnings, Warning{
+			Code:     "set_dir_unreadable",
+			Severity: WarningSeverityError,
+			Message:  fmt.Sprintf("Backup set directory %q could not be read.", setName),
+			Subject:  setName,
+		})
+		return result, nil
+	}
+	defer setRoot.Close()
+
+	entries, err := fs.ReadDir(setRoot.FS(), ".")
 	if err != nil {
 		result.SetState = SetStateIncomplete
 		result.Warnings = append(result.Warnings, Warning{
@@ -299,7 +376,7 @@ func scanBackupSetDir(ctx context.Context, scheduleKey, setName, setPath string,
 	for _, entry := range entries {
 		if entry.Name() == "checksums.sha256" {
 			hasChecksums = true
-			checksums, checksumWarnings = parseChecksumsFile(filepath.Join(setPath, "checksums.sha256"))
+			checksums, checksumWarnings = parseChecksumsFromRoot(setRoot, "checksums.sha256")
 			break
 		}
 	}
@@ -316,9 +393,8 @@ func scanBackupSetDir(ctx context.Context, scheduleKey, setName, setPath string,
 		}
 		name := entry.Name()
 		seenNames[name] = true
-		fullPath := filepath.Join(setPath, name)
 
-		fi, err := os.Lstat(fullPath)
+		fi, err := setRoot.Lstat(name)
 		if err != nil {
 			result.Artifacts = append(result.Artifacts, scannedArtifact{
 				ArtifactName: name,
@@ -533,10 +609,24 @@ func parseContainerArchiveName(name string) (containerName, compression string, 
 // rejects symlinks, caps file size at 1 MiB, requires plain basenames without slashes,
 // and reports malformed entries as warnings without aborting valid lines.
 func parseChecksumsFile(path string) (map[string]string, []Warning) {
+	parentRoot, base, err := openPinnedParent(path)
+	if err != nil {
+		return make(map[string]string), []Warning{{
+			Code:     "checksums_unreadable",
+			Severity: WarningSeverityWarning,
+			Message:  "checksums.sha256 could not be inspected.",
+			Subject:  "checksums.sha256",
+		}}
+	}
+	defer parentRoot.Close()
+	return parseChecksumsFromRoot(parentRoot, base)
+}
+
+func parseChecksumsFromRoot(dirRoot *os.Root, filename string) (map[string]string, []Warning) {
 	out := make(map[string]string)
 	var warnings []Warning
 
-	fi, err := os.Lstat(path)
+	fi, err := dirRoot.Lstat(filename)
 	if err != nil {
 		return out, []Warning{{
 			Code:     "checksums_unreadable",
@@ -562,7 +652,7 @@ func parseChecksumsFile(path string) (map[string]string, []Warning) {
 		}}
 	}
 
-	f, err := os.Open(path)
+	f, err := dirRoot.Open(filename)
 	if err != nil {
 		return out, []Warning{{
 			Code:     "checksums_unreadable",
