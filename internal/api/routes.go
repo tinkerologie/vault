@@ -295,6 +295,8 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/sessions/{id}/cancel", migrationH.CancelOperation)
 			r.Post("/sessions/{id}/reconstruct", migrationH.Reconstruct)
 			r.Post("/sessions/{id}/reviews/{reviewId}", migrationH.ResolveReview)
+			r.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migrationH.ValidateSchedule)
+			r.Post("/sessions/{id}/schedules/{scheduleKey}/unlock", migrationH.UnlockSchedule)
 		})
 
 		r.Get("/runner/status", jobH.RunnerStatus)

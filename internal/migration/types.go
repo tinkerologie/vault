@@ -11,12 +11,30 @@ const (
 	SourceKindAppdataBackupBeta = "appdata.backup.beta"
 	SourceKindManual            = "manual"
 
-	SessionStatusDiscovered        = "discovered"
-	SessionStatusNeedsAttention    = "needs_attention"
-	SessionStatusNeedsReview       = "needs_review"
-	SessionStatusReadyForBackup    = "ready_for_backup"
-	SessionStatusSourceUnavailable = "source_unavailable"
-	SessionStatusCancelled         = "cancelled"
+	SessionStatusDiscovered         = "discovered"
+	SessionStatusNeedsAttention     = "needs_attention"
+	SessionStatusNeedsReview        = "needs_review"
+	SessionStatusReadyForBackup     = "ready_for_backup"
+	SessionStatusValidationRequired = "validation_required"
+	SessionStatusReadyForCutover    = "ready_for_cutover"
+	SessionStatusSourceUnavailable  = "source_unavailable"
+	SessionStatusCancelled          = "cancelled"
+
+	ReadinessNeedsReview        = "needs_review"
+	ReadinessReadyForBackup     = "ready_for_backup"
+	ReadinessValidationRequired = "validation_required"
+	ReadinessReadyForCutover    = "ready_for_cutover"
+
+	ArchiveVerificationPending    = "pending"
+	ArchiveVerificationVerified   = "verified"
+	ArchiveVerificationFailed     = "failed"
+	ArchiveVerificationStale      = "stale"
+	ArchiveVerificationIncomplete = "incomplete"
+
+	RestoreDrillPending             = "pending"
+	RestoreDrillChecksFailed        = "checks_failed"
+	RestoreDrillAwaitingHealthCheck = "awaiting_health_check"
+	RestoreDrillPassed              = "passed"
 
 	ReviewStatusPending   = "pending"
 	ReviewStatusCompleted = "completed"
@@ -53,11 +71,12 @@ const (
 
 // Sentinel errors returned by Service methods for HTTP status mapping.
 var (
-	ErrInvalidInput       = errors.New("invalid migration input")
-	ErrNotFound           = errors.New("migration session not found")
-	ErrSourceNotFound     = errors.New("AppData Backup source not found")
-	ErrOperationCancelled = errors.New("migration operation cancelled")
-	ErrConflict           = errors.New("migration naming or destination conflict")
+	ErrInvalidInput         = errors.New("invalid migration input")
+	ErrNotFound             = errors.New("migration session not found")
+	ErrSourceNotFound       = errors.New("AppData Backup source not found")
+	ErrOperationCancelled   = errors.New("migration operation cancelled")
+	ErrConflict             = errors.New("migration naming or destination conflict")
+	ErrValidationIncomplete = errors.New("production schedule cannot be unlocked until all review and validation gates pass")
 )
 
 // Warning describes a non-fatal issue, unsupported input, or source-loss notice.
@@ -234,6 +253,11 @@ type ScheduleView struct {
 	ReviewStatus              string                   `json:"review_status"`
 	ValidationStatus          string                   `json:"validation_status"`
 	ReadinessStatus           string                   `json:"readiness_status"`
+	ArchiveVerificationStatus string                   `json:"archive_verification_status"`
+	RestoreDrillStatus        string                   `json:"restore_drill_status"`
+	ScheduleLocked            bool                     `json:"schedule_locked"`
+	ScheduleEnabled           bool                     `json:"schedule_enabled"`
+	Validation                *ScheduleValidationView  `json:"validation,omitempty"`
 }
 
 // SetView is a hydrated backup set inside SessionView.

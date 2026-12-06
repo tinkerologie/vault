@@ -135,6 +135,27 @@ func (d *DB) UpdateJob(job Job) error {
 	return err
 }
 
+// UnlockJobSchedule clears schedule_locked on a migrated Production Job and
+// optionally enables its schedule without bumping updated_at (so validated
+// fresh Backup Runs remain fresh after unlock).
+func (d *DB) UnlockJobSchedule(ctx context.Context, id int64, enable bool) error {
+	res, err := d.ExecContext(ctx,
+		`UPDATE jobs SET schedule_locked = 0, enabled = CASE WHEN ? THEN 1 ELSE enabled END WHERE id = ?`,
+		enable, id,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 	return q.ExecContext(ctx,
 		`UPDATE jobs SET name=?, description=?, enabled=?, schedule=?, backup_type_chain=?,
