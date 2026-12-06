@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -176,6 +177,7 @@ func TestMigrationValidationHandler_ValidateUnlockAndJobEditFlow(t *testing.T) {
 
 	restoreStart := now.Add(5 * time.Second)
 	restoreEnd := restoreStart.Add(2 * time.Second)
+	restoreLog, _ := json.Marshal([]map[string]any{{"name": "mosquitto", "type": "container", "status": "ok"}})
 	restoreRunID, err := database.CreateJobRun(db.JobRun{
 		JobID:       prodJobID,
 		Status:      "success",
@@ -185,11 +187,24 @@ func TestMigrationValidationHandler_ValidateUnlockAndJobEditFlow(t *testing.T) {
 		CompletedAt: &restoreEnd,
 		ItemsTotal:  1,
 		ItemsDone:   1,
+		Log:         string(restoreLog),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = database.Exec(`UPDATE job_runs SET started_at = ?, completed_at = ? WHERE id = ?`, restoreStart, restoreEnd, restoreRunID)
+	_, _ = database.Exec(`UPDATE job_runs SET started_at = ?, completed_at = ?, log = ? WHERE id = ?`, restoreStart, restoreEnd, string(restoreLog), restoreRunID)
+	drillDetails, _ := json.Marshal(map[string]any{
+		"restore_point_id":    rpID,
+		"restore_destination": filepath.Join(root, "restore-drill"),
+		"isolated_drill":      true,
+		"items_list":          []string{"mosquitto"},
+	})
+	_, _ = database.AppendRunLog(context.Background(), db.RunLogEntry{
+		RunID:   restoreRunID,
+		Level:   "info",
+		Message: "Run details",
+		Data:    string(drillDetails),
+	})
 
 	checklist := migration.DefaultAppHealthChecklist()
 	for i := range checklist {

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -198,6 +199,7 @@ func TestMigrationCutoverHandler_GetAndCompleteFlow(t *testing.T) {
 	}
 	restoreStart := completed.Add(5 * time.Second)
 	restoreEnd := restoreStart.Add(3 * time.Second)
+	restoreLog, _ := json.Marshal([]map[string]any{{"name": "mosquitto", "type": "container", "status": "ok"}})
 	restoreRunID, err := database.CreateJobRun(db.JobRun{
 		JobID:       prodJobID,
 		Status:      "success",
@@ -207,10 +209,24 @@ func TestMigrationCutoverHandler_GetAndCompleteFlow(t *testing.T) {
 		ItemsDone:   1,
 		StartedAt:   restoreStart,
 		CompletedAt: &restoreEnd,
+		Log:         string(restoreLog),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = database.Exec(`UPDATE job_runs SET log = ? WHERE id = ?`, string(restoreLog), restoreRunID)
+	drillDetails, _ := json.Marshal(map[string]any{
+		"restore_point_id":    rpID,
+		"restore_destination": filepath.Join(root, "restore-drill"),
+		"isolated_drill":      true,
+		"items_list":          []string{"mosquitto"},
+	})
+	_, _ = database.AppendRunLog(context.Background(), db.RunLogEntry{
+		RunID:   restoreRunID,
+		Level:   "info",
+		Message: "Run details",
+		Data:    string(drillDetails),
+	})
 
 	checklist := migration.DefaultAppHealthChecklist()
 	for i := range checklist {
