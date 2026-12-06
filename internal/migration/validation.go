@@ -24,13 +24,15 @@ type ValidationRunner interface {
 // AutomatedDrillChecks records factual automated checks from an isolated restore drill.
 // Vault never claims generic automatic proof of application correctness.
 type AutomatedDrillChecks struct {
-	IsolatedDestination   string `json:"isolated_destination,omitempty"`
-	ArchiveReadable       bool   `json:"archive_readable"`
-	PathsVerified         bool   `json:"paths_verified"`
-	FilesExtracted        bool   `json:"files_extracted"`
-	ContainerStarted      bool   `json:"container_started"`
-	ContainerStartSkipped bool   `json:"container_start_skipped,omitempty"`
-	ContainerStartReason  string `json:"container_start_reason,omitempty"`
+	IsolatedDestination   string   `json:"isolated_destination,omitempty"`
+	RestorePointID        int64    `json:"restore_point_id,omitempty"`
+	CoveredItems          []string `json:"covered_items,omitempty"`
+	ArchiveReadable       bool     `json:"archive_readable"`
+	PathsVerified         bool     `json:"paths_verified"`
+	FilesExtracted        bool     `json:"files_extracted"`
+	ContainerStarted      bool     `json:"container_started"`
+	ContainerStartSkipped bool     `json:"container_start_skipped,omitempty"`
+	ContainerStartReason  string   `json:"container_start_reason,omitempty"`
 }
 
 // AppHealthCheckItem represents one explicit user-confirmed application-health check.
@@ -256,7 +258,7 @@ func (s *Service) ValidateSchedule(
 		isoDest = strings.TrimSpace(req.AutomatedChecks.IsolatedDestination)
 	}
 	if isoDest != "" {
-		cleanDest, destErr := validateIsolatedDestination(isoDest)
+		cleanDest, destErr := s.validateIsolatedDestination(opCtx, isoDest, sched.ProductionJobID)
 		if destErr != nil {
 			return ValidateScheduleResult{}, destErr
 		}
@@ -271,6 +273,12 @@ func (s *Service) ValidateSchedule(
 		if checks.IsolatedDestination == "" {
 			return ValidateScheduleResult{}, fmt.Errorf("%w: isolated_destination is required to trigger an isolated restore drill", ErrInvalidInput)
 		}
+		// Re-verify destination isolation immediately before launching the drill.
+		cleanDest, destErr := s.validateIsolatedDestination(opCtx, checks.IsolatedDestination, sched.ProductionJobID)
+		if destErr != nil {
+			return ValidateScheduleResult{}, destErr
+		}
+		checks.IsolatedDestination = cleanDest
 		rpID, rpErr := s.resolveBackupRestorePointID(opCtx, sched.ProductionJobID, rec.BackupRunID)
 		if rpErr != nil {
 			return ValidateScheduleResult{}, rpErr
@@ -286,6 +294,17 @@ func (s *Service) ValidateSchedule(
 			rec.AppHealthConfirmedAt = nil
 		}
 		rec.RestoreRunID = restoreID
+		checks.RestorePointID = rpID
+		if jobItems, itemsErr := s.db.GetJobItemsContext(opCtx, sched.ProductionJobID); itemsErr == nil {
+			covered := make([]string, 0, len(jobItems))
+			for _, it := range jobItems {
+				if it.MissingSince == nil {
+					covered = append(covered, it.ItemName)
+				}
+			}
+			sort.Strings(covered)
+			checks.CoveredItems = covered
+		}
 	}
 
 	// Explicit restore run linking.
@@ -316,9 +335,17 @@ func (s *Service) ValidateSchedule(
 	// Update automated checks.
 	if req.AutomatedChecks != nil {
 		dest := checks.IsolatedDestination
+		prevRPID := checks.RestorePointID
+		prevCovered := checks.CoveredItems
 		checks = *req.AutomatedChecks
 		if dest != "" {
 			checks.IsolatedDestination = dest
+		}
+		if checks.RestorePointID == 0 && prevRPID > 0 {
+			checks.RestorePointID = prevRPID
+		}
+		if len(checks.CoveredItems) == 0 && len(prevCovered) > 0 {
+			checks.CoveredItems = prevCovered
 		}
 		checks.ContainerStartReason = strings.TrimSpace(checks.ContainerStartReason)
 	}
@@ -608,7 +635,7 @@ func (s *Service) evaluateScheduleValidation(
 	backupGate, backupRun := s.evaluateBackupEvidence(ctx, job.ID, freshAfter, expectedContainers, &view)
 
 	// Gate 3 & Gate 4: Isolated restore drill + explicit application-health confirmation.
-	drillGate, healthGate := s.evaluateRestoreDrillEvidence(job.ID, freshAfter, backupRun, &view)
+	drillGate, healthGate := s.evaluateRestoreDrillEvidence(ctx, job.ID, freshAfter, backupRun, expectedContainers, &view)
 
 	view.Gates = []ValidationGate{reviewsGate, backupGate, drillGate, healthGate}
 	view.UnmetGates = make([]ValidationGate, 0)
@@ -777,10 +804,76 @@ func (s *Service) checkRestorePointVerification(ctx context.Context, rp db.Resto
 	return ArchiveVerificationPending, fmt.Sprintf("restore point #%d has no passed archive verification yet", rp.ID)
 }
 
+type restoreRunEvidence struct {
+	restorePointID  int64
+	hasDest         bool
+	destination     string
+	coveredItems    map[string]bool
+	hasItemEvidence bool
+}
+
+func (s *Service) extractRestoreRunEvidence(ctx context.Context, run db.JobRun) restoreRunEvidence {
+	ev := restoreRunEvidence{
+		coveredItems: make(map[string]bool),
+	}
+	if logs, err := s.db.ListRunLogEntries(ctx, run.ID, 0, 100); err == nil {
+		for _, entry := range logs {
+			if strings.TrimSpace(entry.Data) == "" {
+				continue
+			}
+			var details map[string]any
+			if err := json.Unmarshal([]byte(entry.Data), &details); err != nil {
+				continue
+			}
+			if rawRP, ok := details["restore_point_id"]; ok {
+				if f, ok := rawRP.(float64); ok && int64(f) > 0 {
+					ev.restorePointID = int64(f)
+				}
+			}
+			if rawDest, ok := details["restore_destination"]; ok {
+				if d, ok := rawDest.(string); ok {
+					ev.hasDest = true
+					ev.destination = strings.TrimSpace(d)
+				}
+			}
+			if rawItems, ok := details["items_list"]; ok {
+				if arr, ok := rawItems.([]any); ok && len(arr) > 0 {
+					for _, item := range arr {
+						if name, ok := item.(string); ok && strings.TrimSpace(name) != "" {
+							ev.coveredItems[strings.TrimSpace(name)] = true
+							ev.hasItemEvidence = true
+						}
+					}
+				}
+			}
+		}
+	}
+	// run.Log is a JSON array of item results written by Runner on completion;
+	// if present, only items with status=="ok" count as restored.
+	if trimmed := strings.TrimSpace(run.Log); strings.HasPrefix(trimmed, "[") {
+		var itemResults []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &itemResults); err == nil && len(itemResults) > 0 {
+			ev.coveredItems = make(map[string]bool, len(itemResults))
+			ev.hasItemEvidence = true
+			for _, ir := range itemResults {
+				if strings.EqualFold(ir.Status, "ok") && strings.TrimSpace(ir.Name) != "" {
+					ev.coveredItems[strings.TrimSpace(ir.Name)] = true
+				}
+			}
+		}
+	}
+	return ev
+}
+
 func (s *Service) evaluateRestoreDrillEvidence(
+	ctx context.Context,
 	jobID int64,
 	freshAfter time.Time,
 	backupRun *db.JobRun,
+	expectedContainers []string,
 	view *ScheduleValidationView,
 ) (ValidationGate, ValidationGate) {
 	drillGate := ValidationGate{
@@ -826,6 +919,67 @@ func (s *Service) evaluateRestoreDrillEvidence(
 		view.RestoreDrillStatus = RestoreDrillPending
 		drillGate.Reason = fmt.Sprintf("isolated restore drill run #%d predates the latest fresh backup run #%d", run.ID, backupRun.ID)
 		healthGate.Reason = "re-confirm application health after drilling the latest backup"
+		return drillGate, healthGate
+	}
+
+	// Verify actual drill source Restore Point, item coverage, and isolated destination.
+	runEv := s.extractRestoreRunEvidence(ctx, run)
+
+	actualRPID := runEv.restorePointID
+	if actualRPID <= 0 {
+		actualRPID = view.AutomatedChecks.RestorePointID
+	}
+	if view.BackupRestorePointID > 0 {
+		if actualRPID <= 0 {
+			view.RestoreDrillStatus = RestoreDrillChecksFailed
+			drillGate.Reason = fmt.Sprintf("isolated restore drill run #%d does not record which Restore Point it restored", run.ID)
+			healthGate.Reason = "run an isolated restore drill from the latest verified Restore Point"
+			return drillGate, healthGate
+		}
+		if actualRPID != view.BackupRestorePointID {
+			view.RestoreDrillStatus = RestoreDrillChecksFailed
+			drillGate.Reason = fmt.Sprintf("isolated restore drill run #%d restored Restore Point #%d, expected fresh verified Restore Point #%d", run.ID, actualRPID, view.BackupRestorePointID)
+			healthGate.Reason = "run an isolated restore drill from the latest verified Restore Point"
+			return drillGate, healthGate
+		}
+	}
+
+	coveredSet := runEv.coveredItems
+	if !runEv.hasItemEvidence && len(view.AutomatedChecks.CoveredItems) > 0 {
+		coveredSet = make(map[string]bool, len(view.AutomatedChecks.CoveredItems))
+		for _, item := range view.AutomatedChecks.CoveredItems {
+			coveredSet[strings.TrimSpace(item)] = true
+		}
+	}
+	if len(expectedContainers) > 0 {
+		var missingDrill []string
+		for _, name := range expectedContainers {
+			if !coveredSet[name] {
+				missingDrill = append(missingDrill, name)
+			}
+		}
+		if len(missingDrill) > 0 {
+			view.RestoreDrillStatus = RestoreDrillChecksFailed
+			drillGate.Reason = fmt.Sprintf("isolated restore drill run #%d did not cover all selected containers (missing: %s)", run.ID, strings.Join(missingDrill, ", "))
+			healthGate.Reason = "isolated restore drill must cover every selected container on the Production Job"
+			return drillGate, healthGate
+		}
+	}
+
+	actualDest := view.AutomatedChecks.IsolatedDestination
+	if runEv.hasDest {
+		actualDest = runEv.destination
+	}
+	if strings.TrimSpace(actualDest) == "" {
+		view.RestoreDrillStatus = RestoreDrillChecksFailed
+		drillGate.Reason = fmt.Sprintf("isolated restore drill run #%d did not restore to an isolated destination", run.ID)
+		healthGate.Reason = "run the restore drill to an isolated alternate destination"
+		return drillGate, healthGate
+	}
+	if _, destErr := s.validateIsolatedDestination(ctx, actualDest, jobID); destErr != nil {
+		view.RestoreDrillStatus = RestoreDrillChecksFailed
+		drillGate.Reason = fmt.Sprintf("isolated restore drill destination %q is not safely isolated: %v", actualDest, destErr)
+		healthGate.Reason = "run the restore drill to an isolated alternate destination"
 		return drillGate, healthGate
 	}
 
@@ -918,7 +1072,39 @@ func (s *Service) syncSessionReadinessStatus(ctx context.Context, sess db.Migrat
 	return s.db.UpdateMigrationSession(ctx, sess)
 }
 
-func validateIsolatedDestination(raw string) (string, error) {
+func (s *Service) collectLiveDrillDeniedRoots(ctx context.Context, jobID int64) []string {
+	roots := s.configuredAppdataPaths()
+	if s.containers != nil {
+		if containers, err := s.containers.ListContainers(ctx); err == nil {
+			for _, c := range containers {
+				for _, m := range c.MountSources {
+					if trimmed := strings.TrimSpace(m); trimmed != "" {
+						roots = append(roots, filepath.Clean(trimmed))
+					}
+				}
+			}
+		}
+	}
+	if s.db != nil && jobID > 0 {
+		if items, err := s.db.GetJobItemsContext(ctx, jobID); err == nil {
+			for _, it := range items {
+				if strings.TrimSpace(it.Settings) == "" {
+					continue
+				}
+				var cfg map[string]any
+				if err := json.Unmarshal([]byte(it.Settings), &cfg); err != nil {
+					continue
+				}
+				if p, ok := cfg["path"].(string); ok && strings.TrimSpace(p) != "" {
+					roots = append(roots, filepath.Clean(strings.TrimSpace(p)))
+				}
+			}
+		}
+	}
+	return roots
+}
+
+func (s *Service) validateIsolatedDestination(ctx context.Context, raw string, jobID int64) (string, error) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
 		return "", fmt.Errorf("%w: isolated_destination is required", ErrInvalidInput)
@@ -931,12 +1117,24 @@ func validateIsolatedDestination(raw string) (string, error) {
 		return "", fmt.Errorf("%w: isolated_destination must be a safe alternate directory: %w", ErrInvalidInput, err)
 	}
 	norm = filepath.Clean(norm)
-	// Refuse live production appdata root so a restore drill never overwrites live containers.
-	if norm == "/mnt/user/appdata" || strings.HasPrefix(norm, "/mnt/user/appdata/") ||
-		norm == "/mnt/cache/appdata" || strings.HasPrefix(norm, "/mnt/cache/appdata/") {
-		return "", fmt.Errorf("%w: isolated_destination %q targets live appdata; choose an isolated alternate path", ErrInvalidInput, norm)
+	resolved := resolveLongestExistingPrefix(norm)
+
+	// Re-check resolved path against custom restore destination policy so a
+	// symlink alias cannot redirect the drill outside allowed roots.
+	if _, err := safepath.CheckCustomRestoreDestination(resolved); err != nil {
+		return "", fmt.Errorf("%w: resolved isolated_destination %q is not a safe alternate directory: %w", ErrInvalidInput, resolved, err)
 	}
-	return norm, nil
+
+	extraDenied := s.collectLiveDrillDeniedRoots(ctx, jobID)
+	if err := rejectLiveHostTarget(norm, extraDenied...); err != nil {
+		return "", fmt.Errorf("%w: isolated_destination %q targets live appdata or host path; choose an isolated alternate path", ErrInvalidInput, norm)
+	}
+	if resolved != norm {
+		if err := rejectLiveHostTarget(resolved, extraDenied...); err != nil {
+			return "", fmt.Errorf("%w: isolated_destination %q resolves to live appdata or host path %q; choose an isolated alternate path", ErrInvalidInput, norm, resolved)
+		}
+	}
+	return resolved, nil
 }
 
 func missingAutomatedChecks(c AutomatedDrillChecks) []string {

@@ -28,6 +28,25 @@ type RestoreTrust struct {
 }
 
 type restoreTrustKey struct{}
+type isolatedDrillKey struct{}
+
+// WithIsolatedDrill marks ctx as a non-destructive isolated restore drill.
+// Container restores under an isolated drill extract volumes into the isolated
+// destination only and never load images or stop, remove, or recreate live
+// production containers.
+func WithIsolatedDrill(ctx context.Context) context.Context {
+	return context.WithValue(ctx, isolatedDrillKey{}, true)
+}
+
+// IsIsolatedDrill reports whether ctx is running a non-destructive isolated
+// restore drill.
+func IsIsolatedDrill(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(isolatedDrillKey{}).(bool)
+	return v
+}
 
 // ErrRestoreNeedsApproval marks a restore refused until a person approves it:
 // host-level access from an untrusted backup, or the current image tag in place

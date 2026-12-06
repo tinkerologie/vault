@@ -698,8 +698,8 @@ func TestDiscoveryServiceMappingAdditionalCoverage(t *testing.T) {
 	if _, err := svc.RestoreArtifact(canceledCtx, 1, 1, RestoreArtifactRequest{}); !errors.Is(err, ErrOperationCancelled) {
 		t.Errorf("RestoreArtifact cancelled = %v", err)
 	}
-	if _, _, err := extractTarToPinnedHostRoot(canceledCtx, filepath.Join(tmp, "x.tar"), "none", ArtifactTypeContainerArchive, nil, inPlacePolicy{}); !errors.Is(err, ErrOperationCancelled) {
-		t.Errorf("extractTarToPinnedHostRoot cancelled = %v", err)
+	if _, _, err := extractTarToPinnedTargetRoots(canceledCtx, bytes.NewReader(nil), "none", ArtifactTypeContainerArchive, newPinnedTargetRootSet(tmp, inPlacePolicy{})); !errors.Is(err, ErrOperationCancelled) {
+		t.Errorf("extractTarToPinnedTargetRoots cancelled = %v", err)
 	}
 	var zbuf bytes.Buffer
 	zw := zip.NewWriter(&zbuf)

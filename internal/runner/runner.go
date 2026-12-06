@@ -4204,15 +4204,67 @@ func (r *Runner) RunRestore(restorePoint db.RestorePoint, targets []RestoreTarge
 		return
 	}
 	defer r.markFinish()
-	r.runAdmittedRestore(restorePoint, targets, destination, passphrase)
+	r.runAdmittedRestore(restorePoint, targets, destination, passphrase, false)
+}
+
+// RunIsolatedRestoreDrill executes a non-destructive isolated restore drill
+// into destination. Unlike RunRestore, container items only extract their
+// volumes into destination and never load images or stop, remove, or recreate
+// live production containers.
+func (r *Runner) RunIsolatedRestoreDrill(restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase string) {
+	if strings.TrimSpace(destination) == "" {
+		log.Printf("runner: refusing to start isolated restore drill for job %d — isolated destination is empty", restorePoint.JobID)
+		return
+	}
+	if !r.tryMarkStart() {
+		log.Printf("runner: refusing to start isolated restore drill for job %d — daemon is draining", restorePoint.JobID)
+		return
+	}
+	defer r.markFinish()
+	r.runAdmittedRestore(restorePoint, targets, destination, passphrase, true)
+}
+
+// AcquireExclusiveSlot reserves the runner's exclusive execution slot and
+// participates in the daemon drain protocol so external live-host operations
+// (such as approved in-place legacy restores) cannot overlap with native
+// backups, restores, or dedup GC.
+func (r *Runner) AcquireExclusiveSlot(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !r.tryMarkStart() {
+		return nil, ErrRunnerDraining
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if r.mu.TryLock() {
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					r.mu.Unlock()
+					r.markFinish()
+				})
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			r.markFinish()
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // StartRestore admits a tracked restore and runs it in the background.
 func (r *Runner) StartRestore(restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase string) error {
-	return r.startAsync(func() { r.runAdmittedRestore(restorePoint, targets, destination, passphrase) })
+	return r.startAsync(func() { r.runAdmittedRestore(restorePoint, targets, destination, passphrase, false) })
 }
 
-func (r *Runner) runAdmittedRestore(restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase string) {
+func (r *Runner) runAdmittedRestore(restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase string, isolatedDrill bool) {
 
 	jobName := fmt.Sprintf("Job #%d", restorePoint.JobID)
 	if job, err := r.db.GetJob(restorePoint.JobID); err == nil {
@@ -4275,11 +4327,15 @@ func (r *Runner) runAdmittedRestore(restorePoint db.RestorePoint, targets []Rest
 		return
 	}
 	run.ID = runID
-	r.runTrackedRestore(run, restorePoint, targets, destination, passphrase, jobName)
+	r.runTrackedRestore(run, restorePoint, targets, destination, passphrase, jobName, isolatedDrill)
 }
 
-func (r *Runner) runTrackedRestore(run db.JobRun, restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase, jobName string) {
-	ctx, cancel := context.WithCancelCause(context.Background())
+func (r *Runner) runTrackedRestore(run db.JobRun, restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase, jobName string, isolatedDrill bool) {
+	baseCtx := context.Background()
+	if isolatedDrill {
+		baseCtx = engine.WithIsolatedDrill(baseCtx)
+	}
+	ctx, cancel := context.WithCancelCause(baseCtx)
 	r.publishRestoreCancellation(&RunStatus{
 		Active: true, JobID: restorePoint.JobID, RunID: run.ID, JobName: jobName,
 		RunType: "restore", ItemsTotal: len(targets), StartedAt: time.Now().Format(time.RFC3339),
@@ -4368,14 +4424,16 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		fmt.Sprintf("Run details: job=%q, job_id=%d, run_id=%d, restore_point_id=%d, destination=%q (%s), items=%d",
 			jobName, restorePoint.JobID, runID, restorePoint.ID, destName, destType, len(targets)),
 		map[string]any{
-			"job_id":           restorePoint.JobID,
-			"job_name":         jobName,
-			"run_id":           runID,
-			"restore_point_id": restorePoint.ID,
-			"destination":      destName,
-			"storage_type":     destType,
-			"items":            len(targets),
-			"items_list":       targetNames,
+			"job_id":              restorePoint.JobID,
+			"job_name":            jobName,
+			"run_id":              runID,
+			"restore_point_id":    restorePoint.ID,
+			"destination":         destName,
+			"restore_destination": destination,
+			"isolated_drill":      engine.IsIsolatedDrill(ctx),
+			"storage_type":        destType,
+			"items":               len(targets),
+			"items_list":          targetNames,
 		})
 
 	// Per-item sizes recorded at backup time, used to report what this restore

@@ -20,6 +20,12 @@ type EventBroadcaster interface {
 	BroadcastLossy(msg []byte)
 }
 
+// ExecutionGate serializes live host mutations (such as approved in-place
+// legacy restores) against Vault's main backup/restore runner execution slot.
+type ExecutionGate interface {
+	Acquire(ctx context.Context) (release func(), err error)
+}
+
 // Option configures a migration Service.
 type Option func(*Service)
 
@@ -107,9 +113,33 @@ func WithInPlaceApprovalTTL(ttl time.Duration) Option {
 	}
 }
 
+// WithExecutionGate injects a shared execution slot gate (typically backed by
+// *runner.Runner) so live in-place restores cannot overlap with native backups
+// or restores.
+func WithExecutionGate(gate ExecutionGate) Option {
+	return func(s *Service) {
+		s.executionGate = gate
+	}
+}
+
+// WithBaseContext sets the parent lifecycle context for background migration
+// operations (such as asynchronous verification). Cancelling ctx cancels all
+// background migration work.
+func WithBaseContext(ctx context.Context) Option {
+	return func(s *Service) {
+		if ctx != nil {
+			if s.baseCancel != nil {
+				s.baseCancel()
+			}
+			s.baseCtx, s.baseCancel = context.WithCancel(ctx)
+		}
+	}
+}
+
 type activeOp struct {
 	id     uint64
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // Service coordinates AppData Backup discovery, inventory persistence, verification, browsing, reconstruction, validation, and cancellation.
@@ -125,15 +155,21 @@ type Service struct {
 	inPlaceApprovalTTL time.Duration
 	schedReload        func() error
 	valRunner          ValidationRunner
+	executionGate      ExecutionGate
 
-	mu       sync.Mutex
-	nextOpID uint64
-	cancels  map[int64]activeOp
-	bgWG     sync.WaitGroup
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
+	liveRestoreMu sync.Mutex
+	mu            sync.Mutex
+	nextOpID      uint64
+	cancels       map[int64]activeOp
+	bgWG          sync.WaitGroup
 }
 
 // NewService creates a new migration Service backed by database.
 func NewService(database *db.DB, opts ...Option) *Service {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Service{
 		db:                 database,
 		candidates:         DefaultPluginCandidates(),
@@ -141,6 +177,8 @@ func NewService(database *db.DB, opts ...Option) *Service {
 		inPlaceHostRoot:    string(filepath.Separator),
 		inPlaceClock:       time.Now,
 		inPlaceApprovalTTL: defaultInPlaceApprovalTTL,
+		baseCtx:            baseCtx,
+		baseCancel:         baseCancel,
 		cancels:            make(map[int64]activeOp),
 	}
 	for _, opt := range opts {
@@ -151,9 +189,37 @@ func NewService(database *db.DB, opts ...Option) *Service {
 	return s
 }
 
+func (s *Service) baseContext() context.Context {
+	if s.baseCtx != nil {
+		return s.baseCtx
+	}
+	return context.Background()
+}
+
+// CancelBackground cancels the service's lifecycle context and any in-flight
+// operations so background migration work begins shutting down immediately.
+func (s *Service) CancelBackground() {
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
+	s.mu.Lock()
+	for _, op := range s.cancels {
+		if op.cancel != nil {
+			op.cancel()
+		}
+	}
+	s.mu.Unlock()
+}
+
 // WaitBackground waits for any active background migration operations to finish.
 func (s *Service) WaitBackground() {
 	s.bgWG.Wait()
+}
+
+// Close cancels all background migration operations and waits for them to finish.
+func (s *Service) Close() {
+	s.CancelBackground()
+	s.WaitBackground()
 }
 
 // Detect inspects well-known local AppData Backup plugin configuration paths without mutating state.
@@ -427,22 +493,72 @@ func (s *Service) GetSession(ctx context.Context, id int64) (SessionView, error)
 
 func (s *Service) registerOperation(parent context.Context, sessionID int64) (context.Context, func()) {
 	opCtx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
 	s.mu.Lock()
 	s.nextOpID++
 	myID := s.nextOpID
 	if prev, ok := s.cancels[sessionID]; ok && prev.cancel != nil {
 		prev.cancel()
 	}
-	s.cancels[sessionID] = activeOp{id: myID, cancel: cancel}
+	s.cancels[sessionID] = activeOp{id: myID, cancel: cancel, done: done}
 	s.mu.Unlock()
 
+	var once sync.Once
 	return opCtx, func() {
-		cancel()
+		once.Do(func() {
+			cancel()
+			s.mu.Lock()
+			if cur, ok := s.cancels[sessionID]; ok && cur.id == myID {
+				delete(s.cancels, sessionID)
+			}
+			s.mu.Unlock()
+			close(done)
+		})
+	}
+}
+
+// registerExclusiveOperation cancels any in-flight operation on sessionID and
+// waits for it to finish before registering the new operation, preventing
+// overlapping live host mutations on the same session.
+func (s *Service) registerExclusiveOperation(parent context.Context, sessionID int64) (context.Context, func(), error) {
+	for {
 		s.mu.Lock()
-		if cur, ok := s.cancels[sessionID]; ok && cur.id == myID {
-			delete(s.cancels, sessionID)
+		prev, ok := s.cancels[sessionID]
+		if !ok {
+			opCtx, cancel := context.WithCancel(parent)
+			done := make(chan struct{})
+			s.nextOpID++
+			myID := s.nextOpID
+			s.cancels[sessionID] = activeOp{id: myID, cancel: cancel, done: done}
+			s.mu.Unlock()
+
+			var once sync.Once
+			return opCtx, func() {
+				once.Do(func() {
+					cancel()
+					s.mu.Lock()
+					if cur, exists := s.cancels[sessionID]; exists && cur.id == myID {
+						delete(s.cancels, sessionID)
+					}
+					s.mu.Unlock()
+					close(done)
+				})
+			}, nil
 		}
+		if prev.cancel != nil {
+			prev.cancel()
+		}
+		prevDone := prev.done
 		s.mu.Unlock()
+
+		if prevDone == nil {
+			continue
+		}
+		select {
+		case <-prevDone:
+		case <-parent.Done():
+			return nil, nil, ErrOperationCancelled
+		}
 	}
 }
 

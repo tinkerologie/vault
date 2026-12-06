@@ -132,8 +132,10 @@ func (s *Service) RestoreArtifact(ctx context.Context, sessionID, artifactID int
 		hasSched = true
 	}
 
-	// Validate destination path before touching disk.
-	cleanDest, err := validateAlternateRestoreDestination(req.DestinationPath, set.SetPath, sched.SourceRoot)
+	// Validate destination path before touching disk, rejecting live host
+	// targets that require the local-only approved in-place restore flow.
+	liveAppdata := s.configuredAppdataPaths()
+	cleanDest, err := validateAlternateRestoreDestination(req.DestinationPath, set.SetPath, sched.SourceRoot, liveAppdata...)
 	if err != nil {
 		return RestoreArtifactResult{}, err
 	}
@@ -211,7 +213,7 @@ func (s *Service) RestoreArtifact(ctx context.Context, sessionID, artifactID int
 	}
 
 	// Ensure destination directory exists, resolve symlinks, re-verify policy, and pin via os.Root.
-	destRoot, resolvedDest, err := openPinnedAlternateDestination(cleanDest, set.SetPath, sched.SourceRoot)
+	destRoot, resolvedDest, err := openPinnedAlternateDestination(cleanDest, set.SetPath, sched.SourceRoot, liveAppdata...)
 	if err != nil {
 		return RestoreArtifactResult{}, err
 	}
@@ -381,7 +383,70 @@ func whatWasNotRestoredForType(artifactType string) []string {
 	}
 }
 
-func validateAlternateRestoreDestination(raw, setPath, sourceRoot string) (string, error) {
+func (s *Service) configuredAppdataPaths() []string {
+	if s.db == nil {
+		return nil
+	}
+	if p, err := s.db.GetSetting("appdata_path", ""); err == nil {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			return []string{filepath.Clean(trimmed)}
+		}
+	}
+	return nil
+}
+
+// rejectLiveHostTarget refuses alternate-location restores or isolated drills
+// that target live host directories (DockerMan templates, Vault/AppData Backup
+// plugin config, Docker volumes, or live appdata paths). Both the written path
+// and its symlink-resolved form are checked.
+func rejectLiveHostTarget(candidate string, extraDeniedRoots ...string) error {
+	denied := []string{
+		dockerManTemplatesDir,
+		"/boot/config/plugins/dockerMan",
+		"/boot/config/plugins/vault",
+		"/boot/config/plugins/appdata.backup",
+		"/boot/config/plugins/appdata.backup.beta",
+		"/var/lib/docker/volumes",
+		"/mnt/user/appdata",
+		"/mnt/cache/appdata",
+	}
+	for _, extra := range extraDeniedRoots {
+		if trimmed := strings.TrimSpace(extra); trimmed != "" {
+			denied = append(denied, filepath.Clean(trimmed))
+		}
+	}
+
+	written := filepath.Clean(candidate)
+	resolved := resolveLongestExistingPrefix(written)
+	candidates := []string{written}
+	if resolved != written {
+		candidates = append(candidates, resolved)
+	}
+	sep := string(filepath.Separator)
+	for _, c := range candidates {
+		// Normalize macOS /private/var -> /var alias for comparison.
+		cNorm := c
+		if strings.HasPrefix(cNorm, "/private/var/") || cNorm == "/private/var" {
+			cNorm = strings.TrimPrefix(cNorm, "/private")
+		}
+		for _, root := range denied {
+			rClean := filepath.Clean(root)
+			rResolved := resolveLongestExistingPrefix(rClean)
+			for _, deny := range []string{rClean, rResolved} {
+				if deny == "" || deny == sep {
+					continue
+				}
+				if c == deny || strings.HasPrefix(c, deny+sep) ||
+					cNorm == deny || strings.HasPrefix(cNorm, deny+sep) {
+					return fmt.Errorf("%w: destination_path %q targets live host path %q; use the local-only approved in-place restore flow instead", ErrInvalidInput, candidate, root)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateAlternateRestoreDestination(raw, setPath, sourceRoot string, extraDeniedRoots ...string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", fmt.Errorf("%w: destination_path is required", ErrInvalidInput)
@@ -390,13 +455,16 @@ func validateAlternateRestoreDestination(raw, setPath, sourceRoot string) (strin
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
+	if err := rejectLiveHostTarget(cleaned, extraDeniedRoots...); err != nil {
+		return "", err
+	}
 	if pathsOverlap(cleaned, setPath) || (sourceRoot != "" && pathsOverlap(cleaned, sourceRoot)) {
 		return "", fmt.Errorf("%w: destination_path must not overlap the read-only legacy backup source", ErrInvalidInput)
 	}
 	return cleaned, nil
 }
 
-func openPinnedAlternateDestination(cleanDest, setPath, sourceRoot string) (*os.Root, string, error) {
+func openPinnedAlternateDestination(cleanDest, setPath, sourceRoot string, extraDeniedRoots ...string) (*os.Root, string, error) {
 	// Walk up to the longest existing ancestor, pin it with safepath.OpenPinnedDir,
 	// and create any missing destination segments strictly through os.Root so no
 	// raw user-controlled path is passed to os.MkdirAll.
@@ -418,6 +486,16 @@ func openPinnedAlternateDestination(cleanDest, setPath, sourceRoot string) (*os.
 		}
 		missing = append(missing, seg)
 		cur = parent
+	}
+
+	// Check the resolved target BEFORE creating any directories so a symlink
+	// pointing into a live host target cannot even have subdirectories created.
+	projected := existingResolved
+	for i := len(missing) - 1; i >= 0; i-- {
+		projected = filepath.Join(projected, missing[i])
+	}
+	if err := rejectLiveHostTarget(projected, extraDeniedRoots...); err != nil {
+		return nil, "", err
 	}
 
 	root, err := safepath.OpenPinnedDir(existingResolved)
@@ -443,6 +521,10 @@ func openPinnedAlternateDestination(cleanDest, setPath, sourceRoot string) (*os.
 	if _, err := safepath.CheckCustomRestoreDestination(resolved); err != nil {
 		_ = root.Close()
 		return nil, "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	if err := rejectLiveHostTarget(resolved, extraDeniedRoots...); err != nil {
+		_ = root.Close()
+		return nil, "", err
 	}
 	if pathsOverlap(resolved, setPath) || (sourceRoot != "" && pathsOverlap(resolved, sourceRoot)) {
 		_ = root.Close()
