@@ -69,6 +69,43 @@ func (d *DB) getStorageDestination(ctx context.Context, q jobSQL, id int64) (Sto
 	return dest, err
 }
 
+// GetStorageDestinationByName looks up a storage destination by its unique name.
+// Returns ErrNotFound if no matching destination exists.
+func (d *DB) GetStorageDestinationByName(ctx context.Context, name string) (StorageDestination, error) {
+	var dest StorageDestination
+	err := d.QueryRowContext(ctx,
+		`SELECT id, name, type, config, COALESCE(dedup_enabled, 0),
+		last_health_check_at, COALESCE(last_health_check_status, ''), COALESCE(last_health_check_error, ''),
+		COALESCE(consecutive_failures, 0),
+		COALESCE(breaker_state, 'closed'),
+		breaker_opened_at,
+		COALESCE(backup_database_enabled, 0),
+		capacity_total_bytes, capacity_used_bytes, capacity_free_bytes, capacity_probed_at,
+		COALESCE(capacity_source, ''), COALESCE(capacity_error, ''),
+		COALESCE(anomaly_sensitivity, ''),
+		COALESCE(stage_beside_destination, 0),
+		COALESCE(read_only, 0),
+		COALESCE(migration_source, ''),
+		created_at, updated_at
+		FROM storage_destinations WHERE name = ?`, name,
+	).Scan(&dest.ID, &dest.Name, &dest.Type, &dest.Config, &dest.DedupEnabled,
+		&dest.LastHealthCheckAt, &dest.LastHealthCheckStatus, &dest.LastHealthCheckError,
+		&dest.ConsecutiveFailures, &dest.BreakerState, &dest.BreakerOpenedAt,
+		&dest.BackupDatabaseEnabled,
+		&dest.CapacityTotalBytes, &dest.CapacityUsedBytes, &dest.CapacityFreeBytes, &dest.CapacityProbedAt,
+		&dest.CapacitySource, &dest.CapacityError,
+		&dest.AnomalySensitivity,
+		&dest.StageBesideDestination,
+		&dest.ReadOnly,
+		&dest.MigrationSource,
+		&dest.CreatedAt, &dest.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return dest, ErrNotFound
+	}
+	dest.Config = d.openConfig(dest.Config)
+	return dest, err
+}
+
 func (d *DB) ListStorageDestinations() ([]StorageDestination, error) {
 	rows, err := d.Query(
 		`SELECT id, name, type, config, COALESCE(dedup_enabled, 0),

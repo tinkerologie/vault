@@ -119,6 +119,9 @@ func (s *Scheduler) Start() error {
 		return err
 	}
 	for _, job := range jobs {
+		if job.IsLegacyHistory() {
+			continue
+		}
 		if job.Enabled && job.Schedule != "" {
 			s.addJob(job)
 		}
@@ -205,6 +208,9 @@ func (s *Scheduler) Reload() error {
 		return err
 	}
 	for _, job := range jobs {
+		if job.IsLegacyHistory() {
+			continue
+		}
 		if job.Enabled && job.Schedule != "" {
 			s.addJob(job)
 		}

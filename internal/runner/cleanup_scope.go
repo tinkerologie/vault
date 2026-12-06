@@ -45,6 +45,16 @@ var ErrCleanupUnavailable = errors.New("destination cleanup could not run")
 // covers is left alone: it holds that job's data too, and rows written by older
 // versions may overlap. Uncertainty refuses the delete.
 func (r *Runner) deleteJobRestorePointDir(adapter storage.Adapter, destID, jobID int64, storagePath string) error {
+	if dest, err := r.db.GetStorageDestination(destID); err == nil && dest.IsReadOnlyLegacy() {
+		err := fmt.Errorf("%w: %q is on read-only legacy destination %q", ErrCleanupRefused, storagePath, dest.Name)
+		log.Printf("runner: refusing to delete restore point path %q: %v", storagePath, err)
+		return err
+	}
+	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
+		err := fmt.Errorf("%w: %q belongs to legacy history job %q", ErrCleanupRefused, storagePath, job.Name)
+		log.Printf("runner: refusing to delete restore point path %q: %v", storagePath, err)
+		return err
+	}
 	if err := r.refuseIfHeldByOtherJob(destID, jobID, storagePath); err != nil {
 		log.Printf("runner: refusing to delete restore point path %q: %v", storagePath, err)
 		return err

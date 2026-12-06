@@ -295,6 +295,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/sessions/{id}/cancel", migrationH.CancelOperation)
 			r.Post("/sessions/{id}/verify", migrationH.VerifySession)
 			r.Get("/sessions/{id}/artifacts/{artifactId}/contents", migrationH.BrowseArtifactContents)
+			r.Post("/sessions/{id}/import", migrationH.ImportSets)
 			r.Post("/sessions/{id}/reconstruct", migrationH.Reconstruct)
 			r.Post("/sessions/{id}/reviews/{reviewId}", migrationH.ResolveReview)
 			r.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migrationH.ValidateSchedule)

@@ -6,6 +6,7 @@
   import Spinner from '../components/Spinner.svelte'
   import DiscoveryStep from '../components/migration/DiscoveryStep.svelte'
   import InventoryStep from '../components/migration/InventoryStep.svelte'
+  import ImportStep from '../components/migration/ImportStep.svelte'
   import SettingsReviewStep from '../components/migration/SettingsReviewStep.svelte'
   import ValidationStep from '../components/migration/ValidationStep.svelte'
 
@@ -18,6 +19,7 @@
   let sessions = $state([])
   let activeSession = $state(null)
   let activeTab = $state('inventory')
+  let lastImportResult = $state(null)
   let reconstructConflicts = $state([])
   let unlockUnmetGates = $state([])
 
@@ -174,6 +176,26 @@
     }
   }
 
+  async function handleImport(payload) {
+    if (!activeSession) return null
+    busy = true
+    errorMsg = ''
+    try {
+      const res = await api.importMigrationSets(activeSession.id, payload)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      lastImportResult = res
+      await reloadSessionList()
+      return res
+    } catch (err) {
+      errorMsg = err?.message || 'Failed to import legacy backup sets.'
+      return null
+    } finally {
+      busy = false
+    }
+  }
+
   async function handleReconstruct(id, payload) {
     busy = true
     errorMsg = ''
@@ -308,11 +330,20 @@
       <button
         type="button"
         role="tab"
+        aria-selected={activeTab === 'import'}
+        class="btn {activeTab === 'import' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => { activeTab = 'import' }}
+      >
+        2. Import Legacy History
+      </button>
+      <button
+        type="button"
+        role="tab"
         aria-selected={activeTab === 'settings'}
         class="btn {activeTab === 'settings' ? 'btn-primary' : 'btn-secondary'}"
         onclick={() => { activeTab = 'settings' }}
       >
-        2. Production Jobs & Review
+        3. Production Jobs &amp; Review
       </button>
       <button
         type="button"
@@ -321,11 +352,20 @@
         class="btn {activeTab === 'validation' ? 'btn-primary' : 'btn-secondary'}"
         onclick={() => { activeTab = 'validation' }}
       >
-        3. Validate & Unlock
+        4. Validate &amp; Unlock
       </button>
     </div>
 
-    {#if activeTab === 'validation'}
+    {#if activeTab === 'import'}
+      <ImportStep
+        session={activeSession}
+        {busy}
+        importResult={lastImportResult}
+        onImport={handleImport}
+        onRefresh={handleRefresh}
+        onBack={() => { activeTab = 'inventory' }}
+      />
+    {:else if activeTab === 'validation'}
       <ValidationStep
         session={activeSession}
         {busy}
@@ -352,7 +392,7 @@
         onRefresh={handleRefresh}
         onCancel={handleCancel}
         onVerify={handleVerify}
-        onBack={() => { activeSession = null; activeTab = 'inventory'; reconstructConflicts = []; verifyProgress = null; verifying = false; errorMsg = '' }}
+        onBack={() => { activeSession = null; activeTab = 'inventory'; lastImportResult = null; reconstructConflicts = []; verifyProgress = null; verifying = false; errorMsg = '' }}
       />
     {/if}
   {:else}

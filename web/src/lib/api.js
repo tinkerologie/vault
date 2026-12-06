@@ -418,6 +418,11 @@ export const api = {
     const query = qs.toString()
     return request('GET', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/contents${query ? `?${query}` : ''}`, null, { timeoutMs: TEST_TIMEOUT_MS })
   },
+  importMigrationSets: (id, data) =>
+    request('POST', `/migrations/appdata/sessions/${id}/import`, data, {
+      timeoutMs: TEST_TIMEOUT_MS,
+      acceptConflict: true,
+    }),
   reconstructMigrationJobs: (id, data = {}) =>
     request('POST', `/migrations/appdata/sessions/${id}/reconstruct`, data, { timeoutMs: TEST_TIMEOUT_MS }),
   resolveMigrationReview: (id, reviewId, resolution, note = '') =>

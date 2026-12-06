@@ -778,8 +778,15 @@ func (r *Runner) RunJobManual(jobID int64) {
 	r.runJobInternal(jobID, runOptions{manual: true})
 }
 
+// ErrLegacyHistoryJobExecution is returned when an operation attempts to run
+// a backup on a read-only Legacy History Job (ADR 0011).
+var ErrLegacyHistoryJobExecution = errors.New("legacy history jobs cannot run backups")
+
 // StartJobManual admits a manual backup and runs it in the background.
 func (r *Runner) StartJobManual(jobID int64) error {
+	if j, err := r.db.GetJob(jobID); err == nil && j.IsLegacyHistory() {
+		return ErrLegacyHistoryJobExecution
+	}
 	return r.startAsync(func() { r.runAdmittedJob(jobID, runOptions{manual: true}) })
 }
 
@@ -815,6 +822,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// Look up the job name before queuing so the queue entry is informative.
 	jobName := fmt.Sprintf("Job #%d", jobID)
 	if j, err := r.db.GetJob(jobID); err == nil {
+		if j.IsLegacyHistory() {
+			log.Printf("runner: refusing to run legacy history job %d (%q)", jobID, j.Name)
+			return
+		}
 		jobName = j.Name
 	}
 
@@ -2977,10 +2988,24 @@ func (r *Runner) RunDedupGC(dest db.StorageDestination, runID string) {
 
 // StartDedupGC admits garbage collection and runs it in the background.
 func (r *Runner) StartDedupGC(dest db.StorageDestination, runID string) error {
+	if dest.IsReadOnlyLegacy() {
+		return fmt.Errorf("read-only legacy storage destination %q is excluded from garbage collection", dest.Name)
+	}
 	return r.startAsync(func() { r.runAdmittedDedupGC(dest, runID) })
 }
 
 func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("gc: refusing to run on read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		r.Broadcast(map[string]any{
+			"type":        "dedup_gc_complete",
+			"gc_run_id":   runID,
+			"destination": dest.ID,
+			"status":      "failed",
+			"error":       "read-only legacy storage destination is excluded from garbage collection",
+		})
+		return
+	}
 	if !dest.DedupEnabled {
 		log.Printf("gc: refusing to run on non-dedup destination %d (%q)", dest.ID, dest.Name)
 		r.Broadcast(map[string]any{
@@ -6754,6 +6779,14 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 // classic enforceRetention path: any parent restore point still required by
 // a kept incremental/differential survives the sweep.
 func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestination, jobID int64, policy LTRPolicy) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("runner: skipping LTR retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
+	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
+		log.Printf("runner: skipping LTR retention for legacy history job %d (%q)", job.ID, job.Name)
+		return
+	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for LTR retention cleanup: %v", err)
@@ -6777,7 +6810,7 @@ func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestina
 			log.Printf("runner: LTR retention sweep for job %d cancelled; remaining restore points untouched until the next run", jobID)
 			return
 		}
-		if _, ok := protected[rp.ID]; ok {
+		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
 			continue
 		}
 		r.deleteVMCheckpointsForRP(rp)
@@ -6795,6 +6828,14 @@ func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestina
 // retention runs first, then time-based cleanup removes any remaining
 // restore points older than the specified days.
 func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, jobID int64, keepCount, keepDays int) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("runner: skipping retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
+	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
+		log.Printf("runner: skipping retention for legacy history job %d (%q)", job.ID, job.Name)
+		return
+	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for retention cleanup: %v", err)
@@ -6815,7 +6856,7 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 			log.Printf("runner: retention sweep for job %d cancelled; remaining restore points untouched until the next run", jobID)
 			return
 		}
-		if _, ok := protected[rp.ID]; ok {
+		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
 			continue
 		}
 		// Best-effort cleanup of libvirt checkpoints associated with VM
@@ -6940,10 +6981,16 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 	if err != nil {
 		return fmt.Errorf("getting job %d: %w", jobID, err)
 	}
+	if job.IsLegacyHistory() {
+		return fmt.Errorf("%w: legacy history job %q storage is read-only", ErrCleanupRefused, job.Name)
+	}
 
 	dest, err := r.db.GetStorageDestination(job.StorageDestID)
 	if err != nil {
 		return fmt.Errorf("getting storage destination for job %d: %w", jobID, err)
+	}
+	if dest.IsReadOnlyLegacy() {
+		return fmt.Errorf("%w: read-only legacy destination %q cannot be cleaned", ErrCleanupRefused, dest.Name)
 	}
 
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
@@ -6980,6 +7027,10 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 // (issue #111). The caller deletes the DB row first and passes the details
 // here because the job (and its restore points) are gone by the time this runs.
 func (r *Runner) CleanupJobStorageAsync(jobID int64, jobName string, dest db.StorageDestination, storagePaths []string) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("runner: refusing async job cleanup for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
 	entry := QueueEntry{
 		ID:       newQueueID(),
 		JobID:    jobID,
@@ -7134,9 +7185,19 @@ func (r *Runner) reclaimDedupAfterJobDelete(adapter storage.Adapter, jobID int64
 // problem as job deletion (issue #111), so the caller removes the DB row first
 // and the remote sweep happens here.
 func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.StorageDestination, storagePath string) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("runner: refusing async restore point cleanup for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
 	jobName := fmt.Sprintf("Job #%d", jobID)
-	if job, err := r.db.GetJob(jobID); err == nil && job.Name != "" {
-		jobName = job.Name
+	if job, err := r.db.GetJob(jobID); err == nil {
+		if job.IsLegacyHistory() {
+			log.Printf("runner: refusing async restore point cleanup for legacy history job %d (%q)", job.ID, job.Name)
+			return
+		}
+		if job.Name != "" {
+			jobName = job.Name
+		}
 	}
 	entry := QueueEntry{
 		ID:       newQueueID(),
@@ -7216,6 +7277,9 @@ func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.Stor
 // a joined error describing every refusal or failed delete
 // otherwise (nil when the cleanup was complete).
 func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
+	if dest.IsReadOnlyLegacy() {
+		return fmt.Errorf("%w: read-only legacy storage destination %q cannot have its files deleted", ErrCleanupUnavailable, dest.Name)
+	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		return fmt.Errorf("%w: creating storage adapter: %w", ErrCleanupUnavailable, err)
@@ -7246,7 +7310,7 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 		errs = append(errs, fmt.Errorf("list jobs: %w", err))
 	}
 	for _, job := range jobs {
-		if job.StorageDestID != dest.ID {
+		if job.StorageDestID != dest.ID || job.IsLegacyHistory() {
 			continue
 		}
 		rps, err := r.db.ListRestorePoints(job.ID)
@@ -7255,7 +7319,7 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 			continue
 		}
 		for _, rp := range rps {
-			if rp.StoragePath == "" {
+			if rp.StoragePath == "" || rp.IsLegacy() {
 				continue
 			}
 			if e := r.deleteRestorePointDir(adapter, rp.StoragePath); e != nil {

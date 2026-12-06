@@ -790,3 +790,143 @@ func (d *DB) ConsumeMigrationInPlaceApproval(ctx context.Context, id int64, cons
 	)
 	return err
 }
+
+// UpdateMigrationScheduleLegacyJob links a migration schedule to its durable
+// Legacy History Job and records the resolved name.
+func (d *DB) UpdateMigrationScheduleLegacyJob(ctx context.Context, sessionID int64, scheduleKey string, legacyJobID int64, proposedLegacyName string) error {
+	_, err := d.ExecContext(ctx,
+		`UPDATE migration_schedules
+		 SET legacy_job_id = ?,
+		     proposed_legacy_job_name = CASE WHEN ? != '' THEN ? ELSE proposed_legacy_job_name END,
+		     updated_at = CURRENT_TIMESTAMP
+		 WHERE session_id = ? AND schedule_key = ?`,
+		legacyJobID, proposedLegacyName, proposedLegacyName, sessionID, scheduleKey,
+	)
+	if err != nil {
+		return fmt.Errorf("update migration schedule legacy job: %w", err)
+	}
+	return nil
+}
+
+// UpdateMigrationSetImportedRestorePoint links a migration set to its imported
+// legacy Restore Point.
+func (d *DB) UpdateMigrationSetImportedRestorePoint(ctx context.Context, setID, rpID int64) error {
+	_, err := d.ExecContext(ctx,
+		`UPDATE migration_sets
+		 SET imported_restore_point_id = ?, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ?`,
+		rpID, setID,
+	)
+	if err != nil {
+		return fmt.Errorf("update migration set imported restore point: %w", err)
+	}
+	return nil
+}
+
+// CreateLegacyRestorePoint transactionally records an imported JobRun and its
+// explicitly sourced legacy RestorePoint with the original backup timestamp.
+func (d *DB) CreateLegacyRestorePoint(ctx context.Context, run JobRun, rp RestorePoint, ts time.Time) (runID, rpID int64, err error) {
+	runType := run.RunType
+	if runType == "" {
+		runType = "backup"
+	}
+	if run.Status == "" {
+		run.Status = JobRunStatusImported
+	}
+	if run.BackupType == "" {
+		run.BackupType = "full"
+	}
+	if rp.BackupType == "" {
+		rp.BackupType = "full"
+	}
+	if rp.JobID == 0 {
+		rp.JobID = run.JobID
+	}
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	at := ts.UTC().Format("2006-01-02 15:04:05")
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("create legacy restore point: begin tx: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
+
+	runRes, err := tx.ExecContext(ctx,
+		`INSERT INTO job_runs (job_id, status, backup_type, run_type, items_total,
+			items_done, items_failed, size_bytes, started_at, completed_at,
+			retry_of_run_id, retry_attempt)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.JobID, run.Status, run.BackupType, runType, run.ItemsTotal,
+		run.ItemsDone, run.ItemsFailed, run.SizeBytes, at, at,
+		run.RetryOfRunID, run.RetryAttempt,
+	)
+	if err != nil {
+		return 0, 0, fmt.Errorf("create legacy restore point: insert job_run: %w", err)
+	}
+	runID, err = runRes.LastInsertId()
+	if err != nil {
+		return 0, 0, fmt.Errorf("create legacy restore point: job_run id: %w", err)
+	}
+
+	rpRes, err := tx.ExecContext(ctx,
+		`INSERT INTO restore_points (
+			job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
+			parent_restore_point_id, source_id, legacy_source, legacy_set_id,
+			legacy_available, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes,
+		rp.ParentRestorePointID, rp.SourceID, rp.LegacySource, rp.LegacySetID,
+		rp.LegacyAvailable, at,
+	)
+	if err != nil {
+		return 0, 0, fmt.Errorf("create legacy restore point: insert restore_point: %w", err)
+	}
+	rpID, err = rpRes.LastInsertId()
+	if err != nil {
+		return 0, 0, fmt.Errorf("create legacy restore point: restore_point id: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("create legacy restore point: commit: %w", err)
+	}
+	return runID, rpID, nil
+}
+
+// UpdateRestorePointLegacyMetadata updates the metadata, size, and availability
+// of an existing imported legacy Restore Point without duplicating it.
+func (d *DB) UpdateRestorePointLegacyMetadata(ctx context.Context, rpID int64, metadata string, sizeBytes int64, available bool) error {
+	_, err := d.ExecContext(ctx,
+		`UPDATE restore_points
+		 SET metadata = ?, size_bytes = ?, legacy_available = ?
+		 WHERE id = ?`,
+		metadata, sizeBytes, available, rpID,
+	)
+	if err != nil {
+		return fmt.Errorf("update legacy restore point metadata: %w", err)
+	}
+	return nil
+}
+
+// SyncLegacyRestorePointsAvailability synchronizes restore_points.legacy_available
+// with migration_sets.available for all imported sets in a session. Source loss
+// marks legacy restore points unavailable without deleting records; reconnection
+// restores availability.
+func (d *DB) SyncLegacyRestorePointsAvailability(ctx context.Context, sessionID int64) error {
+	_, err := d.ExecContext(ctx,
+		`UPDATE restore_points
+		 SET legacy_available = (
+			SELECT ms.available FROM migration_sets ms
+			WHERE ms.id = restore_points.legacy_set_id AND ms.session_id = ?
+		 )
+		 WHERE legacy_set_id IN (
+			SELECT id FROM migration_sets WHERE session_id = ? AND imported_restore_point_id != 0
+		 )`,
+		sessionID, sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("sync legacy restore points availability: %w", err)
+	}
+	return nil
+}
