@@ -22,7 +22,7 @@ func (h *MigrationHandler) BuildInPlacePlan(w http.ResponseWriter, r *http.Reque
 
 	plan, err := h.svc.BuildInPlacePlan(r.Context(), sessionID, artifactID)
 	if err != nil {
-		h.respondInPlaceError(w, err)
+		h.respondServiceError(w, err)
 		return
 	}
 	respondJSON(w, http.StatusOK, plan)
@@ -47,9 +47,12 @@ func (h *MigrationHandler) ApproveInPlacePlan(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	// Derive operator identity server-side (LocalOnly middleware guarantees a local operator).
+	req.ApprovedBy = "local-operator"
+
 	res, err := h.svc.ApproveInPlacePlan(r.Context(), sessionID, artifactID, req)
 	if err != nil {
-		h.respondInPlaceError(w, err)
+		h.respondServiceError(w, err)
 		return
 	}
 	h.notifyConfigChange()
@@ -77,33 +80,9 @@ func (h *MigrationHandler) ExecuteInPlaceRestore(w http.ResponseWriter, r *http.
 
 	res, err := h.svc.ExecuteInPlaceRestore(r.Context(), sessionID, artifactID, req)
 	if err != nil {
-		h.respondInPlaceError(w, err)
+		h.respondServiceError(w, err)
 		return
 	}
 	h.notifyConfigChange()
 	respondJSON(w, http.StatusOK, res)
-}
-
-func (h *MigrationHandler) respondInPlaceError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, migration.ErrInvalidInput):
-		respondError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, migration.ErrNotFound), errors.Is(err, migration.ErrSourceNotFound):
-		respondError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, migration.ErrApprovalPlanMismatch),
-		errors.Is(err, migration.ErrApprovalExpired),
-		errors.Is(err, migration.ErrApprovalConsumed),
-		errors.Is(err, migration.ErrOperationCancelled),
-		errors.Is(err, migration.ErrConflict),
-		errors.Is(err, migration.ErrSourceUnavailable):
-		respondError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, migration.ErrInPlaceUnsupported),
-		errors.Is(err, migration.ErrUnsafeInPlaceTarget),
-		errors.Is(err, migration.ErrHostileArchive),
-		errors.Is(err, migration.ErrIntegrityFailed),
-		errors.Is(err, migration.ErrUnsupportedArtifact):
-		respondError(w, http.StatusUnprocessableEntity, err.Error())
-	default:
-		respondInternalError(w, err)
-	}
 }

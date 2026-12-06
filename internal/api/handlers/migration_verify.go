@@ -72,6 +72,10 @@ func (h *MigrationHandler) BrowseArtifactContents(w http.ResponseWriter, r *http
 
 	res, err := h.svc.BrowseArtifactContents(r.Context(), sessionID, artifactID, opts)
 	if err != nil {
+		if errors.Is(err, migration.ErrUnsupportedArtifact) {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		h.respondServiceError(w, err)
 		return
 	}

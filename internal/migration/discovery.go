@@ -54,7 +54,7 @@ func ValidateLocalPath(raw string) (string, error) {
 		return "", fmt.Errorf("%w: path is required", ErrInvalidInput)
 	}
 	if err := safepath.RejectControlChars(trimmed); err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 	if !filepath.IsAbs(trimmed) {
 		return "", fmt.Errorf("%w: path must be absolute", ErrInvalidInput)
@@ -77,7 +77,7 @@ func ValidateConfigPath(raw string) (string, error) {
 	}
 	info, err := os.Lstat(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("%w: config file not accessible: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: config file not accessible: %w", ErrInvalidInput, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("%w: config file must not be a symlink", ErrInvalidInput)
@@ -97,7 +97,7 @@ func ValidateSourceDir(raw string) (string, error) {
 	}
 	info, err := os.Lstat(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("%w: source directory not accessible: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: source directory not accessible: %w", ErrInvalidInput, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("%w: source directory must not be a symlink", ErrInvalidInput)
@@ -106,7 +106,7 @@ func ValidateSourceDir(raw string) (string, error) {
 		return "", fmt.Errorf("%w: source path must be a directory", ErrInvalidInput)
 	}
 	if _, err := os.ReadDir(cleaned); err != nil {
-		return "", fmt.Errorf("%w: source directory is not readable: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: source directory is not readable: %w", ErrInvalidInput, err)
 	}
 	return cleaned, nil
 }

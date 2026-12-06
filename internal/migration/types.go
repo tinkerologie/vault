@@ -74,6 +74,12 @@ const (
 	WarningSeverityInfo    = "info"
 	WarningSeverityWarning = "warning"
 	WarningSeverityError   = "error"
+
+	// Shared schedule validation gate keys used across validation and cutover.
+	GateKeySettingsReview       = "settings_review"
+	GateKeyFreshVerifiedBackup  = "fresh_verified_backup"
+	GateKeyIsolatedRestoreDrill = "isolated_restore_drill"
+	GateKeyAppHealthConfirmed   = "app_health_confirmed"
 )
 
 // Sentinel errors returned by Service methods for HTTP status mapping.

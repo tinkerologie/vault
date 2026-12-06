@@ -33,13 +33,23 @@ func (h *MigrationHandler) notifyConfigChange() {
 
 func (h *MigrationHandler) respondServiceError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, migration.ErrInvalidInput), errors.Is(err, migration.ErrUnsupportedArtifact):
+	case errors.Is(err, migration.ErrInvalidInput):
 		respondError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, migration.ErrNotFound), errors.Is(err, migration.ErrSourceNotFound):
 		respondError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, migration.ErrOperationCancelled):
+	case errors.Is(err, migration.ErrOperationCancelled),
+		errors.Is(err, migration.ErrConflict),
+		errors.Is(err, migration.ErrDestinationCollision),
+		errors.Is(err, migration.ErrSourceUnavailable),
+		errors.Is(err, migration.ErrApprovalPlanMismatch),
+		errors.Is(err, migration.ErrApprovalExpired),
+		errors.Is(err, migration.ErrApprovalConsumed):
 		respondError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, migration.ErrHostileArchive):
+	case errors.Is(err, migration.ErrHostileArchive),
+		errors.Is(err, migration.ErrIntegrityFailed),
+		errors.Is(err, migration.ErrInPlaceUnsupported),
+		errors.Is(err, migration.ErrUnsafeInPlaceTarget),
+		errors.Is(err, migration.ErrUnsupportedArtifact):
 		respondError(w, http.StatusUnprocessableEntity, err.Error())
 	default:
 		respondInternalError(w, err)

@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/migration"
 )
 
@@ -55,7 +57,7 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 	}
 
 	// 2. Primary daemon allows local callers and denies Assistant Keys with 403.
-	setTestAPIKey(t, database)
+	apiKey := setTestAPIKey(t, database)
 	primarySrv := NewServer(database, ServerConfig{
 		Addr:          ":0",
 		CredentialDir: t.TempDir(),
@@ -96,6 +98,15 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 		}
 	}
 
+	// 3. Remote API key caller is refused 403 on LocalOnly inplace-approve.
+	remoteApproveReq := boundaryRequest(http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-approve", remotePeer, lanHost, map[string]string{
+		"X-API-Key": apiKey,
+	})
+	wRemote := serve(primarySrv, remoteApproveReq)
+	if wRemote.Code != http.StatusForbidden {
+		t.Errorf("remote API key POST /inplace-approve = %d, want 403 (body=%s)", wRemote.Code, wRemote.Body.String())
+	}
+
 	// Local caller succeeds on detect and manual discover.
 	w := serve(primarySrv, asLocal(httptest.NewRequest(http.MethodGet, "/api/v1/migrations/appdata/detect", nil)))
 	if w.Code != http.StatusOK {
@@ -106,5 +117,70 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 	w = serve(primarySrv, asLocal(httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/sessions/discover", body)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("local POST /sessions/discover = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestLegacyHistoryJobAndReadOnlyStorageMutationGuards(t *testing.T) {
+	database := testDB(t)
+	srv := NewServer(database, ServerConfig{
+		Addr:          ":0",
+		CredentialDir: t.TempDir(),
+		MigrationOptions: []migration.Option{
+			migration.WithPluginCandidates(nil),
+		},
+	})
+
+	destDir := t.TempDir()
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "Legacy AppData ReadOnly",
+		Type:            "local",
+		Config:          fmt.Sprintf(`{"path":%q}`, destDir),
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination: %v", err)
+	}
+
+	legacyJobID, err := database.CreateJob(db.Job{
+		Name:          "AppData Backup (Legacy)",
+		StorageDestID: destID,
+		Enabled:       false,
+		JobKind:       db.JobKindLegacyHistory,
+	})
+	if err != nil {
+		t.Fatalf("CreateJob legacy: %v", err)
+	}
+
+	// 1. DELETE /api/v1/jobs/{id} refuses deleting a Legacy History Job (with or without deleteFiles).
+	for _, query := range []string{"", "?deleteFiles=true"} {
+		req := asLocal(httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/v1/jobs/%d%s", legacyJobID, query), nil))
+		w := serve(srv, req)
+		if w.Code != http.StatusConflict {
+			t.Errorf("DELETE /api/v1/jobs/%d%s = %d, want 409 (body=%s)", legacyJobID, query, w.Code, w.Body.String())
+		}
+	}
+	if _, err := database.GetJob(legacyJobID); err != nil {
+		t.Fatalf("expected legacy history job to still exist after refused delete: %v", err)
+	}
+
+	// 2. PUT /api/v1/storage/{id} refuses mutating a read-only legacy destination.
+	putBody := bytes.NewBufferString(`{"name":"Renamed","backup_database_enabled":true}`)
+	putReq := asLocal(httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/v1/storage/%d", destID), putBody))
+	wPut := serve(srv, putReq)
+	if wPut.Code != http.StatusConflict {
+		t.Errorf("PUT /api/v1/storage/%d = %d, want 409 (body=%s)", destID, wPut.Code, wPut.Body.String())
+	}
+
+	// 3. DELETE /api/v1/storage/{id} refuses deleting a read-only legacy destination even with force=true&deleteFiles=true.
+	for _, query := range []string{"", "?force=true", "?force=true&deleteFiles=true"} {
+		delReq := asLocal(httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/v1/storage/%d%s", destID, query), nil))
+		wDel := serve(srv, delReq)
+		if wDel.Code != http.StatusConflict {
+			t.Errorf("DELETE /api/v1/storage/%d%s = %d, want 409 (body=%s)", destID, query, wDel.Code, wDel.Body.String())
+		}
+	}
+	if _, err := database.GetStorageDestination(destID); err != nil {
+		t.Fatalf("expected read-only legacy destination to still exist after refused delete: %v", err)
 	}
 }

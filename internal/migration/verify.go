@@ -3,7 +3,6 @@ package migration
 import (
 	"archive/tar"
 	"archive/zip"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/tinkerologie/vault/internal/db"
 )
 
@@ -522,27 +520,14 @@ func verifyTarArchive(ctx context.Context, path, compression string) error {
 	}
 	defer f.Close()
 
-	var reader io.Reader = ctxReader{ctx: ctx, r: f}
-	switch compression {
-	case "none", "":
-		// Plain tar stream.
-	case "gzip":
-		gr, err := gzip.NewReader(reader)
-		if err != nil {
-			return fmt.Errorf("corrupt gzip archive: %w", err)
+	reader, closeReader, err := openCompressedReader(ctx, f, compression)
+	if err != nil {
+		if errors.Is(err, ErrOperationCancelled) {
+			return context.Canceled
 		}
-		defer gr.Close()
-		reader = ctxReader{ctx: ctx, r: gr}
-	case "zstd":
-		zr, err := zstd.NewReader(reader)
-		if err != nil {
-			return fmt.Errorf("corrupt zstd archive: %w", err)
-		}
-		defer zr.Close()
-		reader = ctxReader{ctx: ctx, r: zr}
-	default:
-		return fmt.Errorf("unsupported archive compression %q", compression)
+		return err
 	}
+	defer closeReader()
 
 	tr := tar.NewReader(reader)
 	entryCount := 0

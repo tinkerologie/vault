@@ -30,29 +30,9 @@ func (h *MigrationHandler) RestoreArtifact(w http.ResponseWriter, r *http.Reques
 
 	res, err := h.svc.RestoreArtifact(r.Context(), sessionID, artifactID, req)
 	if err != nil {
-		h.respondRestoreError(w, err)
+		h.respondServiceError(w, err)
 		return
 	}
 	h.notifyConfigChange()
 	respondJSON(w, http.StatusOK, res)
-}
-
-func (h *MigrationHandler) respondRestoreError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, migration.ErrInvalidInput):
-		respondError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, migration.ErrNotFound), errors.Is(err, migration.ErrSourceNotFound):
-		respondError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, migration.ErrOperationCancelled),
-		errors.Is(err, migration.ErrConflict),
-		errors.Is(err, migration.ErrDestinationCollision),
-		errors.Is(err, migration.ErrSourceUnavailable):
-		respondError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, migration.ErrHostileArchive),
-		errors.Is(err, migration.ErrIntegrityFailed),
-		errors.Is(err, migration.ErrUnsupportedArtifact):
-		respondError(w, http.StatusUnprocessableEntity, err.Error())
-	default:
-		respondInternalError(w, err)
-	}
 }

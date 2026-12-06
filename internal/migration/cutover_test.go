@@ -624,3 +624,70 @@ func TestCutover_EdgeCasesAndErrors(t *testing.T) {
 		t.Fatalf("expected unmet gates for unreconstructed schedule, got %+v", unreconSummary)
 	}
 }
+
+func TestCutoverBlockedWhenAppHealthNotConfirmed(t *testing.T) {
+	f := setupCutoverFixture(t, false)
+	ctx := context.Background()
+
+	f.completeAllReviews(t)
+	backupRunID := f.recordFreshVerifiedBackup(t)
+
+	// Record a passing isolated restore drill with all automated checks passing,
+	// but WITHOUT confirming the application-health checklist.
+	started := time.Now().UTC().Add(20 * time.Second)
+	completed := started.Add(5 * time.Second)
+	restoreRunID, err := f.database.CreateJobRun(db.JobRun{
+		JobID:       f.prodJobID,
+		Status:      "success",
+		BackupType:  "full",
+		RunType:     "restore",
+		ItemsTotal:  1,
+		ItemsDone:   1,
+		ItemsFailed: 0,
+		StartedAt:   started,
+		CompletedAt: &completed,
+	})
+	if err != nil {
+		t.Fatalf("CreateJobRun restore: %v", err)
+	}
+
+	confirmFalse := false
+	if _, err := f.svc.ValidateSchedule(ctx, f.session.ID, "main", ValidateScheduleRequest{
+		BackupRunID:  &backupRunID,
+		RestoreRunID: &restoreRunID,
+		AutomatedChecks: &AutomatedDrillChecks{
+			IsolatedDestination: "/mnt/user/restore-drill/mosquitto",
+			ArchiveReadable:     true,
+			PathsVerified:       true,
+			FilesExtracted:      true,
+			ContainerStarted:    true,
+		},
+		ConfirmAppHealth: &confirmFalse,
+	}); err != nil {
+		t.Fatalf("ValidateSchedule: %v", err)
+	}
+
+	summary, err := f.svc.GetCutoverSummary(ctx, f.session.ID)
+	if err != nil {
+		t.Fatalf("GetCutoverSummary: %v", err)
+	}
+	if summary.ReadyForCutover {
+		t.Fatalf("expected ReadyForCutover=false when app_health_confirmed is not confirmed, got true")
+	}
+
+	drillGate := gateByKey(t, summary.Gates, "restore_drills")
+	if drillGate.Passed {
+		t.Fatalf("expected restore_drills gate to fail when app_health_confirmed is unmet")
+	}
+	if !strings.Contains(drillGate.Reason, "application-health") {
+		t.Fatalf("expected restore_drills reason to mention application-health confirmation, got %q", drillGate.Reason)
+	}
+	if len(summary.UnmetGates) == 0 || !strings.Contains(strings.Join(summary.UnmetGates, " | "), "application-health") {
+		t.Fatalf("expected unmet_gates to include application-health failure, got %v", summary.UnmetGates)
+	}
+
+	_, err = f.svc.CompleteSession(ctx, f.session.ID, CompleteSessionRequest{Confirmed: true})
+	if !errors.Is(err, ErrCutoverBlocked) {
+		t.Fatalf("expected CompleteSession to fail with ErrCutoverBlocked, got %v", err)
+	}
+}

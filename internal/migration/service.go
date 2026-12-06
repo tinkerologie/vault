@@ -107,6 +107,11 @@ func WithInPlaceApprovalTTL(ttl time.Duration) Option {
 	}
 }
 
+type activeOp struct {
+	id     uint64
+	cancel context.CancelFunc
+}
+
 // Service coordinates AppData Backup discovery, inventory persistence, verification, browsing, reconstruction, validation, and cancellation.
 type Service struct {
 	db                 *db.DB
@@ -121,9 +126,10 @@ type Service struct {
 	schedReload        func() error
 	valRunner          ValidationRunner
 
-	mu      sync.Mutex
-	cancels map[int64]context.CancelFunc
-	bgWG    sync.WaitGroup
+	mu       sync.Mutex
+	nextOpID uint64
+	cancels  map[int64]activeOp
+	bgWG     sync.WaitGroup
 }
 
 // NewService creates a new migration Service backed by database.
@@ -135,7 +141,7 @@ func NewService(database *db.DB, opts ...Option) *Service {
 		inPlaceHostRoot:    string(filepath.Separator),
 		inPlaceClock:       time.Now,
 		inPlaceApprovalTTL: defaultInPlaceApprovalTTL,
-		cancels:            make(map[int64]context.CancelFunc),
+		cancels:            make(map[int64]activeOp),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -373,10 +379,10 @@ func (s *Service) CancelOperation(ctx context.Context, id int64) (bool, error) {
 		return false, err
 	}
 	s.mu.Lock()
-	cancel, ok := s.cancels[id]
+	op, ok := s.cancels[id]
 	s.mu.Unlock()
-	if ok && cancel != nil {
-		cancel()
+	if ok && op.cancel != nil {
+		op.cancel()
 		return true, nil
 	}
 	return false, nil
@@ -422,16 +428,20 @@ func (s *Service) GetSession(ctx context.Context, id int64) (SessionView, error)
 func (s *Service) registerOperation(parent context.Context, sessionID int64) (context.Context, func()) {
 	opCtx, cancel := context.WithCancel(parent)
 	s.mu.Lock()
-	if prev, ok := s.cancels[sessionID]; ok && prev != nil {
-		prev()
+	s.nextOpID++
+	myID := s.nextOpID
+	if prev, ok := s.cancels[sessionID]; ok && prev.cancel != nil {
+		prev.cancel()
 	}
-	s.cancels[sessionID] = cancel
+	s.cancels[sessionID] = activeOp{id: myID, cancel: cancel}
 	s.mu.Unlock()
 
 	return opCtx, func() {
 		cancel()
 		s.mu.Lock()
-		delete(s.cancels, sessionID)
+		if cur, ok := s.cancels[sessionID]; ok && cur.id == myID {
+			delete(s.cancels, sessionID)
+		}
 		s.mu.Unlock()
 	}
 }

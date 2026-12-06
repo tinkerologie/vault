@@ -140,6 +140,14 @@ type DeleteOutcome struct {
 // removed the rows while the backup goroutine kept going, which is what made
 // "delete" look like the only way to stop a job (issue #235).
 func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
+	// Refuse deleting any Legacy History Job regardless of deleteFiles so
+	// imported legacy Restore Points are never cascade-deleted (ADR 0011).
+	if job, jErr := i.db.GetJob(id); jErr == nil && job.IsLegacyHistory() {
+		return DeleteOutcome{}, ErrLegacyHistoryProtected
+	} else if jErr != nil && !errors.Is(jErr, db.ErrNotFound) {
+		return DeleteOutcome{}, jErr
+	}
+
 	if i.runner != nil {
 		if st := i.runner.Status(); st.Active && st.JobID == id && st.RunType == "restore" {
 			return DeleteOutcome{}, ErrRestoreInProgress

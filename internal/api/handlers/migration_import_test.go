@@ -162,11 +162,13 @@ func TestMigrationImportHandler_ImportConflictAndGuards(t *testing.T) {
 		t.Fatalf("expected would_delete=[], got %+v", preview["would_delete"])
 	}
 
-	// 5e. Delete job with deleteFiles=true -> 400 Bad Request
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/v1/jobs/%d?deleteFiles=true", legacyJobID), nil))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("Delete legacy job with deleteFiles=true: expected 400, got %d body=%s", w.Code, w.Body.String())
+	// 5e. Delete legacy history job (with or without deleteFiles=true) -> 409 Conflict
+	for _, query := range []string{"", "?deleteFiles=true"} {
+		w = httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/v1/jobs/%d%s", legacyJobID, query), nil))
+		if w.Code != http.StatusConflict {
+			t.Fatalf("Delete legacy job%s: expected 409, got %d body=%s", query, w.Code, w.Body.String())
+		}
 	}
 
 	// 5f. Recovery plan excludes legacy history job from protected/pending counts.

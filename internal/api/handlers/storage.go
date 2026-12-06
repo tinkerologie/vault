@@ -202,6 +202,10 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
+	if existing.IsReadOnlyLegacy() {
+		respondError(w, http.StatusConflict, "read-only legacy storage destinations cannot be modified")
+		return
+	}
 	// Decode into a partial payload so we can distinguish "field omitted"
 	// from "field explicitly set to empty". Previously the handler decoded
 	// into a zero-valued db.StorageDestination and wrote the whole row,
@@ -292,6 +296,13 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(w, r, "id")
 	if !ok {
+		return
+	}
+	if existing, err := h.db.GetStorageDestination(id); err == nil && existing.IsReadOnlyLegacy() {
+		respondError(w, http.StatusConflict, "read-only legacy storage destinations cannot be deleted")
+		return
+	} else if err != nil && !errors.Is(err, db.ErrNotFound) {
+		respondInternalError(w, err)
 		return
 	}
 

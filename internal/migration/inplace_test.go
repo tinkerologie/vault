@@ -784,7 +784,7 @@ func TestInPlaceEdgeCasesAndTarMemberTypes(t *testing.T) {
 			{name: "/mnt/user/appdata/badsym/escape", typeflag: tar.TypeSymlink, linkname: "../../../../etc/passwd"},
 		})
 		writeTarFixture(t, filepath.Join(setDir, "plain.tar"), "none", map[string]string{
-			"/boot/config/plugins/myplugin/settings.cfg": "k=v\n",
+			"/boot/config/plugins/dockerMan/templates-user/my-plain.xml": "<Container/>\n",
 		})
 	})
 
@@ -808,7 +808,7 @@ func TestInPlaceEdgeCasesAndTarMemberTypes(t *testing.T) {
 		t.Fatalf("ExecuteInPlaceRestore richapp: res=%+v err=%v", richRes, err)
 	}
 
-	// Plain tar targeting /boot/config/plugins/myplugin succeeds.
+	// Plain tar targeting /boot/config/plugins/dockerMan/templates-user succeeds.
 	plain := env.artifacts["plain.tar"]
 	plainPlan, err := env.svc.BuildInPlacePlan(ctx, env.sess.ID, plain.ID)
 	if err != nil {
@@ -908,6 +908,9 @@ func TestInPlaceEdgeCasesAndTarMemberTypes(t *testing.T) {
 	}
 
 	// Direct unit checks on path helpers.
+	validateInPlaceLogicalPath := func(artifactType, logicalPath string) error {
+		return validateInPlaceLogicalPathWithPolicy(artifactType, logicalPath, inPlacePolicy{})
+	}
 	if err := validateInPlaceLogicalPath(ArtifactTypeContainerArchive, "/mnt/user/appdata/\x00bad"); !errors.Is(err, ErrUnsafeInPlaceTarget) {
 		t.Errorf("expected control char rejected, got %v", err)
 	}
@@ -920,8 +923,27 @@ func TestInPlaceEdgeCasesAndTarMemberTypes(t *testing.T) {
 	if err := validateInPlaceLogicalPath(ArtifactTypeTemplate, "/etc/my.xml"); !errors.Is(err, ErrUnsafeInPlaceTarget) {
 		t.Errorf("expected wrong dir template rejected, got %v", err)
 	}
-	if err := validateInPlaceLogicalPath(ArtifactTypeContainerArchive, "/tmp/test/file.txt"); err != nil {
-		t.Errorf("expected /tmp path allowed, got %v", err)
+	if err := validateInPlaceLogicalPath(ArtifactTypeContainerArchive, "/tmp/evil/file.txt"); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+		t.Errorf("expected /tmp path rejected in production policy, got %v", err)
+	}
+	if err := validateInPlaceLogicalPathWithPolicy(ArtifactTypeContainerArchive, "/tmp/test/file.txt", inPlacePolicy{allowTestTmp: true}); err != nil {
+		t.Errorf("expected /tmp path allowed under test hostRoot policy, got %v", err)
+	}
+	for _, denied := range []string{
+		"/boot/config/plugins/vault/vault.db",
+		"/boot/config/plugins/appdata.backup/config.json",
+		"/boot/config/plugins/appdata.backup.beta/config.json",
+		"/boot/config/plugins/other.plugin/secret.cfg",
+	} {
+		if err := validateInPlaceLogicalPath(ArtifactTypeContainerArchive, denied); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+			t.Errorf("expected %q rejected, got %v", denied, err)
+		}
+	}
+	if err := validateInPlaceLogicalPathWithPolicy(ArtifactTypeExtraFiles, "/mnt/user/custom/config.json", inPlacePolicy{configPath: "/mnt/user/custom/config.json"}); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+		t.Errorf("expected session ConfigPath rejected, got %v", err)
+	}
+	if err := validateInPlaceLogicalPath(ArtifactTypeExtraFiles, "/boot/config/plugins/dockerMan/templates-user/my-app.xml"); err != nil {
+		t.Errorf("expected dockerMan templates-user path allowed, got %v", err)
 	}
 	if err := validateInPlaceLogicalPath(ArtifactTypeVMMetadata, "/etc/libvirt/qemu/a.xml"); !errors.Is(err, ErrInPlaceUnsupported) {
 		t.Errorf("expected vm_metadata rejected, got %v", err)
@@ -1034,17 +1056,17 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 		t.Errorf("verifyNoSymlinkInRoot non-dir parent = %v", err)
 	}
 
-	if _, _, err := extractTarToPinnedHostRoot(ctx, filepath.Join(rootDir, "missing.tar"), "none", ArtifactTypeContainerArchive, pinned); err == nil {
+	if _, _, err := extractTarToPinnedHostRoot(ctx, filepath.Join(rootDir, "missing.tar"), "none", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); err == nil {
 		t.Errorf("expected error on missing tar")
 	}
 	badTarPath := filepath.Join(rootDir, "unsupported.tar")
 	if err := os.WriteFile(badTarPath, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := extractTarToPinnedHostRoot(ctx, badTarPath, "lz4", ArtifactTypeContainerArchive, pinned); !errors.Is(err, ErrUnsupportedArtifact) {
+	if _, _, err := extractTarToPinnedHostRoot(ctx, badTarPath, "lz4", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); !errors.Is(err, ErrUnsupportedArtifact) {
 		t.Errorf("expected ErrUnsupportedArtifact for lz4, got %v", err)
 	}
-	if _, _, err := extractTarToPinnedHostRoot(ctx, badTarPath, "zstd", ArtifactTypeContainerArchive, pinned); err == nil {
+	if _, _, err := extractTarToPinnedHostRoot(ctx, badTarPath, "zstd", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); err == nil {
 		t.Errorf("expected error on bad zstd stream")
 	}
 	if _, _, err := copyTemplateToPinnedHostRoot(ctx, badTarPath, "notxml.txt", pinned); !errors.Is(err, ErrUnsafeInPlaceTarget) {
@@ -1055,10 +1077,10 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 	}
 
 	// Additional path/helper edge cases.
-	if err := validateInPlaceLogicalPath(ArtifactTypeContainerArchive, "/home/user/data"); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+	if err := validateInPlaceLogicalPathWithPolicy(ArtifactTypeContainerArchive, "/home/user/data", inPlacePolicy{}); !errors.Is(err, ErrUnsafeInPlaceTarget) {
 		t.Errorf("expected /home rejected, got %v", err)
 	}
-	if err := validateInPlaceSymlinkTarget(ArtifactTypeContainerArchive, "mnt/user/appdata/a/link", "/etc/passwd"); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+	if err := validateInPlaceSymlinkTargetWithPolicy(ArtifactTypeContainerArchive, "mnt/user/appdata/a/link", "/etc/passwd", inPlacePolicy{}); !errors.Is(err, ErrUnsafeInPlaceTarget) {
 		t.Errorf("expected absolute symlink rejected, got %v", err)
 	}
 	if len(inPlaceUnsupportedOps("unknown")) != 0 {
@@ -1131,7 +1153,7 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 	} {
 		tarPath := filepath.Join(rootDir, tc.name+".tar.gz")
 		writeAdvancedTarGz(t, tarPath, tc.entries)
-		if _, _, err := extractTarToPinnedHostRoot(ctx, tarPath, "gzip", ArtifactTypeContainerArchive, pinned); !errors.Is(err, tc.wantErr) {
+		if _, _, err := extractTarToPinnedHostRoot(ctx, tarPath, "gzip", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); !errors.Is(err, tc.wantErr) {
 			t.Errorf("extractTarToPinnedHostRoot(%s) = %v, want %v", tc.name, err, tc.wantErr)
 		}
 	}
@@ -1145,8 +1167,22 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 	}
 	swappedTar := filepath.Join(rootDir, "swapped.tar.gz")
 	writeTarFixture(t, swappedTar, "gzip", map[string]string{"/mnt/user/appdata/swapped/f.txt": "x"})
-	if _, _, err := extractTarToPinnedHostRoot(ctx, swappedTar, "gzip", ArtifactTypeContainerArchive, pinned); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+	if _, _, err := extractTarToPinnedHostRoot(ctx, swappedTar, "gzip", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); !errors.Is(err, ErrUnsafeInPlaceTarget) {
 		t.Errorf("expected ErrUnsafeInPlaceTarget on swapped symlink, got %v", err)
+	}
+
+	// Hardlink whose target traverses an existing symlink on the pinned host root must be refused.
+	hardlinkEscapeTar := filepath.Join(rootDir, "hardlink_escape.tar.gz")
+	writeAdvancedTarGz(t, hardlinkEscapeTar, []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+	}{
+		{name: "/mnt/user/appdata/safe/escape.txt", typeflag: tar.TypeLink, linkname: "/mnt/user/appdata/swapped/passwd"},
+	})
+	if _, _, err := extractTarToPinnedHostRoot(ctx, hardlinkEscapeTar, "gzip", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+		t.Errorf("expected ErrUnsafeInPlaceTarget on hardlink-to-symlink escape, got %v", err)
 	}
 
 	// computeFileSHA256 missing file and cancelled ctx.

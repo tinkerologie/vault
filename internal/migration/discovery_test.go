@@ -491,3 +491,41 @@ func TestAdditionalEdgeCoverage(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput for missing config path, got %v", err)
 	}
 }
+
+func TestRegisterOperationCancelMapRace(t *testing.T) {
+	database := openTestDB(t)
+	svc := NewService(database, WithPluginCandidates(nil))
+	ctx := context.Background()
+
+	// Op 1 registers on session 42, then Op 2 supersedes Op 1.
+	// Calling Op 1's cleanup must NOT remove Op 2 from the cancel map.
+	ctx1, cleanup1 := svc.registerOperation(ctx, 42)
+	ctx2, cleanup2 := svc.registerOperation(ctx, 42)
+	if ctx1.Err() == nil {
+		t.Fatal("expected op1 context to be cancelled when op2 superseded it")
+	}
+	if ctx2.Err() != nil {
+		t.Fatalf("expected op2 context to remain active, got %v", ctx2.Err())
+	}
+
+	cleanup1()
+
+	svc.mu.Lock()
+	cur, ok := svc.cancels[42]
+	svc.mu.Unlock()
+	if !ok || cur.cancel == nil {
+		t.Fatal("op1 cleanup erroneously deleted op2's cancel entry")
+	}
+	cur.cancel()
+	if ctx2.Err() == nil {
+		t.Fatal("expected op2 context to be cancelled via its retained cancel entry")
+	}
+	cleanup2()
+
+	svc.mu.Lock()
+	_, stillPresent := svc.cancels[42]
+	svc.mu.Unlock()
+	if stillPresent {
+		t.Fatal("expected cancel map entry to be removed after op2 cleanup")
+	}
+}

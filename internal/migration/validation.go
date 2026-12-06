@@ -588,7 +588,7 @@ func (s *Service) evaluateScheduleValidation(
 	}
 	reviewsPassed := sched.ReviewStatus == ReviewStatusCompleted && pendingReviews == 0
 	reviewsGate := ValidationGate{
-		Key:    "settings_review",
+		Key:    GateKeySettingsReview,
 		Label:  "Settings reviews completed",
 		Passed: reviewsPassed,
 	}
@@ -644,7 +644,7 @@ func (s *Service) evaluateBackupEvidence(
 	view *ScheduleValidationView,
 ) (ValidationGate, *db.JobRun) {
 	gate := ValidationGate{
-		Key:   "fresh_verified_backup",
+		Key:   GateKeyFreshVerifiedBackup,
 		Label: "Fresh verified backup covering all selected containers",
 	}
 
@@ -784,11 +784,11 @@ func (s *Service) evaluateRestoreDrillEvidence(
 	view *ScheduleValidationView,
 ) (ValidationGate, ValidationGate) {
 	drillGate := ValidationGate{
-		Key:   "isolated_restore_drill",
+		Key:   GateKeyIsolatedRestoreDrill,
 		Label: "Isolated restore drill automated checks passed",
 	}
 	healthGate := ValidationGate{
-		Key:   "app_health_confirmed",
+		Key:   GateKeyAppHealthConfirmed,
 		Label: "Application-health checklist explicitly confirmed",
 	}
 
@@ -924,11 +924,11 @@ func validateIsolatedDestination(raw string) (string, error) {
 		return "", fmt.Errorf("%w: isolated_destination is required", ErrInvalidInput)
 	}
 	if err := safepath.RejectControlChars(cleaned); err != nil {
-		return "", fmt.Errorf("%w: invalid isolated_destination: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: invalid isolated_destination: %w", ErrInvalidInput, err)
 	}
 	norm, err := safepath.CheckCustomRestoreDestination(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("%w: isolated_destination must be a safe alternate directory: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: isolated_destination must be a safe alternate directory: %w", ErrInvalidInput, err)
 	}
 	norm = filepath.Clean(norm)
 	// Refuse live production appdata root so a restore drill never overwrites live containers.

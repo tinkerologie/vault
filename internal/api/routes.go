@@ -297,7 +297,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/sessions/{id}/artifacts/{artifactId}/contents", migrationH.BrowseArtifactContents)
 			r.Post("/sessions/{id}/artifacts/{artifactId}/restore", migrationH.RestoreArtifact)
 			r.Post("/sessions/{id}/artifacts/{artifactId}/inplace-plan", migrationH.BuildInPlacePlan)
-			r.Post("/sessions/{id}/artifacts/{artifactId}/inplace-approve", migrationH.ApproveInPlacePlan)
+			r.With(LocalOnly).Post("/sessions/{id}/artifacts/{artifactId}/inplace-approve", migrationH.ApproveInPlacePlan)
 			r.Post("/sessions/{id}/artifacts/{artifactId}/inplace-restore", migrationH.ExecuteInPlaceRestore)
 			r.Post("/sessions/{id}/import", migrationH.ImportSets)
 			r.Post("/sessions/{id}/reconstruct", migrationH.Reconstruct)

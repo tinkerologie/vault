@@ -182,6 +182,9 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"Job.MaxParallelUploads":    "Maximum number of uploads at the same time for this job. A value of 0 uses the default of 3.",
 	"Job.AdaptiveEnabled":       "If true, Vault postpones a backup while a container, VM, or folder for the job is active. Vault checks again until the items become idle or the time limit ends. Global adaptive settings supply the limits.",
 	"Job.AutoIncludeContainers": "If true, Vault adds new Docker containers to the job during a backup run. Vault skips containers with the vault.exclude label.",
+	"Job.JobKind":               "Job classification (standard or legacy_history) for AppData Backup migration.",
+	"Job.MigrationSessionID":    "Optional foreign key linking a migrated job to its AppData Backup migration session.",
+	"Job.ScheduleLocked":        "If true, the job schedule is locked until migration settings review and recovery validation complete.",
 	"Job.CreatedAt":             "Timestamp when the job was created.",
 	"Job.UpdatedAt":             "Timestamp when the job was last modified.",
 
@@ -206,6 +209,8 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"StorageDestination.CapacitySource":         "How the capacity figures were obtained (e.g. statfs, api).",
 	"StorageDestination.CapacityError":          "Error message from the most recent failed capacity probe.",
 	"StorageDestination.AnomalySensitivity":     "Sensitivity for anomaly detection on this destination. An empty value uses the global default.",
+	"StorageDestination.ReadOnly":               "If true, the destination is read-only and cannot be used as a backup target or modified.",
+	"StorageDestination.MigrationSource":        "Source plugin identifier when the destination was created for read-only legacy migration history.",
 	"StorageDestination.CreatedAt":              "Timestamp when the destination was created.",
 	"StorageDestination.UpdatedAt":              "Timestamp when the destination was last modified.",
 
@@ -267,15 +272,20 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 // treats them as accounted-for.
 var InternalFields = map[string]bool{
 	// db.Job
-	"Job.ID":            true,
-	"Job.StorageDestID": true,
-	"Job.SourceID":      true,
-	"Job.CreatedAt":     true,
-	"Job.UpdatedAt":     true,
+	"Job.ID":                 true,
+	"Job.StorageDestID":      true,
+	"Job.SourceID":           true,
+	"Job.JobKind":            true,
+	"Job.MigrationSessionID": true,
+	"Job.ScheduleLocked":     true,
+	"Job.CreatedAt":          true,
+	"Job.UpdatedAt":          true,
 
 	// db.StorageDestination
 	"StorageDestination.ID":                    true,
 	"StorageDestination.Config":                true,
+	"StorageDestination.ReadOnly":              true,
+	"StorageDestination.MigrationSource":       true,
 	"StorageDestination.LastHealthCheckAt":     true,
 	"StorageDestination.LastHealthCheckStatus": true,
 	"StorageDestination.LastHealthCheckError":  true,
