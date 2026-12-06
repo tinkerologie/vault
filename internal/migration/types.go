@@ -88,6 +88,11 @@ var (
 	ErrSourceUnavailable    = errors.New("legacy artifact source is unavailable")
 	ErrIntegrityFailed      = errors.New("legacy artifact failed integrity verification")
 	ErrDestinationCollision = errors.New("restore destination already contains conflicting files")
+	ErrInPlaceUnsupported   = errors.New("artifact type is not eligible for in-place restoration")
+	ErrUnsafeInPlaceTarget  = errors.New("in-place restore target path failed safety validation")
+	ErrApprovalPlanMismatch = errors.New("in-place restore plan changed since approval; a new review is required")
+	ErrApprovalExpired      = errors.New("in-place restore approval has expired; a new review is required")
+	ErrApprovalConsumed     = errors.New("in-place restore approval has already been used")
 )
 
 // Warning describes a non-fatal issue, unsupported input, or source-loss notice.

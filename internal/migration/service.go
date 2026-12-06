@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 )
@@ -69,15 +70,56 @@ func WithValidationRunner(r ValidationRunner) Option {
 	}
 }
 
+// WithContainerLifecycle injects Docker container inspection/stop/start hooks
+// used by in-place legacy restoration (#764).
+func WithContainerLifecycle(lc ContainerLifecycle) Option {
+	return func(s *Service) {
+		s.containerLifecycle = lc
+	}
+}
+
+// WithInPlaceHostRoot overrides the host root filesystem directory used when
+// resolving and pinning in-place legacy restore targets (defaults to "/").
+// Intended for isolated tests while preserving full logical path-policy and symlink checks.
+func WithInPlaceHostRoot(root string) Option {
+	return func(s *Service) {
+		if strings.TrimSpace(root) != "" {
+			s.inPlaceHostRoot = filepath.Clean(root)
+		}
+	}
+}
+
+// WithInPlaceClock overrides the clock used for approval timestamps and expiry (#764).
+func WithInPlaceClock(clock func() time.Time) Option {
+	return func(s *Service) {
+		if clock != nil {
+			s.inPlaceClock = clock
+		}
+	}
+}
+
+// WithInPlaceApprovalTTL overrides the validity window for in-place restore approvals (#764).
+func WithInPlaceApprovalTTL(ttl time.Duration) Option {
+	return func(s *Service) {
+		if ttl > 0 {
+			s.inPlaceApprovalTTL = ttl
+		}
+	}
+}
+
 // Service coordinates AppData Backup discovery, inventory persistence, verification, browsing, reconstruction, validation, and cancellation.
 type Service struct {
-	db                *db.DB
-	candidates        []PluginCandidate
-	broadcaster       EventBroadcaster
-	verifyConcurrency int
-	containers        ContainerLister
-	schedReload       func() error
-	valRunner         ValidationRunner
+	db                 *db.DB
+	candidates         []PluginCandidate
+	broadcaster        EventBroadcaster
+	verifyConcurrency  int
+	containers         ContainerLister
+	containerLifecycle ContainerLifecycle
+	inPlaceHostRoot    string
+	inPlaceClock       func() time.Time
+	inPlaceApprovalTTL time.Duration
+	schedReload        func() error
+	valRunner          ValidationRunner
 
 	mu      sync.Mutex
 	cancels map[int64]context.CancelFunc
@@ -87,10 +129,13 @@ type Service struct {
 // NewService creates a new migration Service backed by database.
 func NewService(database *db.DB, opts ...Option) *Service {
 	s := &Service{
-		db:                database,
-		candidates:        DefaultPluginCandidates(),
-		verifyConcurrency: defaultVerifyConcurrency,
-		cancels:           make(map[int64]context.CancelFunc),
+		db:                 database,
+		candidates:         DefaultPluginCandidates(),
+		verifyConcurrency:  defaultVerifyConcurrency,
+		inPlaceHostRoot:    string(filepath.Separator),
+		inPlaceClock:       time.Now,
+		inPlaceApprovalTTL: defaultInPlaceApprovalTTL,
+		cancels:            make(map[int64]context.CancelFunc),
 	}
 	for _, opt := range opts {
 		if opt != nil {
