@@ -3,6 +3,7 @@
   import InlineSpinner from '../InlineSpinner.svelte'
   import ArchiveBrowserModal from './ArchiveBrowserModal.svelte'
   import LegacyRestoreModal from './LegacyRestoreModal.svelte'
+  import InPlaceReviewModal from './InPlaceReviewModal.svelte'
 
   let {
     session,
@@ -18,9 +19,11 @@
   let expandedSets = $state({})
   let browsingArtifact = $state(null)
   let restoringArtifact = $state(null)
+  let inPlaceArtifact = $state(null)
 
   const BROWSABLE_TYPES = new Set(['container_archive', 'extra_files', 'vm_metadata', 'flash_backup'])
   const RESTORABLE_TYPES = new Set(['container_archive', 'extra_files', 'template', 'vm_metadata', 'flash_backup'])
+  const INPLACE_TYPES = new Set(['container_archive', 'extra_files', 'template'])
 
   function toggleSet(id) {
     expandedSets = { ...expandedSets, [id]: !expandedSets[id] }
@@ -32,6 +35,10 @@
 
   function canRestore(art) {
     return Boolean(art?.available && art?.supported && RESTORABLE_TYPES.has(art?.artifact_type))
+  }
+
+  function canRestoreInPlace(art) {
+    return Boolean(art?.available && art?.supported && INPLACE_TYPES.has(art?.artifact_type))
   }
 
   function formatBytes(bytes) {
@@ -454,6 +461,16 @@
                                   {art.artifact_type === 'vm_metadata' || art.artifact_type === 'flash_backup' ? 'Export to Alternate' : 'Restore to Alternate'}
                                 </button>
                               {/if}
+                              {#if canRestoreInPlace(art)}
+                                <button
+                                  type="button"
+                                  class="btn btn-secondary text-xs"
+                                  aria-label="Review in-place restore for {art.artifact_name}"
+                                  onclick={() => { inPlaceArtifact = art }}
+                                >
+                                  In-Place Restore (Review Required)
+                                </button>
+                              {/if}
                               {#if !canBrowse(art) && !canRestore(art)}
                                 <span class="text-text-dim">–</span>
                               {/if}
@@ -486,5 +503,13 @@
     sessionId={session.id}
     artifact={restoringArtifact}
     onClose={() => { restoringArtifact = null }}
+  />
+{/if}
+
+{#if inPlaceArtifact}
+  <InPlaceReviewModal
+    sessionId={session.id}
+    artifact={inPlaceArtifact}
+    onClose={() => { inPlaceArtifact = null }}
   />
 {/if}

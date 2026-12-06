@@ -12,7 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/go-chi/chi/v5"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/db"
@@ -119,10 +121,11 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
-	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+3)
+	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+4)
 	migOpts = append(migOpts,
 		migration.WithBroadcaster(s.hub),
 		migration.WithContainerLister(dockerContainerLister{}),
+		migration.WithContainerLifecycle(dockerContainerLifecycle{}),
 		migration.WithScheduleReloader(func() error {
 			if s.schedReload != nil {
 				return s.schedReload()
@@ -328,4 +331,44 @@ func (dockerContainerLister) ListContainers(_ context.Context) ([]migration.Cont
 		})
 	}
 	return out, nil
+}
+
+// dockerContainerLifecycle adapts the Docker Engine client to migration.ContainerLifecycle.
+type dockerContainerLifecycle struct{}
+
+func (dockerContainerLifecycle) IsRunning(ctx context.Context, name string) (bool, bool, error) {
+	cli, err := dockerclient.New(dockerclient.FromEnv, dockerclient.WithAPIVersionNegotiation())
+	if err != nil {
+		return false, false, err
+	}
+	defer cli.Close()
+	res, err := cli.ContainerInspect(ctx, name, dockerclient.ContainerInspectOptions{})
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	running := res.Container.State != nil && res.Container.State.Running
+	return running, true, nil
+}
+
+func (dockerContainerLifecycle) Stop(ctx context.Context, name string) error {
+	cli, err := dockerclient.New(dockerclient.FromEnv, dockerclient.WithAPIVersionNegotiation())
+	if err != nil {
+		return err
+	}
+	defer cli.Close()
+	_, err = cli.ContainerStop(ctx, name, dockerclient.ContainerStopOptions{})
+	return err
+}
+
+func (dockerContainerLifecycle) Start(ctx context.Context, name string) error {
+	cli, err := dockerclient.New(dockerclient.FromEnv, dockerclient.WithAPIVersionNegotiation())
+	if err != nil {
+		return err
+	}
+	defer cli.Close()
+	_, err = cli.ContainerStart(ctx, name, dockerclient.ContainerStartOptions{})
+	return err
 }

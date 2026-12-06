@@ -422,6 +422,16 @@ export const api = {
     request('POST', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/restore`, data, {
       timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
+  planInPlaceLegacyRestore: (sessionId, artifactId) =>
+    request('POST', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/inplace-plan`, null, {
+      timeoutMs: TEST_TIMEOUT_MS,
+    }),
+  approveInPlaceLegacyRestore: (sessionId, artifactId, data) =>
+    request('POST', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/inplace-approve`, data),
+  executeInPlaceLegacyRestore: (sessionId, artifactId, data) =>
+    request('POST', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/inplace-restore`, data, {
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
   importMigrationSets: (id, data) =>
     request('POST', `/migrations/appdata/sessions/${id}/import`, data, {
       timeoutMs: TEST_TIMEOUT_MS,

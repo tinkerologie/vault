@@ -273,6 +273,9 @@ func TestMigrationRepoCRUDAndDefaults(t *testing.T) {
 	if err := d.ConsumeMigrationInPlaceApproval(ctx, appr.ID, now); err != nil {
 		t.Fatalf("ConsumeMigrationInPlaceApproval: %v", err)
 	}
+	if err := d.ConsumeMigrationInPlaceApproval(ctx, appr.ID, now); err != ErrNotFound {
+		t.Fatalf("expected second ConsumeMigrationInPlaceApproval to return ErrNotFound, got %v", err)
+	}
 	apprs, err := d.ListMigrationInPlaceApprovals(ctx, sess.ID)
 	if err != nil || len(apprs) != 1 || apprs[0].ConsumedAt == nil {
 		t.Fatalf("ListMigrationInPlaceApprovals: %v %+v", err, apprs)
