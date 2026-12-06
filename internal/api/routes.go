@@ -304,6 +304,8 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/sessions/{id}/reviews/{reviewId}", migrationH.ResolveReview)
 			r.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migrationH.ValidateSchedule)
 			r.Post("/sessions/{id}/schedules/{scheduleKey}/unlock", migrationH.UnlockSchedule)
+			r.Post("/repair/scan", migrationH.ScanPreviousImports)
+			r.Post("/repair/apply", migrationH.ApplyPreviousImportRepair)
 		})
 
 		r.Get("/runner/status", jobH.RunnerStatus)

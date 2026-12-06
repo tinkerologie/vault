@@ -91,8 +91,15 @@ func TestScanAppdataBackupsEdgeCasesB458(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScanAppdataBackups: %v", err)
 	}
-	if len(got) != 1 || got[0]["job_name"] != "plex" {
-		t.Fatalf("want one plex backup, got %v", got)
+	if len(got) != 0 {
+		t.Fatalf("retired ScanAppdataBackups must return 0 raw items, got %v", got)
+	}
+	setsFound, err := r.CountAppdataBackupSets(dest, "")
+	if err != nil {
+		t.Fatalf("CountAppdataBackupSets: %v", err)
+	}
+	if setsFound != 1 {
+		t.Fatalf("want 1 ab_* set detected, got %d", setsFound)
 	}
 
 	if _, err := r.ScanAppdataBackups(db.StorageDestination{Type: "bogus-type", Config: "{}"}, ""); err == nil {
