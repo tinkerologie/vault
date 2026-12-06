@@ -118,7 +118,10 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
-	s.migrationService = migration.NewService(database, cfg.MigrationOptions...)
+	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+1)
+	migOpts = append(migOpts, migration.WithBroadcaster(s.hub))
+	migOpts = append(migOpts, cfg.MigrationOptions...)
+	s.migrationService = migration.NewService(database, migOpts...)
 	if !cfg.ReadOnly {
 		dir := cfg.CredentialDir
 		if dir == "" && database.Path() != ":memory:" {

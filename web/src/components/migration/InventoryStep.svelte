@@ -1,18 +1,30 @@
 <script>
   import { ICONS } from '../../lib/icons.js'
+  import InlineSpinner from '../InlineSpinner.svelte'
+  import ArchiveBrowserModal from './ArchiveBrowserModal.svelte'
 
   let {
     session,
     busy = false,
+    verifying = false,
+    verifyProgress = null,
     onRefresh,
     onCancel,
+    onVerify,
     onBack,
   } = $props()
 
   let expandedSets = $state({})
+  let browsingArtifact = $state(null)
+
+  const BROWSABLE_TYPES = new Set(['container_archive', 'extra_files', 'vm_metadata', 'flash_backup'])
 
   function toggleSet(id) {
     expandedSets = { ...expandedSets, [id]: !expandedSets[id] }
+  }
+
+  function canBrowse(art) {
+    return Boolean(art?.available && art?.supported && BROWSABLE_TYPES.has(art?.artifact_type))
   }
 
   function formatBytes(bytes) {
@@ -54,6 +66,76 @@
       default: return 'bg-surface-3 text-text-muted border border-border'
     }
   }
+
+  function normalizeIntegrityStatus(art) {
+    if (!art.available || art.integrity_status === 'missing' || art.integrity_status === 'unavailable') {
+      return 'unavailable'
+    }
+    switch (art.integrity_status) {
+      case 'checking':
+      case 'verified':
+      case 'unverified':
+      case 'failed':
+      case 'unchecked':
+        return art.integrity_status
+      default:
+        return 'unchecked'
+    }
+  }
+
+  function integrityBadge(art) {
+    const status = normalizeIntegrityStatus(art)
+    switch (status) {
+      case 'verified':
+        return {
+          status,
+          label: 'Verified',
+          icon: ICONS.check,
+          cls: 'bg-success/10 text-success border border-success/30',
+          title: 'Archive readability and SHA-256 checksum verified',
+        }
+      case 'unverified':
+        return {
+          status,
+          label: 'Unverified',
+          icon: ICONS.info,
+          cls: 'bg-info/10 text-info border border-info/30',
+          title: 'Archive is readable; no SHA-256 checksum entry was listed (not corrupt)',
+        }
+      case 'checking':
+        return {
+          status,
+          label: 'Checking',
+          icon: null,
+          cls: 'bg-surface-3 text-text border border-border',
+          title: 'Verification in progress',
+        }
+      case 'failed':
+        return {
+          status,
+          label: 'Failed',
+          icon: ICONS.error,
+          cls: 'bg-danger/10 text-danger border border-danger/30',
+          title: art.integrity_error || 'Verification failed',
+        }
+      case 'unavailable':
+        return {
+          status,
+          label: 'Unavailable',
+          icon: ICONS.warning,
+          cls: 'bg-danger/10 text-danger border border-danger/30',
+          title: art.integrity_error || 'Artifact is missing from disk',
+        }
+      default:
+        return {
+          status: 'unchecked',
+          label: 'Unchecked',
+          icon: ICONS.clock,
+          cls: 'bg-surface-3 text-text-muted border border-border',
+          title: 'Not yet verified',
+        }
+    }
+  }
 </script>
 
 <div class="space-y-6">
@@ -81,20 +163,76 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2 shrink-0">
-        <button type="button" class="btn btn-secondary" onclick={() => onBack?.()} disabled={busy}>
+        <button type="button" class="btn btn-secondary" onclick={() => onBack?.()} disabled={busy || verifying}>
           Back to Discovery
         </button>
-        {#if busy}
+        {#if verifying}
+          <button type="button" class="btn btn-danger" onclick={() => onCancel?.(session.id)}>
+            Cancel Verification
+          </button>
+        {:else if busy}
           <button type="button" class="btn btn-danger" onclick={() => onCancel?.(session.id)}>
             Cancel Scan
           </button>
         {:else}
-          <button type="button" class="btn btn-primary" onclick={() => onRefresh?.(session.id)}>
+          <button type="button" class="btn btn-secondary" onclick={() => onRefresh?.(session.id)}>
             Refresh Inventory
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={!session.sets || session.sets.length === 0}
+            onclick={() => onVerify?.(session.id, { background: true })}
+          >
+            Verify All
           </button>
         {/if}
       </div>
     </div>
+
+    <!-- Verification progress bar -->
+    {#if verifying || verifyProgress}
+      {@const pct = verifyProgress?.percent ?? 0}
+      <div class="mt-4 bg-surface border border-border rounded-lg p-3.5 space-y-2" aria-live="polite">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex items-center gap-2 font-medium text-text">
+            {#if verifying}
+              <InlineSpinner size="xs" />
+              <span>Verifying legacy archives...</span>
+            {:else if verifyProgress?.status === 'cancelled'}
+              <span class="text-warning">Verification cancelled (resumable)</span>
+            {:else}
+              <span class="text-success">Verification complete</span>
+            {/if}
+          </div>
+          <span class="font-mono text-text-muted">
+            {verifyProgress?.completed ?? 0} / {verifyProgress?.total ?? 0} ({pct}%)
+          </span>
+        </div>
+        <div
+          class="w-full h-2 bg-surface-3 rounded-full overflow-hidden"
+          role="progressbar"
+          aria-label="Archive verification progress"
+          aria-valuenow={pct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div class="h-full bg-primary transition-all duration-200" style="width: {pct}%"></div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-text-dim">
+          <span>
+            {#if verifyProgress?.current_item}
+              Current: <span class="font-mono text-text-muted">{verifyProgress.current_item}</span>
+            {:else if verifyProgress?.skipped > 0}
+              Skipped {verifyProgress.skipped} already-checked artifact(s)
+            {/if}
+          </span>
+          <span>
+            {verifyProgress?.verified ?? 0} verified · {verifyProgress?.unverified ?? 0} unverified · {verifyProgress?.failed ?? 0} failed · {verifyProgress?.unavailable ?? 0} unavailable
+          </span>
+        </div>
+      </div>
+    {/if}
 
     <!-- Summary counters -->
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-5">
@@ -185,31 +323,45 @@
         {#each session.sets as set (set.id)}
           {@const isOpen = expandedSets[set.id] ?? (session.sets.length <= 3)}
           <div class="border border-border rounded-lg overflow-hidden bg-surface">
-            <button
-              type="button"
-              class="w-full flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-left hover:bg-surface-3/40 transition-colors"
-              aria-expanded={isOpen}
-              onclick={() => toggleSet(set.id)}
-            >
-              <div class="min-w-0">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-mono text-sm font-semibold text-text">{set.set_name}</span>
-                  <span class="px-2 py-0.5 rounded-full text-xs font-medium {stateBadgeClass(set.set_state, set.available)}">
-                    {set.available ? set.set_state : 'unavailable'}
-                  </span>
-                  <span class="text-xs text-text-dim">{set.schedule_key}</span>
+            <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 hover:bg-surface-3/40 transition-colors">
+              <button
+                type="button"
+                class="flex-1 min-w-0 flex items-center justify-between gap-3 text-left"
+                aria-expanded={isOpen}
+                onclick={() => toggleSet(set.id)}
+              >
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-mono text-sm font-semibold text-text">{set.set_name}</span>
+                    <span class="px-2 py-0.5 rounded-full text-xs font-medium {stateBadgeClass(set.set_state, set.available)}">
+                      {set.available ? set.set_state : 'unavailable'}
+                    </span>
+                    <span class="text-xs text-text-dim">{set.schedule_key}</span>
+                  </div>
+                  <div class="text-xs text-text-muted mt-0.5">
+                    {#if set.original_timestamp}
+                      Original time: {new Date(set.original_timestamp).toLocaleString()} ·
+                    {/if}
+                    {set.artifacts?.length ?? 0} artifact(s) · {formatBytes(set.size_bytes)}
+                  </div>
                 </div>
-                <div class="text-xs text-text-muted mt-0.5">
-                  {#if set.original_timestamp}
-                    Original time: {new Date(set.original_timestamp).toLocaleString()} ·
-                  {/if}
-                  {set.artifacts?.length ?? 0} artifact(s) · {formatBytes(set.size_bytes)}
-                </div>
-              </div>
-              <svg aria-hidden="true" class="w-4 h-4 text-text-muted shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={isOpen ? ICONS.chevronUp : ICONS.chevronDown}/>
-              </svg>
-            </button>
+                <svg aria-hidden="true" class="w-4 h-4 text-text-muted shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={isOpen ? ICONS.chevronUp : ICONS.chevronDown}/>
+                </svg>
+              </button>
+
+              {#if set.available}
+                <button
+                  type="button"
+                  class="btn btn-secondary text-xs shrink-0"
+                  disabled={busy || verifying}
+                  aria-label="Verify set {set.set_name}"
+                  onclick={() => onVerify?.(session.id, { set_ids: [set.id], background: true })}
+                >
+                  Verify Set
+                </button>
+              {/if}
+            </div>
 
             {#if isOpen}
               <div class="border-t border-border px-4 py-3 space-y-3">
@@ -232,16 +384,24 @@
                         <th class="py-2 pr-3 font-medium">Type</th>
                         <th class="py-2 pr-3 font-medium">Format</th>
                         <th class="py-2 pr-3 font-medium">Size</th>
-                        <th class="py-2 font-medium">Status</th>
+                        <th class="py-2 pr-3 font-medium">Integrity</th>
+                        <th class="py-2 font-medium text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-border/60">
                       {#each set.artifacts || [] as art (art.id)}
+                        {@const badge = integrityBadge(art)}
                         <tr>
                           <td class="py-2 pr-3 font-mono text-text break-all">
                             {art.artifact_name}
                             {#if art.container_name}
                               <span class="block text-text-dim font-sans">Container: {art.container_name}</span>
+                            {/if}
+                            {#if !art.supported}
+                              <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-warning/10 text-warning font-sans">Unsupported</span>
+                            {/if}
+                            {#if art.integrity_error}
+                              <span class="block text-danger font-sans mt-0.5">{art.integrity_error}</span>
                             {/if}
                             {#if art.warnings?.length > 0}
                               <span class="block text-warning font-sans mt-0.5">{art.warnings[0].message}</span>
@@ -250,15 +410,33 @@
                           <td class="py-2 pr-3 text-text-muted whitespace-nowrap">{formatArtifactType(art.artifact_type)}</td>
                           <td class="py-2 pr-3 text-text-muted whitespace-nowrap">{art.compression || '–'}</td>
                           <td class="py-2 pr-3 text-text-muted whitespace-nowrap">{formatBytes(art.size_bytes)}</td>
-                          <td class="py-2 whitespace-nowrap">
-                            {#if !art.available}
-                              <span class="px-1.5 py-0.5 rounded bg-danger/10 text-danger">Missing</span>
-                            {:else if !art.supported}
-                              <span class="px-1.5 py-0.5 rounded bg-warning/10 text-warning">Unsupported</span>
-                            {:else if art.sha256_expected}
-                              <span class="px-1.5 py-0.5 rounded bg-surface-3 text-text-muted" title="Expected SHA-256 recorded from checksums.sha256">Checksum listed</span>
+                          <td class="py-2 pr-3 whitespace-nowrap">
+                            <span
+                              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium {badge.cls}"
+                              title={badge.title}
+                            >
+                              {#if badge.status === 'checking'}
+                                <InlineSpinner size="xs" />
+                              {:else if badge.icon}
+                                <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={badge.icon}/>
+                                </svg>
+                              {/if}
+                              <span>{badge.label}</span>
+                            </span>
+                          </td>
+                          <td class="py-2 whitespace-nowrap text-right">
+                            {#if canBrowse(art)}
+                              <button
+                                type="button"
+                                class="btn btn-secondary text-xs"
+                                aria-label="Browse contents of {art.artifact_name}"
+                                onclick={() => { browsingArtifact = art }}
+                              >
+                                Browse Contents
+                              </button>
                             {:else}
-                              <span class="px-1.5 py-0.5 rounded bg-surface-3 text-text-dim">{art.integrity_status || 'unverified'}</span>
+                              <span class="text-text-dim">–</span>
                             {/if}
                           </td>
                         </tr>
@@ -274,3 +452,11 @@
     {/if}
   </section>
 </div>
+
+{#if browsingArtifact}
+  <ArchiveBrowserModal
+    sessionId={session.id}
+    artifact={browsingArtifact}
+    onClose={() => { browsingArtifact = null }}
+  />
+{/if}

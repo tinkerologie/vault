@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte'
   import { api } from '../lib/api.js'
+  import { onWsMessage } from '../lib/ws.svelte.js'
   import { ICONS } from '../lib/icons.js'
   import Spinner from '../components/Spinner.svelte'
   import DiscoveryStep from '../components/migration/DiscoveryStep.svelte'
@@ -8,6 +9,8 @@
 
   let loading = $state(true)
   let busy = $state(false)
+  let verifying = $state(false)
+  let verifyProgress = $state(null)
   let errorMsg = $state('')
   let detectResult = $state(null)
   let sessions = $state([])
@@ -39,11 +42,21 @@
     }
   }
 
+  async function reloadActiveSession(id) {
+    try {
+      activeSession = await api.getAppdataMigrationSession(id)
+      await reloadSessionList()
+    } catch {
+      // Preserve existing session view if reload fails
+    }
+  }
+
   async function handleDiscoverAuto() {
     busy = true
     errorMsg = ''
     try {
       activeSession = await api.discoverAppdataMigration({ mode: 'auto' })
+      verifyProgress = null
       await reloadSessionList()
     } catch (err) {
       errorMsg = err?.message || 'Automatic discovery failed.'
@@ -61,6 +74,7 @@
         config_path,
         source_path,
       })
+      verifyProgress = null
       await reloadSessionList()
     } catch (err) {
       errorMsg = err?.message || 'Manual discovery failed.'
@@ -74,6 +88,7 @@
     errorMsg = ''
     try {
       activeSession = await api.getAppdataMigrationSession(id)
+      verifyProgress = null
     } catch (err) {
       errorMsg = err?.message || 'Failed to resume migration session.'
     } finally {
@@ -95,15 +110,89 @@
     }
   }
 
+  async function handleVerify(id, opts = {}) {
+    verifying = true
+    errorMsg = ''
+    verifyProgress = {
+      session_id: id,
+      operation: 'verify',
+      status: 'running',
+      total: 0,
+      completed: 0,
+      verified: 0,
+      unverified: 0,
+      failed: 0,
+      unavailable: 0,
+      skipped: 0,
+      percent: 0,
+    }
+    try {
+      const res = await api.verifyMigrationSession(id, opts)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      if (!res?.background) {
+        verifying = false
+        verifyProgress = {
+          session_id: id,
+          operation: 'verify',
+          status: res?.status || 'completed',
+          total: res?.total ?? 0,
+          completed: res?.processed ?? 0,
+          verified: res?.verified ?? 0,
+          unverified: res?.unverified ?? 0,
+          failed: res?.failed ?? 0,
+          unavailable: res?.unavailable ?? 0,
+          skipped: res?.skipped ?? 0,
+          percent: 100,
+        }
+        await reloadSessionList()
+      } else {
+        verifyProgress = {
+          ...verifyProgress,
+          total: res?.total ?? 0,
+          skipped: res?.skipped ?? 0,
+        }
+      }
+    } catch (err) {
+      verifying = false
+      verifyProgress = null
+      errorMsg = err?.message || 'Failed to verify legacy archives.'
+    }
+  }
+
   async function handleCancel(id) {
     try {
       await api.cancelAppdataMigrationOperation(id)
     } catch (err) {
-      errorMsg = err?.message || 'Failed to cancel scan.'
+      errorMsg = err?.message || 'Failed to cancel operation.'
     }
   }
 
-  onMount(loadInitial)
+  onMount(() => {
+    loadInitial()
+    const unsubscribe = onWsMessage((msg) => {
+      if (msg?.type !== 'migration_progress') return
+      if (!activeSession || msg.session_id !== activeSession.id) return
+      verifyProgress = msg
+      if (msg.artifact_id && msg.artifact_state && activeSession?.sets) {
+        activeSession = {
+          ...activeSession,
+          sets: activeSession.sets.map((st) => ({
+            ...st,
+            artifacts: (st.artifacts || []).map((a) =>
+              a.id === msg.artifact_id ? { ...a, integrity_status: msg.artifact_state } : a
+            ),
+          })),
+        }
+      }
+      if (msg.status === 'completed' || msg.status === 'cancelled') {
+        verifying = false
+        reloadActiveSession(activeSession.id)
+      }
+    })
+    return unsubscribe
+  })
 </script>
 
 <div class="space-y-6">
@@ -132,9 +221,12 @@
     <InventoryStep
       session={activeSession}
       {busy}
+      {verifying}
+      {verifyProgress}
       onRefresh={handleRefresh}
       onCancel={handleCancel}
-      onBack={() => { activeSession = null; errorMsg = '' }}
+      onVerify={handleVerify}
+      onBack={() => { activeSession = null; verifyProgress = null; verifying = false; errorMsg = '' }}
     />
   {:else}
     <DiscoveryStep
