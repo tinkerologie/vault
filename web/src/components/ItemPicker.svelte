@@ -596,7 +596,7 @@
               type="button"
               aria-pressed={sel}
               onclick={() => toggle('container', container)}
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-all text-left {sel
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left {sel
                 ? 'border-vault/50 bg-vault/5'
                 : 'border-border hover:border-border-hover bg-surface-3/50'}"
             >
@@ -655,7 +655,7 @@
               type="button"
               aria-pressed={sel}
               onclick={() => toggle('vm', vm)}
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-all text-left {sel
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left {sel
                 ? 'border-vault/50 bg-vault/5'
                 : 'border-border hover:border-border-hover bg-surface-3/50'}"
             >
@@ -737,7 +737,7 @@
               type="button"
               aria-pressed={sel}
               onclick={() => toggle('folder', folder)}
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-all text-left {sel
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left {sel
                 ? 'border-vault/50 bg-vault/5'
                 : 'border-border hover:border-border-hover bg-surface-3/50'}"
             >
@@ -790,7 +790,7 @@
               type="button"
               aria-pressed={sel}
               onclick={() => toggle('folder', flash)}
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-all text-left {sel
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left {sel
                 ? 'border-vault/50 bg-vault/5'
                 : 'border-border hover:border-border-hover bg-surface-3/50'}"
             >
@@ -835,7 +835,7 @@
               type="button"
               aria-pressed={sel}
               onclick={() => toggle('plugin', plugin)}
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-all text-left {sel
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left {sel
                 ? 'border-vault/50 bg-vault/5'
                 : 'border-border hover:border-border-hover bg-surface-3/50'}"
             >
@@ -882,7 +882,7 @@
               type="button"
               aria-pressed={sel}
               onclick={() => toggle('zfs', dataset)}
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-all text-left {sel
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left {sel
                 ? 'border-vault/50 bg-vault/5'
                 : 'border-border hover:border-border-hover bg-surface-3/50'}"
             >

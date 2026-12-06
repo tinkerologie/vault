@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/svelte'
 import { fireEvent } from '@testing-library/dom'
 import { createRawSnippet, tick } from 'svelte'
-import Tooltip from './Tooltip.svelte'
+import Tooltip, { resetTooltipWarmState } from './Tooltip.svelte'
 
 describe('Tooltip trigger name', () => {
   it('names the default trigger after its label', () => {
@@ -29,6 +29,7 @@ describe('Tooltip trigger name', () => {
 describe('Tooltip behaviour', () => {
   afterEach(() => {
     vi.useRealTimers()
+    resetTooltipWarmState()
   })
 
   const trigger = () => screen.getByRole('button', { name: 'More info: Max retries' })
@@ -62,7 +63,7 @@ describe('Tooltip behaviour', () => {
     vi.useFakeTimers()
     render(Tooltip, { text: 'How many times to retry.', label: 'Max retries' })
     await fireEvent.mouseEnter(trigger())
-    vi.advanceTimersByTime(250)
+    vi.advanceTimersByTime(300)
     await tick()
     expect(tip()).not.toBeNull()
     await fireEvent.click(trigger())
@@ -76,7 +77,7 @@ describe('Tooltip behaviour', () => {
     vi.useFakeTimers()
     render(Tooltip, { text: 'How many times to retry.', label: 'Max retries' })
     await fireEvent.mouseEnter(trigger())
-    vi.advanceTimersByTime(250)
+    vi.advanceTimersByTime(300)
     await tick()
     await fireEvent.mouseLeave(trigger())
     await fireEvent.mouseEnter(tip())
@@ -93,12 +94,53 @@ describe('Tooltip behaviour', () => {
     vi.useFakeTimers()
     render(Tooltip, { text: 'How many times to retry.', label: 'Max retries' })
     await fireEvent.mouseEnter(trigger())
-    vi.advanceTimersByTime(250)
+    vi.advanceTimersByTime(300)
     await tick()
     await fireEvent.mouseLeave(trigger())
     vi.advanceTimersByTime(1000)
     await tick()
     expect(tip()).toBeNull()
+  })
+
+  it('waits 300ms on first hover, then opens adjacent tooltips instantly within the warm window', async () => {
+    vi.useFakeTimers()
+    render(Tooltip, { text: 'First tip.', label: 'First' })
+    render(Tooltip, { text: 'Second tip.', label: 'Second' })
+    const first = screen.getByRole('button', { name: 'More info: First' })
+    const second = screen.getByRole('button', { name: 'More info: Second' })
+
+    // First hover waits for the full 300ms hover-intent delay
+    await fireEvent.mouseEnter(first)
+    vi.advanceTimersByTime(200)
+    await tick()
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    vi.advanceTimersByTime(100)
+    await tick()
+    const firstTip = screen.getByRole('tooltip')
+    expect(firstTip.getAttribute('data-instant')).toBeNull()
+
+    // Moving to an adjacent tooltip while warm opens immediately with data-instant
+    await fireEvent.mouseLeave(first)
+    await fireEvent.mouseEnter(second)
+    await tick()
+    const tips = screen.getAllByRole('tooltip')
+    const secondTip = tips.find((el) => el.textContent.includes('Second tip.'))
+    expect(secondTip).toBeTruthy()
+    expect(secondTip.getAttribute('data-instant')).toBe('true')
+
+    // After closing and waiting past the 400ms warm window, delay resets to 300ms
+    await fireEvent.mouseLeave(second)
+    vi.advanceTimersByTime(600)
+    await tick()
+    expect(screen.queryByRole('tooltip')).toBeNull()
+
+    await fireEvent.mouseEnter(first)
+    vi.advanceTimersByTime(200)
+    await tick()
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    vi.advanceTimersByTime(100)
+    await tick()
+    expect(screen.getByRole('tooltip').getAttribute('data-instant')).toBeNull()
   })
 
   it('closes on Escape', async () => {

@@ -1,3 +1,18 @@
+<script module>
+  // Shared hover-intent window across adjacent tooltips: first hover waits
+  // OPEN_DELAY to avoid accidental flicker; moving to another tooltip while
+  // one is open or within WARM_WINDOW opens immediately with no entrance delay.
+  const OPEN_DELAY = 300
+  const WARM_WINDOW = 400
+  let openTooltipCount = 0
+  let lastTooltipClosedAt = 0
+
+  export function resetTooltipWarmState() {
+    openTooltipCount = 0
+    lastTooltipClosedAt = 0
+  }
+</script>
+
 <script>
   import { floatAboveDialogs } from '../lib/dialog.js'
   /**
@@ -22,6 +37,7 @@
   let { text = '', id = undefined, label = '', children } = $props()
 
   let visible = $state(false)
+  let instant = $state(false)
   let position = $state('above')
   let popupStyle = $state('')
   let arrowOffset = $state('50%')
@@ -92,11 +108,24 @@
     hoverTimeout = null
   }
 
+  function markVisible(isInstant) {
+    if (!visible) {
+      openTooltipCount++
+    }
+    instant = isInstant
+    visible = true
+  }
+
   function close() {
     cancelHide()
     cancelShow()
     pinned = false
-    visible = false
+    if (visible) {
+      openTooltipCount = Math.max(0, openTooltipCount - 1)
+      lastTooltipClosedAt = Date.now()
+      visible = false
+    }
+    instant = false
   }
 
   function show() {
@@ -104,11 +133,17 @@
     cancelHide()
     if (visible) return
     cancelShow()
+    const isWarm = openTooltipCount > 0 || (lastTooltipClosedAt > 0 && Date.now() - lastTooltipClosedAt < WARM_WINDOW)
+    if (isWarm) {
+      updatePosition()
+      markVisible(true)
+      return
+    }
     hoverTimeout = setTimeout(() => {
       hoverTimeout = null
       updatePosition()
-      visible = true
-    }, 200)
+      markVisible(false)
+    }, OPEN_DELAY)
   }
 
   // The pointer left the trigger or the bubble: close soon, unless it arrives
@@ -132,7 +167,7 @@
     cancelShow()
     pinned = true
     updatePosition()
-    visible = true
+    markVisible(false)
   }
 
   function onKeydown(e) {
@@ -187,6 +222,10 @@
       window.removeEventListener('touchstart', onTouchStart)
       cancelHide()
       cancelShow()
+      if (visible) {
+        openTooltipCount = Math.max(0, openTooltipCount - 1)
+        lastTooltipClosedAt = Date.now()
+      }
     }
   })
 </script>
@@ -223,6 +262,7 @@
       bind:this={tooltipEl}
       id={tooltipId}
       role="tooltip"
+      data-instant={instant ? 'true' : undefined}
       class="tooltip-popup {position === 'above' ? 'tooltip-above' : 'tooltip-below'}"
       style="{popupStyle} --arrow-offset: {arrowOffset};"
       onmouseenter={cancelHide}
@@ -291,7 +331,7 @@
     border-radius: 8px;
     box-shadow: 0 4px 12px rgba(0,0,0,0.15);
     z-index: 9999;
-    animation: tooltip-in 0.15s ease-out;
+    animation: tooltip-in 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both;
     /* Force wrapping inside the bubble so long unbroken strings (e.g. URLs)
        don't overflow horizontally. `overflow-wrap: anywhere` allows breaks
        at any character when needed; `white-space: normal` ensures text wraps
@@ -300,11 +340,16 @@
     overflow-wrap: anywhere;
     word-break: break-word;
   }
+  .tooltip-popup[data-instant="true"] {
+    animation: none;
+  }
   .tooltip-above {
     transform: translateY(-100%);
+    transform-origin: var(--arrow-offset, 50%) bottom;
   }
   .tooltip-below {
     transform: translateY(0);
+    transform-origin: var(--arrow-offset, 50%) top;
   }
 
   .tooltip-arrow {
@@ -326,8 +371,8 @@
   }
 
   @keyframes tooltip-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
+    from { opacity: 0; scale: 0.97; }
+    to { opacity: 1; scale: 1; }
   }
 
   .sr-only {

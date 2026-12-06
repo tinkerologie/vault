@@ -37,7 +37,7 @@
   {#if status.issues.length}
     <div class="flex flex-wrap gap-2">
       {#each status.issues as issue (issue.key)}
-        <a href="#{issue.href}" class="inline-flex items-center min-h-[44px] sm:min-h-[36px] px-3 py-1.5 text-sm font-medium text-text bg-surface-2 border border-border hover:bg-surface-3 rounded-lg transition-colors">{issue.action}</a>
+        <a href="#{issue.href}" class="inline-flex items-center min-h-[44px] sm:min-h-[36px] px-3 py-1.5 text-sm font-medium text-text bg-surface-2 border border-border hover:bg-surface-3 rounded-lg transition-colors vault-press">{issue.action}</a>
       {/each}
     </div>
   {/if}

@@ -108,7 +108,7 @@
                       {activityStatusLabel(run)}
                     </span>
                   </div>
-                  <span class="text-xs text-text-dim shrink-0" title={relTime(run.started_at)}>{formatDate(run.started_at)}</span>
+                  <span class="text-xs text-text-dim shrink-0 tabular-nums" title={relTime(run.started_at)}>{formatDate(run.started_at)}</span>
                 </div>
                 <!-- Per-item breakdown -->
                 {#if items.length > 0}
@@ -134,7 +134,7 @@
                     {/each}
                   </div>
                 {/if}
-                <div class="flex items-center gap-3 mt-1 text-xs text-text-dim">
+                <div class="flex items-center gap-3 mt-1 text-xs text-text-dim tabular-nums">
                   {#if durationStr(run)}
                     <span>{durationStr(run)}</span>
                   {/if}

@@ -401,4 +401,19 @@ describe('Modal backdrop (#530)', () => {
     await fireEvent.click(dialog)
     expect(onclose).toHaveBeenCalledOnce()
   })
+
+  it('supports instant mode without entrance animation and sheet slide-up class', async () => {
+    const instantView = await open({ title: '', label: 'Palette', placement: 'top', instant: true })
+    const instantDialog = document.querySelector('dialog')
+    expect(instantDialog.classList.contains('vault-dialog-instant')).toBe(true)
+    expect(instantDialog.querySelector('.animate-panel-up')).toBeNull()
+    expect(instantDialog.querySelector('.animate-sheet-up')).toBeNull()
+    instantView.unmount()
+
+    const sheetView = await open({ title: 'Sheet', placement: 'sheet' })
+    const sheetDialog = document.querySelector('dialog')
+    expect(sheetDialog.querySelector('.animate-sheet-up')).not.toBeNull()
+    expect(sheetDialog.querySelector('.animate-panel-up')).toBeNull()
+    sheetView.unmount()
+  })
 })

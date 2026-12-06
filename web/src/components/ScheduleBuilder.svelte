@@ -280,7 +280,7 @@
           type="button"
           aria-pressed={frequency === opt.value}
           onclick={() => selectFrequency(opt.value)}
-          class="px-2 py-2 max-lg:min-h-11 text-sm rounded-md transition-all {frequency === opt.value ? 'bg-vault text-on-vault font-medium shadow-sm' : 'text-text-muted hover:text-text'}"
+          class="px-2 py-2 max-lg:min-h-11 text-sm rounded-md transition-colors vault-press {frequency === opt.value ? 'bg-vault text-on-vault font-medium shadow-sm' : 'text-text-muted hover:text-text'}"
         >
           {opt.label}
         </button>
@@ -303,7 +303,7 @@
             aria-pressed={weekdays.includes(i)}
             aria-label={dayNamesFull[i]}
             onclick={() => toggleWeekday(i)}
-            class="flex-1 py-2 max-lg:min-h-11 text-xs font-medium rounded-lg transition-all {weekdays.includes(i) ? 'bg-vault text-on-vault' : 'bg-surface-3 text-text-muted hover:text-text border border-border'}"
+            class="flex-1 py-2 max-lg:min-h-11 text-xs font-medium rounded-lg transition-colors vault-press {weekdays.includes(i) ? 'bg-vault text-on-vault' : 'bg-surface-3 text-text-muted hover:text-text border border-border'}"
           >
             {day}
           </button>

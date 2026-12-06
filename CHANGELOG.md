@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Refine interactive design engineering across the Web UI: open the `⌘K` command palette instantaneously (`0ms`), tighten modal/sheet and toast dismissal curves to `cubic-bezier(0.23, 1, 0.32, 1)`, add reduced-motion-safe `:active` press feedback on operational triggers (`Run Now`, `Restore`, `Save vault.key`, `Customize`, `ConfirmDialog`, sidebar `⌘K`), upgrade `Tooltip` with `300ms` first-hover intent and `0ms` adjacent warm switching, smooth the Dashboard `Protected items` disclosure, enforce `tabular-nums` on `ActivityTimeline` and health/protection counters, and replace `transition-all` with explicit transition properties (#804).
 - Retire legacy `ab_*` routing from the native Storage importer (`POST /api/v1/storage/{id}/scan` and `import`) in favor of the guided AppData Backup migration workflow and **Storage → Repair Previous Imports**, ensuring legacy archives are never routed through native container restoration (#765, #766).
 
 ## [v2026.12.00] - 2026-12-05

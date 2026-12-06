@@ -263,7 +263,7 @@
   }
 </script>
 
-<Modal {show} label="Command palette" placement="top" {onclose}>
+<Modal {show} label="Command palette" placement="top" instant={true} {onclose}>
     <div role="presentation" onkeydown={handleKeydown}>
       <!-- Search input -->
       <div class="flex items-center gap-3 px-4 py-3 border-b border-border">
