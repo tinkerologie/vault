@@ -119,9 +119,17 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
-	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+2)
-	migOpts = append(migOpts, migration.WithBroadcaster(s.hub))
-	migOpts = append(migOpts, migration.WithContainerLister(dockerContainerLister{}))
+	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+3)
+	migOpts = append(migOpts,
+		migration.WithBroadcaster(s.hub),
+		migration.WithContainerLister(dockerContainerLister{}),
+		migration.WithScheduleReloader(func() error {
+			if s.schedReload != nil {
+				return s.schedReload()
+			}
+			return nil
+		}),
+	)
 	migOpts = append(migOpts, cfg.MigrationOptions...)
 	s.migrationService = migration.NewService(database, migOpts...)
 	if !cfg.ReadOnly {

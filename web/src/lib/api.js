@@ -67,6 +67,8 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
     const err = new Error(msg)
     err.status = res.status
     if (data && data.conflicts) err.conflicts = data.conflicts
+    if (data && data.unmet_gates) err.unmet_gates = data.unmet_gates
+    if (data && data.validation) err.validation = data.validation
     throw err
   }
   return data
@@ -420,4 +422,8 @@ export const api = {
     request('POST', `/migrations/appdata/sessions/${id}/reconstruct`, data, { timeoutMs: TEST_TIMEOUT_MS }),
   resolveMigrationReview: (id, reviewId, resolution, note = '') =>
     request('POST', `/migrations/appdata/sessions/${id}/reviews/${reviewId}`, { resolution, note }),
+  validateMigrationSchedule: (id, scheduleKey, data = {}) =>
+    request('POST', `/migrations/appdata/sessions/${id}/schedules/${encodeURIComponent(scheduleKey)}/validate`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  unlockMigrationSchedule: (id, scheduleKey, data = {}) =>
+    request('POST', `/migrations/appdata/sessions/${id}/schedules/${encodeURIComponent(scheduleKey)}/unlock`, data, { timeoutMs: TEST_TIMEOUT_MS }),
 }

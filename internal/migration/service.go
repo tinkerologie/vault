@@ -53,13 +53,31 @@ func WithContainerLister(lister ContainerLister) Option {
 	}
 }
 
-// Service coordinates AppData Backup discovery, inventory persistence, verification, browsing, reconstruction, and cancellation.
+// WithScheduleReloader injects the scheduler reload hook invoked after unlocking
+// and enabling a Production Job schedule (#763).
+func WithScheduleReloader(fn func() error) Option {
+	return func(s *Service) {
+		s.schedReload = fn
+	}
+}
+
+// WithValidationRunner injects an optional runner hook so validation can trigger
+// real Vault Backup Runs and isolated Restore Runs without duplicating runner logic (#763).
+func WithValidationRunner(r ValidationRunner) Option {
+	return func(s *Service) {
+		s.valRunner = r
+	}
+}
+
+// Service coordinates AppData Backup discovery, inventory persistence, verification, browsing, reconstruction, validation, and cancellation.
 type Service struct {
 	db                *db.DB
 	candidates        []PluginCandidate
 	broadcaster       EventBroadcaster
 	verifyConcurrency int
 	containers        ContainerLister
+	schedReload       func() error
+	valRunner         ValidationRunner
 
 	mu      sync.Mutex
 	cancels map[int64]context.CancelFunc
@@ -544,6 +562,16 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 	if err != nil {
 		return SessionView{}, err
 	}
+	dbValidations, err := s.db.ListMigrationValidations(ctx, sess.ID)
+	if err != nil {
+		return SessionView{}, err
+	}
+	latestValidationBySched := make(map[string]db.MigrationValidation, len(dbValidations))
+	for _, v := range dbValidations {
+		if _, exists := latestValidationBySched[v.ScheduleKey]; !exists {
+			latestValidationBySched[v.ScheduleKey] = v
+		}
+	}
 
 	artsBySet := make(map[int64][]ArtifactView)
 	for _, a := range dbArtifacts {
@@ -574,7 +602,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		if err := json.Unmarshal([]byte(sc.SettingsSummaryJSON), &summary); err == nil && summary.ScheduleKey != "" {
 			summaryPtr = &summary
 		}
-		schedViews = append(schedViews, ScheduleView{
+		sv := ScheduleView{
 			ID:                        sc.ID,
 			ScheduleKey:               sc.ScheduleKey,
 			SourceRoot:                sc.SourceRoot,
@@ -589,7 +617,26 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 			ReviewStatus:              sc.ReviewStatus,
 			ValidationStatus:          sc.ValidationStatus,
 			ReadinessStatus:           sc.ReadinessStatus,
-		})
+			ArchiveVerificationStatus: ArchiveVerificationPending,
+			RestoreDrillStatus:        RestoreDrillPending,
+		}
+		if sc.ProductionJobID > 0 {
+			var existingVal *db.MigrationValidation
+			if v, ok := latestValidationBySched[sc.ScheduleKey]; ok {
+				vCopy := v
+				existingVal = &vCopy
+			}
+			valView, valErr := s.evaluateScheduleValidation(ctx, sc, dbReviews, existingVal)
+			if valErr == nil {
+				sv.ArchiveVerificationStatus = valView.ArchiveVerificationStatus
+				sv.RestoreDrillStatus = valView.RestoreDrillStatus
+				sv.ReadinessStatus = valView.ReadinessStatus
+				sv.ScheduleLocked = valView.ScheduleLocked
+				sv.ScheduleEnabled = valView.ScheduleEnabled
+				sv.Validation = &valView
+			}
+		}
+		schedViews = append(schedViews, sv)
 	}
 
 	setViews := make([]SetView, 0, len(dbSets))

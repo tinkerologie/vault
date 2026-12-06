@@ -7,6 +7,7 @@
   import DiscoveryStep from '../components/migration/DiscoveryStep.svelte'
   import InventoryStep from '../components/migration/InventoryStep.svelte'
   import SettingsReviewStep from '../components/migration/SettingsReviewStep.svelte'
+  import ValidationStep from '../components/migration/ValidationStep.svelte'
 
   let loading = $state(true)
   let busy = $state(false)
@@ -18,6 +19,7 @@
   let activeSession = $state(null)
   let activeTab = $state('inventory')
   let reconstructConflicts = $state([])
+  let unlockUnmetGates = $state([])
 
   async function loadInitial() {
     loading = true
@@ -206,6 +208,44 @@
     }
   }
 
+  async function handleValidateSchedule(sessionId, scheduleKey, payload) {
+    busy = true
+    errorMsg = ''
+    unlockUnmetGates = []
+    try {
+      const res = await api.validateMigrationSchedule(sessionId, scheduleKey, payload)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      await reloadSessionList()
+    } catch (err) {
+      errorMsg = err?.message || 'Failed to save validation evidence.'
+    } finally {
+      busy = false
+    }
+  }
+
+  async function handleUnlockSchedule(sessionId, scheduleKey, payload) {
+    busy = true
+    errorMsg = ''
+    unlockUnmetGates = []
+    try {
+      const res = await api.unlockMigrationSchedule(sessionId, scheduleKey, payload)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      await reloadSessionList()
+    } catch (err) {
+      if (err?.unmet_gates?.length) {
+        unlockUnmetGates = err.unmet_gates
+      } else {
+        errorMsg = err?.message || 'Failed to unlock Production Job schedule.'
+      }
+    } finally {
+      busy = false
+    }
+  }
+
   onMount(() => {
     loadInitial()
     const unsubscribe = onWsMessage((msg) => {
@@ -274,9 +314,27 @@
       >
         2. Production Jobs & Review
       </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'validation'}
+        class="btn {activeTab === 'validation' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => { activeTab = 'validation' }}
+      >
+        3. Validate & Unlock
+      </button>
     </div>
 
-    {#if activeTab === 'settings'}
+    {#if activeTab === 'validation'}
+      <ValidationStep
+        session={activeSession}
+        {busy}
+        unmetGates={unlockUnmetGates}
+        onValidate={handleValidateSchedule}
+        onUnlock={handleUnlockSchedule}
+        onBack={() => { activeTab = 'settings' }}
+      />
+    {:else if activeTab === 'settings'}
       <SettingsReviewStep
         session={activeSession}
         {busy}
