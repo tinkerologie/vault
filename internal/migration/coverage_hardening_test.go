@@ -330,10 +330,10 @@ func TestImportNameResolutionFallbackBranches(t *testing.T) {
 
 	// Fill all 50 numbered candidates in planned so timestamp fallback triggers.
 	planned := map[string]struct{}{
-		"Legacy Job":                  {},
-		"Legacy Job (Migration #7)":   {},
-		"Legacy Dest":                 {},
-		"Legacy Dest (Migration #7)":  {},
+		"Legacy Job":                 {},
+		"Legacy Job (Migration #7)":  {},
+		"Legacy Dest":                {},
+		"Legacy Dest (Migration #7)": {},
 	}
 	for i := 2; i <= 50; i++ {
 		planned[fmt.Sprintf("Legacy Job (Migration #7 - %d)", i)] = struct{}{}
@@ -845,9 +845,9 @@ func TestMigrationCoverageTopUp(t *testing.T) {
 	}
 
 	// 4. ScanPreviousImports counts already-repaired legacy RPs.
-	impRes, err := svc.ImportSets(ctx, sess.ID, ImportRequest{SetIDs: []int64{sess.Sets[0].ID}})
-	if err != nil || len(impRes.ImportedRestorePoints) == 0 {
-		t.Fatalf("ImportSets: res=%+v err=%v", impRes, err)
+	importRes, err := svc.ImportSets(ctx, sess.ID, ImportRequest{SetIDs: []int64{sess.Sets[0].ID}})
+	if err != nil || len(importRes.ImportedRestorePoints) == 0 {
+		t.Fatalf("ImportSets: res=%+v err=%v", importRes, err)
 	}
 	scanRes, err := svc.ScanPreviousImports(ctx)
 	if err != nil || scanRes.AlreadyRepairedCount < 1 {

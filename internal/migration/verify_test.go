@@ -422,12 +422,12 @@ func TestVerifySessionFilteringAndErrors(t *testing.T) {
 	}
 
 	// Verify a single set by ID.
-	resSet, err := svc.VerifySession(context.Background(), sess.ID, VerifyRequest{SetIDs: []int64{okSet.ID}})
+	resultSet, err := svc.VerifySession(context.Background(), sess.ID, VerifyRequest{SetIDs: []int64{okSet.ID}})
 	if err != nil {
 		t.Fatalf("VerifySession single set: %v", err)
 	}
-	if resSet.Skipped < 1 {
-		t.Fatalf("expected previously verified mosquitto.tar to be skipped, got skipped=%d", resSet.Skipped)
+	if resultSet.Skipped < 1 {
+		t.Fatalf("expected previously verified mosquitto.tar to be skipped, got skipped=%d", resultSet.Skipped)
 	}
 
 	// Pre-cancelled context returns ErrOperationCancelled.

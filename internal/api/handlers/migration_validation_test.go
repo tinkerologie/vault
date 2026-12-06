@@ -27,21 +27,21 @@ func newValidationTestRouter(t *testing.T, opts ...migration.Option) (*chi.Mux, 
 	t.Cleanup(func() { _ = database.Close() })
 
 	svc := migration.NewService(database, opts...)
-	migH := NewMigrationHandler(svc)
+	migHandler := NewMigrationHandler(svc)
 	hookCalls := 0
-	migH.SetConfigChangeHook(func() { hookCalls++ })
+	migHandler.SetConfigChangeHook(func() { hookCalls++ })
 
 	intake := jobintake.New(database, nil, nil, nil, nil)
 	jobH := NewJobHandler(database, nil, nil, intake)
 
 	r := chi.NewRouter()
 	r.Route("/api/v1/migrations/appdata", func(r chi.Router) {
-		r.Post("/sessions/discover", migH.Discover)
-		r.Get("/sessions/{id}", migH.GetSession)
-		r.Post("/sessions/{id}/reconstruct", migH.Reconstruct)
-		r.Post("/sessions/{id}/reviews/{reviewId}", migH.ResolveReview)
-		r.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migH.ValidateSchedule)
-		r.Post("/sessions/{id}/schedules/{scheduleKey}/unlock", migH.UnlockSchedule)
+		r.Post("/sessions/discover", migHandler.Discover)
+		r.Get("/sessions/{id}", migHandler.GetSession)
+		r.Post("/sessions/{id}/reconstruct", migHandler.Reconstruct)
+		r.Post("/sessions/{id}/reviews/{reviewId}", migHandler.ResolveReview)
+		r.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migHandler.ValidateSchedule)
+		r.Post("/sessions/{id}/schedules/{scheduleKey}/unlock", migHandler.UnlockSchedule)
 	})
 	r.Route("/api/v1/jobs", func(r chi.Router) {
 		r.Put("/{id}", jobH.Update)

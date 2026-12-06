@@ -63,14 +63,14 @@ func setupRepairHandlerTest(t *testing.T) (*MigrationHandler, *StorageHandler, *
 	}
 
 	svc := migration.NewService(database, migration.WithPluginCandidates(nil))
-	migH := NewMigrationHandler(svc)
+	migHandler := NewMigrationHandler(svc)
 	r := runner.New(database, nil, nil)
 	storH := NewStorageHandler(database, r, nil)
-	return migH, storH, database, backupRoot, destID
+	return migHandler, storH, database, backupRoot, destID
 }
 
 func TestMigrationHandler_RepairScanAndApply(t *testing.T) {
-	migH, _, database, backupRoot, destID := setupRepairHandlerTest(t)
+	migHandler, _, database, backupRoot, destID := setupRepairHandlerTest(t)
 	setName := "ab_20260304_040001"
 	writeRepairTestTarGz(t, filepath.Join(backupRoot, setName, "plex.tar.gz"))
 
@@ -104,12 +104,12 @@ func TestMigrationHandler_RepairScanAndApply(t *testing.T) {
 	}
 
 	configHookCalls := 0
-	migH.SetConfigChangeHook(func() { configHookCalls++ })
+	migHandler.SetConfigChangeHook(func() { configHookCalls++ })
 
 	// 1. POST /repair/scan returns 1 eligible record.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/repair/scan", nil)
 	rec := httptest.NewRecorder()
-	migH.ScanPreviousImports(rec, req)
+	migHandler.ScanPreviousImports(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ScanPreviousImports status = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
@@ -119,7 +119,7 @@ func TestMigrationHandler_RepairScanAndApply(t *testing.T) {
 	cancel()
 	cReq := httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/repair/scan", nil).WithContext(cancelledCtx)
 	cRec := httptest.NewRecorder()
-	migH.ScanPreviousImports(cRec, cReq)
+	migHandler.ScanPreviousImports(cRec, cReq)
 	if cRec.Code != http.StatusConflict {
 		t.Fatalf("ScanPreviousImports(cancelled) status = %d, want 409", cRec.Code)
 	}
@@ -134,7 +134,7 @@ func TestMigrationHandler_RepairScanAndApply(t *testing.T) {
 	// 2. Invalid JSON body on apply returns 400.
 	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/repair/apply", bytes.NewBufferString("{bad"))
 	badRec := httptest.NewRecorder()
-	migH.ApplyPreviousImportRepair(badRec, badReq)
+	migHandler.ApplyPreviousImportRepair(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid JSON status = %d, want 400", badRec.Code)
 	}
@@ -142,7 +142,7 @@ func TestMigrationHandler_RepairScanAndApply(t *testing.T) {
 	// 3. Unknown record_id returns 400.
 	unknownReq := httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/repair/apply", bytes.NewBufferString(`{"record_ids":[99999]}`))
 	unknownRec := httptest.NewRecorder()
-	migH.ApplyPreviousImportRepair(unknownRec, unknownReq)
+	migHandler.ApplyPreviousImportRepair(unknownRec, unknownReq)
 	if unknownRec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown record_id status = %d, want 400", unknownRec.Code)
 	}
@@ -150,7 +150,7 @@ func TestMigrationHandler_RepairScanAndApply(t *testing.T) {
 	// 4. Apply repair succeeds with 200 and fires configChangeHook.
 	applyReq := httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/repair/apply", bytes.NewBufferString(`{}`))
 	applyRec := httptest.NewRecorder()
-	migH.ApplyPreviousImportRepair(applyRec, applyReq)
+	migHandler.ApplyPreviousImportRepair(applyRec, applyReq)
 	if applyRec.Code != http.StatusOK {
 		t.Fatalf("ApplyPreviousImportRepair status = %d, want 200: %s", applyRec.Code, applyRec.Body.String())
 	}
@@ -168,7 +168,7 @@ func TestMigrationHandler_RepairScanAndApply(t *testing.T) {
 	// 5. Repeat apply is idempotent (0 repaired, 1 already_repaired, hook not fired again).
 	repeatReq := httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/repair/apply", bytes.NewBufferString(`{}`))
 	repeatRec := httptest.NewRecorder()
-	migH.ApplyPreviousImportRepair(repeatRec, repeatReq)
+	migHandler.ApplyPreviousImportRepair(repeatRec, repeatReq)
 	if repeatRec.Code != http.StatusOK {
 		t.Fatalf("repeat apply status = %d, want 200", repeatRec.Code)
 	}
@@ -183,7 +183,7 @@ func TestMigrationHandler_RepairScanAndApply(t *testing.T) {
 }
 
 func TestMigrationHandler_RepairApplyConflict409(t *testing.T) {
-	migH, _, database, backupRoot, destID := setupRepairHandlerTest(t)
+	migHandler, _, database, backupRoot, destID := setupRepairHandlerTest(t)
 	setName := "ab_20260305_040001"
 	writeRepairTestTarGz(t, filepath.Join(backupRoot, setName, "sonarr.tar.gz"))
 
@@ -206,7 +206,7 @@ func TestMigrationHandler_RepairApplyConflict409(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/repair/apply", bytes.NewBufferString(`{"confirm_conflicts":false}`))
 	rec := httptest.NewRecorder()
-	migH.ApplyPreviousImportRepair(rec, req)
+	migHandler.ApplyPreviousImportRepair(rec, req)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -214,7 +214,7 @@ func TestMigrationHandler_RepairApplyConflict409(t *testing.T) {
 	// Confirming conflicts resolves cleanly with 200.
 	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/repair/apply", bytes.NewBufferString(`{"confirm_conflicts":true}`))
 	rec2 := httptest.NewRecorder()
-	migH.ApplyPreviousImportRepair(rec2, req2)
+	migHandler.ApplyPreviousImportRepair(rec2, req2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("expected 200 with confirm_conflicts=true, got %d: %s", rec2.Code, rec2.Body.String())
 	}

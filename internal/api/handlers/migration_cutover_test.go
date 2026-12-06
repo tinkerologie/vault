@@ -26,19 +26,19 @@ func newCutoverTestRouter(t *testing.T, opts ...migration.Option) (*chi.Mux, *db
 	t.Cleanup(func() { _ = database.Close() })
 
 	svc := migration.NewService(database, opts...)
-	migH := NewMigrationHandler(svc)
+	migHandler := NewMigrationHandler(svc)
 	hookCalls := 0
-	migH.SetConfigChangeHook(func() { hookCalls++ })
+	migHandler.SetConfigChangeHook(func() { hookCalls++ })
 
 	r := chi.NewRouter()
 	r.Route("/api/v1/migrations/appdata", func(r chi.Router) {
-		r.Post("/sessions/discover", migH.Discover)
-		r.Get("/sessions/{id}", migH.GetSession)
-		r.Post("/sessions/{id}/reconstruct", migH.Reconstruct)
-		r.Post("/sessions/{id}/reviews/{reviewId}", migH.ResolveReview)
-		r.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migH.ValidateSchedule)
-		r.Get("/sessions/{id}/cutover", migH.GetCutover)
-		r.Post("/sessions/{id}/complete", migH.CompleteSession)
+		r.Post("/sessions/discover", migHandler.Discover)
+		r.Get("/sessions/{id}", migHandler.GetSession)
+		r.Post("/sessions/{id}/reconstruct", migHandler.Reconstruct)
+		r.Post("/sessions/{id}/reviews/{reviewId}", migHandler.ResolveReview)
+		r.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migHandler.ValidateSchedule)
+		r.Get("/sessions/{id}/cutover", migHandler.GetCutover)
+		r.Post("/sessions/{id}/complete", migHandler.CompleteSession)
 	})
 	return r, database, &hookCalls
 }
@@ -250,10 +250,10 @@ func TestMigrationCutoverHandler_GetAndCompleteFlow(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("complete confirmed=true: want 200, got %d %s", w.Code, w.Body.String())
 	}
-	var compRes migration.CompleteSessionResult
-	_ = json.Unmarshal(w.Body.Bytes(), &compRes)
-	if compRes.Session.Status != migration.SessionStatusCompleted || compRes.CutoverConfirmedAt == nil {
-		t.Fatalf("expected completed session, got %+v", compRes)
+	var completeRes migration.CompleteSessionResult
+	_ = json.Unmarshal(w.Body.Bytes(), &completeRes)
+	if completeRes.Session.Status != migration.SessionStatusCompleted || completeRes.CutoverConfirmedAt == nil {
+		t.Fatalf("expected completed session, got %+v", completeRes)
 	}
 	if *hookCalls <= hooksBefore {
 		t.Errorf("expected configChangeHook to be invoked on completion")

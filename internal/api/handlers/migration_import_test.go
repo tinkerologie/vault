@@ -31,14 +31,14 @@ func newTestMigrationImportRouter(t *testing.T, opts ...migration.Option) (*chi.
 	recH := NewRecoveryHandler(database, "")
 
 	svc := migration.NewService(database, opts...)
-	migH := NewMigrationHandler(svc)
+	migHandler := NewMigrationHandler(svc)
 	hookCalls := 0
-	migH.SetConfigChangeHook(func() { hookCalls++ })
+	migHandler.SetConfigChangeHook(func() { hookCalls++ })
 
 	r := chi.NewRouter()
 	r.Route("/api/v1/migrations/appdata", func(r chi.Router) {
-		r.Post("/sessions/discover", migH.Discover)
-		r.Post("/sessions/{id}/import", migH.ImportSets)
+		r.Post("/sessions/discover", migHandler.Discover)
+		r.Post("/sessions/{id}/import", migHandler.ImportSets)
 	})
 	r.Route("/api/v1/jobs", func(r chi.Router) {
 		r.Put("/{id}", jobH.Update)
@@ -113,12 +113,12 @@ func TestMigrationImportHandler_ImportConflictAndGuards(t *testing.T) {
 	if *hookCalls != hooksBefore+1 {
 		t.Fatalf("expected configChangeHook called once on import")
 	}
-	var impRes migration.ImportResult
-	if err := json.Unmarshal(w.Body.Bytes(), &impRes); err != nil {
+	var importRes migration.ImportResult
+	if err := json.Unmarshal(w.Body.Bytes(), &importRes); err != nil {
 		t.Fatalf("unmarshal import result: %v", err)
 	}
-	legacyJobID := impRes.ImportedRestorePoints[0].LegacyJobID
-	rpID := impRes.ImportedRestorePoints[0].RestorePointID
+	legacyJobID := importRes.ImportedRestorePoints[0].LegacyJobID
+	rpID := importRes.ImportedRestorePoints[0].RestorePointID
 
 	// 5. HTTP Guard checks on the created Legacy History Job & Legacy Restore Point:
 	// 5a. RunNow -> 400 Bad Request
