@@ -293,6 +293,8 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/sessions/{id}", migrationH.GetSession)
 			r.Post("/sessions/{id}/refresh", migrationH.RefreshSession)
 			r.Post("/sessions/{id}/cancel", migrationH.CancelOperation)
+			r.Post("/sessions/{id}/verify", migrationH.VerifySession)
+			r.Get("/sessions/{id}/artifacts/{artifactId}/contents", migrationH.BrowseArtifactContents)
 			r.Post("/sessions/{id}/reconstruct", migrationH.Reconstruct)
 			r.Post("/sessions/{id}/reviews/{reviewId}", migrationH.ResolveReview)
 		})
