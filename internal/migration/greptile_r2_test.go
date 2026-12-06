@@ -1334,3 +1334,89 @@ func (f *r2FakeLifecycle) IsRunning(context.Context, string) (bool, bool, error)
 }
 func (f *r2FakeLifecycle) Stop(context.Context, string) error  { return nil }
 func (f *r2FakeLifecycle) Start(context.Context, string) error { return nil }
+
+func TestInPlacePlanRejectsCrossApprovedRootHardlink(t *testing.T) {
+	tmp := t.TempDir()
+	database, err := db.Open(filepath.Join(tmp, "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	hostRoot := filepath.Join(tmp, "host")
+	sourceRoot := filepath.Join(tmp, "backups")
+	if err := os.MkdirAll(hostRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setDir := filepath.Join(sourceRoot, "ab_20261206_180000")
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(setDir, "backup.log"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"settingsVersion":3,"destination":"`+filepath.ToSlash(sourceRoot)+`"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build extra_files.tar with a file under /mnt/cache/share-a/original and a hardlink under /mnt/cache/share-b/copy.
+	tarPath := filepath.Join(setDir, "extra_files.tar")
+	f, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	body := []byte("shared-data")
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "/mnt/cache/share-a/original",
+		Mode:     0o644,
+		Size:     int64(len(body)),
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "/mnt/cache/share-b/copy",
+		Linkname: "/mnt/cache/share-a/original",
+		Typeflag: tar.TypeLink,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(database,
+		WithPluginCandidates([]PluginCandidate{{SourceKind: SourceKindAppdataBackup, ConfigPath: cfgPath}}),
+		WithInPlaceHostRoot(hostRoot),
+		WithContainerLifecycle(&r2FakeLifecycle{}),
+	)
+	ctx := context.Background()
+	sess, err := svc.Discover(ctx, DiscoverRequest{Mode: "auto"})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	var artID int64
+	for _, st := range sess.Sets {
+		for _, a := range st.Artifacts {
+			if a.ArtifactName == "extra_files.tar" {
+				artID = a.ID
+			}
+		}
+	}
+	if artID == 0 {
+		t.Fatal("extra_files.tar artifact not found")
+	}
+
+	_, err = svc.BuildInPlacePlan(ctx, sess.ID, artID)
+	if !errors.Is(err, ErrUnsafeInPlaceTarget) {
+		t.Fatalf("expected ErrUnsafeInPlaceTarget for cross-root hardlink during plan, got %v", err)
+	}
+}

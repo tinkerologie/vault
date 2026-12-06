@@ -14,6 +14,7 @@
   let loading = $state(true)
   let busy = $state(false)
   let verifying = $state(false)
+  let verifyCancelRequested = $state(false)
   let verifyProgress = $state(null)
   let errorMsg = $state('')
   let detectResult = $state(null)
@@ -123,6 +124,7 @@
 
   async function handleVerify(id, opts = {}) {
     verifying = true
+    verifyCancelRequested = false
     errorMsg = ''
     verifyProgress = {
       session_id: id,
@@ -173,6 +175,9 @@
   }
 
   async function handleCancel(id) {
+    if (verifying) {
+      verifyCancelRequested = true
+    }
     try {
       await api.cancelAppdataMigrationOperation(id)
     } catch (err) {
@@ -350,11 +355,14 @@
 
         if (!serverVerifying && !stillChecking) {
           verifying = false
+          const uncheckedCount = artifacts.filter((a) => a.integrity_status === 'unchecked').length
+          const wasCancelled = verifyCancelRequested || (total > 0 && uncheckedCount > 0)
+          verifyCancelRequested = false
           if (verifyProgress) {
             verifyProgress = {
               ...verifyProgress,
-              status: 'completed',
-              percent: 100,
+              status: wasCancelled ? 'cancelled' : 'completed',
+              percent: wasCancelled && total > 0 ? Math.round((doneCount / total) * 100) : 100,
             }
           }
           await reloadSessionList()

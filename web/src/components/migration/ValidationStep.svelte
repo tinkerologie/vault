@@ -142,6 +142,21 @@
     })
   }
 
+  function handleTriggerBackup(scheduleKey) {
+    onValidate?.(session.id, scheduleKey, {
+      trigger_backup: true,
+    })
+  }
+
+  function handleTriggerRestoreDrill(scheduleKey) {
+    const f = forms[scheduleKey]
+    if (!f) return
+    onValidate?.(session.id, scheduleKey, {
+      trigger_restore_drill: true,
+      isolated_destination: f.isolated_destination.trim(),
+    })
+  }
+
   function handleUnlock(scheduleKey) {
     const f = forms[scheduleKey]
     onUnlock?.(session.id, scheduleKey, {
@@ -341,14 +356,32 @@
                 {/if}
               </fieldset>
 
-              <button
-                type="button"
-                class="btn btn-secondary w-full sm:w-auto"
-                onclick={() => handleSaveEvidence(sc.schedule_key)}
-                disabled={busy}
-              >
-                Save Validation Evidence
-              </button>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-secondary w-full sm:w-auto"
+                  onclick={() => handleTriggerBackup(sc.schedule_key)}
+                  disabled={busy}
+                >
+                  Run Fresh Backup
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary w-full sm:w-auto"
+                  onclick={() => handleTriggerRestoreDrill(sc.schedule_key)}
+                  disabled={busy || !f.isolated_destination?.trim()}
+                >
+                  Run Isolated Restore Drill
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary w-full sm:w-auto"
+                  onclick={() => handleSaveEvidence(sc.schedule_key)}
+                  disabled={busy}
+                >
+                  Save Validation Evidence
+                </button>
+              </div>
             </div>
 
             <!-- Explicit Application-Health Checklist -->

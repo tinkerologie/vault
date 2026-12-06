@@ -860,6 +860,17 @@ func (s *Service) prepareInPlacePlanForSource(
 			if err := validateInPlaceLogicalPathWithPolicy(art.ArtifactType, linkLogical, policy); err != nil {
 				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 			}
+			destRootPrefix, err := approvedRootPrefix(art.ArtifactType, logicalPath, policy)
+			if err != nil {
+				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
+			}
+			targetRootPrefix, err := approvedRootPrefix(art.ArtifactType, linkLogical, policy)
+			if err != nil {
+				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
+			}
+			if destRootPrefix != targetRootPrefix {
+				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: hardlink %q -> %q crosses approved root boundary", ErrUnsafeInPlaceTarget, logicalPath, linkLogical)
+			}
 			if _, err := inspectHostTargetNoSymlinks(resolvedRoot, linkLogical); err != nil {
 				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 			}
