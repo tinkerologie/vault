@@ -552,7 +552,7 @@
       <p class="text-sm text-text-muted mt-1">Configure where your backups are stored</p>
     </div>
     {#if !isReplicaMode()}
-      <div class="flex flex-wrap items-center gap-2 shrink-0">
+      <div class="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
         <button type="button" onclick={() => showRepair = true} class="btn btn-secondary flex items-center gap-2 whitespace-nowrap">
           Repair Previous Imports
         </button>
