@@ -42,6 +42,9 @@ func NewProtectionClassifier(now time.Time) *ProtectionClassifier {
 // AddJob records one job's items and its Restore Points, newest first as
 // ListRestorePoints returns them.
 func (c *ProtectionClassifier) AddJob(job db.Job, items []db.JobItem, rps []db.RestorePoint) {
+	if job.IsLegacyHistory() {
+		return
+	}
 	newestByName := newestRestorePointPerItem(items, rps)
 	for _, item := range items {
 		key := item.ItemType + ":" + item.ItemName
@@ -72,6 +75,9 @@ func newestRestorePointPerItem(items []db.JobItem, rps []db.RestorePoint) map[st
 		}
 	}
 	for _, rp := range rps {
+		if rp.IsLegacy() {
+			continue
+		}
 		members, known := rp.BackedUpItems()
 		if !known {
 			for _, item := range items {

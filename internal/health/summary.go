@@ -54,6 +54,11 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[stri
 	classes := NewProtectionClassifier(now)
 
 	for _, job := range jobs {
+		// Legacy History Jobs hold read-only imported history and must never
+		// count as proof of current protection, pending items, or stale jobs (ADR 0011).
+		if job.IsLegacyHistory() {
+			continue
+		}
 		items, err := database.GetJobItemsContext(ctx, job.ID)
 		if err != nil {
 			continue

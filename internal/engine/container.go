@@ -1835,6 +1835,10 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	if err != nil {
 		return err
 	}
+	isolatedDrill := IsIsolatedDrill(ctx)
+	if isolatedDrill && restoreDest == "" {
+		return fmt.Errorf("isolated restore drill requires an explicit isolated destination")
+	}
 	if err := inspect.checkStructuredRestorePlan(ctx, item, restoreDest); err != nil {
 		return err
 	}
@@ -1845,38 +1849,41 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	}
 	ApprovalsSettled(ctx)
 
-	// Step 2: Load image.
-	progress(item.Name, 15, "loading image")
-	imgFile, err := os.Open(imagePath) // #nosec G304 — sourceDir is vault-controlled temp directory; findArchive only returns sourceDir-rooted paths
-	if err != nil {
-		return fmt.Errorf("opening image file: %w", err)
-	}
-	defer imgFile.Close()
-
-	// Auto-detect compression so we can hand a plain-tar stream to docker.
-	imgReader, closeImgDecompress, err := detectingReader(imgFile)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = closeImgDecompress() }()
-
-	resp, err := h.cli.ImageLoad(ctx, imgReader)
-	if err != nil {
-		return fmt.Errorf("loading image: %w", err)
-	}
-	// Drain the response to ensure the daemon completes the load.
-	if _, reviewed := reviewedContainerFrom(ctx); reviewed {
-		loadErr := checkContainerImageLoad(resp)
-		_ = resp.Close()
-		if loadErr != nil {
-			return fmt.Errorf("loading the reviewed image: %w", loadErr)
+	// Step 2: Load image (skipped during non-destructive isolated drills so
+	// shared Docker image tags are never retargeted).
+	if !isolatedDrill {
+		progress(item.Name, 15, "loading image")
+		imgFile, err := os.Open(imagePath) // #nosec G304 — sourceDir is vault-controlled temp directory; findArchive only returns sourceDir-rooted paths
+		if err != nil {
+			return fmt.Errorf("opening image file: %w", err)
 		}
-		if err := h.checkReviewedClassicImage(ctx, inspect); err != nil {
+		defer imgFile.Close()
+
+		// Auto-detect compression so we can hand a plain-tar stream to docker.
+		imgReader, closeImgDecompress, err := detectingReader(imgFile)
+		if err != nil {
 			return err
 		}
-	} else {
-		_, _ = io.Copy(io.Discard, resp)
-		_ = resp.Close()
+		defer func() { _ = closeImgDecompress() }()
+
+		resp, err := h.cli.ImageLoad(ctx, imgReader)
+		if err != nil {
+			return fmt.Errorf("loading image: %w", err)
+		}
+		// Drain the response to ensure the daemon completes the load.
+		if _, reviewed := reviewedContainerFrom(ctx); reviewed {
+			loadErr := checkContainerImageLoad(resp)
+			_ = resp.Close()
+			if loadErr != nil {
+				return fmt.Errorf("loading the reviewed image: %w", loadErr)
+			}
+			if err := h.checkReviewedClassicImage(ctx, inspect); err != nil {
+				return err
+			}
+		} else {
+			_, _ = io.Copy(io.Discard, resp)
+			_ = resp.Close()
+		}
 	}
 
 	if err := checkVolumeTargetCollisions(restoreDest, inspect.mountInfos()); err != nil {
@@ -1931,8 +1938,10 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	if err := checkReviewedContainerPaths(ctx, inspect, restoreDest); err != nil {
 		return err
 	}
-	if err := h.stopReviewedContainer(ctx); err != nil {
-		return err
+	if !isolatedDrill {
+		if err := h.stopReviewedContainer(ctx); err != nil {
+			return err
+		}
 	}
 
 	// One counter for every volume extracted (#456).
@@ -2033,8 +2042,21 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 
 	// Step 4-6: Recreate the container, restore the Unraid template XML,
 	// repopulate update-status, and start the container if it was running.
-	// Hoisted into recreateAndStartContainer so the dedup-chunked restore
-	// path can reuse the exact same sequence.
+	// Skipped during non-destructive isolated drills so production containers
+	// and live Unraid templates are never stopped, removed, or reconfigured.
+	if isolatedDrill {
+		if dumpPath := findDatabaseDump(sourceDir); dumpPath != "" {
+			saved, err := preserveDatabaseDump(ctx, dumpPath, restoreDest, inspect)
+			if err != nil {
+				return fmt.Errorf("preserving database dump for isolated drill: %w", err)
+			}
+			if saved != "" {
+				progress(item.Name, 97, "database dump saved to "+saved)
+			}
+		}
+		progress(item.Name, 100, "isolated drill restore complete")
+		return nil
+	}
 	if err := h.recreateAndStartContainer(ctx, item, inspect, restoreDest, sourceDir, progress); err != nil {
 		return err
 	}
@@ -3097,56 +3119,54 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	if err != nil {
 		return err
 	}
+	isolatedDrill := IsIsolatedDrill(ctx)
+	if isolatedDrill && restoreDest == "" {
+		return fmt.Errorf("isolated restore drill requires an explicit isolated destination")
+	}
 	if err := inspect.checkStructuredRestorePlan(ctx, item, restoreDest); err != nil {
 		return err
 	}
 
-	// 2. Get the image. Chunked scope saved no image.tar, so the backup-time
-	//    digest is the only link to the code that was backed up; the tag may
-	//    have moved since.
-	var meta imageMeta
-	if metaEntry, ok := m.Files[containerImageMetaKey]; ok && len(metaEntry.Chunks) > 0 {
-		if metaBody, mErr := repo.Get(metaEntry.Chunks[0]); mErr == nil {
-			_ = json.Unmarshal(metaBody, &meta)
-		}
-	}
-	// Pinning moves the tag. If the restore then fails, the tag goes back to
-	// the image it named before, so a later pull or recreation of the tag is
-	// not quietly left on the backup-time image (#599).
-	// Only a restore that will pin needs the prior image, and one that cannot
-	// tell what the tag names stops here, before anything changed.
-	var priorImageID string
-	if _, digestErr := backupImageRef(inspect.Config.Image, meta.RepoDigests); digestErr == nil {
-		if priorImageID, err = tagTarget(ctx, h.cli, inspect.Config.Image); err != nil {
-			return fmt.Errorf("container restore: %w; nothing was changed", err)
-		}
-	}
-	inspect.pinnedImage, err = h.resolveChunkedImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress)
-	if err != nil {
-		return err
-	}
-	ApprovalsSettled(ctx)
-	if inspect.pinnedImage != "" {
-		// The rollback only undoes Vault's own pin: it needs the pinned image's
-		// ID to tell whether someone else has moved the tag since.
-		// Bounded and immune to cancellation, like the rollback itself, so a
-		// restore cancelled right after pinning still gets its tag back.
-		var pinnedID string
-		inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), imageTagRollbackTimeout)
-		if pinned, pErr := h.cli.ImageInspect(inspectCtx, inspect.pinnedImage); pErr == nil {
-			pinnedID = pinned.ID
-		}
-		cancelInspect()
-		defer func() {
-			if retErr == nil {
-				return
+	// 2. Get the image (skipped during non-destructive isolated drills so
+	//    Docker tags are never pinned or retargeted).
+	if !isolatedDrill {
+		var meta imageMeta
+		if metaEntry, ok := m.Files[containerImageMetaKey]; ok && len(metaEntry.Chunks) > 0 {
+			if metaBody, mErr := repo.Get(metaEntry.Chunks[0]); mErr == nil {
+				_ = json.Unmarshal(metaBody, &meta)
 			}
-			if pinnedID == "" {
-				log.Printf("engine: chunked restore: left %s as it is: the pinned image %s could not be inspected", inspect.Config.Image, inspect.pinnedImage)
-				return
+		}
+		var priorImageID string
+		if _, digestErr := backupImageRef(inspect.Config.Image, meta.RepoDigests); digestErr == nil {
+			if priorImageID, err = tagTarget(ctx, h.cli, inspect.Config.Image); err != nil {
+				return fmt.Errorf("container restore: %w; nothing was changed", err)
 			}
-			restoreImageTag(ctx, h.cli, inspect.Config.Image, priorImageID, pinnedID)
-		}()
+		}
+		inspect.pinnedImage, err = h.resolveChunkedImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress)
+		if err != nil {
+			return err
+		}
+		ApprovalsSettled(ctx)
+		if inspect.pinnedImage != "" {
+			var pinnedID string
+			inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), imageTagRollbackTimeout)
+			if pinned, pErr := h.cli.ImageInspect(inspectCtx, inspect.pinnedImage); pErr == nil {
+				pinnedID = pinned.ID
+			}
+			cancelInspect()
+			defer func() {
+				if retErr == nil {
+					return
+				}
+				if pinnedID == "" {
+					log.Printf("engine: chunked restore: left %s as it is: the pinned image %s could not be inspected", inspect.Config.Image, inspect.pinnedImage)
+					return
+				}
+				restoreImageTag(ctx, h.cli, inspect.Config.Image, priorImageID, pinnedID)
+			}()
+		}
+	} else {
+		ApprovalsSettled(ctx)
 	}
 
 	if restoreDest == "" {
@@ -3158,8 +3178,10 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	if err := checkReviewedContainerPaths(ctx, inspect, restoreDest); err != nil {
 		return err
 	}
-	if err := h.stopReviewedContainer(ctx); err != nil {
-		return err
+	if !isolatedDrill {
+		if err := h.stopReviewedContainer(ctx); err != nil {
+			return err
+		}
 	}
 
 	// 4. Restore volumes. Each __vol__<dest> entry's single chunk ID is a
@@ -3171,6 +3193,31 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	cleanVolumes, _ := item.Settings[SettingCleanDestination].(bool)
 	if err := restoreChunkedVolumes(ctx, m, repo, inspect, restoreDest, extractRestoreFilePaths(item.Settings), cleanVolumes, progress); err != nil {
 		return err
+	}
+
+	if isolatedDrill {
+		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(repo, m)
+		if err != nil {
+			return fmt.Errorf("extracting database dump for isolated drill: %w", err)
+		}
+		if cleanupSidecars != nil {
+			defer cleanupSidecars()
+		}
+		if sidecarDir != "" {
+			if dumpPath := findDatabaseDump(sidecarDir); dumpPath != "" {
+				saved, err := preserveDatabaseDump(ctx, dumpPath, restoreDest, inspect)
+				if err != nil {
+					return fmt.Errorf("preserving database dump for isolated drill: %w", err)
+				}
+				if saved != "" && progress != nil {
+					progress(item.Name, 97, "database dump saved to "+saved)
+				}
+			}
+		}
+		if progress != nil {
+			progress(item.Name, 100, "isolated drill restore complete")
+		}
+		return nil
 	}
 
 	// 5. Recreate + start container (shared helper with classic restore).

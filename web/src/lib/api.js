@@ -66,6 +66,9 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
       : (data && data.error) || `HTTP ${res.status}`
     const err = new Error(msg)
     err.status = res.status
+    if (data && data.conflicts) err.conflicts = data.conflicts
+    if (data && data.unmet_gates) err.unmet_gates = data.unmet_gates
+    if (data && data.validation) err.validation = data.validation
     throw err
   }
   return data
@@ -394,4 +397,63 @@ export const api = {
   testReplicationURL: (url, apiKey = '') => request('POST', '/replication/test-url', { url, api_key: apiKey }, { timeoutMs: TEST_TIMEOUT_MS }),
   syncReplicationSource: (id) => request('POST', `/replication/${id}/sync`),
   listReplicatedJobs: (id) => request('GET', `/replication/${id}/jobs`),
+
+  // AppData Backup Guided Migration (#755 / #758)
+  detectAppdataMigration: () => request('GET', '/migrations/appdata/detect'),
+  listAppdataMigrationSessions: () => request('GET', '/migrations/appdata/sessions'),
+  discoverAppdataMigration: (data) =>
+    request('POST', '/migrations/appdata/sessions/discover', data, { timeoutMs: TEST_TIMEOUT_MS }),
+  getAppdataMigrationSession: (id) => request('GET', `/migrations/appdata/sessions/${id}`),
+  refreshAppdataMigrationSession: (id) =>
+    request('POST', `/migrations/appdata/sessions/${id}/refresh`, null, { timeoutMs: TEST_TIMEOUT_MS }),
+  cancelAppdataMigrationOperation: (id) =>
+    request('POST', `/migrations/appdata/sessions/${id}/cancel`),
+  verifyMigrationSession: (id, data = {}) =>
+    request('POST', `/migrations/appdata/sessions/${id}/verify`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  getMigrationArtifactContents: (sessionId, artifactId, params = {}) => {
+    const qs = new URLSearchParams()
+    if (params.limit != null) qs.set('limit', String(params.limit))
+    if (params.offset != null) qs.set('offset', String(params.offset))
+    if (params.prefix) qs.set('prefix', params.prefix)
+    const query = qs.toString()
+    return request('GET', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/contents${query ? `?${query}` : ''}`, null, { timeoutMs: TEST_TIMEOUT_MS })
+  },
+  restoreMigrationArtifact: (sessionId, artifactId, data) =>
+    request('POST', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/restore`, data, {
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
+  planInPlaceLegacyRestore: (sessionId, artifactId) =>
+    request('POST', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/inplace-plan`, null, {
+      timeoutMs: TEST_TIMEOUT_MS,
+    }),
+  approveInPlaceLegacyRestore: (sessionId, artifactId, data) =>
+    request('POST', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/inplace-approve`, data),
+  executeInPlaceLegacyRestore: (sessionId, artifactId, data) =>
+    request('POST', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/inplace-restore`, data, {
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
+  importMigrationSets: (id, data) =>
+    request('POST', `/migrations/appdata/sessions/${id}/import`, data, {
+      timeoutMs: TEST_TIMEOUT_MS,
+      acceptConflict: true,
+    }),
+  reconstructMigrationJobs: (id, data = {}) =>
+    request('POST', `/migrations/appdata/sessions/${id}/reconstruct`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  resolveMigrationReview: (id, reviewId, resolution, note = '') =>
+    request('POST', `/migrations/appdata/sessions/${id}/reviews/${reviewId}`, { resolution, note }),
+  validateMigrationSchedule: (id, scheduleKey, data = {}) =>
+    request('POST', `/migrations/appdata/sessions/${id}/schedules/${encodeURIComponent(scheduleKey)}/validate`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  unlockMigrationSchedule: (id, scheduleKey, data = {}) =>
+    request('POST', `/migrations/appdata/sessions/${id}/schedules/${encodeURIComponent(scheduleKey)}/unlock`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  getMigrationCutover: (id) =>
+    request('GET', `/migrations/appdata/sessions/${id}/cutover`, null, { timeoutMs: TEST_TIMEOUT_MS }),
+  completeMigrationSession: (id, data = { confirmed: true }) =>
+    request('POST', `/migrations/appdata/sessions/${id}/complete`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  scanPreviousAppdataImports: () =>
+    request('POST', '/migrations/appdata/repair/scan', null, { timeoutMs: TEST_TIMEOUT_MS }),
+  applyPreviousAppdataImportRepair: (data = {}) =>
+    request('POST', '/migrations/appdata/repair/apply', data, {
+      timeoutMs: TEST_TIMEOUT_MS,
+      acceptConflict: true,
+    }),
 }

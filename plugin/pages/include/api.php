@@ -260,6 +260,7 @@ function vault_proxy_header() {
 // (LONG_REQUEST_TIMEOUT_MS in web/src/lib/api.js).
 const VAULT_HTTP_TIMEOUT_DEFAULT = 10;
 const VAULT_HTTP_TIMEOUT_CONTENTS = 125;
+const VAULT_HTTP_TIMEOUT_MIGRATION = 605;
 const VAULT_HTTP_CONNECT_TIMEOUT = 5;
 // cURL error code for an expired CURLOPT_TIMEOUT.
 const VAULT_CURLE_OPERATION_TIMEDOUT = 28;
@@ -279,8 +280,28 @@ function vault_is_long_request($method, $path) {
         || ($method === 'POST' && preg_match('#^/api/v1/storage/[1-9][0-9]*/health-check$#', $route) === 1);
 }
 
+// Reports whether a request is a long-running guided migration operation whose
+// daemon write deadline is extended to 10 minutes.
+function vault_is_long_migration_request($method, $path) {
+    $route = parse_url((string) $path, PHP_URL_PATH);
+    if (!is_string($route)) {
+        return false;
+    }
+    $method = strtoupper((string) $method);
+    return ($method === 'POST' && $route === '/api/v1/migrations/appdata/sessions/discover')
+        || ($method === 'POST' && $route === '/api/v1/migrations/appdata/repair/scan')
+        || ($method === 'POST' && $route === '/api/v1/migrations/appdata/repair/apply')
+        || ($method === 'POST' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/(refresh|verify|import)$#', $route) === 1)
+        || ($method === 'POST' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/schedules/[^/]+/validate$#', $route) === 1)
+        || ($method === 'GET' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/artifacts/[1-9][0-9]*/contents$#', $route) === 1)
+        || ($method === 'POST' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/artifacts/[1-9][0-9]*/(restore|inplace-plan|inplace-restore)$#', $route) === 1);
+}
+
 // Returns the cURL CURLOPT_TIMEOUT (seconds) for a daemon request.
 function vault_request_timeout($method, $path) {
+    if (vault_is_long_migration_request($method, $path)) {
+        return VAULT_HTTP_TIMEOUT_MIGRATION;
+    }
     return vault_is_long_request($method, $path)
         ? VAULT_HTTP_TIMEOUT_CONTENTS
         : VAULT_HTTP_TIMEOUT_DEFAULT;

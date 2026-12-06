@@ -19,6 +19,7 @@
   import { createDialogHistory, guardUnload } from '../lib/unsaved.js'
   import { ICONS, STORAGE_TYPE_COLORS, STORAGE_TYPE_ICONS } from '../lib/icons.js'
   import Switch from '../components/Switch.svelte'
+  import RepairModal from '../components/migration/RepairModal.svelte'
 
   let loading = $state(true)
   let loadError = $state('')
@@ -88,12 +89,14 @@
 
   // Import state
   let showImport = $state(false)
+  let showRepair = $state(false)
   let importStorageId = $state(0)
   let importStorageName = $state('')
   let importBasePath = $state('')
   let importPassphrase = $state('')
   let scanning = $state(false)
   let scannedBackups = $state([])
+  let appdataNotice = $state({ required: false, setsFound: 0, migrationUrl: '/migration' })
   let selectedBackups = $state(new SvelteSet())
   let vaultDBInfo = $state(null)
   // What the open "replace database" dialog is about: fixed when it opens.
@@ -408,6 +411,7 @@
     importBasePath = ''
     importPassphrase = ''
     scannedBackups = []
+    appdataNotice = { required: false, setsFound: 0, migrationUrl: '/migration' }
     selectedBackups = new SvelteSet()
     vaultDBInfo = null
     showImport = true
@@ -420,6 +424,11 @@
       const results = await api.scanStorage(importStorageId, importBasePath, importPassphrase)
       scannedBackups = results?.backups || []
       vaultDBInfo = results?.vault_db || null
+      appdataNotice = {
+        required: Boolean(results?.appdata_migration_required),
+        setsFound: results?.appdata_sets_found || 0,
+        migrationUrl: results?.migration_url || '/migration',
+      }
       selectedBackups = new SvelteSet(scannedBackups.map((_b, i) => i))
     } catch (e) {
       showToast(`Scan failed: ${e.message}`, 'error')
@@ -537,16 +546,27 @@
 <Toast message={toast.message} type={toast.type} key={toast.key} />
 
 <div>
-  <div class="flex items-center justify-between gap-3 mb-6">
+  <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
     <div>
       <h1 class="text-2xl font-bold text-text">Storage Destinations</h1>
       <p class="text-sm text-text-muted mt-1">Configure where your backups are stored</p>
     </div>
-    {#if destinations.length > 0 && !isReplicaMode()}
-      <button onclick={openCreate} class="btn btn-primary flex items-center gap-2 whitespace-nowrap shrink-0">
-        <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.plus}/></svg>
-        Add Storage
-      </button>
+    {#if !isReplicaMode()}
+      <div class="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+        <button type="button" onclick={() => showRepair = true} class="btn btn-secondary flex items-center gap-2 whitespace-nowrap">
+          Repair Previous Imports
+        </button>
+        <a href="#/migration" class="btn btn-secondary flex items-center gap-2 whitespace-nowrap">
+          <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.refresh}/></svg>
+          Migrate from AppData Backup
+        </a>
+        {#if destinations.length > 0}
+          <button onclick={openCreate} class="btn btn-primary flex items-center gap-2 whitespace-nowrap">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.plus}/></svg>
+            Add Storage
+          </button>
+        {/if}
+      </div>
     {/if}
   </div>
 
@@ -975,14 +995,41 @@
       </button>
     </div>
     <p class="text-xs text-text-dim mt-1">
-      If your AppData Backup plugin stores backups in a subfolder (the <em>Destination</em> field in its settings), enter that path here.
+      Scans for native Vault backup manifests. For AppData Backup (<code class="font-mono">ab_*</code>) archives, use the guided migration workflow.
     </p>
   </div>
+
+  {#if appdataNotice.required}
+    <div role="status" class="mb-4 p-3 rounded-lg bg-warning/10 border border-warning/30 space-y-2">
+      <p class="text-xs font-semibold text-warning">
+        AppData Backup archive{appdataNotice.setsFound !== 1 ? 's' : ''} detected ({appdataNotice.setsFound} set{appdataNotice.setsFound !== 1 ? 's' : ''})
+      </p>
+      <p class="text-xs text-text-muted">
+        AppData Backup (<code class="font-mono">ab_*</code>) archives are no longer imported through the native container importer. Use the guided migration workflow to inventory, verify, and restore them safely.
+      </p>
+      <div class="flex flex-wrap items-center gap-2">
+        <a
+          href={`#${appdataNotice.migrationUrl}`}
+          onclick={() => showImport = false}
+          class="px-3 py-1.5 text-xs font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors"
+        >
+          Open Guided Migration
+        </a>
+        <button
+          type="button"
+          onclick={() => { showImport = false; showRepair = true }}
+          class="px-3 py-1.5 text-xs font-medium text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors"
+        >
+          Repair Previous Imports
+        </button>
+      </div>
+    </div>
+  {/if}
 
   {#if scanning}
     <Spinner text="Scanning storage for backups..." />
   {:else if scannedBackups.length === 0}
-    <EmptyState title="No backups found" description="No backup manifests were found. Try entering the subfolder where your AppData Backup archives are stored above.">
+    <EmptyState title="No native Vault backups found" description="No Vault backup manifests were found at this path. If you are migrating AppData Backup (ab_*) archives, use the Guided Migration workflow instead.">
       {#snippet iconSlot()}
         <svg aria-hidden="true" class="w-12 h-12 text-text-dim" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={ICONS.folder}/></svg>
       {/snippet}
@@ -1128,3 +1175,9 @@
 {#if browseDest}
   <StorageBrowser destId={browseDest.id} destName={browseDest.name} ontoast={showToast} onclose={() => browseDest = null} />
 {/if}
+
+<RepairModal
+  show={showRepair}
+  onclose={() => showRepair = false}
+  onrepaired={() => loadData()}
+/>

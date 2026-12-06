@@ -202,6 +202,10 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
+	if existing.IsReadOnlyLegacy() {
+		respondError(w, http.StatusConflict, "read-only legacy storage destinations cannot be modified")
+		return
+	}
 	// Decode into a partial payload so we can distinguish "field omitted"
 	// from "field explicitly set to empty". Previously the handler decoded
 	// into a zero-valued db.StorageDestination and wrote the whole row,
@@ -292,6 +296,13 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(w, r, "id")
 	if !ok {
+		return
+	}
+	if existing, err := h.db.GetStorageDestination(id); err == nil && existing.IsReadOnlyLegacy() {
+		respondError(w, http.StatusConflict, "read-only legacy storage destinations cannot be deleted")
+		return
+	} else if err != nil && !errors.Is(err, db.ErrNotFound) {
+		respondInternalError(w, err)
 		return
 	}
 
@@ -605,13 +616,12 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Also scan for appdata.backup (ab_*) directories.
-	// Optional ?path= parameter allows scanning a custom subfolder.
-	abManifests, err := h.runner.ScanAppdataBackups(dest, path)
-	if err != nil {
-		log.Printf("Warning: appdata.backup scan failed: %v", err)
+	// Detect appdata.backup (ab_*) directories without returning them as
+	// importable native container backups (#765); guide users to /migration.
+	appdataSetsFound, abErr := h.runner.CountAppdataBackupSets(dest, path)
+	if abErr != nil {
+		log.Printf("Warning: appdata.backup set detection failed: %v", abErr)
 	}
-	manifests = append(manifests, abManifests...)
 
 	if manifests == nil {
 		manifests = []map[string]any{}
@@ -631,10 +641,17 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	respondJSON(w, http.StatusOK, map[string]any{
-		"backups":  manifests,
-		"vault_db": vaultDB,
-	})
+	resp := map[string]any{
+		"backups":                    manifests,
+		"vault_db":                   vaultDB,
+		"appdata_migration_required": appdataSetsFound > 0,
+		"appdata_sets_found":         appdataSetsFound,
+	}
+	if appdataSetsFound > 0 {
+		resp["migration_url"] = "/migration"
+	}
+
+	respondJSON(w, http.StatusOK, resp)
 }
 
 // Import creates job and restore point records from previously scanned
@@ -665,6 +682,10 @@ func (h *StorageHandler) Import(w http.ResponseWriter, r *http.Request) {
 
 	imported, err := h.runner.ImportBackups(id, req.Backups, req.Passphrase)
 	if err != nil {
+		if errors.Is(err, runner.ErrAppdataMigrationRequired) {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		respondInternalError(w, err)
 		return
 	}

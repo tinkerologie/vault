@@ -16,6 +16,10 @@ _Avoid_: backup item when referring to saved selection
 An individual source selected for execution, such as a container, virtual machine, folder, dataset or plugin.
 _Avoid_: job item when referring to resolved execution
 
+**Container Group**:
+A named set of container Job Items within a Job that stop, back up, and start together as a coordinated unit.
+_Avoid_: stack, batch when referring to a subset of a Job's containers
+
 **Destination**:
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location
@@ -37,6 +41,14 @@ _Avoid_: backup run
 **Partial Backup**:
 A backup outcome in which some requested data was not protected, even though usable recovery data may exist.
 _Avoid_: success, complete backup
+
+**Database Dump**:
+A consistent, engine-specific export or snapshot of a workload database captured during a Backup Run alongside or in place of raw files.
+_Avoid_: database backup, raw file copy
+
+**Flash Drive Backup**:
+A Backup Run output capturing the Unraid boot device (also called Boot Device in newer Unraid releases) — either the full bootable filesystem or server configuration only — with volatile system and Vault shadow files excluded.
+_Avoid_: USB Database Shadow, Configuration Snapshot, Database Backup
 
 **Restore Point**:
 A recorded recovery point for backed-up data, including points from partial backups, imports and replication.
@@ -76,6 +88,10 @@ _Avoid_: destination
 A backup option that postpones remote transfer until local backup preparation has completed.
 _Avoid_: replication
 
+**Snapshot-and-Resume**:
+A container backup strategy that briefly stops a running container, creates a read-only filesystem snapshot of its storage, resumes the container immediately, and archives from the snapshot before destroying it.
+_Avoid_: snapshot when referring to a Restore Point or Configuration Snapshot
+
 **Retention Policy**:
 The rules determining which recovery history Vault keeps.
 _Avoid_: garbage collection
@@ -87,6 +103,10 @@ _Avoid_: retention policy
 **Verification**:
 A check of backup integrity or readability. A separate test is necessary to make sure that a restored application operates correctly.
 _Avoid_: restore test, application health check
+
+**Restore Drill**:
+An automated, isolated recovery test that extracts backed-up data into a temporary environment and validates that it can be restored and loaded cleanly without touching production workloads.
+_Avoid_: verification, restore run, production restore
 
 **Protected Item**:
 A discovered item with recorded backup data in a retained Restore Point.
@@ -103,6 +123,14 @@ _Avoid_: assuming every view reports the same count
 **Anomaly**:
 A recorded condition requiring attention in backup operations or protection coverage.
 _Avoid_: repair, failed run
+
+**Notification Channel**:
+A configured outbound alerting destination that receives Vault operational events such as backup, restore, anomaly, or drill notifications.
+_Avoid_: webhook when referring to all channel types, alert rule
+
+**Dead Man's Switch**:
+An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running.
+_Avoid_: pull health check, notification channel
 
 ## Replication and recovery
 
@@ -138,6 +166,10 @@ _Avoid_: assistant confirmation
 The broader recovery of Vault configuration and protected workloads after loss of a server or its state.
 _Avoid_: restore when referring to the complete recovery process
 
+**Disaster Recovery Kit**:
+An exportable offline recovery bundle containing Vault's recovery guide and inventory manifest, with zero destination credentials and optional local-only Server Key inclusion, used to rebuild access after host loss.
+_Avoid_: Configuration Snapshot, Flash Drive Backup
+
 **Configuration Snapshot**:
 A persisted copy of Vault state used to recover its working configuration.
 _Avoid_: workload backup
@@ -145,6 +177,18 @@ _Avoid_: workload backup
 **Database Backup**:
 A recoverable copy of the Vault database stored with backup data.
 _Avoid_: restore point for workload data
+
+**Migration Session**:
+A persisted workflow that links legacy recovery history to its replacement backup policy and records review and validation progress.
+_Avoid_: import, job run
+
+**Legacy History Job**:
+A disabled Job that groups imported legacy Restore Points without defining future backup work.
+_Avoid_: production job, protected item
+
+**Production Job**:
+A Job created for future Vault Backup Runs during migration. It remains disabled until its settings and recovery validation are approved.
+_Avoid_: legacy history job
 
 ## Secrets and access
 

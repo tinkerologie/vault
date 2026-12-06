@@ -529,3 +529,42 @@ curl -X POST http://localhost:24085/api/v1/storage/1/test
 ```bash
 curl http://localhost:24085/api/v1/health
 ```
+
+---
+
+## AppData Backup Guided Migration
+
+All endpoints under `/api/v1/migrations/appdata` are **primary-daemon only**. Read-only replicas return `403 Forbidden`, and Assistant Keys are denied by default.
+
+| Method | Path                                                                              | Description                                                                                     |
+| ------ | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `GET`  | `/api/v1/migrations/appdata/detect`                                               | Detect local AppData Backup plugin configs without mutating state                               |
+| `GET`  | `/api/v1/migrations/appdata/sessions`                                             | List persisted Migration Sessions                                                               |
+| `POST` | `/api/v1/migrations/appdata/sessions/discover`                                    | Start or resume a Migration Session (`mode`: `"auto"` or `"manual"`)                            |
+| `GET`  | `/api/v1/migrations/appdata/sessions/{id}`                                        | Get full hydrated Migration Session (schedules, sets, artifacts, reviews, validation)           |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/refresh`                                | Re-scan source config and `ab_*` sets; marks missing sets unavailable without deleting history  |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/cancel`                                 | Cancel an active background operation for the session                                           |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/verify`                                 | Verify legacy archive readability and SHA-256 checksums                                         |
+| `GET`  | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/contents`        | Browse archive entries safely without extracting (`limit`, `offset`, `prefix`)                  |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/import`                                 | Import selected legacy sets into read-only Legacy History Jobs                                  |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/reconstruct`                            | Reconstruct schedule-locked Production Jobs and settings review items                           |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/reviews/{reviewId}`                     | Record a review decision (`accepted`, `replaced`, `removed`)                                    |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/restore`         | Restore a legacy artifact to a safe alternate destination                                       |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/inplace-plan`    | Build a deterministic in-place legacy restore plan and plan hash                                |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/inplace-approve` | Issue a time-bounded, single-use approval bound to `plan_hash`                                  |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/inplace-restore` | Execute an approved in-place legacy restore                                                     |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/schedules/{scheduleKey}/validate`       | Record fresh backup evidence, isolated restore drill checks, and app-health confirmation        |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/schedules/{scheduleKey}/unlock`         | Unlock (and optionally enable) a Production Job schedule once all gates pass                    |
+| `GET`  | `/api/v1/migrations/appdata/sessions/{id}/cutover`                                | Evaluate all five session-wide cutover readiness gates and return the manual cutover checklist  |
+| `POST` | `/api/v1/migrations/appdata/sessions/{id}/complete`                               | Mark the Migration Session `completed` when `confirmed: true` and `ready_for_cutover: true`     |
+| `POST` | `/api/v1/migrations/appdata/repair/scan`                                          | Read-only scan of previous AppData Backup imports (`eligible`, `already_repaired`, `ambiguous`) |
+| `POST` | `/api/v1/migrations/appdata/repair/apply`                                         | Idempotently upgrade eligible previous imports into Legacy History Jobs                         |
+
+### Migration Error & Status Semantics
+
+- `200 OK` — Operation succeeded. `POST .../complete` is idempotent once completed (`already_completed: true`).
+- `400 Bad Request` — Invalid input, missing `confirmed: true`, unsupported artifact type, or unsafe destination path.
+- `403 Forbidden` — Called on a read-only replica or with an Assistant Key.
+- `404 Not Found` — Session, schedule, review, or artifact not found, or auto-discovery found no local config.
+- `409 Conflict` — Naming/destination conflict (`conflicts`), operation cancelled, approval mismatch/expired/consumed, schedule unlock blocked (`unmet_gates`), or cutover completion blocked (`unmet_gates` + `cutover` summary).
+- `422 Unprocessable Entity` — Hostile archive rejected during verification, browsing, or extraction (path traversal, symlink escape, control characters).

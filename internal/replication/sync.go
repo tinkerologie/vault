@@ -288,17 +288,24 @@ func (s *Syncer) syncRemoteVault(src db.ReplicationSource, progress ProgressFunc
 	}
 
 	// Resolve local storage adapter. If storage_dest_id is 0, auto-select
-	// the first available storage destination.
+	// the first writable (non-legacy) storage destination.
 	storageDestID := src.StorageDestID
 	if storageDestID == 0 {
 		dests, listErr := s.db.ListStorageDestinations()
-		if listErr != nil || len(dests) == 0 {
+		if listErr == nil {
+			for _, candidate := range dests {
+				if !candidate.IsReadOnlyLegacy() {
+					storageDestID = candidate.ID
+					break
+				}
+			}
+		}
+		if storageDestID == 0 {
 			errMsg := "no local storage destination available for remote vault sync"
 			s.updateSyncStatus(sourceID, "failed", errMsg)
 			s.logSyncError(sourceID, src.Name, errMsg)
 			return nil, fmt.Errorf("%s", errMsg)
 		}
-		storageDestID = dests[0].ID
 	}
 
 	dest, err := s.db.GetStorageDestination(storageDestID)
@@ -307,6 +314,12 @@ func (s *Syncer) syncRemoteVault(src db.ReplicationSource, progress ProgressFunc
 		s.updateSyncStatus(sourceID, "failed", err.Error())
 		s.logSyncError(sourceID, src.Name, errMsg)
 		return nil, fmt.Errorf("get storage destination: %w", err)
+	}
+	if dest.IsReadOnlyLegacy() {
+		errMsg := fmt.Sprintf("cannot replicate into read-only legacy storage destination %q", dest.Name)
+		s.updateSyncStatus(sourceID, "failed", errMsg)
+		s.logSyncError(sourceID, src.Name, errMsg)
+		return nil, fmt.Errorf("%s", errMsg)
 	}
 	localAdapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
@@ -389,11 +402,12 @@ func (s *Syncer) syncRemoteVault(src db.ReplicationSource, progress ProgressFunc
 }
 
 // localOriginJobs returns the remote jobs that originated on the remote peer,
-// dropping jobs that are replicas there (non-zero SourceID).
+// dropping jobs that are replicas there (non-zero SourceID) or read-only
+// Legacy History Jobs (ADR 0011).
 func localOriginJobs(jobs []RemoteJob) []RemoteJob {
 	local := make([]RemoteJob, 0, len(jobs))
 	for _, j := range jobs {
-		if j.SourceID != 0 {
+		if j.SourceID != 0 || j.JobKind == db.JobKindLegacyHistory {
 			continue
 		}
 		local = append(local, j)
@@ -473,10 +487,17 @@ func (s *Syncer) syncJob(
 		return 0, 0, fmt.Errorf("ensure local job: %w", err)
 	}
 
-	// Fetch remote restore points.
-	remoteRPs, err := client.ListRestorePoints(rj.ID)
+	// Fetch remote restore points, excluding read-only legacy restore points (ADR 0011).
+	rawRemoteRPs, err := client.ListRestorePoints(rj.ID)
 	if err != nil {
 		return 0, 0, fmt.Errorf("list remote restore points: %w", err)
+	}
+	remoteRPs := make([]RemoteRestorePoint, 0, len(rawRemoteRPs))
+	for _, rrp := range rawRemoteRPs {
+		if rrp.LegacySource != "" || rrp.LegacySetID != 0 {
+			continue
+		}
+		remoteRPs = append(remoteRPs, rrp)
 	}
 
 	// Get local restore points for comparison.

@@ -159,7 +159,7 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 	switch {
 	case errors.Is(err, jobintake.ErrJobNotFound):
 		respondError(w, http.StatusNotFound, "not found")
-	case errors.Is(err, jobintake.ErrRestoreInProgress):
+	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected):
 		respondError(w, http.StatusConflict, err.Error())
 	default:
 		if ve, ok := jobintake.IsValidation(err); ok {
@@ -1038,12 +1038,33 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := h.db.GetJob(id); err != nil {
+	job, err := h.db.GetJob(id)
+	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			respondError(w, http.StatusNotFound, "job not found")
 			return
 		}
 		respondInternalError(w, err)
+		return
+	}
+	rps, err := h.db.ListRestorePoints(id)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	if job.IsLegacyHistory() {
+		keptIDs := make([]int64, 0, len(rps))
+		for _, rp := range rps {
+			keptIDs = append(keptIDs, rp.ID)
+		}
+		respondJSON(w, http.StatusOK, map[string]any{
+			"total_restore_points": len(rps),
+			"kept_directly":        keptIDs,
+			"kept_with_ancestors":  keptIDs,
+			"would_delete":         []int64{},
+			"policy_active":        false,
+			"legacy_exempt":        true,
+		})
 		return
 	}
 	q := r.URL.Query()
@@ -1061,11 +1082,6 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		KeepWeekly:  parseN("keep_weekly"),
 		KeepMonthly: parseN("keep_monthly"),
 		KeepYearly:  parseN("keep_yearly"),
-	}
-	rps, err := h.db.ListRestorePoints(id)
-	if err != nil {
-		respondInternalError(w, err)
-		return
 	}
 	sorted := sortRestorePointsNewestFirst(rps)
 
@@ -1273,6 +1289,14 @@ func (h *JobHandler) DeleteRestorePoint(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusNotFound, "restore point not found")
 		return
 	}
+	if rp.IsLegacy() {
+		respondError(w, http.StatusConflict, "legacy history restore points cannot be deleted through ordinary restore point deletion")
+		return
+	}
+	if job, jErr := h.db.GetJob(jobID); jErr == nil && job.IsLegacyHistory() {
+		respondError(w, http.StatusConflict, "legacy history restore points cannot be deleted through ordinary restore point deletion")
+		return
+	}
 
 	// Capture the storage destination before deleting the DB row, then sweep
 	// the files asynchronously (issue #111) — deleting a large restore point on
@@ -1329,9 +1353,13 @@ func (h *JobHandler) RunNow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_, err := h.db.GetJob(id)
+	job, err := h.db.GetJob(id)
 	if err != nil {
 		respondError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if job.IsLegacyHistory() {
+		respondError(w, http.StatusBadRequest, runner.ErrLegacyHistoryJobExecution.Error())
 		return
 	}
 

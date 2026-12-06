@@ -224,15 +224,22 @@ If the test fails, correct the problem before you save. An S3 or SMB test can pa
 
 ## Importing Existing Backups
 
-If you have existing Vault backups (or AppData Backup archives) on a storage destination, you can import them:
+If you have existing native Vault backups on a storage destination, you can import them:
 
 1. Go to **Storage** and find the destination
-2. Click the **...** menu → **Import Backups**
-3. If your backups are in a sub-folder, enter the sub-folder path in the **Subfolder** field (e.g. `appdata-backups/`)
-4. Click **Scan** — Vault will list all importable archives it finds
-5. Select the archives to import and click **Import**
+2. Click **Import** on the destination card
+3. If your backups are in a sub-folder, enter the sub-folder path in the **Subfolder** field
+4. Click **Scan** — Vault lists all native Vault backups that contain a Vault `manifest.json`
+5. Select the backups to import and click **Import**
 
-Vault shows imported backups as restore points on their jobs. Vault imports a Vault backup directory with a Vault `manifest.json` or an AppData Backup archive in an `ab_*` directory.
+Vault shows imported native Vault backups as restore points on their jobs.
+
+### AppData Backup (`ab_*`) Archives and Previous-Import Repair
+
+AppData Backup archives (`ab_YYYYMMDD_HHMMSS` folders) are **not** imported through the native Vault backup importer and cannot be restored through the native container restore pipeline.
+
+- **New migrations:** Use **Storage → Migrate from AppData Backup** (`/migration`) to discover, inventory, verify, and import AppData Backup sets into read-only **Legacy History Jobs** with dedicated legacy artifact restoration. See the [AppData Backup Migration Guide](appdata-backup-migration.md) for the complete walkthrough.
+- **Previous imports:** If you previously imported AppData Backup archives using Vault's older importer, those records are **not restorable** until repaired. Open **Storage → Repair Previous Imports** to rescan and idempotently upgrade eligible records into the guided Migration Session model. Ambiguous, conflicting, or unverifiable records are left untouched with review warnings and are never automatically deleted or merged.
 
 ---
 

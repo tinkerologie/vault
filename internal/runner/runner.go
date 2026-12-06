@@ -778,8 +778,15 @@ func (r *Runner) RunJobManual(jobID int64) {
 	r.runJobInternal(jobID, runOptions{manual: true})
 }
 
+// ErrLegacyHistoryJobExecution is returned when an operation attempts to run
+// a backup on a read-only Legacy History Job (ADR 0011).
+var ErrLegacyHistoryJobExecution = errors.New("legacy history jobs cannot run backups")
+
 // StartJobManual admits a manual backup and runs it in the background.
 func (r *Runner) StartJobManual(jobID int64) error {
+	if j, err := r.db.GetJob(jobID); err == nil && j.IsLegacyHistory() {
+		return ErrLegacyHistoryJobExecution
+	}
 	return r.startAsync(func() { r.runAdmittedJob(jobID, runOptions{manual: true}) })
 }
 
@@ -815,6 +822,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// Look up the job name before queuing so the queue entry is informative.
 	jobName := fmt.Sprintf("Job #%d", jobID)
 	if j, err := r.db.GetJob(jobID); err == nil {
+		if j.IsLegacyHistory() {
+			log.Printf("runner: refusing to run legacy history job %d (%q)", jobID, j.Name)
+			return
+		}
+		if !opts.manual && j.ScheduleLocked {
+			log.Printf("runner: refusing scheduled run for schedule-locked job %d (%q)", jobID, j.Name)
+			return
+		}
 		jobName = j.Name
 	}
 
@@ -1456,6 +1471,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		if item.ItemType == "container" {
 			backupItem.Settings["container_mode"] = job.ContainerMode
 			if job.ContainerMode == "stop_all" {
+				backupItem.Settings["no_stop"] = true
+			} else if noStop, ok := settings["no_stop"].(bool); ok && noStop {
 				backupItem.Settings["no_stop"] = true
 			}
 			// Merge here rather than in the engine: this is the only layer with
@@ -2977,10 +2994,24 @@ func (r *Runner) RunDedupGC(dest db.StorageDestination, runID string) {
 
 // StartDedupGC admits garbage collection and runs it in the background.
 func (r *Runner) StartDedupGC(dest db.StorageDestination, runID string) error {
+	if dest.IsReadOnlyLegacy() {
+		return fmt.Errorf("read-only legacy storage destination %q is excluded from garbage collection", dest.Name)
+	}
 	return r.startAsync(func() { r.runAdmittedDedupGC(dest, runID) })
 }
 
 func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("gc: refusing to run on read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		r.Broadcast(map[string]any{
+			"type":        "dedup_gc_complete",
+			"gc_run_id":   runID,
+			"destination": dest.ID,
+			"status":      "failed",
+			"error":       "read-only legacy storage destination is excluded from garbage collection",
+		})
+		return
+	}
 	if !dest.DedupEnabled {
 		log.Printf("gc: refusing to run on non-dedup destination %d (%q)", dest.ID, dest.Name)
 		r.Broadcast(map[string]any{
@@ -4173,15 +4204,67 @@ func (r *Runner) RunRestore(restorePoint db.RestorePoint, targets []RestoreTarge
 		return
 	}
 	defer r.markFinish()
-	r.runAdmittedRestore(restorePoint, targets, destination, passphrase)
+	r.runAdmittedRestore(restorePoint, targets, destination, passphrase, false)
+}
+
+// RunIsolatedRestoreDrill executes a non-destructive isolated restore drill
+// into destination. Unlike RunRestore, container items only extract their
+// volumes into destination and never load images or stop, remove, or recreate
+// live production containers.
+func (r *Runner) RunIsolatedRestoreDrill(restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase string) {
+	if strings.TrimSpace(destination) == "" {
+		log.Printf("runner: refusing to start isolated restore drill for job %d — isolated destination is empty", restorePoint.JobID)
+		return
+	}
+	if !r.tryMarkStart() {
+		log.Printf("runner: refusing to start isolated restore drill for job %d — daemon is draining", restorePoint.JobID)
+		return
+	}
+	defer r.markFinish()
+	r.runAdmittedRestore(restorePoint, targets, destination, passphrase, true)
+}
+
+// AcquireExclusiveSlot reserves the runner's exclusive execution slot and
+// participates in the daemon drain protocol so external live-host operations
+// (such as approved in-place legacy restores) cannot overlap with native
+// backups, restores, or dedup GC.
+func (r *Runner) AcquireExclusiveSlot(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !r.tryMarkStart() {
+		return nil, ErrRunnerDraining
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if r.mu.TryLock() {
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					r.mu.Unlock()
+					r.markFinish()
+				})
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			r.markFinish()
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // StartRestore admits a tracked restore and runs it in the background.
 func (r *Runner) StartRestore(restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase string) error {
-	return r.startAsync(func() { r.runAdmittedRestore(restorePoint, targets, destination, passphrase) })
+	return r.startAsync(func() { r.runAdmittedRestore(restorePoint, targets, destination, passphrase, false) })
 }
 
-func (r *Runner) runAdmittedRestore(restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase string) {
+func (r *Runner) runAdmittedRestore(restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase string, isolatedDrill bool) {
 
 	jobName := fmt.Sprintf("Job #%d", restorePoint.JobID)
 	if job, err := r.db.GetJob(restorePoint.JobID); err == nil {
@@ -4244,11 +4327,15 @@ func (r *Runner) runAdmittedRestore(restorePoint db.RestorePoint, targets []Rest
 		return
 	}
 	run.ID = runID
-	r.runTrackedRestore(run, restorePoint, targets, destination, passphrase, jobName)
+	r.runTrackedRestore(run, restorePoint, targets, destination, passphrase, jobName, isolatedDrill)
 }
 
-func (r *Runner) runTrackedRestore(run db.JobRun, restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase, jobName string) {
-	ctx, cancel := context.WithCancelCause(context.Background())
+func (r *Runner) runTrackedRestore(run db.JobRun, restorePoint db.RestorePoint, targets []RestoreTarget, destination, passphrase, jobName string, isolatedDrill bool) {
+	baseCtx := context.Background()
+	if isolatedDrill {
+		baseCtx = engine.WithIsolatedDrill(baseCtx)
+	}
+	ctx, cancel := context.WithCancelCause(baseCtx)
 	r.publishRestoreCancellation(&RunStatus{
 		Active: true, JobID: restorePoint.JobID, RunID: run.ID, JobName: jobName,
 		RunType: "restore", ItemsTotal: len(targets), StartedAt: time.Now().Format(time.RFC3339),
@@ -4337,14 +4424,16 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		fmt.Sprintf("Run details: job=%q, job_id=%d, run_id=%d, restore_point_id=%d, destination=%q (%s), items=%d",
 			jobName, restorePoint.JobID, runID, restorePoint.ID, destName, destType, len(targets)),
 		map[string]any{
-			"job_id":           restorePoint.JobID,
-			"job_name":         jobName,
-			"run_id":           runID,
-			"restore_point_id": restorePoint.ID,
-			"destination":      destName,
-			"storage_type":     destType,
-			"items":            len(targets),
-			"items_list":       targetNames,
+			"job_id":              restorePoint.JobID,
+			"job_name":            jobName,
+			"run_id":              runID,
+			"restore_point_id":    restorePoint.ID,
+			"destination":         destName,
+			"restore_destination": destination,
+			"isolated_drill":      engine.IsIsolatedDrill(ctx),
+			"storage_type":        destType,
+			"items":               len(targets),
+			"items_list":          targetNames,
 		})
 
 	// Per-item sizes recorded at backup time, used to report what this restore
@@ -4621,6 +4710,32 @@ var ErrRunnerBusy = errors.New("a backup, restore or maintenance task is running
 // ErrRunnerDraining refuses new work while the daemon shuts down.
 var ErrRunnerDraining = errors.New("the Vault daemon is shutting down; try again after it restarts")
 
+// ErrLegacyRestoreUnsupported refuses routing legacy AppData Backup restore
+// points through Vault's native container/item staging and recreation path (#762).
+var ErrLegacyRestoreUnsupported = errors.New("legacy AppData Backup restore points must use the dedicated migration restore path instead of native container or item restoration")
+
+// ErrAppdataMigrationRequired refuses importing AppData Backup archives through
+// Vault's retired native-container import route and directs callers to the
+// guided AppData Backup migration workflow (#765).
+var ErrAppdataMigrationRequired = errors.New("AppData Backup archives cannot be imported via the native container importer; use the guided AppData Backup migration workflow (/api/v1/migrations/appdata)")
+
+// isUnrepairedAppdataRestorePoint reports whether rp is an unrepaired record
+// created by Vault's retired AppData Backup importer.
+func isUnrepairedAppdataRestorePoint(rp db.RestorePoint) bool {
+	if isAppdataArchivePath(rp.StoragePath) {
+		return true
+	}
+	if rp.Metadata != "" {
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(rp.Metadata), &meta); err == nil {
+			if src, _ := meta["source"].(string); strings.EqualFold(strings.TrimSpace(src), "appdata.backup") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // acquireUntrackedRestore gives an untracked restore the same exclusion as a
 // tracked one: it holds r.mu, which backups, tracked restores, dedup GC and
 // orphan deletes also hold, and joins the drain protocol so shutdown waits
@@ -4759,6 +4874,12 @@ func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.Re
 }
 
 func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
+	if restorePoint.IsLegacy() {
+		return fmt.Errorf("%w: restore point %d (%s)", ErrLegacyRestoreUnsupported, restorePoint.ID, restorePoint.LegacySource)
+	}
+	if isUnrepairedAppdataRestorePoint(restorePoint) {
+		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
+	}
 	trust := engine.RestoreTrustFrom(ctx)
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
@@ -5725,6 +5846,12 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 // For dedup restore points (manifest_id set, or item_manifests in metadata),
 // the chunked restore path is taken instead of the classic stage + restore.
 func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
+	if restorePoint.IsLegacy() {
+		return fmt.Errorf("%w: restore point %d (%s)", ErrLegacyRestoreUnsupported, restorePoint.ID, restorePoint.LegacySource)
+	}
+	if isUnrepairedAppdataRestorePoint(restorePoint) {
+		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
+	}
 	manifestID, chunked, err := lookupItemManifest(restorePoint, itemName)
 	if err != nil {
 		return err
@@ -6754,6 +6881,14 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 // classic enforceRetention path: any parent restore point still required by
 // a kept incremental/differential survives the sweep.
 func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestination, jobID int64, policy LTRPolicy) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("runner: skipping LTR retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
+	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
+		log.Printf("runner: skipping LTR retention for legacy history job %d (%q)", job.ID, job.Name)
+		return
+	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for LTR retention cleanup: %v", err)
@@ -6777,7 +6912,7 @@ func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestina
 			log.Printf("runner: LTR retention sweep for job %d cancelled; remaining restore points untouched until the next run", jobID)
 			return
 		}
-		if _, ok := protected[rp.ID]; ok {
+		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
 			continue
 		}
 		r.deleteVMCheckpointsForRP(rp)
@@ -6795,6 +6930,14 @@ func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestina
 // retention runs first, then time-based cleanup removes any remaining
 // restore points older than the specified days.
 func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, jobID int64, keepCount, keepDays int) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("runner: skipping retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
+	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
+		log.Printf("runner: skipping retention for legacy history job %d (%q)", job.ID, job.Name)
+		return
+	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for retention cleanup: %v", err)
@@ -6815,7 +6958,7 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 			log.Printf("runner: retention sweep for job %d cancelled; remaining restore points untouched until the next run", jobID)
 			return
 		}
-		if _, ok := protected[rp.ID]; ok {
+		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
 			continue
 		}
 		// Best-effort cleanup of libvirt checkpoints associated with VM
@@ -6940,10 +7083,16 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 	if err != nil {
 		return fmt.Errorf("getting job %d: %w", jobID, err)
 	}
+	if job.IsLegacyHistory() {
+		return fmt.Errorf("%w: legacy history job %q storage is read-only", ErrCleanupRefused, job.Name)
+	}
 
 	dest, err := r.db.GetStorageDestination(job.StorageDestID)
 	if err != nil {
 		return fmt.Errorf("getting storage destination for job %d: %w", jobID, err)
+	}
+	if dest.IsReadOnlyLegacy() {
+		return fmt.Errorf("%w: read-only legacy destination %q cannot be cleaned", ErrCleanupRefused, dest.Name)
 	}
 
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
@@ -6980,6 +7129,10 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 // (issue #111). The caller deletes the DB row first and passes the details
 // here because the job (and its restore points) are gone by the time this runs.
 func (r *Runner) CleanupJobStorageAsync(jobID int64, jobName string, dest db.StorageDestination, storagePaths []string) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("runner: refusing async job cleanup for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
 	entry := QueueEntry{
 		ID:       newQueueID(),
 		JobID:    jobID,
@@ -7134,9 +7287,19 @@ func (r *Runner) reclaimDedupAfterJobDelete(adapter storage.Adapter, jobID int64
 // problem as job deletion (issue #111), so the caller removes the DB row first
 // and the remote sweep happens here.
 func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.StorageDestination, storagePath string) {
+	if dest.IsReadOnlyLegacy() {
+		log.Printf("runner: refusing async restore point cleanup for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
 	jobName := fmt.Sprintf("Job #%d", jobID)
-	if job, err := r.db.GetJob(jobID); err == nil && job.Name != "" {
-		jobName = job.Name
+	if job, err := r.db.GetJob(jobID); err == nil {
+		if job.IsLegacyHistory() {
+			log.Printf("runner: refusing async restore point cleanup for legacy history job %d (%q)", job.ID, job.Name)
+			return
+		}
+		if job.Name != "" {
+			jobName = job.Name
+		}
 	}
 	entry := QueueEntry{
 		ID:       newQueueID(),
@@ -7216,6 +7379,9 @@ func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.Stor
 // a joined error describing every refusal or failed delete
 // otherwise (nil when the cleanup was complete).
 func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
+	if dest.IsReadOnlyLegacy() {
+		return fmt.Errorf("%w: read-only legacy storage destination %q cannot have its files deleted", ErrCleanupUnavailable, dest.Name)
+	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		return fmt.Errorf("%w: creating storage adapter: %w", ErrCleanupUnavailable, err)
@@ -7246,7 +7412,7 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 		errs = append(errs, fmt.Errorf("list jobs: %w", err))
 	}
 	for _, job := range jobs {
-		if job.StorageDestID != dest.ID {
+		if job.StorageDestID != dest.ID || job.IsLegacyHistory() {
 			continue
 		}
 		rps, err := r.db.ListRestorePoints(job.ID)
@@ -7255,7 +7421,7 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 			continue
 		}
 		for _, rp := range rps {
-			if rp.StoragePath == "" {
+			if rp.StoragePath == "" || rp.IsLegacy() {
 				continue
 			}
 			if e := r.deleteRestorePointDir(adapter, rp.StoragePath); e != nil {
@@ -7484,105 +7650,44 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 	return manifests, nil
 }
 
-// ScanAppdataBackups scans a storage destination for backup directories
-// created by Commifreak's unraid-appdata.backup plugin. These directories
-// follow the naming convention ab_YYYYMMDD_HHMMSS and contain .tar.gz
-// archives (one per container) and optionally cube-*.zip flash backups.
+// ScanAppdataBackups is retired (#765). Raw AppData Backup archives are no
+// longer returned as importable native container backups; callers should use
+// CountAppdataBackupSets to detect ab_* sets and guide users to the guided
+// AppData Backup migration workflow (/migration).
 func (r *Runner) ScanAppdataBackups(dest db.StorageDestination, basePath string) ([]map[string]any, error) {
+	if _, err := r.CountAppdataBackupSets(dest, basePath); err != nil {
+		return nil, err
+	}
+	return []map[string]any{}, nil
+}
+
+// CountAppdataBackupSets counts ab_* directories created by Commifreak's
+// unraid-appdata.backup plugin under basePath so storage scans can direct
+// users to the guided AppData Backup migration workflow without exposing
+// incompatible raw archives for native-container import (#765).
+func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath string) (int, error) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
-		return nil, fmt.Errorf("creating storage adapter: %w", err)
+		return 0, fmt.Errorf("creating storage adapter: %w", err)
 	}
 	defer storage.CloseAdapter(adapter)
 
-	// List entries in the base path (root if empty).
 	topEntries, err := adapter.List(basePath)
 	if err != nil {
-		return nil, fmt.Errorf("listing root directory: %w", err)
+		return 0, fmt.Errorf("listing root directory: %w", err)
 	}
 
-	var manifests []map[string]any
-
+	count := 0
 	for _, entry := range topEntries {
 		if !entry.IsDir {
 			continue
 		}
-
-		// Extract directory name from path.
 		dirName := filepath.Base(entry.Path)
-		if !strings.HasPrefix(dirName, "ab_") {
-			continue
-		}
-
-		// Parse timestamp from directory name: ab_YYYYMMDD_HHMMSS
-		createdAt := parseAppdataTimestamp(dirName)
-
-		// List files inside this ab_ directory.
-		files, err := adapter.List(entry.Path)
-		if err != nil {
-			log.Printf("runner: scan appdata: failed to list %s: %v", entry.Path, err)
-			continue
-		}
-
-		for _, f := range files {
-			if f.IsDir {
-				continue
-			}
-
-			fileName := filepath.Base(f.Path)
-
-			var jobName, compression string
-
-			switch {
-			case strings.HasSuffix(fileName, ".tar.gz"):
-				jobName = strings.TrimSuffix(fileName, ".tar.gz")
-				compression = "gzip"
-			case strings.HasSuffix(fileName, ".zip"):
-				// Flash backups are ZIP files named <hostname>-<date>.zip.
-				// The hostname varies per system (cube, tower, unraid, etc.),
-				// so match any .zip file — container backups always use .tar.gz.
-				jobName = "flash-backup"
-				compression = "zip"
-			default:
-				// Skip non-backup files (.xml, .json, .log, etc.)
-				continue
-			}
-
-			manifests = append(manifests, map[string]any{
-				"source":       "appdata.backup",
-				"job_name":     jobName,
-				"storage_path": f.Path,
-				"backup_type":  "full",
-				"compression":  compression,
-				"size_bytes":   float64(f.Size),
-				"created_at":   createdAt,
-			})
+		if strings.HasPrefix(dirName, "ab_") {
+			count++
 		}
 	}
-
-	return manifests, nil
-}
-
-// parseAppdataTimestamp parses a directory name like ab_20260304_040001
-// into an ISO 8601 timestamp string. Returns empty string on parse failure.
-func parseAppdataTimestamp(dirName string) string {
-	// Expected format: ab_YYYYMMDD_HHMMSS
-	parts := strings.SplitN(dirName, "_", 3)
-	if len(parts) != 3 {
-		return ""
-	}
-	dateStr := parts[1] // YYYYMMDD
-	timeStr := parts[2] // HHMMSS
-
-	if len(dateStr) != 8 || len(timeStr) != 6 {
-		return ""
-	}
-
-	t, err := time.Parse("20060102150405", dateStr+timeStr)
-	if err != nil {
-		return ""
-	}
-	return t.UTC().Format(time.RFC3339)
+	return count, nil
 }
 
 // ImportBackups creates job and restore point records from previously
@@ -7595,6 +7700,17 @@ func parseAppdataTimestamp(dirName string) string {
 // Optional passphrase allows decrypting age-encrypted manifests if encrypted
 // placeholders are passed (issue #325).
 func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, passphrase ...string) (int, error) {
+	// Refuse any AppData Backup archives up front (#765): they must go through
+	// the guided migration workflow (/api/v1/migrations/appdata) rather than
+	// the incompatible native-container importer.
+	for _, b := range backups {
+		source, _ := b["source"].(string)
+		rawPath, _ := b["storage_path"].(string)
+		if strings.EqualFold(strings.TrimSpace(source), "appdata.backup") || isAppdataArchivePath(rawPath) {
+			return 0, fmt.Errorf("%w: %s", ErrAppdataMigrationRequired, rawPath)
+		}
+	}
+
 	// Hold off orphan deletion: a file adopted here must not be deleted between
 	// its ownership check and its row being committed.
 	defer maintlock.HoldDestination(r.db, storageDestID)()

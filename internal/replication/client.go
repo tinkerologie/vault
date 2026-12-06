@@ -143,6 +143,8 @@ type RemoteJob struct {
 	// SourceID is non-zero when the job is itself a replica on the remote
 	// peer. Older peers omit the field, so the zero value means "local".
 	SourceID int64 `json:"source_id"`
+	// JobKind distinguishes standard jobs from read-only legacy_history jobs (ADR 0011).
+	JobKind string `json:"job_kind,omitempty"`
 }
 
 // RemoteRestorePoint mirrors the fields of db.RestorePoint needed for replication.
@@ -157,7 +159,10 @@ type RemoteRestorePoint struct {
 	ParentRestorePointID int64  `json:"parent_restore_point_id"`
 	// ManifestID is set on deduplicated restore points.
 	ManifestID []byte `json:"manifest_id,omitempty"`
-	CreatedAt  string `json:"created_at"`
+	// LegacySource and LegacySetID identify read-only imported legacy history (ADR 0011).
+	LegacySource string `json:"legacy_source,omitempty"`
+	LegacySetID  int64  `json:"legacy_set_id,omitempty"`
+	CreatedAt    string `json:"created_at"`
 }
 
 // HealthResponse represents the remote /health endpoint response.

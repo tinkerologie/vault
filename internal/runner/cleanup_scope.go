@@ -45,6 +45,16 @@ var ErrCleanupUnavailable = errors.New("destination cleanup could not run")
 // covers is left alone: it holds that job's data too, and rows written by older
 // versions may overlap. Uncertainty refuses the delete.
 func (r *Runner) deleteJobRestorePointDir(adapter storage.Adapter, destID, jobID int64, storagePath string) error {
+	if dest, err := r.db.GetStorageDestination(destID); err == nil && dest.IsReadOnlyLegacy() {
+		err := fmt.Errorf("%w: %q is on read-only legacy destination %q", ErrCleanupRefused, storagePath, dest.Name)
+		log.Printf("runner: refusing to delete restore point path %q: %v", storagePath, err)
+		return err
+	}
+	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
+		err := fmt.Errorf("%w: %q belongs to legacy history job %q", ErrCleanupRefused, storagePath, job.Name)
+		log.Printf("runner: refusing to delete restore point path %q: %v", storagePath, err)
+		return err
+	}
 	if err := r.refuseIfHeldByOtherJob(destID, jobID, storagePath); err != nil {
 		log.Printf("runner: refusing to delete restore point path %q: %v", storagePath, err)
 		return err
@@ -89,11 +99,15 @@ func (r *Runner) deleteRestorePointDir(adapter storage.Adapter, storagePath stri
 }
 
 // isAppdataArchivePath reports whether p names an AppData Backup archive:
-// a .tar.gz or .zip file directly inside an ab_* folder.
+// a .tar.gz, .tar.zst, .tar, or .zip file directly inside an ab_* folder.
 func isAppdataArchivePath(p string) bool {
-	name := path.Base(p)
-	isArchive := strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".zip")
-	return isArchive && strings.HasPrefix(path.Base(path.Dir(p)), "ab_")
+	cleaned := strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	name := strings.ToLower(path.Base(cleaned))
+	isArchive := strings.HasSuffix(name, ".tar.gz") ||
+		strings.HasSuffix(name, ".tar.zst") ||
+		strings.HasSuffix(name, ".tar") ||
+		strings.HasSuffix(name, ".zip")
+	return isArchive && strings.HasPrefix(path.Base(path.Dir(cleaned)), "ab_")
 }
 
 // errDestinationAdopting reports a destructive operation refused because files
@@ -296,21 +310,11 @@ func (r *Runner) removeDedupRepoFiles(adapter storage.Adapter) []error {
 // checkImportPathOwned verifies that an import entry's storage path holds
 // Vault-recognised backup data on the destination before a restore point
 // row is created for it. A Vault backup must be a run directory with a
-// manifest.json. An appdata.backup entry must be the archive file itself
-// inside an ab_* folder, which is how ScanAppdataBackups reports it.
+// manifest.json. AppData Backup archives are refused here (#765) and must
+// use the guided AppData Backup migration workflow.
 func checkImportPathOwned(adapter storage.Adapter, entry map[string]any, storagePath string, unseal manifestUnsealer) error {
-	if source, _ := entry["source"].(string); source == "appdata.backup" {
-		if !isAppdataArchivePath(storagePath) {
-			return fmt.Errorf("not an appdata.backup archive path")
-		}
-		fi, err := adapter.Stat(storagePath)
-		if err != nil {
-			return fmt.Errorf("appdata.backup archive not found on the destination: %w", err)
-		}
-		if fi.IsDir {
-			return fmt.Errorf("appdata.backup archive path is a directory")
-		}
-		return nil
+	if source, _ := entry["source"].(string); strings.EqualFold(strings.TrimSpace(source), "appdata.backup") || isAppdataArchivePath(storagePath) {
+		return ErrAppdataMigrationRequired
 	}
 	if !hasManifest(adapter, storagePath, unseal) {
 		return fmt.Errorf("no verifiable Vault manifest.json at that path on the destination")

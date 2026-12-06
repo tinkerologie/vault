@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+
+- Add guided AppData Backup migration (`#/migration` and `/api/v1/migrations/appdata/*`, primary-daemon only) covering read-only plugin discovery and `ab_*` set inventory, streaming archive integrity verification and safe content browsing, read-only Legacy History Job import with protection/retention/GC/replication guards, Production Job reconstruction with mandatory settings reviews, safe alternate-location and two-step approved in-place legacy restoration, recovery validation with isolated restore drills and schedule unlock, previous-import repair, Dashboard discovery banner, and manual cutover readiness with explicit completion confirmation (#755, #757, #758, #759, #760, #761, #762, #763, #764, #765, #766).
+
+### Changed
+
+- Retire legacy `ab_*` routing from the native Storage importer (`POST /api/v1/storage/{id}/scan` and `import`) in favor of the guided AppData Backup migration workflow and **Storage → Repair Previous Imports**, ensuring legacy archives are never routed through native container restoration (#765, #766).
+
 ## [v2026.12.00] - 2026-12-05
 
 ### Added

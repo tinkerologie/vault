@@ -71,7 +71,7 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
-	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, checkMutation(job.StorageDestID, items))
+	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, checkMutation(job, items))
 	if err != nil {
 		return db.Job{}, nil, err
 	}
@@ -85,7 +85,27 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
-	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job.StorageDestID, items))
+	if current, err := i.db.GetJob(id); err == nil {
+		if current.IsLegacyHistory() {
+			if job.JobKind != "" && job.JobKind != db.JobKindLegacyHistory {
+				return db.Job{}, nil, invalid("job_kind", "legacy history job kind cannot be changed")
+			}
+			if job.Enabled {
+				return db.Job{}, nil, invalid("enabled", "legacy history jobs cannot be enabled")
+			}
+			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" {
+				return db.Job{}, nil, invalid("schedule", "legacy history jobs cannot have backup or verify schedules")
+			}
+		} else if current.IsProductionLocked() && job.Enabled {
+			return db.Job{}, nil, ErrScheduleLocked
+		}
+		// Preserve migration ownership and schedule-lock invariants across
+		// ordinary Job edits so REST/MCP cannot bypass migration unlock (#761).
+		job.JobKind = current.JobKind
+		job.MigrationSessionID = current.MigrationSessionID
+		job.ScheduleLocked = current.ScheduleLocked
+	}
+	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
 	if errors.Is(err, db.ErrNotFound) {
 		return db.Job{}, nil, ErrJobNotFound
 	}
@@ -120,6 +140,14 @@ type DeleteOutcome struct {
 // removed the rows while the backup goroutine kept going, which is what made
 // "delete" look like the only way to stop a job (issue #235).
 func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
+	// Refuse deleting any Legacy History Job regardless of deleteFiles so
+	// imported legacy Restore Points are never cascade-deleted (ADR 0011).
+	if job, jErr := i.db.GetJob(id); jErr == nil && job.IsLegacyHistory() {
+		return DeleteOutcome{}, ErrLegacyHistoryProtected
+	} else if jErr != nil && !errors.Is(jErr, db.ErrNotFound) {
+		return DeleteOutcome{}, jErr
+	}
+
 	if i.runner != nil {
 		if st := i.runner.Status(); st.Active && st.JobID == id && st.RunType == "restore" {
 			return DeleteOutcome{}, ErrRestoreInProgress
@@ -140,9 +168,15 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		job, jErr := i.db.GetJob(id)
 		switch {
 		case jErr == nil:
+			if job.IsLegacyHistory() {
+				return DeleteOutcome{}, invalid("deleteFiles", "cannot delete files on a legacy history job")
+			}
 			dest, dErr := i.db.GetStorageDestination(job.StorageDestID)
 			switch {
 			case dErr == nil:
+				if dest.IsReadOnlyLegacy() {
+					return DeleteOutcome{}, invalid("deleteFiles", "cannot delete files on a read-only legacy storage destination")
+				}
 				rps, rErr := i.db.ListRestorePoints(id)
 				if rErr != nil {
 					// A real DB error here means we can't enumerate what to
@@ -191,14 +225,35 @@ func (i *Intake) checkRequest(job *db.Job, items []db.JobItem) error {
 	return i.checkFolderPaths(items)
 }
 
-func checkMutation(destID int64, items []db.JobItem) func(db.JobMutationState) error {
+func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) error {
+	destID := job.StorageDestID
 	return func(state db.JobMutationState) error {
+		// Legacy History Jobs are read-only groupings of imported archives (ADR 0011).
+		if current := state.Current; current != nil && current.IsLegacyHistory() {
+			if job.Enabled {
+				return invalid("enabled", "legacy history jobs cannot be enabled")
+			}
+			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" {
+				return invalid("schedule", "legacy history jobs cannot have backup or verify schedules")
+			}
+			if destID != current.StorageDestID {
+				return invalid("storage_dest_id", "legacy history job destination cannot be changed")
+			}
+			if job.JobKind != "" && job.JobKind != db.JobKindLegacyHistory {
+				return invalid("job_kind", "legacy history job kind cannot be changed")
+			}
+		} else if current != nil && current.IsProductionLocked() && job.Enabled {
+			return ErrScheduleLocked
+		}
 		// The persisted origin owns the destination of a replicated Job.
 		if current := state.Current; current != nil && current.SourceID != 0 && destID != current.StorageDestID {
 			return invalid("storage_dest_id", "the destination of a replicated job follows its replication source and cannot be changed")
 		}
 		if destID != 0 && !state.DestinationFound {
 			return invalid("storage_dest_id", "storage destination %d not found", destID)
+		}
+		if state.DestinationFound && state.Destination.IsReadOnlyLegacy() && (state.Current == nil || !state.Current.IsLegacyHistory()) {
+			return invalid("storage_dest_id", "cannot assign a backup job to a read-only legacy storage destination")
 		}
 		overlapItems := items
 		if overlapItems == nil {

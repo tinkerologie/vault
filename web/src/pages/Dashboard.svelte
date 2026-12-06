@@ -61,6 +61,47 @@
   let liveSpeed = $state(null)
   let liveCumulativeBytes = $state(0)
   let liveStartTime = $state(null)
+  let appdataMigrationDetected = $state(false)
+  let appdataMigrationHasActive = $state(false)
+  let appdataMigrationDismissed = $state(false)
+  const APPDATA_BANNER_DISMISS_KEY = 'vault.appdata_migration_banner_dismissed'
+
+  function dismissAppdataBanner() {
+    appdataMigrationDismissed = true
+    try {
+      window.localStorage?.setItem(APPDATA_BANNER_DISMISS_KEY, '1')
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  }
+
+  async function checkAppdataMigrationBanner() {
+    if (isReplicaMode()) return
+    try {
+      if (window.localStorage?.getItem(APPDATA_BANNER_DISMISS_KEY) === '1') {
+        appdataMigrationDismissed = true
+        return
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    try {
+      const [det, sessRes] = await Promise.all([
+        api.detectAppdataMigration().catch(() => null),
+        api.listAppdataMigrationSessions().catch(() => null),
+      ])
+      if (!det?.detected) {
+        appdataMigrationDetected = false
+        return
+      }
+      const list = sessRes?.sessions || []
+      const hasCompleted = list.some((s) => s.status === 'completed')
+      appdataMigrationDetected = !hasCompleted
+      appdataMigrationHasActive = list.some((s) => s.status !== 'completed')
+    } catch {
+      // Non-critical discovery banner — never block dashboard
+    }
+  }
   // Shared progress state (persists across page navigations)
   const progress = getProgress()
   const anomalies = getAnomalies()
@@ -118,6 +159,7 @@
 
   onMount(() => {
     void runDashboardReload()
+    void checkAppdataMigrationBanner()
     // Re-pack tiles when any tile's measured height changes (data load, theme,
     // font) or the viewport resizes. Content height depends only on tile width
     // (fixed by its column span), never on the row position we assign — so
@@ -1658,6 +1700,41 @@
 
   <StatusBanner status={backupStatus} />
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-progress-announcer>{progressAnnouncementText}</p>
+
+  {#if !isReplicaMode() && appdataMigrationDetected && !appdataMigrationDismissed}
+    <div
+      role="region"
+      aria-label="AppData Backup migration available"
+      class="flex flex-wrap items-center justify-between gap-3 bg-info/10 border border-info/30 rounded-xl px-4 py-3 mb-4 text-sm"
+    >
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <svg aria-hidden="true" class="w-5 h-5 text-info shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info} />
+        </svg>
+        <div class="space-y-0.5">
+          <div class="font-semibold text-text">AppData Backup installation detected</div>
+          <p class="text-xs text-text-muted">
+            {appdataMigrationHasActive
+              ? 'Resume your guided AppData Backup migration to finish validating Production Jobs and cutover.'
+              : 'Import legacy AppData Backup history read-only and reconstruct validated Vault Production Jobs.'}
+          </p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <a href="#/migration" class="btn btn-primary btn-sm">
+          {appdataMigrationHasActive ? 'Resume Migration' : 'Start Guided Migration'}
+        </a>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          aria-label="Dismiss AppData Backup migration banner"
+          onclick={dismissAppdataBanner}
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  {/if}
 
   {#if !loading && !error && storage.length > 0 && jobs.length > 0 && !layout.editMode}
     <div class="sm:hidden flex justify-end -mt-2 mb-3">

@@ -10,6 +10,7 @@ const PAGE_HEADINGS = {
   '/replication': 'Replication',
   '/recovery': 'Disaster Recovery',
   '/recover': 'Recover Vault',
+  '/migration': 'AppData Backup Migration',
   '/anomalies': 'Anomalies',
   '/settings': 'Settings',
 }

@@ -12,12 +12,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/go-chi/chi/v5"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	mcpserver "github.com/tinkerologie/vault/internal/mcp"
+	"github.com/tinkerologie/vault/internal/migration"
 	"github.com/tinkerologie/vault/internal/mount"
 	"github.com/tinkerologie/vault/internal/operatorproof"
 	"github.com/tinkerologie/vault/internal/replication"
@@ -42,6 +46,7 @@ type ServerConfig struct {
 	RestoreRequestClock func() time.Time
 	OperatorProof       *operatorproof.Verifier
 	vmRestoreHost       func() (runner.VMRestoreHost, error)
+	MigrationOptions    []migration.Option
 }
 
 type Server struct {
@@ -73,6 +78,8 @@ type Server struct {
 	recoveryHandler    *handlers.RecoveryHandler
 	mountHandler       *handlers.MountHandler
 	mountMgr           *mount.Manager
+	migrationService   *migration.Service
+	migrationHandler   *handlers.MigrationHandler
 
 	// configChangeHook is called after any handler mutates persistent
 	// configuration. It flushes the DB to USB flash.
@@ -114,6 +121,22 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
+	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+6)
+	migOpts = append(migOpts,
+		migration.WithBroadcaster(s.hub),
+		migration.WithContainerLister(dockerContainerLister{}),
+		migration.WithContainerLifecycle(dockerContainerLifecycle{}),
+		migration.WithValidationRunner(runnerValidationAdapter{db: database, runner: s.runner}),
+		migration.WithExecutionGate(runnerExecutionGate{runner: s.runner}),
+		migration.WithScheduleReloader(func() error {
+			if s.schedReload != nil {
+				return s.schedReload()
+			}
+			return nil
+		}),
+	)
+	migOpts = append(migOpts, cfg.MigrationOptions...)
+	s.migrationService = migration.NewService(database, migOpts...)
 	if !cfg.ReadOnly {
 		dir := cfg.CredentialDir
 		if dir == "" && database.Path() != ":memory:" {
@@ -179,6 +202,9 @@ func (s *Server) SetConfigChangeHook(fn handlers.ConfigChangeHook) {
 	}
 	if s.recoveryHandler != nil {
 		s.recoveryHandler.SetConfigChangeHook(fn)
+	}
+	if s.migrationHandler != nil {
+		s.migrationHandler.SetConfigChangeHook(fn)
 	}
 	if s.syncer != nil {
 		s.syncer.SetConfigChangeHook(fn)
@@ -280,4 +306,163 @@ func respondJSON(w http.ResponseWriter, status int, data any) {
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		log.Printf("Warning: failed to write JSON response: %v", err)
 	}
+}
+
+// dockerContainerLister adapts engine.ContainerHandler to migration.ContainerLister.
+type dockerContainerLister struct{}
+
+func (dockerContainerLister) ListContainers(_ context.Context) ([]migration.ContainerInfo, error) {
+	h, err := engine.NewContainerHandler()
+	if err != nil {
+		return nil, err
+	}
+	items, err := h.ListItems()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]migration.ContainerInfo, 0, len(items))
+	for _, it := range items {
+		id, _ := it.Settings["id"].(string)
+		img, _ := it.Settings["image"].(string)
+		state, _ := it.Settings["state"].(string)
+		out = append(out, migration.ContainerInfo{
+			Name:  it.Name,
+			ID:    id,
+			Image: img,
+			State: state,
+		})
+	}
+	return out, nil
+}
+
+// dockerContainerLifecycle adapts the Docker Engine client to migration.ContainerLifecycle.
+type dockerContainerLifecycle struct{}
+
+func (dockerContainerLifecycle) IsRunning(ctx context.Context, name string) (bool, bool, error) {
+	cli, err := dockerclient.New(dockerclient.FromEnv, dockerclient.WithAPIVersionNegotiation())
+	if err != nil {
+		return false, false, err
+	}
+	defer cli.Close()
+	res, err := cli.ContainerInspect(ctx, name, dockerclient.ContainerInspectOptions{})
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	running := res.Container.State != nil && res.Container.State.Running
+	return running, true, nil
+}
+
+func (dockerContainerLifecycle) Stop(ctx context.Context, name string) error {
+	cli, err := dockerclient.New(dockerclient.FromEnv, dockerclient.WithAPIVersionNegotiation())
+	if err != nil {
+		return err
+	}
+	defer cli.Close()
+	_, err = cli.ContainerStop(ctx, name, dockerclient.ContainerStopOptions{})
+	return err
+}
+
+func (dockerContainerLifecycle) Start(ctx context.Context, name string) error {
+	cli, err := dockerclient.New(dockerclient.FromEnv, dockerclient.WithAPIVersionNegotiation())
+	if err != nil {
+		return err
+	}
+	defer cli.Close()
+	_, err = cli.ContainerStart(ctx, name, dockerclient.ContainerStartOptions{})
+	return err
+}
+
+// runnerExecutionGate adapts *runner.Runner to migration.ExecutionGate so
+// live in-place legacy restores serialize with native backups and restores.
+type runnerExecutionGate struct {
+	runner *runner.Runner
+}
+
+func (g runnerExecutionGate) Acquire(ctx context.Context) (func(), error) {
+	if g.runner == nil {
+		return func() {}, nil
+	}
+	return g.runner.AcquireExclusiveSlot(ctx)
+}
+
+// runnerValidationAdapter adapts *runner.Runner + *db.DB to migration.ValidationRunner
+// so migration validation can trigger real Vault backups and isolated restore drills.
+type runnerValidationAdapter struct {
+	db     *db.DB
+	runner *runner.Runner
+}
+
+func (a runnerValidationAdapter) TriggerBackupRun(ctx context.Context, jobID int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if a.runner == nil || a.db == nil {
+		return 0, errors.New("backup runner unavailable")
+	}
+	var prevID int64
+	if runs, err := a.db.GetJobRuns(jobID, 1); err == nil && len(runs) > 0 {
+		prevID = runs[0].ID
+	}
+	a.runner.RunJobManual(jobID)
+	runs, err := a.db.GetJobRuns(jobID, 5)
+	if err != nil {
+		return 0, err
+	}
+	for _, run := range runs {
+		if run.ID > prevID && run.RunType != "restore" {
+			return run.ID, nil
+		}
+	}
+	return 0, errors.New("backup run did not produce a recorded job run")
+}
+
+func (a runnerValidationAdapter) TriggerIsolatedRestore(ctx context.Context, jobID int64, restorePointID int64, destPath string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if a.runner == nil || a.db == nil {
+		return 0, errors.New("restore runner unavailable")
+	}
+	rp, err := a.db.GetRestorePoint(restorePointID)
+	if err != nil {
+		return 0, err
+	}
+	if rp.JobID != jobID {
+		return 0, errors.New("restore point does not belong to job")
+	}
+	items, err := a.db.GetJobItems(jobID)
+	if err != nil {
+		return 0, err
+	}
+	targets := make([]runner.RestoreTarget, 0, len(items))
+	for _, it := range items {
+		if it.MissingSince != nil {
+			continue
+		}
+		targets = append(targets, runner.RestoreTarget{
+			Name: it.ItemName,
+			Type: it.ItemType,
+		})
+	}
+	if len(targets) == 0 {
+		return 0, errors.New("no restorable items found on production job")
+	}
+	var prevID int64
+	if runs, err := a.db.GetJobRuns(jobID, 1); err == nil && len(runs) > 0 {
+		prevID = runs[0].ID
+	}
+	a.runner.RunIsolatedRestoreDrill(rp, targets, destPath, "")
+	runs, err := a.db.GetJobRuns(jobID, 5)
+	if err != nil {
+		return 0, err
+	}
+	for _, run := range runs {
+		if run.ID > prevID && run.RunType == "restore" {
+			return run.ID, nil
+		}
+	}
+	return 0, errors.New("isolated restore drill did not produce a recorded restore run")
 }

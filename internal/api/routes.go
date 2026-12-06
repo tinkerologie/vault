@@ -277,6 +277,40 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/{id}/unmount", mountH.Unmount)
 		})
 
+		migrationH := handlers.NewMigrationHandler(s.migrationService)
+		s.migrationHandler = migrationH
+		r.Route("/migrations/appdata", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						respondJSON(w, http.StatusForbidden, map[string]string{"error": "this is a read-only replica"})
+					})
+				})
+			}
+			longMigration := r.With(ExtendWriteDeadline(10 * time.Minute))
+			r.Get("/detect", migrationH.Detect)
+			r.Get("/sessions", migrationH.ListSessions)
+			longMigration.Post("/sessions/discover", migrationH.Discover)
+			r.Get("/sessions/{id}", migrationH.GetSession)
+			longMigration.Post("/sessions/{id}/refresh", migrationH.RefreshSession)
+			r.Post("/sessions/{id}/cancel", migrationH.CancelOperation)
+			longMigration.Post("/sessions/{id}/verify", migrationH.VerifySession)
+			longMigration.Get("/sessions/{id}/artifacts/{artifactId}/contents", migrationH.BrowseArtifactContents)
+			longMigration.Post("/sessions/{id}/artifacts/{artifactId}/restore", migrationH.RestoreArtifact)
+			longMigration.Post("/sessions/{id}/artifacts/{artifactId}/inplace-plan", migrationH.BuildInPlacePlan)
+			r.With(LocalOnly).Post("/sessions/{id}/artifacts/{artifactId}/inplace-approve", migrationH.ApproveInPlacePlan)
+			longMigration.Post("/sessions/{id}/artifacts/{artifactId}/inplace-restore", migrationH.ExecuteInPlaceRestore)
+			longMigration.Post("/sessions/{id}/import", migrationH.ImportSets)
+			r.Post("/sessions/{id}/reconstruct", migrationH.Reconstruct)
+			r.Post("/sessions/{id}/reviews/{reviewId}", migrationH.ResolveReview)
+			longMigration.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migrationH.ValidateSchedule)
+			r.Post("/sessions/{id}/schedules/{scheduleKey}/unlock", migrationH.UnlockSchedule)
+			r.Get("/sessions/{id}/cutover", migrationH.GetCutover)
+			r.Post("/sessions/{id}/complete", migrationH.CompleteSession)
+			longMigration.Post("/repair/scan", migrationH.ScanPreviousImports)
+			longMigration.Post("/repair/apply", migrationH.ApplyPreviousImportRepair)
+		})
+
 		r.Get("/runner/status", jobH.RunnerStatus)
 
 		r.Route("/queue", func(r chi.Router) {

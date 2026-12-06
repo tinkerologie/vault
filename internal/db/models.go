@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+// Job kind constants distinguishing standard jobs from migration-created jobs (ADR 0011).
+const (
+	JobKindStandard            = "standard"
+	JobKindLegacyHistory       = "legacy_history"
+	JobKindMigrationProduction = "migration_production"
+)
+
 type Job struct {
 	ID                int64  `json:"id"`
 	Name              string `json:"name"`
@@ -66,9 +73,25 @@ type Job struct {
 	AdaptiveEnabled bool `json:"adaptive_enabled"`
 	// AutoIncludeContainers automatically discovers and adds newly created Docker
 	// containers to this job on each backup run (issue #324).
-	AutoIncludeContainers bool      `json:"auto_include_containers"`
-	CreatedAt             time.Time `json:"created_at"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	AutoIncludeContainers bool `json:"auto_include_containers"`
+	// Guided AppData Backup migration fields (ADR 0011 / #758).
+	JobKind            string    `json:"job_kind"`
+	MigrationSessionID int64     `json:"migration_session_id"`
+	ScheduleLocked     bool      `json:"schedule_locked"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// IsLegacyHistory reports whether this job holds imported legacy migration
+// history rather than scheduled Vault backup work (ADR 0011).
+func (j Job) IsLegacyHistory() bool {
+	return j.JobKind == JobKindLegacyHistory
+}
+
+// IsProductionLocked reports whether this Job's schedule is locked pending
+// guided migration settings review and recovery validation (ADR 0011 / #761).
+func (j Job) IsProductionLocked() bool {
+	return j.ScheduleLocked
 }
 
 // EffectiveUploadConcurrency returns the upload concurrency to use, mapping the
@@ -172,7 +195,16 @@ type RestorePoint struct {
 	ParentRestorePointID int64     `json:"parent_restore_point_id"`
 	SourceID             int64     `json:"source_id"`
 	ManifestID           []byte    `json:"manifest_id,omitempty"`
+	LegacySource         string    `json:"legacy_source,omitempty"`
+	LegacySetID          int64     `json:"legacy_set_id,omitempty"`
+	LegacyAvailable      bool      `json:"legacy_available"`
 	CreatedAt            time.Time `json:"created_at"`
+}
+
+// IsLegacy reports whether this restore point was imported as read-only legacy
+// migration history rather than created by a native Vault backup run (ADR 0011).
+func (rp RestorePoint) IsLegacy() bool {
+	return rp.LegacySource != "" || rp.LegacySetID != 0
 }
 
 type StorageDestination struct {
@@ -206,9 +238,19 @@ type StorageDestination struct {
 	// StageBesideDestination specifies whether classic backups using this local
 	// destination should stage temporary files beside the destination (<path>/.vault-stage)
 	// rather than on discovered cache pools (issue #366).
-	StageBesideDestination bool      `json:"stage_beside_destination"`
-	CreatedAt              time.Time `json:"created_at"`
-	UpdatedAt              time.Time `json:"updated_at"`
+	StageBesideDestination bool `json:"stage_beside_destination"`
+	// ReadOnly and MigrationSource mark read-only legacy storage destinations
+	// created during guided migration (ADR 0011 / #758).
+	ReadOnly        bool      `json:"read_only"`
+	MigrationSource string    `json:"migration_source,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// IsReadOnlyLegacy reports whether this storage destination is a read-only
+// legacy migration source that Vault must never mutate or clean up (ADR 0011).
+func (d StorageDestination) IsReadOnlyLegacy() bool {
+	return d.ReadOnly || d.MigrationSource != ""
 }
 
 type ActivityLogEntry struct {

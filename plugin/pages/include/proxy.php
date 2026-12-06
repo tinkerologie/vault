@@ -59,9 +59,11 @@ if (!in_array($forwardMethod, ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
 
 $forwardHeaders = ['Accept: application/json'];
 
-// Keep PHP's execution limit above the contents cURL budget so a slow remote
-// listing is not killed before cURL returns (issue #449).
-if (vault_is_long_request($forwardMethod, $path)) {
+// Keep PHP's execution limit above the cURL budget so slow remote listings or
+// long migration operations are not killed before cURL returns (issue #449, #755).
+if (vault_is_long_migration_request($forwardMethod, $path)) {
+    set_time_limit(VAULT_HTTP_TIMEOUT_MIGRATION + 10);
+} elseif (vault_is_long_request($forwardMethod, $path)) {
     set_time_limit(VAULT_HTTP_TIMEOUT_CONTENTS + 10);
 }
 
