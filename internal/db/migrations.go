@@ -316,7 +316,7 @@ CREATE TABLE IF NOT EXISTS migration_artifacts (
 	compression      TEXT NOT NULL DEFAULT '',
 	size_bytes       INTEGER NOT NULL DEFAULT 0,
 	sha256_expected  TEXT NOT NULL DEFAULT '',
-	integrity_status TEXT NOT NULL DEFAULT 'unverified',
+	integrity_status TEXT NOT NULL DEFAULT 'unchecked',
 	integrity_error  TEXT NOT NULL DEFAULT '',
 	available        INTEGER NOT NULL DEFAULT 1,
 	supported        INTEGER NOT NULL DEFAULT 1,

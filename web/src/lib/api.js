@@ -408,6 +408,16 @@ export const api = {
     request('POST', `/migrations/appdata/sessions/${id}/refresh`, null, { timeoutMs: TEST_TIMEOUT_MS }),
   cancelAppdataMigrationOperation: (id) =>
     request('POST', `/migrations/appdata/sessions/${id}/cancel`),
+  verifyMigrationSession: (id, data = {}) =>
+    request('POST', `/migrations/appdata/sessions/${id}/verify`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  getMigrationArtifactContents: (sessionId, artifactId, params = {}) => {
+    const qs = new URLSearchParams()
+    if (params.limit != null) qs.set('limit', String(params.limit))
+    if (params.offset != null) qs.set('offset', String(params.offset))
+    if (params.prefix) qs.set('prefix', params.prefix)
+    const query = qs.toString()
+    return request('GET', `/migrations/appdata/sessions/${sessionId}/artifacts/${artifactId}/contents${query ? `?${query}` : ''}`, null, { timeoutMs: TEST_TIMEOUT_MS })
+  },
   reconstructMigrationJobs: (id, data = {}) =>
     request('POST', `/migrations/appdata/sessions/${id}/reconstruct`, data, { timeoutMs: TEST_TIMEOUT_MS }),
   resolveMigrationReview: (id, reviewId, resolution, note = '') =>
