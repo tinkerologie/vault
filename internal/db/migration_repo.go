@@ -448,7 +448,7 @@ func (d *DB) UpsertMigrationArtifact(ctx context.Context, a MigrationArtifact) (
 	incomingStatus := strings.TrimSpace(a.IntegrityStatus)
 	insertStatus := incomingStatus
 	if insertStatus == "" {
-		insertStatus = "unverified"
+		insertStatus = "unchecked"
 	}
 	a.WarningsJSON = defaultJSON(a.WarningsJSON, "[]")
 
@@ -528,7 +528,7 @@ func (d *DB) ListMigrationArtifactsBySet(ctx context.Context, setID int64) ([]Mi
 func (d *DB) MarkMigrationArtifactsUnavailable(ctx context.Context, setID int64, keepArtifactIDs []int64) error {
 	if len(keepArtifactIDs) == 0 {
 		_, err := d.ExecContext(ctx,
-			`UPDATE migration_artifacts SET available = 0, updated_at = CURRENT_TIMESTAMP WHERE set_id = ?`,
+			`UPDATE migration_artifacts SET available = 0, integrity_status = 'unavailable', updated_at = CURRENT_TIMESTAMP WHERE set_id = ?`,
 			setID,
 		)
 		return err
@@ -541,11 +541,45 @@ func (d *DB) MarkMigrationArtifactsUnavailable(ctx context.Context, setID int64,
 		args = append(args, id)
 	}
 	_, err := d.ExecContext(ctx,
-		`UPDATE migration_artifacts SET available = 0, updated_at = CURRENT_TIMESTAMP
+		`UPDATE migration_artifacts SET available = 0, integrity_status = 'unavailable', updated_at = CURRENT_TIMESTAMP
 		 WHERE set_id = ? AND id NOT IN (`+placeholders+`)`,
 		args...,
 	)
 	return err
+}
+
+// UpdateMigrationArtifactIntegrity persists verification state transitions for a single artifact.
+func (d *DB) UpdateMigrationArtifactIntegrity(
+	ctx context.Context,
+	id int64,
+	status string,
+	integrityErr string,
+	available bool,
+	verifiedAt *time.Time,
+	warningsJSON string,
+) error {
+	if strings.TrimSpace(warningsJSON) != "" {
+		_, err := d.ExecContext(ctx,
+			`UPDATE migration_artifacts
+			 SET integrity_status = ?, integrity_error = ?, available = ?, verified_at = ?, warnings_json = ?, updated_at = CURRENT_TIMESTAMP
+			 WHERE id = ?`,
+			status, integrityErr, available, verifiedAt, warningsJSON, id,
+		)
+		if err != nil {
+			return fmt.Errorf("update migration artifact integrity: %w", err)
+		}
+		return nil
+	}
+	_, err := d.ExecContext(ctx,
+		`UPDATE migration_artifacts
+		 SET integrity_status = ?, integrity_error = ?, available = ?, verified_at = ?, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ?`,
+		status, integrityErr, available, verifiedAt, id,
+	)
+	if err != nil {
+		return fmt.Errorf("update migration artifact integrity: %w", err)
+	}
+	return nil
 }
 
 // Reviews (used by #761).

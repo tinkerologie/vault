@@ -1,0 +1,666 @@
+package migration_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tinkerologie/vault/internal/db"
+	jobintake "github.com/tinkerologie/vault/internal/jobs"
+	"github.com/tinkerologie/vault/internal/migration"
+)
+
+type fakeContainerLister struct {
+	containers []migration.ContainerInfo
+	err        error
+}
+
+func (f fakeContainerLister) ListContainers(_ context.Context) ([]migration.ContainerInfo, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.containers, nil
+}
+
+func setupSessionFromConfig(t *testing.T, cfg map[string]any, lister migration.ContainerLister) (*db.DB, *migration.Service, migration.SessionView, string) {
+	t.Helper()
+	root := t.TempDir()
+	mainBackup := filepath.Join(root, "legacy-main")
+	if err := os.MkdirAll(mainBackup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg["destination"]; !ok {
+		cfg["destination"] = mainBackup
+	}
+	if cfg["extraSchedule"] == "yes" {
+		if _, ok := cfg["extraDestination"]; !ok {
+			extraBackup := filepath.Join(root, "legacy-extra")
+			if err := os.MkdirAll(extraBackup, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cfg["extraDestination"] = extraBackup
+		}
+	}
+
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(root, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := db.Open(filepath.Join(root, "vault.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	opts := []migration.Option{
+		migration.WithPluginCandidates([]migration.PluginCandidate{
+			{SourceKind: migration.SourceKindAppdataBackup, ConfigPath: cfgPath},
+		}),
+	}
+	if lister != nil {
+		opts = append(opts, migration.WithContainerLister(lister))
+	}
+	svc := migration.NewService(database, opts...)
+
+	sess, err := svc.Discover(context.Background(), migration.DiscoverRequest{Mode: "auto"})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	return database, svc, sess, root
+}
+
+func TestReconstructProductionJobs_ExactMappingsAndExtraSchedule(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion":        3,
+		"backupMethod":           "stopAll",
+		"compression":            "yesMulticore",
+		"backupFrequency":        "weekly",
+		"backupFrequencyWeekday": "0",
+		"backupFrequencyHour":    "3",
+		"backupFrequencyMinute":  "15",
+		"retentionMode":          "gfs",
+		"keepDaily":              7,
+		"keepWeekly":             4,
+		"keepMonthly":            6,
+		"keepYearly":             1,
+		"globalExclusions":       "/mnt/user/appdata/*/cache\n/tmp/*.log",
+		"containerOrder":         []string{"__grp__Core", "mosquitto", "mariadb", "retired-app"},
+		"defaults": map[string]any{
+			"skip":             "no",
+			"dontStop":         "no",
+			"verifyBackup":     "yes",
+			"backupExtVolumes": "no",
+		},
+		"containerSettings": map[string]any{
+			"mosquitto": map[string]any{
+				"dontStop":         "yes",
+				"backupExtVolumes": "yes",
+				"exclude":          []string{"/config/logs"},
+			},
+			"skipped-app": map[string]any{
+				"skip": "yes",
+			},
+		},
+		// Extra schedule
+		"extraSchedule":               "yes",
+		"extraBackupMethod":           "oneAfterTheOther",
+		"extraCompression":            "yes",
+		"extraFrequency":              "daily",
+		"extraFrequencyHour":          "2",
+		"extraFrequencyMinute":        "30",
+		"extraRetentionMode":          "age",
+		"extraDeleteBackupsOlderThan": "14",
+		"extraKeepMinBackups":         "0",
+		"extraContainers":             []string{"mariadb"},
+	}
+
+	lister := fakeContainerLister{
+		containers: []migration.ContainerInfo{
+			{Name: "mosquitto", ID: "cid-mosq", Image: "eclipse-mosquitto:2", State: "running"},
+			{Name: "mariadb", ID: "cid-mdb", Image: "mariadb:11", State: "running"},
+			{Name: "skipped-app", ID: "cid-skip", Image: "alpine", State: "running"},
+		},
+	}
+
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, lister)
+
+	mainProdDir := filepath.Join(root, "vault-prod-main")
+	extraProdDir := filepath.Join(root, "vault-prod-extra")
+
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				ProductionJobName: "Vault Prod Main",
+				DestinationName:   "Vault Prod Main Dest",
+				DestinationPath:   mainProdDir,
+			},
+			{
+				ScheduleKey:       "extra",
+				ProductionJobName: "Vault Prod Extra",
+				DestinationName:   "Vault Prod Extra Dest",
+				DestinationPath:   extraProdDir,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+	if len(res.Schedules) != 2 {
+		t.Fatalf("expected 2 reconstructed schedules, got %d", len(res.Schedules))
+	}
+
+	// Verify Main Production Job.
+	mainRes := res.Schedules[0]
+	if mainRes.ScheduleKey != "main" || mainRes.ScheduleCron != "15 3 * * 0" || mainRes.Compression != "zstd" || mainRes.ContainerMode != "stop_all" || !mainRes.VerifyBackup || !mainRes.ScheduleLocked {
+		t.Fatalf("unexpected main schedule translation: %+v", mainRes)
+	}
+	mainJob, err := database.GetJob(mainRes.ProductionJobID)
+	if err != nil {
+		t.Fatalf("GetJob(main): %v", err)
+	}
+	if mainJob.Enabled || !mainJob.ScheduleLocked || !mainJob.IsProductionLocked() {
+		t.Fatalf("main production job must be disabled and schedule_locked: %+v", mainJob)
+	}
+	if mainJob.JobKind != db.JobKindMigrationProduction || mainJob.MigrationSessionID != sess.ID {
+		t.Fatalf("unexpected main job kind/session: kind=%q sess=%d", mainJob.JobKind, mainJob.MigrationSessionID)
+	}
+	if mainJob.KeepDaily != 7 || mainJob.KeepWeekly != 4 || mainJob.KeepMonthly != 6 || mainJob.KeepYearly != 1 {
+		t.Fatalf("unexpected GFS retention: %+v", mainJob)
+	}
+
+	// Verify items order, exclusions, no_stop, appdata_only, and Stale Item preservation.
+	items, err := database.GetJobItems(mainJob.ID)
+	if err != nil {
+		t.Fatalf("GetJobItems: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 items (mosquitto, mariadb, retired-app), got %d: %+v", len(items), items)
+	}
+	if items[0].ItemName != "mosquitto" || items[1].ItemName != "mariadb" || items[2].ItemName != "retired-app" {
+		t.Fatalf("unexpected item order: %+v", items)
+	}
+	if items[0].MissingSince != nil || items[1].MissingSince != nil {
+		t.Fatalf("live containers should not be stale")
+	}
+	if items[2].MissingSince == nil || *items[2].MissingSince == "" {
+		t.Fatalf("missing container retired-app must be preserved with MissingSince set")
+	}
+
+	mosqSettings, err := items[0].ParsedSettings()
+	if err != nil {
+		t.Fatalf("ParsedSettings: %v", err)
+	}
+	if mosqSettings["no_stop"] != true {
+		t.Fatalf("expected mosquitto no_stop=true, got %+v", mosqSettings)
+	}
+	if mosqSettings["appdata_only"] != false {
+		t.Fatalf("expected mosquitto appdata_only=false (backupExtVolumes=yes), got %+v", mosqSettings)
+	}
+	exclRaw, _ := mosqSettings["exclude_paths"].([]any)
+	if len(exclRaw) != 3 {
+		t.Fatalf("expected 3 merged exclusions for mosquitto, got %+v", exclRaw)
+	}
+
+	// Verify Extra Production Job.
+	extraRes := res.Schedules[1]
+	if extraRes.ScheduleKey != "extra" || extraRes.ScheduleCron != "30 2 * * *" || extraRes.Compression != "gzip" || extraRes.ContainerMode != "one_by_one" {
+		t.Fatalf("unexpected extra schedule translation: %+v", extraRes)
+	}
+	extraJob, err := database.GetJob(extraRes.ProductionJobID)
+	if err != nil {
+		t.Fatalf("GetJob(extra): %v", err)
+	}
+	if extraJob.RetentionDays != 14 || extraJob.RetentionCount != 0 {
+		t.Fatalf("unexpected extra age retention: days=%d count=%d", extraJob.RetentionDays, extraJob.RetentionCount)
+	}
+	extraItems, err := database.GetJobItems(extraJob.ID)
+	if err != nil {
+		t.Fatalf("GetJobItems(extra): %v", err)
+	}
+	if len(extraItems) != 1 || extraItems[0].ItemName != "mariadb" {
+		t.Fatalf("expected extra schedule to contain only mariadb, got %+v", extraItems)
+	}
+
+	// Verify Production Destinations are writable and distinct from legacy sources.
+	mainDest, err := database.GetStorageDestination(mainJob.StorageDestID)
+	if err != nil || mainDest.ReadOnly || mainDest.MigrationSource != "" {
+		t.Fatalf("expected writable Vault-owned production destination, got %+v err=%v", mainDest, err)
+	}
+
+	// Session should be needs_review because retired-app produced a stale_items review.
+	if res.Session.Status != migration.SessionStatusNeedsReview {
+		t.Fatalf("expected session status needs_review, got %q", res.Session.Status)
+	}
+}
+
+func TestReconstructProductionJobs_MandatoryReviewsAndScriptRedaction(t *testing.T) {
+	secretScriptPath := "/boot/config/super-secret-token-12345.sh"
+	cfg := map[string]any{
+		"settingsVersion":        3,
+		"backupMethod":           "flashOnly",
+		"snapshotMode":           "yes",
+		"compression":            "no",
+		"backupFrequency":        "custom",
+		"backupFrequencyCustom":  "0 4 * * * ID=ab_main FREQ=1d",
+		"retentionMode":          "age",
+		"deleteBackupsOlderThan": 14,
+		"keepMinBackups":         3,
+		"notification":           "warning",
+		"successLogWanted":       "yes",
+		"updateLogWanted":        "yes",
+		"flashBackup":            "yes",
+		"flashBackupCopy":        "/mnt/user/flash-copy",
+		"backupVMMeta":           "yes",
+		"includeFiles":           []string{"/mnt/user/extra"},
+		"ignoreExclusionCase":    "yes",
+		"preRunScript":           secretScriptPath,
+		"postBackupScript":       "/boot/config/another-secret.sh",
+		"defaults": map[string]any{
+			"updateContainer":    "yes",
+			"skipBackup":         "yes",
+			"ignoreBackupErrors": "yes",
+		},
+	}
+
+	_, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{})
+
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", DestinationPath: filepath.Join(root, "vault-out")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+
+	// dcron custom cron must be left blank!
+	if res.Schedules[0].ScheduleCron != "" {
+		t.Fatalf("expected blank schedule for dcron syntax, got %q", res.Schedules[0].ScheduleCron)
+	}
+	if res.Schedules[0].Compression != "none" {
+		t.Fatalf("expected compression none, got %q", res.Schedules[0].Compression)
+	}
+
+	categories := make(map[string]migration.ReviewView)
+	for _, r := range res.Session.Reviews {
+		categories[r.Category] = r
+		// Security invariant: script path / secrets must NEVER appear in any review!
+		if strings.Contains(r.Title, secretScriptPath) || strings.Contains(r.Description, secretScriptPath) || strings.Contains(r.Description, "another-secret") {
+			t.Fatalf("SECURITY VIOLATION: script path leaked into review: %+v", r)
+		}
+	}
+
+	wantCategories := []string{
+		"schedule",
+		"retention",
+		"backup_method",
+		"snapshots",
+		"update_after_backup",
+		"scripts",
+		"notifications",
+		"flash_backup_copy",
+		"skip_backup",
+		"ignore_errors",
+		"exclusions",
+		"extra_targets",
+	}
+	for _, cat := range wantCategories {
+		if _, ok := categories[cat]; !ok {
+			t.Errorf("expected mandatory review category %q, got categories: %v", cat, categories)
+		}
+	}
+	if !strings.Contains(categories["scripts"].Description, "preRunScript") || !strings.Contains(categories["scripts"].Description, "postBackupScript") {
+		t.Fatalf("expected scripts review to list hook slot names only, got: %s", categories["scripts"].Description)
+	}
+}
+
+func TestReconstructProductionJobs_ConflictsAndUntouchedExistingRecords(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion":           3,
+		"backupFrequency":           "monthly",
+		"backupFrequencyDayOfMonth": 15,
+		"backupFrequencyHour":       4,
+		"backupFrequencyMinute":     0,
+		"compression":               "yes",
+	}
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{})
+
+	// Pre-create an existing Vault Job, an existing writable Destination, and a read-only legacy Destination.
+	existingDestID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Vault AppData Backups",
+		Type:   "local",
+		Config: `{"path":"` + filepath.Join(root, "existing-dest") + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDestID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "Legacy ReadOnly",
+		Type:            "local",
+		Config:          `{"path":"` + filepath.Join(root, "legacy-main") + `"}`,
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingJobID, err := database.CreateJob(db.Job{
+		Name:          "AppData Backup",
+		Description:   "Original user job",
+		Enabled:       true,
+		Schedule:      "0 1 * * *",
+		StorageDestID: existingDestID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Colliding Job name + Destination name must fail with ConflictError and leave existing records untouched.
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{})
+	var conflictErr *migration.ConflictError
+	if !errors.As(err, &conflictErr) || !errors.Is(err, migration.ErrConflict) {
+		t.Fatalf("expected ConflictError, got %v", err)
+	}
+	if len(conflictErr.Conflicts) < 2 {
+		t.Fatalf("expected job + dest conflicts, got %+v", conflictErr.Conflicts)
+	}
+
+	// Confirm existing Job was not modified.
+	origJob, _ := database.GetJob(existingJobID)
+	if origJob.Description != "Original user job" || !origJob.Enabled {
+		t.Fatalf("existing job was modified: %+v", origJob)
+	}
+
+	// 2. Pointing Production Job at read-only legacy destination must be rejected.
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				ProductionJobName: "AppData Backup Migrated",
+				DestinationID:     legacyDestID,
+			},
+		},
+	})
+	if !errors.Is(err, migration.ErrConflict) {
+		t.Fatalf("expected ErrConflict for read-only legacy dest, got %v", err)
+	}
+
+	// 3. Pointing Production Job at a path overlapping legacy source_root must be rejected.
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				ProductionJobName: "AppData Backup Migrated",
+				DestinationName:   "Vault New Dest",
+				DestinationPath:   filepath.Join(root, "legacy-main", "sub"),
+			},
+		},
+	})
+	if !errors.Is(err, migration.ErrConflict) {
+		t.Fatalf("expected ErrConflict for overlapping legacy path, got %v", err)
+	}
+
+	// 4. Resolving conflicts by renaming Job and reusing existing writable Destination succeeds.
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				ProductionJobName: "AppData Backup Migrated",
+				DestinationID:     existingDestID,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected conflict-free reconstruction to succeed, got %v", err)
+	}
+	if res.Schedules[0].ScheduleCron != "0 4 15 * *" {
+		t.Fatalf("expected monthly cron '0 4 15 * *', got %q", res.Schedules[0].ScheduleCron)
+	}
+}
+
+func TestResolveReview_TransitionsAndIdempotentRerun(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"snapshotMode":    "yes",
+		"notification":    "error",
+		"preRunScript":    "/boot/config/hook.sh",
+	}
+	_, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{})
+
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", DestinationPath: filepath.Join(root, "vault-prod")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+	if len(res.Session.Reviews) != 3 {
+		t.Fatalf("expected 3 reviews, got %d", len(res.Session.Reviews))
+	}
+	if res.Session.Status != migration.SessionStatusNeedsReview {
+		t.Fatalf("expected needs_review, got %q", res.Session.Status)
+	}
+
+	// Invalid resolution rejected.
+	if _, err := svc.ResolveReview(context.Background(), sess.ID, res.Session.Reviews[0].ID, migration.ResolveReviewRequest{Resolution: "ignore"}); !errors.Is(err, migration.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for bad resolution, got %v", err)
+	}
+	// Unknown review rejected.
+	if _, err := svc.ResolveReview(context.Background(), sess.ID, 99999, migration.ResolveReviewRequest{Resolution: "accepted"}); !errors.Is(err, migration.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown review, got %v", err)
+	}
+
+	// Resolve first review as accepted.
+	v1, err := svc.ResolveReview(context.Background(), sess.ID, res.Session.Reviews[0].ID, migration.ResolveReviewRequest{Resolution: "accepted"})
+	if err != nil {
+		t.Fatalf("ResolveReview[0]: %v", err)
+	}
+	if v1.Status != migration.SessionStatusNeedsReview || v1.Schedules[0].ReviewStatus != migration.ReviewStatusPending {
+		t.Fatalf("expected still pending after 1/3 reviews, got status=%q sched=%q", v1.Status, v1.Schedules[0].ReviewStatus)
+	}
+
+	// Idempotent re-run must reuse the same Production Job & Destination and preserve the accepted resolution.
+	res2, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{})
+	if err != nil {
+		t.Fatalf("idempotent ReconstructProductionJobs: %v", err)
+	}
+	if res2.Schedules[0].ProductionJobID != res.Schedules[0].ProductionJobID || res2.Schedules[0].ProductionDestID != res.Schedules[0].ProductionDestID {
+		t.Fatalf("idempotent re-run created duplicates: before=%+v after=%+v", res.Schedules[0], res2.Schedules[0])
+	}
+	if res2.Session.Reviews[0].Resolution != migration.ReviewResolutionAccepted {
+		t.Fatalf("idempotent re-run lost review decision: %+v", res2.Session.Reviews[0])
+	}
+
+	// Resolve remaining two reviews with replaced & removed -> transitions to ready_for_backup.
+	if _, err := svc.ResolveReview(context.Background(), sess.ID, res.Session.Reviews[1].ID, migration.ResolveReviewRequest{Resolution: "replaced"}); err != nil {
+		t.Fatalf("ResolveReview[1]: %v", err)
+	}
+	vFinal, err := svc.ResolveReview(context.Background(), sess.ID, res.Session.Reviews[2].ID, migration.ResolveReviewRequest{Resolution: "removed"})
+	if err != nil {
+		t.Fatalf("ResolveReview[2]: %v", err)
+	}
+	if vFinal.Schedules[0].ReviewStatus != migration.ReviewStatusCompleted {
+		t.Fatalf("expected schedule review_status=completed, got %q", vFinal.Schedules[0].ReviewStatus)
+	}
+	if vFinal.Status != migration.SessionStatusReadyForBackup {
+		t.Fatalf("expected session status=ready_for_backup, got %q", vFinal.Status)
+	}
+}
+
+func TestScheduleLockEnforcedByJobIntake(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion":       3,
+		"backupFrequency":       "daily",
+		"backupFrequencyHour":   2,
+		"backupFrequencyMinute": 0,
+	}
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{})
+
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", DestinationPath: filepath.Join(root, "vault-prod")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+
+	prodJob, err := database.GetJob(res.Schedules[0].ProductionJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intake := jobintake.New(database, nil, nil, nil, nil)
+
+	// 1. Attempting to enable a schedule-locked Production Job must fail with ErrScheduleLocked.
+	prodJob.Enabled = true
+	if _, _, err := intake.Update(prodJob.ID, prodJob, nil); !errors.Is(err, jobintake.ErrScheduleLocked) {
+		t.Fatalf("expected ErrScheduleLocked when enabling locked job, got %v", err)
+	}
+
+	// 2. Attempting to clear ScheduleLocked while disabled must NOT strip the lock.
+	prodJob.Enabled = false
+	prodJob.ScheduleLocked = false
+	prodJob.Description = "Updated while disabled"
+	saved, _, err := intake.Update(prodJob.ID, prodJob, nil)
+	if err != nil {
+		t.Fatalf("disabled edit should succeed: %v", err)
+	}
+	if !saved.ScheduleLocked || !saved.IsProductionLocked() || saved.JobKind != db.JobKindMigrationProduction {
+		t.Fatalf("ordinary edit must preserve schedule_locked and job_kind: %+v", saved)
+	}
+
+	// 3. Enabling still fails after the disabled edit.
+	saved.Enabled = true
+	if _, _, err := intake.Update(saved.ID, saved, nil); !errors.Is(err, jobintake.ErrScheduleLocked) {
+		t.Fatalf("expected ErrScheduleLocked on second attempt, got %v", err)
+	}
+}
+
+func TestReconstructProductionJobs_ContainerListerErrorAndValidCustomCron(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion":       3,
+		"backupFrequency":       "custom",
+		"backupFrequencyCustom": "30 4 * * 1-5",
+		"containerOrder":        []string{"plex"},
+	}
+	_, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{err: errors.New("docker unavailable")})
+
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", DestinationPath: filepath.Join(root, "vault-prod")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+	if res.Schedules[0].ScheduleCron != "30 4 * * 1-5" {
+		t.Fatalf("expected valid standard 5-field custom cron preserved, got %q", res.Schedules[0].ScheduleCron)
+	}
+	foundDiscoveryReview := false
+	for _, r := range res.Session.Reviews {
+		if r.ReviewKey == "container_discovery_unavailable" {
+			foundDiscoveryReview = true
+		}
+	}
+	if !foundDiscoveryReview {
+		t.Fatalf("expected container_discovery_unavailable review when lister fails, got %+v", res.Session.Reviews)
+	}
+}
+
+func TestReconstructProductionJobs_EdgeCasesAndValidation(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion":      3,
+		"backupFrequency":      "hourly-unsupported",
+		"retentionMode":        "custom-unsupported",
+		"compression":          "lz4-unsupported",
+		"backupMethod":         "weird-unsupported",
+		"extraSchedule":        "yes",
+		"extraFrequency":       "daily",
+		"extraFrequencyHour":   99,
+		"extraFrequencyMinute": -5,
+		"containerSettings": map[string]any{
+			"app1": map[string]any{
+				"updateContainer": "yes",
+			},
+		},
+	}
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{{Name: "app1", ID: "id1"}},
+	})
+
+	// Cancelled context on Reconstruct and ResolveReview.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.ReconstructProductionJobs(cancelCtx, sess.ID, migration.ReconstructRequest{}); !errors.Is(err, migration.ErrOperationCancelled) {
+		t.Fatalf("expected ErrOperationCancelled, got %v", err)
+	}
+	if _, err := svc.ResolveReview(cancelCtx, sess.ID, 1, migration.ResolveReviewRequest{Resolution: "accepted"}); !errors.Is(err, migration.ErrOperationCancelled) {
+		t.Fatalf("expected ErrOperationCancelled, got %v", err)
+	}
+
+	// Unknown session ID.
+	if _, err := svc.ReconstructProductionJobs(context.Background(), 99999, migration.ReconstructRequest{}); !errors.Is(err, migration.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if _, err := svc.ResolveReview(context.Background(), 99999, 1, migration.ResolveReviewRequest{Resolution: "accepted"}); !errors.Is(err, migration.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// Existing writable destination that overlaps legacy root must be rejected via DestinationID.
+	overlapDestID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Overlap Writable",
+		Type:   "local",
+		Config: `{"path":"` + filepath.Join(root, "legacy-main") + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", ProductionJobName: "Same Name", DestinationID: overlapDestID},
+			{ScheduleKey: "extra", ProductionJobName: "Same Name", DestinationID: 88888},
+		},
+	})
+	var ce *migration.ConflictError
+	if !errors.As(err, &ce) || ce.Error() == "" {
+		t.Fatalf("expected ConflictError with message, got %v", err)
+	}
+	if (&migration.ConflictError{}).Error() != migration.ErrConflict.Error() {
+		t.Fatalf("expected empty ConflictError to fall back to ErrConflict message")
+	}
+
+	// Non-local destination missing config + invalid relative path + same dest name with different paths.
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", ProductionJobName: "Job A", DestinationName: "SharedName", DestinationType: "s3"},
+			{ScheduleKey: "extra", ProductionJobName: "Job B", DestinationName: "SharedName", DestinationPath: "relative/../bad"},
+		},
+	})
+	if !errors.Is(err, migration.ErrConflict) {
+		t.Fatalf("expected ErrConflict for invalid dest configs, got %v", err)
+	}
+
+	// Default derived destination names & paths succeed cleanly for both main and extra.
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{})
+	if err != nil {
+		t.Fatalf("default ReconstructProductionJobs failed: %v", err)
+	}
+	if len(res.Schedules) != 2 {
+		t.Fatalf("expected 2 schedules, got %d", len(res.Schedules))
+	}
+	// Extra schedule clamped hour=99->23, min=-5->0 -> "0 23 * * *"
+	if res.Schedules[1].ScheduleCron != "0 23 * * *" {
+		t.Fatalf("expected clamped daily cron '0 23 * * *', got %q", res.Schedules[1].ScheduleCron)
+	}
+}

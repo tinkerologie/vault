@@ -1,20 +1,25 @@
 <script>
   import { onMount } from 'svelte'
   import { api } from '../lib/api.js'
+  import { onWsMessage } from '../lib/ws.svelte.js'
   import { ICONS } from '../lib/icons.js'
   import Spinner from '../components/Spinner.svelte'
   import DiscoveryStep from '../components/migration/DiscoveryStep.svelte'
   import InventoryStep from '../components/migration/InventoryStep.svelte'
   import ImportStep from '../components/migration/ImportStep.svelte'
+  import SettingsReviewStep from '../components/migration/SettingsReviewStep.svelte'
 
   let loading = $state(true)
   let busy = $state(false)
+  let verifying = $state(false)
+  let verifyProgress = $state(null)
   let errorMsg = $state('')
   let detectResult = $state(null)
   let sessions = $state([])
   let activeSession = $state(null)
-  let activeStep = $state('inventory')
+  let activeTab = $state('inventory')
   let lastImportResult = $state(null)
+  let reconstructConflicts = $state([])
 
   async function loadInitial() {
     loading = true
@@ -42,11 +47,21 @@
     }
   }
 
+  async function reloadActiveSession(id) {
+    try {
+      activeSession = await api.getAppdataMigrationSession(id)
+      await reloadSessionList()
+    } catch {
+      // Preserve existing session view if reload fails
+    }
+  }
+
   async function handleDiscoverAuto() {
     busy = true
     errorMsg = ''
     try {
       activeSession = await api.discoverAppdataMigration({ mode: 'auto' })
+      verifyProgress = null
       await reloadSessionList()
     } catch (err) {
       errorMsg = err?.message || 'Automatic discovery failed.'
@@ -64,6 +79,7 @@
         config_path,
         source_path,
       })
+      verifyProgress = null
       await reloadSessionList()
     } catch (err) {
       errorMsg = err?.message || 'Manual discovery failed.'
@@ -77,6 +93,7 @@
     errorMsg = ''
     try {
       activeSession = await api.getAppdataMigrationSession(id)
+      verifyProgress = null
     } catch (err) {
       errorMsg = err?.message || 'Failed to resume migration session.'
     } finally {
@@ -98,11 +115,62 @@
     }
   }
 
+  async function handleVerify(id, opts = {}) {
+    verifying = true
+    errorMsg = ''
+    verifyProgress = {
+      session_id: id,
+      operation: 'verify',
+      status: 'running',
+      total: 0,
+      completed: 0,
+      verified: 0,
+      unverified: 0,
+      failed: 0,
+      unavailable: 0,
+      skipped: 0,
+      percent: 0,
+    }
+    try {
+      const res = await api.verifyMigrationSession(id, opts)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      if (!res?.background) {
+        verifying = false
+        verifyProgress = {
+          session_id: id,
+          operation: 'verify',
+          status: res?.status || 'completed',
+          total: res?.total ?? 0,
+          completed: res?.processed ?? 0,
+          verified: res?.verified ?? 0,
+          unverified: res?.unverified ?? 0,
+          failed: res?.failed ?? 0,
+          unavailable: res?.unavailable ?? 0,
+          skipped: res?.skipped ?? 0,
+          percent: 100,
+        }
+        await reloadSessionList()
+      } else {
+        verifyProgress = {
+          ...verifyProgress,
+          total: res?.total ?? 0,
+          skipped: res?.skipped ?? 0,
+        }
+      }
+    } catch (err) {
+      verifying = false
+      verifyProgress = null
+      errorMsg = err?.message || 'Failed to verify legacy archives.'
+    }
+  }
+
   async function handleCancel(id) {
     try {
       await api.cancelAppdataMigrationOperation(id)
     } catch (err) {
-      errorMsg = err?.message || 'Failed to cancel scan.'
+      errorMsg = err?.message || 'Failed to cancel operation.'
     }
   }
 
@@ -126,7 +194,64 @@
     }
   }
 
-  onMount(loadInitial)
+  async function handleReconstruct(id, payload) {
+    busy = true
+    errorMsg = ''
+    reconstructConflicts = []
+    try {
+      const res = await api.reconstructMigrationJobs(id, payload)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      await reloadSessionList()
+    } catch (err) {
+      if (err?.conflicts?.length) {
+        reconstructConflicts = err.conflicts
+      } else {
+        errorMsg = err?.message || 'Failed to reconstruct Production Jobs.'
+      }
+    } finally {
+      busy = false
+    }
+  }
+
+  async function handleResolveReview(sessionId, reviewId, resolution) {
+    busy = true
+    errorMsg = ''
+    try {
+      activeSession = await api.resolveMigrationReview(sessionId, reviewId, resolution)
+      await reloadSessionList()
+    } catch (err) {
+      errorMsg = err?.message || 'Failed to record review decision.'
+    } finally {
+      busy = false
+    }
+  }
+
+  onMount(() => {
+    loadInitial()
+    const unsubscribe = onWsMessage((msg) => {
+      if (msg?.type !== 'migration_progress') return
+      if (!activeSession || msg.session_id !== activeSession.id) return
+      verifyProgress = msg
+      if (msg.artifact_id && msg.artifact_state && activeSession?.sets) {
+        activeSession = {
+          ...activeSession,
+          sets: activeSession.sets.map((st) => ({
+            ...st,
+            artifacts: (st.artifacts || []).map((a) =>
+              a.id === msg.artifact_id ? { ...a, integrity_status: msg.artifact_state } : a
+            ),
+          })),
+        }
+      }
+      if (msg.status === 'completed' || msg.status === 'cancelled') {
+        verifying = false
+        reloadActiveSession(activeSession.id)
+      }
+    })
+    return unsubscribe
+  })
 </script>
 
 <div class="space-y-6">
@@ -152,39 +277,64 @@
   {#if loading}
     <Spinner text="Checking for AppData Backup installations..." />
   {:else if activeSession}
-    <nav aria-label="Migration steps" class="flex flex-wrap items-center gap-2 border-b border-border pb-3">
+    <div class="flex flex-wrap items-center gap-2 border-b border-border pb-3" role="tablist" aria-label="Migration workflow steps">
       <button
         type="button"
-        class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {activeStep === 'inventory' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:text-text border border-border'}"
-        onclick={() => { activeStep = 'inventory' }}
+        role="tab"
+        aria-selected={activeTab === 'inventory'}
+        class="btn {activeTab === 'inventory' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => { activeTab = 'inventory' }}
       >
-        1. Inventory
+        1. Legacy Inventory
       </button>
       <button
         type="button"
-        class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors {activeStep === 'import' ? 'bg-vault text-on-vault' : 'bg-surface-2 text-text-muted hover:text-text border border-border'}"
-        onclick={() => { activeStep = 'import' }}
+        role="tab"
+        aria-selected={activeTab === 'import'}
+        class="btn {activeTab === 'import' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => { activeTab = 'import' }}
       >
         2. Import Legacy History
       </button>
-    </nav>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'settings'}
+        class="btn {activeTab === 'settings' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => { activeTab = 'settings' }}
+      >
+        3. Production Jobs &amp; Review
+      </button>
+    </div>
 
-    {#if activeStep === 'import'}
+    {#if activeTab === 'import'}
       <ImportStep
         session={activeSession}
         {busy}
         importResult={lastImportResult}
         onImport={handleImport}
         onRefresh={handleRefresh}
-        onBack={() => { activeStep = 'inventory' }}
+        onBack={() => { activeTab = 'inventory' }}
+      />
+    {:else if activeTab === 'settings'}
+      <SettingsReviewStep
+        session={activeSession}
+        {busy}
+        conflicts={reconstructConflicts}
+        onReconstruct={handleReconstruct}
+        onResolveReview={handleResolveReview}
+        onBack={() => { activeTab = 'inventory' }}
       />
     {:else}
       <InventoryStep
         session={activeSession}
         {busy}
+        {verifying}
+        {verifyProgress}
         onRefresh={handleRefresh}
         onCancel={handleCancel}
-        onBack={() => { activeSession = null; activeStep = 'inventory'; lastImportResult = null; errorMsg = '' }}
+        onVerify={handleVerify}
+        onBack={() => { activeSession = null; activeTab = 'inventory'; lastImportResult = null; reconstructConflicts = []; verifyProgress = null; verifying = false; errorMsg = '' }}
       />
     {/if}
   {:else}

@@ -85,6 +85,26 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
+	if current, err := i.db.GetJob(id); err == nil {
+		if current.IsLegacyHistory() {
+			if job.JobKind != "" && job.JobKind != db.JobKindLegacyHistory {
+				return db.Job{}, nil, invalid("job_kind", "legacy history job kind cannot be changed")
+			}
+			if job.Enabled {
+				return db.Job{}, nil, invalid("enabled", "legacy history jobs cannot be enabled")
+			}
+			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" {
+				return db.Job{}, nil, invalid("schedule", "legacy history jobs cannot have backup or verify schedules")
+			}
+		} else if current.IsProductionLocked() && job.Enabled {
+			return db.Job{}, nil, ErrScheduleLocked
+		}
+		// Preserve migration ownership and schedule-lock invariants across
+		// ordinary Job edits so REST/MCP cannot bypass migration unlock (#761).
+		job.JobKind = current.JobKind
+		job.MigrationSessionID = current.MigrationSessionID
+		job.ScheduleLocked = current.ScheduleLocked
+	}
 	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
 	if errors.Is(err, db.ErrNotFound) {
 		return db.Job{}, nil, ErrJobNotFound
@@ -214,6 +234,8 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 			if job.JobKind != "" && job.JobKind != db.JobKindLegacyHistory {
 				return invalid("job_kind", "legacy history job kind cannot be changed")
 			}
+		} else if current != nil && current.IsProductionLocked() && job.Enabled {
+			return ErrScheduleLocked
 		}
 		// The persisted origin owns the destination of a replicated Job.
 		if current := state.Current; current != nil && current.SourceID != 0 && destID != current.StorageDestID {

@@ -13,8 +13,18 @@ const (
 
 	SessionStatusDiscovered        = "discovered"
 	SessionStatusNeedsAttention    = "needs_attention"
+	SessionStatusNeedsReview       = "needs_review"
+	SessionStatusReadyForBackup    = "ready_for_backup"
 	SessionStatusSourceUnavailable = "source_unavailable"
 	SessionStatusCancelled         = "cancelled"
+
+	ReviewStatusPending   = "pending"
+	ReviewStatusCompleted = "completed"
+
+	ReviewResolutionPending  = "pending"
+	ReviewResolutionAccepted = "accepted"
+	ReviewResolutionReplaced = "replaced"
+	ReviewResolutionRemoved  = "removed"
 
 	SetStateOK         = "ok"
 	SetStateFailed     = "failed"
@@ -33,8 +43,14 @@ const (
 	ArtifactTypeFlashOnlyMarker  = "flash_only_marker"
 	ArtifactTypeUnknown          = "unknown"
 
-	IntegrityStatusUnverified = "unverified"
-	IntegrityStatusMissing    = "missing"
+	IntegrityStatusUnchecked   = "unchecked"
+	IntegrityStatusChecking    = "checking"
+	IntegrityStatusVerified    = "verified"
+	IntegrityStatusUnverified  = "unverified"
+	IntegrityStatusFailed      = "failed"
+	IntegrityStatusUnavailable = "unavailable"
+	// IntegrityStatusMissing is retained as an alias for unavailable artifacts.
+	IntegrityStatusMissing = IntegrityStatusUnavailable
 
 	WarningSeverityInfo    = "info"
 	WarningSeverityWarning = "warning"
@@ -43,10 +59,13 @@ const (
 
 // Sentinel errors returned by Service methods for HTTP status mapping.
 var (
-	ErrInvalidInput       = errors.New("invalid migration input")
-	ErrNotFound           = errors.New("migration session not found")
-	ErrSourceNotFound     = errors.New("AppData Backup source not found")
-	ErrOperationCancelled = errors.New("migration operation cancelled")
+	ErrInvalidInput        = errors.New("invalid migration input")
+	ErrNotFound            = errors.New("migration session not found")
+	ErrSourceNotFound      = errors.New("AppData Backup source not found")
+	ErrOperationCancelled  = errors.New("migration operation cancelled")
+	ErrHostileArchive      = errors.New("archive failed safety validation")
+	ErrUnsupportedArtifact = errors.New("artifact format does not support archive browsing")
+	ErrConflict            = errors.New("migration naming or destination conflict")
 )
 
 // Warning describes a non-fatal issue, unsupported input, or source-loss notice.
@@ -158,23 +177,29 @@ type ContainerOverride struct {
 
 // SessionSummary aggregates inventory counts across a MigrationSession.
 type SessionSummary struct {
-	ScheduleCount     int   `json:"schedule_count"`
-	SetCount          int   `json:"set_count"`
-	SetsOK            int   `json:"sets_ok"`
-	SetsFailed        int   `json:"sets_failed"`
-	SetsIncomplete    int   `json:"sets_incomplete"`
-	SetsFlashOnly     int   `json:"sets_flash_only"`
-	SetsUnavailable   int   `json:"sets_unavailable"`
-	ImportedSetCount  int   `json:"imported_set_count"`
-	ArtifactCount     int   `json:"artifact_count"`
-	ContainerArchives int   `json:"container_archives"`
-	Templates         int   `json:"templates"`
-	ExtraFiles        int   `json:"extra_files"`
-	VMMetadata        int   `json:"vm_metadata"`
-	FlashBackups      int   `json:"flash_backups"`
-	UnsupportedCount  int   `json:"unsupported_count"`
-	TotalSizeBytes    int64 `json:"total_size_bytes"`
-	WarningCount      int   `json:"warning_count"`
+	ScheduleCount        int   `json:"schedule_count"`
+	SetCount             int   `json:"set_count"`
+	SetsOK               int   `json:"sets_ok"`
+	SetsFailed           int   `json:"sets_failed"`
+	SetsIncomplete       int   `json:"sets_incomplete"`
+	SetsFlashOnly        int   `json:"sets_flash_only"`
+	SetsUnavailable      int   `json:"sets_unavailable"`
+	ImportedSetCount     int   `json:"imported_set_count"`
+	ArtifactCount        int   `json:"artifact_count"`
+	ContainerArchives    int   `json:"container_archives"`
+	Templates            int   `json:"templates"`
+	ExtraFiles           int   `json:"extra_files"`
+	VMMetadata           int   `json:"vm_metadata"`
+	FlashBackups         int   `json:"flash_backups"`
+	UnsupportedCount     int   `json:"unsupported_count"`
+	TotalSizeBytes       int64 `json:"total_size_bytes"`
+	WarningCount         int   `json:"warning_count"`
+	ArtifactsUnchecked   int   `json:"artifacts_unchecked"`
+	ArtifactsChecking    int   `json:"artifacts_checking"`
+	ArtifactsVerified    int   `json:"artifacts_verified"`
+	ArtifactsUnverified  int   `json:"artifacts_unverified"`
+	ArtifactsFailed      int   `json:"artifacts_failed"`
+	ArtifactsUnavailable int   `json:"artifacts_unavailable"`
 }
 
 // SessionListItem is a concise view returned by GET /api/v1/migrations/appdata/sessions.
@@ -202,6 +227,7 @@ type SessionView struct {
 	Summary            SessionSummary `json:"summary"`
 	Schedules          []ScheduleView `json:"schedules"`
 	Sets               []SetView      `json:"sets"`
+	Reviews            []ReviewView   `json:"reviews"`
 	CutoverConfirmedAt *time.Time     `json:"cutover_confirmed_at,omitempty"`
 	CreatedAt          time.Time      `json:"created_at"`
 	UpdatedAt          time.Time      `json:"updated_at"`

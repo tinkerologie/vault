@@ -13,6 +13,12 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 )
 
+// EventBroadcaster publishes session-scoped progress events (e.g. via ws.Hub).
+type EventBroadcaster interface {
+	Broadcast(msg []byte)
+	BroadcastLossy(msg []byte)
+}
+
 // Option configures a migration Service.
 type Option func(*Service)
 
@@ -23,21 +29,50 @@ func WithPluginCandidates(candidates []PluginCandidate) Option {
 	}
 }
 
-// Service coordinates AppData Backup discovery, inventory persistence, refresh, and cancellation.
+// WithBroadcaster attaches an optional WebSocket event broadcaster for progress notifications.
+func WithBroadcaster(b EventBroadcaster) Option {
+	return func(s *Service) {
+		s.broadcaster = b
+	}
+}
+
+// WithVerifyConcurrency sets the maximum concurrent verification workers (default 2).
+func WithVerifyConcurrency(n int) Option {
+	return func(s *Service) {
+		if n > 0 {
+			s.verifyConcurrency = n
+		}
+	}
+}
+
+// WithContainerLister injects a Docker container lister for Production Job reconstruction
+// and Stale Item detection (#761).
+func WithContainerLister(lister ContainerLister) Option {
+	return func(s *Service) {
+		s.containers = lister
+	}
+}
+
+// Service coordinates AppData Backup discovery, inventory persistence, verification, browsing, reconstruction, and cancellation.
 type Service struct {
-	db         *db.DB
-	candidates []PluginCandidate
+	db                *db.DB
+	candidates        []PluginCandidate
+	broadcaster       EventBroadcaster
+	verifyConcurrency int
+	containers        ContainerLister
 
 	mu      sync.Mutex
 	cancels map[int64]context.CancelFunc
+	bgWG    sync.WaitGroup
 }
 
 // NewService creates a new migration Service backed by database.
 func NewService(database *db.DB, opts ...Option) *Service {
 	s := &Service{
-		db:         database,
-		candidates: DefaultPluginCandidates(),
-		cancels:    make(map[int64]context.CancelFunc),
+		db:                database,
+		candidates:        DefaultPluginCandidates(),
+		verifyConcurrency: defaultVerifyConcurrency,
+		cancels:           make(map[int64]context.CancelFunc),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -45,6 +80,11 @@ func NewService(database *db.DB, opts ...Option) *Service {
 		}
 	}
 	return s
+}
+
+// WaitBackground waits for any active background migration operations to finish.
+func (s *Service) WaitBackground() {
+	s.bgWG.Wait()
 }
 
 // Detect inspects well-known local AppData Backup plugin configuration paths without mutating state.
@@ -461,7 +501,7 @@ func (s *Service) syncSessionInventory(
 	}
 
 	summary := computeSessionSummary(view.Schedules, view.Sets, sessionWarnings)
-	needsAttention := !anySourceAccessible || summary.SetsUnavailable > 0 || summary.SetsFailed > 0 || summary.SetsIncomplete > 0 || summary.UnsupportedCount > 0 || hasWarningSeverity(sessionWarnings, WarningSeverityWarning, WarningSeverityError)
+	needsAttention := !anySourceAccessible || summary.SetsUnavailable > 0 || summary.SetsFailed > 0 || summary.SetsIncomplete > 0 || summary.UnsupportedCount > 0 || summary.ArtifactsFailed > 0 || summary.ArtifactsUnavailable > 0 || hasWarningSeverity(sessionWarnings, WarningSeverityWarning, WarningSeverityError)
 
 	status := SessionStatusDiscovered
 	if !anySourceAccessible && len(schedules) > 0 {
@@ -504,6 +544,10 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		return SessionView{}, err
 	}
 	dbArtifacts, err := s.db.ListMigrationArtifactsBySession(ctx, sess.ID)
+	if err != nil {
+		return SessionView{}, err
+	}
+	dbReviews, err := s.db.ListMigrationReviews(ctx, sess.ID)
 	if err != nil {
 		return SessionView{}, err
 	}
@@ -579,6 +623,21 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		})
 	}
 
+	reviewViews := make([]ReviewView, 0, len(dbReviews))
+	for _, r := range dbReviews {
+		reviewViews = append(reviewViews, ReviewView{
+			ID:          r.ID,
+			SessionID:   r.SessionID,
+			ScheduleKey: r.ScheduleKey,
+			ReviewKey:   r.ReviewKey,
+			Category:    r.Category,
+			Title:       r.Title,
+			Description: r.Description,
+			Resolution:  r.Resolution,
+			ResolvedAt:  r.ResolvedAt,
+		})
+	}
+
 	var sessWarnings []Warning
 	_ = json.Unmarshal([]byte(sess.WarningsJSON), &sessWarnings)
 	var sessSummary SessionSummary
@@ -595,6 +654,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		Summary:            sessSummary,
 		Schedules:          schedViews,
 		Sets:               setViews,
+		Reviews:            reviewViews,
 		CutoverConfirmedAt: sess.CutoverConfirmedAt,
 		CreatedAt:          sess.CreatedAt,
 		UpdatedAt:          sess.UpdatedAt,
@@ -659,6 +719,20 @@ func computeSessionSummary(schedules []ScheduleView, sets []SetView, sessionWarn
 				s.VMMetadata++
 			case ArtifactTypeFlashBackup:
 				s.FlashBackups++
+			}
+			switch a.IntegrityStatus {
+			case IntegrityStatusUnchecked, "":
+				s.ArtifactsUnchecked++
+			case IntegrityStatusChecking:
+				s.ArtifactsChecking++
+			case IntegrityStatusVerified:
+				s.ArtifactsVerified++
+			case IntegrityStatusUnverified:
+				s.ArtifactsUnverified++
+			case IntegrityStatusFailed:
+				s.ArtifactsFailed++
+			case IntegrityStatusUnavailable:
+				s.ArtifactsUnavailable++
 			}
 		}
 	}
