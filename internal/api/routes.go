@@ -277,6 +277,24 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/{id}/unmount", mountH.Unmount)
 		})
 
+		migrationH := handlers.NewMigrationHandler(s.migrationService)
+		s.migrationHandler = migrationH
+		r.Route("/migrations/appdata", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						respondJSON(w, http.StatusForbidden, map[string]string{"error": "this is a read-only replica"})
+					})
+				})
+			}
+			r.Get("/detect", migrationH.Detect)
+			r.Get("/sessions", migrationH.ListSessions)
+			r.Post("/sessions/discover", migrationH.Discover)
+			r.Get("/sessions/{id}", migrationH.GetSession)
+			r.Post("/sessions/{id}/refresh", migrationH.RefreshSession)
+			r.Post("/sessions/{id}/cancel", migrationH.CancelOperation)
+		})
+
 		r.Get("/runner/status", jobH.RunnerStatus)
 
 		r.Route("/queue", func(r chi.Router) {

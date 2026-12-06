@@ -248,6 +248,136 @@ CREATE TABLE IF NOT EXISTS destination_capacity_samples (
 
 CREATE INDEX IF NOT EXISTS idx_capacity_samples_dest_time ON destination_capacity_samples(dest_id, sampled_at DESC);
 
+CREATE TABLE IF NOT EXISTS migration_sessions (
+	id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+	source_identity         TEXT NOT NULL UNIQUE,
+	source_kind             TEXT NOT NULL DEFAULT 'appdata.backup',
+	config_path             TEXT NOT NULL DEFAULT '',
+	status                  TEXT NOT NULL DEFAULT 'discovered',
+	needs_attention         INTEGER NOT NULL DEFAULT 0,
+	warnings_json           TEXT NOT NULL DEFAULT '[]',
+	summary_json            TEXT NOT NULL DEFAULT '{}',
+	detected_schedules_json TEXT NOT NULL DEFAULT '[]',
+	cutover_confirmed_at    DATETIME,
+	created_at              DATETIME DEFAULT CURRENT_TIMESTAMP,
+	updated_at              DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS migration_schedules (
+	id                           INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id                   INTEGER NOT NULL REFERENCES migration_sessions(id) ON DELETE CASCADE,
+	schedule_key                 TEXT NOT NULL,
+	source_root                  TEXT NOT NULL DEFAULT '',
+	label                        TEXT NOT NULL DEFAULT '',
+	legacy_job_id                INTEGER NOT NULL DEFAULT 0,
+	production_job_id            INTEGER NOT NULL DEFAULT 0,
+	production_dest_id           INTEGER NOT NULL DEFAULT 0,
+	proposed_legacy_job_name     TEXT NOT NULL DEFAULT '',
+	proposed_production_job_name TEXT NOT NULL DEFAULT '',
+	proposed_dest_name           TEXT NOT NULL DEFAULT '',
+	settings_summary_json        TEXT NOT NULL DEFAULT '{}',
+	review_status                TEXT NOT NULL DEFAULT 'pending',
+	validation_status            TEXT NOT NULL DEFAULT 'pending',
+	readiness_status             TEXT NOT NULL DEFAULT 'not_ready',
+	created_at                   DATETIME DEFAULT CURRENT_TIMESTAMP,
+	updated_at                   DATETIME DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(session_id, schedule_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_migration_schedules_session ON migration_schedules(session_id);
+
+CREATE TABLE IF NOT EXISTS migration_sets (
+	id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id                INTEGER NOT NULL REFERENCES migration_sessions(id) ON DELETE CASCADE,
+	schedule_key              TEXT NOT NULL,
+	set_name                  TEXT NOT NULL,
+	set_path                  TEXT NOT NULL,
+	original_timestamp        DATETIME,
+	set_state                 TEXT NOT NULL DEFAULT 'unknown',
+	flash_only                INTEGER NOT NULL DEFAULT 0,
+	size_bytes                INTEGER NOT NULL DEFAULT 0,
+	available                 INTEGER NOT NULL DEFAULT 1,
+	imported_restore_point_id INTEGER NOT NULL DEFAULT 0,
+	warnings_json             TEXT NOT NULL DEFAULT '[]',
+	created_at                DATETIME DEFAULT CURRENT_TIMESTAMP,
+	updated_at                DATETIME DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(session_id, schedule_key, set_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_migration_sets_session ON migration_sets(session_id, schedule_key);
+
+CREATE TABLE IF NOT EXISTS migration_artifacts (
+	id               INTEGER PRIMARY KEY AUTOINCREMENT,
+	set_id           INTEGER NOT NULL REFERENCES migration_sets(id) ON DELETE CASCADE,
+	session_id       INTEGER NOT NULL REFERENCES migration_sessions(id) ON DELETE CASCADE,
+	artifact_name    TEXT NOT NULL,
+	artifact_type    TEXT NOT NULL DEFAULT 'unknown',
+	container_name   TEXT NOT NULL DEFAULT '',
+	compression      TEXT NOT NULL DEFAULT '',
+	size_bytes       INTEGER NOT NULL DEFAULT 0,
+	sha256_expected  TEXT NOT NULL DEFAULT '',
+	integrity_status TEXT NOT NULL DEFAULT 'unverified',
+	integrity_error  TEXT NOT NULL DEFAULT '',
+	available        INTEGER NOT NULL DEFAULT 1,
+	supported        INTEGER NOT NULL DEFAULT 1,
+	warnings_json    TEXT NOT NULL DEFAULT '[]',
+	verified_at      DATETIME,
+	created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+	updated_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(set_id, artifact_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_migration_artifacts_session ON migration_artifacts(session_id, set_id);
+
+CREATE TABLE IF NOT EXISTS migration_reviews (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id   INTEGER NOT NULL REFERENCES migration_sessions(id) ON DELETE CASCADE,
+	schedule_key TEXT NOT NULL,
+	review_key   TEXT NOT NULL,
+	category     TEXT NOT NULL DEFAULT '',
+	title        TEXT NOT NULL DEFAULT '',
+	description  TEXT NOT NULL DEFAULT '',
+	resolution   TEXT NOT NULL DEFAULT 'pending',
+	resolved_at  DATETIME,
+	created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+	updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(session_id, schedule_key, review_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_migration_reviews_session ON migration_reviews(session_id, schedule_key);
+
+CREATE TABLE IF NOT EXISTS migration_validations (
+	id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id                INTEGER NOT NULL REFERENCES migration_sessions(id) ON DELETE CASCADE,
+	schedule_key              TEXT NOT NULL,
+	production_job_id         INTEGER NOT NULL DEFAULT 0,
+	backup_run_id             INTEGER NOT NULL DEFAULT 0,
+	restore_run_id            INTEGER NOT NULL DEFAULT 0,
+	automated_checks_json     TEXT NOT NULL DEFAULT '{}',
+	app_health_checklist_json TEXT NOT NULL DEFAULT '[]',
+	app_health_confirmed_at   DATETIME,
+	status                    TEXT NOT NULL DEFAULT 'pending',
+	created_at                DATETIME DEFAULT CURRENT_TIMESTAMP,
+	updated_at                DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_migration_validations_session ON migration_validations(session_id, schedule_key);
+
+CREATE TABLE IF NOT EXISTS migration_inplace_approvals (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id  INTEGER NOT NULL REFERENCES migration_sessions(id) ON DELETE CASCADE,
+	artifact_id INTEGER NOT NULL REFERENCES migration_artifacts(id) ON DELETE CASCADE,
+	plan_hash   TEXT NOT NULL,
+	plan_json   TEXT NOT NULL DEFAULT '{}',
+	approved_by TEXT NOT NULL DEFAULT '',
+	approved_at DATETIME,
+	consumed_at DATETIME,
+	expires_at  DATETIME,
+	created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_migration_inplace_approvals_session ON migration_inplace_approvals(session_id, artifact_id);
+
 -- The first job or storage destination clears the auto_created_empty mark
 -- (settingAutoCreatedEmpty), so a database the operator configures and then
 -- empties is never mistaken for one the daemon started empty (#751).
@@ -380,6 +510,15 @@ var alterMigrations = []string{
 	// FUSE read-only mounts (#312). Tracks active and historical mount sessions.
 	"CREATE TABLE IF NOT EXISTS mount_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, restore_point_id INTEGER REFERENCES restore_points(id) ON DELETE CASCADE, storage_dest_id INTEGER NOT NULL REFERENCES storage_destinations(id), mount_path TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', started_at DATETIME DEFAULT CURRENT_TIMESTAMP, stopped_at DATETIME, last_activity_at DATETIME DEFAULT CURRENT_TIMESTAMP, error TEXT DEFAULT '')",
 	"CREATE INDEX IF NOT EXISTS idx_mount_sessions_status ON mount_sessions(status)",
+	// Guided AppData Backup migration (#755 / #758 / ADR 0011).
+	"ALTER TABLE jobs ADD COLUMN job_kind TEXT NOT NULL DEFAULT 'standard'",
+	"ALTER TABLE jobs ADD COLUMN migration_session_id INTEGER NOT NULL DEFAULT 0",
+	"ALTER TABLE jobs ADD COLUMN schedule_locked INTEGER NOT NULL DEFAULT 0",
+	"ALTER TABLE restore_points ADD COLUMN legacy_source TEXT NOT NULL DEFAULT ''",
+	"ALTER TABLE restore_points ADD COLUMN legacy_set_id INTEGER NOT NULL DEFAULT 0",
+	"ALTER TABLE restore_points ADD COLUMN legacy_available INTEGER NOT NULL DEFAULT 1",
+	"ALTER TABLE storage_destinations ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
+	"ALTER TABLE storage_destinations ADD COLUMN migration_source TEXT NOT NULL DEFAULT ''",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
