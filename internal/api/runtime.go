@@ -112,6 +112,9 @@ func (s *Server) serveRuntime(ctx context.Context, listener net.Listener, srv *h
 	case serveErr = <-served:
 	}
 	cancelWorkers()
+	if s.migrationService != nil {
+		s.migrationService.CancelBackground()
+	}
 
 	// Persist configuration before waiting for backups. rc.vault can
 	// escalate to SIGKILL if an in-flight writer cannot exit (issue #108).
@@ -145,6 +148,9 @@ func (s *Server) serveRuntime(ctx context.Context, listener net.Listener, srv *h
 	s.hub.Stop()
 	s.replicationHandler.WaitForSyncs()
 	s.runner.WaitForBackgroundWork()
+	if s.migrationService != nil {
+		s.migrationService.WaitBackground()
+	}
 	if workers.Join != nil {
 		workers.Join()
 	}

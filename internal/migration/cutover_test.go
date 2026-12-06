@@ -228,6 +228,44 @@ func (f *cutoverTestFixture) recordFreshVerifiedBackup(t *testing.T) int64 {
 	return runID
 }
 
+func (f *cutoverTestFixture) attachDrillRunEvidence(t *testing.T, restoreRunID, backupRunID int64, dest string, items []string) {
+	t.Helper()
+	ctx := context.Background()
+	rps, err := f.database.ListRestorePointsContext(ctx, f.prodJobID)
+	if err != nil {
+		t.Fatalf("ListRestorePointsContext: %v", err)
+	}
+	var rpID int64
+	for _, rp := range rps {
+		if rp.JobRunID == backupRunID {
+			rpID = rp.ID
+			break
+		}
+	}
+	details, _ := json.Marshal(map[string]any{
+		"restore_point_id":    rpID,
+		"restore_destination": dest,
+		"isolated_drill":      true,
+		"items_list":          items,
+	})
+	if _, err := f.database.AppendRunLog(ctx, db.RunLogEntry{
+		RunID:   restoreRunID,
+		Level:   "info",
+		Message: "Run details",
+		Data:    string(details),
+	}); err != nil {
+		t.Fatalf("AppendRunLog: %v", err)
+	}
+	results := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		results = append(results, map[string]any{"name": it, "type": "container", "status": "ok"})
+	}
+	logBytes, _ := json.Marshal(results)
+	if _, err := f.database.Exec(`UPDATE job_runs SET log = ? WHERE id = ?`, string(logBytes), restoreRunID); err != nil {
+		t.Fatalf("update restore run log: %v", err)
+	}
+}
+
 func (f *cutoverTestFixture) recordPassedRestoreDrill(t *testing.T, backupRunID int64) {
 	t.Helper()
 	ctx := context.Background()
@@ -247,6 +285,7 @@ func (f *cutoverTestFixture) recordPassedRestoreDrill(t *testing.T, backupRunID 
 	if err != nil {
 		t.Fatalf("CreateJobRun restore: %v", err)
 	}
+	f.attachDrillRunEvidence(t, restoreRunID, backupRunID, filepath.Join(f.root, "restore-drill"), []string{"mosquitto"})
 	checklist := DefaultAppHealthChecklist()
 	for i := range checklist {
 		checklist[i].Checked = true
@@ -650,6 +689,7 @@ func TestCutoverBlockedWhenAppHealthNotConfirmed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateJobRun restore: %v", err)
 	}
+	f.attachDrillRunEvidence(t, restoreRunID, backupRunID, "/mnt/user/restore-drill/mosquitto", []string{"mosquitto"})
 
 	confirmFalse := false
 	if _, err := f.svc.ValidateSchedule(ctx, f.session.ID, "main", ValidateScheduleRequest{

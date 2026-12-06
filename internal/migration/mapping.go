@@ -16,10 +16,11 @@ import (
 
 // ContainerInfo describes a currently installed Docker container on the host.
 type ContainerInfo struct {
-	Name  string
-	ID    string
-	Image string
-	State string
+	Name         string
+	ID           string
+	Image        string
+	State        string
+	MountSources []string
 }
 
 // ContainerLister lists currently installed Docker containers for matching

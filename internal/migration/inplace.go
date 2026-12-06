@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -217,8 +220,9 @@ func (s *Service) ApproveInPlacePlan(ctx context.Context, sessionID, artifactID 
 }
 
 // ExecuteInPlaceRestore verifies a valid, unexpired, unconsumed approval against
-// a freshly recomputed plan, atomically consumes the approval, stops running
-// containers only after verification, writes safely through a pinned host root,
+// a freshly recomputed plan over a staged copy of the archive, atomically consumes
+// the approval, stops running containers only after verification, writes safely
+// through pinned approved target roots, restores file/dir owners and permissions,
 // and always restarts stopped containers (including on error or cancellation).
 func (s *Service) ExecuteInPlaceRestore(ctx context.Context, sessionID, artifactID int64, req ExecuteInPlaceRequest) (result InPlaceRestoreResult, retErr error) {
 	if err := ctx.Err(); err != nil {
@@ -249,8 +253,47 @@ func (s *Service) ExecuteInPlaceRestore(ctx context.Context, sessionID, artifact
 		return InPlaceRestoreResult{}, fmt.Errorf("%w: request plan_hash does not match approval", ErrApprovalPlanMismatch)
 	}
 
-	// Freshly recompute plan BEFORE consuming approval or stopping any container.
-	freshPlan, art, fullPath, sched, hasSched, policy, err := s.prepareInPlacePlan(ctx, sessionID, artifactID)
+	// Serialize all live in-place restores across sessions and wait for any
+	// prior operation on this session to finish before acquiring the shared
+	// runner execution slot.
+	unlockLive, err := acquireMutexContext(ctx, &s.liveRestoreMu)
+	if err != nil {
+		return InPlaceRestoreResult{}, ErrOperationCancelled
+	}
+	defer unlockLive()
+
+	opCtx, cleanup, err := s.registerExclusiveOperation(ctx, sessionID)
+	if err != nil {
+		return InPlaceRestoreResult{}, err
+	}
+	defer cleanup()
+
+	if s.executionGate != nil {
+		releaseGate, gateErr := s.executionGate.Acquire(opCtx)
+		if gateErr != nil {
+			if errors.Is(gateErr, context.Canceled) || errors.Is(gateErr, context.DeadlineExceeded) {
+				return InPlaceRestoreResult{}, ErrOperationCancelled
+			}
+			return InPlaceRestoreResult{}, fmt.Errorf("acquire execution slot: %w", gateErr)
+		}
+		defer releaseGate()
+	}
+
+	// Stage the archive into a private temp file while computing its SHA-256
+	// BEFORE consuming approval or stopping any container. Extraction reads
+	// strictly from this verified staged file handle, preventing TOCTOU swaps.
+	stagedFile, stagedPath, stagedSHA, stagedSize, err := s.stageInPlaceArtifact(opCtx, sessionID, artifactID)
+	if err != nil {
+		return InPlaceRestoreResult{}, err
+	}
+	defer func() {
+		_ = stagedFile.Close()
+		_ = os.Remove(stagedPath)
+	}()
+
+	// Freshly recompute plan against the exact staged copy BEFORE consuming
+	// approval or stopping any container.
+	freshPlan, art, _, sched, hasSched, policy, err := s.prepareInPlacePlanForSource(opCtx, sessionID, artifactID, stagedPath, stagedSHA, stagedSize)
 	if err != nil {
 		return InPlaceRestoreResult{}, err
 	}
@@ -259,15 +302,12 @@ func (s *Service) ExecuteInPlaceRestore(ctx context.Context, sessionID, artifact
 	}
 
 	// Atomically consume approval so it cannot be replayed concurrently.
-	if err := s.db.ConsumeMigrationInPlaceApproval(ctx, approval.ID, now); err != nil {
+	if err := s.db.ConsumeMigrationInPlaceApproval(opCtx, approval.ID, now); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			return InPlaceRestoreResult{}, ErrApprovalConsumed
 		}
 		return InPlaceRestoreResult{}, err
 	}
-
-	opCtx, cleanup := s.registerOperation(ctx, sessionID)
-	defer cleanup()
 
 	// Create JobRun history entry if the schedule has an imported Legacy History Job.
 	var jobRunID int64
@@ -355,19 +395,22 @@ func (s *Service) ExecuteInPlaceRestore(ctx context.Context, sessionID, artifact
 	if stopErr != nil {
 		execErr = stopErr
 	} else {
-		pinnedRoot, rootErr := s.openPinnedHostRoot()
+		resolvedRoot, rootErr := s.resolvedHostRoot()
 		if rootErr != nil {
 			execErr = rootErr
+		} else if _, seekErr := stagedFile.Seek(0, io.SeekStart); seekErr != nil {
+			execErr = fmt.Errorf("rewind staged archive: %w", seekErr)
 		} else {
+			roots := newPinnedTargetRootSet(resolvedRoot, policy)
+			defer roots.Close()
 			switch art.ArtifactType {
 			case ArtifactTypeContainerArchive, ArtifactTypeExtraFiles:
-				filesRestored, bytesRestored, execErr = extractTarToPinnedHostRoot(opCtx, fullPath, art.Compression, art.ArtifactType, pinnedRoot, policy)
+				filesRestored, bytesRestored, execErr = extractTarToPinnedTargetRoots(opCtx, stagedFile, art.Compression, art.ArtifactType, roots)
 			case ArtifactTypeTemplate:
-				filesRestored, bytesRestored, execErr = copyTemplateToPinnedHostRoot(opCtx, fullPath, art.ArtifactName, pinnedRoot)
+				filesRestored, bytesRestored, execErr = copyTemplateToPinnedTargetRoots(opCtx, stagedFile, art.ArtifactName, roots)
 			default:
 				execErr = ErrInPlaceUnsupported
 			}
-			_ = pinnedRoot.Close()
 		}
 	}
 
@@ -514,18 +557,6 @@ func (s *Service) resolvedHostRoot() (string, error) {
 	return filepath.Clean(resolved), nil
 }
 
-func (s *Service) openPinnedHostRoot() (*os.Root, error) {
-	resolved, err := s.resolvedHostRoot()
-	if err != nil {
-		return nil, err
-	}
-	pinned, err := safepath.OpenPinnedDir(resolved)
-	if err != nil {
-		return nil, fmt.Errorf("%w: pin host root %q: %w", ErrUnsafeInPlaceTarget, resolved, err)
-	}
-	return pinned, nil
-}
-
 type inPlacePolicy struct {
 	allowTestTmp bool
 	configPath   string
@@ -539,9 +570,129 @@ func (s *Service) newInPlacePolicy(configPath string) inPlacePolicy {
 	}
 }
 
+func acquireMutexContext(ctx context.Context, mu *sync.Mutex) (func(), error) {
+	if mu.TryLock() {
+		var once sync.Once
+		return func() { once.Do(mu.Unlock) }, nil
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			if mu.TryLock() {
+				var once sync.Once
+				return func() { once.Do(mu.Unlock) }, nil
+			}
+		}
+	}
+}
+
+func (s *Service) stageInPlaceArtifact(ctx context.Context, sessionID, artifactID int64) (*os.File, string, string, int64, error) {
+	art, err := s.db.GetMigrationArtifact(ctx, artifactID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, "", "", 0, ErrNotFound
+		}
+		return nil, "", "", 0, err
+	}
+	if art.SessionID != sessionID {
+		return nil, "", "", 0, ErrNotFound
+	}
+	if !art.Supported || !IsInPlaceEligibleArtifactType(art.ArtifactType) {
+		return nil, "", "", 0, fmt.Errorf("%w: %s", ErrInPlaceUnsupported, inPlaceRefusalReason(art.ArtifactType))
+	}
+	if art.IntegrityStatus == IntegrityStatusFailed {
+		detail := art.IntegrityError
+		if detail == "" {
+			detail = "checksum or archive readability verification failed"
+		}
+		return nil, "", "", 0, fmt.Errorf("%w: artifact %q (%s)", ErrIntegrityFailed, art.ArtifactName, detail)
+	}
+	set, err := s.db.GetMigrationSet(ctx, art.SetID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, "", "", 0, ErrNotFound
+		}
+		return nil, "", "", 0, err
+	}
+	safeName, err := safepath.NormalizeComponent(art.ArtifactName)
+	if err != nil {
+		return nil, "", "", 0, fmt.Errorf("%w: unsafe artifact filename %q", ErrHostileArchive, art.ArtifactName)
+	}
+	resolvedSetPath, err := filepath.EvalSymlinks(set.SetPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "backup set directory missing on disk", false, nil, "")
+			return nil, "", "", 0, fmt.Errorf("%w: backup set %q is missing on disk", ErrSourceUnavailable, set.SetName)
+		}
+		return nil, "", "", 0, fmt.Errorf("%w: resolve backup set %q: %w", ErrSourceUnavailable, set.SetName, err)
+	}
+	setRoot, err := safepath.OpenPinnedDir(resolvedSetPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "backup set directory missing on disk", false, nil, "")
+			return nil, "", "", 0, fmt.Errorf("%w: backup set %q is missing on disk", ErrSourceUnavailable, set.SetName)
+		}
+		return nil, "", "", 0, fmt.Errorf("%w: open backup set %q: %w", ErrSourceUnavailable, set.SetName, err)
+	}
+	defer setRoot.Close()
+
+	fi, err := setRoot.Lstat(safeName)
+	if err != nil {
+		if os.IsNotExist(err) {
+			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "artifact file missing on disk", false, nil, "")
+			return nil, "", "", 0, fmt.Errorf("%w: artifact %q is missing on disk", ErrSourceUnavailable, art.ArtifactName)
+		}
+		return nil, "", "", 0, fmt.Errorf("%w: stat artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, "", "", 0, fmt.Errorf("%w: artifact %q is not a regular file", ErrHostileArchive, art.ArtifactName)
+	}
+
+	src, err := setRoot.Open(safeName)
+	if err != nil {
+		return nil, "", "", 0, fmt.Errorf("%w: open artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
+	}
+	defer src.Close()
+
+	tmp, err := os.CreateTemp("", "vault-inplace-stage-*")
+	if err != nil {
+		return nil, "", "", 0, fmt.Errorf("create staging file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, h), ctxReader{ctx: ctx, r: src})
+	if copyErr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
+			return nil, "", "", 0, ErrOperationCancelled
+		}
+		return nil, "", "", 0, fmt.Errorf("stage artifact %q: %w", art.ArtifactName, copyErr)
+	}
+	if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return nil, "", "", 0, fmt.Errorf("rewind staged artifact: %w", seekErr)
+	}
+	return tmp, tmpPath, hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
 func (s *Service) prepareInPlacePlan(
 	ctx context.Context,
 	sessionID, artifactID int64,
+) (InPlacePlan, db.MigrationArtifact, string, db.MigrationSchedule, bool, inPlacePolicy, error) {
+	return s.prepareInPlacePlanForSource(ctx, sessionID, artifactID, "", "", 0)
+}
+
+func (s *Service) prepareInPlacePlanForSource(
+	ctx context.Context,
+	sessionID, artifactID int64,
+	stagedPath, stagedSHA string,
+	stagedSize int64,
 ) (InPlacePlan, db.MigrationArtifact, string, db.MigrationSchedule, bool, inPlacePolicy, error) {
 	sess, err := s.db.GetMigrationSession(ctx, sessionID)
 	if err != nil {
@@ -594,22 +745,32 @@ func (s *Service) prepareInPlacePlan(
 		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q (%s)", ErrIntegrityFailed, art.ArtifactName, detail)
 	}
 
-	fullPath := filepath.Join(set.SetPath, art.ArtifactName)
-	fi, err := os.Lstat(fullPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "artifact file missing on disk", false, nil, "")
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q is missing on disk", ErrSourceUnavailable, art.ArtifactName)
+	sourcePath := filepath.Join(set.SetPath, art.ArtifactName)
+	var (
+		actualSHA  string
+		sourceSize int64
+	)
+	if stagedPath != "" {
+		sourcePath = stagedPath
+		actualSHA = stagedSHA
+		sourceSize = stagedSize
+	} else {
+		fi, statErr := os.Lstat(sourcePath)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "artifact file missing on disk", false, nil, "")
+				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q is missing on disk", ErrSourceUnavailable, art.ArtifactName)
+			}
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: stat artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, statErr)
 		}
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: stat artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q is not a regular file", ErrHostileArchive, art.ArtifactName)
-	}
-
-	actualSHA, err := computeFileSHA256(ctx, fullPath)
-	if err != nil {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q is not a regular file", ErrHostileArchive, art.ArtifactName)
+		}
+		sourceSize = fi.Size()
+		actualSHA, err = computeFileSHA256(ctx, sourcePath)
+		if err != nil {
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
+		}
 	}
 
 	var warnings []Warning
@@ -634,14 +795,14 @@ func (s *Service) prepareInPlacePlan(
 	var entries []ArchiveEntry
 	switch art.ArtifactType {
 	case ArtifactTypeContainerArchive, ArtifactTypeExtraFiles:
-		entries, err = browseTarArchive(ctx, fullPath, art.Compression, true)
+		entries, err = browseTarArchive(ctx, sourcePath, art.Compression, true)
 	case ArtifactTypeTemplate:
 		safeName, compErr := safepath.NormalizeComponent(art.ArtifactName)
 		if compErr != nil || !strings.HasSuffix(strings.ToLower(safeName), ".xml") {
 			err = fmt.Errorf("%w: unsafe template filename %q", ErrUnsafeInPlaceTarget, art.ArtifactName)
 		} else {
 			rel := strings.TrimPrefix(path.Join(dockerManTemplatesDir, safeName), "/")
-			entries = []ArchiveEntry{{Path: rel, Type: "file", Size: fi.Size()}}
+			entries = []ArchiveEntry{{Path: rel, Type: "file", Size: sourceSize}}
 		}
 	}
 	if err != nil {
@@ -755,7 +916,7 @@ func (s *Service) prepareInPlacePlan(
 		ArtifactType:          art.ArtifactType,
 		SourceIdentity:        sess.SourceIdentity,
 		LegacySource:          legacySource,
-		ArtifactFingerprint:   fmt.Sprintf("sha256:%s;size:%d", actualSHA, fi.Size()),
+		ArtifactFingerprint:   fmt.Sprintf("sha256:%s;size:%d", actualSHA, sourceSize),
 		ResolvedTargets:       sortedKeys(targetRootSet),
 		ContainersToStop:      containersToStop,
 		ReplacedPaths:         sortedKeys(replacedSet),
@@ -772,7 +933,7 @@ func (s *Service) prepareInPlacePlan(
 		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 	}
 	plan.PlanHash = planHash
-	return plan, art, fullPath, sched, hasSched, policy, nil
+	return plan, art, sourcePath, sched, hasSched, policy, nil
 }
 
 type inPlacePlanHashPayload struct {
@@ -964,47 +1125,283 @@ func inspectHostTargetNoSymlinks(resolvedHostRoot, logicalPath string) (os.FileI
 	return nil, nil
 }
 
-func verifyNoSymlinkInRoot(root *os.Root, relPath string) error {
-	cleanRel := path.Clean(strings.TrimPrefix(relPath, "/"))
-	if cleanRel == "" || cleanRel == "." {
-		return fmt.Errorf("%w: empty relative path", ErrUnsafeInPlaceTarget)
-	}
-	parts := strings.Split(cleanRel, "/")
-	for i := range parts {
-		sub := strings.Join(parts[:i+1], "/")
-		fi, err := root.Lstat(sub)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return fmt.Errorf("%w: inspect pinned target %q: %w", ErrUnsafeInPlaceTarget, "/"+sub, err)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: target path %q traverses symlink at %q", ErrUnsafeInPlaceTarget, "/"+cleanRel, "/"+sub)
-		}
-		if i < len(parts)-1 && !fi.IsDir() {
-			return fmt.Errorf("%w: parent component %q is not a directory", ErrUnsafeInPlaceTarget, "/"+sub)
-		}
-	}
-	return nil
+var inPlaceChownWarnOnce sync.Once
+
+// pinnedTargetRootSet pins each approved target root directory (e.g.
+// /mnt/user/appdata, /var/lib/docker/volumes/<name>/_data, or
+// /boot/config/plugins/dockerMan/templates-user) via safepath.OpenPinnedDir
+// rather than pinning "/" in production, and walks subdirectories through
+// *os.Root.OpenRoot handles so parent directory swaps cannot redirect writes.
+type pinnedTargetRootSet struct {
+	hostRoot string
+	policy   inPlacePolicy
+	roots    map[string]*os.Root
 }
 
-func extractTarToPinnedHostRoot(
+func newPinnedTargetRootSet(hostRoot string, policy inPlacePolicy) *pinnedTargetRootSet {
+	return &pinnedTargetRootSet{
+		hostRoot: filepath.Clean(hostRoot),
+		policy:   policy,
+		roots:    make(map[string]*os.Root),
+	}
+}
+
+func (p *pinnedTargetRootSet) Close() {
+	for k, r := range p.roots {
+		_ = r.Close()
+		delete(p.roots, k)
+	}
+}
+
+// approvedRootPrefix returns the approved host root directory that owns
+// logicalPath. Production writes are pinned to this specific approved root
+// (never "/").
+func approvedRootPrefix(artifactType, logicalPath string, policy inPlacePolicy) (string, error) {
+	if err := validateInPlaceLogicalPathWithPolicy(artifactType, logicalPath, policy); err != nil {
+		return "", err
+	}
+	cleaned := path.Clean(logicalPath)
+	if strings.HasPrefix(cleaned, dockerManTemplatesDir+"/") || cleaned == dockerManTemplatesDir {
+		return dockerManTemplatesDir, nil
+	}
+	if safepath.IsDockerVolumeData(cleaned) {
+		parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+		if len(parts) >= 6 {
+			return "/" + strings.Join(parts[:6], "/"), nil
+		}
+	}
+	if strings.HasPrefix(cleaned, "/mnt/") {
+		parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+		if len(parts) >= 3 && (parts[1] == "user" || parts[1] == "cache") {
+			return "/" + strings.Join(parts[:3], "/"), nil
+		}
+		if len(parts) >= 2 {
+			return "/" + strings.Join(parts[:2], "/"), nil
+		}
+	}
+	if policy.allowTestTmp {
+		if strings.HasPrefix(cleaned, "/private/tmp/") {
+			return "/private/tmp", nil
+		}
+		if strings.HasPrefix(cleaned, "/tmp/") {
+			return "/tmp", nil
+		}
+	}
+	return "", fmt.Errorf("%w: no approved root directory for %q", ErrUnsafeInPlaceTarget, logicalPath)
+}
+
+func (p *pinnedTargetRootSet) openApprovedRoot(logicalRoot string) (*os.Root, error) {
+	if r, ok := p.roots[logicalRoot]; ok {
+		return r, nil
+	}
+	// Verify no existing component along logicalRoot is a symlink.
+	if _, err := inspectHostTargetNoSymlinks(p.hostRoot, logicalRoot); err != nil {
+		return nil, err
+	}
+	physTarget := filepath.Join(p.hostRoot, filepath.FromSlash(strings.TrimPrefix(logicalRoot, "/")))
+
+	// Find the longest existing ancestor, pin it with safepath.OpenPinnedDir,
+	// and walk/create missing segments strictly through *os.Root.OpenRoot.
+	cur := physTarget
+	var missing []string
+	for {
+		if fi, err := os.Lstat(cur); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return nil, fmt.Errorf("%w: approved root ancestor %q is not a real directory", ErrUnsafeInPlaceTarget, logicalRoot)
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil, fmt.Errorf("%w: approved root ancestor for %q does not exist", ErrUnsafeInPlaceTarget, logicalRoot)
+		}
+		seg, err := safepath.NormalizeComponent(filepath.Base(cur))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnsafeInPlaceTarget, err)
+		}
+		missing = append(missing, seg)
+		cur = parent
+	}
+
+	root, err := safepath.OpenPinnedDir(cur)
+	if err != nil {
+		return nil, fmt.Errorf("%w: pin approved root %q: %w", ErrUnsafeInPlaceTarget, logicalRoot, err)
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		seg := missing[i]
+		next, stepErr := stepPinDir(root, seg, true)
+		_ = root.Close()
+		if stepErr != nil {
+			return nil, stepErr
+		}
+		root = next
+	}
+	p.roots[logicalRoot] = root
+	return root, nil
+}
+
+// stepPinDir checks that seg under parent is not a symlink (creating it when
+// create is true and it does not yet exist) and returns a pinned *os.Root for seg.
+func stepPinDir(parent *os.Root, seg string, create bool) (*os.Root, error) {
+	fi, err := parent.Lstat(seg)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("%w: stat directory %q: %w", ErrUnsafeInPlaceTarget, seg, err)
+		}
+		if !create {
+			return nil, err
+		}
+		if mkErr := parent.Mkdir(seg, 0o755); mkErr != nil && !os.IsExist(mkErr) {
+			return nil, fmt.Errorf("create directory %q: %w", seg, mkErr)
+		}
+		fi, err = parent.Lstat(seg)
+		if err != nil {
+			return nil, fmt.Errorf("%w: re-stat directory %q: %w", ErrUnsafeInPlaceTarget, seg, err)
+		}
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: directory component %q is a symlink", ErrUnsafeInPlaceTarget, seg)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("%w: component %q is not a directory", ErrUnsafeInPlaceTarget, seg)
+	}
+	child, err := parent.OpenRoot(seg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: pin directory %q: %w", ErrUnsafeInPlaceTarget, seg, err)
+	}
+	return child, nil
+}
+
+// openPinnedParent pins the approved root for logicalPath, walks every parent
+// directory component via OpenRoot (rejecting symlinks at every step), and
+// returns the pinned immediate parent *os.Root along with the single-component
+// baseName and a release callback.
+func (p *pinnedTargetRootSet) openPinnedParent(
+	artifactType, logicalPath string,
+	createParents bool,
+) (parentRoot *os.Root, baseName string, release func(), err error) {
+	logicalRoot, err := approvedRootPrefix(artifactType, logicalPath, p.policy)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	approvedRoot, err := p.openApprovedRoot(logicalRoot)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	cleaned := path.Clean(logicalPath)
+	if cleaned == logicalRoot {
+		return approvedRoot, ".", func() {}, nil
+	}
+	rel := strings.TrimPrefix(cleaned, logicalRoot+"/")
+	if rel == "" || rel == cleaned {
+		return nil, "", nil, fmt.Errorf("%w: path %q is outside approved root %q", ErrUnsafeInPlaceTarget, logicalPath, logicalRoot)
+	}
+	parts := strings.Split(rel, "/")
+	baseName = parts[len(parts)-1]
+	if _, compErr := safepath.NormalizeComponent(baseName); compErr != nil {
+		return nil, "", nil, fmt.Errorf("%w: unsafe target name %q", ErrUnsafeInPlaceTarget, baseName)
+	}
+	if len(parts) == 1 {
+		return approvedRoot, baseName, func() {}, nil
+	}
+	cur := approvedRoot
+	owned := false
+	for _, seg := range parts[:len(parts)-1] {
+		next, stepErr := stepPinDir(cur, seg, createParents)
+		if owned {
+			_ = cur.Close()
+		}
+		if stepErr != nil {
+			return nil, "", nil, stepErr
+		}
+		cur = next
+		owned = true
+	}
+	return cur, baseName, func() {
+		if owned {
+			_ = cur.Close()
+		}
+	}, nil
+}
+
+type deferredDirMeta struct {
+	logicalPath string
+	mode        fs.FileMode
+	uid         int
+	gid         int
+	modTime     time.Time
+}
+
+func bestEffortLchown(root *os.Root, name string, uid, gid int) {
+	if uid < 0 && gid < 0 {
+		return
+	}
+	if err := root.Lchown(name, uid, gid); err != nil {
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS) {
+			inPlaceChownWarnOnce.Do(func() {
+				log.Printf("migration: in-place restore: could not set ownership of %s to %d:%d: %v (continuing with daemon owner)", name, uid, gid, err)
+			})
+			return
+		}
+		inPlaceChownWarnOnce.Do(func() {
+			log.Printf("migration: in-place restore: could not set ownership of %s to %d:%d: %v", name, uid, gid, err)
+		})
+	}
+}
+
+func applyPinnedEntryMeta(root *os.Root, name string, mode fs.FileMode, uid, gid int, modTime time.Time, isSymlink bool) {
+	bestEffortLchown(root, name, uid, gid)
+	if isSymlink {
+		return
+	}
+	if mode != 0 {
+		_ = root.Chmod(name, mode.Perm())
+	}
+	if !modTime.IsZero() {
+		_ = root.Chtimes(name, modTime, modTime)
+	}
+}
+
+func writeFileInPinnedParent(ctx context.Context, parentRoot *os.Root, baseName string, r io.Reader, mode fs.FileMode) (int64, error) {
+	// Refuse overwriting a symlink at the target name.
+	if fi, err := parentRoot.Lstat(baseName); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return 0, fmt.Errorf("%w: target %q is a symlink", ErrUnsafeInPlaceTarget, baseName)
+		}
+		_ = parentRoot.Remove(baseName)
+	}
+	// Ensure owner read/write bits during creation so read-only archived files
+	// can still be written before final Chmod restores their exact mode.
+	createPerm := (mode.Perm()) | 0o600
+	out, err := parentRoot.OpenFile(baseName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, createPerm)
+	if err != nil {
+		return 0, fmt.Errorf("create file %q: %w", baseName, err)
+	}
+	n, copyErr := io.Copy(out, ctxReader{ctx: ctx, r: r})
+	closeErr := out.Close()
+	if copyErr != nil {
+		if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
+			return n, ErrOperationCancelled
+		}
+		return n, fmt.Errorf("write file %q: %w", baseName, copyErr)
+	}
+	if closeErr != nil {
+		return n, fmt.Errorf("close file %q: %w", baseName, closeErr)
+	}
+	return n, nil
+}
+
+func extractTarToPinnedTargetRoots(
 	ctx context.Context,
-	archivePath, compression, artifactType string,
-	hostRoot *os.Root,
-	policy inPlacePolicy,
+	src io.Reader,
+	compression, artifactType string,
+	roots *pinnedTargetRootSet,
 ) (int, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, ErrOperationCancelled
 	}
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return 0, 0, fmt.Errorf("open archive: %w", err)
-	}
-	defer f.Close()
 
-	reader, closeReader, err := openCompressedReader(ctx, f, compression)
+	reader, closeReader, err := openCompressedReader(ctx, src, compression)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1013,6 +1410,7 @@ func extractTarToPinnedHostRoot(
 	tr := tar.NewReader(reader)
 	filesRestored := 0
 	var bytesRestored int64
+	var deferredDirs []deferredDirMeta
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1043,40 +1441,69 @@ func extractTarToPinnedHostRoot(
 		}
 
 		logicalPath := "/" + normPath
-		if err := validateInPlaceLogicalPathWithPolicy(artifactType, logicalPath, policy); err != nil {
-			return filesRestored, bytesRestored, err
-		}
-		if err := verifyNoSymlinkInRoot(hostRoot, normPath); err != nil {
+		if err := validateInPlaceLogicalPathWithPolicy(artifactType, logicalPath, roots.policy); err != nil {
 			return filesRestored, bytesRestored, err
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := hostRoot.MkdirAll(normPath, 0o755); err != nil {
-				return filesRestored, bytesRestored, fmt.Errorf("create dir %q: %w", logicalPath, err)
+			parentRoot, baseName, release, err := roots.openPinnedParent(artifactType, logicalPath, true)
+			if err != nil {
+				return filesRestored, bytesRestored, err
 			}
+			if baseName != "." {
+				child, stepErr := stepPinDir(parentRoot, baseName, true)
+				release()
+				if stepErr != nil {
+					return filesRestored, bytesRestored, fmt.Errorf("create dir %q: %w", logicalPath, stepErr)
+				}
+				_ = child.Close()
+			} else {
+				release()
+			}
+			deferredDirs = append(deferredDirs, deferredDirMeta{
+				logicalPath: logicalPath,
+				mode:        fs.FileMode(hdr.Mode),
+				uid:         hdr.Uid,
+				gid:         hdr.Gid,
+				modTime:     hdr.ModTime,
+			})
 
 		case tar.TypeReg:
 			if hdr.Size > maxRestoreSingleFileBytes {
 				return filesRestored, bytesRestored, fmt.Errorf("%w: file %q exceeds size cap", ErrHostileArchive, logicalPath)
 			}
-			n, err := writeFileInRoot(ctx, hostRoot, normPath, tr, fs.FileMode(hdr.Mode), true)
+			parentRoot, baseName, release, err := roots.openPinnedParent(artifactType, logicalPath, true)
 			if err != nil {
 				return filesRestored, bytesRestored, err
+			}
+			n, writeErr := writeFileInPinnedParent(ctx, parentRoot, baseName, tr, fs.FileMode(hdr.Mode))
+			if writeErr == nil {
+				applyPinnedEntryMeta(parentRoot, baseName, fs.FileMode(hdr.Mode), hdr.Uid, hdr.Gid, hdr.ModTime, false)
+			}
+			release()
+			if writeErr != nil {
+				return filesRestored, bytesRestored, writeErr
 			}
 			filesRestored++
 			bytesRestored += n
 
 		case tar.TypeSymlink:
-			if err := validateInPlaceSymlinkTargetWithPolicy(artifactType, normPath, hdr.Linkname, policy); err != nil {
+			if err := validateInPlaceSymlinkTargetWithPolicy(artifactType, normPath, hdr.Linkname, roots.policy); err != nil {
 				return filesRestored, bytesRestored, err
 			}
-			if err := ensureParentDirInRoot(hostRoot, normPath); err != nil {
+			parentRoot, baseName, release, err := roots.openPinnedParent(artifactType, logicalPath, true)
+			if err != nil {
 				return filesRestored, bytesRestored, err
 			}
-			_ = hostRoot.Remove(normPath)
-			if err := hostRoot.Symlink(hdr.Linkname, normPath); err != nil {
-				return filesRestored, bytesRestored, fmt.Errorf("create symlink %q: %w", logicalPath, err)
+			_ = parentRoot.Remove(baseName)
+			symErr := parentRoot.Symlink(hdr.Linkname, baseName)
+			if symErr == nil {
+				applyPinnedEntryMeta(parentRoot, baseName, 0, hdr.Uid, hdr.Gid, time.Time{}, true)
+			}
+			release()
+			if symErr != nil {
+				return filesRestored, bytesRestored, fmt.Errorf("create symlink %q: %w", logicalPath, symErr)
 			}
 			filesRestored++
 
@@ -1085,18 +1512,43 @@ func extractTarToPinnedHostRoot(
 			if err != nil || skipTarget {
 				return filesRestored, bytesRestored, fmt.Errorf("%w: unsafe hardlink target %q", ErrHostileArchive, hdr.Linkname)
 			}
-			if err := validateInPlaceLogicalPathWithPolicy(artifactType, "/"+targetNorm, policy); err != nil {
+			targetLogical := "/" + targetNorm
+			destRootPrefix, err := approvedRootPrefix(artifactType, logicalPath, roots.policy)
+			if err != nil {
 				return filesRestored, bytesRestored, err
 			}
-			if err := verifyNoSymlinkInRoot(hostRoot, targetNorm); err != nil {
+			targetRootPrefix, err := approvedRootPrefix(artifactType, targetLogical, roots.policy)
+			if err != nil {
 				return filesRestored, bytesRestored, err
 			}
-			if err := ensureParentDirInRoot(hostRoot, normPath); err != nil {
+			if destRootPrefix != targetRootPrefix {
+				return filesRestored, bytesRestored, fmt.Errorf("%w: hardlink %q -> %q crosses approved root boundary", ErrUnsafeInPlaceTarget, logicalPath, targetLogical)
+			}
+			// Verify target parent and create/verify dest parent without symlinks.
+			tParent, tBase, tRelease, err := roots.openPinnedParent(artifactType, targetLogical, false)
+			if err != nil {
 				return filesRestored, bytesRestored, err
 			}
-			_ = hostRoot.Remove(normPath)
-			if err := hostRoot.Link(targetNorm, normPath); err != nil {
-				return filesRestored, bytesRestored, fmt.Errorf("create hardlink %q -> %q: %w", logicalPath, "/"+targetNorm, err)
+			tInfo, tStatErr := tParent.Lstat(tBase)
+			tRelease()
+			if tStatErr != nil || tInfo.Mode()&os.ModeSymlink != 0 {
+				return filesRestored, bytesRestored, fmt.Errorf("%w: unsafe hardlink target %q", ErrUnsafeInPlaceTarget, targetLogical)
+			}
+			dParent, dBase, dRelease, err := roots.openPinnedParent(artifactType, logicalPath, true)
+			if err != nil {
+				return filesRestored, bytesRestored, err
+			}
+			_ = dParent.Remove(dBase)
+			dRelease()
+
+			approvedRoot, err := roots.openApprovedRoot(destRootPrefix)
+			if err != nil {
+				return filesRestored, bytesRestored, err
+			}
+			targetRel := strings.TrimPrefix(path.Clean(targetLogical), destRootPrefix+"/")
+			destRel := strings.TrimPrefix(path.Clean(logicalPath), destRootPrefix+"/")
+			if err := approvedRoot.Link(targetRel, destRel); err != nil {
+				return filesRestored, bytesRestored, fmt.Errorf("create hardlink %q -> %q: %w", logicalPath, targetLogical, err)
 			}
 			filesRestored++
 
@@ -1105,28 +1557,46 @@ func extractTarToPinnedHostRoot(
 		}
 	}
 
+	// Apply directory ownership, final permissions, and modification times
+	// bottom-up (deepest directories first) so restrictive modes like 0o555
+	// do not block updates to nested entries.
+	sort.SliceStable(deferredDirs, func(i, j int) bool {
+		di := strings.Count(deferredDirs[i].logicalPath, "/")
+		dj := strings.Count(deferredDirs[j].logicalPath, "/")
+		if di != dj {
+			return di > dj
+		}
+		return len(deferredDirs[i].logicalPath) > len(deferredDirs[j].logicalPath)
+	})
+	for _, d := range deferredDirs {
+		parentRoot, baseName, release, err := roots.openPinnedParent(artifactType, d.logicalPath, false)
+		if err != nil {
+			continue
+		}
+		applyPinnedEntryMeta(parentRoot, baseName, d.mode, d.uid, d.gid, d.modTime, false)
+		release()
+	}
+
 	return filesRestored, bytesRestored, nil
 }
 
-func copyTemplateToPinnedHostRoot(ctx context.Context, srcPath, artifactName string, hostRoot *os.Root) (int, int64, error) {
+func copyTemplateToPinnedTargetRoots(ctx context.Context, src io.Reader, artifactName string, roots *pinnedTargetRootSet) (int, int64, error) {
 	safeName, err := safepath.NormalizeComponent(artifactName)
 	if err != nil || !strings.HasSuffix(strings.ToLower(safeName), ".xml") {
 		return 0, 0, fmt.Errorf("%w: unsafe template name %q", ErrUnsafeInPlaceTarget, artifactName)
 	}
-	relPath := strings.TrimPrefix(path.Join(dockerManTemplatesDir, safeName), "/")
-	if err := verifyNoSymlinkInRoot(hostRoot, relPath); err != nil {
+	logicalPath := path.Join(dockerManTemplatesDir, safeName)
+	parentRoot, baseName, release, err := roots.openPinnedParent(ArtifactTypeTemplate, logicalPath, true)
+	if err != nil {
 		return 0, 0, err
 	}
-	f, err := os.Open(srcPath)
-	if err != nil {
-		return 0, 0, fmt.Errorf("open template %q: %w", safeName, err)
-	}
-	defer f.Close()
+	defer release()
 
-	n, err := writeFileInRoot(ctx, hostRoot, relPath, f, 0o644, true)
+	n, err := writeFileInPinnedParent(ctx, parentRoot, baseName, src, 0o644)
 	if err != nil {
 		return 0, 0, err
 	}
+	_ = parentRoot.Chmod(baseName, 0o644)
 	return 1, n, nil
 }
 

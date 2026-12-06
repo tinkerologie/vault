@@ -628,9 +628,12 @@ func TestInPlaceContainerStopRestartFailureAndCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Corrupt the archive right as the container stops so extraction fails.
+		// Swap the destination directory to a symlink right as the container stops
+		// so pinned extraction refuses the write and fails cleanly.
 		env.lifecycle.onStop = func(_ string) {
-			_ = os.WriteFile(filepath.Join(env.setDir, "mosquitto.tar.gz"), []byte("not-a-gzip"), 0o644)
+			mosqDir := filepath.Join(env.hostRoot, "mnt/user/appdata/mosquitto")
+			_ = os.RemoveAll(mosqDir)
+			_ = os.Symlink("/etc", mosqDir)
 		}
 		res, err := env.svc.ExecuteInPlaceRestore(ctx, env.sess.ID, mosq.ID, ExecuteInPlaceRequest{
 			ApprovalID: appr.ApprovalID,
@@ -1046,34 +1049,28 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(resolvedDir, "regfile"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyNoSymlinkInRoot(pinned, ""); !errors.Is(err, ErrUnsafeInPlaceTarget) {
-		t.Errorf("verifyNoSymlinkInRoot empty = %v", err)
+	if _, err := stepPinDir(pinned, "sym", false); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+		t.Errorf("stepPinDir symlink = %v", err)
 	}
-	if err := verifyNoSymlinkInRoot(pinned, "sym/child"); !errors.Is(err, ErrUnsafeInPlaceTarget) {
-		t.Errorf("verifyNoSymlinkInRoot symlink = %v", err)
-	}
-	if err := verifyNoSymlinkInRoot(pinned, "regfile/child"); !errors.Is(err, ErrUnsafeInPlaceTarget) {
-		t.Errorf("verifyNoSymlinkInRoot non-dir parent = %v", err)
+	if _, err := stepPinDir(pinned, "regfile", false); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+		t.Errorf("stepPinDir non-dir = %v", err)
 	}
 
-	if _, _, err := extractTarToPinnedHostRoot(ctx, filepath.Join(rootDir, "missing.tar"), "none", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); err == nil {
-		t.Errorf("expected error on missing tar")
-	}
+	targetRoots := newPinnedTargetRootSet(resolvedDir, inPlacePolicy{})
+	defer targetRoots.Close()
+
 	badTarPath := filepath.Join(rootDir, "unsupported.tar")
 	if err := os.WriteFile(badTarPath, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := extractTarToPinnedHostRoot(ctx, badTarPath, "lz4", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); !errors.Is(err, ErrUnsupportedArtifact) {
+	if _, _, err := extractTarToPinnedTargetRoots(ctx, strings.NewReader("x"), "lz4", ArtifactTypeContainerArchive, targetRoots); !errors.Is(err, ErrUnsupportedArtifact) {
 		t.Errorf("expected ErrUnsupportedArtifact for lz4, got %v", err)
 	}
-	if _, _, err := extractTarToPinnedHostRoot(ctx, badTarPath, "zstd", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); err == nil {
+	if _, _, err := extractTarToPinnedTargetRoots(ctx, strings.NewReader("x"), "zstd", ArtifactTypeContainerArchive, targetRoots); err == nil {
 		t.Errorf("expected error on bad zstd stream")
 	}
-	if _, _, err := copyTemplateToPinnedHostRoot(ctx, badTarPath, "notxml.txt", pinned); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+	if _, _, err := copyTemplateToPinnedTargetRoots(ctx, strings.NewReader("<Container/>"), "notxml.txt", targetRoots); !errors.Is(err, ErrUnsafeInPlaceTarget) {
 		t.Errorf("expected ErrUnsafeInPlaceTarget for non-xml template, got %v", err)
-	}
-	if _, _, err := copyTemplateToPinnedHostRoot(ctx, filepath.Join(rootDir, "missing.xml"), "my-app.xml", pinned); err == nil {
-		t.Errorf("expected error for missing template file")
 	}
 
 	// Additional path/helper edge cases.
@@ -1095,7 +1092,7 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 		t.Errorf("expected non-zero inPlaceNow")
 	}
 	defaultSvc.inPlaceHostRoot = filepath.Join(rootDir, "does-not-exist")
-	if _, err := defaultSvc.openPinnedHostRoot(); !errors.Is(err, ErrUnsafeInPlaceTarget) {
+	if _, err := defaultSvc.resolvedHostRoot(); !errors.Is(err, ErrUnsafeInPlaceTarget) {
 		t.Errorf("expected ErrUnsafeInPlaceTarget for missing host root, got %v", err)
 	}
 
@@ -1153,8 +1150,14 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 	} {
 		tarPath := filepath.Join(rootDir, tc.name+".tar.gz")
 		writeAdvancedTarGz(t, tarPath, tc.entries)
-		if _, _, err := extractTarToPinnedHostRoot(ctx, tarPath, "gzip", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); !errors.Is(err, tc.wantErr) {
-			t.Errorf("extractTarToPinnedHostRoot(%s) = %v, want %v", tc.name, err, tc.wantErr)
+		f, err := os.Open(tarPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, extErr := extractTarToPinnedTargetRoots(ctx, f, "gzip", ArtifactTypeContainerArchive, targetRoots)
+		_ = f.Close()
+		if !errors.Is(extErr, tc.wantErr) {
+			t.Errorf("extractTarToPinnedTargetRoots(%s) = %v, want %v", tc.name, extErr, tc.wantErr)
 		}
 	}
 
@@ -1167,8 +1170,14 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 	}
 	swappedTar := filepath.Join(rootDir, "swapped.tar.gz")
 	writeTarFixture(t, swappedTar, "gzip", map[string]string{"/mnt/user/appdata/swapped/f.txt": "x"})
-	if _, _, err := extractTarToPinnedHostRoot(ctx, swappedTar, "gzip", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); !errors.Is(err, ErrUnsafeInPlaceTarget) {
-		t.Errorf("expected ErrUnsafeInPlaceTarget on swapped symlink, got %v", err)
+	sf, err := os.Open(swappedTar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, swappedErr := extractTarToPinnedTargetRoots(ctx, sf, "gzip", ArtifactTypeContainerArchive, targetRoots)
+	_ = sf.Close()
+	if !errors.Is(swappedErr, ErrUnsafeInPlaceTarget) {
+		t.Errorf("expected ErrUnsafeInPlaceTarget on swapped symlink, got %v", swappedErr)
 	}
 
 	// Hardlink whose target traverses an existing symlink on the pinned host root must be refused.
@@ -1181,8 +1190,14 @@ func TestInPlaceDefensiveBranches(t *testing.T) {
 	}{
 		{name: "/mnt/user/appdata/safe/escape.txt", typeflag: tar.TypeLink, linkname: "/mnt/user/appdata/swapped/passwd"},
 	})
-	if _, _, err := extractTarToPinnedHostRoot(ctx, hardlinkEscapeTar, "gzip", ArtifactTypeContainerArchive, pinned, inPlacePolicy{}); !errors.Is(err, ErrUnsafeInPlaceTarget) {
-		t.Errorf("expected ErrUnsafeInPlaceTarget on hardlink-to-symlink escape, got %v", err)
+	hf, err := os.Open(hardlinkEscapeTar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, hlErr := extractTarToPinnedTargetRoots(ctx, hf, "gzip", ArtifactTypeContainerArchive, targetRoots)
+	_ = hf.Close()
+	if !errors.Is(hlErr, ErrUnsafeInPlaceTarget) {
+		t.Errorf("expected ErrUnsafeInPlaceTarget on hardlink-to-symlink escape, got %v", hlErr)
 	}
 
 	// computeFileSHA256 missing file and cancelled ctx.

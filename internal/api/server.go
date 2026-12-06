@@ -121,12 +121,13 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
-	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)
+	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+6)
 	migOpts = append(migOpts,
 		migration.WithBroadcaster(s.hub),
 		migration.WithContainerLister(dockerContainerLister{}),
 		migration.WithContainerLifecycle(dockerContainerLifecycle{}),
 		migration.WithValidationRunner(runnerValidationAdapter{db: database, runner: s.runner}),
+		migration.WithExecutionGate(runnerExecutionGate{runner: s.runner}),
 		migration.WithScheduleReloader(func() error {
 			if s.schedReload != nil {
 				return s.schedReload()
@@ -374,6 +375,19 @@ func (dockerContainerLifecycle) Start(ctx context.Context, name string) error {
 	return err
 }
 
+// runnerExecutionGate adapts *runner.Runner to migration.ExecutionGate so
+// live in-place legacy restores serialize with native backups and restores.
+type runnerExecutionGate struct {
+	runner *runner.Runner
+}
+
+func (g runnerExecutionGate) Acquire(ctx context.Context) (func(), error) {
+	if g.runner == nil {
+		return func() {}, nil
+	}
+	return g.runner.AcquireExclusiveSlot(ctx)
+}
+
 // runnerValidationAdapter adapts *runner.Runner + *db.DB to migration.ValidationRunner
 // so migration validation can trigger real Vault backups and isolated restore drills.
 type runnerValidationAdapter struct {
@@ -440,7 +454,7 @@ func (a runnerValidationAdapter) TriggerIsolatedRestore(ctx context.Context, job
 	if runs, err := a.db.GetJobRuns(jobID, 1); err == nil && len(runs) > 0 {
 		prevID = runs[0].ID
 	}
-	a.runner.RunRestore(rp, targets, destPath, "")
+	a.runner.RunIsolatedRestoreDrill(rp, targets, destPath, "")
 	runs, err := a.db.GetJobRuns(jobID, 5)
 	if err != nil {
 		return 0, err

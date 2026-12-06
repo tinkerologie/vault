@@ -181,6 +181,11 @@ func createRestoreRun(
 ) int64 {
 	t.Helper()
 	completed := startedAt.Add(2 * time.Second)
+	itemResults := []map[string]any{
+		{"name": "mosquitto", "type": "container", "status": "ok"},
+		{"name": "plex", "type": "container", "status": "ok"},
+	}
+	logBytes, _ := json.Marshal(itemResults)
 	runID, err := database.CreateJobRun(db.JobRun{
 		JobID:       jobID,
 		Status:      status,
@@ -191,12 +196,28 @@ func createRestoreRun(
 		ItemsTotal:  2,
 		ItemsDone:   2,
 		ItemsFailed: itemsFailed,
+		Log:         string(logBytes),
 	})
 	if err != nil {
 		t.Fatalf("CreateJobRun(restore): %v", err)
 	}
-	if _, err := database.Exec(`UPDATE job_runs SET started_at = ?, completed_at = ? WHERE id = ?`, startedAt, completed, runID); err != nil {
+	if _, err := database.Exec(`UPDATE job_runs SET started_at = ?, completed_at = ?, log = ? WHERE id = ?`, startedAt, completed, string(logBytes), runID); err != nil {
 		t.Fatalf("update restore run timestamps: %v", err)
+	}
+	// Attach run_logs pointing at the latest restore point for jobID (mirrors Runner).
+	if rps, err := database.ListRestorePointsContext(context.Background(), jobID); err == nil && len(rps) > 0 {
+		details, _ := json.Marshal(map[string]any{
+			"restore_point_id":    rps[0].ID,
+			"restore_destination": "/mnt/user/restore-drill/test",
+			"isolated_drill":      true,
+			"items_list":          []string{"mosquitto", "plex"},
+		})
+		_, _ = database.AppendRunLog(context.Background(), db.RunLogEntry{
+			RunID:   runID,
+			Level:   "info",
+			Message: "Run details",
+			Data:    string(details),
+		})
 	}
 	return runID
 }
@@ -541,8 +562,12 @@ func TestValidation_RunnerHooksAndErrorGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateSchedule with runner hooks: %v", err)
 	}
-	if triggeredBackupJob != prodJobID || triggeredRestoreJob != prodJobID || triggeredRP == 0 || triggeredDest != drillDir {
-		t.Fatalf("unexpected runner hook calls: backupJob=%d restoreJob=%d rp=%d dest=%q", triggeredBackupJob, triggeredRestoreJob, triggeredRP, triggeredDest)
+	wantDest := drillDir
+	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
+		wantDest = filepath.Join(resolvedRoot, "isolated-drill")
+	}
+	if triggeredBackupJob != prodJobID || triggeredRestoreJob != prodJobID || triggeredRP == 0 || triggeredDest != wantDest {
+		t.Fatalf("unexpected runner hook calls: backupJob=%d restoreJob=%d rp=%d dest=%q (want %q)", triggeredBackupJob, triggeredRestoreJob, triggeredRP, triggeredDest, wantDest)
 	}
 	if !res.Validation.CanUnlock {
 		t.Fatalf("expected CanUnlock=true, unmet=%+v", res.Validation.UnmetGates)
