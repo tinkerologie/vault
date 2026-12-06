@@ -82,6 +82,12 @@ type Job struct {
 	UpdatedAt          time.Time `json:"updated_at"`
 }
 
+// IsProductionLocked reports whether this Job's schedule is locked pending
+// guided migration settings review and recovery validation (ADR 0011 / #761).
+func (j Job) IsProductionLocked() bool {
+	return j.ScheduleLocked
+}
+
 // EffectiveUploadConcurrency returns the upload concurrency to use, mapping the
 // 0 sentinel ("unset") to the default of 3 and clamping to [1,16].
 func (j Job) EffectiveUploadConcurrency() int {

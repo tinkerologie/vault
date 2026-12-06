@@ -13,8 +13,18 @@ const (
 
 	SessionStatusDiscovered        = "discovered"
 	SessionStatusNeedsAttention    = "needs_attention"
+	SessionStatusNeedsReview       = "needs_review"
+	SessionStatusReadyForBackup    = "ready_for_backup"
 	SessionStatusSourceUnavailable = "source_unavailable"
 	SessionStatusCancelled         = "cancelled"
+
+	ReviewStatusPending   = "pending"
+	ReviewStatusCompleted = "completed"
+
+	ReviewResolutionPending  = "pending"
+	ReviewResolutionAccepted = "accepted"
+	ReviewResolutionReplaced = "replaced"
+	ReviewResolutionRemoved  = "removed"
 
 	SetStateOK         = "ok"
 	SetStateFailed     = "failed"
@@ -55,6 +65,7 @@ var (
 	ErrOperationCancelled  = errors.New("migration operation cancelled")
 	ErrHostileArchive      = errors.New("archive failed safety validation")
 	ErrUnsupportedArtifact = errors.New("artifact format does not support archive browsing")
+	ErrConflict            = errors.New("migration naming or destination conflict")
 )
 
 // Warning describes a non-fatal issue, unsupported input, or source-loss notice.
@@ -215,6 +226,7 @@ type SessionView struct {
 	Summary            SessionSummary `json:"summary"`
 	Schedules          []ScheduleView `json:"schedules"`
 	Sets               []SetView      `json:"sets"`
+	Reviews            []ReviewView   `json:"reviews"`
 	CutoverConfirmedAt *time.Time     `json:"cutover_confirmed_at,omitempty"`
 	CreatedAt          time.Time      `json:"created_at"`
 	UpdatedAt          time.Time      `json:"updated_at"`
