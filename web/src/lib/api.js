@@ -445,6 +445,10 @@ export const api = {
     request('POST', `/migrations/appdata/sessions/${id}/schedules/${encodeURIComponent(scheduleKey)}/validate`, data, { timeoutMs: TEST_TIMEOUT_MS }),
   unlockMigrationSchedule: (id, scheduleKey, data = {}) =>
     request('POST', `/migrations/appdata/sessions/${id}/schedules/${encodeURIComponent(scheduleKey)}/unlock`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  getMigrationCutover: (id) =>
+    request('GET', `/migrations/appdata/sessions/${id}/cutover`, null, { timeoutMs: TEST_TIMEOUT_MS }),
+  completeMigrationSession: (id, data = { confirmed: true }) =>
+    request('POST', `/migrations/appdata/sessions/${id}/complete`, data, { timeoutMs: TEST_TIMEOUT_MS }),
   scanPreviousAppdataImports: () =>
     request('POST', '/migrations/appdata/repair/scan', null, { timeoutMs: TEST_TIMEOUT_MS }),
   applyPreviousAppdataImportRepair: (data = {}) =>

@@ -238,7 +238,7 @@ Vault shows imported native Vault backups as restore points on their jobs.
 
 AppData Backup archives (`ab_YYYYMMDD_HHMMSS` folders) are **not** imported through the native Vault backup importer and cannot be restored through the native container restore pipeline.
 
-- **New migrations:** Use **Storage → Migrate from AppData Backup** (`/migration`) to discover, inventory, verify, and import AppData Backup sets into read-only **Legacy History Jobs** with dedicated legacy artifact restoration.
+- **New migrations:** Use **Storage → Migrate from AppData Backup** (`/migration`) to discover, inventory, verify, and import AppData Backup sets into read-only **Legacy History Jobs** with dedicated legacy artifact restoration. See the [AppData Backup Migration Guide](appdata-backup-migration.md) for the complete walkthrough.
 - **Previous imports:** If you previously imported AppData Backup archives using Vault's older importer, those records are **not restorable** until repaired. Open **Storage → Repair Previous Imports** to rescan and idempotently upgrade eligible records into the guided Migration Session model. Ambiguous, conflicting, or unverifiable records are left untouched with review warnings and are never automatically deleted or merged.
 
 ---

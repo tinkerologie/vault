@@ -17,6 +17,7 @@ const (
 	SessionStatusReadyForBackup     = "ready_for_backup"
 	SessionStatusValidationRequired = "validation_required"
 	SessionStatusReadyForCutover    = "ready_for_cutover"
+	SessionStatusCompleted          = "completed"
 	SessionStatusSourceUnavailable  = "source_unavailable"
 	SessionStatusCancelled          = "cancelled"
 
@@ -85,6 +86,7 @@ var (
 	ErrUnsupportedArtifact  = errors.New("artifact format does not support archive browsing")
 	ErrConflict             = errors.New("migration naming or destination conflict")
 	ErrValidationIncomplete = errors.New("production schedule cannot be unlocked until all review and validation gates pass")
+	ErrCutoverBlocked       = errors.New("migration session is not ready for cutover")
 	ErrSourceUnavailable    = errors.New("legacy artifact source is unavailable")
 	ErrIntegrityFailed      = errors.New("legacy artifact failed integrity verification")
 	ErrDestinationCollision = errors.New("restore destination already contains conflicting files")

@@ -1406,6 +1406,22 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    // AppData Backup Guided Migration defaults
+    if (path.endsWith('/migrations/appdata/detect')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ detected: false, sources: [] }),
+      });
+    }
+    if (path.endsWith('/migrations/appdata/sessions')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ sessions: [] }),
+      });
+    }
+
     return route.fulfill({
       status: 404,
       contentType: 'application/json',

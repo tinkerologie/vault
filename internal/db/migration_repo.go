@@ -260,14 +260,20 @@ func scanMigrationSchedule(row interface{ Scan(...any) error }) (MigrationSchedu
 
 func (d *DB) UpsertMigrationSchedule(ctx context.Context, sc MigrationSchedule) (MigrationSchedule, error) {
 	sc.SettingsSummaryJSON = defaultJSON(sc.SettingsSummaryJSON, "{}")
-	if strings.TrimSpace(sc.ReviewStatus) == "" {
-		sc.ReviewStatus = "pending"
+	inReview := strings.TrimSpace(sc.ReviewStatus)
+	inValidation := strings.TrimSpace(sc.ValidationStatus)
+	inReadiness := strings.TrimSpace(sc.ReadinessStatus)
+	insertReview := inReview
+	if insertReview == "" {
+		insertReview = "pending"
 	}
-	if strings.TrimSpace(sc.ValidationStatus) == "" {
-		sc.ValidationStatus = "pending"
+	insertValidation := inValidation
+	if insertValidation == "" {
+		insertValidation = "pending"
 	}
-	if strings.TrimSpace(sc.ReadinessStatus) == "" {
-		sc.ReadinessStatus = "not_ready"
+	insertReadiness := inReadiness
+	if insertReadiness == "" {
+		insertReadiness = "not_ready"
 	}
 
 	_, err := d.ExecContext(ctx,
@@ -287,14 +293,15 @@ func (d *DB) UpsertMigrationSchedule(ctx context.Context, sc MigrationSchedule) 
 			proposed_production_job_name = CASE WHEN excluded.proposed_production_job_name != '' THEN excluded.proposed_production_job_name ELSE migration_schedules.proposed_production_job_name END,
 			proposed_dest_name = CASE WHEN excluded.proposed_dest_name != '' THEN excluded.proposed_dest_name ELSE migration_schedules.proposed_dest_name END,
 			settings_summary_json = excluded.settings_summary_json,
-			review_status = excluded.review_status,
-			validation_status = excluded.validation_status,
-			readiness_status = excluded.readiness_status,
+			review_status = CASE WHEN ? != '' THEN excluded.review_status ELSE migration_schedules.review_status END,
+			validation_status = CASE WHEN ? != '' THEN excluded.validation_status ELSE migration_schedules.validation_status END,
+			readiness_status = CASE WHEN ? != '' THEN excluded.readiness_status ELSE migration_schedules.readiness_status END,
 			updated_at = CURRENT_TIMESTAMP`,
 		sc.SessionID, sc.ScheduleKey, sc.SourceRoot, sc.Label,
 		sc.LegacyJobID, sc.ProductionJobID, sc.ProductionDestID,
 		sc.ProposedLegacyJobName, sc.ProposedProductionJobName, sc.ProposedDestName,
-		sc.SettingsSummaryJSON, sc.ReviewStatus, sc.ValidationStatus, sc.ReadinessStatus,
+		sc.SettingsSummaryJSON, insertReview, insertValidation, insertReadiness,
+		inReview, inValidation, inReadiness,
 	)
 	if err != nil {
 		return MigrationSchedule{}, fmt.Errorf("upsert migration schedule: %w", err)

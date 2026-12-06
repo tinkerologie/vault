@@ -61,6 +61,7 @@ nav:
   - Guides:
       - Backup Jobs: guides/backup-jobs.md
       - Storage Destinations: guides/storage-destinations.md
+      - Migrating from AppData Backup: guides/appdata-backup-migration.md
       - Anomaly Detection: guides/anomaly-detection.md
       - Disaster Recovery: guides/disaster-recovery.md
       - Assistant Restore Drills: guides/restore-drills.md
