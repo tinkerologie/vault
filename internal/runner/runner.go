@@ -4650,6 +4650,28 @@ var ErrRunnerDraining = errors.New("the Vault daemon is shutting down; try again
 // points through Vault's native container/item staging and recreation path (#762).
 var ErrLegacyRestoreUnsupported = errors.New("legacy AppData Backup restore points must use the dedicated migration restore path instead of native container or item restoration")
 
+// ErrAppdataMigrationRequired refuses importing AppData Backup archives through
+// Vault's retired native-container import route and directs callers to the
+// guided AppData Backup migration workflow (#765).
+var ErrAppdataMigrationRequired = errors.New("AppData Backup archives cannot be imported via the native container importer; use the guided AppData Backup migration workflow (/api/v1/migrations/appdata)")
+
+// isUnrepairedAppdataRestorePoint reports whether rp is an unrepaired record
+// created by Vault's retired AppData Backup importer.
+func isUnrepairedAppdataRestorePoint(rp db.RestorePoint) bool {
+	if isAppdataArchivePath(rp.StoragePath) {
+		return true
+	}
+	if rp.Metadata != "" {
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(rp.Metadata), &meta); err == nil {
+			if src, _ := meta["source"].(string); strings.EqualFold(strings.TrimSpace(src), "appdata.backup") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // acquireUntrackedRestore gives an untracked restore the same exclusion as a
 // tracked one: it holds r.mu, which backups, tracked restores, dedup GC and
 // orphan deletes also hold, and joins the drain protocol so shutdown waits
@@ -4790,6 +4812,9 @@ func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.Re
 func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
 	if restorePoint.IsLegacy() {
 		return fmt.Errorf("%w: restore point %d (%s)", ErrLegacyRestoreUnsupported, restorePoint.ID, restorePoint.LegacySource)
+	}
+	if isUnrepairedAppdataRestorePoint(restorePoint) {
+		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
 	trust := engine.RestoreTrustFrom(ctx)
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
@@ -5759,6 +5784,9 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
 	if restorePoint.IsLegacy() {
 		return fmt.Errorf("%w: restore point %d (%s)", ErrLegacyRestoreUnsupported, restorePoint.ID, restorePoint.LegacySource)
+	}
+	if isUnrepairedAppdataRestorePoint(restorePoint) {
+		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
 	manifestID, chunked, err := lookupItemManifest(restorePoint, itemName)
 	if err != nil {
@@ -7558,83 +7586,44 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 	return manifests, nil
 }
 
-// ScanAppdataBackups scans a storage destination for backup directories
-// created by Commifreak's unraid-appdata.backup plugin. These directories
-// follow the naming convention ab_YYYYMMDD_HHMMSS and contain .tar.gz
-// archives (one per container) and optionally cube-*.zip flash backups.
+// ScanAppdataBackups is retired (#765). Raw AppData Backup archives are no
+// longer returned as importable native container backups; callers should use
+// CountAppdataBackupSets to detect ab_* sets and guide users to the guided
+// AppData Backup migration workflow (/migration).
 func (r *Runner) ScanAppdataBackups(dest db.StorageDestination, basePath string) ([]map[string]any, error) {
+	if _, err := r.CountAppdataBackupSets(dest, basePath); err != nil {
+		return nil, err
+	}
+	return []map[string]any{}, nil
+}
+
+// CountAppdataBackupSets counts ab_* directories created by Commifreak's
+// unraid-appdata.backup plugin under basePath so storage scans can direct
+// users to the guided AppData Backup migration workflow without exposing
+// incompatible raw archives for native-container import (#765).
+func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath string) (int, error) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
-		return nil, fmt.Errorf("creating storage adapter: %w", err)
+		return 0, fmt.Errorf("creating storage adapter: %w", err)
 	}
 	defer storage.CloseAdapter(adapter)
 
-	// List entries in the base path (root if empty).
 	topEntries, err := adapter.List(basePath)
 	if err != nil {
-		return nil, fmt.Errorf("listing root directory: %w", err)
+		return 0, fmt.Errorf("listing root directory: %w", err)
 	}
 
-	var manifests []map[string]any
-
+	count := 0
 	for _, entry := range topEntries {
 		if !entry.IsDir {
 			continue
 		}
-
-		// Extract directory name from path.
 		dirName := filepath.Base(entry.Path)
-		if !strings.HasPrefix(dirName, "ab_") {
-			continue
-		}
-
-		// Parse timestamp from directory name: ab_YYYYMMDD_HHMMSS
-		createdAt := parseAppdataTimestamp(dirName)
-
-		// List files inside this ab_ directory.
-		files, err := adapter.List(entry.Path)
-		if err != nil {
-			log.Printf("runner: scan appdata: failed to list %s: %v", entry.Path, err)
-			continue
-		}
-
-		for _, f := range files {
-			if f.IsDir {
-				continue
-			}
-
-			fileName := filepath.Base(f.Path)
-
-			var jobName, compression string
-
-			switch {
-			case strings.HasSuffix(fileName, ".tar.gz"):
-				jobName = strings.TrimSuffix(fileName, ".tar.gz")
-				compression = "gzip"
-			case strings.HasSuffix(fileName, ".zip"):
-				// Flash backups are ZIP files named <hostname>-<date>.zip.
-				// The hostname varies per system (cube, tower, unraid, etc.),
-				// so match any .zip file — container backups always use .tar.gz.
-				jobName = "flash-backup"
-				compression = "zip"
-			default:
-				// Skip non-backup files (.xml, .json, .log, etc.)
-				continue
-			}
-
-			manifests = append(manifests, map[string]any{
-				"source":       "appdata.backup",
-				"job_name":     jobName,
-				"storage_path": f.Path,
-				"backup_type":  "full",
-				"compression":  compression,
-				"size_bytes":   float64(f.Size),
-				"created_at":   createdAt,
-			})
+		if strings.HasPrefix(dirName, "ab_") {
+			count++
 		}
 	}
-
-	return manifests, nil
+	return count, nil
 }
 
 // parseAppdataTimestamp parses a directory name like ab_20260304_040001
@@ -7669,6 +7658,17 @@ func parseAppdataTimestamp(dirName string) string {
 // Optional passphrase allows decrypting age-encrypted manifests if encrypted
 // placeholders are passed (issue #325).
 func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, passphrase ...string) (int, error) {
+	// Refuse any AppData Backup archives up front (#765): they must go through
+	// the guided migration workflow (/api/v1/migrations/appdata) rather than
+	// the incompatible native-container importer.
+	for _, b := range backups {
+		source, _ := b["source"].(string)
+		rawPath, _ := b["storage_path"].(string)
+		if strings.EqualFold(strings.TrimSpace(source), "appdata.backup") || isAppdataArchivePath(rawPath) {
+			return 0, fmt.Errorf("%w: %s", ErrAppdataMigrationRequired, rawPath)
+		}
+	}
+
 	// Hold off orphan deletion: a file adopted here must not be deleted between
 	// its ownership check and its row being committed.
 	defer maintlock.HoldDestination(r.db, storageDestID)()

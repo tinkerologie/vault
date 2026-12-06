@@ -271,8 +271,6 @@ func TestImportBackupsRejectsUnmanagedPaths514(t *testing.T) {
 		{"job_name": "c", "storage_path": "../escape/run"},
 		{"job_name": "d", "storage_path": "appdata"},
 		{"job_name": "e", "storage_path": "appdata/plex"},
-		{"job_name": "f", "source": "appdata.backup", "storage_path": "appdata/plex"},
-		{"job_name": "g", "source": "appdata.backup", "storage_path": "ab_20260101_000000/notes.txt"},
 		{"job_name": "h", "storage_path": "Sites/blog"},
 		{"job_name": "ok", "storage_path": "ok/run"},
 	}
@@ -282,6 +280,15 @@ func TestImportBackupsRejectsUnmanagedPaths514(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("imported %d, want only the managed entry", n)
+	}
+	// AppData Backup entries are refused outright with ErrAppdataMigrationRequired (#765).
+	for _, entry := range []map[string]any{
+		{"job_name": "f", "source": "appdata.backup", "storage_path": "appdata/plex"},
+		{"job_name": "g", "source": "appdata.backup", "storage_path": "ab_20260101_000000/notes.txt"},
+	} {
+		if _, err := r.ImportBackups(dest.ID, []map[string]any{entry}); !errors.Is(err, ErrAppdataMigrationRequired) {
+			t.Errorf("ImportBackups(%v) err = %v, want ErrAppdataMigrationRequired", entry, err)
+		}
 	}
 	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 		if _, err := d.GetJobByName(name); err == nil {

@@ -930,3 +930,204 @@ func (d *DB) SyncLegacyRestorePointsAvailability(ctx context.Context, sessionID 
 	}
 	return nil
 }
+
+// RepairSetTxParams specifies the atomic database mutations for upgrading
+// old-importer RestorePoint rows belonging to a single ab_* set into the
+// ADR 0011 Legacy History Job + MigrationSet model.
+type RepairSetTxParams struct {
+	SessionID             int64
+	SetID                 int64
+	SetName               string
+	LegacyJobID           int64
+	ExistingCanonicalRPID int64
+	OldRestorePointIDs    []int64
+	TouchedOldJobIDs      []int64
+	Metadata              string
+	SizeBytes             int64
+	Available             bool
+	ItemsTotal            int
+	ItemsDone             int
+	ItemsFailed           int
+	Timestamp             time.Time
+}
+
+// RepairSetTxResult reports the outcome of RepairLegacyRestorePointSetTx.
+type RepairSetTxResult struct {
+	CanonicalRestorePointID int64
+	ReusedCanonical         bool
+	ConsolidatedCount       int
+	RetiredOldJobIDs        []int64
+}
+
+// RepairLegacyRestorePointSetTx atomically upgrades eligible old-importer
+// RestorePoint rows for a single ab_* set into one canonical set-level Legacy
+// Restore Point linked to its MigrationSet and Legacy History Job. Any failure
+// rolls back the entire set transaction without partial mutations.
+func (d *DB) RepairLegacyRestorePointSetTx(ctx context.Context, params RepairSetTxParams) (RepairSetTxResult, error) {
+	if len(params.OldRestorePointIDs) == 0 {
+		return RepairSetTxResult{}, fmt.Errorf("repair legacy set: at least one restore point ID is required")
+	}
+	if params.LegacyJobID == 0 || params.SetID == 0 {
+		return RepairSetTxResult{}, fmt.Errorf("repair legacy set: legacy job ID and set ID are required")
+	}
+	ts := params.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	at := ts.UTC().Format("2006-01-02 15:04:05")
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RepairSetTxResult{}, fmt.Errorf("repair legacy set: begin tx: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
+
+	var res RepairSetTxResult
+	var redundantIDs []int64
+
+	if params.ExistingCanonicalRPID != 0 {
+		var existingJobID int64
+		if err := tx.QueryRowContext(ctx, `SELECT job_id FROM restore_points WHERE id = ?`, params.ExistingCanonicalRPID).Scan(&existingJobID); err != nil {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: lookup canonical restore point %d: %w", params.ExistingCanonicalRPID, err)
+		}
+		if existingJobID != params.LegacyJobID {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: canonical restore point %d belongs to job %d, expected %d", params.ExistingCanonicalRPID, existingJobID, params.LegacyJobID)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE restore_points SET metadata = ?, size_bytes = ?, legacy_available = ? WHERE id = ?`,
+			params.Metadata, params.SizeBytes, params.Available, params.ExistingCanonicalRPID,
+		); err != nil {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: update canonical restore point: %w", err)
+		}
+		res.CanonicalRestorePointID = params.ExistingCanonicalRPID
+		res.ReusedCanonical = true
+		for _, id := range params.OldRestorePointIDs {
+			if id != params.ExistingCanonicalRPID {
+				redundantIDs = append(redundantIDs, id)
+			}
+		}
+	} else {
+		canonicalID := params.OldRestorePointIDs[0]
+		redundantIDs = params.OldRestorePointIDs[1:]
+
+		var runID int64
+		if err := tx.QueryRowContext(ctx, `SELECT job_run_id FROM restore_points WHERE id = ?`, canonicalID).Scan(&runID); err != nil {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: lookup restore point %d: %w", canonicalID, err)
+		}
+		if runID > 0 {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE job_runs
+				 SET job_id = ?, status = ?, backup_type = 'full', run_type = 'backup',
+				     items_total = ?, items_done = ?, items_failed = ?, size_bytes = ?,
+				     started_at = ?, completed_at = ?
+				 WHERE id = ?`,
+				params.LegacyJobID, JobRunStatusImported,
+				params.ItemsTotal, params.ItemsDone, params.ItemsFailed, params.SizeBytes,
+				at, at, runID,
+			); err != nil {
+				return RepairSetTxResult{}, fmt.Errorf("repair legacy set: update job_run %d: %w", runID, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE restore_points
+			 SET job_id = ?, backup_type = 'full', storage_path = ?, metadata = ?,
+			     size_bytes = ?, legacy_source = 'appdata.backup', legacy_set_id = ?,
+			     legacy_available = ?, created_at = ?
+			 WHERE id = ?`,
+			params.LegacyJobID, params.SetName, params.Metadata,
+			params.SizeBytes, params.SetID, params.Available, at, canonicalID,
+		); err != nil {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: update restore_point %d: %w", canonicalID, err)
+		}
+		res.CanonicalRestorePointID = canonicalID
+	}
+
+	for _, rid := range redundantIDs {
+		var runID int64
+		if err := tx.QueryRowContext(ctx, `SELECT job_run_id FROM restore_points WHERE id = ?`, rid).Scan(&runID); err != nil {
+			if err == sql.ErrNoRows {
+				continue
+			}
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: lookup sibling restore point %d: %w", rid, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM restore_points WHERE id = ?`, rid); err != nil {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: consolidate sibling restore point %d: %w", rid, err)
+		}
+		if runID > 0 {
+			var refs int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_points WHERE job_run_id = ?`, runID).Scan(&refs); err != nil {
+				return RepairSetTxResult{}, fmt.Errorf("repair legacy set: count run refs %d: %w", runID, err)
+			}
+			if refs == 0 {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM job_runs WHERE id = ? AND status = ?`, runID, JobRunStatusImported); err != nil {
+					return RepairSetTxResult{}, fmt.Errorf("repair legacy set: cleanup synthetic run %d: %w", runID, err)
+				}
+			}
+		}
+		res.ConsolidatedCount++
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE migration_sets SET imported_restore_point_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		res.CanonicalRestorePointID, params.SetID,
+	); err != nil {
+		return RepairSetTxResult{}, fmt.Errorf("repair legacy set: link migration_set %d: %w", params.SetID, err)
+	}
+
+	retiredNote := fmt.Sprintf("Retired previous AppData Backup import job — history repaired into Migration Session #%d", params.SessionID)
+	seenOld := make(map[int64]struct{}, len(params.TouchedOldJobIDs))
+	for _, oldJobID := range params.TouchedOldJobIDs {
+		if oldJobID == 0 || oldJobID == params.LegacyJobID {
+			continue
+		}
+		if _, dup := seenOld[oldJobID]; dup {
+			continue
+		}
+		seenOld[oldJobID] = struct{}{}
+
+		var remainingRPs, nonImportedRuns int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_points WHERE job_id = ?`, oldJobID).Scan(&remainingRPs); err != nil {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: count remaining RPs for job %d: %w", oldJobID, err)
+		}
+		if remainingRPs > 0 {
+			continue
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM job_runs WHERE job_id = ? AND status != ?`, oldJobID, JobRunStatusImported).Scan(&nonImportedRuns); err != nil {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: count runs for job %d: %w", oldJobID, err)
+		}
+		if nonImportedRuns > 0 {
+			continue
+		}
+		var enabled bool
+		var sched, verifySched, fullSched, jobKind, desc string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT enabled, schedule, verify_schedule, full_backup_schedule, job_kind, description FROM jobs WHERE id = ?`,
+			oldJobID,
+		).Scan(&enabled, &sched, &verifySched, &fullSched, &jobKind, &desc); err != nil {
+			if err == sql.ErrNoRows {
+				continue
+			}
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: inspect old job %d: %w", oldJobID, err)
+		}
+		if enabled || sched != "" || verifySched != "" || fullSched != "" || jobKind == JobKindLegacyHistory {
+			continue
+		}
+		newDesc := desc
+		if !strings.Contains(newDesc, retiredNote) {
+			if strings.TrimSpace(newDesc) == "" {
+				newDesc = retiredNote
+			} else {
+				newDesc = strings.TrimSpace(newDesc) + " (" + retiredNote + ")"
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, newDesc, oldJobID); err != nil {
+			return RepairSetTxResult{}, fmt.Errorf("repair legacy set: mark retired job %d: %w", oldJobID, err)
+		}
+		res.RetiredOldJobIDs = append(res.RetiredOldJobIDs, oldJobID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return RepairSetTxResult{}, fmt.Errorf("repair legacy set: commit: %w", err)
+	}
+	return res, nil
+}
