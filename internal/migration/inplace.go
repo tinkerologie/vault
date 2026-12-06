@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/tempdir"
 )
 
 const (
@@ -262,7 +264,7 @@ func (s *Service) ExecuteInPlaceRestore(ctx context.Context, sessionID, artifact
 	}
 	defer unlockLive()
 
-	opCtx, cleanup, err := s.registerExclusiveOperation(ctx, sessionID)
+	opCtx, cleanup, err := s.registerExclusiveNamedOperation(ctx, sessionID, "inplace_restore")
 	if err != nil {
 		return InPlaceRestoreResult{}, err
 	}
@@ -279,17 +281,15 @@ func (s *Service) ExecuteInPlaceRestore(ctx context.Context, sessionID, artifact
 		defer releaseGate()
 	}
 
-	// Stage the archive into a private temp file while computing its SHA-256
-	// BEFORE consuming approval or stopping any container. Extraction reads
-	// strictly from this verified staged file handle, preventing TOCTOU swaps.
-	stagedFile, stagedPath, stagedSHA, stagedSize, err := s.stageInPlaceArtifact(opCtx, sessionID, artifactID)
+	// Stage the archive into a private temp file on Vault's disk-backed staging
+	// location while computing its SHA-256 BEFORE consuming approval or stopping
+	// any container. Extraction reads strictly from this verified staged file
+	// handle, preventing TOCTOU swaps.
+	stagedFile, stagedPath, stageCleanup, stagedSHA, stagedSize, err := s.stageInPlaceArtifact(opCtx, sessionID, artifactID)
 	if err != nil {
 		return InPlaceRestoreResult{}, err
 	}
-	defer func() {
-		_ = stagedFile.Close()
-		_ = os.Remove(stagedPath)
-	}()
+	defer stageCleanup()
 
 	// Freshly recompute plan against the exact staged copy BEFORE consuming
 	// approval or stopping any container.
@@ -590,53 +590,53 @@ func acquireMutexContext(ctx context.Context, mu *sync.Mutex) (func(), error) {
 	}
 }
 
-func (s *Service) stageInPlaceArtifact(ctx context.Context, sessionID, artifactID int64) (*os.File, string, string, int64, error) {
+func (s *Service) stageInPlaceArtifact(ctx context.Context, sessionID, artifactID int64) (*os.File, string, func(), string, int64, error) {
 	art, err := s.db.GetMigrationArtifact(ctx, artifactID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return nil, "", "", 0, ErrNotFound
+			return nil, "", nil, "", 0, ErrNotFound
 		}
-		return nil, "", "", 0, err
+		return nil, "", nil, "", 0, err
 	}
 	if art.SessionID != sessionID {
-		return nil, "", "", 0, ErrNotFound
+		return nil, "", nil, "", 0, ErrNotFound
 	}
 	if !art.Supported || !IsInPlaceEligibleArtifactType(art.ArtifactType) {
-		return nil, "", "", 0, fmt.Errorf("%w: %s", ErrInPlaceUnsupported, inPlaceRefusalReason(art.ArtifactType))
+		return nil, "", nil, "", 0, fmt.Errorf("%w: %s", ErrInPlaceUnsupported, inPlaceRefusalReason(art.ArtifactType))
 	}
 	if art.IntegrityStatus == IntegrityStatusFailed {
 		detail := art.IntegrityError
 		if detail == "" {
 			detail = "checksum or archive readability verification failed"
 		}
-		return nil, "", "", 0, fmt.Errorf("%w: artifact %q (%s)", ErrIntegrityFailed, art.ArtifactName, detail)
+		return nil, "", nil, "", 0, fmt.Errorf("%w: artifact %q (%s)", ErrIntegrityFailed, art.ArtifactName, detail)
 	}
 	set, err := s.db.GetMigrationSet(ctx, art.SetID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return nil, "", "", 0, ErrNotFound
+			return nil, "", nil, "", 0, ErrNotFound
 		}
-		return nil, "", "", 0, err
+		return nil, "", nil, "", 0, err
 	}
 	safeName, err := safepath.NormalizeComponent(art.ArtifactName)
 	if err != nil {
-		return nil, "", "", 0, fmt.Errorf("%w: unsafe artifact filename %q", ErrHostileArchive, art.ArtifactName)
+		return nil, "", nil, "", 0, fmt.Errorf("%w: unsafe artifact filename %q", ErrHostileArchive, art.ArtifactName)
 	}
 	resolvedSetPath, err := filepath.EvalSymlinks(set.SetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "backup set directory missing on disk", false, nil, "")
-			return nil, "", "", 0, fmt.Errorf("%w: backup set %q is missing on disk", ErrSourceUnavailable, set.SetName)
+			return nil, "", nil, "", 0, fmt.Errorf("%w: backup set %q is missing on disk", ErrSourceUnavailable, set.SetName)
 		}
-		return nil, "", "", 0, fmt.Errorf("%w: resolve backup set %q: %w", ErrSourceUnavailable, set.SetName, err)
+		return nil, "", nil, "", 0, fmt.Errorf("%w: resolve backup set %q: %w", ErrSourceUnavailable, set.SetName, err)
 	}
 	setRoot, err := safepath.OpenPinnedDir(resolvedSetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "backup set directory missing on disk", false, nil, "")
-			return nil, "", "", 0, fmt.Errorf("%w: backup set %q is missing on disk", ErrSourceUnavailable, set.SetName)
+			return nil, "", nil, "", 0, fmt.Errorf("%w: backup set %q is missing on disk", ErrSourceUnavailable, set.SetName)
 		}
-		return nil, "", "", 0, fmt.Errorf("%w: open backup set %q: %w", ErrSourceUnavailable, set.SetName, err)
+		return nil, "", nil, "", 0, fmt.Errorf("%w: open backup set %q: %w", ErrSourceUnavailable, set.SetName, err)
 	}
 	defer setRoot.Close()
 
@@ -644,41 +644,64 @@ func (s *Service) stageInPlaceArtifact(ctx context.Context, sessionID, artifactI
 	if err != nil {
 		if os.IsNotExist(err) {
 			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "artifact file missing on disk", false, nil, "")
-			return nil, "", "", 0, fmt.Errorf("%w: artifact %q is missing on disk", ErrSourceUnavailable, art.ArtifactName)
+			return nil, "", nil, "", 0, fmt.Errorf("%w: artifact %q is missing on disk", ErrSourceUnavailable, art.ArtifactName)
 		}
-		return nil, "", "", 0, fmt.Errorf("%w: stat artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
+		return nil, "", nil, "", 0, fmt.Errorf("%w: stat artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil, "", "", 0, fmt.Errorf("%w: artifact %q is not a regular file", ErrHostileArchive, art.ArtifactName)
+		return nil, "", nil, "", 0, fmt.Errorf("%w: artifact %q is not a regular file", ErrHostileArchive, art.ArtifactName)
 	}
 
 	src, err := setRoot.Open(safeName)
 	if err != nil {
-		return nil, "", "", 0, fmt.Errorf("%w: open artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
+		return nil, "", nil, "", 0, fmt.Errorf("%w: open artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
 	}
 	defer src.Close()
 
-	tmp, err := os.CreateTemp("", "vault-inplace-stage-*")
+	// Resolve disk-backed staging directory via Vault's shared tempdir helper,
+	// honoring staging_dir_override and avoiding restore targets and the legacy set.
+	stageOverride, _ := s.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
+	avoidTargets := []string{resolvedSetPath}
+	for _, p := range s.configuredAppdataPaths() {
+		if cleaned := filepath.Clean(strings.TrimSpace(p)); cleaned != "" && cleaned != "." {
+			avoidTargets = append(avoidTargets, cleaned)
+			if resolved, rErr := filepath.EvalSymlinks(cleaned); rErr == nil && resolved != cleaned {
+				avoidTargets = append(avoidTargets, resolved)
+			}
+		}
+	}
+	stageDir, stageDirCleanup, err := tempdir.CreateRestoreDirOutside(stageOverride, avoidTargets...)
 	if err != nil {
-		return nil, "", "", 0, fmt.Errorf("create staging file: %w", err)
+		return nil, "", nil, "", 0, fmt.Errorf("create staging directory: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(stageDir, "vault-inplace-stage-*")
+	if err != nil {
+		stageDirCleanup()
+		return nil, "", nil, "", 0, fmt.Errorf("create staging file: %w", err)
 	}
 	tmpPath := tmp.Name()
+	_ = os.Chmod(tmpPath, 0o600)
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		stageDirCleanup()
+	}
+
 	h := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(tmp, h), ctxReader{ctx: ctx, r: src})
 	if copyErr != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+		cleanup()
 		if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
-			return nil, "", "", 0, ErrOperationCancelled
+			return nil, "", nil, "", 0, ErrOperationCancelled
 		}
-		return nil, "", "", 0, fmt.Errorf("stage artifact %q: %w", art.ArtifactName, copyErr)
+		return nil, "", nil, "", 0, fmt.Errorf("stage artifact %q: %w", art.ArtifactName, copyErr)
 	}
 	if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return nil, "", "", 0, fmt.Errorf("rewind staged artifact: %w", seekErr)
+		cleanup()
+		return nil, "", nil, "", 0, fmt.Errorf("rewind staged artifact: %w", seekErr)
 	}
-	return tmp, tmpPath, hex.EncodeToString(h.Sum(nil)), n, nil
+	return tmp, tmpPath, cleanup, hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 func (s *Service) prepareInPlacePlan(

@@ -285,7 +285,7 @@ func (f *cutoverTestFixture) recordPassedRestoreDrill(t *testing.T, backupRunID 
 	if err != nil {
 		t.Fatalf("CreateJobRun restore: %v", err)
 	}
-	f.attachDrillRunEvidence(t, restoreRunID, backupRunID, filepath.Join(f.root, "restore-drill"), []string{"mosquitto"})
+	f.attachDrillRunEvidence(t, restoreRunID, backupRunID, filepath.Join(f.root, "isolated-drill"), []string{"mosquitto"})
 	checklist := DefaultAppHealthChecklist()
 	for i := range checklist {
 		checklist[i].Checked = true

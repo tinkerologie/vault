@@ -164,9 +164,13 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 	}
 	jobsByName := make(map[string]db.Job, len(existingJobs))
 	jobsByID := make(map[int64]db.Job, len(existingJobs))
+	jobsByDestID := make(map[int64][]int64)
 	for _, j := range existingJobs {
 		jobsByName[strings.ToLower(strings.TrimSpace(j.Name))] = j
 		jobsByID[j.ID] = j
+		if j.StorageDestID != 0 {
+			jobsByDestID[j.StorageDestID] = append(jobsByDestID[j.StorageDestID], j.ID)
+		}
 	}
 
 	existingDests, err := s.db.ListStorageDestinations()
@@ -282,11 +286,11 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 				plan.reuseDest = true
 			} else {
 				// Previously linked destination was deleted, became read-only, or now overlaps legacy storage; fall through to create new.
-				plan, conflicts = planNewDestination(plan, sc, in, destsByName, claimedDstName, legacyRoots, conflicts)
+				plan, conflicts = planNewDestination(plan, sc, in, destsByName, jobsByDestID, claimedDstName, legacyRoots, conflicts)
 			}
 
 		default:
-			plan, conflicts = planNewDestination(plan, sc, in, destsByName, claimedDstName, legacyRoots, conflicts)
+			plan, conflicts = planNewDestination(plan, sc, in, destsByName, jobsByDestID, claimedDstName, legacyRoots, conflicts)
 		}
 
 		plans = append(plans, plan)
@@ -320,7 +324,6 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 	nowRFC3339 := now.Format(time.RFC3339)
 	createdDestByName := make(map[string]int64)
 	results := make([]TranslatedScheduleResult, 0, len(plans))
-	updatedExistingJob := false
 
 	for _, plan := range plans {
 		if err := ctx.Err(); err != nil {
@@ -395,7 +398,6 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					return ReconstructResult{}, fmt.Errorf("update production job %d: %w", existing.ID, err)
 				}
 				prodJobID = existing.ID
-				updatedExistingJob = true
 			}
 		}
 		if prodJobID == 0 {
@@ -478,7 +480,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		return ReconstructResult{}, err
 	}
 
-	if updatedExistingJob && s.schedReload != nil {
+	if len(plans) > 0 && s.schedReload != nil {
 		if err := s.schedReload(); err != nil {
 			return ReconstructResult{}, fmt.Errorf("reload scheduler after reconstruction: %w", err)
 		}
@@ -610,11 +612,31 @@ func defaultProductionDestName(scheduleKey string) string {
 	return fmt.Sprintf("Vault AppData Backups %s", strings.ToUpper(scheduleKey[:1])+scheduleKey[1:])
 }
 
+func destReferencedByOtherJob(destID, ownJobID int64, jobsByDestID map[int64][]int64) bool {
+	for _, jid := range jobsByDestID[destID] {
+		if jid != ownJobID {
+			return true
+		}
+	}
+	return false
+}
+
+func parseLocalDestPath(cfg string) string {
+	var parsed struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(cfg), &parsed); err == nil {
+		return strings.TrimSpace(parsed.Path)
+	}
+	return ""
+}
+
 func planNewDestination(
 	plan plannedSchedule,
 	sc db.MigrationSchedule,
 	in ReconstructScheduleInput,
 	destsByName map[string]db.StorageDestination,
+	jobsByDestID map[int64][]int64,
 	claimedDstName map[string]string,
 	legacyRoots []string,
 	conflicts []ReconstructConflict,
@@ -629,22 +651,76 @@ func planNewDestination(
 		}
 	}
 
-	destType := strings.ToLower(strings.TrimSpace(in.DestinationType))
-	if destType == "" {
-		destType = "local"
+	rawType := strings.ToLower(strings.TrimSpace(in.DestinationType))
+	rawPath := strings.TrimSpace(in.DestinationPath)
+	rawCfg := strings.TrimSpace(in.DestinationConfig)
+
+	lowerDest := strings.ToLower(destName)
+	existing, exists := destsByName[lowerDest]
+	isOwnDest := exists && sc.ProductionDestID != 0 && existing.ID == sc.ProductionDestID
+
+	// When re-submitting a schedule's own linked destination with omitted path/config
+	// (e.g., reopening the settings step and clicking "Update Production Jobs"),
+	// preserve the saved destination configuration verbatim instead of overwriting it
+	// with a derived default path.
+	if isOwnDest && rawPath == "" && rawCfg == "" && (rawType == "" || rawType == existing.Type) {
+		if existing.ReadOnly || strings.TrimSpace(existing.MigrationSource) != "" {
+			conflicts = append(conflicts, ReconstructConflict{
+				ScheduleKey:  sc.ScheduleKey,
+				Field:        "destination_name",
+				ProposedName: destName,
+				Reason:       fmt.Sprintf("destination %q is a read-only legacy migration source and cannot be used for a Production Job", existing.Name),
+			})
+			return plan, conflicts
+		}
+		if existing.Type == "local" && localDestOverlapsLegacy(existing.Config, legacyRoots) {
+			conflicts = append(conflicts, ReconstructConflict{
+				ScheduleKey:  sc.ScheduleKey,
+				Field:        "destination_name",
+				ProposedName: destName,
+				Reason:       fmt.Sprintf("destination %q points to or overlaps the legacy AppData Backup source directory", existing.Name),
+			})
+			return plan, conflicts
+		}
+		existingPath := ""
+		if existing.Type == "local" {
+			existingPath = parseLocalDestPath(existing.Config)
+		}
+		if prevPath, dup := claimedDstName[lowerDest]; dup && prevPath != existingPath {
+			conflicts = append(conflicts, ReconstructConflict{
+				ScheduleKey:  sc.ScheduleKey,
+				Field:        "destination_name",
+				ProposedName: destName,
+				Reason:       fmt.Sprintf("Storage Destination name %q is already assigned to a different path in this session", destName),
+			})
+		} else {
+			claimedDstName[lowerDest] = existingPath
+		}
+		plan.destID = existing.ID
+		plan.reuseDest = true
+		plan.updateDest = false
+		plan.destName = existing.Name
+		plan.destType = existing.Type
+		plan.destPath = existingPath
+		plan.destCfg = existing.Config
+		return plan, conflicts
 	}
 
-	destPath := strings.TrimSpace(in.DestinationPath)
-	destCfg := strings.TrimSpace(in.DestinationConfig)
+	destType := rawType
+	if destType == "" {
+		if isOwnDest && existing.Type != "" {
+			destType = existing.Type
+		} else {
+			destType = "local"
+		}
+	}
+
+	destPath := rawPath
+	destCfg := rawCfg
 
 	if destType == "local" {
 		if destPath == "" && destCfg != "" {
-			var parsed struct {
-				Path string `json:"path"`
-			}
-			if err := json.Unmarshal([]byte(destCfg), &parsed); err == nil {
-				destPath = strings.TrimSpace(parsed.Path)
-			}
+			destPath = parseLocalDestPath(destCfg)
 		}
 		if destPath == "" {
 			destPath = deriveDefaultProductionPath(sc.SourceRoot, sc.ScheduleKey)
@@ -671,9 +747,7 @@ func planNewDestination(
 		})
 	}
 
-	lowerDest := strings.ToLower(destName)
-	if existing, exists := destsByName[lowerDest]; exists {
-		isOwnDest := sc.ProductionDestID != 0 && existing.ID == sc.ProductionDestID
+	if exists {
 		if !isOwnDest {
 			conflicts = append(conflicts, ReconstructConflict{
 				ScheduleKey:  sc.ScheduleKey,
@@ -682,9 +756,19 @@ func planNewDestination(
 				Reason:       fmt.Sprintf("a Storage Destination named %q already exists; choose a different name or select the existing destination", destName),
 			})
 		} else {
-			plan.destID = existing.ID
-			plan.reuseDest = true
-			plan.updateDest = existing.Name != destName || existing.Type != destType || existing.Config != destCfg
+			changed := existing.Name != destName || existing.Type != destType || existing.Config != destCfg
+			if changed && destReferencedByOtherJob(existing.ID, sc.ProductionJobID, jobsByDestID) {
+				conflicts = append(conflicts, ReconstructConflict{
+					ScheduleKey:  sc.ScheduleKey,
+					Field:        "destination_path",
+					ProposedName: destPath,
+					Reason:       fmt.Sprintf("Storage Destination %q is shared with another Vault Job and cannot be modified in place; choose a different destination name or leave its configuration unchanged", existing.Name),
+				})
+			} else {
+				plan.destID = existing.ID
+				plan.reuseDest = true
+				plan.updateDest = changed
+			}
 		}
 	}
 	if prevPath, dup := claimedDstName[lowerDest]; dup && prevPath != destPath {

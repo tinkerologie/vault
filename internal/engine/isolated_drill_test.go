@@ -202,3 +202,124 @@ func TestContainerRestorePreparedChunked_IsolatedDrillDoesNotTouchDocker(t *test
 		t.Fatalf("unexpected chunked drill file content: %q", string(got))
 	}
 }
+
+func TestContainerRestore_IsolatedDrillPreservesDatabaseDumpClassicAndChunked(t *testing.T) {
+	// A nil Docker client guarantees Docker APIs are never touched.
+	h := &ContainerHandler{cli: nil}
+	tmp := t.TempDir()
+
+	// 1. Classic isolated drill with database.sql
+	sourceDir := filepath.Join(tmp, "classic-staged")
+	if err := os.MkdirAll(sourceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceDir, "image.tar"), []byte("not-loaded"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	volTar := filepath.Join(sourceDir, "volume_0.tar.gz")
+	writeSimpleVolumeTarGz(t, volTar, map[string]string{
+		"pg.conf": "listen_addresses='*'\n",
+	})
+	classicDumpContent := "-- PostgreSQL database dump\nCREATE TABLE items (id INT);\n"
+	if err := os.WriteFile(filepath.Join(sourceDir, DatabaseDumpFile), []byte(classicDumpContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inspectJSON := `{
+		"Id": "prod-db-123",
+		"Name": "/postgres",
+		"Config": {"Image": "postgres:16"},
+		"HostConfig": {"Binds": ["/mnt/user/appdata/postgres:/var/lib/postgresql/data"]},
+		"Mounts": [{"Type": "bind", "Source": "/mnt/user/appdata/postgres", "Destination": "/var/lib/postgresql/data"}]
+	}`
+	if err := os.WriteFile(filepath.Join(sourceDir, "config.json"), []byte(inspectJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	classicDest := filepath.Join(tmp, "classic-drill-dest")
+	ctx := WithIsolatedDrill(WithRestoreTrust(context.Background(), RestoreTrust{ArtifactTrusted: true}))
+	classicItem := BackupItem{
+		Name:     "postgres",
+		Type:     "container",
+		Settings: map[string]any{"restore_destination": classicDest},
+	}
+	if err := h.Restore(ctx, classicItem, sourceDir, func(string, int, string) {}); err != nil {
+		t.Fatalf("classic Restore (isolated drill with db dump): %v", err)
+	}
+	gotClassicDump, err := os.ReadFile(filepath.Join(classicDest, "postgres-"+DatabaseDumpFile))
+	if err != nil {
+		t.Fatalf("expected preserved classic database dump: %v", err)
+	}
+	if string(gotClassicDump) != classicDumpContent {
+		t.Fatalf("classic dump mismatch: got %q, want %q", string(gotClassicDump), classicDumpContent)
+	}
+
+	// 2. Chunked isolated drill with __dbdump__
+	chunkedDumpContent := "-- MySQL dump\nCREATE TABLE users (id INT);\n"
+	fileChunk := dedup.ID(sha256.Sum256([]byte("my.cnf\n")))
+	dumpChunk := dedup.ID(sha256.Sum256([]byte(chunkedDumpContent)))
+	volManifestID := dedup.ID(sha256.Sum256([]byte("db-vol-manifest")))
+	inspectMap := map[string]any{
+		"Id":   "prod-mysql-456",
+		"Name": "/mariadb",
+		"Config": map[string]any{
+			"Image": "mariadb:11",
+		},
+		"HostConfig": map[string]any{
+			"Binds": []string{"/mnt/user/appdata/mariadb:/config"},
+		},
+		"Mounts": []map[string]any{
+			{"Type": "bind", "Source": "/mnt/user/appdata/mariadb", "Destination": "/config"},
+		},
+	}
+	inspectBytes, _ := json.Marshal(inspectMap)
+	inspectChunk := dedup.ID(sha256.Sum256(inspectBytes))
+	topID := dedup.ID(sha256.Sum256([]byte("db-top-manifest")))
+
+	repo := &stubDrillRepo{
+		blobs: map[dedup.ID][]byte{
+			fileChunk:    []byte("my.cnf\n"),
+			dumpChunk:    []byte(chunkedDumpContent),
+			inspectChunk: inspectBytes,
+		},
+		manifests: map[dedup.ID]dedup.Manifest{
+			volManifestID: {
+				Version: dedup.ManifestVersion,
+				Item:    "mariadb",
+				Files: map[string]dedup.ManifestEntry{
+					"my.cnf": {Mode: 0o644, Size: int64(len("my.cnf\n")), Chunks: []dedup.ID{fileChunk}},
+				},
+			},
+			topID: {
+				Version: dedup.ManifestVersion,
+				Item:    "mariadb",
+				Files: map[string]dedup.ManifestEntry{
+					containerInspectKey: {
+						Size:   int64(len(inspectBytes)),
+						Chunks: []dedup.ID{inspectChunk},
+					},
+					containerVolPrefix + "/config": {
+						Size:   0,
+						Chunks: []dedup.ID{volManifestID},
+					},
+					ContainerDBDumpKey: {
+						Size:   int64(len(chunkedDumpContent)),
+						Chunks: []dedup.ID{dumpChunk},
+					},
+				},
+			},
+		},
+	}
+
+	chunkedDest := filepath.Join(tmp, "chunked-drill-dest")
+	chunkedItem := BackupItem{Name: "mariadb", Type: "container"}
+	if err := h.RestorePreparedChunked(ctx, chunkedItem, repo, topID, chunkedDest, func(string, int, string) {}); err != nil {
+		t.Fatalf("chunked RestorePreparedChunked (isolated drill with __dbdump__): %v", err)
+	}
+	gotChunkedDump, err := os.ReadFile(filepath.Join(chunkedDest, "mariadb-"+DatabaseDumpFile))
+	if err != nil {
+		t.Fatalf("expected preserved chunked database dump: %v", err)
+	}
+	if string(gotChunkedDump) != chunkedDumpContent {
+		t.Fatalf("chunked dump mismatch: got %q, want %q", string(gotChunkedDump), chunkedDumpContent)
+	}
+}

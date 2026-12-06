@@ -238,6 +238,7 @@ func TestMigrationValidationHandler_ValidateUnlockAndJobEditFlow(t *testing.T) {
 	}
 
 	// 4. Unlock (without enabling yet) so we can verify ordinary PUT /api/v1/jobs/{id} now succeeds!
+	reloadedBefore := reloaded
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, unlockURL, bytes.NewBufferString(`{"enable_schedule":false}`)))
 	if w.Code != http.StatusOK {
@@ -250,8 +251,8 @@ func TestMigrationValidationHandler_ValidateUnlockAndJobEditFlow(t *testing.T) {
 	if unlockRes.ScheduleLocked || unlockRes.ScheduleEnabled {
 		t.Fatalf("expected locked=false enabled=false, got %+v", unlockRes)
 	}
-	if reloaded != 1 {
-		t.Fatalf("expected schedReload called once, got %d", reloaded)
+	if reloaded != reloadedBefore+1 {
+		t.Fatalf("expected schedReload called once on unlock, before=%d after=%d", reloadedBefore, reloaded)
 	}
 
 	// 5. Ordinary PUT /api/v1/jobs/{id} can now enable the unlocked Production Job!

@@ -461,7 +461,7 @@ func TestAdditionalEdgeCoverage(t *testing.T) {
 	}
 
 	// Active cancellation path.
-	opCtx, cleanup := svcAuto.registerOperation(ctx, autoSess.ID)
+	opCtx, cleanup := svcAuto.registerNamedOperation(ctx, autoSess.ID, "test")
 	cancelled, err := svcAuto.CancelOperation(ctx, autoSess.ID)
 	if err != nil || !cancelled {
 		t.Fatalf("expected active cancellation true, got %v err=%v", cancelled, err)
@@ -499,8 +499,8 @@ func TestRegisterOperationCancelMapRace(t *testing.T) {
 
 	// Op 1 registers on session 42, then Op 2 supersedes Op 1.
 	// Calling Op 1's cleanup must NOT remove Op 2 from the cancel map.
-	ctx1, cleanup1 := svc.registerOperation(ctx, 42)
-	ctx2, cleanup2 := svc.registerOperation(ctx, 42)
+	ctx1, cleanup1 := svc.registerNamedOperation(ctx, 42, "test1")
+	ctx2, cleanup2 := svc.registerNamedOperation(ctx, 42, "test2")
 	if ctx1.Err() == nil {
 		t.Fatal("expected op1 context to be cancelled when op2 superseded it")
 	}

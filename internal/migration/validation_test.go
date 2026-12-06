@@ -178,6 +178,7 @@ func createRestoreRun(
 	status string,
 	itemsFailed int,
 	startedAt time.Time,
+	dest ...string,
 ) int64 {
 	t.Helper()
 	completed := startedAt.Add(2 * time.Second)
@@ -204,11 +205,15 @@ func createRestoreRun(
 	if _, err := database.Exec(`UPDATE job_runs SET started_at = ?, completed_at = ?, log = ? WHERE id = ?`, startedAt, completed, string(logBytes), runID); err != nil {
 		t.Fatalf("update restore run timestamps: %v", err)
 	}
+	restoreDest := "/mnt/user/restore-drill/test"
+	if len(dest) > 0 && dest[0] != "" {
+		restoreDest = dest[0]
+	}
 	// Attach run_logs pointing at the latest restore point for jobID (mirrors Runner).
 	if rps, err := database.ListRestorePointsContext(context.Background(), jobID); err == nil && len(rps) > 0 {
 		details, _ := json.Marshal(map[string]any{
 			"restore_point_id":    rps[0].ID,
-			"restore_destination": "/mnt/user/restore-drill/test",
+			"restore_destination": restoreDest,
 			"isolated_drill":      true,
 			"items_list":          []string{"mosquitto", "plex"},
 		})
@@ -367,7 +372,7 @@ func TestValidationAndUnlock_AllEvidenceCombinations(t *testing.T) {
 	}
 
 	// 7. Isolated restore drill with incomplete automated checks -> RestoreDrillChecksFailed.
-	drillRunID := createRestoreRun(t, database, prodJobID, "success", 0, now.Add(5*time.Second))
+	drillRunID := createRestoreRun(t, database, prodJobID, "success", 0, now.Add(5*time.Second), drillDest)
 	valRes, err = svc.ValidateSchedule(ctx, sess.ID, "main", migration.ValidateScheduleRequest{
 		RestoreRunID: ptrInt64(drillRunID),
 		AutomatedChecks: &migration.AutomatedDrillChecks{
@@ -432,6 +437,7 @@ func TestValidationAndUnlock_AllEvidenceCombinations(t *testing.T) {
 	}
 
 	// 10. UnlockSchedule succeeds, clears schedule_locked, enables job, reloads scheduler!
+	reloadedBefore := reloaded
 	unlockRes, err := svc.UnlockSchedule(ctx, sess.ID, "main", migration.UnlockScheduleRequest{
 		EnableSchedule: true,
 	})
@@ -444,8 +450,8 @@ func TestValidationAndUnlock_AllEvidenceCombinations(t *testing.T) {
 	if !unlockRes.ScheduleEnabled {
 		t.Fatal("expected schedule_enabled=true after unlock with enable_schedule=true")
 	}
-	if reloaded != 1 {
-		t.Fatalf("expected schedReload called once, got %d", reloaded)
+	if reloaded != reloadedBefore+1 {
+		t.Fatalf("expected schedReload called once on unlock, before=%d after=%d", reloadedBefore, reloaded)
 	}
 	if unlockRes.Session.Status != migration.SessionStatusReadyForCutover {
 		t.Fatalf("expected session status ready_for_cutover, got %q", unlockRes.Session.Status)
@@ -475,7 +481,7 @@ func TestValidationAndUnlock_UnresolvedReviewsBlockUnlock(t *testing.T) {
 		"mosquitto": 100,
 		"plex":      200,
 	}, true)
-	restoreID := createRestoreRun(t, database, prodJobID, "success", 0, now.Add(5*time.Second))
+	restoreID := createRestoreRun(t, database, prodJobID, "success", 0, now.Add(5*time.Second), filepath.Join(root, "drill"))
 
 	valRes, err := svc.ValidateSchedule(ctx, sess.ID, "main", migration.ValidateScheduleRequest{
 		BackupRunID:  ptrInt64(backupID),
@@ -532,7 +538,7 @@ func TestValidation_RunnerHooksAndErrorGuards(t *testing.T) {
 			triggeredRestoreJob = jobID
 			triggeredRP = rpID
 			triggeredDest = destPath
-			return createRestoreRun(t, database, jobID, "success", 0, time.Now().UTC().Add(10*time.Second)), nil
+			return createRestoreRun(t, database, jobID, "success", 0, time.Now().UTC().Add(10*time.Second), destPath), nil
 		},
 	}
 
@@ -778,7 +784,7 @@ func TestValidation_EdgeCasesAndErrorPaths(t *testing.T) {
 	}
 
 	// Missing all automated checks + ConfirmAppHealth=false + custom checklist item + unchecking clears confirmation.
-	goodDrillID := createRestoreRun(t, database, prodJobID, "success", 0, now.Add(15*time.Second))
+	goodDrillID := createRestoreRun(t, database, prodJobID, "success", 0, now.Add(15*time.Second), filepath.Join(root2, "drill-ok"))
 	resMissingChecks, err := svc.ValidateSchedule(ctx, sess.ID, "main", migration.ValidateScheduleRequest{
 		RestoreRunID:    ptrInt64(goodDrillID),
 		AutomatedChecks: &migration.AutomatedDrillChecks{},

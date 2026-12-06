@@ -289,8 +289,10 @@ function vault_is_long_migration_request($method, $path) {
     }
     $method = strtoupper((string) $method);
     return ($method === 'POST' && $route === '/api/v1/migrations/appdata/sessions/discover')
+        || ($method === 'POST' && $route === '/api/v1/migrations/appdata/repair/scan')
         || ($method === 'POST' && $route === '/api/v1/migrations/appdata/repair/apply')
         || ($method === 'POST' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/(refresh|verify|import)$#', $route) === 1)
+        || ($method === 'POST' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/schedules/[^/]+/validate$#', $route) === 1)
         || ($method === 'GET' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/artifacts/[1-9][0-9]*/contents$#', $route) === 1)
         || ($method === 'POST' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/artifacts/[1-9][0-9]*/(restore|inplace-plan|inplace-restore)$#', $route) === 1);
 }

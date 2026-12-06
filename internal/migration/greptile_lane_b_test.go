@@ -75,8 +75,8 @@ func TestReconstructProductionJobs_RepeatWithSameDestinationNameAndReloadsSchedu
 	if err != nil {
 		t.Fatalf("ReconstructProductionJobs(1): %v", err)
 	}
-	if reloads != 0 {
-		t.Fatalf("expected 0 scheduler reloads on initial creation, got %d", reloads)
+	if reloads != 1 {
+		t.Fatalf("expected 1 scheduler reload on initial creation, got %d", reloads)
 	}
 	destID1 := res1.Schedules[0].ProductionDestID
 	jobID1 := res1.Schedules[0].ProductionJobID
@@ -101,8 +101,8 @@ func TestReconstructProductionJobs_RepeatWithSameDestinationNameAndReloadsSchedu
 	if res2.Schedules[0].ProductionJobID != jobID1 {
 		t.Fatalf("expected updated jobID %d, got %d", jobID1, res2.Schedules[0].ProductionJobID)
 	}
-	if reloads != 1 {
-		t.Fatalf("expected schedReload called once on update/relock, got %d", reloads)
+	if reloads != 2 {
+		t.Fatalf("expected schedReload called again on update/relock (total 2), got %d", reloads)
 	}
 	dest, err := database.GetStorageDestination(destID1)
 	if err != nil {

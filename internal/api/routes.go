@@ -303,11 +303,11 @@ func (s *Server) setupRoutes() *chi.Mux {
 			longMigration.Post("/sessions/{id}/import", migrationH.ImportSets)
 			r.Post("/sessions/{id}/reconstruct", migrationH.Reconstruct)
 			r.Post("/sessions/{id}/reviews/{reviewId}", migrationH.ResolveReview)
-			r.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migrationH.ValidateSchedule)
+			longMigration.Post("/sessions/{id}/schedules/{scheduleKey}/validate", migrationH.ValidateSchedule)
 			r.Post("/sessions/{id}/schedules/{scheduleKey}/unlock", migrationH.UnlockSchedule)
 			r.Get("/sessions/{id}/cutover", migrationH.GetCutover)
 			r.Post("/sessions/{id}/complete", migrationH.CompleteSession)
-			r.Post("/repair/scan", migrationH.ScanPreviousImports)
+			longMigration.Post("/repair/scan", migrationH.ScanPreviousImports)
 			longMigration.Post("/repair/apply", migrationH.ApplyPreviousImportRepair)
 		})
 
