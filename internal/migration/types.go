@@ -85,6 +85,9 @@ var (
 	ErrUnsupportedArtifact  = errors.New("artifact format does not support archive browsing")
 	ErrConflict             = errors.New("migration naming or destination conflict")
 	ErrValidationIncomplete = errors.New("production schedule cannot be unlocked until all review and validation gates pass")
+	ErrSourceUnavailable    = errors.New("legacy artifact source is unavailable")
+	ErrIntegrityFailed      = errors.New("legacy artifact failed integrity verification")
+	ErrDestinationCollision = errors.New("restore destination already contains conflicting files")
 )
 
 // Warning describes a non-fatal issue, unsupported input, or source-loss notice.
