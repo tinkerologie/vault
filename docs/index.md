@@ -25,6 +25,7 @@ See [How Backup Works](how-backup-works.md) for information about these function
 - [Getting Started](getting-started.md) gives installation instructions and steps for your first backup.
 - [Backup Jobs](guides/backup-jobs.md) gives instructions for backup jobs.
 - [Storage Destinations](guides/storage-destinations.md) gives instructions for each type of storage.
+- [Migrating from AppData Backup](guides/appdata-backup-migration.md) walks through read-only legacy import, Production Job validation, and manual cutover.
 - [Anomaly Detection](guides/anomaly-detection.md) explains how Vault identifies possible problems.
 - [Disaster Recovery](guides/disaster-recovery.md) gives instructions to recover your settings and data.
 

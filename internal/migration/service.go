@@ -567,10 +567,17 @@ func (s *Service) syncSessionInventory(
 	needsAttention := !anySourceAccessible || summary.SetsUnavailable > 0 || summary.SetsFailed > 0 || summary.SetsIncomplete > 0 || summary.UnsupportedCount > 0 || summary.ArtifactsFailed > 0 || summary.ArtifactsUnavailable > 0 || hasWarningSeverity(sessionWarnings, WarningSeverityWarning, WarningSeverityError)
 
 	status := SessionStatusDiscovered
-	if !anySourceAccessible && len(schedules) > 0 {
+	if sess.Status == SessionStatusCompleted && sess.CutoverConfirmedAt != nil {
+		status = SessionStatusCompleted
+	} else if !anySourceAccessible && len(schedules) > 0 {
 		status = SessionStatusSourceUnavailable
 	} else if needsAttention {
 		status = SessionStatusNeedsAttention
+	} else if sess.Status == SessionStatusReadyForCutover ||
+		sess.Status == SessionStatusNeedsReview ||
+		sess.Status == SessionStatusReadyForBackup ||
+		sess.Status == SessionStatusValidationRequired {
+		status = sess.Status
 	}
 
 	warnJSON, _ := json.Marshal(nonNilWarnings(sessionWarnings))

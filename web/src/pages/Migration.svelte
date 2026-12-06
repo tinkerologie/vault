@@ -9,6 +9,7 @@
   import ImportStep from '../components/migration/ImportStep.svelte'
   import SettingsReviewStep from '../components/migration/SettingsReviewStep.svelte'
   import ValidationStep from '../components/migration/ValidationStep.svelte'
+  import CutoverStep from '../components/migration/CutoverStep.svelte'
 
   let loading = $state(true)
   let busy = $state(false)
@@ -22,6 +23,9 @@
   let lastImportResult = $state(null)
   let reconstructConflicts = $state([])
   let unlockUnmetGates = $state([])
+  let cutoverSummary = $state(null)
+  let cutoverLoading = $state(false)
+  let cutoverUnmetGates = $state([])
 
   async function loadInitial() {
     loading = true
@@ -268,6 +272,46 @@
     }
   }
 
+  async function loadCutoverSummary(sessionId) {
+    if (!sessionId) return
+    cutoverLoading = true
+    cutoverUnmetGates = []
+    try {
+      cutoverSummary = await api.getMigrationCutover(sessionId)
+    } catch (err) {
+      errorMsg = err?.message || 'Failed to evaluate cutover readiness.'
+    } finally {
+      cutoverLoading = false
+    }
+  }
+
+  async function handleCompleteSession(sessionId, payload) {
+    busy = true
+    errorMsg = ''
+    cutoverUnmetGates = []
+    try {
+      const res = await api.completeMigrationSession(sessionId, payload)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      if (res?.cutover) {
+        cutoverSummary = res.cutover
+      }
+      await reloadSessionList()
+    } catch (err) {
+      if (err?.unmet_gates?.length) {
+        cutoverUnmetGates = err.unmet_gates
+      } else {
+        errorMsg = err?.message || 'Failed to complete migration session.'
+      }
+      if (err?.cutover) {
+        cutoverSummary = err.cutover
+      }
+    } finally {
+      busy = false
+    }
+  }
+
   onMount(() => {
     loadInitial()
     const unsubscribe = onWsMessage((msg) => {
@@ -354,9 +398,29 @@
       >
         4. Validate &amp; Unlock
       </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'cutover'}
+        class="btn {activeTab === 'cutover' ? 'btn-primary' : 'btn-secondary'}"
+        onclick={() => { activeTab = 'cutover'; loadCutoverSummary(activeSession.id) }}
+      >
+        5. Cutover &amp; Complete
+      </button>
     </div>
 
-    {#if activeTab === 'import'}
+    {#if activeTab === 'cutover'}
+      <CutoverStep
+        session={activeSession}
+        cutover={cutoverSummary}
+        loading={cutoverLoading}
+        {busy}
+        unmetGates={cutoverUnmetGates}
+        onRefreshCutover={loadCutoverSummary}
+        onComplete={handleCompleteSession}
+        onBack={() => { activeTab = 'validation' }}
+      />
+    {:else if activeTab === 'import'}
       <ImportStep
         session={activeSession}
         {busy}
@@ -392,7 +456,7 @@
         onRefresh={handleRefresh}
         onCancel={handleCancel}
         onVerify={handleVerify}
-        onBack={() => { activeSession = null; activeTab = 'inventory'; lastImportResult = null; reconstructConflicts = []; verifyProgress = null; verifying = false; errorMsg = '' }}
+        onBack={() => { activeSession = null; activeTab = 'inventory'; lastImportResult = null; reconstructConflicts = []; cutoverSummary = null; cutoverUnmetGates = []; verifyProgress = null; verifying = false; errorMsg = '' }}
       />
     {/if}
   {:else}
