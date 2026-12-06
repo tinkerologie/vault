@@ -113,15 +113,16 @@ type ResolveReviewRequest struct {
 }
 
 type plannedSchedule struct {
-	dbSched   db.MigrationSchedule
-	summary   ScheduleSettingsSummary
-	jobName   string
-	destID    int64
-	destName  string
-	destType  string
-	destCfg   string
-	destPath  string
-	reuseDest bool
+	dbSched    db.MigrationSchedule
+	summary    ScheduleSettingsSummary
+	jobName    string
+	destID     int64
+	destName   string
+	destType   string
+	destCfg    string
+	destPath   string
+	reuseDest  bool
+	updateDest bool
 }
 
 // ReconstructProductionJobs translates each schedule in a Migration Session into a
@@ -274,12 +275,12 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			}
 
 		case sc.ProductionDestID != 0 && strings.TrimSpace(in.DestinationName) == "" && strings.TrimSpace(in.DestinationPath) == "" && strings.TrimSpace(in.DestinationConfig) == "":
-			if dest, ok := destsByID[sc.ProductionDestID]; ok && !dest.ReadOnly && strings.TrimSpace(dest.MigrationSource) == "" {
+			if dest, ok := destsByID[sc.ProductionDestID]; ok && !dest.ReadOnly && strings.TrimSpace(dest.MigrationSource) == "" && (dest.Type != "local" || !localDestOverlapsLegacy(dest.Config, legacyRoots)) {
 				plan.destID = dest.ID
 				plan.destName = dest.Name
 				plan.reuseDest = true
 			} else {
-				// Previously linked destination was deleted or became read-only; fall through to create new.
+				// Previously linked destination was deleted, became read-only, or now overlaps legacy storage; fall through to create new.
 				plan, conflicts = planNewDestination(plan, sc, in, destsByName, claimedDstName, legacyRoots, conflicts)
 			}
 
@@ -318,6 +319,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 	nowRFC3339 := now.Format(time.RFC3339)
 	createdDestByName := make(map[string]int64)
 	results := make([]TranslatedScheduleResult, 0, len(plans))
+	updatedExistingJob := false
 
 	for _, plan := range plans {
 		if err := ctx.Err(); err != nil {
@@ -326,7 +328,19 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 
 		destID := plan.destID
 		destName := plan.destName
-		if !plan.reuseDest {
+		if plan.reuseDest {
+			if plan.updateDest {
+				if existing, ok := destsByID[plan.destID]; ok {
+					existing.Name = plan.destName
+					existing.Type = plan.destType
+					existing.Config = plan.destCfg
+					if updateErr := s.db.UpdateStorageDestination(existing); updateErr != nil {
+						return ReconstructResult{}, fmt.Errorf("update production destination %q: %w", plan.destName, updateErr)
+					}
+					destsByID[plan.destID] = existing
+				}
+			}
+		} else {
 			lowerDest := strings.ToLower(plan.destName)
 			if existingID, ok := createdDestByName[lowerDest]; ok {
 				destID = existingID
@@ -380,6 +394,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					return ReconstructResult{}, fmt.Errorf("update production job %d: %w", existing.ID, err)
 				}
 				prodJobID = existing.ID
+				updatedExistingJob = true
 			}
 		}
 		if prodJobID == 0 {
@@ -460,6 +475,12 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 
 	if err := s.recomputeSessionReviewState(ctx, sess); err != nil {
 		return ReconstructResult{}, err
+	}
+
+	if updatedExistingJob && s.schedReload != nil {
+		if err := s.schedReload(); err != nil {
+			return ReconstructResult{}, fmt.Errorf("reload scheduler after reconstruction: %w", err)
+		}
 	}
 
 	view, err := s.GetSession(ctx, sessionID)
@@ -659,6 +680,10 @@ func planNewDestination(
 				ProposedName: destName,
 				Reason:       fmt.Sprintf("a Storage Destination named %q already exists; choose a different name or select the existing destination", destName),
 			})
+		} else {
+			plan.destID = existing.ID
+			plan.reuseDest = true
+			plan.updateDest = existing.Name != destName || existing.Type != destType || existing.Config != destCfg
 		}
 	}
 	if prevPath, dup := claimedDstName[lowerDest]; dup && prevPath != destPath {
@@ -729,6 +754,13 @@ func localDestOverlapsLegacy(configJSON string, legacyRoots []string) bool {
 }
 
 func pathsOverlapMigration(a, b string) bool {
+	if rawPathsOverlap(a, b) {
+		return true
+	}
+	return rawPathsOverlap(resolveLongestExistingPrefix(a), resolveLongestExistingPrefix(b))
+}
+
+func rawPathsOverlap(a, b string) bool {
 	a, b = filepath.Clean(a), filepath.Clean(b)
 	if a == b {
 		return true

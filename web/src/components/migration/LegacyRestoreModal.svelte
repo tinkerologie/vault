@@ -2,6 +2,7 @@
   import { api } from '../../lib/api.js'
   import { ICONS } from '../../lib/icons.js'
   import InlineSpinner from '../InlineSpinner.svelte'
+  import Modal from '../Modal.svelte'
 
   let {
     sessionId,
@@ -17,7 +18,6 @@
   let validationError = $state('')
   let errorMsg = $state('')
   let result = $state(null)
-  let dialogEl = $state(null)
 
   const ARTIFACT_SCOPE = {
     container_archive: {
@@ -101,19 +101,6 @@
     }
   })
 
-  $effect(() => {
-    if (dialogEl) {
-      dialogEl.focus()
-    }
-  })
-
-  function handleKeydown(e) {
-    if (e.key === 'Escape' && !restoring) {
-      e.preventDefault()
-      onClose?.()
-    }
-  }
-
   function validateDestination(raw) {
     const trimmed = (raw || '').trim()
     if (!trimmed) {
@@ -187,25 +174,13 @@
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-<div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/60 backdrop-blur-xs">
-  <button
-    type="button"
-    class="fixed inset-0 cursor-default"
-    aria-label="Close legacy restore dialog backdrop"
-    tabindex="-1"
-    onclick={() => { if (!restoring) onClose?.() }}
-  ></button>
-
-  <div
-    bind:this={dialogEl}
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="legacy-restore-title"
-    tabindex="-1"
-    class="relative z-10 w-full max-w-2xl max-h-[90vh] flex flex-col rounded-xl bg-surface border border-border shadow-xl overflow-hidden focus:outline-none"
-  >
+<Modal
+  show={true}
+  labelledby="legacy-restore-title"
+  size="lg"
+  onclose={() => { if (!restoring) onClose?.() }}
+>
+  <div class="flex flex-col min-h-0 flex-1 bg-surface">
     <div class="flex items-start justify-between gap-3 px-5 py-4 border-b border-border bg-surface-2">
       <div class="min-w-0">
         <div class="flex items-center gap-2 flex-wrap">
@@ -388,4 +363,4 @@
       {/if}
     </div>
   </div>
-</div>
+</Modal>

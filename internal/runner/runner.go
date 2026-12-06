@@ -826,6 +826,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			log.Printf("runner: refusing to run legacy history job %d (%q)", jobID, j.Name)
 			return
 		}
+		if !opts.manual && j.ScheduleLocked {
+			log.Printf("runner: refusing scheduled run for schedule-locked job %d (%q)", jobID, j.Name)
+			return
+		}
 		jobName = j.Name
 	}
 
@@ -1467,6 +1471,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		if item.ItemType == "container" {
 			backupItem.Settings["container_mode"] = job.ContainerMode
 			if job.ContainerMode == "stop_all" {
+				backupItem.Settings["no_stop"] = true
+			} else if noStop, ok := settings["no_stop"].(bool); ok && noStop {
 				backupItem.Settings["no_stop"] = true
 			}
 			// Merge here rather than in the engine: this is the only layer with

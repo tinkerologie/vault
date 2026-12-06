@@ -350,7 +350,7 @@ func evaluateLegacyRestoreCapabilityGate(
 	supportedBySet := make(map[int64]int)
 	availableRestorableBySet := make(map[int64]int)
 	for _, a := range artifacts {
-		if a.Supported {
+		if a.Supported && isRestorableArtifactType(a.ArtifactType) {
 			supportedBySet[a.SetID]++
 			if a.Available && a.IntegrityStatus != IntegrityStatusFailed {
 				availableRestorableBySet[a.SetID]++
@@ -470,4 +470,13 @@ func (s *Service) CompleteSession(
 		Cutover:            updatedSummary,
 		CutoverConfirmedAt: &now,
 	}, nil
+}
+
+func isRestorableArtifactType(artifactType string) bool {
+	switch artifactType {
+	case ArtifactTypeContainerArchive, ArtifactTypeTemplate, ArtifactTypeExtraFiles, ArtifactTypeVMMetadata, ArtifactTypeFlashBackup:
+		return true
+	default:
+		return false
+	}
 }

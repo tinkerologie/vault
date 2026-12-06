@@ -312,6 +312,75 @@
     }
   }
 
+  $effect(() => {
+    const sessionId = activeSession?.id
+    if (!verifying || !sessionId) return
+
+    let cancelled = false
+    let pollInFlight = false
+    let idlePolls = 0
+
+    const poll = async () => {
+      if (cancelled || pollInFlight) return
+      pollInFlight = true
+      try {
+        const refreshed = await api.getAppdataMigrationSession(sessionId)
+        if (cancelled || !verifying || activeSession?.id !== sessionId) return
+        activeSession = refreshed
+
+        const artifacts = (refreshed?.sets || []).flatMap((st) => st.artifacts || [])
+        const stillChecking = artifacts.some((a) => a.integrity_status === 'checking')
+        const stillUnchecked = artifacts.some(
+          (a) => a.available && a.supported && a.integrity_status === 'unchecked',
+        )
+        const total = artifacts.length
+        const doneCount = artifacts.filter(
+          (a) => a.integrity_status !== 'checking' && a.integrity_status !== 'unchecked',
+        ).length
+
+        if (verifyProgress && total > 0) {
+          verifyProgress = {
+            ...verifyProgress,
+            total,
+            completed: doneCount,
+            verified: artifacts.filter((a) => a.integrity_status === 'verified').length,
+            unverified: artifacts.filter((a) => a.integrity_status === 'unverified').length,
+            failed: artifacts.filter((a) => a.integrity_status === 'failed').length,
+            unavailable: artifacts.filter((a) => a.integrity_status === 'unavailable').length,
+            percent: Math.round((doneCount / total) * 100),
+          }
+        }
+
+        if (!stillChecking) {
+          idlePolls++
+          if (!stillUnchecked || idlePolls >= 2) {
+            verifying = false
+            if (verifyProgress) {
+              verifyProgress = {
+                ...verifyProgress,
+                status: 'completed',
+                percent: 100,
+              }
+            }
+            await reloadSessionList()
+          }
+        } else {
+          idlePolls = 0
+        }
+      } catch {
+        // Keep existing state on transient poll error; next tick will retry.
+      } finally {
+        pollInFlight = false
+      }
+    }
+
+    const timer = setInterval(poll, 3000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  })
+
   onMount(() => {
     loadInitial()
     const unsubscribe = onWsMessage((msg) => {

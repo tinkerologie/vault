@@ -238,8 +238,9 @@ describe('InventoryStep verification & archive browsing', () => {
       expect(screen.getByRole('alert').textContent).toContain('path traversal segment')
     })
 
-    // Pressing Escape closes the modal.
-    await fireEvent.keyDown(window, { key: 'Escape' })
+    // Pressing Escape (native dialog cancel event) closes the modal.
+    const dialog = screen.getByRole('dialog')
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull()
     })

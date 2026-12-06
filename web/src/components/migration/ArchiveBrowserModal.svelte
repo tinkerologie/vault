@@ -1,6 +1,7 @@
 <script>
   import { api } from '../../lib/api.js'
   import { ICONS } from '../../lib/icons.js'
+  import Modal from '../Modal.svelte'
   import Spinner from '../Spinner.svelte'
 
   let {
@@ -16,7 +17,6 @@
   let result = $state(null)
   let searchQuery = $state('')
   let offset = $state(0)
-  let dialogEl = $state(null)
   let requestSeq = 0
 
   async function loadContents(nextOffset = 0, prefix = '') {
@@ -50,19 +50,6 @@
       loadContents(0, '')
     }
   })
-
-  $effect(() => {
-    if (dialogEl) {
-      dialogEl.focus()
-    }
-  })
-
-  function handleKeydown(e) {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      onClose?.()
-    }
-  }
 
   function handleFilterSubmit(e) {
     e.preventDefault()
@@ -103,25 +90,13 @@
   let hasNext = $derived(Boolean(result?.truncated))
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-<div class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/60 backdrop-blur-xs">
-  <button
-    type="button"
-    class="fixed inset-0 cursor-default"
-    aria-label="Close archive browser backdrop"
-    tabindex="-1"
-    onclick={() => onClose?.()}
-  ></button>
-
-  <div
-    bind:this={dialogEl}
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="archive-browser-title"
-    tabindex="-1"
-    class="relative z-10 w-full max-w-4xl max-h-[85vh] flex flex-col bg-surface-2 border border-border rounded-xl shadow-2xl overflow-hidden focus:outline-none"
-  >
+<Modal
+  show={true}
+  labelledby="archive-browser-title"
+  size="lg"
+  onclose={() => onClose?.()}
+>
+  <div class="flex flex-col min-h-0 flex-1 bg-surface-2">
     <!-- Header -->
     <div class="flex items-start justify-between gap-3 px-4 sm:px-5 py-4 border-b border-border bg-surface">
       <div class="min-w-0">
@@ -275,4 +250,4 @@
       </div>
     {/if}
   </div>
-</div>
+</Modal>

@@ -381,7 +381,7 @@ func (s *Service) ImportSets(ctx context.Context, sessionID int64, req ImportReq
 				if ms.OriginalTimestamp != nil && !ms.OriginalTimestamp.IsZero() {
 					ts = ms.OriginalTimestamp.UTC()
 				}
-				_, newRPID, err := s.db.CreateLegacyRestorePoint(ctx, db.JobRun{
+				_, newRPID, atomicReused, err := s.db.ImportLegacySetAtomic(ctx, ms.ID, db.JobRun{
 					JobID:       legacyJobID,
 					Status:      db.JobRunStatusImported,
 					BackupType:  "full",
@@ -404,10 +404,12 @@ func (s *Service) ImportSets(ctx context.Context, sessionID int64, req ImportReq
 					return ImportResult{}, err
 				}
 				rpID = newRPID
-				if err := s.db.UpdateMigrationSetImportedRestorePoint(ctx, ms.ID, rpID); err != nil {
-					return ImportResult{}, err
+				if atomicReused {
+					reused = true
+					result.ReusedSets++
+				} else {
+					result.ImportedSets++
 				}
-				result.ImportedSets++
 			}
 
 			result.Warnings = append(result.Warnings, setWarnings...)
