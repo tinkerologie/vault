@@ -30,12 +30,18 @@
           ]
       ).map((item) => ({ ...item }))
 
+      const serverBackupId = val?.backup_run_id ? String(val.backup_run_id) : ''
+      const serverRestoreId = val?.restore_run_id ? String(val.restore_run_id) : ''
+      const serverDest = val?.automated_checks?.isolated_destination || ''
+
       if (!existing) {
         changed = true
         next[sc.schedule_key] = {
-          backup_run_id: val?.backup_run_id ? String(val.backup_run_id) : '',
-          restore_run_id: val?.restore_run_id ? String(val.restore_run_id) : '',
-          isolated_destination: val?.automated_checks?.isolated_destination || '',
+          backup_run_id: serverBackupId,
+          restore_run_id: serverRestoreId,
+          _synced_backup_run_id: serverBackupId,
+          _synced_restore_run_id: serverRestoreId,
+          isolated_destination: serverDest,
           archive_readable: Boolean(val?.automated_checks?.archive_readable),
           paths_verified: Boolean(val?.automated_checks?.paths_verified),
           files_extracted: Boolean(val?.automated_checks?.files_extracted),
@@ -44,6 +50,19 @@
           container_start_reason: val?.automated_checks?.container_start_reason || '',
           checklist,
           enable_schedule: true,
+        }
+      } else {
+        const backupChanged = serverBackupId !== existing._synced_backup_run_id
+        const restoreChanged = serverRestoreId !== existing._synced_restore_run_id
+        if (backupChanged || restoreChanged) {
+          changed = true
+          next[sc.schedule_key] = {
+            ...existing,
+            backup_run_id: backupChanged ? serverBackupId : existing.backup_run_id,
+            restore_run_id: restoreChanged ? serverRestoreId : existing.restore_run_id,
+            _synced_backup_run_id: serverBackupId,
+            _synced_restore_run_id: serverRestoreId,
+          }
         }
       }
     }

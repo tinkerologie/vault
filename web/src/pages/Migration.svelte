@@ -15,6 +15,7 @@
   let busy = $state(false)
   let verifying = $state(false)
   let verifyCancelRequested = $state(false)
+  let verifyScope = $state(null)
   let verifyProgress = $state(null)
   let errorMsg = $state('')
   let detectResult = $state(null)
@@ -125,6 +126,10 @@
   async function handleVerify(id, opts = {}) {
     verifying = true
     verifyCancelRequested = false
+    verifyScope = {
+      setIds: Array.isArray(opts?.set_ids) && opts.set_ids.length > 0 ? new Set(opts.set_ids) : null,
+      artifactIds: Array.isArray(opts?.artifact_ids) && opts.artifact_ids.length > 0 ? new Set(opts.artifact_ids) : null,
+    }
     errorMsg = ''
     verifyProgress = {
       session_id: id,
@@ -332,7 +337,14 @@
         if (cancelled || !verifying || activeSession?.id !== sessionId) return
         activeSession = refreshed
 
-        const artifacts = (refreshed?.sets || []).flatMap((st) => st.artifacts || [])
+        const allSets = refreshed?.sets || []
+        const scopedSets = verifyScope?.setIds
+          ? allSets.filter((st) => verifyScope.setIds.has(st.id))
+          : allSets
+        const rawArtifacts = scopedSets.flatMap((st) => st.artifacts || [])
+        const artifacts = verifyScope?.artifactIds
+          ? rawArtifacts.filter((a) => verifyScope.artifactIds.has(a.id))
+          : rawArtifacts
         const stillChecking = artifacts.some((a) => a.integrity_status === 'checking')
         const serverVerifying = refreshed?.active_operation === 'verify'
         const total = artifacts.length
@@ -358,6 +370,7 @@
           const uncheckedCount = artifacts.filter((a) => a.integrity_status === 'unchecked').length
           const wasCancelled = verifyCancelRequested || (total > 0 && uncheckedCount > 0)
           verifyCancelRequested = false
+          verifyScope = null
           if (verifyProgress) {
             verifyProgress = {
               ...verifyProgress,
