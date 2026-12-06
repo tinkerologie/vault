@@ -25,6 +25,7 @@
   import Replication from './pages/Replication.svelte'
   import Recovery from './pages/Recovery.svelte'
   import RecoverWizard from './pages/RecoverWizard.svelte'
+  import Migration from './pages/Migration.svelte'
   import Anomalies from './pages/Anomalies.svelte'
   import Spinner from './components/Spinner.svelte'
   import ApiKeyPrompt from './components/ApiKeyPrompt.svelte'
@@ -421,6 +422,8 @@
         <Recovery />
       {:else if getRoute() === '/recover'}
         <RecoverWizard />
+      {:else if getRoute() === '/migration'}
+        <Migration />
       {:else if getRoute() === '/anomalies'}
         <Anomalies />
       {:else if getRoute() === '/settings'}

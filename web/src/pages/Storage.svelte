@@ -537,16 +537,24 @@
 <Toast message={toast.message} type={toast.type} key={toast.key} />
 
 <div>
-  <div class="flex items-center justify-between gap-3 mb-6">
+  <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
     <div>
       <h1 class="text-2xl font-bold text-text">Storage Destinations</h1>
       <p class="text-sm text-text-muted mt-1">Configure where your backups are stored</p>
     </div>
-    {#if destinations.length > 0 && !isReplicaMode()}
-      <button onclick={openCreate} class="btn btn-primary flex items-center gap-2 whitespace-nowrap shrink-0">
-        <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.plus}/></svg>
-        Add Storage
-      </button>
+    {#if !isReplicaMode()}
+      <div class="flex flex-wrap items-center gap-2 shrink-0">
+        <a href="#/migration" class="btn btn-secondary flex items-center gap-2 whitespace-nowrap">
+          <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.refresh}/></svg>
+          Migrate from AppData Backup
+        </a>
+        {#if destinations.length > 0}
+          <button onclick={openCreate} class="btn btn-primary flex items-center gap-2 whitespace-nowrap">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.plus}/></svg>
+            Add Storage
+          </button>
+        {/if}
+      </div>
     {/if}
   </div>
 

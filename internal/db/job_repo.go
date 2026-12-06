@@ -25,6 +25,13 @@ func (d *DB) CreateJob(job Job) (int64, error) {
 	return insertJob(context.Background(), d, job)
 }
 
+func normalizeJobKind(kind string) string {
+	if strings.TrimSpace(kind) == "" {
+		return JobKindStandard
+	}
+	return kind
+}
+
 func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 	res, err := q.ExecContext(ctx,
 		`INSERT INTO jobs (name, description, enabled, schedule, backup_type_chain,
@@ -33,8 +40,9 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		keep_latest, keep_daily, keep_weekly, keep_monthly, keep_yearly,
 		verify_schedule, verify_mode, full_backup_schedule,
 		retry_max_override, retry_delays_override, anomaly_sensitivity,
-		max_parallel_uploads, adaptive_enabled, auto_include_containers)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		max_parallel_uploads, adaptive_enabled, auto_include_containers,
+		job_kind, migration_session_id, schedule_locked)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
 		job.VMMode, job.PreScript, job.PostScript, job.NotifyOn, job.VerifyBackup, nullableID(job.StorageDestID),
@@ -43,6 +51,7 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		job.VerifySchedule, job.VerifyMode, job.FullBackupSchedule,
 		job.RetryMaxOverride, job.RetryDelaysOverride, job.AnomalySensitivity,
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
+		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
 	)
 	if err != nil {
 		return 0, err
@@ -71,6 +80,9 @@ const selectJob = `SELECT id, name, description, enabled, schedule, backup_type_
 		COALESCE(max_parallel_uploads, 1),
 		COALESCE(adaptive_enabled, 0),
 		COALESCE(auto_include_containers, 0),
+		COALESCE(job_kind, 'standard'),
+		COALESCE(migration_session_id, 0),
+		COALESCE(schedule_locked, 0),
 		created_at, updated_at
 		FROM jobs`
 
@@ -85,6 +97,7 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 		&job.RetryMaxOverride, &job.RetryDelaysOverride,
 		&job.AnomalySensitivity,
 		&job.MaxParallelUploads, &job.AdaptiveEnabled, &job.AutoIncludeContainers,
+		&job.JobKind, &job.MigrationSessionID, &job.ScheduleLocked,
 		&job.CreatedAt, &job.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return job, ErrNotFound
@@ -132,6 +145,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		retry_max_override=?, retry_delays_override=?,
 		anomaly_sensitivity=?,
 		max_parallel_uploads=?, adaptive_enabled=?, auto_include_containers=?,
+		job_kind=?, migration_session_id=?, schedule_locked=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
@@ -142,6 +156,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		job.RetryMaxOverride, job.RetryDelaysOverride,
 		job.AnomalySensitivity,
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
+		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
 		job.ID,
 	)
 }
@@ -787,11 +802,31 @@ func (d *DB) GetLastSuccessfulBackupAt(jobID int64) (*time.Time, error) {
 
 // Restore Points
 
+const selectRestorePoint = `SELECT id, job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
+			COALESCE(parent_restore_point_id, 0), COALESCE(source_id, 0), manifest_id,
+			COALESCE(legacy_source, ''), COALESCE(legacy_set_id, 0), COALESCE(legacy_available, 1),
+			created_at
+		FROM restore_points`
+
+func scanRestorePoint(row interface{ Scan(...any) error }) (RestorePoint, error) {
+	var rp RestorePoint
+	err := row.Scan(&rp.ID, &rp.JobRunID, &rp.JobID, &rp.BackupType,
+		&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
+		&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID,
+		&rp.LegacySource, &rp.LegacySetID, &rp.LegacyAvailable,
+		&rp.CreatedAt)
+	return rp, err
+}
+
 func (d *DB) CreateRestorePoint(rp RestorePoint) (int64, error) {
+	legacyAvailable := true
+	if rp.LegacySource != "" || rp.LegacySetID != 0 {
+		legacyAvailable = rp.LegacyAvailable
+	}
 	res, err := d.Exec(
-		`INSERT INTO restore_points (job_run_id, job_id, backup_type, storage_path, metadata, size_bytes, parent_restore_point_id, source_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		rp.JobRunID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes, rp.ParentRestorePointID, rp.SourceID,
+		`INSERT INTO restore_points (job_run_id, job_id, backup_type, storage_path, metadata, size_bytes, parent_restore_point_id, source_id, legacy_source, legacy_set_id, legacy_available)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rp.JobRunID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes, rp.ParentRestorePointID, rp.SourceID, rp.LegacySource, rp.LegacySetID, legacyAvailable,
 	)
 	if err != nil {
 		return 0, err
@@ -809,9 +844,7 @@ func (d *DB) ListRestorePointsContext(ctx context.Context, jobID int64) ([]Resto
 
 // ListRestorePointsPage returns the newest Restore Points for a Job.
 func (d *DB) ListRestorePointsPage(ctx context.Context, jobID int64, limit int) ([]RestorePoint, error) {
-	query := `SELECT id, job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
-			COALESCE(parent_restore_point_id, 0), COALESCE(source_id, 0), manifest_id, created_at
-		FROM restore_points WHERE job_id = ? ORDER BY created_at DESC, id DESC`
+	query := selectRestorePoint + ` WHERE job_id = ? ORDER BY created_at DESC, id DESC`
 	args := []any{jobID}
 	if limit > 0 {
 		query += " LIMIT ?"
@@ -824,10 +857,8 @@ func (d *DB) ListRestorePointsPage(ctx context.Context, jobID int64, limit int) 
 	defer rows.Close()
 	var rps []RestorePoint
 	for rows.Next() {
-		var rp RestorePoint
-		if err := rows.Scan(&rp.ID, &rp.JobRunID, &rp.JobID, &rp.BackupType,
-			&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
-			&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID, &rp.CreatedAt); err != nil {
+		rp, err := scanRestorePoint(rows)
+		if err != nil {
 			return nil, err
 		}
 		rps = append(rps, rp)
@@ -854,9 +885,7 @@ func (d *DB) DeleteOldRestorePoints(jobID int64, keepCount int) error {
 // sorted oldest first.
 func (d *DB) GetOldRestorePoints(jobID int64, keepCount int) ([]RestorePoint, error) {
 	rows, err := d.Query(
-		`SELECT id, job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
-			COALESCE(parent_restore_point_id, 0), COALESCE(source_id, 0), manifest_id, created_at
-		FROM restore_points WHERE job_id = ? AND id NOT IN
+		selectRestorePoint+` WHERE job_id = ? AND id NOT IN
 		(SELECT id FROM restore_points WHERE job_id = ? ORDER BY created_at DESC LIMIT ?)
 		ORDER BY created_at ASC`,
 		jobID, jobID, keepCount,
@@ -867,10 +896,8 @@ func (d *DB) GetOldRestorePoints(jobID int64, keepCount int) ([]RestorePoint, er
 	defer rows.Close()
 	var rps []RestorePoint
 	for rows.Next() {
-		var rp RestorePoint
-		if err := rows.Scan(&rp.ID, &rp.JobRunID, &rp.JobID, &rp.BackupType,
-			&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
-			&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID, &rp.CreatedAt); err != nil {
+		rp, err := scanRestorePoint(rows)
+		if err != nil {
 			return nil, err
 		}
 		rps = append(rps, rp)
@@ -882,9 +909,7 @@ func (d *DB) GetOldRestorePoints(jobID int64, keepCount int) ([]RestorePoint, er
 // number of days, sorted oldest first.
 func (d *DB) GetExpiredRestorePoints(jobID int64, olderThanDays int) ([]RestorePoint, error) {
 	rows, err := d.Query(
-		`SELECT id, job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
-			COALESCE(parent_restore_point_id, 0), COALESCE(source_id, 0), manifest_id, created_at
-		FROM restore_points WHERE job_id = ? AND created_at < datetime('now', '-' || ? || ' days')
+		selectRestorePoint+` WHERE job_id = ? AND created_at < datetime('now', '-' || ? || ' days')
 		ORDER BY created_at ASC`,
 		jobID, olderThanDays,
 	)
@@ -894,10 +919,8 @@ func (d *DB) GetExpiredRestorePoints(jobID int64, olderThanDays int) ([]RestoreP
 	defer rows.Close()
 	var rps []RestorePoint
 	for rows.Next() {
-		var rp RestorePoint
-		if err := rows.Scan(&rp.ID, &rp.JobRunID, &rp.JobID, &rp.BackupType,
-			&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
-			&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID, &rp.CreatedAt); err != nil {
+		rp, err := scanRestorePoint(rows)
+		if err != nil {
 			return nil, err
 		}
 		rps = append(rps, rp)
@@ -921,14 +944,7 @@ func (d *DB) GetRestorePoint(id int64) (RestorePoint, error) {
 }
 
 func (d *DB) GetRestorePointContext(ctx context.Context, id int64) (RestorePoint, error) {
-	var rp RestorePoint
-	err := d.QueryRowContext(ctx,
-		`SELECT id, job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
-			COALESCE(parent_restore_point_id, 0), COALESCE(source_id, 0), manifest_id, created_at
-		FROM restore_points WHERE id = ?`, id,
-	).Scan(&rp.ID, &rp.JobRunID, &rp.JobID, &rp.BackupType,
-		&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
-		&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID, &rp.CreatedAt)
+	rp, err := scanRestorePoint(d.QueryRowContext(ctx, selectRestorePoint+` WHERE id = ?`, id))
 	if err == sql.ErrNoRows {
 		return rp, ErrNotFound
 	}
@@ -938,31 +954,19 @@ func (d *DB) GetRestorePointContext(ctx context.Context, id int64) (RestorePoint
 // GetLastRestorePointByType returns the most recent restore point of the given
 // backup type for a job. Returns sql.ErrNoRows if none exist.
 func (d *DB) GetLastRestorePointByType(jobID int64, backupType string) (RestorePoint, error) {
-	var rp RestorePoint
-	err := d.QueryRow(
-		`SELECT id, job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
-			COALESCE(parent_restore_point_id, 0), COALESCE(source_id, 0), manifest_id, created_at
-		FROM restore_points WHERE job_id = ? AND backup_type = ?
+	return scanRestorePoint(d.QueryRow(
+		selectRestorePoint+` WHERE job_id = ? AND backup_type = ?
 		ORDER BY created_at DESC, id DESC LIMIT 1`, jobID, backupType,
-	).Scan(&rp.ID, &rp.JobRunID, &rp.JobID, &rp.BackupType,
-		&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
-		&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID, &rp.CreatedAt)
-	return rp, err
+	))
 }
 
 // GetLastRestorePoint returns the most recent restore point for a job,
 // regardless of type. Returns sql.ErrNoRows if none exist.
 func (d *DB) GetLastRestorePoint(jobID int64) (RestorePoint, error) {
-	var rp RestorePoint
-	err := d.QueryRow(
-		`SELECT id, job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
-			COALESCE(parent_restore_point_id, 0), COALESCE(source_id, 0), manifest_id, created_at
-		FROM restore_points WHERE job_id = ?
+	return scanRestorePoint(d.QueryRow(
+		selectRestorePoint+` WHERE job_id = ?
 		ORDER BY created_at DESC, id DESC LIMIT 1`, jobID,
-	).Scan(&rp.ID, &rp.JobRunID, &rp.JobID, &rp.BackupType,
-		&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
-		&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID, &rp.CreatedAt)
-	return rp, err
+	))
 }
 
 // SetRestorePointManifestID stores the manifest blob ID for a restore

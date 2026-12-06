@@ -18,6 +18,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	mcpserver "github.com/tinkerologie/vault/internal/mcp"
+	"github.com/tinkerologie/vault/internal/migration"
 	"github.com/tinkerologie/vault/internal/mount"
 	"github.com/tinkerologie/vault/internal/operatorproof"
 	"github.com/tinkerologie/vault/internal/replication"
@@ -42,6 +43,7 @@ type ServerConfig struct {
 	RestoreRequestClock func() time.Time
 	OperatorProof       *operatorproof.Verifier
 	vmRestoreHost       func() (runner.VMRestoreHost, error)
+	MigrationOptions    []migration.Option
 }
 
 type Server struct {
@@ -73,6 +75,8 @@ type Server struct {
 	recoveryHandler    *handlers.RecoveryHandler
 	mountHandler       *handlers.MountHandler
 	mountMgr           *mount.Manager
+	migrationService   *migration.Service
+	migrationHandler   *handlers.MigrationHandler
 
 	// configChangeHook is called after any handler mutates persistent
 	// configuration. It flushes the DB to USB flash.
@@ -114,6 +118,7 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
+	s.migrationService = migration.NewService(database, cfg.MigrationOptions...)
 	if !cfg.ReadOnly {
 		dir := cfg.CredentialDir
 		if dir == "" && database.Path() != ":memory:" {
@@ -179,6 +184,9 @@ func (s *Server) SetConfigChangeHook(fn handlers.ConfigChangeHook) {
 	}
 	if s.recoveryHandler != nil {
 		s.recoveryHandler.SetConfigChangeHook(fn)
+	}
+	if s.migrationHandler != nil {
+		s.migrationHandler.SetConfigChangeHook(fn)
 	}
 	if s.syncer != nil {
 		s.syncer.SetConfigChangeHook(fn)

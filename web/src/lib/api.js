@@ -394,4 +394,15 @@ export const api = {
   testReplicationURL: (url, apiKey = '') => request('POST', '/replication/test-url', { url, api_key: apiKey }, { timeoutMs: TEST_TIMEOUT_MS }),
   syncReplicationSource: (id) => request('POST', `/replication/${id}/sync`),
   listReplicatedJobs: (id) => request('GET', `/replication/${id}/jobs`),
+
+  // AppData Backup Guided Migration (#755 / #758)
+  detectAppdataMigration: () => request('GET', '/migrations/appdata/detect'),
+  listAppdataMigrationSessions: () => request('GET', '/migrations/appdata/sessions'),
+  discoverAppdataMigration: (data) =>
+    request('POST', '/migrations/appdata/sessions/discover', data, { timeoutMs: TEST_TIMEOUT_MS }),
+  getAppdataMigrationSession: (id) => request('GET', `/migrations/appdata/sessions/${id}`),
+  refreshAppdataMigrationSession: (id) =>
+    request('POST', `/migrations/appdata/sessions/${id}/refresh`, null, { timeoutMs: TEST_TIMEOUT_MS }),
+  cancelAppdataMigrationOperation: (id) =>
+    request('POST', `/migrations/appdata/sessions/${id}/cancel`),
 }
