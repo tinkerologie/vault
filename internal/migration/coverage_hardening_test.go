@@ -891,7 +891,7 @@ func TestMigrationCoverageTopUp(t *testing.T) {
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "main", SourceRoot: multiRoot},
 		ReconstructScheduleInput{DestinationName: "S3 Dest", DestinationType: "s3", DestinationConfig: ""},
-		existingDests, claimed, []string{multiRoot}, nil,
+		existingDests, nil, claimed, []string{multiRoot}, nil,
 	)
 	if len(pConflicts) == 0 {
 		t.Error("expected conflict for s3 destination with empty config")
@@ -900,7 +900,7 @@ func TestMigrationCoverageTopUp(t *testing.T) {
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "extra", SourceRoot: extraRoot},
 		ReconstructScheduleInput{DestinationName: "Taken Dest", DestinationType: "local", DestinationConfig: fmt.Sprintf(`{"path":%q}`, filepath.Join(tmp, "json-dest"))},
-		existingDests, claimed, []string{multiRoot}, nil,
+		existingDests, nil, claimed, []string{multiRoot}, nil,
 	)
 	if len(pConflicts2) == 0 {
 		t.Error("expected conflict for existing destination name")
@@ -910,7 +910,7 @@ func TestMigrationCoverageTopUp(t *testing.T) {
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "extra", SourceRoot: extraRoot},
 		ReconstructScheduleInput{DestinationName: "Dup Name", DestinationPath: filepath.Join(tmp, "path-b")},
-		existingDests, claimed, []string{multiRoot}, nil,
+		existingDests, nil, claimed, []string{multiRoot}, nil,
 	)
 	if len(pConflicts3) == 0 {
 		t.Error("expected conflict for duplicate destination name pointing to different paths")
@@ -919,7 +919,7 @@ func TestMigrationCoverageTopUp(t *testing.T) {
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "extra", SourceRoot: extraRoot},
 		ReconstructScheduleInput{},
-		existingDests, map[string]string{}, []string{multiRoot}, nil,
+		existingDests, nil, map[string]string{}, []string{multiRoot}, nil,
 	)
 	if len(pConflicts4) != 0 {
 		t.Errorf("expected default extra destination to plan cleanly, got %+v", pConflicts4)
@@ -928,7 +928,7 @@ func TestMigrationCoverageTopUp(t *testing.T) {
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "main", SourceRoot: multiRoot},
 		ReconstructScheduleInput{DestinationName: "Overlap", DestinationPath: multiRoot},
-		existingDests, map[string]string{}, []string{multiRoot}, nil,
+		existingDests, nil, map[string]string{}, []string{multiRoot}, nil,
 	)
 	if len(pConflicts5) == 0 {
 		t.Error("expected conflict for destination overlapping legacy root")

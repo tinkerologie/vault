@@ -318,7 +318,6 @@
 
     let cancelled = false
     let pollInFlight = false
-    let idlePolls = 0
 
     const poll = async () => {
       if (cancelled || pollInFlight) return
@@ -330,9 +329,7 @@
 
         const artifacts = (refreshed?.sets || []).flatMap((st) => st.artifacts || [])
         const stillChecking = artifacts.some((a) => a.integrity_status === 'checking')
-        const stillUnchecked = artifacts.some(
-          (a) => a.available && a.supported && a.integrity_status === 'unchecked',
-        )
+        const serverVerifying = refreshed?.active_operation === 'verify'
         const total = artifacts.length
         const doneCount = artifacts.filter(
           (a) => a.integrity_status !== 'checking' && a.integrity_status !== 'unchecked',
@@ -351,21 +348,16 @@
           }
         }
 
-        if (!stillChecking) {
-          idlePolls++
-          if (!stillUnchecked || idlePolls >= 2) {
-            verifying = false
-            if (verifyProgress) {
-              verifyProgress = {
-                ...verifyProgress,
-                status: 'completed',
-                percent: 100,
-              }
+        if (!serverVerifying && !stillChecking) {
+          verifying = false
+          if (verifyProgress) {
+            verifyProgress = {
+              ...verifyProgress,
+              status: 'completed',
+              percent: 100,
             }
-            await reloadSessionList()
           }
-        } else {
-          idlePolls = 0
+          await reloadSessionList()
         }
       } catch {
         // Keep existing state on transient poll error; next tick will retry.
@@ -374,7 +366,7 @@
       }
     }
 
-    const timer = setInterval(poll, 3000)
+    const timer = setInterval(poll, 2500)
     return () => {
       cancelled = true
       clearInterval(timer)

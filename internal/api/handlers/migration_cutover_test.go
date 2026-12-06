@@ -217,7 +217,7 @@ func TestMigrationCutoverHandler_GetAndCompleteFlow(t *testing.T) {
 	_, _ = database.Exec(`UPDATE job_runs SET log = ? WHERE id = ?`, string(restoreLog), restoreRunID)
 	drillDetails, _ := json.Marshal(map[string]any{
 		"restore_point_id":    rpID,
-		"restore_destination": filepath.Join(root, "restore-drill"),
+		"restore_destination": filepath.Join(root, "isolated-drill"),
 		"isolated_drill":      true,
 		"items_list":          []string{"mosquitto"},
 	})

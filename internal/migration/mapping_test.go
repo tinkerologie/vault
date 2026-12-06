@@ -664,3 +664,146 @@ func TestReconstructProductionJobs_EdgeCasesAndValidation(t *testing.T) {
 		t.Fatalf("expected clamped daily cron '0 23 * * *', got %q", res.Schedules[1].ScheduleCron)
 	}
 }
+
+func TestReconstructProductionJobs_PreservesCustomDestinationWhenPathOmittedAndProtectsSharedDest(t *testing.T) {
+	root := t.TempDir()
+	database, err := db.Open(filepath.Join(root, "vault.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	legacyDst := filepath.Join(root, "legacy-backups")
+	customProdDst := filepath.Join(root, "custom-vault-prod")
+	newProdDst := filepath.Join(root, "other-vault-prod")
+	if err := os.MkdirAll(legacyDst, 0o755); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"settingsVersion": 3,
+		"destination":     legacyDst,
+		"backupMethod":    "oneAfterTheOther",
+		"backupFrequency": "daily",
+		"containerOrder":  []string{"plex"},
+	})
+	cfgPath := filepath.Join(root, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	reloads := 0
+	svc := migration.NewService(database,
+		migration.WithPluginCandidates([]migration.PluginCandidate{
+			{SourceKind: migration.SourceKindAppdataBackup, ConfigPath: cfgPath},
+		}),
+		migration.WithContainerLister(fakeContainerLister{containers: []migration.ContainerInfo{{ID: "c1", Name: "plex", State: "running"}}}),
+		migration.WithScheduleReloader(func() error {
+			reloads++
+			return nil
+		}),
+	)
+
+	ctx := context.Background()
+	sess, err := svc.Discover(ctx, migration.DiscoverRequest{Mode: "auto"})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+
+	// 1. Initial reconstruction with a custom destination path.
+	res1, err := svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "AppData Prod",
+			DestinationName:   "Custom Vault Dest",
+			DestinationPath:   customProdDst,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs(1): %v", err)
+	}
+	destID := res1.Schedules[0].ProductionDestID
+	jobID := res1.Schedules[0].ProductionJobID
+
+	// 2. Reopen settings and click "Update Production Jobs": sends existing destination_name
+	// with blank destination_path. Must preserve customProdDst verbatim!
+	res2, err := svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "AppData Prod",
+			DestinationName:   "Custom Vault Dest",
+			DestinationPath:   "",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs(2): %v", err)
+	}
+	if res2.Schedules[0].ProductionDestID != destID {
+		t.Fatalf("expected reused destID %d, got %d", destID, res2.Schedules[0].ProductionDestID)
+	}
+	dest, err := database.GetStorageDestination(destID)
+	if err != nil {
+		t.Fatalf("GetStorageDestination: %v", err)
+	}
+	var cfg map[string]string
+	if err := json.Unmarshal([]byte(dest.Config), &cfg); err != nil {
+		t.Fatalf("unmarshal dest config: %v", err)
+	}
+	if cfg["path"] != customProdDst {
+		t.Fatalf("expected custom destination path %q to be preserved, got %q", customProdDst, cfg["path"])
+	}
+
+	// 3. Another Vault Job shares the same destination -> attempting to mutate its path must conflict.
+	if _, err := database.CreateJob(db.Job{
+		Name:          "Unrelated Shared Dest Job",
+		Enabled:       true,
+		Schedule:      "0 2 * * *",
+		StorageDestID: destID,
+	}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	_, err = svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "AppData Prod",
+			DestinationName:   "Custom Vault Dest",
+			DestinationPath:   newProdDst,
+		}},
+	})
+	if !errors.Is(err, migration.ErrConflict) {
+		t.Fatalf("expected ErrConflict when mutating shared destination, got %v", err)
+	}
+	destAfter, err := database.GetStorageDestination(destID)
+	if err != nil {
+		t.Fatalf("GetStorageDestination after conflict: %v", err)
+	}
+	if destAfter.Config != dest.Config {
+		t.Fatalf("shared destination config was mutated despite conflict: got %q, want %q", destAfter.Config, dest.Config)
+	}
+
+	// 4. Issue 8: Unlock and enable the production job, then call ReconstructProductionJobs with empty {}.
+	// Must relock, disable, and reload scheduler.
+	job, err := database.GetJob(jobID)
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	job.Enabled = true
+	job.ScheduleLocked = false
+	if err := database.UpdateJob(job); err != nil {
+		t.Fatalf("UpdateJob unlock: %v", err)
+	}
+
+	reloadsBefore := reloads
+	if _, err := svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{}); err != nil {
+		t.Fatalf("ReconstructProductionJobs({}): %v", err)
+	}
+	if reloads != reloadsBefore+1 {
+		t.Fatalf("expected schedReload called on empty ReconstructRequest relock, before=%d after=%d", reloadsBefore, reloads)
+	}
+	relocked, err := database.GetJob(jobID)
+	if err != nil {
+		t.Fatalf("GetJob after relock: %v", err)
+	}
+	if !relocked.ScheduleLocked || relocked.Enabled {
+		t.Fatalf("expected job relocked and disabled, got ScheduleLocked=%v Enabled=%v", relocked.ScheduleLocked, relocked.Enabled)
+	}
+}

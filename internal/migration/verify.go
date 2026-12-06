@@ -181,7 +181,7 @@ func (s *Service) VerifySession(ctx context.Context, sessionID int64, req Verify
 	}
 
 	if req.Background {
-		opCtx, cleanup := s.registerOperation(s.baseContext(), sessionID)
+		opCtx, cleanup := s.registerNamedOperation(s.baseContext(), sessionID, "verify")
 		view, err := s.hydrateSession(ctx, sess)
 		if err != nil {
 			cleanup()
@@ -203,7 +203,7 @@ func (s *Service) VerifySession(ctx context.Context, sessionID int64, req Verify
 		}, nil
 	}
 
-	opCtx, cleanup := s.registerOperation(ctx, sessionID)
+	opCtx, cleanup := s.registerNamedOperation(ctx, sessionID, "verify")
 	defer cleanup()
 
 	res, err := s.runVerification(opCtx, sessionID, targets, skipped)

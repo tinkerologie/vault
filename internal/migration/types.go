@@ -257,6 +257,7 @@ type SessionView struct {
 	SourceKind         string         `json:"source_kind"`
 	ConfigPath         string         `json:"config_path"`
 	Status             string         `json:"status"`
+	ActiveOperation    string         `json:"active_operation,omitempty"`
 	NeedsAttention     bool           `json:"needs_attention"`
 	Warnings           []Warning      `json:"warnings"`
 	Summary            SessionSummary `json:"summary"`

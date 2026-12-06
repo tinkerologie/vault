@@ -190,7 +190,7 @@ func (s *Service) ValidateSchedule(
 		return ValidateScheduleResult{}, fmt.Errorf("%w: schedule %q has no reconstructed Production Job yet", ErrInvalidInput, scheduleKey)
 	}
 
-	opCtx, cleanup := s.registerOperation(ctx, sessionID)
+	opCtx, cleanup := s.registerNamedOperation(ctx, sessionID, "validate")
 	defer cleanup()
 
 	existing, err := s.findLatestValidation(opCtx, sessionID, scheduleKey)
@@ -805,11 +805,13 @@ func (s *Service) checkRestorePointVerification(ctx context.Context, rp db.Resto
 }
 
 type restoreRunEvidence struct {
-	restorePointID  int64
-	hasDest         bool
-	destination     string
-	coveredItems    map[string]bool
-	hasItemEvidence bool
+	restorePointID   int64
+	hasDest          bool
+	destination      string
+	hasIsolatedDrill bool
+	isolatedDrill    bool
+	coveredItems     map[string]bool
+	hasItemEvidence  bool
 }
 
 func (s *Service) extractRestoreRunEvidence(ctx context.Context, run db.JobRun) restoreRunEvidence {
@@ -834,6 +836,12 @@ func (s *Service) extractRestoreRunEvidence(ctx context.Context, run db.JobRun) 
 				if d, ok := rawDest.(string); ok {
 					ev.hasDest = true
 					ev.destination = strings.TrimSpace(d)
+				}
+			}
+			if rawIso, ok := details["isolated_drill"]; ok {
+				if b, ok := rawIso.(bool); ok {
+					ev.hasIsolatedDrill = true
+					ev.isolatedDrill = b
 				}
 			}
 			if rawItems, ok := details["items_list"]; ok {
@@ -922,8 +930,15 @@ func (s *Service) evaluateRestoreDrillEvidence(
 		return drillGate, healthGate
 	}
 
-	// Verify actual drill source Restore Point, item coverage, and isolated destination.
+	// Verify actual drill source Restore Point, isolated_drill flag, item coverage, and isolated destination.
 	runEv := s.extractRestoreRunEvidence(ctx, run)
+
+	if runEv.hasIsolatedDrill && !runEv.isolatedDrill {
+		view.RestoreDrillStatus = RestoreDrillChecksFailed
+		drillGate.Reason = fmt.Sprintf("restore run #%d was not executed as an isolated drill", run.ID)
+		healthGate.Reason = "run a non-destructive isolated restore drill to an alternate destination"
+		return drillGate, healthGate
+	}
 
 	actualRPID := runEv.restorePointID
 	if actualRPID <= 0 {
@@ -966,9 +981,20 @@ func (s *Service) evaluateRestoreDrillEvidence(
 		}
 	}
 
-	actualDest := view.AutomatedChecks.IsolatedDestination
+	claimedDest := strings.TrimSpace(view.AutomatedChecks.IsolatedDestination)
+	actualDest := claimedDest
 	if runEv.hasDest {
 		actualDest = runEv.destination
+		if claimedDest != "" {
+			normActual := resolveLongestExistingPrefix(filepath.Clean(actualDest))
+			normClaimed := resolveLongestExistingPrefix(filepath.Clean(claimedDest))
+			if normActual != normClaimed && filepath.Clean(actualDest) != filepath.Clean(claimedDest) {
+				view.RestoreDrillStatus = RestoreDrillChecksFailed
+				drillGate.Reason = fmt.Sprintf("isolated restore drill run #%d restored to %q, which does not match claimed isolated_destination %q", run.ID, actualDest, claimedDest)
+				healthGate.Reason = "run the restore drill to the specified isolated alternate destination"
+				return drillGate, healthGate
+			}
+		}
 	}
 	if strings.TrimSpace(actualDest) == "" {
 		view.RestoreDrillStatus = RestoreDrillChecksFailed
@@ -1073,14 +1099,36 @@ func (s *Service) syncSessionReadinessStatus(ctx context.Context, sess db.Migrat
 }
 
 func (s *Service) collectLiveDrillDeniedRoots(ctx context.Context, jobID int64) []string {
-	roots := s.configuredAppdataPaths()
+	seen := make(map[string]struct{})
+	var roots []string
+	addRoot := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		if _, ok := seen[cleaned]; !ok {
+			seen[cleaned] = struct{}{}
+			roots = append(roots, cleaned)
+		}
+		if resolved := resolveLongestExistingPrefix(cleaned); resolved != "" && resolved != cleaned {
+			if _, ok := seen[resolved]; !ok {
+				seen[resolved] = struct{}{}
+				roots = append(roots, resolved)
+			}
+		}
+	}
+
+	addRoot("/mnt/user/appdata")
+	addRoot("/mnt/cache/appdata")
+	for _, p := range s.configuredAppdataPaths() {
+		addRoot(p)
+	}
 	if s.containers != nil {
 		if containers, err := s.containers.ListContainers(ctx); err == nil {
 			for _, c := range containers {
 				for _, m := range c.MountSources {
-					if trimmed := strings.TrimSpace(m); trimmed != "" {
-						roots = append(roots, filepath.Clean(trimmed))
-					}
+					addRoot(m)
 				}
 			}
 		}
@@ -1095,8 +1143,8 @@ func (s *Service) collectLiveDrillDeniedRoots(ctx context.Context, jobID int64) 
 				if err := json.Unmarshal([]byte(it.Settings), &cfg); err != nil {
 					continue
 				}
-				if p, ok := cfg["path"].(string); ok && strings.TrimSpace(p) != "" {
-					roots = append(roots, filepath.Clean(strings.TrimSpace(p)))
+				if p, ok := cfg["path"].(string); ok {
+					addRoot(p)
 				}
 			}
 		}

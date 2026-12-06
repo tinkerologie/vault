@@ -164,15 +164,16 @@ func (s *Service) RestoreArtifact(ctx context.Context, sessionID, artifactID int
 	}
 
 	// Register operation for cancellation via CancelOperation.
-	opCtx, cleanup := s.registerOperation(ctx, sessionID)
+	opCtx, cleanup := s.registerNamedOperation(ctx, sessionID, "restore")
 	defer cleanup()
 
-	// Check integrity on the fly if expected SHA-256 is present and not yet verified.
+	// Always verify the on-disk source file's SHA-256 against SHA256Expected when
+	// present — even if the DB row was previously marked verified — so tampered or
+	// replaced archive bytes (including same-size modifications) are caught before
+	// extraction.
 	var warnings []Warning
 	unverifiedWarning := ""
 	switch {
-	case art.IntegrityStatus == IntegrityStatusVerified:
-		// Already verified.
 	case art.SHA256Expected != "":
 		if hashErr := verifyFileSHA256(opCtx, fullPath, art.SHA256Expected); hashErr != nil {
 			if errors.Is(hashErr, ErrOperationCancelled) {
@@ -182,6 +183,8 @@ func (s *Service) RestoreArtifact(ctx context.Context, sessionID, artifactID int
 			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusFailed, hashErr.Error(), true, &now, "")
 			return RestoreArtifactResult{}, fmt.Errorf("%w: artifact %q: %w", ErrIntegrityFailed, art.ArtifactName, hashErr)
 		}
+	case art.IntegrityStatus == IntegrityStatusVerified:
+		// Previously verified without an expected SHA-256 sidecar.
 	default:
 		unverifiedWarning = fmt.Sprintf("Artifact %q has no SHA-256 checksum in checksums.sha256; restored without cryptographic checksum verification.", art.ArtifactName)
 		warnings = append(warnings, Warning{

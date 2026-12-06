@@ -285,7 +285,7 @@ func TestInPlaceRestore_AcquiresExecutionGateAndSerializesOverlap(t *testing.T) 
 	}
 
 	// Verify registerExclusiveOperation cancels and waits for a prior op to finish.
-	op1Ctx, cleanup1 := svc.registerOperation(ctx, 99)
+	op1Ctx, cleanup1 := svc.registerNamedOperation(ctx, 99, "test1")
 	var op1Done atomic.Bool
 	go func() {
 		<-op1Ctx.Done()
@@ -293,7 +293,7 @@ func TestInPlaceRestore_AcquiresExecutionGateAndSerializesOverlap(t *testing.T) 
 		op1Done.Store(true)
 		cleanup1()
 	}()
-	op2Ctx, cleanup2, err := svc.registerExclusiveOperation(ctx, 99)
+	op2Ctx, cleanup2, err := svc.registerExclusiveNamedOperation(ctx, 99, "test2")
 	if err != nil {
 		t.Fatalf("registerExclusiveOperation: %v", err)
 	}

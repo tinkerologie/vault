@@ -138,6 +138,7 @@ func WithBaseContext(ctx context.Context) Option {
 
 type activeOp struct {
 	id     uint64
+	name   string
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -381,7 +382,7 @@ func (s *Service) Discover(ctx context.Context, req DiscoverRequest) (SessionVie
 		return SessionView{}, fmt.Errorf("persist migration session: %w", err)
 	}
 
-	opCtx, cleanup := s.registerOperation(ctx, sess.ID)
+	opCtx, cleanup := s.registerNamedOperation(ctx, sess.ID, "discover")
 	defer cleanup()
 
 	return s.syncSessionInventory(opCtx, sess, schedules, warnings)
@@ -398,7 +399,7 @@ func (s *Service) RefreshSession(ctx context.Context, id int64) (SessionView, er
 		return SessionView{}, err
 	}
 
-	opCtx, cleanup := s.registerOperation(ctx, sess.ID)
+	opCtx, cleanup := s.registerNamedOperation(ctx, sess.ID, "refresh")
 	defer cleanup()
 
 	existingSchedules, err := s.db.ListMigrationSchedules(opCtx, sess.ID)
@@ -491,7 +492,16 @@ func (s *Service) GetSession(ctx context.Context, id int64) (SessionView, error)
 	return s.hydrateSession(ctx, sess)
 }
 
-func (s *Service) registerOperation(parent context.Context, sessionID int64) (context.Context, func()) {
+func (s *Service) activeOperationName(sessionID int64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if op, ok := s.cancels[sessionID]; ok {
+		return op.name
+	}
+	return ""
+}
+
+func (s *Service) registerNamedOperation(parent context.Context, sessionID int64, name string) (context.Context, func()) {
 	opCtx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	s.mu.Lock()
@@ -500,7 +510,7 @@ func (s *Service) registerOperation(parent context.Context, sessionID int64) (co
 	if prev, ok := s.cancels[sessionID]; ok && prev.cancel != nil {
 		prev.cancel()
 	}
-	s.cancels[sessionID] = activeOp{id: myID, cancel: cancel, done: done}
+	s.cancels[sessionID] = activeOp{id: myID, name: name, cancel: cancel, done: done}
 	s.mu.Unlock()
 
 	var once sync.Once
@@ -517,10 +527,10 @@ func (s *Service) registerOperation(parent context.Context, sessionID int64) (co
 	}
 }
 
-// registerExclusiveOperation cancels any in-flight operation on sessionID and
+// registerExclusiveNamedOperation cancels any in-flight operation on sessionID and
 // waits for it to finish before registering the new operation, preventing
 // overlapping live host mutations on the same session.
-func (s *Service) registerExclusiveOperation(parent context.Context, sessionID int64) (context.Context, func(), error) {
+func (s *Service) registerExclusiveNamedOperation(parent context.Context, sessionID int64, name string) (context.Context, func(), error) {
 	for {
 		s.mu.Lock()
 		prev, ok := s.cancels[sessionID]
@@ -529,7 +539,7 @@ func (s *Service) registerExclusiveOperation(parent context.Context, sessionID i
 			done := make(chan struct{})
 			s.nextOpID++
 			myID := s.nextOpID
-			s.cancels[sessionID] = activeOp{id: myID, cancel: cancel, done: done}
+			s.cancels[sessionID] = activeOp{id: myID, name: name, cancel: cancel, done: done}
 			s.mu.Unlock()
 
 			var once sync.Once
@@ -874,6 +884,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		SourceKind:         sess.SourceKind,
 		ConfigPath:         sess.ConfigPath,
 		Status:             sess.Status,
+		ActiveOperation:    s.activeOperationName(sess.ID),
 		NeedsAttention:     sess.NeedsAttention,
 		Warnings:           nonNilWarnings(sessWarnings),
 		Summary:            sessSummary,

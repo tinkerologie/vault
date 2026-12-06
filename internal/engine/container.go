@@ -2045,6 +2045,15 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	// Skipped during non-destructive isolated drills so production containers
 	// and live Unraid templates are never stopped, removed, or reconfigured.
 	if isolatedDrill {
+		if dumpPath := findDatabaseDump(sourceDir); dumpPath != "" {
+			saved, err := preserveDatabaseDump(ctx, dumpPath, restoreDest, inspect)
+			if err != nil {
+				return fmt.Errorf("preserving database dump for isolated drill: %w", err)
+			}
+			if saved != "" {
+				progress(item.Name, 97, "database dump saved to "+saved)
+			}
+		}
 		progress(item.Name, 100, "isolated drill restore complete")
 		return nil
 	}
@@ -3187,6 +3196,24 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	}
 
 	if isolatedDrill {
+		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(repo, m)
+		if err != nil {
+			return fmt.Errorf("extracting database dump for isolated drill: %w", err)
+		}
+		if cleanupSidecars != nil {
+			defer cleanupSidecars()
+		}
+		if sidecarDir != "" {
+			if dumpPath := findDatabaseDump(sidecarDir); dumpPath != "" {
+				saved, err := preserveDatabaseDump(ctx, dumpPath, restoreDest, inspect)
+				if err != nil {
+					return fmt.Errorf("preserving database dump for isolated drill: %w", err)
+				}
+				if saved != "" && progress != nil {
+					progress(item.Name, 97, "database dump saved to "+saved)
+				}
+			}
+		}
 		if progress != nil {
 			progress(item.Name, 100, "isolated drill restore complete")
 		}

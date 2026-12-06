@@ -8,6 +8,7 @@ vi.mock('../lib/api.js', () => ({
     discoverAppdataMigration: vi.fn(),
     getAppdataMigrationSession: vi.fn(),
     refreshAppdataMigrationSession: vi.fn(),
+    verifyMigrationSession: vi.fn(),
     cancelAppdataMigrationOperation: vi.fn(),
   },
 }))
@@ -205,5 +206,94 @@ describe('Migration page', () => {
       expect(api.getAppdataMigrationSession).toHaveBeenCalledWith(7)
       expect(screen.getByText(/Migration Session #7/)).toBeTruthy()
     })
+  })
+
+  it('completes background verification via session polling when WebSocket events are absent', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      api.detectAppdataMigration.mockResolvedValue({ detected: false, sources: [] })
+      api.listAppdataMigrationSessions.mockResolvedValue({
+        sessions: [
+          {
+            id: 7,
+            source_kind: 'appdata.backup',
+            status: 'discovered',
+            needs_attention: false,
+            summary: { schedule_count: 1, set_count: 1, artifact_count: 2 },
+          },
+        ],
+      })
+
+      const checkingSession = {
+        ...sampleSession,
+        active_operation: 'verify',
+        sets: [
+          {
+            ...sampleSession.sets[0],
+            artifacts: [
+              { ...sampleSession.sets[0].artifacts[0], integrity_status: 'checking' },
+              sampleSession.sets[0].artifacts[1],
+            ],
+          },
+        ],
+      }
+      const verifiedSession = {
+        ...sampleSession,
+        active_operation: '',
+        sets: [
+          {
+            ...sampleSession.sets[0],
+            artifacts: [
+              { ...sampleSession.sets[0].artifacts[0], integrity_status: 'verified' },
+              sampleSession.sets[0].artifacts[1],
+            ],
+          },
+        ],
+      }
+
+      api.getAppdataMigrationSession
+        .mockResolvedValueOnce(sampleSession) // initial resume
+        .mockResolvedValueOnce(checkingSession) // 1st poll: still running
+        .mockResolvedValueOnce(verifiedSession) // 2nd poll: done
+
+      api.verifyMigrationSession.mockResolvedValue({
+        background: true,
+        status: 'running',
+        total: 1,
+        skipped: 0,
+        session: checkingSession,
+      })
+
+      render(Migration)
+
+      const resumeBtn = await screen.findByRole('button', { name: /Resume Session/i })
+      await fireEvent.click(resumeBtn)
+      await screen.findByText(/Migration Session #7/)
+
+      const verifyBtn = screen.getByRole('button', { name: /Verify All/i })
+      await fireEvent.click(verifyBtn)
+
+      await waitFor(() => {
+        expect(api.verifyMigrationSession).toHaveBeenCalledWith(7, expect.any(Object))
+      })
+
+      // 1st poll: active_operation === 'verify' -> remains busy
+      await vi.advanceTimersByTimeAsync(2500)
+      await waitFor(() => {
+        expect(api.getAppdataMigrationSession).toHaveBeenCalledTimes(2)
+      })
+      expect(screen.getByRole('button', { name: /Cancel Verification/i })).toBeTruthy()
+      expect(screen.getByText(/Verifying legacy archives/i)).toBeTruthy()
+
+      // 2nd poll: active_operation === '' and no artifact checking -> completes!
+      await vi.advanceTimersByTimeAsync(2500)
+      await waitFor(() => {
+        expect(api.getAppdataMigrationSession).toHaveBeenCalledTimes(3)
+        expect(screen.getByRole('button', { name: /Verify All/i })).toBeTruthy()
+      })
+      expect(screen.queryByRole('button', { name: /Cancel Verification/i })).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
