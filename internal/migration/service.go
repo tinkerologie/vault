@@ -23,10 +23,19 @@ func WithPluginCandidates(candidates []PluginCandidate) Option {
 	}
 }
 
+// WithContainerLister injects a Docker container lister for Production Job reconstruction
+// and Stale Item detection (#761).
+func WithContainerLister(lister ContainerLister) Option {
+	return func(s *Service) {
+		s.containers = lister
+	}
+}
+
 // Service coordinates AppData Backup discovery, inventory persistence, refresh, and cancellation.
 type Service struct {
 	db         *db.DB
 	candidates []PluginCandidate
+	containers ContainerLister
 
 	mu      sync.Mutex
 	cancels map[int64]context.CancelFunc
@@ -500,6 +509,10 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 	if err != nil {
 		return SessionView{}, err
 	}
+	dbReviews, err := s.db.ListMigrationReviews(ctx, sess.ID)
+	if err != nil {
+		return SessionView{}, err
+	}
 
 	artsBySet := make(map[int64][]ArtifactView)
 	for _, a := range dbArtifacts {
@@ -572,6 +585,21 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		})
 	}
 
+	reviewViews := make([]ReviewView, 0, len(dbReviews))
+	for _, r := range dbReviews {
+		reviewViews = append(reviewViews, ReviewView{
+			ID:          r.ID,
+			SessionID:   r.SessionID,
+			ScheduleKey: r.ScheduleKey,
+			ReviewKey:   r.ReviewKey,
+			Category:    r.Category,
+			Title:       r.Title,
+			Description: r.Description,
+			Resolution:  r.Resolution,
+			ResolvedAt:  r.ResolvedAt,
+		})
+	}
+
 	var sessWarnings []Warning
 	_ = json.Unmarshal([]byte(sess.WarningsJSON), &sessWarnings)
 	var sessSummary SessionSummary
@@ -588,6 +616,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		Summary:            sessSummary,
 		Schedules:          schedViews,
 		Sets:               setViews,
+		Reviews:            reviewViews,
 		CutoverConfirmedAt: sess.CutoverConfirmedAt,
 		CreatedAt:          sess.CreatedAt,
 		UpdatedAt:          sess.UpdatedAt,

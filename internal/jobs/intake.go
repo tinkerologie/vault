@@ -71,7 +71,7 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
-	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, checkMutation(job.StorageDestID, items))
+	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, checkMutation(job.StorageDestID, job.Enabled, items))
 	if err != nil {
 		return db.Job{}, nil, err
 	}
@@ -85,7 +85,17 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
-	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job.StorageDestID, items))
+	if current, err := i.db.GetJob(id); err == nil {
+		// Preserve migration ownership and schedule-lock invariants across
+		// ordinary Job edits so REST/MCP cannot bypass migration unlock (#761).
+		job.JobKind = current.JobKind
+		job.MigrationSessionID = current.MigrationSessionID
+		job.ScheduleLocked = current.ScheduleLocked
+		if current.IsProductionLocked() && job.Enabled {
+			return db.Job{}, nil, ErrScheduleLocked
+		}
+	}
+	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job.StorageDestID, job.Enabled, items))
 	if errors.Is(err, db.ErrNotFound) {
 		return db.Job{}, nil, ErrJobNotFound
 	}
@@ -191,8 +201,11 @@ func (i *Intake) checkRequest(job *db.Job, items []db.JobItem) error {
 	return i.checkFolderPaths(items)
 }
 
-func checkMutation(destID int64, items []db.JobItem) func(db.JobMutationState) error {
+func checkMutation(destID int64, enabled bool, items []db.JobItem) func(db.JobMutationState) error {
 	return func(state db.JobMutationState) error {
+		if current := state.Current; current != nil && current.IsProductionLocked() && enabled {
+			return ErrScheduleLocked
+		}
 		// The persisted origin owns the destination of a replicated Job.
 		if current := state.Current; current != nil && current.SourceID != 0 && destID != current.StorageDestID {
 			return invalid("storage_dest_id", "the destination of a replicated job follows its replication source and cannot be changed")
