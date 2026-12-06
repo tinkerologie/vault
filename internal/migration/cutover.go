@@ -229,11 +229,11 @@ func (s *Service) GetCutoverSummary(ctx context.Context, sessionID int64) (Cutov
 			}
 			msg := fmt.Sprintf("schedule %q: %s", sc.ScheduleKey, g.Reason)
 			switch g.Key {
-			case "settings_review":
+			case GateKeySettingsReview:
 				reviewFailures = append(reviewFailures, msg)
-			case "fresh_verified_backup":
+			case GateKeyFreshVerifiedBackup:
 				backupFailures = append(backupFailures, msg)
-			case "isolated_restore_drill", "app_health_confirmation":
+			case GateKeyIsolatedRestoreDrill, GateKeyAppHealthConfirmed:
 				drillFailures = append(drillFailures, msg)
 			}
 		}

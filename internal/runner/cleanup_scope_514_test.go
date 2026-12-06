@@ -342,21 +342,27 @@ func TestCheckImportPathOwnedAppdataBackup514(t *testing.T) {
 	t.Parallel()
 	_, _, root := setupTestRunner(t)
 	write514(t, root, "ab_20260101_000000/plex.tar.gz", "x")
+	write514(t, root, "native/run/manifest.json", `{"job_name":"native","run_id":1,"backup_type":"full","items_done":1}`)
 	if err := os.MkdirAll(filepath.Join(root, "ab_20260101_000000", "dir.tar.gz"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	a := localAdapter514(t, root)
+	// AppData Backup import is retired (#765): ab_* paths are refused by the generic importer.
 	ab := map[string]any{"source": "appdata.backup"}
-	for p, ok := range map[string]bool{
-		"ab_20260101_000000/plex.tar.gz":    true,
-		"ab_20260101_000000/missing.tar.gz": false,
-		"ab_20260101_000000/dir.tar.gz":     false,
-		"other/plex.tar.gz":                 false,
-		"ab_20260101_000000/notes.txt":      false,
+	for _, p := range []string{
+		"ab_20260101_000000/plex.tar.gz",
+		"ab_20260101_000000/missing.tar.gz",
+		"ab_20260101_000000/dir.tar.gz",
+		"other/plex.tar.gz",
+		"ab_20260101_000000/notes.txt",
 	} {
-		if err := checkImportPathOwned(a, ab, p, noUnseal); (err == nil) != ok {
-			t.Errorf("checkImportPathOwned(%q) = %v, want ok=%v", p, err, ok)
+		if err := checkImportPathOwned(a, ab, p, noUnseal); err == nil {
+			t.Errorf("checkImportPathOwned(%q) = nil, want refusal for retired AppData Backup import", p)
 		}
+	}
+	// Native Vault manifest imports continue to pass ownership checks.
+	if err := checkImportPathOwned(a, map[string]any{"job_name": "native"}, "native/run", noUnseal); err != nil {
+		t.Errorf("checkImportPathOwned(native/run) = %v, want nil", err)
 	}
 }
 
@@ -507,14 +513,14 @@ func TestCleanupStorageDestinationMissingRoot514(t *testing.T) {
 	}
 }
 
-// AppData Backup's flash backups are .zip archives.
+// AppData Backup's flash .zip archives are refused by the retired generic importer (#765).
 func TestCheckImportPathOwnedZip514(t *testing.T) {
 	t.Parallel()
 	_, _, root := setupTestRunner(t)
 	write514(t, root, "ab_20260101_000000/tower-flash.zip", "x")
 	a := localAdapter514(t, root)
-	if err := checkImportPathOwned(a, map[string]any{"source": "appdata.backup"}, "ab_20260101_000000/tower-flash.zip", noUnseal); err != nil {
-		t.Fatalf("zip archive rejected: %v", err)
+	if err := checkImportPathOwned(a, map[string]any{"source": "appdata.backup"}, "ab_20260101_000000/tower-flash.zip", noUnseal); err == nil {
+		t.Fatalf("expected retired AppData Backup zip archive to be refused by generic importer")
 	}
 }
 

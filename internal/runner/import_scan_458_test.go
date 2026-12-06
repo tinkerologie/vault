@@ -110,20 +110,6 @@ func TestScanAppdataBackupsEdgeCasesB458(t *testing.T) {
 	}
 }
 
-func TestParseAppdataTimestampB458(t *testing.T) {
-	cases := map[string]string{
-		"ab_20260304_040001": "2026-03-04T04:00:01Z",
-		"ab_2026":            "",
-		"ab_2026034_040001":  "",
-		"ab_20261399_040001": "",
-	}
-	for in, want := range cases {
-		if got := parseAppdataTimestamp(in); got != want {
-			t.Errorf("parseAppdataTimestamp(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestBuildImportJobItemsEdgeCasesB458(t *testing.T) {
 	items := buildImportJobItems(map[string]any{
 		"items": []any{

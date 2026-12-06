@@ -2,7 +2,6 @@ package migration
 
 import (
 	"archive/tar"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
@@ -153,7 +151,7 @@ func (s *Service) BuildInPlacePlan(ctx context.Context, sessionID, artifactID in
 		return InPlacePlan{}, ErrOperationCancelled
 	}
 
-	plan, _, _, _, _, err := s.prepareInPlacePlan(ctx, sessionID, artifactID)
+	plan, _, _, _, _, _, err := s.prepareInPlacePlan(ctx, sessionID, artifactID)
 	if err != nil {
 		return InPlacePlan{}, err
 	}
@@ -174,7 +172,7 @@ func (s *Service) ApproveInPlacePlan(ctx context.Context, sessionID, artifactID 
 		return InPlaceApprovalResult{}, fmt.Errorf("%w: plan_hash is required", ErrInvalidInput)
 	}
 
-	plan, _, _, _, _, err := s.prepareInPlacePlan(ctx, sessionID, artifactID)
+	plan, _, _, _, _, _, err := s.prepareInPlacePlan(ctx, sessionID, artifactID)
 	if err != nil {
 		return InPlaceApprovalResult{}, err
 	}
@@ -252,7 +250,7 @@ func (s *Service) ExecuteInPlaceRestore(ctx context.Context, sessionID, artifact
 	}
 
 	// Freshly recompute plan BEFORE consuming approval or stopping any container.
-	freshPlan, art, fullPath, sched, hasSched, err := s.prepareInPlacePlan(ctx, sessionID, artifactID)
+	freshPlan, art, fullPath, sched, hasSched, policy, err := s.prepareInPlacePlan(ctx, sessionID, artifactID)
 	if err != nil {
 		return InPlaceRestoreResult{}, err
 	}
@@ -363,7 +361,7 @@ func (s *Service) ExecuteInPlaceRestore(ctx context.Context, sessionID, artifact
 		} else {
 			switch art.ArtifactType {
 			case ArtifactTypeContainerArchive, ArtifactTypeExtraFiles:
-				filesRestored, bytesRestored, execErr = extractTarToPinnedHostRoot(opCtx, fullPath, art.Compression, art.ArtifactType, pinnedRoot)
+				filesRestored, bytesRestored, execErr = extractTarToPinnedHostRoot(opCtx, fullPath, art.Compression, art.ArtifactType, pinnedRoot, policy)
 			case ArtifactTypeTemplate:
 				filesRestored, bytesRestored, execErr = copyTemplateToPinnedHostRoot(opCtx, fullPath, art.ArtifactName, pinnedRoot)
 			default:
@@ -511,7 +509,7 @@ func (s *Service) resolvedHostRoot() (string, error) {
 	}
 	resolved, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return "", fmt.Errorf("%w: resolve host root %q: %v", ErrUnsafeInPlaceTarget, root, err)
+		return "", fmt.Errorf("%w: resolve host root %q: %w", ErrUnsafeInPlaceTarget, root, err)
 	}
 	return filepath.Clean(resolved), nil
 }
@@ -523,48 +521,62 @@ func (s *Service) openPinnedHostRoot() (*os.Root, error) {
 	}
 	pinned, err := safepath.OpenPinnedDir(resolved)
 	if err != nil {
-		return nil, fmt.Errorf("%w: pin host root %q: %v", ErrUnsafeInPlaceTarget, resolved, err)
+		return nil, fmt.Errorf("%w: pin host root %q: %w", ErrUnsafeInPlaceTarget, resolved, err)
 	}
 	return pinned, nil
+}
+
+type inPlacePolicy struct {
+	allowTestTmp bool
+	configPath   string
+}
+
+func (s *Service) newInPlacePolicy(configPath string) inPlacePolicy {
+	root := strings.TrimSpace(s.inPlaceHostRoot)
+	return inPlacePolicy{
+		allowTestTmp: root != "" && filepath.Clean(root) != string(filepath.Separator),
+		configPath:   strings.TrimSpace(configPath),
+	}
 }
 
 func (s *Service) prepareInPlacePlan(
 	ctx context.Context,
 	sessionID, artifactID int64,
-) (InPlacePlan, db.MigrationArtifact, string, db.MigrationSchedule, bool, error) {
+) (InPlacePlan, db.MigrationArtifact, string, db.MigrationSchedule, bool, inPlacePolicy, error) {
 	sess, err := s.db.GetMigrationSession(ctx, sessionID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, ErrNotFound
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, inPlacePolicy{}, ErrNotFound
 		}
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, inPlacePolicy{}, err
 	}
+	policy := s.newInPlacePolicy(sess.ConfigPath)
 
 	legacySource, err := resolveLegacySourceKind(sess.SourceKind)
 	if err != nil {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 	}
 
 	art, err := s.db.GetMigrationArtifact(ctx, artifactID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, ErrNotFound
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, ErrNotFound
 		}
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 	}
 	if art.SessionID != sessionID {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, ErrNotFound
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, ErrNotFound
 	}
 	if !art.Supported || !IsInPlaceEligibleArtifactType(art.ArtifactType) {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("%w: %s", ErrInPlaceUnsupported, inPlaceRefusalReason(art.ArtifactType))
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: %s", ErrInPlaceUnsupported, inPlaceRefusalReason(art.ArtifactType))
 	}
 
 	set, err := s.db.GetMigrationSet(ctx, art.SetID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, ErrNotFound
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, ErrNotFound
 		}
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 	}
 
 	var sched db.MigrationSchedule
@@ -579,7 +591,7 @@ func (s *Service) prepareInPlacePlan(
 		if detail == "" {
 			detail = "checksum or archive readability verification failed"
 		}
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("%w: artifact %q (%s)", ErrIntegrityFailed, art.ArtifactName, detail)
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q (%s)", ErrIntegrityFailed, art.ArtifactName, detail)
 	}
 
 	fullPath := filepath.Join(set.SetPath, art.ArtifactName)
@@ -587,17 +599,17 @@ func (s *Service) prepareInPlacePlan(
 	if err != nil {
 		if os.IsNotExist(err) {
 			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "artifact file missing on disk", false, nil, "")
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("%w: artifact %q is missing on disk", ErrSourceUnavailable, art.ArtifactName)
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q is missing on disk", ErrSourceUnavailable, art.ArtifactName)
 		}
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("%w: stat artifact %q: %v", ErrSourceUnavailable, art.ArtifactName, err)
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: stat artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("%w: artifact %q is not a regular file", ErrHostileArchive, art.ArtifactName)
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q is not a regular file", ErrHostileArchive, art.ArtifactName)
 	}
 
 	actualSHA, err := computeFileSHA256(ctx, fullPath)
 	if err != nil {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 	}
 
 	var warnings []Warning
@@ -607,7 +619,7 @@ func (s *Service) prepareInPlacePlan(
 			now := s.inPlaceNow()
 			mismatch := fmt.Sprintf("SHA-256 mismatch: expected %s, got %s", art.SHA256Expected, actualSHA)
 			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusFailed, mismatch, true, &now, "")
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("%w: artifact %q: %s", ErrIntegrityFailed, art.ArtifactName, mismatch)
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q: %s", ErrIntegrityFailed, art.ArtifactName, mismatch)
 		}
 	} else if art.IntegrityStatus != IntegrityStatusVerified {
 		unverifiedWarning = fmt.Sprintf("Artifact %q has no SHA-256 checksum in checksums.sha256; in-place restore proceeds without cryptographic checksum verification.", art.ArtifactName)
@@ -633,15 +645,15 @@ func (s *Service) prepareInPlacePlan(
 		}
 	}
 	if err != nil {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 	}
 	if len(entries) == 0 {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("%w: artifact %q contains no restorable entries", ErrInvalidInput, art.ArtifactName)
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: artifact %q contains no restorable entries", ErrInvalidInput, art.ArtifactName)
 	}
 
 	resolvedRoot, err := s.resolvedHostRoot()
 	if err != nil {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 	}
 
 	replacedSet := make(map[string]struct{})
@@ -651,30 +663,33 @@ func (s *Service) prepareInPlacePlan(
 
 	for _, entry := range entries {
 		logicalPath := "/" + strings.TrimPrefix(path.Clean(entry.Path), "/")
-		if err := validateInPlaceLogicalPath(art.ArtifactType, logicalPath); err != nil {
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		if err := validateInPlaceLogicalPathWithPolicy(art.ArtifactType, logicalPath, policy); err != nil {
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 		}
 		if entry.Type == "symlink" {
-			if err := validateInPlaceSymlinkTarget(art.ArtifactType, entry.Path, entry.LinkTarget); err != nil {
-				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+			if err := validateInPlaceSymlinkTargetWithPolicy(art.ArtifactType, entry.Path, entry.LinkTarget, policy); err != nil {
+				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 			}
 		}
 		if entry.Type == "hardlink" {
 			linkLogical := "/" + strings.TrimPrefix(path.Clean(entry.LinkTarget), "/")
-			if err := validateInPlaceLogicalPath(art.ArtifactType, linkLogical); err != nil {
-				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+			if err := validateInPlaceLogicalPathWithPolicy(art.ArtifactType, linkLogical, policy); err != nil {
+				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
+			}
+			if _, err := inspectHostTargetNoSymlinks(resolvedRoot, linkLogical); err != nil {
+				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 			}
 		}
 
 		physicalPath := filepath.Join(resolvedRoot, filepath.FromSlash(strings.TrimPrefix(logicalPath, "/")))
 		if pathsOverlap(physicalPath, set.SetPath) || (sched.SourceRoot != "" && pathsOverlap(physicalPath, sched.SourceRoot)) {
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("%w: target %q overlaps read-only legacy backup source", ErrUnsafeInPlaceTarget, logicalPath)
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("%w: target %q overlaps read-only legacy backup source", ErrUnsafeInPlaceTarget, logicalPath)
 		}
 
 		// Inspect every existing path component from host root down to target.
 		targetInfo, err := inspectHostTargetNoSymlinks(resolvedRoot, logicalPath)
 		if err != nil {
-			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+			return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 		}
 
 		targetRootSet[resolveTargetRoot(art.ArtifactType, logicalPath)] = struct{}{}
@@ -693,7 +708,7 @@ func (s *Service) prepareInPlacePlan(
 			if parentLogical != "/" && parentLogical != "." {
 				parentInfo, pErr := inspectHostTargetNoSymlinks(resolvedRoot, parentLogical)
 				if pErr != nil {
-					return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, pErr
+					return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, pErr
 				}
 				if parentInfo != nil && parentInfo.IsDir() {
 					mergedSet[parentLogical] = struct{}{}
@@ -709,12 +724,13 @@ func (s *Service) prepareInPlacePlan(
 
 	containersToStop := []InPlaceContainerStop{}
 	hostEffects := []string{}
-	if art.ArtifactType == ArtifactTypeContainerArchive {
+	switch art.ArtifactType {
+	case ArtifactTypeContainerArchive:
 		containerName := resolveArtifactContainerName(art)
 		if containerName != "" && s.containerLifecycle != nil {
 			running, exists, stateErr := s.containerLifecycle.IsRunning(ctx, containerName)
 			if stateErr != nil {
-				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, fmt.Errorf("inspect container %q state: %w", containerName, stateErr)
+				return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, fmt.Errorf("inspect container %q state: %w", containerName, stateErr)
 			}
 			if running {
 				containersToStop = append(containersToStop, InPlaceContainerStop{
@@ -726,9 +742,9 @@ func (s *Service) prepareInPlacePlan(
 			}
 		}
 		hostEffects = append(hostEffects, "Writes restored container volume data directly to live host paths.")
-	} else if art.ArtifactType == ArtifactTypeTemplate {
+	case ArtifactTypeTemplate:
 		hostEffects = append(hostEffects, fmt.Sprintf("Writes DockerMan XML template directly to %s.", dockerManTemplatesDir))
-	} else if art.ArtifactType == ArtifactTypeExtraFiles {
+	case ArtifactTypeExtraFiles:
 		hostEffects = append(hostEffects, "Writes restored extra files directly to their original live host paths.")
 	}
 
@@ -753,10 +769,10 @@ func (s *Service) prepareInPlacePlan(
 	}
 	planHash, err := computeInPlacePlanHash(plan)
 	if err != nil {
-		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, err
+		return InPlacePlan{}, db.MigrationArtifact{}, "", db.MigrationSchedule{}, false, policy, err
 	}
 	plan.PlanHash = planHash
-	return plan, art, fullPath, sched, hasSched, nil
+	return plan, art, fullPath, sched, hasSched, policy, nil
 }
 
 type inPlacePlanHashPayload struct {
@@ -816,9 +832,9 @@ func computeFileSHA256(ctx context.Context, filePath string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func validateInPlaceLogicalPath(artifactType, logicalPath string) error {
+func validateInPlaceLogicalPathWithPolicy(artifactType, logicalPath string, policy inPlacePolicy) error {
 	if err := safepath.RejectControlChars(logicalPath); err != nil {
-		return fmt.Errorf("%w: %v", ErrUnsafeInPlaceTarget, err)
+		return fmt.Errorf("%w: %w", ErrUnsafeInPlaceTarget, err)
 	}
 	cleaned := path.Clean(logicalPath)
 	if !strings.HasPrefix(cleaned, "/") || cleaned == "/" {
@@ -828,6 +844,10 @@ func validateInPlaceLogicalPath(artifactType, logicalPath string) error {
 		if seg == ".." {
 			return fmt.Errorf("%w: target path %q contains traversal segment", ErrUnsafeInPlaceTarget, logicalPath)
 		}
+	}
+
+	if isDeniedPluginOrConfigPath(cleaned, policy.configPath) {
+		return fmt.Errorf("%w: target path %q is inside a protected plugin or migration config path", ErrUnsafeInPlaceTarget, cleaned)
 	}
 
 	switch artifactType {
@@ -848,38 +868,63 @@ func validateInPlaceLogicalPath(artifactType, logicalPath string) error {
 		if safepath.IsProtectedSystemPath(cleaned) {
 			return fmt.Errorf("%w: target path %q is inside a protected system tree", ErrUnsafeInPlaceTarget, cleaned)
 		}
-		if cleaned == "/boot" || (strings.HasPrefix(cleaned, "/boot/") && !strings.HasPrefix(cleaned, "/boot/config/plugins/")) {
-			return fmt.Errorf("%w: target path %q under /boot is outside approved plugin config directories", ErrUnsafeInPlaceTarget, cleaned)
+		if cleaned == "/boot" || (strings.HasPrefix(cleaned, "/boot/") && !strings.HasPrefix(cleaned, dockerManTemplatesDir+"/")) {
+			return fmt.Errorf("%w: target path %q under /boot is outside %s", ErrUnsafeInPlaceTarget, cleaned, dockerManTemplatesDir)
 		}
-		if isUnderApprovedDataOrPluginRoot(cleaned) {
+		if isUnderApprovedDataOrPluginRoot(cleaned, policy.allowTestTmp) {
 			return nil
 		}
-		return fmt.Errorf("%w: target path %q is outside approved host locations (/mnt, /boot/config/plugins, or Docker volumes)", ErrUnsafeInPlaceTarget, cleaned)
+		return fmt.Errorf("%w: target path %q is outside approved host locations (/mnt, %s, or Docker volumes)", ErrUnsafeInPlaceTarget, cleaned, dockerManTemplatesDir)
 
 	default:
 		return fmt.Errorf("%w: %s", ErrInPlaceUnsupported, inPlaceRefusalReason(artifactType))
 	}
 }
 
-func isUnderApprovedDataOrPluginRoot(cleaned string) bool {
+func isDeniedPluginOrConfigPath(cleaned, configPath string) bool {
+	deniedPrefixes := []string{
+		"/boot/config/plugins/vault",
+		"/boot/config/plugins/appdata.backup",
+		"/boot/config/plugins/appdata.backup.beta",
+	}
+	for _, prefix := range deniedPrefixes {
+		if cleaned == prefix || strings.HasPrefix(cleaned, prefix+"/") {
+			return true
+		}
+	}
+	if cfg := strings.TrimSpace(configPath); cfg != "" {
+		cfgClean := path.Clean(filepath.ToSlash(cfg))
+		if cleaned == cfgClean || strings.HasPrefix(cleaned, cfgClean+"/") {
+			return true
+		}
+		cfgParent := path.Dir(cfgClean)
+		if strings.HasPrefix(cfgParent, "/boot/config/plugins/appdata.backup") &&
+			(cleaned == cfgParent || strings.HasPrefix(cleaned, cfgParent+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnderApprovedDataOrPluginRoot(cleaned string, allowTestTmp bool) bool {
 	if strings.HasPrefix(cleaned, "/mnt/") && cleaned != "/mnt" && cleaned != "/mnt/user" {
 		return true
 	}
-	if strings.HasPrefix(cleaned, "/boot/config/plugins/") && cleaned != "/boot/config/plugins" {
+	if strings.HasPrefix(cleaned, dockerManTemplatesDir+"/") {
 		return true
 	}
-	if strings.HasPrefix(cleaned, "/tmp/") || strings.HasPrefix(cleaned, "/private/tmp/") {
+	if allowTestTmp && (strings.HasPrefix(cleaned, "/tmp/") || strings.HasPrefix(cleaned, "/private/tmp/")) {
 		return true
 	}
 	return false
 }
 
-func validateInPlaceSymlinkTarget(artifactType, memberRelPath, linkTarget string) error {
+func validateInPlaceSymlinkTargetWithPolicy(artifactType, memberRelPath, linkTarget string, policy inPlacePolicy) error {
 	if err := validateSymlinkTarget(memberRelPath, linkTarget); err != nil {
-		return fmt.Errorf("%w: %v", ErrUnsafeInPlaceTarget, err)
+		return fmt.Errorf("%w: %w", ErrUnsafeInPlaceTarget, err)
 	}
 	resolved := path.Clean(path.Join("/", path.Dir(memberRelPath), linkTarget))
-	if err := validateInPlaceLogicalPath(artifactType, resolved); err != nil {
+	if err := validateInPlaceLogicalPathWithPolicy(artifactType, resolved, policy); err != nil {
 		return fmt.Errorf("%w: symlink %q -> %q resolves outside approved locations", ErrUnsafeInPlaceTarget, memberRelPath, linkTarget)
 	}
 	return nil
@@ -903,7 +948,7 @@ func inspectHostTargetNoSymlinks(resolvedHostRoot, logicalPath string) (os.FileI
 			if os.IsNotExist(err) {
 				return nil, nil
 			}
-			return nil, fmt.Errorf("%w: inspect target %q: %v", ErrUnsafeInPlaceTarget, logicalPath, err)
+			return nil, fmt.Errorf("%w: inspect target %q: %w", ErrUnsafeInPlaceTarget, logicalPath, err)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("%w: target path %q traverses symlink at %q", ErrUnsafeInPlaceTarget, logicalPath, "/"+strings.Join(parts[:i+1], "/"))
@@ -932,7 +977,7 @@ func verifyNoSymlinkInRoot(root *os.Root, relPath string) error {
 			if os.IsNotExist(err) {
 				return nil
 			}
-			return fmt.Errorf("%w: inspect pinned target %q: %v", ErrUnsafeInPlaceTarget, "/"+sub, err)
+			return fmt.Errorf("%w: inspect pinned target %q: %w", ErrUnsafeInPlaceTarget, "/"+sub, err)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: target path %q traverses symlink at %q", ErrUnsafeInPlaceTarget, "/"+cleanRel, "/"+sub)
@@ -948,6 +993,7 @@ func extractTarToPinnedHostRoot(
 	ctx context.Context,
 	archivePath, compression, artifactType string,
 	hostRoot *os.Root,
+	policy inPlacePolicy,
 ) (int, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, ErrOperationCancelled
@@ -958,32 +1004,11 @@ func extractTarToPinnedHostRoot(
 	}
 	defer f.Close()
 
-	var reader io.Reader = ctxReader{ctx: ctx, r: f}
-	switch compression {
-	case "none", "":
-	case "gzip":
-		gr, err := gzip.NewReader(reader)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return 0, 0, ErrOperationCancelled
-			}
-			return 0, 0, fmt.Errorf("open gzip archive: %w", err)
-		}
-		defer gr.Close()
-		reader = ctxReader{ctx: ctx, r: gr}
-	case "zstd":
-		zr, err := zstd.NewReader(reader)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return 0, 0, ErrOperationCancelled
-			}
-			return 0, 0, fmt.Errorf("open zstd archive: %w", err)
-		}
-		defer zr.Close()
-		reader = ctxReader{ctx: ctx, r: zr}
-	default:
-		return 0, 0, fmt.Errorf("%w: unsupported compression %q", ErrUnsupportedArtifact, compression)
+	reader, closeReader, err := openCompressedReader(ctx, f, compression)
+	if err != nil {
+		return 0, 0, err
 	}
+	defer closeReader()
 
 	tr := tar.NewReader(reader)
 	filesRestored := 0
@@ -1018,7 +1043,7 @@ func extractTarToPinnedHostRoot(
 		}
 
 		logicalPath := "/" + normPath
-		if err := validateInPlaceLogicalPath(artifactType, logicalPath); err != nil {
+		if err := validateInPlaceLogicalPathWithPolicy(artifactType, logicalPath, policy); err != nil {
 			return filesRestored, bytesRestored, err
 		}
 		if err := verifyNoSymlinkInRoot(hostRoot, normPath); err != nil {
@@ -1043,7 +1068,7 @@ func extractTarToPinnedHostRoot(
 			bytesRestored += n
 
 		case tar.TypeSymlink:
-			if err := validateInPlaceSymlinkTarget(artifactType, normPath, hdr.Linkname); err != nil {
+			if err := validateInPlaceSymlinkTargetWithPolicy(artifactType, normPath, hdr.Linkname, policy); err != nil {
 				return filesRestored, bytesRestored, err
 			}
 			if err := ensureParentDirInRoot(hostRoot, normPath); err != nil {
@@ -1060,7 +1085,10 @@ func extractTarToPinnedHostRoot(
 			if err != nil || skipTarget {
 				return filesRestored, bytesRestored, fmt.Errorf("%w: unsafe hardlink target %q", ErrHostileArchive, hdr.Linkname)
 			}
-			if err := validateInPlaceLogicalPath(artifactType, "/"+targetNorm); err != nil {
+			if err := validateInPlaceLogicalPathWithPolicy(artifactType, "/"+targetNorm, policy); err != nil {
+				return filesRestored, bytesRestored, err
+			}
+			if err := verifyNoSymlinkInRoot(hostRoot, targetNorm); err != nil {
 				return filesRestored, bytesRestored, err
 			}
 			if err := ensureParentDirInRoot(hostRoot, normPath); err != nil {

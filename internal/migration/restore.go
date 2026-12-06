@@ -3,7 +3,6 @@ package migration
 import (
 	"archive/tar"
 	"archive/zip"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
@@ -157,7 +155,7 @@ func (s *Service) RestoreArtifact(ctx context.Context, sessionID, artifactID int
 			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusUnavailable, "artifact file missing on disk", false, nil, "")
 			return RestoreArtifactResult{}, fmt.Errorf("%w: artifact %q is missing on disk", ErrSourceUnavailable, art.ArtifactName)
 		}
-		return RestoreArtifactResult{}, fmt.Errorf("%w: stat artifact %q: %v", ErrSourceUnavailable, art.ArtifactName, err)
+		return RestoreArtifactResult{}, fmt.Errorf("%w: stat artifact %q: %w", ErrSourceUnavailable, art.ArtifactName, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return RestoreArtifactResult{}, fmt.Errorf("%w: artifact %q is not a regular file", ErrHostileArchive, art.ArtifactName)
@@ -180,7 +178,7 @@ func (s *Service) RestoreArtifact(ctx context.Context, sessionID, artifactID int
 			}
 			now := time.Now().UTC()
 			_ = s.db.UpdateMigrationArtifactIntegrity(ctx, art.ID, IntegrityStatusFailed, hashErr.Error(), true, &now, "")
-			return RestoreArtifactResult{}, fmt.Errorf("%w: artifact %q: %v", ErrIntegrityFailed, art.ArtifactName, hashErr)
+			return RestoreArtifactResult{}, fmt.Errorf("%w: artifact %q: %w", ErrIntegrityFailed, art.ArtifactName, hashErr)
 		}
 	default:
 		unverifiedWarning = fmt.Sprintf("Artifact %q has no SHA-256 checksum in checksums.sha256; restored without cryptographic checksum verification.", art.ArtifactName)
@@ -203,7 +201,7 @@ func (s *Service) RestoreArtifact(ctx context.Context, sessionID, artifactID int
 		preflightEntries, err = browseZipArchive(opCtx, fullPath)
 	case ArtifactTypeTemplate:
 		if _, compErr := safepath.NormalizeComponent(art.ArtifactName); compErr != nil {
-			err = fmt.Errorf("%w: unsafe template filename %q: %v", ErrHostileArchive, art.ArtifactName, compErr)
+			err = fmt.Errorf("%w: unsafe template filename %q: %w", ErrHostileArchive, art.ArtifactName, compErr)
 		} else {
 			preflightEntries = []ArchiveEntry{{Path: art.ArtifactName, Type: "file", Size: fi.Size()}}
 		}
@@ -390,7 +388,7 @@ func validateAlternateRestoreDestination(raw, setPath, sourceRoot string) (strin
 	}
 	cleaned, err := safepath.CheckCustomRestoreDestination(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 	if pathsOverlap(cleaned, setPath) || (sourceRoot != "" && pathsOverlap(cleaned, sourceRoot)) {
 		return "", fmt.Errorf("%w: destination_path must not overlap the read-only legacy backup source", ErrInvalidInput)
@@ -404,17 +402,17 @@ func openPinnedAlternateDestination(cleanDest, setPath, sourceRoot string) (*os.
 	}
 	resolved, err := filepath.EvalSymlinks(cleanDest)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: resolve restore destination: %v", ErrInvalidInput, err)
+		return nil, "", fmt.Errorf("%w: resolve restore destination: %w", ErrInvalidInput, err)
 	}
 	if _, err := safepath.CheckCustomRestoreDestination(resolved); err != nil {
-		return nil, "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		return nil, "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 	if pathsOverlap(resolved, setPath) || (sourceRoot != "" && pathsOverlap(resolved, sourceRoot)) {
 		return nil, "", fmt.Errorf("%w: resolved destination overlaps read-only legacy backup source", ErrInvalidInput)
 	}
 	root, err := safepath.OpenPinnedDir(resolved)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: pin restore destination: %v", ErrInvalidInput, err)
+		return nil, "", fmt.Errorf("%w: pin restore destination: %w", ErrInvalidInput, err)
 	}
 	return root, resolved, nil
 }
@@ -503,26 +501,11 @@ func extractTarToRoot(
 	}
 	defer f.Close()
 
-	var reader io.Reader = ctxReader{ctx: ctx, r: f}
-	switch compression {
-	case "none", "":
-	case "gzip":
-		gr, err := gzip.NewReader(reader)
-		if err != nil {
-			return 0, 0, fmt.Errorf("open gzip archive: %w", err)
-		}
-		defer gr.Close()
-		reader = ctxReader{ctx: ctx, r: gr}
-	case "zstd":
-		zr, err := zstd.NewReader(reader)
-		if err != nil {
-			return 0, 0, fmt.Errorf("open zstd archive: %w", err)
-		}
-		defer zr.Close()
-		reader = ctxReader{ctx: ctx, r: zr}
-	default:
-		return 0, 0, fmt.Errorf("%w: unsupported compression %q", ErrUnsupportedArtifact, compression)
+	reader, closeReader, err := openCompressedReader(ctx, f, compression)
+	if err != nil {
+		return 0, 0, err
 	}
+	defer closeReader()
 
 	tr := tar.NewReader(reader)
 	filesRestored := 0
@@ -672,14 +655,21 @@ func extractZipToRoot(ctx context.Context, archivePath string, destRoot *os.Root
 			continue
 		}
 
+		if f.UncompressedSize64 > uint64(maxRestoreSingleFileBytes) {
+			return filesRestored, bytesRestored, fmt.Errorf("%w: zip member %q exceeds size cap", ErrHostileArchive, normPath)
+		}
 		rc, err := f.Open()
 		if err != nil {
 			return filesRestored, bytesRestored, fmt.Errorf("open zip member %q: %w", normPath, err)
 		}
-		n, writeErr := writeFileInRoot(ctx, destRoot, normPath, io.LimitReader(rc, maxRestoreSingleFileBytes), mode, overwrite)
+		n, writeErr := writeFileInRoot(ctx, destRoot, normPath, io.LimitReader(rc, maxRestoreSingleFileBytes+1), mode, overwrite)
 		_ = rc.Close()
 		if writeErr != nil {
 			return filesRestored, bytesRestored, writeErr
+		}
+		if n > maxRestoreSingleFileBytes {
+			_ = destRoot.Remove(normPath)
+			return filesRestored, bytesRestored, fmt.Errorf("%w: zip member %q exceeds size cap", ErrHostileArchive, normPath)
 		}
 		filesRestored++
 		bytesRestored += n
@@ -691,7 +681,7 @@ func extractZipToRoot(ctx context.Context, archivePath string, destRoot *os.Root
 func copyTemplateToRoot(ctx context.Context, srcPath, artifactName string, destRoot *os.Root, overwrite bool) (int, int64, error) {
 	safeName, err := safepath.NormalizeComponent(artifactName)
 	if err != nil {
-		return 0, 0, fmt.Errorf("%w: unsafe template name %q: %v", ErrHostileArchive, artifactName, err)
+		return 0, 0, fmt.Errorf("%w: unsafe template name %q: %w", ErrHostileArchive, artifactName, err)
 	}
 	f, err := os.Open(srcPath)
 	if err != nil {

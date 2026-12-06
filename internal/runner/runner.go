@@ -7626,28 +7626,6 @@ func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath str
 	return count, nil
 }
 
-// parseAppdataTimestamp parses a directory name like ab_20260304_040001
-// into an ISO 8601 timestamp string. Returns empty string on parse failure.
-func parseAppdataTimestamp(dirName string) string {
-	// Expected format: ab_YYYYMMDD_HHMMSS
-	parts := strings.SplitN(dirName, "_", 3)
-	if len(parts) != 3 {
-		return ""
-	}
-	dateStr := parts[1] // YYYYMMDD
-	timeStr := parts[2] // HHMMSS
-
-	if len(dateStr) != 8 || len(timeStr) != 6 {
-		return ""
-	}
-
-	t, err := time.Parse("20060102150405", dateStr+timeStr)
-	if err != nil {
-		return ""
-	}
-	return t.UTC().Format(time.RFC3339)
-}
-
 // ImportBackups creates job and restore point records from previously
 // discovered manifests. For each manifest, it finds or creates the job
 // by name, creates a synthetic job run, and creates a restore point

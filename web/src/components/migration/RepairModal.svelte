@@ -7,8 +7,6 @@
     show = false,
     onclose = () => {},
     onrepaired = () => {},
-    onScan = null,
-    onApply = null,
   } = $props()
 
   let scanning = $state(false)
@@ -36,8 +34,7 @@
     scanning = true
     errorMsg = ''
     try {
-      const fn = onScan || api.scanPreviousAppdataImports
-      scanResult = await fn()
+      scanResult = await api.scanPreviousAppdataImports()
     } catch (e) {
       errorMsg = e?.message || 'Failed to scan previous AppData Backup imports.'
     } finally {
@@ -50,8 +47,7 @@
     errorMsg = ''
     conflicts = []
     try {
-      const fn = onApply || api.applyPreviousAppdataImportRepair
-      const res = await fn({ confirm_conflicts: confirmConflicts })
+      const res = await api.applyPreviousAppdataImportRepair({ confirm_conflicts: confirmConflicts })
       if (res?.conflicts && res.conflicts.length > 0) {
         conflicts = res.conflicts
         return

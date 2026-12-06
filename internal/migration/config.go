@@ -476,14 +476,15 @@ func ParseConfigBytes(data []byte) (ParsedConfig, error) {
 			ContainerOverrides:     convertContainerSettings(raw.ExtraContainerSettings),
 			ConfiguredHookSlots:    extraHooks,
 		}
-		if extraSched.Destination == "" {
+		switch extraSched.Destination {
+		case "":
 			parsed.Warnings = append(parsed.Warnings, Warning{
 				Code:     "missing_destination",
 				Severity: WarningSeverityWarning,
 				Message:  "Extra schedule is enabled but has no destination path configured.",
 				Subject:  "extra",
 			})
-		} else if extraSched.Destination == mainSched.Destination {
+		case mainSched.Destination:
 			parsed.Warnings = append(parsed.Warnings, Warning{
 				Code:     "duplicate_destination",
 				Severity: WarningSeverityWarning,

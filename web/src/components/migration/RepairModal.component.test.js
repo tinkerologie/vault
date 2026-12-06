@@ -1,6 +1,15 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import RepairModal from './RepairModal.svelte'
+
+vi.mock('../../lib/api.js', () => ({
+  api: {
+    scanPreviousAppdataImports: vi.fn(),
+    applyPreviousAppdataImportRepair: vi.fn(),
+  },
+}))
+
+import { api } from '../../lib/api.js'
 
 const mixedScanResult = {
   eligible_count: 1,
@@ -43,6 +52,10 @@ const mixedScanResult = {
 }
 
 describe('RepairModal', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
   it('displays eligible, already-repaired, and ambiguous records with warnings, and executes repair', async () => {
     const afterRepairScan = {
       eligible_count: 0,
@@ -60,10 +73,10 @@ describe('RepairModal', () => {
       ],
       warnings: [],
     }
-    const onScan = vi.fn()
+    api.scanPreviousAppdataImports
       .mockResolvedValueOnce(mixedScanResult)
       .mockResolvedValueOnce(afterRepairScan)
-    const onApply = vi.fn().mockResolvedValue({
+    api.applyPreviousAppdataImportRepair.mockResolvedValue({
       repaired_sets: 1,
       repaired_records: 1,
       already_repaired: 1,
@@ -75,7 +88,7 @@ describe('RepairModal', () => {
     const onrepaired = vi.fn()
 
     render(RepairModal, {
-      props: { show: true, onScan, onApply, onrepaired },
+      props: { show: true, onrepaired },
     })
 
     await waitFor(() => {
@@ -88,7 +101,7 @@ describe('RepairModal', () => {
     await fireEvent.click(repairBtn)
 
     await waitFor(() => {
-      expect(onApply).toHaveBeenCalledWith({ confirm_conflicts: false })
+      expect(api.applyPreviousAppdataImportRepair).toHaveBeenCalledWith({ confirm_conflicts: false })
       expect(screen.getByText(/Repaired 1 backup set/)).toBeTruthy()
       expect(screen.getByText(/1 ambiguous record was left untouched/)).toBeTruthy()
       expect(onrepaired).toHaveBeenCalledTimes(1)
@@ -96,8 +109,8 @@ describe('RepairModal', () => {
   })
 
   it('surfaces 409 naming conflicts and retries with confirm_conflicts when confirmed', async () => {
-    const onScan = vi.fn().mockResolvedValue(mixedScanResult)
-    const onApply = vi.fn()
+    api.scanPreviousAppdataImports.mockResolvedValue(mixedScanResult)
+    api.applyPreviousAppdataImportRepair
       .mockResolvedValueOnce({
         conflicts: [
           {
@@ -116,7 +129,7 @@ describe('RepairModal', () => {
         skipped_ambiguous: 0,
       })
 
-    render(RepairModal, { props: { show: true, onScan, onApply } })
+    render(RepairModal, { props: { show: true } })
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Repair Eligible Records \(1\)/i })).toBeTruthy()
@@ -131,13 +144,13 @@ describe('RepairModal', () => {
     await fireEvent.click(screen.getByRole('button', { name: /Confirm Suggested Names & Repair/i }))
 
     await waitFor(() => {
-      expect(onApply).toHaveBeenLastCalledWith({ confirm_conflicts: true })
+      expect(api.applyPreviousAppdataImportRepair).toHaveBeenLastCalledWith({ confirm_conflicts: true })
       expect(screen.getByText(/Repaired 1 backup set/)).toBeTruthy()
     })
   })
 
   it('disables repair button when all records are already repaired (idempotent state)', async () => {
-    const onScan = vi.fn().mockResolvedValue({
+    api.scanPreviousAppdataImports.mockResolvedValue({
       eligible_count: 0,
       already_repaired_count: 1,
       ambiguous_count: 0,
@@ -145,7 +158,7 @@ describe('RepairModal', () => {
       warnings: [],
     })
 
-    render(RepairModal, { props: { show: true, onScan } })
+    render(RepairModal, { props: { show: true } })
 
     await waitFor(() => {
       expect(screen.getByText('ab_20260301_040001')).toBeTruthy()

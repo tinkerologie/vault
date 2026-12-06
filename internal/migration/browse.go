@@ -201,7 +201,7 @@ func normalizeBrowsePrefix(raw string) (string, error) {
 		return "", nil
 	}
 	if err := safepath.RejectControlChars(trimmed); err != nil {
-		return "", fmt.Errorf("%w: invalid prefix: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: invalid prefix: %w", ErrInvalidInput, err)
 	}
 	if strings.Contains(trimmed, `\`) {
 		return "", fmt.Errorf("%w: prefix must not contain backslashes", ErrInvalidInput)
@@ -217,9 +217,37 @@ func normalizeBrowsePrefix(raw string) (string, error) {
 	}
 	rel, err := safepath.NormalizeRelative(stripped, false)
 	if err != nil {
-		return "", fmt.Errorf("%w: invalid prefix: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: invalid prefix: %w", ErrInvalidInput, err)
 	}
 	return filepath.ToSlash(rel), nil
+}
+
+func openCompressedReader(ctx context.Context, src io.Reader, compression string) (io.Reader, func(), error) {
+	reader := io.Reader(ctxReader{ctx: ctx, r: src})
+	switch compression {
+	case "none", "":
+		return reader, func() {}, nil
+	case "gzip":
+		gr, err := gzip.NewReader(reader)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, func() {}, ErrOperationCancelled
+			}
+			return nil, func() {}, fmt.Errorf("open gzip archive: %w", err)
+		}
+		return ctxReader{ctx: ctx, r: gr}, func() { _ = gr.Close() }, nil
+	case "zstd":
+		zr, err := zstd.NewReader(reader)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, func() {}, ErrOperationCancelled
+			}
+			return nil, func() {}, fmt.Errorf("open zstd archive: %w", err)
+		}
+		return ctxReader{ctx: ctx, r: zr}, func() { zr.Close() }, nil
+	default:
+		return nil, func() {}, fmt.Errorf("%w: unsupported compression %q", ErrUnsupportedArtifact, compression)
+	}
 }
 
 func browseTarArchive(ctx context.Context, archivePath, compression string, allowLeadingSlash bool) ([]ArchiveEntry, error) {
@@ -229,26 +257,11 @@ func browseTarArchive(ctx context.Context, archivePath, compression string, allo
 	}
 	defer f.Close()
 
-	var reader io.Reader = ctxReader{ctx: ctx, r: f}
-	switch compression {
-	case "none", "":
-	case "gzip":
-		gr, err := gzip.NewReader(reader)
-		if err != nil {
-			return nil, fmt.Errorf("open gzip archive: %w", err)
-		}
-		defer gr.Close()
-		reader = ctxReader{ctx: ctx, r: gr}
-	case "zstd":
-		zr, err := zstd.NewReader(reader)
-		if err != nil {
-			return nil, fmt.Errorf("open zstd archive: %w", err)
-		}
-		defer zr.Close()
-		reader = ctxReader{ctx: ctx, r: zr}
-	default:
-		return nil, fmt.Errorf("%w: unsupported compression %q", ErrUnsupportedArtifact, compression)
+	reader, closeReader, err := openCompressedReader(ctx, f, compression)
+	if err != nil {
+		return nil, err
 	}
+	defer closeReader()
 
 	tr := tar.NewReader(reader)
 	seen := make(map[string]struct{})
@@ -416,7 +429,7 @@ func validateArchiveMemberPath(raw string, isDir bool, allowLeadingSlash bool) (
 		return "", false, false, fmt.Errorf("%w: empty archive entry path", ErrHostileArchive)
 	}
 	if err := safepath.RejectControlChars(raw); err != nil {
-		return "", false, false, fmt.Errorf("%w: control character in entry path: %v", ErrHostileArchive, err)
+		return "", false, false, fmt.Errorf("%w: control character in entry path: %w", ErrHostileArchive, err)
 	}
 	if strings.Contains(raw, `\`) {
 		return "", false, false, fmt.Errorf("%w: backslash traversal or separator in entry %q", ErrHostileArchive, raw)
@@ -454,7 +467,7 @@ func validateArchiveMemberPath(raw string, isDir bool, allowLeadingSlash bool) (
 
 	rel, err := safepath.NormalizeRelative(trimmed, false)
 	if err != nil {
-		return "", hadLeadingSlash, false, fmt.Errorf("%w: unsafe entry path %q: %v", ErrHostileArchive, raw, err)
+		return "", hadLeadingSlash, false, fmt.Errorf("%w: unsafe entry path %q: %w", ErrHostileArchive, raw, err)
 	}
 	return filepath.ToSlash(rel), hadLeadingSlash, false, nil
 }
