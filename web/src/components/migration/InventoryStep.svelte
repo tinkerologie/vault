@@ -2,6 +2,7 @@
   import { ICONS } from '../../lib/icons.js'
   import InlineSpinner from '../InlineSpinner.svelte'
   import ArchiveBrowserModal from './ArchiveBrowserModal.svelte'
+  import LegacyRestoreModal from './LegacyRestoreModal.svelte'
 
   let {
     session,
@@ -16,8 +17,10 @@
 
   let expandedSets = $state({})
   let browsingArtifact = $state(null)
+  let restoringArtifact = $state(null)
 
   const BROWSABLE_TYPES = new Set(['container_archive', 'extra_files', 'vm_metadata', 'flash_backup'])
+  const RESTORABLE_TYPES = new Set(['container_archive', 'extra_files', 'template', 'vm_metadata', 'flash_backup'])
 
   function toggleSet(id) {
     expandedSets = { ...expandedSets, [id]: !expandedSets[id] }
@@ -25,6 +28,10 @@
 
   function canBrowse(art) {
     return Boolean(art?.available && art?.supported && BROWSABLE_TYPES.has(art?.artifact_type))
+  }
+
+  function canRestore(art) {
+    return Boolean(art?.available && art?.supported && RESTORABLE_TYPES.has(art?.artifact_type))
   }
 
   function formatBytes(bytes) {
@@ -426,18 +433,31 @@
                             </span>
                           </td>
                           <td class="py-2 whitespace-nowrap text-right">
-                            {#if canBrowse(art)}
-                              <button
-                                type="button"
-                                class="btn btn-secondary text-xs"
-                                aria-label="Browse contents of {art.artifact_name}"
-                                onclick={() => { browsingArtifact = art }}
-                              >
-                                Browse Contents
-                              </button>
-                            {:else}
-                              <span class="text-text-dim">–</span>
-                            {/if}
+                            <div class="inline-flex items-center justify-end gap-1.5">
+                              {#if canBrowse(art)}
+                                <button
+                                  type="button"
+                                  class="btn btn-secondary text-xs"
+                                  aria-label="Browse contents of {art.artifact_name}"
+                                  onclick={() => { browsingArtifact = art }}
+                                >
+                                  Browse Contents
+                                </button>
+                              {/if}
+                              {#if canRestore(art)}
+                                <button
+                                  type="button"
+                                  class="btn btn-secondary text-xs"
+                                  aria-label="Restore {art.artifact_name} to alternate location"
+                                  onclick={() => { restoringArtifact = art }}
+                                >
+                                  {art.artifact_type === 'vm_metadata' || art.artifact_type === 'flash_backup' ? 'Export to Alternate' : 'Restore to Alternate'}
+                                </button>
+                              {/if}
+                              {#if !canBrowse(art) && !canRestore(art)}
+                                <span class="text-text-dim">–</span>
+                              {/if}
+                            </div>
                           </td>
                         </tr>
                       {/each}
@@ -458,5 +478,13 @@
     sessionId={session.id}
     artifact={browsingArtifact}
     onClose={() => { browsingArtifact = null }}
+  />
+{/if}
+
+{#if restoringArtifact}
+  <LegacyRestoreModal
+    sessionId={session.id}
+    artifact={restoringArtifact}
+    onClose={() => { restoringArtifact = null }}
   />
 {/if}

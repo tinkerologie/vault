@@ -4646,6 +4646,10 @@ var ErrRunnerBusy = errors.New("a backup, restore or maintenance task is running
 // ErrRunnerDraining refuses new work while the daemon shuts down.
 var ErrRunnerDraining = errors.New("the Vault daemon is shutting down; try again after it restarts")
 
+// ErrLegacyRestoreUnsupported refuses routing legacy AppData Backup restore
+// points through Vault's native container/item staging and recreation path (#762).
+var ErrLegacyRestoreUnsupported = errors.New("legacy AppData Backup restore points must use the dedicated migration restore path instead of native container or item restoration")
+
 // acquireUntrackedRestore gives an untracked restore the same exclusion as a
 // tracked one: it holds r.mu, which backups, tracked restores, dedup GC and
 // orphan deletes also hold, and joins the drain protocol so shutdown waits
@@ -4784,6 +4788,9 @@ func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.Re
 }
 
 func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
+	if restorePoint.IsLegacy() {
+		return fmt.Errorf("%w: restore point %d (%s)", ErrLegacyRestoreUnsupported, restorePoint.ID, restorePoint.LegacySource)
+	}
 	trust := engine.RestoreTrustFrom(ctx)
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
@@ -5750,6 +5757,9 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 // For dedup restore points (manifest_id set, or item_manifests in metadata),
 // the chunked restore path is taken instead of the classic stage + restore.
 func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
+	if restorePoint.IsLegacy() {
+		return fmt.Errorf("%w: restore point %d (%s)", ErrLegacyRestoreUnsupported, restorePoint.ID, restorePoint.LegacySource)
+	}
 	manifestID, chunked, err := lookupItemManifest(restorePoint, itemName)
 	if err != nil {
 		return err
