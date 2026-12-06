@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -175,7 +176,10 @@ func (d *DB) UpsertMigrationSession(ctx context.Context, s MigrationSession) (Mi
 		ON CONFLICT(source_identity) DO UPDATE SET
 			source_kind = excluded.source_kind,
 			config_path = excluded.config_path,
-			status = excluded.status,
+			status = CASE
+				WHEN migration_sessions.status = 'completed' AND migration_sessions.cutover_confirmed_at IS NOT NULL THEN migration_sessions.status
+				ELSE excluded.status
+			END,
 			needs_attention = excluded.needs_attention,
 			warnings_json = excluded.warnings_json,
 			summary_json = excluded.summary_json,
@@ -471,17 +475,29 @@ func (d *DB) UpsertMigrationArtifact(ctx context.Context, a MigrationArtifact) (
 			compression = excluded.compression,
 			size_bytes = excluded.size_bytes,
 			sha256_expected = excluded.sha256_expected,
-			integrity_status = CASE WHEN ? != '' THEN excluded.integrity_status ELSE migration_artifacts.integrity_status END,
-			integrity_error = CASE WHEN ? != '' THEN excluded.integrity_error ELSE migration_artifacts.integrity_error END,
+			integrity_status = CASE
+				WHEN ? != '' THEN excluded.integrity_status
+				WHEN migration_artifacts.size_bytes != excluded.size_bytes OR migration_artifacts.sha256_expected != excluded.sha256_expected THEN 'unchecked'
+				ELSE migration_artifacts.integrity_status
+			END,
+			integrity_error = CASE
+				WHEN ? != '' THEN excluded.integrity_error
+				WHEN migration_artifacts.size_bytes != excluded.size_bytes OR migration_artifacts.sha256_expected != excluded.sha256_expected THEN ''
+				ELSE migration_artifacts.integrity_error
+			END,
 			available = excluded.available,
 			supported = excluded.supported,
 			warnings_json = excluded.warnings_json,
-			verified_at = COALESCE(excluded.verified_at, migration_artifacts.verified_at),
+			verified_at = CASE
+				WHEN ? != '' THEN COALESCE(excluded.verified_at, migration_artifacts.verified_at)
+				WHEN migration_artifacts.size_bytes != excluded.size_bytes OR migration_artifacts.sha256_expected != excluded.sha256_expected THEN NULL
+				ELSE COALESCE(excluded.verified_at, migration_artifacts.verified_at)
+			END,
 			updated_at = CURRENT_TIMESTAMP`,
 		a.SetID, a.SessionID, a.ArtifactName, a.ArtifactType, a.ContainerName,
 		a.Compression, a.SizeBytes, a.SHA256Expected, insertStatus, a.IntegrityError,
 		a.Available, a.Supported, a.WarningsJSON, a.VerifiedAt,
-		incomingStatus, incomingStatus,
+		incomingStatus, incomingStatus, incomingStatus,
 	)
 	if err != nil {
 		return MigrationArtifact{}, fmt.Errorf("upsert migration artifact: %w", err)
@@ -909,6 +925,121 @@ func (d *DB) CreateLegacyRestorePoint(ctx context.Context, run JobRun, rp Restor
 		return 0, 0, fmt.Errorf("create legacy restore point: commit: %w", err)
 	}
 	return runID, rpID, nil
+}
+
+// ImportLegacySetAtomic atomically creates (or reuses) the imported JobRun and
+// legacy RestorePoint for a migration_sets row and links imported_restore_point_id
+// in a single transaction so crashes, cancellations, or concurrent imports never
+// duplicate legacy Restore Points.
+func (d *DB) ImportLegacySetAtomic(ctx context.Context, setID int64, run JobRun, rp RestorePoint, ts time.Time) (runID, rpID int64, reused bool, err error) {
+	runType := run.RunType
+	if runType == "" {
+		runType = "backup"
+	}
+	if run.Status == "" {
+		run.Status = JobRunStatusImported
+	}
+	if run.BackupType == "" {
+		run.BackupType = "full"
+	}
+	if rp.BackupType == "" {
+		rp.BackupType = "full"
+	}
+	if rp.JobID == 0 {
+		rp.JobID = run.JobID
+	}
+	if rp.LegacySetID == 0 {
+		rp.LegacySetID = setID
+	}
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	at := ts.UTC().Format("2006-01-02 15:04:05")
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("import legacy set: begin tx: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
+
+	if setID > 0 {
+		var existingRPID, existingRunID int64
+		scanErr := tx.QueryRowContext(ctx,
+			`SELECT id, job_run_id FROM restore_points WHERE legacy_set_id = ? LIMIT 1`,
+			setID,
+		).Scan(&existingRPID, &existingRunID)
+		if scanErr == nil {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE restore_points
+				 SET metadata = ?, size_bytes = ?, legacy_available = ?
+				 WHERE id = ?`,
+				rp.Metadata, rp.SizeBytes, rp.LegacyAvailable, existingRPID,
+			); err != nil {
+				return 0, 0, false, fmt.Errorf("import legacy set: update existing restore point: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE migration_sets SET imported_restore_point_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+				existingRPID, setID,
+			); err != nil {
+				return 0, 0, false, fmt.Errorf("import legacy set: link existing restore point: %w", err)
+			}
+			if err := tx.Commit(); err != nil {
+				return 0, 0, false, fmt.Errorf("import legacy set: commit reuse: %w", err)
+			}
+			return existingRunID, existingRPID, true, nil
+		} else if !errors.Is(scanErr, sql.ErrNoRows) {
+			return 0, 0, false, fmt.Errorf("import legacy set: check existing restore point: %w", scanErr)
+		}
+	}
+
+	runRes, err := tx.ExecContext(ctx,
+		`INSERT INTO job_runs (job_id, status, backup_type, run_type, items_total,
+			items_done, items_failed, size_bytes, started_at, completed_at,
+			retry_of_run_id, retry_attempt)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.JobID, run.Status, run.BackupType, runType, run.ItemsTotal,
+		run.ItemsDone, run.ItemsFailed, run.SizeBytes, at, at,
+		run.RetryOfRunID, run.RetryAttempt,
+	)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("import legacy set: insert job_run: %w", err)
+	}
+	runID, err = runRes.LastInsertId()
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("import legacy set: job_run id: %w", err)
+	}
+
+	rpRes, err := tx.ExecContext(ctx,
+		`INSERT INTO restore_points (
+			job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
+			parent_restore_point_id, source_id, legacy_source, legacy_set_id,
+			legacy_available, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes,
+		rp.ParentRestorePointID, rp.SourceID, rp.LegacySource, rp.LegacySetID,
+		rp.LegacyAvailable, at,
+	)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("import legacy set: insert restore_point: %w", err)
+	}
+	rpID, err = rpRes.LastInsertId()
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("import legacy set: restore_point id: %w", err)
+	}
+
+	if setID > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE migration_sets SET imported_restore_point_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+			rpID, setID,
+		); err != nil {
+			return 0, 0, false, fmt.Errorf("import legacy set: update migration_sets: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, false, fmt.Errorf("import legacy set: commit: %w", err)
+	}
+	return runID, rpID, false, nil
 }
 
 // UpdateRestorePointLegacyMetadata updates the metadata, size, and availability

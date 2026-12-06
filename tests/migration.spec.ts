@@ -9,9 +9,61 @@ interface MigrationMockState {
   reconstructed: boolean;
   reviewResolved: boolean;
   validated: boolean;
+  backupRunId?: number;
+  restoreRunId?: number;
+  isolatedDestination?: string;
+  automatedChecksPassed?: boolean;
+  appHealthConfirmed?: boolean;
   unlocked: boolean;
   cutoverReady: boolean;
   completed: boolean;
+}
+
+function buildValidationUnmetGates(state: MigrationMockState) {
+  const backupRunId = state.backupRunId ?? (state.validated ? 501 : 0);
+  const restoreRunId = state.restoreRunId ?? (state.validated ? 502 : 0);
+  const isolatedDest = state.isolatedDestination ?? (state.validated ? '/mnt/user/vault-drill' : '');
+  const checksPassed = state.automatedChecksPassed ?? state.validated;
+  const healthConfirmed = state.appHealthConfirmed ?? state.validated;
+
+  const unmet: Array<{ key: string; label: string; reason: string }> = [];
+  if (!state.reviewResolved) {
+    unmet.push({
+      key: 'settings_reviews',
+      label: 'Settings reviews completed',
+      reason: 'Resolve all pending settings review items before unlocking.',
+    });
+  }
+  if (!backupRunId) {
+    unmet.push({
+      key: 'fresh_backup',
+      label: 'Fresh verified Vault Backup Run',
+      reason: 'Record a successful fresh Vault Backup Run ID.',
+    });
+  }
+  if (!restoreRunId || !isolatedDest || !checksPassed) {
+    unmet.push({
+      key: 'isolated_restore_drill',
+      label: 'Isolated Restore Drill',
+      reason: 'Record a successful isolated Restore Run ID, destination, and automated drill checks.',
+    });
+  }
+  if (!healthConfirmed) {
+    unmet.push({
+      key: 'app_health_confirmed',
+      label: 'Application-Health Confirmation',
+      reason: 'Confirm all required application-health checks after the isolated restore drill.',
+    });
+  }
+  return {
+    backupRunId,
+    restoreRunId,
+    isolatedDest,
+    checksPassed,
+    healthConfirmed,
+    unmet,
+    canUnlock: unmet.length === 0,
+  };
 }
 
 function buildManualChecklist() {
@@ -113,39 +165,44 @@ function buildSession(state: MigrationMockState) {
         schedule_locked: !state.unlocked,
         schedule_enabled: state.unlocked,
         validation: state.reconstructed
-          ? {
-              id: 1,
-              schedule_key: 'main',
-              production_job_id: 202,
-              backup_run_id: state.validated ? 501 : 0,
-              backup_run_status: state.validated ? 'success' : '',
-              expected_containers: ['mosquitto'],
-              covered_containers: state.validated ? ['mosquitto'] : [],
-              missing_containers: state.validated ? [] : ['mosquitto'],
-              archive_verification_status: state.validated ? 'verified' : 'pending',
-              restore_run_id: state.validated ? 502 : 0,
-              restore_run_status: state.validated ? 'success' : '',
-              restore_drill_status: state.validated ? 'passed' : 'pending',
-              automated_checks: {
-                isolated_destination: state.validated ? '/mnt/user/vault-drill' : '',
-                archive_readable: state.validated,
-                paths_verified: state.validated,
-                files_extracted: state.validated,
-                container_started: state.validated,
-              },
-              app_health_checklist: [
-                { key: 'data_integrity', label: 'Restored application data integrity verified', required: true, checked: state.validated },
-                { key: 'app_boots_cleanly', label: 'Application starts and responds cleanly in isolated test', required: true, checked: state.validated },
-                { key: 'config_verified', label: 'Restored configuration, paths, and permissions verified', required: true, checked: state.validated },
-              ],
-              app_health_confirmed_at: state.validated ? '2026-04-15T10:15:00Z' : null,
-              readiness_status: state.validated ? 'ready_for_cutover' : 'validation_required',
-              schedule_locked: !state.unlocked,
-              schedule_enabled: state.unlocked,
-              can_unlock: state.reviewResolved && state.validated,
-              gates: [],
-              unmet_gates: [],
-            }
+          ? (() => {
+              const v = buildValidationUnmetGates(state);
+              const drillPassed = v.restoreRunId > 0 && Boolean(v.isolatedDest) && v.checksPassed;
+              const backupPassed = v.backupRunId > 0;
+              return {
+                id: 1,
+                schedule_key: 'main',
+                production_job_id: 202,
+                backup_run_id: v.backupRunId,
+                backup_run_status: backupPassed ? 'success' : '',
+                expected_containers: ['mosquitto'],
+                covered_containers: backupPassed ? ['mosquitto'] : [],
+                missing_containers: backupPassed ? [] : ['mosquitto'],
+                archive_verification_status: backupPassed ? 'verified' : 'pending',
+                restore_run_id: v.restoreRunId,
+                restore_run_status: drillPassed ? 'success' : '',
+                restore_drill_status: drillPassed ? 'passed' : 'pending',
+                automated_checks: {
+                  isolated_destination: v.isolatedDest,
+                  archive_readable: v.checksPassed,
+                  paths_verified: v.checksPassed,
+                  files_extracted: v.checksPassed,
+                  container_started: v.checksPassed,
+                },
+                app_health_checklist: [
+                  { key: 'data_integrity', label: 'Restored application data integrity verified', required: true, checked: v.healthConfirmed },
+                  { key: 'app_boots_cleanly', label: 'Application starts and responds cleanly in isolated test', required: true, checked: v.healthConfirmed },
+                  { key: 'config_verified', label: 'Restored configuration, paths, and permissions verified', required: true, checked: v.healthConfirmed },
+                ],
+                app_health_confirmed_at: v.healthConfirmed ? '2026-04-15T10:15:00Z' : null,
+                readiness_status: v.canUnlock ? 'ready_for_cutover' : 'validation_required',
+                schedule_locked: !state.unlocked,
+                schedule_enabled: state.unlocked,
+                can_unlock: v.canUnlock,
+                gates: [],
+                unmet_gates: v.unmet,
+              };
+            })()
           : null,
       },
     ],
@@ -429,7 +486,34 @@ async function setupMigrationMocks(page: Page, state: MigrationMockState) {
     }
 
     if (path.match(/\/schedules\/[^/]+\/validate$/) && method === 'POST') {
-      state.validated = true;
+      const body = (route.request().postDataJSON() || {}) as Record<string, any>;
+      if (typeof body.backup_run_id === 'number' && body.backup_run_id > 0) {
+        state.backupRunId = body.backup_run_id;
+      }
+      if (typeof body.restore_run_id === 'number' && body.restore_run_id > 0) {
+        state.restoreRunId = body.restore_run_id;
+      }
+      if (typeof body.isolated_destination === 'string' && body.isolated_destination.trim() !== '') {
+        state.isolatedDestination = body.isolated_destination.trim();
+      }
+      const checks = (body.automated_checks || {}) as Record<string, any>;
+      if (
+        checks.archive_readable === true &&
+        checks.paths_verified === true &&
+        checks.files_extracted === true &&
+        (checks.container_started === true || (checks.container_start_skipped === true && String(checks.container_start_reason || '').trim() !== ''))
+      ) {
+        state.automatedChecksPassed = true;
+      }
+      if (body.confirm_app_health === true) {
+        const checklist = Array.isArray(body.app_health_checklist) ? body.app_health_checklist : [];
+        const allReqChecked = checklist.length > 0 && checklist.every((item: any) => !item.required || item.checked === true);
+        if (allReqChecked) {
+          state.appHealthConfirmed = true;
+        }
+      }
+      const v = buildValidationUnmetGates(state);
+      state.validated = v.canUnlock;
       const sess = buildSession(state);
       return route.fulfill({
         status: 200,
@@ -442,6 +526,17 @@ async function setupMigrationMocks(page: Page, state: MigrationMockState) {
     }
 
     if (path.match(/\/schedules\/[^/]+\/unlock$/) && method === 'POST') {
+      const v = buildValidationUnmetGates(state);
+      if (!v.canUnlock) {
+        return route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: 'schedule unlock blocked by unmet validation gates',
+            unmet_gates: v.unmet,
+          }),
+        });
+      }
       state.unlocked = true;
       const sess = buildSession(state);
       return route.fulfill({
@@ -541,10 +636,51 @@ test.describe('AppData Backup Guided Migration', () => {
     await expect(page.getByText('Review legacy hook scripts')).toBeVisible();
     await page.getByRole('button', { name: /Accept Review legacy hook scripts/i }).click();
 
-    // 5. Tab 4: Validate & Unlock.
+    // 5. Tab 4: Validate & Unlock — verify gates block unlock until real evidence & health checks are submitted.
     await page.getByRole('tab', { name: /4\. Validate & Unlock/i }).click();
-    await page.getByRole('button', { name: /Save Validation Evidence|Save Evidence/i }).first().click();
-    await page.getByRole('button', { name: /Unlock Schedule/i }).first().click();
+    const unlockBtn = page.getByRole('button', { name: /Unlock Schedule/i }).first();
+    const confirmHealthBtn = page.getByRole('button', { name: /Confirm Application Health/i }).first();
+
+    // Blank submission must NOT satisfy gates or enable unlock.
+    await expect(unlockBtn).toBeDisabled();
+    await expect(confirmHealthBtn).toBeDisabled();
+    await page.getByRole('button', { name: /Save Validation Evidence/i }).first().click();
+    await expect(unlockBtn).toBeDisabled();
+
+    // Direct API unlock attempt before gates are met must be refused with 409 + unmet_gates.
+    const refusedUnlock = await page.evaluate(async () => {
+      const res = await fetch('/api/v1/migrations/appdata/sessions/42/schedules/main/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enable_schedule: true }),
+      });
+      return { status: res.status, body: await res.json() };
+    });
+    expect(refusedUnlock.status).toBe(409);
+    expect(refusedUnlock.body.unmet_gates.length).toBeGreaterThan(0);
+
+    // Fill real Backup Run ID, Restore Run ID, Isolated Destination, and automated drill checks.
+    await page.getByLabel('Fresh Backup Run ID').fill('501');
+    await page.getByLabel('Isolated Restore Run ID').fill('502');
+    await page.getByLabel('Isolated Restore Destination').fill('/mnt/user/vault-drill');
+    await page.getByLabel('Archive readable').check();
+    await page.getByLabel('Paths verified').check();
+    await page.getByLabel('Files extracted to isolated destination').check();
+    await page.getByLabel('Test container started cleanly').check();
+    await page.getByRole('button', { name: /Save Validation Evidence/i }).first().click();
+
+    // Unlock must still stay blocked until explicit application-health confirmation is completed.
+    await expect(unlockBtn).toBeDisabled();
+
+    // Check all required application-health items and confirm.
+    await page.getByLabel(/Restored application data integrity verified/i).check();
+    await page.getByLabel(/Application starts and responds cleanly in isolated test/i).check();
+    await page.getByLabel(/Restored configuration, paths, and permissions verified/i).check();
+    await expect(confirmHealthBtn).toBeEnabled();
+    await confirmHealthBtn.click();
+
+    await expect(unlockBtn).toBeEnabled();
+    await unlockBtn.click();
 
     // 6. Tab 5: Cutover readiness refusal when pending repair gate is unmet.
     await page.getByRole('tab', { name: /5\. Cutover & Complete/i }).click();

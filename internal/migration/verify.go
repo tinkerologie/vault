@@ -662,7 +662,7 @@ func (s *Service) updateSessionAfterVerification(ctx context.Context, sessionID 
 	summaryJSON, _ := json.Marshal(summary)
 	sess.SummaryJSON = string(summaryJSON)
 	sess.NeedsAttention = needsAttention
-	if sess.Status != SessionStatusSourceUnavailable {
+	if sess.Status != SessionStatusSourceUnavailable && (sess.Status != SessionStatusCompleted || sess.CutoverConfirmedAt == nil) {
 		if needsAttention {
 			sess.Status = SessionStatusNeedsAttention
 		} else {

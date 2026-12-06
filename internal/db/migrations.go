@@ -519,6 +519,7 @@ var alterMigrations = []string{
 	"ALTER TABLE restore_points ADD COLUMN legacy_available INTEGER NOT NULL DEFAULT 1",
 	"ALTER TABLE storage_destinations ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
 	"ALTER TABLE storage_destinations ADD COLUMN migration_source TEXT NOT NULL DEFAULT ''",
+	"CREATE UNIQUE INDEX IF NOT EXISTS idx_restore_points_legacy_set_unique ON restore_points(legacy_set_id) WHERE legacy_set_id > 0",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

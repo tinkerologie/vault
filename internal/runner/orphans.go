@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -38,6 +40,37 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 	}
 	defer storage.CloseAdapter(adapter)
 
+	// Collect any read-only legacy destinations so repaired or shared legacy
+	// source paths can never be flagged or deleted as orphans when scanning an
+	// original writable destination.
+	var (
+		destLocalRoot     string
+		legacyLocalRoots  []string
+		sameLegacyDestIDs = make(map[int64]struct{})
+	)
+	if dest.Type == "local" {
+		if p := extractLocalDestPath(dest.Config); p != "" {
+			destLocalRoot = resolveOrphanPath(p)
+		}
+	}
+	allDests, err := r.db.ListStorageDestinations()
+	if err != nil {
+		return nil, 0, fmt.Errorf("list storage destinations: %w", err)
+	}
+	for _, d := range allDests {
+		if !d.IsReadOnlyLegacy() {
+			continue
+		}
+		if d.Type == dest.Type && strings.TrimSpace(d.Config) == strings.TrimSpace(dest.Config) {
+			sameLegacyDestIDs[d.ID] = struct{}{}
+		}
+		if destLocalRoot != "" && d.Type == "local" {
+			if p := extractLocalDestPath(d.Config); p != "" {
+				legacyLocalRoots = append(legacyLocalRoots, resolveOrphanPath(p))
+			}
+		}
+	}
+
 	// Collect every active restore-point storage_path for jobs that
 	// target this destination. Each path is treated as a prefix; any
 	// file underneath belongs to a known backup.
@@ -51,7 +84,8 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 		// destination of its own but keeps its files on one, so its paths
 		// count as known everywhere.
 		unbound := job.SourceID != 0 && job.StorageDestID == 0
-		if job.StorageDestID != dest.ID && !unbound {
+		_, sharedLegacy := sameLegacyDestIDs[job.StorageDestID]
+		if job.StorageDestID != dest.ID && !unbound && !sharedLegacy {
 			continue
 		}
 		// Missing rows would make live backups look orphaned, so a failure
@@ -77,6 +111,16 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 		// Vault-internal artifacts are never orphans.
 		if strings.HasPrefix(clean, "_vault/") || clean == "_vault" {
 			return
+		}
+		// Any local file inside or overlapping a read-only legacy destination
+		// root is protected from orphan cleanup.
+		if destLocalRoot != "" && len(legacyLocalRoots) > 0 {
+			full := resolveOrphanPath(filepath.Join(destLocalRoot, filepath.FromSlash(clean)))
+			for _, legacyRoot := range legacyLocalRoots {
+				if orphanPathWithin(full, legacyRoot) {
+					return
+				}
+			}
 		}
 		// Belongs to a known restore point if its path falls under
 		// any known prefix.
@@ -183,4 +227,42 @@ func walkStorage(adapter storage.Adapter, prefix string, cb func(string, int64))
 		}
 	}
 	return nil
+}
+
+func extractLocalDestPath(configJSON string) string {
+	var cfg struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.Path)
+}
+
+func resolveOrphanPath(p string) string {
+	cleaned := filepath.Clean(p)
+	cur := cleaned
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func orphanPathWithin(candidate, root string) bool {
+	if candidate == root {
+		return true
+	}
+	rel, err := filepath.Rel(root, candidate)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
