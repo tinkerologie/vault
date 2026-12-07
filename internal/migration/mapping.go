@@ -204,6 +204,20 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 	}
 
+	hasConfig := strings.TrimSpace(sess.ConfigPath) != ""
+	var inferredBySched map[string][]string
+	if !hasConfig {
+		dbSets, err := s.db.ListMigrationSets(ctx, sessionID)
+		if err != nil {
+			return ReconstructResult{}, fmt.Errorf("list migration sets: %w", err)
+		}
+		dbArtifacts, err := s.db.ListMigrationArtifactsBySession(ctx, sessionID)
+		if err != nil {
+			return ReconstructResult{}, fmt.Errorf("list migration artifacts: %w", err)
+		}
+		inferredBySched = inferredContainersBySchedule(dbSets, dbArtifacts)
+	}
+
 	// Phase 1: Plan & check all conflicts BEFORE mutating anything.
 	var (
 		plans          = make([]plannedSchedule, 0, len(dbSchedules))
@@ -221,6 +235,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 				Destination: sc.SourceRoot,
 			}
 		}
+		summary = effectiveScheduleSummary(summary, hasConfig, inferredBySched[sc.ScheduleKey])
 
 		in := inputsByKey[sc.ScheduleKey]
 		mode := strings.ToLower(strings.TrimSpace(in.Mode))
@@ -1892,6 +1907,55 @@ func collectMandatoryReviews(sc ScheduleSettingsSummary) []db.MigrationReview {
 	}
 
 	return reviews
+}
+
+func inferredContainersBySchedule(sets []db.MigrationSet, artifacts []db.MigrationArtifact) map[string][]string {
+	setSched := make(map[int64]string, len(sets))
+	for _, s := range sets {
+		setSched[s.ID] = s.ScheduleKey
+	}
+	seenBySched := make(map[string]map[string]struct{})
+	for _, a := range artifacts {
+		if a.ArtifactType != ArtifactTypeContainerArchive {
+			continue
+		}
+		name := strings.TrimSpace(a.ContainerName)
+		if name == "" {
+			continue
+		}
+		schedKey := setSched[a.SetID]
+		if schedKey == "" {
+			continue
+		}
+		if seenBySched[schedKey] == nil {
+			seenBySched[schedKey] = make(map[string]struct{})
+		}
+		seenBySched[schedKey][name] = struct{}{}
+	}
+	out := make(map[string][]string, len(seenBySched))
+	for schedKey, set := range seenBySched {
+		names := make([]string, 0, len(set))
+		for name := range set {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		out[schedKey] = names
+	}
+	return out
+}
+
+func effectiveScheduleSummary(sc ScheduleSettingsSummary, hasConfig bool, inferredContainers []string) ScheduleSettingsSummary {
+	if hasConfig || sc.SettingsVersion > 0 || len(inferredContainers) == 0 {
+		return sc
+	}
+	eff := sc
+	eff.DefaultSkip = true
+	eff.ContainerOrder = append([]string(nil), inferredContainers...)
+	eff.ContainerOverrides = make(map[string]ContainerOverride, len(inferredContainers))
+	for _, name := range inferredContainers {
+		eff.ContainerOverrides[name] = ContainerOverride{Skip: "no"}
+	}
+	return eff
 }
 
 func collectOverriddenContainers(sc ScheduleSettingsSummary, pred func(ContainerOverride) bool) []string {

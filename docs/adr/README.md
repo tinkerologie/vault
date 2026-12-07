@@ -26,4 +26,6 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 
 - [0011: Separate legacy migration history from production Jobs](0011-separate-legacy-history-from-production-jobs.md) (superseded by 0012)
 
-- [0012: Simplify AppData Backup migration and separate imported history from future Jobs](0012-simplified-appdata-migration-and-imported-history.md)
+- [0012: Simplify AppData Backup migration and separate imported history from future Jobs](0012-simplified-appdata-migration-and-imported-history.md) (superseded by 0013)
+
+- [0013: Native AppData Backup Job conversion and DB-only Imported History retirement](0013-native-appdata-job-conversion-and-imported-history-retirement.md)

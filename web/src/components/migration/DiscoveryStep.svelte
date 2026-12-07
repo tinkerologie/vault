@@ -22,6 +22,7 @@
     onDiscoverAuto,
     onDiscoverManual,
     onResumeSession,
+    onConvertSession = null,
   } = $props()
 
   let configPath = $state('')
@@ -145,6 +146,10 @@
     onDiscoverManual?.({ config_path: cfg, source_path: src })
   }
 
+  function needsVaultJobConversion(sess) {
+    return Boolean(sess?.has_imported_history && !sess?.has_linked_vault_job)
+  }
+
   function formatStatus(status) {
     switch (status) {
       case 'discovered': return 'Ready'
@@ -195,6 +200,16 @@
       </div>
 
       <div class="flex items-center gap-2 shrink-0">
+        {#if onConvertSession && needsVaultJobConversion(bannerSession)}
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={busy}
+            onclick={() => onConvertSession?.(bannerSession.id)}
+          >
+            Convert to Vault Job
+          </button>
+        {/if}
         <button
           type="button"
           class="btn btn-secondary"
@@ -415,14 +430,26 @@
                   <p class="text-xs text-text-dim font-mono truncate">{sess.config_path}</p>
                 {/if}
               </div>
-              <button
-                type="button"
-                class="btn btn-secondary shrink-0"
-                disabled={busy}
-                onclick={() => onResumeSession?.(sess.id)}
-              >
-                Open
-              </button>
+              <div class="flex items-center gap-2 shrink-0">
+                {#if onConvertSession && needsVaultJobConversion(sess)}
+                  <button
+                    type="button"
+                    class="btn btn-primary shrink-0"
+                    disabled={busy}
+                    onclick={() => onConvertSession?.(sess.id)}
+                  >
+                    Convert to Vault Job
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-secondary shrink-0"
+                  disabled={busy}
+                  onclick={() => onResumeSession?.(sess.id)}
+                >
+                  Open
+                </button>
+              </div>
             </div>
           {/each}
         </div>
