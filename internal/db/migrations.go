@@ -623,4 +623,9 @@ var dataMigrations = []string{
 	// colliding with an existing job name. Idempotent on re-open.
 	"UPDATE jobs SET name = substr(name, 1, length(name) - 9) || ' (Imported)' WHERE job_kind = 'legacy_history' AND name LIKE '% (Legacy)' AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.name = substr(jobs.name, 1, length(jobs.name) - 9) || ' (Imported)')",
 	"UPDATE jobs SET description = replace(description, 'AppData Backup legacy history', 'AppData Backup history') WHERE job_kind = 'legacy_history' AND description LIKE '%AppData Backup legacy history%'",
+	// Normalize legacy migration_production Jobs to standard (#814 / Spec #813)
+	// so migrated Jobs behave identically to native Vault Jobs while preserving
+	// their Job Items, Destination, schedule, and Migration Session links.
+	// Idempotent on re-open.
+	"UPDATE jobs SET job_kind = 'standard', schedule_locked = 0 WHERE job_kind = 'migration_production'",
 }

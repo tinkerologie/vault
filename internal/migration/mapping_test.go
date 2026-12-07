@@ -171,7 +171,7 @@ func TestReconstructProductionJobs_ExactMappingsAndExtraSchedule(t *testing.T) {
 	if mainJob.Enabled || mainJob.ScheduleLocked || mainJob.IsProductionLocked() {
 		t.Fatalf("main production job must start disabled and unlocked: %+v", mainJob)
 	}
-	if mainJob.JobKind != db.JobKindMigrationProduction || mainJob.MigrationSessionID != sess.ID {
+	if mainJob.JobKind != db.JobKindStandard || mainJob.MigrationSessionID != sess.ID {
 		t.Fatalf("unexpected main job kind/session: kind=%q sess=%d", mainJob.JobKind, mainJob.MigrationSessionID)
 	}
 	if mainJob.KeepDaily != 7 || mainJob.KeepWeekly != 4 || mainJob.KeepMonthly != 6 || mainJob.KeepYearly != 1 {
@@ -532,7 +532,7 @@ func TestScheduleLockEnforcedByJobIntake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected enabling unlocked migrated job to succeed, got %v", err)
 	}
-	if !saved.Enabled || saved.ScheduleLocked || saved.JobKind != db.JobKindMigrationProduction {
+	if !saved.Enabled || saved.ScheduleLocked || saved.JobKind != db.JobKindStandard {
 		t.Fatalf("ordinary edit must preserve unlocked state and job_kind: %+v", saved)
 	}
 
@@ -543,7 +543,7 @@ func TestScheduleLockEnforcedByJobIntake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("disabled edit should succeed: %v", err)
 	}
-	if disabled.Enabled || disabled.ScheduleLocked || disabled.JobKind != db.JobKindMigrationProduction {
+	if disabled.Enabled || disabled.ScheduleLocked || disabled.JobKind != db.JobKindStandard {
 		t.Fatalf("unexpected disabled job state: %+v", disabled)
 	}
 }
