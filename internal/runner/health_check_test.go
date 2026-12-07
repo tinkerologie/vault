@@ -384,3 +384,74 @@ func TestCheckStorageDestinationSkipsReadOnlyLegacy(t *testing.T) {
 			got.LastHealthCheckStatus, got.ConsecutiveFailures, got.BreakerState)
 	}
 }
+
+// TestHealthChecksClearStaleLegacyFailureState verifies that if a read-only
+// legacy destination already has persisted failed health or open circuit-breaker
+// state from before the upgrade, both RunHealthChecks and CheckStorageDestination
+// clear that stale state without probing disk.
+func TestHealthChecksClearStaleLegacyFailureState(t *testing.T) {
+	t.Parallel()
+	r, database, _ := setupTestRunner(t)
+	missingDir := filepath.Join(t.TempDir(), "stale-legacy")
+
+	sweepID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "Stale Legacy Sweep",
+		Type:            "local",
+		Config:          `{"path":"` + missingDir + `"}`,
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneShotID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "Stale Legacy One-Shot",
+		Type:            "local",
+		Config:          `{"path":"` + missingDir + `"}`,
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []int64{sweepID, oneShotID} {
+		if err := database.UpdateStorageDestinationHealth(id, "failed", "folder removed"); err != nil {
+			t.Fatalf("seed failed health for %d: %v", id, err)
+		}
+		if err := database.OpenBreaker(id, 4); err != nil {
+			t.Fatalf("seed open breaker for %d: %v", id, err)
+		}
+	}
+
+	// 1. CheckStorageDestination clears stale state on one-shot check.
+	oneShotDest, err := database.GetStorageDestination(oneShotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _ := r.CheckStorageDestination(oneShotDest)
+	if status != "skipped" {
+		t.Fatalf("CheckStorageDestination status = %q, want skipped", status)
+	}
+	gotOneShot, err := database.GetStorageDestination(oneShotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotOneShot.LastHealthCheckStatus != "" || gotOneShot.LastHealthCheckError != "" ||
+		gotOneShot.LastHealthCheckAt != nil || gotOneShot.ConsecutiveFailures != 0 ||
+		gotOneShot.BreakerState != "closed" || gotOneShot.BreakerOpenedAt != nil {
+		t.Errorf("one-shot stale legacy health not cleared: %+v", gotOneShot)
+	}
+
+	// 2. RunHealthChecks clears stale state during sweep.
+	r.RunHealthChecks()
+	gotSweep, err := database.GetStorageDestination(sweepID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSweep.LastHealthCheckStatus != "" || gotSweep.LastHealthCheckError != "" ||
+		gotSweep.LastHealthCheckAt != nil || gotSweep.ConsecutiveFailures != 0 ||
+		gotSweep.BreakerState != "closed" || gotSweep.BreakerOpenedAt != nil {
+		t.Errorf("sweep stale legacy health not cleared: %+v", gotSweep)
+	}
+}

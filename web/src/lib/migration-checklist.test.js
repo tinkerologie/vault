@@ -62,13 +62,25 @@ describe('sessionHasConfig', () => {
 })
 
 describe('buildChecklistItems', () => {
-  it('returns preview_items verbatim when provided', () => {
+  it('returns preview_items verbatim when provided (including an explicit empty array)', () => {
     const preview = [
       { key: 'container:plex', item_type: 'container', item_name: 'plex', group: 'Media', stale: false, pre_checked: true },
       { key: 'flash:/boot', item_type: 'folder', item_name: 'Flash Drive', path: '/boot', preset: 'flash', pre_checked: true },
     ]
     const sc = { preview_items: preview, preview_containers: ['ignored'] }
     expect(buildChecklistItems(sc)).toEqual(preview)
+
+    const emptyServerPreview = {
+      preview_items: [],
+      preview_containers: ['ignored'],
+      settings_summary: {
+        flash_backup: true,
+        include_files: ['/mnt/user/appdata/custom'],
+        container_order: ['plex'],
+      },
+    }
+    expect(buildChecklistItems(emptyServerPreview)).toEqual([])
+    expect(getSelectedItemKeys(emptyServerPreview, {})).toBeNull()
   })
 
   it('builds fallback checklist from config summary with groups, stale items, flash, and non-overlapping extra folders', () => {

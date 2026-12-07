@@ -226,6 +226,20 @@
     formTestResult = null
   })
   async function testFormConnection() {
+    if (form.type === 'local') {
+      const testPathErr =
+        (validateLocalPath ? validateLocalPath(form.config.path) : '') ||
+        ((form.config.path ?? '').trim() ? localStoragePathProblem(form.config.path) : '')
+      if (testPathErr) {
+        pathError = testPathErr
+        formTestResult = { success: false, error: testPathErr }
+        ontoast(testPathErr, 'error')
+        await tick()
+        document.getElementById(`${uid}-path`)?.focus()
+        return
+      }
+    }
+    pathError = ''
     formTesting = true
     formTestResult = null
     // Snapshot the config under test so a result that lands after the user has

@@ -23,6 +23,27 @@ describe('StorageForm Test Connection', () => {
     await vi.waitFor(() => expect(api.testStorageConfig).toHaveBeenCalled())
     expect(api.testStorageConfig.mock.calls[0][0].id).toBeUndefined()
   })
+
+  it('blocks Test Connection without calling testStorageConfig when validateLocalPath returns an error', async () => {
+    api.testStorageConfig.mockClear()
+    const ontoast = vi.fn()
+    const validateLocalPath = vi.fn((p) =>
+      p === '/mnt/user/appdatabackups' ? 'Destination path must not overlap the AppData Backup source folder.' : '',
+    )
+    render(StorageForm, {
+      props: {
+        initial: { name: 'Legacy Overlap', type: 'local', config: JSON.stringify({ path: '/mnt/user/appdatabackups' }) },
+        validateLocalPath,
+        ontoast,
+      },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: /test/i }))
+    expect(api.testStorageConfig).not.toHaveBeenCalled()
+    expect(ontoast).toHaveBeenCalledWith(
+      'Destination path must not overlap the AppData Backup source folder.',
+      'error',
+    )
+  })
 })
 
 // The SFTP form lets users set the host key. A refused connection tells them

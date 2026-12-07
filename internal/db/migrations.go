@@ -628,4 +628,9 @@ var dataMigrations = []string{
 	// their Job Items, Destination, schedule, and Migration Session links.
 	// Idempotent on re-open.
 	"UPDATE jobs SET job_kind = 'standard', schedule_locked = 0 WHERE job_kind = 'migration_production'",
+	// Clear any stale health-check failure or open circuit-breaker state on
+	// read-only legacy Destinations (#813). Read-only legacy Destinations are
+	// exempt from write-probe health checks, so pre-existing failure state
+	// would otherwise remain stuck forever. Idempotent on re-open.
+	"UPDATE storage_destinations SET last_health_check_at = NULL, last_health_check_status = '', last_health_check_error = '', consecutive_failures = 0, breaker_state = 'closed', breaker_opened_at = NULL WHERE (read_only = 1 OR TRIM(COALESCE(migration_source, '')) != '') AND (last_health_check_at IS NOT NULL OR COALESCE(last_health_check_status, '') != '' OR COALESCE(last_health_check_error, '') != '' OR COALESCE(consecutive_failures, 0) != 0 OR COALESCE(breaker_state, 'closed') != 'closed' OR breaker_opened_at IS NOT NULL)",
 }

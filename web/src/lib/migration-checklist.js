@@ -45,7 +45,7 @@ export function sessionHasConfig(session) {
 }
 
 export function buildChecklistItems(sc) {
-  if (Array.isArray(sc?.preview_items) && sc.preview_items.length > 0) {
+  if (Array.isArray(sc?.preview_items)) {
     return sc.preview_items
   }
 

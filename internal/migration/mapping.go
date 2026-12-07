@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -137,6 +138,7 @@ type plannedSchedule struct {
 	destPath         string
 	reuseDest        bool
 	updateDest       bool
+	translated       translatedSchedule
 }
 
 // ReconstructProductionJobs translates each schedule in a Migration Session into a
@@ -428,6 +430,53 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 	}
 
+	// Phase 2.5: Pre-validate and translate all non-skipped schedules BEFORE
+	// creating or mutating any Destinations or Jobs so a validation error on a
+	// later schedule never leaves an earlier schedule partially committed.
+	for i := range plans {
+		if err := ctx.Err(); err != nil {
+			return ReconstructResult{}, ErrOperationCancelled
+		}
+		plan := &plans[i]
+		if plan.mode == ReconstructModeSkip {
+			continue
+		}
+		if plan.mode == ReconstructModeAppendExisting {
+			existingItems, err := s.db.GetJobItemsContext(ctx, plan.targetJob.ID)
+			if err != nil {
+				return ReconstructResult{}, fmt.Errorf("read target job %d items: %w", plan.targetJob.ID, err)
+			}
+			existingItemNames := make(map[string]struct{}, len(existingItems))
+			for _, it := range existingItems {
+				if plan.summary.FlashBackup && isFlashFolderItem(it) {
+					continue
+				}
+				if name := strings.ToLower(strings.TrimSpace(it.ItemName)); name != "" {
+					existingItemNames[name] = struct{}{}
+				}
+			}
+			includeMissing := false
+			if plan.includeMissing != nil {
+				includeMissing = *plan.includeMissing
+			}
+			translated, selErr := translateSchedule(plan.summary, legacyRoots, plan.destPath, existingItemNames, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
+			if selErr != nil {
+				return ReconstructResult{}, selErr
+			}
+			plan.translated = translated
+			continue
+		}
+		includeMissing := true
+		if plan.includeMissing != nil {
+			includeMissing = *plan.includeMissing
+		}
+		translated, selErr := translateSchedule(plan.summary, legacyRoots, plan.destPath, nil, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
+		if selErr != nil {
+			return ReconstructResult{}, selErr
+		}
+		plan.translated = translated
+	}
+
 	// Phase 3: Create/update Destinations, Vault Jobs, JobItems (including Stale Items), and Notes/Reviews.
 	now := time.Now().UTC()
 	nowRFC3339 := now.Format(time.RFC3339)
@@ -451,7 +500,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 
 		if plan.mode == ReconstructModeAppendExisting {
-			res, err := s.executeAppendExistingPlan(ctx, sessionID, plan, legacyRoots, liveContainers, liveList, containerListerFailed, nowRFC3339)
+			res, err := s.executeAppendExistingPlan(ctx, sessionID, plan, nowRFC3339)
 			if err != nil {
 				return ReconstructResult{}, err
 			}
@@ -460,14 +509,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			continue
 		}
 
-		includeMissing := true
-		if plan.includeMissing != nil {
-			includeMissing = *plan.includeMissing
-		}
-		translated, selErr := translateSchedule(plan.summary, legacyRoots, plan.destPath, nil, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
-		if selErr != nil {
-			return ReconstructResult{}, selErr
-		}
+		translated := plan.translated
 
 		destID := plan.destID
 		destName := plan.destName
@@ -657,34 +699,9 @@ func (s *Service) executeAppendExistingPlan(
 	ctx context.Context,
 	sessionID int64,
 	plan plannedSchedule,
-	legacyRoots []string,
-	liveContainers map[string]ContainerInfo,
-	liveList []ContainerInfo,
-	containerListerFailed bool,
 	nowRFC3339 string,
 ) (TranslatedScheduleResult, error) {
-	existingItems, err := s.db.GetJobItemsContext(ctx, plan.targetJob.ID)
-	if err != nil {
-		return TranslatedScheduleResult{}, fmt.Errorf("read target job %d items: %w", plan.targetJob.ID, err)
-	}
-	existingItemNames := make(map[string]struct{}, len(existingItems))
-	for _, it := range existingItems {
-		if plan.summary.FlashBackup && isFlashFolderItem(it) {
-			continue
-		}
-		if name := strings.ToLower(strings.TrimSpace(it.ItemName)); name != "" {
-			existingItemNames[name] = struct{}{}
-		}
-	}
-
-	includeMissing := false
-	if plan.includeMissing != nil {
-		includeMissing = *plan.includeMissing
-	}
-	translated, selErr := translateSchedule(plan.summary, legacyRoots, plan.destPath, existingItemNames, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
-	if selErr != nil {
-		return TranslatedScheduleResult{}, selErr
-	}
+	translated := plan.translated
 
 	staleSet := make(map[string]struct{}, len(translated.staleNames))
 	for _, name := range translated.staleNames {
@@ -1395,6 +1412,10 @@ func translateExtraItems(
 			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (protected system path)", cleaned))
 			continue
 		}
+		if info, statErr := os.Stat(cleaned); statErr == nil && !info.IsDir() {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (regular files cannot be backed up as folders)", cleaned))
+			continue
+		}
 		if sc.FlashBackup && pathsOverlapMigration(cleaned, "/boot") {
 			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps Flash Drive Backup /boot)", cleaned))
 			continue
@@ -1461,11 +1482,17 @@ func isFlashFolderItem(it db.JobItem) bool {
 	}
 	var settings struct {
 		Preset string `json:"preset"`
+		Path   string `json:"path"`
 	}
-	if err := json.Unmarshal([]byte(it.Settings), &settings); err == nil && settings.Preset == "flash" {
-		return true
+	if err := json.Unmarshal([]byte(it.Settings), &settings); err == nil {
+		if strings.EqualFold(strings.TrimSpace(settings.Preset), "flash") {
+			return true
+		}
+		if p := strings.TrimSpace(settings.Path); p != "" && filepath.Clean(p) == "/boot" {
+			return true
+		}
 	}
-	return strings.EqualFold(strings.TrimSpace(it.ItemName), "Flash Drive")
+	return false
 }
 
 func migrationFolderItemPath(it db.JobItem) string {

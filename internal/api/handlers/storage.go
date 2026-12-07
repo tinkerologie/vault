@@ -1406,6 +1406,8 @@ func storageResponseWithCapacity(d db.StorageDestination) map[string]any {
 		"credentials_locked":       credentials.IsLocked(d.Config),
 		"dedup_enabled":            d.DedupEnabled,
 		"stage_beside_destination": d.StageBesideDestination,
+		"read_only":                d.ReadOnly,
+		"migration_source":         d.MigrationSource,
 		"last_health_check_at":     d.LastHealthCheckAt,
 		"last_health_check_status": d.LastHealthCheckStatus,
 		"last_health_check_error":  d.LastHealthCheckError,

@@ -272,3 +272,94 @@ func TestNormalizeMigrationProductionJobsDataMigration(t *testing.T) {
 	defer func() { _ = d3.Close() }()
 	verify(d3, "second upgrade")
 }
+
+// TestClearStaleLegacyDestinationHealthDataMigration verifies that upgrading
+// clears pre-existing failed health-check and open circuit-breaker state on
+// read-only legacy destinations while preserving writable destination health.
+func TestClearStaleLegacyDestinationHealthDataMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vault.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	legacyRO, err := d.CreateStorageDestination(StorageDestination{
+		Name:            "Legacy ReadOnly",
+		Type:            "local",
+		Config:          `{"path":"/mnt/user/old-ab"}`,
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatalf("create legacyRO: %v", err)
+	}
+	legacySourceOnly, err := d.CreateStorageDestination(StorageDestination{
+		Name:            "Legacy SourceOnly",
+		Type:            "local",
+		Config:          `{"path":"/mnt/user/old-ab-2"}`,
+		ReadOnly:        false,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatalf("create legacySourceOnly: %v", err)
+	}
+	writableID, err := d.CreateStorageDestination(StorageDestination{
+		Name:   "Writable Local",
+		Type:   "local",
+		Config: `{"path":"/mnt/user/vault"}`,
+	})
+	if err != nil {
+		t.Fatalf("create writable: %v", err)
+	}
+
+	for _, id := range []int64{legacyRO, legacySourceOnly, writableID} {
+		if err := d.UpdateStorageDestinationHealth(id, "failed", "folder missing"); err != nil {
+			t.Fatalf("seed health %d: %v", id, err)
+		}
+		if err := d.OpenBreaker(id, 3); err != nil {
+			t.Fatalf("seed breaker %d: %v", id, err)
+		}
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	verify := func(dbHandle *DB, pass string) {
+		t.Helper()
+		for _, id := range []int64{legacyRO, legacySourceOnly} {
+			got, err := dbHandle.GetStorageDestination(id)
+			if err != nil {
+				t.Fatalf("%s GetStorageDestination(%d): %v", pass, id, err)
+			}
+			if got.LastHealthCheckAt != nil || got.LastHealthCheckStatus != "" ||
+				got.LastHealthCheckError != "" || got.ConsecutiveFailures != 0 ||
+				got.BreakerState != "closed" || got.BreakerOpenedAt != nil {
+				t.Errorf("%s legacy dest %d still has stale health/breaker state: %+v", pass, id, got)
+			}
+		}
+
+		gotWritable, err := dbHandle.GetStorageDestination(writableID)
+		if err != nil {
+			t.Fatalf("%s GetStorageDestination(writable): %v", pass, err)
+		}
+		if gotWritable.LastHealthCheckStatus != "failed" || gotWritable.BreakerState != "open" || gotWritable.ConsecutiveFailures != 3 {
+			t.Errorf("%s writable dest health should be preserved, got %+v", pass, gotWritable)
+		}
+	}
+
+	d2, err := Open(path)
+	if err != nil {
+		t.Fatalf("first reopen: %v", err)
+	}
+	verify(d2, "first upgrade")
+	if err := d2.Close(); err != nil {
+		t.Fatalf("Close d2: %v", err)
+	}
+
+	d3, err := Open(path)
+	if err != nil {
+		t.Fatalf("second reopen: %v", err)
+	}
+	defer func() { _ = d3.Close() }()
+	verify(d3, "second upgrade")
+}

@@ -844,7 +844,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		notes := []TranslationNote{}
 		missingContainers := []string{}
 		var previewContainers []string
-		var previewItems []PreviewItem
+		previewItems := []PreviewItem{}
 		inferred := inferredBySched[sc.ScheduleKey]
 		canInfer := hasConfig || len(inferred) > 0
 		if canInfer {
