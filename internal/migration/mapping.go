@@ -387,7 +387,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			StorageDestID:      destID,
 			JobKind:            db.JobKindMigrationProduction,
 			MigrationSessionID: sessionID,
-			ScheduleLocked:     true, // Locked until #763 validation passes.
+			ScheduleLocked:     false,
 		}
 
 		var prodJobID int64
@@ -472,7 +472,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			ContainerCount:     len(translated.items),
 			StaleItems:         staleOut,
 			ReviewCount:        len(translated.reviews),
-			ScheduleLocked:     true,
+			ScheduleLocked:     false,
 		})
 	}
 

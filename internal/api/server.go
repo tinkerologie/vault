@@ -121,12 +121,11 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
-	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+6)
+	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)
 	migOpts = append(migOpts,
 		migration.WithBroadcaster(s.hub),
 		migration.WithContainerLister(dockerContainerLister{}),
 		migration.WithContainerLifecycle(dockerContainerLifecycle{}),
-		migration.WithValidationRunner(runnerValidationAdapter{db: database, runner: s.runner}),
 		migration.WithExecutionGate(runnerExecutionGate{runner: s.runner}),
 		migration.WithScheduleReloader(func() error {
 			if s.schedReload != nil {
@@ -386,83 +385,4 @@ func (g runnerExecutionGate) Acquire(ctx context.Context) (func(), error) {
 		return func() {}, nil
 	}
 	return g.runner.AcquireExclusiveSlot(ctx)
-}
-
-// runnerValidationAdapter adapts *runner.Runner + *db.DB to migration.ValidationRunner
-// so migration validation can trigger real Vault backups and isolated restore drills.
-type runnerValidationAdapter struct {
-	db     *db.DB
-	runner *runner.Runner
-}
-
-func (a runnerValidationAdapter) TriggerBackupRun(ctx context.Context, jobID int64) (int64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if a.runner == nil || a.db == nil {
-		return 0, errors.New("backup runner unavailable")
-	}
-	var prevID int64
-	if runs, err := a.db.GetJobRuns(jobID, 1); err == nil && len(runs) > 0 {
-		prevID = runs[0].ID
-	}
-	a.runner.RunJobManual(jobID)
-	runs, err := a.db.GetJobRuns(jobID, 5)
-	if err != nil {
-		return 0, err
-	}
-	for _, run := range runs {
-		if run.ID > prevID && run.RunType != "restore" {
-			return run.ID, nil
-		}
-	}
-	return 0, errors.New("backup run did not produce a recorded job run")
-}
-
-func (a runnerValidationAdapter) TriggerIsolatedRestore(ctx context.Context, jobID int64, restorePointID int64, destPath string) (int64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if a.runner == nil || a.db == nil {
-		return 0, errors.New("restore runner unavailable")
-	}
-	rp, err := a.db.GetRestorePoint(restorePointID)
-	if err != nil {
-		return 0, err
-	}
-	if rp.JobID != jobID {
-		return 0, errors.New("restore point does not belong to job")
-	}
-	items, err := a.db.GetJobItems(jobID)
-	if err != nil {
-		return 0, err
-	}
-	targets := make([]runner.RestoreTarget, 0, len(items))
-	for _, it := range items {
-		if it.MissingSince != nil {
-			continue
-		}
-		targets = append(targets, runner.RestoreTarget{
-			Name: it.ItemName,
-			Type: it.ItemType,
-		})
-	}
-	if len(targets) == 0 {
-		return 0, errors.New("no restorable items found on production job")
-	}
-	var prevID int64
-	if runs, err := a.db.GetJobRuns(jobID, 1); err == nil && len(runs) > 0 {
-		prevID = runs[0].ID
-	}
-	a.runner.RunIsolatedRestoreDrill(rp, targets, destPath, "")
-	runs, err := a.db.GetJobRuns(jobID, 5)
-	if err != nil {
-		return 0, err
-	}
-	for _, run := range runs {
-		if run.ID > prevID && run.RunType == "restore" {
-			return run.ID, nil
-		}
-	}
-	return 0, errors.New("isolated restore drill did not produce a recorded restore run")
 }

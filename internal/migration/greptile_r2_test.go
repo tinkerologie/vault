@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -297,152 +296,6 @@ func TestRestoreArtifactToAlternate_CatchesSameSizeTamperingOfVerifiedArtifact(t
 	}
 	if updated.IntegrityStatus != IntegrityStatusFailed {
 		t.Fatalf("expected artifact integrity_status=%q after tamper detection, got %q", IntegrityStatusFailed, updated.IntegrityStatus)
-	}
-}
-
-// Issue 6 & 7: evaluateRestoreDrillEvidence rejects isolated_drill=false and mismatched
-// restore_destination; validateIsolatedDestination rejects symlink aliases to live mounts.
-func TestValidation_RejectsNonIsolatedDrillMismatchedDestAndSymlinkAlias(t *testing.T) {
-	database, root := openR2TestDB(t)
-	ctx := context.Background()
-
-	liveAppdata := filepath.Join(root, "live-appdata")
-	if err := os.MkdirAll(liveAppdata, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.SetSetting("appdata_path", liveAppdata); err != nil {
-		t.Fatal(err)
-	}
-
-	// Symlink alias pointing into live appdata.
-	aliasDest := filepath.Join(root, "drill-alias")
-	if err := os.Symlink(liveAppdata, aliasDest); err != nil {
-		t.Fatal(err)
-	}
-
-	liveMount := filepath.Join(root, "custom-container-mount")
-	if err := os.MkdirAll(liveMount, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mountAlias := filepath.Join(root, "mount-alias")
-	if err := os.Symlink(liveMount, mountAlias); err != nil {
-		t.Fatal(err)
-	}
-
-	svc := NewService(database, WithContainerLister(r2FakeContainerLister{
-		containers: []ContainerInfo{{Name: "plex", MountSources: []string{liveMount}}},
-	}))
-
-	// Issue 7: both aliases must be rejected by validateIsolatedDestination.
-	if _, err := svc.validateIsolatedDestination(ctx, aliasDest, 0); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput for symlink alias to live appdata, got %v", err)
-	}
-	if _, err := svc.validateIsolatedDestination(ctx, mountAlias, 0); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput for symlink alias to container mount, got %v", err)
-	}
-
-	// Issue 6: Create a job + backup run + restore point, then test isolated_drill=false and mismatched dest.
-	destID, err := database.CreateStorageDestination(db.StorageDestination{
-		Name: "Prod Dest", Type: "local", Config: `{"path":"` + filepath.Join(root, "prod-dest") + `"}`,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	job, _, err := database.CreateJobWithItems(ctx, db.Job{
-		Name: "Prod Job", Enabled: false, Schedule: "0 3 * * *", StorageDestID: destID,
-	}, []db.JobItem{{ItemName: "plex", ItemType: "container", Settings: `{"path":"` + liveMount + `"}`}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	now := time.Now().UTC()
-	backupCompleted := now.Add(2 * time.Second)
-	backupRunID, err := database.CreateJobRun(db.JobRun{
-		JobID: job.ID, Status: "success", RunType: "backup", BackupType: "full",
-		StartedAt: now, CompletedAt: &backupCompleted, ItemsTotal: 1, ItemsDone: 1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rpID, err := database.CreateRestorePoint(db.RestorePoint{
-		JobID: job.ID, JobRunID: backupRunID, BackupType: "full",
-		StoragePath: "rp1", SizeBytes: 123,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	backupRun, _ := database.GetJobRun(backupRunID)
-
-	goodDest := filepath.Join(root, "good-drill")
-	otherDest := filepath.Join(root, "other-drill")
-	itemLog, _ := json.Marshal([]map[string]any{{"name": "plex", "type": "container", "status": "ok"}})
-
-	// Case A: restore run with isolated_drill: false -> must fail drillGate!
-	nonIsoRunID, err := database.CreateJobRun(db.JobRun{
-		JobID: job.ID, Status: "success", RunType: "restore", BackupType: "full",
-		StartedAt: now.Add(10 * time.Second), CompletedAt: &backupCompleted,
-		ItemsTotal: 1, ItemsDone: 1, Log: string(itemLog),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = database.Exec(`UPDATE job_runs SET started_at = ?, log = ? WHERE id = ?`, now.Add(10*time.Second), string(itemLog), nonIsoRunID)
-	nonIsoDetails, _ := json.Marshal(map[string]any{
-		"restore_point_id":    rpID,
-		"restore_destination": goodDest,
-		"isolated_drill":      false,
-		"items_list":          []string{"plex"},
-	})
-	_, _ = database.AppendRunLog(ctx, db.RunLogEntry{RunID: nonIsoRunID, Level: "info", Message: "Run details", Data: string(nonIsoDetails)})
-
-	viewA := &ScheduleValidationView{
-		BackupRestorePointID: rpID,
-		RestoreRunID:         nonIsoRunID,
-		AutomatedChecks: AutomatedDrillChecks{
-			IsolatedDestination: goodDest,
-			ArchiveReadable:     true,
-			PathsVerified:       true,
-			FilesExtracted:      true,
-			ContainerStarted:    true,
-		},
-	}
-	drillGateA, _ := svc.evaluateRestoreDrillEvidence(ctx, job.ID, now.Add(-time.Minute), &backupRun, []string{"plex"}, viewA)
-	if drillGateA.Passed || !strings.Contains(drillGateA.Reason, "not executed as an isolated drill") {
-		t.Fatalf("expected isolated_drill=false rejected, got passed=%v reason=%q", drillGateA.Passed, drillGateA.Reason)
-	}
-
-	// Case B: restore run with mismatched restore_destination -> must fail drillGate!
-	mismatchRunID, err := database.CreateJobRun(db.JobRun{
-		JobID: job.ID, Status: "success", RunType: "restore", BackupType: "full",
-		StartedAt: now.Add(15 * time.Second), CompletedAt: &backupCompleted,
-		ItemsTotal: 1, ItemsDone: 1, Log: string(itemLog),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = database.Exec(`UPDATE job_runs SET started_at = ?, log = ? WHERE id = ?`, now.Add(15*time.Second), string(itemLog), mismatchRunID)
-	mismatchDetails, _ := json.Marshal(map[string]any{
-		"restore_point_id":    rpID,
-		"restore_destination": otherDest,
-		"isolated_drill":      true,
-		"items_list":          []string{"plex"},
-	})
-	_, _ = database.AppendRunLog(ctx, db.RunLogEntry{RunID: mismatchRunID, Level: "info", Message: "Run details", Data: string(mismatchDetails)})
-
-	viewB := &ScheduleValidationView{
-		BackupRestorePointID: rpID,
-		RestoreRunID:         mismatchRunID,
-		AutomatedChecks: AutomatedDrillChecks{
-			IsolatedDestination: goodDest,
-			ArchiveReadable:     true,
-			PathsVerified:       true,
-			FilesExtracted:      true,
-			ContainerStarted:    true,
-		},
-	}
-	drillGateB, _ := svc.evaluateRestoreDrillEvidence(ctx, job.ID, now.Add(-time.Minute), &backupRun, []string{"plex"}, viewB)
-	if drillGateB.Passed || !strings.Contains(drillGateB.Reason, "does not match claimed isolated_destination") {
-		t.Fatalf("expected destination mismatch rejected, got passed=%v reason=%q", drillGateB.Passed, drillGateB.Reason)
 	}
 }
 
@@ -895,20 +748,7 @@ func TestMigration_CoverageTopUp(t *testing.T) {
 		t.Fatal("expected error from openPinnedAlternateDestination targeting live appdata")
 	}
 
-	// 6. UnlockSchedule, CompleteSession, ResolveReview guard branches.
-	if _, err := svc.UnlockSchedule(cancelCtx, sess.ID, "main", UnlockScheduleRequest{}); !errors.Is(err, ErrOperationCancelled) {
-		t.Fatalf("expected ErrOperationCancelled from UnlockSchedule, got %v", err)
-	}
-	if _, err := svc.UnlockSchedule(ctx, sess.ID, "", UnlockScheduleRequest{}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput for empty scheduleKey, got %v", err)
-	}
-	if _, err := svc.UnlockSchedule(ctx, 999999, "main", UnlockScheduleRequest{}); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected ErrNotFound for missing session, got %v", err)
-	}
-	if _, err := svc.UnlockSchedule(ctx, sess.ID, "missing", UnlockScheduleRequest{}); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected ErrNotFound for missing schedule, got %v", err)
-	}
-
+	// 6. CompleteSession and ResolveReview guard branches.
 	if _, err := svc.CompleteSession(cancelCtx, sess.ID, CompleteSessionRequest{}); !errors.Is(err, ErrOperationCancelled) {
 		t.Fatalf("expected ErrOperationCancelled from CompleteSession, got %v", err)
 	}
@@ -933,74 +773,7 @@ func TestMigration_CoverageTopUp(t *testing.T) {
 func TestMigration_CoverageTopUpExtra(t *testing.T) {
 	database, root := openR2TestDB(t)
 	ctx := context.Background()
-
-	// 1. validation.go: evaluateRestoreDrillEvidence branches (missing RPID, fallback CoveredItems, empty dest, unsafe dest).
-	liveAppdata := filepath.Join(root, "live-appdata")
-	if err := os.MkdirAll(liveAppdata, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_ = database.SetSetting("appdata_path", liveAppdata)
-	destID, _ := database.CreateStorageDestination(db.StorageDestination{
-		Name: "Prod Dest", Type: "local", Config: `{"path":"` + filepath.Join(root, "prod-dest") + `"}`,
-	})
-	job, _, err := database.CreateJobWithItems(ctx, db.Job{
-		Name: "Prod Job", Enabled: false, Schedule: "0 3 * * *", StorageDestID: destID,
-	}, []db.JobItem{{ItemName: "plex", ItemType: "container"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	completed := now.Add(2 * time.Second)
-	backupRunID, _ := database.CreateJobRun(db.JobRun{
-		JobID: job.ID, Status: "success", RunType: "backup", BackupType: "full",
-		StartedAt: now, CompletedAt: &completed, ItemsTotal: 1, ItemsDone: 1,
-	})
-	rpID, _ := database.CreateRestorePoint(db.RestorePoint{
-		JobID: job.ID, JobRunID: backupRunID, BackupType: "full", StoragePath: "rp1", SizeBytes: 10,
-	})
-	backupRun, _ := database.GetJobRun(backupRunID)
-	plainRestoreID, _ := database.CreateJobRun(db.JobRun{
-		JobID: job.ID, Status: "success", RunType: "restore", BackupType: "full",
-		StartedAt: now.Add(5 * time.Second), CompletedAt: &completed, ItemsTotal: 1, ItemsDone: 1,
-	})
-	_, _ = database.Exec(`UPDATE job_runs SET started_at = ? WHERE id = ?`, now.Add(5*time.Second), plainRestoreID)
 	svc := NewService(database, WithInPlaceHostRoot(root))
-
-	// Missing RPID
-	g1, _ := svc.evaluateRestoreDrillEvidence(ctx, job.ID, now.Add(-time.Minute), &backupRun, []string{"plex"}, &ScheduleValidationView{
-		BackupRestorePointID: rpID,
-		RestoreRunID:         plainRestoreID,
-	})
-	if g1.Passed {
-		t.Fatal("expected drill gate fail when restore_point_id missing")
-	}
-
-	// Fallback CoveredItems + empty actualDest
-	g2, _ := svc.evaluateRestoreDrillEvidence(ctx, job.ID, now.Add(-time.Minute), &backupRun, []string{"plex"}, &ScheduleValidationView{
-		BackupRestorePointID: rpID,
-		RestoreRunID:         plainRestoreID,
-		AutomatedChecks: AutomatedDrillChecks{
-			RestorePointID: rpID,
-			CoveredItems:   []string{"plex"},
-		},
-	})
-	if g2.Passed {
-		t.Fatal("expected drill gate fail when actualDest empty")
-	}
-
-	// Fallback CoveredItems + unsafe actualDest (points to live appdata)
-	g3, _ := svc.evaluateRestoreDrillEvidence(ctx, job.ID, now.Add(-time.Minute), &backupRun, []string{"plex"}, &ScheduleValidationView{
-		BackupRestorePointID: rpID,
-		RestoreRunID:         plainRestoreID,
-		AutomatedChecks: AutomatedDrillChecks{
-			RestorePointID:      rpID,
-			CoveredItems:        []string{"plex"},
-			IsolatedDestination: liveAppdata,
-		},
-	})
-	if g3.Passed {
-		t.Fatal("expected drill gate fail when actualDest targets live appdata")
-	}
 
 	// 2. mapping.go: planNewDestination isOwnDest read-only & legacy-overlap conflict branches.
 	legacyRoot := filepath.Join(root, "legacy-src")
@@ -1147,6 +920,10 @@ func TestMigration_CoverageTopUpExtra(t *testing.T) {
 	if _, _, err := openPinnedAlternateDestination(destFile, setDir, setDir); err == nil {
 		t.Fatal("expected error when alternate destination is a regular file")
 	}
+	liveAppdata := filepath.Join(root, "live-appdata")
+	if err := os.MkdirAll(liveAppdata, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	destSym := filepath.Join(root, "dest-is-sym")
 	if err := os.Symlink(liveAppdata, destSym); err != nil {
 		t.Fatal(err)
@@ -1161,27 +938,6 @@ func TestMigration_CoverageTopUpExtra(t *testing.T) {
 		if scanned, err := scanBackupSetDir(ctx, rRoot, "no-such-set", "main", filepath.Join(root, "no-such-set"), nil, false); err == nil && len(scanned.Warnings) == 0 {
 			t.Fatal("expected warning scanning missing backup set dir")
 		}
-	}
-
-	// syncSessionReadinessStatus transitions
-	sReadiness, _ := database.UpsertMigrationSession(ctx, db.MigrationSession{
-		SourceIdentity: "r2-readiness-sync", SourceKind: SourceKindAppdataBackup, Status: SessionStatusDiscovered,
-	})
-	for _, st := range []string{ReadinessNeedsReview, ReadinessReadyForBackup, ReadinessValidationRequired, ReadinessReadyForCutover} {
-		_, _ = database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
-			SessionID: sReadiness.ID, ScheduleKey: "main", Label: "Main", ReadinessStatus: st,
-		})
-		if err := svc.syncSessionReadinessStatus(ctx, sReadiness); err != nil {
-			t.Fatalf("syncSessionReadinessStatus(%s): %v", st, err)
-		}
-	}
-
-	// cutover.go: schedule referencing deleted ProductionJobID hits evalErr branch (4 stmts)
-	_, _ = database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
-		SessionID: sReadiness.ID, ScheduleKey: "main", Label: "Main", ProductionJobID: 999999,
-	})
-	if summary, err := svc.GetCutoverSummary(ctx, sReadiness.ID); err != nil || summary.ReadyForCutover {
-		t.Fatalf("expected non-ready cutover summary for missing prod job, got (%+v, %v)", summary, err)
 	}
 
 	// inplace.go: validateInPlaceLogicalPathWithPolicy with empty/relative/non-abs path + computeInPlacePlanHash
@@ -1314,12 +1070,6 @@ func TestMigration_CoverageTopUpExtra(t *testing.T) {
 	}
 	if (&Service{}).baseContext() == nil {
 		t.Fatal("expected non-nil default baseContext")
-	}
-	if got := deriveValidationRecordStatus(ScheduleValidationView{RestoreDrillStatus: RestoreDrillChecksFailed}); got != "failed" {
-		t.Fatalf("expected failed status, got %q", got)
-	}
-	if got := deriveValidationRecordStatus(ScheduleValidationView{BackupRunID: 1}); got != "in_progress" {
-		t.Fatalf("expected in_progress status, got %q", got)
 	}
 	_ = r2Lifecycle{}
 }

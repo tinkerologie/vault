@@ -614,4 +614,8 @@ var dataMigrations = []string{
 	// instead of a marker of it (#714, unreleased). Drop any record that isn't
 	// a 16-character marker; the next deduplicated backup writes a new one.
 	"DELETE FROM settings WHERE key LIKE '" + DedupEscrowConfirmedPrefix + "%' AND length(value) <> 16",
+	// Retire AppData Backup migration schedule-lock gates (#807 / ADR 0012).
+	// Unlock any existing non-history Jobs previously left schedule_locked = 1
+	// while keeping disabled legacy_history Jobs locked. Idempotent on re-open.
+	"UPDATE jobs SET schedule_locked = 0 WHERE schedule_locked = 1 AND job_kind <> 'legacy_history'",
 }

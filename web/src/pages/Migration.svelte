@@ -7,9 +7,6 @@
   import DiscoveryStep from '../components/migration/DiscoveryStep.svelte'
   import InventoryStep from '../components/migration/InventoryStep.svelte'
   import ImportStep from '../components/migration/ImportStep.svelte'
-  import SettingsReviewStep from '../components/migration/SettingsReviewStep.svelte'
-  import ValidationStep from '../components/migration/ValidationStep.svelte'
-  import CutoverStep from '../components/migration/CutoverStep.svelte'
 
   let loading = $state(true)
   let busy = $state(false)
@@ -23,11 +20,6 @@
   let activeSession = $state(null)
   let activeTab = $state('inventory')
   let lastImportResult = $state(null)
-  let reconstructConflicts = $state([])
-  let unlockUnmetGates = $state([])
-  let cutoverSummary = $state(null)
-  let cutoverLoading = $state(false)
-  let cutoverUnmetGates = $state([])
 
   async function loadInitial() {
     loading = true
@@ -210,118 +202,6 @@
     }
   }
 
-  async function handleReconstruct(id, payload) {
-    busy = true
-    errorMsg = ''
-    reconstructConflicts = []
-    try {
-      const res = await api.reconstructMigrationJobs(id, payload)
-      if (res?.session) {
-        activeSession = res.session
-      }
-      await reloadSessionList()
-    } catch (err) {
-      if (err?.conflicts?.length) {
-        reconstructConflicts = err.conflicts
-      } else {
-        errorMsg = err?.message || 'Failed to reconstruct Production Jobs.'
-      }
-    } finally {
-      busy = false
-    }
-  }
-
-  async function handleResolveReview(sessionId, reviewId, resolution) {
-    busy = true
-    errorMsg = ''
-    try {
-      activeSession = await api.resolveMigrationReview(sessionId, reviewId, resolution)
-      await reloadSessionList()
-    } catch (err) {
-      errorMsg = err?.message || 'Failed to record review decision.'
-    } finally {
-      busy = false
-    }
-  }
-
-  async function handleValidateSchedule(sessionId, scheduleKey, payload) {
-    busy = true
-    errorMsg = ''
-    unlockUnmetGates = []
-    try {
-      const res = await api.validateMigrationSchedule(sessionId, scheduleKey, payload)
-      if (res?.session) {
-        activeSession = res.session
-      }
-      await reloadSessionList()
-    } catch (err) {
-      errorMsg = err?.message || 'Failed to save validation evidence.'
-    } finally {
-      busy = false
-    }
-  }
-
-  async function handleUnlockSchedule(sessionId, scheduleKey, payload) {
-    busy = true
-    errorMsg = ''
-    unlockUnmetGates = []
-    try {
-      const res = await api.unlockMigrationSchedule(sessionId, scheduleKey, payload)
-      if (res?.session) {
-        activeSession = res.session
-      }
-      await reloadSessionList()
-    } catch (err) {
-      if (err?.unmet_gates?.length) {
-        unlockUnmetGates = err.unmet_gates
-      } else {
-        errorMsg = err?.message || 'Failed to unlock Production Job schedule.'
-      }
-    } finally {
-      busy = false
-    }
-  }
-
-  async function loadCutoverSummary(sessionId) {
-    if (!sessionId) return
-    cutoverLoading = true
-    cutoverUnmetGates = []
-    try {
-      cutoverSummary = await api.getMigrationCutover(sessionId)
-    } catch (err) {
-      errorMsg = err?.message || 'Failed to evaluate cutover readiness.'
-    } finally {
-      cutoverLoading = false
-    }
-  }
-
-  async function handleCompleteSession(sessionId, payload) {
-    busy = true
-    errorMsg = ''
-    cutoverUnmetGates = []
-    try {
-      const res = await api.completeMigrationSession(sessionId, payload)
-      if (res?.session) {
-        activeSession = res.session
-      }
-      if (res?.cutover) {
-        cutoverSummary = res.cutover
-      }
-      await reloadSessionList()
-    } catch (err) {
-      if (err?.unmet_gates?.length) {
-        cutoverUnmetGates = err.unmet_gates
-      } else {
-        errorMsg = err?.message || 'Failed to complete migration session.'
-      }
-      if (err?.cutover) {
-        cutoverSummary = err.cutover
-      }
-    } finally {
-      busy = false
-    }
-  }
-
   $effect(() => {
     const sessionId = activeSession?.id
     if (!verifying || !sessionId) return
@@ -460,73 +340,17 @@
         class="btn {activeTab === 'import' ? 'btn-primary' : 'btn-secondary'}"
         onclick={() => { activeTab = 'import' }}
       >
-        2. Import Legacy History
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'settings'}
-        class="btn {activeTab === 'settings' ? 'btn-primary' : 'btn-secondary'}"
-        onclick={() => { activeTab = 'settings' }}
-      >
-        3. Production Jobs &amp; Review
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'validation'}
-        class="btn {activeTab === 'validation' ? 'btn-primary' : 'btn-secondary'}"
-        onclick={() => { activeTab = 'validation' }}
-      >
-        4. Validate &amp; Unlock
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'cutover'}
-        class="btn {activeTab === 'cutover' ? 'btn-primary' : 'btn-secondary'}"
-        onclick={() => { activeTab = 'cutover'; loadCutoverSummary(activeSession.id) }}
-      >
-        5. Cutover &amp; Complete
+        2. Import History
       </button>
     </div>
 
-    {#if activeTab === 'cutover'}
-      <CutoverStep
-        session={activeSession}
-        cutover={cutoverSummary}
-        loading={cutoverLoading}
-        {busy}
-        unmetGates={cutoverUnmetGates}
-        onRefreshCutover={loadCutoverSummary}
-        onComplete={handleCompleteSession}
-        onBack={() => { activeTab = 'validation' }}
-      />
-    {:else if activeTab === 'import'}
+    {#if activeTab === 'import'}
       <ImportStep
         session={activeSession}
         {busy}
         importResult={lastImportResult}
         onImport={handleImport}
         onRefresh={handleRefresh}
-        onBack={() => { activeTab = 'inventory' }}
-      />
-    {:else if activeTab === 'validation'}
-      <ValidationStep
-        session={activeSession}
-        {busy}
-        unmetGates={unlockUnmetGates}
-        onValidate={handleValidateSchedule}
-        onUnlock={handleUnlockSchedule}
-        onBack={() => { activeTab = 'settings' }}
-      />
-    {:else if activeTab === 'settings'}
-      <SettingsReviewStep
-        session={activeSession}
-        {busy}
-        conflicts={reconstructConflicts}
-        onReconstruct={handleReconstruct}
-        onResolveReview={handleResolveReview}
         onBack={() => { activeTab = 'inventory' }}
       />
     {:else}
@@ -538,7 +362,7 @@
         onRefresh={handleRefresh}
         onCancel={handleCancel}
         onVerify={handleVerify}
-        onBack={() => { activeSession = null; activeTab = 'inventory'; lastImportResult = null; reconstructConflicts = []; cutoverSummary = null; cutoverUnmetGates = []; verifyProgress = null; verifying = false; errorMsg = '' }}
+        onBack={() => { activeSession = null; activeTab = 'inventory'; lastImportResult = null; verifyProgress = null; verifying = false; errorMsg = '' }}
       />
     {/if}
   {:else}

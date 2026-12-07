@@ -447,6 +447,120 @@ func TestIntakeRefusesUnsafeItemPaths(t *testing.T) {
 	}
 }
 
+func TestIntakeEnablesUnlockedMigratedJobs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vault.db")
+	d, err := db.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	destID := createLocalDest(t, d, "vault-dest", `{"path":"/mnt/vault-backups"}`)
+	legacyDestID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name:            "legacy-ro",
+		Type:            "local",
+		Config:          `{"path":"/mnt/legacy-backups"}`,
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination legacy: %v", err)
+	}
+
+	// Seed a newly migrated unlocked Job and a previously locked migrated Job,
+	// plus a read-only Imported History Job.
+	newMigrated, _, err := d.CreateJobWithItems(context.Background(), db.Job{
+		Name:               "Migrated AppData",
+		Enabled:            false,
+		Schedule:           "0 3 * * 0",
+		BackupTypeChain:    "full",
+		Compression:        "zstd",
+		Encryption:         "none",
+		ContainerMode:      "one_by_one",
+		VMMode:             "snapshot",
+		NotifyOn:           "failure",
+		StorageDestID:      destID,
+		JobKind:            db.JobKindMigrationProduction,
+		MigrationSessionID: 1,
+		ScheduleLocked:     false,
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("create new migrated job: %v", err)
+	}
+
+	oldLocked, _, err := d.CreateJobWithItems(context.Background(), db.Job{
+		Name:               "Previously Locked Migrated",
+		Enabled:            false,
+		Schedule:           "0 4 * * 0",
+		BackupTypeChain:    "full",
+		Compression:        "zstd",
+		Encryption:         "none",
+		ContainerMode:      "one_by_one",
+		VMMode:             "snapshot",
+		NotifyOn:           "failure",
+		StorageDestID:      destID,
+		JobKind:            db.JobKindMigrationProduction,
+		MigrationSessionID: 1,
+		ScheduleLocked:     true,
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("create old locked job: %v", err)
+	}
+
+	legacyHist, _, err := d.CreateJobWithItems(context.Background(), db.Job{
+		Name:               "Imported History",
+		Enabled:            false,
+		BackupTypeChain:    "full",
+		Compression:        "zstd",
+		Encryption:         "none",
+		ContainerMode:      "one_by_one",
+		VMMode:             "snapshot",
+		NotifyOn:           "failure",
+		StorageDestID:      legacyDestID,
+		JobKind:            db.JobKindLegacyHistory,
+		MigrationSessionID: 1,
+		ScheduleLocked:     true,
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("create legacy history job: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Re-open to run the #807 unlock data migration.
+	d2, err := db.Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = d2.Close() })
+	intake := New(d2, nil, nil, nil, nil)
+
+	// 1. Newly migrated unlocked Job can be enabled cleanly without ErrScheduleLocked.
+	newMigrated.Enabled = true
+	savedNew, _, err := intake.Update(newMigrated.ID, newMigrated, nil)
+	if err != nil {
+		t.Fatalf("enabling newly migrated job failed: %v", err)
+	}
+	if !savedNew.Enabled || savedNew.ScheduleLocked {
+		t.Errorf("new migrated job = (Enabled=%v, ScheduleLocked=%v), want (true, false)", savedNew.Enabled, savedNew.ScheduleLocked)
+	}
+
+	// 2. Previously schedule-locked migrated Job unlocked by DB migration can be enabled cleanly.
+	oldLocked.Enabled = true
+	savedOld, _, err := intake.Update(oldLocked.ID, oldLocked, nil)
+	if err != nil {
+		t.Fatalf("enabling upgraded previously-locked job failed: %v", err)
+	}
+	if !savedOld.Enabled || savedOld.ScheduleLocked {
+		t.Errorf("upgraded migrated job = (Enabled=%v, ScheduleLocked=%v), want (true, false)", savedOld.Enabled, savedOld.ScheduleLocked)
+	}
+
+	// 3. Read-only Imported History Job remains refused from being enabled.
+	legacyHist.Enabled = true
+	if _, _, err := intake.Update(legacyHist.ID, legacyHist, nil); err == nil {
+		t.Fatal("expected enabling legacy_history job to be refused")
+	}
+}
+
 type effectOrderRunner struct {
 	fakeRunner
 	recordBroadcast func()

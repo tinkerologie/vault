@@ -161,15 +161,15 @@ func TestReconstructProductionJobs_ExactMappingsAndExtraSchedule(t *testing.T) {
 
 	// Verify Main Production Job.
 	mainRes := res.Schedules[0]
-	if mainRes.ScheduleKey != "main" || mainRes.ScheduleCron != "15 3 * * 0" || mainRes.Compression != "zstd" || mainRes.ContainerMode != "stop_all" || !mainRes.VerifyBackup || !mainRes.ScheduleLocked {
+	if mainRes.ScheduleKey != "main" || mainRes.ScheduleCron != "15 3 * * 0" || mainRes.Compression != "zstd" || mainRes.ContainerMode != "stop_all" || !mainRes.VerifyBackup || mainRes.ScheduleLocked {
 		t.Fatalf("unexpected main schedule translation: %+v", mainRes)
 	}
 	mainJob, err := database.GetJob(mainRes.ProductionJobID)
 	if err != nil {
 		t.Fatalf("GetJob(main): %v", err)
 	}
-	if mainJob.Enabled || !mainJob.ScheduleLocked || !mainJob.IsProductionLocked() {
-		t.Fatalf("main production job must be disabled and schedule_locked: %+v", mainJob)
+	if mainJob.Enabled || mainJob.ScheduleLocked || mainJob.IsProductionLocked() {
+		t.Fatalf("main production job must start disabled and unlocked: %+v", mainJob)
 	}
 	if mainJob.JobKind != db.JobKindMigrationProduction || mainJob.MigrationSessionID != sess.ID {
 		t.Fatalf("unexpected main job kind/session: kind=%q sess=%d", mainJob.JobKind, mainJob.MigrationSessionID)
@@ -522,28 +522,29 @@ func TestScheduleLockEnforcedByJobIntake(t *testing.T) {
 	}
 	intake := jobintake.New(database, nil, nil, nil, nil)
 
-	// 1. Attempting to enable a schedule-locked Production Job must fail with ErrScheduleLocked.
+	// 1. Newly migrated Production Job starts disabled and unlocked and can be
+	// enabled directly via Job Intake without ErrScheduleLocked (#807).
+	if prodJob.Enabled || prodJob.ScheduleLocked || prodJob.IsProductionLocked() {
+		t.Fatalf("newly migrated job must start disabled and unlocked: %+v", prodJob)
+	}
 	prodJob.Enabled = true
-	if _, _, err := intake.Update(prodJob.ID, prodJob, nil); !errors.Is(err, jobintake.ErrScheduleLocked) {
-		t.Fatalf("expected ErrScheduleLocked when enabling locked job, got %v", err)
+	saved, _, err := intake.Update(prodJob.ID, prodJob, nil)
+	if err != nil {
+		t.Fatalf("expected enabling unlocked migrated job to succeed, got %v", err)
+	}
+	if !saved.Enabled || saved.ScheduleLocked || saved.JobKind != db.JobKindMigrationProduction {
+		t.Fatalf("ordinary edit must preserve unlocked state and job_kind: %+v", saved)
 	}
 
-	// 2. Attempting to clear ScheduleLocked while disabled must NOT strip the lock.
-	prodJob.Enabled = false
-	prodJob.ScheduleLocked = false
-	prodJob.Description = "Updated while disabled"
-	saved, _, err := intake.Update(prodJob.ID, prodJob, nil)
+	// 2. Disabling again also succeeds cleanly.
+	saved.Enabled = false
+	saved.Description = "Updated while disabled"
+	disabled, _, err := intake.Update(saved.ID, saved, nil)
 	if err != nil {
 		t.Fatalf("disabled edit should succeed: %v", err)
 	}
-	if !saved.ScheduleLocked || !saved.IsProductionLocked() || saved.JobKind != db.JobKindMigrationProduction {
-		t.Fatalf("ordinary edit must preserve schedule_locked and job_kind: %+v", saved)
-	}
-
-	// 3. Enabling still fails after the disabled edit.
-	saved.Enabled = true
-	if _, _, err := intake.Update(saved.ID, saved, nil); !errors.Is(err, jobintake.ErrScheduleLocked) {
-		t.Fatalf("expected ErrScheduleLocked on second attempt, got %v", err)
+	if disabled.Enabled || disabled.ScheduleLocked || disabled.JobKind != db.JobKindMigrationProduction {
+		t.Fatalf("unexpected disabled job state: %+v", disabled)
 	}
 }
 
@@ -780,16 +781,15 @@ func TestReconstructProductionJobs_PreservesCustomDestinationWhenPathOmittedAndP
 		t.Fatalf("shared destination config was mutated despite conflict: got %q, want %q", destAfter.Config, dest.Config)
 	}
 
-	// 4. Issue 8: Unlock and enable the production job, then call ReconstructProductionJobs with empty {}.
-	// Must relock, disable, and reload scheduler.
+	// 4. Re-running ReconstructProductionJobs with empty {} disables the job,
+	// keeps it unlocked, and reloads the scheduler.
 	job, err := database.GetJob(jobID)
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
 	}
 	job.Enabled = true
-	job.ScheduleLocked = false
 	if err := database.UpdateJob(job); err != nil {
-		t.Fatalf("UpdateJob unlock: %v", err)
+		t.Fatalf("UpdateJob enable: %v", err)
 	}
 
 	reloadsBefore := reloads
@@ -797,13 +797,13 @@ func TestReconstructProductionJobs_PreservesCustomDestinationWhenPathOmittedAndP
 		t.Fatalf("ReconstructProductionJobs({}): %v", err)
 	}
 	if reloads != reloadsBefore+1 {
-		t.Fatalf("expected schedReload called on empty ReconstructRequest relock, before=%d after=%d", reloadsBefore, reloads)
+		t.Fatalf("expected schedReload called on empty ReconstructRequest, before=%d after=%d", reloadsBefore, reloads)
 	}
-	relocked, err := database.GetJob(jobID)
+	reconstructed, err := database.GetJob(jobID)
 	if err != nil {
-		t.Fatalf("GetJob after relock: %v", err)
+		t.Fatalf("GetJob after reconstruct: %v", err)
 	}
-	if !relocked.ScheduleLocked || relocked.Enabled {
-		t.Fatalf("expected job relocked and disabled, got ScheduleLocked=%v Enabled=%v", relocked.ScheduleLocked, relocked.Enabled)
+	if reconstructed.ScheduleLocked || reconstructed.Enabled {
+		t.Fatalf("expected job disabled and unlocked, got ScheduleLocked=%v Enabled=%v", reconstructed.ScheduleLocked, reconstructed.Enabled)
 	}
 }
