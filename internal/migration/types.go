@@ -58,6 +58,10 @@ const (
 	WarningSeverityInfo    = "info"
 	WarningSeverityWarning = "warning"
 	WarningSeverityError   = "error"
+
+	ReconstructModeCreateNew      = "create_new"
+	ReconstructModeAppendExisting = "append_existing"
+	ReconstructModeSkip           = "skip"
 )
 
 // Sentinel errors returned by Service methods for HTTP status mapping.
@@ -245,6 +249,15 @@ type SessionView struct {
 	UpdatedAt          time.Time      `json:"updated_at"`
 }
 
+// TranslationNote describes a non-blocking advisory note when an AppData Backup
+// setting does not map 1:1 to a Vault Job setting (ADR 0012 / #810).
+type TranslationNote struct {
+	Key         string `json:"key"`
+	Category    string `json:"category"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
 // ScheduleView is a hydrated schedule inside SessionView.
 type ScheduleView struct {
 	ID                        int64                    `json:"id"`
@@ -263,6 +276,8 @@ type ScheduleView struct {
 	ReadinessStatus           string                   `json:"readiness_status"`
 	ScheduleLocked            bool                     `json:"schedule_locked"`
 	ScheduleEnabled           bool                     `json:"schedule_enabled"`
+	Notes                     []TranslationNote        `json:"notes"`
+	MissingContainers         []string                 `json:"missing_containers"`
 }
 
 // SetView is a hydrated backup set inside SessionView.

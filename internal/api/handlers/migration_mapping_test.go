@@ -221,3 +221,113 @@ func TestMigrationMappingHandler_ReconstructReviewConflictsAndScheduleLock(t *te
 		}
 	}
 }
+
+func TestMigrationMappingHandler_ReconstructModesAndNonBlockingNotes(t *testing.T) {
+	root := t.TempDir()
+	backupDir := filepath.Join(root, "appdata-backups")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{
+		"settingsVersion":       3,
+		"destination":           backupDir,
+		"backupFrequency":       "daily",
+		"backupFrequencyHour":   3,
+		"backupFrequencyMinute": 0,
+		"compression":           "yesMulticore",
+		"preRunScript":          "/boot/scripts/pre.sh",
+		"containerOrder":        []string{"mosquitto", "sonarr", "missing-svc"},
+	}
+	cfgBytes, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(root, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, database, _ := newMappingTestRouter(
+		t,
+		migration.WithPluginCandidates([]migration.PluginCandidate{
+			{SourceKind: migration.SourceKindAppdataBackup, ConfigPath: cfgPath},
+		}),
+		migration.WithContainerLister(stubContainerLister{
+			containers: []migration.ContainerInfo{
+				{Name: "mosquitto", ID: "cid-1", Image: "mosquitto", State: "running"},
+				{Name: "sonarr", ID: "cid-2", Image: "sonarr", State: "running"},
+			},
+		}),
+	)
+
+	// Discover session and verify GET returns non-blocking notes and missing_containers.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/sessions/discover", bytes.NewBufferString(`{"mode":"auto"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("discover: got %d body=%s", w.Code, w.Body.String())
+	}
+	var sess migration.SessionView
+	if err := json.Unmarshal(w.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.Schedules) != 1 || len(sess.Schedules[0].MissingContainers) != 1 || sess.Schedules[0].MissingContainers[0] != "missing-svc" {
+		t.Fatalf("expected missing_containers=[missing-svc] on schedule, got %+v", sess.Schedules)
+	}
+	if len(sess.Schedules[0].Notes) == 0 {
+		t.Fatalf("expected non-blocking translation notes on schedule, got %+v", sess.Schedules)
+	}
+
+	reconstructURL := fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID)
+
+	// 1. Skip mode returns 200 OK without creating Jobs.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, reconstructURL, bytes.NewBufferString(`{"schedules":[{"schedule_key":"main","mode":"skip"}]}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("skip reconstruct: got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// 2. append_existing with invalid / missing target returns 400 / 404.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, reconstructURL, bytes.NewBufferString(`{"schedules":[{"schedule_key":"main","mode":"append_existing","target_job_id":0}]}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for target_job_id=0, got %d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, reconstructURL, bytes.NewBufferString(`{"schedules":[{"schedule_key":"main","mode":"append_existing","target_job_id":99999}]}`)))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing target job, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// 3. append_existing onto a valid writable Vault Job appends only missing live items.
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Main Dest",
+		Type:   "local",
+		Config: `{"path":"` + filepath.Join(root, "vault-dest") + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetJob, _, err := database.CreateJobWithItems(context.Background(), db.Job{
+		Name:          "Existing Vault Job",
+		Enabled:       true,
+		Schedule:      "0 2 * * *",
+		StorageDestID: destID,
+		JobKind:       db.JobKindStandard,
+	}, []db.JobItem{
+		{ItemType: "container", ItemName: "mosquitto", ItemID: "cid-1", SortOrder: 0},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := fmt.Sprintf(`{"schedules":[{"schedule_key":"main","mode":"append_existing","target_job_id":%d,"include_missing_containers":false}]}`, targetJob.ID)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, reconstructURL, bytes.NewBufferString(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("append_existing: got %d body=%s", w.Code, w.Body.String())
+	}
+	var res migration.ReconstructResult
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Schedules) != 1 || res.Schedules[0].Mode != migration.ReconstructModeAppendExisting || res.Schedules[0].AddedItemCount != 1 || res.Schedules[0].SkippedDuplicateCount != 1 {
+		t.Fatalf("unexpected append_existing result: %+v", res.Schedules)
+	}
+}

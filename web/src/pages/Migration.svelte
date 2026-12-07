@@ -20,6 +20,7 @@
   let activeSession = $state(null)
   let activeTab = $state('inventory')
   let lastImportResult = $state(null)
+  let lastReconstructResult = $state(null)
 
   async function loadInitial() {
     loading = true
@@ -195,8 +196,28 @@
       await reloadSessionList()
       return res
     } catch (err) {
-      errorMsg = err?.message || 'Failed to import legacy backup sets.'
+      errorMsg = err?.message || 'Failed to import backup sets.'
       return null
+    } finally {
+      busy = false
+    }
+  }
+
+  async function handleReconstruct(payload) {
+    if (!activeSession) return null
+    busy = true
+    errorMsg = ''
+    try {
+      const res = await api.reconstructMigrationJobs(activeSession.id, payload)
+      if (res?.session) {
+        activeSession = res.session
+      }
+      lastReconstructResult = res
+      await reloadSessionList()
+      return res
+    } catch (err) {
+      errorMsg = err?.message || 'Failed to configure future Vault Jobs.'
+      throw err
     } finally {
       busy = false
     }
@@ -349,7 +370,9 @@
         session={activeSession}
         {busy}
         importResult={lastImportResult}
+        reconstructResult={lastReconstructResult}
         onImport={handleImport}
+        onReconstruct={handleReconstruct}
         onRefresh={handleRefresh}
         onBack={() => { activeTab = 'inventory' }}
       />

@@ -438,7 +438,10 @@ export const api = {
       acceptConflict: true,
     }),
   reconstructMigrationJobs: (id, data = {}) =>
-    request('POST', `/migrations/appdata/sessions/${id}/reconstruct`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+    request('POST', `/migrations/appdata/sessions/${id}/reconstruct`, data, {
+      timeoutMs: TEST_TIMEOUT_MS,
+      acceptConflict: true,
+    }),
   resolveMigrationReview: (id, reviewId, resolution, note = '') =>
     request('POST', `/migrations/appdata/sessions/${id}/reviews/${reviewId}`, { resolution, note }),
   completeMigrationSession: (id, data = { confirmed: true }) =>
