@@ -313,7 +313,7 @@ func TestRepairHelperEdgeCases(t *testing.T) {
 	schedDB.Label = ""
 	schedDB.ProposedLegacyJobName = ""
 	jobID1, jobName1, err := svcCfg.ensureRepairLegacyJob(ctx, view.ID, schedDB, "", "")
-	if err != nil || jobID1 <= 0 || jobName1 != "AppData Backup (Legacy)" {
+	if err != nil || jobID1 <= 0 || jobName1 != "AppData Backup (Imported)" {
 		t.Fatalf("ensureRepairLegacyJob create = (%d, %q, %v)", jobID1, jobName1, err)
 	}
 	schedDB.LegacyJobID = jobID1
@@ -513,13 +513,10 @@ func TestBrowseAndVerifyAdditionalBranches(t *testing.T) {
 		t.Errorf("expected context.Canceled on verifySingleArtifact, got %v", err)
 	}
 
-	// Closed DB error branches for Cutover, Repair, and GetSession.
+	// Closed DB error branches for CompleteSession, Repair, and GetSession.
 	closedDB := openTestDB(t)
 	_ = closedDB.Close()
 	closedSvc := NewService(closedDB, WithPluginCandidates(nil))
-	if _, err := closedSvc.GetCutoverSummary(ctx, 1); err == nil {
-		t.Error("expected error from GetCutoverSummary on closed DB")
-	}
 	if _, err := closedSvc.CompleteSession(ctx, 1, CompleteSessionRequest{Confirmed: true}); err == nil {
 		t.Error("expected error from CompleteSession on closed DB")
 	}
@@ -534,32 +531,6 @@ func TestBrowseAndVerifyAdditionalBranches(t *testing.T) {
 	}
 	if _, err := closedSvc.ApplyPreviousImportRepair(canceledCtx, RepairApplyRequest{}); !errors.Is(err, ErrOperationCancelled) {
 		t.Errorf("expected ErrOperationCancelled from ApplyPreviousImportRepair, got %v", err)
-	}
-}
-
-func TestCutoverPendingReviewGate(t *testing.T) {
-	f := setupCutoverFixture(t, false)
-	ctx := context.Background()
-	// Insert a pending settings review so the settings_reviews gate fails.
-	if _, err := f.database.UpsertMigrationReview(ctx, db.MigrationReview{
-		SessionID:   f.session.ID,
-		ScheduleKey: "main",
-		Category:    "hook_script",
-		Title:       "Custom hook script requires manual review",
-		Resolution:  ReviewResolutionPending,
-	}); err != nil {
-		t.Fatalf("UpsertMigrationReview: %v", err)
-	}
-	summary, err := f.svc.GetCutoverSummary(ctx, f.session.ID)
-	if err != nil {
-		t.Fatalf("GetCutoverSummary: %v", err)
-	}
-	if summary.ReadyForCutover {
-		t.Fatal("expected ReadyForCutover=false with pending reviews")
-	}
-	revGate := gateByKey(t, summary.Gates, "settings_reviews")
-	if revGate.Passed {
-		t.Fatalf("expected settings_reviews gate to fail with pending reviews")
 	}
 }
 
@@ -658,17 +629,6 @@ func TestDiscoveryServiceMappingAdditionalCoverage(t *testing.T) {
 		t.Errorf("ReconstructProductionJobs fallback = (%+v, %v)", reconRes, err)
 	}
 
-	// evaluateScheduleValidation when ReviewStatus != completed with 0 pending reviews.
-	schedAfter, err := database.GetMigrationSchedule(ctx, emptySess.ID, "main")
-	if err != nil {
-		t.Fatal(err)
-	}
-	schedAfter.ReviewStatus = ReviewStatusPending
-	valView, err := svc.evaluateScheduleValidation(ctx, schedAfter, nil, nil)
-	if err != nil || valView.Gates[0].Passed || !strings.Contains(valView.Gates[0].Reason, "expected") {
-		t.Errorf("evaluateScheduleValidation review status mismatch = (%+v, %v)", valView.Gates, err)
-	}
-
 	// openPinnedAlternateDestination error branches.
 	if _, _, err := openPinnedAlternateDestination("", "", ""); err == nil {
 		t.Errorf("openPinnedAlternateDestination empty = nil, want error")
@@ -742,7 +702,7 @@ func TestDiscoveryServiceMappingAdditionalCoverage(t *testing.T) {
 		t.Errorf("Detect cancelled = %v", err)
 	}
 
-	// Closed DB branches on ListSessions, CancelOperation, RefreshSession, ResolveReview, UnlockSchedule, ValidateSchedule.
+	// Closed DB branches on ListSessions, CancelOperation, RefreshSession, ResolveReview.
 	closedDB := openTestDB(t)
 	_ = closedDB.Close()
 	closedSvc := NewService(closedDB, WithPluginCandidates(nil))
@@ -757,12 +717,6 @@ func TestDiscoveryServiceMappingAdditionalCoverage(t *testing.T) {
 	}
 	if _, err := closedSvc.ResolveReview(ctx, 1, 1, ResolveReviewRequest{Resolution: ReviewResolutionAccepted}); err == nil {
 		t.Error("expected error from ResolveReview on closed DB")
-	}
-	if _, err := closedSvc.UnlockSchedule(ctx, 1, "main", UnlockScheduleRequest{}); err == nil {
-		t.Error("expected error from UnlockSchedule on closed DB")
-	}
-	if _, err := closedSvc.ValidateSchedule(ctx, 1, "main", ValidateScheduleRequest{}); err == nil {
-		t.Error("expected error from ValidateSchedule on closed DB")
 	}
 	if _, err := closedSvc.ImportSets(ctx, 1, ImportRequest{}); err == nil {
 		t.Error("expected error from ImportSets on closed DB")
@@ -966,18 +920,5 @@ func TestMigrationCoverageTopUp(t *testing.T) {
 	}
 	if _, _, err := extractTarToRoot(ctx, corruptTar, "none", false, nil, false); err == nil {
 		t.Error("expected extractTarToRoot error on corrupt tar")
-	}
-
-	// 7. ValidateSchedule & UnlockSchedule defensive input checks.
-	zeroID := int64(0)
-	if _, err := svc.ValidateSchedule(ctx, sessTwo.ID, "main", ValidateScheduleRequest{RestoreRunID: &zeroID}); !errors.Is(err, ErrInvalidInput) {
-		t.Errorf("ValidateSchedule RestoreRunID=0 = %v, want ErrInvalidInput", err)
-	}
-	confirmTrue := true
-	if _, err := svc.ValidateSchedule(ctx, sessTwo.ID, "main", ValidateScheduleRequest{ConfirmAppHealth: &confirmTrue}); !errors.Is(err, ErrInvalidInput) {
-		t.Errorf("ValidateSchedule ConfirmAppHealth with unchecked items = %v, want ErrInvalidInput", err)
-	}
-	if _, err := svc.UnlockSchedule(ctx, sess.ID, "main", UnlockScheduleRequest{}); !errors.Is(err, ErrInvalidInput) {
-		t.Errorf("UnlockSchedule without production job = %v, want ErrInvalidInput", err)
 	}
 }

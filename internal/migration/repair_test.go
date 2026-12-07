@@ -505,7 +505,7 @@ func TestRepair_NameConflictRequiresConfirmAndNeverModifiesExistingJob(t *testin
 
 	// Pre-create an unrelated user Job with the default proposed Legacy History Job name.
 	existingJobID, err := database.CreateJob(db.Job{
-		Name:            "AppData Backup (Legacy)",
+		Name:            "AppData Backup (Imported)",
 		Enabled:         true,
 		Schedule:        "0 2 * * *",
 		BackupTypeChain: "full",
@@ -539,7 +539,7 @@ func TestRepair_NameConflictRequiresConfirmAndNeverModifiesExistingJob(t *testin
 		t.Fatalf("expected 1 repaired set, got %+v", okRes)
 	}
 	existingAfter, _ := database.GetJob(existingJobID)
-	if existingAfter.Name != "AppData Backup (Legacy)" || !existingAfter.Enabled || existingAfter.IsLegacyHistory() {
+	if existingAfter.Name != "AppData Backup (Imported)" || !existingAfter.Enabled || existingAfter.IsLegacyHistory() {
 		t.Fatalf("existing user job must never be modified: %+v", existingAfter)
 	}
 }

@@ -219,7 +219,7 @@ func (s *Service) ImportSets(ctx context.Context, sessionID int64, req ImportReq
 			jobName = strings.TrimSpace(sc.ProposedLegacyJobName)
 		}
 		if jobName == "" {
-			jobName = "AppData Backup (Legacy)"
+			jobName = "AppData Backup (Imported)"
 		}
 
 		destName := strings.TrimSpace(override.StorageName)
@@ -303,9 +303,9 @@ func (s *Service) ImportSets(ctx context.Context, sessionID int64, req ImportReq
 			}
 			result.CreatedDestinations++
 
-			desc := fmt.Sprintf("Read-only imported AppData Backup legacy history (%s)", plan.schedule.Label)
+			desc := fmt.Sprintf("Read-only imported AppData Backup history (%s)", plan.schedule.Label)
 			if strings.TrimSpace(plan.schedule.Label) == "" {
-				desc = fmt.Sprintf("Read-only imported AppData Backup legacy history (%s)", plan.schedule.ScheduleKey)
+				desc = fmt.Sprintf("Read-only imported AppData Backup history (%s)", plan.schedule.ScheduleKey)
 			}
 			jobID, err := s.db.CreateJob(db.Job{
 				Name:               plan.legacyJobName,

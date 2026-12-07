@@ -1,99 +1,84 @@
 # Migrating from AppData Backup
 
-Vault includes a guided migration workflow for moving from Unraid's **AppData Backup** plugin (`appdata.backup` and `appdata.backup.beta`) to Vault without modifying or deleting your existing backup archives.
+Vault includes a 4-step wizard for migrating from Unraid's **AppData Backup** plugin (`appdata.backup` and `appdata.backup.beta`). Your existing backup archives are never modified or deleted.
 
-Open the workflow from the Dashboard discovery banner (when AppData Backup is detected) or from **Storage → Migrate from AppData Backup** (`#/migration`).
+Open the wizard from the Dashboard discovery banner or from **Storage → Migrate from AppData Backup** (`#/migration`).
 
-> **Daemon-only workflow:** Guided migration is available only on a primary Vault daemon. Read-only replicas and Assistant Keys are denied access to migration endpoints.
+> **Daemon-only workflow:** Guided migration works only on a primary Vault daemon. Read-only replicas and Assistant Keys cannot access migration endpoints.
 
 ---
 
-## Architecture: Legacy History Jobs vs Production Jobs
+## Architecture: Imported History Jobs vs Future Vault Jobs
 
-Vault keeps your historical AppData Backup archives completely separate from future Vault backups (see [ADR 0011](../adr/0011-separate-legacy-history-from-production-jobs.md)):
+Vault separates your historical AppData Backup archives from future Vault backups (see [ADR 0012](../adr/0012-simplified-appdata-migration-and-imported-history.md)):
 
-- **Legacy History Job:** A permanently disabled Job backed by a **read-only** Storage Destination pointing at your legacy `ab_*` directory. It groups imported legacy Restore Points so you can inspect and restore historical archives, and is excluded from scheduling, retention pruning, orphan cleanup, deduplication GC, replication sync, ordinary deletion, and current protection status.
-- **Production Job:** A Vault-owned Job writing native Vault backups to a separate Vault Storage Destination. Production Jobs start with their schedule **locked and disabled** until settings reviews, a fresh verified Vault backup, and an isolated restore drill pass.
+- **Imported History Job:** A permanently disabled Job backed by a **read-only** Storage Destination pointing at your `ab_*` folder. Browse and restore its Restore Points from Vault's **Restore** page. It is excluded from scheduling, Retention Policy, orphan cleanup, Garbage Collection, Replication, ordinary deletion, and protection status.
+- **Future Vault Job:** A standard Vault Job writing native backups to a writable Storage Destination. You can create a new Job, append discovered items to an existing Job, or skip this step. Newly created Jobs start **disabled (unlocked)** so they do not overlap your old plugin schedule.
 
-Legacy Restore Points never count as proof of current protection, and Vault never copies legacy archives into native Vault backups.
+Imported Restore Points never count as current protection. Vault never copies `ab_*` archives into native Vault backups.
 
 ---
 
 ## Step-by-Step Workflow
 
-### 1. Discover & Inventory (Read-Only)
+The wizard walks through four steps: **1. Detect → 2. Scan & Verify → 3. Import → 4. Finish**.
 
-- **Automatic discovery** inspects standard local plugin configuration paths (`/boot/config/plugins/appdata.backup/config.json` and `appdata.backup.beta/config.json`) without modifying any file.
-- **Manual discovery** lets you point Vault at a specific `config.json` or `ab_*` backup root directory.
-- Vault inventories every `ab_YYYYMMDD_HHMMSS` (and `-failed`) backup set, classifies artifacts (container `.tar.gz`/`.tar.zst`/`.tar`, Unraid XML templates, `extra_files`, `vm_meta.tgz`, flash `.zip`), and surfaces warnings for failed, incomplete, or unavailable sets.
-- **Verify archives** streams archive integrity checks (and SHA-256 verification when checksums exist) with live progress and cancellation support.
-- **Browse contents** inspects archive entries safely without extracting them to disk.
+### 1. Detect
 
-### 2. Import Legacy History
+- **Automatic detection** checks standard plugin config paths (`/boot/config/plugins/appdata.backup/config.json` and `appdata.backup.beta/config.json`) in read-only mode. Click **Scan** to start.
+- **Custom location (collapsible)** offers preset dropdowns, path inputs, and native **file and folder browsers**. Pick a `config.json` file or `ab_*` folder under `/boot`, `/mnt`, or ZFS pools.
+- **Resume banner:** Unfinished Migration Sessions appear in a compact banner so you can resume them directly.
 
-Importing selected sets creates (or updates) a **Legacy History Job** and read-only Storage Destination per AppData Backup schedule.
+### 2. Scan & Verify
 
-- Legacy archives stay in place on disk and remain read-only.
-- If the legacy source directory later becomes unavailable, Vault marks the affected Restore Points unavailable without deleting their records or integrity history.
+- Vault inventories every `ab_YYYYMMDD_HHMMSS` (and `-failed`) backup set and classifies each archive artifact. It flags failed, incomplete, or unavailable sets with warnings.
+- Review discovered schedules, backup set counts, sizes, and warnings.
+- **Verify All / Verify Set (optional):** Run streaming archive checks and SHA-256 verification with live progress and cancellation.
+- Click **Continue to Import** when ready.
 
-### 3. Reconstruct Production Jobs & Complete Settings Reviews
+### 3. Import
 
-Vault translates allowlisted schedule settings (containers, compression, schedule frequency, retention, exclusions) into proposed **Production Jobs** on a separate Vault destination.
+Configure two independent choices on one screen:
 
-- **Never persisted or executed:** Raw `config.json` blobs, hook script paths/contents, and credentials are never stored or run. Hook slots are flagged as mandatory manual review items.
-- **Stale items:** Containers referenced in old AppData Backup configs that no longer exist in Docker are flagged for explicit review rather than silently failing backups.
-- Resolve every pending review item (`accepted`, `replaced`, or `removed`) before validating.
+1. **Import existing backups:** Select `ab_*` backup sets to adopt into a read-only **Imported History Job**. Uncheck all sets to skip history import. Archives stay in place on disk. If the source folder goes offline, Vault marks Restore Points unavailable without deleting records or integrity history.
+2. **Future Vault backups** (when a `config.json` was scanned): Choose an action for each discovered schedule:
+   - **Create a new Vault Job:** Pick an existing writable Destination or browse for a new local folder.
+   - **Add to an existing Vault Job:** Append missing discovered items only. Your existing Destination, schedule, and retention stay unchanged.
+   - **Skip:** Configure future backups later on the Jobs page.
 
-### 4. Validate Recovery & Unlock Production Schedules
+Settings that do not map 1:1 (such as hook script slots or missing containers) appear as **non-blocking notes**. Vault never executes migrated hook scripts.
 
-Vault intentionally separates three distinct states — **Archive Verification** is never treated as proof of application recovery:
+### 4. Finish
 
-1. **Archive Verification:** Proves a fresh Vault Backup Run completed after the latest Production Job configuration change, covered every selected current container, and passed integrity verification.
-2. **Restore Drill (Automated Checks):** Records an isolated restore to an alternate directory (never live `/mnt/user/appdata`), verifying archive readability, path safety, file extraction, and container start (or an explicit skip reason).
-3. **Application-Health Confirmation:** Requires explicit user confirmation of the application-health checklist before the Production Job's schedule can be unlocked and enabled.
+- Vault marks the Migration Session **completed** automatically and summarizes your imported sets and Vault Jobs.
+- **One-click actions:** Click **Enable schedule** or **Run first backup now** for any newly created Vault Job.
+- **View & Restore Imported Backups:** Open Vault's **Restore** page (`#/restore?job=<id>`) to browse or restore imported backups.
+- **Operator reminder:** After verifying your Vault backups, disable the old schedule in Unraid (`Settings → Appdata Backup`). Keep your `ab_*` folder read-only until you no longer need imported history.
 
-Once all gates pass, click **Unlock Schedule** to unlock (and optionally enable) the Production Job's schedule.
-
-### 5. Guided Cutover & Explicit Completion
-
-The **5. Cutover & Complete** tab evaluates all five session-wide readiness gates:
-
-1. Settings reviews completed for every schedule.
-2. Fresh verified Vault backup evidence covering every selected current container on every Production Job.
-3. Isolated restore drill with automated checks and explicit application-health confirmation for every Production Job.
-4. Legacy history imported and restore capability ready (or zero legacy sets discovered).
-5. All eligible previous-import repair records settled.
-
-When every gate passes, follow the **Manual Cutover Checklist**:
-
-1. **Disable legacy AppData Backup schedules** in Unraid (`Settings → Appdata Backup → Disable schedule`).
-2. **Retain or remove the AppData Backup plugin** (`Plugins → Installed Plugins → Remove`, optional).
-3. **Retain or archive legacy `ab_*` folders** manually once Vault native retention meets your recovery window.
-
-> **Vault performs NONE of these cutover actions automatically.** Vault never disables AppData Backup schedules, never uninstalls the plugin, never edits `config.json`, and never deletes legacy `ab_*` folders.
-
-Only ticking the explicit confirmation checkbox and clicking **Mark Migration Completed** marks the Migration Session `completed`. Refreshing or cancelling before confirmation preserves the existing session state unchanged.
+> **Vault stays strictly read-only toward the third-party plugin.** Vault never disables AppData Backup schedules, uninstalls the plugin, edits `config.json`, or deletes `ab_*` folders.
 
 ---
 
-## Restoring Legacy Artifacts
+## Restoring Imported AppData Backups
 
-Legacy Restore Points use Vault's dedicated legacy artifact restoration path rather than the native container restore pipeline:
+Browse and restore imported Restore Points from Vault's **Restore** page (`#/restore`):
 
-- **Alternate-location restore (default, safe):** Extracts container archives, templates, or extra files to a user-chosen alternate directory with tar-slip, symlink-escape, and collision protection.
-- **In-place legacy restore (explicit two-step review):** Available only for eligible container archives and templates. Vault builds a deterministic plan hash showing exact target paths and container lifecycle steps, requires explicit time-bounded single-use approval, stops affected containers, extracts safely, and restarts containers.
-- **Export-only artifacts:** `vm_meta.tgz` (VM metadata XML/NVRAM) and USB flash `.zip` backups are strictly **export-only to an alternate directory**. Vault does not create libvirt VM domains, recover VM disks, or overwrite `/boot` in place from legacy archives.
+- Select the **Imported History Job** and choose a Restore Point (`ab_*` backup set).
+- **Browse Contents:** Inspect archive entries safely without extracting them to disk.
+- **Restore to Alternate Location (default, safe):** Extract archives, templates, or extra files to an alternate folder. Vault enforces tar-slip, symlink-escape, and collision protection.
+- **In-Place Restore (explicit two-step review):** Available only for eligible container archives and templates. Vault builds a deterministic plan showing target paths and container steps. After your single-use approval, Vault stops affected containers, extracts safely, and restarts them.
+- **Export-only artifacts:** `vm_meta.tgz` and USB flash `.zip` backups are **export-only to an alternate directory**. Vault does not create libvirt VMs, recover VM disks, or overwrite `/boot` in place.
 
 ---
 
 ## Repairing Previous AppData Backup Imports
 
-If you previously imported `ab_*` archives using Vault's older importer, those legacy records cannot be restored through the native container restore pipeline.
+Older Vault imports of `ab_*` archives cannot be restored through the native container restore pipeline.
 
-Open **Storage → Repair Previous Imports** to run a read-only scan that classifies existing records as:
+Open **Storage → Repair Previous Imports** to run a read-only scan. Vault classifies existing records as:
 
-- **Eligible:** Safe to upgrade idempotently into a guided Migration Session and read-only Legacy History Job.
+- **Eligible:** Safe to upgrade idempotently into a Migration Session and read-only Imported History Job.
 - **Already repaired:** Already migrated to the guided model.
 - **Ambiguous:** Conflicting or mixed records left untouched with warnings for manual review.
 
-Repair never deletes or modifies your legacy `ab_*` files on disk.
+Repair never deletes or modifies `ab_*` files on disk.

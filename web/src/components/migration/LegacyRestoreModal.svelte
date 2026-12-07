@@ -28,7 +28,7 @@
       doesNotRecover: [
         'Container volumes only — does not recreate the Docker image or container definition.',
         'Does not stop, start, or modify any running Docker container.',
-        'Does not write to original host paths or modify the legacy backup archive.',
+        'Does not write to original host paths or modify the imported backup archive.',
       ],
     },
     extra_files: {
@@ -38,7 +38,7 @@
       recovers: 'Extracts the archived extra files into the alternate destination directory.',
       doesNotRecover: [
         'Does not overwrite original host file locations.',
-        'Does not modify the legacy backup archive.',
+        'Does not modify the imported backup archive.',
       ],
     },
     template: {
@@ -75,11 +75,11 @@
 
   let scope = $derived(
     ARTIFACT_SCOPE[artifact?.artifact_type] || {
-      title: 'Restore Legacy Artifact to Alternate Location',
+      title: 'Restore Imported Artifact to Alternate Location',
       actionLabel: 'Restore to Alternate Location',
       exportOnly: false,
-      recovers: 'Extracts this legacy artifact to the selected alternate destination.',
-      doesNotRecover: ['Does not modify original host paths or the legacy source archive.'],
+      recovers: 'Extracts this imported artifact to the selected alternate destination.',
+      doesNotRecover: ['Does not modify original host paths or the imported source archive.'],
     },
   )
 
@@ -144,7 +144,7 @@
       result = res
       onRestored?.(res)
     } catch (apiErr) {
-      errorMsg = apiErr?.message || 'Legacy artifact restore failed.'
+      errorMsg = apiErr?.message || 'Imported artifact restore failed.'
     } finally {
       restoring = false
       cancelling = false
@@ -203,7 +203,7 @@
       <button
         type="button"
         class="btn btn-secondary text-xs shrink-0"
-        aria-label="Close legacy restore dialog"
+        aria-label="Close alternate restore dialog"
         disabled={restoring}
         onclick={() => onClose?.()}
       >
@@ -304,7 +304,7 @@
               class="w-full rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs font-mono text-text focus:outline-none focus:ring-2 focus:ring-vault/40"
             />
             <p class="text-2xs text-text-muted">
-              Choose an alternate directory under <span class="font-mono">/mnt</span> or <span class="font-mono">/tmp</span>. Source legacy archives are never modified.
+              Choose an alternate directory under <span class="font-mono">/mnt</span> or <span class="font-mono">/tmp</span>. Source imported archives are never modified.
             </p>
             {#if validationError}
               <p role="alert" class="text-xs text-danger">{validationError}</p>

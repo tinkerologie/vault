@@ -438,15 +438,12 @@ export const api = {
       acceptConflict: true,
     }),
   reconstructMigrationJobs: (id, data = {}) =>
-    request('POST', `/migrations/appdata/sessions/${id}/reconstruct`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+    request('POST', `/migrations/appdata/sessions/${id}/reconstruct`, data, {
+      timeoutMs: TEST_TIMEOUT_MS,
+      acceptConflict: true,
+    }),
   resolveMigrationReview: (id, reviewId, resolution, note = '') =>
     request('POST', `/migrations/appdata/sessions/${id}/reviews/${reviewId}`, { resolution, note }),
-  validateMigrationSchedule: (id, scheduleKey, data = {}) =>
-    request('POST', `/migrations/appdata/sessions/${id}/schedules/${encodeURIComponent(scheduleKey)}/validate`, data, { timeoutMs: TEST_TIMEOUT_MS }),
-  unlockMigrationSchedule: (id, scheduleKey, data = {}) =>
-    request('POST', `/migrations/appdata/sessions/${id}/schedules/${encodeURIComponent(scheduleKey)}/unlock`, data, { timeoutMs: TEST_TIMEOUT_MS }),
-  getMigrationCutover: (id) =>
-    request('GET', `/migrations/appdata/sessions/${id}/cutover`, null, { timeoutMs: TEST_TIMEOUT_MS }),
   completeMigrationSession: (id, data = { confirmed: true }) =>
     request('POST', `/migrations/appdata/sessions/${id}/complete`, data, { timeoutMs: TEST_TIMEOUT_MS }),
   scanPreviousAppdataImports: () =>

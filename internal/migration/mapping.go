@@ -48,16 +48,19 @@ type ReconstructRequest struct {
 	Schedules []ReconstructScheduleInput `json:"schedules,omitempty"`
 }
 
-// ReconstructScheduleInput configures the Production Job and Vault-owned
-// Storage Destination for one schedule.
+// ReconstructScheduleInput configures the future Vault Job and Storage
+// Destination (or existing Job target) for one schedule.
 type ReconstructScheduleInput struct {
-	ScheduleKey       string `json:"schedule_key"`
-	ProductionJobName string `json:"production_job_name,omitempty"`
-	DestinationID     int64  `json:"destination_id,omitempty"`
-	DestinationName   string `json:"destination_name,omitempty"`
-	DestinationType   string `json:"destination_type,omitempty"`
-	DestinationPath   string `json:"destination_path,omitempty"`
-	DestinationConfig string `json:"destination_config,omitempty"`
+	ScheduleKey              string `json:"schedule_key"`
+	Mode                     string `json:"mode,omitempty"`
+	TargetJobID              int64  `json:"target_job_id,omitempty"`
+	IncludeMissingContainers *bool  `json:"include_missing_containers,omitempty"`
+	ProductionJobName        string `json:"production_job_name,omitempty"`
+	DestinationID            int64  `json:"destination_id,omitempty"`
+	DestinationName          string `json:"destination_name,omitempty"`
+	DestinationType          string `json:"destination_type,omitempty"`
+	DestinationPath          string `json:"destination_path,omitempty"`
+	DestinationConfig        string `json:"destination_config,omitempty"`
 }
 
 // ReconstructConflict describes a naming or destination collision that must be
@@ -83,22 +86,26 @@ func (e *ConflictError) Error() string {
 
 func (e *ConflictError) Unwrap() error { return ErrConflict }
 
-// TranslatedScheduleResult summarizes the reconstructed Production Job for one schedule.
+// TranslatedScheduleResult summarizes the reconstructed or updated Vault Job for one schedule.
 type TranslatedScheduleResult struct {
-	ScheduleKey        string   `json:"schedule_key"`
-	ProductionJobID    int64    `json:"production_job_id"`
-	ProductionJobName  string   `json:"production_job_name"`
-	ProductionDestID   int64    `json:"production_dest_id"`
-	ProductionDestName string   `json:"production_dest_name"`
-	ScheduleCron       string   `json:"schedule_cron"`
-	Compression        string   `json:"compression"`
-	ContainerMode      string   `json:"container_mode"`
-	VerifyBackup       bool     `json:"verify_backup"`
-	RetentionSummary   string   `json:"retention_summary"`
-	ContainerCount     int      `json:"container_count"`
-	StaleItems         []string `json:"stale_items"`
-	ReviewCount        int      `json:"review_count"`
-	ScheduleLocked     bool     `json:"schedule_locked"`
+	ScheduleKey           string            `json:"schedule_key"`
+	Mode                  string            `json:"mode,omitempty"`
+	ProductionJobID       int64             `json:"production_job_id"`
+	ProductionJobName     string            `json:"production_job_name"`
+	ProductionDestID      int64             `json:"production_dest_id"`
+	ProductionDestName    string            `json:"production_dest_name"`
+	ScheduleCron          string            `json:"schedule_cron"`
+	Compression           string            `json:"compression"`
+	ContainerMode         string            `json:"container_mode"`
+	VerifyBackup          bool              `json:"verify_backup"`
+	RetentionSummary      string            `json:"retention_summary"`
+	ContainerCount        int               `json:"container_count"`
+	AddedItemCount        int               `json:"added_item_count,omitempty"`
+	SkippedDuplicateCount int               `json:"skipped_duplicate_count,omitempty"`
+	StaleItems            []string          `json:"stale_items"`
+	ReviewCount           int               `json:"review_count"`
+	ScheduleLocked        bool              `json:"schedule_locked"`
+	Notes                 []TranslationNote `json:"notes,omitempty"`
 }
 
 // ReconstructResult is returned by POST /api/v1/migrations/appdata/sessions/{id}/reconstruct.
@@ -114,16 +121,19 @@ type ResolveReviewRequest struct {
 }
 
 type plannedSchedule struct {
-	dbSched    db.MigrationSchedule
-	summary    ScheduleSettingsSummary
-	jobName    string
-	destID     int64
-	destName   string
-	destType   string
-	destCfg    string
-	destPath   string
-	reuseDest  bool
-	updateDest bool
+	dbSched        db.MigrationSchedule
+	summary        ScheduleSettingsSummary
+	mode           string
+	includeMissing *bool
+	targetJob      db.Job
+	jobName        string
+	destID         int64
+	destName       string
+	destType       string
+	destCfg        string
+	destPath       string
+	reuseDest      bool
+	updateDest     bool
 }
 
 // ReconstructProductionJobs translates each schedule in a Migration Session into a
@@ -210,6 +220,59 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 
 		in := inputsByKey[sc.ScheduleKey]
+		mode := strings.ToLower(strings.TrimSpace(in.Mode))
+		if mode == "" {
+			mode = ReconstructModeCreateNew
+		}
+		switch mode {
+		case ReconstructModeCreateNew, ReconstructModeAppendExisting, ReconstructModeSkip:
+		default:
+			return ReconstructResult{}, fmt.Errorf("%w: unsupported mode %q for schedule %q (must be create_new, append_existing, or skip)", ErrInvalidInput, in.Mode, sc.ScheduleKey)
+		}
+
+		if mode == ReconstructModeSkip {
+			plans = append(plans, plannedSchedule{
+				dbSched:        sc,
+				summary:        summary,
+				mode:           mode,
+				includeMissing: in.IncludeMissingContainers,
+			})
+			continue
+		}
+
+		if mode == ReconstructModeAppendExisting {
+			if in.TargetJobID <= 0 {
+				return ReconstructResult{}, fmt.Errorf("%w: target_job_id is required when mode is append_existing for schedule %q", ErrInvalidInput, sc.ScheduleKey)
+			}
+			var targetJobPtr *db.Job
+			if j, exists := jobsByID[in.TargetJobID]; exists {
+				targetJobPtr = &j
+			}
+			var targetDestPtr *db.StorageDestination
+			if targetJobPtr != nil && targetJobPtr.StorageDestID != 0 {
+				if d, ok := destsByID[targetJobPtr.StorageDestID]; ok {
+					targetDestPtr = &d
+				}
+			}
+			if err := validateAppendTarget(targetJobPtr, in.TargetJobID, targetDestPtr); err != nil {
+				return ReconstructResult{}, err
+			}
+			var targetDestName string
+			if targetDestPtr != nil {
+				targetDestName = targetDestPtr.Name
+			}
+			plans = append(plans, plannedSchedule{
+				dbSched:        sc,
+				summary:        summary,
+				mode:           mode,
+				includeMissing: in.IncludeMissingContainers,
+				targetJob:      *targetJobPtr,
+				jobName:        targetJobPtr.Name,
+				destID:         targetJobPtr.StorageDestID,
+				destName:       targetDestName,
+			})
+			continue
+		}
 
 		jobName := strings.TrimSpace(in.ProductionJobName)
 		if jobName == "" {
@@ -228,7 +291,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					ScheduleKey:  sc.ScheduleKey,
 					Field:        "production_job_name",
 					ProposedName: jobName,
-					Reason:       fmt.Sprintf("a Vault Job named %q already exists; choose a different Production Job name", jobName),
+					Reason:       fmt.Sprintf("a Vault Job named %q already exists; choose a different Job name", jobName),
 				})
 			}
 		}
@@ -237,16 +300,18 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 				ScheduleKey:  sc.ScheduleKey,
 				Field:        "production_job_name",
 				ProposedName: jobName,
-				Reason:       fmt.Sprintf("Production Job name %q duplicates schedule %q; each schedule requires a unique Job name", jobName, prevKey),
+				Reason:       fmt.Sprintf("Job name %q duplicates schedule %q; each schedule requires a unique Job name", jobName, prevKey),
 			})
 		} else {
 			claimedJobName[lowerJob] = sc.ScheduleKey
 		}
 
 		plan := plannedSchedule{
-			dbSched: sc,
-			summary: summary,
-			jobName: jobName,
+			dbSched:        sc,
+			summary:        summary,
+			mode:           mode,
+			includeMissing: in.IncludeMissingContainers,
+			jobName:        jobName,
 		}
 
 		// Resolve Destination (existing writable Vault destination or new Vault-owned destination).
@@ -264,14 +329,14 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					ScheduleKey:  sc.ScheduleKey,
 					Field:        "destination_id",
 					ProposedName: dest.Name,
-					Reason:       fmt.Sprintf("destination %q is a read-only legacy migration source and cannot be used for a Production Job", dest.Name),
+					Reason:       fmt.Sprintf("destination %q is a read-only imported AppData Backup source and cannot be used for a Vault Job", dest.Name),
 				})
 			} else if dest.Type == "local" && localDestOverlapsLegacy(dest.Config, legacyRoots) {
 				conflicts = append(conflicts, ReconstructConflict{
 					ScheduleKey:  sc.ScheduleKey,
 					Field:        "destination_id",
 					ProposedName: dest.Name,
-					Reason:       fmt.Sprintf("destination %q points to or overlaps the legacy AppData Backup source directory", dest.Name),
+					Reason:       fmt.Sprintf("destination %q points to or overlaps the imported AppData Backup source directory", dest.Name),
 				})
 			} else {
 				plan.destID = dest.ID
@@ -319,15 +384,36 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 	}
 
-	// Phase 3: Create/update Destinations, Production Jobs, JobItems (including Stale Items), and Reviews.
+	// Phase 3: Create/update Destinations, Vault Jobs, JobItems (including Stale Items), and Notes/Reviews.
 	now := time.Now().UTC()
 	nowRFC3339 := now.Format(time.RFC3339)
 	createdDestByName := make(map[string]int64)
 	results := make([]TranslatedScheduleResult, 0, len(plans))
+	anyMutated := false
 
 	for _, plan := range plans {
 		if err := ctx.Err(); err != nil {
 			return ReconstructResult{}, ErrOperationCancelled
+		}
+
+		if plan.mode == ReconstructModeSkip {
+			results = append(results, TranslatedScheduleResult{
+				ScheduleKey: plan.dbSched.ScheduleKey,
+				Mode:        ReconstructModeSkip,
+				StaleItems:  []string{},
+				Notes:       collectTranslationNotes(plan.summary),
+			})
+			continue
+		}
+
+		if plan.mode == ReconstructModeAppendExisting {
+			res, err := s.executeAppendExistingPlan(ctx, sessionID, plan, liveContainers, liveList, containerListerFailed, nowRFC3339)
+			if err != nil {
+				return ReconstructResult{}, err
+			}
+			anyMutated = true
+			results = append(results, res)
+			continue
 		}
 
 		destID := plan.destID
@@ -339,7 +425,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					existing.Type = plan.destType
 					existing.Config = plan.destCfg
 					if updateErr := s.db.UpdateStorageDestination(existing); updateErr != nil {
-						return ReconstructResult{}, fmt.Errorf("update production destination %q: %w", plan.destName, updateErr)
+						return ReconstructResult{}, fmt.Errorf("update destination %q: %w", plan.destName, updateErr)
 					}
 					destsByID[plan.destID] = existing
 				}
@@ -357,19 +443,23 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					MigrationSource: "",
 				})
 				if createErr != nil {
-					return ReconstructResult{}, fmt.Errorf("create production destination %q: %w", plan.destName, createErr)
+					return ReconstructResult{}, fmt.Errorf("create destination %q: %w", plan.destName, createErr)
 				}
 				destID = newID
 				createdDestByName[lowerDest] = newID
 			}
 		}
 
-		translated := translateSchedule(plan.summary, liveContainers, liveList, containerListerFailed)
+		includeMissing := true
+		if plan.includeMissing != nil {
+			includeMissing = *plan.includeMissing
+		}
+		translated := translateSchedule(plan.summary, liveContainers, liveList, containerListerFailed, includeMissing)
 
 		jobModel := db.Job{
 			Name:               plan.jobName,
-			Description:        fmt.Sprintf("Migrated Production Job from AppData Backup (%s)", plan.summary.Label),
-			Enabled:            false, // Always disabled until review + validation unlock (#763).
+			Description:        fmt.Sprintf("Migrated Vault Job from AppData Backup (%s)", plan.summary.Label),
+			Enabled:            false, // Newly migrated Jobs start disabled and unlocked (ADR 0012 / #807).
 			Schedule:           translated.scheduleCron,
 			BackupTypeChain:    "full",
 			RetentionCount:     translated.retentionCount,
@@ -387,7 +477,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			StorageDestID:      destID,
 			JobKind:            db.JobKindMigrationProduction,
 			MigrationSessionID: sessionID,
-			ScheduleLocked:     true, // Locked until #763 validation passes.
+			ScheduleLocked:     false,
 		}
 
 		var prodJobID int64
@@ -395,7 +485,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			if existing, ok := jobsByID[plan.dbSched.ProductionJobID]; ok && existing.MigrationSessionID == sessionID {
 				jobModel.ID = existing.ID
 				if _, _, err := s.db.UpdateJobWithItems(ctx, existing.ID, jobModel, translated.items, nil); err != nil {
-					return ReconstructResult{}, fmt.Errorf("update production job %d: %w", existing.ID, err)
+					return ReconstructResult{}, fmt.Errorf("update job %d: %w", existing.ID, err)
 				}
 				prodJobID = existing.ID
 			}
@@ -403,20 +493,21 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		if prodJobID == 0 {
 			savedJob, _, err := s.db.CreateJobWithItems(ctx, jobModel, translated.items, nil)
 			if err != nil {
-				return ReconstructResult{}, fmt.Errorf("create production job %q: %w", plan.jobName, err)
+				return ReconstructResult{}, fmt.Errorf("create job %q: %w", plan.jobName, err)
 			}
 			prodJobID = savedJob.ID
 		}
+		anyMutated = true
 
-		// Stamp MissingSince on Stale Items so they remain visible and reviewable.
-		if len(translated.staleNames) > 0 {
+		// Stamp MissingSince on Stale Items when included.
+		if includeMissing && len(translated.staleNames) > 0 {
 			staleSet := make(map[string]struct{}, len(translated.staleNames))
 			for _, name := range translated.staleNames {
 				staleSet[name] = struct{}{}
 			}
 			persistedItems, err := s.db.GetJobItemsContext(ctx, prodJobID)
 			if err != nil {
-				return ReconstructResult{}, fmt.Errorf("read production job items: %w", err)
+				return ReconstructResult{}, fmt.Errorf("read job items: %w", err)
 			}
 			var staleIDs []int64
 			for _, it := range persistedItems {
@@ -429,7 +520,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			}
 		}
 
-		// Persist mandatory review items (idempotent; preserves existing resolutions).
+		// Persist advisory review items (idempotent; preserves existing resolutions).
 		for _, rev := range translated.reviews {
 			rev.SessionID = sessionID
 			rev.ScheduleKey = plan.dbSched.ScheduleKey
@@ -460,6 +551,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 		results = append(results, TranslatedScheduleResult{
 			ScheduleKey:        plan.dbSched.ScheduleKey,
+			Mode:               ReconstructModeCreateNew,
 			ProductionJobID:    prodJobID,
 			ProductionJobName:  plan.jobName,
 			ProductionDestID:   destID,
@@ -470,9 +562,11 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			VerifyBackup:       translated.verifyBackup,
 			RetentionSummary:   translated.retentionSummary,
 			ContainerCount:     len(translated.items),
+			AddedItemCount:     len(translated.items),
 			StaleItems:         staleOut,
 			ReviewCount:        len(translated.reviews),
-			ScheduleLocked:     true,
+			ScheduleLocked:     false,
+			Notes:              notesFromReviews(translated.reviews),
 		})
 	}
 
@@ -480,7 +574,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		return ReconstructResult{}, err
 	}
 
-	if len(plans) > 0 && s.schedReload != nil {
+	if anyMutated && s.schedReload != nil {
 		if err := s.schedReload(); err != nil {
 			return ReconstructResult{}, fmt.Errorf("reload scheduler after reconstruction: %w", err)
 		}
@@ -493,6 +587,164 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 	return ReconstructResult{
 		Session:   view,
 		Schedules: results,
+	}, nil
+}
+
+func validateAppendTarget(targetJob *db.Job, targetJobID int64, dest *db.StorageDestination) error {
+	if targetJob == nil {
+		return fmt.Errorf("%w: target job %d was not found", ErrNotFound, targetJobID)
+	}
+	if targetJob.IsLegacyHistory() {
+		return fmt.Errorf("%w: cannot append items to read-only Imported History Job %q", ErrInvalidInput, targetJob.Name)
+	}
+	if targetJob.SourceID != 0 {
+		return fmt.Errorf("%w: cannot append items to replicated Job %q", ErrInvalidInput, targetJob.Name)
+	}
+	if dest != nil && dest.IsReadOnlyLegacy() {
+		return fmt.Errorf("%w: cannot append items to Job %q because its destination %q is read-only", ErrInvalidInput, targetJob.Name, dest.Name)
+	}
+	return nil
+}
+
+func (s *Service) executeAppendExistingPlan(
+	ctx context.Context,
+	sessionID int64,
+	plan plannedSchedule,
+	liveContainers map[string]ContainerInfo,
+	liveList []ContainerInfo,
+	containerListerFailed bool,
+	nowRFC3339 string,
+) (TranslatedScheduleResult, error) {
+	includeMissing := false
+	if plan.includeMissing != nil {
+		includeMissing = *plan.includeMissing
+	}
+	translated := translateSchedule(plan.summary, liveContainers, liveList, containerListerFailed, includeMissing)
+
+	staleSet := make(map[string]struct{}, len(translated.staleNames))
+	if includeMissing {
+		for _, name := range translated.staleNames {
+			staleSet[name] = struct{}{}
+		}
+	}
+
+	skippedDup := 0
+	var destName string
+	currentJob, totalItems, addedCount, err := s.db.AppendJobItems(ctx, plan.targetJob.ID, func(state db.JobMutationState) ([]db.JobItem, error) {
+		var dest *db.StorageDestination
+		if state.DestinationFound {
+			d := state.Destination
+			dest = &d
+			destName = d.Name
+		}
+		if err := validateAppendTarget(state.Current, plan.targetJob.ID, dest); err != nil {
+			return nil, err
+		}
+
+		seenByName := make(map[string]struct{}, len(state.Items))
+		seenByID := make(map[string]struct{}, len(state.Items))
+		maxSort := -1
+		for _, it := range state.Items {
+			itemType := strings.ToLower(strings.TrimSpace(it.ItemType))
+			itemName := strings.ToLower(strings.TrimSpace(it.ItemName))
+			itemID := strings.ToLower(strings.TrimSpace(it.ItemID))
+			seenByName[itemType+":"+itemName] = struct{}{}
+			if itemID != "" {
+				seenByID[itemType+":"+itemID] = struct{}{}
+			}
+			if it.SortOrder > maxSort {
+				maxSort = it.SortOrder
+			}
+		}
+
+		skippedDup = 0
+		var appended []db.JobItem
+		for _, cand := range translated.items {
+			itemType := strings.ToLower(strings.TrimSpace(cand.ItemType))
+			itemName := strings.ToLower(strings.TrimSpace(cand.ItemName))
+			itemID := strings.ToLower(strings.TrimSpace(cand.ItemID))
+			nameKey := itemType + ":" + itemName
+			if _, dup := seenByName[nameKey]; dup {
+				skippedDup++
+				continue
+			}
+			if itemID != "" {
+				if _, dup := seenByID[itemType+":"+itemID]; dup {
+					skippedDup++
+					continue
+				}
+				seenByID[itemType+":"+itemID] = struct{}{}
+			}
+			seenByName[nameKey] = struct{}{}
+			maxSort++
+			cand.SortOrder = maxSort
+			if _, isNewStale := staleSet[cand.ItemName]; isNewStale {
+				ts := nowRFC3339
+				cand.MissingSince = &ts
+			}
+			appended = append(appended, cand)
+		}
+		return appended, nil
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return TranslatedScheduleResult{}, fmt.Errorf("%w: target job %d was not found", ErrNotFound, plan.targetJob.ID)
+		}
+		return TranslatedScheduleResult{}, fmt.Errorf("append items to job %d: %w", plan.targetJob.ID, err)
+	}
+	if destName == "" {
+		destName = plan.destName
+	}
+
+	// Persist advisory review items (non-blocking).
+	for _, rev := range translated.reviews {
+		rev.SessionID = sessionID
+		rev.ScheduleKey = plan.dbSched.ScheduleKey
+		if _, err := s.db.UpsertMigrationReview(ctx, rev); err != nil {
+			return TranslatedScheduleResult{}, fmt.Errorf("persist migration review %q: %w", rev.ReviewKey, err)
+		}
+	}
+
+	schedReviewStatus, err := s.computeScheduleReviewStatus(ctx, sessionID, plan.dbSched.ScheduleKey)
+	if err != nil {
+		return TranslatedScheduleResult{}, err
+	}
+
+	updatedSched := plan.dbSched
+	updatedSched.ProductionJobID = currentJob.ID
+	updatedSched.ProductionDestID = currentJob.StorageDestID
+	updatedSched.ProposedProductionJobName = currentJob.Name
+	if destName != "" {
+		updatedSched.ProposedDestName = destName
+	}
+	updatedSched.ReviewStatus = schedReviewStatus
+	if _, err := s.db.UpsertMigrationSchedule(ctx, updatedSched); err != nil {
+		return TranslatedScheduleResult{}, fmt.Errorf("update migration schedule %q: %w", plan.dbSched.ScheduleKey, err)
+	}
+
+	staleOut := translated.staleNames
+	if staleOut == nil {
+		staleOut = []string{}
+	}
+	return TranslatedScheduleResult{
+		ScheduleKey:           plan.dbSched.ScheduleKey,
+		Mode:                  ReconstructModeAppendExisting,
+		ProductionJobID:       currentJob.ID,
+		ProductionJobName:     currentJob.Name,
+		ProductionDestID:      currentJob.StorageDestID,
+		ProductionDestName:    destName,
+		ScheduleCron:          currentJob.Schedule,
+		Compression:           currentJob.Compression,
+		ContainerMode:         currentJob.ContainerMode,
+		VerifyBackup:          currentJob.VerifyBackup,
+		RetentionSummary:      translated.retentionSummary,
+		ContainerCount:        totalItems,
+		AddedItemCount:        addedCount,
+		SkippedDuplicateCount: skippedDup,
+		StaleItems:            staleOut,
+		ReviewCount:           len(translated.reviews),
+		ScheduleLocked:        currentJob.ScheduleLocked,
+		Notes:                 notesFromReviews(translated.reviews),
 	}, nil
 }
 
@@ -669,7 +921,7 @@ func planNewDestination(
 				ScheduleKey:  sc.ScheduleKey,
 				Field:        "destination_name",
 				ProposedName: destName,
-				Reason:       fmt.Sprintf("destination %q is a read-only legacy migration source and cannot be used for a Production Job", existing.Name),
+				Reason:       fmt.Sprintf("destination %q is a read-only imported AppData Backup source and cannot be used for a Vault Job", existing.Name),
 			})
 			return plan, conflicts
 		}
@@ -678,7 +930,7 @@ func planNewDestination(
 				ScheduleKey:  sc.ScheduleKey,
 				Field:        "destination_name",
 				ProposedName: destName,
-				Reason:       fmt.Sprintf("destination %q points to or overlaps the legacy AppData Backup source directory", existing.Name),
+				Reason:       fmt.Sprintf("destination %q points to or overlaps the imported AppData Backup source directory", existing.Name),
 			})
 			return plan, conflicts
 		}
@@ -816,7 +1068,7 @@ func validateProductionLocalPath(p string, legacyRoots []string) (string, error)
 	}
 	for _, legacy := range legacyRoots {
 		if pathsOverlapMigration(cleaned, legacy) {
-			return "", fmt.Errorf("production destination path %q must not equal or overlap legacy AppData Backup source %q", cleaned, legacy)
+			return "", fmt.Errorf("destination path %q must not equal or overlap imported AppData Backup source %q", cleaned, legacy)
 		}
 	}
 	return cleaned, nil
@@ -881,6 +1133,7 @@ func translateSchedule(
 	liveContainers map[string]ContainerInfo,
 	liveList []ContainerInfo,
 	containerListerFailed bool,
+	includeMissing bool,
 ) translatedSchedule {
 	var out translatedSchedule
 
@@ -913,15 +1166,60 @@ func translateSchedule(
 	out.verifyBackup = sc.DefaultVerifyBackup
 
 	// 6. Container selection, ordering, exclusions, and Stale Items.
-	items, staleNames, containerReviews := translateContainerItems(sc, liveContainers, liveList, containerListerFailed)
+	items, staleNames, containerReviews := translateContainerItems(sc, liveContainers, liveList, containerListerFailed, includeMissing)
 	out.items = items
 	out.staleNames = staleNames
 	out.reviews = append(out.reviews, containerReviews...)
 
-	// 7. Mandatory manual review items (never silently approximated, never execute/log scripts).
+	// 7. Advisory translation notes (never silently approximated, never execute/log scripts).
 	out.reviews = append(out.reviews, collectMandatoryReviews(sc)...)
 
 	return out
+}
+
+func collectTranslationNotes(sc ScheduleSettingsSummary) []TranslationNote {
+	var reviews []db.MigrationReview
+	if _, schedReview := translateCronSchedule(sc); schedReview != nil {
+		reviews = append(reviews, *schedReview)
+	}
+	var tmp translatedSchedule
+	reviews = append(reviews, translateRetention(sc, &tmp)...)
+	if _, compReview := translateCompression(sc.Compression); compReview != nil {
+		reviews = append(reviews, *compReview)
+	}
+	if _, modeReview := translateContainerMode(sc.BackupMethod); modeReview != nil {
+		reviews = append(reviews, *modeReview)
+	}
+	reviews = append(reviews, collectMandatoryReviews(sc)...)
+	return notesFromReviews(reviews)
+}
+
+func notesFromReviews(reviews []db.MigrationReview) []TranslationNote {
+	out := make([]TranslationNote, 0, len(reviews))
+	for _, r := range reviews {
+		out = append(out, TranslationNote{
+			Key:         r.ReviewKey,
+			Category:    r.Category,
+			Title:       r.Title,
+			Description: r.Description,
+		})
+	}
+	return out
+}
+
+func missingContainersForSchedule(
+	sc ScheduleSettingsSummary,
+	liveContainers map[string]ContainerInfo,
+	liveList []ContainerInfo,
+) []string {
+	selected := orderedSelectedContainers(sc, liveList)
+	missing := []string{}
+	for _, name := range selected {
+		if _, ok := liveContainers[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }
 
 func translateCronSchedule(sc ScheduleSettingsSummary) (string, *db.MigrationReview) {
@@ -945,7 +1243,7 @@ func translateCronSchedule(sc ScheduleSettingsSummary) (string, *db.MigrationRev
 				ReviewKey:   "custom_schedule",
 				Category:    "schedule",
 				Title:       "Custom cron schedule requires review",
-				Description: "AppData Backup uses a custom cron expression with dcron-specific directives or non-standard syntax. Vault left the Production Job schedule blank so you can configure a standard 5-field cron expression.",
+				Description: "AppData Backup uses a custom cron expression with dcron-specific directives or non-standard syntax. Vault left the Vault Job schedule blank so you can configure a standard 5-field cron expression.",
 			}
 		}
 		return raw, nil
@@ -954,7 +1252,7 @@ func translateCronSchedule(sc ScheduleSettingsSummary) (string, *db.MigrationRev
 			ReviewKey:   "unsupported_schedule_frequency",
 			Category:    "schedule",
 			Title:       "Unrecognized backup frequency requires review",
-			Description: fmt.Sprintf("AppData Backup frequency %q has no direct Vault equivalent. Vault left the Production Job schedule blank for manual configuration.", sc.Frequency),
+			Description: fmt.Sprintf("AppData Backup frequency %q has no direct Vault equivalent. Vault left the Vault Job schedule blank for manual configuration.", sc.Frequency),
 		}
 	}
 }
@@ -988,7 +1286,7 @@ func translateRetention(sc ScheduleSettingsSummary, out *translatedSchedule) []d
 				ReviewKey:   "retention_age_floor",
 				Category:    "retention",
 				Title:       "Combined age and minimum-keep retention semantics differ",
-				Description: fmt.Sprintf("AppData Backup deletes sets older than %d day(s) while keeping at least %d good backup(s) as a floor. Vault applies retention days and retention count independently as pruning caps. Review the Production Job retention policy before enabling its schedule.", out.retentionDays, out.retentionCount),
+				Description: fmt.Sprintf("AppData Backup deletes sets older than %d day(s) while keeping at least %d good backup(s) as a floor. Vault applies retention days and retention count independently as pruning caps. Review the Vault Job retention policy before enabling its schedule.", out.retentionDays, out.retentionCount),
 			})
 		}
 	default:
@@ -997,7 +1295,7 @@ func translateRetention(sc ScheduleSettingsSummary, out *translatedSchedule) []d
 			ReviewKey:   "unsupported_retention_mode",
 			Category:    "retention",
 			Title:       "Unrecognized retention mode requires review",
-			Description: fmt.Sprintf("AppData Backup retention mode %q has no direct Vault equivalent. Configure retention on the Production Job before unlocking its schedule.", sc.RetentionMode),
+			Description: fmt.Sprintf("AppData Backup retention mode %q has no direct Vault equivalent. Configure retention on the Vault Job.", sc.RetentionMode),
 		})
 	}
 	return reviews
@@ -1016,7 +1314,7 @@ func translateCompression(raw string) (string, *db.MigrationReview) {
 			ReviewKey:   "unsupported_compression",
 			Category:    "compression",
 			Title:       "Unrecognized compression setting defaulted to zstd",
-			Description: fmt.Sprintf("AppData Backup compression %q has no direct Vault equivalent; Vault defaulted the Production Job to zstd.", raw),
+			Description: fmt.Sprintf("AppData Backup compression %q has no direct Vault equivalent; Vault defaulted the Vault Job to zstd.", raw),
 		}
 	}
 }
@@ -1032,7 +1330,7 @@ func translateContainerMode(raw string) (string, *db.MigrationReview) {
 			ReviewKey:   "flash_only_method",
 			Category:    "backup_method",
 			Title:       "Flash-only backup method has no direct container-mode equivalent",
-			Description: "AppData Backup was set to flashOnly mode. Vault set container mode to one_by_one and requires you to review whether this Production Job should back up USB flash or containers.",
+			Description: "AppData Backup was set to flashOnly mode. Vault set container mode to one_by_one and requires you to review whether this Vault Job should back up USB flash or containers.",
 		}
 	default:
 		return "one_by_one", &db.MigrationReview{
@@ -1049,6 +1347,7 @@ func translateContainerItems(
 	liveContainers map[string]ContainerInfo,
 	liveList []ContainerInfo,
 	containerListerFailed bool,
+	includeMissing bool,
 ) ([]db.JobItem, []string, []db.MigrationReview) {
 	var reviews []db.MigrationReview
 	if containerListerFailed {
@@ -1056,15 +1355,16 @@ func translateContainerItems(
 			ReviewKey:   "container_discovery_unavailable",
 			Category:    "stale_items",
 			Title:       "Docker container discovery was unavailable during reconstruction",
-			Description: "Vault could not query the Docker daemon to verify which selected containers currently exist. Review the Production Job container list before running backups.",
+			Description: "Vault could not query the Docker daemon to verify which selected containers currently exist. Review the Vault Job container list before running backups.",
 		})
 	}
 
 	selected := orderedSelectedContainers(sc, liveList)
 	items := make([]db.JobItem, 0, len(selected))
 	var staleNames []string
+	sortIdx := 0
 
-	for idx, name := range selected {
+	for _, name := range selected {
 		ov := sc.ContainerOverrides[name]
 		itemSettings := map[string]any{}
 
@@ -1097,14 +1397,17 @@ func translateContainerItems(
 				itemSettings["state"] = live.State
 			}
 		} else if len(liveContainers) > 0 || !containerListerFailed {
+			if !includeMissing {
+				continue
+			}
 			// Container was selected in AppData Backup config but is missing from
-			// currently installed containers -> preserve as a reviewable Stale Item.
+			// currently installed containers -> preserve as a Stale Item.
 			staleNames = append(staleNames, name)
 			reviews = append(reviews, db.MigrationReview{
 				ReviewKey:   "stale_container_" + name,
 				Category:    "stale_items",
 				Title:       fmt.Sprintf("Missing container %q preserved as Stale Item", name),
-				Description: fmt.Sprintf("Container %q was selected in AppData Backup but does not exist on this host. Vault preserved it as a Stale Item on the Production Job so you can accept, replace, or remove it explicitly.", name),
+				Description: fmt.Sprintf("Container %q was selected in AppData Backup but does not exist on this host. Vault preserved it as a Stale Item on the Job so you can keep or remove it.", name),
 			})
 		}
 
@@ -1114,8 +1417,9 @@ func translateContainerItems(
 			ItemName:  name,
 			ItemID:    itemID,
 			Settings:  string(settingsJSON),
-			SortOrder: idx,
+			SortOrder: sortIdx,
 		})
+		sortIdx++
 	}
 
 	return items, staleNames, reviews
@@ -1322,7 +1626,7 @@ func collectMandatoryReviews(sc ScheduleSettingsSummary) []db.MigrationReview {
 			ReviewKey:   "extra_backup_targets",
 			Category:    "extra_targets",
 			Title:       "Additional non-container backup targets require review",
-			Description: fmt.Sprintf("AppData Backup also included: %s. Add any required flash, VM, or folder items to this Production Job or a dedicated Vault Job before cutover.", strings.Join(extras, ", ")),
+			Description: fmt.Sprintf("AppData Backup also included: %s. Add any required flash, VM, or folder items to this Vault Job or a dedicated Vault Job.", strings.Join(extras, ", ")),
 		})
 	}
 

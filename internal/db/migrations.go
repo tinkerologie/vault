@@ -614,4 +614,13 @@ var dataMigrations = []string{
 	// instead of a marker of it (#714, unreleased). Drop any record that isn't
 	// a 16-character marker; the next deduplicated backup writes a new one.
 	"DELETE FROM settings WHERE key LIKE '" + DedupEscrowConfirmedPrefix + "%' AND length(value) <> 16",
+	// Retire AppData Backup migration schedule-lock gates (#807 / ADR 0012).
+	// Unlock any existing non-history Jobs previously left schedule_locked = 1
+	// while keeping disabled legacy_history Jobs locked. Idempotent on re-open.
+	"UPDATE jobs SET schedule_locked = 0 WHERE schedule_locked = 1 AND job_kind <> 'legacy_history'",
+	// Rename pre-existing default Imported History Jobs created with "(Legacy)"
+	// naming so upgraded installations match ADR 0012 terminology without
+	// colliding with an existing job name. Idempotent on re-open.
+	"UPDATE jobs SET name = substr(name, 1, length(name) - 9) || ' (Imported)' WHERE job_kind = 'legacy_history' AND name LIKE '% (Legacy)' AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.name = substr(jobs.name, 1, length(jobs.name) - 9) || ' (Imported)')",
+	"UPDATE jobs SET description = replace(description, 'AppData Backup legacy history', 'AppData Backup history') WHERE job_kind = 'legacy_history' AND description LIKE '%AppData Backup legacy history%'",
 }

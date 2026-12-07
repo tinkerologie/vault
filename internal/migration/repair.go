@@ -204,7 +204,7 @@ func (s *Service) ScanPreviousImports(ctx context.Context) (RepairScanResult, er
 					StorageDestName: destName,
 					StoragePath:     rp.StoragePath,
 					Status:          RepairStatusAlreadyRepaired,
-					Reason:          "Already managed by a Migration Session and Legacy History Job.",
+					Reason:          "Already managed by a Migration Session and Imported History Job.",
 					SetName:         rp.StoragePath,
 					SessionID:       job.MigrationSessionID,
 					LegacyJobID:     job.ID,
@@ -390,13 +390,13 @@ func (s *Service) ApplyPreviousImportRepair(ctx context.Context, req RepairApply
 			pr.detectedMatch = &dmc
 			schedKey = dm.schedule.ScheduleKey
 			if dm.schedule.Label != "" && dm.schedule.ScheduleKey != "main" {
-				proposedJobName = fmt.Sprintf("AppData Backup - %s (Legacy)", dm.schedule.Label)
+				proposedJobName = fmt.Sprintf("AppData Backup — %s (Imported)", dm.schedule.Label)
 			}
 		}
 
 		if !pr.reuseLegacyJob {
 			if proposedJobName == "" {
-				proposedJobName = "AppData Backup (Legacy)"
+				proposedJobName = "AppData Backup (Imported)"
 			}
 			destName := fmt.Sprintf("%s Source", proposedJobName)
 
@@ -717,20 +717,20 @@ func (s *Service) classifyOldAppdataRP(
 	} else if dm, found := detectedByRoot[sourceRoot]; found {
 		cand.SourceIdentity = ComputeSourceIdentity(dm.sourceKind, dm.configPath, []string{sourceRoot})
 		if dm.schedule.ScheduleKey == "main" || strings.TrimSpace(dm.schedule.Label) == "" {
-			cand.ProposedLegacyJobName = "AppData Backup (Legacy)"
-			cand.ProposedProductionJobName = "AppData Backup (Production)"
+			cand.ProposedLegacyJobName = "AppData Backup (Imported)"
+			cand.ProposedProductionJobName = "AppData Backup"
 		} else {
-			cand.ProposedLegacyJobName = fmt.Sprintf("AppData Backup - %s (Legacy)", dm.schedule.Label)
-			cand.ProposedProductionJobName = fmt.Sprintf("AppData Backup - %s (Production)", dm.schedule.Label)
+			cand.ProposedLegacyJobName = fmt.Sprintf("AppData Backup — %s (Imported)", dm.schedule.Label)
+			cand.ProposedProductionJobName = fmt.Sprintf("AppData Backup — %s", dm.schedule.Label)
 		}
 	} else {
 		cand.SourceIdentity = ComputeSourceIdentity(SourceKindManual, "", []string{sourceRoot})
-		cand.ProposedLegacyJobName = "AppData Backup (Legacy)"
-		cand.ProposedProductionJobName = "AppData Backup (Production)"
+		cand.ProposedLegacyJobName = "AppData Backup (Imported)"
+		cand.ProposedProductionJobName = "AppData Backup"
 	}
 
 	cand.Status = RepairStatusEligible
-	cand.Reason = "Verified on disk and ready to upgrade into a read-only Legacy History Job."
+	cand.Reason = "Verified on disk and ready to upgrade into a read-only Imported History Job."
 	return cand
 }
 
@@ -790,7 +790,7 @@ func (s *Service) ensureRepairLegacyJob(
 	if strings.TrimSpace(jobName) == "" {
 		jobName = strings.TrimSpace(sched.ProposedLegacyJobName)
 		if jobName == "" {
-			jobName = "AppData Backup (Legacy)"
+			jobName = "AppData Backup (Imported)"
 		}
 	}
 	if strings.TrimSpace(destName) == "" {
@@ -816,9 +816,9 @@ func (s *Service) ensureRepairLegacyJob(
 		return 0, "", fmt.Errorf("create read-only legacy storage destination: %w", err)
 	}
 
-	desc := fmt.Sprintf("Read-only imported AppData Backup legacy history (%s)", sched.Label)
+	desc := fmt.Sprintf("Read-only imported AppData Backup history (%s)", sched.Label)
 	if strings.TrimSpace(sched.Label) == "" {
-		desc = fmt.Sprintf("Read-only imported AppData Backup legacy history (%s)", sched.ScheduleKey)
+		desc = fmt.Sprintf("Read-only imported AppData Backup history (%s)", sched.ScheduleKey)
 	}
 	jobID, err := s.db.CreateJob(db.Job{
 		Name:               jobName,

@@ -234,13 +234,72 @@ func (d *DB) AddJobItem(item JobItem) (int64, error) {
 
 func insertJobItem(ctx context.Context, q jobSQL, item JobItem) (int64, error) {
 	res, err := q.ExecContext(ctx,
-		"INSERT INTO job_items (job_id, item_type, item_name, item_id, settings, sort_order) VALUES (?, ?, ?, ?, ?, ?)",
-		item.JobID, item.ItemType, item.ItemName, item.ItemID, normalizeItemSettings(item.Settings), item.SortOrder,
+		"INSERT INTO job_items (job_id, item_type, item_name, item_id, settings, sort_order, missing_since) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		item.JobID, item.ItemType, item.ItemName, item.ItemID, normalizeItemSettings(item.Settings), item.SortOrder, item.MissingSince,
 	)
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// AppendJobItems atomically reads the current Job, its destination, and its
+// existing items inside a single write transaction, invokes prepare to validate
+// the target and return only the new items to append, and inserts those new
+// items without modifying the jobs row or touching/deleting existing job_items
+// rows. MissingSince on any newly inserted item is persisted atomically.
+// prepare runs under the write lock and must not access the database pool.
+func (d *DB) AppendJobItems(
+	ctx context.Context,
+	jobID int64,
+	prepare func(state JobMutationState) ([]JobItem, error),
+) (Job, int, int, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, 0, 0, fmt.Errorf("begin append job items: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	current, err := getJob(ctx, tx, jobID)
+	if err != nil {
+		return Job{}, 0, 0, fmt.Errorf("read current job: %w", err)
+	}
+	existing, err := getJobItems(ctx, tx, jobID)
+	if err != nil {
+		return Job{}, 0, 0, fmt.Errorf("read current job items: %w", err)
+	}
+
+	state := JobMutationState{
+		Current: &current,
+		Items:   existing,
+	}
+	if current.StorageDestID != 0 {
+		dest, destErr := d.getStorageDestination(ctx, tx, current.StorageDestID)
+		if destErr != nil && !errors.Is(destErr, ErrNotFound) {
+			return Job{}, 0, 0, fmt.Errorf("read job destination: %w", destErr)
+		}
+		state.Destination, state.DestinationFound = dest, destErr == nil
+	}
+
+	var newItems []JobItem
+	if prepare != nil {
+		newItems, err = prepare(state)
+		if err != nil {
+			return Job{}, 0, 0, err
+		}
+	}
+
+	for _, item := range newItems {
+		item.JobID = jobID
+		if _, err := insertJobItem(ctx, tx, item); err != nil {
+			return Job{}, 0, 0, fmt.Errorf("insert appended job item: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Job{}, 0, 0, fmt.Errorf("commit append job items: %w", err)
+	}
+	return current, len(existing) + len(newItems), len(newItems), nil
 }
 
 func (d *DB) GetJobItems(jobID int64) ([]JobItem, error) {
