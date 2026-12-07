@@ -466,3 +466,127 @@ func TestGetSession_SurfacesNonBlockingTranslationNotesAndMissingContainers(t *t
 		}
 	}
 }
+
+func TestReconstructProductionJobs_AppendExisting_PreservesExistingItemIDsAndConcurrentJobEdits(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"backupFrequency": "daily",
+		"containerOrder":  []string{"plex", "sonarr"},
+	}
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{
+			{Name: "plex", ID: "cid-plex", State: "running"},
+			{Name: "sonarr", ID: "cid-sonarr", State: "running"},
+		},
+	})
+
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Atomic Dest",
+		Type:   "local",
+		Config: `{"path":"` + filepath.Join(root, "atomic-dest") + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origJob, origItems, err := database.CreateJobWithItems(context.Background(), db.Job{
+		Name:          "Concurrent Target",
+		Description:   "Original desc",
+		Enabled:       true,
+		Schedule:      "0 4 * * *",
+		StorageDestID: destID,
+		JobKind:       db.JobKindStandard,
+	}, []db.JobItem{
+		{ItemType: "container", ItemName: "plex", ItemID: "cid-plex", Settings: `{}`, SortOrder: 0},
+		{ItemType: "container", ItemName: "retired", ItemID: "", Settings: `{}`, SortOrder: 1},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origMissing := "2025-12-31T23:59:59Z"
+	if err := database.MarkJobItemsMissing([]int64{origItems[1].ID}, origMissing); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a concurrent edit to the target Job's schedule & description right before append.
+	edited := origJob
+	edited.Schedule = "30 6 * * *"
+	edited.Description = "Concurrently edited description"
+	if err := database.UpdateJob(edited); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey: "main",
+				Mode:        migration.ReconstructModeAppendExisting,
+				TargetJobID: origJob.ID,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs(append_existing): %v", err)
+	}
+	if res.Schedules[0].AddedItemCount != 1 || res.Schedules[0].SkippedDuplicateCount != 1 {
+		t.Fatalf("expected added=1 skipped_dup=1, got %+v", res.Schedules[0])
+	}
+
+	afterJob, err := database.GetJob(origJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterJob.Schedule != "30 6 * * *" || afterJob.Description != "Concurrently edited description" {
+		t.Fatalf("concurrent job edits were overwritten: got schedule=%q desc=%q", afterJob.Schedule, afterJob.Description)
+	}
+
+	afterItems, err := database.GetJobItemsContext(context.Background(), origJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterItems) != 3 {
+		t.Fatalf("expected 3 items, got %+v", afterItems)
+	}
+	// Existing rows must keep their original primary keys and MissingSince untouched (never deleted/re-inserted).
+	if afterItems[0].ID != origItems[0].ID || afterItems[1].ID != origItems[1].ID {
+		t.Fatalf("existing job_items rows were replaced! orig IDs=[%d,%d], after IDs=[%d,%d]",
+			origItems[0].ID, origItems[1].ID, afterItems[0].ID, afterItems[1].ID)
+	}
+	if afterItems[1].MissingSince == nil || *afterItems[1].MissingSince != origMissing {
+		t.Fatalf("existing MissingSince was lost: got %v", afterItems[1].MissingSince)
+	}
+	if afterItems[2].ItemName != "sonarr" {
+		t.Fatalf("expected appended item sonarr, got %+v", afterItems[2])
+	}
+}
+
+func TestGetSession_PreviewContainersMatchesTranslationSelectionRules(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"backupFrequency": "daily",
+		"containerOrder":  []string{"plex", "sonarr", "radarr"},
+		"defaults":        map[string]any{"skip": "yes"},
+		"containerSettings": map[string]any{
+			"plex":   map[string]any{"skip": "no"},
+			"sonarr": map[string]any{"skip": "yes"},
+		},
+	}
+	_, svc, sess, _ := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{
+			{Name: "plex", ID: "cid-plex", State: "running"},
+			{Name: "sonarr", ID: "cid-sonarr", State: "running"},
+			{Name: "radarr", ID: "cid-radarr", State: "running"},
+		},
+	})
+
+	view, err := svc.GetSession(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if len(view.Schedules) != 1 {
+		t.Fatalf("expected 1 schedule, got %d", len(view.Schedules))
+	}
+	got := view.Schedules[0].PreviewContainers
+	if len(got) != 1 || got[0] != "plex" {
+		t.Fatalf("expected preview_containers=[plex] under default_skip=true, got %+v", got)
+	}
+}

@@ -42,28 +42,58 @@
   )
 
   const configuredJobs = $derived.by(() => {
-    if (Array.isArray(reconstructResult?.schedules) && reconstructResult.schedules.length > 0) {
-      return reconstructResult.schedules
-        .filter((sc) => sc.mode !== 'skip' && sc.production_job_id > 0)
-        .map((sc) => {
-          const matchingSchedule = (session?.schedules ?? []).find(
-            (s) => s.schedule_key === sc.schedule_key,
-          )
-          return {
-            id: sc.production_job_id,
-            name: sc.production_job_name || matchingSchedule?.proposed_production_job_name || `Job #${sc.production_job_id}`,
-            mode: sc.mode || 'create_new',
-            addedItemCount: sc.added_item_count ?? 0,
-            containerCount: sc.container_count ?? 0,
-            scheduleCron: sc.schedule_cron || '',
-            initialEnabled: Boolean(matchingSchedule?.schedule_enabled),
-          }
-        })
+    const byId = Object.create(null)
+    const order = []
+    const upsert = (entry) => {
+      const existing = byId[entry.id]
+      if (!existing) {
+        const next = {
+          ...entry,
+          scheduleLabels: entry.scheduleLabel ? [entry.scheduleLabel] : [],
+        }
+        byId[entry.id] = next
+        order.push(next)
+        return
+      }
+      existing.addedItemCount += entry.addedItemCount
+      existing.containerCount = Math.max(existing.containerCount, entry.containerCount)
+      if (!existing.scheduleCron && entry.scheduleCron) {
+        existing.scheduleCron = entry.scheduleCron
+      }
+      if (entry.initialEnabled) {
+        existing.initialEnabled = true
+      }
+      if (entry.mode === 'create_new') {
+        existing.mode = 'create_new'
+      }
+      if (entry.scheduleLabel && !existing.scheduleLabels.includes(entry.scheduleLabel)) {
+        existing.scheduleLabels.push(entry.scheduleLabel)
+      }
     }
 
-    return (session?.schedules ?? [])
-      .filter((sc) => sc.production_job_id > 0)
-      .map((sc) => ({
+    if (Array.isArray(reconstructResult?.schedules) && reconstructResult.schedules.length > 0) {
+      for (const sc of reconstructResult.schedules) {
+        if (sc.mode === 'skip' || !(sc.production_job_id > 0)) continue
+        const matchingSchedule = (session?.schedules ?? []).find(
+          (s) => s.schedule_key === sc.schedule_key,
+        )
+        upsert({
+          id: sc.production_job_id,
+          name: sc.production_job_name || matchingSchedule?.proposed_production_job_name || `Job #${sc.production_job_id}`,
+          mode: sc.mode || 'create_new',
+          addedItemCount: sc.added_item_count ?? 0,
+          containerCount: sc.container_count ?? 0,
+          scheduleCron: sc.schedule_cron || '',
+          initialEnabled: Boolean(matchingSchedule?.schedule_enabled),
+          scheduleLabel: matchingSchedule?.label || sc.schedule_key || '',
+        })
+      }
+      return order
+    }
+
+    for (const sc of session?.schedules ?? []) {
+      if (!(sc.production_job_id > 0)) continue
+      upsert({
         id: sc.production_job_id,
         name: sc.proposed_production_job_name || sc.label || `Job #${sc.production_job_id}`,
         mode: 'create_new',
@@ -71,7 +101,10 @@
         containerCount: 0,
         scheduleCron: '',
         initialEnabled: Boolean(sc.schedule_enabled),
-      }))
+        scheduleLabel: sc.label || sc.schedule_key || '',
+      })
+    }
+    return order
   })
 
   async function markCompleted() {
@@ -109,8 +142,10 @@
   async function handleEnableSchedule(jobId) {
     updateJobState(jobId, { enabling: true, error: '' })
     try {
-      const fullJob = await api.getJob(jobId)
-      await api.updateJob(jobId, { ...fullJob, enabled: true })
+      const res = await api.getJob(jobId)
+      const job = res?.job ?? res
+      const items = res?.items ?? []
+      await api.updateJob(jobId, { ...job, items, enabled: true })
       updateJobState(jobId, { enabling: false, enabled: true })
     } catch (err) {
       updateJobState(jobId, {
@@ -255,6 +290,9 @@
                       Added {job.addedItemCount} {job.addedItemCount === 1 ? 'item' : 'items'} to existing Job
                     {:else}
                       Created new Vault Job
+                    {/if}
+                    {#if job.scheduleLabels?.length > 1}
+                      ({job.scheduleLabels.join(', ')})
                     {/if}
                     {#if job.scheduleCron}
                       · Schedule: <span class="font-mono">{job.scheduleCron}</span>

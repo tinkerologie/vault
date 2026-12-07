@@ -133,12 +133,18 @@ describe('FinishStep (Step 4: Finish)', () => {
       session: { ...sampleSession, status: 'completed' },
       already_completed: false,
     })
+    const sampleJobItems = [
+      { item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}' },
+    ]
     api.getJob.mockResolvedValue({
-      id: 88,
-      name: 'AppData Backup',
-      enabled: false,
-      schedule: '0 3 * * 1',
-      storage_dest_id: 12,
+      job: {
+        id: 88,
+        name: 'AppData Backup',
+        enabled: false,
+        schedule: '0 3 * * 1',
+        storage_dest_id: 12,
+      },
+      items: sampleJobItems,
     })
     api.updateJob.mockResolvedValue({
       id: 88,
@@ -164,7 +170,18 @@ describe('FinishStep (Step 4: Finish)', () => {
 
     await waitFor(() => {
       expect(api.getJob).toHaveBeenCalledWith(88)
-      expect(api.updateJob).toHaveBeenCalledWith(88, expect.objectContaining({ id: 88, enabled: true }))
+      expect(api.updateJob).toHaveBeenCalledWith(
+        88,
+        expect.objectContaining({
+          id: 88,
+          name: 'AppData Backup',
+          schedule: '0 3 * * 1',
+          storage_dest_id: 12,
+          items: sampleJobItems,
+          enabled: true,
+        }),
+      )
+      expect(api.updateJob.mock.calls[0][1].job).toBeUndefined()
       expect(screen.getByText(/Schedule enabled/i)).toBeTruthy()
     })
     expect(screen.queryByRole('button', { name: /Enable schedule/i })).toBeNull()
@@ -255,5 +272,61 @@ describe('FinishStep (Step 4: Finish)', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: /Back to Import/i }))
     expect(onBack).toHaveBeenCalledTimes(1)
+  })
+
+  it('deduplicates configuredJobs by job.id when multiple schedules append to the same existing Vault Job', async () => {
+    const multiSchedSession = {
+      ...sampleSession,
+      status: 'completed',
+      schedules: [
+        {
+          id: 1,
+          schedule_key: 'main',
+          label: 'Main schedule',
+          legacy_job_id: 55,
+          production_job_id: 91,
+          proposed_production_job_name: 'Nightly Containers',
+          schedule_enabled: false,
+        },
+        {
+          id: 2,
+          schedule_key: 'extra',
+          label: 'Extra schedule',
+          legacy_job_id: 56,
+          production_job_id: 91,
+          proposed_production_job_name: 'Nightly Containers',
+          schedule_enabled: false,
+        },
+      ],
+    }
+
+    render(FinishStep, {
+      props: {
+        session: multiSchedSession,
+        importResult: sampleImportResult,
+        reconstructResult: {
+          schedules: [
+            {
+              schedule_key: 'main',
+              mode: 'append_existing',
+              production_job_id: 91,
+              production_job_name: 'Nightly Containers',
+              added_item_count: 2,
+            },
+            {
+              schedule_key: 'extra',
+              mode: 'append_existing',
+              production_job_id: 91,
+              production_job_name: 'Nightly Containers',
+              added_item_count: 3,
+            },
+          ],
+        },
+      },
+    })
+
+    expect(screen.getAllByText('Nightly Containers')).toHaveLength(1)
+    expect(screen.getByText(/Added 5 items to existing Job/i)).toBeTruthy()
+    expect(screen.getByText(/Main schedule, Extra schedule/i)).toBeTruthy()
   })
 })

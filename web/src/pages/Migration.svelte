@@ -37,8 +37,13 @@
     verifying = false
     lastImportResult = null
     lastReconstructResult = null
-    currentStep = 2
-    maxReachedStep = 2
+    if (sess?.status === 'completed') {
+      currentStep = 4
+      maxReachedStep = 4
+    } else {
+      currentStep = 2
+      maxReachedStep = 2
+    }
   }
 
   function resetToDetect() {

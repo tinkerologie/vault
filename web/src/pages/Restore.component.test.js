@@ -24,6 +24,7 @@ vi.mock('../lib/api.js', () => ({
     getRestorePoints: vi.fn(),
     listRestoreRequests: vi.fn(),
     listMounts: vi.fn(),
+    getAppdataMigrationSession: vi.fn(),
     getMigrationArtifactContents: vi.fn(),
     restoreMigrationArtifact: vi.fn(),
     planInPlaceLegacyRestore: vi.fn(),
@@ -148,6 +149,7 @@ describe('Restore page — Imported History Jobs (#808)', () => {
     api.getRunnerStatus.mockResolvedValue({ active: false })
     api.listRestoreRequests.mockResolvedValue({ requests: [] })
     api.listMounts.mockResolvedValue([])
+    api.getAppdataMigrationSession.mockResolvedValue(null)
     api.getRestorePoints.mockResolvedValue(sampleImportedRestorePoints)
   })
 
@@ -398,5 +400,79 @@ describe('Restore page — Imported History Jobs (#808)', () => {
     expect(await screen.findByText(/network timeout/i)).toBeTruthy()
     await fireEvent.click(screen.getByRole('button', { name: /Retry/i }))
     expect(await screen.findByText('ab_20260401_030000')).toBeTruthy()
+  })
+
+  it('overlays live migration session integrity status so repaired and verified archives unlock restore actions', async () => {
+    api.listJobsForRestore.mockResolvedValue([importedJobA])
+    api.getRestorePoints.mockResolvedValue([
+      {
+        id: 210,
+        job_id: 10,
+        backup_type: 'full',
+        storage_path: 'ab_20260410_030000',
+        size_bytes: 10485760,
+        legacy_source: 'appdata.backup',
+        legacy_set_id: 70,
+        legacy_available: false,
+        created_at: '2026-04-10T03:00:00Z',
+        metadata: JSON.stringify({
+          source: 'appdata.backup',
+          migration_session_id: 7,
+          schedule_key: 'main',
+          set_id: 70,
+          set_name: 'ab_20260410_030000',
+          set_state: 'failed',
+          artifacts: [
+            {
+              artifact_id: 501,
+              name: 'mosquitto.tar.gz',
+              type: 'container_archive',
+              container_name: 'mosquitto',
+              compression: 'gzip',
+              size_bytes: 10485760,
+              integrity_status: 'failed',
+              integrity_error: 'SHA-256 mismatch',
+              available: false,
+              supported: true,
+              valid: false,
+              warnings: [],
+            },
+          ],
+        }),
+      },
+    ])
+    api.getAppdataMigrationSession.mockResolvedValue({
+      id: 7,
+      sets: [
+        {
+          id: 70,
+          set_name: 'ab_20260410_030000',
+          set_state: 'ok',
+          available: true,
+          artifacts: [
+            {
+              id: 501,
+              artifact_name: 'mosquitto.tar.gz',
+              integrity_status: 'verified',
+              integrity_error: '',
+              available: true,
+              supported: true,
+            },
+          ],
+        },
+      ],
+    })
+
+    render(Restore)
+
+    expect(await screen.findByText('ab_20260410_030000')).toBeTruthy()
+    await waitFor(() => {
+      expect(api.getAppdataMigrationSession).toHaveBeenCalledWith(7)
+      expect(screen.getByRole('button', { name: /Browse Contents/i })).toBeTruthy()
+      expect(screen.getByRole('button', { name: /Restore to Alternate/i })).toBeTruthy()
+      expect(screen.getByRole('button', { name: /In-Place Restore/i })).toBeTruthy()
+    })
+    expect(screen.getByText('Verified')).toBeTruthy()
+    expect(screen.queryByText(/Restore blocked/i)).toBeNull()
   })
 })

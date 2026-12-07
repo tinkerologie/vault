@@ -621,97 +621,79 @@ func (s *Service) executeAppendExistingPlan(
 	}
 	translated := translateSchedule(plan.summary, liveContainers, liveList, containerListerFailed, includeMissing)
 
-	existingItems, err := s.db.GetJobItemsContext(ctx, plan.targetJob.ID)
-	if err != nil {
-		return TranslatedScheduleResult{}, fmt.Errorf("read target job %d items: %w", plan.targetJob.ID, err)
-	}
-
-	seenByName := make(map[string]struct{}, len(existingItems))
-	seenByID := make(map[string]struct{}, len(existingItems))
-	prevMissingByKey := make(map[string]string)
-	maxSort := -1
-	for _, it := range existingItems {
-		itemType := strings.ToLower(strings.TrimSpace(it.ItemType))
-		itemName := strings.ToLower(strings.TrimSpace(it.ItemName))
-		itemID := strings.ToLower(strings.TrimSpace(it.ItemID))
-		nameKey := itemType + ":" + itemName
-		seenByName[nameKey] = struct{}{}
-		if itemID != "" {
-			seenByID[itemType+":"+itemID] = struct{}{}
-		}
-		if it.MissingSince != nil && *it.MissingSince != "" {
-			prevMissingByKey[nameKey] = *it.MissingSince
-		}
-		if it.SortOrder > maxSort {
-			maxSort = it.SortOrder
+	staleSet := make(map[string]struct{}, len(translated.staleNames))
+	if includeMissing {
+		for _, name := range translated.staleNames {
+			staleSet[name] = struct{}{}
 		}
 	}
 
-	var appended []db.JobItem
 	skippedDup := 0
-	for _, cand := range translated.items {
-		itemType := strings.ToLower(strings.TrimSpace(cand.ItemType))
-		itemName := strings.ToLower(strings.TrimSpace(cand.ItemName))
-		itemID := strings.ToLower(strings.TrimSpace(cand.ItemID))
-		nameKey := itemType + ":" + itemName
-		if _, dup := seenByName[nameKey]; dup {
-			skippedDup++
-			continue
+	var destName string
+	currentJob, totalItems, addedCount, err := s.db.AppendJobItems(ctx, plan.targetJob.ID, func(state db.JobMutationState) ([]db.JobItem, error) {
+		var dest *db.StorageDestination
+		if state.DestinationFound {
+			d := state.Destination
+			dest = &d
+			destName = d.Name
 		}
-		if itemID != "" {
-			if _, dup := seenByID[itemType+":"+itemID]; dup {
+		if err := validateAppendTarget(state.Current, plan.targetJob.ID, dest); err != nil {
+			return nil, err
+		}
+
+		seenByName := make(map[string]struct{}, len(state.Items))
+		seenByID := make(map[string]struct{}, len(state.Items))
+		maxSort := -1
+		for _, it := range state.Items {
+			itemType := strings.ToLower(strings.TrimSpace(it.ItemType))
+			itemName := strings.ToLower(strings.TrimSpace(it.ItemName))
+			itemID := strings.ToLower(strings.TrimSpace(it.ItemID))
+			seenByName[itemType+":"+itemName] = struct{}{}
+			if itemID != "" {
+				seenByID[itemType+":"+itemID] = struct{}{}
+			}
+			if it.SortOrder > maxSort {
+				maxSort = it.SortOrder
+			}
+		}
+
+		skippedDup = 0
+		var appended []db.JobItem
+		for _, cand := range translated.items {
+			itemType := strings.ToLower(strings.TrimSpace(cand.ItemType))
+			itemName := strings.ToLower(strings.TrimSpace(cand.ItemName))
+			itemID := strings.ToLower(strings.TrimSpace(cand.ItemID))
+			nameKey := itemType + ":" + itemName
+			if _, dup := seenByName[nameKey]; dup {
 				skippedDup++
 				continue
 			}
-			seenByID[itemType+":"+itemID] = struct{}{}
+			if itemID != "" {
+				if _, dup := seenByID[itemType+":"+itemID]; dup {
+					skippedDup++
+					continue
+				}
+				seenByID[itemType+":"+itemID] = struct{}{}
+			}
+			seenByName[nameKey] = struct{}{}
+			maxSort++
+			cand.SortOrder = maxSort
+			if _, isNewStale := staleSet[cand.ItemName]; isNewStale {
+				ts := nowRFC3339
+				cand.MissingSince = &ts
+			}
+			appended = append(appended, cand)
 		}
-		seenByName[nameKey] = struct{}{}
-		maxSort++
-		cand.SortOrder = maxSort
-		appended = append(appended, cand)
+		return appended, nil
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return TranslatedScheduleResult{}, fmt.Errorf("%w: target job %d was not found", ErrNotFound, plan.targetJob.ID)
+		}
+		return TranslatedScheduleResult{}, fmt.Errorf("append items to job %d: %w", plan.targetJob.ID, err)
 	}
-
-	if len(appended) > 0 {
-		merged := make([]db.JobItem, 0, len(existingItems)+len(appended))
-		merged = append(merged, existingItems...)
-		merged = append(merged, appended...)
-
-		_, savedItems, err := s.db.UpdateJobWithItems(ctx, plan.targetJob.ID, plan.targetJob, merged, func(state db.JobMutationState) error {
-			var dest *db.StorageDestination
-			if state.DestinationFound {
-				d := state.Destination
-				dest = &d
-			}
-			return validateAppendTarget(state.Current, plan.targetJob.ID, dest)
-		})
-		if err != nil {
-			if errors.Is(err, db.ErrNotFound) {
-				return TranslatedScheduleResult{}, fmt.Errorf("%w: target job %d was not found", ErrNotFound, plan.targetJob.ID)
-			}
-			return TranslatedScheduleResult{}, fmt.Errorf("append items to job %d: %w", plan.targetJob.ID, err)
-		}
-
-		// Preserve MissingSince on previously missing items and stamp newly appended stale items.
-		staleSet := make(map[string]struct{}, len(translated.staleNames))
-		if includeMissing {
-			for _, name := range translated.staleNames {
-				staleSet[name] = struct{}{}
-			}
-		}
-		idsByTimestamp := make(map[string][]int64)
-		for _, it := range savedItems {
-			nameKey := strings.ToLower(strings.TrimSpace(it.ItemType)) + ":" + strings.ToLower(strings.TrimSpace(it.ItemName))
-			if prevTS, hadPrev := prevMissingByKey[nameKey]; hadPrev {
-				idsByTimestamp[prevTS] = append(idsByTimestamp[prevTS], it.ID)
-			} else if _, isNewStale := staleSet[it.ItemName]; isNewStale {
-				idsByTimestamp[nowRFC3339] = append(idsByTimestamp[nowRFC3339], it.ID)
-			}
-		}
-		for ts, ids := range idsByTimestamp {
-			if err := s.db.MarkJobItemsMissing(ids, ts); err != nil {
-				return TranslatedScheduleResult{}, fmt.Errorf("mark missing job items on job %d: %w", plan.targetJob.ID, err)
-			}
-		}
+	if destName == "" {
+		destName = plan.destName
 	}
 
 	// Persist advisory review items (non-blocking).
@@ -729,11 +711,11 @@ func (s *Service) executeAppendExistingPlan(
 	}
 
 	updatedSched := plan.dbSched
-	updatedSched.ProductionJobID = plan.targetJob.ID
-	updatedSched.ProductionDestID = plan.targetJob.StorageDestID
-	updatedSched.ProposedProductionJobName = plan.targetJob.Name
-	if plan.destName != "" {
-		updatedSched.ProposedDestName = plan.destName
+	updatedSched.ProductionJobID = currentJob.ID
+	updatedSched.ProductionDestID = currentJob.StorageDestID
+	updatedSched.ProposedProductionJobName = currentJob.Name
+	if destName != "" {
+		updatedSched.ProposedDestName = destName
 	}
 	updatedSched.ReviewStatus = schedReviewStatus
 	if _, err := s.db.UpsertMigrationSchedule(ctx, updatedSched); err != nil {
@@ -747,21 +729,21 @@ func (s *Service) executeAppendExistingPlan(
 	return TranslatedScheduleResult{
 		ScheduleKey:           plan.dbSched.ScheduleKey,
 		Mode:                  ReconstructModeAppendExisting,
-		ProductionJobID:       plan.targetJob.ID,
-		ProductionJobName:     plan.targetJob.Name,
-		ProductionDestID:      plan.targetJob.StorageDestID,
-		ProductionDestName:    plan.destName,
-		ScheduleCron:          plan.targetJob.Schedule,
-		Compression:           plan.targetJob.Compression,
-		ContainerMode:         plan.targetJob.ContainerMode,
-		VerifyBackup:          plan.targetJob.VerifyBackup,
+		ProductionJobID:       currentJob.ID,
+		ProductionJobName:     currentJob.Name,
+		ProductionDestID:      currentJob.StorageDestID,
+		ProductionDestName:    destName,
+		ScheduleCron:          currentJob.Schedule,
+		Compression:           currentJob.Compression,
+		ContainerMode:         currentJob.ContainerMode,
+		VerifyBackup:          currentJob.VerifyBackup,
 		RetentionSummary:      translated.retentionSummary,
-		ContainerCount:        len(existingItems) + len(appended),
-		AddedItemCount:        len(appended),
+		ContainerCount:        totalItems,
+		AddedItemCount:        addedCount,
 		SkippedDuplicateCount: skippedDup,
 		StaleItems:            staleOut,
 		ReviewCount:           len(translated.reviews),
-		ScheduleLocked:        plan.targetJob.ScheduleLocked,
+		ScheduleLocked:        currentJob.ScheduleLocked,
 		Notes:                 notesFromReviews(translated.reviews),
 	}, nil
 }

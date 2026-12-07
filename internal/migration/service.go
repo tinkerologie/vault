@@ -791,6 +791,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		}
 		notes := []TranslationNote{}
 		missingContainers := []string{}
+		var previewContainers []string
 		if summaryPtr != nil && hasConfig {
 			notes = collectTranslationNotes(*summaryPtr)
 			if s.containers != nil {
@@ -810,6 +811,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 					missingContainers = missingContainersForSchedule(*summaryPtr, liveContainers, liveList)
 				}
 			}
+			previewContainers = orderedSelectedContainers(*summaryPtr, liveList)
 		}
 		sv := ScheduleView{
 			ID:                        sc.ID,
@@ -828,6 +830,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 			ReadinessStatus:           sc.ReadinessStatus,
 			Notes:                     notes,
 			MissingContainers:         missingContainers,
+			PreviewContainers:         previewContainers,
 		}
 		if sc.ProductionJobID > 0 {
 			if job, jobErr := s.db.GetJob(sc.ProductionJobID); jobErr == nil {

@@ -27,6 +27,7 @@
   let loadingPoints = $state(false)
   let loadError = $state('')
   let restorePoints = $state([])
+  let liveSessions = $state({})
   let expandedPoints = $state({})
   let fetchSeq = 0
 
@@ -36,8 +37,46 @@
 
   let selectedJob = $derived(jobs.find((j) => j.id === selectedJobId) || null)
 
+  function overlayLiveSession(pt) {
+    const liveSess = pt.sessionId > 0 ? liveSessions[pt.sessionId] : null
+    if (!liveSess || !Array.isArray(liveSess.sets)) return pt
+
+    const liveSet = liveSess.sets.find(
+      (s) => (pt.setId > 0 && s.id === pt.setId) || (pt.setName && s.set_name === pt.setName),
+    )
+    if (!liveSet) return pt
+
+    const liveById = Object.create(null)
+    const liveByName = Object.create(null)
+    for (const a of liveSet.artifacts || []) {
+      if (a.id > 0) liveById[a.id] = a
+      if (a.artifact_name) liveByName[a.artifact_name] = a
+    }
+
+    const artifacts = pt.artifacts.map((art) => {
+      const liveArt = (art.id > 0 && liveById[art.id]) || (art.artifact_name && liveByName[art.artifact_name])
+      if (!liveArt) return art
+      return {
+        ...art,
+        integrity_status: liveArt.integrity_status || art.integrity_status,
+        integrity_error: liveArt.integrity_error ?? '',
+        available: liveArt.available !== undefined ? Boolean(liveArt.available) : art.available,
+        supported: liveArt.supported !== undefined ? Boolean(liveArt.supported) : art.supported,
+      }
+    })
+
+    return {
+      ...pt,
+      setState: liveSet.set_state || pt.setState,
+      available: liveSet.available !== undefined ? Boolean(liveSet.available) : pt.available,
+      artifacts,
+    }
+  }
+
   let parsedPoints = $derived(
-    restorePoints.map((rp) => parseImportedRestorePoint(rp, selectedJob?.migration_session_id || 0)),
+    restorePoints.map((rp) =>
+      overlayLiveSession(parseImportedRestorePoint(rp, selectedJob?.migration_session_id || 0)),
+    ),
   )
 
   // Pick initial or first available Imported History Job whenever jobs change.
@@ -77,9 +116,42 @@
       restorePoints = sorted
       // Expand the newest restore point by default so artifacts are immediately accessible.
       expandedPoints = sorted.length > 0 ? { [sorted[0].id]: true } : {}
+
+      const fallbackSid = selectedJob?.migration_session_id || 0
+      const sessionIdSeen = Object.create(null)
+      const sessionIds = []
+      for (const rp of sorted) {
+        const parsed = parseImportedRestorePoint(rp, fallbackSid)
+        if (parsed.sessionId > 0 && !sessionIdSeen[parsed.sessionId]) {
+          sessionIdSeen[parsed.sessionId] = true
+          sessionIds.push(parsed.sessionId)
+        }
+      }
+
+      if (sessionIds.length > 0 && typeof api.getAppdataMigrationSession === 'function') {
+        const entries = await Promise.all(
+          sessionIds.map(async (sid) => {
+            try {
+              const sess = await api.getAppdataMigrationSession(sid)
+              return [sid, sess]
+            } catch {
+              return [sid, null]
+            }
+          }),
+        )
+        if (seq !== fetchSeq) return
+        const nextSessions = {}
+        for (const [sid, sess] of entries) {
+          if (sess) nextSessions[sid] = sess
+        }
+        liveSessions = nextSessions
+      } else {
+        liveSessions = {}
+      }
     } catch (err) {
       if (seq !== fetchSeq) return
       restorePoints = []
+      liveSessions = {}
       loadError = err?.message || 'Failed to load imported restore points.'
     } finally {
       if (seq === fetchSeq) {

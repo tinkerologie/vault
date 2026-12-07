@@ -421,4 +421,38 @@ describe('Migration page (4-step linear wizard)', () => {
       vi.useRealTimers()
     }
   })
+
+  it('opens Step 4 (Finish) directly when resuming a completed session from Past migrations', async () => {
+    const completedSess = {
+      ...sampleSession,
+      status: 'completed',
+      summary: { ...sampleSession.summary, imported_set_count: 1 },
+      schedules: [{ ...sampleSession.schedules[0], legacy_job_id: 55, production_job_id: 88 }],
+    }
+    api.detectAppdataMigration.mockResolvedValue({ detected: false, sources: [] })
+    api.listAppdataMigrationSessions.mockResolvedValue({
+      sessions: [
+        {
+          id: 7,
+          source_kind: 'appdata.backup',
+          status: 'completed',
+          needs_attention: false,
+          summary: completedSess.summary,
+        },
+      ],
+    })
+    api.getAppdataMigrationSession.mockResolvedValue(completedSess)
+
+    render(Migration)
+
+    const pastBtn = await screen.findByRole('button', { name: /Past migrations \(1\)/i })
+    await fireEvent.click(pastBtn)
+    await fireEvent.click(screen.getByRole('button', { name: /^Open$/i }))
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /Migration Complete/i })).toBeTruthy()
+    })
+    expect(screen.getByRole('button', { name: /Finish/i }).getAttribute('aria-current')).toBe('step')
+    expect(api.completeMigrationSession).not.toHaveBeenCalled()
+  })
 })

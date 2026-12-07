@@ -107,8 +107,51 @@
     return ''
   }
 
+  function findWritableDestId(destId) {
+    if (!(destId > 0)) return ''
+    const match = writableDestinations.find((d) => d.id === destId)
+    return match ? String(match.id) : ''
+  }
+
+  function resolveSavedScheduleState(sc, sid) {
+    const firstDestId = writableDestinations[0]?.id
+    const firstJobId = writableJobs[0]?.id
+    const matchedJob = sc.production_job_id > 0
+      ? writableJobs.find((j) => j.id === sc.production_job_id)
+      : null
+
+    let mode = 'create_new'
+    let jobName = sc.proposed_production_job_name || 'AppData Backup'
+    let targetJobId = firstJobId ? String(firstJobId) : ''
+    let savedDestId = findWritableDestId(sc.production_dest_id)
+
+    if (matchedJob) {
+      if (matchedJob.migration_session_id !== sid) {
+        mode = 'append_existing'
+        targetJobId = String(matchedJob.id)
+      } else {
+        if (matchedJob.name) jobName = matchedJob.name
+        if (!savedDestId && matchedJob.storage_dest_id > 0) {
+          savedDestId = findWritableDestId(matchedJob.storage_dest_id)
+        }
+      }
+    }
+
+    const destinationChoice = savedDestId || (firstDestId ? String(firstDestId) : NEW_DEST_VALUE)
+
+    return {
+      mode,
+      jobName,
+      destinationChoice,
+      destinationName: sc.proposed_dest_name || 'Vault AppData Backups',
+      destinationPath: defaultDestinationPath(sc),
+      targetJobId,
+      includeMissing: false,
+    }
+  }
+
   // Initialize default selections once per session ID: all available sets checked,
-  // and per-schedule future-backup defaults ready.
+  // and per-schedule future-backup defaults ready (restoring saved choices when present).
   $effect(() => {
     const sid = session?.id ?? null
     if (sid === null || sid === initializedSessionId) return
@@ -122,42 +165,62 @@
 
     const nextConfigs = {}
     for (const sc of session?.schedules ?? []) {
-      const firstDestId = writableDestinations[0]?.id
-      const firstJobId = writableJobs[0]?.id
-      nextConfigs[sc.schedule_key] = {
-        mode: 'create_new',
-        jobName: sc.proposed_production_job_name || 'AppData Backup',
-        destinationChoice: firstDestId ? String(firstDestId) : NEW_DEST_VALUE,
-        destinationName: sc.proposed_dest_name || 'Vault AppData Backups',
-        destinationPath: defaultDestinationPath(sc),
-        targetJobId: firstJobId ? String(firstJobId) : '',
-        includeMissing: false,
-      }
+      nextConfigs[sc.schedule_key] = resolveSavedScheduleState(sc, sid)
     }
     scheduleConfigs = nextConfigs
   })
 
-  // When destinations or jobs finish loading asynchronously, populate default
-  // selections for schedules that haven't been customized yet.
+  // When destinations or jobs finish loading asynchronously, restore saved
+  // selections (or populate defaults) for schedules that haven't been customized yet.
   $effect(() => {
     const firstDestId = writableDestinations[0]?.id
     const firstJobId = writableJobs[0]?.id
     if (!firstDestId && !firstJobId) return
 
+    const sid = session?.id ?? null
     let changed = false
     const updated = { ...scheduleConfigs }
     for (const sc of schedules) {
       const cur = updated[sc.schedule_key]
       if (!cur) continue
       let next = cur
-      if (firstDestId && cur.destinationChoice === NEW_DEST_VALUE && !cur._userPickedDest) {
-        next = { ...next, destinationChoice: String(firstDestId) }
-        changed = true
+
+      const matchedJob = sc.production_job_id > 0
+        ? writableJobs.find((j) => j.id === sc.production_job_id)
+        : null
+      const savedDestId =
+        findWritableDestId(sc.production_dest_id) ||
+        (matchedJob?.migration_session_id === sid ? findWritableDestId(matchedJob.storage_dest_id) : '')
+
+      if (!cur._userPickedDest) {
+        if (savedDestId && cur.destinationChoice !== savedDestId) {
+          next = { ...next, destinationChoice: savedDestId }
+          changed = true
+        } else if (!savedDestId && firstDestId && cur.destinationChoice === NEW_DEST_VALUE) {
+          next = { ...next, destinationChoice: String(firstDestId) }
+          changed = true
+        }
       }
-      if (firstJobId && !cur.targetJobId) {
+
+      if (matchedJob) {
+        if (matchedJob.migration_session_id !== sid) {
+          if (!cur._userPickedMode && cur.mode !== 'append_existing') {
+            next = { ...next, mode: 'append_existing' }
+            changed = true
+          }
+          if (!cur._userPickedJob && cur.targetJobId !== String(matchedJob.id)) {
+            next = { ...next, targetJobId: String(matchedJob.id) }
+            changed = true
+          }
+        } else if (!cur._userEditedJobName && matchedJob.name && cur.jobName !== matchedJob.name) {
+          next = { ...next, jobName: matchedJob.name }
+          changed = true
+        }
+      } else if (firstJobId && !cur.targetJobId && !cur._userPickedJob) {
         next = { ...next, targetJobId: String(firstJobId) }
         changed = true
       }
+
       updated[sc.schedule_key] = next
     }
     if (changed) {
@@ -432,27 +495,50 @@
 
   function summarizeDiscoveredItems(sc) {
     const summary = sc?.settings_summary || {}
-    const seen = Object.create(null)
     const containers = []
-    const addContainer = (name) => {
-      const clean = (name || '').trim()
-      if (!clean || seen[clean]) return
-      const ov = summary.container_overrides?.[clean]
-      if (ov?.skip === 'yes' || ov?.skip_backup === 'yes') return
-      seen[clean] = true
-      containers.push(clean)
-    }
 
-    for (const name of summary.container_order ?? []) addContainer(name)
-    for (const name of summary.extra_containers ?? []) addContainer(name)
-    for (const name of Object.keys(summary.container_overrides ?? {})) addContainer(name)
+    if (Array.isArray(sc?.preview_containers)) {
+      for (const name of sc.preview_containers) {
+        const clean = (name || '').trim()
+        if (clean) containers.push(clean)
+      }
+    } else {
+      const seen = Object.create(null)
+      const isSkipped = (name) => {
+        const ov = summary.container_overrides?.[name]
+        if (ov?.skip) return ov.skip.toLowerCase() === 'yes'
+        return Boolean(summary.default_skip)
+      }
+      const addContainer = (name) => {
+        const clean = (name || '').trim()
+        if (!clean || clean.startsWith('__grp__') || seen[clean]) return
+        seen[clean] = true
+        containers.push(clean)
+      }
 
-    if (containers.length === 0) {
-      for (const s of sets) {
-        if (s.schedule_key !== sc.schedule_key) continue
-        for (const a of s.artifacts ?? []) {
-          if (a.artifact_type === 'container_archive' && a.container_name) {
-            addContainer(a.container_name)
+      if (sc?.schedule_key === 'extra') {
+        const allowed = new Set((summary.extra_containers ?? []).map((c) => (c || '').trim()).filter(Boolean))
+        for (const name of summary.container_order ?? []) {
+          if (allowed.has((name || '').trim())) addContainer(name)
+        }
+        for (const name of summary.extra_containers ?? []) addContainer(name)
+      } else {
+        for (const name of summary.container_order ?? []) {
+          const clean = (name || '').trim()
+          if (clean && !isSkipped(clean)) addContainer(clean)
+        }
+        for (const name of Object.keys(summary.container_overrides ?? {}).sort()) {
+          if (!isSkipped(name)) addContainer(name)
+        }
+      }
+
+      if (containers.length === 0 && !summary.default_skip && sc?.schedule_key !== 'extra') {
+        for (const s of sets) {
+          if (s.schedule_key !== sc.schedule_key) continue
+          for (const a of s.artifacts ?? []) {
+            if (a.artifact_type === 'container_archive' && a.container_name && !isSkipped(a.container_name)) {
+              addContainer(a.container_name)
+            }
           }
         }
       }
@@ -465,7 +551,9 @@
       extras.push(`${summary.include_files.length} extra path${summary.include_files.length === 1 ? '' : 's'}`)
     }
 
-    let containerText = 'All installed Docker containers'
+    let containerText = summary.default_skip || sc?.schedule_key === 'extra'
+      ? 'No containers selected'
+      : 'All installed Docker containers'
     if (containers.length > 0) {
       const preview = containers.slice(0, 5).join(', ')
       const extraCount = containers.length > 5 ? ` +${containers.length - 5} more` : ''
@@ -879,7 +967,7 @@
                     name={`mode-${sc.schedule_key}`}
                     value="create_new"
                     checked={cfg.mode === 'create_new'}
-                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'create_new' })}
+                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'create_new', _userPickedMode: true })}
                     disabled={isBusy}
                     class="mt-0.5"
                   />
@@ -892,7 +980,7 @@
                     name={`mode-${sc.schedule_key}`}
                     value="append_existing"
                     checked={cfg.mode === 'append_existing'}
-                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'append_existing' })}
+                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'append_existing', _userPickedMode: true })}
                     disabled={isBusy}
                     class="mt-0.5"
                   />
@@ -905,7 +993,7 @@
                     name={`mode-${sc.schedule_key}`}
                     value="skip"
                     checked={cfg.mode === 'skip'}
-                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'skip' })}
+                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'skip', _userPickedMode: true })}
                     disabled={isBusy}
                     class="mt-0.5"
                   />
@@ -928,7 +1016,7 @@
                       type="text"
                       class="input w-full text-sm"
                       value={cfg.jobName}
-                      oninput={(e) => updateScheduleConfig(sc.schedule_key, { jobName: e.currentTarget.value })}
+                      oninput={(e) => updateScheduleConfig(sc.schedule_key, { jobName: e.currentTarget.value, _userEditedJobName: true })}
                       disabled={isBusy}
                     />
                   </div>
@@ -1030,7 +1118,10 @@
                       class="input w-full text-sm"
                       value={cfg.targetJobId}
                       onchange={(e) =>
-                        updateScheduleConfig(sc.schedule_key, { targetJobId: e.currentTarget.value })}
+                        updateScheduleConfig(sc.schedule_key, {
+                          targetJobId: e.currentTarget.value,
+                          _userPickedJob: true,
+                        })}
                       disabled={isBusy}
                     >
                       {#each writableJobs as job (job.id)}

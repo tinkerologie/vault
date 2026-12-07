@@ -278,6 +278,7 @@ type ScheduleView struct {
 	ScheduleEnabled           bool                     `json:"schedule_enabled"`
 	Notes                     []TranslationNote        `json:"notes"`
 	MissingContainers         []string                 `json:"missing_containers"`
+	PreviewContainers         []string                 `json:"preview_containers,omitempty"`
 }
 
 // SetView is a hydrated backup set inside SessionView.

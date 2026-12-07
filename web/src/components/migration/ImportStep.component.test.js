@@ -417,4 +417,57 @@ describe('ImportStep', () => {
     await fireEvent.click(screen.getByRole('button', { name: /Reconnect & Refresh/i }))
     expect(onRefresh).toHaveBeenCalledWith(7)
   })
+
+  it('restores saved production_dest_id and append_existing production_job_id, and uses preview_containers', async () => {
+    api.listStorage.mockResolvedValue([
+      { id: 10, name: 'First Dest', type: 'local', read_only: false, migration_source: '' },
+      { id: 15, name: 'Second Saved Dest', type: 'local', read_only: false, migration_source: '' },
+    ])
+    api.listJobs.mockResolvedValue([
+      { id: 20, name: 'Nightly Docker', job_kind: 'standard', source_id: 0, migration_session_id: 0, storage_dest_id: 10 },
+      { id: 25, name: 'AppData Backup', job_kind: 'migration_production', source_id: 0, migration_session_id: 7, storage_dest_id: 15 },
+    ])
+
+    const resumedSession = {
+      ...configSession,
+      schedules: [
+        {
+          ...configSession.schedules[0],
+          schedule_key: 'main',
+          label: 'Main schedule',
+          production_job_id: 25,
+          production_dest_id: 15,
+          preview_containers: ['plex'],
+        },
+        {
+          ...configSession.schedules[0],
+          id: 2,
+          schedule_key: 'extra',
+          label: 'Extra schedule',
+          production_job_id: 20,
+          production_dest_id: 10,
+          preview_containers: ['radarr'],
+        },
+      ],
+    }
+
+    render(ImportStep, {
+      props: {
+        session: resumedSession,
+      },
+    })
+
+    // Main schedule uses preview_containers (1 container: plex) instead of container_order (plex, sonarr).
+    expect(screen.getByText(/1 container \(plex\)/)).toBeTruthy()
+
+    // Extra schedule linked to pre-existing job 20 (migration_session_id !== 7) restores append_existing mode.
+    const extraJobSelect = await screen.findByLabelText(/^Existing Vault Job$/i)
+    expect(extraJobSelect.value).toBe('20')
+
+    // Main schedule restores saved production_dest_id=15 rather than defaulting to first destination (10).
+    const mainDestSelect = screen.getByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      expect(mainDestSelect.value).toBe('15')
+    })
+  })
 })
