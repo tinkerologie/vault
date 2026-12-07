@@ -1,5 +1,6 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { api } from '../../lib/api.js'
 import ImportStep from './ImportStep.svelte'
 
 vi.mock('../../lib/api.js', () => ({
@@ -31,6 +32,10 @@ const configSession = {
         schedule_key: 'main',
         label: 'Main schedule',
         destination: '/mnt/user/appdatabackups',
+        frequency: 'daily',
+        frequency_hour: 3,
+        frequency_minute: 15,
+        container_order: ['plex', 'sonarr'],
       },
       missing_containers: ['retired-app', 'old-db'],
       notes: [
@@ -117,6 +122,8 @@ const sampleJobs = [
 describe('ImportStep', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    api.listJobs.mockResolvedValue(sampleJobs)
+    api.listStorage.mockResolvedValue(sampleDestinations)
   })
 
   it('pre-selects all available sets, filters writable destinations, renders non-blocking notes, and submits both sections', async () => {
@@ -129,8 +136,6 @@ describe('ImportStep', () => {
     const { container } = render(ImportStep, {
       props: {
         session: configSession,
-        jobs: sampleJobs,
-        destinations: sampleDestinations,
         onImport,
         onReconstruct,
         onComplete,
@@ -151,12 +156,18 @@ describe('ImportStep', () => {
     expect(screen.getByText(/Heads up — translation notes \(2\)/i)).toBeTruthy()
     expect(screen.getByText(/Custom hook scripts require manual review/i)).toBeTruthy()
 
+    // Pre-filled discovered items & translated schedule preview visible in create_new mode.
+    expect(screen.getByText(/Daily \(15 3 \* \* \*\)/)).toBeTruthy()
+    expect(screen.getByText(/2 containers \(plex, sonarr\)/)).toBeTruthy()
+
     // Destination dropdown lists only writable destination + Create new destination.
     const destSelect = screen.getByLabelText(/Storage Destination/i)
-    const optionTexts = Array.from(destSelect.options).map((o) => o.textContent)
-    expect(optionTexts).toContain('Local Vault Array (local)')
-    expect(optionTexts).toContain('Create new destination…')
-    expect(optionTexts.join(' ')).not.toContain('Imported AppData Source')
+    await waitFor(() => {
+      const optionTexts = Array.from(destSelect.options).map((o) => o.textContent)
+      expect(optionTexts).toContain('Local Vault Array (local)')
+      expect(optionTexts).toContain('Create new destination…')
+      expect(optionTexts.join(' ')).not.toContain('Imported AppData Source')
+    })
 
     // Missing containers toggle is off by default.
     const missingToggle = screen.getByLabelText(/Include missing containers/i)
@@ -194,18 +205,21 @@ describe('ImportStep', () => {
     render(ImportStep, {
       props: {
         session: configSession,
-        jobs: sampleJobs,
-        destinations: sampleDestinations,
         onImport,
         onReconstruct,
       },
+    })
+
+    // Wait for mount fetch so dropdown populates before switching to Create new.
+    const destSelect = screen.getByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      expect(Array.from(destSelect.options).map((o) => o.textContent)).toContain('Local Vault Array (local)')
     })
 
     // Uncheck all backup sets to test future-job-only submission.
     await fireEvent.click(screen.getByRole('button', { name: /Clear Selection/i }))
 
     // Switch destination dropdown to "Create new destination…".
-    const destSelect = screen.getByLabelText(/Storage Destination/i)
     await fireEvent.change(destSelect, { target: { value: '__new__' } })
 
     const destPathInput = screen.getByLabelText(/New Destination folder/i)
@@ -254,8 +268,6 @@ describe('ImportStep', () => {
     render(ImportStep, {
       props: {
         session: configSession,
-        jobs: sampleJobs,
-        destinations: sampleDestinations,
         onReconstruct,
       },
     })
@@ -263,12 +275,13 @@ describe('ImportStep', () => {
     await fireEvent.click(screen.getByRole('button', { name: /Clear Selection/i }))
     await fireEvent.click(screen.getByLabelText(/Add to an existing Vault Job/i))
 
+    // Wait for mount fetch so existing Vault Job dropdown populates.
+    const jobSelect = await screen.findByLabelText(/^Existing Vault Job$/i)
     expect(
       screen.getByText(/Adds missing items only — your existing Destination, schedule, and retention stay unchanged/i),
     ).toBeTruthy()
 
     // Existing Vault Job dropdown excludes Imported History and replicated jobs.
-    const jobSelect = screen.getByLabelText(/^Existing Vault Job$/i)
     const jobOptions = Array.from(jobSelect.options).map((o) => o.textContent)
     expect(jobOptions).toEqual(['Nightly Docker'])
 
@@ -316,8 +329,6 @@ describe('ImportStep', () => {
     render(ImportStep, {
       props: {
         session: folderOnlySession,
-        jobs: sampleJobs,
-        destinations: sampleDestinations,
         onImport,
         onReconstruct,
       },
@@ -355,8 +366,6 @@ describe('ImportStep', () => {
     render(ImportStep, {
       props: {
         session: configSession,
-        jobs: sampleJobs,
-        destinations: sampleDestinations,
         importResult: conflictResult,
         onImport,
       },
@@ -398,8 +407,6 @@ describe('ImportStep', () => {
     render(ImportStep, {
       props: {
         session: lostSession,
-        jobs: sampleJobs,
-        destinations: sampleDestinations,
         onRefresh,
       },
     })

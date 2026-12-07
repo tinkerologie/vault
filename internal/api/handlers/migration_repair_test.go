@@ -189,7 +189,7 @@ func TestMigrationHandler_RepairApplyConflict409(t *testing.T) {
 
 	// Create colliding unrelated job with default legacy name.
 	_, err := database.CreateJob(db.Job{
-		Name:            "AppData Backup (Legacy)",
+		Name:            "AppData Backup (Imported)",
 		Enabled:         true,
 		BackupTypeChain: "full",
 		StorageDestID:   destID,

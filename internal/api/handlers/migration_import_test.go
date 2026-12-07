@@ -88,7 +88,7 @@ func TestMigrationImportHandler_ImportConflictAndGuards(t *testing.T) {
 
 	// 3. Create colliding existing Job -> POST /import returns 409 Conflict with conflicts list.
 	if _, err := database.CreateJob(db.Job{
-		Name:            "AppData Backup (Legacy)",
+		Name:            "AppData Backup (Imported)",
 		BackupTypeChain: "full",
 	}); err != nil {
 		t.Fatalf("CreateJob: %v", err)

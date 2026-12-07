@@ -244,33 +244,31 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			if in.TargetJobID <= 0 {
 				return ReconstructResult{}, fmt.Errorf("%w: target_job_id is required when mode is append_existing for schedule %q", ErrInvalidInput, sc.ScheduleKey)
 			}
-			targetJob, exists := jobsByID[in.TargetJobID]
-			if !exists {
-				return ReconstructResult{}, fmt.Errorf("%w: target job %d was not found", ErrNotFound, in.TargetJobID)
+			var targetJobPtr *db.Job
+			if j, exists := jobsByID[in.TargetJobID]; exists {
+				targetJobPtr = &j
 			}
-			if targetJob.IsLegacyHistory() {
-				return ReconstructResult{}, fmt.Errorf("%w: cannot append items to read-only Imported History Job %q", ErrInvalidInput, targetJob.Name)
+			var targetDestPtr *db.StorageDestination
+			if targetJobPtr != nil && targetJobPtr.StorageDestID != 0 {
+				if d, ok := destsByID[targetJobPtr.StorageDestID]; ok {
+					targetDestPtr = &d
+				}
 			}
-			if targetJob.SourceID != 0 {
-				return ReconstructResult{}, fmt.Errorf("%w: cannot append items to replicated Job %q", ErrInvalidInput, targetJob.Name)
+			if err := validateAppendTarget(targetJobPtr, in.TargetJobID, targetDestPtr); err != nil {
+				return ReconstructResult{}, err
 			}
 			var targetDestName string
-			if targetJob.StorageDestID != 0 {
-				if dest, ok := destsByID[targetJob.StorageDestID]; ok {
-					if dest.IsReadOnlyLegacy() {
-						return ReconstructResult{}, fmt.Errorf("%w: cannot append items to Job %q because its destination %q is read-only", ErrInvalidInput, targetJob.Name, dest.Name)
-					}
-					targetDestName = dest.Name
-				}
+			if targetDestPtr != nil {
+				targetDestName = targetDestPtr.Name
 			}
 			plans = append(plans, plannedSchedule{
 				dbSched:        sc,
 				summary:        summary,
 				mode:           mode,
 				includeMissing: in.IncludeMissingContainers,
-				targetJob:      targetJob,
-				jobName:        targetJob.Name,
-				destID:         targetJob.StorageDestID,
+				targetJob:      *targetJobPtr,
+				jobName:        targetJobPtr.Name,
+				destID:         targetJobPtr.StorageDestID,
 				destName:       targetDestName,
 			})
 			continue
@@ -331,14 +329,14 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					ScheduleKey:  sc.ScheduleKey,
 					Field:        "destination_id",
 					ProposedName: dest.Name,
-					Reason:       fmt.Sprintf("destination %q is a read-only legacy migration source and cannot be used for a Production Job", dest.Name),
+					Reason:       fmt.Sprintf("destination %q is a read-only imported AppData Backup source and cannot be used for a Vault Job", dest.Name),
 				})
 			} else if dest.Type == "local" && localDestOverlapsLegacy(dest.Config, legacyRoots) {
 				conflicts = append(conflicts, ReconstructConflict{
 					ScheduleKey:  sc.ScheduleKey,
 					Field:        "destination_id",
 					ProposedName: dest.Name,
-					Reason:       fmt.Sprintf("destination %q points to or overlaps the legacy AppData Backup source directory", dest.Name),
+					Reason:       fmt.Sprintf("destination %q points to or overlaps the imported AppData Backup source directory", dest.Name),
 				})
 			} else {
 				plan.destID = dest.ID
@@ -592,6 +590,22 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 	}, nil
 }
 
+func validateAppendTarget(targetJob *db.Job, targetJobID int64, dest *db.StorageDestination) error {
+	if targetJob == nil {
+		return fmt.Errorf("%w: target job %d was not found", ErrNotFound, targetJobID)
+	}
+	if targetJob.IsLegacyHistory() {
+		return fmt.Errorf("%w: cannot append items to read-only Imported History Job %q", ErrInvalidInput, targetJob.Name)
+	}
+	if targetJob.SourceID != 0 {
+		return fmt.Errorf("%w: cannot append items to replicated Job %q", ErrInvalidInput, targetJob.Name)
+	}
+	if dest != nil && dest.IsReadOnlyLegacy() {
+		return fmt.Errorf("%w: cannot append items to Job %q because its destination %q is read-only", ErrInvalidInput, targetJob.Name, dest.Name)
+	}
+	return nil
+}
+
 func (s *Service) executeAppendExistingPlan(
 	ctx context.Context,
 	sessionID int64,
@@ -663,19 +677,12 @@ func (s *Service) executeAppendExistingPlan(
 		merged = append(merged, appended...)
 
 		_, savedItems, err := s.db.UpdateJobWithItems(ctx, plan.targetJob.ID, plan.targetJob, merged, func(state db.JobMutationState) error {
-			if state.Current == nil {
-				return fmt.Errorf("%w: target job %d was not found", ErrNotFound, plan.targetJob.ID)
+			var dest *db.StorageDestination
+			if state.DestinationFound {
+				d := state.Destination
+				dest = &d
 			}
-			if state.Current.IsLegacyHistory() {
-				return fmt.Errorf("%w: cannot append items to read-only Imported History Job %q", ErrInvalidInput, state.Current.Name)
-			}
-			if state.Current.SourceID != 0 {
-				return fmt.Errorf("%w: cannot append items to replicated Job %q", ErrInvalidInput, state.Current.Name)
-			}
-			if state.DestinationFound && state.Destination.IsReadOnlyLegacy() {
-				return fmt.Errorf("%w: cannot append items to Job %q because its destination %q is read-only", ErrInvalidInput, state.Current.Name, state.Destination.Name)
-			}
-			return nil
+			return validateAppendTarget(state.Current, plan.targetJob.ID, dest)
 		})
 		if err != nil {
 			if errors.Is(err, db.ErrNotFound) {
@@ -932,7 +939,7 @@ func planNewDestination(
 				ScheduleKey:  sc.ScheduleKey,
 				Field:        "destination_name",
 				ProposedName: destName,
-				Reason:       fmt.Sprintf("destination %q is a read-only legacy migration source and cannot be used for a Production Job", existing.Name),
+				Reason:       fmt.Sprintf("destination %q is a read-only imported AppData Backup source and cannot be used for a Vault Job", existing.Name),
 			})
 			return plan, conflicts
 		}
@@ -941,7 +948,7 @@ func planNewDestination(
 				ScheduleKey:  sc.ScheduleKey,
 				Field:        "destination_name",
 				ProposedName: destName,
-				Reason:       fmt.Sprintf("destination %q points to or overlaps the legacy AppData Backup source directory", existing.Name),
+				Reason:       fmt.Sprintf("destination %q points to or overlaps the imported AppData Backup source directory", existing.Name),
 			})
 			return plan, conflicts
 		}
@@ -1079,7 +1086,7 @@ func validateProductionLocalPath(p string, legacyRoots []string) (string, error)
 	}
 	for _, legacy := range legacyRoots {
 		if pathsOverlapMigration(cleaned, legacy) {
-			return "", fmt.Errorf("production destination path %q must not equal or overlap legacy AppData Backup source %q", cleaned, legacy)
+			return "", fmt.Errorf("destination path %q must not equal or overlap imported AppData Backup source %q", cleaned, legacy)
 		}
 	}
 	return cleaned, nil
@@ -1254,7 +1261,7 @@ func translateCronSchedule(sc ScheduleSettingsSummary) (string, *db.MigrationRev
 				ReviewKey:   "custom_schedule",
 				Category:    "schedule",
 				Title:       "Custom cron schedule requires review",
-				Description: "AppData Backup uses a custom cron expression with dcron-specific directives or non-standard syntax. Vault left the Production Job schedule blank so you can configure a standard 5-field cron expression.",
+				Description: "AppData Backup uses a custom cron expression with dcron-specific directives or non-standard syntax. Vault left the Vault Job schedule blank so you can configure a standard 5-field cron expression.",
 			}
 		}
 		return raw, nil
@@ -1263,7 +1270,7 @@ func translateCronSchedule(sc ScheduleSettingsSummary) (string, *db.MigrationRev
 			ReviewKey:   "unsupported_schedule_frequency",
 			Category:    "schedule",
 			Title:       "Unrecognized backup frequency requires review",
-			Description: fmt.Sprintf("AppData Backup frequency %q has no direct Vault equivalent. Vault left the Production Job schedule blank for manual configuration.", sc.Frequency),
+			Description: fmt.Sprintf("AppData Backup frequency %q has no direct Vault equivalent. Vault left the Vault Job schedule blank for manual configuration.", sc.Frequency),
 		}
 	}
 }
@@ -1297,7 +1304,7 @@ func translateRetention(sc ScheduleSettingsSummary, out *translatedSchedule) []d
 				ReviewKey:   "retention_age_floor",
 				Category:    "retention",
 				Title:       "Combined age and minimum-keep retention semantics differ",
-				Description: fmt.Sprintf("AppData Backup deletes sets older than %d day(s) while keeping at least %d good backup(s) as a floor. Vault applies retention days and retention count independently as pruning caps. Review the Production Job retention policy before enabling its schedule.", out.retentionDays, out.retentionCount),
+				Description: fmt.Sprintf("AppData Backup deletes sets older than %d day(s) while keeping at least %d good backup(s) as a floor. Vault applies retention days and retention count independently as pruning caps. Review the Vault Job retention policy before enabling its schedule.", out.retentionDays, out.retentionCount),
 			})
 		}
 	default:
@@ -1306,7 +1313,7 @@ func translateRetention(sc ScheduleSettingsSummary, out *translatedSchedule) []d
 			ReviewKey:   "unsupported_retention_mode",
 			Category:    "retention",
 			Title:       "Unrecognized retention mode requires review",
-			Description: fmt.Sprintf("AppData Backup retention mode %q has no direct Vault equivalent. Configure retention on the Production Job before unlocking its schedule.", sc.RetentionMode),
+			Description: fmt.Sprintf("AppData Backup retention mode %q has no direct Vault equivalent. Configure retention on the Vault Job.", sc.RetentionMode),
 		})
 	}
 	return reviews
@@ -1325,7 +1332,7 @@ func translateCompression(raw string) (string, *db.MigrationReview) {
 			ReviewKey:   "unsupported_compression",
 			Category:    "compression",
 			Title:       "Unrecognized compression setting defaulted to zstd",
-			Description: fmt.Sprintf("AppData Backup compression %q has no direct Vault equivalent; Vault defaulted the Production Job to zstd.", raw),
+			Description: fmt.Sprintf("AppData Backup compression %q has no direct Vault equivalent; Vault defaulted the Vault Job to zstd.", raw),
 		}
 	}
 }
@@ -1341,7 +1348,7 @@ func translateContainerMode(raw string) (string, *db.MigrationReview) {
 			ReviewKey:   "flash_only_method",
 			Category:    "backup_method",
 			Title:       "Flash-only backup method has no direct container-mode equivalent",
-			Description: "AppData Backup was set to flashOnly mode. Vault set container mode to one_by_one and requires you to review whether this Production Job should back up USB flash or containers.",
+			Description: "AppData Backup was set to flashOnly mode. Vault set container mode to one_by_one and requires you to review whether this Vault Job should back up USB flash or containers.",
 		}
 	default:
 		return "one_by_one", &db.MigrationReview{
@@ -1637,7 +1644,7 @@ func collectMandatoryReviews(sc ScheduleSettingsSummary) []db.MigrationReview {
 			ReviewKey:   "extra_backup_targets",
 			Category:    "extra_targets",
 			Title:       "Additional non-container backup targets require review",
-			Description: fmt.Sprintf("AppData Backup also included: %s. Add any required flash, VM, or folder items to this Production Job or a dedicated Vault Job before cutover.", strings.Join(extras, ", ")),
+			Description: fmt.Sprintf("AppData Backup also included: %s. Add any required flash, VM, or folder items to this Vault Job or a dedicated Vault Job.", strings.Join(extras, ", ")),
 		})
 	}
 

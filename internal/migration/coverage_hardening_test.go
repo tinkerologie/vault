@@ -313,7 +313,7 @@ func TestRepairHelperEdgeCases(t *testing.T) {
 	schedDB.Label = ""
 	schedDB.ProposedLegacyJobName = ""
 	jobID1, jobName1, err := svcCfg.ensureRepairLegacyJob(ctx, view.ID, schedDB, "", "")
-	if err != nil || jobID1 <= 0 || jobName1 != "AppData Backup (Legacy)" {
+	if err != nil || jobID1 <= 0 || jobName1 != "AppData Backup (Imported)" {
 		t.Fatalf("ensureRepairLegacyJob create = (%d, %q, %v)", jobID1, jobName1, err)
 	}
 	schedDB.LegacyJobID = jobID1

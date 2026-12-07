@@ -301,7 +301,7 @@ func TestImportSets_NameConflictsRequireConfirmationOrOverride(t *testing.T) {
 
 	// Pre-create an existing Vault Destination and Job with the exact proposed names.
 	existingDestID, err := database.CreateStorageDestination(db.StorageDestination{
-		Name:   "AppData Backup (Legacy) Source",
+		Name:   "AppData Backup (Imported) Source",
 		Type:   "local",
 		Config: `{"path":"/mnt/user/existing"}`,
 	})
@@ -309,7 +309,7 @@ func TestImportSets_NameConflictsRequireConfirmationOrOverride(t *testing.T) {
 		t.Fatalf("CreateStorageDestination: %v", err)
 	}
 	existingJobID, err := database.CreateJob(db.Job{
-		Name:            "AppData Backup (Legacy)",
+		Name:            "AppData Backup (Imported)",
 		Description:     "User production job",
 		Enabled:         true,
 		Schedule:        "0 2 * * *",
@@ -341,11 +341,11 @@ func TestImportSets_NameConflictsRequireConfirmationOrOverride(t *testing.T) {
 
 	// Verify existing Job and Destination were NOT modified and no new rows created.
 	existingJob, _ := database.GetJob(existingJobID)
-	if existingJob.Name != "AppData Backup (Legacy)" || !existingJob.Enabled || existingJob.IsLegacyHistory() {
+	if existingJob.Name != "AppData Backup (Imported)" || !existingJob.Enabled || existingJob.IsLegacyHistory() {
 		t.Fatalf("existing job was modified: %+v", existingJob)
 	}
 	existingDest, _ := database.GetStorageDestination(existingDestID)
-	if existingDest.Name != "AppData Backup (Legacy) Source" || existingDest.ReadOnly {
+	if existingDest.Name != "AppData Backup (Imported) Source" || existingDest.ReadOnly {
 		t.Fatalf("existing destination was modified: %+v", existingDest)
 	}
 	if jobs, _ := database.ListJobs(); len(jobs) != 1 {

@@ -2,6 +2,8 @@
   import { onMount } from 'svelte'
   import { api } from '../../lib/api.js'
   import { ICONS } from '../../lib/icons.js'
+  import { isImportedHistoryJob } from '../../lib/imported-history.js'
+  import { formatBytes } from '../../lib/utils.js'
   import PathBrowser from '../PathBrowser.svelte'
 
   const NEW_DEST_VALUE = '__new__'
@@ -11,8 +13,6 @@
     busy = false,
     importResult = null,
     reconstructResult = null,
-    jobs = null,
-    destinations = null,
     onImport = null,
     onReconstruct = null,
     onComplete = null,
@@ -39,16 +39,11 @@
       schedules.some((sc) => (sc.settings_summary?.settings_version ?? 0) > 0),
   )
 
-  const effectiveJobs = $derived(Array.isArray(jobs) ? jobs : loadedJobs)
-  const effectiveDestinations = $derived(
-    Array.isArray(destinations) ? destinations : loadedDestinations,
-  )
-
   const writableDestinations = $derived(
-    effectiveDestinations.filter((d) => !d.read_only && !d.migration_source),
+    loadedDestinations.filter((d) => !d.read_only && !d.migration_source),
   )
   const writableJobs = $derived(
-    effectiveJobs.filter((j) => j.job_kind !== 'legacy_history' && !j.source_id),
+    loadedJobs.filter((j) => !isImportedHistoryJob(j) && !j.source_id),
   )
 
   const activeImportResult = $derived(importResult ?? localImportResult)
@@ -171,34 +166,24 @@
   })
 
   onMount(async () => {
-    const tasks = []
-    if (!Array.isArray(jobs)) {
-      tasks.push(
-        api
-          .listJobs()
-          .then((res) => {
-            loadedJobs = Array.isArray(res) ? res : (res?.jobs ?? [])
-          })
-          .catch(() => {
-            loadedJobs = []
-          }),
-      )
-    }
-    if (!Array.isArray(destinations)) {
-      tasks.push(
-        api
-          .listStorage()
-          .then((res) => {
-            loadedDestinations = Array.isArray(res) ? res : (res?.destinations ?? [])
-          })
-          .catch(() => {
-            loadedDestinations = []
-          }),
-      )
-    }
-    if (tasks.length > 0) {
-      await Promise.all(tasks)
-    }
+    await Promise.all([
+      api
+        .listJobs()
+        .then((res) => {
+          loadedJobs = Array.isArray(res) ? res : (res?.jobs ?? [])
+        })
+        .catch(() => {
+          loadedJobs = []
+        }),
+      api
+        .listStorage()
+        .then((res) => {
+          loadedDestinations = Array.isArray(res) ? res : (res?.destinations ?? [])
+        })
+        .catch(() => {
+          loadedDestinations = []
+        }),
+    ])
   })
 
   function toggleSet(id) {
@@ -380,12 +365,12 @@
 
     submitting = true
     try {
-      let impRes = null
-      let recRes = null
+      let importOutcome = null
+      let reconstructOutcome = null
 
       if (wantImport) {
-        impRes = await runImport(confirmConflicts)
-        if (!impRes || (impRes.conflicts && impRes.conflicts.length > 0)) {
+        importOutcome = await runImport(confirmConflicts)
+        if (!importOutcome || (importOutcome.conflicts && importOutcome.conflicts.length > 0)) {
           return
         }
       }
@@ -395,10 +380,10 @@
         if (outcome.hasConflicts) {
           return
         }
-        recRes = outcome.res
+        reconstructOutcome = outcome.res
       }
 
-      await onComplete?.({ importResult: impRes, reconstructResult: recRes })
+      await onComplete?.({ importResult: importOutcome, reconstructResult: reconstructOutcome })
     } catch (err) {
       if (err?.conflicts?.length > 0) {
         reconstructConflicts = err.conflicts
@@ -410,16 +395,87 @@
     }
   }
 
-  function formatBytes(bytes) {
-    if (!bytes || bytes <= 0) return '0 B'
-    const units = ['B', 'KB', 'MB', 'GB', 'TB']
-    let val = bytes
-    let idx = 0
-    while (val >= 1024 && idx < units.length - 1) {
-      val /= 1024
-      idx++
+  const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+
+  function clampInt(val, min, max) {
+    const num = Number(val)
+    if (!Number.isFinite(num)) return min
+    return Math.min(max, Math.max(min, Math.trunc(num)))
+  }
+
+  function formatSchedulePreview(summary) {
+    const freq = (summary?.frequency || '').trim().toLowerCase()
+    const min = clampInt(summary?.frequency_minute ?? 0, 0, 59)
+    const hour = clampInt(summary?.frequency_hour ?? 0, 0, 23)
+    switch (freq) {
+      case '':
+      case 'disabled':
+        return 'Manual only (no schedule)'
+      case 'daily':
+        return `Daily (${min} ${hour} * * *)`
+      case 'weekly': {
+        const dow = clampInt(summary?.frequency_weekday ?? 0, 0, 6)
+        return `Weekly on ${WEEKDAY_NAMES[dow]} (${min} ${hour} * * ${dow})`
+      }
+      case 'monthly': {
+        const dom = clampInt(summary?.frequency_day_of_month ?? 1, 1, 31)
+        return `Monthly on day ${dom} (${min} ${hour} ${dom} * *)`
+      }
+      case 'custom': {
+        const raw = (summary?.frequency_custom || '').trim()
+        return raw ? `Custom (${raw})` : 'Custom (configure schedule in Vault)'
+      }
+      default:
+        return `Manual (${summary.frequency})`
     }
-    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`
+  }
+
+  function summarizeDiscoveredItems(sc) {
+    const summary = sc?.settings_summary || {}
+    const seen = Object.create(null)
+    const containers = []
+    const addContainer = (name) => {
+      const clean = (name || '').trim()
+      if (!clean || seen[clean]) return
+      const ov = summary.container_overrides?.[clean]
+      if (ov?.skip === 'yes' || ov?.skip_backup === 'yes') return
+      seen[clean] = true
+      containers.push(clean)
+    }
+
+    for (const name of summary.container_order ?? []) addContainer(name)
+    for (const name of summary.extra_containers ?? []) addContainer(name)
+    for (const name of Object.keys(summary.container_overrides ?? {})) addContainer(name)
+
+    if (containers.length === 0) {
+      for (const s of sets) {
+        if (s.schedule_key !== sc.schedule_key) continue
+        for (const a of s.artifacts ?? []) {
+          if (a.artifact_type === 'container_archive' && a.container_name) {
+            addContainer(a.container_name)
+          }
+        }
+      }
+    }
+
+    const extras = []
+    if (summary.flash_backup) extras.push('USB flash')
+    if (summary.backup_vm_meta) extras.push('VM metadata')
+    if ((summary.include_files?.length ?? 0) > 0) {
+      extras.push(`${summary.include_files.length} extra path${summary.include_files.length === 1 ? '' : 's'}`)
+    }
+
+    let containerText = 'All installed Docker containers'
+    if (containers.length > 0) {
+      const preview = containers.slice(0, 5).join(', ')
+      const extraCount = containers.length > 5 ? ` +${containers.length - 5} more` : ''
+      containerText = `${containers.length} container${containers.length === 1 ? '' : 's'} (${preview}${extraCount})`
+    }
+
+    return {
+      containerText,
+      extrasText: extras.length > 0 ? extras.join(', ') : '',
+    }
   }
 
   function stateBadgeClass(state, available) {
@@ -860,6 +916,7 @@
 
             <!-- Mode-specific controls -->
             {#if cfg.mode === 'create_new'}
+              {@const itemsPreview = summarizeDiscoveredItems(sc)}
               <div class="space-y-3 pt-1">
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div class="space-y-1">
@@ -935,6 +992,23 @@
                     </div>
                   </div>
                 {/if}
+
+                <div
+                  class="bg-surface-2 border border-border rounded-lg p-3 text-xs space-y-1"
+                  aria-label="Translated Vault Job preview"
+                >
+                  <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span class="font-medium text-text-muted">Translated schedule:</span>
+                    <span class="font-mono text-text">{formatSchedulePreview(sc.settings_summary)}</span>
+                  </div>
+                  <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span class="font-medium text-text-muted">Pre-filled items:</span>
+                    <span class="text-text">{itemsPreview.containerText}</span>
+                    {#if itemsPreview.extrasText}
+                      <span class="text-text-dim">· Also in source: {itemsPreview.extrasText}</span>
+                    {/if}
+                  </div>
+                </div>
 
                 <p class="text-xs text-text-dim">
                   Created disabled and unlocked so you can review settings before enabling its schedule.

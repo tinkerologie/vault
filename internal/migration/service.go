@@ -581,12 +581,16 @@ func (s *Service) syncSessionInventory(
 			return SessionView{}, fmt.Errorf("marshal schedule settings summary: %w", err)
 		}
 
-		legacyName := "AppData Backup (Legacy)"
+		legacyName := "AppData Backup (Imported)"
 		prodName := "AppData Backup"
 		destName := "Vault AppData Backups"
 		if sc.ScheduleKey != "main" {
 			capKey := strings.ToUpper(sc.ScheduleKey[:1]) + sc.ScheduleKey[1:]
-			legacyName = fmt.Sprintf("AppData Backup %s (Legacy)", capKey)
+			label := strings.TrimSpace(sc.Label)
+			if label == "" {
+				label = capKey
+			}
+			legacyName = fmt.Sprintf("AppData Backup — %s (Imported)", label)
 			prodName = fmt.Sprintf("AppData Backup %s", capKey)
 		}
 
