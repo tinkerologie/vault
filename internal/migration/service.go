@@ -771,12 +771,41 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		})
 	}
 
+	var (
+		liveContainers     map[string]ContainerInfo
+		liveList           []ContainerInfo
+		liveContainersOnce bool
+	)
+	hasConfig := strings.TrimSpace(sess.ConfigPath) != ""
+
 	schedViews := make([]ScheduleView, 0, len(dbSchedules))
 	for _, sc := range dbSchedules {
 		var summary ScheduleSettingsSummary
 		var summaryPtr *ScheduleSettingsSummary
 		if err := json.Unmarshal([]byte(sc.SettingsSummaryJSON), &summary); err == nil && summary.ScheduleKey != "" {
 			summaryPtr = &summary
+		}
+		notes := []TranslationNote{}
+		missingContainers := []string{}
+		if summaryPtr != nil && hasConfig {
+			notes = collectTranslationNotes(*summaryPtr)
+			if s.containers != nil {
+				if !liveContainersOnce {
+					liveContainersOnce = true
+					if listed, listErr := s.containers.ListContainers(ctx); listErr == nil {
+						liveList = listed
+						liveContainers = make(map[string]ContainerInfo, len(listed))
+						for _, c := range listed {
+							if name := strings.TrimSpace(c.Name); name != "" {
+								liveContainers[name] = c
+							}
+						}
+					}
+				}
+				if liveContainers != nil {
+					missingContainers = missingContainersForSchedule(*summaryPtr, liveContainers, liveList)
+				}
+			}
 		}
 		sv := ScheduleView{
 			ID:                        sc.ID,
@@ -793,6 +822,8 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 			ReviewStatus:              sc.ReviewStatus,
 			ValidationStatus:          sc.ValidationStatus,
 			ReadinessStatus:           sc.ReadinessStatus,
+			Notes:                     notes,
+			MissingContainers:         missingContainers,
 		}
 		if sc.ProductionJobID > 0 {
 			if job, jobErr := s.db.GetJob(sc.ProductionJobID); jobErr == nil {
