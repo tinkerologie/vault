@@ -34,15 +34,15 @@ func newTestRemoveImportedHistoryRouter(t *testing.T, opts ...migration.Option) 
 	storageH := NewStorageHandler(database, run, nil)
 
 	svc := migration.NewService(database, opts...)
-	migH := NewMigrationHandler(svc)
+	migHandler := NewMigrationHandler(svc)
 	hookCalls := 0
-	migH.SetConfigChangeHook(func() { hookCalls++ })
+	migHandler.SetConfigChangeHook(func() { hookCalls++ })
 
 	r := chi.NewRouter()
 	r.Route("/api/v1/migrations/appdata", func(r chi.Router) {
-		r.Post("/sessions/discover", migH.Discover)
-		r.Post("/sessions/{id}/import", migH.ImportSets)
-		r.Delete("/imported-history/{jobId}", migH.RemoveImportedHistory)
+		r.Post("/sessions/discover", migHandler.Discover)
+		r.Post("/sessions/{id}/import", migHandler.ImportSets)
+		r.Delete("/imported-history/{jobId}", migHandler.RemoveImportedHistory)
 	})
 	r.Route("/api/v1/jobs", func(r chi.Router) {
 		r.Delete("/{id}", jobH.Delete)

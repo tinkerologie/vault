@@ -366,7 +366,14 @@ func TestReconstructProductionJobs_ConflictsAndUntouchedExistingRecords(t *testi
 	}
 
 	// 1. Colliding Job name + Destination name must fail with ConflictError and leave existing records untouched.
-	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{})
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:     "main",
+				DestinationPath: filepath.Join(root, "vault-prod"),
+			},
+		},
+	})
 	var conflictErr *migration.ConflictError
 	if !errors.As(err, &conflictErr) || !errors.Is(err, migration.ErrConflict) {
 		t.Fatalf("expected ConflictError, got %v", err)
@@ -652,10 +659,20 @@ func TestReconstructProductionJobs_EdgeCasesAndValidation(t *testing.T) {
 		t.Fatalf("expected ErrConflict for invalid dest configs, got %v", err)
 	}
 
-	// Default derived destination names & paths succeed cleanly for both main and extra.
-	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{})
+	// Omitting destination selection must be rejected with ErrInvalidInput.
+	if _, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{}); !errors.Is(err, migration.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when destination omitted, got %v", err)
+	}
+
+	// Explicit destination paths succeed cleanly for both main and extra.
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", DestinationPath: filepath.Join(root, "vault-main-out")},
+			{ScheduleKey: "extra", DestinationPath: filepath.Join(root, "vault-extra-out")},
+		},
+	})
 	if err != nil {
-		t.Fatalf("default ReconstructProductionJobs failed: %v", err)
+		t.Fatalf("ReconstructProductionJobs with explicit paths failed: %v", err)
 	}
 	if len(res.Schedules) != 2 {
 		t.Fatalf("expected 2 schedules, got %d", len(res.Schedules))
@@ -879,5 +896,85 @@ func TestReconstructProductionJobs_IncludeFilesEdgeCasesAndInvalidSelectionKeys(
 		if names[i] != wantNames[i] {
 			t.Fatalf("item[%d] = %q, want %q (all=%v)", i, names[i], wantNames[i], names)
 		}
+	}
+}
+
+func TestGetSession_FolderOnlyBlankSettingsSummaryHydratesFallbackAndInfersContainers(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	database, err := db.Open(filepath.Join(root, "vault.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	// Simulate an older DB row for a folder-only session with blank SettingsSummaryJSON.
+	sess, err := database.UpsertMigrationSession(ctx, db.MigrationSession{
+		SourceIdentity: "folder-only-legacy-row",
+		SourceKind:     migration.SourceKindManual,
+		ConfigPath:     "",
+		Status:         migration.SessionStatusDiscovered,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMigrationSession: %v", err)
+	}
+	sourceRoot := filepath.Join(root, "appdata-backups")
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "main",
+		SourceRoot:          sourceRoot,
+		Label:               "Manual backup source",
+		SettingsSummaryJSON: "",
+	}); err != nil {
+		t.Fatalf("UpsertMigrationSchedule: %v", err)
+	}
+	set, err := database.UpsertMigrationSet(ctx, db.MigrationSet{
+		SessionID:   sess.ID,
+		ScheduleKey: "main",
+		SetName:     "ab_20260401_030000",
+		SetPath:     filepath.Join(sourceRoot, "ab_20260401_030000"),
+		SetState:    migration.SetStateOK,
+		Available:   true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMigrationSet: %v", err)
+	}
+	for _, cname := range []string{"plex", "old-app"} {
+		if _, err := database.UpsertMigrationArtifact(ctx, db.MigrationArtifact{
+			SetID:         set.ID,
+			SessionID:     sess.ID,
+			ArtifactName:  cname + ".tar.zst",
+			ArtifactType:  migration.ArtifactTypeContainerArchive,
+			ContainerName: cname,
+			Compression:   "zstd",
+			Available:     true,
+			Supported:     true,
+		}); err != nil {
+			t.Fatalf("UpsertMigrationArtifact(%s): %v", cname, err)
+		}
+	}
+
+	svc := migration.NewService(database, migration.WithContainerLister(fakeContainerLister{
+		containers: []migration.ContainerInfo{
+			{Name: "plex", ID: "cid-plex", Image: "plexinc/pms-docker", State: "running"},
+		},
+	}))
+
+	view, err := svc.GetSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if len(view.Schedules) != 1 {
+		t.Fatalf("expected 1 schedule, got %d", len(view.Schedules))
+	}
+	sc := view.Schedules[0]
+	if sc.SettingsSummary == nil || sc.SettingsSummary.ScheduleKey != "main" || sc.SettingsSummary.Destination != sourceRoot {
+		t.Fatalf("expected synthesized fallback SettingsSummary, got %+v", sc.SettingsSummary)
+	}
+	if len(sc.PreviewItems) != 2 {
+		t.Fatalf("expected 2 inferred preview_items even with blank SettingsSummaryJSON, got %+v", sc.PreviewItems)
+	}
+	if len(sc.MissingContainers) != 1 || sc.MissingContainers[0] != "old-app" {
+		t.Fatalf("expected missing container old-app, got %v", sc.MissingContainers)
 	}
 }

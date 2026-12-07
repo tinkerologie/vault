@@ -121,8 +121,16 @@ func TestMigrationMappingHandler_ReconstructReviewConflictsAndScheduleLock(t *te
 	}
 
 	reconstructURL := fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID)
+	conflictReqBody, _ := json.Marshal(migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:     "main",
+				DestinationPath: filepath.Join(root, "vault-conflict-test"),
+			},
+		},
+	})
 	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, reconstructURL, nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, reconstructURL, bytes.NewReader(conflictReqBody)))
 	if w.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on job name conflict, got %d body=%s", w.Code, w.Body.String())
 	}
@@ -1060,5 +1068,76 @@ func TestMigrationMappingHandler_FolderOnlyInferenceAndConvertPreviouslyImported
 	}
 	if len(listResp.Sessions) != 1 || !listResp.Sessions[0].HasImportedHistory || listResp.Sessions[0].HasLinkedVaultJob {
 		t.Fatalf("expected has_linked_vault_job=false after deleting converted job, got %+v", listResp.Sessions)
+	}
+}
+
+func TestMigrationMappingHandler_RejectsMissingDestinationSelection(t *testing.T) {
+	root := t.TempDir()
+	backupDir := filepath.Join(root, "legacy-backups")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"settingsVersion": 3,
+		"destination":     backupDir,
+		"backupFrequency": "daily",
+		"containerOrder":  []string{"plex"},
+	})
+	cfgPath := filepath.Join(root, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, database, _ := newMappingTestRouter(
+		t,
+		migration.WithPluginCandidates([]migration.PluginCandidate{
+			{SourceKind: migration.SourceKindAppdataBackup, ConfigPath: cfgPath},
+		}),
+		migration.WithContainerLister(stubContainerLister{
+			containers: []migration.ContainerInfo{{Name: "plex", ID: "cid-1", Image: "plex", State: "running"}},
+		}),
+	)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/sessions/discover", bytes.NewBufferString(`{"mode":"auto"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("discover: got %d body=%s", w.Code, w.Body.String())
+	}
+	var sess migration.SessionView
+	if err := json.Unmarshal(w.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+
+	reconstructURL := fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "empty body", body: `{}`},
+		{name: "create_new without destination", body: `{"schedules":[{"schedule_key":"main","mode":"create_new","production_job_name":"No Dest Job"}]}`},
+		{name: "negative destination_id", body: `{"schedules":[{"schedule_key":"main","mode":"create_new","production_job_name":"Neg Dest Job","destination_id":-5}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, reconstructURL, bytes.NewBufferString(tc.body)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 Bad Request for %s, got %d body=%s", tc.name, w.Code, w.Body.String())
+			}
+		})
+	}
+
+	dests, err := database.ListStorageDestinations()
+	if err != nil {
+		t.Fatalf("ListStorageDestinations: %v", err)
+	}
+	if len(dests) != 0 {
+		t.Fatalf("expected 0 destinations created on rejected requests, got %d: %+v", len(dests), dests)
+	}
+	jobs, err := database.ListJobs()
+	if err != nil {
+		t.Fatalf("ListJobs: %v", err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("expected 0 jobs created on rejected requests, got %d: %+v", len(jobs), jobs)
 	}
 }

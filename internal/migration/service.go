@@ -485,15 +485,14 @@ func (s *Service) sessionConversionFlags(ctx context.Context, sessionID int64) (
 	for _, sc := range schedules {
 		hasLegacy := false
 		if sc.LegacyJobID > 0 {
-			if _, err := s.db.GetJob(sc.LegacyJobID); err == nil {
+			if _, err := s.db.GetJobContext(ctx, sc.LegacyJobID); err == nil {
 				hasLegacy = true
-				hasImportedHistory = true
 				legacyCount++
 			}
 		}
 		hasProd := false
 		if sc.ProductionJobID > 0 {
-			if _, err := s.db.GetJob(sc.ProductionJobID); err == nil {
+			if _, err := s.db.GetJobContext(ctx, sc.ProductionJobID); err == nil {
 				hasProd = true
 			}
 		}
@@ -834,16 +833,20 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 	schedViews := make([]ScheduleView, 0, len(dbSchedules))
 	for _, sc := range dbSchedules {
 		var summary ScheduleSettingsSummary
-		var summaryPtr *ScheduleSettingsSummary
-		if err := json.Unmarshal([]byte(sc.SettingsSummaryJSON), &summary); err == nil && summary.ScheduleKey != "" {
-			summaryPtr = &summary
+		if err := json.Unmarshal([]byte(sc.SettingsSummaryJSON), &summary); err != nil || summary.ScheduleKey == "" {
+			summary = ScheduleSettingsSummary{
+				ScheduleKey: sc.ScheduleKey,
+				Label:       sc.Label,
+				Destination: sc.SourceRoot,
+			}
 		}
+		summaryPtr := &summary
 		notes := []TranslationNote{}
 		missingContainers := []string{}
 		var previewContainers []string
 		var previewItems []PreviewItem
 		inferred := inferredBySched[sc.ScheduleKey]
-		canInfer := summaryPtr != nil && (hasConfig || len(inferred) > 0)
+		canInfer := hasConfig || len(inferred) > 0
 		if canInfer {
 			eff := effectiveScheduleSummary(*summaryPtr, hasConfig, inferred)
 			if hasConfig {
@@ -890,7 +893,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 			PreviewItems:              previewItems,
 		}
 		if sc.ProductionJobID > 0 {
-			if job, jobErr := s.db.GetJob(sc.ProductionJobID); jobErr == nil {
+			if job, jobErr := s.db.GetJobContext(ctx, sc.ProductionJobID); jobErr == nil {
 				sv.ScheduleLocked = job.ScheduleLocked
 				sv.ScheduleEnabled = job.Enabled
 			} else if errors.Is(jobErr, db.ErrNotFound) {

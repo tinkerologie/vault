@@ -136,4 +136,44 @@ describe('ConvertToVaultJobModal', () => {
       expect(onclose).toHaveBeenCalled()
     })
   })
+
+  it('blocks converting a folder-only session with zero convertible items', async () => {
+    const emptyFolderSession = {
+      id: 12,
+      source_kind: 'manual',
+      config_path: '',
+      schedules: [
+        {
+          id: 2,
+          schedule_key: 'main',
+          label: 'Flash-only backup source',
+          source_root: '/mnt/user/flash-only-backups',
+          legacy_job_id: 20,
+          production_job_id: 0,
+          proposed_production_job_name: 'AppData Backup',
+          settings_summary: {
+            schedule_key: 'main',
+            label: 'Flash-only backup source',
+            destination: '/mnt/user/flash-only-backups',
+          },
+          preview_items: [],
+        },
+      ],
+    }
+
+    render(ConvertToVaultJobModal, {
+      props: {
+        show: true,
+        session: emptyFolderSession,
+        scheduleKey: 'main',
+      },
+    })
+
+    expect(screen.getByRole('status').textContent).toMatch(/No convertible items were found/i)
+    const submitBtn = screen.getByRole('button', { name: /Create Vault Job/i })
+    expect(submitBtn.disabled).toBe(true)
+
+    await fireEvent.click(submitBtn)
+    expect(api.reconstructMigrationJobs).not.toHaveBeenCalled()
+  })
 })

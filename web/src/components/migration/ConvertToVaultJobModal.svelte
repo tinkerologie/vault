@@ -49,6 +49,10 @@
     loadedDestinations.filter((d) => !isReadOnlyLegacyDestination(d)),
   )
 
+  const hasEmptyTargetSchedule = $derived(
+    targetSchedules.some((sc) => buildChecklistItems(sc).length === 0),
+  )
+
   let initKey = ''
 
   $effect(() => {
@@ -179,8 +183,11 @@
       }
 
       const selectedItemKeys = getSelectedItemKeys(sc, cfg.checkedItems)
-      if (selectedItemKeys !== null && selectedItemKeys.length === 0) {
-        localError = `Select at least one item to include for "${sc.label || sc.schedule_key}".`
+      if (!selectedItemKeys || selectedItemKeys.length === 0) {
+        localError =
+          selectedItemKeys === null
+            ? `No convertible items were found for "${sc.label || sc.schedule_key}".`
+            : `Select at least one item to include for "${sc.label || sc.schedule_key}".`
         return
       }
 
@@ -385,6 +392,10 @@
               {/each}
             </div>
           </div>
+        {:else}
+          <div role="status" class="bg-warning/10 border border-warning/30 rounded-lg p-3 text-xs text-text-muted">
+            No convertible items were found for this schedule (for example, flash-only archives with no container backups). Create a standard Job on the Jobs page instead.
+          </div>
         {/if}
       </div>
     {/each}
@@ -393,7 +404,11 @@
       <button type="button" class="btn btn-secondary" onclick={handleClose} disabled={submitting}>
         Cancel
       </button>
-      <button type="submit" class="btn btn-primary" disabled={submitting || targetSchedules.length === 0}>
+      <button
+        type="submit"
+        class="btn btn-primary"
+        disabled={submitting || targetSchedules.length === 0 || hasEmptyTargetSchedule}
+      >
         {submitting ? 'Creating...' : 'Create Vault Job'}
       </button>
     </div>

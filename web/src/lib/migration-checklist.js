@@ -1,10 +1,20 @@
 import { parseConfig } from './utils.js'
 
+function normalizePath(p) {
+  const trimmed = (p || '').trim()
+  if (!trimmed) return ''
+  const stripped = trimmed.replace(/\/+$/, '')
+  return stripped || '/'
+}
+
 export function pathsOverlap(a, b) {
-  const ca = (a || '').trim().replace(/\/+$/, '')
-  const cb = (b || '').trim().replace(/\/+$/, '')
+  const ca = normalizePath(a)
+  const cb = normalizePath(b)
   if (!ca || !cb) return false
-  return ca === cb || ca.startsWith(`${cb}/`) || cb.startsWith(`${ca}/`)
+  if (ca === cb) return true
+  if (ca === '/') return cb.startsWith('/')
+  if (cb === '/') return ca.startsWith('/')
+  return ca.startsWith(`${cb}/`) || cb.startsWith(`${ca}/`)
 }
 
 export function validateDestPathAgainstRoots(path, roots) {

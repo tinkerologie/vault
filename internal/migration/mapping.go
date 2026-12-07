@@ -140,7 +140,7 @@ type plannedSchedule struct {
 }
 
 // ReconstructProductionJobs translates each schedule in a Migration Session into a
-// disabled, schedule-locked Production Job backed by a Vault-owned writable Destination,
+// disabled, schedule-unlocked standard Vault Job backed by a Vault-owned writable Destination,
 // preserving Stale Items and persisting explicit review items for every unmatched behavior.
 func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64, req ReconstructRequest) (ReconstructResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -336,7 +336,10 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 
 		// Resolve Destination (existing writable Vault destination or new Vault-owned destination).
 		switch {
-		case in.DestinationID != 0:
+		case in.DestinationID < 0:
+			return ReconstructResult{}, fmt.Errorf("%w: destination_id must be positive for schedule %q", ErrInvalidInput, sc.ScheduleKey)
+
+		case in.DestinationID > 0:
 			dest, ok := destsByID[in.DestinationID]
 			if !ok {
 				conflicts = append(conflicts, ReconstructConflict{
@@ -344,7 +347,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					Field:       "destination_id",
 					Reason:      fmt.Sprintf("storage destination %d was not found", in.DestinationID),
 				})
-			} else if dest.ReadOnly || strings.TrimSpace(dest.MigrationSource) != "" {
+			} else if dest.IsReadOnlyLegacy() {
 				conflicts = append(conflicts, ReconstructConflict{
 					ScheduleKey:  sc.ScheduleKey,
 					Field:        "destination_id",
@@ -365,17 +368,20 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			}
 
 		case sc.ProductionDestID != 0 && strings.TrimSpace(in.DestinationName) == "" && strings.TrimSpace(in.DestinationPath) == "" && strings.TrimSpace(in.DestinationConfig) == "":
-			if dest, ok := destsByID[sc.ProductionDestID]; ok && !dest.ReadOnly && strings.TrimSpace(dest.MigrationSource) == "" && (dest.Type != "local" || !localDestOverlapsLegacy(dest.Config, legacyRoots)) {
+			if dest, ok := destsByID[sc.ProductionDestID]; ok && !dest.IsReadOnlyLegacy() && (dest.Type != "local" || !localDestOverlapsLegacy(dest.Config, legacyRoots)) {
 				plan.destID = dest.ID
 				plan.destName = dest.Name
 				plan.reuseDest = true
 			} else {
-				// Previously linked destination was deleted, became read-only, or now overlaps legacy storage; fall through to create new.
-				plan, conflicts = planNewDestination(plan, sc, in, destsByName, jobsByDestID, claimedDstName, legacyRoots, conflicts)
+				return ReconstructResult{}, fmt.Errorf("%w: select a writable storage destination or provide explicit destination configuration for schedule %q", ErrInvalidInput, sc.ScheduleKey)
 			}
 
 		default:
-			plan, conflicts = planNewDestination(plan, sc, in, destsByName, jobsByDestID, claimedDstName, legacyRoots, conflicts)
+			var planErr error
+			plan, conflicts, planErr = planNewDestination(plan, sc, in, destsByName, jobsByDestID, claimedDstName, legacyRoots, conflicts)
+			if planErr != nil {
+				return ReconstructResult{}, planErr
+			}
 		}
 
 		plans = append(plans, plan)
@@ -482,7 +488,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		jobModel := db.Job{
 			Name:               plan.jobName,
 			Description:        fmt.Sprintf("Migrated Vault Job from AppData Backup (%s)", plan.summary.Label),
-			Enabled:            false, // Newly migrated Jobs start disabled and unlocked (ADR 0012 / #807).
+			Enabled:            false, // Newly migrated standard Vault Jobs start disabled and unlocked (ADR 0013 / #813).
 			Schedule:           translated.scheduleCron,
 			BackupTypeChain:    "full",
 			RetentionCount:     translated.retentionCount,
@@ -917,7 +923,7 @@ func planNewDestination(
 	claimedDstName map[string]string,
 	legacyRoots []string,
 	conflicts []ReconstructConflict,
-) (plannedSchedule, []ReconstructConflict) {
+) (plannedSchedule, []ReconstructConflict, error) {
 	destName := strings.TrimSpace(in.DestinationName)
 	if destName == "" {
 		if sc.ScheduleKey == "main" {
@@ -938,17 +944,16 @@ func planNewDestination(
 
 	// When re-submitting a schedule's own linked destination with omitted path/config
 	// (e.g., reopening the settings step and clicking "Update Production Jobs"),
-	// preserve the saved destination configuration verbatim instead of overwriting it
-	// with a derived default path.
+	// preserve the saved destination configuration verbatim instead of overwriting it.
 	if isOwnDest && rawPath == "" && rawCfg == "" && (rawType == "" || rawType == existing.Type) {
-		if existing.ReadOnly || strings.TrimSpace(existing.MigrationSource) != "" {
+		if existing.IsReadOnlyLegacy() {
 			conflicts = append(conflicts, ReconstructConflict{
 				ScheduleKey:  sc.ScheduleKey,
 				Field:        "destination_name",
 				ProposedName: destName,
 				Reason:       fmt.Sprintf("destination %q is a read-only imported AppData Backup source and cannot be used for a Vault Job", existing.Name),
 			})
-			return plan, conflicts
+			return plan, conflicts, nil
 		}
 		if existing.Type == "local" && localDestOverlapsLegacy(existing.Config, legacyRoots) {
 			conflicts = append(conflicts, ReconstructConflict{
@@ -957,7 +962,7 @@ func planNewDestination(
 				ProposedName: destName,
 				Reason:       fmt.Sprintf("destination %q points to or overlaps the imported AppData Backup source directory", existing.Name),
 			})
-			return plan, conflicts
+			return plan, conflicts, nil
 		}
 		existingPath := ""
 		if existing.Type == "local" {
@@ -980,7 +985,7 @@ func planNewDestination(
 		plan.destType = existing.Type
 		plan.destPath = existingPath
 		plan.destCfg = existing.Config
-		return plan, conflicts
+		return plan, conflicts, nil
 	}
 
 	destType := rawType
@@ -1000,7 +1005,7 @@ func planNewDestination(
 			destPath = parseLocalDestPath(destCfg)
 		}
 		if destPath == "" {
-			destPath = deriveDefaultProductionPath(sc.SourceRoot, sc.ScheduleKey)
+			return plan, conflicts, fmt.Errorf("%w: destination_id or explicit destination_path is required for schedule %q", ErrInvalidInput, sc.ScheduleKey)
 		}
 		cleanPath, pathErr := validateProductionLocalPath(destPath, legacyRoots)
 		if pathErr != nil {
@@ -1063,27 +1068,7 @@ func planNewDestination(
 	plan.destType = destType
 	plan.destPath = destPath
 	plan.destCfg = destCfg
-	return plan, conflicts
-}
-
-func deriveDefaultProductionPath(sourceRoot, scheduleKey string) string {
-	root := strings.TrimSpace(sourceRoot)
-	if root == "" {
-		if scheduleKey == "main" || scheduleKey == "" {
-			return "/mnt/user/vault-appdata-backups"
-		}
-		return fmt.Sprintf("/mnt/user/vault-appdata-backups-%s", scheduleKey)
-	}
-	cleaned := filepath.Clean(root)
-	parent := filepath.Dir(cleaned)
-	base := filepath.Base(cleaned)
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		base = "appdata-backups"
-	}
-	if scheduleKey != "" && scheduleKey != "main" {
-		return filepath.Join(parent, "vault-"+base+"-"+scheduleKey)
-	}
-	return filepath.Join(parent, "vault-"+base)
+	return plan, conflicts, nil
 }
 
 func validateProductionLocalPath(p string, legacyRoots []string) (string, error) {
