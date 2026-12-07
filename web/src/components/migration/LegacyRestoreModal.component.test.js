@@ -186,4 +186,16 @@ describe('LegacyRestoreModal', () => {
 
     expect(await screen.findByText(/destination already contains conflicting files/i)).toBeTruthy()
   })
+
+  it('uses Imported Backups terminology with zero occurrences of the word Legacy', () => {
+    const { container } = render(LegacyRestoreModal, {
+      sessionId: 7,
+      artifact: { ...containerArtifact, artifact_type: 'custom_unknown' },
+      onClose: vi.fn(),
+    })
+
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    const closeBtn = screen.getByRole('button', { name: /Close/i })
+    expect(closeBtn.getAttribute('aria-label') || '').not.toMatch(/\blegacy\b/i)
+  })
 })

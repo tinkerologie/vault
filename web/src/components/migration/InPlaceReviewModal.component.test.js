@@ -226,4 +226,20 @@ describe('InPlaceReviewModal', () => {
     expect(screen.getByText(/Flash backup ZIP archives/i)).toBeTruthy()
     expect(api.planInPlaceLegacyRestore).not.toHaveBeenCalled()
   })
+
+  it('uses Imported Backups terminology with zero occurrences of the word Legacy', async () => {
+    api.planInPlaceLegacyRestore.mockResolvedValue(samplePlan)
+    const { container } = render(InPlaceReviewModal, {
+      sessionId: 7,
+      artifact: containerArtifact,
+      onClose: vi.fn(),
+    })
+
+    // While loading plan
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+
+    // After plan loads
+    await waitFor(() => expect(screen.getByRole('checkbox')).toBeTruthy())
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+  })
 })

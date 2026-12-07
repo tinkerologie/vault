@@ -1,0 +1,402 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
+
+const routerState = vi.hoisted(() => ({ hash: '#/restore' }))
+
+vi.mock('../lib/router.svelte.js', () => ({
+  getRawHash: () => routerState.hash,
+  navigate: vi.fn(),
+}))
+
+vi.mock('../lib/ws.svelte.js', () => ({
+  onWsMessage: () => () => {},
+}))
+
+vi.mock('../lib/mounts.svelte.js', () => ({
+  refreshMounts: vi.fn(),
+  getMounts: () => ({ list: [] }),
+}))
+
+vi.mock('../lib/api.js', () => ({
+  api: {
+    listJobsForRestore: vi.fn(),
+    getRunnerStatus: vi.fn(),
+    getRestorePoints: vi.fn(),
+    listRestoreRequests: vi.fn(),
+    listMounts: vi.fn(),
+    getMigrationArtifactContents: vi.fn(),
+    restoreMigrationArtifact: vi.fn(),
+    planInPlaceLegacyRestore: vi.fn(),
+    approveInPlaceLegacyRestore: vi.fn(),
+    executeInPlaceLegacyRestore: vi.fn(),
+    cancelAppdataMigrationOperation: vi.fn(),
+  },
+  isReplicaMode: () => false,
+}))
+
+import { api } from '../lib/api.js'
+import Restore from './Restore.svelte'
+
+const standardJob = {
+  id: 1,
+  name: 'Nightly Docker',
+  job_kind: 'standard',
+  enabled: true,
+  items: [
+    { item_name: 'plex', item_type: 'container', item_id: 'plex' },
+  ],
+  historical_items: [],
+}
+
+const importedJobA = {
+  id: 10,
+  name: 'AppData Backup (Main)',
+  description: 'Read-only imported AppData Backup legacy history (Main)',
+  job_kind: 'legacy_history',
+  migration_session_id: 7,
+  enabled: false,
+  items: [],
+  historical_items: [],
+}
+
+const importedJobB = {
+  id: 11,
+  name: 'AppData Backup (Weekly)',
+  description: 'Read-only imported AppData Backup legacy history (Weekly)',
+  job_kind: 'legacy_history',
+  migration_session_id: 8,
+  enabled: false,
+  items: [],
+  historical_items: [],
+}
+
+const sampleImportedRestorePoints = [
+  {
+    id: 201,
+    job_id: 10,
+    backup_type: 'full',
+    storage_path: 'ab_20260401_030000',
+    size_bytes: 15728640,
+    legacy_source: 'appdata.backup',
+    legacy_set_id: 50,
+    legacy_available: true,
+    created_at: '2026-04-01T03:00:00Z',
+    metadata: JSON.stringify({
+      source: 'appdata.backup',
+      migration_session_id: 7,
+      schedule_key: 'main',
+      set_id: 50,
+      set_name: 'ab_20260401_030000',
+      set_state: 'ok',
+      flash_only: false,
+      imported: true,
+      legacy_history: true,
+      valid_artifact_count: 2,
+      warning_artifact_count: 0,
+      warnings: [],
+      artifacts: [
+        {
+          artifact_id: 301,
+          name: 'mosquitto.tar.gz',
+          type: 'container_archive',
+          container_name: 'mosquitto',
+          compression: 'gzip',
+          size_bytes: 10485760,
+          integrity_status: 'verified',
+          available: true,
+          supported: true,
+          valid: true,
+          warnings: [],
+        },
+        {
+          artifact_id: 302,
+          name: 'vm_meta.tgz',
+          type: 'vm_metadata',
+          compression: 'gzip',
+          size_bytes: 5242880,
+          integrity_status: 'unverified',
+          available: true,
+          supported: true,
+          valid: true,
+          warnings: [],
+        },
+      ],
+    }),
+  },
+]
+
+const sampleInPlacePlan = {
+  session_id: 7,
+  artifact_id: 301,
+  artifact_name: 'mosquitto.tar.gz',
+  artifact_type: 'container_archive',
+  resolved_targets: ['/mnt/user/appdata/mosquitto'],
+  containers_to_stop: [{ name: 'mosquitto', exists: true, running: true }],
+  replaced_paths: ['/mnt/user/appdata/mosquitto/mosquitto.conf'],
+  merged_paths: ['/mnt/user/appdata/mosquitto'],
+  created_paths: [],
+  unsupported_operations: ['Docker image will not be pulled or loaded.'],
+  host_level_effects: ['Stops running Docker container "mosquitto" during extraction and restarts it afterward.'],
+  warnings: [],
+  plan_hash: 'deadbeef0123456789abcdef',
+}
+
+describe('Restore page — Imported History Jobs (#808)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    routerState.hash = '#/restore'
+    api.getRunnerStatus.mockResolvedValue({ active: false })
+    api.listRestoreRequests.mockResolvedValue({ requests: [] })
+    api.listMounts.mockResolvedValue([])
+    api.getRestorePoints.mockResolvedValue(sampleImportedRestorePoints)
+  })
+
+  it('keeps normal Vault Restore view without Imported Backups tab when no Imported History Jobs exist', async () => {
+    api.listJobsForRestore.mockResolvedValue([standardJob])
+    render(Restore)
+
+    expect(await screen.findByText('plex')).toBeTruthy()
+    expect(screen.queryByRole('tab', { name: /Imported Backups/i })).toBeNull()
+  })
+
+  it('switches to Imported Backups, lists Restore Points and artifacts, and contains zero occurrences of Legacy', async () => {
+    api.listJobsForRestore.mockResolvedValue([standardJob, importedJobA])
+    const { container } = render(Restore)
+
+    const importedTab = await screen.findByRole('tab', { name: /Imported Backups/i })
+    await fireEvent.click(importedTab)
+
+    await waitFor(() => {
+      expect(api.getRestorePoints).toHaveBeenCalledWith(10)
+    })
+
+    expect(await screen.findByText('ab_20260401_030000')).toBeTruthy()
+    expect(screen.getByText('mosquitto.tar.gz')).toBeTruthy()
+    expect(screen.getByText('vm_meta.tgz')).toBeTruthy()
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+  })
+
+  it('defaults directly to Imported Backups when only Imported History Jobs exist', async () => {
+    api.listJobsForRestore.mockResolvedValue([importedJobA])
+    render(Restore)
+
+    expect(await screen.findByText('ab_20260401_030000')).toBeTruthy()
+    expect(screen.getByText('mosquitto.tar.gz')).toBeTruthy()
+  })
+
+  it('deep-links directly to an Imported History Job via #/restore?job=<id>', async () => {
+    routerState.hash = '#/restore?job=11'
+    api.listJobsForRestore.mockResolvedValue([standardJob, importedJobA, importedJobB])
+    api.getRestorePoints.mockResolvedValue([
+      {
+        ...sampleImportedRestorePoints[0],
+        id: 202,
+        job_id: 11,
+        storage_path: 'ab_20260408_030000',
+        metadata: JSON.stringify({
+          source: 'appdata.backup',
+          migration_session_id: 8,
+          set_id: 60,
+          set_name: 'ab_20260408_030000',
+          set_state: 'ok',
+          artifacts: [],
+        }),
+      },
+    ])
+
+    render(Restore)
+
+    await waitFor(() => {
+      expect(api.getRestorePoints).toHaveBeenCalledWith(11)
+    })
+    expect(await screen.findByText('ab_20260408_030000')).toBeTruthy()
+  })
+
+  it('supports Browse Contents, Restore to Alternate, and approved In-Place Restore from the main Restore page', async () => {
+    api.listJobsForRestore.mockResolvedValue([importedJobA])
+    api.getMigrationArtifactContents.mockResolvedValue({
+      entries: [
+        { path: 'mnt/user/appdata/mosquitto/mosquitto.conf', type: 'file', size: 128, mode: '-rw-r--r--' },
+      ],
+      total_entries: 1,
+      truncated: false,
+    })
+    api.restoreMigrationArtifact.mockResolvedValue({
+      job_run_id: 99,
+      artifact_id: 301,
+      artifact_type: 'container_archive',
+      destination_path: '/mnt/user/restore-staging/mosquitto',
+      files_restored: 3,
+      bytes_restored: 1024,
+      export_only: false,
+      warnings: [],
+      what_was_not_restored: [],
+    })
+    api.planInPlaceLegacyRestore.mockResolvedValue(sampleInPlacePlan)
+    api.approveInPlaceLegacyRestore.mockResolvedValue({
+      approval_id: 88,
+      plan_hash: sampleInPlacePlan.plan_hash,
+    })
+    api.executeInPlaceLegacyRestore.mockResolvedValue({
+      job_run_id: 100,
+      status: 'completed',
+      files_restored: 2,
+      bytes_restored: 2048,
+      resolved_targets: ['/mnt/user/appdata/mosquitto'],
+      container_outcomes: [{ name: 'mosquitto', was_running: true, stopped: true, restarted: true }],
+      warnings: [],
+    })
+
+    const { container } = render(Restore)
+    await screen.findByText('mosquitto.tar.gz')
+
+    // 1. Browse Contents
+    const browseBtns = screen.getAllByRole('button', { name: /Browse Contents/i })
+    await fireEvent.click(browseBtns[0])
+    await waitFor(() => {
+      expect(api.getMigrationArtifactContents).toHaveBeenCalledWith(7, 301, {
+        limit: 100,
+        offset: 0,
+        prefix: '',
+      })
+    })
+    expect(await screen.findByText('mnt/user/appdata/mosquitto/mosquitto.conf')).toBeTruthy()
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    await fireEvent.click(screen.getByRole('button', { name: /Close archive browser/i }))
+
+    // 2. Restore to Alternate
+    await fireEvent.click(screen.getByRole('button', { name: /Restore to Alternate/i }))
+    expect(await screen.findByText(/Restore Container Volumes to Alternate Location/i)).toBeTruthy()
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    await fireEvent.click(screen.getByRole('button', { name: /Restore to Alternate Location/i }))
+    await waitFor(() => {
+      expect(api.restoreMigrationArtifact).toHaveBeenCalledWith(7, 301, {
+        destination_path: '/mnt/user/restore-staging/mosquitto',
+        overwrite: false,
+      })
+    })
+    expect(await screen.findByText(/Alternate restore completed/i)).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: /Close alternate restore dialog/i }))
+
+    // 3. In-Place Restore (only eligible container_archive has this button; vm_metadata does not)
+    const inPlaceBtns = screen.getAllByRole('button', { name: /In-Place Restore/i })
+    expect(inPlaceBtns).toHaveLength(1)
+    await fireEvent.click(inPlaceBtns[0])
+    await waitFor(() => {
+      expect(api.planInPlaceLegacyRestore).toHaveBeenCalledWith(7, 301)
+    })
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+
+    const confirmBox = await screen.findByRole('checkbox')
+    await fireEvent.click(confirmBox)
+    await fireEvent.click(screen.getByRole('button', { name: /Approve & Execute In-Place Restore/i }))
+    await waitFor(() => {
+      expect(api.approveInPlaceLegacyRestore).toHaveBeenCalledWith(7, 301, {
+        plan_hash: sampleInPlacePlan.plan_hash,
+        confirmed: true,
+      })
+      expect(api.executeInPlaceLegacyRestore).toHaveBeenCalledWith(7, 301, {
+        approval_id: 88,
+        plan_hash: sampleInPlacePlan.plan_hash,
+      })
+    })
+    expect(await screen.findByText(/^In-place restore completed$/i)).toBeTruthy()
+    expect(screen.getByText(/In-place restore completed for mosquitto\.tar\.gz/i)).toBeTruthy()
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+  })
+
+  it('switches between multiple Imported History Jobs and renders warnings and blocked artifact states', async () => {
+    api.listJobsForRestore.mockResolvedValue([importedJobA, importedJobB])
+    api.getRestorePoints
+      .mockResolvedValueOnce(sampleImportedRestorePoints)
+      .mockResolvedValueOnce([
+        {
+          id: 205,
+          job_id: 11,
+          backup_type: 'full',
+          storage_path: 'ab_20260409_030000',
+          size_bytes: 2048,
+          legacy_source: 'appdata.backup',
+          legacy_set_id: 61,
+          legacy_available: true,
+          created_at: '2026-04-09T03:00:00Z',
+          metadata: JSON.stringify({
+            source: 'appdata.backup',
+            migration_session_id: 8,
+            set_id: 61,
+            set_name: 'ab_20260409_030000',
+            set_state: 'incomplete',
+            warnings: [{ code: 'set_incomplete', message: 'Set was interrupted during backup.' }],
+            artifacts: [
+              {
+                artifact_id: 401,
+                name: 'corrupt.tar.zst',
+                type: 'container_archive',
+                compression: 'zstd',
+                size_bytes: 1024,
+                integrity_status: 'failed',
+                integrity_error: 'SHA-256 mismatch',
+                available: true,
+                supported: true,
+                valid: false,
+                warnings: [],
+              },
+              {
+                artifact_id: 402,
+                name: 'missing.tar.gz',
+                type: 'container_archive',
+                compression: 'gzip',
+                size_bytes: 1024,
+                integrity_status: 'missing',
+                available: false,
+                supported: true,
+                valid: false,
+                warnings: [],
+              },
+            ],
+          }),
+        },
+      ])
+
+    const { container } = render(Restore)
+    await screen.findByText('ab_20260401_030000')
+
+    // Switch to second Imported History Job
+    await fireEvent.click(screen.getByRole('button', { name: /AppData Backup \(Weekly\)/i }))
+    await waitFor(() => {
+      expect(api.getRestorePoints).toHaveBeenCalledWith(11)
+    })
+
+    expect(await screen.findByText('ab_20260409_030000')).toBeTruthy()
+    expect(screen.getByText(/Set was interrupted during backup/i)).toBeTruthy()
+    expect(screen.getByText(/Restore blocked \(verification failed\)/i)).toBeTruthy()
+    expect(screen.getByText(/Source file unavailable/i)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Restore to Alternate/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /In-Place Restore/i })).toBeNull()
+
+    // Collapse and re-expand the restore point
+    const toggleBtn = screen.getByRole('button', { name: /ab_20260409_030000/i })
+    await fireEvent.click(toggleBtn)
+    expect(screen.queryByText('corrupt.tar.zst')).toBeNull()
+    await fireEvent.click(toggleBtn)
+    expect(await screen.findByText('corrupt.tar.zst')).toBeTruthy()
+
+    // Switch to Vault Backups tab when no standard jobs exist
+    await fireEvent.click(screen.getByRole('tab', { name: /Vault Backups/i }))
+    expect(await screen.findByText(/No Vault backup jobs/i)).toBeTruthy()
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+  })
+
+  it('shows an error state with Retry when loading imported restore points fails', async () => {
+    api.listJobsForRestore.mockResolvedValue([importedJobA])
+    api.getRestorePoints
+      .mockRejectedValueOnce(new Error('network timeout'))
+      .mockResolvedValueOnce(sampleImportedRestorePoints)
+
+    render(Restore)
+
+    expect(await screen.findByText(/network timeout/i)).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: /Retry/i }))
+    expect(await screen.findByText('ab_20260401_030000')).toBeTruthy()
+  })
+})
