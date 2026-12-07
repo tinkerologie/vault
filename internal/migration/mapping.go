@@ -433,6 +433,10 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 	// Phase 2.5: Pre-validate and translate all non-skipped schedules BEFORE
 	// creating or mutating any Destinations or Jobs so a validation error on a
 	// later schedule never leaves an earlier schedule partially committed.
+	// Track reserved items per target Job when multiple schedules append to the
+	// same Job so colliding folder basenames across schedules are disambiguated
+	// instead of silently skipped during Phase 3.
+	reservedAppendItems := make(map[int64][]db.JobItem)
 	for i := range plans {
 		if err := ctx.Err(); err != nil {
 			return ReconstructResult{}, ErrOperationCancelled
@@ -442,9 +446,14 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			continue
 		}
 		if plan.mode == ReconstructModeAppendExisting {
-			existingItems, err := s.db.GetJobItemsContext(ctx, plan.targetJob.ID)
-			if err != nil {
-				return ReconstructResult{}, fmt.Errorf("read target job %d items: %w", plan.targetJob.ID, err)
+			existingItems, ok := reservedAppendItems[plan.targetJob.ID]
+			if !ok {
+				var err error
+				existingItems, err = s.db.GetJobItemsContext(ctx, plan.targetJob.ID)
+				if err != nil {
+					return ReconstructResult{}, fmt.Errorf("read target job %d items: %w", plan.targetJob.ID, err)
+				}
+				reservedAppendItems[plan.targetJob.ID] = existingItems
 			}
 			existingItemNames := make(map[string]struct{}, len(existingItems))
 			for _, it := range existingItems {
@@ -463,6 +472,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			if selErr != nil {
 				return ReconstructResult{}, selErr
 			}
+			reservedAppendItems[plan.targetJob.ID] = append(reservedAppendItems[plan.targetJob.ID], translated.items...)
 			plan.translated = translated
 			continue
 		}

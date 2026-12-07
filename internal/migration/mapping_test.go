@@ -1569,3 +1569,125 @@ func TestScheduleViewPreviewItemsMarshalsAsExplicitEmptyArray(t *testing.T) {
 		t.Fatalf("expected explicit empty JSON array \"preview_items\":[], got %s", string(raw))
 	}
 }
+
+func TestAppendExistingTwoSchedulesSameTargetJobDisambiguatesCollidingFolderNames(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database := newTestDB(t)
+
+	root := t.TempDir()
+	destPath := filepath.Join(root, "vault-dest")
+	src1 := filepath.Join(root, "ab-main")
+	src2 := filepath.Join(root, "ab-extra")
+	alphaConfigs := filepath.Join(root, "alpha", "configs")
+	betaConfigs := filepath.Join(root, "beta", "configs")
+	for _, dir := range []string{destPath, src1, src2, alphaConfigs, betaConfigs} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	destCfg, _ := json.Marshal(map[string]string{"path": destPath})
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Local Vault",
+		Type:   "local",
+		Config: string(destCfg),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetJobID, err := database.CreateJob(db.Job{
+		Name:            "Shared Target Job",
+		StorageDestID:   destID,
+		BackupTypeChain: "full",
+		Compression:     "zstd",
+		Encryption:      "none",
+		ContainerMode:   "one_by_one",
+		VMMode:          "snapshot",
+		NotifyOn:        "failure",
+		JobKind:         db.JobKindStandard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := database.UpsertMigrationSession(ctx, db.MigrationSession{
+		SourceIdentity: "test:two-append-same-target",
+		SourceKind:     migration.SourceKindManual,
+		ConfigPath:     filepath.Join(root, "config.json"),
+		Status:         migration.SessionStatusDiscovered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s1JSON, _ := json.Marshal(migration.ScheduleSettingsSummary{
+		ScheduleKey:  "main",
+		Label:        "Main Schedule",
+		Destination:  src1,
+		IncludeFiles: []string{alphaConfigs},
+	})
+	s2JSON, _ := json.Marshal(migration.ScheduleSettingsSummary{
+		ScheduleKey:  "extra",
+		Label:        "Extra Schedule",
+		Destination:  src2,
+		IncludeFiles: []string{betaConfigs},
+	})
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "main",
+		Label:               "Main Schedule",
+		SourceRoot:          src1,
+		SettingsSummaryJSON: string(s1JSON),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "extra",
+		Label:               "Extra Schedule",
+		SourceRoot:          src2,
+		SettingsSummaryJSON: string(s2JSON),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := migration.NewService(database)
+	res, err := svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey: "main",
+				Mode:        migration.ReconstructModeAppendExisting,
+				TargetJobID: targetJobID,
+			},
+			{
+				ScheduleKey: "extra",
+				Mode:        migration.ReconstructModeAppendExisting,
+				TargetJobID: targetJobID,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+	if len(res.Schedules) != 2 {
+		t.Fatalf("expected 2 schedule results, got %d", len(res.Schedules))
+	}
+	if res.Schedules[0].AddedItemCount != 1 || res.Schedules[1].AddedItemCount != 1 {
+		t.Fatalf("expected AddedItemCount 1 and 1, got %d and %d", res.Schedules[0].AddedItemCount, res.Schedules[1].AddedItemCount)
+	}
+
+	items, err := database.GetJobItemsContext(ctx, targetJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected both folders appended (2 items), got %d: %+v", len(items), items)
+	}
+	if items[0].ItemName == items[1].ItemName {
+		t.Fatalf("expected distinct disambiguated folder item names, both got %q", items[0].ItemName)
+	}
+	if items[0].ItemName != "configs" || items[1].ItemName != "beta-configs" {
+		t.Errorf("expected names [configs, beta-configs], got [%q, %q]", items[0].ItemName, items[1].ItemName)
+	}
+}
