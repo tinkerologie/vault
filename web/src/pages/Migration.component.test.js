@@ -202,10 +202,10 @@ describe('Migration page (4-step linear wizard)', () => {
 
     // Step 1: Detect
     const scanBtn = await screen.findByRole('button', { name: /^Scan$/i })
-    expect(screen.getByRole('button', { name: /1\. Detect/i }).getAttribute('aria-current')).toBe('step')
-    expect(screen.getByRole('button', { name: /2\. Scan & Verify/i }).disabled).toBe(true)
-    expect(screen.getByRole('button', { name: /3\. Import/i }).disabled).toBe(true)
-    expect(screen.getByRole('button', { name: /4\. Finish/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /Detect/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('button', { name: /Scan & Verify/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /^(?:3 )?Import$/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /Finish/i }).disabled).toBe(true)
     expect(container.textContent).not.toMatch(/\blegacy\b/i)
     expect(container.textContent).not.toMatch(/production job/i)
 
@@ -216,10 +216,10 @@ describe('Migration page (4-step linear wizard)', () => {
       expect(screen.getByText(/Migration Session #7/)).toBeTruthy()
     })
 
-    expect(screen.getByRole('button', { name: /2\. Scan & Verify/i }).getAttribute('aria-current')).toBe('step')
-    expect(screen.getByRole('button', { name: /1\. Detect/i }).disabled).toBe(false)
-    expect(screen.getByRole('button', { name: /3\. Import/i }).disabled).toBe(true)
-    expect(screen.getByRole('button', { name: /4\. Finish/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /Scan & Verify/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('button', { name: /Detect/i }).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: /^(?:3 )?Import$/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /Finish/i }).disabled).toBe(true)
     expect(screen.getByText('ab_20261206_153052')).toBeTruthy()
     expect(screen.getByText('mosquitto.tar.zst')).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Browse Contents/i })).toBeNull()
@@ -231,17 +231,17 @@ describe('Migration page (4-step linear wizard)', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Import Backups & Configure Future Jobs/i })).toBeTruthy()
     })
-    expect(screen.getByRole('button', { name: /3\. Import/i }).getAttribute('aria-current')).toBe('step')
-    expect(screen.getByRole('button', { name: /2\. Scan & Verify/i }).disabled).toBe(false)
-    expect(screen.getByRole('button', { name: /4\. Finish/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /^(?:3 )?Import$/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('button', { name: /Scan & Verify/i }).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: /Finish/i }).disabled).toBe(true)
     expect(container.textContent).not.toMatch(/\blegacy\b/i)
     expect(container.textContent).not.toMatch(/production job/i)
 
     // Clicking completed Step 2 in stepper navigates back cleanly
-    await fireEvent.click(screen.getByRole('button', { name: /2\. Scan & Verify/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Scan & Verify/i }))
     expect(screen.getByText(/Migration Session #7/)).toBeTruthy()
     // And clicking reached Step 3 returns to Import
-    await fireEvent.click(screen.getByRole('button', { name: /3\. Import/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /^(?:3 )?Import$/i }))
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Import & Continue/i })).toBeTruthy()
     })
@@ -255,13 +255,13 @@ describe('Migration page (4-step linear wizard)', () => {
       expect(screen.getByText(/Migration Complete/i)).toBeTruthy()
     })
 
-    expect(screen.getByRole('button', { name: /4\. Finish/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('button', { name: /Finish/i }).getAttribute('aria-current')).toBe('step')
     expect(screen.getByRole('link', { name: /View & Restore Imported Backups/i }).getAttribute('href')).toBe('#/restore?job=55')
     expect(container.textContent).not.toMatch(/\blegacy\b/i)
     expect(container.textContent).not.toMatch(/production job/i)
 
     // Clicking Step 1 in stepper resets back to Detect cleanly
-    await fireEvent.click(screen.getByRole('button', { name: /1\. Detect/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Detect/i }))
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /^Scan$/i })).toBeTruthy()
     })

@@ -83,3 +83,41 @@ func TestScheduleUnlockDataMigration(t *testing.T) {
 	defer func() { _ = d3.Close() }()
 	checkRows(d3, "second upgrade")
 }
+
+// TestImportedHistoryRenameDataMigration proves pre-existing default Imported
+// History Jobs named "(Legacy)" are renamed to "(Imported)" on upgrade without
+// colliding with an existing job name, and their descriptions drop "legacy".
+func TestImportedHistoryRenameDataMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vault.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := d.Exec(
+		`INSERT INTO jobs (name, description, job_kind, schedule_locked, enabled, backup_type_chain)
+		 VALUES ('AppData Backup (Legacy)', 'Read-only imported AppData Backup legacy history (main)', ?, 1, 0, 'full')`,
+		JobKindLegacyHistory,
+	); err != nil {
+		t.Fatalf("seed legacy history job: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	d2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = d2.Close() }()
+
+	var name, desc string
+	if err := d2.QueryRow(`SELECT name, description FROM jobs WHERE job_kind = ?`, JobKindLegacyHistory).Scan(&name, &desc); err != nil {
+		t.Fatalf("query renamed job: %v", err)
+	}
+	if name != "AppData Backup (Imported)" {
+		t.Errorf("name = %q, want %q", name, "AppData Backup (Imported)")
+	}
+	if desc != "Read-only imported AppData Backup history (main)" {
+		t.Errorf("description = %q, want %q", desc, "Read-only imported AppData Backup history (main)")
+	}
+}

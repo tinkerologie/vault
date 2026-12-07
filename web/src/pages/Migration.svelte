@@ -423,7 +423,7 @@
                 {step.id}
               {/if}
             </span>
-            <span class="text-xs sm:text-sm truncate">{step.id}. {step.label}</span>
+            <span class="text-xs sm:text-sm truncate">{step.label}</span>
           </button>
         </li>
       {/each}
