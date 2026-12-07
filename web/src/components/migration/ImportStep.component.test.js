@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { api } from '../../lib/api.js'
 import ImportStep from './ImportStep.svelte'
@@ -7,6 +7,8 @@ vi.mock('../../lib/api.js', () => ({
   api: {
     listJobs: vi.fn().mockResolvedValue([]),
     listStorage: vi.fn().mockResolvedValue([]),
+    createStorage: vi.fn(),
+    testStorageConfig: vi.fn(),
     browse: vi.fn().mockResolvedValue({ path: '/mnt/user/vault-backups', entries: [] }),
     importMigrationSets: vi.fn(),
     reconstructMigrationJobs: vi.fn(),
@@ -35,9 +37,23 @@ const configSession = {
         frequency: 'daily',
         frequency_hour: 3,
         frequency_minute: 15,
-        container_order: ['plex', 'sonarr'],
+        flash_backup: true,
+        include_files: ['/mnt/user/custom-configs'],
+        container_order: ['__grp__media', 'sonarr'],
+        container_overrides: {
+          plex: { skip: 'no', group: 'media' },
+          sonarr: { skip: 'no' },
+          'retired-app': { skip: 'no', group: 'old-stack' },
+        },
       },
-      missing_containers: ['retired-app', 'old-db'],
+      missing_containers: ['retired-app'],
+      preview_items: [
+        { key: 'container:plex', item_type: 'container', item_name: 'plex', group: 'media', stale: false, pre_checked: true },
+        { key: 'container:sonarr', item_type: 'container', item_name: 'sonarr', group: '', stale: false, pre_checked: true },
+        { key: 'container:retired-app', item_type: 'container', item_name: 'retired-app', group: 'old-stack', stale: true, pre_checked: false },
+        { key: 'flash:/boot', item_type: 'folder', item_name: 'Flash Drive', path: '/boot', preset: 'flash', stale: false, pre_checked: true },
+        { key: 'folder:/mnt/user/custom-configs', item_type: 'folder', item_name: 'custom-configs', path: '/mnt/user/custom-configs', preset: '', stale: false, pre_checked: true },
+      ],
       notes: [
         {
           key: 'hook_scripts',
@@ -109,8 +125,8 @@ const configSession = {
 }
 
 const sampleDestinations = [
-  { id: 10, name: 'Local Vault Array', type: 'local', read_only: false, migration_source: '' },
-  { id: 11, name: 'Imported AppData Source', type: 'local', read_only: true, migration_source: 'appdata.backup' },
+  { id: 10, name: 'Local Vault Array', type: 'local', config: '{"path":"/mnt/user/vault-backups"}', read_only: false, migration_source: '' },
+  { id: 11, name: 'Imported AppData Source', type: 'local', config: '{"path":"/mnt/user/appdatabackups"}', read_only: true, migration_source: 'appdata.backup' },
 ]
 
 const sampleJobs = [
@@ -126,7 +142,7 @@ describe('ImportStep', () => {
     api.listStorage.mockResolvedValue(sampleDestinations)
   })
 
-  it('pre-selects all available sets, filters writable destinations, renders non-blocking notes, and submits both sections', async () => {
+  it('defaults to unified Migrate & Convert, starts Destination unselected, renders checklist with groups/stale/flash/folders, and commits only checked items', async () => {
     const onImport = vi.fn().mockResolvedValue({ imported_sets: 2, reused_sets: 0 })
     const onReconstruct = vi.fn().mockResolvedValue({
       schedules: [{ schedule_key: 'main', mode: 'create_new', production_job_name: 'AppData Backup' }],
@@ -146,6 +162,9 @@ describe('ImportStep', () => {
     expect(container.textContent).not.toMatch(/legacy/i)
     expect(container.textContent).not.toMatch(/production job/i)
 
+    // Default mode is Convert to a new Vault Job.
+    expect(screen.getByLabelText(/Convert to a new Vault Job/i).checked).toBe(true)
+
     // Both available sets checked by default.
     expect(screen.getByLabelText('Select backup set ab_20260115_030000').checked).toBe(true)
     expect(screen.getByLabelText('Select backup set ab_20260116_030000-failed').checked).toBe(true)
@@ -155,26 +174,38 @@ describe('ImportStep', () => {
     expect(screen.getByText(/unknown or unsupported format/)).toBeTruthy()
     expect(screen.getByText(/Heads up — translation notes \(2\)/i)).toBeTruthy()
     expect(screen.getByText(/Custom hook scripts require manual review/i)).toBeTruthy()
-
-    // Pre-filled discovered items & translated schedule preview visible in create_new mode.
     expect(screen.getByText(/Daily \(15 3 \* \* \*\)/)).toBeTruthy()
-    expect(screen.getByText(/2 containers \(plex, sonarr\)/)).toBeTruthy()
 
-    // Destination dropdown lists only writable destination + Create new destination.
+    // Checklist displays containers (with Container Group & Stale Item badges), Flash Drive Backup, and extra folder.
+    expect(screen.getByText('Group: media')).toBeTruthy()
+    expect(screen.getByText('Group: old-stack')).toBeTruthy()
+    expect(screen.getByText('Stale Item')).toBeTruthy()
+    expect(screen.getByLabelText('Include container plex').checked).toBe(true)
+    expect(screen.getByLabelText('Include container sonarr').checked).toBe(true)
+    expect(screen.getByLabelText('Include container retired-app').checked).toBe(false)
+    expect(screen.getByLabelText('Include Flash Drive Backup').checked).toBe(true)
+    expect(screen.getByLabelText('Include folder custom-configs').checked).toBe(true)
+
+    // Destination dropdown starts UNSELECTED and filters out read-only destination.
     const destSelect = screen.getByLabelText(/Storage Destination/i)
     await waitFor(() => {
       const optionTexts = Array.from(destSelect.options).map((o) => o.textContent)
+      expect(optionTexts).toContain('Select a writable Destination…')
       expect(optionTexts).toContain('Local Vault Array (local)')
-      expect(optionTexts).toContain('Create new destination…')
       expect(optionTexts.join(' ')).not.toContain('Imported AppData Source')
     })
+    expect(destSelect.value).toBe('')
 
-    // Missing containers toggle is off by default.
-    const missingToggle = screen.getByLabelText(/Include missing containers/i)
-    expect(missingToggle.checked).toBe(false)
+    // Attempting to submit without picking a Destination is blocked.
+    await fireEvent.click(screen.getByRole('button', { name: /Migrate & Convert/i }))
+    expect(screen.getByRole('alert').textContent).toMatch(/Select a writable Destination/i)
+    expect(onImport).not.toHaveBeenCalled()
+    expect(onReconstruct).not.toHaveBeenCalled()
 
-    // Submit runs both import and reconstruct, then calls onComplete.
-    await fireEvent.click(screen.getByRole('button', { name: /Import & Continue/i }))
+    // Uncheck sonarr in checklist, pick writable Destination, and submit.
+    await fireEvent.click(screen.getByLabelText('Include container sonarr'))
+    await fireEvent.change(destSelect, { target: { value: '10' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Migrate & Convert/i }))
 
     await waitFor(() => {
       expect(onImport).toHaveBeenCalledWith({
@@ -188,7 +219,11 @@ describe('ImportStep', () => {
             mode: 'create_new',
             production_job_name: 'AppData Backup',
             destination_id: 10,
-            include_missing_containers: false,
+            selected_item_keys: [
+              'container:plex',
+              'flash:/boot',
+              'folder:/mnt/user/custom-configs',
+            ],
           },
         ],
       })
@@ -196,10 +231,18 @@ describe('ImportStep', () => {
     })
   })
 
-  it('supports creating a new destination with PathBrowser and rejects source-overlapping paths', async () => {
-    const onImport = vi.fn().mockResolvedValue({ imported_sets: 2, reused_sets: 0 })
+  it('opens full StorageForm modal for Create new destination, rejects legacy-overlapping local path, auto-selects created destination, and skips history when zero sets selected', async () => {
+    const onImport = vi.fn()
     const onReconstruct = vi.fn().mockResolvedValue({
       schedules: [{ schedule_key: 'main', mode: 'create_new', production_job_name: 'AppData Backup' }],
+    })
+    api.createStorage.mockResolvedValue({
+      id: 42,
+      name: 'Fresh Vault S3',
+      type: 's3',
+      config: '{"bucket":"vault-bkp","region":"us-east-1"}',
+      read_only: false,
+      migration_source: '',
     })
 
     render(ImportStep, {
@@ -210,30 +253,43 @@ describe('ImportStep', () => {
       },
     })
 
-    // Wait for mount fetch so dropdown populates before switching to Create new.
-    const destSelect = screen.getByLabelText(/Storage Destination/i)
-    await waitFor(() => {
-      expect(Array.from(destSelect.options).map((o) => o.textContent)).toContain('Local Vault Array (local)')
-    })
-
-    // Uncheck all backup sets to test future-job-only submission.
+    // Uncheck all backup sets -> zero-set config-only migration.
     await fireEvent.click(screen.getByRole('button', { name: /Clear Selection/i }))
 
-    // Switch destination dropdown to "Create new destination…".
-    await fireEvent.change(destSelect, { target: { value: '__new__' } })
+    // Open Create new destination modal.
+    await fireEvent.click(screen.getByRole('button', { name: /Create new destination/i }))
+    const dialog = await screen.findByRole('dialog', { name: /Create Storage Destination/i })
 
-    const destPathInput = screen.getByLabelText(/New Destination folder/i)
+    // Verify all 6 storage destination types are available inside StorageForm.
+    expect(within(dialog).getByRole('button', { name: /Local Path/i })).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: /SFTP/i })).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: /SMB/i })).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: /NFS/i })).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: /WebDAV/i })).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: /S3/i })).toBeTruthy()
 
-    // Enter overlapping path -> blocked with validation alert.
-    await fireEvent.input(destPathInput, { target: { value: '/mnt/user/appdatabackups/sub' } })
-    await fireEvent.click(screen.getByRole('button', { name: /Import & Continue/i }))
-    expect(screen.getByRole('alert').textContent).toMatch(/must not overlap/i)
-    expect(onReconstruct).not.toHaveBeenCalled()
+    // Enter a local path overlapping the AppData Backup folder -> blocked inside StorageForm.
+    const nameInput = within(dialog).getByLabelText(/^Name$/i)
+    await fireEvent.input(nameInput, { target: { value: 'Bad Overlap' } })
+    const pathInput = within(dialog).getByLabelText(/^Path$/i)
+    await fireEvent.input(pathInput, { target: { value: '/mnt/user/appdatabackups/nested' } })
+    expect(within(dialog).getByTestId('local-path-hint').textContent).toMatch(/must not overlap/i)
+    await fireEvent.click(within(dialog).getByRole('button', { name: /Create Destination/i }))
+    expect(api.createStorage).not.toHaveBeenCalled()
 
-    // Enter valid non-overlapping path -> submits cleanly without calling onImport.
-    await fireEvent.input(destPathInput, { target: { value: '/mnt/user/vault-fresh' } })
-    await fireEvent.click(screen.getByRole('button', { name: /Import & Continue/i }))
+    // Switch to S3 and create a new S3 Destination -> auto-selected in dropdown.
+    await fireEvent.click(within(dialog).getByRole('button', { name: /S3/i }))
+    await fireEvent.input(nameInput, { target: { value: 'Fresh Vault S3' } })
+    await fireEvent.click(within(dialog).getByRole('button', { name: /Create Destination/i }))
 
+    const destSelect = screen.getByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      expect(api.createStorage).toHaveBeenCalled()
+      expect(destSelect.value).toBe('42')
+    })
+
+    // Submit with zero backup sets selected -> calls ONLY onReconstruct (never onImport).
+    await fireEvent.click(screen.getByRole('button', { name: /Convert to Vault Job/i }))
     await waitFor(() => {
       expect(onImport).not.toHaveBeenCalled()
       expect(onReconstruct).toHaveBeenCalledWith({
@@ -242,17 +298,20 @@ describe('ImportStep', () => {
             schedule_key: 'main',
             mode: 'create_new',
             production_job_name: 'AppData Backup',
-            destination_name: 'Vault AppData Backups',
-            destination_type: 'local',
-            destination_path: '/mnt/user/vault-fresh',
-            include_missing_containers: false,
+            destination_id: 42,
+            selected_item_keys: [
+              'container:plex',
+              'container:sonarr',
+              'flash:/boot',
+              'folder:/mnt/user/custom-configs',
+            ],
           },
         ],
       })
     })
   })
 
-  it('supports appending discovered items to an existing writable Vault Job and toggling missing containers', async () => {
+  it('supports Append to an existing Vault Job with explicit checklist selection (including Stale Items)', async () => {
     const onReconstruct = vi.fn().mockResolvedValue({
       schedules: [
         {
@@ -273,21 +332,18 @@ describe('ImportStep', () => {
     })
 
     await fireEvent.click(screen.getByRole('button', { name: /Clear Selection/i }))
-    await fireEvent.click(screen.getByLabelText(/Add to an existing Vault Job/i))
+    await fireEvent.click(screen.getByLabelText(/Append to an existing Vault Job/i))
 
-    // Wait for mount fetch so existing Vault Job dropdown populates.
     const jobSelect = await screen.findByLabelText(/^Existing Vault Job$/i)
     expect(
-      screen.getByText(/Adds missing items only — your existing Destination, schedule, and retention stay unchanged/i),
+      screen.getByText(/Appends selected items only — your existing Destination, schedule, and retention stay unchanged/i),
     ).toBeTruthy()
+    expect(Array.from(jobSelect.options).map((o) => o.textContent)).toEqual(['Nightly Docker'])
 
-    // Existing Vault Job dropdown excludes Imported History and replicated jobs.
-    const jobOptions = Array.from(jobSelect.options).map((o) => o.textContent)
-    expect(jobOptions).toEqual(['Nightly Docker'])
-
-    // Toggle Include missing containers on.
-    await fireEvent.click(screen.getByLabelText(/Include missing containers/i))
-    await fireEvent.click(screen.getByRole('button', { name: /Import & Continue/i }))
+    // Check the stale container in the checklist and uncheck Flash Drive Backup.
+    await fireEvent.click(screen.getByLabelText('Include container retired-app'))
+    await fireEvent.click(screen.getByLabelText('Include Flash Drive Backup'))
+    await fireEvent.click(screen.getByRole('button', { name: /Convert to Vault Job/i }))
 
     await waitFor(() => {
       expect(onReconstruct).toHaveBeenCalledWith({
@@ -296,11 +352,37 @@ describe('ImportStep', () => {
             schedule_key: 'main',
             mode: 'append_existing',
             target_job_id: 20,
-            include_missing_containers: true,
+            selected_item_keys: [
+              'container:plex',
+              'container:sonarr',
+              'container:retired-app',
+              'folder:/mnt/user/custom-configs',
+            ],
           },
         ],
       })
     })
+  })
+
+  it('blocks submission when zero items are checked in the checklist', async () => {
+    const onReconstruct = vi.fn()
+    render(ImportStep, {
+      props: {
+        session: configSession,
+        onReconstruct,
+      },
+    })
+
+    const destSelect = screen.getByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      expect(Array.from(destSelect.options).map((o) => o.textContent)).toContain('Local Vault Array (local)')
+    })
+    await fireEvent.change(destSelect, { target: { value: '10' } })
+    await fireEvent.click(screen.getByRole('button', { name: /^Clear$/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Migrate & Convert/i }))
+
+    expect(screen.getByRole('alert').textContent).toMatch(/Select at least one item/i)
+    expect(onReconstruct).not.toHaveBeenCalled()
   })
 
   it('hides future-job configuration with an explanatory note for folder-only scans (no config.json)', async () => {
@@ -335,9 +417,9 @@ describe('ImportStep', () => {
     })
 
     expect(screen.getByText(/Only a backup folder was scanned/i)).toBeTruthy()
-    expect(screen.queryByLabelText(/Create a new Vault Job/i)).toBeNull()
+    expect(screen.queryByLabelText(/Convert to a new Vault Job/i)).toBeNull()
 
-    await fireEvent.click(screen.getByRole('button', { name: /Import & Continue/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Import History & Continue/i }))
 
     await waitFor(() => {
       expect(onImport).toHaveBeenCalledWith({
@@ -348,7 +430,7 @@ describe('ImportStep', () => {
     })
   })
 
-  it('renders name conflicts and supports custom rename and confirm-suggested resolution', async () => {
+  it('renders name conflicts and supports custom rename and confirm-suggested resolution in Import history only mode', async () => {
     const onImport = vi.fn().mockResolvedValue({ imported_sets: 1, reused_sets: 0 })
     const conflictResult = {
       conflicts: [
@@ -371,19 +453,15 @@ describe('ImportStep', () => {
       },
     })
 
-    // Switch future job to Skip so we test import conflict flow cleanly.
-    await fireEvent.click(screen.getByLabelText(/Skip for now/i))
-
+    await fireEvent.click(screen.getByLabelText(/Import history only/i))
     expect(screen.getByText(/Name conflicts require confirmation/i)).toBeTruthy()
 
-    // Confirm suggested names
     await fireEvent.click(screen.getByRole('button', { name: /Confirm & Use Suggested Names/i }))
     expect(onImport).toHaveBeenCalledWith({
       set_ids: [11, 12],
       confirm_conflicts: true,
     })
 
-    // Custom rename via override input
     const input = screen.getByLabelText(/Custom name:/i)
     await fireEvent.input(input, { target: { value: 'My AppData History' } })
     await fireEvent.click(screen.getByRole('button', { name: /Retry with Custom Names/i }))
@@ -418,14 +496,14 @@ describe('ImportStep', () => {
     expect(onRefresh).toHaveBeenCalledWith(7)
   })
 
-  it('restores saved production_dest_id and append_existing production_job_id, and uses preview_containers', async () => {
+  it('restores saved production_dest_id and append_existing production_job_id when resuming', async () => {
     api.listStorage.mockResolvedValue([
-      { id: 10, name: 'First Dest', type: 'local', read_only: false, migration_source: '' },
-      { id: 15, name: 'Second Saved Dest', type: 'local', read_only: false, migration_source: '' },
+      { id: 10, name: 'First Dest', type: 'local', config: '{"path":"/mnt/user/v1"}', read_only: false, migration_source: '' },
+      { id: 15, name: 'Second Saved Dest', type: 'local', config: '{"path":"/mnt/user/v2"}', read_only: false, migration_source: '' },
     ])
     api.listJobs.mockResolvedValue([
       { id: 20, name: 'Nightly Docker', job_kind: 'standard', source_id: 0, migration_session_id: 0, storage_dest_id: 10 },
-      { id: 25, name: 'AppData Backup', job_kind: 'migration_production', source_id: 0, migration_session_id: 7, storage_dest_id: 15 },
+      { id: 25, name: 'AppData Backup', job_kind: 'standard', source_id: 0, migration_session_id: 7, storage_dest_id: 15 },
     ])
 
     const resumedSession = {
@@ -437,7 +515,6 @@ describe('ImportStep', () => {
           label: 'Main schedule',
           production_job_id: 25,
           production_dest_id: 15,
-          preview_containers: ['plex'],
         },
         {
           ...configSession.schedules[0],
@@ -446,28 +523,17 @@ describe('ImportStep', () => {
           label: 'Extra schedule',
           production_job_id: 20,
           production_dest_id: 10,
-          preview_containers: ['radarr'],
         },
       ],
     }
 
-    render(ImportStep, {
-      props: {
-        session: resumedSession,
-      },
-    })
+    render(ImportStep, { props: { session: resumedSession } })
 
-    // Main schedule uses preview_containers (1 container: plex) instead of container_order (plex, sonarr).
-    expect(screen.getByText(/1 container \(plex\)/)).toBeTruthy()
-
-    // Extra schedule linked to pre-existing job 20 (migration_session_id !== 7) restores append_existing mode.
-    const extraJobSelect = await screen.findByLabelText(/^Existing Vault Job$/i)
-    expect(extraJobSelect.value).toBe('20')
-
-    // Main schedule restores saved production_dest_id=15 rather than defaulting to first destination (10).
-    const mainDestSelect = screen.getByLabelText(/Storage Destination/i)
     await waitFor(() => {
-      expect(mainDestSelect.value).toBe('15')
+      const extraJobSelect = screen.getByLabelText(/^Existing Vault Job$/i)
+      expect(extraJobSelect.value).toBe('20')
+      const destSelect = screen.getByLabelText(/Storage Destination/i)
+      expect(destSelect.value).toBe('15')
     })
   })
 })

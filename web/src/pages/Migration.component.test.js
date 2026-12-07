@@ -204,7 +204,7 @@ describe('Migration page (4-step linear wizard)', () => {
     const scanBtn = await screen.findByRole('button', { name: /^Scan$/i })
     expect(screen.getByRole('button', { name: /Detect/i }).getAttribute('aria-current')).toBe('step')
     expect(screen.getByRole('button', { name: /Scan & Verify/i }).disabled).toBe(true)
-    expect(screen.getByRole('button', { name: /^(?:3 )?Import$/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /^(?:3 )?Migrate & Convert$/i }).disabled).toBe(true)
     expect(screen.getByRole('button', { name: /Finish/i }).disabled).toBe(true)
     expect(container.textContent).not.toMatch(/\blegacy\b/i)
     expect(container.textContent).not.toMatch(/production job/i)
@@ -218,7 +218,7 @@ describe('Migration page (4-step linear wizard)', () => {
 
     expect(screen.getByRole('button', { name: /Scan & Verify/i }).getAttribute('aria-current')).toBe('step')
     expect(screen.getByRole('button', { name: /Detect/i }).disabled).toBe(false)
-    expect(screen.getByRole('button', { name: /^(?:3 )?Import$/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /^(?:3 )?Migrate & Convert$/i }).disabled).toBe(true)
     expect(screen.getByRole('button', { name: /Finish/i }).disabled).toBe(true)
     expect(screen.getByText('ab_20261206_153052')).toBeTruthy()
     expect(screen.getByText('mosquitto.tar.zst')).toBeTruthy()
@@ -226,12 +226,12 @@ describe('Migration page (4-step linear wizard)', () => {
     expect(container.textContent).not.toMatch(/\blegacy\b/i)
     expect(container.textContent).not.toMatch(/production job/i)
 
-    // Advance to Step 3: Import
+    // Advance to Step 3: Migrate & Convert
     await fireEvent.click(screen.getByRole('button', { name: /Continue to Import/i }))
     await waitFor(() => {
-      expect(screen.getByRole('heading', { name: /Import Backups & Configure Future Jobs/i })).toBeTruthy()
+      expect(screen.getByRole('heading', { name: /Migrate & Convert to Vault/i })).toBeTruthy()
     })
-    expect(screen.getByRole('button', { name: /^(?:3 )?Import$/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('button', { name: /^3 Migrate & Convert$/i }).getAttribute('aria-current')).toBe('step')
     expect(screen.getByRole('button', { name: /Scan & Verify/i }).disabled).toBe(false)
     expect(screen.getByRole('button', { name: /Finish/i }).disabled).toBe(true)
     expect(container.textContent).not.toMatch(/\blegacy\b/i)
@@ -240,14 +240,16 @@ describe('Migration page (4-step linear wizard)', () => {
     // Clicking completed Step 2 in stepper navigates back cleanly
     await fireEvent.click(screen.getByRole('button', { name: /Scan & Verify/i }))
     expect(screen.getByText(/Migration Session #7/)).toBeTruthy()
-    // And clicking reached Step 3 returns to Import
-    await fireEvent.click(screen.getByRole('button', { name: /^(?:3 )?Import$/i }))
+    // And clicking reached Step 3 returns to Migrate & Convert
+    await fireEvent.click(screen.getByRole('button', { name: /^3 Migrate & Convert$/i }))
+    const destSelect = await screen.findByLabelText(/Storage Destination/i)
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Import & Continue/i })).toBeTruthy()
+      expect(Array.from(destSelect.options).map((o) => o.textContent)).toContain('Local Vault Dest (local)')
     })
+    await fireEvent.change(destSelect, { target: { value: '12' } })
 
     // Advance to Step 4: Finish
-    await fireEvent.click(screen.getByRole('button', { name: /Import & Continue/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /^Migrate & Convert$/i }))
     await waitFor(() => {
       expect(api.importMigrationSets).toHaveBeenCalled()
       expect(api.reconstructMigrationJobs).toHaveBeenCalled()

@@ -483,3 +483,353 @@ func TestMigrationMappingHandler_ConvertedJobIsStandardWithFullCRUDAndReadOnlyDe
 		t.Fatalf("DELETE converted job: got %d body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestMigrationMappingHandler_NativeGroupsFlashIncludeFilesAndChecklistSelection(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	r, database, _ := newMappingTestRouter(t, migration.WithContainerLister(stubContainerLister{
+		containers: []migration.ContainerInfo{
+			{Name: "plex", ID: "c-plex", Image: "plexinc/pms-docker", State: "running"},
+			{Name: "jellyfin", ID: "c-jellyfin", Image: "jellyfin/jellyfin", State: "running"},
+			{Name: "sonarr", ID: "c-sonarr", Image: "lscr.io/linuxserver/sonarr", State: "running"},
+			{Name: "radarr", ID: "c-radarr", Image: "lscr.io/linuxserver/radarr", State: "running"},
+		},
+	}))
+
+	backupDir := filepath.Join(tmp, "appdata-backups")
+	if err := os.MkdirAll(filepath.Join(backupDir, "ab_20260401_030000"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backupDir, "ab_20260401_030000", "plex.tar.gz"), []byte("archive"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"destination":     backupDir,
+		"backupFrequency": "daily",
+		"frequencyHour":   2,
+		"frequencyMinute": 30,
+		"compression":     "yesMulticore",
+		"flashBackup":     "yes",
+		"backupVMMeta":    "yes",
+		"includeFiles": []string{
+			"/mnt/user/custom-configs",
+			"/mnt/user/docs",
+			"/etc/shadow",                      // invalid protected system path -> advisory note
+			filepath.Join(backupDir, "nested"), // overlaps legacy backup folder -> advisory note
+			"/mnt/user/docs/sub",               // overlaps /mnt/user/docs -> advisory note
+		},
+		"containerOrder": []string{"__grp__media", "sonarr", "radarr"},
+		"containerSettings": map[string]any{
+			"plex":       map[string]any{"skip": "no", "group": "media"},
+			"jellyfin":   map[string]any{"skip": "no", "group": "media"},
+			"sonarr":     map[string]any{"skip": "no"},
+			"radarr":     map[string]any{"skip": "no"},
+			"retired-db": map[string]any{"skip": "no", "group": "databases"},
+		},
+	}
+	cfgBytes, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(tmp, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Discover session (config + ab_* set) — DO NOT call /import (zero ab_* sets selected).
+	discBody, _ := json.Marshal(migration.DiscoverRequest{Mode: "manual", ConfigPath: cfgPath})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/sessions/discover", bytes.NewReader(discBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("discover: got %d body=%s", w.Code, w.Body.String())
+	}
+	var sess migration.SessionView
+	if err := json.Unmarshal(w.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.Schedules) != 1 {
+		t.Fatalf("expected 1 schedule, got %d", len(sess.Schedules))
+	}
+
+	// Verify PreviewItems expose containers (with group & stale), Flash Drive Backup, and valid includeFiles.
+	previewByKey := make(map[string]migration.PreviewItem, len(sess.Schedules[0].PreviewItems))
+	for _, it := range sess.Schedules[0].PreviewItems {
+		previewByKey[it.Key] = it
+	}
+	if got, ok := previewByKey["container:plex"]; !ok || got.Group != "media" || got.Stale || !got.PreChecked {
+		t.Fatalf("unexpected plex preview item: %+v (ok=%v)", got, ok)
+	}
+	if got, ok := previewByKey["container:retired-db"]; !ok || got.Group != "databases" || !got.Stale || got.PreChecked {
+		t.Fatalf("unexpected retired-db preview item: %+v (ok=%v)", got, ok)
+	}
+	if got, ok := previewByKey["flash:/boot"]; !ok || got.ItemType != "folder" || got.ItemName != "Flash Drive" || got.Preset != "flash" || !got.PreChecked {
+		t.Fatalf("unexpected flash preview item: %+v (ok=%v)", got, ok)
+	}
+	if got, ok := previewByKey["folder:/mnt/user/custom-configs"]; !ok || got.ItemType != "folder" || got.Path != "/mnt/user/custom-configs" || !got.PreChecked {
+		t.Fatalf("unexpected custom-configs preview item: %+v (ok=%v)", got, ok)
+	}
+	if _, bad := previewByKey["folder:/etc/shadow"]; bad {
+		t.Fatalf("protected path /etc/shadow must not be in preview_items")
+	}
+	if _, bad := previewByKey["folder:/mnt/user/docs/sub"]; bad {
+		t.Fatalf("overlapping path /mnt/user/docs/sub must not be in preview_items")
+	}
+
+	// Verify non-blocking advisory notes include skipped invalid/overlapping includeFiles and VM metadata.
+	hasInvalidIncludeNote := false
+	hasVMMetaNote := false
+	for _, n := range sess.Schedules[0].Notes {
+		if n.Key == "skipped_include_paths" {
+			hasInvalidIncludeNote = true
+		}
+		if n.Key == "extra_backup_targets" {
+			hasVMMetaNote = true
+		}
+	}
+	if !hasInvalidIncludeNote || !hasVMMetaNote {
+		t.Fatalf("expected skipped_include_paths and extra_backup_targets notes, got: %+v", sess.Schedules[0].Notes)
+	}
+
+	// 2. Create a writable Vault Destination and verify reconstruct with explicit SelectedItemKeys.
+	writableDestID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Vault Primary",
+		Type:   "local",
+		Config: fmt.Sprintf(`{"path":%q}`, filepath.Join(tmp, "vault-primary")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Select plex (media group), jellyfin (media group), sonarr, Flash Drive Backup, and /mnt/user/custom-configs.
+	// Deliberately omit radarr, retired-db, and /mnt/user/docs.
+	selectedKeys := []string{
+		"container:plex",
+		"container:jellyfin",
+		"container:sonarr",
+		"flash:/boot",
+		"folder:/mnt/user/custom-configs",
+	}
+	reconBody, _ := json.Marshal(migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				Mode:              migration.ReconstructModeCreateNew,
+				ProductionJobName: "Native Converted Job",
+				DestinationID:     writableDestID,
+				SelectedItemKeys:  &selectedKeys,
+			},
+		},
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID), bytes.NewReader(reconBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("reconstruct: got %d body=%s", w.Code, w.Body.String())
+	}
+	var reconRes migration.ReconstructResult
+	if err := json.Unmarshal(w.Body.Bytes(), &reconRes); err != nil {
+		t.Fatal(err)
+	}
+	jobID := reconRes.Schedules[0].ProductionJobID
+
+	// 3. Verify persisted Job Items on the standard Job.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/jobs/%d", jobID), nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("get job: got %d body=%s", w.Code, w.Body.String())
+	}
+	var jobResp struct {
+		Job   db.Job       `json:"job"`
+		Items []db.JobItem `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &jobResp); err != nil {
+		t.Fatal(err)
+	}
+	if jobResp.Job.JobKind != db.JobKindStandard || jobResp.Job.Enabled || jobResp.Job.ScheduleLocked {
+		t.Fatalf("unexpected job metadata: %+v", jobResp.Job)
+	}
+	if len(jobResp.Items) != 5 {
+		t.Fatalf("expected exactly 5 selected items, got %d: %+v", len(jobResp.Items), jobResp.Items)
+	}
+
+	// Verify __grp__media ordering: jellyfin & plex appear before sonarr, and carry settings.group = "media".
+	if jobResp.Items[0].ItemName != "jellyfin" || jobResp.Items[1].ItemName != "plex" || jobResp.Items[2].ItemName != "sonarr" {
+		t.Fatalf("expected media group containers first then sonarr, got order: %s, %s, %s",
+			jobResp.Items[0].ItemName, jobResp.Items[1].ItemName, jobResp.Items[2].ItemName)
+	}
+	for _, idx := range []int{0, 1} {
+		var settings map[string]any
+		if err := json.Unmarshal([]byte(jobResp.Items[idx].Settings), &settings); err != nil {
+			t.Fatal(err)
+		}
+		if settings["group"] != "media" {
+			t.Fatalf("expected item %q to have settings.group=media, got %+v", jobResp.Items[idx].ItemName, settings)
+		}
+	}
+
+	// Verify Flash Drive Backup item.
+	flashItem := jobResp.Items[3]
+	var flashSettings map[string]any
+	_ = json.Unmarshal([]byte(flashItem.Settings), &flashSettings)
+	if flashItem.ItemType != "folder" || flashItem.ItemName != "Flash Drive" || flashSettings["path"] != "/boot" || flashSettings["preset"] != "flash" {
+		t.Fatalf("unexpected Flash Drive item: %+v settings=%+v", flashItem, flashSettings)
+	}
+
+	// Verify custom folder item.
+	folderItem := jobResp.Items[4]
+	var folderSettings map[string]any
+	_ = json.Unmarshal([]byte(folderItem.Settings), &folderSettings)
+	if folderItem.ItemType != "folder" || folderItem.ItemName != "custom-configs" || folderSettings["path"] != "/mnt/user/custom-configs" {
+		t.Fatalf("unexpected extra folder item: %+v settings=%+v", folderItem, folderSettings)
+	}
+
+	// 4. Verify zero-set migration created NO legacy_history Job and NO read-only legacy Destination.
+	allJobs, err := database.ListJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range allJobs {
+		if j.IsLegacyHistory() {
+			t.Fatalf("zero-set migration must not create a legacy_history Job, found: %+v", j)
+		}
+	}
+	allDests, err := database.ListStorageDestinations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range allDests {
+		if d.IsReadOnlyLegacy() {
+			t.Fatalf("zero-set migration must not create a read-only legacy Destination, found: %+v", d)
+		}
+	}
+
+	// 5. Reject empty selected_item_keys (400 Bad Request).
+	emptyKeys := []string{}
+	emptyBody, _ := json.Marshal(migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				Mode:              migration.ReconstructModeCreateNew,
+				ProductionJobName: "Empty Selection Job",
+				DestinationID:     writableDestID,
+				SelectedItemKeys:  &emptyKeys,
+			},
+		},
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID), bytes.NewReader(emptyBody)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty selected_item_keys: got %d, want 400 body=%s", w.Code, w.Body.String())
+	}
+
+	// 6. Reject local Destination overlapping the legacy AppData Backup folder (409 Conflict).
+	overlapDestID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Overlapping Dest",
+		Type:   "local",
+		Config: fmt.Sprintf(`{"path":%q}`, filepath.Join(backupDir, "sub")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlapBody, _ := json.Marshal(migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				Mode:              migration.ReconstructModeCreateNew,
+				ProductionJobName: "Overlap Job",
+				DestinationID:     overlapDestID,
+				SelectedItemKeys:  &selectedKeys,
+			},
+		},
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID), bytes.NewReader(overlapBody)))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("overlapping destination: got %d, want 409 body=%s", w.Code, w.Body.String())
+	}
+
+	// 7. Append to existing Vault Job with explicit SelectedItemKeys (including a stale container),
+	// verifying target Job's Destination, schedule, and retention stay unchanged.
+	existingJob, _, err := database.CreateJobWithItems(context.Background(), db.Job{
+		Name:            "Existing Target Job",
+		Enabled:         true,
+		Schedule:        "0 5 * * *",
+		BackupTypeChain: "full",
+		RetentionCount:  7,
+		RetentionDays:   21,
+		Compression:     "zstd",
+		Encryption:      "none",
+		ContainerMode:   "one_by_one",
+		VMMode:          "snapshot",
+		NotifyOn:        "failure",
+		StorageDestID:   writableDestID,
+		JobKind:         db.JobKindStandard,
+	}, []db.JobItem{
+		{ItemType: "container", ItemName: "plex", ItemID: "c-plex", Settings: `{}`, SortOrder: 0},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appendKeys := []string{"container:plex", "container:retired-db", "folder:/mnt/user/docs"}
+	appendBody, _ := json.Marshal(migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:      "main",
+				Mode:             migration.ReconstructModeAppendExisting,
+				TargetJobID:      existingJob.ID,
+				SelectedItemKeys: &appendKeys,
+			},
+		},
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID), bytes.NewReader(appendBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("append_existing: got %d body=%s", w.Code, w.Body.String())
+	}
+	var appendRes migration.ReconstructResult
+	if err := json.Unmarshal(w.Body.Bytes(), &appendRes); err != nil {
+		t.Fatal(err)
+	}
+	if appendRes.Schedules[0].AddedItemCount != 2 || appendRes.Schedules[0].SkippedDuplicateCount != 1 {
+		t.Fatalf("expected 2 added and 1 skipped duplicate, got %+v", appendRes.Schedules[0])
+	}
+
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/jobs/%d", existingJob.ID), nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("get appended job: got %d body=%s", w.Code, w.Body.String())
+	}
+	var appendedJobResp struct {
+		Job   db.Job       `json:"job"`
+		Items []db.JobItem `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &appendedJobResp); err != nil {
+		t.Fatal(err)
+	}
+	if appendedJobResp.Job.Schedule != "0 5 * * *" || appendedJobResp.Job.RetentionCount != 7 || appendedJobResp.Job.RetentionDays != 21 || appendedJobResp.Job.StorageDestID != writableDestID {
+		t.Fatalf("append_existing altered target job metadata: %+v", appendedJobResp.Job)
+	}
+	if len(appendedJobResp.Items) != 3 {
+		t.Fatalf("expected 3 items on appended job, got %d: %+v", len(appendedJobResp.Items), appendedJobResp.Items)
+	}
+	// Verify retired-db was stamped with MissingSince and group=databases.
+	var staleFound, docsFound bool
+	for _, it := range appendedJobResp.Items {
+		if it.ItemName == "retired-db" {
+			staleFound = true
+			if it.MissingSince == nil {
+				t.Fatalf("expected retired-db to have MissingSince stamped")
+			}
+			var s map[string]any
+			_ = json.Unmarshal([]byte(it.Settings), &s)
+			if s["group"] != "databases" {
+				t.Fatalf("expected retired-db group=databases, got %+v", s)
+			}
+		}
+		if it.ItemType == "folder" && it.ItemName == "docs" {
+			docsFound = true
+		}
+	}
+	if !staleFound || !docsFound {
+		t.Fatalf("expected retired-db and docs on appended job, got %+v", appendedJobResp.Items)
+	}
+}
