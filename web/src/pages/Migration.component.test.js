@@ -126,7 +126,7 @@ describe('Migration page', () => {
 
     render(Migration)
 
-    const scanBtn = await screen.findByRole('button', { name: /Scan Detected Source/i })
+    const scanBtn = await screen.findByRole('button', { name: /^Scan$/i })
     await fireEvent.click(scanBtn)
 
     await waitFor(() => {
@@ -160,9 +160,9 @@ describe('Migration page', () => {
 
     render(Migration)
 
-    const sourceInput = await screen.findByLabelText(/Backup directory path/i)
+    const sourceInput = await screen.findByLabelText(/Backup folder path/i)
     await fireEvent.input(sourceInput, { target: { value: '/mnt/user/appdatabackups' } })
-    await fireEvent.click(screen.getByRole('button', { name: /Scan Manual Source/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Scan Custom Location/i }))
 
     await waitFor(() => {
       expect(api.discoverAppdataMigration).toHaveBeenCalledWith({
@@ -199,7 +199,7 @@ describe('Migration page', () => {
 
     render(Migration)
 
-    const resumeBtn = await screen.findByRole('button', { name: /Resume Session/i })
+    const resumeBtn = await screen.findByRole('button', { name: /^Resume$/i })
     await fireEvent.click(resumeBtn)
 
     await waitFor(() => {
@@ -266,7 +266,7 @@ describe('Migration page', () => {
 
       render(Migration)
 
-      const resumeBtn = await screen.findByRole('button', { name: /Resume Session/i })
+      const resumeBtn = await screen.findByRole('button', { name: /^Resume$/i })
       await fireEvent.click(resumeBtn)
       await screen.findByText(/Migration Session #7/)
 
