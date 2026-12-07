@@ -46,7 +46,6 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-plan"},
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-approve"},
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-restore"},
-		{http.MethodGet, "/api/v1/migrations/appdata/sessions/1/cutover"},
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/complete"},
 	} {
 		req := asLocal(httptest.NewRequest(tc.method, tc.path, nil))
@@ -86,7 +85,6 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-plan"},
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-approve"},
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/artifacts/1/inplace-restore"},
-		{http.MethodGet, "/api/v1/migrations/appdata/sessions/1/cutover"},
 		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/complete"},
 	} {
 		req := boundaryRequest(tc.method, tc.path, remotePeer, lanHost, map[string]string{
@@ -111,6 +109,21 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 	w := serve(primarySrv, asLocal(httptest.NewRequest(http.MethodGet, "/api/v1/migrations/appdata/detect", nil)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("local GET /detect = %d, want 200", w.Code)
+	}
+
+	// Retired Validate, Unlock, and Cutover routes return 404 (#807).
+	for _, retired := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/schedules/main/validate"},
+		{http.MethodPost, "/api/v1/migrations/appdata/sessions/1/schedules/main/unlock"},
+		{http.MethodGet, "/api/v1/migrations/appdata/sessions/1/cutover"},
+	} {
+		wRetired := serve(primarySrv, asLocal(httptest.NewRequest(retired.method, retired.path, nil)))
+		if wRetired.Code != http.StatusNotFound {
+			t.Errorf("retired route %s %s = %d, want 404", retired.method, retired.path, wRetired.Code)
+		}
 	}
 
 	body := bytes.NewBufferString(`{"mode":"manual","source_path":"` + filepath.ToSlash(backupDir) + `"}`)

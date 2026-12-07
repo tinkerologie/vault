@@ -21,22 +21,6 @@ const (
 	SessionStatusSourceUnavailable  = "source_unavailable"
 	SessionStatusCancelled          = "cancelled"
 
-	ReadinessNeedsReview        = "needs_review"
-	ReadinessReadyForBackup     = "ready_for_backup"
-	ReadinessValidationRequired = "validation_required"
-	ReadinessReadyForCutover    = "ready_for_cutover"
-
-	ArchiveVerificationPending    = "pending"
-	ArchiveVerificationVerified   = "verified"
-	ArchiveVerificationFailed     = "failed"
-	ArchiveVerificationStale      = "stale"
-	ArchiveVerificationIncomplete = "incomplete"
-
-	RestoreDrillPending             = "pending"
-	RestoreDrillChecksFailed        = "checks_failed"
-	RestoreDrillAwaitingHealthCheck = "awaiting_health_check"
-	RestoreDrillPassed              = "passed"
-
 	ReviewStatusPending   = "pending"
 	ReviewStatusCompleted = "completed"
 
@@ -74,12 +58,6 @@ const (
 	WarningSeverityInfo    = "info"
 	WarningSeverityWarning = "warning"
 	WarningSeverityError   = "error"
-
-	// Shared schedule validation gate keys used across validation and cutover.
-	GateKeySettingsReview       = "settings_review"
-	GateKeyFreshVerifiedBackup  = "fresh_verified_backup"
-	GateKeyIsolatedRestoreDrill = "isolated_restore_drill"
-	GateKeyAppHealthConfirmed   = "app_health_confirmed"
 )
 
 // Sentinel errors returned by Service methods for HTTP status mapping.
@@ -91,8 +69,6 @@ var (
 	ErrHostileArchive       = errors.New("archive failed safety validation")
 	ErrUnsupportedArtifact  = errors.New("artifact format does not support archive browsing")
 	ErrConflict             = errors.New("migration naming or destination conflict")
-	ErrValidationIncomplete = errors.New("production schedule cannot be unlocked until all review and validation gates pass")
-	ErrCutoverBlocked       = errors.New("migration session is not ready for cutover")
 	ErrSourceUnavailable    = errors.New("legacy artifact source is unavailable")
 	ErrIntegrityFailed      = errors.New("legacy artifact failed integrity verification")
 	ErrDestinationCollision = errors.New("restore destination already contains conflicting files")
@@ -285,11 +261,8 @@ type ScheduleView struct {
 	ReviewStatus              string                   `json:"review_status"`
 	ValidationStatus          string                   `json:"validation_status"`
 	ReadinessStatus           string                   `json:"readiness_status"`
-	ArchiveVerificationStatus string                   `json:"archive_verification_status"`
-	RestoreDrillStatus        string                   `json:"restore_drill_status"`
 	ScheduleLocked            bool                     `json:"schedule_locked"`
 	ScheduleEnabled           bool                     `json:"schedule_enabled"`
-	Validation                *ScheduleValidationView  `json:"validation,omitempty"`
 }
 
 // SetView is a hydrated backup set inside SessionView.

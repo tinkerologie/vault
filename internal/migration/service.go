@@ -60,19 +60,11 @@ func WithContainerLister(lister ContainerLister) Option {
 	}
 }
 
-// WithScheduleReloader injects the scheduler reload hook invoked after unlocking
-// and enabling a Production Job schedule (#763).
+// WithScheduleReloader injects the scheduler reload hook invoked after
+// creating or updating migrated Jobs.
 func WithScheduleReloader(fn func() error) Option {
 	return func(s *Service) {
 		s.schedReload = fn
-	}
-}
-
-// WithValidationRunner injects an optional runner hook so validation can trigger
-// real Vault Backup Runs and isolated Restore Runs without duplicating runner logic (#763).
-func WithValidationRunner(r ValidationRunner) Option {
-	return func(s *Service) {
-		s.valRunner = r
 	}
 }
 
@@ -155,7 +147,6 @@ type Service struct {
 	inPlaceClock       func() time.Time
 	inPlaceApprovalTTL time.Duration
 	schedReload        func() error
-	valRunner          ValidationRunner
 	executionGate      ExecutionGate
 
 	baseCtx    context.Context
@@ -757,16 +748,6 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 	if err != nil {
 		return SessionView{}, err
 	}
-	dbValidations, err := s.db.ListMigrationValidations(ctx, sess.ID)
-	if err != nil {
-		return SessionView{}, err
-	}
-	latestValidationBySched := make(map[string]db.MigrationValidation, len(dbValidations))
-	for _, v := range dbValidations {
-		if _, exists := latestValidationBySched[v.ScheduleKey]; !exists {
-			latestValidationBySched[v.ScheduleKey] = v
-		}
-	}
 
 	artsBySet := make(map[int64][]ArtifactView)
 	for _, a := range dbArtifacts {
@@ -812,23 +793,11 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 			ReviewStatus:              sc.ReviewStatus,
 			ValidationStatus:          sc.ValidationStatus,
 			ReadinessStatus:           sc.ReadinessStatus,
-			ArchiveVerificationStatus: ArchiveVerificationPending,
-			RestoreDrillStatus:        RestoreDrillPending,
 		}
 		if sc.ProductionJobID > 0 {
-			var existingVal *db.MigrationValidation
-			if v, ok := latestValidationBySched[sc.ScheduleKey]; ok {
-				vCopy := v
-				existingVal = &vCopy
-			}
-			valView, valErr := s.evaluateScheduleValidation(ctx, sc, dbReviews, existingVal)
-			if valErr == nil {
-				sv.ArchiveVerificationStatus = valView.ArchiveVerificationStatus
-				sv.RestoreDrillStatus = valView.RestoreDrillStatus
-				sv.ReadinessStatus = valView.ReadinessStatus
-				sv.ScheduleLocked = valView.ScheduleLocked
-				sv.ScheduleEnabled = valView.ScheduleEnabled
-				sv.Validation = &valView
+			if job, jobErr := s.db.GetJob(sc.ProductionJobID); jobErr == nil {
+				sv.ScheduleLocked = job.ScheduleLocked
+				sv.ScheduleEnabled = job.Enabled
 			}
 		}
 		schedViews = append(schedViews, sv)

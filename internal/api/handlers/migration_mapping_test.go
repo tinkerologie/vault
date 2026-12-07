@@ -155,32 +155,25 @@ func TestMigrationMappingHandler_ReconstructReviewConflictsAndScheduleLock(t *te
 		t.Fatalf("expected 2 reviews, got %d: %+v", len(recon.Session.Reviews), recon.Session.Reviews)
 	}
 
-	// 4. Schedule-lock enforcement via PUT /api/v1/jobs/{id} -> 409 Conflict!
+	// 4. Newly migrated job starts disabled and unlocked, and can be enabled via PUT /api/v1/jobs/{id} -> 200 OK (#807).
 	prodJob, err := database.GetJob(recon.Schedules[0].ProductionJobID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if prodJob.Enabled || prodJob.ScheduleLocked {
+		t.Fatalf("expected newly migrated job disabled and unlocked, got Enabled=%v ScheduleLocked=%v", prodJob.Enabled, prodJob.ScheduleLocked)
 	}
 	prodJob.Enabled = true
 	jobBody, _ := json.Marshal(prodJob)
 	jobURL := fmt.Sprintf("/api/v1/jobs/%d", prodJob.ID)
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, jobURL, bytes.NewReader(jobBody)))
-	if w.Code != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict when enabling schedule-locked job via PUT, got %d body=%s", w.Code, w.Body.String())
-	}
-
-	// Editing while disabled succeeds and keeps schedule_locked=true.
-	prodJob.Enabled = false
-	prodJob.ScheduleLocked = false
-	jobBody, _ = json.Marshal(prodJob)
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, jobURL, bytes.NewReader(jobBody)))
 	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK editing disabled locked job, got %d body=%s", w.Code, w.Body.String())
+		t.Fatalf("expected 200 OK when enabling unlocked migrated job via PUT, got %d body=%s", w.Code, w.Body.String())
 	}
 	var updatedJob db.Job
-	if err := json.Unmarshal(w.Body.Bytes(), &updatedJob); err != nil || !updatedJob.ScheduleLocked {
-		t.Fatalf("expected schedule_locked preserved, got %s", w.Body.String())
+	if err := json.Unmarshal(w.Body.Bytes(), &updatedJob); err != nil || !updatedJob.Enabled || updatedJob.ScheduleLocked {
+		t.Fatalf("expected enabled and unlocked job, got %s", w.Body.String())
 	}
 
 	// 5. Resolve all reviews via POST /sessions/{id}/reviews/{reviewId}.
