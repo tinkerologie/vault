@@ -1,9 +1,6 @@
 <script>
   import { ICONS } from '../../lib/icons.js'
   import InlineSpinner from '../InlineSpinner.svelte'
-  import ArchiveBrowserModal from './ArchiveBrowserModal.svelte'
-  import LegacyRestoreModal from './LegacyRestoreModal.svelte'
-  import InPlaceReviewModal from './InPlaceReviewModal.svelte'
 
   let {
     session,
@@ -14,31 +11,13 @@
     onCancel,
     onVerify,
     onBack,
+    onContinue,
   } = $props()
 
   let expandedSets = $state({})
-  let browsingArtifact = $state(null)
-  let restoringArtifact = $state(null)
-  let inPlaceArtifact = $state(null)
-
-  const BROWSABLE_TYPES = new Set(['container_archive', 'extra_files', 'vm_metadata', 'flash_backup'])
-  const RESTORABLE_TYPES = new Set(['container_archive', 'extra_files', 'template', 'vm_metadata', 'flash_backup'])
-  const INPLACE_TYPES = new Set(['container_archive', 'extra_files', 'template'])
 
   function toggleSet(id) {
     expandedSets = { ...expandedSets, [id]: !expandedSets[id] }
-  }
-
-  function canBrowse(art) {
-    return Boolean(art?.available && art?.supported && BROWSABLE_TYPES.has(art?.artifact_type))
-  }
-
-  function canRestore(art) {
-    return Boolean(art?.available && art?.supported && RESTORABLE_TYPES.has(art?.artifact_type))
-  }
-
-  function canRestoreInPlace(art) {
-    return Boolean(art?.available && art?.supported && INPLACE_TYPES.has(art?.artifact_type))
   }
 
   function formatBytes(bytes) {
@@ -172,13 +151,13 @@
           <p class="text-xs text-text-muted font-mono break-all">{session.config_path}</p>
         {/if}
         <p class="text-xs text-text-dim">
-          Read-only inventory — Vault has not modified your AppData Backup configuration or legacy backup files.
+          Read-only inventory — Vault has not modified your AppData Backup configuration or backup files.
         </p>
       </div>
 
       <div class="flex flex-wrap items-center gap-2 shrink-0">
         <button type="button" class="btn btn-secondary" onclick={() => onBack?.()} disabled={busy || verifying}>
-          Back to Discovery
+          Back
         </button>
         {#if verifying}
           <button type="button" class="btn btn-danger" onclick={() => onCancel?.(session.id)}>
@@ -194,12 +173,21 @@
           </button>
           <button
             type="button"
-            class="btn btn-primary"
+            class="btn btn-secondary"
             disabled={!session.sets || session.sets.length === 0}
             onclick={() => onVerify?.(session.id, { background: true })}
           >
             Verify All
           </button>
+          {#if onContinue}
+            <button
+              type="button"
+              class="btn btn-primary"
+              onclick={() => onContinue?.()}
+            >
+              Continue to Import
+            </button>
+          {/if}
         {/if}
       </div>
     </div>
@@ -212,7 +200,7 @@
           <div class="flex items-center gap-2 font-medium text-text">
             {#if verifying}
               <InlineSpinner size="xs" />
-              <span>Verifying legacy archives...</span>
+              <span>Verifying backup archives...</span>
             {:else if verifyProgress?.status === 'cancelled'}
               <span class="text-warning">Verification cancelled (resumable)</span>
             {:else}
@@ -398,8 +386,7 @@
                         <th class="py-2 pr-3 font-medium">Type</th>
                         <th class="py-2 pr-3 font-medium">Format</th>
                         <th class="py-2 pr-3 font-medium">Size</th>
-                        <th class="py-2 pr-3 font-medium">Integrity</th>
-                        <th class="py-2 font-medium text-right">Actions</th>
+                        <th class="py-2 font-medium">Integrity</th>
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-border/60">
@@ -424,7 +411,7 @@
                           <td class="py-2 pr-3 text-text-muted whitespace-nowrap">{formatArtifactType(art.artifact_type)}</td>
                           <td class="py-2 pr-3 text-text-muted whitespace-nowrap">{art.compression || '–'}</td>
                           <td class="py-2 pr-3 text-text-muted whitespace-nowrap">{formatBytes(art.size_bytes)}</td>
-                          <td class="py-2 pr-3 whitespace-nowrap">
+                          <td class="py-2 whitespace-nowrap">
                             <span
                               class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium {badge.cls}"
                               title={badge.title}
@@ -439,43 +426,6 @@
                               <span>{badge.label}</span>
                             </span>
                           </td>
-                          <td class="py-2 whitespace-nowrap text-right">
-                            <div class="inline-flex items-center justify-end gap-1.5">
-                              {#if canBrowse(art)}
-                                <button
-                                  type="button"
-                                  class="btn btn-secondary text-xs"
-                                  aria-label="Browse contents of {art.artifact_name}"
-                                  onclick={() => { browsingArtifact = art }}
-                                >
-                                  Browse Contents
-                                </button>
-                              {/if}
-                              {#if canRestore(art)}
-                                <button
-                                  type="button"
-                                  class="btn btn-secondary text-xs"
-                                  aria-label="Restore {art.artifact_name} to alternate location"
-                                  onclick={() => { restoringArtifact = art }}
-                                >
-                                  {art.artifact_type === 'vm_metadata' || art.artifact_type === 'flash_backup' ? 'Export to Alternate' : 'Restore to Alternate'}
-                                </button>
-                              {/if}
-                              {#if canRestoreInPlace(art)}
-                                <button
-                                  type="button"
-                                  class="btn btn-secondary text-xs"
-                                  aria-label="Review in-place restore for {art.artifact_name}"
-                                  onclick={() => { inPlaceArtifact = art }}
-                                >
-                                  In-Place Restore (Review Required)
-                                </button>
-                              {/if}
-                              {#if !canBrowse(art) && !canRestore(art)}
-                                <span class="text-text-dim">–</span>
-                              {/if}
-                            </div>
-                          </td>
                         </tr>
                       {/each}
                     </tbody>
@@ -489,27 +439,3 @@
     {/if}
   </section>
 </div>
-
-{#if browsingArtifact}
-  <ArchiveBrowserModal
-    sessionId={session.id}
-    artifact={browsingArtifact}
-    onClose={() => { browsingArtifact = null }}
-  />
-{/if}
-
-{#if restoringArtifact}
-  <LegacyRestoreModal
-    sessionId={session.id}
-    artifact={restoringArtifact}
-    onClose={() => { restoringArtifact = null }}
-  />
-{/if}
-
-{#if inPlaceArtifact}
-  <InPlaceReviewModal
-    sessionId={session.id}
-    artifact={inPlaceArtifact}
-    onClose={() => { inPlaceArtifact = null }}
-  />
-{/if}
