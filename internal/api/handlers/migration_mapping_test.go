@@ -50,7 +50,11 @@ func newMappingTestRouter(t *testing.T, opts ...migration.Option) (*chi.Mux, *db
 		r.Post("/sessions/{id}/reviews/{reviewId}", migHandler.ResolveReview)
 	})
 	r.Route("/api/v1/jobs", func(r chi.Router) {
+		r.Get("/", jobH.List)
+		r.Post("/", jobH.Create)
+		r.Get("/{id}", jobH.Get)
 		r.Put("/{id}", jobH.Update)
+		r.Delete("/{id}", jobH.Delete)
 	})
 	return r, database, &hookCalls
 }
@@ -329,5 +333,153 @@ func TestMigrationMappingHandler_ReconstructModesAndNonBlockingNotes(t *testing.
 	}
 	if len(res.Schedules) != 1 || res.Schedules[0].Mode != migration.ReconstructModeAppendExisting || res.Schedules[0].AddedItemCount != 1 || res.Schedules[0].SkippedDuplicateCount != 1 {
 		t.Fatalf("unexpected append_existing result: %+v", res.Schedules)
+	}
+}
+
+func TestMigrationMappingHandler_ConvertedJobIsStandardWithFullCRUDAndReadOnlyDestGuard(t *testing.T) {
+	root := t.TempDir()
+	backupDir := filepath.Join(root, "legacy-backups")
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{
+		"settingsVersion":       3,
+		"destination":           backupDir,
+		"backupFrequency":       "daily",
+		"backupFrequencyHour":   4,
+		"backupFrequencyMinute": 15,
+		"compression":           "yesMulticore",
+		"containerOrder":        []string{"plex"},
+	}
+	cfgBytes, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(root, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, database, _ := newMappingTestRouter(
+		t,
+		migration.WithPluginCandidates([]migration.PluginCandidate{
+			{SourceKind: migration.SourceKindAppdataBackup, ConfigPath: cfgPath},
+		}),
+		migration.WithContainerLister(stubContainerLister{
+			containers: []migration.ContainerInfo{{Name: "plex", ID: "cid-plex", Image: "plex", State: "running"}},
+		}),
+	)
+
+	// 1. Discover session.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/sessions/discover", bytes.NewBufferString(`{"mode":"auto"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("discover: got %d body=%s", w.Code, w.Body.String())
+	}
+	var sess migration.SessionView
+	if err := json.Unmarshal(w.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Reconstruct into a new Vault Job.
+	reconstructURL := fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID)
+	reqBody, _ := json.Marshal(migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				ProductionJobName: "AppData Native",
+				DestinationName:   "Vault Array",
+				DestinationPath:   filepath.Join(root, "vault-array"),
+			},
+		},
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, reconstructURL, bytes.NewReader(reqBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("reconstruct: got %d body=%s", w.Code, w.Body.String())
+	}
+	var recon migration.ReconstructResult
+	if err := json.Unmarshal(w.Body.Bytes(), &recon); err != nil {
+		t.Fatal(err)
+	}
+	jobID := recon.Schedules[0].ProductionJobID
+
+	// 3. GET /api/v1/jobs/{id} reports standard kind, disabled, unlocked.
+	jobURL := fmt.Sprintf("/api/v1/jobs/%d", jobID)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, jobURL, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET job: got %d body=%s", w.Code, w.Body.String())
+	}
+	var getResp struct {
+		Job   db.Job       `json:"job"`
+		Items []db.JobItem `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &getResp); err != nil {
+		t.Fatal(err)
+	}
+	if getResp.Job.JobKind != db.JobKindStandard {
+		t.Fatalf("converted job_kind = %q, want %q", getResp.Job.JobKind, db.JobKindStandard)
+	}
+	if getResp.Job.Enabled || getResp.Job.ScheduleLocked {
+		t.Fatalf("converted job should start disabled and unlocked, got enabled=%v locked=%v", getResp.Job.Enabled, getResp.Job.ScheduleLocked)
+	}
+
+	// 4. Reject assigning a standard Job to a read-only legacy Destination (POST & PUT).
+	roDestID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "Imported AppData Source",
+		Type:            "local",
+		Config:          `{"path":"` + backupDir + `"}`,
+		ReadOnly:        true,
+		MigrationSource: migration.SourceKindAppdataBackup,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCreateBody := fmt.Sprintf(`{"name":"Bad Job","storage_dest_id":%d,"backup_type_chain":"full","compression":"zstd","encryption":"none","container_mode":"one_by_one","vm_mode":"snapshot","notify_on":"failure"}`, roDestID)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/jobs", bytes.NewBufferString(badCreateBody)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("POST standard job with read-only legacy dest: got %d, want 400 body=%s", w.Code, w.Body.String())
+	}
+	badUpdate := getResp.Job
+	badUpdate.StorageDestID = roDestID
+	badUpdateBytes, _ := json.Marshal(badUpdate)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, jobURL, bytes.NewReader(badUpdateBytes)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("PUT standard job with read-only legacy dest: got %d, want 400 body=%s", w.Code, w.Body.String())
+	}
+
+	// 5. Full standard Job CRUD: edit name/schedule/enable, duplicate via POST, and delete.
+	edited := getResp.Job
+	edited.Name = "AppData Native Renamed"
+	edited.Schedule = "30 2 * * *"
+	edited.Enabled = true
+	editedBytes, _ := json.Marshal(edited)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, jobURL, bytes.NewReader(editedBytes)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT edit converted job: got %d body=%s", w.Code, w.Body.String())
+	}
+	var updated db.Job
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.JobKind != db.JobKindStandard || !updated.Enabled || updated.Schedule != "30 2 * * *" || updated.Name != "AppData Native Renamed" {
+		t.Fatalf("unexpected updated job: %+v", updated)
+	}
+
+	dup := updated
+	dup.ID = 0
+	dup.Name = "AppData Native Copy"
+	dupBytes, _ := json.Marshal(dup)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/jobs", bytes.NewReader(dupBytes)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST duplicate converted job: got %d body=%s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, jobURL, nil))
+	if w.Code != http.StatusOK && w.Code != http.StatusNoContent {
+		t.Fatalf("DELETE converted job: got %d body=%s", w.Code, w.Body.String())
 	}
 }

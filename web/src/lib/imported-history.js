@@ -53,6 +53,16 @@ export function isImportedHistoryJob(job) {
 }
 
 /**
+ * Returns true when a Destination is a read-only legacy migration source
+ * that cannot be assigned to standard Vault Jobs (#814).
+ * @param {any} dest
+ * @returns {boolean}
+ */
+export function isReadOnlyLegacyDestination(dest) {
+  return Boolean(dest?.read_only || dest?.migration_source)
+}
+
+/**
  * Normalizes a metadata artifact entry (from restore_points.metadata) into the
  * shape expected by ArchiveBrowserModal, LegacyRestoreModal, and InPlaceReviewModal.
  * @param {any} raw

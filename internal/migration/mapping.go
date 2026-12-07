@@ -475,7 +475,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			NotifyOn:           "failure",
 			VerifyBackup:       translated.verifyBackup,
 			StorageDestID:      destID,
-			JobKind:            db.JobKindMigrationProduction,
+			JobKind:            db.JobKindStandard,
 			MigrationSessionID: sessionID,
 			ScheduleLocked:     false,
 		}
