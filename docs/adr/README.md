@@ -24,4 +24,6 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 
 - [0010: Scope post-backup deduplicated verification to session writes](0010-post-backup-vs-scheduled-dedup-verification.md)
 
-- [0011: Separate legacy migration history from production Jobs](0011-separate-legacy-history-from-production-jobs.md)
+- [0011: Separate legacy migration history from production Jobs](0011-separate-legacy-history-from-production-jobs.md) (superseded by 0012)
+
+- [0012: Simplify AppData Backup migration and separate imported history from future Jobs](0012-simplified-appdata-migration-and-imported-history.md)

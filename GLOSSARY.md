@@ -179,16 +179,12 @@ A recoverable copy of the Vault database stored with backup data.
 _Avoid_: restore point for workload data
 
 **Migration Session**:
-A persisted workflow that links legacy recovery history to its replacement backup policy and records review and validation progress.
+A persisted workflow that discovers AppData Backup configuration or archives, imports selected backup history, and maps discovered items into a new or existing Vault Job.
 _Avoid_: import, job run
 
-**Legacy History Job**:
-A disabled Job that groups imported legacy Restore Points without defining future backup work.
-_Avoid_: production job, protected item
-
-**Production Job**:
-A Job created for future Vault Backup Runs during migration. It remains disabled until its settings and recovery validation are approved.
-_Avoid_: legacy history job
+**Imported History Job**:
+A disabled, read-only Job that groups imported AppData Backup Restore Points without defining future backup work.
+_Avoid_: legacy history job, production job, protected item
 
 ## Secrets and access
 
