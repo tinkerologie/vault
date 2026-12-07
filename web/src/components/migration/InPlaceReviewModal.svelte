@@ -84,7 +84,7 @@
       result = res
       onRestored?.(res)
     } catch (err) {
-      execError = err?.message || 'In-place legacy restore failed.'
+      execError = err?.message || 'In-place restore failed.'
       if (isPlanChangedError(err)) {
         needsReReview = true
         confirmed = false
@@ -129,7 +129,7 @@
       <div class="min-w-0">
         <div class="flex items-center gap-2 flex-wrap">
           <h2 id="inplace-review-title" class="text-base font-semibold text-text">
-            Review In-Place Legacy Restore
+            Review In-Place Restore
           </h2>
           <span class="px-2 py-0.5 rounded-full text-2xs font-medium bg-warning/10 text-warning border border-warning/30">
             Live Host Write
@@ -185,7 +185,7 @@
       {:else if loadingPlan}
         <div class="flex items-center gap-2.5 py-8 justify-center text-xs text-text-muted" role="status">
           <InlineSpinner size="sm" />
-          <span>Inspecting legacy archive and host targets...</span>
+          <span>Inspecting imported archive and host targets...</span>
         </div>
       {:else if planError}
         <div role="alert" class="rounded-lg border border-danger/30 bg-danger/10 p-4 text-xs text-danger space-y-2">

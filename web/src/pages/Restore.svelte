@@ -12,15 +12,22 @@
   import RestoreRequestList from '../components/RestoreRequestList.svelte'
   import RestoreRequestReview from '../components/RestoreRequestReview.svelte'
   import RestoreWizard from '../components/RestoreWizard.svelte'
+  import ImportedHistoryRestore from '../components/ImportedHistoryRestore.svelte'
   import ActiveMounts from '../components/ActiveMounts.svelte'
+  import { isImportedHistoryJob } from '../lib/imported-history.js'
   import { refreshMounts } from '../lib/mounts.svelte.js'
   import { ICONS } from '../lib/icons.js'
 
   let loading = $state(true)
   let jobs = $state([])
+  let activeSource = $state('vault')
+  let sourceInitialized = false
   let toast = $state({ message: '', type: 'info', key: 0 })
   let destroyed = false
   const restoreRuns = new SvelteMap()
+
+  let standardJobs = $derived(jobs.filter(j => !isImportedHistoryJob(j)))
+  let importedHistoryJobs = $derived(jobs.filter(j => isImportedHistoryJob(j)))
 
   // Parse query params from hash route (e.g. #/restore?job=1 or
   // #/restore?type=container&name=plex from the Dashboard / command palette).
@@ -131,11 +138,40 @@
   async function loadJobs() {
     try {
       jobs = (await api.listJobsForRestore()) || []
+      const hasImported = jobs.some(j => isImportedHistoryJob(j))
+      const hasStandard = jobs.some(j => !isImportedHistoryJob(j))
+      if (!sourceInitialized) {
+        sourceInitialized = true
+        const initId = initialJobId != null ? Number(initialJobId) : null
+        const matchesImported = initId != null && jobs.some(j => isImportedHistoryJob(j) && j.id === initId)
+        activeSource = matchesImported || (!hasStandard && hasImported) ? 'imported' : 'vault'
+      } else if (activeSource === 'imported' && !hasImported) {
+        activeSource = 'vault'
+      }
     } catch (e) {
       showToast(e.message, 'error')
     } finally {
       loading = false
     }
+  }
+
+  function handleImportedRestored({ mode, artifact, result }) {
+    const name = artifact?.artifact_name || 'artifact'
+    if (mode === 'inplace') {
+      showToast(
+        result?.status === 'partial'
+          ? `In-place restore for ${name} completed with container restart warnings`
+          : `In-place restore completed for ${name}`,
+        result?.status === 'partial' ? 'warning' : 'success',
+      )
+      return
+    }
+    showToast(
+      result?.export_only
+        ? `Exported ${name} to ${result.destination_path}`
+        : `Restored ${name} to ${result?.destination_path || 'alternate location'}`,
+      'success',
+    )
   }
 
   async function handleRestore(jobId, payload) {
@@ -191,7 +227,45 @@
         {/snippet}
       </EmptyState>
     {:else}
-      <RestoreWizard {jobs} onrestore={handleRestore} onmount={handleMounted} {initialJobId} {initialType} {initialName} />
+      {#if importedHistoryJobs.length > 0}
+        <div role="tablist" aria-label="Backup source" class="inline-flex items-center gap-1 p-1 mb-6 bg-surface-2 border border-border rounded-xl">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSource === 'vault'}
+            onclick={() => { activeSource = 'vault' }}
+            class="px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer
+              {activeSource === 'vault' ? 'bg-vault text-on-vault shadow-xs' : 'text-text-muted hover:text-text'}"
+          >
+            Vault Backups
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSource === 'imported'}
+            onclick={() => { activeSource = 'imported' }}
+            class="px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5
+              {activeSource === 'imported' ? 'bg-vault text-on-vault shadow-xs' : 'text-text-muted hover:text-text'}"
+          >
+            <span>Imported Backups</span>
+            <span class="px-1.5 py-0.5 rounded-full text-2xs font-semibold tabular-nums {activeSource === 'imported' ? 'bg-on-vault/20 text-on-vault' : 'bg-surface-3 text-text-muted'}">
+              {importedHistoryJobs.length}
+            </span>
+          </button>
+        </div>
+      {/if}
+
+      {#if activeSource === 'imported' && importedHistoryJobs.length > 0}
+        <ImportedHistoryRestore jobs={importedHistoryJobs} {initialJobId} onRestored={handleImportedRestored} />
+      {:else if standardJobs.length === 0}
+        <EmptyState title="No Vault backup jobs" description="Create a Vault backup job or switch to Imported Backups to recover imported AppData Backup archives.">
+          {#snippet iconSlot()}
+            <svg aria-hidden="true" class="w-12 h-12 text-text-dim" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={ICONS.refresh}/></svg>
+          {/snippet}
+        </EmptyState>
+      {:else}
+        <RestoreWizard jobs={standardJobs} onrestore={handleRestore} onmount={handleMounted} {initialJobId} {initialType} {initialName} />
+      {/if}
     {/if}
   {/if}
 </div>
