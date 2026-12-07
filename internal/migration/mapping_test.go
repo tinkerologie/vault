@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/migration"
+	"github.com/tinkerologie/vault/internal/safepath"
 )
 
 type fakeContainerLister struct {
@@ -171,7 +173,7 @@ func TestReconstructProductionJobs_ExactMappingsAndExtraSchedule(t *testing.T) {
 	if mainJob.Enabled || mainJob.ScheduleLocked || mainJob.IsProductionLocked() {
 		t.Fatalf("main production job must start disabled and unlocked: %+v", mainJob)
 	}
-	if mainJob.JobKind != db.JobKindMigrationProduction || mainJob.MigrationSessionID != sess.ID {
+	if mainJob.JobKind != db.JobKindStandard || mainJob.MigrationSessionID != sess.ID {
 		t.Fatalf("unexpected main job kind/session: kind=%q sess=%d", mainJob.JobKind, mainJob.MigrationSessionID)
 	}
 	if mainJob.KeepDaily != 7 || mainJob.KeepWeekly != 4 || mainJob.KeepMonthly != 6 || mainJob.KeepYearly != 1 {
@@ -366,7 +368,14 @@ func TestReconstructProductionJobs_ConflictsAndUntouchedExistingRecords(t *testi
 	}
 
 	// 1. Colliding Job name + Destination name must fail with ConflictError and leave existing records untouched.
-	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{})
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:     "main",
+				DestinationPath: filepath.Join(root, "vault-prod"),
+			},
+		},
+	})
 	var conflictErr *migration.ConflictError
 	if !errors.As(err, &conflictErr) || !errors.Is(err, migration.ErrConflict) {
 		t.Fatalf("expected ConflictError, got %v", err)
@@ -532,7 +541,7 @@ func TestScheduleLockEnforcedByJobIntake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected enabling unlocked migrated job to succeed, got %v", err)
 	}
-	if !saved.Enabled || saved.ScheduleLocked || saved.JobKind != db.JobKindMigrationProduction {
+	if !saved.Enabled || saved.ScheduleLocked || saved.JobKind != db.JobKindStandard {
 		t.Fatalf("ordinary edit must preserve unlocked state and job_kind: %+v", saved)
 	}
 
@@ -543,7 +552,7 @@ func TestScheduleLockEnforcedByJobIntake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("disabled edit should succeed: %v", err)
 	}
-	if disabled.Enabled || disabled.ScheduleLocked || disabled.JobKind != db.JobKindMigrationProduction {
+	if disabled.Enabled || disabled.ScheduleLocked || disabled.JobKind != db.JobKindStandard {
 		t.Fatalf("unexpected disabled job state: %+v", disabled)
 	}
 }
@@ -652,10 +661,20 @@ func TestReconstructProductionJobs_EdgeCasesAndValidation(t *testing.T) {
 		t.Fatalf("expected ErrConflict for invalid dest configs, got %v", err)
 	}
 
-	// Default derived destination names & paths succeed cleanly for both main and extra.
-	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{})
+	// Omitting destination selection must be rejected with ErrInvalidInput.
+	if _, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{}); !errors.Is(err, migration.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when destination omitted, got %v", err)
+	}
+
+	// Explicit destination paths succeed cleanly for both main and extra.
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", DestinationPath: filepath.Join(root, "vault-main-out")},
+			{ScheduleKey: "extra", DestinationPath: filepath.Join(root, "vault-extra-out")},
+		},
+	})
 	if err != nil {
-		t.Fatalf("default ReconstructProductionJobs failed: %v", err)
+		t.Fatalf("ReconstructProductionJobs with explicit paths failed: %v", err)
 	}
 	if len(res.Schedules) != 2 {
 		t.Fatalf("expected 2 schedules, got %d", len(res.Schedules))
@@ -805,5 +824,870 @@ func TestReconstructProductionJobs_PreservesCustomDestinationWhenPathOmittedAndP
 	}
 	if reconstructed.ScheduleLocked || reconstructed.Enabled {
 		t.Fatalf("expected job disabled and unlocked, got ScheduleLocked=%v Enabled=%v", reconstructed.ScheduleLocked, reconstructed.Enabled)
+	}
+}
+
+func TestReconstructProductionJobs_IncludeFilesEdgeCasesAndInvalidSelectionKeys(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"backupFrequency": "daily",
+		"frequencyHour":   3,
+		"frequencyMinute": 0,
+		"flashBackup":     "yes",
+		"includeFiles": []string{
+			"",
+			"relative/not-abs",
+			"/boot/config",
+			"/mnt/user/alpha/configs",
+			"/mnt/user/beta/configs",
+			"/mnt/user/gamma/beta/configs",
+		},
+		"containerOrder": []string{"plex"},
+		"containerSettings": map[string]any{
+			"plex": map[string]any{"skip": "no"},
+		},
+	}
+
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{{Name: "plex", ID: "c-plex"}},
+	})
+
+	// Unknown selected_item_keys must return ErrInvalidInput.
+	unknownKeys := []string{"container:does-not-exist"}
+	_, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:      "main",
+			DestinationPath:  filepath.Join(root, "vault-out"),
+			SelectedItemKeys: &unknownKeys,
+		}},
+	})
+	if !errors.Is(err, migration.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unknown selected_item_keys, got %v", err)
+	}
+
+	// Default reconstruct includes Flash Drive + all 3 disambiguated folder names + plex.
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:     "main",
+			DestinationPath: filepath.Join(root, "vault-out"),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+
+	items, err := database.GetJobItems(res.Schedules[0].ProductionJobID)
+	if err != nil {
+		t.Fatalf("GetJobItems: %v", err)
+	}
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		names = append(names, it.ItemType+":"+it.ItemName)
+	}
+	wantNames := []string{
+		"container:plex",
+		"folder:Flash Drive",
+		"folder:configs",
+		"folder:beta-configs",
+		"folder:configs-2",
+	}
+	if len(names) != len(wantNames) {
+		t.Fatalf("items = %v, want %v", names, wantNames)
+	}
+	for i := range wantNames {
+		if names[i] != wantNames[i] {
+			t.Fatalf("item[%d] = %q, want %q (all=%v)", i, names[i], wantNames[i], names)
+		}
+	}
+}
+
+func TestReconstructProductionJobs_FolderOverlappingTargetDestinationIsSkippedWithNote(t *testing.T) {
+	root := t.TempDir()
+	vaultDest := filepath.Join(root, "vault-dest")
+	overlapChild := filepath.Join(vaultDest, "nested")
+	safeFolder := filepath.Join(root, "safe-data")
+	for _, d := range []string{vaultDest, overlapChild, safeFolder} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"backupFrequency": "daily",
+		"frequencyHour":   3,
+		"frequencyMinute": 0,
+		"includeFiles": []string{
+			vaultDest,
+			overlapChild,
+			safeFolder,
+		},
+		"containerOrder": []string{"plex"},
+		"containerSettings": map[string]any{
+			"plex": map[string]any{"skip": "no"},
+		},
+	}
+
+	database, svc, sess, _ := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{{Name: "plex", ID: "c-plex"}},
+	})
+
+	// Test with an existing writable local Destination chosen by DestinationID.
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Existing Local Vault Dest",
+		Type:   "local",
+		Config: `{"path":"` + vaultDest + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination: %v", err)
+	}
+
+	// Reject when the only selected item overlaps the chosen local Destination.
+	onlyOverlap := []string{"folder:" + overlapChild}
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "Overlap Only Job",
+			DestinationID:     destID,
+			SelectedItemKeys:  &onlyOverlap,
+		}},
+	})
+	if !errors.Is(err, migration.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when only selected folder overlaps target destination, got %v", err)
+	}
+
+	// Create Job with mixed items: overlapping folders are skipped with advisory note, safe items kept.
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "Safe Converted Job",
+			DestinationID:     destID,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+
+	items, err := database.GetJobItems(res.Schedules[0].ProductionJobID)
+	if err != nil {
+		t.Fatalf("GetJobItems: %v", err)
+	}
+	for _, it := range items {
+		if it.ItemType == "folder" && (it.ItemID == vaultDest || it.ItemID == overlapChild) {
+			t.Fatalf("overlapping folder %q must not be added to Job", it.ItemID)
+		}
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items (plex + safe-data), got %d: %+v", len(items), items)
+	}
+
+	foundNote := false
+	for _, note := range res.Schedules[0].Notes {
+		if note.Key == "skipped_include_paths" && strings.Contains(note.Description, vaultDest) {
+			foundNote = true
+			break
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected skipped_include_paths advisory note mentioning %q, got %+v", vaultDest, res.Schedules[0].Notes)
+	}
+
+	// Also verify append_existing skips folders overlapping the target Job's local Destination.
+	appendJob, _, err := database.CreateJobWithItems(context.Background(), db.Job{
+		Name:          "Append Target Local Dest",
+		StorageDestID: destID,
+		JobKind:       db.JobKindStandard,
+	}, []db.JobItem{{ItemType: "container", ItemName: "existing-app", ItemID: "c-exist"}}, nil)
+	if err != nil {
+		t.Fatalf("CreateJobWithItems: %v", err)
+	}
+	appendRes, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey: "main",
+			Mode:        migration.ReconstructModeAppendExisting,
+			TargetJobID: appendJob.ID,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs(append_existing): %v", err)
+	}
+	appendedItems, err := database.GetJobItems(appendJob.ID)
+	if err != nil {
+		t.Fatalf("GetJobItems(appendJob): %v", err)
+	}
+	for _, it := range appendedItems {
+		if it.ItemType == "folder" && (it.ItemID == vaultDest || it.ItemID == overlapChild) {
+			t.Fatalf("append_existing must not add overlapping folder %q", it.ItemID)
+		}
+	}
+	foundAppendNote := false
+	for _, note := range appendRes.Schedules[0].Notes {
+		if note.Key == "skipped_include_paths" && strings.Contains(note.Description, vaultDest) {
+			foundAppendNote = true
+			break
+		}
+	}
+	if !foundAppendNote {
+		t.Fatalf("expected skipped_include_paths advisory note on append_existing, got %+v", appendRes.Schedules[0].Notes)
+	}
+}
+
+func TestReconstructProductionJobs_UniqueItemNamesAcrossTypesAndSeparatorSafe(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"backupFrequency": "daily",
+		"frequencyHour":   3,
+		"frequencyMinute": 0,
+		"includeFiles": []string{
+			"/mnt/user/plex",
+			"/mnt/user/alpha/configs",
+			"/mnt/user/beta/configs",
+			"/mnt/user/gamma/beta/configs",
+		},
+		"containerOrder": []string{"plex"},
+		"containerSettings": map[string]any{
+			"plex": map[string]any{"skip": "no"},
+		},
+	}
+
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{{Name: "plex", ID: "c-plex"}},
+	})
+
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "Unique Names Job",
+			DestinationPath:   filepath.Join(root, "vault-out"),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+
+	items, err := database.GetJobItems(res.Schedules[0].ProductionJobID)
+	if err != nil {
+		t.Fatalf("GetJobItems: %v", err)
+	}
+	if len(items) != 5 {
+		t.Fatalf("expected 5 items (1 container + 4 folders), got %d: %+v", len(items), items)
+	}
+
+	seenLower := make(map[string]db.JobItem, len(items))
+	for _, it := range items {
+		lower := strings.ToLower(it.ItemName)
+		if prev, dup := seenLower[lower]; dup {
+			t.Fatalf("duplicate ItemName %q across items %+v and %+v", it.ItemName, prev, it)
+		}
+		seenLower[lower] = it
+		if it.ItemType == "folder" {
+			if strings.ContainsAny(it.ItemName, `/\`) {
+				t.Fatalf("folder ItemName %q must not contain path separators", it.ItemName)
+			}
+			if _, err := safepath.NormalizeComponent(it.ItemName); err != nil {
+				t.Fatalf("folder ItemName %q failed safepath.NormalizeComponent: %v", it.ItemName, err)
+			}
+		}
+	}
+
+	// Verify append_existing also avoids ItemName collisions with existing Job items of any type.
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Append Unique Dest",
+		Type:   "local",
+		Config: `{"path":"` + filepath.Join(root, "vault-append-out") + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination: %v", err)
+	}
+	existingJob, _, err := database.CreateJobWithItems(context.Background(), db.Job{
+		Name:          "Existing With Configs Container",
+		StorageDestID: destID,
+		JobKind:       db.JobKindStandard,
+	}, []db.JobItem{
+		{ItemType: "container", ItemName: "configs", ItemID: "c-configs"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateJobWithItems: %v", err)
+	}
+
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey: "main",
+			Mode:        migration.ReconstructModeAppendExisting,
+			TargetJobID: existingJob.ID,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs(append_existing): %v", err)
+	}
+	appendedItems, err := database.GetJobItems(existingJob.ID)
+	if err != nil {
+		t.Fatalf("GetJobItems(existingJob): %v", err)
+	}
+	seenAppend := make(map[string]db.JobItem, len(appendedItems))
+	for _, it := range appendedItems {
+		lower := strings.ToLower(it.ItemName)
+		if prev, dup := seenAppend[lower]; dup {
+			t.Fatalf("duplicate ItemName %q after append across %+v and %+v", it.ItemName, prev, it)
+		}
+		seenAppend[lower] = it
+		if it.ItemType == "folder" {
+			if _, err := safepath.NormalizeComponent(it.ItemName); err != nil {
+				t.Fatalf("appended folder ItemName %q failed safepath.NormalizeComponent: %v", it.ItemName, err)
+			}
+		}
+	}
+}
+
+func TestGetSession_FolderOnlyBlankSettingsSummaryHydratesFallbackAndInfersContainers(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	database, err := db.Open(filepath.Join(root, "vault.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	// Simulate an older DB row for a folder-only session with blank SettingsSummaryJSON.
+	sess, err := database.UpsertMigrationSession(ctx, db.MigrationSession{
+		SourceIdentity: "folder-only-legacy-row",
+		SourceKind:     migration.SourceKindManual,
+		ConfigPath:     "",
+		Status:         migration.SessionStatusDiscovered,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMigrationSession: %v", err)
+	}
+	sourceRoot := filepath.Join(root, "appdata-backups")
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "main",
+		SourceRoot:          sourceRoot,
+		Label:               "Manual backup source",
+		SettingsSummaryJSON: "",
+	}); err != nil {
+		t.Fatalf("UpsertMigrationSchedule: %v", err)
+	}
+	set, err := database.UpsertMigrationSet(ctx, db.MigrationSet{
+		SessionID:   sess.ID,
+		ScheduleKey: "main",
+		SetName:     "ab_20260401_030000",
+		SetPath:     filepath.Join(sourceRoot, "ab_20260401_030000"),
+		SetState:    migration.SetStateOK,
+		Available:   true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMigrationSet: %v", err)
+	}
+	for _, cname := range []string{"plex", "old-app"} {
+		if _, err := database.UpsertMigrationArtifact(ctx, db.MigrationArtifact{
+			SetID:         set.ID,
+			SessionID:     sess.ID,
+			ArtifactName:  cname + ".tar.zst",
+			ArtifactType:  migration.ArtifactTypeContainerArchive,
+			ContainerName: cname,
+			Compression:   "zstd",
+			Available:     true,
+			Supported:     true,
+		}); err != nil {
+			t.Fatalf("UpsertMigrationArtifact(%s): %v", cname, err)
+		}
+	}
+
+	svc := migration.NewService(database, migration.WithContainerLister(fakeContainerLister{
+		containers: []migration.ContainerInfo{
+			{Name: "plex", ID: "cid-plex", Image: "plexinc/pms-docker", State: "running"},
+		},
+	}))
+
+	view, err := svc.GetSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if len(view.Schedules) != 1 {
+		t.Fatalf("expected 1 schedule, got %d", len(view.Schedules))
+	}
+	sc := view.Schedules[0]
+	if sc.SettingsSummary == nil || sc.SettingsSummary.ScheduleKey != "main" || sc.SettingsSummary.Destination != sourceRoot {
+		t.Fatalf("expected synthesized fallback SettingsSummary, got %+v", sc.SettingsSummary)
+	}
+	if len(sc.PreviewItems) != 2 {
+		t.Fatalf("expected 2 inferred preview_items even with blank SettingsSummaryJSON, got %+v", sc.PreviewItems)
+	}
+	if len(sc.MissingContainers) != 1 || sc.MissingContainers[0] != "old-app" {
+		t.Fatalf("expected missing container old-app, got %v", sc.MissingContainers)
+	}
+}
+
+func newTestDB(t *testing.T) *db.DB {
+	t.Helper()
+	database, err := db.Open(filepath.Join(t.TempDir(), "vault.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	return database
+}
+
+func TestIncludeFilesRegularFileSkippedWithAdvisoryNote(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database := newTestDB(t)
+
+	root := t.TempDir()
+	sourceRoot := filepath.Join(root, "ab-source")
+	destDir := filepath.Join(root, "vault-dest")
+	validFolder := filepath.Join(root, "extra-dir")
+	regularFile := filepath.Join(root, "custom.conf")
+	for _, dir := range []string{sourceRoot, destDir, validFolder} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(regularFile, []byte("key=value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(root, "config.json")
+	cfgJSON := fmt.Sprintf(`{
+		"settingsVersion": 3,
+		"destination": %q,
+		"includeFiles": [%q, %q],
+		"containerOrder": ["plex"]
+	}`, sourceRoot, validFolder, regularFile)
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Writable Dest",
+		Type:   "local",
+		Config: fmt.Sprintf(`{"path":%q}`, destDir),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := migration.NewService(database, migration.WithContainerLister(fakeContainerLister{
+		containers: []migration.ContainerInfo{{Name: "plex", ID: "cid-plex", State: "running"}},
+	}))
+	sess, err := svc.Discover(ctx, migration.DiscoverRequest{Mode: "manual", ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+
+	// PreviewItems must include validFolder and exclude regularFile.
+	sc := sess.Schedules[0]
+	for _, pi := range sc.PreviewItems {
+		if pi.Path == regularFile {
+			t.Fatalf("regular file %q must not appear in PreviewItems: %+v", regularFile, sc.PreviewItems)
+		}
+	}
+	foundDir := false
+	for _, pi := range sc.PreviewItems {
+		if pi.Path == validFolder {
+			foundDir = true
+		}
+	}
+	if !foundDir {
+		t.Fatalf("expected directory %q in PreviewItems, got %+v", validFolder, sc.PreviewItems)
+	}
+
+	// Advisory note must explain that regular files cannot be backed up as folders.
+	foundNote := false
+	for _, note := range sc.Notes {
+		if note.Key == "skipped_include_paths" && strings.Contains(note.Description, "regular files cannot be backed up as folders") {
+			foundNote = true
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected skipped_include_paths advisory note for regular file, got %+v", sc.Notes)
+	}
+
+	// Reconstruct must also skip regularFile and only create validFolder.
+	res, err := svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{ScheduleKey: "main", Mode: migration.ReconstructModeCreateNew, DestinationID: destID},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+	items, err := database.GetJobItemsContext(ctx, res.Schedules[0].ProductionJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		if strings.Contains(it.Settings, regularFile) {
+			t.Fatalf("regular file %q must not be persisted as a folder JobItem: %+v", regularFile, it)
+		}
+	}
+}
+
+func TestReconstructPreValidatesAllSchedulesAtomically(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database := newTestDB(t)
+
+	root := t.TempDir()
+	mainSource := filepath.Join(root, "main-src")
+	extraSource := filepath.Join(root, "extra-src")
+	destDir := filepath.Join(root, "vault-dest")
+	for _, dir := range []string{mainSource, extraSource, destDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sess, err := database.UpsertMigrationSession(ctx, db.MigrationSession{
+		SourceIdentity: "test:two-schedule-atomic",
+		SourceKind:     migration.SourceKindAppdataBackup,
+		ConfigPath:     filepath.Join(root, "config.json"),
+		Status:         migration.SessionStatusDiscovered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainSummary, _ := json.Marshal(migration.ScheduleSettingsSummary{
+		SettingsVersion: 3,
+		ScheduleKey:     "main",
+		Label:           "Main Schedule",
+		Destination:     mainSource,
+		ContainerOrder:  []string{"plex"},
+	})
+	extraSummary, _ := json.Marshal(migration.ScheduleSettingsSummary{
+		SettingsVersion: 3,
+		ScheduleKey:     "extra",
+		Label:           "Extra Schedule",
+		Destination:     extraSource,
+		ExtraContainers: []string{"sonarr"},
+	})
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "main",
+		Label:               "Main Schedule",
+		SourceRoot:          mainSource,
+		SettingsSummaryJSON: string(mainSummary),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "extra",
+		Label:               "Extra Schedule",
+		SourceRoot:          extraSource,
+		SettingsSummaryJSON: string(extraSummary),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Writable Dest",
+		Type:   "local",
+		Config: fmt.Sprintf(`{"path":%q}`, destDir),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := migration.NewService(database, migration.WithContainerLister(fakeContainerLister{
+		containers: []migration.ContainerInfo{
+			{Name: "plex", ID: "cid-plex", State: "running"},
+			{Name: "sonarr", ID: "cid-sonarr", State: "running"},
+		},
+	}))
+
+	validKeys := []string{"container:plex"}
+	emptyKeys := []string{}
+	_, err = svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				Mode:              migration.ReconstructModeCreateNew,
+				ProductionJobName: "Main Converted Job",
+				DestinationID:     destID,
+				SelectedItemKeys:  &validKeys,
+			},
+			{
+				ScheduleKey:       "extra",
+				Mode:              migration.ReconstructModeCreateNew,
+				ProductionJobName: "Extra Converted Job",
+				DestinationID:     destID,
+				SelectedItemKeys:  &emptyKeys, // fails validation
+			},
+		},
+	})
+	if !errors.Is(err, migration.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when schedule 2 fails validation, got %v", err)
+	}
+
+	jobs, err := database.ListJobsContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("expected 0 jobs created when schedule 2 fails validation, got %d: %+v", len(jobs), jobs)
+	}
+}
+
+func TestAppendExistingFlashDriveMatchesPresetOrPathNotLabel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database := newTestDB(t)
+
+	root := t.TempDir()
+	sourceRoot := filepath.Join(root, "ab-source")
+	destDir := filepath.Join(root, "vault-dest")
+	for _, dir := range []string{sourceRoot, destDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Writable Dest",
+		Type:   "local",
+		Config: fmt.Sprintf(`{"path":%q}`, destDir),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Existing Job has a normal folder named "Flash Drive" pointing to /mnt/user/Flash Drive (NOT /boot or preset=flash).
+	existingJob, _, err := database.CreateJobWithItems(ctx, db.Job{
+		Name:            "Existing Job",
+		Enabled:         true,
+		BackupTypeChain: "full",
+		StorageDestID:   destID,
+		JobKind:         db.JobKindStandard,
+	}, []db.JobItem{
+		{
+			ItemType: "folder",
+			ItemName: "Flash Drive",
+			ItemID:   "/mnt/user/Flash Drive",
+			Settings: `{"path":"/mnt/user/Flash Drive","preset":""}`,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := database.UpsertMigrationSession(ctx, db.MigrationSession{
+		SourceIdentity: "test:flash-label-collision",
+		SourceKind:     migration.SourceKindAppdataBackup,
+		ConfigPath:     filepath.Join(root, "config.json"),
+		Status:         migration.SessionStatusDiscovered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaryJSON, _ := json.Marshal(migration.ScheduleSettingsSummary{
+		SettingsVersion: 3,
+		ScheduleKey:     "main",
+		Label:           "Main Schedule",
+		Destination:     sourceRoot,
+		FlashBackup:     true,
+		DefaultSkip:     true,
+	})
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "main",
+		Label:               "Main Schedule",
+		SourceRoot:          sourceRoot,
+		SettingsSummaryJSON: string(summaryJSON),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := migration.NewService(database)
+	res, err := svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey: "main",
+				Mode:        migration.ReconstructModeAppendExisting,
+				TargetJobID: existingJob.ID,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+	if res.Schedules[0].AddedItemCount != 1 {
+		t.Fatalf("AddedItemCount = %d, want 1 (Flash Drive Backup should be disambiguated and appended, not deduped against /mnt/user/Flash Drive)", res.Schedules[0].AddedItemCount)
+	}
+	items, err := database.GetJobItemsContext(ctx, existingJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 folder items (normal /mnt/user/Flash Drive + disambiguated /boot flash backup), got %d: %+v", len(items), items)
+	}
+	if items[1].ItemName == "Flash Drive" {
+		t.Errorf("expected disambiguated flash item name, got %q", items[1].ItemName)
+	}
+}
+
+func TestScheduleViewPreviewItemsMarshalsAsExplicitEmptyArray(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database := newTestDB(t)
+
+	root := t.TempDir()
+	sourceRoot := filepath.Join(root, "ab-empty")
+	if err := os.MkdirAll(sourceRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := database.UpsertMigrationSession(ctx, db.MigrationSession{
+		SourceIdentity: "test:empty-preview-items",
+		SourceKind:     migration.SourceKindManual,
+		ConfigPath:     "",
+		Status:         migration.SessionStatusDiscovered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:   sess.ID,
+		ScheduleKey: "main",
+		Label:       "Main Schedule",
+		SourceRoot:  sourceRoot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := migration.NewService(database)
+	view, err := svc.GetSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	raw, err := json.Marshal(view.Schedules[0])
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"preview_items":[]`) {
+		t.Fatalf("expected explicit empty JSON array \"preview_items\":[], got %s", string(raw))
+	}
+}
+
+func TestAppendExistingTwoSchedulesSameTargetJobDisambiguatesCollidingFolderNames(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database := newTestDB(t)
+
+	root := t.TempDir()
+	destPath := filepath.Join(root, "vault-dest")
+	src1 := filepath.Join(root, "ab-main")
+	src2 := filepath.Join(root, "ab-extra")
+	alphaConfigs := filepath.Join(root, "alpha", "configs")
+	betaConfigs := filepath.Join(root, "beta", "configs")
+	for _, dir := range []string{destPath, src1, src2, alphaConfigs, betaConfigs} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	destCfg, _ := json.Marshal(map[string]string{"path": destPath})
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Local Vault",
+		Type:   "local",
+		Config: string(destCfg),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetJobID, err := database.CreateJob(db.Job{
+		Name:            "Shared Target Job",
+		StorageDestID:   destID,
+		BackupTypeChain: "full",
+		Compression:     "zstd",
+		Encryption:      "none",
+		ContainerMode:   "one_by_one",
+		VMMode:          "snapshot",
+		NotifyOn:        "failure",
+		JobKind:         db.JobKindStandard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := database.UpsertMigrationSession(ctx, db.MigrationSession{
+		SourceIdentity: "test:two-append-same-target",
+		SourceKind:     migration.SourceKindManual,
+		ConfigPath:     filepath.Join(root, "config.json"),
+		Status:         migration.SessionStatusDiscovered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s1JSON, _ := json.Marshal(migration.ScheduleSettingsSummary{
+		ScheduleKey:  "main",
+		Label:        "Main Schedule",
+		Destination:  src1,
+		IncludeFiles: []string{alphaConfigs},
+	})
+	s2JSON, _ := json.Marshal(migration.ScheduleSettingsSummary{
+		ScheduleKey:  "extra",
+		Label:        "Extra Schedule",
+		Destination:  src2,
+		IncludeFiles: []string{betaConfigs},
+	})
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "main",
+		Label:               "Main Schedule",
+		SourceRoot:          src1,
+		SettingsSummaryJSON: string(s1JSON),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.UpsertMigrationSchedule(ctx, db.MigrationSchedule{
+		SessionID:           sess.ID,
+		ScheduleKey:         "extra",
+		Label:               "Extra Schedule",
+		SourceRoot:          src2,
+		SettingsSummaryJSON: string(s2JSON),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := migration.NewService(database)
+	res, err := svc.ReconstructProductionJobs(ctx, sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey: "main",
+				Mode:        migration.ReconstructModeAppendExisting,
+				TargetJobID: targetJobID,
+			},
+			{
+				ScheduleKey: "extra",
+				Mode:        migration.ReconstructModeAppendExisting,
+				TargetJobID: targetJobID,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+	if len(res.Schedules) != 2 {
+		t.Fatalf("expected 2 schedule results, got %d", len(res.Schedules))
+	}
+	if res.Schedules[0].AddedItemCount != 1 || res.Schedules[1].AddedItemCount != 1 {
+		t.Fatalf("expected AddedItemCount 1 and 1, got %d and %d", res.Schedules[0].AddedItemCount, res.Schedules[1].AddedItemCount)
+	}
+
+	items, err := database.GetJobItemsContext(ctx, targetJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected both folders appended (2 items), got %d: %+v", len(items), items)
+	}
+	if items[0].ItemName == items[1].ItemName {
+		t.Fatalf("expected distinct disambiguated folder item names, both got %q", items[0].ItemName)
+	}
+	if items[0].ItemName != "configs" || items[1].ItemName != "beta-configs" {
+		t.Errorf("expected names [configs, beta-configs], got [%q, %q]", items[0].ItemName, items[1].ItemName)
 	}
 }

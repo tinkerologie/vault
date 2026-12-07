@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   isImportedHistoryJob,
+  isReadOnlyLegacyDestination,
   normalizeImportedArtifact,
   parseImportedRestorePoint,
   canBrowseArtifact,
@@ -17,6 +18,15 @@ describe('imported-history helpers', () => {
     expect(isImportedHistoryJob({ id: 2, job_kind: 'standard' })).toBe(false)
     expect(isImportedHistoryJob({ id: 3 })).toBe(false)
     expect(isImportedHistoryJob(null)).toBe(false)
+  })
+
+  it('identifies read-only legacy Destinations by read_only or migration_source', () => {
+    expect(isReadOnlyLegacyDestination({ id: 1, read_only: true, migration_source: '' })).toBe(true)
+    expect(isReadOnlyLegacyDestination({ id: 2, read_only: false, migration_source: 'appdata.backup' })).toBe(true)
+    expect(isReadOnlyLegacyDestination({ id: 3, read_only: true, migration_source: 'appdata.backup' })).toBe(true)
+    expect(isReadOnlyLegacyDestination({ id: 4, read_only: false, migration_source: '' })).toBe(false)
+    expect(isReadOnlyLegacyDestination({ id: 5 })).toBe(false)
+    expect(isReadOnlyLegacyDestination(null)).toBe(false)
   })
 
   it('normalizes LegacyArtifactMetadata into modal-compatible artifact shape', () => {

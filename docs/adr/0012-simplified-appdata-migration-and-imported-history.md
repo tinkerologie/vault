@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0013
 ---
 
 # Simplify AppData Backup migration and separate imported history from future Jobs

@@ -185,21 +185,6 @@ func TestMappingHelperEdgeCases(t *testing.T) {
 	if got := defaultProductionDestName("extra"); got != "Vault AppData Backups Extra" {
 		t.Errorf("defaultProductionDestName(extra) = %q", got)
 	}
-	if got := deriveDefaultProductionPath("", "main"); got != "/mnt/user/vault-appdata-backups" {
-		t.Errorf("deriveDefaultProductionPath empty main = %q", got)
-	}
-	if got := deriveDefaultProductionPath("", "extra"); got != "/mnt/user/vault-appdata-backups-extra" {
-		t.Errorf("deriveDefaultProductionPath empty extra = %q", got)
-	}
-	if got := deriveDefaultProductionPath("/mnt/user/backups/appdata", "main"); got != "/mnt/user/backups/vault-appdata" {
-		t.Errorf("deriveDefaultProductionPath main = %q", got)
-	}
-	if got := deriveDefaultProductionPath("/mnt/user/backups/appdata", "extra"); got != "/mnt/user/backups/vault-appdata-extra" {
-		t.Errorf("deriveDefaultProductionPath extra = %q", got)
-	}
-	if got := deriveDefaultProductionPath("/", "main"); !strings.Contains(got, "vault-appdata-backups") {
-		t.Errorf("deriveDefaultProductionPath root = %q", got)
-	}
 	merged := mergeUniqueStrings([]string{"a", "", "b", "a"}, []string{"b", "c", " "})
 	if len(merged) != 3 {
 		t.Errorf("mergeUniqueStrings = %v, want 3 unique items", merged)
@@ -841,51 +826,51 @@ func TestMigrationCoverageTopUp(t *testing.T) {
 	existingDests := map[string]db.StorageDestination{
 		"taken dest": {ID: 99, Name: "Taken Dest"},
 	}
-	_, pConflicts := planNewDestination(
+	_, pConflicts, pErr := planNewDestination(
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "main", SourceRoot: multiRoot},
 		ReconstructScheduleInput{DestinationName: "S3 Dest", DestinationType: "s3", DestinationConfig: ""},
 		existingDests, nil, claimed, []string{multiRoot}, nil,
 	)
-	if len(pConflicts) == 0 {
-		t.Error("expected conflict for s3 destination with empty config")
+	if pErr != nil || len(pConflicts) == 0 {
+		t.Errorf("expected conflict for s3 destination with empty config, got err=%v conflicts=%+v", pErr, pConflicts)
 	}
-	_, pConflicts2 := planNewDestination(
+	_, pConflicts2, pErr2 := planNewDestination(
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "extra", SourceRoot: extraRoot},
 		ReconstructScheduleInput{DestinationName: "Taken Dest", DestinationType: "local", DestinationConfig: fmt.Sprintf(`{"path":%q}`, filepath.Join(tmp, "json-dest"))},
 		existingDests, nil, claimed, []string{multiRoot}, nil,
 	)
-	if len(pConflicts2) == 0 {
-		t.Error("expected conflict for existing destination name")
+	if pErr2 != nil || len(pConflicts2) == 0 {
+		t.Errorf("expected conflict for existing destination name, got err=%v conflicts=%+v", pErr2, pConflicts2)
 	}
 	claimed["dup name"] = filepath.Join(tmp, "path-a")
-	_, pConflicts3 := planNewDestination(
+	_, pConflicts3, pErr3 := planNewDestination(
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "extra", SourceRoot: extraRoot},
 		ReconstructScheduleInput{DestinationName: "Dup Name", DestinationPath: filepath.Join(tmp, "path-b")},
 		existingDests, nil, claimed, []string{multiRoot}, nil,
 	)
-	if len(pConflicts3) == 0 {
-		t.Error("expected conflict for duplicate destination name pointing to different paths")
+	if pErr3 != nil || len(pConflicts3) == 0 {
+		t.Errorf("expected conflict for duplicate destination name pointing to different paths, got err=%v conflicts=%+v", pErr3, pConflicts3)
 	}
-	_, pConflicts4 := planNewDestination(
+	_, _, pErr4 := planNewDestination(
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "extra", SourceRoot: extraRoot},
 		ReconstructScheduleInput{},
 		existingDests, nil, map[string]string{}, []string{multiRoot}, nil,
 	)
-	if len(pConflicts4) != 0 {
-		t.Errorf("expected default extra destination to plan cleanly, got %+v", pConflicts4)
+	if !errors.Is(pErr4, ErrInvalidInput) {
+		t.Errorf("expected ErrInvalidInput when destination path/config omitted, got %v", pErr4)
 	}
-	_, pConflicts5 := planNewDestination(
+	_, pConflicts5, pErr5 := planNewDestination(
 		plannedSchedule{},
 		db.MigrationSchedule{ScheduleKey: "main", SourceRoot: multiRoot},
 		ReconstructScheduleInput{DestinationName: "Overlap", DestinationPath: multiRoot},
 		existingDests, nil, map[string]string{}, []string{multiRoot}, nil,
 	)
-	if len(pConflicts5) == 0 {
-		t.Error("expected conflict for destination overlapping legacy root")
+	if pErr5 != nil || len(pConflicts5) == 0 {
+		t.Errorf("expected conflict for destination overlapping legacy root, got err=%v conflicts=%+v", pErr5, pConflicts5)
 	}
 	if !isDeniedPluginOrConfigPath("/mnt/user/custom/cfg.json", "/mnt/user/custom/cfg.json") {
 		t.Error("expected exact configPath denied")

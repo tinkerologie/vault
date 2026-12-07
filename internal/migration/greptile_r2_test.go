@@ -781,13 +781,13 @@ func TestMigration_CoverageTopUpExtra(t *testing.T) {
 		"own ro":      {ID: 10, Name: "Own RO", Type: "local", ReadOnly: true, Config: `{"path":"/mnt/user/ok"}`},
 		"own overlap": {ID: 11, Name: "Own Overlap", Type: "local", Config: `{"path":"` + legacyRoot + `"}`},
 	}
-	_, cRO := planNewDestination(plannedSchedule{}, db.MigrationSchedule{ScheduleKey: "main", ProductionDestID: 10}, ReconstructScheduleInput{DestinationName: "Own RO"}, roDests, nil, map[string]string{}, []string{legacyRoot}, nil)
-	if len(cRO) == 0 {
-		t.Fatal("expected conflict for own read-only destination")
+	_, cRO, roErr := planNewDestination(plannedSchedule{}, db.MigrationSchedule{ScheduleKey: "main", ProductionDestID: 10}, ReconstructScheduleInput{DestinationName: "Own RO"}, roDests, nil, map[string]string{}, []string{legacyRoot}, nil)
+	if roErr != nil || len(cRO) == 0 {
+		t.Fatalf("expected conflict for own read-only destination, got err=%v conflicts=%+v", roErr, cRO)
 	}
-	_, cOv := planNewDestination(plannedSchedule{}, db.MigrationSchedule{ScheduleKey: "main", ProductionDestID: 11}, ReconstructScheduleInput{DestinationName: "Own Overlap"}, roDests, nil, map[string]string{}, []string{legacyRoot}, nil)
-	if len(cOv) == 0 {
-		t.Fatal("expected conflict for own destination overlapping legacy root")
+	_, cOv, ovErr := planNewDestination(plannedSchedule{}, db.MigrationSchedule{ScheduleKey: "main", ProductionDestID: 11}, ReconstructScheduleInput{DestinationName: "Own Overlap"}, roDests, nil, map[string]string{}, []string{legacyRoot}, nil)
+	if ovErr != nil || len(cOv) == 0 {
+		t.Fatalf("expected conflict for own destination overlapping legacy root, got err=%v conflicts=%+v", ovErr, cOv)
 	}
 
 	// 3. inplace.go: prepareInPlacePlanForSource branches + stageInPlaceArtifact file-as-setdir.

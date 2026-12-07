@@ -70,6 +70,31 @@ type ImportResult struct {
 	ImportedRestorePoints []ImportedSetInfo `json:"imported_restore_points"`
 }
 
+// RemoveImportedHistoryResult summarizes the database records removed by
+// RemoveImportedHistory.
+type RemoveImportedHistoryResult = db.RemoveImportedHistoryResult
+
+// RemoveImportedHistory atomically removes Vault's read-only database records
+// for an Imported History Job (job_kind = 'legacy_history'), its imported
+// Restore Points, its schedule/set links, and its unreferenced read-only legacy
+// Destination without touching any files on disk or any standard Vault Job.
+func (s *Service) RemoveImportedHistory(ctx context.Context, jobID int64) (RemoveImportedHistoryResult, error) {
+	if jobID <= 0 {
+		return RemoveImportedHistoryResult{}, fmt.Errorf("%w: job_id must be positive", ErrInvalidInput)
+	}
+	res, err := s.db.RemoveImportedHistory(ctx, jobID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return RemoveImportedHistoryResult{}, fmt.Errorf("%w: imported history job %d not found", ErrNotFound, jobID)
+		}
+		if errors.Is(err, db.ErrNotImportedHistory) {
+			return RemoveImportedHistoryResult{}, fmt.Errorf("%w: job %d is not an imported history job", ErrConflict, jobID)
+		}
+		return RemoveImportedHistoryResult{}, err
+	}
+	return res, nil
+}
+
 // LegacyRestorePointMetadata is stored in restore_points.metadata for each
 // imported legacy ab_* set. It explicitly records the legacy source and typed
 // artifact inventory rather than native Vault container item directories.

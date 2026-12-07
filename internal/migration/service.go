@@ -456,19 +456,57 @@ func (s *Service) ListSessions(ctx context.Context) ([]SessionListItem, error) {
 	for _, row := range rows {
 		var summary SessionSummary
 		_ = json.Unmarshal([]byte(row.SummaryJSON), &summary)
+		hasImportedHistory, hasLinkedVaultJob := s.sessionConversionFlags(ctx, row.ID)
 		out = append(out, SessionListItem{
-			ID:             row.ID,
-			SourceIdentity: row.SourceIdentity,
-			SourceKind:     row.SourceKind,
-			ConfigPath:     row.ConfigPath,
-			Status:         row.Status,
-			NeedsAttention: row.NeedsAttention,
-			Summary:        summary,
-			CreatedAt:      row.CreatedAt,
-			UpdatedAt:      row.UpdatedAt,
+			ID:                 row.ID,
+			SourceIdentity:     row.SourceIdentity,
+			SourceKind:         row.SourceKind,
+			ConfigPath:         row.ConfigPath,
+			Status:             row.Status,
+			NeedsAttention:     row.NeedsAttention,
+			HasImportedHistory: hasImportedHistory,
+			HasLinkedVaultJob:  hasLinkedVaultJob,
+			Summary:            summary,
+			CreatedAt:          row.CreatedAt,
+			UpdatedAt:          row.UpdatedAt,
 		})
 	}
 	return out, nil
+}
+
+func (s *Service) sessionConversionFlags(ctx context.Context, sessionID int64) (hasImportedHistory bool, hasLinkedVaultJob bool) {
+	schedules, err := s.db.ListMigrationSchedules(ctx, sessionID)
+	if err != nil || len(schedules) == 0 {
+		return false, false
+	}
+	legacyCount := 0
+	legacyLinkedCount := 0
+	allLinked := true
+	for _, sc := range schedules {
+		hasLegacy := false
+		if sc.LegacyJobID > 0 {
+			if _, err := s.db.GetJobContext(ctx, sc.LegacyJobID); err == nil {
+				hasLegacy = true
+				legacyCount++
+			}
+		}
+		hasProd := false
+		if sc.ProductionJobID > 0 {
+			if _, err := s.db.GetJobContext(ctx, sc.ProductionJobID); err == nil {
+				hasProd = true
+			}
+		}
+		if hasLegacy && hasProd {
+			legacyLinkedCount++
+		}
+		if !hasProd {
+			allLinked = false
+		}
+	}
+	if legacyCount > 0 {
+		return true, legacyLinkedCount == legacyCount
+	}
+	return false, allLinked
 }
 
 // GetSession returns the full hydrated SessionView for a persisted session.
@@ -781,19 +819,39 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		liveContainersOnce bool
 	)
 	hasConfig := strings.TrimSpace(sess.ConfigPath) != ""
+	var inferredBySched map[string][]string
+	if !hasConfig {
+		inferredBySched = inferredContainersBySchedule(dbSets, dbArtifacts)
+	}
+	legacyRoots := make([]string, 0, len(dbSchedules))
+	for _, sc := range dbSchedules {
+		if root := strings.TrimSpace(sc.SourceRoot); root != "" {
+			legacyRoots = append(legacyRoots, filepath.Clean(root))
+		}
+	}
 
 	schedViews := make([]ScheduleView, 0, len(dbSchedules))
 	for _, sc := range dbSchedules {
 		var summary ScheduleSettingsSummary
-		var summaryPtr *ScheduleSettingsSummary
-		if err := json.Unmarshal([]byte(sc.SettingsSummaryJSON), &summary); err == nil && summary.ScheduleKey != "" {
-			summaryPtr = &summary
+		if err := json.Unmarshal([]byte(sc.SettingsSummaryJSON), &summary); err != nil || summary.ScheduleKey == "" {
+			summary = ScheduleSettingsSummary{
+				ScheduleKey: sc.ScheduleKey,
+				Label:       sc.Label,
+				Destination: sc.SourceRoot,
+			}
 		}
+		summaryPtr := &summary
 		notes := []TranslationNote{}
 		missingContainers := []string{}
 		var previewContainers []string
-		if summaryPtr != nil && hasConfig {
-			notes = collectTranslationNotes(*summaryPtr)
+		previewItems := []PreviewItem{}
+		inferred := inferredBySched[sc.ScheduleKey]
+		canInfer := hasConfig || len(inferred) > 0
+		if canInfer {
+			eff := effectiveScheduleSummary(*summaryPtr, hasConfig, inferred)
+			if hasConfig {
+				notes = collectTranslationNotes(eff, legacyRoots)
+			}
 			if s.containers != nil {
 				if !liveContainersOnce {
 					liveContainersOnce = true
@@ -808,10 +866,11 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 					}
 				}
 				if liveContainers != nil {
-					missingContainers = missingContainersForSchedule(*summaryPtr, liveContainers, liveList)
+					missingContainers = missingContainersForSchedule(eff, liveContainers, liveList)
 				}
 			}
-			previewContainers = orderedSelectedContainers(*summaryPtr, liveList)
+			previewContainers = orderedSelectedContainers(eff, liveList)
+			previewItems = previewItemsForSchedule(eff, legacyRoots, liveContainers, liveList)
 		}
 		sv := ScheduleView{
 			ID:                        sc.ID,
@@ -831,11 +890,14 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 			Notes:                     notes,
 			MissingContainers:         missingContainers,
 			PreviewContainers:         previewContainers,
+			PreviewItems:              previewItems,
 		}
 		if sc.ProductionJobID > 0 {
-			if job, jobErr := s.db.GetJob(sc.ProductionJobID); jobErr == nil {
+			if job, jobErr := s.db.GetJobContext(ctx, sc.ProductionJobID); jobErr == nil {
 				sv.ScheduleLocked = job.ScheduleLocked
 				sv.ScheduleEnabled = job.Enabled
+			} else if errors.Is(jobErr, db.ErrNotFound) {
+				sv.ProductionJobID = 0
 			}
 		}
 		schedViews = append(schedViews, sv)

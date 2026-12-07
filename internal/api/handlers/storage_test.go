@@ -1638,3 +1638,85 @@ func TestStorageDelete_ForceWithoutDependentsStillNoContent(t *testing.T) {
 		t.Fatalf("status = %d, want 204; body: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestStorageListAndGet_ExposesReadOnlyAndMigrationSource(t *testing.T) {
+	t.Parallel()
+	d := newTestDB(t)
+	h := NewStorageHandler(d, nil, nil)
+
+	stdCfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	stdID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name:   "Standard Local",
+		Type:   "local",
+		Config: string(stdCfg),
+	})
+	if err != nil {
+		t.Fatalf("create standard dest: %v", err)
+	}
+
+	legacyCfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	legacyID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name:            "Imported AppData Source",
+		Type:            "local",
+		Config:          string(legacyCfg),
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatalf("create legacy dest: %v", err)
+	}
+
+	// GET /api/v1/storage (List)
+	wList := httptest.NewRecorder()
+	h.List(wList, httptest.NewRequest(http.MethodGet, "/api/v1/storage", nil))
+	if wList.Code != http.StatusOK {
+		t.Fatalf("List status = %d, want 200; body: %s", wList.Code, wList.Body.String())
+	}
+	var listed []map[string]any
+	if err := json.NewDecoder(wList.Body).Decode(&listed); err != nil {
+		t.Fatalf("decode List: %v", err)
+	}
+	byID := make(map[int64]map[string]any, len(listed))
+	for _, item := range listed {
+		idFloat, _ := item["id"].(float64)
+		byID[int64(idFloat)] = item
+	}
+	gotLegacy, ok := byID[legacyID]
+	if !ok {
+		t.Fatalf("legacy destination %d missing from List response", legacyID)
+	}
+	if ro, _ := gotLegacy["read_only"].(bool); !ro {
+		t.Errorf("List legacy read_only = %v, want true", gotLegacy["read_only"])
+	}
+	if src, _ := gotLegacy["migration_source"].(string); src != "appdata.backup" {
+		t.Errorf("List legacy migration_source = %q, want appdata.backup", src)
+	}
+	gotStd, ok := byID[stdID]
+	if !ok {
+		t.Fatalf("standard destination %d missing from List response", stdID)
+	}
+	if ro, exists := gotStd["read_only"]; !exists || ro != false {
+		t.Errorf("List standard read_only = %v (exists=%v), want false", ro, exists)
+	}
+	if src, exists := gotStd["migration_source"]; !exists || src != "" {
+		t.Errorf("List standard migration_source = %v (exists=%v), want empty string", src, exists)
+	}
+
+	// GET /api/v1/storage/{id} (Get)
+	wGet := httptest.NewRecorder()
+	idStr := strconv.FormatInt(legacyID, 10)
+	h.Get(wGet, reqWithID(http.MethodGet, "/api/v1/storage/"+idStr, idStr, nil))
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("Get status = %d, want 200; body: %s", wGet.Code, wGet.Body.String())
+	}
+	var single map[string]any
+	if err := json.NewDecoder(wGet.Body).Decode(&single); err != nil {
+		t.Fatalf("decode Get: %v", err)
+	}
+	if ro, _ := single["read_only"].(bool); !ro {
+		t.Errorf("Get legacy read_only = %v, want true", single["read_only"])
+	}
+	if src, _ := single["migration_source"].(string); src != "appdata.backup" {
+		t.Errorf("Get legacy migration_source = %q, want appdata.backup", src)
+	}
+}

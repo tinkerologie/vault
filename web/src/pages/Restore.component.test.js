@@ -31,6 +31,9 @@ vi.mock('../lib/api.js', () => ({
     approveInPlaceLegacyRestore: vi.fn(),
     executeInPlaceLegacyRestore: vi.fn(),
     cancelAppdataMigrationOperation: vi.fn(),
+    removeImportedHistory: vi.fn(),
+    listStorage: vi.fn(),
+    reconstructMigrationJobs: vi.fn(),
   },
   isReplicaMode: () => false,
 }))
@@ -474,5 +477,135 @@ describe('Restore page — Imported History Jobs (#808)', () => {
     })
     expect(screen.getByText('Verified')).toBeTruthy()
     expect(screen.queryByText(/Restore blocked/i)).toBeNull()
+  })
+
+  it('opens confirmation dialog explaining DB-only removal and removes imported history on confirm', async () => {
+    api.listJobsForRestore
+      .mockResolvedValueOnce([standardJob, importedJobA])
+      .mockResolvedValueOnce([standardJob])
+    api.getRestorePoints.mockResolvedValue(sampleImportedRestorePoints)
+    api.removeImportedHistory.mockResolvedValue({
+      job_id: 10,
+      job_name: 'AppData Backup (Main)',
+      removed_restore_points: 1,
+      removed_destination_id: 42,
+      removed_destination_name: 'AppData Backup (Main)',
+      cleared_schedules: 1,
+      cleared_sets: 1,
+    })
+
+    render(Restore)
+
+    const importedTab = await screen.findByRole('tab', { name: /Imported Backups/i })
+    await fireEvent.click(importedTab)
+    expect(await screen.findByText('ab_20260401_030000')).toBeTruthy()
+
+    // Open confirmation dialog and cancel first.
+    await fireEvent.click(screen.getByRole('button', { name: /Remove Imported History/i }))
+    expect(await screen.findByText(/only Vault's imported history records/i)).toBeTruthy()
+    expect(screen.getByText(/files on disk.*never/i)).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }))
+    expect(api.removeImportedHistory).not.toHaveBeenCalled()
+
+    // Open again and confirm removal.
+    await fireEvent.click(screen.getByRole('button', { name: /Remove Imported History/i }))
+    const dialogButtons = screen.getAllByRole('button', { name: /Remove Imported History/i })
+    await fireEvent.click(dialogButtons[dialogButtons.length - 1])
+
+    await waitFor(() => {
+      expect(api.removeImportedHistory).toHaveBeenCalledWith(10)
+    })
+    await waitFor(() => {
+      expect(api.listJobsForRestore).toHaveBeenCalledTimes(2)
+    })
+    expect(await screen.findByText(/Files on disk were not touched/i)).toBeTruthy()
+  })
+
+  it('shows an error alert when removeImportedHistory fails', async () => {
+    api.listJobsForRestore.mockResolvedValue([importedJobA])
+    api.getRestorePoints.mockResolvedValue(sampleImportedRestorePoints)
+    api.removeImportedHistory.mockRejectedValue(new Error('database busy'))
+
+    render(Restore)
+
+    expect(await screen.findByText('ab_20260401_030000')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: /Remove Imported History/i }))
+    const dialogButtons = screen.getAllByRole('button', { name: /Remove Imported History/i })
+    await fireEvent.click(dialogButtons[dialogButtons.length - 1])
+
+    expect(await screen.findByText(/database busy/i)).toBeTruthy()
+  })
+
+  it('shows Convert to Vault Job alongside Remove Imported History when unlinked and creates a linked Vault Job via shared modal', async () => {
+    const unlinkedSession = {
+      id: 7,
+      source_kind: 'manual',
+      config_path: '',
+      schedules: [
+        {
+          id: 1,
+          schedule_key: 'main',
+          label: 'Manual backup source',
+          source_root: '/mnt/user/appdatabackups',
+          legacy_job_id: 10,
+          production_job_id: 0,
+          proposed_production_job_name: 'AppData Backup',
+          preview_items: [
+            { key: 'container:mosquitto', item_type: 'container', item_name: 'mosquitto', stale: false, pre_checked: true },
+            { key: 'container:old-svc', item_type: 'container', item_name: 'old-svc', stale: true, pre_checked: false },
+          ],
+        },
+      ],
+      sets: [],
+    }
+    const linkedSession = {
+      ...unlinkedSession,
+      schedules: [{ ...unlinkedSession.schedules[0], production_job_id: 88 }],
+    }
+
+    api.listJobsForRestore.mockResolvedValue([importedJobA])
+    api.getRestorePoints.mockResolvedValue(sampleImportedRestorePoints)
+    api.getAppdataMigrationSession.mockResolvedValue(unlinkedSession)
+    api.listStorage.mockResolvedValue([
+      { id: 12, name: 'Vault Local', type: 'local', config: '{"path":"/mnt/user/vault"}', read_only: false, migration_source: '' },
+    ])
+    api.reconstructMigrationJobs.mockResolvedValue({
+      session: linkedSession,
+      schedules: [{ schedule_key: 'main', mode: 'create_new', production_job_id: 88, production_job_name: 'AppData Backup' }],
+    })
+
+    render(Restore)
+
+    // Both Convert to Vault Job and Remove Imported History buttons appear together.
+    const convertBtn = await screen.findByRole('button', { name: /Convert to Vault Job/i })
+    expect(screen.getByRole('button', { name: /Remove Imported History/i })).toBeTruthy()
+
+    await fireEvent.click(convertBtn)
+    const destSelect = await screen.findByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      expect(Array.from(destSelect.options).map((o) => o.textContent)).toContain('Vault Local (local)')
+    })
+    expect(destSelect.value).toBe('')
+    await fireEvent.change(destSelect, { target: { value: '12' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Create Vault Job/i }))
+
+    await waitFor(() => {
+      expect(api.reconstructMigrationJobs).toHaveBeenCalledWith(7, {
+        schedules: [
+          {
+            schedule_key: 'main',
+            mode: 'create_new',
+            production_job_name: 'AppData Backup',
+            destination_id: 12,
+            selected_item_keys: ['container:mosquitto'],
+          },
+        ],
+      })
+    })
+    expect(await screen.findByText(/Created Vault Job "AppData Backup"/i)).toBeTruthy()
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /Convert to Vault Job/i })).toBeNull()
+    })
   })
 })

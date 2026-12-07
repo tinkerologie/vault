@@ -623,4 +623,14 @@ var dataMigrations = []string{
 	// colliding with an existing job name. Idempotent on re-open.
 	"UPDATE jobs SET name = substr(name, 1, length(name) - 9) || ' (Imported)' WHERE job_kind = 'legacy_history' AND name LIKE '% (Legacy)' AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.name = substr(jobs.name, 1, length(jobs.name) - 9) || ' (Imported)')",
 	"UPDATE jobs SET description = replace(description, 'AppData Backup legacy history', 'AppData Backup history') WHERE job_kind = 'legacy_history' AND description LIKE '%AppData Backup legacy history%'",
+	// Normalize legacy migration_production Jobs to standard (#814 / Spec #813)
+	// so migrated Jobs behave identically to native Vault Jobs while preserving
+	// their Job Items, Destination, schedule, and Migration Session links.
+	// Idempotent on re-open.
+	"UPDATE jobs SET job_kind = 'standard', schedule_locked = 0 WHERE job_kind = 'migration_production'",
+	// Clear any stale health-check failure or open circuit-breaker state on
+	// read-only legacy Destinations (#813). Read-only legacy Destinations are
+	// exempt from write-probe health checks, so pre-existing failure state
+	// would otherwise remain stuck forever. Idempotent on re-open.
+	"UPDATE storage_destinations SET last_health_check_at = NULL, last_health_check_status = '', last_health_check_error = '', consecutive_failures = 0, breaker_state = 'closed', breaker_opened_at = NULL WHERE (read_only = 1 OR TRIM(COALESCE(migration_source, '')) != '') AND (last_health_check_at IS NOT NULL OR COALESCE(last_health_check_status, '') != '' OR COALESCE(last_health_check_error, '') != '' OR COALESCE(consecutive_failures, 0) != 0 OR COALESCE(breaker_state, 'closed') != 'closed' OR breaker_opened_at IS NOT NULL)",
 }

@@ -43,9 +43,13 @@ func healthCheckActivity(dest db.StorageDestination, status, errMsg string, dura
 	return level, message, string(raw)
 }
 
-// RunHealthChecks calls TestConnection on every configured storage
+// RunHealthChecks calls TestConnection on every writable configured storage
 // destination, records the outcome via UpdateStorageDestinationHealth, and
 // broadcasts a WebSocket event so the UI can refresh the health badge.
+// Read-only legacy Destinations (e.g. imported AppData Backup folders) are
+// skipped so Vault never writes probe files into them and never records
+// health-check failures or trips circuit breakers if the old folder is
+// removed from disk.
 // Suitable for scheduling daily; the runner's job mutex is NOT taken, so
 // health checks never block scheduled backups.
 //
@@ -59,11 +63,25 @@ func (r *Runner) RunHealthChecks() {
 		log.Printf("runner: health check: failed to list storage destinations: %v", err)
 		return
 	}
-	if len(dests) == 0 {
+	checkable := make([]db.StorageDestination, 0, len(dests))
+	clearedLegacy := false
+	for _, dest := range dests {
+		if dest.IsReadOnlyLegacy() {
+			if r.clearStaleLegacyHealth(dest) {
+				clearedLegacy = true
+			}
+			continue
+		}
+		checkable = append(checkable, dest)
+	}
+	if len(checkable) == 0 {
+		if clearedLegacy {
+			r.scheduleSnapshotFlush()
+		}
 		return
 	}
-	log.Printf("runner: running health check across %d storage destination(s)", len(dests))
-	for _, dest := range dests {
+	log.Printf("runner: running health check across %d storage destination(s)", len(checkable))
+	for _, dest := range checkable {
 		r.checkOneStorage(dest)
 	}
 	r.scheduleSnapshotFlush()
@@ -71,11 +89,41 @@ func (r *Runner) RunHealthChecks() {
 
 // CheckStorageDestination runs a one-shot health check against a single
 // destination. Used by the API "Check now" button on the Storage page.
-// Returns (status, errorMessage). Always persists the result.
+// Returns (status, errorMessage). Always persists the result for writable
+// destinations; read-only legacy destinations are exempt from write-probe
+// health checks and return ("skipped", reason), clearing any pre-existing
+// stale failure/breaker state without probing disk.
 func (r *Runner) CheckStorageDestination(dest db.StorageDestination) (string, string) {
+	if dest.IsReadOnlyLegacy() {
+		if r.clearStaleLegacyHealth(dest) {
+			r.scheduleSnapshotFlush()
+		}
+		return "skipped", "read-only legacy destinations are exempt from write-probe health checks"
+	}
 	status, errMsg := r.checkOneStorage(dest)
 	r.scheduleSnapshotFlush()
 	return status, errMsg
+}
+
+func hasStaleLegacyHealth(dest db.StorageDestination) bool {
+	return dest.LastHealthCheckAt != nil ||
+		dest.LastHealthCheckStatus != "" ||
+		dest.LastHealthCheckError != "" ||
+		dest.ConsecutiveFailures != 0 ||
+		(dest.BreakerState != "" && dest.BreakerState != "closed") ||
+		dest.BreakerOpenedAt != nil
+}
+
+func (r *Runner) clearStaleLegacyHealth(dest db.StorageDestination) bool {
+	if !hasStaleLegacyHealth(dest) {
+		return false
+	}
+	if err := r.db.ClearStorageDestinationHealth(dest.ID); err != nil {
+		log.Printf("runner: health check: failed to clear stale health state for legacy dest %q (id=%d): %v", dest.Name, dest.ID, err)
+		return false
+	}
+	r.broadcastStorageHealth(dest.ID, "", "")
+	return true
 }
 
 func (r *Runner) checkOneStorage(dest db.StorageDestination) (string, string) {

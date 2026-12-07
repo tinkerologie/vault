@@ -164,6 +164,24 @@ func (d *DB) UpdateStorageDestinationHealth(id int64, status, errMsg string) err
 	return err
 }
 
+// ClearStorageDestinationHealth resets persisted health-check and circuit-breaker
+// failure state on a destination (used for read-only legacy destinations that
+// are exempt from write-probe health checks).
+func (d *DB) ClearStorageDestinationHealth(id int64) error {
+	_, err := d.Exec(
+		`UPDATE storage_destinations SET
+		last_health_check_at = NULL,
+		last_health_check_status = '',
+		last_health_check_error = '',
+		consecutive_failures = 0,
+		breaker_state = 'closed',
+		breaker_opened_at = NULL
+		WHERE id = ?`,
+		id,
+	)
+	return err
+}
+
 // MarkHealthRecoveredByBackup promotes a destination from "failed" to "ok"
 // after a qualifying backup run writes data to it, provided no newer health
 // check ran after runStartedAt. Returns true only when the row transitioned

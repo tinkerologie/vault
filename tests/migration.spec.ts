@@ -64,7 +64,7 @@ function buildSession(state: MigrationMockState) {
         label: 'Main Schedule',
         legacy_job_id: state.imported ? 101 : 0,
         production_job_id: state.reconstructed ? 202 : 0,
-        production_dest_id: state.reconstructed ? 1 : 0,
+        production_dest_id: state.reconstructed ? 2 : 0,
         proposed_legacy_job_name: 'AppData Backup (Imported)',
         proposed_production_job_name: 'AppData Backup',
         proposed_dest_name: 'Vault AppData Backups',
@@ -79,6 +79,16 @@ function buildSession(state: MigrationMockState) {
           container_order: ['mosquitto'],
         },
         preview_containers: ['mosquitto'],
+        preview_items: [
+          {
+            key: 'container:mosquitto',
+            item_type: 'container',
+            item_name: 'mosquitto',
+            group: '',
+            stale: false,
+            pre_checked: true,
+          },
+        ],
         missing_containers: [],
         notes: [
           {
@@ -287,10 +297,11 @@ async function setupMigrationMocks(page: Page, state: MigrationMockState) {
               mode: 'create_new',
               production_job_id: 202,
               production_job_name: 'AppData Backup',
-              production_dest_id: 1,
-              production_dest_name: 'Local Backup Drive',
+              production_dest_id: 2,
+              production_dest_name: 'Offsite S3',
               schedule_cron: '0 3 * * *',
               container_count: 1,
+              added_item_count: 1,
             },
           ],
         }),
@@ -342,21 +353,28 @@ test.describe('AppData Backup Guided Migration', () => {
     await page.getByRole('button', { name: 'Verify All' }).click();
     await expect(page.getByText('Verified').first()).toBeVisible();
 
-    // 3. Step 3 (Import): review sets, future Vault Job config, and non-blocking translation notes.
+    // 3. Step 3 (Migrate & Convert): review checklist, select mandatory writable Destination, and commit.
     await page.getByRole('button', { name: /Continue to Import/i }).click();
-    await expect(page.getByRole('heading', { name: /Import Backups & Configure Future Jobs/i })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Migrate & Convert to Vault/i })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Convert to Vault Job/i })).toBeVisible();
     await expect(page.getByText(/Custom hook scripts require manual review/i)).toBeVisible();
-    await expect(page.getByText(/1 container \(mosquitto\)/i)).toBeVisible();
+    await expect(page.getByLabel('Include container mosquitto')).toBeChecked();
 
-    await page.getByRole('button', { name: /Import & Continue/i }).click();
+    const destSelect = page.getByLabel(/Storage Destination/i);
+    await expect(destSelect).toHaveValue('');
+    await destSelect.selectOption('2');
 
-    // 4. Step 4 (Finish): auto-completes session and shows summary + Restore link + reminder.
+    await page.getByRole('button', { name: /^Migrate & Convert$/i }).click();
+
+    // 4. Step 4 (Finish): auto-completes session and shows summary + Restore link + Future Vault Job + reminder.
     await expect(page.getByRole('heading', { name: /Migration Complete/i })).toBeVisible();
     await expect(page.getByText(/1 backup set/i)).toBeVisible();
     await expect(page.getByRole('link', { name: /View & Restore Imported Backups/i })).toHaveAttribute(
       'href',
       '#/restore?job=101',
     );
+    await expect(page.getByRole('heading', { name: /Future Vault Jobs/i })).toBeVisible();
+    await expect(page.getByText('AppData Backup', { exact: true })).toBeVisible();
     await expect(page.getByText(/disable your old AppData Backup plugin/i)).toBeVisible();
   });
 
@@ -380,7 +398,7 @@ test.describe('AppData Backup Guided Migration', () => {
 
     await expect(page.getByText('ab_20260401_030000')).toBeVisible();
     await page.getByRole('button', { name: /Continue to Import/i }).click();
-    await expect(page.getByRole('heading', { name: /Import Backups & Configure Future Jobs/i })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Migrate & Convert to Vault/i })).toBeVisible();
 
     const hasOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2

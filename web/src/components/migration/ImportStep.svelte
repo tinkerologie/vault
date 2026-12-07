@@ -2,11 +2,18 @@
   import { onMount } from 'svelte'
   import { api } from '../../lib/api.js'
   import { ICONS } from '../../lib/icons.js'
-  import { isImportedHistoryJob } from '../../lib/imported-history.js'
+  import { isImportedHistoryJob, isReadOnlyLegacyDestination } from '../../lib/imported-history.js'
+  import {
+    buildChecklistItems,
+    defaultCheckedMap,
+    destinationOverlapsRoots,
+    getSelectedItemKeys,
+    sessionHasConfig,
+    validateDestPathAgainstRoots,
+  } from '../../lib/migration-checklist.js'
   import { formatBytes } from '../../lib/utils.js'
-  import PathBrowser from '../PathBrowser.svelte'
-
-  const NEW_DEST_VALUE = '__new__'
+  import Modal from '../Modal.svelte'
+  import StorageForm from '../StorageForm.svelte'
 
   let {
     session,
@@ -31,16 +38,33 @@
   let reconstructConflicts = $state([])
   let submitting = $state(false)
   let localError = $state('')
+  let showCreateDestModal = $state(false)
+  let createDestScheduleKey = $state('')
+  let createDestToast = $state('')
 
   const sets = $derived(session?.sets ?? [])
   const schedules = $derived(session?.schedules ?? [])
-  const hasConfig = $derived(
-    Boolean(session?.config_path?.trim()) ||
-      schedules.some((sc) => (sc.settings_summary?.settings_version ?? 0) > 0),
+  const hasConfig = $derived(sessionHasConfig(session))
+  function hasExplicitEmptyPreview(sc) {
+    return Array.isArray(sc?.preview_items) && sc.preview_items.length === 0
+  }
+
+  const hasConvertibleSchedules = $derived(
+    schedules.some((sc) =>
+      hasExplicitEmptyPreview(sc)
+        ? false
+        : hasConfig || buildChecklistItems(sc).length > 0,
+    ),
+  )
+
+  const legacySourceRoots = $derived(
+    schedules
+      .map((sc) => (sc?.source_root || '').trim())
+      .filter(Boolean),
   )
 
   const writableDestinations = $derived(
-    loadedDestinations.filter((d) => !d.read_only && !d.migration_source),
+    loadedDestinations.filter((d) => !isReadOnlyLegacyDestination(d)),
   )
   const writableJobs = $derived(
     loadedJobs.filter((j) => !isImportedHistoryJob(j) && !j.source_id),
@@ -61,7 +85,7 @@
   const isBusy = $derived(busy || submitting)
 
   const anyFutureJobSelected = $derived(
-    hasConfig &&
+    hasConvertibleSchedules &&
       schedules.some((sc) => {
         const cfg = scheduleConfigs[sc.schedule_key]
         return (cfg?.mode ?? 'create_new') !== 'skip'
@@ -69,43 +93,12 @@
   )
 
   const primaryActionLabel = $derived.by(() => {
-    if (isBusy) return 'Importing...'
-    if (selectedIdList.length === 0 && !anyFutureJobSelected) {
-      return 'Continue'
-    }
-    return 'Import & Continue'
+    if (isBusy) return 'Migrating...'
+    if (selectedIdList.length > 0 && anyFutureJobSelected) return 'Migrate & Convert'
+    if (selectedIdList.length === 0 && anyFutureJobSelected) return 'Convert to Vault Job'
+    if (selectedIdList.length > 0) return 'Import History & Continue'
+    return 'Continue'
   })
-
-  function defaultDestinationPath(sc) {
-    const root = (sc?.source_root || '').trim().replace(/\/+$/, '')
-    if (!root) {
-      return sc?.schedule_key && sc.schedule_key !== 'main'
-        ? `/mnt/user/vault-appdata-backups-${sc.schedule_key}`
-        : '/mnt/user/vault-appdata-backups'
-    }
-    const idx = root.lastIndexOf('/')
-    const parent = idx > 0 ? root.slice(0, idx) : ''
-    const base = idx >= 0 ? root.slice(idx + 1) : root
-    const suffix = sc?.schedule_key && sc.schedule_key !== 'main' ? `-${sc.schedule_key}` : ''
-    return `${parent}/vault-${base || 'appdata-backups'}${suffix}`
-  }
-
-  function pathsOverlap(a, b) {
-    const ca = (a || '').trim().replace(/\/+$/, '')
-    const cb = (b || '').trim().replace(/\/+$/, '')
-    if (!ca || !cb) return false
-    return ca === cb || ca.startsWith(`${cb}/`) || cb.startsWith(`${ca}/`)
-  }
-
-  function validateNewDestPath(path, sourceRoot) {
-    const clean = (path || '').trim()
-    if (!clean) return 'Choose a destination folder.'
-    if (!clean.startsWith('/')) return 'Destination path must be an absolute path.'
-    if (sourceRoot && pathsOverlap(clean, sourceRoot)) {
-      return 'Destination path must not overlap the AppData Backup source folder.'
-    }
-    return ''
-  }
 
   function findWritableDestId(destId) {
     if (!(destId > 0)) return ''
@@ -114,13 +107,12 @@
   }
 
   function resolveSavedScheduleState(sc, sid) {
-    const firstDestId = writableDestinations[0]?.id
     const firstJobId = writableJobs[0]?.id
     const matchedJob = sc.production_job_id > 0
       ? writableJobs.find((j) => j.id === sc.production_job_id)
       : null
 
-    let mode = 'create_new'
+    let mode = hasExplicitEmptyPreview(sc) ? 'skip' : 'create_new'
     let jobName = sc.proposed_production_job_name || 'AppData Backup'
     let targetJobId = firstJobId ? String(firstJobId) : ''
     let savedDestId = findWritableDestId(sc.production_dest_id)
@@ -137,21 +129,17 @@
       }
     }
 
-    const destinationChoice = savedDestId || (firstDestId ? String(firstDestId) : NEW_DEST_VALUE)
-
     return {
       mode,
       jobName,
-      destinationChoice,
-      destinationName: sc.proposed_dest_name || 'Vault AppData Backups',
-      destinationPath: defaultDestinationPath(sc),
+      // Mandatory explicit Destination selection: start unselected unless resuming a saved Destination.
+      destinationChoice: savedDestId || '',
       targetJobId,
-      includeMissing: false,
+      checkedItems: defaultCheckedMap(sc),
     }
   }
 
-  // Initialize default selections once per session ID: all available sets checked,
-  // and per-schedule future-backup defaults ready (restoring saved choices when present).
+  // Initialize default selections once per session ID.
   $effect(() => {
     const sid = session?.id ?? null
     if (sid === null || sid === initializedSessionId) return
@@ -170,12 +158,11 @@
     scheduleConfigs = nextConfigs
   })
 
-  // When destinations or jobs finish loading asynchronously, restore saved
-  // selections (or populate defaults) for schedules that haven't been customized yet.
+  // When destinations or jobs finish loading asynchronously, restore ONLY saved
+  // selections from an already-converted schedule (never auto-select a Destination).
   $effect(() => {
-    const firstDestId = writableDestinations[0]?.id
     const firstJobId = writableJobs[0]?.id
-    if (!firstDestId && !firstJobId) return
+    if (writableDestinations.length === 0 && !firstJobId) return
 
     const sid = session?.id ?? null
     let changed = false
@@ -192,14 +179,9 @@
         findWritableDestId(sc.production_dest_id) ||
         (matchedJob?.migration_session_id === sid ? findWritableDestId(matchedJob.storage_dest_id) : '')
 
-      if (!cur._userPickedDest) {
-        if (savedDestId && cur.destinationChoice !== savedDestId) {
-          next = { ...next, destinationChoice: savedDestId }
-          changed = true
-        } else if (!savedDestId && firstDestId && cur.destinationChoice === NEW_DEST_VALUE) {
-          next = { ...next, destinationChoice: String(firstDestId) }
-          changed = true
-        }
+      if (!cur._userPickedDest && savedDestId && cur.destinationChoice !== savedDestId) {
+        next = { ...next, destinationChoice: savedDestId }
+        changed = true
       }
 
       if (matchedJob) {
@@ -278,6 +260,49 @@
     reconstructConflicts = []
   }
 
+  function toggleChecklistItem(scheduleKey, itemKey) {
+    const cur = scheduleConfigs[scheduleKey] || {}
+    const checkedItems = { ...(cur.checkedItems || {}) }
+    checkedItems[itemKey] = !checkedItems[itemKey]
+    updateScheduleConfig(scheduleKey, { checkedItems })
+  }
+
+  function setAllChecklistItems(sc, checked) {
+    const map = {}
+    for (const item of buildChecklistItems(sc)) {
+      map[item.key] = checked
+    }
+    updateScheduleConfig(sc.schedule_key, { checkedItems: map })
+  }
+
+  function openCreateDestModal(scheduleKey) {
+    createDestScheduleKey = scheduleKey
+    createDestToast = ''
+    showCreateDestModal = true
+  }
+
+  function closeCreateDestModal() {
+    showCreateDestModal = false
+    createDestScheduleKey = ''
+    createDestToast = ''
+  }
+
+  function handleDestinationCreated(created) {
+    if (created && created.id) {
+      const exists = loadedDestinations.some((d) => d.id === created.id)
+      loadedDestinations = exists
+        ? loadedDestinations.map((d) => (d.id === created.id ? created : d))
+        : [...loadedDestinations, created]
+      if (createDestScheduleKey) {
+        updateScheduleConfig(createDestScheduleKey, {
+          destinationChoice: String(created.id),
+          _userPickedDest: true,
+        })
+      }
+    }
+    closeCreateDestModal()
+  }
+
   function setOverrideField(scheduleKey, field, value) {
     const current = scheduleOverrides[scheduleKey] || {}
     scheduleOverrides = {
@@ -309,12 +334,19 @@
       const cfg = scheduleConfigs[sc.schedule_key] || { mode: 'create_new' }
       const mode = cfg.mode || 'create_new'
 
-      if (mode === 'skip') {
+      if (mode === 'skip' || hasExplicitEmptyPreview(sc)) {
         list.push({
           schedule_key: sc.schedule_key,
           mode: 'skip',
         })
         continue
+      }
+
+      const selectedItemKeys = getSelectedItemKeys(sc, cfg.checkedItems)
+      if (selectedItemKeys !== null && selectedItemKeys.length === 0) {
+        return {
+          error: `Select at least one item to include for "${sc.label || sc.schedule_key}".`,
+        }
       }
 
       if (mode === 'append_existing') {
@@ -324,12 +356,15 @@
             error: `Choose an existing Vault Job for "${sc.label || sc.schedule_key}".`,
           }
         }
-        list.push({
+        const entry = {
           schedule_key: sc.schedule_key,
           mode: 'append_existing',
           target_job_id: targetId,
-          include_missing_containers: Boolean(cfg.includeMissing),
-        })
+        }
+        if (selectedItemKeys !== null) {
+          entry.selected_item_keys = selectedItemKeys
+        }
+        list.push(entry)
         continue
       }
 
@@ -340,32 +375,28 @@
         }
       }
 
+      const destId = Number(cfg.destinationChoice)
+      if (!destId) {
+        return {
+          error: `Select a writable Destination for "${sc.label || sc.schedule_key}" or create a new one.`,
+        }
+      }
+      const chosenDest = writableDestinations.find((d) => d.id === destId)
+      if (chosenDest && destinationOverlapsRoots(chosenDest, legacySourceRoots)) {
+        return {
+          error: `Destination "${chosenDest.name}" overlaps the AppData Backup source folder. Choose a different Destination.`,
+        }
+      }
+
       const item = {
         schedule_key: sc.schedule_key,
         mode: 'create_new',
         production_job_name: jobName,
-        include_missing_containers: Boolean(cfg.includeMissing),
+        destination_id: destId,
       }
-
-      if (cfg.destinationChoice && cfg.destinationChoice !== NEW_DEST_VALUE) {
-        item.destination_id = Number(cfg.destinationChoice)
-      } else {
-        const destName = (cfg.destinationName || '').trim()
-        const destPath = (cfg.destinationPath || '').trim()
-        if (!destName) {
-          return {
-            error: `Enter a Destination name for "${sc.label || sc.schedule_key}".`,
-          }
-        }
-        const pathErr = validateNewDestPath(destPath, sc.source_root)
-        if (pathErr) {
-          return { error: pathErr }
-        }
-        item.destination_name = destName
-        item.destination_type = 'local'
-        item.destination_path = destPath
+      if (selectedItemKeys !== null) {
+        item.selected_item_keys = selectedItemKeys
       }
-
       list.push(item)
     }
 
@@ -412,7 +443,7 @@
       if (onComplete) {
         await onComplete({ importResult: null, reconstructResult: null })
       } else {
-        localError = 'Select at least one backup set to import or configure a future Vault Job.'
+        localError = 'Select at least one backup set to import or convert a Vault Job.'
       }
       return
     }
@@ -451,7 +482,7 @@
       if (err?.conflicts?.length > 0) {
         reconstructConflicts = err.conflicts
       } else {
-        localError = err?.message || 'Import failed. Check your settings and try again.'
+        localError = err?.message || 'Migration failed. Check your settings and try again.'
       }
     } finally {
       submitting = false
@@ -490,79 +521,6 @@
       }
       default:
         return `Manual (${summary.frequency})`
-    }
-  }
-
-  function summarizeDiscoveredItems(sc) {
-    const summary = sc?.settings_summary || {}
-    const containers = []
-
-    if (Array.isArray(sc?.preview_containers)) {
-      for (const name of sc.preview_containers) {
-        const clean = (name || '').trim()
-        if (clean) containers.push(clean)
-      }
-    } else {
-      const seen = Object.create(null)
-      const isSkipped = (name) => {
-        const ov = summary.container_overrides?.[name]
-        if (ov?.skip) return ov.skip.toLowerCase() === 'yes'
-        return Boolean(summary.default_skip)
-      }
-      const addContainer = (name) => {
-        const clean = (name || '').trim()
-        if (!clean || clean.startsWith('__grp__') || seen[clean]) return
-        seen[clean] = true
-        containers.push(clean)
-      }
-
-      if (sc?.schedule_key === 'extra') {
-        const allowed = new Set((summary.extra_containers ?? []).map((c) => (c || '').trim()).filter(Boolean))
-        for (const name of summary.container_order ?? []) {
-          if (allowed.has((name || '').trim())) addContainer(name)
-        }
-        for (const name of summary.extra_containers ?? []) addContainer(name)
-      } else {
-        for (const name of summary.container_order ?? []) {
-          const clean = (name || '').trim()
-          if (clean && !isSkipped(clean)) addContainer(clean)
-        }
-        for (const name of Object.keys(summary.container_overrides ?? {}).sort()) {
-          if (!isSkipped(name)) addContainer(name)
-        }
-      }
-
-      if (containers.length === 0 && !summary.default_skip && sc?.schedule_key !== 'extra') {
-        for (const s of sets) {
-          if (s.schedule_key !== sc.schedule_key) continue
-          for (const a of s.artifacts ?? []) {
-            if (a.artifact_type === 'container_archive' && a.container_name && !isSkipped(a.container_name)) {
-              addContainer(a.container_name)
-            }
-          }
-        }
-      }
-    }
-
-    const extras = []
-    if (summary.flash_backup) extras.push('USB flash')
-    if (summary.backup_vm_meta) extras.push('VM metadata')
-    if ((summary.include_files?.length ?? 0) > 0) {
-      extras.push(`${summary.include_files.length} extra path${summary.include_files.length === 1 ? '' : 's'}`)
-    }
-
-    let containerText = summary.default_skip || sc?.schedule_key === 'extra'
-      ? 'No containers selected'
-      : 'All installed Docker containers'
-    if (containers.length > 0) {
-      const preview = containers.slice(0, 5).join(', ')
-      const extraCount = containers.length > 5 ? ` +${containers.length - 5} more` : ''
-      containerText = `${containers.length} container${containers.length === 1 ? '' : 's'} (${preview}${extraCount})`
-    }
-
-    return {
-      containerText,
-      extrasText: extras.length > 0 ? extras.join(', ') : '',
     }
   }
 
@@ -611,10 +569,10 @@
     <div class="flex flex-wrap items-start justify-between gap-4">
       <div class="space-y-1 min-w-0">
         <h2 id="import-step-heading" class="text-lg font-semibold text-text">
-          Import Backups &amp; Configure Future Jobs
+          Migrate &amp; Convert to Vault
         </h2>
         <p class="text-sm text-text-muted">
-          Choose which existing AppData Backup sets to adopt into Vault and decide how future backups should run.
+          Convert your AppData Backup schedule into a standard Vault Job on a new writable Destination and choose which existing backup sets to import as read-only history.
         </p>
       </div>
 
@@ -760,7 +718,7 @@
       class="bg-warning/10 border border-warning/30 rounded-xl p-4 space-y-2"
     >
       <h3 id="reconstruct-conflict-heading" class="text-sm font-semibold text-warning">
-        Future Job naming or destination conflict
+        Vault Job naming or Destination conflict
       </h3>
       <ul class="text-xs text-text-muted space-y-1 list-disc list-inside">
         {#each reconstructConflicts as conflict, idx (`${conflict.schedule_key}-${conflict.field}-${idx}`)}
@@ -805,15 +763,15 @@
       class="bg-success/10 border border-success/30 rounded-xl p-4 space-y-1"
     >
       <div class="text-sm font-semibold text-success">
-        Future Vault backup configuration saved
+        Vault Job configuration saved
       </div>
       <ul class="text-xs text-text-muted space-y-0.5">
         {#each activeReconstructResult.schedules as sr (sr.schedule_key)}
           <li>
             {#if sr.mode === 'skip'}
-              {scheduleLabel(sr.schedule_key)}: Skipped
+              {scheduleLabel(sr.schedule_key)}: Import history only
             {:else if sr.mode === 'append_existing'}
-              {scheduleLabel(sr.schedule_key)}: Added {sr.added_item_count ?? 0} item(s) to "{sr.production_job_name}"
+              {scheduleLabel(sr.schedule_key)}: Appended {sr.added_item_count ?? 0} item(s) to "{sr.production_job_name}"
               {#if (sr.skipped_duplicate_count ?? 0) > 0}
                 ({sr.skipped_duplicate_count} already present)
               {/if}
@@ -826,17 +784,310 @@
     </section>
   {/if}
 
-  <!-- Section 1: Import existing backups -->
+  <!-- Section 1: Convert to Vault Job -->
+  <section class="bg-surface-2 border border-border rounded-xl p-5 space-y-4" aria-labelledby="future-backups-heading">
+    <div class="space-y-1">
+      <h3 id="future-backups-heading" class="text-base font-semibold text-text">
+        1. Convert to Vault Job
+      </h3>
+      {#if hasConvertibleSchedules}
+        <p class="text-xs text-text-muted">
+          {#if hasConfig}
+            Convert your AppData Backup schedule into a standard Vault Job backed by a new writable Destination, or choose an alternative below.
+          {:else}
+            No <span class="font-mono text-text">config.json</span> was found — container candidates were inferred from discovered <span class="font-mono text-text">ab_*</span> archives and matched against live Docker containers.
+          {/if}
+        </p>
+      {/if}
+    </div>
+
+    {#if !hasConvertibleSchedules}
+      <div class="bg-surface-3/50 border border-border rounded-lg p-4 text-sm text-text-muted">
+        Only a backup folder was scanned (no <span class="font-mono text-text">config.json</span> or container archives found), so only
+        existing backups can be imported here. You can set up a new Vault Job anytime from the Jobs page.
+      </div>
+    {:else}
+      <div class="space-y-5">
+        {#each schedules as sc (sc.schedule_key)}
+          {@const cfg = scheduleConfigs[sc.schedule_key] || {
+            mode: 'create_new',
+            jobName: sc.proposed_production_job_name || 'AppData Backup',
+            destinationChoice: '',
+            targetJobId: '',
+            checkedItems: defaultCheckedMap(sc),
+          }}
+          {@const checklistItems = buildChecklistItems(sc)}
+          {@const checkedCount = checklistItems.filter((it) => Boolean(cfg.checkedItems?.[it.key])).length}
+          {@const notes = sc.notes ?? []}
+
+          <div class="bg-surface-3/40 border border-border rounded-xl p-4 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-sm font-semibold text-text">
+                {sc.label || sc.schedule_key}
+              </div>
+              {#if sc.source_root}
+                <span class="text-xs font-mono text-text-dim">{sc.source_root}</span>
+              {/if}
+            </div>
+
+            <!-- Mode choice -->
+            <fieldset class="space-y-2">
+              <legend class="sr-only">Migration mode for {sc.label || sc.schedule_key}</legend>
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'create_new' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
+                  <input
+                    type="radio"
+                    name={`mode-${sc.schedule_key}`}
+                    value="create_new"
+                    checked={cfg.mode === 'create_new'}
+                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'create_new', _userPickedMode: true })}
+                    disabled={isBusy}
+                    class="mt-0.5"
+                  />
+                  <span class="text-sm font-medium">Convert to a new Vault Job</span>
+                </label>
+
+                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'append_existing' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
+                  <input
+                    type="radio"
+                    name={`mode-${sc.schedule_key}`}
+                    value="append_existing"
+                    checked={cfg.mode === 'append_existing'}
+                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'append_existing', _userPickedMode: true })}
+                    disabled={isBusy}
+                    class="mt-0.5"
+                  />
+                  <span class="text-sm font-medium">Append to an existing Vault Job</span>
+                </label>
+
+                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'skip' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
+                  <input
+                    type="radio"
+                    name={`mode-${sc.schedule_key}`}
+                    value="skip"
+                    checked={cfg.mode === 'skip'}
+                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'skip', _userPickedMode: true })}
+                    disabled={isBusy}
+                    class="mt-0.5"
+                  />
+                  <span class="text-sm font-medium">Import history only</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <!-- Mode-specific controls -->
+            {#if cfg.mode === 'create_new'}
+              <div class="space-y-3 pt-1">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div class="space-y-1">
+                    <label class="text-xs font-medium text-text-muted" for={`job-name-${sc.schedule_key}`}>
+                      New Vault Job name
+                    </label>
+                    <input
+                      id={`job-name-${sc.schedule_key}`}
+                      type="text"
+                      class="input w-full text-sm"
+                      value={cfg.jobName}
+                      oninput={(e) => updateScheduleConfig(sc.schedule_key, { jobName: e.currentTarget.value, _userEditedJobName: true })}
+                      disabled={isBusy}
+                    />
+                  </div>
+
+                  <div class="space-y-1">
+                    <label class="text-xs font-medium text-text-muted" for={`dest-select-${sc.schedule_key}`}>
+                      Storage Destination
+                    </label>
+                    <div class="flex items-center gap-2">
+                      <select
+                        id={`dest-select-${sc.schedule_key}`}
+                        class="input flex-1 text-sm"
+                        value={cfg.destinationChoice}
+                        onchange={(e) =>
+                          updateScheduleConfig(sc.schedule_key, {
+                            destinationChoice: e.currentTarget.value,
+                            _userPickedDest: true,
+                          })}
+                        disabled={isBusy}
+                      >
+                        <option value="">Select a writable Destination…</option>
+                        {#each writableDestinations as dest (dest.id)}
+                          <option value={String(dest.id)}>{dest.name} ({dest.type})</option>
+                        {/each}
+                      </select>
+                      <button
+                        type="button"
+                        class="btn btn-secondary text-xs shrink-0"
+                        onclick={() => openCreateDestModal(sc.schedule_key)}
+                        disabled={isBusy}
+                      >
+                        Create new destination
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <p class="text-xs text-text-muted">
+                  Choose a new writable Destination for future Vault backups. Your original AppData Backup folder stays read-only for imported history and is safe to retire later.
+                </p>
+
+                <div
+                  class="bg-surface-2 border border-border rounded-lg p-3 text-xs space-y-1"
+                  aria-label="Translated Vault Job preview"
+                >
+                  <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span class="font-medium text-text-muted">Translated schedule:</span>
+                    <span class="font-mono text-text">{formatSchedulePreview(sc.settings_summary)}</span>
+                  </div>
+                  <p class="text-text-dim">
+                    Created disabled and unlocked so you can review settings or enable the schedule on the Finish step.
+                  </p>
+                </div>
+              </div>
+            {:else if cfg.mode === 'append_existing'}
+              <div class="space-y-2 pt-1">
+                {#if writableJobs.length === 0}
+                  <p class="text-xs text-warning">
+                    No existing writable Vault Jobs were found. Choose "Convert to a new Vault Job" or "Import history only".
+                  </p>
+                {:else}
+                  <div class="space-y-1">
+                    <label class="text-xs font-medium text-text-muted" for={`target-job-${sc.schedule_key}`}>
+                      Existing Vault Job
+                    </label>
+                    <select
+                      id={`target-job-${sc.schedule_key}`}
+                      class="input w-full text-sm"
+                      value={cfg.targetJobId}
+                      onchange={(e) =>
+                        updateScheduleConfig(sc.schedule_key, {
+                          targetJobId: e.currentTarget.value,
+                          _userPickedJob: true,
+                        })}
+                      disabled={isBusy}
+                    >
+                      {#each writableJobs as job (job.id)}
+                        <option value={String(job.id)}>{job.name}</option>
+                      {/each}
+                    </select>
+                  </div>
+                  <p class="text-xs text-text-muted">
+                    Appends selected items only — your existing Destination, schedule, and retention stay unchanged.
+                  </p>
+                {/if}
+              </div>
+            {/if}
+
+            <!-- Editable item checklist -->
+            {#if cfg.mode !== 'skip' && checklistItems.length > 0}
+              <div class="bg-surface-2 border border-border rounded-lg p-3 space-y-2.5" aria-label={`Backup items for ${sc.label || sc.schedule_key}`}>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="text-xs font-semibold text-text">
+                    Backup items ({checkedCount} of {checklistItems.length} selected)
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button
+                      type="button"
+                      class="text-xs text-primary hover:underline disabled:opacity-50"
+                      onclick={() => setAllChecklistItems(sc, true)}
+                      disabled={isBusy}
+                    >
+                      Select all
+                    </button>
+                    <span class="text-text-dim text-xs">·</span>
+                    <button
+                      type="button"
+                      class="text-xs text-text-muted hover:text-text hover:underline disabled:opacity-50"
+                      onclick={() => setAllChecklistItems(sc, false)}
+                      disabled={isBusy}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div class="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                  {#each checklistItems as item (item.key)}
+                    <label class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-surface-3/40 hover:bg-surface-3/70 cursor-pointer">
+                      <span class="flex items-center gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(cfg.checkedItems?.[item.key])}
+                          onchange={() => toggleChecklistItem(sc.schedule_key, item.key)}
+                          disabled={isBusy}
+                          aria-label={item.preset === 'flash'
+                            ? 'Include Flash Drive Backup'
+                            : item.item_type === 'folder'
+                              ? `Include folder ${item.item_name}`
+                              : `Include container ${item.item_name}`}
+                        />
+                        <span class="text-xs font-medium text-text truncate">
+                          {item.preset === 'flash' ? 'Flash Drive Backup' : item.item_name}
+                        </span>
+                        {#if item.path}
+                          <span class="text-xs font-mono text-text-dim truncate">{item.path}</span>
+                        {/if}
+                      </span>
+
+                      <span class="flex items-center gap-1.5 shrink-0">
+                        {#if item.group}
+                          <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-info/10 text-info border border-info/30">
+                            Group: {item.group}
+                          </span>
+                        {/if}
+                        {#if item.stale}
+                          <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-warning/10 text-warning border border-warning/30">
+                            Stale Item
+                          </span>
+                        {/if}
+                        {#if item.preset === 'flash'}
+                          <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/30">
+                            Flash
+                          </span>
+                        {:else if item.item_type === 'folder'}
+                          <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-surface-4 text-text-muted border border-border">
+                            Folder
+                          </span>
+                        {/if}
+                      </span>
+                    </label>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <!-- Non-blocking translation notes -->
+            {#if cfg.mode !== 'skip' && notes.length > 0}
+              <div class="bg-info/10 border border-info/30 rounded-lg p-3 space-y-2" role="note" aria-label="Translation notes">
+                <div class="text-xs font-semibold text-info">
+                  Heads up — translation notes ({notes.length})
+                </div>
+                <ul class="text-xs text-text-muted space-y-1.5 list-disc list-inside">
+                  {#each notes as note (note.key)}
+                    <li>
+                      <span class="font-medium text-text">{note.title}:</span>
+                      {note.description}
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
+  <!-- Section 2: Import existing backups -->
   <section class="bg-surface-2 border border-border rounded-xl p-5 space-y-4" aria-labelledby="existing-backups-heading">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="space-y-1">
         <h3 id="existing-backups-heading" class="text-base font-semibold text-text">
-          1. Import existing backups ({selectedIdList.length} of {sets.length} selected)
+          2. Import existing backup history ({selectedIdList.length} of {sets.length} selected)
         </h3>
         <p class="text-xs text-text-muted">
-          Selected backup sets are adopted into a read-only Imported History Job pointing at the original folder —
+          Selected backup sets are adopted into a read-only Imported History Job on the Restore page —
           no files are copied, and imported history is excluded from Retention Policy, Garbage Collection,
-          Replication, and ordinary deletion. Uncheck all sets to skip importing history.
+          Replication, and ordinary deletion. Uncheck all sets to create only the Vault Job without empty imported history.
         </p>
       </div>
       {#if sets.length > 0}
@@ -913,271 +1164,26 @@
       </div>
     {/if}
   </section>
-
-  <!-- Section 2: Future Vault backups -->
-  <section class="bg-surface-2 border border-border rounded-xl p-5 space-y-4" aria-labelledby="future-backups-heading">
-    <div class="space-y-1">
-      <h3 id="future-backups-heading" class="text-base font-semibold text-text">
-        2. Future Vault backups
-      </h3>
-      {#if hasConfig}
-        <p class="text-xs text-text-muted">
-          Choose where future scheduled backups from your AppData Backup configuration should go.
-        </p>
-      {/if}
-    </div>
-
-    {#if !hasConfig}
-      <div class="bg-surface-3/50 border border-border rounded-lg p-4 text-sm text-text-muted">
-        Only a backup folder was scanned (no <span class="font-mono text-text">config.json</span> found), so only
-        existing backups can be imported here. You can set up a new Vault Job anytime from the Jobs page.
-      </div>
-    {:else}
-      <div class="space-y-5">
-        {#each schedules as sc (sc.schedule_key)}
-          {@const cfg = scheduleConfigs[sc.schedule_key] || {
-            mode: 'create_new',
-            jobName: sc.proposed_production_job_name || 'AppData Backup',
-            destinationChoice: NEW_DEST_VALUE,
-            destinationName: sc.proposed_dest_name || 'Vault AppData Backups',
-            destinationPath: defaultDestinationPath(sc),
-            targetJobId: '',
-            includeMissing: false,
-          }}
-          {@const missingList = sc.missing_containers ?? []}
-          {@const notes = sc.notes ?? []}
-
-          <div class="bg-surface-3/40 border border-border rounded-xl p-4 space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="text-sm font-semibold text-text">
-                {sc.label || sc.schedule_key}
-              </div>
-              {#if sc.source_root}
-                <span class="text-xs font-mono text-text-dim">{sc.source_root}</span>
-              {/if}
-            </div>
-
-            <!-- Mode choice -->
-            <fieldset class="space-y-2">
-              <legend class="sr-only">Future backup option for {sc.label || sc.schedule_key}</legend>
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'create_new' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
-                  <input
-                    type="radio"
-                    name={`mode-${sc.schedule_key}`}
-                    value="create_new"
-                    checked={cfg.mode === 'create_new'}
-                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'create_new', _userPickedMode: true })}
-                    disabled={isBusy}
-                    class="mt-0.5"
-                  />
-                  <span class="text-sm font-medium">Create a new Vault Job</span>
-                </label>
-
-                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'append_existing' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
-                  <input
-                    type="radio"
-                    name={`mode-${sc.schedule_key}`}
-                    value="append_existing"
-                    checked={cfg.mode === 'append_existing'}
-                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'append_existing', _userPickedMode: true })}
-                    disabled={isBusy}
-                    class="mt-0.5"
-                  />
-                  <span class="text-sm font-medium">Add to an existing Vault Job</span>
-                </label>
-
-                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'skip' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
-                  <input
-                    type="radio"
-                    name={`mode-${sc.schedule_key}`}
-                    value="skip"
-                    checked={cfg.mode === 'skip'}
-                    onchange={() => updateScheduleConfig(sc.schedule_key, { mode: 'skip', _userPickedMode: true })}
-                    disabled={isBusy}
-                    class="mt-0.5"
-                  />
-                  <span class="text-sm font-medium">Skip for now</span>
-                </label>
-              </div>
-            </fieldset>
-
-            <!-- Mode-specific controls -->
-            {#if cfg.mode === 'create_new'}
-              {@const itemsPreview = summarizeDiscoveredItems(sc)}
-              <div class="space-y-3 pt-1">
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div class="space-y-1">
-                    <label class="text-xs font-medium text-text-muted" for={`job-name-${sc.schedule_key}`}>
-                      New Vault Job name
-                    </label>
-                    <input
-                      id={`job-name-${sc.schedule_key}`}
-                      type="text"
-                      class="input w-full text-sm"
-                      value={cfg.jobName}
-                      oninput={(e) => updateScheduleConfig(sc.schedule_key, { jobName: e.currentTarget.value, _userEditedJobName: true })}
-                      disabled={isBusy}
-                    />
-                  </div>
-
-                  <div class="space-y-1">
-                    <label class="text-xs font-medium text-text-muted" for={`dest-select-${sc.schedule_key}`}>
-                      Storage Destination
-                    </label>
-                    <select
-                      id={`dest-select-${sc.schedule_key}`}
-                      class="input w-full text-sm"
-                      value={cfg.destinationChoice}
-                      onchange={(e) =>
-                        updateScheduleConfig(sc.schedule_key, {
-                          destinationChoice: e.currentTarget.value,
-                          _userPickedDest: true,
-                        })}
-                      disabled={isBusy}
-                    >
-                      {#each writableDestinations as dest (dest.id)}
-                        <option value={String(dest.id)}>{dest.name} ({dest.type})</option>
-                      {/each}
-                      <option value={NEW_DEST_VALUE}>Create new destination…</option>
-                    </select>
-                  </div>
-                </div>
-
-                {#if cfg.destinationChoice === NEW_DEST_VALUE}
-                  <div class="bg-surface-2 border border-border rounded-lg p-3 space-y-3">
-                    <div class="space-y-1">
-                      <label class="text-xs font-medium text-text-muted" for={`new-dest-name-${sc.schedule_key}`}>
-                        New Destination name
-                      </label>
-                      <input
-                        id={`new-dest-name-${sc.schedule_key}`}
-                        type="text"
-                        class="input w-full text-sm"
-                        value={cfg.destinationName}
-                        oninput={(e) =>
-                          updateScheduleConfig(sc.schedule_key, { destinationName: e.currentTarget.value })}
-                        disabled={isBusy}
-                      />
-                    </div>
-                    <div class="space-y-1">
-                      <label class="text-xs font-medium text-text-muted" for={`new-dest-path-${sc.schedule_key}`}>
-                        New Destination folder
-                      </label>
-                      <PathBrowser
-                        id={`new-dest-path-${sc.schedule_key}`}
-                        label="New Destination folder"
-                        bind:value={
-                          () => cfg.destinationPath,
-                          (v) => updateScheduleConfig(sc.schedule_key, { destinationPath: v })
-                        }
-                        onselect={(p) => updateScheduleConfig(sc.schedule_key, { destinationPath: p })}
-                        includeZfs={true}
-                        placeholder="/mnt/user/vault-appdata-backups"
-                        validate={(p) => validateNewDestPath(p, sc.source_root)}
-                        disabled={isBusy}
-                      />
-                    </div>
-                  </div>
-                {/if}
-
-                <div
-                  class="bg-surface-2 border border-border rounded-lg p-3 text-xs space-y-1"
-                  aria-label="Translated Vault Job preview"
-                >
-                  <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                    <span class="font-medium text-text-muted">Translated schedule:</span>
-                    <span class="font-mono text-text">{formatSchedulePreview(sc.settings_summary)}</span>
-                  </div>
-                  <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                    <span class="font-medium text-text-muted">Pre-filled items:</span>
-                    <span class="text-text">{itemsPreview.containerText}</span>
-                    {#if itemsPreview.extrasText}
-                      <span class="text-text-dim">· Also in source: {itemsPreview.extrasText}</span>
-                    {/if}
-                  </div>
-                </div>
-
-                <p class="text-xs text-text-dim">
-                  Created disabled and unlocked so you can review settings before enabling its schedule.
-                </p>
-              </div>
-            {:else if cfg.mode === 'append_existing'}
-              <div class="space-y-2 pt-1">
-                {#if writableJobs.length === 0}
-                  <p class="text-xs text-warning">
-                    No existing writable Vault Jobs were found. Choose "Create a new Vault Job" or "Skip for now".
-                  </p>
-                {:else}
-                  <div class="space-y-1">
-                    <label class="text-xs font-medium text-text-muted" for={`target-job-${sc.schedule_key}`}>
-                      Existing Vault Job
-                    </label>
-                    <select
-                      id={`target-job-${sc.schedule_key}`}
-                      class="input w-full text-sm"
-                      value={cfg.targetJobId}
-                      onchange={(e) =>
-                        updateScheduleConfig(sc.schedule_key, {
-                          targetJobId: e.currentTarget.value,
-                          _userPickedJob: true,
-                        })}
-                      disabled={isBusy}
-                    >
-                      {#each writableJobs as job (job.id)}
-                        <option value={String(job.id)}>{job.name}</option>
-                      {/each}
-                    </select>
-                  </div>
-                  <p class="text-xs text-text-muted">
-                    Adds missing items only — your existing Destination, schedule, and retention stay unchanged.
-                  </p>
-                {/if}
-              </div>
-            {/if}
-
-            <!-- Missing/stale containers toggle -->
-            {#if cfg.mode !== 'skip' && missingList.length > 0}
-              <div class="bg-surface-2 border border-border rounded-lg p-3">
-                <label class="flex items-start gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    class="mt-0.5"
-                    checked={Boolean(cfg.includeMissing)}
-                    onchange={(e) =>
-                      updateScheduleConfig(sc.schedule_key, { includeMissing: e.currentTarget.checked })}
-                    disabled={isBusy}
-                  />
-                  <div class="space-y-0.5">
-                    <span class="text-sm font-medium text-text">Include missing containers</span>
-                    <p class="text-xs text-text-muted">
-                      {missingList.length} container{missingList.length === 1 ? ' is' : 's are'} not currently
-                      installed ({missingList.join(', ')}). Leave unchecked to skip them.
-                    </p>
-                  </div>
-                </label>
-              </div>
-            {/if}
-
-            <!-- Non-blocking translation notes -->
-            {#if cfg.mode !== 'skip' && notes.length > 0}
-              <div class="bg-info/10 border border-info/30 rounded-lg p-3 space-y-2" role="note" aria-label="Translation notes">
-                <div class="text-xs font-semibold text-info">
-                  Heads up — translation notes ({notes.length})
-                </div>
-                <ul class="text-xs text-text-muted space-y-1.5 list-disc list-inside">
-                  {#each notes as note (note.key)}
-                    <li>
-                      <span class="font-medium text-text">{note.title}:</span>
-                      {note.description}
-                    </li>
-                  {/each}
-                </ul>
-              </div>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </section>
 </div>
+
+<Modal
+  show={showCreateDestModal}
+  title="Create Storage Destination"
+  size="lg"
+  onclose={closeCreateDestModal}
+>
+  {#if createDestToast}
+    <div role="alert" class="bg-danger/10 border border-danger/30 text-danger rounded-lg p-3 text-xs mb-4">
+      {createDestToast}
+    </div>
+  {/if}
+  <StorageForm
+    submitLabel="Create Destination"
+    validateLocalPath={(p) => validateDestPathAgainstRoots(p, legacySourceRoots)}
+    onsaved={handleDestinationCreated}
+    oncancel={closeCreateDestModal}
+    ontoast={(msg, type) => {
+      if (type === 'error') createDestToast = msg
+    }}
+  />
+</Modal>

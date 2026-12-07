@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/scheduler"
 )
 
@@ -51,16 +53,17 @@ type ReconstructRequest struct {
 // ReconstructScheduleInput configures the future Vault Job and Storage
 // Destination (or existing Job target) for one schedule.
 type ReconstructScheduleInput struct {
-	ScheduleKey              string `json:"schedule_key"`
-	Mode                     string `json:"mode,omitempty"`
-	TargetJobID              int64  `json:"target_job_id,omitempty"`
-	IncludeMissingContainers *bool  `json:"include_missing_containers,omitempty"`
-	ProductionJobName        string `json:"production_job_name,omitempty"`
-	DestinationID            int64  `json:"destination_id,omitempty"`
-	DestinationName          string `json:"destination_name,omitempty"`
-	DestinationType          string `json:"destination_type,omitempty"`
-	DestinationPath          string `json:"destination_path,omitempty"`
-	DestinationConfig        string `json:"destination_config,omitempty"`
+	ScheduleKey              string    `json:"schedule_key"`
+	Mode                     string    `json:"mode,omitempty"`
+	TargetJobID              int64     `json:"target_job_id,omitempty"`
+	IncludeMissingContainers *bool     `json:"include_missing_containers,omitempty"`
+	SelectedItemKeys         *[]string `json:"selected_item_keys,omitempty"`
+	ProductionJobName        string    `json:"production_job_name,omitempty"`
+	DestinationID            int64     `json:"destination_id,omitempty"`
+	DestinationName          string    `json:"destination_name,omitempty"`
+	DestinationType          string    `json:"destination_type,omitempty"`
+	DestinationPath          string    `json:"destination_path,omitempty"`
+	DestinationConfig        string    `json:"destination_config,omitempty"`
 }
 
 // ReconstructConflict describes a naming or destination collision that must be
@@ -121,23 +124,25 @@ type ResolveReviewRequest struct {
 }
 
 type plannedSchedule struct {
-	dbSched        db.MigrationSchedule
-	summary        ScheduleSettingsSummary
-	mode           string
-	includeMissing *bool
-	targetJob      db.Job
-	jobName        string
-	destID         int64
-	destName       string
-	destType       string
-	destCfg        string
-	destPath       string
-	reuseDest      bool
-	updateDest     bool
+	dbSched          db.MigrationSchedule
+	summary          ScheduleSettingsSummary
+	mode             string
+	includeMissing   *bool
+	selectedItemKeys *[]string
+	targetJob        db.Job
+	jobName          string
+	destID           int64
+	destName         string
+	destType         string
+	destCfg          string
+	destPath         string
+	reuseDest        bool
+	updateDest       bool
+	translated       translatedSchedule
 }
 
 // ReconstructProductionJobs translates each schedule in a Migration Session into a
-// disabled, schedule-locked Production Job backed by a Vault-owned writable Destination,
+// disabled, schedule-unlocked standard Vault Job backed by a Vault-owned writable Destination,
 // preserving Stale Items and persisting explicit review items for every unmatched behavior.
 func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64, req ReconstructRequest) (ReconstructResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -201,6 +206,20 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 	}
 
+	hasConfig := strings.TrimSpace(sess.ConfigPath) != ""
+	var inferredBySched map[string][]string
+	if !hasConfig {
+		dbSets, err := s.db.ListMigrationSets(ctx, sessionID)
+		if err != nil {
+			return ReconstructResult{}, fmt.Errorf("list migration sets: %w", err)
+		}
+		dbArtifacts, err := s.db.ListMigrationArtifactsBySession(ctx, sessionID)
+		if err != nil {
+			return ReconstructResult{}, fmt.Errorf("list migration artifacts: %w", err)
+		}
+		inferredBySched = inferredContainersBySchedule(dbSets, dbArtifacts)
+	}
+
 	// Phase 1: Plan & check all conflicts BEFORE mutating anything.
 	var (
 		plans          = make([]plannedSchedule, 0, len(dbSchedules))
@@ -218,6 +237,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 				Destination: sc.SourceRoot,
 			}
 		}
+		summary = effectiveScheduleSummary(summary, hasConfig, inferredBySched[sc.ScheduleKey])
 
 		in := inputsByKey[sc.ScheduleKey]
 		mode := strings.ToLower(strings.TrimSpace(in.Mode))
@@ -257,19 +277,28 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			if err := validateAppendTarget(targetJobPtr, in.TargetJobID, targetDestPtr); err != nil {
 				return ReconstructResult{}, err
 			}
-			var targetDestName string
+			var targetDestName, targetDestType, targetDestCfg, targetDestPath string
 			if targetDestPtr != nil {
 				targetDestName = targetDestPtr.Name
+				targetDestType = targetDestPtr.Type
+				targetDestCfg = targetDestPtr.Config
+				if targetDestPtr.Type == "local" {
+					targetDestPath = parseLocalDestPath(targetDestPtr.Config)
+				}
 			}
 			plans = append(plans, plannedSchedule{
-				dbSched:        sc,
-				summary:        summary,
-				mode:           mode,
-				includeMissing: in.IncludeMissingContainers,
-				targetJob:      *targetJobPtr,
-				jobName:        targetJobPtr.Name,
-				destID:         targetJobPtr.StorageDestID,
-				destName:       targetDestName,
+				dbSched:          sc,
+				summary:          summary,
+				mode:             mode,
+				includeMissing:   in.IncludeMissingContainers,
+				selectedItemKeys: in.SelectedItemKeys,
+				targetJob:        *targetJobPtr,
+				jobName:          targetJobPtr.Name,
+				destID:           targetJobPtr.StorageDestID,
+				destName:         targetDestName,
+				destType:         targetDestType,
+				destCfg:          targetDestCfg,
+				destPath:         targetDestPath,
 			})
 			continue
 		}
@@ -307,16 +336,20 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 
 		plan := plannedSchedule{
-			dbSched:        sc,
-			summary:        summary,
-			mode:           mode,
-			includeMissing: in.IncludeMissingContainers,
-			jobName:        jobName,
+			dbSched:          sc,
+			summary:          summary,
+			mode:             mode,
+			includeMissing:   in.IncludeMissingContainers,
+			selectedItemKeys: in.SelectedItemKeys,
+			jobName:          jobName,
 		}
 
 		// Resolve Destination (existing writable Vault destination or new Vault-owned destination).
 		switch {
-		case in.DestinationID != 0:
+		case in.DestinationID < 0:
+			return ReconstructResult{}, fmt.Errorf("%w: destination_id must be positive for schedule %q", ErrInvalidInput, sc.ScheduleKey)
+
+		case in.DestinationID > 0:
 			dest, ok := destsByID[in.DestinationID]
 			if !ok {
 				conflicts = append(conflicts, ReconstructConflict{
@@ -324,7 +357,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 					Field:       "destination_id",
 					Reason:      fmt.Sprintf("storage destination %d was not found", in.DestinationID),
 				})
-			} else if dest.ReadOnly || strings.TrimSpace(dest.MigrationSource) != "" {
+			} else if dest.IsReadOnlyLegacy() {
 				conflicts = append(conflicts, ReconstructConflict{
 					ScheduleKey:  sc.ScheduleKey,
 					Field:        "destination_id",
@@ -341,21 +374,34 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			} else {
 				plan.destID = dest.ID
 				plan.destName = dest.Name
+				plan.destType = dest.Type
+				plan.destCfg = dest.Config
+				if dest.Type == "local" {
+					plan.destPath = parseLocalDestPath(dest.Config)
+				}
 				plan.reuseDest = true
 			}
 
 		case sc.ProductionDestID != 0 && strings.TrimSpace(in.DestinationName) == "" && strings.TrimSpace(in.DestinationPath) == "" && strings.TrimSpace(in.DestinationConfig) == "":
-			if dest, ok := destsByID[sc.ProductionDestID]; ok && !dest.ReadOnly && strings.TrimSpace(dest.MigrationSource) == "" && (dest.Type != "local" || !localDestOverlapsLegacy(dest.Config, legacyRoots)) {
+			if dest, ok := destsByID[sc.ProductionDestID]; ok && !dest.IsReadOnlyLegacy() && (dest.Type != "local" || !localDestOverlapsLegacy(dest.Config, legacyRoots)) {
 				plan.destID = dest.ID
 				plan.destName = dest.Name
+				plan.destType = dest.Type
+				plan.destCfg = dest.Config
+				if dest.Type == "local" {
+					plan.destPath = parseLocalDestPath(dest.Config)
+				}
 				plan.reuseDest = true
 			} else {
-				// Previously linked destination was deleted, became read-only, or now overlaps legacy storage; fall through to create new.
-				plan, conflicts = planNewDestination(plan, sc, in, destsByName, jobsByDestID, claimedDstName, legacyRoots, conflicts)
+				return ReconstructResult{}, fmt.Errorf("%w: select a writable storage destination or provide explicit destination configuration for schedule %q", ErrInvalidInput, sc.ScheduleKey)
 			}
 
 		default:
-			plan, conflicts = planNewDestination(plan, sc, in, destsByName, jobsByDestID, claimedDstName, legacyRoots, conflicts)
+			var planErr error
+			plan, conflicts, planErr = planNewDestination(plan, sc, in, destsByName, jobsByDestID, claimedDstName, legacyRoots, conflicts)
+			if planErr != nil {
+				return ReconstructResult{}, planErr
+			}
 		}
 
 		plans = append(plans, plan)
@@ -384,6 +430,63 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 	}
 
+	// Phase 2.5: Pre-validate and translate all non-skipped schedules BEFORE
+	// creating or mutating any Destinations or Jobs so a validation error on a
+	// later schedule never leaves an earlier schedule partially committed.
+	// Track reserved items per target Job when multiple schedules append to the
+	// same Job so colliding folder basenames across schedules are disambiguated
+	// instead of silently skipped during Phase 3.
+	reservedAppendItems := make(map[int64][]db.JobItem)
+	for i := range plans {
+		if err := ctx.Err(); err != nil {
+			return ReconstructResult{}, ErrOperationCancelled
+		}
+		plan := &plans[i]
+		if plan.mode == ReconstructModeSkip {
+			continue
+		}
+		if plan.mode == ReconstructModeAppendExisting {
+			existingItems, ok := reservedAppendItems[plan.targetJob.ID]
+			if !ok {
+				var err error
+				existingItems, err = s.db.GetJobItemsContext(ctx, plan.targetJob.ID)
+				if err != nil {
+					return ReconstructResult{}, fmt.Errorf("read target job %d items: %w", plan.targetJob.ID, err)
+				}
+				reservedAppendItems[plan.targetJob.ID] = existingItems
+			}
+			existingItemNames := make(map[string]struct{}, len(existingItems))
+			for _, it := range existingItems {
+				if plan.summary.FlashBackup && isFlashFolderItem(it) {
+					continue
+				}
+				if name := strings.ToLower(strings.TrimSpace(it.ItemName)); name != "" {
+					existingItemNames[name] = struct{}{}
+				}
+			}
+			includeMissing := false
+			if plan.includeMissing != nil {
+				includeMissing = *plan.includeMissing
+			}
+			translated, selErr := translateSchedule(plan.summary, legacyRoots, plan.destPath, existingItemNames, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
+			if selErr != nil {
+				return ReconstructResult{}, selErr
+			}
+			reservedAppendItems[plan.targetJob.ID] = append(reservedAppendItems[plan.targetJob.ID], translated.items...)
+			plan.translated = translated
+			continue
+		}
+		includeMissing := true
+		if plan.includeMissing != nil {
+			includeMissing = *plan.includeMissing
+		}
+		translated, selErr := translateSchedule(plan.summary, legacyRoots, plan.destPath, nil, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
+		if selErr != nil {
+			return ReconstructResult{}, selErr
+		}
+		plan.translated = translated
+	}
+
 	// Phase 3: Create/update Destinations, Vault Jobs, JobItems (including Stale Items), and Notes/Reviews.
 	now := time.Now().UTC()
 	nowRFC3339 := now.Format(time.RFC3339)
@@ -401,13 +504,13 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 				ScheduleKey: plan.dbSched.ScheduleKey,
 				Mode:        ReconstructModeSkip,
 				StaleItems:  []string{},
-				Notes:       collectTranslationNotes(plan.summary),
+				Notes:       collectTranslationNotes(plan.summary, legacyRoots),
 			})
 			continue
 		}
 
 		if plan.mode == ReconstructModeAppendExisting {
-			res, err := s.executeAppendExistingPlan(ctx, sessionID, plan, liveContainers, liveList, containerListerFailed, nowRFC3339)
+			res, err := s.executeAppendExistingPlan(ctx, sessionID, plan, nowRFC3339)
 			if err != nil {
 				return ReconstructResult{}, err
 			}
@@ -415,6 +518,8 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			results = append(results, res)
 			continue
 		}
+
+		translated := plan.translated
 
 		destID := plan.destID
 		destName := plan.destName
@@ -450,16 +555,10 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			}
 		}
 
-		includeMissing := true
-		if plan.includeMissing != nil {
-			includeMissing = *plan.includeMissing
-		}
-		translated := translateSchedule(plan.summary, liveContainers, liveList, containerListerFailed, includeMissing)
-
 		jobModel := db.Job{
 			Name:               plan.jobName,
 			Description:        fmt.Sprintf("Migrated Vault Job from AppData Backup (%s)", plan.summary.Label),
-			Enabled:            false, // Newly migrated Jobs start disabled and unlocked (ADR 0012 / #807).
+			Enabled:            false, // Newly migrated standard Vault Jobs start disabled and unlocked (ADR 0013 / #813).
 			Schedule:           translated.scheduleCron,
 			BackupTypeChain:    "full",
 			RetentionCount:     translated.retentionCount,
@@ -475,7 +574,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			NotifyOn:           "failure",
 			VerifyBackup:       translated.verifyBackup,
 			StorageDestID:      destID,
-			JobKind:            db.JobKindMigrationProduction,
+			JobKind:            db.JobKindStandard,
 			MigrationSessionID: sessionID,
 			ScheduleLocked:     false,
 		}
@@ -499,8 +598,8 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		}
 		anyMutated = true
 
-		// Stamp MissingSince on Stale Items when included.
-		if includeMissing && len(translated.staleNames) > 0 {
+		// Stamp MissingSince on Stale Items when present in translated items.
+		if len(translated.staleNames) > 0 {
 			staleSet := make(map[string]struct{}, len(translated.staleNames))
 			for _, name := range translated.staleNames {
 				staleSet[name] = struct{}{}
@@ -610,22 +709,13 @@ func (s *Service) executeAppendExistingPlan(
 	ctx context.Context,
 	sessionID int64,
 	plan plannedSchedule,
-	liveContainers map[string]ContainerInfo,
-	liveList []ContainerInfo,
-	containerListerFailed bool,
 	nowRFC3339 string,
 ) (TranslatedScheduleResult, error) {
-	includeMissing := false
-	if plan.includeMissing != nil {
-		includeMissing = *plan.includeMissing
-	}
-	translated := translateSchedule(plan.summary, liveContainers, liveList, containerListerFailed, includeMissing)
+	translated := plan.translated
 
 	staleSet := make(map[string]struct{}, len(translated.staleNames))
-	if includeMissing {
-		for _, name := range translated.staleNames {
-			staleSet[name] = struct{}{}
-		}
+	for _, name := range translated.staleNames {
+		staleSet[name] = struct{}{}
 	}
 
 	skippedDup := 0
@@ -657,9 +747,19 @@ func (s *Service) executeAppendExistingPlan(
 			}
 		}
 
+		liveLocalDest := ""
+		if dest != nil && dest.Type == "local" {
+			liveLocalDest = parseLocalDestPath(dest.Config)
+		}
+
 		skippedDup = 0
 		var appended []db.JobItem
 		for _, cand := range translated.items {
+			if liveLocalDest != "" && cand.ItemType == "folder" {
+				if folderPath := migrationFolderItemPath(cand); folderPath != "" && pathsOverlapMigration(folderPath, liveLocalDest) {
+					continue
+				}
+			}
 			itemType := strings.ToLower(strings.TrimSpace(cand.ItemType))
 			itemName := strings.ToLower(strings.TrimSpace(cand.ItemName))
 			itemID := strings.ToLower(strings.TrimSpace(cand.ItemID))
@@ -892,7 +992,7 @@ func planNewDestination(
 	claimedDstName map[string]string,
 	legacyRoots []string,
 	conflicts []ReconstructConflict,
-) (plannedSchedule, []ReconstructConflict) {
+) (plannedSchedule, []ReconstructConflict, error) {
 	destName := strings.TrimSpace(in.DestinationName)
 	if destName == "" {
 		if sc.ScheduleKey == "main" {
@@ -913,17 +1013,16 @@ func planNewDestination(
 
 	// When re-submitting a schedule's own linked destination with omitted path/config
 	// (e.g., reopening the settings step and clicking "Update Production Jobs"),
-	// preserve the saved destination configuration verbatim instead of overwriting it
-	// with a derived default path.
+	// preserve the saved destination configuration verbatim instead of overwriting it.
 	if isOwnDest && rawPath == "" && rawCfg == "" && (rawType == "" || rawType == existing.Type) {
-		if existing.ReadOnly || strings.TrimSpace(existing.MigrationSource) != "" {
+		if existing.IsReadOnlyLegacy() {
 			conflicts = append(conflicts, ReconstructConflict{
 				ScheduleKey:  sc.ScheduleKey,
 				Field:        "destination_name",
 				ProposedName: destName,
 				Reason:       fmt.Sprintf("destination %q is a read-only imported AppData Backup source and cannot be used for a Vault Job", existing.Name),
 			})
-			return plan, conflicts
+			return plan, conflicts, nil
 		}
 		if existing.Type == "local" && localDestOverlapsLegacy(existing.Config, legacyRoots) {
 			conflicts = append(conflicts, ReconstructConflict{
@@ -932,7 +1031,7 @@ func planNewDestination(
 				ProposedName: destName,
 				Reason:       fmt.Sprintf("destination %q points to or overlaps the imported AppData Backup source directory", existing.Name),
 			})
-			return plan, conflicts
+			return plan, conflicts, nil
 		}
 		existingPath := ""
 		if existing.Type == "local" {
@@ -955,7 +1054,7 @@ func planNewDestination(
 		plan.destType = existing.Type
 		plan.destPath = existingPath
 		plan.destCfg = existing.Config
-		return plan, conflicts
+		return plan, conflicts, nil
 	}
 
 	destType := rawType
@@ -975,7 +1074,7 @@ func planNewDestination(
 			destPath = parseLocalDestPath(destCfg)
 		}
 		if destPath == "" {
-			destPath = deriveDefaultProductionPath(sc.SourceRoot, sc.ScheduleKey)
+			return plan, conflicts, fmt.Errorf("%w: destination_id or explicit destination_path is required for schedule %q", ErrInvalidInput, sc.ScheduleKey)
 		}
 		cleanPath, pathErr := validateProductionLocalPath(destPath, legacyRoots)
 		if pathErr != nil {
@@ -1038,27 +1137,7 @@ func planNewDestination(
 	plan.destType = destType
 	plan.destPath = destPath
 	plan.destCfg = destCfg
-	return plan, conflicts
-}
-
-func deriveDefaultProductionPath(sourceRoot, scheduleKey string) string {
-	root := strings.TrimSpace(sourceRoot)
-	if root == "" {
-		if scheduleKey == "main" || scheduleKey == "" {
-			return "/mnt/user/vault-appdata-backups"
-		}
-		return fmt.Sprintf("/mnt/user/vault-appdata-backups-%s", scheduleKey)
-	}
-	cleaned := filepath.Clean(root)
-	parent := filepath.Dir(cleaned)
-	base := filepath.Base(cleaned)
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		base = "appdata-backups"
-	}
-	if scheduleKey != "" && scheduleKey != "main" {
-		return filepath.Join(parent, "vault-"+base+"-"+scheduleKey)
-	}
-	return filepath.Join(parent, "vault-"+base)
+	return plan, conflicts, nil
 }
 
 func validateProductionLocalPath(p string, legacyRoots []string) (string, error) {
@@ -1130,11 +1209,15 @@ type translatedSchedule struct {
 
 func translateSchedule(
 	sc ScheduleSettingsSummary,
+	legacyRoots []string,
+	targetDestPath string,
+	existingItemNames map[string]struct{},
 	liveContainers map[string]ContainerInfo,
 	liveList []ContainerInfo,
 	containerListerFailed bool,
 	includeMissing bool,
-) translatedSchedule {
+	selectedItemKeys *[]string,
+) (translatedSchedule, error) {
 	var out translatedSchedule
 
 	// 1. Schedule (allowlisted frequency mapping).
@@ -1165,19 +1248,84 @@ func translateSchedule(
 	// 5. Verification.
 	out.verifyBackup = sc.DefaultVerifyBackup
 
-	// 6. Container selection, ordering, exclusions, and Stale Items.
-	items, staleNames, containerReviews := translateContainerItems(sc, liveContainers, liveList, containerListerFailed, includeMissing)
+	// 6. Container selection, Container Groups, ordering, exclusions, and Stale Items.
+	// When explicit checklist keys are provided, generate all candidate containers
+	// (including missing/stale ones) so any operator-checked stale container is honored.
+	includeAllStale := includeMissing || selectedItemKeys != nil
+	items, staleNames, containerReviews := translateContainerItems(sc, liveContainers, liveList, containerListerFailed, includeAllStale)
+
+	// 7. Native Flash Drive Backup and valid non-overlapping extra included folders.
+	usedItemNames := make(map[string]struct{}, len(existingItemNames)+len(items))
+	for name := range existingItemNames {
+		usedItemNames[name] = struct{}{}
+	}
+	for _, it := range items {
+		if name := strings.ToLower(strings.TrimSpace(it.ItemName)); name != "" {
+			usedItemNames[name] = struct{}{}
+		}
+	}
+	extraItems, extraReviews := translateExtraItems(sc, legacyRoots, targetDestPath, usedItemNames, len(items))
+	items = append(items, extraItems...)
+
+	// Apply explicit checklist selection when supplied.
+	if selectedItemKeys != nil {
+		if len(*selectedItemKeys) == 0 {
+			return translatedSchedule{}, fmt.Errorf("%w: select at least one item for schedule %q", ErrInvalidInput, sc.ScheduleKey)
+		}
+		allow := make(map[string]struct{}, len(*selectedItemKeys))
+		for _, k := range *selectedItemKeys {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				allow[trimmed] = struct{}{}
+			}
+		}
+		filtered := make([]db.JobItem, 0, len(items))
+		selectedContainers := make(map[string]struct{}, len(items))
+		for _, it := range items {
+			if _, ok := allow[jobItemSelectionKey(it)]; !ok {
+				continue
+			}
+			it.SortOrder = len(filtered)
+			filtered = append(filtered, it)
+			if it.ItemType == "container" {
+				selectedContainers[it.ItemName] = struct{}{}
+			}
+		}
+		if len(filtered) == 0 {
+			return translatedSchedule{}, fmt.Errorf("%w: select at least one valid item for schedule %q", ErrInvalidInput, sc.ScheduleKey)
+		}
+		items = filtered
+		var filteredStale []string
+		for _, name := range staleNames {
+			if _, ok := selectedContainers[name]; ok {
+				filteredStale = append(filteredStale, name)
+			}
+		}
+		staleNames = filteredStale
+		filteredReviews := make([]db.MigrationReview, 0, len(containerReviews))
+		for _, r := range containerReviews {
+			if strings.HasPrefix(r.ReviewKey, "stale_container_") {
+				cname := strings.TrimPrefix(r.ReviewKey, "stale_container_")
+				if _, ok := selectedContainers[cname]; !ok {
+					continue
+				}
+			}
+			filteredReviews = append(filteredReviews, r)
+		}
+		containerReviews = filteredReviews
+	}
+
 	out.items = items
 	out.staleNames = staleNames
 	out.reviews = append(out.reviews, containerReviews...)
+	out.reviews = append(out.reviews, extraReviews...)
 
-	// 7. Advisory translation notes (never silently approximated, never execute/log scripts).
+	// 8. Advisory translation notes (never silently approximated, never execute/log scripts).
 	out.reviews = append(out.reviews, collectMandatoryReviews(sc)...)
 
-	return out
+	return out, nil
 }
 
-func collectTranslationNotes(sc ScheduleSettingsSummary) []TranslationNote {
+func collectTranslationNotes(sc ScheduleSettingsSummary, legacyRoots []string) []TranslationNote {
 	var reviews []db.MigrationReview
 	if _, schedReview := translateCronSchedule(sc); schedReview != nil {
 		reviews = append(reviews, *schedReview)
@@ -1190,8 +1338,278 @@ func collectTranslationNotes(sc ScheduleSettingsSummary) []TranslationNote {
 	if _, modeReview := translateContainerMode(sc.BackupMethod); modeReview != nil {
 		reviews = append(reviews, *modeReview)
 	}
+	_, extraReviews := translateExtraItems(sc, legacyRoots, "", nil, 0)
+	reviews = append(reviews, extraReviews...)
 	reviews = append(reviews, collectMandatoryReviews(sc)...)
 	return notesFromReviews(reviews)
+}
+
+func jobItemSelectionKey(it db.JobItem) string {
+	if it.ItemType == "container" {
+		return "container:" + it.ItemName
+	}
+	if it.ItemType == "folder" {
+		var settings struct {
+			Path   string `json:"path"`
+			Preset string `json:"preset"`
+		}
+		_ = json.Unmarshal([]byte(it.Settings), &settings)
+		if settings.Preset == "flash" {
+			return "flash:/boot"
+		}
+		if settings.Path != "" {
+			return "folder:" + settings.Path
+		}
+	}
+	return it.ItemType + ":" + it.ItemName
+}
+
+func translateExtraItems(
+	sc ScheduleSettingsSummary,
+	legacyRoots []string,
+	targetDestPath string,
+	seedUsedNames map[string]struct{},
+	startSort int,
+) ([]db.JobItem, []db.MigrationReview) {
+	var items []db.JobItem
+	var reviews []db.MigrationReview
+	sortIdx := startSort
+	usedItemNames := make(map[string]struct{}, len(seedUsedNames))
+	for name := range seedUsedNames {
+		usedItemNames[name] = struct{}{}
+	}
+
+	cleanTargetDest := strings.TrimSpace(targetDestPath)
+	if cleanTargetDest != "" {
+		cleanTargetDest = filepath.Clean(cleanTargetDest)
+	}
+
+	var skippedReasons []string
+
+	if sc.FlashBackup {
+		if cleanTargetDest != "" && pathsOverlapMigration("/boot", cleanTargetDest) {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps Vault backup Destination %q)", "/boot", cleanTargetDest))
+		} else {
+			flashName := uniqueComponentName("Flash Drive", "", usedItemNames)
+			flashSettings, _ := json.Marshal(map[string]string{
+				"path":   "/boot",
+				"preset": "flash",
+			})
+			items = append(items, db.JobItem{
+				ItemType:  "folder",
+				ItemName:  flashName,
+				ItemID:    "",
+				Settings:  string(flashSettings),
+				SortOrder: sortIdx,
+			})
+			usedItemNames[strings.ToLower(flashName)] = struct{}{}
+			sortIdx++
+		}
+	}
+
+	var acceptedPaths []string
+	for _, raw := range sc.IncludeFiles {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		cleaned, err := ValidateLocalPath(trimmed)
+		if err != nil {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (invalid path)", trimmed))
+			continue
+		}
+		if _, err := safepath.CheckFolderLocation(cleaned); err != nil {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (protected system path)", cleaned))
+			continue
+		}
+		if info, statErr := os.Stat(cleaned); statErr == nil && !info.IsDir() {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (regular files cannot be backed up as folders)", cleaned))
+			continue
+		}
+		if sc.FlashBackup && pathsOverlapMigration(cleaned, "/boot") {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps Flash Drive Backup /boot)", cleaned))
+			continue
+		}
+		overlapsLegacy := false
+		for _, legacy := range legacyRoots {
+			if pathsOverlapMigration(cleaned, legacy) {
+				overlapsLegacy = true
+				break
+			}
+		}
+		if overlapsLegacy {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps AppData Backup source folder)", cleaned))
+			continue
+		}
+		if cleanTargetDest != "" && pathsOverlapMigration(cleaned, cleanTargetDest) {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps Vault backup Destination %q)", cleaned, cleanTargetDest))
+			continue
+		}
+		overlapsExisting := false
+		for _, prev := range acceptedPaths {
+			if pathsOverlapMigration(cleaned, prev) {
+				overlapsExisting = true
+				break
+			}
+		}
+		if overlapsExisting {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps another included folder)", cleaned))
+			continue
+		}
+
+		acceptedPaths = append(acceptedPaths, cleaned)
+		itemName := uniqueFolderItemName(cleaned, usedItemNames)
+		usedItemNames[strings.ToLower(itemName)] = struct{}{}
+		settingsJSON, _ := json.Marshal(map[string]string{
+			"path":   cleaned,
+			"preset": "",
+		})
+		items = append(items, db.JobItem{
+			ItemType:  "folder",
+			ItemName:  itemName,
+			ItemID:    cleaned,
+			Settings:  string(settingsJSON),
+			SortOrder: sortIdx,
+		})
+		sortIdx++
+	}
+
+	if len(skippedReasons) > 0 {
+		reviews = append(reviews, db.MigrationReview{
+			ReviewKey:   "skipped_include_paths",
+			Category:    "extra_targets",
+			Title:       "Some extra include paths were skipped",
+			Description: fmt.Sprintf("Skipped invalid or overlapping AppData Backup includeFiles path(s): %s.", strings.Join(skippedReasons, "; ")),
+		})
+	}
+
+	return items, reviews
+}
+
+func isFlashFolderItem(it db.JobItem) bool {
+	if it.ItemType != "folder" {
+		return false
+	}
+	var settings struct {
+		Preset string `json:"preset"`
+		Path   string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(it.Settings), &settings); err == nil {
+		if strings.EqualFold(strings.TrimSpace(settings.Preset), "flash") {
+			return true
+		}
+		if p := strings.TrimSpace(settings.Path); p != "" && filepath.Clean(p) == "/boot" {
+			return true
+		}
+	}
+	return false
+}
+
+func migrationFolderItemPath(it db.JobItem) string {
+	var settings struct {
+		Path string `json:"path"`
+	}
+	if it.Settings != "" {
+		if err := json.Unmarshal([]byte(it.Settings), &settings); err == nil && strings.TrimSpace(settings.Path) != "" {
+			return filepath.Clean(strings.TrimSpace(settings.Path))
+		}
+	}
+	if p := strings.TrimSpace(it.ItemID); strings.HasPrefix(p, "/") {
+		return filepath.Clean(p)
+	}
+	return ""
+}
+
+func sanitizeItemComponent(raw string) string {
+	replaced := strings.NewReplacer("/", "-", `\`, "-").Replace(strings.TrimSpace(raw))
+	cleaned, err := safepath.NormalizeComponent(replaced)
+	if err != nil {
+		return ""
+	}
+	return cleaned
+}
+
+func uniqueComponentName(base, parent string, used map[string]struct{}) string {
+	cleanBase := sanitizeItemComponent(base)
+	if cleanBase == "" {
+		cleanBase = "folder"
+	}
+	if _, taken := used[strings.ToLower(cleanBase)]; !taken {
+		return cleanBase
+	}
+	if cleanParent := sanitizeItemComponent(parent); cleanParent != "" {
+		cand := cleanParent + "-" + cleanBase
+		if _, err := safepath.NormalizeComponent(cand); err == nil {
+			if _, taken := used[strings.ToLower(cand)]; !taken {
+				return cand
+			}
+		}
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s-%d", cleanBase, n)
+		if _, err := safepath.NormalizeComponent(cand); err == nil {
+			if _, taken := used[strings.ToLower(cand)]; !taken {
+				return cand
+			}
+		}
+	}
+}
+
+func uniqueFolderItemName(cleanPath string, used map[string]struct{}) string {
+	base := filepath.Base(cleanPath)
+	parent := filepath.Base(filepath.Dir(cleanPath))
+	if parent == "." || parent == string(filepath.Separator) {
+		parent = ""
+	}
+	return uniqueComponentName(base, parent, used)
+}
+
+func previewItemsForSchedule(
+	sc ScheduleSettingsSummary,
+	legacyRoots []string,
+	liveContainers map[string]ContainerInfo,
+	liveList []ContainerInfo,
+) []PreviewItem {
+	selected := orderedSelectedContainers(sc, liveList)
+	preview := make([]PreviewItem, 0, len(selected)+len(sc.IncludeFiles)+1)
+
+	usedItemNames := make(map[string]struct{}, len(selected))
+	for _, name := range selected {
+		usedItemNames[strings.ToLower(name)] = struct{}{}
+		ov := sc.ContainerOverrides[name]
+		stale := false
+		if liveContainers != nil {
+			_, live := liveContainers[name]
+			stale = !live
+		}
+		preview = append(preview, PreviewItem{
+			Key:        "container:" + name,
+			ItemType:   "container",
+			ItemName:   name,
+			Group:      strings.TrimSpace(ov.Group),
+			Stale:      stale,
+			PreChecked: !stale,
+		})
+	}
+
+	extraItems, _ := translateExtraItems(sc, legacyRoots, "", usedItemNames, 0)
+	for _, it := range extraItems {
+		var settings struct {
+			Path   string `json:"path"`
+			Preset string `json:"preset"`
+		}
+		_ = json.Unmarshal([]byte(it.Settings), &settings)
+		preview = append(preview, PreviewItem{
+			Key:        jobItemSelectionKey(it),
+			ItemType:   it.ItemType,
+			ItemName:   it.ItemName,
+			Path:       settings.Path,
+			Preset:     settings.Preset,
+			PreChecked: true,
+		})
+	}
+
+	return preview
 }
 
 func notesFromReviews(reviews []db.MigrationReview) []TranslationNote {
@@ -1387,6 +1805,10 @@ func translateContainerItems(
 			itemSettings["no_stop"] = true
 		}
 
+		if grp := strings.TrimSpace(ov.Group); grp != "" {
+			itemSettings["group"] = grp
+		}
+
 		itemID := ""
 		if live, ok := liveContainers[name]; ok {
 			itemID = live.ID
@@ -1466,9 +1888,28 @@ func orderedSelectedContainers(sc ScheduleSettingsSummary, liveList []ContainerI
 		return sc.DefaultSkip
 	}
 
+	groupMembers := make(map[string][]string)
+	for name, ov := range sc.ContainerOverrides {
+		if grp := strings.TrimSpace(ov.Group); grp != "" {
+			groupMembers[grp] = append(groupMembers[grp], name)
+		}
+	}
+	for grp := range groupMembers {
+		sort.Strings(groupMembers[grp])
+	}
+
 	for _, name := range sc.ContainerOrder {
 		trimmed := strings.TrimSpace(name)
-		if trimmed == "" || strings.HasPrefix(trimmed, "__grp__") {
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "__grp__") {
+			grp := strings.TrimSpace(strings.TrimPrefix(trimmed, "__grp__"))
+			for _, member := range groupMembers[grp] {
+				if !isSkipped(member) {
+					add(member)
+				}
+			}
 			continue
 		}
 		if !isSkipped(trimmed) {
@@ -1611,26 +2052,65 @@ func collectMandatoryReviews(sc ScheduleSettingsSummary) []db.MigrationReview {
 		})
 	}
 
-	if sc.FlashBackup || sc.BackupVMMeta || len(sc.IncludeFiles) > 0 {
-		var extras []string
-		if sc.FlashBackup {
-			extras = append(extras, "USB flash backup")
-		}
-		if sc.BackupVMMeta {
-			extras = append(extras, "VM metadata")
-		}
-		if len(sc.IncludeFiles) > 0 {
-			extras = append(extras, fmt.Sprintf("%d extra include path(s)", len(sc.IncludeFiles)))
-		}
+	if sc.BackupVMMeta {
 		reviews = append(reviews, db.MigrationReview{
 			ReviewKey:   "extra_backup_targets",
 			Category:    "extra_targets",
-			Title:       "Additional non-container backup targets require review",
-			Description: fmt.Sprintf("AppData Backup also included: %s. Add any required flash, VM, or folder items to this Vault Job or a dedicated Vault Job.", strings.Join(extras, ", ")),
+			Title:       "VM XML-only metadata requires manual review",
+			Description: "AppData Backup backed up libvirt VM XML metadata only. Vault backs up full VMs (XML and disks); add any required VMs directly to this Vault Job or a dedicated Vault Job.",
 		})
 	}
 
 	return reviews
+}
+
+func inferredContainersBySchedule(sets []db.MigrationSet, artifacts []db.MigrationArtifact) map[string][]string {
+	setSched := make(map[int64]string, len(sets))
+	for _, s := range sets {
+		setSched[s.ID] = s.ScheduleKey
+	}
+	seenBySched := make(map[string]map[string]struct{})
+	for _, a := range artifacts {
+		if a.ArtifactType != ArtifactTypeContainerArchive {
+			continue
+		}
+		name := strings.TrimSpace(a.ContainerName)
+		if name == "" {
+			continue
+		}
+		schedKey := setSched[a.SetID]
+		if schedKey == "" {
+			continue
+		}
+		if seenBySched[schedKey] == nil {
+			seenBySched[schedKey] = make(map[string]struct{})
+		}
+		seenBySched[schedKey][name] = struct{}{}
+	}
+	out := make(map[string][]string, len(seenBySched))
+	for schedKey, set := range seenBySched {
+		names := make([]string, 0, len(set))
+		for name := range set {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		out[schedKey] = names
+	}
+	return out
+}
+
+func effectiveScheduleSummary(sc ScheduleSettingsSummary, hasConfig bool, inferredContainers []string) ScheduleSettingsSummary {
+	if hasConfig || sc.SettingsVersion > 0 || len(inferredContainers) == 0 {
+		return sc
+	}
+	eff := sc
+	eff.DefaultSkip = true
+	eff.ContainerOrder = append([]string(nil), inferredContainers...)
+	eff.ContainerOverrides = make(map[string]ContainerOverride, len(inferredContainers))
+	for _, name := range inferredContainers {
+		eff.ContainerOverrides[name] = ContainerOverride{Skip: "no"}
+	}
+	return eff
 }
 
 func collectOverriddenContainers(sc ScheduleSettingsSummary, pred func(ContainerOverride) bool) []string {

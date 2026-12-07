@@ -8,11 +8,12 @@
   import InventoryStep from '../components/migration/InventoryStep.svelte'
   import ImportStep from '../components/migration/ImportStep.svelte'
   import FinishStep from '../components/migration/FinishStep.svelte'
+  import ConvertToVaultJobModal from '../components/migration/ConvertToVaultJobModal.svelte'
 
   const STEPS = [
     { id: 1, label: 'Detect' },
     { id: 2, label: 'Scan & Verify' },
-    { id: 3, label: 'Import' },
+    { id: 3, label: 'Migrate & Convert' },
     { id: 4, label: 'Finish' },
   ]
 
@@ -30,6 +31,8 @@
   let maxReachedStep = $state(1)
   let lastImportResult = $state(null)
   let lastReconstructResult = $state(null)
+  let convertModalSession = $state(null)
+  let convertSuccessMsg = $state('')
 
   function enterSession(sess) {
     activeSession = sess
@@ -145,6 +148,7 @@
   async function handleResumeSession(id) {
     busy = true
     errorMsg = ''
+    convertSuccessMsg = ''
     try {
       const sess = await api.getAppdataMigrationSession(id)
       enterSession(sess)
@@ -153,6 +157,31 @@
     } finally {
       busy = false
     }
+  }
+
+  async function handleConvertSession(id) {
+    busy = true
+    errorMsg = ''
+    convertSuccessMsg = ''
+    try {
+      convertModalSession = await api.getAppdataMigrationSession(id)
+    } catch (err) {
+      errorMsg = err?.message || 'Failed to load migration session for conversion.'
+    } finally {
+      busy = false
+    }
+  }
+
+  async function handleSessionConverted(res) {
+    const names = (res?.schedules || [])
+      .filter((s) => s.mode !== 'skip' && s.production_job_name)
+      .map((s) => s.production_job_name)
+    convertSuccessMsg =
+      names.length > 0
+        ? `Created Vault Job${names.length === 1 ? '' : 's'} ${names.map((n) => `"${n}"`).join(', ')} from imported history.`
+        : 'Created Vault Job from imported history.'
+    convertModalSession = null
+    await reloadSessionList()
   }
 
   async function handleRefresh(id) {
@@ -435,6 +464,13 @@
     </ol>
   </nav>
 
+  {#if convertSuccessMsg}
+    <div role="status" class="bg-success/10 border border-success/30 text-success rounded-xl p-4 flex items-center justify-between gap-3">
+      <div class="text-sm font-medium">{convertSuccessMsg}</div>
+      <a href="#/jobs" class="btn btn-secondary text-xs shrink-0">View Jobs</a>
+    </div>
+  {/if}
+
   {#if errorMsg}
     <div role="alert" class="bg-danger/10 border border-danger/30 text-danger rounded-xl p-4 flex items-start gap-3">
       <svg aria-hidden="true" class="w-5 h-5 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -454,6 +490,7 @@
       onDiscoverAuto={handleDiscoverAuto}
       onDiscoverManual={handleDiscoverManual}
       onResumeSession={handleResumeSession}
+      onConvertSession={handleConvertSession}
     />
   {:else if currentStep === 2}
     <InventoryStep
@@ -489,3 +526,10 @@
     />
   {/if}
 </div>
+
+<ConvertToVaultJobModal
+  show={Boolean(convertModalSession)}
+  session={convertModalSession}
+  onclose={() => { convertModalSession = null }}
+  onconverted={handleSessionConverted}
+/>

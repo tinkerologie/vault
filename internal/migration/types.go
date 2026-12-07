@@ -219,15 +219,17 @@ type SessionSummary struct {
 
 // SessionListItem is a concise view returned by GET /api/v1/migrations/appdata/sessions.
 type SessionListItem struct {
-	ID             int64          `json:"id"`
-	SourceIdentity string         `json:"source_identity"`
-	SourceKind     string         `json:"source_kind"`
-	ConfigPath     string         `json:"config_path"`
-	Status         string         `json:"status"`
-	NeedsAttention bool           `json:"needs_attention"`
-	Summary        SessionSummary `json:"summary"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	ID                 int64          `json:"id"`
+	SourceIdentity     string         `json:"source_identity"`
+	SourceKind         string         `json:"source_kind"`
+	ConfigPath         string         `json:"config_path"`
+	Status             string         `json:"status"`
+	NeedsAttention     bool           `json:"needs_attention"`
+	HasImportedHistory bool           `json:"has_imported_history"`
+	HasLinkedVaultJob  bool           `json:"has_linked_vault_job"`
+	Summary            SessionSummary `json:"summary"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
 }
 
 // SessionView is the full hydrated view of a MigrationSession with schedules, sets, and artifacts.
@@ -258,6 +260,19 @@ type TranslationNote struct {
 	Description string `json:"description"`
 }
 
+// PreviewItem describes a candidate Vault Job Item (container, Flash Drive Backup,
+// or custom folder) discovered from AppData Backup configuration or backup sets.
+type PreviewItem struct {
+	Key        string `json:"key"`
+	ItemType   string `json:"item_type"`
+	ItemName   string `json:"item_name"`
+	Group      string `json:"group,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Preset     string `json:"preset,omitempty"`
+	Stale      bool   `json:"stale,omitempty"`
+	PreChecked bool   `json:"pre_checked"`
+}
+
 // ScheduleView is a hydrated schedule inside SessionView.
 type ScheduleView struct {
 	ID                        int64                    `json:"id"`
@@ -279,6 +294,7 @@ type ScheduleView struct {
 	Notes                     []TranslationNote        `json:"notes"`
 	MissingContainers         []string                 `json:"missing_containers"`
 	PreviewContainers         []string                 `json:"preview_containers,omitempty"`
+	PreviewItems              []PreviewItem            `json:"preview_items"`
 }
 
 // SetView is a hydrated backup set inside SessionView.

@@ -32,11 +32,13 @@
   import { getRawHash } from '../lib/router.svelte.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS, PAGE_ICONS } from '../lib/icons.js'
+  import { isImportedHistoryJob, isReadOnlyLegacyDestination } from '../lib/imported-history.js'
   import Switch from '../components/Switch.svelte'
 
   let loading = $state(true)
   let jobs = $state([])
   let storageList = $state([])
+  let writableStorageList = $derived(storageList.filter(d => !isReadOnlyLegacyDestination(d)))
   let showModal = $state(false)
   let editing = $state(null)
   let saving = $state(false)
@@ -86,6 +88,7 @@
   let filteredJobs = $derived.by(() => {
     const q = search.trim().toLowerCase()
     const out = jobs.filter(j => {
+      if (isImportedHistoryJob(j)) return false
       if (statusFilter === 'enabled' && !j.enabled) return false
       if (statusFilter === 'disabled' && j.enabled) return false
       if (storageFilter !== 0 && j.storage_dest_id !== storageFilter) return false
@@ -664,11 +667,13 @@
 	  if (loadId !== dataLoadId) return
       const baselineMap = {}
       const staleMap = {}
-      jobs = (details || []).map(({ items = [], baseline, ...job }) => {
-        baselineMap[job.id] = baseline || { job_id: job.id, sample_count: 0 }
-        staleMap[job.id] = items.filter(item => item.missing_since)
-        return job
-      })
+      jobs = (details || [])
+        .filter((job) => !isImportedHistoryJob(job))
+        .map(({ items = [], baseline, ...job }) => {
+          baselineMap[job.id] = baseline || { job_id: job.id, sample_count: 0 }
+          staleMap[job.id] = items.filter(item => item.missing_since)
+          return job
+        })
 	  storageList = s || []
 	  nextRuns = nr || {}
       baselines = baselineMap
@@ -724,7 +729,7 @@
     form = defaultForm()
     // Fresh session: let recommended exclusions auto-apply again for re-added items.
     autoAppliedRecommended.clear()
-    if (storageList.length > 0) form.storage_dest_id = storageList[0].id
+    if (writableStorageList.length > 0) form.storage_dest_id = writableStorageList[0].id
     step = 1
     expressMode = readFormMode() === 'full'
     nameError = ''
@@ -1443,7 +1448,7 @@
       <select bind:value={storageFilter} aria-label="Filter by storage destination"
         class="px-2.5 py-1.5 bg-surface-3 border border-border rounded-lg text-xs text-text focus:outline-none focus:ring-1 focus:ring-vault focus:border-vault cursor-pointer max-lg:min-h-11">
         <option value={0}>All storage</option>
-        {#each storageList as s (s.id)}
+        {#each writableStorageList as s (s.id)}
           <option value={s.id}>{s.name}</option>
         {/each}
       </select>
@@ -1787,11 +1792,11 @@
           <select id="storage" bind:value={form.storage_dest_id}
             class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
             <option value={0}>– Select –</option>
-            {#each storageList as s (s.id)}
+            {#each writableStorageList as s (s.id)}
               <option value={s.id}>{s.name} ({s.type})</option>
             {/each}
           </select>
-          {#if storageList.length === 0}
+          {#if writableStorageList.length === 0}
             <div class="mt-2 bg-vault/5 border border-vault/30 rounded-lg p-4">
               <div class="flex items-start gap-3">
                 <svg aria-hidden="true" class="w-5 h-5 text-vault shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg>

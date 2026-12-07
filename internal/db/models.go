@@ -6,7 +6,9 @@ import (
 	"time"
 )
 
-// Job kind constants distinguishing standard jobs from migration-created jobs (ADR 0011).
+// Job kind constants distinguishing standard jobs from Imported History Jobs.
+// JobKindMigrationProduction is retained only for historical database upgrade
+// normalization to JobKindStandard (#814).
 const (
 	JobKindStandard            = "standard"
 	JobKindLegacyHistory       = "legacy_history"
