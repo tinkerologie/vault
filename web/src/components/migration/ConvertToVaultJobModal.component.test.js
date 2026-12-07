@@ -176,4 +176,105 @@ describe('ConvertToVaultJobModal', () => {
     await fireEvent.click(submitBtn)
     expect(api.reconstructMigrationJobs).not.toHaveBeenCalled()
   })
+
+  it('allows converting usable schedules while automatically skipping empty schedules in a multi-schedule session', async () => {
+    const onconverted = vi.fn()
+    const onclose = vi.fn()
+    const mixedSession = {
+      id: 15,
+      source_kind: 'appdata.backup',
+      config_path: '/boot/config/plugins/appdata.backup/config.json',
+      schedules: [
+        {
+          id: 1,
+          schedule_key: 'main',
+          label: 'Main Schedule',
+          source_root: '/mnt/user/appdatabackups',
+          legacy_job_id: 30,
+          production_job_id: 0,
+          proposed_production_job_name: 'AppData Main',
+          settings_summary: {
+            schedule_key: 'main',
+            label: 'Main Schedule',
+            destination: '/mnt/user/appdatabackups',
+          },
+          preview_items: [
+            { key: 'container:plex', item_type: 'container', item_name: 'plex', stale: false, pre_checked: true },
+          ],
+        },
+        {
+          id: 2,
+          schedule_key: 'extra',
+          label: 'Extra Schedule',
+          source_root: '/mnt/user/appdata-extra',
+          legacy_job_id: 31,
+          production_job_id: 0,
+          proposed_production_job_name: 'AppData Extra',
+          settings_summary: {
+            schedule_key: 'extra',
+            label: 'Extra Schedule',
+            destination: '/mnt/user/appdata-extra',
+          },
+          preview_items: [],
+        },
+      ],
+    }
+
+    api.reconstructMigrationJobs.mockResolvedValue({
+      session: {
+        ...mixedSession,
+        schedules: [
+          { ...mixedSession.schedules[0], production_job_id: 99 },
+          mixedSession.schedules[1],
+        ],
+      },
+      schedules: [
+        { schedule_key: 'main', mode: 'create_new', production_job_id: 99, production_job_name: 'AppData Main' },
+        { schedule_key: 'extra', mode: 'skip' },
+      ],
+    })
+
+    render(ConvertToVaultJobModal, {
+      props: {
+        show: true,
+        session: mixedSession,
+        scheduleKey: '',
+        onconverted,
+        onclose,
+      },
+    })
+
+    // Empty schedule shows inline status notice, but submit stays enabled for the usable schedule.
+    expect(screen.getByRole('status').textContent).toMatch(/No convertible items were found/i)
+    const submitBtn = screen.getByRole('button', { name: /Create Vault Job/i })
+    expect(submitBtn.disabled).toBe(false)
+
+    const destSelect = screen.getByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      const texts = Array.from(destSelect.options).map((o) => o.textContent)
+      expect(texts).toContain('Local Vault Array (local)')
+    })
+    await fireEvent.change(destSelect, { target: { value: '10' } })
+    await fireEvent.click(submitBtn)
+
+    await waitFor(() => {
+      expect(api.reconstructMigrationJobs).toHaveBeenCalledWith(15, {
+        schedules: [
+          {
+            schedule_key: 'main',
+            mode: 'create_new',
+            production_job_name: 'AppData Main',
+            destination_id: 10,
+            selected_item_keys: ['container:plex'],
+          },
+          {
+            schedule_key: 'extra',
+            mode: 'skip',
+          },
+        ],
+      })
+      expect(onconverted).toHaveBeenCalled()
+      expect(onclose).toHaveBeenCalled()
+    })
+  })
 })

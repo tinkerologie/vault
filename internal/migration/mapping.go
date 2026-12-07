@@ -275,9 +275,14 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			if err := validateAppendTarget(targetJobPtr, in.TargetJobID, targetDestPtr); err != nil {
 				return ReconstructResult{}, err
 			}
-			var targetDestName string
+			var targetDestName, targetDestType, targetDestCfg, targetDestPath string
 			if targetDestPtr != nil {
 				targetDestName = targetDestPtr.Name
+				targetDestType = targetDestPtr.Type
+				targetDestCfg = targetDestPtr.Config
+				if targetDestPtr.Type == "local" {
+					targetDestPath = parseLocalDestPath(targetDestPtr.Config)
+				}
 			}
 			plans = append(plans, plannedSchedule{
 				dbSched:          sc,
@@ -289,6 +294,9 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 				jobName:          targetJobPtr.Name,
 				destID:           targetJobPtr.StorageDestID,
 				destName:         targetDestName,
+				destType:         targetDestType,
+				destCfg:          targetDestCfg,
+				destPath:         targetDestPath,
 			})
 			continue
 		}
@@ -364,6 +372,11 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			} else {
 				plan.destID = dest.ID
 				plan.destName = dest.Name
+				plan.destType = dest.Type
+				plan.destCfg = dest.Config
+				if dest.Type == "local" {
+					plan.destPath = parseLocalDestPath(dest.Config)
+				}
 				plan.reuseDest = true
 			}
 
@@ -371,6 +384,11 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 			if dest, ok := destsByID[sc.ProductionDestID]; ok && !dest.IsReadOnlyLegacy() && (dest.Type != "local" || !localDestOverlapsLegacy(dest.Config, legacyRoots)) {
 				plan.destID = dest.ID
 				plan.destName = dest.Name
+				plan.destType = dest.Type
+				plan.destCfg = dest.Config
+				if dest.Type == "local" {
+					plan.destPath = parseLocalDestPath(dest.Config)
+				}
 				plan.reuseDest = true
 			} else {
 				return ReconstructResult{}, fmt.Errorf("%w: select a writable storage destination or provide explicit destination configuration for schedule %q", ErrInvalidInput, sc.ScheduleKey)
@@ -446,7 +464,7 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		if plan.includeMissing != nil {
 			includeMissing = *plan.includeMissing
 		}
-		translated, selErr := translateSchedule(plan.summary, legacyRoots, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
+		translated, selErr := translateSchedule(plan.summary, legacyRoots, plan.destPath, nil, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
 		if selErr != nil {
 			return ReconstructResult{}, selErr
 		}
@@ -645,11 +663,25 @@ func (s *Service) executeAppendExistingPlan(
 	containerListerFailed bool,
 	nowRFC3339 string,
 ) (TranslatedScheduleResult, error) {
+	existingItems, err := s.db.GetJobItemsContext(ctx, plan.targetJob.ID)
+	if err != nil {
+		return TranslatedScheduleResult{}, fmt.Errorf("read target job %d items: %w", plan.targetJob.ID, err)
+	}
+	existingItemNames := make(map[string]struct{}, len(existingItems))
+	for _, it := range existingItems {
+		if plan.summary.FlashBackup && isFlashFolderItem(it) {
+			continue
+		}
+		if name := strings.ToLower(strings.TrimSpace(it.ItemName)); name != "" {
+			existingItemNames[name] = struct{}{}
+		}
+	}
+
 	includeMissing := false
 	if plan.includeMissing != nil {
 		includeMissing = *plan.includeMissing
 	}
-	translated, selErr := translateSchedule(plan.summary, legacyRoots, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
+	translated, selErr := translateSchedule(plan.summary, legacyRoots, plan.destPath, existingItemNames, liveContainers, liveList, containerListerFailed, includeMissing, plan.selectedItemKeys)
 	if selErr != nil {
 		return TranslatedScheduleResult{}, selErr
 	}
@@ -688,9 +720,19 @@ func (s *Service) executeAppendExistingPlan(
 			}
 		}
 
+		liveLocalDest := ""
+		if dest != nil && dest.Type == "local" {
+			liveLocalDest = parseLocalDestPath(dest.Config)
+		}
+
 		skippedDup = 0
 		var appended []db.JobItem
 		for _, cand := range translated.items {
+			if liveLocalDest != "" && cand.ItemType == "folder" {
+				if folderPath := migrationFolderItemPath(cand); folderPath != "" && pathsOverlapMigration(folderPath, liveLocalDest) {
+					continue
+				}
+			}
 			itemType := strings.ToLower(strings.TrimSpace(cand.ItemType))
 			itemName := strings.ToLower(strings.TrimSpace(cand.ItemName))
 			itemID := strings.ToLower(strings.TrimSpace(cand.ItemID))
@@ -1141,6 +1183,8 @@ type translatedSchedule struct {
 func translateSchedule(
 	sc ScheduleSettingsSummary,
 	legacyRoots []string,
+	targetDestPath string,
+	existingItemNames map[string]struct{},
 	liveContainers map[string]ContainerInfo,
 	liveList []ContainerInfo,
 	containerListerFailed bool,
@@ -1184,7 +1228,16 @@ func translateSchedule(
 	items, staleNames, containerReviews := translateContainerItems(sc, liveContainers, liveList, containerListerFailed, includeAllStale)
 
 	// 7. Native Flash Drive Backup and valid non-overlapping extra included folders.
-	extraItems, extraReviews := translateExtraItems(sc, legacyRoots, len(items))
+	usedItemNames := make(map[string]struct{}, len(existingItemNames)+len(items))
+	for name := range existingItemNames {
+		usedItemNames[name] = struct{}{}
+	}
+	for _, it := range items {
+		if name := strings.ToLower(strings.TrimSpace(it.ItemName)); name != "" {
+			usedItemNames[name] = struct{}{}
+		}
+	}
+	extraItems, extraReviews := translateExtraItems(sc, legacyRoots, targetDestPath, usedItemNames, len(items))
 	items = append(items, extraItems...)
 
 	// Apply explicit checklist selection when supplied.
@@ -1258,7 +1311,7 @@ func collectTranslationNotes(sc ScheduleSettingsSummary, legacyRoots []string) [
 	if _, modeReview := translateContainerMode(sc.BackupMethod); modeReview != nil {
 		reviews = append(reviews, *modeReview)
 	}
-	_, extraReviews := translateExtraItems(sc, legacyRoots, 0)
+	_, extraReviews := translateExtraItems(sc, legacyRoots, "", nil, 0)
 	reviews = append(reviews, extraReviews...)
 	reviews = append(reviews, collectMandatoryReviews(sc)...)
 	return notesFromReviews(reviews)
@@ -1284,30 +1337,50 @@ func jobItemSelectionKey(it db.JobItem) string {
 	return it.ItemType + ":" + it.ItemName
 }
 
-func translateExtraItems(sc ScheduleSettingsSummary, legacyRoots []string, startSort int) ([]db.JobItem, []db.MigrationReview) {
+func translateExtraItems(
+	sc ScheduleSettingsSummary,
+	legacyRoots []string,
+	targetDestPath string,
+	seedUsedNames map[string]struct{},
+	startSort int,
+) ([]db.JobItem, []db.MigrationReview) {
 	var items []db.JobItem
 	var reviews []db.MigrationReview
 	sortIdx := startSort
-	usedFolderNames := make(map[string]struct{})
+	usedItemNames := make(map[string]struct{}, len(seedUsedNames))
+	for name := range seedUsedNames {
+		usedItemNames[name] = struct{}{}
+	}
+
+	cleanTargetDest := strings.TrimSpace(targetDestPath)
+	if cleanTargetDest != "" {
+		cleanTargetDest = filepath.Clean(cleanTargetDest)
+	}
+
+	var skippedReasons []string
 
 	if sc.FlashBackup {
-		flashSettings, _ := json.Marshal(map[string]string{
-			"path":   "/boot",
-			"preset": "flash",
-		})
-		items = append(items, db.JobItem{
-			ItemType:  "folder",
-			ItemName:  "Flash Drive",
-			ItemID:    "",
-			Settings:  string(flashSettings),
-			SortOrder: sortIdx,
-		})
-		usedFolderNames["flash drive"] = struct{}{}
-		sortIdx++
+		if cleanTargetDest != "" && pathsOverlapMigration("/boot", cleanTargetDest) {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps Vault backup Destination %q)", "/boot", cleanTargetDest))
+		} else {
+			flashName := uniqueComponentName("Flash Drive", "", usedItemNames)
+			flashSettings, _ := json.Marshal(map[string]string{
+				"path":   "/boot",
+				"preset": "flash",
+			})
+			items = append(items, db.JobItem{
+				ItemType:  "folder",
+				ItemName:  flashName,
+				ItemID:    "",
+				Settings:  string(flashSettings),
+				SortOrder: sortIdx,
+			})
+			usedItemNames[strings.ToLower(flashName)] = struct{}{}
+			sortIdx++
+		}
 	}
 
 	var acceptedPaths []string
-	var skippedReasons []string
 	for _, raw := range sc.IncludeFiles {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
@@ -1337,6 +1410,10 @@ func translateExtraItems(sc ScheduleSettingsSummary, legacyRoots []string, start
 			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps AppData Backup source folder)", cleaned))
 			continue
 		}
+		if cleanTargetDest != "" && pathsOverlapMigration(cleaned, cleanTargetDest) {
+			skippedReasons = append(skippedReasons, fmt.Sprintf("%q (overlaps Vault backup Destination %q)", cleaned, cleanTargetDest))
+			continue
+		}
 		overlapsExisting := false
 		for _, prev := range acceptedPaths {
 			if pathsOverlapMigration(cleaned, prev) {
@@ -1350,8 +1427,8 @@ func translateExtraItems(sc ScheduleSettingsSummary, legacyRoots []string, start
 		}
 
 		acceptedPaths = append(acceptedPaths, cleaned)
-		itemName := uniqueFolderItemName(cleaned, usedFolderNames)
-		usedFolderNames[strings.ToLower(itemName)] = struct{}{}
+		itemName := uniqueFolderItemName(cleaned, usedItemNames)
+		usedItemNames[strings.ToLower(itemName)] = struct{}{}
 		settingsJSON, _ := json.Marshal(map[string]string{
 			"path":   cleaned,
 			"preset": "",
@@ -1378,22 +1455,76 @@ func translateExtraItems(sc ScheduleSettingsSummary, legacyRoots []string, start
 	return items, reviews
 }
 
-func uniqueFolderItemName(cleanPath string, used map[string]struct{}) string {
-	base := filepath.Base(cleanPath)
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		base = cleanPath
+func isFlashFolderItem(it db.JobItem) bool {
+	if it.ItemType != "folder" {
+		return false
 	}
-	if _, taken := used[strings.ToLower(base)]; !taken {
-		return base
+	var settings struct {
+		Preset string `json:"preset"`
 	}
-	parent := filepath.Base(filepath.Dir(cleanPath))
-	if parent != "" && parent != "." && parent != string(filepath.Separator) {
-		cand := parent + "/" + base
-		if _, taken := used[strings.ToLower(cand)]; !taken {
-			return cand
+	if err := json.Unmarshal([]byte(it.Settings), &settings); err == nil && settings.Preset == "flash" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(it.ItemName), "Flash Drive")
+}
+
+func migrationFolderItemPath(it db.JobItem) string {
+	var settings struct {
+		Path string `json:"path"`
+	}
+	if it.Settings != "" {
+		if err := json.Unmarshal([]byte(it.Settings), &settings); err == nil && strings.TrimSpace(settings.Path) != "" {
+			return filepath.Clean(strings.TrimSpace(settings.Path))
 		}
 	}
-	return cleanPath
+	if p := strings.TrimSpace(it.ItemID); strings.HasPrefix(p, "/") {
+		return filepath.Clean(p)
+	}
+	return ""
+}
+
+func sanitizeItemComponent(raw string) string {
+	replaced := strings.NewReplacer("/", "-", `\`, "-").Replace(strings.TrimSpace(raw))
+	cleaned, err := safepath.NormalizeComponent(replaced)
+	if err != nil {
+		return ""
+	}
+	return cleaned
+}
+
+func uniqueComponentName(base, parent string, used map[string]struct{}) string {
+	cleanBase := sanitizeItemComponent(base)
+	if cleanBase == "" {
+		cleanBase = "folder"
+	}
+	if _, taken := used[strings.ToLower(cleanBase)]; !taken {
+		return cleanBase
+	}
+	if cleanParent := sanitizeItemComponent(parent); cleanParent != "" {
+		cand := cleanParent + "-" + cleanBase
+		if _, err := safepath.NormalizeComponent(cand); err == nil {
+			if _, taken := used[strings.ToLower(cand)]; !taken {
+				return cand
+			}
+		}
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s-%d", cleanBase, n)
+		if _, err := safepath.NormalizeComponent(cand); err == nil {
+			if _, taken := used[strings.ToLower(cand)]; !taken {
+				return cand
+			}
+		}
+	}
+}
+
+func uniqueFolderItemName(cleanPath string, used map[string]struct{}) string {
+	base := filepath.Base(cleanPath)
+	parent := filepath.Base(filepath.Dir(cleanPath))
+	if parent == "." || parent == string(filepath.Separator) {
+		parent = ""
+	}
+	return uniqueComponentName(base, parent, used)
 }
 
 func previewItemsForSchedule(
@@ -1405,7 +1536,9 @@ func previewItemsForSchedule(
 	selected := orderedSelectedContainers(sc, liveList)
 	preview := make([]PreviewItem, 0, len(selected)+len(sc.IncludeFiles)+1)
 
+	usedItemNames := make(map[string]struct{}, len(selected))
 	for _, name := range selected {
+		usedItemNames[strings.ToLower(name)] = struct{}{}
 		ov := sc.ContainerOverrides[name]
 		stale := false
 		if liveContainers != nil {
@@ -1422,7 +1555,7 @@ func previewItemsForSchedule(
 		})
 	}
 
-	extraItems, _ := translateExtraItems(sc, legacyRoots, 0)
+	extraItems, _ := translateExtraItems(sc, legacyRoots, "", usedItemNames, 0)
 	for _, it := range extraItems {
 		var settings struct {
 			Path   string `json:"path"`

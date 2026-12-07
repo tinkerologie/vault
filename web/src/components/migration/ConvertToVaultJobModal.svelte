@@ -49,8 +49,12 @@
     loadedDestinations.filter((d) => !isReadOnlyLegacyDestination(d)),
   )
 
-  const hasEmptyTargetSchedule = $derived(
-    targetSchedules.some((sc) => buildChecklistItems(sc).length === 0),
+  const usableTargetSchedules = $derived(
+    targetSchedules.filter((sc) => buildChecklistItems(sc).length > 0),
+  )
+
+  const allTargetSchedulesEmpty = $derived(
+    targetSchedules.length > 0 && usableTargetSchedules.length === 0,
   )
 
   let initKey = ''
@@ -151,11 +155,15 @@
     localError = ''
     conflicts = []
 
-    const targetKeys = new Set(targetSchedules.map((sc) => sc.schedule_key))
+    const usableTargetKeys = new Set(usableTargetSchedules.map((sc) => sc.schedule_key))
+    if (usableTargetKeys.size === 0) {
+      localError = 'No convertible items were found for any selected schedule.'
+      return
+    }
     const payloadSchedules = []
 
     for (const sc of allSchedules) {
-      if (!targetKeys.has(sc.schedule_key)) {
+      if (!usableTargetKeys.has(sc.schedule_key)) {
         payloadSchedules.push({
           schedule_key: sc.schedule_key,
           mode: 'skip',
@@ -273,51 +281,51 @@
           {/if}
         </div>
 
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div class="space-y-1">
-            <label class="text-xs font-medium text-text-muted" for={`convert-job-name-${sc.schedule_key}`}>
-              Vault Job name
-            </label>
-            <input
-              id={`convert-job-name-${sc.schedule_key}`}
-              type="text"
-              class="input w-full text-sm"
-              value={cfg.jobName}
-              oninput={(e) => updateConfig(sc.schedule_key, { jobName: e.currentTarget.value })}
-              disabled={submitting}
-            />
-          </div>
-
-          <div class="space-y-1">
-            <label class="text-xs font-medium text-text-muted" for={`convert-dest-select-${sc.schedule_key}`}>
-              Storage Destination
-            </label>
-            <div class="flex items-center gap-2">
-              <select
-                id={`convert-dest-select-${sc.schedule_key}`}
-                class="input flex-1 text-sm"
-                value={cfg.destinationChoice}
-                onchange={(e) => updateConfig(sc.schedule_key, { destinationChoice: e.currentTarget.value })}
-                disabled={submitting || loadingDestinations}
-              >
-                <option value="">Select a writable Destination…</option>
-                {#each writableDestinations as dest (dest.id)}
-                  <option value={String(dest.id)}>{dest.name} ({dest.type})</option>
-                {/each}
-              </select>
-              <button
-                type="button"
-                class="btn btn-secondary text-xs shrink-0"
-                onclick={() => openCreateDest(sc.schedule_key)}
+        {#if checklistItems.length > 0}
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="space-y-1">
+              <label class="text-xs font-medium text-text-muted" for={`convert-job-name-${sc.schedule_key}`}>
+                Vault Job name
+              </label>
+              <input
+                id={`convert-job-name-${sc.schedule_key}`}
+                type="text"
+                class="input w-full text-sm"
+                value={cfg.jobName}
+                oninput={(e) => updateConfig(sc.schedule_key, { jobName: e.currentTarget.value })}
                 disabled={submitting}
-              >
-                Create new destination
-              </button>
+              />
+            </div>
+
+            <div class="space-y-1">
+              <label class="text-xs font-medium text-text-muted" for={`convert-dest-select-${sc.schedule_key}`}>
+                Storage Destination
+              </label>
+              <div class="flex items-center gap-2">
+                <select
+                  id={`convert-dest-select-${sc.schedule_key}`}
+                  class="input flex-1 text-sm"
+                  value={cfg.destinationChoice}
+                  onchange={(e) => updateConfig(sc.schedule_key, { destinationChoice: e.currentTarget.value })}
+                  disabled={submitting || loadingDestinations}
+                >
+                  <option value="">Select a writable Destination…</option>
+                  {#each writableDestinations as dest (dest.id)}
+                    <option value={String(dest.id)}>{dest.name} ({dest.type})</option>
+                  {/each}
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-secondary text-xs shrink-0"
+                  onclick={() => openCreateDest(sc.schedule_key)}
+                  disabled={submitting}
+                >
+                  Create new destination
+                </button>
+              </div>
             </div>
           </div>
-        </div>
 
-        {#if checklistItems.length > 0}
           <div class="bg-surface-2 border border-border rounded-lg p-3 space-y-2.5" aria-label={`Backup items for ${sc.label || sc.schedule_key}`}>
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="text-xs font-semibold text-text">
@@ -394,7 +402,11 @@
           </div>
         {:else}
           <div role="status" class="bg-warning/10 border border-warning/30 rounded-lg p-3 text-xs text-text-muted">
-            No convertible items were found for this schedule (for example, flash-only archives with no container backups). Create a standard Job on the Jobs page instead.
+            {#if allTargetSchedulesEmpty}
+              No convertible items were found for this schedule (for example, flash-only archives with no container backups). Create a standard Job on the Jobs page instead.
+            {:else}
+              No convertible items were found for this schedule (for example, flash-only archives with no container backups). This schedule will be skipped when creating your Vault Job.
+            {/if}
           </div>
         {/if}
       </div>
@@ -407,7 +419,7 @@
       <button
         type="submit"
         class="btn btn-primary"
-        disabled={submitting || targetSchedules.length === 0 || hasEmptyTargetSchedule}
+        disabled={submitting || targetSchedules.length === 0 || allTargetSchedulesEmpty}
       >
         {submitting ? 'Creating...' : 'Create Vault Job'}
       </button>

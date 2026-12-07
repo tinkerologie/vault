@@ -12,6 +12,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/migration"
+	"github.com/tinkerologie/vault/internal/safepath"
 )
 
 type fakeContainerLister struct {
@@ -886,8 +887,8 @@ func TestReconstructProductionJobs_IncludeFilesEdgeCasesAndInvalidSelectionKeys(
 		"container:plex",
 		"folder:Flash Drive",
 		"folder:configs",
-		"folder:beta/configs",
-		"folder:/mnt/user/gamma/beta/configs",
+		"folder:beta-configs",
+		"folder:configs-2",
 	}
 	if len(names) != len(wantNames) {
 		t.Fatalf("items = %v, want %v", names, wantNames)
@@ -895,6 +896,244 @@ func TestReconstructProductionJobs_IncludeFilesEdgeCasesAndInvalidSelectionKeys(
 	for i := range wantNames {
 		if names[i] != wantNames[i] {
 			t.Fatalf("item[%d] = %q, want %q (all=%v)", i, names[i], wantNames[i], names)
+		}
+	}
+}
+
+func TestReconstructProductionJobs_FolderOverlappingTargetDestinationIsSkippedWithNote(t *testing.T) {
+	root := t.TempDir()
+	vaultDest := filepath.Join(root, "vault-dest")
+	overlapChild := filepath.Join(vaultDest, "nested")
+	safeFolder := filepath.Join(root, "safe-data")
+	for _, d := range []string{vaultDest, overlapChild, safeFolder} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"backupFrequency": "daily",
+		"frequencyHour":   3,
+		"frequencyMinute": 0,
+		"includeFiles": []string{
+			vaultDest,
+			overlapChild,
+			safeFolder,
+		},
+		"containerOrder": []string{"plex"},
+		"containerSettings": map[string]any{
+			"plex": map[string]any{"skip": "no"},
+		},
+	}
+
+	database, svc, sess, _ := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{{Name: "plex", ID: "c-plex"}},
+	})
+
+	// Test with an existing writable local Destination chosen by DestinationID.
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Existing Local Vault Dest",
+		Type:   "local",
+		Config: `{"path":"` + vaultDest + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination: %v", err)
+	}
+
+	// Reject when the only selected item overlaps the chosen local Destination.
+	onlyOverlap := []string{"folder:" + overlapChild}
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "Overlap Only Job",
+			DestinationID:     destID,
+			SelectedItemKeys:  &onlyOverlap,
+		}},
+	})
+	if !errors.Is(err, migration.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when only selected folder overlaps target destination, got %v", err)
+	}
+
+	// Create Job with mixed items: overlapping folders are skipped with advisory note, safe items kept.
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "Safe Converted Job",
+			DestinationID:     destID,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+
+	items, err := database.GetJobItems(res.Schedules[0].ProductionJobID)
+	if err != nil {
+		t.Fatalf("GetJobItems: %v", err)
+	}
+	for _, it := range items {
+		if it.ItemType == "folder" && (it.ItemID == vaultDest || it.ItemID == overlapChild) {
+			t.Fatalf("overlapping folder %q must not be added to Job", it.ItemID)
+		}
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items (plex + safe-data), got %d: %+v", len(items), items)
+	}
+
+	foundNote := false
+	for _, note := range res.Schedules[0].Notes {
+		if note.Key == "skipped_include_paths" && strings.Contains(note.Description, vaultDest) {
+			foundNote = true
+			break
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected skipped_include_paths advisory note mentioning %q, got %+v", vaultDest, res.Schedules[0].Notes)
+	}
+
+	// Also verify append_existing skips folders overlapping the target Job's local Destination.
+	appendJob, _, err := database.CreateJobWithItems(context.Background(), db.Job{
+		Name:          "Append Target Local Dest",
+		StorageDestID: destID,
+		JobKind:       db.JobKindStandard,
+	}, []db.JobItem{{ItemType: "container", ItemName: "existing-app", ItemID: "c-exist"}}, nil)
+	if err != nil {
+		t.Fatalf("CreateJobWithItems: %v", err)
+	}
+	appendRes, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey: "main",
+			Mode:        migration.ReconstructModeAppendExisting,
+			TargetJobID: appendJob.ID,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs(append_existing): %v", err)
+	}
+	appendedItems, err := database.GetJobItems(appendJob.ID)
+	if err != nil {
+		t.Fatalf("GetJobItems(appendJob): %v", err)
+	}
+	for _, it := range appendedItems {
+		if it.ItemType == "folder" && (it.ItemID == vaultDest || it.ItemID == overlapChild) {
+			t.Fatalf("append_existing must not add overlapping folder %q", it.ItemID)
+		}
+	}
+	foundAppendNote := false
+	for _, note := range appendRes.Schedules[0].Notes {
+		if note.Key == "skipped_include_paths" && strings.Contains(note.Description, vaultDest) {
+			foundAppendNote = true
+			break
+		}
+	}
+	if !foundAppendNote {
+		t.Fatalf("expected skipped_include_paths advisory note on append_existing, got %+v", appendRes.Schedules[0].Notes)
+	}
+}
+
+func TestReconstructProductionJobs_UniqueItemNamesAcrossTypesAndSeparatorSafe(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"backupFrequency": "daily",
+		"frequencyHour":   3,
+		"frequencyMinute": 0,
+		"includeFiles": []string{
+			"/mnt/user/plex",
+			"/mnt/user/alpha/configs",
+			"/mnt/user/beta/configs",
+			"/mnt/user/gamma/beta/configs",
+		},
+		"containerOrder": []string{"plex"},
+		"containerSettings": map[string]any{
+			"plex": map[string]any{"skip": "no"},
+		},
+	}
+
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{{Name: "plex", ID: "c-plex"}},
+	})
+
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:       "main",
+			ProductionJobName: "Unique Names Job",
+			DestinationPath:   filepath.Join(root, "vault-out"),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+
+	items, err := database.GetJobItems(res.Schedules[0].ProductionJobID)
+	if err != nil {
+		t.Fatalf("GetJobItems: %v", err)
+	}
+	if len(items) != 5 {
+		t.Fatalf("expected 5 items (1 container + 4 folders), got %d: %+v", len(items), items)
+	}
+
+	seenLower := make(map[string]db.JobItem, len(items))
+	for _, it := range items {
+		lower := strings.ToLower(it.ItemName)
+		if prev, dup := seenLower[lower]; dup {
+			t.Fatalf("duplicate ItemName %q across items %+v and %+v", it.ItemName, prev, it)
+		}
+		seenLower[lower] = it
+		if it.ItemType == "folder" {
+			if strings.ContainsAny(it.ItemName, `/\`) {
+				t.Fatalf("folder ItemName %q must not contain path separators", it.ItemName)
+			}
+			if _, err := safepath.NormalizeComponent(it.ItemName); err != nil {
+				t.Fatalf("folder ItemName %q failed safepath.NormalizeComponent: %v", it.ItemName, err)
+			}
+		}
+	}
+
+	// Verify append_existing also avoids ItemName collisions with existing Job items of any type.
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Append Unique Dest",
+		Type:   "local",
+		Config: `{"path":"` + filepath.Join(root, "vault-append-out") + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination: %v", err)
+	}
+	existingJob, _, err := database.CreateJobWithItems(context.Background(), db.Job{
+		Name:          "Existing With Configs Container",
+		StorageDestID: destID,
+		JobKind:       db.JobKindStandard,
+	}, []db.JobItem{
+		{ItemType: "container", ItemName: "configs", ItemID: "c-configs"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateJobWithItems: %v", err)
+	}
+
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey: "main",
+			Mode:        migration.ReconstructModeAppendExisting,
+			TargetJobID: existingJob.ID,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs(append_existing): %v", err)
+	}
+	appendedItems, err := database.GetJobItems(existingJob.ID)
+	if err != nil {
+		t.Fatalf("GetJobItems(existingJob): %v", err)
+	}
+	seenAppend := make(map[string]db.JobItem, len(appendedItems))
+	for _, it := range appendedItems {
+		lower := strings.ToLower(it.ItemName)
+		if prev, dup := seenAppend[lower]; dup {
+			t.Fatalf("duplicate ItemName %q after append across %+v and %+v", it.ItemName, prev, it)
+		}
+		seenAppend[lower] = it
+		if it.ItemType == "folder" {
+			if _, err := safepath.NormalizeComponent(it.ItemName); err != nil {
+				t.Fatalf("appended folder ItemName %q failed safepath.NormalizeComponent: %v", it.ItemName, err)
+			}
 		}
 	}
 }
