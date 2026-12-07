@@ -14,6 +14,7 @@
    *   describedby?: string,
    *   size?: 'default' | 'md' | 'lg',
    *   placement?: 'center' | 'top' | 'sheet',
+   *   instant?: boolean,
    *   id?: string,
    *   onclose?: () => void,
    *   children?: import('svelte').Snippet,
@@ -27,6 +28,7 @@
     describedby = undefined,
     size = 'default',
     placement = 'center',
+    instant = false,
     id = undefined,
     onclose = () => {},
     children,
@@ -48,11 +50,12 @@
     class="vault-dialog"
     class:vault-dialog-top={placement === 'top'}
     class:vault-dialog-sheet={isSheet}
+    class:vault-dialog-instant={instant}
     aria-label={label}
     aria-labelledby={title ? titleId : labelledby}
     aria-describedby={describedby}
   >
-    <div class="bg-surface-2 border border-border shadow-2xl w-full {sizeClass[size]} max-h-[90vh] flex flex-col animate-panel-up {isSheet ? 'rounded-t-xl border-b-0 pb-[env(safe-area-inset-bottom)]' : 'rounded-xl mx-4'}" class:overflow-hidden={!title}>
+    <div class="bg-surface-2 border border-border shadow-2xl w-full {sizeClass[size]} max-h-[90vh] flex flex-col {instant ? '' : isSheet ? 'animate-sheet-up' : 'animate-panel-up'} {isSheet ? 'rounded-t-xl border-b-0 pb-[env(safe-area-inset-bottom)]' : 'rounded-xl mx-4'}" class:overflow-hidden={!title}>
       {#if title}
         <div class="flex items-center justify-between px-6 py-4 border-b border-border">
           <h2 id={titleId} class="text-lg font-semibold text-text">{title}</h2>

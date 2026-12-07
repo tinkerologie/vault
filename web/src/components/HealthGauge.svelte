@@ -19,10 +19,10 @@
       <circle cx="50" cy="50" r="45" fill="none" stroke={color}
         stroke-width="8" stroke-linecap="round"
         stroke-dasharray={circumference} stroke-dashoffset={dashOffset}
-        class="transition-all duration-1000 ease-out" />
+        class="transition-[stroke-dashoffset] duration-700 ease-[cubic-bezier(0.23,1,0.32,1)]" />
     </svg>
     <div class="absolute inset-0 flex items-center justify-center">
-      <span class="text-2xl font-bold text-text">{score}%</span>
+      <span class="text-2xl font-bold text-text tabular-nums">{score}%</span>
     </div>
   </div>
   <div>
@@ -32,7 +32,7 @@
       <p class="text-xs text-text-dim mt-1">{hint}</p>
     {/if}
     {#if avgSpeed}
-      <p class="text-xs text-text-dim mt-1.5">Avg. speed: {avgSpeed}</p>
+      <p class="text-xs text-text-dim mt-1.5 tabular-nums">Avg. speed: {avgSpeed}</p>
     {/if}
   </div>
 </div>

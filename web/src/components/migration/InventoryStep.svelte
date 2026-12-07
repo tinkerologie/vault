@@ -231,7 +231,7 @@
           aria-valuemin={0}
           aria-valuemax={100}
         >
-          <div class="h-full bg-primary transition-all duration-200" style="width: {pct}%"></div>
+          <div class="h-full bg-primary transition-[width] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]" style="width: {pct}%"></div>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-text-dim">
           <span>

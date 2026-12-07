@@ -1020,13 +1020,30 @@ html.vault-embedded .sticky.bottom-4 { bottom: calc(var(--vault-visible-bottom) 
    ANIMATIONS
    ═══════════════════════════════════════════════ */
 
+:root {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+/* Tactile press feedback for operational triggers (compositor-only) */
+@media (prefers-reduced-motion: no-preference) {
+  .btn:not(:disabled):not([aria-disabled='true']),
+  .vault-press:not(:disabled):not([aria-disabled='true']) {
+    transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+  .btn:not(:disabled):not([aria-disabled='true']):active,
+  .vault-press:not(:disabled):not([aria-disabled='true']):active {
+    transform: scale(0.98);
+  }
+}
+
 /* Page fade-up on route change */
 @keyframes fade-up {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }
 }
 .animate-fade-up {
-  animation: fade-up 0.25s ease-out backwards;
+  animation: fade-up 0.25s var(--ease-out) backwards;
 }
 
 /* Modal backdrop fade */
@@ -1076,16 +1093,30 @@ html.vault-embedded dialog.vault-dialog-top[open] {
 dialog.vault-dialog::backdrop {
   background: rgb(0 0 0 / 0.6);
   backdrop-filter: blur(8px);
-  animation: backdrop-in 0.2s ease-out both;
+  animation: backdrop-in 160ms var(--ease-out) both;
+}
+dialog.vault-dialog-instant::backdrop {
+  animation: none;
 }
 
-/* Modal panel slide-up */
+/* Modal panel entrance */
 @keyframes panel-up {
-  from { opacity: 0; transform: translateY(16px) scale(0.98); }
+  from { opacity: 0; transform: translateY(6px) scale(0.97); }
   to { opacity: 1; transform: none; }
 }
 .animate-panel-up {
-  animation: panel-up 0.25s cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: center;
+  animation: panel-up 175ms var(--ease-out) both;
+}
+
+/* Bottom sheet slide-up */
+@keyframes sheet-up {
+  from { opacity: 0; transform: translateY(100%); }
+  to { opacity: 1; transform: none; }
+}
+.animate-sheet-up {
+  transform-origin: bottom center;
+  animation: sheet-up 200ms var(--ease-drawer) both;
 }
 
 /* Progress bar shimmer */
@@ -1105,7 +1136,7 @@ dialog.vault-dialog::backdrop {
   to { transform: translateX(100%); opacity: 0; }
 }
 .animate-slide-out {
-  animation: slide-out 0.2s ease-in both;
+  animation: slide-out 180ms var(--ease-out) both;
 }
 
 /* Respect reduced motion preference — app-wide. Runs every animation/transition

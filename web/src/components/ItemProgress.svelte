@@ -35,7 +35,7 @@
     {#if view.percent != null}
       <div class="w-full h-1.5 bg-surface-4 rounded-full overflow-hidden mt-1"
         role="progressbar" aria-label="{view.label} {item.name}" aria-valuemin="0" aria-valuemax="100" aria-valuenow={view.percent}>
-        <div class="h-full rounded-full bg-vault transition-all duration-300" style="width: {view.percent}%"></div>
+        <div class="h-full rounded-full bg-vault transition-[width] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)]" style="width: {view.percent}%"></div>
       </div>
     {:else}
       <div class="w-full h-1.5 bg-surface-4 rounded-full overflow-hidden mt-1" role="progressbar" aria-label="{view.label} {item.name}">

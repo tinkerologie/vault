@@ -321,7 +321,7 @@
     <!-- Opens the command palette, and shows its shortcut (#691). -->
     <div class="px-3 pt-4">
       <button type="button" onclick={() => showCommandPalette = true} aria-keyshortcuts="Meta+K Control+K"
-        class="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm text-text-muted bg-surface-3 border border-border hover:text-text hover:bg-surface-4 transition-colors">
+        class="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm text-text-muted bg-surface-3 border border-border hover:text-text hover:bg-surface-4 transition-colors vault-press">
         <svg class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.search}/></svg>
         <span class="flex-1 text-left">Search</span>
         <kbd aria-hidden="true" class="text-xs font-mono px-1.5 py-0.5 rounded border border-border bg-surface-2">{shortcutMod}K</kbd>
@@ -338,14 +338,14 @@
           {#if item.external}
             <a href={item.href} target="_blank" rel="noopener"
               aria-label="{item.label} (opens in a new tab)"
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all text-left text-text-muted hover:text-text hover:bg-surface-3">
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors text-left text-text-muted hover:text-text hover:bg-surface-3">
               <svg class="w-5 h-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={item.icon}/></svg>
               {item.label}
             </a>
           {:else}
             <a href="#{item.path}"
               aria-current={isActive(item.path) ? 'page' : undefined}
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all text-left
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors text-left
                 {isActive(item.path) ? 'bg-vault/10 text-vault-text' : 'text-text-muted hover:text-text hover:bg-surface-3'}">
               {#if getStyle() === 'retro' && RETRO_NAV_ICONS[item.path]}
                 <RetroPixelIcon rects={RETRO_NAV_ICONS[item.path]} class="w-5 h-5 shrink-0" />

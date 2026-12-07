@@ -1616,7 +1616,7 @@
                 <button
                   onclick={() => runNow(job)}
                   disabled={runningJob === job.id}
-                  class="flex items-center gap-1.5 text-xs px-3 py-1.5 max-lg:min-h-11 rounded-lg font-medium transition-colors disabled:opacity-50 mr-1 whitespace-nowrap {job.enabled ? 'bg-vault/10 text-vault-text hover:bg-vault/20' : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}"
+                  class="flex items-center gap-1.5 text-xs px-3 py-1.5 max-lg:min-h-11 rounded-lg font-medium transition-colors vault-press disabled:opacity-50 mr-1 whitespace-nowrap {job.enabled ? 'bg-vault/10 text-vault-text hover:bg-vault/20' : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}"
                   aria-label="Run Now: {job.name}"
                 >
                   {#if runningJob === job.id}

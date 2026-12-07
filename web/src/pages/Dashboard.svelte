@@ -1,5 +1,7 @@
 <script>
   import { onMount } from 'svelte'
+  import { fade, fly } from 'svelte/transition'
+  import { cubicOut } from 'svelte/easing'
   import { navigate } from '../lib/router.svelte.js'
   import { api, isReplicaMode } from '../lib/api.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
@@ -27,6 +29,9 @@
   import { ICONS, ITEM_TYPE_ICONS, PAGE_ICONS } from '../lib/icons.js'
   import { sizeTrendClass } from '../lib/outcome-colour.js'
   import { getStyle } from '../lib/theme.svelte.js'
+
+  const prefersReducedMotion = () =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
   // 14 perimeter pixel blocks on a 28x28 grid for the stepped Retro ring gauge (#618).
   const RETRO_RING_BLOCKS = [
@@ -1189,11 +1194,11 @@
             </div>
             {#if !isReplicaMode()}
               <div class="flex items-center gap-2 shrink-0">
-                <a href="#/restore?job={job.id}" class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg font-medium transition-colors bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text" title="Restore from {job.name}" aria-label="Restore: {job.name}">
+                <a href="#/restore?job={job.id}" class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg font-medium transition-colors vault-press bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text" title="Restore from {job.name}" aria-label="Restore: {job.name}">
                   <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.refresh}/></svg>
                   Restore
                 </a>
-                <button onclick={() => runNow(job)} disabled={jobBusy} aria-label="{jobBusy ? (jobActive ? 'Running...' : 'Queued') : 'Run Now'}: {job.name}" class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg font-medium transition-colors {jobBusy ? 'bg-info/15 text-info cursor-default' : job.enabled ? 'bg-vault/10 text-vault-text hover:bg-vault/20' : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}">
+                <button onclick={() => runNow(job)} disabled={jobBusy} aria-label="{jobBusy ? (jobActive ? 'Running...' : 'Queued') : 'Run Now'}: {job.name}" class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg font-medium transition-colors vault-press {jobBusy ? 'bg-info/15 text-info cursor-default' : job.enabled ? 'bg-vault/10 text-vault-text hover:bg-vault/20' : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}">
                   {#if jobBusy}
                     <InlineSpinner size="xs" />
                     {jobActive ? 'Running…' : 'Queued'}
@@ -1293,7 +1298,7 @@
       {#if protectionExpanded}
         <div class="p-5">
           <div class="w-full h-2 bg-surface-4 rounded-full overflow-hidden mb-5">
-            <div class="h-full rounded-full transition-all duration-500 {protectionBar}" style="width: {protection.known ? protectionPct : 0}%"></div>
+            <div class="h-full rounded-full transition-[width] duration-500 ease-[cubic-bezier(0.23,1,0.32,1)] {protectionBar}" style="width: {protection.known ? protectionPct : 0}%"></div>
           </div>
           <div class="space-y-6">
             {#if needsProtectionItems.length > 0}
@@ -1313,11 +1318,11 @@
                     aria-expanded={showProtectedItems}
                     class="flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
                   >
-                    <svg aria-hidden="true" class="w-4 h-4 transition-transform {showProtectedItems ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                    <span>Protected items ({formatInt(totalProtected)})</span>
+                    <svg aria-hidden="true" class="w-4 h-4 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] {showProtectedItems ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+                    <span class="tabular-nums">Protected items ({formatInt(totalProtected)})</span>
                   </button>
                   {#if showProtectedItems}
-                    <div class="space-y-6 mt-4">
+                    <div class="space-y-6 mt-4" in:fly={{ y: prefersReducedMotion() ? 0 : -4, duration: prefersReducedMotion() ? 0 : 150, easing: cubicOut }} out:fade={{ duration: prefersReducedMotion() ? 0 : 100 }}>
                       {@render protGroup('Containers', 'text-hue-blue', ITEM_TYPE_ICONS.container, protectedGroups.container)}
                       {@render protGroup('Virtual Machines', 'text-hue-purple', ITEM_TYPE_ICONS.vm, protectedGroups.vm)}
                       {@render protGroup('Folders', 'text-text-muted', ICONS.folder, protectedGroups.folder)}
@@ -1678,12 +1683,12 @@
            first thing under the heading (#699). -->
       <div class="dash-head-actions {layout.editMode ? 'flex' : 'hidden sm:flex'} gap-2 w-full sm:w-auto">
         {#if layout.editMode}
-          <button onclick={layout.reset} class="flex-1 sm:flex-none min-h-[44px] px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-2 border border-border hover:bg-surface-3 rounded-lg transition-colors">Reset</button>
-          <button onclick={layout.toggleEdit} class="flex-1 sm:flex-none min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-semibold text-on-status bg-success hover:bg-success/90 rounded-lg transition-colors">
+          <button onclick={layout.reset} class="flex-1 sm:flex-none min-h-[44px] px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-2 border border-border hover:bg-surface-3 rounded-lg transition-colors vault-press">Reset</button>
+          <button onclick={layout.toggleEdit} class="flex-1 sm:flex-none min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-semibold text-on-status bg-success hover:bg-success/90 rounded-lg transition-colors vault-press">
             <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d={ICONS.check}/></svg>Done
           </button>
         {:else}
-          <button onclick={layout.toggleEdit} class="flex-1 sm:flex-none min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-2 border border-border hover:bg-surface-3 rounded-lg transition-colors">
+          <button onclick={layout.toggleEdit} class="flex-1 sm:flex-none min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-2 border border-border hover:bg-surface-3 rounded-lg transition-colors vault-press">
             <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>Customize
           </button>
         {/if}
@@ -1738,7 +1743,7 @@
 
   {#if !loading && !error && storage.length > 0 && jobs.length > 0 && !layout.editMode}
     <div class="sm:hidden flex justify-end -mt-2 mb-3">
-      <button onclick={layout.toggleEdit} class="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-text-muted hover:text-text hover:bg-surface-3 rounded-lg transition-colors">
+      <button onclick={layout.toggleEdit} class="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-text-muted hover:text-text hover:bg-surface-3 rounded-lg transition-colors vault-press">
         <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>Customize
       </button>
     </div>

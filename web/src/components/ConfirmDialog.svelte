@@ -115,7 +115,7 @@
         data-autofocus
         aria-disabled={busy ? 'true' : undefined}
         onclick={cancel}
-        class="px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
+        class="px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors vault-press aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
       >
         {cancelLabel}
       </button>
@@ -126,7 +126,7 @@
         disabled={!canConfirm && !busy}
         aria-disabled={busy ? 'true' : undefined}
         onclick={confirm}
-        class={`inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed aria-disabled:opacity-40 aria-disabled:cursor-not-allowed ${variants[variant] || variants.danger}`}
+        class={`inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg transition-colors vault-press disabled:opacity-40 disabled:cursor-not-allowed aria-disabled:opacity-40 aria-disabled:cursor-not-allowed ${variants[variant] || variants.danger}`}
       >
         {#if busy}<InlineSpinner />{busyText}{:else}{confirmLabel}{/if}
       </button>

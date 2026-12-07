@@ -1582,7 +1582,7 @@
           </span>
         </div>
         <button type="button" onclick={proceedToStep2} disabled={selectedCount === 0}
-          class="px-5 py-2 text-sm font-semibold text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-all shadow-sm disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer">
+          class="px-5 py-2 text-sm font-semibold text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors vault-press shadow-sm disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer">
           Next
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
         </button>
@@ -1734,7 +1734,7 @@
             {/if}
             <button type="button" onclick={goToStep3} disabled={!planComplete}
               aria-describedby={planComplete ? undefined : 'rw-continue-hint'}
-              class="px-5 py-2 text-sm font-semibold text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-all shadow-sm disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer">
+              class="px-5 py-2 text-sm font-semibold text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors vault-press shadow-sm disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer">
               Continue
               <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
             </button>
@@ -2356,7 +2356,7 @@
           <span class="font-mono text-text-dim tabular-nums font-medium">{overallPct}%</span>
         </div>
         <div class="w-full h-2.5 bg-surface-4 rounded-full overflow-hidden">
-          <div class="h-full rounded-full transition-all duration-300 {overallPct < 100 ? 'shimmer-bar' : 'bg-vault'}" style="width: {overallPct}%"></div>
+          <div class="h-full rounded-full transition-[width] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] {overallPct < 100 ? 'shimmer-bar' : 'bg-vault'}" style="width: {overallPct}%"></div>
         </div>
         <!-- Only the counts are live; the elapsed time changes every second
              and stays out of the live regions (#686). -->
