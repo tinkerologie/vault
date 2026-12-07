@@ -30,6 +30,9 @@
   import { sizeTrendClass } from '../lib/outcome-colour.js'
   import { getStyle } from '../lib/theme.svelte.js'
 
+  const prefersReducedMotion = () =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
   // 14 perimeter pixel blocks on a 28x28 grid for the stepped Retro ring gauge (#618).
   const RETRO_RING_BLOCKS = [
     [12, 1], [17, 2], [21, 5], [24, 10],
@@ -1319,7 +1322,7 @@
                     <span class="tabular-nums">Protected items ({formatInt(totalProtected)})</span>
                   </button>
                   {#if showProtectedItems}
-                    <div class="space-y-6 mt-4" in:fly={{ y: -4, duration: 150, easing: cubicOut }} out:fade={{ duration: 100 }}>
+                    <div class="space-y-6 mt-4" in:fly={{ y: prefersReducedMotion() ? 0 : -4, duration: prefersReducedMotion() ? 0 : 150, easing: cubicOut }} out:fade={{ duration: prefersReducedMotion() ? 0 : 100 }}>
                       {@render protGroup('Containers', 'text-hue-blue', ITEM_TYPE_ICONS.container, protectedGroups.container)}
                       {@render protGroup('Virtual Machines', 'text-hue-purple', ITEM_TYPE_ICONS.vm, protectedGroups.vm)}
                       {@render protGroup('Folders', 'text-text-muted', ICONS.folder, protectedGroups.folder)}
