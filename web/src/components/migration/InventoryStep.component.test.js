@@ -1,13 +1,5 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
+import { render, screen, fireEvent } from '@testing-library/svelte'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-
-vi.mock('../../lib/api.js', () => ({
-  api: {
-    getMigrationArtifactContents: vi.fn(),
-  },
-}))
-
-import { api } from '../../lib/api.js'
 import InventoryStep from './InventoryStep.svelte'
 
 const allStatesSession = {
@@ -16,7 +8,13 @@ const allStatesSession = {
   config_path: '/boot/config/plugins/appdata.backup/config.json',
   status: 'needs_attention',
   needs_attention: true,
-  warnings: [],
+  warnings: [
+    {
+      code: 'hook_scripts_present',
+      severity: 'info',
+      message: 'Main schedule defines 1 custom hook script slot; scripts are not executed.',
+    },
+  ],
   summary: {
     schedule_count: 1,
     set_count: 1,
@@ -30,7 +28,20 @@ const allStatesSession = {
     total_size_bytes: 6144,
     warning_count: 1,
   },
-  schedules: [],
+  schedules: [
+    {
+      id: 1,
+      schedule_key: 'main',
+      label: 'Main schedule',
+      source_root: '/mnt/user/appdatabackups',
+      settings_summary: {
+        backup_method: 'oneAfterTheOther',
+        compression: 'yesMulticore',
+        frequency: 'weekly',
+        configured_hook_slots: ['preRunScript'],
+      },
+    },
+  ],
   sets: [
     {
       id: 10,
@@ -127,13 +138,16 @@ const allStatesSession = {
   ],
 }
 
-describe('InventoryStep verification & archive browsing', () => {
+describe('InventoryStep (Step 2: Scan & Verify)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it('renders all six artifact integrity states with explicit text labels and errors', () => {
-    render(InventoryStep, { props: { session: allStatesSession } })
+  it('renders schedules, warnings, all six integrity states, and zero per-artifact browse/restore buttons', () => {
+    const { container } = render(InventoryStep, { props: { session: allStatesSession } })
+
+    expect(screen.getByText('Main schedule')).toBeTruthy()
+    expect(screen.getByText(/Discovery Warnings \(1\)/)).toBeTruthy()
 
     expect(screen.getByText('Unchecked')).toBeTruthy()
     expect(screen.getByText('Checking')).toBeTruthy()
@@ -144,13 +158,23 @@ describe('InventoryStep verification & archive browsing', () => {
 
     expect(screen.getByText('SHA-256 checksum mismatch against checksums.sha256.')).toBeTruthy()
     expect(screen.getByText('Source file is missing from the backup set.')).toBeTruthy()
+
+    // Per-artifact browse/restore buttons must be removed from Step 2.
+    expect(screen.queryByRole('button', { name: /Browse Contents/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Restore to Alternate/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Export to Alternate/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /In-Place Restore/i })).toBeNull()
+
+    // Copy scrub: zero occurrences of "Legacy" or "Production Job".
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    expect(container.textContent).not.toMatch(/production job/i)
   })
 
   it('triggers Verify All, Verify Set, shows progress bar, and cancels verification', async () => {
     const onVerify = vi.fn()
     const onCancel = vi.fn()
 
-    const { rerender } = render(InventoryStep, {
+    const { rerender, container } = render(InventoryStep, {
       props: {
         session: allStatesSession,
         verifying: false,
@@ -187,62 +211,33 @@ describe('InventoryStep verification & archive browsing', () => {
     const bar = screen.getByRole('progressbar', { name: /Archive verification progress/i })
     expect(bar.getAttribute('aria-valuenow')).toBe('50')
     expect(screen.getByText(/3 \/ 6 \(50%\)/)).toBeTruthy()
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
 
     await fireEvent.click(screen.getByRole('button', { name: /Cancel Verification/i }))
     expect(onCancel).toHaveBeenCalledWith(42)
   })
 
-  it('opens ArchiveBrowserModal, filters entries, shows hostile archive error, and closes on Escape', async () => {
-    api.getMigrationArtifactContents
-      .mockResolvedValueOnce({
-        session_id: 42,
-        artifact_id: 3,
-        artifact_name: 'verified.tar.zst',
-        artifact_type: 'container_archive',
-        compression: 'zstd',
-        total_entries: 2,
-        offset: 0,
-        limit: 100,
-        truncated: false,
-        entries: [
-          {
-            path: 'mnt/user/appdata/verified/config.yml',
-            original_path: '/mnt/user/appdata/verified/config.yml',
-            had_leading_slash: true,
-            type: 'file',
-            size: 512,
-            mode: '-rw-r--r--',
-            mod_time: '2026-12-06T15:30:52Z',
-          },
-        ],
-      })
-      .mockRejectedValueOnce(new Error('archive failed safety validation: path traversal segment'))
+  it('wires Back, Refresh Inventory, and Continue to Import callbacks', async () => {
+    const onBack = vi.fn()
+    const onRefresh = vi.fn()
+    const onContinue = vi.fn()
 
-    render(InventoryStep, { props: { session: allStatesSession } })
-
-    const browseBtn = screen.getByRole('button', { name: /Browse contents of verified\.tar\.zst/i })
-    await fireEvent.click(browseBtn)
-
-    await waitFor(() => {
-      expect(screen.getByRole('dialog')).toBeTruthy()
-      expect(screen.getByText('mnt/user/appdata/verified/config.yml')).toBeTruthy()
-      expect(screen.getByText('leading / normalized')).toBeTruthy()
+    render(InventoryStep, {
+      props: {
+        session: allStatesSession,
+        onBack,
+        onRefresh,
+        onContinue,
+      },
     })
 
-    // Trigger filter -> returns hostile error banner.
-    const filterInput = screen.getByLabelText(/Filter by path prefix/i)
-    await fireEvent.input(filterInput, { target: { value: 'mnt/user' } })
-    await fireEvent.click(screen.getByRole('button', { name: /^Filter$/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Back/i }))
+    expect(onBack).toHaveBeenCalledTimes(1)
 
-    await waitFor(() => {
-      expect(screen.getByRole('alert').textContent).toContain('path traversal segment')
-    })
+    await fireEvent.click(screen.getByRole('button', { name: /Refresh Inventory/i }))
+    expect(onRefresh).toHaveBeenCalledWith(42)
 
-    // Pressing Escape (native dialog cancel event) closes the modal.
-    const dialog = screen.getByRole('dialog')
-    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog')).toBeNull()
-    })
+    await fireEvent.click(screen.getByRole('button', { name: /Continue to Import/i }))
+    expect(onContinue).toHaveBeenCalledTimes(1)
   })
 })

@@ -10,6 +10,14 @@ vi.mock('../lib/api.js', () => ({
     refreshAppdataMigrationSession: vi.fn(),
     verifyMigrationSession: vi.fn(),
     cancelAppdataMigrationOperation: vi.fn(),
+    importMigrationSets: vi.fn(),
+    reconstructMigrationJobs: vi.fn(),
+    completeMigrationSession: vi.fn(),
+    listJobs: vi.fn(),
+    listStorage: vi.fn(),
+    getJob: vi.fn(),
+    updateJob: vi.fn(),
+    runJob: vi.fn(),
   },
 }))
 
@@ -24,7 +32,12 @@ const sampleSession = {
   status: 'needs_attention',
   needs_attention: true,
   warnings: [
-    { code: 'hook_scripts_present', severity: 'info', message: 'Main schedule defines 1 custom hook script slot(s); scripts are never executed or imported automatically.' },
+    {
+      code: 'hook_scripts_present',
+      severity: 'info',
+      message:
+        'Main schedule defines 1 custom hook script slot(s); scripts are never executed or imported automatically.',
+    },
   ],
   summary: {
     schedule_count: 1,
@@ -34,6 +47,7 @@ const sampleSession = {
     sets_incomplete: 0,
     sets_flash_only: 0,
     sets_unavailable: 0,
+    imported_set_count: 0,
     artifact_count: 2,
     container_archives: 1,
     templates: 0,
@@ -50,12 +64,17 @@ const sampleSession = {
       schedule_key: 'main',
       source_root: '/mnt/user/appdatabackups',
       label: 'Main schedule',
+      proposed_production_job_name: 'AppData Backup',
+      proposed_dest_name: 'Vault AppData Backups',
       settings_summary: {
+        settings_version: 3,
         backup_method: 'oneAfterTheOther',
         compression: 'yesMulticore',
         frequency: 'weekly',
         configured_hook_slots: ['preRunScript'],
       },
+      notes: [],
+      missing_containers: [],
     },
   ],
   sets: [
@@ -103,12 +122,16 @@ const sampleSession = {
   ],
 }
 
-describe('Migration page', () => {
+describe('Migration page (4-step linear wizard)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    api.listJobs.mockResolvedValue([])
+    api.listStorage.mockResolvedValue([
+      { id: 12, name: 'Local Vault Dest', type: 'local', read_only: false },
+    ])
   })
 
-  it('supports automatic detection and renders inventory with artifacts and warnings', async () => {
+  it('walks end-to-end through Detect → Scan & Verify → Import → Finish with zero Legacy/Production Job copy', async () => {
     api.detectAppdataMigration.mockResolvedValue({
       detected: true,
       sources: [
@@ -116,7 +139,14 @@ describe('Migration page', () => {
           source_kind: 'appdata.backup',
           config_path: '/boot/config/plugins/appdata.backup/config.json',
           readable: true,
-          schedules: [{ schedule_key: 'main', label: 'Main schedule', source_root: '/mnt/user/appdatabackups', accessible: true }],
+          schedules: [
+            {
+              schedule_key: 'main',
+              label: 'Main schedule',
+              source_root: '/mnt/user/appdatabackups',
+              accessible: true,
+            },
+          ],
           warnings: [],
         },
       ],
@@ -124,22 +154,117 @@ describe('Migration page', () => {
     api.listAppdataMigrationSessions.mockResolvedValue({ sessions: [] })
     api.discoverAppdataMigration.mockResolvedValue(sampleSession)
 
-    render(Migration)
+    const importedSession = {
+      ...sampleSession,
+      status: 'imported',
+      summary: { ...sampleSession.summary, imported_set_count: 1 },
+      schedules: [{ ...sampleSession.schedules[0], legacy_job_id: 55 }],
+      sets: [{ ...sampleSession.sets[0], imported_restore_point_id: 101 }],
+    }
+    const reconstructedSession = {
+      ...importedSession,
+      schedules: [{ ...importedSession.schedules[0], production_job_id: 88 }],
+    }
+    const completedSession = {
+      ...reconstructedSession,
+      status: 'completed',
+    }
 
+    api.importMigrationSets.mockResolvedValue({
+      session: importedSession,
+      imported_sets: 1,
+      reused_sets: 0,
+      created_jobs: 1,
+      reused_jobs: 0,
+      imported_restore_points: [{ set_id: 11, restore_point_id: 101, job_id: 55 }],
+    })
+    api.reconstructMigrationJobs.mockResolvedValue({
+      session: reconstructedSession,
+      schedules: [
+        {
+          schedule_key: 'main',
+          mode: 'create_new',
+          production_job_id: 88,
+          production_job_name: 'AppData Backup',
+          production_dest_id: 12,
+          production_dest_name: 'Local Vault Dest',
+          schedule_cron: '0 3 * * 1',
+          container_count: 1,
+        },
+      ],
+    })
+    api.completeMigrationSession.mockResolvedValue({
+      session: completedSession,
+      already_completed: false,
+    })
+
+    const { container } = render(Migration)
+
+    // Step 1: Detect
     const scanBtn = await screen.findByRole('button', { name: /^Scan$/i })
-    await fireEvent.click(scanBtn)
+    expect(screen.getByRole('button', { name: /1\. Detect/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('button', { name: /2\. Scan & Verify/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /3\. Import/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /4\. Finish/i }).disabled).toBe(true)
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    expect(container.textContent).not.toMatch(/production job/i)
 
+    // Advance to Step 2: Scan & Verify
+    await fireEvent.click(scanBtn)
     await waitFor(() => {
       expect(api.discoverAppdataMigration).toHaveBeenCalledWith({ mode: 'auto' })
       expect(screen.getByText(/Migration Session #7/)).toBeTruthy()
     })
 
+    expect(screen.getByRole('button', { name: /2\. Scan & Verify/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('button', { name: /1\. Detect/i }).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: /3\. Import/i }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /4\. Finish/i }).disabled).toBe(true)
     expect(screen.getByText('ab_20261206_153052')).toBeTruthy()
     expect(screen.getByText('mosquitto.tar.zst')).toBeTruthy()
-    expect(screen.getByText('Container archive')).toBeTruthy()
-    expect(screen.getByText('notes.bak')).toBeTruthy()
-    expect(screen.getByText('Unsupported')).toBeTruthy()
-    expect(screen.getByText(/Hook script slots present/i)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Browse Contents/i })).toBeNull()
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    expect(container.textContent).not.toMatch(/production job/i)
+
+    // Advance to Step 3: Import
+    await fireEvent.click(screen.getByRole('button', { name: /Continue to Import/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /Import Backups & Configure Future Jobs/i })).toBeTruthy()
+    })
+    expect(screen.getByRole('button', { name: /3\. Import/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('button', { name: /2\. Scan & Verify/i }).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: /4\. Finish/i }).disabled).toBe(true)
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    expect(container.textContent).not.toMatch(/production job/i)
+
+    // Clicking completed Step 2 in stepper navigates back cleanly
+    await fireEvent.click(screen.getByRole('button', { name: /2\. Scan & Verify/i }))
+    expect(screen.getByText(/Migration Session #7/)).toBeTruthy()
+    // And clicking reached Step 3 returns to Import
+    await fireEvent.click(screen.getByRole('button', { name: /3\. Import/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Import & Continue/i })).toBeTruthy()
+    })
+
+    // Advance to Step 4: Finish
+    await fireEvent.click(screen.getByRole('button', { name: /Import & Continue/i }))
+    await waitFor(() => {
+      expect(api.importMigrationSets).toHaveBeenCalled()
+      expect(api.reconstructMigrationJobs).toHaveBeenCalled()
+      expect(api.completeMigrationSession).toHaveBeenCalledWith(7, { confirmed: true })
+      expect(screen.getByText(/Migration Complete/i)).toBeTruthy()
+    })
+
+    expect(screen.getByRole('button', { name: /4\. Finish/i }).getAttribute('aria-current')).toBe('step')
+    expect(screen.getByRole('link', { name: /View & Restore Imported Backups/i }).getAttribute('href')).toBe('#/restore?job=55')
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    expect(container.textContent).not.toMatch(/production job/i)
+
+    // Clicking Step 1 in stepper resets back to Detect cleanly
+    await fireEvent.click(screen.getByRole('button', { name: /1\. Detect/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Scan$/i })).toBeTruthy()
+    })
   })
 
   it('supports manual discovery and preserves session state on refresh API error', async () => {
@@ -283,7 +408,7 @@ describe('Migration page', () => {
         expect(api.getAppdataMigrationSession).toHaveBeenCalledTimes(2)
       })
       expect(screen.getByRole('button', { name: /Cancel Verification/i })).toBeTruthy()
-      expect(screen.getByText(/Verifying legacy archives/i)).toBeTruthy()
+      expect(screen.getByText(/Verifying backup archives/i)).toBeTruthy()
 
       // 2nd poll: active_operation === '' and no artifact checking -> completes!
       await vi.advanceTimersByTimeAsync(2500)

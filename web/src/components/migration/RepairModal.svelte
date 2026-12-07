@@ -67,7 +67,7 @@
   <div class="space-y-4">
     <p class="text-sm text-text-muted">
       Rescan records created by Vault's retired AppData Backup importer and upgrade eligible entries into read-only
-      <strong class="text-text">Legacy History Jobs</strong> under a guided Migration Session. Ambiguous or unverifiable
+      <strong class="text-text">Imported History Jobs</strong> under a guided Migration Session. Ambiguous or unverifiable
       records are left untouched for manual review.
     </p>
 
@@ -93,7 +93,7 @@
         {/if}
         {#if applyResult.retired_old_job_ids?.length > 0}
           <p class="text-xs text-text-muted">
-            Marked {applyResult.retired_old_job_ids.length} empty legacy import job{applyResult.retired_old_job_ids.length !== 1 ? 's' : ''} as retired without deleting them.
+            Marked {applyResult.retired_old_job_ids.length} empty previous import job{applyResult.retired_old_job_ids.length !== 1 ? 's' : ''} as retired without deleting them.
           </p>
         {/if}
       </div>
@@ -163,7 +163,7 @@
                   <p class="font-mono text-text-dim truncate">{rec.storage_path}</p>
                   <p class="text-text-muted">
                     Set <span class="font-mono text-text">{rec.set_name}</span> · {rec.artifact_count || 0} artifact{rec.artifact_count !== 1 ? 's' : ''} on disk →
-                    <span class="text-text">{rec.proposed_legacy_job_name || 'AppData Backup (Legacy)'}</span>
+                    <span class="text-text">{rec.proposed_legacy_job_name || 'AppData Backup (Imported History)'}</span>
                   </p>
                 </div>
               {/each}
