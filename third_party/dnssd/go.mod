@@ -1,7 +1,7 @@
 module github.com/brutella/dnssd
 
 require (
-	github.com/miekg/dns v1.1.73
+	github.com/miekg/dns v1.1.74
 	github.com/vishvananda/netlink v1.3.1
 	golang.org/x/net v0.63.0
 )
