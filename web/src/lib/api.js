@@ -446,6 +446,8 @@ export const api = {
     request('POST', `/migrations/appdata/sessions/${id}/reviews/${reviewId}`, { resolution, note }),
   completeMigrationSession: (id, data = { confirmed: true }) =>
     request('POST', `/migrations/appdata/sessions/${id}/complete`, data, { timeoutMs: TEST_TIMEOUT_MS }),
+  removeImportedHistory: (jobId) =>
+    request('DELETE', `/migrations/appdata/imported-history/${jobId}`),
   scanPreviousAppdataImports: () =>
     request('POST', '/migrations/appdata/repair/scan', null, { timeoutMs: TEST_TIMEOUT_MS }),
   applyPreviousAppdataImportRepair: (data = {}) =>
