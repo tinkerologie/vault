@@ -45,8 +45,16 @@
   const sets = $derived(session?.sets ?? [])
   const schedules = $derived(session?.schedules ?? [])
   const hasConfig = $derived(sessionHasConfig(session))
+  function hasExplicitEmptyPreview(sc) {
+    return Array.isArray(sc?.preview_items) && sc.preview_items.length === 0
+  }
+
   const hasConvertibleSchedules = $derived(
-    hasConfig || schedules.some((sc) => buildChecklistItems(sc).length > 0),
+    schedules.some((sc) =>
+      hasExplicitEmptyPreview(sc)
+        ? false
+        : hasConfig || buildChecklistItems(sc).length > 0,
+    ),
   )
 
   const legacySourceRoots = $derived(
@@ -104,7 +112,7 @@
       ? writableJobs.find((j) => j.id === sc.production_job_id)
       : null
 
-    let mode = 'create_new'
+    let mode = hasExplicitEmptyPreview(sc) ? 'skip' : 'create_new'
     let jobName = sc.proposed_production_job_name || 'AppData Backup'
     let targetJobId = firstJobId ? String(firstJobId) : ''
     let savedDestId = findWritableDestId(sc.production_dest_id)
@@ -326,7 +334,7 @@
       const cfg = scheduleConfigs[sc.schedule_key] || { mode: 'create_new' }
       const mode = cfg.mode || 'create_new'
 
-      if (mode === 'skip') {
+      if (mode === 'skip' || hasExplicitEmptyPreview(sc)) {
         list.push({
           schedule_key: sc.schedule_key,
           mode: 'skip',

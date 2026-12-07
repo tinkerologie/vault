@@ -607,4 +607,42 @@ describe('ImportStep', () => {
       expect(destSelect.value).toBe('15')
     })
   })
+
+  it('skips schedules with an authoritative empty preview_items list instead of creating an empty Job', async () => {
+    const onImport = vi.fn().mockResolvedValue({ imported_count: 1, legacy_jobs: [], conflicts: [] })
+    const onReconstruct = vi.fn()
+    const emptyPreviewSession = {
+      ...configSession,
+      schedules: [
+        {
+          ...configSession.schedules[0],
+          preview_items: [],
+          settings_summary: {
+            ...configSession.schedules[0].settings_summary,
+            include_files: ['/etc/shadow'],
+          },
+        },
+      ],
+    }
+
+    render(ImportStep, {
+      props: {
+        session: emptyPreviewSession,
+        onImport,
+        onReconstruct,
+      },
+    })
+
+    await waitFor(() => {
+      expect(api.listStorage).toHaveBeenCalled()
+    })
+
+    const submitBtn = screen.getByRole('button', { name: /Import History & Continue/i })
+    await fireEvent.click(submitBtn)
+
+    await waitFor(() => {
+      expect(onImport).toHaveBeenCalledTimes(1)
+    })
+    expect(onReconstruct).not.toHaveBeenCalled()
+  })
 })
