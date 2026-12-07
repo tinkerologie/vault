@@ -31,6 +31,7 @@ vi.mock('../lib/api.js', () => ({
     approveInPlaceLegacyRestore: vi.fn(),
     executeInPlaceLegacyRestore: vi.fn(),
     cancelAppdataMigrationOperation: vi.fn(),
+    removeImportedHistory: vi.fn(),
   },
   isReplicaMode: () => false,
 }))
@@ -474,5 +475,63 @@ describe('Restore page — Imported History Jobs (#808)', () => {
     })
     expect(screen.getByText('Verified')).toBeTruthy()
     expect(screen.queryByText(/Restore blocked/i)).toBeNull()
+  })
+
+  it('opens confirmation dialog explaining DB-only removal and removes imported history on confirm', async () => {
+    api.listJobsForRestore
+      .mockResolvedValueOnce([standardJob, importedJobA])
+      .mockResolvedValueOnce([standardJob])
+    api.getRestorePoints.mockResolvedValue(sampleImportedRestorePoints)
+    api.removeImportedHistory.mockResolvedValue({
+      job_id: 10,
+      job_name: 'AppData Backup (Main)',
+      removed_restore_points: 1,
+      removed_destination_id: 42,
+      removed_destination_name: 'AppData Backup (Main)',
+      cleared_schedules: 1,
+      cleared_sets: 1,
+    })
+
+    render(Restore)
+
+    const importedTab = await screen.findByRole('tab', { name: /Imported Backups/i })
+    await fireEvent.click(importedTab)
+    expect(await screen.findByText('ab_20260401_030000')).toBeTruthy()
+
+    // Open confirmation dialog and cancel first.
+    await fireEvent.click(screen.getByRole('button', { name: /Remove Imported History/i }))
+    expect(await screen.findByText(/only Vault's imported history records/i)).toBeTruthy()
+    expect(screen.getByText(/files on disk.*never/i)).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }))
+    expect(api.removeImportedHistory).not.toHaveBeenCalled()
+
+    // Open again and confirm removal.
+    await fireEvent.click(screen.getByRole('button', { name: /Remove Imported History/i }))
+    const dialogButtons = screen.getAllByRole('button', { name: /Remove Imported History/i })
+    await fireEvent.click(dialogButtons[dialogButtons.length - 1])
+
+    await waitFor(() => {
+      expect(api.removeImportedHistory).toHaveBeenCalledWith(10)
+    })
+    await waitFor(() => {
+      expect(api.listJobsForRestore).toHaveBeenCalledTimes(2)
+    })
+    expect(await screen.findByText(/Files on disk were not touched/i)).toBeTruthy()
+  })
+
+  it('shows an error alert when removeImportedHistory fails', async () => {
+    api.listJobsForRestore.mockResolvedValue([importedJobA])
+    api.getRestorePoints.mockResolvedValue(sampleImportedRestorePoints)
+    api.removeImportedHistory.mockRejectedValue(new Error('database busy'))
+
+    render(Restore)
+
+    expect(await screen.findByText('ab_20260401_030000')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: /Remove Imported History/i }))
+    const dialogButtons = screen.getAllByRole('button', { name: /Remove Imported History/i })
+    await fireEvent.click(dialogButtons[dialogButtons.length - 1])
+
+    expect(await screen.findByText(/database busy/i)).toBeTruthy()
   })
 })

@@ -1279,3 +1279,132 @@ func (d *DB) RepairLegacyRestorePointSetTx(ctx context.Context, params RepairSet
 	}
 	return res, nil
 }
+
+// ErrNotImportedHistory is returned when RemoveImportedHistory is invoked for a
+// Job whose job_kind is not legacy_history.
+var ErrNotImportedHistory = errors.New("job is not an imported history job")
+
+// RemoveImportedHistoryResult summarizes the database records removed by
+// RemoveImportedHistory. No files on disk are ever touched.
+type RemoveImportedHistoryResult struct {
+	JobID                  int64  `json:"job_id"`
+	JobName                string `json:"job_name"`
+	RemovedRestorePoints   int64  `json:"removed_restore_points"`
+	RemovedDestinationID   int64  `json:"removed_destination_id,omitempty"`
+	RemovedDestinationName string `json:"removed_destination_name,omitempty"`
+	ClearedSchedules       int64  `json:"cleared_schedules"`
+	ClearedSets            int64  `json:"cleared_sets"`
+}
+
+// RemoveImportedHistory atomically removes a read-only Imported History Job
+// (job_kind = 'legacy_history'), its imported Restore Point rows (and cascaded
+// synthetic runs), clears migration_schedules.legacy_job_id and
+// migration_sets.imported_restore_point_id links, and removes the associated
+// read-only legacy StorageDestination when no other job, mount session, or
+// replication source references it. Strictly DB-only; never touches disk.
+func (d *DB) RemoveImportedHistory(ctx context.Context, jobID int64) (RemoveImportedHistoryResult, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		jobName       string
+		jobKind       string
+		storageDestID sql.NullInt64
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT name, COALESCE(job_kind, ''), storage_dest_id FROM jobs WHERE id = ?`,
+		jobID,
+	).Scan(&jobName, &jobKind, &storageDestID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RemoveImportedHistoryResult{}, ErrNotFound
+		}
+		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: lookup job %d: %w", jobID, err)
+	}
+	if jobKind != JobKindLegacyHistory {
+		return RemoveImportedHistoryResult{}, ErrNotImportedHistory
+	}
+
+	res := RemoveImportedHistoryResult{
+		JobID:   jobID,
+		JobName: jobName,
+	}
+
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM restore_points WHERE job_id = ?`,
+		jobID,
+	).Scan(&res.RemovedRestorePoints); err != nil {
+		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: count restore points for job %d: %w", jobID, err)
+	}
+
+	clearedSetsRes, err := tx.ExecContext(ctx,
+		`UPDATE migration_sets
+		 SET imported_restore_point_id = 0, updated_at = CURRENT_TIMESTAMP
+		 WHERE imported_restore_point_id IN (SELECT id FROM restore_points WHERE job_id = ?)`,
+		jobID,
+	)
+	if err != nil {
+		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: clear migration sets for job %d: %w", jobID, err)
+	}
+	res.ClearedSets, _ = clearedSetsRes.RowsAffected()
+
+	clearedSchedsRes, err := tx.ExecContext(ctx,
+		`UPDATE migration_schedules
+		 SET legacy_job_id = 0, updated_at = CURRENT_TIMESTAMP
+		 WHERE legacy_job_id = ?`,
+		jobID,
+	)
+	if err != nil {
+		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: clear migration schedules for job %d: %w", jobID, err)
+	}
+	res.ClearedSchedules, _ = clearedSchedsRes.RowsAffected()
+
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM jobs WHERE id = ? AND job_kind = ?`,
+		jobID, JobKindLegacyHistory,
+	); err != nil {
+		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: delete job %d: %w", jobID, err)
+	}
+
+	if storageDestID.Valid && storageDestID.Int64 > 0 {
+		destID := storageDestID.Int64
+		var (
+			destName        string
+			readOnly        int
+			migrationSource string
+		)
+		err := tx.QueryRowContext(ctx,
+			`SELECT name, COALESCE(read_only, 0), COALESCE(migration_source, '') FROM storage_destinations WHERE id = ?`,
+			destID,
+		).Scan(&destName, &readOnly, &migrationSource)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: lookup destination %d: %w", destID, err)
+		}
+		if err == nil && (readOnly != 0 || migrationSource != "") {
+			var remainingRefs int64
+			if err := tx.QueryRowContext(ctx,
+				`SELECT
+					(SELECT COUNT(*) FROM jobs WHERE storage_dest_id = ?) +
+					(SELECT COUNT(*) FROM replication_sources WHERE storage_dest_id = ?) +
+					(SELECT COUNT(*) FROM mount_sessions WHERE storage_dest_id = ?)`,
+				destID, destID, destID,
+			).Scan(&remainingRefs); err != nil {
+				return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: count destination %d refs: %w", destID, err)
+			}
+			if remainingRefs == 0 {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM storage_destinations WHERE id = ?`, destID); err != nil {
+					return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: delete destination %d: %w", destID, err)
+				}
+				res.RemovedDestinationID = destID
+				res.RemovedDestinationName = destName
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: commit: %w", err)
+	}
+	return res, nil
+}

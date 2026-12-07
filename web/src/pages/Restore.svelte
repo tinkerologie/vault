@@ -174,6 +174,12 @@
     )
   }
 
+  async function handleImportedRemoved({ job }) {
+    const label = job?.name || 'Imported History Job'
+    showToast(`Removed imported history for ${label}. Files on disk were not touched.`, 'success')
+    await loadJobs()
+  }
+
   async function handleRestore(jobId, payload) {
     const job = jobs.find(j => j.id === jobId)
     const jobLabel = job?.name ? ` in ${job.name}` : ` (Job #${jobId})`
@@ -256,7 +262,7 @@
       {/if}
 
       {#if activeSource === 'imported' && importedHistoryJobs.length > 0}
-        <ImportedHistoryRestore jobs={importedHistoryJobs} {initialJobId} onRestored={handleImportedRestored} />
+        <ImportedHistoryRestore jobs={importedHistoryJobs} {initialJobId} onRestored={handleImportedRestored} onRemoved={handleImportedRemoved} />
       {:else if standardJobs.length === 0}
         <EmptyState title="No Vault backup jobs" description="Create a Vault backup job or switch to Imported Backups to recover imported AppData Backup archives.">
           {#snippet iconSlot()}

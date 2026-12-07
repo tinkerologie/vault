@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -211,4 +212,175 @@ func TestRecordBreakerOutcomeMissingDest(t *testing.T) {
 	// without panicking.
 	r.recordBreakerOutcome(99999, true)
 	r.recordBreakerOutcome(99999, false)
+}
+
+// TestRunHealthChecksSkipsReadOnlyLegacyDestinations verifies that daily
+// health checks never write probe files into read-only legacy AppData Backup
+// folders and never record health-check failures or trip circuit breakers when
+// the legacy folder is removed from disk, while still checking normal writable
+// destinations.
+func TestRunHealthChecksSkipsReadOnlyLegacyDestinations(t *testing.T) {
+	t.Parallel()
+	r, database, storageDir := setupTestRunner(t)
+
+	writableDest := createLocalDest(t, database, storageDir)
+
+	// Existing legacy folder that must never receive probe files.
+	legacyDir := filepath.Join(t.TempDir(), "appdata-legacy")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "AppData Legacy",
+		Type:            "local",
+		Config:          `{"path":"` + legacyDir + `"}`,
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Already-removed legacy folder with only MigrationSource set.
+	removedDir := filepath.Join(t.TempDir(), "deleted-appdata-legacy")
+	legacySourceOnlyID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "AppData Source Only",
+		Type:            "local",
+		Config:          `{"path":"` + removedDir + `"}`,
+		ReadOnly:        false,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Already-removed folder with only ReadOnly set.
+	legacyROOnlyID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:     "Legacy RO Only",
+		Type:     "local",
+		Config:   `{"path":"` + removedDir + `"}`,
+		ReadOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run health checks before and after removing the legacy folder from disk.
+	r.RunHealthChecks()
+
+	entries, err := os.ReadDir(legacyDir)
+	if err != nil {
+		t.Fatalf("ReadDir(legacyDir): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected zero probe files in legacyDir, found %d entries", len(entries))
+	}
+
+	// Remove the legacy folder from disk and run several sweeps (enough to trip a breaker).
+	if err := os.RemoveAll(legacyDir); err != nil {
+		t.Fatalf("RemoveAll(legacyDir): %v", err)
+	}
+	for range 5 {
+		r.RunHealthChecks()
+	}
+
+	// Writable destination must still be checked and marked ok.
+	gotWritable, err := database.GetStorageDestination(writableDest.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotWritable.LastHealthCheckStatus != "ok" {
+		t.Errorf("writable LastHealthCheckStatus = %q, want ok (err=%q)", gotWritable.LastHealthCheckStatus, gotWritable.LastHealthCheckError)
+	}
+
+	// Every read-only legacy destination must remain untouched with zero failures / breaker trips.
+	for _, id := range []int64{legacyID, legacySourceOnlyID, legacyROOnlyID} {
+		got, err := database.GetStorageDestination(id)
+		if err != nil {
+			t.Fatalf("GetStorageDestination(%d): %v", id, err)
+		}
+		if got.LastHealthCheckStatus != "" {
+			t.Errorf("dest %d LastHealthCheckStatus = %q, want empty", id, got.LastHealthCheckStatus)
+		}
+		if got.LastHealthCheckError != "" {
+			t.Errorf("dest %d LastHealthCheckError = %q, want empty", id, got.LastHealthCheckError)
+		}
+		if got.LastHealthCheckAt != nil {
+			t.Errorf("dest %d LastHealthCheckAt = %v, want nil", id, got.LastHealthCheckAt)
+		}
+		if got.ConsecutiveFailures != 0 {
+			t.Errorf("dest %d ConsecutiveFailures = %d, want 0", id, got.ConsecutiveFailures)
+		}
+		if got.BreakerState == "open" {
+			t.Errorf("dest %d BreakerState = %q, want not open", id, got.BreakerState)
+		}
+	}
+}
+
+// TestRunHealthChecksOnlyReadOnlyLegacyDestinations verifies the early return
+// when all configured destinations are read-only legacy destinations.
+func TestRunHealthChecksOnlyReadOnlyLegacyDestinations(t *testing.T) {
+	t.Parallel()
+	r, database, _ := setupTestRunner(t)
+	missingDir := filepath.Join(t.TempDir(), "missing-legacy")
+	id, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "Only Legacy",
+		Type:            "local",
+		Config:          `{"path":"` + missingDir + `"}`,
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r.RunHealthChecks()
+
+	got, err := database.GetStorageDestination(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastHealthCheckStatus != "" || got.ConsecutiveFailures != 0 {
+		t.Errorf("expected untouched legacy dest, got status=%q failures=%d", got.LastHealthCheckStatus, got.ConsecutiveFailures)
+	}
+}
+
+// TestCheckStorageDestinationSkipsReadOnlyLegacy verifies that a direct
+// one-shot health check against a read-only legacy destination skips probing
+// without mutating DB health state or tripping the circuit breaker.
+func TestCheckStorageDestinationSkipsReadOnlyLegacy(t *testing.T) {
+	t.Parallel()
+	r, database, _ := setupTestRunner(t)
+	missingDir := filepath.Join(t.TempDir(), "removed-legacy")
+	id, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:            "Legacy One-Shot",
+		Type:            "local",
+		Config:          `{"path":"` + missingDir + `"}`,
+		ReadOnly:        true,
+		MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := database.GetStorageDestination(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	status, msg := r.CheckStorageDestination(dest)
+	if status != "skipped" {
+		t.Errorf("status = %q, want skipped", status)
+	}
+	if msg == "" {
+		t.Errorf("expected explanatory message for skipped read-only legacy destination")
+	}
+
+	got, err := database.GetStorageDestination(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastHealthCheckStatus != "" || got.ConsecutiveFailures != 0 || got.BreakerState == "open" {
+		t.Errorf("expected untouched DB health/breaker state, got status=%q failures=%d breaker=%q",
+			got.LastHealthCheckStatus, got.ConsecutiveFailures, got.BreakerState)
+	}
 }

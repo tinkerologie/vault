@@ -13,6 +13,7 @@
   } from '../lib/imported-history.js'
   import Spinner from './Spinner.svelte'
   import EmptyState from './EmptyState.svelte'
+  import ConfirmDialog from './ConfirmDialog.svelte'
   import ArchiveBrowserModal from './migration/ArchiveBrowserModal.svelte'
   import LegacyRestoreModal from './migration/LegacyRestoreModal.svelte'
   import InPlaceReviewModal from './migration/InPlaceReviewModal.svelte'
@@ -21,6 +22,7 @@
     jobs = [],
     initialJobId = null,
     onRestored = null,
+    onRemoved = null,
   } = $props()
 
   let selectedJobId = $state(null)
@@ -34,6 +36,9 @@
   let browsing = $state(null) // { sessionId, artifact }
   let restoring = $state(null) // { sessionId, artifact }
   let inPlace = $state(null) // { sessionId, artifact }
+  let confirmRemoveOpen = $state(false)
+  let removing = $state(false)
+  let removeError = $state('')
 
   let selectedJob = $derived(jobs.find((j) => j.id === selectedJobId) || null)
 
@@ -237,6 +242,33 @@
   function handleArtifactRestored(mode, artifact, res) {
     onRestored?.({ mode, artifact, result: res, job: selectedJob })
   }
+
+  function openRemoveConfirm() {
+    removeError = ''
+    confirmRemoveOpen = true
+  }
+
+  function closeRemoveConfirm() {
+    if (removing) return
+    confirmRemoveOpen = false
+    removeError = ''
+  }
+
+  async function handleConfirmRemove() {
+    const job = selectedJob
+    if (!job || removing) return
+    removing = true
+    removeError = ''
+    try {
+      const result = await api.removeImportedHistory(job.id)
+      confirmRemoveOpen = false
+      onRemoved?.({ job, result })
+    } catch (err) {
+      removeError = err?.message || 'Failed to remove imported history.'
+    } finally {
+      removing = false
+    }
+  }
 </script>
 
 <div class="space-y-6">
@@ -289,11 +321,20 @@
         <h3 id="imported-rp-heading" class="text-sm font-semibold text-text">
           Imported Restore Points — {selectedJob.name}
         </h3>
-        {#if !loadingPoints && !loadError}
-          <span class="text-xs text-text-muted tabular-nums">
-            {parsedPoints.length} restore point{parsedPoints.length === 1 ? '' : 's'}
-          </span>
-        {/if}
+        <div class="flex items-center gap-3 flex-wrap">
+          {#if !loadingPoints && !loadError}
+            <span class="text-xs text-text-muted tabular-nums">
+              {parsedPoints.length} restore point{parsedPoints.length === 1 ? '' : 's'}
+            </span>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-danger text-xs"
+            onclick={openRemoveConfirm}
+          >
+            Remove Imported History
+          </button>
+        </div>
       </div>
 
       {#if loadingPoints}
@@ -485,3 +526,27 @@
     onRestored={(res) => handleArtifactRestored('inplace', inPlace.artifact, res)}
   />
 {/if}
+
+<ConfirmDialog
+  show={confirmRemoveOpen && selectedJob !== null}
+  title="Remove Imported History"
+  message="Remove this Imported History Job and its imported Restore Points from Vault's database?"
+  confirmLabel="Remove Imported History"
+  busyLabel="Removing..."
+  variant="danger"
+  busy={removing}
+  source={selectedJob ? [{ label: 'Imported History Job', value: selectedJob.name }] : []}
+  consequences={[
+    "Only Vault's imported history records (this Imported History Job, its imported Restore Points, and its unreferenced read-only imported Destination) will be removed.",
+    'Files on disk in the AppData Backup directory are never modified or deleted.',
+    'Any converted standard Vault Job and its writable Destination remain untouched.',
+  ]}
+  onconfirm={handleConfirmRemove}
+  oncancel={closeRemoveConfirm}
+>
+  {#if removeError}
+    <div role="alert" class="mt-3 rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+      {removeError}
+    </div>
+  {/if}
+</ConfirmDialog>
