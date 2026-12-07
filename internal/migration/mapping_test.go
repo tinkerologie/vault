@@ -807,3 +807,77 @@ func TestReconstructProductionJobs_PreservesCustomDestinationWhenPathOmittedAndP
 		t.Fatalf("expected job disabled and unlocked, got ScheduleLocked=%v Enabled=%v", reconstructed.ScheduleLocked, reconstructed.Enabled)
 	}
 }
+
+func TestReconstructProductionJobs_IncludeFilesEdgeCasesAndInvalidSelectionKeys(t *testing.T) {
+	cfg := map[string]any{
+		"settingsVersion": 3,
+		"backupFrequency": "daily",
+		"frequencyHour":   3,
+		"frequencyMinute": 0,
+		"flashBackup":     "yes",
+		"includeFiles": []string{
+			"",
+			"relative/not-abs",
+			"/boot/config",
+			"/mnt/user/alpha/configs",
+			"/mnt/user/beta/configs",
+			"/mnt/user/gamma/beta/configs",
+		},
+		"containerOrder": []string{"plex"},
+		"containerSettings": map[string]any{
+			"plex": map[string]any{"skip": "no"},
+		},
+	}
+
+	database, svc, sess, root := setupSessionFromConfig(t, cfg, fakeContainerLister{
+		containers: []migration.ContainerInfo{{Name: "plex", ID: "c-plex"}},
+	})
+
+	// Unknown selected_item_keys must return ErrInvalidInput.
+	unknownKeys := []string{"container:does-not-exist"}
+	_, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:      "main",
+			DestinationPath:  filepath.Join(root, "vault-out"),
+			SelectedItemKeys: &unknownKeys,
+		}},
+	})
+	if !errors.Is(err, migration.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unknown selected_item_keys, got %v", err)
+	}
+
+	// Default reconstruct includes Flash Drive + all 3 disambiguated folder names + plex.
+	res, err := svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{
+			ScheduleKey:     "main",
+			DestinationPath: filepath.Join(root, "vault-out"),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ReconstructProductionJobs: %v", err)
+	}
+
+	items, err := database.GetJobItems(res.Schedules[0].ProductionJobID)
+	if err != nil {
+		t.Fatalf("GetJobItems: %v", err)
+	}
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		names = append(names, it.ItemType+":"+it.ItemName)
+	}
+	wantNames := []string{
+		"container:plex",
+		"folder:Flash Drive",
+		"folder:configs",
+		"folder:beta/configs",
+		"folder:/mnt/user/gamma/beta/configs",
+	}
+	if len(names) != len(wantNames) {
+		t.Fatalf("items = %v, want %v", names, wantNames)
+	}
+	for i := range wantNames {
+		if names[i] != wantNames[i] {
+			t.Fatalf("item[%d] = %q, want %q (all=%v)", i, names[i], wantNames[i], names)
+		}
+	}
+}

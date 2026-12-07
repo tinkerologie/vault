@@ -27,6 +27,7 @@ vi.mock('../lib/api.js', () => ({
     getNextRuns: vi.fn(),
     getRunnerStatus: vi.fn(),
     getJob: vi.fn(),
+    updateJob: vi.fn(),
     discoverContainers: vi.fn(),
     discoverVMs: vi.fn(),
     discoverPlugins: vi.fn(),
@@ -200,5 +201,40 @@ describe('Jobs page — Imported History visibility & read-only Destination filt
     })
     const storageSelect = screen.getByLabelText('Storage Destination')
     expect(storageSelect.value).toBe('0')
+  })
+
+  it('preserves Container Group (item.settings.group) when editing and saving a converted Job (#816)', async () => {
+    const groupedItem = {
+      id: 2,
+      item_type: 'container',
+      item_name: 'sonarr',
+      item_id: 'cid-sonarr',
+      settings: JSON.stringify({ group: 'media', appdata_only: true }),
+      sort_order: 0,
+    }
+    const groupedJob = { ...convertedStandardJob, items: [groupedItem] }
+    api.listJobs.mockResolvedValue([groupedJob])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job: groupedJob, items: [groupedItem] })
+    api.updateJob.mockResolvedValue({ ...groupedJob, name: 'AppData Native Updated' })
+
+    render(Jobs)
+
+    await waitFor(() => {
+      expect(screen.getByText('AppData Native')).toBeTruthy()
+    })
+
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: AppData Native/i }))
+
+    const nameInput = await screen.findByLabelText(/Job Name/i)
+    await fireEvent.input(nameInput, { target: { value: 'AppData Native Updated' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => {
+      expect(api.updateJob).toHaveBeenCalled()
+    })
+    const [, savedPayload] = api.updateJob.mock.calls[0]
+    expect(savedPayload.items).toHaveLength(1)
+    expect(JSON.parse(savedPayload.items[0].settings)).toMatchObject({ group: 'media', appdata_only: true })
   })
 })

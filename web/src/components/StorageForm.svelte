@@ -24,6 +24,7 @@
     onsaved = () => {}, // called with the created/updated destination
     oncancel = () => {},
     ontoast = () => {}, // (message, type) — routed to the host page's Toast
+    validateLocalPath = null, // optional (path) => string extra local-path validator
     dirty = $bindable(false), // true once any field differs from how it opened (#687)
   } = $props()
 
@@ -103,8 +104,11 @@
   let pathError = $state('')
   let bandwidthLabel = $derived(form.type === 'local' ? 'Disk write speed limit (Mbps)' : 'Bandwidth limit (Mbps)')
   let saving = $state(false)
-  // Early feedback for unsafe local roots (#514); the server re-validates.
-  let localPathProblem = $derived(form.type === 'local' ? localStoragePathProblem(form.config.path) : '')
+  // Early feedback for unsafe local roots (#514) and caller-supplied rules; the server re-validates.
+  function validateLocal(p) {
+    return localStoragePathProblem(p) || (validateLocalPath ? validateLocalPath(p) : '')
+  }
+  let localPathProblem = $derived(form.type === 'local' ? validateLocal(form.config.path) : '')
 
   async function saveStorage() {
     if (saving) return
@@ -281,7 +285,7 @@
   {#if form.type === 'local'}
     <div>
       <label for="{uid}-path" class="block text-sm font-medium text-text-muted mb-1.5">Path</label>
-      <PathBrowser bind:value={form.config.path} validate={localStoragePathProblem} id="{uid}-path" describedby="{uid}-path-hint" invalid={!!pathError && !!localPathProblem} />
+      <PathBrowser bind:value={form.config.path} validate={validateLocal} id="{uid}-path" describedby="{uid}-path-hint" invalid={!!pathError && !!localPathProblem} />
       {#if localPathProblem}
         <p id="{uid}-path-hint" class="text-xs {pathError ? 'text-danger' : 'text-warning'} mt-1.5" data-testid="local-path-hint">{localPathProblem}</p>
       {:else}

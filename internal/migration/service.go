@@ -781,6 +781,12 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		liveContainersOnce bool
 	)
 	hasConfig := strings.TrimSpace(sess.ConfigPath) != ""
+	legacyRoots := make([]string, 0, len(dbSchedules))
+	for _, sc := range dbSchedules {
+		if root := strings.TrimSpace(sc.SourceRoot); root != "" {
+			legacyRoots = append(legacyRoots, filepath.Clean(root))
+		}
+	}
 
 	schedViews := make([]ScheduleView, 0, len(dbSchedules))
 	for _, sc := range dbSchedules {
@@ -792,8 +798,9 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 		notes := []TranslationNote{}
 		missingContainers := []string{}
 		var previewContainers []string
+		var previewItems []PreviewItem
 		if summaryPtr != nil && hasConfig {
-			notes = collectTranslationNotes(*summaryPtr)
+			notes = collectTranslationNotes(*summaryPtr, legacyRoots)
 			if s.containers != nil {
 				if !liveContainersOnce {
 					liveContainersOnce = true
@@ -812,6 +819,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 				}
 			}
 			previewContainers = orderedSelectedContainers(*summaryPtr, liveList)
+			previewItems = previewItemsForSchedule(*summaryPtr, legacyRoots, liveContainers, liveList)
 		}
 		sv := ScheduleView{
 			ID:                        sc.ID,
@@ -831,6 +839,7 @@ func (s *Service) hydrateSession(ctx context.Context, sess db.MigrationSession) 
 			Notes:                     notes,
 			MissingContainers:         missingContainers,
 			PreviewContainers:         previewContainers,
+			PreviewItems:              previewItems,
 		}
 		if sc.ProductionJobID > 0 {
 			if job, jobErr := s.db.GetJob(sc.ProductionJobID); jobErr == nil {

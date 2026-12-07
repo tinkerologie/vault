@@ -258,6 +258,19 @@ type TranslationNote struct {
 	Description string `json:"description"`
 }
 
+// PreviewItem describes a candidate Vault Job Item (container, Flash Drive Backup,
+// or custom folder) discovered from AppData Backup configuration or backup sets.
+type PreviewItem struct {
+	Key        string `json:"key"`
+	ItemType   string `json:"item_type"`
+	ItemName   string `json:"item_name"`
+	Group      string `json:"group,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Preset     string `json:"preset,omitempty"`
+	Stale      bool   `json:"stale,omitempty"`
+	PreChecked bool   `json:"pre_checked"`
+}
+
 // ScheduleView is a hydrated schedule inside SessionView.
 type ScheduleView struct {
 	ID                        int64                    `json:"id"`
@@ -279,6 +292,7 @@ type ScheduleView struct {
 	Notes                     []TranslationNote        `json:"notes"`
 	MissingContainers         []string                 `json:"missing_containers"`
 	PreviewContainers         []string                 `json:"preview_containers,omitempty"`
+	PreviewItems              []PreviewItem            `json:"preview_items,omitempty"`
 }
 
 // SetView is a hydrated backup set inside SessionView.

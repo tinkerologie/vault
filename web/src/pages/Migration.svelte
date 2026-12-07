@@ -12,7 +12,7 @@
   const STEPS = [
     { id: 1, label: 'Detect' },
     { id: 2, label: 'Scan & Verify' },
-    { id: 3, label: 'Import' },
+    { id: 3, label: 'Migrate & Convert' },
     { id: 4, label: 'Finish' },
   ]
 
