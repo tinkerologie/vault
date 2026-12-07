@@ -38,3 +38,22 @@ func (h *MigrationHandler) ImportSets(w http.ResponseWriter, r *http.Request) {
 	h.notifyConfigChange()
 	respondJSON(w, http.StatusOK, res)
 }
+
+// RemoveImportedHistory handles DELETE /api/v1/migrations/appdata/imported-history/{jobId}.
+// It atomically deletes only Vault's read-only database records for an Imported
+// History Job (legacy_history), its imported Restore Points, its migration
+// schedule/set links, and its unreferenced read-only legacy Destination without
+// modifying or deleting any files on disk.
+func (h *MigrationHandler) RemoveImportedHistory(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := parseID(w, r, "jobId")
+	if !ok {
+		return
+	}
+	res, err := h.svc.RemoveImportedHistory(r.Context(), jobID)
+	if err != nil {
+		h.respondServiceError(w, err)
+		return
+	}
+	h.notifyConfigChange()
+	respondJSON(w, http.StatusOK, res)
+}

@@ -688,3 +688,37 @@ func TestImportSets_PartialWarningsAndEdgePaths(t *testing.T) {
 		t.Fatalf("expected valid + >=2 warning artifacts on partial set, got %+v", foundTarget)
 	}
 }
+
+func TestRemoveImportedHistory_ValidationAndErrors(t *testing.T) {
+	database := openTestDB(t)
+	svc := NewService(database)
+	ctx := context.Background()
+
+	if _, err := svc.RemoveImportedHistory(ctx, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("jobID=0: got %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.RemoveImportedHistory(ctx, -5); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("jobID=-5: got %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.RemoveImportedHistory(ctx, 99999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing job: got %v, want ErrNotFound", err)
+	}
+
+	stdID, err := database.CreateJob(db.Job{
+		Name:            "Standard Job",
+		BackupTypeChain: "full",
+		JobKind:         db.JobKindStandard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RemoveImportedHistory(ctx, stdID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("standard job: got %v, want ErrConflict", err)
+	}
+
+	// Closed DB propagates unexpected DB errors cleanly.
+	_ = database.Close()
+	if _, err := svc.RemoveImportedHistory(ctx, stdID); err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) {
+		t.Fatalf("closed DB: expected wrapped DB error, got %v", err)
+	}
+}

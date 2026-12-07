@@ -304,6 +304,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/sessions/{id}/reconstruct", migrationH.Reconstruct)
 			r.Post("/sessions/{id}/reviews/{reviewId}", migrationH.ResolveReview)
 			r.Post("/sessions/{id}/complete", migrationH.CompleteSession)
+			r.Delete("/imported-history/{jobId}", migrationH.RemoveImportedHistory)
 			longMigration.Post("/repair/scan", migrationH.ScanPreviousImports)
 			longMigration.Post("/repair/apply", migrationH.ApplyPreviousImportRepair)
 		})
