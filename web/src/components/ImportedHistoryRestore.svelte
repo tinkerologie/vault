@@ -41,9 +41,16 @@
     const liveSess = pt.sessionId > 0 ? liveSessions[pt.sessionId] : null
     if (!liveSess || !Array.isArray(liveSess.sets)) return pt
 
-    const liveSet = liveSess.sets.find(
-      (s) => (pt.setId > 0 && s.id === pt.setId) || (pt.setName && s.set_name === pt.setName),
-    )
+    const liveSet =
+      pt.setId > 0
+        ? liveSess.sets.find((s) => s.id === pt.setId)
+        : pt.setName
+          ? liveSess.sets.find(
+              (s) =>
+                s.set_name === pt.setName &&
+                (!pt.scheduleKey || !s.schedule_key || s.schedule_key === pt.scheduleKey),
+            )
+          : null
     if (!liveSet) return pt
 
     const liveById = Object.create(null)
@@ -54,7 +61,7 @@
     }
 
     const artifacts = pt.artifacts.map((art) => {
-      const liveArt = (art.id > 0 && liveById[art.id]) || (art.artifact_name && liveByName[art.artifact_name])
+      const liveArt = art.id > 0 ? liveById[art.id] : art.artifact_name ? liveByName[art.artifact_name] : null
       if (!liveArt) return art
       return {
         ...art,
