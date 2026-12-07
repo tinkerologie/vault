@@ -17,12 +17,14 @@
   import ArchiveBrowserModal from './migration/ArchiveBrowserModal.svelte'
   import LegacyRestoreModal from './migration/LegacyRestoreModal.svelte'
   import InPlaceReviewModal from './migration/InPlaceReviewModal.svelte'
+  import ConvertToVaultJobModal from './migration/ConvertToVaultJobModal.svelte'
 
   let {
     jobs = [],
     initialJobId = null,
     onRestored = null,
     onRemoved = null,
+    onConverted = null,
   } = $props()
 
   let selectedJobId = $state(null)
@@ -39,6 +41,7 @@
   let confirmRemoveOpen = $state(false)
   let removing = $state(false)
   let removeError = $state('')
+  let convertModalOpen = $state(false)
 
   let selectedJob = $derived(jobs.find((j) => j.id === selectedJobId) || null)
 
@@ -91,6 +94,31 @@
     ),
   )
 
+  let selectedSession = $derived.by(() => {
+    if (!selectedJob) return null
+    if (selectedJob.migration_session_id > 0 && liveSessions[selectedJob.migration_session_id]) {
+      return liveSessions[selectedJob.migration_session_id]
+    }
+    for (const pt of parsedPoints) {
+      if (pt.sessionId > 0 && liveSessions[pt.sessionId]) {
+        return liveSessions[pt.sessionId]
+      }
+    }
+    return null
+  })
+
+  let selectedSchedule = $derived.by(() => {
+    if (!selectedJob || !selectedSession || !Array.isArray(selectedSession.schedules)) return null
+    return (
+      selectedSession.schedules.find((sc) => sc.legacy_job_id === selectedJob.id) ||
+      (selectedSession.schedules.length === 1 ? selectedSession.schedules[0] : null)
+    )
+  })
+
+  let canConvertSelectedJob = $derived(
+    Boolean(selectedSession && selectedSchedule && !(selectedSchedule.production_job_id > 0)),
+  )
+
   // Pick initial or first available Imported History Job whenever jobs change.
   $effect(() => {
     if (jobs.length === 0) {
@@ -132,6 +160,10 @@
       const fallbackSid = selectedJob?.migration_session_id || 0
       const sessionIdSeen = Object.create(null)
       const sessionIds = []
+      if (fallbackSid > 0) {
+        sessionIdSeen[fallbackSid] = true
+        sessionIds.push(fallbackSid)
+      }
       for (const rp of sorted) {
         const parsed = parseImportedRestorePoint(rp, fallbackSid)
         if (parsed.sessionId > 0 && !sessionIdSeen[parsed.sessionId]) {
@@ -243,6 +275,14 @@
     onRestored?.({ mode, artifact, result: res, job: selectedJob })
   }
 
+  function handleJobConverted(res) {
+    if (res?.session?.id) {
+      liveSessions = { ...liveSessions, [res.session.id]: res.session }
+    }
+    convertModalOpen = false
+    onConverted?.({ job: selectedJob, result: res })
+  }
+
   function openRemoveConfirm() {
     removeError = ''
     confirmRemoveOpen = true
@@ -326,6 +366,15 @@
             <span class="text-xs text-text-muted tabular-nums">
               {parsedPoints.length} restore point{parsedPoints.length === 1 ? '' : 's'}
             </span>
+          {/if}
+          {#if canConvertSelectedJob}
+            <button
+              type="button"
+              class="btn btn-primary text-xs"
+              onclick={() => { convertModalOpen = true }}
+            >
+              Convert to Vault Job
+            </button>
           {/if}
           <button
             type="button"
@@ -550,3 +599,11 @@
     </div>
   {/if}
 </ConfirmDialog>
+
+<ConvertToVaultJobModal
+  show={convertModalOpen && Boolean(selectedSession && selectedSchedule)}
+  session={selectedSession}
+  scheduleKey={selectedSchedule?.schedule_key || ''}
+  onclose={() => { convertModalOpen = false }}
+  onconverted={handleJobConverted}
+/>

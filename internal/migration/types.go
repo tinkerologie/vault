@@ -219,15 +219,17 @@ type SessionSummary struct {
 
 // SessionListItem is a concise view returned by GET /api/v1/migrations/appdata/sessions.
 type SessionListItem struct {
-	ID             int64          `json:"id"`
-	SourceIdentity string         `json:"source_identity"`
-	SourceKind     string         `json:"source_kind"`
-	ConfigPath     string         `json:"config_path"`
-	Status         string         `json:"status"`
-	NeedsAttention bool           `json:"needs_attention"`
-	Summary        SessionSummary `json:"summary"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	ID                 int64          `json:"id"`
+	SourceIdentity     string         `json:"source_identity"`
+	SourceKind         string         `json:"source_kind"`
+	ConfigPath         string         `json:"config_path"`
+	Status             string         `json:"status"`
+	NeedsAttention     bool           `json:"needs_attention"`
+	HasImportedHistory bool           `json:"has_imported_history"`
+	HasLinkedVaultJob  bool           `json:"has_linked_vault_job"`
+	Summary            SessionSummary `json:"summary"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
 }
 
 // SessionView is the full hydrated view of a MigrationSession with schedules, sets, and artifacts.

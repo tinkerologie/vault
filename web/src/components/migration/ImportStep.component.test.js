@@ -430,6 +430,77 @@ describe('ImportStep', () => {
     })
   })
 
+  it('enables unified Migrate & Convert for folder-only sessions with inferred ab_* container candidates and stale badges', async () => {
+    const folderInferredSession = {
+      ...configSession,
+      source_kind: 'manual',
+      config_path: '',
+      schedules: [
+        {
+          id: 1,
+          schedule_key: 'main',
+          label: 'Manual backup source',
+          source_root: '/mnt/user/appdatabackups',
+          proposed_production_job_name: 'AppData Backup',
+          settings_summary: {
+            schedule_key: 'main',
+            label: 'Manual backup source',
+            destination: '/mnt/user/appdatabackups',
+          },
+          missing_containers: ['retired-app'],
+          preview_items: [
+            { key: 'container:plex', item_type: 'container', item_name: 'plex', stale: false, pre_checked: true },
+            { key: 'container:retired-app', item_type: 'container', item_name: 'retired-app', stale: true, pre_checked: false },
+          ],
+        },
+      ],
+    }
+
+    const onImport = vi.fn().mockResolvedValue({ imported_sets: 2, reused_sets: 0 })
+    const onReconstruct = vi.fn().mockResolvedValue({
+      schedules: [{ schedule_key: 'main', mode: 'create_new', production_job_name: 'AppData Backup' }],
+    })
+
+    const { container } = render(ImportStep, {
+      props: {
+        session: folderInferredSession,
+        onImport,
+        onReconstruct,
+      },
+    })
+
+    expect(container.textContent).not.toMatch(/legacy/i)
+    expect(screen.getByText(/inferred from discovered/i)).toBeTruthy()
+    expect(screen.getByLabelText(/Convert to a new Vault Job/i).checked).toBe(true)
+    expect(screen.getByLabelText('Include container plex').checked).toBe(true)
+    expect(screen.getByLabelText('Include container retired-app').checked).toBe(false)
+    expect(screen.getByText('Stale Item')).toBeTruthy()
+
+    const destSelect = screen.getByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      expect(Array.from(destSelect.options).map((o) => o.textContent)).toContain('Local Vault Array (local)')
+    })
+    expect(destSelect.value).toBe('')
+
+    await fireEvent.change(destSelect, { target: { value: '10' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Migrate & Convert/i }))
+
+    await waitFor(() => {
+      expect(onImport).toHaveBeenCalled()
+      expect(onReconstruct).toHaveBeenCalledWith({
+        schedules: [
+          {
+            schedule_key: 'main',
+            mode: 'create_new',
+            production_job_name: 'AppData Backup',
+            destination_id: 10,
+            selected_item_keys: ['container:plex'],
+          },
+        ],
+      })
+    })
+  })
+
   it('renders name conflicts and supports custom rename and confirm-suggested resolution in Import history only mode', async () => {
     const onImport = vi.fn().mockResolvedValue({ imported_sets: 1, reused_sets: 0 })
     const conflictResult = {

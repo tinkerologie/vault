@@ -3,7 +3,15 @@
   import { api } from '../../lib/api.js'
   import { ICONS } from '../../lib/icons.js'
   import { isImportedHistoryJob, isReadOnlyLegacyDestination } from '../../lib/imported-history.js'
-  import { formatBytes, parseConfig } from '../../lib/utils.js'
+  import {
+    buildChecklistItems,
+    defaultCheckedMap,
+    destinationOverlapsRoots,
+    getSelectedItemKeys,
+    sessionHasConfig,
+    validateDestPathAgainstRoots,
+  } from '../../lib/migration-checklist.js'
+  import { formatBytes } from '../../lib/utils.js'
   import Modal from '../Modal.svelte'
   import StorageForm from '../StorageForm.svelte'
 
@@ -36,9 +44,9 @@
 
   const sets = $derived(session?.sets ?? [])
   const schedules = $derived(session?.schedules ?? [])
-  const hasConfig = $derived(
-    Boolean(session?.config_path?.trim()) ||
-      schedules.some((sc) => (sc.settings_summary?.settings_version ?? 0) > 0),
+  const hasConfig = $derived(sessionHasConfig(session))
+  const hasConvertibleSchedules = $derived(
+    hasConfig || schedules.some((sc) => buildChecklistItems(sc).length > 0),
   )
 
   const legacySourceRoots = $derived(
@@ -69,7 +77,7 @@
   const isBusy = $derived(busy || submitting)
 
   const anyFutureJobSelected = $derived(
-    hasConfig &&
+    hasConvertibleSchedules &&
       schedules.some((sc) => {
         const cfg = scheduleConfigs[sc.schedule_key]
         return (cfg?.mode ?? 'create_new') !== 'skip'
@@ -84,128 +92,10 @@
     return 'Continue'
   })
 
-  function pathsOverlap(a, b) {
-    const ca = (a || '').trim().replace(/\/+$/, '')
-    const cb = (b || '').trim().replace(/\/+$/, '')
-    if (!ca || !cb) return false
-    return ca === cb || ca.startsWith(`${cb}/`) || cb.startsWith(`${ca}/`)
-  }
-
-  function validateDestPathAgainstRoots(path, roots) {
-    const clean = (path || '').trim()
-    if (!clean) return ''
-    for (const root of roots) {
-      if (pathsOverlap(clean, root)) {
-        return 'Destination path must not overlap the AppData Backup source folder.'
-      }
-    }
-    return ''
-  }
-
-  function destinationOverlapsRoots(dest, roots) {
-    if (!dest || dest.type !== 'local') return false
-    const cfg = parseConfig(dest.config)
-    const p = (cfg?.path || '').trim()
-    if (!p) return false
-    return Boolean(validateDestPathAgainstRoots(p, roots))
-  }
-
   function findWritableDestId(destId) {
     if (!(destId > 0)) return ''
     const match = writableDestinations.find((d) => d.id === destId)
     return match ? String(match.id) : ''
-  }
-
-  function buildChecklistItems(sc) {
-    if (Array.isArray(sc?.preview_items) && sc.preview_items.length > 0) {
-      return sc.preview_items
-    }
-
-    const summary = sc?.settings_summary || {}
-    const missingSet = new Set(sc?.missing_containers ?? [])
-    const items = []
-    const seen = Object.create(null)
-
-    const addContainer = (name) => {
-      const clean = (name || '').trim()
-      if (!clean || clean.startsWith('__grp__') || seen[clean]) return
-      seen[clean] = true
-      const ov = summary.container_overrides?.[clean]
-      const stale = missingSet.has(clean)
-      items.push({
-        key: `container:${clean}`,
-        item_type: 'container',
-        item_name: clean,
-        group: (ov?.group || '').trim(),
-        stale,
-        pre_checked: !stale,
-      })
-    }
-
-    if (Array.isArray(sc?.preview_containers) && sc.preview_containers.length > 0) {
-      for (const name of sc.preview_containers) addContainer(name)
-    } else {
-      const isSkipped = (name) => {
-        const ov = summary.container_overrides?.[name]
-        if (ov?.skip) return ov.skip.toLowerCase() === 'yes'
-        return Boolean(summary.default_skip)
-      }
-      if (sc?.schedule_key === 'extra') {
-        const allowed = new Set((summary.extra_containers ?? []).map((c) => (c || '').trim()).filter(Boolean))
-        for (const name of summary.container_order ?? []) {
-          if (allowed.has((name || '').trim())) addContainer(name)
-        }
-        for (const name of summary.extra_containers ?? []) addContainer(name)
-      } else {
-        for (const name of summary.container_order ?? []) {
-          const clean = (name || '').trim()
-          if (clean && !isSkipped(clean)) addContainer(clean)
-        }
-        for (const name of Object.keys(summary.container_overrides ?? {}).sort()) {
-          if (!isSkipped(name)) addContainer(name)
-        }
-      }
-    }
-
-    for (const missing of sc?.missing_containers ?? []) {
-      addContainer(missing)
-    }
-
-    if (summary.flash_backup) {
-      items.push({
-        key: 'flash:/boot',
-        item_type: 'folder',
-        item_name: 'Flash Drive',
-        path: '/boot',
-        preset: 'flash',
-        pre_checked: true,
-      })
-    }
-
-    for (const rawPath of summary.include_files ?? []) {
-      const clean = (rawPath || '').trim().replace(/\/+$/, '')
-      if (!clean || !clean.startsWith('/')) continue
-      if (sc?.source_root && pathsOverlap(clean, sc.source_root)) continue
-      const base = clean.split('/').filter(Boolean).pop() || clean
-      items.push({
-        key: `folder:${clean}`,
-        item_type: 'folder',
-        item_name: base,
-        path: clean,
-        preset: '',
-        pre_checked: true,
-      })
-    }
-
-    return items
-  }
-
-  function defaultCheckedMap(sc) {
-    const map = {}
-    for (const item of buildChecklistItems(sc)) {
-      map[item.key] = Boolean(item.pre_checked)
-    }
-    return map
   }
 
   function resolveSavedScheduleState(sc, sid) {
@@ -430,13 +320,6 @@
     return Object.keys(out).length > 0 ? out : undefined
   }
 
-  function getSelectedItemKeys(sc, cfg) {
-    const items = buildChecklistItems(sc)
-    if (items.length === 0) return null
-    const checked = cfg?.checkedItems || {}
-    return items.filter((it) => Boolean(checked[it.key])).map((it) => it.key)
-  }
-
   function buildReconstructPayload() {
     const list = []
     for (const sc of schedules) {
@@ -451,7 +334,7 @@
         continue
       }
 
-      const selectedItemKeys = getSelectedItemKeys(sc, cfg)
+      const selectedItemKeys = getSelectedItemKeys(sc, cfg.checkedItems)
       if (selectedItemKeys !== null && selectedItemKeys.length === 0) {
         return {
           error: `Select at least one item to include for "${sc.label || sc.schedule_key}".`,
@@ -899,16 +782,20 @@
       <h3 id="future-backups-heading" class="text-base font-semibold text-text">
         1. Convert to Vault Job
       </h3>
-      {#if hasConfig}
+      {#if hasConvertibleSchedules}
         <p class="text-xs text-text-muted">
-          Convert your AppData Backup schedule into a standard Vault Job backed by a new writable Destination, or choose an alternative below.
+          {#if hasConfig}
+            Convert your AppData Backup schedule into a standard Vault Job backed by a new writable Destination, or choose an alternative below.
+          {:else}
+            No <span class="font-mono text-text">config.json</span> was found — container candidates were inferred from discovered <span class="font-mono text-text">ab_*</span> archives and matched against live Docker containers.
+          {/if}
         </p>
       {/if}
     </div>
 
-    {#if !hasConfig}
+    {#if !hasConvertibleSchedules}
       <div class="bg-surface-3/50 border border-border rounded-lg p-4 text-sm text-text-muted">
-        Only a backup folder was scanned (no <span class="font-mono text-text">config.json</span> found), so only
+        Only a backup folder was scanned (no <span class="font-mono text-text">config.json</span> or container archives found), so only
         existing backups can be imported here. You can set up a new Vault Job anytime from the Jobs page.
       </div>
     {:else}

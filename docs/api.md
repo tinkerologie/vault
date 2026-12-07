@@ -547,7 +547,8 @@ All endpoints under `/api/v1/migrations/appdata` are **primary-daemon only**. Re
 | `POST` | `/api/v1/migrations/appdata/sessions/{id}/verify`                                 | Verify legacy archive readability and SHA-256 checksums                                         |
 | `GET`  | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/contents`        | Browse archive entries safely without extracting (`limit`, `offset`, `prefix`)                  |
 | `POST` | `/api/v1/migrations/appdata/sessions/{id}/import`                                 | Import selected legacy sets into read-only Legacy History Jobs                                  |
-| `POST` | `/api/v1/migrations/appdata/sessions/{id}/reconstruct`                            | Reconstruct schedule-locked Production Jobs and settings review items                           |
+| `POST`   | `/api/v1/migrations/appdata/sessions/{id}/reconstruct`                            | Convert discovered schedules (from `config.json` or folder-only `ab_*` inference) into `standard` Vault Jobs or append selected items |
+| `DELETE` | `/api/v1/migrations/appdata/imported-history/{jobId}`                             | Atomically remove an Imported History Job, its imported Restore Points, and unreferenced read-only legacy Destination from Vault's DB only (files on disk untouched) |
 | `POST` | `/api/v1/migrations/appdata/sessions/{id}/reviews/{reviewId}`                     | Record a review decision (`accepted`, `replaced`, `removed`)                                    |
 | `POST` | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/restore`         | Restore a legacy artifact to a safe alternate destination                                       |
 | `POST` | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/inplace-plan`    | Build a deterministic in-place legacy restore plan and plan hash                                |

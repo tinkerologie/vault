@@ -457,4 +457,103 @@ describe('Migration page (4-step linear wizard)', () => {
     expect(screen.getByRole('button', { name: /Finish/i }).getAttribute('aria-current')).toBe('step')
     expect(api.completeMigrationSession).not.toHaveBeenCalled()
   })
+
+  it('shows Convert to Vault Job on previous sessions without a linked Vault Job and converts via the shared modal', async () => {
+    const unlinkedSession = {
+      ...sampleSession,
+      status: 'completed',
+      config_path: '',
+      source_kind: 'manual',
+      summary: { ...sampleSession.summary, imported_set_count: 1 },
+      schedules: [
+        {
+          ...sampleSession.schedules[0],
+          legacy_job_id: 55,
+          production_job_id: 0,
+          preview_items: [
+            { key: 'container:mosquitto', item_type: 'container', item_name: 'mosquitto', stale: false, pre_checked: true },
+          ],
+        },
+      ],
+    }
+    api.detectAppdataMigration.mockResolvedValue({ detected: false, sources: [] })
+    api.listAppdataMigrationSessions
+      .mockResolvedValueOnce({
+        sessions: [
+          {
+            id: 7,
+            source_kind: 'manual',
+            status: 'completed',
+            needs_attention: false,
+            has_imported_history: true,
+            has_linked_vault_job: false,
+            summary: unlinkedSession.summary,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        sessions: [
+          {
+            id: 7,
+            source_kind: 'manual',
+            status: 'completed',
+            needs_attention: false,
+            has_imported_history: true,
+            has_linked_vault_job: true,
+            summary: unlinkedSession.summary,
+          },
+        ],
+      })
+    api.getAppdataMigrationSession.mockResolvedValue(unlinkedSession)
+    api.reconstructMigrationJobs.mockResolvedValue({
+      session: {
+        ...unlinkedSession,
+        schedules: [{ ...unlinkedSession.schedules[0], production_job_id: 88 }],
+      },
+      schedules: [
+        {
+          schedule_key: 'main',
+          mode: 'create_new',
+          production_job_id: 88,
+          production_job_name: 'AppData Backup',
+        },
+      ],
+    })
+
+    render(Migration)
+
+    const pastBtn = await screen.findByRole('button', { name: /Past migrations \(1\)/i })
+    await fireEvent.click(pastBtn)
+
+    const convertBtn = screen.getByRole('button', { name: /Convert to Vault Job/i })
+    await fireEvent.click(convertBtn)
+
+    await waitFor(() => {
+      expect(api.getAppdataMigrationSession).toHaveBeenCalledWith(7)
+    })
+    const destSelect = await screen.findByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      expect(Array.from(destSelect.options).map((o) => o.textContent)).toContain('Local Vault Dest (local)')
+    })
+    await fireEvent.change(destSelect, { target: { value: '12' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Create Vault Job/i }))
+
+    await waitFor(() => {
+      expect(api.reconstructMigrationJobs).toHaveBeenCalledWith(7, {
+        schedules: [
+          {
+            schedule_key: 'main',
+            mode: 'create_new',
+            production_job_name: 'AppData Backup',
+            destination_id: 12,
+            selected_item_keys: ['container:mosquitto'],
+          },
+        ],
+      })
+    })
+    expect(await screen.findByText(/Created Vault Job "AppData Backup" from imported history/i)).toBeTruthy()
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /Convert to Vault Job/i })).toBeNull()
+    })
+  })
 })

@@ -1,0 +1,139 @@
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { api } from '../../lib/api.js'
+import ConvertToVaultJobModal from './ConvertToVaultJobModal.svelte'
+
+vi.mock('../../lib/api.js', () => ({
+  api: {
+    listStorage: vi.fn(),
+    createStorage: vi.fn(),
+    testStorageConfig: vi.fn(),
+    browse: vi.fn().mockResolvedValue({ path: '/mnt/user/vault-backups', entries: [] }),
+    reconstructMigrationJobs: vi.fn(),
+  },
+}))
+
+const folderSession = {
+  id: 9,
+  source_kind: 'manual',
+  config_path: '',
+  schedules: [
+    {
+      id: 1,
+      schedule_key: 'main',
+      label: 'Manual backup source',
+      source_root: '/mnt/user/appdatabackups',
+      legacy_job_id: 10,
+      production_job_id: 0,
+      proposed_production_job_name: 'AppData Backup',
+      settings_summary: {
+        schedule_key: 'main',
+        label: 'Manual backup source',
+        destination: '/mnt/user/appdatabackups',
+      },
+      preview_items: [
+        { key: 'container:plex', item_type: 'container', item_name: 'plex', stale: false, pre_checked: true },
+        { key: 'container:sonarr', item_type: 'container', item_name: 'sonarr', stale: false, pre_checked: true },
+        { key: 'container:old-app', item_type: 'container', item_name: 'old-app', stale: true, pre_checked: false },
+      ],
+    },
+  ],
+}
+
+const destinations = [
+  { id: 10, name: 'Local Vault Array', type: 'local', config: '{"path":"/mnt/user/vault-backups"}', read_only: false, migration_source: '' },
+  { id: 11, name: 'Read-Only Source', type: 'local', config: '{"path":"/mnt/user/appdatabackups"}', read_only: true, migration_source: 'appdata.backup' },
+]
+
+describe('ConvertToVaultJobModal', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    api.listStorage.mockResolvedValue(destinations)
+  })
+
+  it('requires explicit writable Destination, supports inline StorageForm creation with overlap guard, and submits selected checklist items', async () => {
+    const onconverted = vi.fn()
+    const onclose = vi.fn()
+    api.createStorage.mockResolvedValue({
+      id: 42,
+      name: 'Fresh S3 Vault',
+      type: 's3',
+      config: '{"bucket":"vault-bkp"}',
+      read_only: false,
+      migration_source: '',
+    })
+    api.reconstructMigrationJobs.mockResolvedValue({
+      session: { ...folderSession, schedules: [{ ...folderSession.schedules[0], production_job_id: 88 }] },
+      schedules: [{ schedule_key: 'main', mode: 'create_new', production_job_id: 88, production_job_name: 'My Converted Job' }],
+    })
+
+    const { container } = render(ConvertToVaultJobModal, {
+      props: {
+        show: true,
+        session: folderSession,
+        scheduleKey: 'main',
+        onconverted,
+        onclose,
+      },
+    })
+
+    expect(container.textContent).not.toMatch(/\blegacy\b/i)
+    expect(screen.getByText(/inferred from imported/i)).toBeTruthy()
+    expect(screen.getByLabelText('Include container plex').checked).toBe(true)
+    expect(screen.getByLabelText('Include container sonarr').checked).toBe(true)
+    expect(screen.getByLabelText('Include container old-app').checked).toBe(false)
+    expect(screen.getByText('Stale Item')).toBeTruthy()
+
+    const destSelect = screen.getByLabelText(/Storage Destination/i)
+    await waitFor(() => {
+      const texts = Array.from(destSelect.options).map((o) => o.textContent)
+      expect(texts).toContain('Local Vault Array (local)')
+      expect(texts.join(' ')).not.toContain('Read-Only Source')
+    })
+    expect(destSelect.value).toBe('')
+
+    // Blocks submit when Destination unselected.
+    await fireEvent.click(screen.getByRole('button', { name: /Create Vault Job/i }))
+    expect(screen.getByRole('alert').textContent).toMatch(/Select a writable Destination/i)
+    expect(api.reconstructMigrationJobs).not.toHaveBeenCalled()
+
+    // Inline Create new destination with overlap check.
+    await fireEvent.click(screen.getByRole('button', { name: /Create new destination/i }))
+    const createDialog = await screen.findByRole('dialog', { name: /Create Storage Destination/i })
+    await fireEvent.input(within(createDialog).getByLabelText(/^Name$/i), { target: { value: 'Bad Overlap' } })
+    await fireEvent.input(within(createDialog).getByLabelText(/^Path$/i), { target: { value: '/mnt/user/appdatabackups/sub' } })
+    expect(within(createDialog).getByTestId('local-path-hint').textContent).toMatch(/must not overlap/i)
+    await fireEvent.click(within(createDialog).getByRole('button', { name: /Create Destination/i }))
+    expect(api.createStorage).not.toHaveBeenCalled()
+
+    await fireEvent.click(within(createDialog).getByRole('button', { name: /S3/i }))
+    await fireEvent.input(within(createDialog).getByLabelText(/^Name$/i), { target: { value: 'Fresh S3 Vault' } })
+    await fireEvent.click(within(createDialog).getByRole('button', { name: /Create Destination/i }))
+
+    await waitFor(() => {
+      expect(api.createStorage).toHaveBeenCalled()
+      expect(destSelect.value).toBe('42')
+    })
+
+    // Rename job, uncheck sonarr, submit.
+    await fireEvent.input(screen.getByLabelText(/Vault Job name/i), { target: { value: 'My Converted Job' } })
+    await fireEvent.click(screen.getByLabelText('Include container sonarr'))
+    await fireEvent.click(screen.getByRole('button', { name: /Create Vault Job/i }))
+
+    await waitFor(() => {
+      expect(api.reconstructMigrationJobs).toHaveBeenCalledWith(9, {
+        schedules: [
+          {
+            schedule_key: 'main',
+            mode: 'create_new',
+            production_job_name: 'My Converted Job',
+            destination_id: 42,
+            selected_item_keys: ['container:plex'],
+          },
+        ],
+      })
+      expect(onconverted).toHaveBeenCalled()
+      expect(onclose).toHaveBeenCalled()
+    })
+  })
+})

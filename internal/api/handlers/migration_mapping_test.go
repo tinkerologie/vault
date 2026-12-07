@@ -45,7 +45,9 @@ func newMappingTestRouter(t *testing.T, opts ...migration.Option) (*chi.Mux, *db
 	r := chi.NewRouter()
 	r.Route("/api/v1/migrations/appdata", func(r chi.Router) {
 		r.Post("/sessions/discover", migHandler.Discover)
+		r.Get("/sessions", migHandler.ListSessions)
 		r.Get("/sessions/{id}", migHandler.GetSession)
+		r.Post("/sessions/{id}/import", migHandler.ImportSets)
 		r.Post("/sessions/{id}/reconstruct", migHandler.Reconstruct)
 		r.Post("/sessions/{id}/reviews/{reviewId}", migHandler.ResolveReview)
 	})
@@ -831,5 +833,232 @@ func TestMigrationMappingHandler_NativeGroupsFlashIncludeFilesAndChecklistSelect
 	}
 	if !staleFound || !docsFound {
 		t.Fatalf("expected retired-db and docs on appended job, got %+v", appendedJobResp.Items)
+	}
+}
+
+func TestMigrationMappingHandler_FolderOnlyInferenceAndConvertPreviouslyImportedHistory(t *testing.T) {
+	root := t.TempDir()
+	backupDir := filepath.Join(root, "legacy-folder-only")
+	setDir := filepath.Join(backupDir, "ab_20260401_030000")
+	if err := os.MkdirAll(setDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"plex.tar.zst", "sonarr.tar.gz", "retired-app.tar.gz"} {
+		if err := os.WriteFile(filepath.Join(setDir, name), []byte("archive-bytes-"+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r, database, _ := newMappingTestRouter(
+		t,
+		migration.WithContainerLister(stubContainerLister{
+			containers: []migration.ContainerInfo{
+				{Name: "plex", ID: "cid-plex", Image: "plexinc/pms-docker", State: "running"},
+				{Name: "sonarr", ID: "cid-sonarr", Image: "lscr.io/linuxserver/sonarr", State: "running"},
+				{Name: "unrelated-db", ID: "cid-unrelated", Image: "postgres:16", State: "running"},
+			},
+		}),
+	)
+
+	// 1. Folder-only discovery (no config.json).
+	discBody, _ := json.Marshal(migration.DiscoverRequest{
+		Mode:       "manual",
+		SourcePath: backupDir,
+	})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/migrations/appdata/sessions/discover", bytes.NewReader(discBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("discover folder-only: got %d body=%s", w.Code, w.Body.String())
+	}
+	var sess migration.SessionView
+	if err := json.Unmarshal(w.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess.ConfigPath != "" {
+		t.Fatalf("expected empty config_path for folder-only session, got %q", sess.ConfigPath)
+	}
+	if len(sess.Schedules) != 1 {
+		t.Fatalf("expected 1 schedule, got %d", len(sess.Schedules))
+	}
+	sc := sess.Schedules[0]
+	if len(sc.PreviewItems) != 3 {
+		t.Fatalf("expected 3 inferred preview_items (plex, retired-app, sonarr), got %d: %+v", len(sc.PreviewItems), sc.PreviewItems)
+	}
+	byKey := make(map[string]migration.PreviewItem, len(sc.PreviewItems))
+	for _, pi := range sc.PreviewItems {
+		byKey[pi.Key] = pi
+	}
+	if _, hasUnrelated := byKey["container:unrelated-db"]; hasUnrelated {
+		t.Fatalf("did not expect unrelated live container in folder-only inferred items")
+	}
+	if plex := byKey["container:plex"]; plex.Stale || !plex.PreChecked {
+		t.Fatalf("expected live plex to be pre_checked=true, stale=false, got %+v", plex)
+	}
+	if sonarr := byKey["container:sonarr"]; sonarr.Stale || !sonarr.PreChecked {
+		t.Fatalf("expected live sonarr to be pre_checked=true, stale=false, got %+v", sonarr)
+	}
+	if retired := byKey["container:retired-app"]; !retired.Stale || retired.PreChecked {
+		t.Fatalf("expected missing retired-app to be stale=true, pre_checked=false, got %+v", retired)
+	}
+	if len(sc.MissingContainers) != 1 || sc.MissingContainers[0] != "retired-app" {
+		t.Fatalf("expected missing_containers=[retired-app], got %+v", sc.MissingContainers)
+	}
+
+	// 2. Import history first (simulating previously imported history without a Vault Job).
+	importBody, _ := json.Marshal(migration.ImportRequest{
+		SetIDs: []int64{sess.Sets[0].ID},
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/import", sess.ID), bytes.NewReader(importBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("import history: got %d body=%s", w.Code, w.Body.String())
+	}
+	var importRes migration.ImportResult
+	if err := json.Unmarshal(w.Body.Bytes(), &importRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(importRes.ImportedRestorePoints) != 1 {
+		t.Fatalf("expected 1 imported restore point, got %+v", importRes.ImportedRestorePoints)
+	}
+	legacyJobID := importRes.ImportedRestorePoints[0].LegacyJobID
+	rpBefore, err := database.ListRestorePoints(legacyJobID)
+	if err != nil || len(rpBefore) != 1 {
+		t.Fatalf("ListRestorePoints before convert: err=%v len=%d", err, len(rpBefore))
+	}
+
+	// 3. ListSessions reports has_imported_history=true, has_linked_vault_job=false.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/migrations/appdata/sessions", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list sessions: got %d body=%s", w.Code, w.Body.String())
+	}
+	var listResp struct {
+		Sessions []migration.SessionListItem `json:"sessions"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Sessions) != 1 || !listResp.Sessions[0].HasImportedHistory || listResp.Sessions[0].HasLinkedVaultJob {
+		t.Fatalf("expected has_imported_history=true, has_linked_vault_job=false before convert; got %+v", listResp.Sessions)
+	}
+
+	// 4. Convert previously imported history into a standard Vault Job on an explicit writable Destination.
+	writableDestID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name:   "Vault Writable Dest",
+		Type:   "local",
+		Config: `{"path":"` + filepath.Join(root, "vault-writable") + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selectedKeys := []string{"container:plex", "container:retired-app"}
+	reconBody, _ := json.Marshal(migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{
+			{
+				ScheduleKey:       "main",
+				Mode:              migration.ReconstructModeCreateNew,
+				ProductionJobName: "Converted Folder Job",
+				DestinationID:     writableDestID,
+				SelectedItemKeys:  &selectedKeys,
+			},
+		},
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d/reconstruct", sess.ID), bytes.NewReader(reconBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("reconstruct folder-only: got %d body=%s", w.Code, w.Body.String())
+	}
+	var reconRes migration.ReconstructResult
+	if err := json.Unmarshal(w.Body.Bytes(), &reconRes); err != nil {
+		t.Fatal(err)
+	}
+	prodJobID := reconRes.Schedules[0].ProductionJobID
+	if prodJobID == 0 || prodJobID == legacyJobID {
+		t.Fatalf("expected distinct production_job_id, got prod=%d legacy=%d", prodJobID, legacyJobID)
+	}
+
+	// Verify created Job is standard, disabled, unlocked, and has exact checked items (plex live + retired-app stale).
+	prodJob, err := database.GetJob(prodJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prodJob.JobKind != db.JobKindStandard || prodJob.Enabled || prodJob.ScheduleLocked || prodJob.StorageDestID != writableDestID {
+		t.Fatalf("unexpected converted job state: %+v", prodJob)
+	}
+	prodItems, err := database.GetJobItems(prodJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prodItems) != 2 {
+		t.Fatalf("expected 2 selected items (plex, retired-app), got %d: %+v", len(prodItems), prodItems)
+	}
+	var gotPlex, gotRetired bool
+	for _, it := range prodItems {
+		switch it.ItemName {
+		case "plex":
+			gotPlex = true
+			if it.ItemID != "cid-plex" || it.MissingSince != nil {
+				t.Fatalf("expected live plex item, got %+v", it)
+			}
+		case "retired-app":
+			gotRetired = true
+			if it.MissingSince == nil {
+				t.Fatalf("expected retired-app to be marked stale (MissingSince != nil), got %+v", it)
+			}
+		}
+	}
+	if !gotPlex || !gotRetired {
+		t.Fatalf("expected plex and retired-app items, got %+v", prodItems)
+	}
+
+	// 5. Existing imported Restore Points must remain completely unmodified.
+	rpAfter, err := database.ListRestorePoints(legacyJobID)
+	if err != nil || len(rpAfter) != 1 {
+		t.Fatalf("ListRestorePoints after convert: err=%v len=%d", err, len(rpAfter))
+	}
+	if rpAfter[0].ID != rpBefore[0].ID || rpAfter[0].Metadata != rpBefore[0].Metadata || rpAfter[0].StoragePath != rpBefore[0].StoragePath {
+		t.Fatalf("imported restore point was modified during conversion: before=%+v after=%+v", rpBefore[0], rpAfter[0])
+	}
+
+	// 6. ListSessions now reports has_imported_history=true, has_linked_vault_job=true.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/migrations/appdata/sessions", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list sessions after convert: got %d body=%s", w.Code, w.Body.String())
+	}
+	listResp.Sessions = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Sessions) != 1 || !listResp.Sessions[0].HasImportedHistory || !listResp.Sessions[0].HasLinkedVaultJob {
+		t.Fatalf("expected has_imported_history=true, has_linked_vault_job=true after convert; got %+v", listResp.Sessions)
+	}
+
+	// 7. Deleting the converted standard Vault Job re-enables conversion (production_job_id=0, has_linked_vault_job=false).
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/v1/jobs/%d", prodJobID), nil))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete converted job: got %d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/migrations/appdata/sessions/%d", sess.ID), nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("get session after job delete: got %d body=%s", w.Code, w.Body.String())
+	}
+	var refreshedSess migration.SessionView
+	if err := json.Unmarshal(w.Body.Bytes(), &refreshedSess); err != nil {
+		t.Fatal(err)
+	}
+	if refreshedSess.Schedules[0].ProductionJobID != 0 {
+		t.Fatalf("expected production_job_id=0 after deleting converted job, got %d", refreshedSess.Schedules[0].ProductionJobID)
+	}
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/migrations/appdata/sessions", nil))
+	listResp.Sessions = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Sessions) != 1 || !listResp.Sessions[0].HasImportedHistory || listResp.Sessions[0].HasLinkedVaultJob {
+		t.Fatalf("expected has_linked_vault_job=false after deleting converted job, got %+v", listResp.Sessions)
 	}
 }
