@@ -1,0 +1,257 @@
+//go:build !windows
+
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"testing"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/storage"
+)
+
+// flashFixture builds a fake Unraid /boot tree holding every file the Flash
+// Drive safety floor must drop next to the files it must keep.
+func flashFixture(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	files := []string{
+		"bzimage",
+		"bzroot",
+		"syslinux/syslinux.cfg",
+		"EFI/boot/bootx64.efi",
+		"config/disk.cfg",
+		"config/super.dat",
+		"config/plugins/vault/vault.cfg",
+		"config/plugins/vault/vault.key",
+		"config/plugins/vault/snapshot-auth.enrolled",
+		// Dropped by the safety floor:
+		"prev/bzimage",
+		"previous/bzroot",
+		"System Volume Information/IndexerVolumeGuid",
+		".Trash-0/files/old.txt",
+		".Trashes/501/x",
+		".Spotlight-V100/Store-V2/x",
+		".fseventsd/0000",
+		".TemporaryItems/folders.501/x",
+		"tower-boot-backup-20260101-0000.zip",
+		"config/tower-flash-backup-2026.zip",
+		"config/plugins/foo/cache.tmp",
+		"config/plugins/vault/vault.db",
+		"config/plugins/vault/vault.db-wal",
+		"config/plugins/vault/vault.db-shm",
+		"config/plugins/vault/vault.db.backup",
+		"config/plugins/vault/vault.db.backup.auth",
+		"config/plugins/vault/vault.db.migrated",
+		// Dropped unless include_logs:
+		"logs/syslog.txt",
+	}
+	for _, rel := range files {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(rel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+// useFlashRoot points the Flash Drive scopes at a fixture tree.
+func useFlashRoot(t *testing.T, root string) {
+	t.Helper()
+	prev := flashBootRoot
+	flashBootRoot = root
+	t.Cleanup(func() { flashBootRoot = prev })
+}
+
+var flashDropped = []string{
+	"prev/bzimage", "previous/bzroot", "System Volume Information/IndexerVolumeGuid",
+	".Trash-0/files/old.txt", ".Trashes/501/x", ".Spotlight-V100/Store-V2/x",
+	".fseventsd/0000", ".TemporaryItems/folders.501/x",
+	"tower-boot-backup-20260101-0000.zip", "config/tower-flash-backup-2026.zip",
+	"config/plugins/foo/cache.tmp",
+	"config/plugins/vault/vault.db", "config/plugins/vault/vault.db-wal",
+	"config/plugins/vault/vault.db-shm", "config/plugins/vault/vault.db.backup",
+	"config/plugins/vault/vault.db.backup.auth", "config/plugins/vault/vault.db.migrated",
+}
+
+var flashKept = []string{
+	"bzimage", "bzroot", "syslinux/syslinux.cfg", "EFI/boot/bootx64.efi",
+	"config/disk.cfg", "config/super.dat",
+	"config/plugins/vault/vault.cfg", "config/plugins/vault/vault.key",
+	"config/plugins/vault/snapshot-auth.enrolled",
+}
+
+// classicFlashBackup runs a classic (tar) folder backup and returns the
+// archived regular-file names plus the folder_meta.json it wrote.
+func classicFlashBackup(t *testing.T, settings map[string]any) ([]string, map[string]any) {
+	t.Helper()
+	dest := t.TempDir()
+	item := BackupItem{Name: "Flash Drive", Type: "folder", Compression: CompressionNone, Settings: settings}
+	if _, err := (&FolderHandler{}).Backup(context.Background(), item, dest, func(string, int, string) {}); err != nil {
+		t.Fatalf("Backup: %v", err)
+	}
+	names := listTarEntries(t, filepath.Join(dest, "data.tar"))
+	raw, err := os.ReadFile(filepath.Join(dest, "folder_meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatalf("folder_meta.json: %v", err)
+	}
+	return names, meta
+}
+
+func chunkedFlashBackup(t *testing.T, settings map[string]any) []string {
+	t.Helper()
+	database, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	repoDir := t.TempDir()
+	cfg := `{"path":"` + repoDir + `"}`
+	adapter, err := storage.NewAdapter("local", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { storage.CloseAdapter(adapter) })
+	destID, err := database.CreateStorageDestination(db.StorageDestination{Name: "flash", Type: "local", Config: cfg, DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := dedup.InitRepo(database, adapter, destID, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := BackupItem{Name: "Flash Drive", Type: "folder", Settings: settings}
+	id, err := (&FolderHandler{}).BackupChunked(context.Background(), item, repo, nil, nil)
+	if err != nil {
+		t.Fatalf("BackupChunked: %v", err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := repo.GetManifest(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for p, e := range m.Files {
+		if !e.IsDir {
+			names = append(names, p)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func assertFlashFloor(t *testing.T, names []string, prefix string) {
+	t.Helper()
+	for _, rel := range flashKept {
+		want, ok := cutConfig(rel, prefix)
+		if ok && !slices.Contains(names, want) {
+			t.Errorf("%q missing from Flash Drive Backup (got %v)", want, names)
+		}
+	}
+	for _, rel := range flashDropped {
+		want, ok := cutConfig(rel, prefix)
+		if ok && slices.Contains(names, want) {
+			t.Errorf("%q must always be excluded for safety", want)
+		}
+	}
+}
+
+// cutConfig maps a boot-relative path into a config-scope tree.
+func cutConfig(rel, prefix string) (string, bool) {
+	if prefix == "" {
+		return rel, true
+	}
+	if len(rel) > len(prefix) && rel[:len(prefix)] == prefix {
+		return rel[len(prefix):], true
+	}
+	return "", false
+}
+
+func TestFlashDriveBackup_ScopesAndSafetyFloor(t *testing.T) {
+	root := flashFixture(t)
+	useFlashRoot(t, root)
+
+	pipelines := map[string]func(*testing.T, map[string]any) []string{
+		"classic": func(t *testing.T, s map[string]any) []string { n, _ := classicFlashBackup(t, s); return n },
+		"chunked": chunkedFlashBackup,
+	}
+	for name, run := range pipelines {
+		t.Run(name+"/full default", func(t *testing.T) {
+			// A Flash Drive item saved before scopes existed: path and preset only.
+			names := run(t, map[string]any{"path": "/boot", "preset": "flash"})
+			assertFlashFloor(t, names, "")
+			if slices.Contains(names, "logs/syslog.txt") {
+				t.Error("logs/ must be excluded by default")
+			}
+		})
+		t.Run(name+"/include_logs", func(t *testing.T) {
+			names := run(t, map[string]any{"path": "/boot", "preset": "flash", "include_logs": true})
+			assertFlashFloor(t, names, "")
+			if !slices.Contains(names, "logs/syslog.txt") {
+				t.Error("include_logs must back up logs/")
+			}
+		})
+		t.Run(name+"/config scope", func(t *testing.T) {
+			names := run(t, map[string]any{"path": "/boot", "preset": "flash", "flash_scope": "config"})
+			assertFlashFloor(t, names, "config/")
+			if slices.Contains(names, "bzimage") || slices.Contains(names, "config/disk.cfg") {
+				t.Errorf("config scope must hold only /boot/config, relative to it: %v", names)
+			}
+		})
+		t.Run(name+"/user exclusions kept", func(t *testing.T) {
+			names := run(t, map[string]any{"path": "/boot", "preset": "flash", "exclude_paths": []any{"syslinux"}})
+			if slices.Contains(names, "syslinux/syslinux.cfg") {
+				t.Error("user exclusion dropped by flash routing")
+			}
+		})
+		t.Run(name+"/custom boot folder untouched", func(t *testing.T) {
+			// No preset: an ordinary folder item, even when it points at the
+			// boot drive, gets no flash rules.
+			names := run(t, map[string]any{"path": root})
+			for _, rel := range []string{"prev/bzimage", "config/plugins/vault/vault.db-wal", "logs/syslog.txt"} {
+				if !slices.Contains(names, rel) {
+					t.Errorf("custom folder item lost %q", rel)
+				}
+			}
+		})
+	}
+}
+
+func TestFlashDriveBackup_IncrementalKeepsFloor(t *testing.T) {
+	useFlashRoot(t, flashFixture(t))
+	names, _ := classicFlashBackup(t, map[string]any{
+		"path": "/boot", "preset": "flash", "changed_since": "2000-01-01T00:00:00Z",
+	})
+	assertFlashFloor(t, names, "")
+}
+
+func TestFlashDriveBackup_FolderMetaRecordsScope(t *testing.T) {
+	root := flashFixture(t)
+	useFlashRoot(t, root)
+	_, meta := classicFlashBackup(t, map[string]any{"path": "/boot", "preset": "flash", "flash_scope": "config"})
+	if meta["preset"] != "flash" || meta["flash_scope"] != "config" || meta["include_logs"] != false {
+		t.Errorf("folder_meta.json = %v, want preset/scope/logs recorded", meta)
+	}
+	if meta["path"] != filepath.Join(root, "config") {
+		t.Errorf("folder_meta.json path = %v, want the scope root", meta["path"])
+	}
+	_, meta = classicFlashBackup(t, map[string]any{"path": root})
+	if _, has := meta["preset"]; has {
+		t.Errorf("custom folder folder_meta.json gained flash keys: %v", meta)
+	}
+}

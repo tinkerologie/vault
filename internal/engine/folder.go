@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/tempdir"
 	"github.com/tinkerologie/vault/internal/unraid"
@@ -62,6 +63,7 @@ func (h *FolderHandler) ListItems() ([]BackupItem, error) {
 // modified after that time are included (for incremental/differential backups).
 func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir string, progress ProgressFunc) (*BackupResult, error) {
 	result := &BackupResult{ItemName: item.Name}
+	item, flashOpts, isFlash := flashAwareItem(item)
 
 	srcPath, _ := item.Settings["path"].(string)
 	if srcPath == "" {
@@ -197,8 +199,19 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	progress(item.Name, 90, "writing folder metadata")
 
 	metaPath := filepath.Join(destDir, "folder_meta.json")
-	metaJSON := fmt.Sprintf(`{"path":%q,"name":%q}`, originalPath, item.Name)
-	if err := os.WriteFile(metaPath, []byte(metaJSON), 0600); err != nil {
+	meta := map[string]any{"path": originalPath, "name": item.Name}
+	if isFlash {
+		// Recorded so the restore and ZIP export paths can recognise a Flash
+		// Drive Backup, and its scope, from the archive alone.
+		meta["preset"] = flash.Preset
+		meta[flash.SettingScope] = flashOpts.Scope
+		meta[flash.SettingIncludeLogs] = flashOpts.IncludeLogs
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("encoding folder metadata: %w", err)
+	}
+	if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
 		return nil, fmt.Errorf("writing folder metadata: %w", err)
 	}
 	result.Files = append(result.Files, backupFileInfo(metaPath))
@@ -206,6 +219,31 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	progress(item.Name, 100, "backup complete")
 	result.Success = true
 	return result, nil
+}
+
+// flashBootRoot is the boot drive the Flash Drive scopes resolve under. A
+// variable so fixture tests can point it at a temporary tree.
+var flashBootRoot = flash.Root
+
+// flashAwareItem routes a Flash Drive item (a folder item with the flash
+// preset) through the Flash Drive rules: its source becomes the scope's root,
+// whatever path it was saved with, and the safety exclusion floor (plus logs/
+// unless opted in) is added to the user's exclusions. Any other item is
+// returned unchanged, so custom folder items that point at /boot keep their
+// own behaviour. The caller's settings map is not modified.
+func flashAwareItem(item BackupItem) (BackupItem, flash.Options, bool) {
+	if !flash.IsPresetSettings(item.Settings) {
+		return item, flash.Options{}, false
+	}
+	opts := flash.OptionsFrom(item.Settings)
+	settings := make(map[string]any, len(item.Settings)+2)
+	for k, v := range item.Settings {
+		settings[k] = v
+	}
+	settings["path"] = opts.SourcePath(flashBootRoot)
+	settings["exclude_paths"] = append(slices.Clone(extractExcludePaths(item.Settings)), opts.Exclusions()...)
+	item.Settings = settings
+	return item, opts, true
 }
 
 // Restore extracts the backup archive to its original path or an override destination.
@@ -310,6 +348,7 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 // bits so Restore can recreate them with the same mode. Empty files produce
 // a manifest entry with zero chunks (not an error).
 func (h *FolderHandler) BackupChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+	item, _, _ = flashAwareItem(item)
 	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, safepath.CheckFolderLocation)
 }
 
