@@ -671,9 +671,10 @@ func validateStorageConfig(storageType, configJSON string) error {
 }
 
 type createStorageInput struct {
-	Name   string `json:"name"`
-	Type   string `json:"type"`
-	Config string `json:"config"`
+	Name            string `json:"name"`
+	Type            string `json:"type"`
+	Config          string `json:"config"`
+	CountsAsOffsite *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit for the backend default (local no, remote yes)"`
 }
 
 // addCreateStorageTool registers create_storage. The config is validated by
@@ -684,9 +685,10 @@ func (s *MCPServer) addCreateStorageTool() {
 		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp. Config is a JSON string with the backend-specific configuration.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input createStorageInput) (*mcp.CallToolResult, any, error) {
 		dest := db.StorageDestination{
-			Name:   input.Name,
-			Type:   input.Type,
-			Config: input.Config,
+			Name:            input.Name,
+			Type:            input.Type,
+			Config:          input.Config,
+			CountsAsOffsite: input.CountsAsOffsite,
 		}
 		// Validate like the REST API does, so an unsafe local root (#514)
 		// or a broken config is never persisted.
@@ -703,10 +705,11 @@ func (s *MCPServer) addCreateStorageTool() {
 }
 
 type updateStorageInput struct {
-	ID     int64  `json:"id"`
-	Name   string `json:"name,omitempty"`
-	Type   string `json:"type,omitempty"`
-	Config string `json:"config,omitempty"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name,omitempty"`
+	Type            string `json:"type,omitempty"`
+	Config          string `json:"config,omitempty"`
+	CountsAsOffsite *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit to keep the current setting"`
 }
 
 // addUpdateStorageTool registers update_storage. A changed type or config is
@@ -722,6 +725,9 @@ func (s *MCPServer) addUpdateStorageTool() {
 		}
 		if input.Name != "" {
 			dest.Name = input.Name
+		}
+		if input.CountsAsOffsite != nil {
+			dest.CountsAsOffsite = input.CountsAsOffsite
 		}
 		storedType := dest.Type
 		if input.Type != "" {
