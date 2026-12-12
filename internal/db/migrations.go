@@ -520,6 +520,12 @@ var alterMigrations = []string{
 	"ALTER TABLE storage_destinations ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
 	"ALTER TABLE storage_destinations ADD COLUMN migration_source TEXT NOT NULL DEFAULT ''",
 	"CREATE UNIQUE INDEX IF NOT EXISTS idx_restore_points_legacy_set_unique ON restore_points(legacy_set_id) WHERE legacy_set_id > 0",
+	// Database Dump size history per (job_id, item_name) for the
+	// db_dump_size_drop Anomaly (#790). run_id deliberately has no foreign key:
+	// history must outlive Backup Run log retention. Bounded per item by
+	// RecordDBDumpSample.
+	"CREATE TABLE IF NOT EXISTS db_dump_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, run_id INTEGER NOT NULL, item_name TEXT NOT NULL, uncompressed_bytes INTEGER NOT NULL, recorded_at DATETIME NOT NULL, UNIQUE(run_id, item_name))",
+	"CREATE INDEX IF NOT EXISTS idx_db_dump_samples_job_item ON db_dump_samples(job_id, item_name, run_id DESC)",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
