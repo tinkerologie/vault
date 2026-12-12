@@ -1,0 +1,374 @@
+package engine
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	containertypes "github.com/moby/moby/api/types/container"
+	mounttypes "github.com/moby/moby/api/types/mount"
+
+	"github.com/tinkerologie/vault/internal/dedup"
+)
+
+const pgDumpOutput790 = "-- PostgreSQL database cluster dump\nCREATE TABLE t();\n"
+
+func dbVolume790(t *testing.T) containertypes.MountPoint {
+	t.Helper()
+	vol := t.TempDir()
+	writeFile458(t, filepath.Join(vol, "PG_VERSION"), "16")
+	return containertypes.MountPoint{Type: mounttypes.TypeBind, Source: vol, Destination: "/var/lib/postgresql/data"}
+}
+
+func backupFileNames790(res *BackupResult) map[string]bool {
+	names := map[string]bool{}
+	for _, f := range res.Files {
+		names[f.Name] = true
+	}
+	return names
+}
+
+func hasVolumeArchive790(names map[string]bool) bool {
+	for n := range names {
+		if strings.HasPrefix(n, "volume_") {
+			return true
+		}
+	}
+	return false
+}
+
+func dumpReport790(t *testing.T, res *BackupResult) DatabaseDumpReport {
+	t.Helper()
+	rep, ok := DatabaseDumpReportFrom(res)
+	if !ok {
+		t.Fatalf("result carries no database dump report (meta %v)", res.Meta)
+	}
+	return rep
+}
+
+// A classic Backup of a live database container writes the companion
+// database.meta.json beside the dump and reports what it captured.
+func TestClassicBackupWritesDatabaseDumpMeta(t *testing.T) {
+	t.Parallel()
+
+	f := backupFake458(dbContainer458(true, false, dbVolume790(t)))
+	installExec(f, execScript{output: muxFrame(1, pgDumpOutput790)})
+	dest := t.TempDir()
+	item := BackupItem{Name: "db", Compression: CompressionZstd, Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
+	res, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, dest, noopProgress)
+	if err != nil {
+		t.Fatalf("Backup: %v", err)
+	}
+	if names := backupFileNames790(res); !names[DatabaseDumpMetaFile] || !names[DatabaseDumpFile+".zst"] {
+		t.Fatalf("files = %v, want the dump and %s", names, DatabaseDumpMetaFile)
+	}
+
+	meta, ok, err := ReadDatabaseDumpMeta(dest)
+	if err != nil || !ok {
+		t.Fatalf("ReadDatabaseDumpMeta = %+v, %v, %v", meta, ok, err)
+	}
+	want := DatabaseDumpMeta{Kind: DatabasePostgres, UncompressedBytes: int64(len(pgDumpOutput790)), Validated: true}
+	if meta != want {
+		t.Errorf("meta = %+v, want %+v", meta, want)
+	}
+
+	// The on-disk shape is the cross-lane contract: exactly these four keys.
+	raw := readFile458(t, filepath.Join(dest, DatabaseDumpMetaFile))
+	var keys map[string]any
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"kind", "uncompressed_bytes", "validated", "oplog"} {
+		if _, ok := keys[k]; !ok {
+			t.Errorf("%s missing key %q: %s", DatabaseDumpMetaFile, k, raw)
+		}
+	}
+
+	rep := dumpReport790(t, res)
+	if !rep.Captured || rep.Failure != "" || rep.Meta != want {
+		t.Errorf("report = %+v", rep)
+	}
+}
+
+// Every dump failure fails soft on the classic path: the volume is still
+// archived, nothing claims a dump exists, and the report names the failure.
+func TestClassicBackupDumpFailureFailsSoft(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		running     bool
+		restarting  bool
+		script      execScript
+		wantFailure string
+	}{
+		{name: "stopped container", wantFailure: "a dump needs the server running"},
+		{name: "crash-looping container", running: true, restarting: true, wantFailure: "it may be in a crash loop"},
+		{name: "dump command fails", running: true, script: execScript{exitCode: 1}, wantFailure: "dumping postgres database for db"},
+		{name: "empty dump", running: true, script: execScript{}, wantFailure: "the dump was empty"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := backupFake458(dbContainer458(tt.running, tt.restarting, dbVolume790(t)))
+			installExec(f, tt.script)
+			dest := t.TempDir()
+			item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
+			res, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, dest, noopProgress)
+			if err != nil {
+				t.Fatalf("Backup must fail soft, got %v", err)
+			}
+			names := backupFileNames790(res)
+			if names[DatabaseDumpFile] || names[DatabaseDumpMetaFile] || names[DatabaseReplayMarker] {
+				t.Errorf("files = %v: a failed dump must leave no dump, metadata or replay marker", names)
+			}
+			if !hasVolumeArchive790(names) {
+				t.Errorf("files = %v: the volume must still be archived", names)
+			}
+			rep := dumpReport790(t, res)
+			if rep.Captured || !strings.Contains(rep.Failure, tt.wantFailure) {
+				t.Errorf("report = %+v, want failure containing %q", rep, tt.wantFailure)
+			}
+		})
+	}
+}
+
+// A container without database_dump reports nothing: no report, no metadata.
+func TestClassicBackupWithoutDumpHasNoReport(t *testing.T) {
+	t.Parallel()
+
+	f := backupFake458(dbContainer458(true, false, dbVolume790(t)))
+	dest := t.TempDir()
+	item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "no_stop": true}}
+	res, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, dest, noopProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := DatabaseDumpReportFrom(res); ok {
+		t.Error("no dump was requested, yet a report was attached")
+	}
+	if _, ok, _ := ReadDatabaseDumpMeta(dest); ok {
+		t.Error("metadata written without a dump")
+	}
+}
+
+// The chunked path stores the metadata under __dbdump_meta__ and reports the
+// outcome through the context reporter, since BackupChunked returns only an ID.
+func TestChunkedBackupWritesDatabaseDumpMeta(t *testing.T) {
+	t.Parallel()
+
+	f := backupFake458(dbContainer458(true, false, dbVolume790(t)))
+	installExec(f, execScript{output: muxFrame(1, pgDumpOutput790)})
+	repo := newChunkTestRepo(t)
+	var reports []DatabaseDumpReport
+	ctx := WithDatabaseDumpReporter(t.Context(), func(r DatabaseDumpReport) { reports = append(reports, r) })
+	item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
+	id, err := (&ContainerHandler{cli: f}).BackupChunked(ctx, item, repo, nil, noopProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := repo.GetManifest(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsSyntheticContainerKey(ContainerDBDumpMetaKey) {
+		t.Error("the metadata key must never surface in a file picker")
+	}
+	meta, ok, err := DatabaseDumpMetaFromManifest(repo, m)
+	want := DatabaseDumpMeta{Kind: DatabasePostgres, UncompressedBytes: int64(len(pgDumpOutput790)), Validated: true}
+	if err != nil || !ok || meta != want {
+		t.Fatalf("manifest meta = %+v, %v, %v; want %+v", meta, ok, err, want)
+	}
+	if len(reports) != 1 || !reports[0].Captured || reports[0].Meta != want || reports[0].ItemName != "db" {
+		t.Errorf("reports = %+v", reports)
+	}
+
+	// Restore materialises the metadata beside the dump, so classic and
+	// deduplicated Restore Points look the same to a reader.
+	dir, cleanup, err := writeChunkedRestoreSidecars(repo, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if got, ok, err := ReadDatabaseDumpMeta(dir); err != nil || !ok || got != want {
+		t.Errorf("sidecar meta = %+v, %v, %v", got, ok, err)
+	}
+}
+
+func TestChunkedBackupDumpFailureFailsSoft(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		running     bool
+		script      execScript
+		wantFailure string
+	}{
+		{name: "stopped container", wantFailure: "a dump needs the server running"},
+		{name: "exec fails", running: true, script: execScript{createErr: errFake458}, wantFailure: "creating exec"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := backupFake458(dbContainer458(tt.running, false, dbVolume790(t)))
+			installExec(f, tt.script)
+			repo := newChunkTestRepo(t)
+			var reports []DatabaseDumpReport
+			ctx := WithDatabaseDumpReporter(t.Context(), func(r DatabaseDumpReport) { reports = append(reports, r) })
+			item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
+			id, err := (&ContainerHandler{cli: f}).BackupChunked(ctx, item, repo, nil, noopProgress)
+			if err != nil {
+				t.Fatalf("BackupChunked must fail soft, got %v", err)
+			}
+			if err := repo.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			m, err := repo.GetManifest(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{ContainerDBDumpKey, ContainerDBDumpMetaKey, ContainerDBReplayKey} {
+				if _, ok := m.Files[k]; ok {
+					t.Errorf("manifest has %s after a failed dump", k)
+				}
+			}
+			if _, ok := m.Files[containerVolPrefix+"/var/lib/postgresql/data"]; !ok {
+				t.Errorf("volume not archived: keys %v", manifestKeys(m))
+			}
+			if len(reports) != 1 || reports[0].Captured || !strings.Contains(reports[0].Failure, tt.wantFailure) {
+				t.Errorf("reports = %+v, want one failure containing %q", reports, tt.wantFailure)
+			}
+		})
+	}
+}
+
+// Restore Points written before the metadata existed stay fully readable:
+// absence is reported as "not present", never as an error.
+func TestLegacyRestorePointWithoutDumpMeta(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFile458(t, filepath.Join(dir, DatabaseDumpFile+".gz"), "legacy")
+	if _, ok, err := ReadDatabaseDumpMeta(dir); ok || err != nil {
+		t.Errorf("legacy classic dir: ok=%v err=%v", ok, err)
+	}
+
+	repo := newChunkTestRepo(t)
+	m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{ContainerDBDumpKey: {Size: 1}}}
+	if _, ok, err := DatabaseDumpMetaFromManifest(repo, m); ok || err != nil {
+		t.Errorf("legacy manifest: ok=%v err=%v", ok, err)
+	}
+}
+
+// Malformed or oversized metadata is an error rather than a silent zero value,
+// so a Restore Drill never trusts a record it could not parse.
+func TestReadDatabaseDumpMetaRejectsBadInput(t *testing.T) {
+	t.Parallel()
+
+	bad := t.TempDir()
+	writeFile458(t, filepath.Join(bad, DatabaseDumpMetaFile), "{not json")
+	if _, _, err := ReadDatabaseDumpMeta(bad); err == nil {
+		t.Error("malformed metadata accepted")
+	}
+
+	huge := t.TempDir()
+	writeFile458(t, filepath.Join(huge, DatabaseDumpMetaFile), `{"kind":"`+strings.Repeat("a", maxDatabaseDumpMetaBytes)+`"}`)
+	if _, _, err := ReadDatabaseDumpMeta(huge); err == nil {
+		t.Error("oversized metadata accepted")
+	}
+
+	unknown := t.TempDir()
+	writeFile458(t, filepath.Join(unknown, DatabaseDumpMetaFile), `{"kind":"postgres","uncompressed_bytes":-1}`)
+	if _, _, err := ReadDatabaseDumpMeta(unknown); err == nil {
+		t.Error("negative size accepted")
+	}
+}
+
+// The pre-stop hook can run ahead of the handler (Milestone 3's
+// stop-everything pipeline): the handler then consumes the captured dump
+// instead of exec'ing into a container that is now stopped.
+func TestPreStopDumpIsConsumedByBackup(t *testing.T) {
+	t.Parallel()
+
+	c := dbContainer458(true, false, dbVolume790(t))
+	f := backupFake458(c)
+	rec := installExec(f, execScript{output: muxFrame(1, pgDumpOutput790)})
+	h := &ContainerHandler{cli: f}
+
+	dump := h.PreStopDatabaseDump(t.Context(), LiveDumpRequest{
+		ContainerID: "dbid", ItemName: "db", Image: c.Config.Image, Env: c.Config.Env,
+		Running: true, Status: "running", StageDir: t.TempDir(),
+	})
+	if dump == nil || !dump.Report.Captured {
+		t.Fatalf("pre-stop dump = %+v", dump)
+	}
+	defer dump.Cleanup()
+
+	// The container is now stopped, as the pipeline would leave it.
+	stopped := dbContainer458(false, false, c.Mounts...)
+	f.inspectResp.Container = stopped
+	ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": dump})
+	dest := t.TempDir()
+	item := BackupItem{Name: "db", Compression: CompressionGzip, Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
+	res, err := h.Backup(ctx, item, dest, noopProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.createCount() != 1 {
+		t.Errorf("dump execs = %d, want only the pre-stop one", rec.createCount())
+	}
+	names := backupFileNames790(res)
+	if !names[DatabaseDumpFile+".gz"] || !names[DatabaseDumpMetaFile] {
+		t.Errorf("files = %v", names)
+	}
+	if rep := dumpReport790(t, res); !rep.Captured {
+		t.Errorf("report = %+v", rep)
+	}
+}
+
+// A failed pre-stop dump is carried through as the item's report, and the
+// handler does not retry against the stopped container.
+func TestPreStopDumpFailureIsReported(t *testing.T) {
+	t.Parallel()
+
+	c := dbContainer458(true, false, dbVolume790(t))
+	f := backupFake458(c)
+	installExec(f, execScript{exitCode: 2})
+	h := &ContainerHandler{cli: f}
+	dump := h.PreStopDatabaseDump(t.Context(), LiveDumpRequest{
+		ContainerID: "dbid", ItemName: "db", Image: c.Config.Image, Env: c.Config.Env, Running: true,
+	})
+	defer dump.Cleanup()
+	if dump.Report.Captured || dump.Report.Failure == "" {
+		t.Fatalf("report = %+v", dump.Report)
+	}
+
+	f.inspectResp.Container = dbContainer458(false, false, c.Mounts...)
+	repo := newChunkTestRepo(t)
+	var reports []DatabaseDumpReport
+	ctx := WithDatabaseDumpReporter(WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": dump}),
+		func(r DatabaseDumpReport) { reports = append(reports, r) })
+	item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
+	if _, err := h.BackupChunked(ctx, item, repo, nil, noopProgress); err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 1 || reports[0].Failure != dump.Report.Failure {
+		t.Errorf("reports = %+v, want the pre-stop failure", reports)
+	}
+}
+
+// A non-database container yields no hook result at all.
+func TestPreStopDumpSkipsNonDatabase(t *testing.T) {
+	t.Parallel()
+
+	h := &ContainerHandler{cli: &fakeDocker458{}}
+	if d := h.PreStopDatabaseDump(t.Context(), LiveDumpRequest{ItemName: "web", Image: "nginx", Running: true}); d != nil {
+		t.Errorf("dump = %+v, want nil", d)
+	}
+	var nilDump *LiveDatabaseDump
+	nilDump.Cleanup() // must be safe
+}
