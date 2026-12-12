@@ -913,7 +913,7 @@ func (s *MCPServer) addGetHealthSummaryTool() {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ getHealthSummaryInput) (*mcp.CallToolResult, any, error) {
 		// One computation with GET /health/summary, so assistants and the
 		// Dashboard never disagree about what is protected (#708).
-		result, err := health.BuildSummary(ctx, s.db, time.Now())
+		result, err := health.BuildSummary(ctx, s.db, time.Now(), health.WithReadOnly(s.config.ReadOnly))
 		if err != nil {
 			return nil, nil, fmt.Errorf("building health summary: %w", err)
 		}
