@@ -245,3 +245,20 @@ func FromFolderMeta(data []byte) (Options, bool) {
 	}
 	return o, true
 }
+
+// UnencryptedDestination reports whether job backs up a Flash Drive item
+// without encryption at rest: no age encryption on the Job and a Destination
+// that is not deduplicated (Deduplicated Destinations encrypt every chunk).
+// /boot/config holds server secrets, so callers warn but never block: an
+// air-gapped or externally encrypted Destination is a valid choice.
+func UnencryptedDestination(job db.Job, dest db.StorageDestination, items []db.JobItem) bool {
+	if job.Encryption == "age" || dest.DedupEnabled {
+		return false
+	}
+	for _, it := range items {
+		if IsJobItem(it) {
+			return true
+		}
+	}
+	return false
+}

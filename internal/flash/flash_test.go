@@ -202,3 +202,26 @@ func TestFromFolderMeta(t *testing.T) {
 		t.Fatal("malformed folder_meta detected as flash")
 	}
 }
+
+func TestUnencryptedDestination(t *testing.T) {
+	flashItem := []db.JobItem{{ItemType: "folder", Settings: `{"preset":"flash"}`}}
+	custom := []db.JobItem{{ItemType: "folder", Settings: `{"path":"/boot"}`}}
+	plain := db.StorageDestination{Type: "local"}
+	dedupDest := db.StorageDestination{Type: "local", DedupEnabled: true}
+
+	if !UnencryptedDestination(db.Job{Encryption: "none"}, plain, flashItem) {
+		t.Error("flash on a plain destination without encryption must warn")
+	}
+	if !UnencryptedDestination(db.Job{Encryption: ""}, plain, flashItem) {
+		t.Error("an empty encryption setting is unencrypted")
+	}
+	if UnencryptedDestination(db.Job{Encryption: "age"}, plain, flashItem) {
+		t.Error("age-encrypted Job must not warn")
+	}
+	if UnencryptedDestination(db.Job{Encryption: "none"}, dedupDest, flashItem) {
+		t.Error("a Deduplicated Destination encrypts its chunks and must not warn")
+	}
+	if UnencryptedDestination(db.Job{Encryption: "none"}, plain, custom) {
+		t.Error("a custom /boot folder is not a Flash Drive item")
+	}
+}

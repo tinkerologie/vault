@@ -386,6 +386,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 
 		presetsH := handlers.NewPresetsHandler()
 		r.Get("/presets/exclusions", presetsH.GetExclusions)
+		r.Get("/presets/flash", presetsH.GetFlash)
 
 		replH := handlers.NewReplicationHandler(s.db, s.Syncer, s.config.ServerKey, func() error {
 			if s.schedReload != nil {

@@ -255,3 +255,18 @@ func TestFlashDriveBackup_FolderMetaRecordsScope(t *testing.T) {
 		t.Errorf("custom folder folder_meta.json gained flash keys: %v", meta)
 	}
 }
+
+func TestFolderListItems_FlashDriveDefaults(t *testing.T) {
+	useFlashRoot(t, flashFixture(t))
+	items, err := (&FolderHandler{}).ListItems()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("ListItems = %d items, want the Flash Drive", len(items))
+	}
+	s := items[0].Settings
+	if s["path"] != "/boot" || s["preset"] != "flash" || s["flash_scope"] != "full" || s["include_logs"] != false {
+		t.Errorf("Flash Drive defaults = %v", s)
+	}
+}

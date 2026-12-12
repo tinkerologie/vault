@@ -36,10 +36,13 @@ func (h *FolderHandler) ListItems() ([]BackupItem, error) {
 	items := []BackupItem{}
 
 	// Flash Drive preset — always listed if /boot exists.
-	if info, err := os.Stat("/boot"); err == nil && info.IsDir() {
+	if info, err := os.Stat(flashBootRoot); err == nil && info.IsDir() {
+		// New Flash Drive items start with the whole drive and logs/ left out.
 		settings := map[string]any{
-			"path":   "/boot",
-			"preset": "flash",
+			"path":                   flash.Root,
+			"preset":                 flash.Preset,
+			flash.SettingScope:       flash.ScopeFull,
+			flash.SettingIncludeLogs: false,
 		}
 		// When the Recycle Bin plugin is installed it keeps deleted files in a
 		// per-share ".Recycle.Bin" folder (on flash, /boot/.Recycle.Bin). Offer
