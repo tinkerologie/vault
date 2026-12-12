@@ -76,12 +76,37 @@ type Job struct {
 	// AutoIncludeContainers automatically discovers and adds newly created Docker
 	// containers to this job on each backup run (issue #324).
 	AutoIncludeContainers bool `json:"auto_include_containers"`
+	// ContainerOrder picks how container items are ordered (#798):
+	// ContainerOrderUnraid follows the Unraid Docker-tab order, falling back
+	// to ContainerOrderCustom (sort_order) at run time when userprefs.cfg is
+	// absent. Existing Jobs are custom; new Jobs default to unraid.
+	ContainerOrder string `json:"container_order"`
+	// RespectAutostartDelays applies Unraid's post-start wait from
+	// unraid-autostart when Vault restarts containers it stopped (#798).
+	// nil on input means "use the default for ContainerOrder"; rows read from
+	// the database always carry a value.
+	RespectAutostartDelays *bool `json:"respect_autostart_delays"`
+	// DefaultStopTimeoutSeconds is the graceful stop timeout for container
+	// items without their own stop_timeout_seconds (#798). 0 means Docker's
+	// (or the container's) own default; otherwise 1-600.
+	DefaultStopTimeoutSeconds int `json:"default_stop_timeout_seconds"`
 	// Guided AppData Backup migration fields (ADR 0011 / #758).
 	JobKind            string    `json:"job_kind"`
 	MigrationSessionID int64     `json:"migration_session_id"`
 	ScheduleLocked     bool      `json:"schedule_locked"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// Container order sources for Job.ContainerOrder (#798).
+const (
+	ContainerOrderUnraid = "unraid"
+	ContainerOrderCustom = "custom"
+)
+
+// AutostartDelaysEnabled reports whether Unraid post-start waits apply.
+func (j Job) AutostartDelaysEnabled() bool {
+	return j.RespectAutostartDelays != nil && *j.RespectAutostartDelays
 }
 
 // IsLegacyHistory reports whether this job holds imported legacy migration

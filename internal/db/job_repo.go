@@ -32,6 +32,15 @@ func normalizeJobKind(kind string) string {
 	return kind
 }
 
+// normalizeContainerOrder stores anything but "unraid" as "custom", so a
+// caller that omits the field keeps the pre-#798 sort_order behaviour.
+func normalizeContainerOrder(order string) string {
+	if order == ContainerOrderUnraid {
+		return ContainerOrderUnraid
+	}
+	return ContainerOrderCustom
+}
+
 func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 	res, err := q.ExecContext(ctx,
 		`INSERT INTO jobs (name, description, enabled, schedule, backup_type_chain,
@@ -41,8 +50,9 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		verify_schedule, verify_mode, full_backup_schedule,
 		retry_max_override, retry_delays_override, anomaly_sensitivity,
 		max_parallel_uploads, adaptive_enabled, auto_include_containers,
-		job_kind, migration_session_id, schedule_locked)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job_kind, migration_session_id, schedule_locked,
+		container_order, respect_autostart_delays, default_stop_timeout_seconds)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
 		job.VMMode, job.PreScript, job.PostScript, job.NotifyOn, job.VerifyBackup, nullableID(job.StorageDestID),
@@ -52,6 +62,7 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		job.RetryMaxOverride, job.RetryDelaysOverride, job.AnomalySensitivity,
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
+		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeoutSeconds,
 	)
 	if err != nil {
 		return 0, err
@@ -83,11 +94,15 @@ const selectJob = `SELECT id, name, description, enabled, schedule, backup_type_
 		COALESCE(job_kind, 'standard'),
 		COALESCE(migration_session_id, 0),
 		COALESCE(schedule_locked, 0),
+		COALESCE(container_order, 'custom'),
+		COALESCE(respect_autostart_delays, 0),
+		COALESCE(default_stop_timeout_seconds, 0),
 		created_at, updated_at
 		FROM jobs`
 
 func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 	var job Job
+	var respectDelays bool
 	err := row.Scan(&job.ID, &job.Name, &job.Description, &job.Enabled, &job.Schedule,
 		&job.BackupTypeChain, &job.RetentionCount, &job.RetentionDays, &job.Compression, &job.CompressionLevel,
 		&job.Encryption, &job.ContainerMode, &job.VMMode, &job.PreScript, &job.PostScript, &job.NotifyOn,
@@ -98,7 +113,9 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 		&job.AnomalySensitivity,
 		&job.MaxParallelUploads, &job.AdaptiveEnabled, &job.AutoIncludeContainers,
 		&job.JobKind, &job.MigrationSessionID, &job.ScheduleLocked,
+		&job.ContainerOrder, &respectDelays, &job.DefaultStopTimeoutSeconds,
 		&job.CreatedAt, &job.UpdatedAt)
+	job.RespectAutostartDelays = &respectDelays
 	if err == sql.ErrNoRows {
 		return job, ErrNotFound
 	}
@@ -167,6 +184,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		anomaly_sensitivity=?,
 		max_parallel_uploads=?, adaptive_enabled=?, auto_include_containers=?,
 		job_kind=?, migration_session_id=?, schedule_locked=?,
+		container_order=?, respect_autostart_delays=?, default_stop_timeout_seconds=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
@@ -178,6 +196,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		job.AnomalySensitivity,
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
+		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeoutSeconds,
 		job.ID,
 	)
 }

@@ -68,6 +68,16 @@ func (i *Intake) SetConfigChangeHook(fn ConfigChangeHook) { i.onChange = fn }
 
 // Create validates and commits a new Job and its items, then runs the effects.
 func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, error) {
+	// New Jobs follow the Unraid Docker-tab order unless the caller chose
+	// otherwise; the runner falls back to custom where userprefs.cfg is
+	// absent (#798).
+	if job.ContainerOrder == "" {
+		job.ContainerOrder = db.ContainerOrderUnraid
+	}
+	if job.RespectAutostartDelays == nil {
+		delays := job.ContainerOrder == db.ContainerOrderUnraid
+		job.RespectAutostartDelays = &delays
+	}
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
@@ -104,6 +114,13 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		job.JobKind = current.JobKind
 		job.MigrationSessionID = current.MigrationSessionID
 		job.ScheduleLocked = current.ScheduleLocked
+		// A caller that predates #798 omits these; keep the saved values.
+		if job.ContainerOrder == "" {
+			job.ContainerOrder = current.ContainerOrder
+		}
+		if job.RespectAutostartDelays == nil {
+			job.RespectAutostartDelays = current.RespectAutostartDelays
+		}
 	}
 	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
 	if errors.Is(err, db.ErrNotFound) {
@@ -220,6 +237,9 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 // database write lock. The injected path validator can use the pool.
 func (i *Intake) checkRequest(job *db.Job, items []db.JobItem) error {
 	if err := normalize(job); err != nil {
+		return err
+	}
+	if err := validateContainerItemSettings(items); err != nil {
 		return err
 	}
 	return i.checkFolderPaths(items)
