@@ -1,0 +1,295 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/unraid"
+)
+
+// Container orchestration helpers (#798). The ordering, post-start wait and
+// stop-timeout rules live here so stop_all, Container Groups (#800),
+// Snapshot-and-Resume (#799) and post-backup auto-update (#801) share one
+// implementation instead of each re-deriving Unraid's semantics.
+
+// containerController is the Docker surface batch stop/start needs. The
+// engine's *ContainerHandler satisfies it; tests supply a fake.
+type containerController interface {
+	StopContainersInOrder(ctx context.Context, targets []engine.ContainerStopTarget) engine.BatchStopResult
+	StartContainer(ctx context.Context, id string) error
+}
+
+// containerOrderPlan is the resolved container order for one Backup Run.
+type containerOrderPlan struct {
+	// Source is the order actually used: db.ContainerOrderUnraid or
+	// db.ContainerOrderCustom.
+	Source string
+	// FallbackReason is set when the Job asked for the Unraid order but the
+	// run fell back to custom.
+	FallbackReason string
+	// Start lists the Job's container items in start order.
+	Start []db.JobItem
+	// Waits maps a container name to its Unraid post-start wait in seconds
+	// (already capped). Nil when the Job does not respect autostart delays.
+	Waits map[string]int
+}
+
+// StopOrder returns the container items in stop order: the reverse of the
+// start order, as Unraid's Docker Manager stops (SORT_DESC).
+func (p containerOrderPlan) StopOrder() []db.JobItem {
+	out := slices.Clone(p.Start)
+	slices.Reverse(out)
+	return out
+}
+
+// PostStartWait returns the seconds to wait after starting name, or 0.
+// Callers skip the wait after the final container they start in a batch.
+func (p containerOrderPlan) PostStartWait(name string) int {
+	return p.Waits[name]
+}
+
+func (r *Runner) userPrefsPath() string {
+	if r.dockerUserPrefsPath != "" {
+		return r.dockerUserPrefsPath
+	}
+	return unraid.UserPrefsPath
+}
+
+func (r *Runner) autostartPath() string {
+	if r.dockerAutostartPath != "" {
+		return r.dockerAutostartPath
+	}
+	return unraid.AutostartPath
+}
+
+// resolveContainerOrder works out the start order of job's container items.
+// The Unraid order (Docker-tab index ascending, unlisted containers after
+// them alphabetically) applies when the Job asks for it and userprefs.cfg is
+// readable; otherwise the custom order (sort_order) applies. Waits are loaded
+// from unraid-autostart only when the Job respects autostart delays.
+func (r *Runner) resolveContainerOrder(job db.Job, items []db.JobItem) containerOrderPlan {
+	var containers []db.JobItem
+	for _, it := range items {
+		if it.ItemType == "container" {
+			containers = append(containers, it)
+		}
+	}
+	slices.SortStableFunc(containers, func(a, b db.JobItem) int { return a.SortOrder - b.SortOrder })
+	plan := containerOrderPlan{Source: db.ContainerOrderCustom, Start: containers}
+
+	if job.ContainerOrder == db.ContainerOrderUnraid {
+		prefs, ok, err := unraid.LoadUserPrefs(r.userPrefsPath())
+		switch {
+		case err != nil:
+			plan.FallbackReason = "the Unraid Docker-tab order could not be read: " + err.Error()
+		case !ok:
+			plan.FallbackReason = "no Unraid Docker-tab order found (userprefs.cfg is absent)"
+		default:
+			plan.Source = db.ContainerOrderUnraid
+			byName := make(map[string]db.JobItem, len(containers))
+			namesInJob := make([]string, 0, len(containers))
+			for _, c := range containers {
+				byName[c.ItemName] = c
+				namesInJob = append(namesInJob, c.ItemName)
+			}
+			ordered := make([]db.JobItem, 0, len(containers))
+			for _, n := range unraid.SortByDockerOrder(namesInJob, prefs) {
+				ordered = append(ordered, byName[n])
+			}
+			plan.Start = ordered
+		}
+	}
+
+	if job.AutostartDelaysEnabled() {
+		if waits, err := unraid.LoadAutostart(r.autostartPath()); err == nil {
+			plan.Waits = waits
+		}
+	}
+	return plan
+}
+
+// applyContainerOrder rewrites the container slots of items so containers
+// appear in start order, leaving every other item where it was.
+func applyContainerOrder(items, start []db.JobItem) []db.JobItem {
+	out := slices.Clone(items)
+	next := 0
+	for i := range out {
+		if out[i].ItemType == "container" && next < len(start) {
+			out[i] = start[next]
+			next++
+		}
+	}
+	return out
+}
+
+// logContainerOrder records the order source (and any fallback) in the run log.
+func (r *Runner) logContainerOrder(runID int64, plan containerOrderPlan) {
+	names := make([]string, len(plan.Start))
+	for i, it := range plan.Start {
+		names[i] = it.ItemName
+	}
+	msg := fmt.Sprintf("Container order: %s, start order: %s", plan.Source, strings.Join(names, ", "))
+	level := runLogLevelInfo
+	if plan.FallbackReason != "" {
+		msg += " (Unraid order requested; " + plan.FallbackReason + ")"
+		level = runLogLevelWarn
+	}
+	r.runLog(runID, level, msg, map[string]any{
+		"container_order":          plan.Source,
+		"container_order_fallback": plan.FallbackReason,
+		"autostart_delays":         plan.Waits != nil,
+	})
+}
+
+// effectiveStopTimeout resolves a container's graceful stop timeout: its own
+// stop_timeout_seconds, else the Job default, else 0 (Docker's default).
+// Values are capped at engine.MaxStopTimeoutSeconds.
+func effectiveStopTimeout(job db.Job, settings map[string]any) int {
+	seconds := 0
+	if v, ok := settings["stop_timeout_seconds"].(float64); ok && v > 0 {
+		seconds = int(v)
+	}
+	if seconds == 0 {
+		seconds = job.DefaultStopTimeoutSeconds
+	}
+	return min(max(seconds, 0), engine.MaxStopTimeoutSeconds)
+}
+
+// verifyContainerHealth checks a restarted container; tests replace it.
+func (r *Runner) verifyContainerHealth(id, name string, timeout time.Duration) (*engine.HealthCheckResult, error) {
+	if r.containerHealth != nil {
+		return r.containerHealth(id, name, timeout)
+	}
+	return engine.VerifyContainerHealth(id, name, timeout)
+}
+
+func (r *Runner) containerCtl() (containerController, error) {
+	if r.containerControl != nil {
+		return r.containerControl()
+	}
+	return engine.NewContainerHandler()
+}
+
+// startContainersInOrder starts targets in the order given, applying the
+// plan's post-start wait after each successful start except the last.
+// Cancellation cuts the waits short but never skips a start: a container
+// Vault stopped is always brought back. It returns the start errors keyed by
+// container name.
+func (r *Runner) startContainersInOrder(ctx context.Context, runID int64, ctl containerController, targets []engine.ContainerStopTarget, plan containerOrderPlan) map[string]error {
+	errs := map[string]error{}
+	for i, t := range targets {
+		if err := ctl.StartContainer(ctx, t.ID); err != nil {
+			errs[t.Name] = err
+			continue
+		}
+		wait := plan.PostStartWait(t.Name)
+		if i == len(targets)-1 || wait <= 0 || ctx.Err() != nil {
+			continue
+		}
+		wait = min(wait, unraid.MaxAutostartWaitSeconds)
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Waiting %ds after starting %s (Unraid autostart delay)", wait, t.Name),
+			map[string]any{"item_name": t.Name, "post_start_wait_seconds": wait})
+		if err := unraid.SleepPostStart(ctx, wait, r.sleep); err != nil {
+			r.runLog(runID, runLogLevelWarn,
+				fmt.Sprintf("Autostart delay after %s cut short: %v; starting the remaining containers without waiting", t.Name, err),
+				map[string]any{"item_name": t.Name})
+		}
+	}
+	return errs
+}
+
+// applyRestartFailures marks each item whose container could not be
+// restarted as failed in results, so a container left down can never be
+// reported as a clean Backup Run. It returns the names whose status changed
+// from ok to failed; the caller moves those from done to failed counts.
+func applyRestartFailures(results []map[string]any, failures map[string]error) []string {
+	var flipped []string
+	for _, res := range results {
+		name, _ := res["name"].(string)
+		err, ok := failures[name]
+		if !ok {
+			continue
+		}
+		restartErr := fmt.Errorf("restarting container after backup: %w", err)
+		if prev, _ := res["error"].(string); prev != "" {
+			restartErr = errors.Join(errors.New(prev), restartErr)
+		}
+		res["error"] = restartErr.Error()
+		if res["status"] != "failed" {
+			res["status"] = "failed"
+			flipped = append(flipped, name)
+		}
+	}
+	return flipped
+}
+
+// stopAllContainers stops every container item of a stop_all Backup Run in
+// stop order (reverse start order), each with its effective stop timeout. It
+// returns the containers it stopped, in stop order, and the per-name stop
+// failures. A Docker connection failure fails every container item.
+func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job, plan containerOrderPlan, resolvedIDs map[string]string) ([]engine.ContainerStopTarget, map[string]error) {
+	failures := map[string]error{}
+	stopOrder := plan.StopOrder()
+	if len(stopOrder) == 0 {
+		return nil, failures
+	}
+	targets := make([]engine.ContainerStopTarget, 0, len(stopOrder))
+	for _, item := range stopOrder {
+		settings, _ := item.ParsedSettings()
+		id := item.ItemID
+		if resolved, ok := resolvedIDs[item.ItemName]; ok {
+			id = resolved
+		}
+		targets = append(targets, engine.ContainerStopTarget{
+			ID: id, Name: item.ItemName, TimeoutSeconds: effectiveStopTimeout(job, settings),
+		})
+	}
+	r.broadcast(map[string]any{
+		"type":   "containers_stopping_all",
+		"job_id": job.ID,
+		"count":  len(targets),
+	})
+	r.runLog(runID, runLogLevelInfo,
+		fmt.Sprintf("Stopping %d container(s) (stop_all mode)", len(targets)), nil)
+	ctl, err := r.containerCtl()
+	if err != nil {
+		for _, t := range targets {
+			failures[t.Name] = fmt.Errorf("connecting to Docker to stop %s: %w", t.Name, err)
+		}
+		return nil, failures
+	}
+	res := ctl.StopContainersInOrder(ctx, targets)
+	maps.Copy(failures, res.Failed)
+	return res.Stopped, failures
+}
+
+// restartStoppedContainers restarts, in start order, the containers a
+// stop_all batch stopped, applying post-start waits. stopped is in stop
+// order. Failures are logged and returned by container name.
+func (r *Runner) restartStoppedContainers(ctx context.Context, runID int64, stopped []engine.ContainerStopTarget, plan containerOrderPlan) map[string]error {
+	startOrder := slices.Clone(stopped)
+	slices.Reverse(startOrder)
+	ctl, err := r.containerCtl()
+	if err != nil {
+		failures := map[string]error{}
+		for _, t := range startOrder {
+			failures[t.Name] = fmt.Errorf("connecting to Docker: %w", err)
+		}
+		r.runLog(runID, runLogLevelError, fmt.Sprintf("Could not restart %d container(s): %v", len(startOrder), err), nil)
+		return failures
+	}
+	failures := r.startContainersInOrder(ctx, runID, ctl, startOrder, plan)
+	for name, e := range failures {
+		r.runLog(runID, runLogLevelError, fmt.Sprintf("Restart failed: %s: %v", name, e),
+			map[string]any{"item_name": name, "error": e.Error()})
+	}
+	return failures
+}
