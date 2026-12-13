@@ -324,15 +324,6 @@ func TestPruneRestoreDrillHistoryKeepsLatestPassedAndFailed(t *testing.T) {
 	}
 }
 
-func TestTruncateText(t *testing.T) {
-	if got := truncateText("abc", 10); got != "abc" {
-		t.Fatal(got)
-	}
-	if got := truncateText("aé", 2); got != "a" {
-		t.Fatalf("cut inside a rune: %q", got)
-	}
-}
-
 // drillRows records one finished drill of item with one row per engine:status.
 func drillRows(t *testing.T, d *DB, jobID int64, rpID *int64, started time.Time, item string, rows ...[2]string) int64 {
 	t.Helper()

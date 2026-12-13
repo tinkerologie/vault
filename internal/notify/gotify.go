@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/tinkerologie/vault/internal/format"
 	"github.com/tinkerologie/vault/internal/outbound"
 )
 
@@ -80,7 +81,7 @@ func (gotifyProvider) Send(ctx context.Context, env Env, cfg Config, m Message) 
 	header := http.Header{"X-Gotify-Key": []string{token}}
 	body := gotifyMessage{
 		Title:    truncate(m.Title, 250),
-		Message:  truncateBytes(plainBody(m), gotifyMaxMessageBytes),
+		Message:  format.Truncate(plainBody(m), gotifyMaxMessageBytes, "…"),
 		Priority: gotifyPriority(cfg, m),
 		Extras:   map[string]any{"client::display": map[string]string{"contentType": "text/plain"}},
 	}

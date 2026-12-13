@@ -94,22 +94,6 @@ func plainBody(m Message) string {
 	return b.String()
 }
 
-// truncateBytes cuts s to at most n bytes without splitting a UTF-8
-// character, marking the cut with an ellipsis.
-func truncateBytes(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	const ellipsis = "…"
-	cut := n - len(ellipsis)
-	for cut > 0 && !utf8RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + ellipsis
-}
-
-func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
-
 // checkServerURL validates an operator-chosen server address for the user
 // endpoint tier: http(s), no login, no query string or fragment, and not a
 // literal address the tier refuses. Host names are checked at connect time.

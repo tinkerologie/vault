@@ -34,16 +34,6 @@ func TestConfigIntAcceptsFormStringsAndJSONNumbers(t *testing.T) {
 	}
 }
 
-func TestTruncateBytesKeepsValidUTF8(t *testing.T) {
-	if got := truncateBytes("short", 10); got != "short" {
-		t.Fatalf("got %q", got)
-	}
-	got := truncateBytes(strings.Repeat("é", 10), 9) // 2 bytes each
-	if !utf8.ValidString(got) || len(got) > 9 || !strings.HasSuffix(got, "…") {
-		t.Fatalf("got %q (%d bytes)", got, len(got))
-	}
-}
-
 func TestNtfyCapsLongMessages(t *testing.T) {
 	f := newFakeProvider(t, map[string]string{"ntfy.sh": "159.203.148.75"}, http.StatusOK, ntfyOK, "application/json")
 	m := TestMessage()

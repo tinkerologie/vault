@@ -25,6 +25,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/format"
 )
 
 // Candidate is a DB-backed Backup Item of a Restore Point: one whose backup
@@ -214,14 +215,7 @@ func sanitize(text string, staging ...string) string {
 		return r
 	}, text)
 	text = strings.TrimSpace(text)
-	if len(text) > maxErrorBytes {
-		cut := maxErrorBytes
-		for cut > 0 && (text[cut]&0xC0) == 0x80 {
-			cut--
-		}
-		text = text[:cut] + "…"
-	}
-	return text
+	return format.Truncate(text, maxErrorBytes, "…")
 }
 
 // Errors returned when a drill cannot start.
