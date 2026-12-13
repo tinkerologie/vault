@@ -147,6 +147,37 @@ func TestCtrcovReviewClassicChainMapsArchivesBySource(t *testing.T) {
 	}
 }
 
+// A chain restores the newest step's Database Dump, which the chain merge
+// carries, so the review reports it (Greptile #854 round 2).
+func TestCtrcovReviewClassicChainReportsTheNewestStepsDump(t *testing.T) {
+	dir := t.TempDir()
+	config := ctrcovConfig(t, "/app", "nginx:1", true, nil, ctrcovMount{Type: "bind", Source: dir, Destination: "/data"})
+	entries := ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: "volume_0.tar"}})
+	base := ContainerBackupMetadata{Inspect: config, Volumes: entries,
+		Files: []string{"image.tar", "volume_0.tar", RedisDumpFile, DatabaseReplayMarker}}
+	h := &ContainerHandler{cli: &fakeDocker458{}}
+	for _, tc := range []struct {
+		name         string
+		newest       []string
+		dump, replay bool
+	}{
+		{"newest step has a dump and marker", []string{"volume_0.tar", MongoDumpFile + ".zst", DatabaseDumpMetaFile, DatabaseReplayMarker}, true, true},
+		{"newest step has a dump only", []string{"volume_0.tar", MongoDumpFile}, true, false},
+		{"only an older step has a dump", []string{"volume_0.tar"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diff := ContainerBackupMetadata{Volumes: entries, Files: tc.newest}
+			review, err := h.ReviewClassicRestore(trustedCtrcovContext(t), BackupItem{Name: "app"}, []ContainerBackupMetadata{base, diff}, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if review.Effects.DatabaseDump != tc.dump || review.Effects.DatabaseReplay != tc.replay {
+				t.Fatalf("dump=%v replay=%v, want %v %v", review.Effects.DatabaseDump, review.Effects.DatabaseReplay, tc.dump, tc.replay)
+			}
+		})
+	}
+}
+
 func TestCtrcovReviewClassicRestoreRefusals(t *testing.T) {
 	dir := t.TempDir()
 	dest := t.TempDir()

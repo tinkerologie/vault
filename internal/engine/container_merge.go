@@ -68,6 +68,16 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		break
 	}
 
+	// Database Dump: the newest step's dump, its metadata and its replay
+	// marker travel together. A dump is always a full copy, so an older
+	// step's is never paired with newer volumes. A Restore Drill reads dumps
+	// on its own path, so a selective merge leaves them out too.
+	if selection == nil {
+		if err := mergeNewestDatabaseDump(stepDirs[len(stepDirs)-1], outDir); err != nil {
+			return err
+		}
+	}
+
 	// Group each step's volume archives by the VOLUME they hold rather than by
 	// the filename they happen to carry. A chain can span the #352 naming
 	// change: the base full may be index-named (volume_0.tar) while a later
@@ -216,6 +226,25 @@ func canonicalVolumeArchives(stepDir string) (map[string]string, error) {
 		out[canonicalBase] = base
 	}
 	return out, nil
+}
+
+// mergeNewestDatabaseDump copies the newest chain step's Database Dump
+// artefacts into the merged staging directory.
+func mergeNewestDatabaseDump(stepDir, outDir string) error {
+	names := []string{DatabaseDumpMetaFile, DatabaseReplayMarker}
+	if dump := findDatabaseDump(stepDir); dump != "" {
+		names = append(names, filepath.Base(dump))
+	}
+	for _, name := range names {
+		src := filepath.Join(stepDir, name)
+		if info, err := os.Stat(src); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if err := mergeCopyFile(src, filepath.Join(outDir, name)); err != nil {
+			return fmt.Errorf("merge database dump %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // TarBaseName strips any compression suffix, leaving the ".tar" base that
