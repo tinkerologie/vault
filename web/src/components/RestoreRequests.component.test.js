@@ -129,11 +129,12 @@ it('explains a refused Flash Drive boot-drive restore and the startArray safegua
     status: 'ineligible',
     warnings: ['flash_start_array_disabled'],
     eligible_for_approval: false,
-    ineligibility_reasons: ['flash_boot_overwrite'],
+    ineligibility_reasons: ['flash_boot_overwrite', 'boot_drive_target'],
   })
   render(RestoreRequestReview, { requestId: 'flash' })
   await screen.findByText('Ineligible for approval')
   expect(screen.getByText(/cannot be restored onto the running boot drive/)).toBeTruthy()
+  expect(screen.getByText(/would write over the boot drive, its config folder/)).toBeTruthy()
   expect(screen.getByText(/sets startArray="no" in config\/disk.cfg/)).toBeTruthy()
 })
 

@@ -157,6 +157,7 @@
     original_target_unknown: 'The original restore location is unavailable.',
     original_target_disallowed: 'The original restore location is outside the allowed folder restore policy.',
     flash_boot_overwrite: 'A Flash Drive Backup cannot be restored onto the running boot drive. Ask for a staging folder under /mnt or /tmp, or download the bootable ZIP in the Restore wizard.',
+    boot_drive_target: 'This restore would write over the boot drive, its config folder or a folder that contains them. Ask for a staging folder under /mnt or /tmp instead.',
     flash_start_array_disabled: 'Vault sets startArray="no" in config/disk.cfg in the extracted copy so the array does not start on its own. Check disk assignments on the Main tab before starting it.',
     withdrawn_by_requester: 'The requesting assistant withdrew this request.',
     approval_window_elapsed: 'The 24-hour review window elapsed.',
