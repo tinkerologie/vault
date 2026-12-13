@@ -369,30 +369,30 @@ Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for th
 
 ## Settings
 
-| Method | Endpoint                           | Description                                                                                              |
-| ------ | ---------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| GET    | `/settings`                        | List settings                                                                                            |
-| PUT    | `/settings`                        | Update settings                                                                                          |
-| GET    | `/settings/encryption`             | Encryption status                                                                                        |
-| POST   | `/settings/encryption`             | Set encryption passphrase                                                                                |
-| POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                             |
-| GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                   |
-| GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited)   |
-| POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)         |
+| Method | Endpoint                           | Description                                                                                                                                 |
+| ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/settings`                        | List settings                                                                                                                               |
+| PUT    | `/settings`                        | Update settings                                                                                                                             |
+| GET    | `/settings/encryption`             | Encryption status                                                                                                                           |
+| POST   | `/settings/encryption`             | Set encryption passphrase                                                                                                                   |
+| POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                                                                |
+| GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                                                      |
+| GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited)                                      |
+| POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)                                            |
 | GET    | `/settings/staging`                | Staging directory info; `drill_staging_warning` says why Restore Drills will not stage in the override (`/boot`, `/mnt/user`, `/mnt/user0`) |
-| GET    | `/settings/appdata`                | Appdata path (`path`, `default`) and `snapshot_filesystem`: `zfs`, `btrfs` or `""` for the appdata share |
-| PUT    | `/settings/staging`                | Override the staging directory                                                                           |
-| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)               |
-| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                         |
-| GET    | `/settings/api-key`                | API key status (configured / not configured)                                                             |
-| GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                    |
-| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                        |
-| POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                   |
-| DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                          |
-| GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                     |
-| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                  |
-| DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                       |
-| GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)     |
+| GET    | `/settings/appdata`                | Appdata path (`path`, `default`) and `snapshot_filesystem`: `zfs`, `btrfs` or `""` for the appdata share                                    |
+| PUT    | `/settings/staging`                | Override the staging directory                                                                                                              |
+| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)                                                  |
+| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                                                            |
+| GET    | `/settings/api-key`                | API key status (configured / not configured)                                                                                                |
+| GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                                                       |
+| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                                                           |
+| POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                                                      |
+| DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                                                             |
+| GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                                                        |
+| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                                                     |
+| DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                                                          |
+| GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)                                        |
 
 Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant_key` value. The response sets `Cache-Control: no-store`. A duplicate name returns `409`. A database restore in progress also returns `409` to a create or revoke request. Revoke returns `204` and closes that key's MCP sessions.
 
