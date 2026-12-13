@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -198,8 +199,9 @@ func (o Options) rebase(pattern string) (string, bool) {
 
 // FromRestorePoint reports whether itemName in rp is a Flash Drive Backup and
 // with which scope. Restore Points written since flash scopes exist record it
-// under MetadataKey. Older ones are recognised from the Job's item (jobItems)
-// and were always full-drive backups that included the logs folder.
+// under MetadataKey. Older ones are recognised from the Job's item (jobItems):
+// the flash preset (always full-drive backups that included the logs
+// folder), or a plain folder item whose path is /boot or /boot/config.
 func FromRestorePoint(rp db.RestorePoint, itemName string, jobItems []db.JobItem) (Options, bool) {
 	if rp.Metadata != "" {
 		var meta struct {
@@ -216,19 +218,37 @@ func FromRestorePoint(rp db.RestorePoint, itemName string, jobItems []db.JobItem
 		}
 	}
 	for _, it := range jobItems {
-		if it.ItemName == itemName && IsJobItem(it) {
+		if it.ItemName != itemName || it.ItemType != "folder" {
+			continue
+		}
+		if IsJobItem(it) {
 			return Options{Scope: ScopeFull, IncludeLogs: true}, true
+		}
+		// A plain folder item at the boot drive or its config folder backs
+		// up the same files as a Flash Drive item, and may have replaced
+		// one: the boundary treats it the same way.
+		var s struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal([]byte(it.Settings), &s) == nil && strings.TrimSpace(s.Path) != "" {
+			switch filepath.Clean(strings.TrimSpace(s.Path)) {
+			case Root:
+				return Options{Scope: ScopeFull, IncludeLogs: true}, true
+			case filepath.Join(Root, configDir):
+				return Options{Scope: ScopeConfig}, true
+			}
 		}
 	}
 	return Options{}, false
 }
 
 // FromFolderMeta reads the folder_meta.json stored beside a folder archive and
-// reports whether it describes a Flash Drive Backup. Archives written before
-// flash scopes exist carry no preset and are not recognised here; use
-// FromRestorePoint for those.
+// reports whether it describes a Flash Drive Backup: the flash preset, or,
+// for archives written before flash scopes existed, a recorded source path of
+// /boot or /boot/config, whatever today's Job item says.
 func FromFolderMeta(data []byte) (Options, bool) {
 	var meta struct {
+		Path   string `json:"path"`
 		Preset string `json:"preset"`
 		Scope  string `json:"flash_scope"`
 		Logs   bool   `json:"include_logs"`
@@ -237,6 +257,16 @@ func FromFolderMeta(data []byte) (Options, bool) {
 		return Options{}, false
 	}
 	if !strings.EqualFold(strings.TrimSpace(meta.Preset), Preset) {
+		// Older archives carry no preset, but the recorded source path
+		// still says what was backed up: the boot drive or its config.
+		switch p := strings.TrimSpace(meta.Path); {
+		case p == "":
+			return Options{}, false
+		case filepath.Clean(p) == Root:
+			return Options{Scope: ScopeFull, IncludeLogs: true}, true
+		case filepath.Clean(p) == filepath.Join(Root, configDir):
+			return Options{Scope: ScopeConfig}, true
+		}
 		return Options{}, false
 	}
 	o := Options{Scope: ScopeFull, IncludeLogs: meta.Logs}
@@ -261,4 +291,21 @@ func UnencryptedDestination(job db.Job, dest db.StorageDestination, items []db.J
 		}
 	}
 	return false
+}
+
+// LooksLikeBootTree reports whether a backed-up tree is a boot drive, or its
+// config folder, from the files it holds. has answers for tree-relative,
+// slash-separated paths. Deduplicated Restore Points record no source path,
+// so this recognises an older Flash Drive Backup whose Job item has since
+// been renamed, removed or replaced.
+func LooksLikeBootTree(has func(string) bool) (Options, bool) {
+	for _, p := range []string{"bzroot", "bzimage", configDir + "/super.dat", DiskCfg} {
+		if has(p) {
+			return Options{Scope: ScopeFull, IncludeLogs: true}, true
+		}
+	}
+	if has("super.dat") || (has("disk.cfg") && has("ident.cfg")) {
+		return Options{Scope: ScopeConfig}, true
+	}
+	return Options{}, false
 }

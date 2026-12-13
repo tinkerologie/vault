@@ -230,6 +230,7 @@
   consequences={deleteConsequences}
   confirmLabel="Delete Channel"
   busy={deleteBusy}
+  busyLabel="Deleting…"
   onconfirm={confirmDelete}
   oncancel={() => (deleting = null)}
 />

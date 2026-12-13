@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -268,5 +270,106 @@ func TestFolderListItems_FlashDriveDefaults(t *testing.T) {
 	s := items[0].Settings
 	if s["path"] != "/boot" || s["preset"] != "flash" || s["flash_scope"] != "full" || s["include_logs"] != false {
 		t.Errorf("Flash Drive defaults = %v", s)
+	}
+}
+
+// TestFlashRestoreNeverWritesTheBootDrive: the engine refuses a Flash Drive
+// item onto the boot drive before writing anything, even through the custom
+// restore policy's /boot/config/plugins allowance, and recognises an archive
+// whose folder_meta.json records the flash preset. (The runner sets the
+// preset on deduplicated restores of a Flash Drive item, so the chunked case
+// below is what production sends.)
+func TestFlashRestoreNeverWritesTheBootDrive(t *testing.T) {
+	h := &FolderHandler{}
+	noop := func(string, int, string) {}
+	target := "/boot/config/plugins/vault-flash-restore-test"
+	preset := BackupItem{Name: "Flash Drive", Type: "folder", Settings: map[string]any{"preset": "flash", "restore_destination": target}}
+	if err := h.Restore(context.Background(), preset, t.TempDir(), noop); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Fatalf("classic preset restore = %v, want ErrBootOverwrite", err)
+	}
+	if err := h.RestoreChunked(context.Background(), preset, nil, dedup.ID{}, "", noop); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Fatalf("chunked preset restore = %v, want ErrBootOverwrite", err)
+	}
+
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "folder_meta.json"), []byte(`{"path":"/boot","preset":"flash","flash_scope":"full"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain := BackupItem{Name: "Flash Drive", Type: "folder", Settings: map[string]any{"restore_destination": target}}
+	if err := h.Restore(context.Background(), plain, src, noop); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Fatalf("folder_meta flash restore = %v, want ErrBootOverwrite", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("restore target was created: %v", err)
+	}
+}
+
+// bootTreeRepo serves one manifest, for restoreChunkedTree.
+type bootTreeRepo struct{ m dedup.Manifest }
+
+func (r bootTreeRepo) Get(dedup.ID) ([]byte, error)                 { return nil, errors.New("no chunks") }
+func (r bootTreeRepo) GetManifest(dedup.ID) (dedup.Manifest, error) { return r.m, nil }
+
+// TestOlderFlashBackupsAreRecognisedWithoutTheirJobItem is review finding 1
+// at the engine: an older Flash Drive Backup whose Job item was renamed,
+// removed or replaced by a plain folder still never reaches the boot drive.
+func TestOlderFlashBackupsAreRecognisedWithoutTheirJobItem(t *testing.T) {
+	h := &FolderHandler{}
+	noop := func(string, int, string) {}
+	ctx := context.Background()
+	plugins := "/boot/config/plugins/vault-flash-restore-test"
+
+	// Classic: folder_meta.json records the source path /boot, no preset.
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "folder_meta.json"), []byte(`{"path":"/boot","name":"Flash"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, settings := range map[string]map[string]any{
+		"deleted or renamed (custom destination)": {"restore_destination": plugins},
+		"replaced by a plain folder at /boot":     {"path": "/boot"},
+		"metadata path only (in place)":           {},
+	} {
+		item := BackupItem{Name: "Flash", Type: "folder", Settings: settings}
+		err := h.Restore(ctx, item, src, noop)
+		if !errors.Is(err, flash.ErrBootOverwrite) && !errors.Is(err, flash.ErrBootDriveRoot) {
+			t.Errorf("classic %s = %v, want a boot-drive refusal", name, err)
+		}
+	}
+
+	// Deduplicated: no source path is recorded, so the files tell.
+	repo := bootTreeRepo{m: dedup.Manifest{Files: map[string]dedup.ManifestEntry{
+		"bzroot": {}, "config/super.dat": {}, "config/disk.cfg": {},
+	}}}
+	item := BackupItem{Name: "Flash", Type: "folder", Settings: map[string]any{"restore_destination": plugins}}
+	if err := h.restoreChunkedTree(ctx, item, repo, dedup.ID{}, plugins, noop); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Errorf("chunked boot tree = %v, want ErrBootOverwrite", err)
+	}
+	if _, err := os.Stat(plugins); !os.IsNotExist(err) {
+		t.Fatalf("restore target was created: %v", err)
+	}
+}
+
+// TestFolderRestoresNeverReplaceTheBootDriveRoot: any folder item, whatever
+// its contents, is refused over /boot, /boot/config or /.
+func TestFolderRestoresNeverReplaceTheBootDriveRoot(t *testing.T) {
+	h := &FolderHandler{}
+	noop := func(string, int, string) {}
+	ctx := context.Background()
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "folder_meta.json"), []byte(`{"path":"/mnt/user/appdata/x","name":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo := bootTreeRepo{m: dedup.Manifest{Files: map[string]dedup.ManifestEntry{"notes.txt": {}}}}
+	for _, target := range []string{"/boot", "/boot/config", "/boot/config/", "/"} {
+		classic := BackupItem{Name: "x", Type: "folder", Settings: map[string]any{"path": target}}
+		if err := h.Restore(ctx, classic, src, noop); !errors.Is(err, flash.ErrBootDriveRoot) {
+			t.Errorf("classic restore to %q = %v, want ErrBootDriveRoot", target, err)
+		}
+		chunked := BackupItem{Name: "x", Type: "folder", Settings: map[string]any{"path": target}}
+		// "/" is already outside the approved roots there; any refusal does.
+		err := h.restoreChunkedTree(ctx, chunked, repo, dedup.ID{}, target, noop)
+		if err == nil || (target != "/" && !errors.Is(err, flash.ErrBootDriveRoot)) {
+			t.Errorf("chunked restore to %q = %v, want ErrBootDriveRoot", target, err)
+		}
 	}
 }

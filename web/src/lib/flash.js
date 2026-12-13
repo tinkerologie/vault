@@ -49,3 +49,14 @@ export function flashUnencrypted(job, dest) {
   if (!dest || job?.encryption === 'age' || dest.dedup_enabled) return false
   return (job?.items || []).some(isFlashItem)
 }
+
+/** The scope a Restore Point recorded for a Flash Drive item. Points from
+ *  before scopes existed hold no record and were whole-drive backups. */
+export function flashScopeOfPoint(point, itemName) {
+  let meta = point?.metadata
+  if (typeof meta === 'string') {
+    try { meta = JSON.parse(meta) } catch { meta = null }
+  }
+  const scope = meta?.flash_items?.[itemName]?.flash_scope
+  return scope === FLASH_SCOPE_CONFIG ? FLASH_SCOPE_CONFIG : FLASH_SCOPE_FULL
+}

@@ -56,6 +56,36 @@ Flash Drive Backup goes to a Destination without encryption. Turn on age
 encryption or use a Deduplicated Destination, unless the Destination is
 already encrypted or kept offline.
 
+### Restoring a Flash Drive Backup
+
+Vault never writes a Flash Drive Backup back onto the running boot drive.
+Pick the Flash Drive in **Restore** and choose one of two safe paths:
+
+- **Download Bootable ZIP** (or **Download Config ZIP** for a
+  configuration-only backup). Write a whole-drive ZIP to a new flash drive with
+  the Unraid USB Flash Creator's local ZIP option. Copy a config ZIP's
+  `config/` folder onto a freshly prepared drive.
+- **Extract to Staging / Custom Path**. Restore everything, or only the files
+  you pick, to a folder under `/mnt` or `/tmp`, then copy what you need. Pick
+  one file to download it on its own.
+
+By default Vault sets `startArray="no"` in `config/disk.cfg` in the download
+or extracted copy, so the array waits for you after the first boot. Your
+Restore Point is not changed.
+
+Work through the **Guided Flash Restore Checklist** before you start the
+array:
+
+1. `config/super.dat` records the parity and data slot of each drive when the
+   backup ran. If a drive has been replaced, added or moved since, open the
+   **Main** tab and check every slot before starting the array.
+2. Leave the `startArray="no"` safeguard on unless every drive is unchanged.
+3. The licence key is tied to the flash drive's GUID. On a replacement drive,
+   transfer it with **Tools → Registration → Replace key**.
+
+`vault recover extract` also refuses to write to the boot drive, checks each
+item's folder under `--to`, and refuses `/proc`, `/sys` and `/dev`.
+
 ---
 
 ## Recovering with the wizard
