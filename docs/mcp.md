@@ -121,15 +121,15 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 
 ### Storage
 
-| Tool                 | Description                  |
-| -------------------- | ---------------------------- |
-| `list_storage`       | List storage destinations    |
-| `get_storage`        | Get a storage destination    |
-| `create_storage`     | Create a storage destination |
-| `update_storage`     | Update a storage destination |
-| `delete_storage`     | Delete a storage destination |
-| `test_storage`       | Test a storage connection    |
-| `list_storage_files` | List files in storage        |
+| Tool                 | Description                                                                              |
+| -------------------- | ---------------------------------------------------------------------------------------- |
+| `list_storage`       | List storage destinations                                                                |
+| `get_storage`        | Get a storage destination                                                                |
+| `create_storage`     | Create a storage destination. Optional `counts_as_offsite` overrides the offsite default |
+| `update_storage`     | Update a storage destination. Optional `counts_as_offsite` sets the offsite override     |
+| `delete_storage`     | Delete a storage destination                                                             |
+| `test_storage`       | Test a storage connection                                                                |
+| `list_storage_files` | List files in storage                                                                    |
 
 ### Discovery
 
@@ -145,7 +145,7 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 | Tool                 | Description                                                                     |
 | -------------------- | ------------------------------------------------------------------------------- |
 | `get_health`         | Basic health check                                                              |
-| `get_health_summary` | Dashboard health metrics                                                        |
+| `get_health_summary` | Dashboard health metrics, including `no_offsite_copy` and `offsite_copy`        |
 | `get_runner_status`  | Current backup/restore state, with phase, byte and file counters, rate, and ETA |
 | `get_activity_log`   | Recent activity log                                                             |
 | `get_run_logs`       | Per-run streaming log entries                                                   |
