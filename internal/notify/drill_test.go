@@ -141,6 +141,18 @@ func TestDrillFailureReason(t *testing.T) {
 		{db.RestoreDrillItem{ErrorSummary: "The backup recorded SQLite databases for this item, but its file list holds none"}, DrillReasonMissingDatabase},
 		{db.RestoreDrillItem{ErrorSummary: "integrity_check: malformed"}, DrillReasonCheckFailed},
 		{db.RestoreDrillItem{}, DrillReasonCheckFailed},
+		// Docker Restore Drills (#794), with their real error texts.
+		{db.RestoreDrillItem{OOMKilled: true, ErrorSummary: "Replaying the dump failed: the database server ran out of its 1.0 GiB memory limit and was killed"}, DrillReasonOutOfMemory},
+		{db.RestoreDrillItem{ErrorSummary: "The PostgreSQL drill did not finish within 10m0s: Replaying the dump failed: context deadline exceeded"}, DrillReasonTimedOut},
+		{db.RestoreDrillItem{ErrorSummary: "The MySQL drill did not finish within 2m0s: Looking up the image timed out: context deadline exceeded"}, DrillReasonTimedOut},
+		{db.RestoreDrillItem{Status: db.DrillItemSkipped, ErrorSummary: "Docker is not available to run the drill: Cannot connect to the Docker daemon"}, DrillReasonDocker},
+		{db.RestoreDrillItem{ErrorSummary: "Could not create the throwaway PostgreSQL container: conflict"}, DrillReasonDocker},
+		{db.RestoreDrillItem{ErrorSummary: "Starting the throwaway Redis server failed: port is busy"}, DrillReasonDocker},
+		{db.RestoreDrillItem{Status: db.DrillItemSkippedImageMissing, ErrorSummary: "The image postgres:16 is not on this server, and a Restore Drill never downloads one"}, DrillReasonImageMissing},
+		{db.RestoreDrillItem{ErrorSummary: "Replaying the dump failed: command \"psql\" exited 3: psql:<stdin>:12: ERROR: syntax error"}, DrillReasonCheckFailed},
+		{db.RestoreDrillItem{ErrorSummary: "The Database Dump is damaged: the dump is empty"}, DrillReasonCheckFailed},
+		{db.RestoreDrillItem{ErrorSummary: "The Backup Run could not capture this Database Dump, so there is nothing to replay"}, DrillReasonMissingDatabase},
+		{db.RestoreDrillItem{ErrorSummary: "The Restore Point's Database Dump is mysql, not postgres"}, DrillReasonMissingDatabase},
 	} {
 		if got := DrillFailureReason(tc.item); got != tc.want {
 			t.Errorf("DrillFailureReason(%q) = %q, want %q", tc.item.ErrorSummary, got, tc.want)

@@ -258,6 +258,13 @@ type DrillItemOutcome struct {
 	DBEngine              string     `json:"db_engine"`
 	ProbeDetail           string     `json:"probe_detail"`
 	ErrorSummary          string     `json:"error_summary"`
+	// ImageRef, UsedTagFallback and OOMKilled describe a Docker drill's
+	// throwaway container (#794): the image it ran, whether the recorded
+	// image ID was gone and the local tag stood in, and whether the
+	// container ran out of memory.
+	ImageRef        string `json:"image_ref,omitempty"`
+	UsedTagFallback bool   `json:"used_tag_fallback,omitempty"`
+	OOMKilled       bool   `json:"oom_killed,omitempty"`
 }
 
 // DrillItemEngineStatus is the latest outcome of one drill kind on the item,
@@ -316,7 +323,7 @@ func (d *DB) ListDrillItemStatuses(ctx context.Context) ([]DrillItemStatus, erro
 	// Finished outcomes, newest first, so the first seen per item is latest.
 	rows, err = d.QueryContext(ctx,
 		`SELECT r.job_id, j.name, i.item_name, i.db_engine, i.status, i.probe_detail, i.error_summary,
-		        r.id, r.restore_point_id, r.restore_point_created_at, r.completed_at, r.started_at
+		        i.image_ref, i.used_tag_fallback, i.oom_killed, r.id, r.restore_point_id, r.restore_point_created_at, r.completed_at, r.started_at
 		 FROM restore_drill_items i
 		 JOIN restore_drill_runs r ON r.id = i.drill_run_id
 		 JOIN jobs j ON j.id = r.job_id
@@ -345,7 +352,7 @@ func (d *DB) ListDrillItemStatuses(ctx context.Context) ([]DrillItemStatus, erro
 			completed     sql.NullTime
 		)
 		if err := rows.Scan(&jobID, &jobName, &item, &o.DBEngine, &o.Status, &o.ProbeDetail, &o.ErrorSummary,
-			&o.DrillRunID, &rpID, &rpCreated, &completed, &o.DrilledAt); err != nil {
+			&o.ImageRef, &o.UsedTagFallback, &o.OOMKilled, &o.DrillRunID, &rpID, &rpCreated, &completed, &o.DrilledAt); err != nil {
 			return nil, fmt.Errorf("scan restore drill outcome: %w", err)
 		}
 		if completed.Valid {

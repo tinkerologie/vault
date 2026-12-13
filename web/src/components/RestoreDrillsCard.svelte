@@ -3,7 +3,7 @@
   import { SvelteSet } from 'svelte/reactivity'
   import { api } from '../lib/api.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
-  import { drillStatus, provenText } from '../lib/drills.js'
+  import { containerNotes, drillStatus, provenText } from '../lib/drills.js'
   import { formatDate, relTime } from '../lib/utils.js'
   import InlineSpinner from './InlineSpinner.svelte'
   import LoadError from './LoadError.svelte'
@@ -94,7 +94,7 @@
     <div class="min-w-0">
       <h2 id="{uid}-title" class="text-base font-semibold text-text">Restore Drills</h2>
       <p class="text-xs text-text-muted mt-0.5">
-        A Restore Drill restores a backup's databases to temporary storage on this server and checks they open, without touching your apps.
+        A Restore Drill restores a backup's databases to temporary storage on this server and checks they open, without touching your apps. Server databases are replayed in a throwaway container with no network.
       </p>
     </div>
     {#if active}
@@ -122,7 +122,7 @@
     <div class="mt-4"><LoadError compact title="Couldn't load Restore Drills" message={loadError} onretry={load} /></div>
   {:else if items.length === 0}
     <p class="text-sm text-text-muted mt-4">
-      No Backup Item has a Database Dump yet. Turn on SQLite Online Backup for a folder or container in a Job, and its databases can be drilled after the next backup.
+      No Backup Item has a Database Dump yet. Turn on SQLite Online Backup for a folder or container, or a Database Dump for a database container, in a Job, and its databases can be drilled after the next backup.
     </p>
   {:else}
     <ul class="mt-4 divide-y divide-border">
@@ -131,7 +131,8 @@
         {@const st = drillStatus(latest?.status)}
         {@const proven = provenText(it.last_passed, latest)}
         {@const open = expanded.has(key(it))}
-        {@const hasDetail = Boolean(latest?.probe_detail || latest?.error_summary)}
+        {@const notes = containerNotes(latest)}
+        {@const hasDetail = Boolean(latest?.probe_detail || latest?.error_summary || notes.length)}
         <li class="py-3" data-drill-item={key(it)}>
           <div class="flex items-start gap-3 flex-wrap">
             <svg aria-hidden="true" class="w-5 h-5 shrink-0 mt-0.5 {st.tone}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={st.icon}/></svg>
@@ -159,7 +160,10 @@
                 {#if open}
                   <div id="{uid}-detail-{key(it)}" class="mt-1.5 text-xs space-y-1 bg-surface-3 rounded-lg p-2.5">
                     {#if latest.probe_detail}<p class="text-text-muted break-words">{latest.probe_detail}</p>{/if}
-                    {#if latest.error_summary}<p class="text-danger break-words"><span class="font-medium">Problem:</span> {latest.error_summary}</p>{/if}
+                    {#if latest.error_summary}<p class="{latest.status === 'skipped_image_missing' ? 'text-warning' : 'text-danger'} break-words"><span class="font-medium">Problem:</span> {latest.error_summary}</p>{/if}
+                    {#each notes as note (note.text)}
+                      <p class="break-words {note.warn ? 'text-warning' : 'text-text-dim'}" data-container-note>{note.text}</p>
+                    {/each}
                   </div>
                 {/if}
               {/if}

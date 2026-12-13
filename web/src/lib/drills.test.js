@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest'
-import { drillStatus, latestDrillByPoint, pointDrillBadge, provenText } from './drills.js'
+import { containerNotes, drillStatus, latestDrillByPoint, pointDrillBadge, provenText } from './drills.js'
 
 describe('drillStatus', () => {
   it('names every status in words with an icon, never colour alone', () => {
@@ -11,6 +11,22 @@ describe('drillStatus', () => {
     expect(drillStatus('partial').label).toBe('Partly passed')
     expect(drillStatus('incomplete').label).toBe('Incomplete')
     expect(drillStatus(undefined).label).toBe('Not drilled yet')
+  })
+
+  it('shows a missing image as a warning, not a plain skip (#794)', () => {
+    expect(drillStatus('skipped_image_missing')).toMatchObject({ label: 'Skipped: image missing', tone: 'text-warning' })
+  })
+})
+
+describe('containerNotes', () => {
+  it('describes the image, a tag fallback and an out-of-memory kill', () => {
+    expect(containerNotes(null)).toEqual([])
+    expect(containerNotes({ status: 'passed' })).toEqual([])
+    const notes = containerNotes({ image_ref: 'postgres:16 (image 111111111111)', used_tag_fallback: true, oom_killed: true })
+    expect(notes.map((n) => n.warn)).toEqual([false, true, true])
+    expect(notes[0].text).toBe('Image: postgres:16 (image 111111111111)')
+    expect(notes[1].text).toMatch(/local image with the same tag/)
+    expect(notes[2].text).toMatch(/ran out of memory/)
   })
 })
 

@@ -53,6 +53,25 @@ type Listing struct {
 	// classic archives of every chain step that holds the item. A
 	// deduplicated restore streams chunks and downloads nothing first.
 	DownloadBytes int64
+	// Dump is the item's Database Dump artefact as the backup recorded it,
+	// for a container whose dump a throwaway server replays (#794); nil
+	// when the point holds none.
+	Dump *DumpRecord
+}
+
+// DumpRecord is what the backup recorded about an item's Database Dump: the
+// artefact (database.sql, database.archive, database.rdb) and the image of
+// the container that produced it.
+type DumpRecord struct {
+	// Kind is the engine recorded in the dump's metadata (database.meta.json
+	// or __dbdump_meta__).
+	Kind string
+	// Bytes is the dump's uncompressed size: what the drill stages.
+	Bytes int64
+	// Oplog: a MongoDB archive that carries the oplog.
+	Oplog bool
+	// Image is the image the container ran at backup time.
+	Image engine.DrillImage
 }
 
 // ErrNoListing reports a backup with no file list. A drill cannot tell which
@@ -68,6 +87,16 @@ type Plan struct {
 	// Omitted counts listed candidates left out of Expected by a bound. An
 	// item with omissions is never recorded as passed.
 	Omitted int
+	// Dump asks for the item's Database Dump artefact (Listing.Dump) to be
+	// restored into Workspace.DumpPath.
+	Dump bool
+	// StageBytes is the staging the kind needs beyond the restored files,
+	// such as a throwaway server's data directory. It counts toward the
+	// item's size bound and free-space check.
+	StageBytes int64
+	// Problem, when set, is why the kind applies but has nothing it can
+	// test; the item fails with it.
+	Problem string
 }
 
 // Workspace is one Backup Item extracted for a drill.
@@ -78,6 +107,14 @@ type Workspace struct {
 	Dir          string
 	Item         Candidate
 	RestorePoint db.RestorePoint
+	// DumpPath is the restored, uncompressed Database Dump when a plan
+	// asked for it (Plan.Dump), inside the drill's staging.
+	DumpPath string
+	// Dump is the listing's record of that dump.
+	Dump *DumpRecord
+	// ServerDir is an empty directory inside the drill's staging, for a
+	// throwaway database server's data.
+	ServerDir string
 }
 
 // Result is one kind's outcome on one Backup Item. Status is one of the

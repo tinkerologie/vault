@@ -81,6 +81,9 @@ func (e2eHost) ListForDrill(context.Context, db.RestorePoint, string, string) (d
 func (e2eHost) ExtractForDrill(context.Context, db.RestorePoint, string, string, []string, string, string) error {
 	return nil
 }
+func (e2eHost) ExtractDumpForDrill(context.Context, db.RestorePoint, string, string) (string, error) {
+	return "", nil
+}
 func (e2eHost) Broadcast(map[string]any)                           {}
 func (e2eHost) LogActivity(string, string, string, map[string]any) {}
 

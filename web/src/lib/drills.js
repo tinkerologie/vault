@@ -9,7 +9,9 @@ const STATUS = Object.freeze({
   failed: { label: 'Failed', tone: 'text-danger', icon: ICONS.error },
   incomplete: { label: 'Incomplete', tone: 'text-warning', icon: ICONS.warning },
   skipped: { label: 'Skipped', tone: 'text-text-muted', icon: ICONS.minus },
-  skipped_image_missing: { label: 'Skipped', tone: 'text-text-muted', icon: ICONS.minus },
+  // The recorded image is gone from this server (#794): a warning the
+  // operator can act on, never a failed backup.
+  skipped_image_missing: { label: 'Skipped: image missing', tone: 'text-warning', icon: ICONS.warning },
   cancelled: { label: 'Cancelled', tone: 'text-text-muted', icon: ICONS.close },
   running: { label: 'Running', tone: 'text-info', icon: ICONS.clock },
 })
@@ -56,6 +58,24 @@ export function latestDrillByPoint(runs) {
   for (const run of runs || []) {
     if (run?.restore_point_id == null || run.status === 'running') continue
     if (!out.has(run.restore_point_id)) out.set(run.restore_point_id, run)
+  }
+  return out
+}
+
+/**
+ * Notes about a Docker drill's throwaway container (#794): the image it ran,
+ * a local tag standing in for the recorded image, and an out-of-memory kill.
+ * Each note has `text` and `warn` (shown with a warning tone).
+ */
+export function containerNotes(outcome) {
+  const out = []
+  if (!outcome) return out
+  if (outcome.image_ref) out.push({ text: `Image: ${outcome.image_ref}`, warn: false })
+  if (outcome.used_tag_fallback) {
+    out.push({ text: 'The image the backup recorded is no longer on this server, so the local image with the same tag was used. It may be a newer version.', warn: true })
+  }
+  if (outcome.oom_killed) {
+    out.push({ text: 'The drill container ran out of memory. Raise the Restore Drill memory limit in Settings if this database needs more.', warn: true })
   }
   return out
 }
