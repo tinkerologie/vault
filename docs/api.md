@@ -81,6 +81,13 @@ The job payload's `schedule`, `verify_schedule` and `full_backup_schedule` field
 
 `full_backup_schedule` sets a separate schedule for full backups on an `incremental` or `differential` job. If `backup_type_chain` is `full`, Vault clears this field when you save. All runs for a full job are full backups.
 
+Container orchestration fields on the job payload (#798):
+
+- `container_order`: `unraid` (Unraid Docker-tab order, falling back to the item order at run time when `userprefs.cfg` is absent) or `custom` (item `sort_order`). `POST` defaults it to `unraid`; a `PUT` that omits it keeps the saved value. Jobs created before this field are `custom`.
+- `respect_autostart_delays`: apply Unraid's post-start waits from `unraid-autostart` (capped at 300 s) when restarting stopped containers. `POST` defaults it to `true` for `unraid` and `false` for `custom`; a `PUT` that omits it keeps the saved value.
+- `default_stop_timeout_seconds`: graceful stop timeout for container items, `1`–`600`, or `0` for Docker's default.
+- Per container item `settings`: `no_stop` (boolean) and `stop_timeout_seconds` (`1`–`600`; `0` or absent uses the job default). Out-of-range values are rejected with `400`.
+
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
 | Method | Endpoint                                           | Description                                                                                                                                                     |

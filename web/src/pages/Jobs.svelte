@@ -21,6 +21,8 @@
   import ItemPicker from '../components/ItemPicker.svelte'
   import ScheduleBuilder from '../components/ScheduleBuilder.svelte'
   import BackupModeSelector from '../components/BackupModeSelector.svelte'
+  import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
+  import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
   import ScriptBrowser from '../components/ScriptBrowser.svelte'
   import TypePicker from '../components/TypePicker.svelte'
   import Tooltip from '../components/Tooltip.svelte'
@@ -421,6 +423,10 @@
       defer_remote_upload: false,
       adaptive_enabled: false,
       auto_include_containers: false,
+      // Container orchestration (#798): new Jobs follow the Unraid Docker tab.
+      container_order: 'unraid',
+      respect_autostart_delays: true,
+      default_stop_timeout_seconds: 0,
       encryption: 'none',
       storage_dest_id: 0,
       retry_max_override: '',
@@ -602,6 +608,23 @@
           settings.database_dump = true
         } else {
           delete settings.database_dump
+        }
+        return { ...item, settings: JSON.stringify(settings) }
+      }),
+    }
+  }
+
+  // Per-container orchestration overrides (#798). A null value removes the
+  // key so the Job default applies.
+  function updateContainerOverrides(itemName, patch) {
+    form = {
+      ...form,
+      items: form.items.map((item) => {
+        if (item.item_type !== 'container' || item.item_name !== itemName) return item
+        const settings = { ...parseItemSettings(item) }
+        for (const [key, value] of Object.entries(patch)) {
+          if (value === null || value === false) delete settings[key]
+          else settings[key] = value
         }
         return { ...item, settings: JSON.stringify(settings) }
       }),
@@ -801,6 +824,9 @@
         defer_remote_upload: data.job.defer_remote_upload ?? false,
         adaptive_enabled: data.job.adaptive_enabled ?? false,
         auto_include_containers: data.job.auto_include_containers ?? false,
+        container_order: data.job.container_order || 'custom',
+        respect_autostart_delays: data.job.respect_autostart_delays ?? false,
+        default_stop_timeout_seconds: data.job.default_stop_timeout_seconds || 0,
         encryption: data.job.encryption || 'none',
         storage_dest_id: data.job.storage_dest_id || 0,
         // Backend uses null to mean "fall back to the global default". The
@@ -946,6 +972,9 @@
         defer_remote_upload: fullJob.defer_remote_upload ?? false,
         adaptive_enabled: fullJob.adaptive_enabled ?? false,
         auto_include_containers: fullJob.auto_include_containers ?? false,
+        container_order: fullJob.container_order || 'custom',
+        respect_autostart_delays: fullJob.respect_autostart_delays ?? false,
+        default_stop_timeout_seconds: fullJob.default_stop_timeout_seconds || 0,
         retry_max_override: fullJob.retry_max_override == null ? '' : String(fullJob.retry_max_override),
         retry_delays_override: fullJob.retry_delays_override == null ? '' : String(fullJob.retry_delays_override),
         anomaly_sensitivity: fullJob.anomaly_sensitivity || '',
@@ -1836,6 +1865,14 @@
           />
         </div>
 
+        {#if hasContainers}
+          <ContainerOrderOptions
+            bind:containerOrder={form.container_order}
+            bind:respectAutostartDelays={form.respect_autostart_delays}
+            bind:defaultStopTimeout={form.default_stop_timeout_seconds}
+          />
+        {/if}
+
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label for="backup_type" class="block text-sm font-medium text-text-muted mb-1.5">Backup Type</label>
@@ -2398,7 +2435,7 @@
           <details class="group">
             <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
               <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Container Mounts &amp; Exclusions
+              Container Settings, Mounts &amp; Exclusions
               {#if configured.containers}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
             </summary>
             <div class="space-y-4 mt-3 pl-6">
@@ -2411,6 +2448,12 @@
                 {@const exclId = `${uid}-cexcl-${cItem.item_name}`}
                 <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
                   <p class="text-sm font-medium text-text">{cItem.item_name}</p>
+
+                  <ContainerItemOverrides
+                    name={cItem.item_name}
+                    settings={parseItemSettings(cItem)}
+                    onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
+                  />
 
                   <!-- Database dump (issue #259). Offered only for containers
                        discovery recognised as a database server. -->
