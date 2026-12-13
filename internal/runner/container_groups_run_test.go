@@ -147,7 +147,7 @@ type groupSnapPlan struct {
 }
 
 func (p *groupSnapPlan) Filesystem() snapresume.Filesystem { return snapresume.ZFS }
-func (p *groupSnapPlan) Targets() []string               { return []string{"cache/appdata"} }
+func (p *groupSnapPlan) Targets() []string                 { return []string{"cache/appdata"} }
 func (p *groupSnapPlan) Take(context.Context) (batchSnapshotSession, error) {
 	p.s.ev.add("snapshot")
 	if p.s.takeErr != nil {
@@ -447,5 +447,187 @@ func TestContainerGroupStopFailureAbortsOnlyThatGroup(t *testing.T) {
 	}
 	if f.snaps.released != 0 || len(f.snaps.plans) != 1 {
 		t.Errorf("plans=%v released=%d", f.snaps.plans, f.snaps.released)
+	}
+}
+
+// Every backed-up member unchanged and no Database Dump: the group is not
+// stopped, and each member runs its own normal backup path (whose complete
+// change check still decides for that container).
+func TestContainerGroupUnchangedIsNotStopped(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	f.prober.unchanged = map[string]bool{"db": true, "app": true}
+	run := f.run(t)
+	if run.Status != "completed" {
+		t.Fatalf("status = %s", run.Status)
+	}
+	if got := f.ev.only("stop:", "start:", "snapshot", "dump:"); got != "" {
+		t.Fatalf("an unchanged group must not be stopped: %s", got)
+	}
+	if _, forced := f.backup.settings["db"]["no_stop"]; forced {
+		t.Error("members of an unstopped group keep their own stop decision")
+	}
+	if !strings.Contains(f.logText(t, run.ID), `Container Group "stack": unchanged since the last backup`) {
+		t.Errorf("run log:\n%s", f.logText(t, run.ID))
+	}
+	if res := f.results(t, run); res["db"]["container_group"] != "stack" {
+		t.Errorf("db = %v", res["db"])
+	}
+
+	// One member with a Database Dump forces the stop even when unchanged.
+	g := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack","database_dump":true}`},
+	})
+	g.prober.unchanged = map[string]bool{"db": true, "app": true}
+	g.run(t)
+	if got := g.ev.only("stop:"); got != "stop:app stop:db" {
+		t.Fatalf("stops = %q", got)
+	}
+}
+
+// A skip_backup member is stopped and started with its group but never
+// archived and is not counted in the run's items.
+func TestContainerGroupSkipBackupMemberIsOnlyCoordinated(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"vpn\"\n1=\"qbit\"\n", "vpn 4\n", [][2]string{
+		{"qbit", `{"group":"dl"}`}, {"vpn", `{"group":"dl","skip_backup":true}`},
+	})
+	run := f.run(t)
+	if run.Status != "completed" || run.ItemsTotal != 1 || run.ItemsDone != 1 {
+		t.Fatalf("run = %s total=%d done=%d", run.Status, run.ItemsTotal, run.ItemsDone)
+	}
+	want := "stop:qbit stop:vpn snapshot start:vpn wait:4s start:qbit archive:qbit release"
+	if got := f.ev.only("stop:", "start:", "snapshot", "wait:", "archive:", "release"); got != want {
+		t.Fatalf("sequence = %s, want %s", got, want)
+	}
+	if got := f.snaps.plans; len(got) != 1 || strings.Join(got[0], ",") != "/mnt/cache/appdata/qbit" {
+		t.Fatalf("a coordinated member needs no snapshot: %v", got)
+	}
+	if _, ok := f.results(t, run)["vpn"]; ok {
+		t.Error("a skip_backup member has no item result")
+	}
+	if !strings.Contains(f.logText(t, run.ID), "Not backing up vpn: only stopped and started with Container Group \"dl\"") {
+		t.Errorf("run log:\n%s", f.logText(t, run.ID))
+	}
+}
+
+// A coordinated member Vault could not restart fails the run: a container
+// left down never yields a green run, even with nothing archived for it.
+func TestContainerGroupRestartFailureOfCoordinatedMemberIsPartial(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"vpn\"\n1=\"qbit\"\n", "", [][2]string{
+		{"qbit", `{"group":"dl"}`}, {"vpn", `{"group":"dl","skip_backup":true}`},
+	})
+	f.docker.startFail = map[string]bool{"id-vpn": true}
+	run := f.run(t)
+	if run.Status != "partial" || run.ItemsFailed != 1 || run.ItemsDone != 1 {
+		t.Fatalf("run = %s done=%d failed=%d", run.Status, run.ItemsDone, run.ItemsFailed)
+	}
+	res := f.results(t, run)
+	if res["vpn"]["status"] != "failed" || !strings.Contains(res["vpn"]["error"].(string), "start refused") {
+		t.Errorf("vpn = %v", res["vpn"])
+	}
+}
+
+// A panic while a member archives still restarts the group in start order
+// and releases the shared snapshot exactly once.
+func TestContainerGroupPanicRestartsAndReleases(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack","snapshot_resume":"off"}`}, {"db", `{"group":"stack"}`},
+	})
+	f.backup.panicOn = "app"
+	run := f.run(t)
+	if run.Status != "failed" {
+		t.Fatalf("status = %s", run.Status)
+	}
+	if got := f.ev.only("stop:", "start:"); got != "stop:app stop:db start:db start:app" {
+		t.Fatalf("sequence = %s", got)
+	}
+	if !f.running("db") || !f.running("app") {
+		t.Fatal("a panic left the group down")
+	}
+
+	g := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	g.backup.panicOn = "app"
+	g.run(t)
+	if g.snaps.released != 1 {
+		t.Fatalf("snapshot released %d times, want 1", g.snaps.released)
+	}
+}
+
+// A snapshot that cannot be created falls back (warning, not partial): the
+// group stays stopped while archived, then restarts.
+func TestContainerGroupSnapshotCreateFailureFallsBack(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	f.snaps.takeErr = errors.New("out of space")
+	run := f.run(t)
+	if run.Status != "completed" {
+		t.Fatalf("status = %s", run.Status)
+	}
+	if got := f.ev.only("stop:", "start:", "snapshot", "archive:"); got != "stop:app stop:db snapshot archive:db archive:app start:db start:app" {
+		t.Fatalf("sequence = %s", got)
+	}
+	res := f.results(t, run)
+	if res["app"]["snapshot_mode"] != "fallback" || !strings.Contains(res["app"]["snapshot_fallback_reason"].(string), "out of space") {
+		t.Errorf("app = %v", res["app"])
+	}
+	entries, _ := f.d.ListRunLogEntries(context.Background(), run.ID, 0, 500)
+	warned := false
+	for _, e := range entries {
+		if strings.Contains(e.Message, "creating the snapshot failed: out of space") && e.Level == runLogLevelWarn {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Error("a failed snapshot creation is logged as a warning")
+	}
+}
+
+// Cancelling the run while a group is stopped still restarts it; nothing
+// after the cancel is archived.
+func TestContainerGroupCancelStillRestarts(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n2=\"web\"\n", "db 30\n", [][2]string{
+		{"app", `{"group":"stack","snapshot_resume":"off"}`}, {"db", `{"group":"stack"}`}, {"web", ""},
+	})
+	f.backup.cancelOn = "db"
+	f.backup.cancel = func() { _ = f.r.CancelJob(f.jobID) }
+	run := f.run(t)
+	if run.Status != "cancelled" {
+		t.Fatalf("status = %s", run.Status)
+	}
+	if got := f.ev.only("start:", "archive:"); got != "archive:db start:db start:app" {
+		t.Fatalf("sequence = %s", got)
+	}
+	if !f.running("db") || !f.running("app") {
+		t.Fatal("cancel left the group down")
+	}
+}
+
+// Keep running members are never stopped; a member that was not running is
+// never started; both are still backed up.
+func TestContainerGroupNeverStartsWhatItDidNotStop(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n2=\"idle\"\n", "", [][2]string{
+		{"app", `{"group":"stack","no_stop":true}`}, {"db", `{"group":"stack"}`}, {"idle", `{"group":"stack"}`},
+	})
+	f.docker.running["id-idle"] = false
+	run := f.run(t)
+	if run.Status != "completed" || run.ItemsDone != 3 {
+		t.Fatalf("run = %s done=%d", run.Status, run.ItemsDone)
+	}
+	if got := f.ev.only("stop:", "start:"); got != "stop:db start:db" {
+		t.Fatalf("stops/starts = %s", got)
+	}
+	if f.running("idle") {
+		t.Fatal("a container that was not running was started")
+	}
+	if f.backup.views["app"] || f.backup.views["idle"] {
+		t.Error("only members the group stopped read the shared snapshot")
+	}
+	res := f.results(t, run)
+	if _, ok := res["app"]["container_downtime_ms"]; ok {
+		t.Error("a kept-running member has no downtime")
 	}
 }

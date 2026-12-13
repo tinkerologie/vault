@@ -169,11 +169,13 @@ type batchMember struct {
 	probeErr error
 }
 
-func (m batchMember) name() string          { return m.item.ItemName }
-func (m batchMember) coordinateOnly() bool  { return db.CoordinateOnly(m.settings) }
-func (m batchMember) keepRunning() bool     { b, _ := m.settings["no_stop"].(bool); return b }
-func (m batchMember) databaseDump() bool    { b, _ := m.settings["database_dump"].(bool); return b }
-func (m batchMember) stoppable() bool       { return !m.keepRunning() && m.probeErr == nil && m.probe.Running }
+func (m batchMember) name() string         { return m.item.ItemName }
+func (m batchMember) coordinateOnly() bool { return db.CoordinateOnly(m.settings) }
+func (m batchMember) keepRunning() bool    { b, _ := m.settings["no_stop"].(bool); return b }
+func (m batchMember) databaseDump() bool   { b, _ := m.settings["database_dump"].(bool); return b }
+func (m batchMember) stoppable() bool {
+	return !m.keepRunning() && m.probeErr == nil && m.probe.Running
+}
 func (m batchMember) changedOrUnknown() bool { return m.probeErr != nil || m.probe.Changed }
 
 // containerOrchestration runs the Container Groups of one Backup Run and
