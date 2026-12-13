@@ -14,12 +14,10 @@ func TestReapOrphansDestroysOnlyVaultSnapshotsNotInUse(t *testing.T) {
 		Mount{Root: "/", MountPoint: "/run/vault/snap/vault_appdata_20261212_010000_4_0", FSType: "zfs", Source: "cache/appdata@vault_appdata_20261212_010000_4"},
 	)
 	m := newTestManager(f)
-	// In use by a running backup: must survive.
-	plan, _ := m.Plan([]string{"/mnt/cache/appdata/plex/db"})
-	sess, err := plan.Take(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	// In use by a running backup (registered, not yet released): must
+	// survive. A live Session also keeps the reaper out entirely.
+	m.track("cache/appdata@vault_appdata_20261213_104207_1", 1)
+	f.snaps["cache/appdata@vault_appdata_20261213_104207_1"] = true
 	for _, s := range []string{
 		"cache/appdata@vault_appdata_20261212_010000_4", // orphan
 		"cache/appdata@vault_backup_20261212_010000",    // ZFSHandler's own
@@ -57,7 +55,6 @@ func TestReapOrphansDestroysOnlyVaultSnapshotsNotInUse(t *testing.T) {
 			t.Fatalf("unexpected delete %q", c)
 		}
 	}
-	sess.Release()
 }
 
 func TestReapOrphansSkipsFilesystemsThatAreAbsent(t *testing.T) {

@@ -13,3 +13,4 @@ func (otherSystem) Stat(string) (FileID, error)             { return FileID{}, E
 func (otherSystem) FSMagic(string) (int64, error)           { return 0, ErrUnsupported }
 func (otherSystem) Getxattr(string, string) ([]byte, error) { return nil, ErrUnsupported }
 func (otherSystem) MountInfo() ([]Mount, error)             { return nil, ErrUnsupported }
+func (otherSystem) DeleteSubvolume(string, string) error    { return ErrUnsupported }

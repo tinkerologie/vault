@@ -70,9 +70,22 @@ func (s *Session) Release() { s.once.Do(s.release) }
 // can fall back to stop-and-archive with nothing left behind.
 func (p *Plan) Take(ctx context.Context) (*Session, error) {
 	m := p.m
+	// Held until Release so the orphan reaper never runs beside a live
+	// session (RUnlock from another goroutine is allowed).
+	m.reapMu.RLock()
 	name := m.nextName()
 	s := &Session{plan: p}
-	s.release = func() { m.releaseAll(s.taken) }
+	s.release = func() {
+		m.releaseAll(s.taken)
+		m.reapMu.RUnlock()
+	}
+	// The plan was made before the container stopped, which can take
+	// minutes; the mover or the operator may have changed where the data
+	// lives meanwhile. Check again right before snapshotting.
+	if err := p.recheck(); err != nil {
+		s.Release()
+		return nil, err
+	}
 	for i, t := range p.targets {
 		tk, err := m.takeOne(ctx, t, name, i)
 		if tk.zfsSnap != "" || tk.btrfsPath != "" {
@@ -92,25 +105,29 @@ func (m *Manager) takeOne(ctx context.Context, t target, name string, idx int) (
 	tk := taken{t: t}
 	if t.fs == Btrfs {
 		path := filepath.Join(t.snapDir, BtrfsPrefix+name)
+		// Registered before it exists, so no reaper can see it unprotected.
+		m.track(path, 1)
 		if _, err := m.sys.Run(cctx, "btrfs", "subvolume", "snapshot", "-r", t.subvol, path); err != nil {
-			// A failed snapshot can still leave the subvolume behind.
+			// A failed snapshot can still leave the subvolume behind; it
+			// stays registered until Release removes it.
 			if _, statErr := m.sys.Stat(path); statErr == nil {
 				tk.btrfsPath = path
-				m.track(path, 1)
+			} else {
+				m.track(path, -1)
 			}
 			return tk, fmt.Errorf("creating btrfs snapshot of %s: %w", t.subvol, err)
 		}
 		tk.btrfsPath = path
-		m.track(path, 1)
 		tk.readRoot = path // the snapshot is of the subvolume root
 		return tk, nil
 	}
 	snap := t.dataset + "@" + ZFSPrefix + name
+	m.track(snap, 1)
 	if _, err := m.sys.Run(cctx, "zfs", "snapshot", snap); err != nil {
+		m.track(snap, -1)
 		return tk, fmt.Errorf("creating ZFS snapshot %s: %w", snap, err)
 	}
 	tk.zfsSnap = snap
-	m.track(snap, 1)
 	dotZFS := filepath.Join(t.mountPoint, ".zfs", "snapshot", ZFSPrefix+name)
 	if _, err := m.sys.Stat(dotZFS); err == nil {
 		tk.readRoot = dotZFS
@@ -212,7 +229,10 @@ func zfsGone(err error) bool {
 
 // deleteBtrfs deletes exactly one Vault btrfs snapshot after checking that
 // the path is clean and absolute, carries the Vault name, is not reached
-// through a symlink, and is a subvolume root. It never passes -R.
+// through a symlink, and is a subvolume root. The delete itself goes
+// through System.DeleteSubvolume, which holds the parent directory open
+// without following symlinks and re-checks the entry there, so a path
+// swapped after these checks cannot redirect it. Never recursive.
 func (m *Manager) deleteBtrfs(ctx context.Context, path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return fmt.Errorf("refusing to delete %s: not a clean absolute path", path)
@@ -232,8 +252,45 @@ func (m *Manager) deleteBtrfs(ctx context.Context, path string) error {
 	if id.Ino != btrfsSubvolumeRootIno {
 		return fmt.Errorf("refusing to delete %s: not a btrfs subvolume", path)
 	}
-	if _, err := m.sys.Run(ctx, "btrfs", "subvolume", "delete", path); err != nil {
+	if err := m.sys.DeleteSubvolume(filepath.Dir(path), filepath.Base(path)); err != nil {
 		return fmt.Errorf("deleting btrfs snapshot %s: %w", path, err)
+	}
+	return nil
+}
+
+// recheck resolves every planned source again and refuses to go on when
+// any of them is no longer eligible or now maps to another snapshot target.
+func (p *Plan) recheck() error {
+	m := p.m
+	mounts, err := m.sys.MountInfo()
+	if err != nil {
+		return ineligible("cannot read the mount table: %v", err)
+	}
+	realBySource := map[string]string{}
+	for src, ref := range p.sources {
+		real, t, err := m.resolve(src, mounts)
+		if err != nil {
+			var inel *IneligibleError
+			if errors.As(err, &inel) {
+				return ineligible("%s changed after the container stopped: %s", src, inel.Reason)
+			}
+			return err
+		}
+		want := p.targets[ref.target]
+		rel, relErr := filepath.Rel(t.base(), real)
+		if t.key() != want.key() || t.base() != want.base() || relErr != nil || rel != ref.rel {
+			return ineligible("%s changed after the container stopped: it now resolves to %s", src, real)
+		}
+		realBySource[src] = real
+	}
+	if p.fs == Btrfs {
+		if err := m.checkNestedSubvolumes(p, realBySource, mounts); err != nil {
+			var inel *IneligibleError
+			if errors.As(err, &inel) {
+				return ineligible("eligibility changed after the container stopped: %s", inel.Reason)
+			}
+			return err
+		}
 	}
 	return nil
 }

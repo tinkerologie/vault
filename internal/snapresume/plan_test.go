@@ -57,6 +57,7 @@ func TestPlanDeclinesIneligibleContainersWithAReason(t *testing.T) {
 			f.mounts = append(f.mounts, Mount{Root: "/", MountPoint: "/mnt/fast", FSType: "btrfs", Source: "/dev/sdb1"})
 			f.magic["/mnt/fast"] = btrfsSuperMagic
 			f.inodes["/mnt/fast"] = btrfsSubvolumeRootIno
+			f.inodes["/mnt/fast/appdata"] = btrfsSubvolumeRootIno
 			f.addPath("/mnt/fast/appdata/x")
 			return f
 		}, []string{"/mnt/cache/appdata/plex/db", "/mnt/fast/appdata/x"}, "span ZFS and btrfs"},
@@ -90,8 +91,8 @@ func TestPlanAcceptsSingleLocationShfsShare(t *testing.T) {
 	if plan.Filesystem() != Btrfs {
 		t.Fatalf("filesystem = %q, want btrfs", plan.Filesystem())
 	}
-	if got := plan.Targets(); len(got) != 1 || got[0] != "/mnt/fast" {
-		t.Fatalf("targets = %v, want the pool's top-level subvolume once", got)
+	if got := plan.Targets(); len(got) != 1 || got[0] != "/mnt/fast/appdata" {
+		t.Fatalf("targets = %v, want the share's subvolume once", got)
 	}
 }
 

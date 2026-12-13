@@ -419,8 +419,9 @@ func (s *zfsOnlySystem) Run(_ context.Context, name string, args ...string) ([]b
 	s.cmds = append(s.cmds, name+" "+strings.Join(args, " "))
 	return nil, nil
 }
-func (*zfsOnlySystem) MkdirAll(string, os.FileMode) error { return nil }
-func (*zfsOnlySystem) Remove(string) error                { return nil }
+func (*zfsOnlySystem) MkdirAll(string, os.FileMode) error   { return nil }
+func (*zfsOnlySystem) Remove(string) error                  { return nil }
+func (*zfsOnlySystem) DeleteSubvolume(string, string) error { return nil }
 
 func TestManagerSnapshotterTakesAndReleasesRealPlans(t *testing.T) {
 	sys := &zfsOnlySystem{}

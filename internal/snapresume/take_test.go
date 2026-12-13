@@ -148,7 +148,7 @@ func TestReleaseFallsBackToDeferredDestroyWhenBusy(t *testing.T) {
 	}
 }
 
-func TestTakeBtrfsSnapshotsInsideTheShareDirectory(t *testing.T) {
+func TestTakeBtrfsSnapshotsInsideTheShareSubvolume(t *testing.T) {
 	f := btrfsHost()
 	m := newTestManager(f)
 	plan, err := m.Plan([]string{"/mnt/user/appdata/plex/config", "/mnt/user/appdata/sonarr"})
@@ -160,14 +160,15 @@ func TestTakeBtrfsSnapshotsInsideTheShareDirectory(t *testing.T) {
 		t.Fatalf("Take: %v", err)
 	}
 	const snap = "/mnt/fast/appdata/.vault_snap_20261213_104207_1"
-	if got, _ := sess.ReadPath("/mnt/user/appdata/sonarr"); got != snap+"/appdata/sonarr" {
+	if got, _ := sess.ReadPath("/mnt/user/appdata/sonarr"); got != snap+"/sonarr" {
 		t.Fatalf("ReadPath = %q", got)
 	}
 	sess.Release()
 	want := []string{
-		"btrfs subvolume list /mnt/fast",
-		"btrfs subvolume snapshot -r /mnt/fast " + snap,
-		"btrfs subvolume delete " + snap,
+		"btrfs subvolume list /mnt/fast", // Plan
+		"btrfs subvolume list /mnt/fast", // re-check after the stop
+		"btrfs subvolume snapshot -r /mnt/fast/appdata " + snap,
+		"delete-subvolume /mnt/fast/appdata .vault_snap_20261213_104207_1",
 	}
 	if got := f.commandLog(); !slices.Equal(got, want) {
 		t.Fatalf("commands = %q, want %q", got, want)
@@ -201,7 +202,7 @@ func TestBtrfsDeleteRefusesAnythingButAVaultSnapshot(t *testing.T) {
 		t.Fatalf("deleteBtrfs of a real Vault snapshot: %v", err)
 	}
 	for _, c := range f.commandLog() {
-		if c != "btrfs subvolume delete /mnt/fast/appdata/.vault_snap_20261213_104207_9" {
+		if c != "delete-subvolume /mnt/fast/appdata .vault_snap_20261213_104207_9" {
 			t.Fatalf("unexpected command %q", c)
 		}
 	}

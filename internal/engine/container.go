@@ -1239,7 +1239,9 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// safe on a running container.
 	needsStop := wasRunning && !noStop
 	var volChanges map[string]bool
-	if needsStop && hasChangedSince {
+	// A container that copies data out while running (Database Dump) is
+	// never skipped as unchanged: see liveCopyBeforeStop.
+	if needsStop && hasChangedSince && !liveCopyBeforeStop(item.Settings) {
 		// Accepted race: if a file changes between this pre-check and the
 		// archiving loop, that volume is backed up live instead of
 		// stopped. This matches pre-#253 behaviour but it's ultimately
@@ -1455,9 +1457,6 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			// cross-run correlation key.
 			resolvedSource := resolveMountSource(mount.Source)
 			entry.ResolvedSource = resolvedSource
-			// Read from the Snapshot-and-Resume snapshot when one was taken;
-			// the manifest keeps the original host paths.
-			readSource := q.readPath(resolvedSource)
 			// A source that only resolves into a protected tree (an appdata
 			// symlink to /etc) gets the same skip as one written that way
 			// (issue #742).
@@ -1467,6 +1466,12 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				entry.SkipReason = systemPathSkipReason
 				manifest = append(manifest, entry)
 				continue
+			}
+			// Read from the Snapshot-and-Resume snapshot when one was taken;
+			// the manifest keeps the original host paths.
+			readSource, rpErr := q.readPath(resolvedSource)
+			if rpErr != nil {
+				return rpErr
 			}
 			reuseListing := reuseParentVolumeListing(mount.Source, resolvedSource, prevResolvedBySource)
 			if hasChangedSince && !reuseListing {
@@ -2757,7 +2762,9 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 
 	needsStop := wasRunning && !noStop
 	var volChanges map[string]bool
-	if needsStop && hasChangedSince {
+	// A container that copies data out while running (Database Dump) is
+	// never skipped as unchanged: see liveCopyBeforeStop.
+	if needsStop && hasChangedSince && !liveCopyBeforeStop(item.Settings) {
 		// Accepted race: if a file changes between this pre-check and the
 		// archiving loop, that volume is backed up live instead of stopped.
 		//
@@ -2892,7 +2899,10 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 			}
 			// Read from the Snapshot-and-Resume snapshot when one was taken;
 			// mnt.Source stays the manifest key.
-			readSource := q.readPath(resolvedSource)
+			readSource, rpErr := q.readPath(resolvedSource)
+			if rpErr != nil {
+				return rpErr
+			}
 
 			// Classify the inode, the same way the classic path does with
 			// os.Lstat — the chunked path assumed every mount was a directory

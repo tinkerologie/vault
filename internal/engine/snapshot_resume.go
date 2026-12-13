@@ -208,7 +208,14 @@ func (h *ContainerHandler) beginQuiesce(ctx context.Context, item BackupItem, co
 	q.note(25, fmt.Sprintf("taking %s snapshot", fsLabel(plan.Filesystem())))
 	sess, terr := plan.Take(ctx)
 	if terr != nil {
-		q.fallback("creating the snapshot failed: "+terr.Error(), true)
+		var inel *snapresume.IneligibleError
+		if errors.As(terr, &inel) {
+			// Re-checked after the stop and no longer eligible (the
+			// mover spread the share, a symlink moved): a plain fallback.
+			q.fallback(inel.Reason, false)
+		} else {
+			q.fallback("creating the snapshot failed: "+terr.Error(), true)
+		}
 		return q, nil
 	}
 	q.session = sess
@@ -231,19 +238,39 @@ func (q *quiesce) fallback(reason string, createFailed bool) {
 	log.Printf("engine: container %s: Snapshot-and-Resume not used, archiving while stopped: %s", q.name, reason)
 }
 
-// readPath maps a volume's resolved source to where it is archived from.
-func (q *quiesce) readPath(source string) string {
-	if q.session != nil {
+// readPath maps a volume's resolved source to the path it is archived
+// from. With a snapshot (this backup's or a shared view) every volume must
+// come from it: the container is running again, so a source the snapshot
+// does not cover is an error, never a silent read of the live tree while
+// the item reports snapshot mode.
+//
+// This is the hook for anything else that reads volume files after the
+// quiesce, such as #791's SQLite online copy: read from the returned path,
+// never from the live resolved source.
+func (q *quiesce) readPath(source string) (string, error) {
+	switch {
+	case q.session != nil:
 		if p, ok := q.session.ReadPath(source); ok {
-			return p
+			return p, nil
 		}
-	}
-	if q.view != nil {
+		return "", fmt.Errorf("volume %s is not in the Snapshot-and-Resume snapshot; refusing to read it live from the running container", source)
+	case q.view != nil:
 		if p, ok := q.view.ReadPath(source); ok {
-			return p
+			return p, nil
 		}
+		return "", fmt.Errorf("volume %s is not in the shared snapshot; refusing to read it live from the running container", source)
 	}
-	return source
+	return source, nil
+}
+
+// liveCopyBeforeStop reports whether the item copies data out of the
+// running container before it is stopped: a Database Dump today, and
+// #791's SQLite online backup when it lands (add its setting here). Such a
+// container is never skipped by the differential "unchanged" check — the
+// copy itself writes while the container runs, so its volumes are always
+// archived stopped (the same rule #800's batch spec states).
+func liveCopyBeforeStop(settings map[string]any) bool {
+	return databaseDumpEnabled(settings)
 }
 
 // restart starts the container again if this backup stopped it. It is

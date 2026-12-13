@@ -47,6 +47,11 @@ type System interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 	MkdirAll(path string, perm os.FileMode) error
 	Remove(path string) error
+	// DeleteSubvolume deletes the read-only btrfs subvolume name inside
+	// dir. dir is opened without following any symlink and held open;
+	// name is re-checked through that handle (a subvolume root, read-only,
+	// not a symlink) and deleted by name in that same directory.
+	DeleteSubvolume(dir, name string) error
 }
 
 // ErrUnsupported is returned by the non-Linux System for kernel calls that

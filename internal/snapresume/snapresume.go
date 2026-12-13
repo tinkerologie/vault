@@ -91,7 +91,9 @@ type Manager struct {
 
 	mu     sync.Mutex
 	active map[string]int // "ds@snap" or btrfs snapshot path -> users
-	reapMu sync.Mutex
+	// reapMu keeps the orphan reaper out while any Session is live: Take
+	// read-locks it until Release, ReapOrphans write-locks it.
+	reapMu sync.RWMutex
 }
 
 // New returns a Manager over sys.
@@ -266,23 +268,28 @@ func (m *Manager) resolve(src string, mounts []Mount) (string, target, error) {
 		if !datasetRE.MatchString(mnt.Source) {
 			return "", target{}, ineligible("%s is on an unexpected dataset name %q", src, mnt.Source)
 		}
+		if mnt.Root != "/" {
+			// A bind mount of part of a dataset: .zfs and the snapshot's
+			// root are the dataset's, not this mount point's.
+			return "", target{}, ineligible("%s is on a mount that mounts only %s of dataset %s; only a dataset mounted at its root can be snapshotted", src, mnt.Root, mnt.Source)
+		}
 		return real, target{fs: ZFS, dataset: mnt.Source, mountPoint: mnt.MountPoint}, nil
 	}
 	subvol, err := m.subvolumeRoot(real, mnt.MountPoint)
 	if err != nil {
 		return "", target{}, ineligible("cannot find the btrfs subvolume of %s: %v", src, err)
 	}
-	t := target{fs: Btrfs, subvol: subvol, snapDir: subvol}
-	if subvol == mnt.MountPoint {
-		// The pool's top level: a snapshot there would look like a new
-		// Unraid User Share, so it goes inside the share directory.
-		rel, _ := filepath.Rel(subvol, real)
-		if rel == "." {
-			return "", target{}, ineligible("%s is a pool root", src)
-		}
-		t.snapDir = filepath.Join(subvol, strings.SplitN(rel, "/", 2)[0])
+	if poolRoot := filepath.Join(mntRoot, pool); subvol == poolRoot {
+		// Shares on a default Unraid btrfs pool are plain directories in
+		// the top-level subvolume. Snapshotting it would capture every
+		// share, docker.img and vdisks, pin the whole pool's space and
+		// leave a pool-sized tree inside a share the mover may walk.
+		share := strings.SplitN(strings.TrimPrefix(real, poolRoot+"/"), "/", 2)[0]
+		return "", target{}, ineligible("%s: the share %s is not its own btrfs subvolume; only a share or folder that is a subvolume can be snapshotted", src, share)
 	}
-	return real, t, nil
+	// The snapshot sits inside the subvolume it captures, so it is never
+	// at a pool root (where Unraid would show it as a share).
+	return real, target{fs: Btrfs, subvol: subvol, snapDir: subvol}, nil
 }
 
 // resolveShfs maps a non-exclusive /mnt/user path to the single disk or

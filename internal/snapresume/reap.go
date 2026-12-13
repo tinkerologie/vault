@@ -7,7 +7,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
+
+// reapPollInterval is how often a waiting reaper checks for live sessions.
+const reapPollInterval = 20 * time.Millisecond
 
 // tempMountRE is the mount point name Take uses for snapdir=disabled.
 var tempMountRE = regexp.MustCompile(`^vault_appdata_[0-9]{8}_[0-9]{6}_[0-9]+_[0-9]+$`)
@@ -27,11 +31,20 @@ type ReapReport struct {
 // runs at daemon startup and before a Backup Run that uses
 // Snapshot-and-Resume.
 func (m *Manager) ReapOrphans(ctx context.Context) ReapReport {
-	m.reapMu.Lock()
-	defer m.reapMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, releaseTimeout)
 	defer cancel()
 	var rep ReapReport
+	// Wait for live sessions to be released. TryLock polling, unlike Lock,
+	// never blocks a new Take behind a waiting reaper.
+	for !m.reapMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			rep.Errors = append(rep.Errors, errors.New("skipped: Snapshot-and-Resume snapshots are in use"))
+			return rep
+		case <-time.After(reapPollInterval):
+		}
+	}
+	defer m.reapMu.Unlock()
 	mounts, err := m.sys.MountInfo()
 	if err != nil {
 		if !errors.Is(err, ErrUnsupported) {

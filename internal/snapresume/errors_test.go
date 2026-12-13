@@ -111,6 +111,7 @@ func TestPlanDeclinesMoreEdgeCases(t *testing.T) {
 		{"btrfs without subvolume root", func() *fakeSystem {
 			f := btrfsHost()
 			delete(f.inodes, "/mnt/fast")
+			delete(f.inodes, "/mnt/fast/appdata")
 			return f
 		}, "/mnt/fast/appdata/sonarr", "cannot find the btrfs subvolume"},
 		{"btrfs stat failure", func() *fakeSystem {
@@ -195,7 +196,7 @@ func TestTakeFailures(t *testing.T) {
 			t.Fatal("Take must fail")
 		}
 		log := f.commandLog()
-		if last := log[len(log)-1]; !strings.HasPrefix(last, "btrfs subvolume delete /mnt/fast/appdata/.vault_snap_") {
+		if last := log[len(log)-1]; !strings.HasPrefix(last, "delete-subvolume /mnt/fast/appdata .vault_snap_") {
 			t.Fatalf("partial snapshot not deleted: %q", log)
 		}
 	})
@@ -244,7 +245,7 @@ func TestDeleteBtrfsReportsCommandAndStatFailures(t *testing.T) {
 		t.Fatal("stat failure must fail")
 	}
 	delete(f.statErr, p)
-	f.failRun = failing(func(n string, _ []string) bool { return n == "btrfs" }, "busy")
+	f.deleteErr = errors.New("device or resource busy")
 	if err := m.deleteBtrfs(context.Background(), p); err == nil || !strings.Contains(err.Error(), "deleting btrfs snapshot") {
 		t.Fatalf("err = %v", err)
 	}

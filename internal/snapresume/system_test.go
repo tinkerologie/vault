@@ -95,6 +95,22 @@ func TestDefaultSystemOnThisPlatform(t *testing.T) {
 	if _, err := sys.FSMagic(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("FSMagic of a missing path must fail")
 	}
+	// DeleteSubvolume refuses anything that is not a read-only btrfs
+	// subvolume, a path through a symlink, and multi-component names.
+	if err := os.Mkdir(filepath.Join(dir, "plain"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{dir, "plain"}, {dir, "missing"}, {dir, "../plain"}, {dir, ".."}, {dir, ""}, {filepath.Join(dir, "link"), "plain"}, {filepath.Join(dir, "absent"), "plain"}} {
+		if err := sys.DeleteSubvolume(c[0], c[1]); err == nil {
+			t.Fatalf("DeleteSubvolume(%q, %q) succeeded", c[0], c[1])
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "plain")); err != nil {
+		t.Fatalf("plain directory touched: %v", err)
+	}
 	mounts, err := sys.MountInfo()
 	if err != nil && !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("MountInfo: %v", err)

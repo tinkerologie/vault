@@ -35,6 +35,7 @@ type fakeSystem struct {
 	// snapdirDisabled hides <mountpoint>/.zfs (zfs snapdir=disabled).
 	snapdirDisabled bool
 	btrfsLst        map[string]string
+	deleteErr       error // DeleteSubvolume failure
 }
 
 func newFakeSystem() *fakeSystem {
@@ -144,6 +145,19 @@ func (f *fakeSystem) Remove(p string) error {
 	return nil
 }
 
+func (f *fakeSystem) DeleteSubvolume(dir, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "delete-subvolume "+dir+" "+name)
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	p := filepath.Join(dir, name)
+	delete(f.snaps, p)
+	delete(f.exists, p)
+	return nil
+}
+
 func (f *fakeSystem) commandLog() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -188,10 +202,6 @@ func (f *fakeSystem) Run(ctx context.Context, name string, args ...string) ([]by
 			f.exists[q] = true
 		}
 		f.inodes[dst] = btrfsSubvolumeRootIno
-	case name == "btrfs" && args[0] == "subvolume" && args[1] == "delete":
-		p := args[len(args)-1]
-		delete(f.snaps, p)
-		delete(f.exists, p)
 	case name == "btrfs" && args[0] == "subvolume" && args[1] == "list":
 		return []byte(f.btrfsLst[args[len(args)-1]]), nil
 	case name == "mount":
@@ -237,7 +247,7 @@ func zfsHost() *fakeSystem {
 }
 
 // btrfsHost is an Unraid host with a btrfs pool "fast" mounted at its top
-// level, whose shares are plain directories.
+// level, whose appdata share is its own subvolume.
 func btrfsHost() *fakeSystem {
 	f := newFakeSystem()
 	f.mounts = []Mount{
@@ -247,6 +257,8 @@ func btrfsHost() *fakeSystem {
 	f.magic["/mnt/fast"] = btrfsSuperMagic
 	f.magic["/mnt/user"] = fuseSuperMagic
 	f.inodes["/mnt/fast"] = btrfsSubvolumeRootIno
+	f.inodes["/mnt/fast/appdata"] = btrfsSubvolumeRootIno
+	f.btrfsLst["/mnt/fast"] = "ID 256 gen 5 top level 5 path appdata\n"
 	for _, p := range []string{"/mnt/fast/appdata/plex/config", "/mnt/fast/appdata/sonarr", "/mnt/user/appdata/plex/config", "/mnt/user/appdata/sonarr"} {
 		f.addPath(p)
 	}
