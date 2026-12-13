@@ -20,7 +20,15 @@ func TestMilestoneOneEventsAreRegistered(t *testing.T) {
 }
 
 func TestRegisterEventIsExtensible(t *testing.T) {
-	// A later milestone registers its own events the same way.
+	// A later milestone registers its own events the same way. Restore the
+	// registry afterwards so the test can run again (-count) and other tests
+	// never see the test-only event.
+	saved := Events()
+	t.Cleanup(func() {
+		events.Lock()
+		events.specs = saved
+		events.Unlock()
+	})
 	key := Event("testonly.extension")
 	if err := RegisterEvent(EventSpec{Key: key, Label: "Test extension", Group: "Test"}); err != nil {
 		t.Fatal(err)

@@ -304,7 +304,10 @@ func TestOpenPinnedDirEdgeCases(t *testing.T) {
 
 func TestCheckStageCleanupLocation(t *testing.T) {
 	t.Parallel()
-	for _, ok := range []string{"/mnt/cache/.vault-stage", "/mnt/user/backups/.vault-stage", "/boot/.vault-stage", "/tmp/x/.vault-stage"} {
+	// A temp directory of this test's own, not a fixed /tmp path another
+	// process may have created or replaced with a symlink.
+	tempStage := filepath.Join(t.TempDir(), ".vault-stage")
+	for _, ok := range []string{"/mnt/cache/.vault-stage", "/mnt/user/backups/.vault-stage", "/boot/.vault-stage", tempStage} {
 		if _, err := CheckStageCleanupLocation(ok); err != nil {
 			t.Errorf("%q refused: %v", ok, err)
 		}
