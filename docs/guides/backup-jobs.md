@@ -103,7 +103,22 @@ Vault never starts a container that was not running when the backup began, and a
 
 A container uses a snapshot only when every folder Vault backs up for it is on a single ZFS dataset or btrfs subvolume on one pool or disk, with no other dataset, subvolume or mount inside it. On ZFS, shares set to a single pool (including Exclusive Shares) qualify, because Unraid makes each share a dataset. On btrfs, Unraid creates shares as plain folders, so the appdata share (or each container's folder) must first be made its own subvolume; Vault never snapshots a whole btrfs pool. Vault checks again right after the container stops and falls back if the data has moved meanwhile. A container with a Database Dump is always stopped for its backup, even on a differential run that finds nothing changed. A share that spans several disks, the array on XFS, Docker volumes inside `docker.img`, or a mix of ZFS and btrfs do not: Vault then stops the container for the whole backup as usual, and the run log and the **Fallback** badge in the Backup Run item details say why. A fallback is not a partial backup.
 
-Each container can override the Job setting under **Container Settings, Mounts & Exclusions** with **Use the Job setting**, **On** or **Off**. A container set to **Keep running** is never stopped or snapshotted. **Batch** mode does not use Snapshot-and-Resume; it keeps every container stopped while the batch is backed up.
+Each container can override the Job setting under **Container Settings, Mounts & Exclusions** with **Use the Job setting**, **On** or **Off**. A container set to **Keep running** is never stopped or snapshotted.
+
+In **Batch** mode, Vault stops every container, takes one snapshot per dataset or subvolume for all the containers that qualify, starts those again straight away in start order and backs them up from the snapshot. Only the containers that could not be snapshotted stay stopped until the batch is backed up.
+
+#### Container Groups
+
+Containers that depend on each other, such as an app and its database or a VPN and the containers that use it, can share a **Container Group**. Type a group name under **Container Settings, Mounts & Exclusions**; the field suggests the groups already in the job. In **Sequential** mode, a group runs as one unit at the place of its first container in the Container Order:
+
+1. Vault takes the Database Dumps of the group while the containers run.
+2. It stops the group in reverse start order. A container set to **Keep running**, or that was not running, is not stopped.
+3. If every stopped container qualifies for Snapshot-and-Resume, it takes one snapshot per dataset or subvolume, starts the group again straight away and backs up from the snapshot. Otherwise it backs the group up while it is stopped, and the item details say why.
+4. It starts the containers it stopped in start order, with the autostart delays.
+
+On a differential run, a group whose containers are all unchanged and have no Database Dump is not stopped. If one container fails to stop, Vault starts the containers of that group it already stopped, marks the group's items as failed (a partial backup) and carries on with the rest of the job.
+
+**Coordinate stop/start only** keeps a grouped container out of the backup: Vault stops and starts it with its group but does not back it up. Use it for a container whose data you do not need but that must not run while the others are stopped. In **Batch** mode a group is started early from the snapshot only when all its containers qualify. The Backup Run item details show each container's group.
 
 Vault names its snapshots `vault_appdata_<date>_<time>_<n>` on ZFS and `.vault_snap_<date>_<time>_<n>` on btrfs (inside the subvolume, briefly visible there). It deletes each one as soon as the container's backup ends, also when the run fails or is cancelled. It removes leftovers with these names when the daemon starts and before each run, and it never deletes any other snapshot or dataset. Backups skip `.vault_snap_*` folders. Restores are unchanged: the backup records the original host paths.
 
