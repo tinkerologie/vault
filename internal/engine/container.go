@@ -3913,8 +3913,9 @@ func tarDirectoryReporting(ctx context.Context, srcDir, destPath string, exclusi
 			return nil
 		}
 
-		// Check exclusions before processing the entry.
-		if shouldExcludePath(rel, exclusions) {
+		// Check exclusions before processing the entry. The sidecars of a
+		// database archived as a SQLite snapshot are left out too (#791).
+		if shouldExcludePath(rel, exclusions) || sqliteVolumeSetFrom(ctx).omitted(path) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -3970,7 +3971,7 @@ func tarDirectoryReporting(ctx context.Context, srcDir, destPath string, exclusi
 		header.Size = currentInfo.Size()
 		warnIfSparse(rel, currentInfo)
 
-		fileSkipped, writeErr := writeRegularFileToTar(ctx, root, tw, rel, header)
+		fileSkipped, writeErr := writeArchivedFile(ctx, root, tw, path, rel, header)
 		if writeErr != nil {
 			return writeErr
 		}
@@ -4045,8 +4046,9 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 			return nil
 		}
 
-		// Check exclusions before processing the entry.
-		if shouldExcludePath(rel, exclusions) {
+		// Check exclusions before processing the entry. The sidecars of a
+		// database archived as a SQLite snapshot are left out too (#791).
+		if shouldExcludePath(rel, exclusions) || sqliteVolumeSetFrom(ctx).omitted(path) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -4087,7 +4089,10 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		// whose mtime predates changedSince is unchanged — unless it is absent
 		// from the previous backup's listing, in which case it is a NEW file
 		// with a stale timestamp and must be archived (issue #320).
-		if !info.IsDir() && !info.ModTime().After(changedSince) {
+		// A database replaced by a fresh SQLite snapshot is always archived:
+		// its new content may live only in the -wal, which is left out (#791).
+		_, snapshotted := sqliteVolumeSetFrom(ctx).substitute(path)
+		if !info.IsDir() && !snapshotted && !info.ModTime().After(changedSince) {
 			if prevPaths == nil {
 				return nil
 			}
@@ -4115,7 +4120,7 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		}
 		header.Size = currentInfo.Size()
 
-		fileSkipped, writeErr := writeRegularFileToTar(ctx, root, tw, rel, header)
+		fileSkipped, writeErr := writeArchivedFile(ctx, root, tw, path, rel, header)
 		if writeErr != nil {
 			return writeErr
 		}

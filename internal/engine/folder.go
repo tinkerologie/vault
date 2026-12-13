@@ -151,6 +151,24 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	// NEW files with stale mtimes in differential/incremental runs (issue #320).
 	prevPaths := prevListingSet(item.Settings)
 
+	// SQLite Online Backup (#791): opt-in for folder items. The snapshots
+	// stage in destDir, which the exclusions above already keep out of the
+	// archive when it lies inside the source.
+	var sq *sqliteItemSnapshots
+	if !isFlash && SQLiteOnlineBackupEnabled("folder", item.Settings) {
+		if readOnlyFilesystem(srcPath) {
+			log.Printf("engine: %s: %s is read-only; SQLite Online Backup skipped", item.Name, srcPath)
+		} else {
+			sq = newSQLiteItemSnapshots(item.Name, destDir)
+			var releaseSQLite func()
+			ctx, releaseSQLite = sq.prepareVolume(ctx, sqliteVolume{
+				Root: srcPath, Label: originalPath, Exclusions: exclusions,
+				ChangedSince: changedSince, Known: knownIn(prevPaths),
+			})
+			defer releaseSQLite()
+		}
+	}
+
 	// Files the archiver could not read intact are reported rather than
 	// aborting the run — a single bad block used to fail every flash backup
 	// until the offending file was deleted (issue #393).
@@ -190,7 +208,7 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	// Authoritative point-in-time listing (full effective file set after
 	// exclusions) — lets chain restore prune files deleted or newly excluded
 	// since the base full backup (issue #231). Best-effort like the index.
-	if err := WriteEffectiveListing(srcPath, archivePath, exclusions, skippedFiles); err != nil {
+	if err := WriteEffectiveListing(srcPath, archivePath, exclusions, listingSkips(ctx, skippedFiles)); err != nil {
 		_ = err
 	} else {
 		result.Files = append(result.Files, backupFileInfo(archivePath+ListingSuffix))
@@ -218,6 +236,12 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 		return nil, fmt.Errorf("writing folder metadata: %w", err)
 	}
 	result.Files = append(result.Files, backupFileInfo(metaPath))
+
+	// Folder items carry no Database Dump metadata file: the report alone
+	// drives the Partial Backup and the size history.
+	if rep, ok := sq.report(); ok {
+		ReportDatabaseDump(ctx, result, rep)
+	}
 
 	progress(item.Name, 100, "backup complete")
 	result.Success = true
@@ -351,8 +375,45 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 // bits so Restore can recreate them with the same mode. Empty files produce
 // a manifest entry with zero chunks (not an error).
 func (h *FolderHandler) BackupChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
-	item, _, _ = flashAwareItem(item)
-	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, safepath.CheckFolderLocation)
+	item, _, isFlash := flashAwareItem(item)
+	if p, _ := item.Settings["path"].(string); p != "" {
+		if _, err := safepath.CheckFolderLocation(p); err != nil {
+			return dedup.ID{}, fmt.Errorf("refusing to back up: %w", err)
+		}
+	}
+	// SQLite Online Backup (#791), opt-in for folder items, runs only once
+	// the path is authorised. The snapshots stage where the runner points
+	// Database Dumps (never RAM-backed /tmp).
+	var sq *sqliteItemSnapshots
+	if p, _ := item.Settings["path"].(string); p != "" && !isFlash && SQLiteOnlineBackupEnabled("folder", item.Settings) {
+		root := filepath.Clean(p)
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolved
+		}
+		if readOnlyFilesystem(root) {
+			log.Printf("engine: %s: %s is read-only; SQLite Online Backup skipped", item.Name, root)
+		} else {
+			stage, _ := ctx.Value(dumpStageDirKey{}).(string)
+			sq = newSQLiteItemSnapshots(item.Name, stage)
+			cs, _ := parseChangedSince(item.Settings)
+			if parent == nil {
+				cs = time.Time{}
+			}
+			var release func()
+			ctx, release = sq.prepareVolume(ctx, sqliteVolume{
+				Root: root, Label: filepath.Clean(p), Exclusions: extractExcludePaths(item.Settings),
+				ChangedSince: cs, Known: knownInManifest(parent),
+			})
+			defer release()
+		}
+	}
+	id, err := h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, safepath.CheckFolderLocation)
+	if err == nil {
+		if rep, ok := sq.report(); ok {
+			ReportDatabaseDump(ctx, nil, rep)
+		}
+	}
+	return id, err
 }
 
 // checkContainerMountSource authorizes a container mount source before
@@ -439,6 +500,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 	})
 
 	m := dedup.Manifest{Version: dedup.ManifestVersion, Item: item.Name, Files: map[string]dedup.ManifestEntry{}}
+	sqlite := sqliteVolumeSetFrom(ctx)
 	var totalBytes int64
 	var skipped int
 	if progress != nil {
@@ -469,7 +531,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		// directory is pruned entirely (SkipDir) so its subtree is never
 		// walked — common backup tools behave the same way (an absolute dir
 		// pattern "is not saved and not traversed").
-		if shouldExcludePath(rel, exclusions) {
+		if shouldExcludePath(rel, exclusions) || sqlite.omitted(p) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -503,7 +565,10 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		// filter with a nil parent would silently drop every file whose mtime
 		// predates the reference — the literal "new items missing" data loss
 		// class from issue #320.
-		if parent != nil && hasChangedSince && !info.ModTime().After(changedSince) {
+		// A database replaced by a fresh SQLite snapshot (#791) is chunked
+		// from the snapshot, never carried forward or read raw.
+		sub, snapshotted := sqlite.substitute(p)
+		if parent != nil && hasChangedSince && !snapshotted && !info.ModTime().After(changedSince) {
 			if pe, ok := parent.Files[rel]; ok {
 				m.Files[rel] = pe
 				counter.addBytes(info.Size())
@@ -517,9 +582,19 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 			// (issue #320).
 		}
 		warnIfSparse(rel, info)
-		f, err := root.Open(rel)
-		if err != nil {
-			log.Printf("engine: chunked: skipping unopenable file %s: %v", rel, err)
+		var f *os.File
+		var openErr error
+		if snapshotted {
+			f, openErr = os.Open(sub.staged) // #nosec G304 -- a Vault-staged snapshot
+			entry.Size = sub.size
+		} else {
+			f, openErr = root.Open(rel)
+		}
+		if openErr != nil && snapshotted {
+			return fmt.Errorf("folder: opening SQLite snapshot of %s: %w", rel, openErr)
+		}
+		if openErr != nil {
+			log.Printf("engine: chunked: skipping unopenable file %s: %v", rel, openErr)
 			skipped++
 			return nil
 		}
@@ -538,7 +613,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		}
 		entry.Chunks = ids
 		m.Files[rel] = entry
-		totalBytes += info.Size()
+		totalBytes += entry.Size
 		counter.addFile()
 		if progress != nil {
 			progress(item.Name, -1, fmt.Sprintf("chunked %s", rel))
