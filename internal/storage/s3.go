@@ -185,7 +185,7 @@ func NewS3Adapter(cfg S3Config) (*S3Adapter, error) {
 	// "https://" input is not first reduced to "https:" and then re-
 	// promoted to "https://https:" (which would parse with a non-empty
 	// Host and silently mask the misconfiguration).
-	normalized, err := normalizeS3Endpoint(cfg.Endpoint)
+	normalized, err := NormalizeS3Endpoint(cfg.Endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +316,9 @@ func NewS3Adapter(cfg S3Config) (*S3Adapter, error) {
 	}, nil
 }
 
-// normalizeS3Endpoint canonicalises a user-supplied S3 endpoint URL.
+// NormalizeS3Endpoint canonicalises a user-supplied S3 endpoint URL. The
+// Disaster Recovery Kit uses it too, so exported endpoints match what the
+// adapter connects to (#784).
 //
 // An empty endpoint is returned unchanged so the SDK's default chain
 // targets real AWS S3 for the configured region. For every non-empty
@@ -335,7 +337,7 @@ func NewS3Adapter(cfg S3Config) (*S3Adapter, error) {
 //   - reject endpoints that yield an empty Host after parsing (e.g.
 //     "https://" alone, or "https:///path"), so the misconfiguration
 //     surfaces as a clear error instead of a downstream HTTP failure.
-func normalizeS3Endpoint(endpoint string) (string, error) {
+func NormalizeS3Endpoint(endpoint string) (string, error) {
 	if endpoint == "" {
 		return "", nil
 	}

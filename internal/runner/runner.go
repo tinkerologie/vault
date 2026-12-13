@@ -42,6 +42,7 @@ import (
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/tempdir"
+	"github.com/tinkerologie/vault/internal/unraid"
 	"github.com/tinkerologie/vault/internal/ws"
 )
 
@@ -195,6 +196,19 @@ type Runner struct {
 	// containerLister optionally overrides container discovery for tests.
 	// When nil, engine.NewContainerHandler().ListItems() is used.
 	containerLister func() ([]engine.BackupItem, error)
+
+	// Container orchestration seams (#798), all nil/empty in production:
+	// containerControl replaces the Docker batch stop/start, the two paths
+	// replace Unraid's userprefs.cfg and unraid-autostart, and sleep replaces
+	// the post-start wait timer.
+	containerControl    func() (containerController, error)
+	dockerUserPrefsPath string
+	dockerAutostartPath string
+	sleep               unraid.SleepFunc
+	containerHealth     func(id, name string, timeout time.Duration) (*engine.HealthCheckResult, error)
+	// containerBackupHandler replaces the engine container handler on the
+	// classic backup path so tests can drive a container backup to success.
+	containerBackupHandler func() (engine.Handler, error)
 
 	// Backup notification senders can be replaced per runner in tests.
 	sendBackupUnraid  func(jobName, status string, done, failed int, sizeBytes int64) error
@@ -1329,9 +1343,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// Items that succeeded but could not archive every file intact
 		// (issue #393) — enough on its own to make the run partial.
 		itemsWithSkips int
-		itemResults    []map[string]any
-		itemChecksums  = make(map[string]map[string]string)
-		vmCheckpoints  = make(map[string]string)
+		// Items whose Database Dump failed while their volume files were
+		// still archived (#790) — also enough to make the run partial.
+		itemsWithDumpFailures int
+		itemResults           []map[string]any
+		itemChecksums         = make(map[string]map[string]string)
+		vmCheckpoints         = make(map[string]string)
 		// zfsSnapshots records the ZFS snapshot created per item so the next
 		// incremental/differential run can resolve its -i parent from the
 		// restore point instead of guessing (issue #180).
@@ -1351,6 +1368,15 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		failedNames   []string
 		jobStart      = time.Now()
 	)
+
+	// Resolve the container order once per run (#798): container items run,
+	// stop and start in this order; other items keep their positions.
+	var containerPlan containerOrderPlan
+	if hasContainerItems(items) {
+		containerPlan = r.resolveContainerOrder(job, items)
+		items = applyContainerOrder(items, containerPlan.Start)
+		r.logContainerOrder(runID, containerPlan)
+	}
 
 	// Resolve container IDs by name — stored IDs may be stale after
 	// container updates, reboots, or Docker Compose recreates.
@@ -1378,34 +1404,34 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
-	// stop_all mode: stop all container items up-front, set no_stop so the
-	// individual handler skips stop/start, then restart them all after the loop.
-	var stoppedContainerIDs []string
+	// stop_all mode: Database Dumps need a running server, so the pre-stop
+	// live-dump hook runs immediately before the ordered stop and the
+	// container backups consume its results (#790).
 	if job.ContainerMode == "stop_all" {
-		var containerIDs []string
-		for _, item := range items {
-			if item.ItemType == "container" {
-				id := item.ItemID
-				if resolved, ok := resolvedIDs[item.ItemName]; ok {
-					id = resolved
+		var cleanupDumps func()
+		ctx, cleanupDumps = r.preStopDatabaseDumps(ctx, runID, items, resolvedIDs, dest)
+		defer cleanupDumps()
+	}
+
+	// stop_all mode: stop all container items up-front in reverse start
+	// order, set no_stop so the individual handler skips stop/start, then
+	// restart them in start order after the loop (#798). A container that
+	// fails to stop is failed, never silently backed up live.
+	var stoppedContainers []engine.ContainerStopTarget
+	stopFailures := map[string]error{}
+	restartPending := false
+	if job.ContainerMode == "stop_all" {
+		stoppedContainers, stopFailures = r.stopAllContainers(ctx, runID, job, containerPlan, resolvedIDs)
+		if len(stoppedContainers) > 0 {
+			restartPending = true
+			// Never leave a container Vault stopped down: if the run panics
+			// or returns before the normal restart below, restart here. The
+			// starts themselves ignore cancellation.
+			defer func() {
+				if restartPending {
+					r.restartStoppedContainers(ctx, runID, stoppedContainers, containerPlan)
 				}
-				containerIDs = append(containerIDs, id)
-			}
-		}
-		if len(containerIDs) > 0 {
-			r.broadcast(map[string]any{
-				"type":   "containers_stopping_all",
-				"job_id": jobID,
-				"count":  len(containerIDs),
-			})
-			r.runLog(runID, runLogLevelInfo,
-				fmt.Sprintf("Stopping %d container(s) (stop_all mode)", len(containerIDs)), nil)
-			stopped, err := engine.StopContainers(containerIDs)
-			stoppedContainerIDs = stopped
-			if err != nil {
-				log.Printf("runner: stop_all failed for job %d: %v (stopped %d of %d)",
-					jobID, err, len(stopped), len(containerIDs))
-			}
+			}()
 		}
 	}
 
@@ -1472,8 +1498,30 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			Compression: engine.JoinCompression(job.Compression, job.CompressionLevel),
 		}
 
+		if item.ItemType == "container" && stopFailures[item.ItemName] != nil {
+			stopErr := stopFailures[item.ItemName]
+			itemsProcessed++
+			itemsFailed++
+			failedNames = append(failedNames, item.ItemName)
+			itemResults = append(itemResults, map[string]any{
+				"name":     item.ItemName,
+				"type":     item.ItemType,
+				"item_id":  item.ItemID,
+				"settings": item.Settings,
+				"status":   "failed",
+				"error":    stopErr.Error(),
+			})
+			r.runLog(runID, runLogLevelError,
+				fmt.Sprintf("Failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, stopErr, itemsProcessed, len(items)),
+				map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": stopErr.Error()})
+			continue
+		}
+
 		if item.ItemType == "container" {
 			backupItem.Settings["container_mode"] = job.ContainerMode
+			if t := effectiveStopTimeout(job, settings); t > 0 {
+				backupItem.Settings["stop_timeout_seconds"] = t
+			}
 			if job.ContainerMode == "stop_all" {
 				backupItem.Settings["no_stop"] = true
 			} else if noStop, ok := settings["no_stop"].(bool); ok && noStop {
@@ -1747,6 +1795,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					skippedFilesMessage(item.ItemName, item.ItemType, skipped),
 					map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "skipped_files": skipped})
 			}
+			if r.noteDatabaseDump(runID, jobID, item.ItemName, resEntry, result) {
+				itemsWithDumpFailures++
+			}
 			// For ZFS items, capture the snapshot the engine created so future
 			// incremental/differential backups can reference it as their -i
 			// parent (issue #180).
@@ -1862,7 +1913,13 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	}
 
 	// stop_all mode: restart all containers that were stopped before the loop.
-	if len(stoppedContainerIDs) > 0 {
+	var restartFailures map[string]error
+	if restartPending {
+		restartPending = false
+		stoppedContainerIDs := make([]string, len(stoppedContainers))
+		for i, c := range stoppedContainers {
+			stoppedContainerIDs[i] = c.ID
+		}
 		r.broadcast(map[string]any{
 			"type":   "containers_restarting_all",
 			"job_id": jobID,
@@ -1870,11 +1927,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		})
 		r.runLog(runID, runLogLevelInfo,
 			fmt.Sprintf("Restarting %d container(s)", len(stoppedContainerIDs)), nil)
-		if errs := engine.StartContainers(stoppedContainerIDs); len(errs) > 0 {
-			for _, e := range errs {
-				log.Printf("runner: stop_all restart error for job %d: %v", jobID, e)
-			}
-		}
+		restartFailures = r.restartStoppedContainers(ctx, runID, stoppedContainers, containerPlan)
 
 		// Verify container health after restarts (informational — does not affect status).
 		r.broadcast(map[string]any{
@@ -1903,7 +1956,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			if n, ok := nameByID[id]; ok {
 				name = n
 			}
-			result, err := engine.VerifyContainerHealth(id, name, 60*time.Second)
+			result, err := r.verifyContainerHealth(id, name, 60*time.Second)
 			if err != nil {
 				log.Printf("runner: health check error for %s: %v", name, err)
 				continue
@@ -2036,6 +2089,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 						skippedFilesMessage(s.dbItem.ItemName, s.dbItem.ItemType, skipped),
 						map[string]any{"item_name": s.dbItem.ItemName, "item_type": s.dbItem.ItemType, "skipped_files": skipped})
 				}
+				if r.noteDatabaseDump(runID, jobID, s.dbItem.ItemName, resEntry, s.result) {
+					itemsWithDumpFailures++
+				}
 				if s.dbItem.ItemType == "zfs" {
 					captureZFSResult(s.engineItem.Settings, s.result, s.dbItem.ItemName, zfsSnapshots, resEntry)
 				}
@@ -2087,7 +2143,16 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
-	status := "completed"
+	// A container stop_all could not restart fails its item (#798): the
+	// never-start-stopped invariant has a twin — never report green while a
+	// container Vault stopped is still down.
+	for _, name := range applyRestartFailures(itemResults, restartFailures) {
+		itemsDone--
+		itemsFailed++
+		failedNames = append(failedNames, name)
+	}
+
+	var status string
 	// userCancelled tells us whether the cancellation came from the API
 	// (operator action) vs. ctx timeout / stall-detector goroutine.
 	// Operator cancels MUST NOT trigger retry; stall/timeout SHOULD.
@@ -2108,16 +2173,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			log.Printf("runner: job %d cancelled by stall watchdog (no progress for %v) after %v", jobID, stallCancelTimeout, time.Since(jobStart).Truncate(time.Second))
 			run.Log = fmt.Sprintf("Job cancelled: no data transferred for %v (stall watchdog)", stallCancelTimeout)
 		}
-	} else if itemsFailed > 0 && itemsDone == 0 {
-		status = "failed"
-	} else if itemsFailed > 0 {
-		status = "partial"
-	} else if itemsWithSkips > 0 {
-		// Every item succeeded, but at least one could not read every file it
-		// was asked to archive. Reporting that as a clean "completed" would
-		// hide the gap, so it reuses the existing partial status and its
-		// JobPartial notification (issue #393).
-		status = "partial"
+	} else {
+		// Skipped unreadable files (issue #393) and failed Database Dumps
+		// (#790) make an otherwise clean run partial: reporting "completed"
+		// would hide the gap, so both reuse the partial status and its
+		// JobPartial notification.
+		status = backupRunStatus(itemsDone, itemsFailed, itemsWithSkips, itemsWithDumpFailures)
 	}
 
 	// Safety net (#138): items were configured and survived stale detection, yet
@@ -3277,6 +3338,9 @@ func itemManifestIDs(metadata string) ([]dedup.ID, error) {
 func (r *Runner) backupItem(ctx context.Context, runID int64, item engine.BackupItem, dest db.StorageDestination, storagePath string, verify bool, passphrase string, compression string, concurrency int, parentRP *db.RestorePoint) (*engine.BackupResult, map[string]string, error) {
 	if dest.DedupEnabled {
 		handler, err := newHandler(item.Type)
+		if item.Type == "container" {
+			handler, err = r.newContainerBackupHandler()
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -3390,7 +3454,12 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 
 	engine.ReportDetail(ctx, item.Name, engine.ProgressDetail{Phase: engine.PhaseProcessing})
 	store := r.beginPhase(runID, item.Name, "dedup store")
-	manifestID, err := handler.BackupChunked(ctx, item, repo, parent, progress)
+	// BackupChunked returns only an ID, so a container's Database Dump outcome
+	// travels back through the context (#790).
+	dumpCtx, attachDumpReport := captureDatabaseDumpReport(ctx)
+	dumpCtx, cleanupDumpStaging := r.withChunkedDumpStaging(dumpCtx, item, dest)
+	defer cleanupDumpStaging()
+	manifestID, err := handler.BackupChunked(dumpCtx, item, repo, parent, progress)
 	if err == nil {
 		if flushErr := repo.Flush(); flushErr != nil {
 			err = fmt.Errorf("repo flush: %w", flushErr)
@@ -3478,6 +3547,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 	if verified {
 		result.Meta[metaDedupVerified] = true
 	}
+	attachDumpReport(result)
 	return result, nil, nil
 }
 
@@ -3597,7 +3667,7 @@ func (r *Runner) stageItemLocally(ctx context.Context, runID int64, item engine.
 	var handler engine.Handler
 	switch item.Type {
 	case "container":
-		handler, err = engine.NewContainerHandler()
+		handler, err = r.newContainerBackupHandler()
 	case "vm":
 		handler, err = engine.NewVMHandler()
 	case "folder":

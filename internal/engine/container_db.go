@@ -282,77 +282,6 @@ func databaseDumpEnabled(settings map[string]any) bool {
 	return b
 }
 
-// dumpDatabase writes a logical dump of the container's database into destDir,
-// compressed with the job's codec, and returns the file for the backup result.
-//
-// The dump is written IN ADDITION to the volume archives, never instead of
-// them: a dump that turns out to be misconfigured must not cost the file-level
-// backup that would otherwise have been taken.
-//
-// The container must be running — a dump talks to the live server. Callers on
-// the cold path skip this step rather than starting the container.
-func (h *ContainerHandler) dumpDatabase(ctx context.Context, containerID, itemName string, image string, env []string, destDir, compression string, progress ProgressFunc) (*BackupFile, error) {
-	kind := DetectDatabase(image, env)
-	if kind == DatabaseNone {
-		return nil, nil
-	}
-	creds := databaseCredentials(kind, env)
-	if err := validateDumpCredentials(kind, creds); err != nil {
-		return nil, fmt.Errorf("cannot dump %s database for %s: %w", kind, itemName, err)
-	}
-	cmd, cmdEnv := dumpCommand(kind, creds)
-	if len(cmd) == 0 {
-		return nil, nil
-	}
-
-	progress(itemName, 70, fmt.Sprintf("dumping %s database", kind))
-	log.Printf("engine: %s: taking a %s logical dump as user %q", itemName, kind, creds.User)
-
-	dumpPath := filepath.Join(destDir, DatabaseDumpFile+archiveExt(compression))
-	out, err := os.Create(dumpPath) // #nosec G304 — destDir is a vault-controlled staging directory
-	if err != nil {
-		return nil, fmt.Errorf("creating database dump file: %w", err)
-	}
-	cw, closeCompress, err := compressedWriter(out, compression)
-	if err != nil {
-		_ = out.Close()
-		_ = os.Remove(dumpPath)
-		return nil, fmt.Errorf("compressing database dump: %w", err)
-	}
-	// Counted BEFORE compression: closing an empty gzip or zstd writer still
-	// emits a header frame, so the resulting file is never zero bytes and a
-	// file-size check would accept a command that produced no output at all.
-	counted := &dumpByteCounter{w: cw}
-
-	if err := h.execInContainer(ctx, containerID, cmd, cmdEnv, nil, counted); err != nil {
-		_ = closeCompress()
-		_ = out.Close()
-		_ = os.Remove(dumpPath)
-		return nil, fmt.Errorf("dumping %s database for %s: %w", kind, itemName, err)
-	}
-	if err := closeCompress(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dumpPath)
-		return nil, fmt.Errorf("finalising database dump compression: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(dumpPath)
-		return nil, fmt.Errorf("closing database dump: %w", err)
-	}
-
-	// An empty dump means the command produced nothing — a server that was not
-	// actually reachable, or credentials that let the tool start but see no
-	// data. Reporting success here would hand back a restore that silently
-	// recreates nothing.
-	if counted.n == 0 {
-		_ = os.Remove(dumpPath)
-		return nil, fmt.Errorf("dumping %s database for %s: the dump was empty", kind, itemName)
-	}
-	info := backupFileInfo(dumpPath)
-	log.Printf("engine: %s: %s dump written (%d bytes, %d compressed)", itemName, kind, counted.n, info.Size)
-	return &info, nil
-}
-
 // restoreDatabase reloads a dump into a running container.
 //
 // Best-effort by design: the volume data has already been restored by the time
@@ -399,78 +328,28 @@ func (h *ContainerHandler) restoreDatabase(ctx context.Context, containerID, ite
 	return nil
 }
 
-// dumpDatabaseToTemp streams a logical dump to an uncompressed temp file and
-// returns its path plus a cleanup func.
-//
-// Used by the dedup/chunked path, which chunks the plain bytes: compressing
-// first would defeat deduplication, since two dumps differing in one row
-// produce entirely different compressed output.
-func (h *ContainerHandler) dumpDatabaseToTemp(ctx context.Context, containerID, itemName, image string, env []string) (string, func(), error) {
-	kind := DetectDatabase(image, env)
-	if kind == DatabaseNone {
-		return "", nil, nil
-	}
-	creds := databaseCredentials(kind, env)
-	if err := validateDumpCredentials(kind, creds); err != nil {
-		return "", nil, fmt.Errorf("cannot dump %s database for %s: %w", kind, itemName, err)
-	}
-	cmd, cmdEnv := dumpCommand(kind, creds)
-	if len(cmd) == 0 {
-		return "", nil, nil
-	}
-
-	f, err := os.CreateTemp("", "vault-dbdump-*.sql")
-	if err != nil {
-		return "", nil, fmt.Errorf("creating database dump temp file: %w", err)
-	}
-	path := f.Name()
-	cleanup := func() { _ = os.Remove(path) }
-
-	log.Printf("engine: %s: taking a %s logical dump as user %q", itemName, kind, creds.User)
-	if err := h.execInContainer(ctx, containerID, cmd, cmdEnv, nil, f); err != nil {
-		_ = f.Close()
-		cleanup()
-		return "", nil, fmt.Errorf("dumping %s database for %s: %w", kind, itemName, err)
-	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("closing database dump: %w", err)
-	}
-
-	info, err := os.Stat(path)
-	if err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("stat database dump: %w", err)
-	}
-	// Written uncompressed here, so the file size is the real output size.
-	if info.Size() == 0 {
-		cleanup()
-		return "", nil, fmt.Errorf("dumping %s database for %s: the dump was empty", kind, itemName)
-	}
-	log.Printf("engine: %s: %s dump written (%d bytes)", itemName, kind, info.Size())
-	return path, cleanup, nil
-}
-
 // chunkFileIntoRepo splits a file into the dedup repo and returns the manifest
 // entry describing it. Mirrors FolderHandler.BackupChunked's per-file loop so
 // the dump is stored exactly like any other chunked content.
 func chunkFileIntoRepo(repo *dedup.Repo, path string) (dedup.ManifestEntry, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return dedup.ManifestEntry{}, err
-	}
 	f, err := os.Open(path) // #nosec G304 — path is a vault-created temp file
 	if err != nil {
 		return dedup.ManifestEntry{}, err
 	}
 	defer f.Close()
+	return chunkReaderIntoRepo(repo, f)
+}
 
+// chunkReaderIntoRepo splits r into the dedup repo; the entry's size is the
+// number of bytes read.
+func chunkReaderIntoRepo(repo *dedup.Repo, r io.Reader) (dedup.ManifestEntry, error) {
 	chunker, err := dedup.NewChunker(repo.SplitterSecret())
 	if err != nil {
 		return dedup.ManifestEntry{}, err
 	}
+	counted := &dumpByteReader{r: r}
 	ids := []dedup.ID{}
-	if err := chunker.Split(f, func(chunk []byte) error {
+	if err := chunker.Split(counted, func(chunk []byte) error {
 		id, err := repo.Put(chunk)
 		if err != nil {
 			return err
@@ -480,7 +359,18 @@ func chunkFileIntoRepo(repo *dedup.Repo, path string) (dedup.ManifestEntry, erro
 	}); err != nil {
 		return dedup.ManifestEntry{}, err
 	}
-	return dedup.ManifestEntry{Size: info.Size(), Chunks: ids}, nil
+	return dedup.ManifestEntry{Size: counted.n, Chunks: ids}, nil
+}
+
+type dumpByteReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *dumpByteReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // databaseReadyProbe returns a cheap command that succeeds once the server is
@@ -598,11 +488,23 @@ func validateDumpCredentials(kind DatabaseKind, creds dbCredentials) error {
 type dumpByteCounter struct {
 	w io.Writer
 	n int64
+	// tick, when set, is called with the running total at most once per
+	// dumpHeartbeatEvery, so a long dump keeps the run visibly alive (the
+	// stall watchdog and the UI) while the exec streams.
+	tick     func(n int64)
+	lastTick time.Time
 }
+
+// dumpHeartbeatEvery bounds how often a running dump reports its progress.
+const dumpHeartbeatEvery = 5 * time.Second
 
 func (c *dumpByteCounter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
+	if c.tick != nil && time.Since(c.lastTick) >= dumpHeartbeatEvery {
+		c.lastTick = time.Now()
+		c.tick(c.n)
+	}
 	return n, err
 }
 

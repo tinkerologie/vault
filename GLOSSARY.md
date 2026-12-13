@@ -20,6 +20,14 @@ _Avoid_: job item when referring to resolved execution
 A named set of container Job Items within a Job that stop, back up, and start together as a coordinated unit.
 _Avoid_: stack, batch when referring to a subset of a Job's containers
 
+**Container Order**:
+The order a Job stops and restarts its containers: the Unraid Docker-tab order, or the Job's own item order. Containers stop in the reverse of their start order.
+_Avoid_: priority, boot order when referring to a Job's container sequence
+
+**Autostart Delay**:
+The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
+_Avoid_: start delay, sleep
+
 **Destination**:
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location
@@ -45,6 +53,14 @@ _Avoid_: success, complete backup
 **Database Dump**:
 A consistent, engine-specific export or snapshot of a workload database captured during a Backup Run alongside or in place of raw files.
 _Avoid_: database backup, raw file copy
+
+**Database Dump Metadata**:
+The companion record (`database.meta.json`, or `__dbdump_meta__` on a Deduplicated Destination) stored beside each Database Dump, naming its kind, uncompressed size, validation result and whether it holds an oplog.
+_Avoid_: dump manifest, dump header
+
+**Pre-Stop Dump Hook**:
+The container engine step that captures a running container's Database Dump before the container is stopped, callable on its own by pipelines that stop containers themselves.
+_Avoid_: pre-script, dump step
 
 **Flash Drive Backup**:
 A Backup Run output capturing the Unraid boot device (also called Boot Device in newer Unraid releases) — either the full bootable filesystem or server configuration only — with volatile system and Vault shadow files excluded.

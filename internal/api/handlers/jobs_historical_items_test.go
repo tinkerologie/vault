@@ -196,14 +196,14 @@ func TestResolveNamedRestoreTargets(t *testing.T) {
 	point := db.RestorePoint{Metadata: `{"item_types":{"app":"container","plex":"container"}}`}
 	jobItems := []db.JobItem{{ItemName: "plex", ItemType: "container"}, {ItemName: "share", ItemType: "folder"}}
 
-	got, err := resolveNamedRestoreTargets(jobItems, point, []string{"plex", "share"})
+	got, err := resolveNamedRestoreTargets(jobItems, point, []string{"plex", "share"}, nil)
 	if err != nil || len(got) != 2 || got[0].Type != "container" || got[1].Type != "folder" {
 		t.Fatalf("matching types: %+v %v", got, err)
 	}
-	if got, err := resolveNamedRestoreTargets(nil, point, []string{"app"}); err != nil || got[0].Type != "container" {
+	if got, err := resolveNamedRestoreTargets(nil, point, []string{"app"}, nil); err != nil || got[0].Type != "container" {
 		t.Fatalf("historical item: %+v %v", got, err)
 	}
-	if _, err := resolveNamedRestoreTargets([]db.JobItem{{ItemName: "app", ItemType: "folder"}}, point, []string{"app"}); err == nil || !strings.Contains(err.Error(), "type changed") {
+	if _, err := resolveNamedRestoreTargets([]db.JobItem{{ItemName: "app", ItemType: "folder"}}, point, []string{"app"}, nil); err == nil || !strings.Contains(err.Error(), "type changed") {
 		t.Fatalf("type changed: %v", err)
 	}
 }

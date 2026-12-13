@@ -145,6 +145,8 @@ The wizard shows the restored jobs and storage destinations. Open **Restore** to
 
 ## Prepare before disaster strikes
 
+Export a **Disaster Recovery Kit** from **Disaster Recovery** → **Export Disaster Recovery Kit** and keep it off the server. The ZIP holds a printable `recovery-guide.html`, a `recovery-manifest.json`, a `README.txt` and `vault recover` templates for each Destination: server facts, non-secret Destination details, your Jobs and Backup Items with their latest Restore Points, and step-by-step recovery instructions. It never holds storage passwords, S3 keys, API keys or your Backup Passphrase, so keep those in a password manager. From the Unraid web UI (not over an API key) you can tick **Include vault.key** to add the Server Key and a `SECURITY-WARNING.txt`; that kit then counts as your saved copy of `vault.key`, so keep it encrypted or offline. Export a new kit after you add or change Destinations or Jobs.
+
 - Keep the backup password outside the server. The password is necessary to decrypt encrypted backups.
 - Keep a copy of `vault.key` outside the server. To download the key, open **Settings** → **Security** → **Server key**. For a deduplicated destination, use the original key if the destination has no recovery copy. Vault also encrypts storage passwords and replication API keys with this key. See [Stored credentials and vault.key](#stored-credentials-and-vaultkey).
 - On at least one storage destination, enable **Include in DB backup**. Vault then writes your settings to that destination after a successful backup.
