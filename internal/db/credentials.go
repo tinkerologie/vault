@@ -33,6 +33,7 @@ const (
 var sealedTables = []struct{ list, update string }{
 	{`SELECT id, COALESCE(config, '{}') FROM storage_destinations`, `UPDATE storage_destinations SET config = ? WHERE id = ?`},
 	{`SELECT id, COALESCE(config, '{}') FROM replication_sources`, `UPDATE replication_sources SET config = ? WHERE id = ?`},
+	{`SELECT id, COALESCE(config, '{}') FROM notification_channels`, `UPDATE notification_channels SET config = ? WHERE id = ?`},
 }
 
 // SetCredentialKey gives the repository the vault.key used to seal and open

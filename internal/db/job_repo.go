@@ -106,7 +106,16 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 }
 
 func getJob(ctx context.Context, q jobSQL, id int64) (Job, error) {
-	return scanJob(q.QueryRowContext(ctx, selectJob+" WHERE id = ?", id))
+	job, err := scanJob(q.QueryRowContext(ctx, selectJob+" WHERE id = ?", id))
+	if err != nil {
+		return job, err
+	}
+	ids, err := jobChannelIDs(ctx, q, id)
+	if err != nil {
+		return job, err
+	}
+	job.NotificationChannelIDs = &ids
+	return job, nil
 }
 
 func (d *DB) ListJobs() ([]Job, error) {
@@ -127,7 +136,22 @@ func (d *DB) ListJobsContext(ctx context.Context) ([]Job, error) {
 		}
 		jobs = append(jobs, job)
 	}
-	return jobs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	channels, err := d.allJobChannelIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range jobs {
+		ids := channels[jobs[i].ID]
+		if ids == nil {
+			ids = []int64{}
+		}
+		jobs[i].NotificationChannelIDs = &ids
+	}
+	return jobs, nil
 }
 
 func (d *DB) UpdateJob(job Job) error {

@@ -2,7 +2,10 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 )
 
 const schema = `
@@ -520,6 +523,30 @@ var alterMigrations = []string{
 	"ALTER TABLE storage_destinations ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
 	"ALTER TABLE storage_destinations ADD COLUMN migration_source TEXT NOT NULL DEFAULT ''",
 	"CREATE UNIQUE INDEX IF NOT EXISTS idx_restore_points_legacy_set_unique ON restore_points(legacy_set_id) WHERE legacy_set_id > 0",
+	// Notification Channels (#783 / ADR 0015). events is a JSON array of
+	// canonical event keys, so later milestones add events without a schema
+	// change. config holds provider settings with secrets sealed at rest.
+	`CREATE TABLE IF NOT EXISTS notification_channels (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		type TEXT NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		builtin INTEGER NOT NULL DEFAULT 0,
+		events TEXT NOT NULL DEFAULT '[]',
+		min_anomaly_severity TEXT NOT NULL DEFAULT '',
+		config TEXT NOT NULL DEFAULT '{}',
+		last_sent_at DATETIME,
+		last_error TEXT NOT NULL DEFAULT '',
+		last_error_at DATETIME,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	"CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_channels_name ON notification_channels(name COLLATE NOCASE)",
+	"CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_channels_unraid ON notification_channels(type) WHERE type = 'unraid'",
+	`CREATE TABLE IF NOT EXISTS job_notification_channels (
+		job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+		channel_id INTEGER NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+		PRIMARY KEY (job_id, channel_id))`,
+	"CREATE INDEX IF NOT EXISTS idx_job_notification_channels_channel ON job_notification_channels(channel_id)",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
@@ -561,6 +588,102 @@ func migrateDiscordBackupMute(database *sql.DB) error {
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value
 		WHERE settings.value <> excluded.value`); err != nil {
 		return fmt.Errorf("preserving Discord backup mute: %w", err)
+	}
+	return tx.Commit()
+}
+
+// NotificationChannelsMigrationKey records completion of the one-time #783
+// move from the Discord and Unraid settings to Notification Channels.
+const NotificationChannelsMigrationKey = "notification_channels_migrated"
+
+// m1NotificationEvents are the canonical events of Milestone 1, in display
+// order. The migration writes them as data, so later registry additions do
+// not change what an upgraded channel subscribes to.
+var m1NotificationEvents = []string{"backup.success", "backup.partial", "backup.failure", "restore.success", "restore.failure", "anomaly"}
+
+// migrateNotificationChannels seeds the built-in Unraid channel and turns a
+// configured Discord webhook into a "Discord" channel, once. The marker and
+// rows commit together so a failure is retried on the next open. The legacy
+// webhook setting is cleared in the same transaction: the channel holds the
+// only copy and SealSecretsAtRest seals it, so no plaintext copy lingers and
+// the old key can never cause a second delivery.
+func migrateNotificationChannels(database *sql.DB) error {
+	tx, err := database.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	marker, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')
+		ON CONFLICT(key) DO NOTHING`, NotificationChannelsMigrationKey)
+	if err != nil {
+		return fmt.Errorf("recording migration: %w", err)
+	}
+	if inserted, err := marker.RowsAffected(); err != nil {
+		return fmt.Errorf("checking migration marker: %w", err)
+	} else if inserted == 0 {
+		return nil
+	}
+
+	setting := func(key, def string) (string, error) {
+		var v string
+		err := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+		if errors.Is(err, sql.ErrNoRows) {
+			return def, nil
+		}
+		return v, err
+	}
+	// The runner sent Unraid alerts only when the value was exactly "true";
+	// a missing setting defaulted to "true".
+	unraid, err := setting("notifications_enabled", "true")
+	if err != nil {
+		return fmt.Errorf("reading Unraid setting: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO notification_channels (name, type, enabled, builtin, events, config)
+		VALUES ('Unraid', 'unraid', ?, 1, ?, '{}') ON CONFLICT DO NOTHING`, unraid == "true", eventsJSON(m1NotificationEvents)); err != nil {
+		return fmt.Errorf("seeding Unraid channel: %w", err)
+	}
+
+	webhook, err := setting("discord_webhook_url", "")
+	if err != nil {
+		return fmt.Errorf("reading Discord webhook: %w", err)
+	}
+	if strings.TrimSpace(webhook) != "" {
+		cfg := map[string]string{"webhook_url": strings.TrimSpace(webhook)}
+		for field, key := range map[string]string{
+			"bot_username":    "discord_bot_username",
+			"bot_avatar_url":  "discord_bot_avatar_url",
+			"mention_role_id": "discord_mention_role_id",
+			"mention_on":      "discord_mention_on",
+		} {
+			v, err := setting(key, "")
+			if err != nil {
+				return fmt.Errorf("reading %s: %w", key, err)
+			}
+			if v != "" {
+				cfg[field] = v
+			}
+		}
+		notifyOn, err := setting("discord_notify_on", "always")
+		if err != nil {
+			return fmt.Errorf("reading Discord preference: %w", err)
+		}
+		events := m1NotificationEvents
+		switch notifyOn {
+		case "failure":
+			events = []string{"backup.partial", "backup.failure", "restore.failure", "anomaly"}
+		case "never":
+			// "never" muted backup alerts only; Anomalies still reached Discord.
+			events = []string{"anomaly"}
+		}
+		rawCfg, _ := json.Marshal(cfg)
+		if _, err := tx.Exec(`INSERT INTO notification_channels (name, type, enabled, events, config)
+			VALUES ('Discord', 'discord', 1, ?, ?)`, eventsJSON(events), string(rawCfg)); err != nil {
+			return fmt.Errorf("migrating Discord channel: %w", err)
+		}
+		if _, err := tx.Exec(`UPDATE settings SET value = '' WHERE key = 'discord_webhook_url'`); err != nil {
+			return fmt.Errorf("retiring Discord webhook setting: %w", err)
+		}
 	}
 	return tx.Commit()
 }

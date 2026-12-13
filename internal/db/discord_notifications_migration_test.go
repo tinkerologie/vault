@@ -66,7 +66,9 @@ func TestDiscordBackupMuteMigration(t *testing.T) {
 			}
 			check("notifications_enabled", wantUnraid)
 			check("discord_notify_on", tc.want)
-			check("discord_webhook_url", tc.hook)
+			// #783 moves the webhook into a sealed Notification Channel and
+			// clears the legacy setting.
+			check("discord_webhook_url", "")
 
 			// A later operator choice survives reopening with the same webhook.
 			if tc.unraid == "false" && tc.hook != "" {
@@ -78,7 +80,7 @@ func TestDiscordBackupMuteMigration(t *testing.T) {
 				}
 				check("discord_notify_on", "always")
 				check("notifications_enabled", wantUnraid)
-				check("discord_webhook_url", tc.hook)
+				check("discord_webhook_url", "")
 			}
 		})
 	}

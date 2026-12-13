@@ -102,6 +102,11 @@ func (d *DB) saveJobWithItems(ctx context.Context, job Job, items []JobItem, che
 			return Job{}, nil, fmt.Errorf("insert job item: %w", err)
 		}
 	}
+	if job.NotificationChannelIDs != nil {
+		if err := setJobChannelIDs(ctx, tx, job.ID, *job.NotificationChannelIDs); err != nil {
+			return Job{}, nil, err
+		}
+	}
 
 	savedJob, err := getJob(ctx, tx, job.ID)
 	if err != nil {
