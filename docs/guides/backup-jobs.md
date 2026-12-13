@@ -37,11 +37,16 @@ The job editor lists the bind mounts and named volumes for each container.
 - **Shared data paths.** Vault excludes paths such as `/mnt/user/media`, `/mnt/user/downloads`, `/mnt/user/isos`, `/mnt/user/domains`, `/mnt/user/backups`, and `/mnt/remotes` by default. This prevents large backups of shared data.
 - **Include a shared data path.** Select its mount in the job editor if the path contains application data (for example, an SQLite database). The mount shows `included (override)`.
 - **System and hardware paths.** Vault always excludes `/dev`, `/proc`, `/sys`, `/run`, root `/mnt`, and direct `/mnt/diskN` paths. You cannot include these paths.
-- **Databases.** For PostgreSQL, MySQL, or MariaDB, you can include a logical dump (`database.sql`). For a file-based database such as SQLite, include the directory mount.
+- **Databases.** For PostgreSQL, MySQL, or MariaDB, you can include a logical dump (`database.sql`). For MongoDB the dump is a `mongodump` archive (`database.archive`); for Redis or Valkey it is an RDB snapshot (`database.rdb`). For a file-based database such as SQLite, include the directory mount.
 
 #### Container database dumps
 
 For containers that run PostgreSQL, MySQL, or MariaDB, Vault can make a logical SQL dump. Vault stores `database.sql` with the backup, outside the volume archive. If the job uses compression, the file has a `.gz` or `.zst` suffix.
+
+For MongoDB, Redis, and Valkey containers, Vault recognises the server by its image name (for example `mongo`, `bitnami/mongodb`, `redis`, `bitnami/redis`, `redis/redis-stack`, `valkey/valkey`). The containers need no credentials in their environment: Vault uses them when they are present and connects without them otherwise.
+
+- **MongoDB.** Vault first asks the server whether it is part of a replica set. On a replica set the archive includes the oplog (`--oplog`), so it is a point-in-time copy; a standalone server is dumped without it. Vault reads the root account from `MONGO_INITDB_ROOT_USERNAME`/`MONGO_INITDB_ROOT_PASSWORD` or the Bitnami `MONGODB_ROOT_*` variables. With only the Bitnami application user (`MONGODB_USERNAME`, `MONGODB_PASSWORD`, `MONGODB_DATABASE`), Vault dumps that one database and records a warning. The password goes into a temporary `--config` file inside the container, which Vault deletes when the dump ends, even if it fails or is cancelled. Vault checks the exit status and the archive's structure.
+- **Redis and Valkey.** Vault streams a fresh snapshot with `redis-cli --rdb -` (or `valkey-cli`). The password comes from `--requirepass` in the container's command, `REDIS_ARGS`, or `REDIS_PASSWORD`/`VALKEY_PASSWORD`, and is passed in the `REDISCLI_AUTH` environment variable, never on the command line. If the server refuses the replication command (`SYNC`), Vault runs `BGSAVE`, waits for it to finish, and reads the saved file instead, with a warning in the run log. Vault checks the exit status and the snapshot's `REDIS` (or Valkey 9 `VALKEY`) header and end-of-file marker.
 
 Vault writes a small `database.meta.json` file beside each dump. It records the database kind, the dump size before compression, and whether the dump passed Vault's checks. On a deduplicated destination the same record is stored with the dump. Restore Points made before this file existed still restore normally.
 
@@ -50,6 +55,8 @@ Vault takes the dump while the container is still running, before it stops the c
 Vault also tracks the size of each container's dump over time. A dump that shrinks suddenly raises a `db_dump_size_drop` anomaly. See [Anomaly Detection](anomaly-detection.md).
 
 Vault reloads the dump automatically if the backup identifies the dump as the authoritative copy. The dump is the consistent copy if Vault backed up the volumes while the database ran. Vault waits until the restored database is ready. Then it reloads the dump.
+
+MongoDB dumps are reloaded with `mongorestore --archive --drop`, adding `--oplogReplay` when the archive holds the oplog. Redis and Valkey load their data when they start, so Vault puts the snapshot in the restored data directory as `dump.rdb` before it starts the container. It does this only when the data directory has no AOF files (`appendonly.aof` or `appendonlydir`): a server with AOF enabled rebuilds its data from those files and ignores `dump.rdb`. When AOF files are present, Vault leaves them alone and keeps the snapshot as a separate file, with a warning in the log.
 
 Vault keeps the dump as a separate file in these conditions:
 
@@ -62,7 +69,7 @@ Vault moves the dump from temporary storage to a permanent location. The restore
 - With a custom destination, Vault uses `<destination>/<container>-database.sql` (with the compression suffix if applicable).
 - Without a custom destination, Vault puts the file next to the first restored volume (for example, `/mnt/user/appdata/<container>-database.sql`).
 
-Vault starts the file name with the container name to prevent conflicts in a shared directory. You can import the dump manually (for example, `mysql < database.sql` or `psql -f database.sql`). This procedure applies to classic and deduplicated backups.
+Vault starts the file name with the container name to prevent conflicts in a shared directory. You can import the dump manually (for example, `mysql < database.sql`, `psql -f database.sql`, or `mongorestore --archive=<container>-database.archive`; a Redis snapshot is copied in as `dump.rdb` while the server is stopped). This procedure applies to classic and deduplicated backups.
 
 #### Excluding container sub-paths
 

@@ -433,7 +433,7 @@ func PlaceRedisRDB(dataDir string, layout RedisDataLayout, rdb io.Reader) (Redis
 	}
 	dirInfo, err := os.Lstat(dataDir)
 	if err != nil {
-		return RedisPlacement{}, fmt.Errorf("Redis data directory: %w", err)
+		return RedisPlacement{}, fmt.Errorf("reading the Redis data directory: %w", err)
 	}
 	if !dirInfo.IsDir() {
 		return RedisPlacement{Reason: fmt.Sprintf("the Redis data directory %s is not a plain directory", dataDir)}, nil

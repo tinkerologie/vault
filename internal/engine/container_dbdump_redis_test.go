@@ -770,3 +770,24 @@ func TestRedisBGSaveFailedStatus(t *testing.T) {
 		t.Error("INFO without rdb_bgsave_in_progress accepted")
 	}
 }
+
+func TestDatabaseDumpArtifactNames(t *testing.T) {
+	t.Parallel()
+
+	want := map[DatabaseKind]string{DatabaseMongoDB: "database.archive", DatabaseRedis: "database.rdb", DatabaseValkey: "database.rdb", DatabasePostgres: "database.sql", DatabaseNone: "database.sql"}
+	for kind, name := range want {
+		if got := DatabaseDumpArtifact(kind); got != name {
+			t.Errorf("%q -> %q, want %q", kind, got, name)
+		}
+	}
+	for name, ok := range map[string]bool{"database.archive.zst": true, "database.rdb": true, "database.sql.gz": true, "database.rdb.bz2": false, "dump.rdb": false} {
+		if isDatabaseDumpFile(name) != ok {
+			t.Errorf("isDatabaseDumpFile(%q) != %t", name, ok)
+		}
+	}
+	dir := t.TempDir()
+	writeFile458(t, filepath.Join(dir, "database.rdb.gz"), "x")
+	if got := findDatabaseDump(dir); filepath.Base(got) != "database.rdb.gz" {
+		t.Errorf("findDatabaseDump = %q", got)
+	}
+}
