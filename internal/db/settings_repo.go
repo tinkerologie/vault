@@ -42,6 +42,11 @@ const SFTPHostKeyPinPrefix = "sftp_host_key_pin:"
 // matches, so a regenerated key brings the "save a copy" caution back (#714).
 const ServerKeyFingerprintSetting = "server_key_fingerprint"
 
+// DRKitExportedAtSetting records when a Disaster Recovery Kit was last
+// exported, as RFC 3339 UTC (#784). The Setup Readiness Checklist reads it
+// (#789); drkit.ExportedAtSetting names the same key.
+const DRKitExportedAtSetting = "dr_kit_exported_at"
+
 // DedupEscrowConfirmedPrefix + a destination ID records which backup
 // passphrase the destination's escrow was last confirmed for, as
 // EscrowConfirmation of its hash. The passphrase protects deduplicated backups
