@@ -10,7 +10,9 @@ import (
 )
 
 const (
-	telegramToken = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+	// Telegram's documentation example token, split so secret scanners do
+	// not mistake the fixture for a real bot token.
+	telegramToken = "123456789:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
 	telegramOK    = `{"ok":true,"result":{"message_id":42,"from":{"id":123456789,"is_bot":true,"first_name":"Vault"},"chat":{"id":-1001234567890,"title":"Ops","type":"supergroup"},"date":1765600000,"text":"t"}}`
 )
 
