@@ -107,6 +107,12 @@ Container Groups (#800):
 - Per container item `settings.skip_backup`: boolean, **Coordinate stop/start only**. `true` needs a non-empty `group` (otherwise `400`), and each group needs at least one container without it (otherwise `400`): the container is stopped and started with its group but not backed up, and it does not count in the run's `items_total`. A run whose remaining containers are all Coordinate stop/start only fails (nothing was backed up).
 - Each container entry in a Backup Run's per-item `log` can carry `container_group`. A Coordinate stop/start only container that Vault could not restart adds a `failed` entry; one that failed to stop is a run-log warning.
 
+Post-backup container auto-update (#801):
+
+- `auto_update_containers` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value.
+- Per container item `settings.auto_update`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. Keep running (`no_stop`) and Coordinate stop/start only (`skip_backup`) containers are never updated.
+- Each container entry in a Backup Run's per-item `log` can carry `auto_update`: an object with `status` (`updated`, `up_to_date`, `skipped`, `rolled_back` or `failed`), `reason` (skips), `error` (rollbacks and failures), `old_digest` and `new_digest` (short `sha256:` digests) and `old_image_removed`. An update outcome never changes the item's `status` or the run's status.
+
 Cold VM backup fields on the job payload (#836). They apply only when `vm_mode` is `cold`:
 
 - `vm_shutdown_timeout_seconds`: how long Vault waits for each running VM to shut down gracefully, `30`–`3600`. `POST` defaults it to `300`; a `PUT` that omits it (or sends `0`) keeps the saved value. Jobs created before this field have `300`.

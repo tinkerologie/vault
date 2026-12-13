@@ -146,6 +146,28 @@ On a differential run, a group whose containers are all unchanged and have no Da
 
 Vault names its snapshots `vault_appdata_<date>_<time>_<n>` on ZFS and `.vault_snap_<date>_<time>_<n>` on btrfs (inside the subvolume, briefly visible there). It deletes each one as soon as the container's backup ends, also when the run fails or is cancelled. It removes leftovers with these names when the daemon starts and before each run, and it never deletes any other snapshot or dataset. Backups skip `.vault_snap_*` folders. Restores are unchanged: the backup records the original host paths.
 
+#### Auto-update containers after backup
+
+**Auto-update containers after backup** (off by default) keeps containers on their latest image without a separate updater. Once every container in the Job is backed up, its Restore Point is recorded and before the post-script runs, Vault pulls each container's image tag (at most 2 minutes per container). When the pull brings a different image, Vault:
+
+1. Stops the container and renames it aside (`<name>-vault-rollback`); nothing is deleted yet.
+2. Creates a new container with the same name and settings on the new image: mappings, networks and fixed IP addresses, MAC address, environment, labels, restart policy and anonymous volumes. Settings that came from the old image itself (such as its default environment) are taken from the new image instead.
+3. Starts it and checks it: a Docker HEALTHCHECK must pass, or a container without one must keep running for 15 seconds without restarting (at most 2 minutes).
+4. If that works, removes the old container and, if nothing else uses it, the old image. If create, start or the check fails, removes the new container, renames the original back and starts it on its previous image, with a warning in the run log.
+
+Vault then updates Unraid's update status (`/var/lib/docker/unraid-update-status.json`), so the Docker tab shows the container as up to date, or as having an update available after a rollback.
+
+Vault only updates a container that it stopped and started again in this run and whose backup succeeded, so there is always a fresh backup to go back to. It skips, with the reason in the run log:
+
+- containers pinned to a digest (`image@sha256:…`) or created from an image ID, and images that were never pulled from a registry or have lost their tag;
+- containers managed by Docker Compose (`com.docker.compose.project` label), containers removed when they stop (`--rm`), and containers whose network other containers share (`--network container:…`);
+- containers set to **Keep running**, **Coordinate stop/start only**, that were not running, or that a differential run left running because nothing had changed;
+- any container when the registry cannot be reached or refuses the pull (offline, rate limits, private registries: Vault pulls without registry credentials).
+
+Containers of one Container Group that need an update stop together in reverse start order and are recreated in start order with the autostart delays. If one of them cannot be stopped, none of the group is updated. Once a container's update has begun, Vault finishes it even when the run is cancelled.
+
+An update, rollback or failed update never changes the backup result: it is a warning. The Backup Run item details show **Updated** (with the old and new digests), **Rolled back** or **Update failed**. Each container can override the Job setting under **Container Settings, Mounts & Exclusions** with **Use the Job setting**, **On** or **Off**.
+
 #### Auto-include new containers
 
 You can enable **Auto-Include New Containers** for a container backup job.

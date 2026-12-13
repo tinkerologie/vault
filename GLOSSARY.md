@@ -28,6 +28,10 @@ _Avoid_: priority, boot order when referring to a Job's container sequence
 A grouped container that Vault stops and starts with its Container Group but does not back up (`skip_backup`).
 _Avoid_: stop-only, skip when referring to a group member left out of the backup
 
+**Auto-update (post-backup)**:
+Opt-in replacement of a container with one on a newer image of the same tag, done after the container's backup in the same Backup Run and rolled back to the previous image if the new container fails its health check.
+_Avoid_: upgrade, Watchtower when referring to Vault's own update
+
 **Autostart Delay**:
 The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
 _Avoid_: start delay, sleep
