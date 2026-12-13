@@ -275,14 +275,21 @@ func (q *quiesce) readPath(source string) (string, error) {
 	return source, nil
 }
 
+// readsSnapshot reports whether readPath maps volumes into a read-only
+// snapshot (this backup's or a shared view) taken while the container was
+// stopped: nothing writes those files.
+func (q *quiesce) readsSnapshot() bool {
+	return q.session != nil || q.view != nil
+}
+
 // liveCopyBeforeStop reports whether the item copies data out of the
-// running container before it is stopped: a Database Dump today, and
-// #791's SQLite online backup when it lands (add its setting here). Such a
+// running container before it is stopped, or while it runs: a Database
+// Dump, or a SQLite Online Backup (#791). Such a
 // container is never skipped by the differential "unchanged" check — the
 // copy itself writes while the container runs, so its volumes are always
 // archived stopped (the same rule #800's batch spec states).
 func liveCopyBeforeStop(settings map[string]any) bool {
-	return databaseDumpEnabled(settings)
+	return databaseDumpEnabled(settings) || SQLiteOnlineBackupEnabled("container", settings)
 }
 
 // restart starts the container again if this backup stopped it. It is

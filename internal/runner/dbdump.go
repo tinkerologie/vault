@@ -214,13 +214,13 @@ func (r *Runner) preStopProgress(runID int64) engine.ProgressFunc {
 	}
 }
 
-// withChunkedDumpStaging gives a dedup container backup that will take its
-// own Database Dump a Vault staging directory for it, instead of /tmp.
+// withChunkedDumpStaging gives a dedup backup that will take its own Database
+// Dump, or SQLite Online Backup snapshots (#791), a Vault staging directory
+// for it, instead of /tmp.
 func (r *Runner) withChunkedDumpStaging(ctx context.Context, item engine.BackupItem, dest db.StorageDestination) (context.Context, func()) {
-	if item.Type != "container" {
-		return ctx, func() {}
-	}
-	if dump, _ := item.Settings["database_dump"].(bool); !dump {
+	dump, _ := item.Settings["database_dump"].(bool)
+	dump = dump && item.Type == "container"
+	if !dump && !engine.SQLiteOnlineBackupEnabled(item.Type, item.Settings) {
 		return ctx, func() {}
 	}
 	dir, cleanup, err := r.dumpStagingDir(dest)

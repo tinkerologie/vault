@@ -28,15 +28,25 @@ const ListingSuffix = ".listing.json"
 // may log and ignore failures; without a listing, chain restore simply skips
 // the prune pass (its prior behaviour).
 func WriteEffectiveListing(srcPath, archivePath string, exclusions []string, skipped ...[]string) error {
+	var skip []string
+	if len(skipped) > 0 {
+		skip = skipped[0]
+	}
+	return writeEffectiveListing(srcPath, archivePath, exclusions, skip, nil)
+}
+
+// writeEffectiveListing is WriteEffectiveListing that also marks the paths
+// in snapshots (slash-separated, relative to srcPath) as SQLite snapshots.
+func writeEffectiveListing(srcPath, archivePath string, exclusions, skipped []string, snapshots map[string]struct{}) error {
 	// Resolve symlinks so cache-only Unraid shares are traversed correctly.
 	if resolved, err := filepath.EvalSymlinks(srcPath); err == nil {
 		srcPath = resolved
 	}
 
 	var skippedSet map[string]struct{}
-	if len(skipped) > 0 && len(skipped[0]) > 0 {
-		skippedSet = make(map[string]struct{}, len(skipped[0]))
-		for _, s := range skipped[0] {
+	if len(skipped) > 0 {
+		skippedSet = make(map[string]struct{}, len(skipped))
+		for _, s := range skipped {
 			clean := filepath.ToSlash(filepath.Clean(s))
 			skippedSet[clean] = struct{}{}
 		}
@@ -81,6 +91,9 @@ func WriteEffectiveListing(srcPath, archivePath string, exclusions []string, ski
 			ModTime: info.ModTime().UTC().Format("2006-01-02T15:04:05Z07:00"),
 			IsDir:   info.IsDir(),
 		})
+		if _, snap := snapshots[slashRel]; snap && !info.IsDir() {
+			idx.Files[len(idx.Files)-1].SQLiteSnapshot = true
+		}
 		return nil
 	})
 	if err != nil {
@@ -95,6 +108,26 @@ func WriteEffectiveListing(srcPath, archivePath string, exclusions []string, ski
 		return fmt.Errorf("listing: write: %w", err)
 	}
 	return nil
+}
+
+// sqliteSnapshotListingMark prefixes, in a parent-listing path set, an extra
+// entry for each database the parent archived as a verified SQLite snapshot
+// (#791). Listing paths are relative and never start with "/", so a marked
+// entry cannot collide with a real file.
+const sqliteSnapshotListingMark = "/sqlite-snapshot/"
+
+// ListingPaths returns the path set a differential needs from a parent's
+// effective listing: every path, plus a marked entry for each database the
+// parent holds as a SQLite snapshot.
+func ListingPaths(idx TarIndex) []string {
+	paths := make([]string, 0, len(idx.Files))
+	for _, f := range idx.Files {
+		paths = append(paths, f.Path)
+		if f.SQLiteSnapshot {
+			paths = append(paths, sqliteSnapshotListingMark+f.Path)
+		}
+	}
+	return paths
 }
 
 // prevListingSet parses the "prev_listing_paths" setting (injected by the
