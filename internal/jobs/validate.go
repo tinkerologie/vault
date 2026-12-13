@@ -177,6 +177,37 @@ func validateStopTimeout(field string, seconds int) error {
 // overrides (#798). Settings that do not parse are left to the existing
 // item handling, which treats them as empty.
 func validateContainerItemSettings(items []db.JobItem) error {
+	if err := validateContainerItemFields(items); err != nil {
+		return err
+	}
+	return validateGroupsBackSomethingUp(items)
+}
+
+// validateGroupsBackSomethingUp rejects a Container Group whose containers
+// are all Coordinate stop/start only (#800): such a group would stop and
+// start its containers on every run without backing anything up.
+func validateGroupsBackSomethingUp(items []db.JobItem) error {
+	backed := map[string]bool{}
+	var groups []string
+	for _, item := range items {
+		g := item.ContainerGroup()
+		if g == "" {
+			continue
+		}
+		if _, seen := backed[g]; !seen {
+			groups = append(groups, g)
+		}
+		backed[g] = backed[g] || !item.IsCoordinateOnly()
+	}
+	for _, g := range groups {
+		if !backed[g] {
+			return invalid("skip_backup", "Container Group %q has no container that is backed up: clear Coordinate stop/start only on at least one of its containers", g)
+		}
+	}
+	return nil
+}
+
+func validateContainerItemFields(items []db.JobItem) error {
 	for _, item := range items {
 		if item.ItemType != "container" {
 			continue

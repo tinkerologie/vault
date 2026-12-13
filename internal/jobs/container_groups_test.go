@@ -19,7 +19,7 @@ func TestValidateContainerGroupSettings(t *testing.T) {
 		settings, field string
 	}{
 		{`{"group":"media"}`, ""},
-		{`{"group":"media","skip_backup":true}`, ""},
+		{`{"group":"media","skip_backup":true}`, "skip_backup"}, // the group backs nothing up
 		{`{"group":"","skip_backup":false}`, ""},
 		{`{"group":null}`, ""},
 		{`{"group":" Media Stack "}`, ""},
@@ -45,5 +45,24 @@ func TestValidateContainerGroupSettings(t *testing.T) {
 	// A 64-rune name in a multi-byte script is still allowed.
 	if err := validateContainerItemSettings(groupItem(`{"group":"` + strings.Repeat("é", 64) + `"}`)); err != nil {
 		t.Errorf("64 runes must be allowed: %v", err)
+	}
+}
+
+// A Container Group must back up at least one container: a group made only
+// of Coordinate stop/start only containers would run without archiving
+// anything.
+func TestValidateContainerGroupBacksSomethingUp(t *testing.T) {
+	items := []db.JobItem{
+		{ItemType: "container", ItemName: "vpn", Settings: `{"group":"dl","skip_backup":true}`},
+		{ItemType: "container", ItemName: "qbit", Settings: `{"group":" dl "}`},
+		{ItemType: "container", ItemName: "proxy", Settings: `{"group":"edge","skip_backup":true}`},
+		{ItemType: "container", ItemName: "auth", Settings: `{"group":"edge","skip_backup":true}`},
+	}
+	ve, ok := IsValidation(validateContainerItemSettings(items))
+	if !ok || ve.Field != "skip_backup" || !strings.Contains(ve.Message, `"edge"`) {
+		t.Fatalf("err = %+v", ve)
+	}
+	if err := validateContainerItemSettings(items[:2]); err != nil {
+		t.Fatalf("dl backs up qbit: %v", err)
 	}
 }

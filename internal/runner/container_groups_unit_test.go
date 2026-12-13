@@ -451,3 +451,45 @@ func TestContainerGroupSQLiteSettingFollowsTheItem(t *testing.T) {
 		t.Errorf("side (Keep running) sqlite_online_backup = %v, want true", got)
 	}
 }
+
+// A run in which every remaining container is Coordinate stop/start only
+// backs nothing up: the #138 safety net fails it instead of reporting
+// Completed.
+func TestCoordinateOnlyRunHitsTheZeroItemsSafetyNet(t *testing.T) {
+	for _, mode := range []string{"one_by_one", "stop_all"} {
+		f := newGroupFixture(t, mode, "0=\"vpn\"\n", "", [][2]string{{"vpn", `{"group":"dl","skip_backup":true}`}})
+		run := f.run(t)
+		if run.Status != "failed" || run.ItemsTotal != 0 {
+			t.Fatalf("%s: run = %s total=%d", mode, run.Status, run.ItemsTotal)
+		}
+		if !strings.Contains(run.Log, "Coordinate stop/start only") {
+			t.Errorf("%s: run log = %q", mode, run.Log)
+		}
+	}
+}
+
+// In stop_all a Coordinate stop/start only container that fails to stop is
+// a run-log warning, not a failed item outside the item total.
+func TestStopAllCoordinateOnlyStopFailureIsAWarning(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"vpn\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"dl"}`}, {"vpn", `{"group":"dl","skip_backup":true}`},
+	})
+	f.docker.stopFail = map[string]bool{"vpn": true}
+	run := f.run(t)
+	if run.ItemsTotal != 1 || run.ItemsDone != 1 || run.ItemsFailed != 0 {
+		t.Fatalf("run = %s total=%d done=%d failed=%d", run.Status, run.ItemsTotal, run.ItemsDone, run.ItemsFailed)
+	}
+	if _, ok := f.results(t, run)["vpn"]; ok {
+		t.Error("vpn is not backed up, so it has no item result")
+	}
+	entries, _ := f.d.ListRunLogEntries(context.Background(), run.ID, 0, 500)
+	found := false
+	for _, e := range entries {
+		if e.Level == runLogLevelWarn && strings.Contains(e.Message, "vpn") && strings.Contains(e.Message, "did not stop") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("run log:\n%s", f.logText(t, run.ID))
+	}
+}

@@ -1261,7 +1261,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		"run_id":      runID,
 		"job_name":    job.Name,
 		"run_type":    "backup",
-		"items_total": len(items),
+		"items_total": itemsToBackUp,
 	})
 
 	r.setRunStatus(&RunStatus{
@@ -1582,6 +1582,21 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			Compression: engine.JoinCompression(job.Compression, job.CompressionLevel),
 		}
 
+		// skip_backup (Coordinate stop/start only): stopped and started with
+		// its Container Group, never archived (#800). It is not a Backup
+		// Item, so a failed stop is a warning, not a failed item.
+		if db.CoordinateOnly(settings) && item.ItemType == "container" {
+			if stopErr := stopFailures[item.ItemName]; stopErr != nil {
+				r.runLog(runID, runLogLevelWarn,
+					fmt.Sprintf("%s (Coordinate stop/start only, Container Group %q) did not stop: %v", item.ItemName, db.ContainerGroupName(settings), stopErr),
+					map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "error": stopErr.Error()})
+			}
+			r.runLog(runID, runLogLevelInfo,
+				fmt.Sprintf("Not backing up %s: only stopped and started with Container Group %q (Coordinate stop/start only)", item.ItemName, db.ContainerGroupName(settings)),
+				map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "skip_backup": true})
+			continue
+		}
+
 		if item.ItemType == "container" && stopFailures[item.ItemName] != nil {
 			stopErr := stopFailures[item.ItemName]
 			itemsProcessed++
@@ -1596,17 +1611,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				"error":    stopErr.Error(),
 			})
 			r.runLog(runID, runLogLevelError,
-				fmt.Sprintf("Failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, stopErr, itemsProcessed, len(items)),
+				fmt.Sprintf("Failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, stopErr, itemsProcessed, itemsToBackUp),
 				map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": stopErr.Error()})
-			continue
-		}
-
-		// skip_backup (Coordinate stop/start only): stopped and started with
-		// its Container Group, never archived (#800).
-		if db.CoordinateOnly(settings) && item.ItemType == "container" {
-			r.runLog(runID, runLogLevelInfo,
-				fmt.Sprintf("Not backing up %s: only stopped and started with Container Group %q (Coordinate stop/start only)", item.ItemName, db.ContainerGroupName(settings)),
-				map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "skip_backup": true})
 			continue
 		}
 
@@ -1730,7 +1736,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			"run_id":      runID,
 			"item_name":   item.ItemName,
 			"item_type":   item.ItemType,
-			"items_total": len(items),
+			"items_total": itemsToBackUp,
 			"items_done":  itemsDone,
 		})
 
@@ -1783,12 +1789,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					"run_id":      runID,
 					"item_name":   item.ItemName,
 					"item_type":   item.ItemType,
-					"items_total": len(items),
+					"items_total": itemsToBackUp,
 					"items_done":  itemsDone,
 					"error":       stageErr.Error(),
 				})
 				r.runLog(runID, runLogLevelError,
-					fmt.Sprintf("Staging failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, stageErr, itemsProcessed, len(items)),
+					fmt.Sprintf("Staging failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, stageErr, itemsProcessed, itemsToBackUp),
 					map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": stageErr.Error()})
 			} else {
 				stagedItems = append(stagedItems, stagedItemEntry{
@@ -1806,7 +1812,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					"run_id":      runID,
 					"item_name":   item.ItemName,
 					"item_type":   item.ItemType,
-					"items_total": len(items),
+					"items_total": itemsToBackUp,
 				})
 				r.runLog(runID, runLogLevelInfo,
 					fmt.Sprintf("Staged %s (%s) locally (deferred upload mode)", item.ItemName, item.ItemType),
@@ -1851,12 +1857,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				"run_id":      runID,
 				"item_name":   item.ItemName,
 				"item_type":   item.ItemType,
-				"items_total": len(items),
+				"items_total": itemsToBackUp,
 				"items_done":  itemsDone,
 				"error":       backupErr.Error(),
 			})
 			r.runLog(runID, runLogLevelError,
-				fmt.Sprintf("Failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, backupErr, itemsProcessed, len(items)),
+				fmt.Sprintf("Failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, backupErr, itemsProcessed, itemsToBackUp),
 				map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": backupErr.Error()})
 		} else {
 			itemsDone++
@@ -1934,7 +1940,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				"run_id":      runID,
 				"item_name":   item.ItemName,
 				"item_type":   item.ItemType,
-				"items_total": len(items),
+				"items_total": itemsToBackUp,
 				"items_done":  itemsDone,
 				"size_bytes":  itemSize,
 				"verified":    job.VerifyBackup,
@@ -1947,12 +1953,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemElapsed := time.Since(itemStart)
 				r.runLog(runID, runLogLevelInfo,
 					fmt.Sprintf("Backed up %s (%s), size=%s, duration=%s, item=%d/%d",
-						item.ItemName, item.ItemType, format.Bytes(float64(itemSize)), format.Duration(itemElapsed), itemsProcessed, len(items)),
+						item.ItemName, item.ItemType, format.Bytes(float64(itemSize)), format.Duration(itemElapsed), itemsProcessed, itemsToBackUp),
 					map[string]any{
 						"item_name":        item.ItemName,
 						"item_type":        item.ItemType,
 						"size_bytes":       itemSize,
-						"items_total":      len(items),
+						"items_total":      itemsToBackUp,
 						"items_done":       itemsDone,
 						"duration_seconds": int(itemElapsed.Seconds()),
 						"duration_ms":      itemElapsed.Milliseconds(),
@@ -2158,12 +2164,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					"run_id":      runID,
 					"item_name":   s.dbItem.ItemName,
 					"item_type":   s.dbItem.ItemType,
-					"items_total": len(items),
+					"items_total": itemsToBackUp,
 					"items_done":  itemsDone,
 					"error":       uploadErr.Error(),
 				})
 				r.runLog(runID, runLogLevelError,
-					fmt.Sprintf("Upload failed: %s (%s): %v, item=%d/%d", s.dbItem.ItemName, s.dbItem.ItemType, uploadErr, itemsProcessed, len(items)),
+					fmt.Sprintf("Upload failed: %s (%s): %v, item=%d/%d", s.dbItem.ItemName, s.dbItem.ItemType, uploadErr, itemsProcessed, itemsToBackUp),
 					map[string]any{"item_name": s.dbItem.ItemName, "item_type": s.dbItem.ItemType, "error": uploadErr.Error()})
 			} else {
 				itemsDone++
@@ -2228,7 +2234,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					"run_id":      runID,
 					"item_name":   s.dbItem.ItemName,
 					"item_type":   s.dbItem.ItemType,
-					"items_total": len(items),
+					"items_total": itemsToBackUp,
 					"items_done":  itemsDone,
 					"size_bytes":  itemSize,
 					"verified":    job.VerifyBackup,
@@ -2313,15 +2319,20 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// legitimate "completed" outcome here — it means every item was silently
 	// skipped (e.g. an unforeseen handler edge case). Report a failure rather
 	// than a misleading success with nothing backed up.
-	zeroItemsProcessed := status == "completed" && itemsDone == 0 && itemsFailed == 0 && run.ItemsTotal > 0
+	// A run whose remaining items are all Coordinate stop/start only (#800)
+	// has nothing to back up and is no more a success.
+	zeroItemsProcessed := status == "completed" && itemsDone == 0 && itemsFailed == 0 && len(items) > 0
 	if zeroItemsProcessed {
 		status = "failed"
 	}
 
 	run.Status = status
-	if zeroItemsProcessed {
+	switch {
+	case zeroItemsProcessed && run.ItemsTotal == 0:
+		run.Log = fmt.Sprintf("No items were backed up: all %d remaining container(s) are Coordinate stop/start only.", len(items))
+	case zeroItemsProcessed:
 		run.Log = fmt.Sprintf("No items were backed up despite %d item(s) being configured.", run.ItemsTotal)
-	} else {
+	default:
 		run.Log = structuredDetails(itemResults)
 	}
 	run.ItemsDone = itemsDone
