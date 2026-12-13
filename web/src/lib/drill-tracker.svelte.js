@@ -64,9 +64,9 @@ export class DrillTracker {
     try {
       this.running = await api.startRestorePointDrill(jobOf(rp), rp.id)
     } catch (e) {
-      this.error = e?.status === 409
-        ? 'Another Restore Drill is running. Try again when it finishes.'
-        : `Could not start the Restore Drill: ${e?.message || 'request failed'}`
+      if (e?.status === 409) this.error = 'Another Restore Drill is running. Try again when it finishes.'
+      else if (e?.status === 422) this.error = `Nothing to drill: ${e.message}.`
+      else this.error = `Could not start the Restore Drill: ${e?.message || 'request failed'}`
     } finally {
       this.startingId = null
     }

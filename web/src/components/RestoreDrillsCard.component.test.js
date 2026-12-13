@@ -57,8 +57,10 @@ describe('RestoreDrillsCard', () => {
 
     const sonarr = row('sonarr')
     expect(within(sonarr).getByText('Failed')).toBeTruthy()
-    // The latest drill failed; the older pass still proves the earlier point.
-    expect(within(sonarr).getByText(/Proven restorable as of/)).toBeTruthy()
+    // The latest drill failed: the older pass is shown after it, as older.
+    const older = within(sonarr).getByText(/^Last proven restorable as of .+ an older drill: the latest drill did not pass$/)
+    expect(within(sonarr).getByText('Failed').compareDocumentPosition(older) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(within(sonarr).queryByText(/^Proven restorable as of/)).toBeNull()
 
     const jelly = row('jellyfin')
     expect(within(jelly).getByText('Not drilled yet')).toBeTruthy()

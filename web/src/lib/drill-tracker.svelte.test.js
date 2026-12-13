@@ -69,6 +69,10 @@ describe('DrillTracker', () => {
     api.startRestorePointDrill.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 409 }))
     await t.start({ id: 12, jobId: 1 })
     expect(t.error).toMatch(/Another Restore Drill is running/)
+    // A point whose backup recorded no Database Dump: the server's reason.
+    api.startRestorePointDrill.mockRejectedValueOnce(Object.assign(new Error('this Restore Point has no Database Dumps to drill'), { status: 422 }))
+    await t.start({ id: 12, jobId: 1 })
+    expect(t.error).toBe('Nothing to drill: this Restore Point has no Database Dumps to drill.')
     api.startRestorePointDrill.mockRejectedValueOnce(new Error('boom'))
     await t.start({ id: 12, jobId: 1 })
     expect(t.error).toBe('Could not start the Restore Drill: boom')

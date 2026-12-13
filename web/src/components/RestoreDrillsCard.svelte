@@ -129,7 +129,7 @@
       {#each items as it (key(it))}
         {@const latest = it.latest}
         {@const st = drillStatus(latest?.status)}
-        {@const proven = provenText(it.last_passed)}
+        {@const proven = provenText(it.last_passed, latest)}
         {@const open = expanded.has(key(it))}
         {@const hasDetail = Boolean(latest?.probe_detail || latest?.error_summary)}
         <li class="py-3" data-drill-item={key(it)}>

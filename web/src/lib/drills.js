@@ -7,6 +7,7 @@ const STATUS = Object.freeze({
   passed: { label: 'Passed', tone: 'text-success', icon: ICONS.check },
   partial: { label: 'Partly passed', tone: 'text-warning', icon: ICONS.warning },
   failed: { label: 'Failed', tone: 'text-danger', icon: ICONS.error },
+  incomplete: { label: 'Incomplete', tone: 'text-warning', icon: ICONS.warning },
   skipped: { label: 'Skipped', tone: 'text-text-muted', icon: ICONS.minus },
   skipped_image_missing: { label: 'Skipped', tone: 'text-text-muted', icon: ICONS.minus },
   cancelled: { label: 'Cancelled', tone: 'text-text-muted', icon: ICONS.close },
@@ -22,22 +23,30 @@ export function drillStatus(status) {
 
 /**
  * "Proven restorable as of <Restore Point time> (drilled <ago>)" for an item's
- * latest passed drill, or '' when no drill has passed.
+ * latest fully passed drill, or '' when no drill has passed. When the latest
+ * drill did not pass, the proof is older and says so: it is shown after the
+ * latest status, never as the item's current state.
  */
-export function provenText(lastPassed) {
+export function provenText(lastPassed, latest) {
   if (!lastPassed) return ''
   const asOf = lastPassed.restore_point_created_at ? formatDate(lastPassed.restore_point_created_at) : 'a removed Restore Point'
-  return `Proven restorable as of ${asOf} (drilled ${relTime(lastPassed.drilled_at)})`
+  const proof = `as of ${asOf} (drilled ${relTime(lastPassed.drilled_at)})`
+  if (latest && latest.status !== 'passed') {
+    return `Last proven restorable ${proof}, an older drill: the latest drill did not pass`
+  }
+  return `Proven restorable ${proof}`
 }
 
 /**
- * The Restore Points list badge for a finished drill: "Drill Failed" when any
- * item failed, "Drilled" when at least one passed and none failed, else none.
+ * The Restore Points list badge for a finished drill: "Drilled" only when the
+ * whole drill passed, "Drill Failed" when any item failed, "Partly drilled"
+ * when some items passed and the rest were skipped or incomplete, else none.
  */
 export function pointDrillBadge(run) {
   if (!run || run.status === 'running') return null
+  if (run.status === 'passed') return { label: 'Drilled', tone: 'bg-success/15 text-success', icon: ICONS.check }
   if (run.items_failed > 0) return { label: 'Drill Failed', tone: 'bg-danger/15 text-danger', icon: ICONS.error }
-  if (run.items_passed > 0) return { label: 'Drilled', tone: 'bg-success/15 text-success', icon: ICONS.check }
+  if (run.items_passed > 0) return { label: 'Partly drilled', tone: 'bg-warning/15 text-warning', icon: ICONS.warning }
   return null
 }
 
