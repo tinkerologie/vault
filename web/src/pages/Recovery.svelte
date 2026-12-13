@@ -8,6 +8,7 @@
   import Spinner from '../components/Spinner.svelte'
   import LoadError from '../components/LoadError.svelte'
   import RecoveryKitExport from '../components/RecoveryKitExport.svelte'
+  import FlashProtectionHint from '../components/FlashProtectionHint.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
   import { ICONS } from '../lib/icons.js'
 
@@ -198,6 +199,8 @@
         <div class="mt-4"><LoadError compact title="Couldn't load protection status" onretry={retry} {retrying} /></div>
       {/if}
     </div>
+
+    <FlashProtectionHint {protection} />
 
     <!-- Checklist: what to fix before disaster strikes -->
     {#if serverKeyAtRisk || noOffsiteCopy || needsAttention || plan.warnings?.length > 0}

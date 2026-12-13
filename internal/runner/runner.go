@@ -34,6 +34,7 @@ import (
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/format"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/memlimit"
@@ -1439,6 +1440,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		log.Printf("runner: reading label_exclusions_enabled: %v", lblErr)
 	}
 	appdataPath := r.appdataPath()
+	// Flash Drive items backed up this run, recorded in the Restore Point so
+	// restore and ZIP export know each one's scope (#796).
+	flashRuns := map[string]flash.Options{}
 
 	for itemIdx, item := range items {
 		// Check for cancellation between items.
@@ -1517,8 +1521,19 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			}
 		}
 
+		// Flash Drive items keep item_type "folder"; their scope settings ride
+		// along so the engine resolves the scope and safety floor (#796).
+		flashOpts, isFlash := forwardFlashSettings(backupItem.Settings, item.ItemType, settings)
+		if isFlash {
+			flashRuns[item.ItemName] = flashOpts
+		}
+
 		if btResult.ParentRP != nil && classicDiffListingType(item.ItemType) {
-			if itemCapturedInParentRP(btResult.ParentRP, item.ItemName) {
+			if isFlash && flashScopeChanged(btResult.ParentRP, item, flashOpts) {
+				// The parent holds a different part of the boot drive, so its
+				// listing and manifest paths do not line up with this one.
+				log.Printf("runner: Flash Drive item %s changed scope since restore point #%d — taking full capture", item.ItemName, btResult.ParentRP.ID)
+			} else if itemCapturedInParentRP(btResult.ParentRP, item.ItemName) {
 				backupItem.Settings["changed_since"] = btResult.ParentRP.CreatedAt.Format(time.RFC3339)
 				// Classic (non-dedup) differentials/incrementals load the parent's
 				// effective listing (folder: item-relative paths; container:
@@ -2200,6 +2215,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 		if len(itemTypes) > 0 {
 			rpMeta["item_types"] = itemTypes
+		}
+		if fi := flashItemsMeta(flashRuns, itemTypes); len(fi) > 0 {
+			rpMeta[flash.MetadataKey] = fi
 		}
 		if job.VerifyBackup && len(itemChecksums) > 0 {
 			rpMeta["checksums"] = itemChecksums

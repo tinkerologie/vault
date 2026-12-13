@@ -471,18 +471,18 @@ func rollbackCfgFile(cfgPath string, origCfg []byte, origExisted bool) {
 func usbBackupWarningFromFlush(res db.FlushResult, enabling bool) string {
 	if !enabling {
 		if res.ShadowErr != nil {
-			return fmt.Sprintf("USB flash backup was disabled, but removing existing shadow files failed: %v", res.ShadowErr)
+			return fmt.Sprintf("USB Database Shadow was disabled, but removing existing shadow files failed: %v", res.ShadowErr)
 		}
 		return ""
 	}
 	switch res.ShadowOutcome {
 	case db.USBShadowSkipped:
 		if res.ShadowReason != "" {
-			return "USB flash backup enabled, but immediate shadow copy was skipped: " + res.ShadowReason
+			return "USB Database Shadow enabled, but immediate shadow copy was skipped: " + res.ShadowReason
 		}
-		return "USB flash backup enabled, but immediate shadow copy was skipped"
+		return "USB Database Shadow enabled, but immediate shadow copy was skipped"
 	case db.USBShadowFailed:
-		return fmt.Sprintf("USB flash backup enabled, but immediate shadow refresh failed: %v", res.ShadowErr)
+		return fmt.Sprintf("USB Database Shadow enabled, but immediate shadow refresh failed: %v", res.ShadowErr)
 	default:
 		return ""
 	}
