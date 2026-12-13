@@ -112,7 +112,7 @@ func TestGotifyValidate(t *testing.T) {
 	for _, c := range []Config{
 		{"server_url": "https://push.example.de", "token": gotifyToken},
 		{"server_url": "http://10.0.0.8:8080/", "token": gotifyToken, "priority": "0"},
-		{"server_url": "https://push.example.de", "token": "vault-sealed:v1:abc"},
+		{"server_url": "https://push.example.de", "token": sealedValue},
 	} {
 		if err := p.Validate(c); err != nil {
 			t.Errorf("Validate(%v) = %v", c, err)

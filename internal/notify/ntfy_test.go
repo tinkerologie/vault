@@ -155,7 +155,7 @@ func TestNtfyValidate(t *testing.T) {
 		{"topic": "vault-alerts"},
 		{"server_url": "https://ntfy.example.com", "topic": "a_b-C9", "token": "tk_x"},
 		{"server_url": "http://192.168.1.5:8080", "topic": "t", "username": "u", "password": "p", "priority": "1"},
-		{"topic": "t", "token": "vault-sealed:v1:abc"},
+		{"topic": "t", "token": sealedValue},
 	}
 	for _, c := range valid {
 		if err := p.Validate(c); err != nil {

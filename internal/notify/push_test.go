@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -86,3 +87,6 @@ func deliver(t *testing.T, env Env, typ, config string, m Message) error {
 	t.Helper()
 	return Deliver(context.Background(), env, typ, config, m)
 }
+
+// sealedValue has the shape of a secret this server's key cannot open.
+var sealedValue = "vault-sealed:v1:" + strings.Repeat("A", 40)
