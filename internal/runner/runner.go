@@ -41,6 +41,7 @@ import (
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/tempdir"
 	"github.com/tinkerologie/vault/internal/unraid"
@@ -210,6 +211,8 @@ type Runner struct {
 	// containerBackupHandler replaces the engine container handler on the
 	// classic backup path so tests can drive a container backup to success.
 	containerBackupHandler func() (engine.Handler, error)
+	// snapshotReaper replaces the Snapshot-and-Resume orphan reaper (#799).
+	snapshotReaper func(context.Context) snapresume.ReapReport
 
 	// notifier fans Backup Run and Restore Run outcomes out to Notification
 	// Channels (ADR 0015). Nil sends nothing.
@@ -1416,6 +1419,18 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
+	// Snapshot-and-Resume (#799): clear leftovers of an earlier crash before
+	// this run takes snapshots of its own. stop_all keeps every container
+	// stopped for the whole batch, so it takes no per-container snapshots.
+	if anySnapshotResume(job, items) {
+		if job.ContainerMode == "stop_all" {
+			r.runLog(runID, runLogLevelInfo,
+				"Snapshot-and-Resume is not used in Stop all containers mode: the batch keeps containers stopped while they are archived", nil)
+		} else {
+			r.reapSnapshots(ctx, runID)
+		}
+	}
+
 	// stop_all mode: Database Dumps need a running server, so the pre-stop
 	// live-dump hook runs immediately before the ordered stop and the
 	// container backups consume its results (#790).
@@ -1533,6 +1548,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			backupItem.Settings["container_mode"] = job.ContainerMode
 			if t := effectiveStopTimeout(job, settings); t > 0 {
 				backupItem.Settings["stop_timeout_seconds"] = t
+			}
+			if effectiveSnapshotResume(job, settings) {
+				backupItem.Settings["snapshot_resume"] = true
 			}
 			if job.ContainerMode == "stop_all" {
 				backupItem.Settings["no_stop"] = true
@@ -1810,6 +1828,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			if r.noteDatabaseDump(runID, jobID, item.ItemName, resEntry, result) {
 				itemsWithDumpFailures++
 			}
+			r.noteSnapshotResume(runID, item.ItemName, resEntry, result)
 			// For ZFS items, capture the snapshot the engine created so future
 			// incremental/differential backups can reference it as their -i
 			// parent (issue #180).
@@ -2104,6 +2123,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				if r.noteDatabaseDump(runID, jobID, s.dbItem.ItemName, resEntry, s.result) {
 					itemsWithDumpFailures++
 				}
+				r.noteSnapshotResume(runID, s.dbItem.ItemName, resEntry, s.result)
 				if s.dbItem.ItemType == "zfs" {
 					captureZFSResult(s.engineItem.Settings, s.result, s.dbItem.ItemName, zfsSnapshots, resEntry)
 				}
@@ -3467,6 +3487,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 	// BackupChunked returns only an ID, so a container's Database Dump outcome
 	// travels back through the context (#790).
 	dumpCtx, attachDumpReport := captureDatabaseDumpReport(ctx)
+	dumpCtx, attachSnapshotReport := captureSnapshotResumeReport(dumpCtx)
 	dumpCtx, cleanupDumpStaging := r.withChunkedDumpStaging(dumpCtx, item, dest)
 	defer cleanupDumpStaging()
 	manifestID, err := handler.BackupChunked(dumpCtx, item, repo, parent, progress)
@@ -3558,6 +3579,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 		result.Meta[metaDedupVerified] = true
 	}
 	attachDumpReport(result)
+	attachSnapshotReport(result)
 	return result, nil, nil
 }
 
@@ -4196,6 +4218,9 @@ type RestoreTarget struct {
 	// AllowUnpinnedImage accepts the image's current tag when a chunked backup's
 	// digest is missing or cannot be obtained.
 	AllowUnpinnedImage bool
+	// KeepArrayAutostart leaves config/disk.cfg as backed up when a Flash
+	// Drive Backup is extracted. By default startArray="yes" becomes "no".
+	KeepArrayAutostart bool
 }
 
 // startStallWatchdog launches a goroutine that cancels ctx when no progress
@@ -4589,6 +4614,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		tally := &engine.RestoreTally{}
 		diagBefore := runDiag.Snapshot()
 		itemCtx := engine.WithRestoreTrust(engine.WithRestoreTally(ctx, tally), engine.RestoreTrust{AllowHostPrivileges: t.AllowHostPrivileges, AllowUnpinnedImage: t.AllowUnpinnedImage})
+		itemCtx = withFlashKeepAutostart(itemCtx, t.KeepArrayAutostart)
 		var vmReadiness *engine.VMReadinessResult
 		if t.Type == "vm" {
 			vmReadiness = &engine.VMReadinessResult{}
@@ -4978,6 +5004,24 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 	if isUnrepairedAppdataRestorePoint(restorePoint) {
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
+	flashOpts, isFlash, err := r.FlashRestorePoint(restorePoint, itemName, itemType)
+	if err != nil {
+		return err
+	}
+	if isFlash {
+		return r.restoreFlashItem(ctx, flashOpts, destination, filePaths, reporter.RunID, func(dest string) error {
+			return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, dest, passphrase, filePaths, cleanDestination, reporter)
+		})
+	}
+	if err := r.checkBootDriveRoot(restorePoint, itemName, itemType, destination); err != nil {
+		return err
+	}
+	return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+}
+
+// restoreItemChainTo is restoreItemChain once the Flash Drive boundary has
+// settled the destination.
+func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
 	trust := engine.RestoreTrustFrom(ctx)
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
@@ -6120,6 +6164,11 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	}
 	// Replace-don't-merge (issue #321).
 	item.Settings[engine.SettingCleanDestination] = cleanDestination
+	// The engine re-applies the boot-drive boundary to a Flash Drive item;
+	// it knows one from the preset, as a classic restore's settings carry.
+	if _, isFlash, _ := r.FlashRestorePoint(rp, itemName, itemType); isFlash {
+		item.Settings["preset"] = flash.Preset
+	}
 
 	admit := newBroadcastThrottle()
 	progress := func(name string, pct int, msg string) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -282,6 +283,12 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 	if destPath == "" {
 		return fmt.Errorf("cannot determine restore path: no path in settings or metadata")
 	}
+	if err := flash.CheckBootRootTarget(destPath); err != nil {
+		return err
+	}
+	if err := refuseFlashBootRestore(item, sourceDir, destPath); err != nil {
+		return err
+	}
 
 	var err error
 	target, reviewed := ctx.Value(reviewedFolderTargetKey{}).(ReviewedFolderTarget)
@@ -295,6 +302,13 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 		if err != nil {
 			return err
 		}
+	}
+
+	if err := refuseFlashBootRestore(item, sourceDir, destPath); err != nil {
+		return err
+	}
+	if err := flash.CheckBootRootTarget(destPath); err != nil {
+		return err
 	}
 
 	progress(item.Name, 30, "restoring to "+destPath)
@@ -364,7 +378,21 @@ var checkContainerMountSource = safepath.CheckContainerMountSource
 // source is authorized as a container mount source, which also admits a
 // named volume's data directory under /var/lib/docker (issue #746). It is
 // unexported so a folder item, which users configure, can never reach it.
-func (h *FolderHandler) backupMountChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+//
+// readPath, when it differs from the item's path, is where the mount is
+// actually read: a Snapshot-and-Resume snapshot of it (#799). The policy
+// is checked on the mount's own path; readPath is a Vault-created snapshot
+// of that path and never comes from settings.
+func (h *FolderHandler) backupMountChunked(ctx context.Context, item BackupItem, readPath string, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+	if p, _ := item.Settings["path"].(string); readPath != "" && readPath != p {
+		if _, err := checkContainerMountSource(p); err != nil {
+			return dedup.ID{}, fmt.Errorf("refusing to back up: %w", err)
+		}
+		settings := maps.Clone(item.Settings)
+		settings["path"] = readPath
+		item.Settings = settings
+		return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, func(string) (string, error) { return readPath, nil })
+	}
 	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, checkContainerMountSource)
 }
 
@@ -597,9 +625,17 @@ func (h *FolderHandler) restoreChunkedTree(ctx context.Context, item BackupItem,
 		return err
 	}
 	destPath = normalizedDestPath
+	// Refuse what the item and target alone settle before fetching the
+	// manifest; its files are checked once it is here.
+	if err := refuseBootDriveChunked(item, dedup.Manifest{}, destPath); err != nil {
+		return err
+	}
 
 	m, err := repo.GetManifest(manifestID)
 	if err != nil {
+		return err
+	}
+	if err := refuseBootDriveChunked(item, m, destPath); err != nil {
 		return err
 	}
 
@@ -843,4 +879,40 @@ func extractExcludePaths(settings map[string]any) []string {
 		return out
 	}
 	return nil
+}
+
+// refuseBootDriveChunked applies the boot-drive boundary to a deduplicated
+// restore into destPath: no folder over /boot, /boot/config or a folder that
+// contains them, and no Flash Drive Backup onto the boot drive at all. A
+// deduplicated point records no source path, so an older Flash Drive Backup
+// whose Job item has lost the preset is known by its files.
+func refuseBootDriveChunked(item BackupItem, m dedup.Manifest, destPath string) error {
+	if err := refuseFlashBootRestore(item, "", destPath); err != nil {
+		return err
+	}
+	if err := flash.CheckBootRootTarget(destPath); err != nil {
+		return err
+	}
+	if _, bootTree := flash.LooksLikeBootTree(func(p string) bool { _, ok := m.Files[p]; return ok }); bootTree {
+		return flash.CheckRestoreTarget(destPath)
+	}
+	return nil
+}
+
+// refuseFlashBootRestore is the engine's own copy of the boot-drive boundary
+// the runner enforces: a Flash Drive item (flash preset in its settings, or a
+// folder_meta.json in sourceDir whose preset or recorded source path says so)
+// is never extracted onto the live boot drive, whichever caller reached the
+// engine.
+func refuseFlashBootRestore(item BackupItem, sourceDir, destPath string) error {
+	isFlash := flash.IsPresetSettings(item.Settings)
+	if !isFlash && sourceDir != "" {
+		if data, err := os.ReadFile(filepath.Join(sourceDir, "folder_meta.json")); err == nil { // #nosec G304 -- sourceDir is private staging plus a fixed name
+			_, isFlash = flash.FromFolderMeta(data)
+		}
+	}
+	if !isFlash {
+		return nil
+	}
+	return flash.CheckRestoreTarget(destPath)
 }

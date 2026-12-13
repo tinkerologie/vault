@@ -76,6 +76,57 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
   return data
 }
 
+// A Flash Drive download restores the whole boot drive into staging before
+// the first byte, then streams it. Layer order: daemon 30 min
+// (handlers.FlashExportWriteTimeout) < Unraid proxy 1830 s
+// (VAULT_HTTP_TIMEOUT_DOWNLOAD) < browser 1860 s.
+export const FLASH_DOWNLOAD_TIMEOUT_MS = 1860000
+
+/** The file name from a Content-Disposition header, or a fallback. */
+function dispositionFilename(header, fallback = 'download') {
+  if (!header) return fallback
+  const star = /filename\*\s*=\s*(?:utf-8|UTF-8)''([^;]+)/.exec(header)
+  if (star) {
+    try { return decodeURIComponent(star[1].trim()) } catch { /* fall through */ }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/.exec(header)
+  return plain ? plain[1].trim() : fallback
+}
+
+/**
+ * POST a download request and return { blob, filename }. Non-2xx responses
+ * throw an Error with the server's message and the HTTP `status`.
+ */
+async function downloadPost(path, body) {
+  const { url, options } = buildApiRequest('POST', path, { body })
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), FLASH_DOWNLOAD_TIMEOUT_MS)
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal })
+    if (!res.ok) {
+      noteUnauthorized(res)
+      const text = await res.text().catch(() => '')
+      let data = null
+      if (text) {
+        try { data = JSON.parse(text) } catch { /* non-JSON body */ }
+      }
+      const err = new Error(res.status === 401
+        ? 'Not authorized — your session or API key may have expired.'
+        : (data && data.error) || `HTTP ${res.status}`)
+      err.status = res.status
+      if (data && data.code) err.code = data.code
+      throw err
+    }
+    const blob = await res.blob()
+    return { blob, filename: dispositionFilename(res.headers.get('Content-Disposition')) }
+  } catch (err) {
+    if (err.name === 'AbortError') throw new Error('Download timed out', { cause: err })
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 const discovery = (path) => _isReplica
   ? Promise.resolve({ items: [], available: false })
   : request('GET', path)
@@ -261,6 +312,12 @@ export const api = {
   // Flash Drive Backup scopes and the safety exclusions the engine always
   // applies, for the Job Editor's read-only chips (#796).
   getFlashPreset: () => request('GET', '/presets/flash'),
+  // Flash Drive downloads (#797): the Unraid USB Creator compatible ZIP
+  // ({ item?, disable_autostart?, passphrase?, paths? }) and one file
+  // ({ item?, path, disable_autostart?, passphrase? }). Both resolve to
+  // { blob, filename }.
+  downloadFlashZip: (rpId, body = {}) => downloadPost(`/restore-points/${rpId}/flash-zip`, body),
+  downloadFlashFile: (rpId, body) => downloadPost(`/restore-points/${rpId}/flash-file`, body),
 
   // Settings
   getSettings: () => request('GET', '/settings'),

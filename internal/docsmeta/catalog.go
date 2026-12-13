@@ -180,6 +180,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"Job.ContainerOrder":            "Container start and stop order: unraid follows the Docker tab order, custom uses the Job item order.",
 	"Job.RespectAutostartDelays":    "Wait the Unraid autostart delay after restarting each container (0-300 seconds).",
 	"Job.DefaultStopTimeoutSeconds": "Default graceful stop timeout for this Job's containers in seconds (1-600). Unset uses the Docker default.",
+	"Job.SnapshotResume":            "Snapshot-and-Resume: stop each container only long enough to take a read-only ZFS or btrfs snapshot of its appdata, then archive from the snapshot.",
 	"Job.VerifySchedule":            "Cron expression for scheduled verification. An empty value disables scheduled verification.",
 	"Job.VerifyMode":                "Mode for scheduled verification (quick or deep).",
 	"Job.FullBackupSchedule":        "Cron expression for full backups on an incremental or differential job. An empty value disables the separate schedule. Vault ignores this value for a full backup job.",

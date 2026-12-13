@@ -1,0 +1,375 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/moby/moby/api/types/container"
+
+	"github.com/tinkerologie/vault/internal/snapresume"
+)
+
+// MetaSnapshotResume is the BackupResult.Meta key holding a container's
+// SnapshotResumeReport (#799).
+const MetaSnapshotResume = "snapshot_resume"
+
+// Snapshot-and-Resume modes recorded per container item.
+const (
+	SnapshotModeZFS      = "zfs"
+	SnapshotModeBtrfs    = "btrfs"
+	SnapshotModeFallback = "fallback"
+	SnapshotModeDisabled = "disabled"
+)
+
+// SnapshotResumeReport records how a container was quiesced for its
+// backup. A fallback is informational: the container was still backed up
+// consistently, stopped for the whole archive.
+type SnapshotResumeReport struct {
+	// Mode is zfs, btrfs, fallback or disabled. disabled also covers a
+	// container that was not stopped at all (Keep running, not running,
+	// unchanged since the reference, or stopped by a stop_all batch).
+	Mode string
+	// FallbackReason says why Snapshot-and-Resume was not used (fallback).
+	FallbackReason string
+	// CreateFailed marks a fallback caused by a failed snapshot creation,
+	// as opposed to a container whose storage is not eligible.
+	CreateFailed bool
+	// Downtime is how long the container was down because of this backup:
+	// from the stop until the restart returned. Zero when not stopped.
+	Downtime time.Duration
+}
+
+type snapshotReporterKey struct{}
+type snapshotViewKey struct{}
+
+// WithSnapshotResumeReporter returns ctx carrying fn, which BackupChunked
+// calls with the container's report (it returns only a manifest ID).
+func WithSnapshotResumeReporter(ctx context.Context, fn func(SnapshotResumeReport)) context.Context {
+	return context.WithValue(ctx, snapshotReporterKey{}, fn)
+}
+
+// ReportSnapshotResume stores rep on result (when non-nil) and hands it to
+// any reporter on ctx.
+func ReportSnapshotResume(ctx context.Context, result *BackupResult, rep SnapshotResumeReport) {
+	if result != nil {
+		if result.Meta == nil {
+			result.Meta = map[string]any{}
+		}
+		result.Meta[MetaSnapshotResume] = rep
+	}
+	if fn, ok := ctx.Value(snapshotReporterKey{}).(func(SnapshotResumeReport)); ok && fn != nil {
+		fn(rep)
+	}
+}
+
+// SnapshotResumeReportFrom reads the report back from a result.
+func SnapshotResumeReportFrom(result *BackupResult) (SnapshotResumeReport, bool) {
+	if result == nil {
+		return SnapshotResumeReport{}, false
+	}
+	rep, ok := result.Meta[MetaSnapshotResume].(SnapshotResumeReport)
+	return rep, ok
+}
+
+// SnapshotView is a set of read-only snapshots taken by an orchestrator
+// for several containers at once (a stop_all batch or a Container Group,
+// #800). *snapresume.Session implements it.
+type SnapshotView interface {
+	ReadPath(source string) (string, bool)
+	Filesystem() snapresume.Filesystem
+}
+
+// WithSnapshotView returns ctx carrying a shared snapshot. A container
+// backup whose every included volume the view covers archives from it
+// instead of the live paths; the orchestrator owns the view's lifecycle.
+func WithSnapshotView(ctx context.Context, v SnapshotView) context.Context {
+	return context.WithValue(ctx, snapshotViewKey{}, v)
+}
+
+func snapshotViewFrom(ctx context.Context) SnapshotView {
+	v, _ := ctx.Value(snapshotViewKey{}).(SnapshotView)
+	return v
+}
+
+// appdataSnapshotter is the ContainerHandler's seam onto snapresume.
+type appdataSnapshotter interface {
+	Plan(sources []string) (snapshotPlan, error)
+}
+
+type snapshotPlan interface {
+	Filesystem() snapresume.Filesystem
+	Take(ctx context.Context) (snapshotSession, error)
+}
+
+type snapshotSession interface {
+	SnapshotView
+	Release()
+}
+
+// managerSnapshotter adapts *snapresume.Manager to appdataSnapshotter.
+type managerSnapshotter struct{ m *snapresume.Manager }
+
+func (s managerSnapshotter) Plan(sources []string) (snapshotPlan, error) {
+	p, err := s.m.Plan(sources)
+	if err != nil {
+		return nil, err
+	}
+	return managerPlan{p}, nil
+}
+
+type managerPlan struct{ p *snapresume.Plan }
+
+func (p managerPlan) Filesystem() snapresume.Filesystem { return p.p.Filesystem() }
+func (p managerPlan) Take(ctx context.Context) (snapshotSession, error) {
+	s, err := p.p.Take(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (h *ContainerHandler) snapshotter() appdataSnapshotter {
+	if h.snapshots != nil {
+		return h.snapshots
+	}
+	return managerSnapshotter{snapresume.Default}
+}
+
+// snapshotResumeEnabled reports the runner-resolved Snapshot-and-Resume
+// setting for a container item (Job toggle or per-item override).
+func snapshotResumeEnabled(settings map[string]any) bool {
+	on, _ := settings["snapshot_resume"].(bool)
+	return on
+}
+
+// quiesce runs the stop half of a container backup and remembers what it
+// must undo. It enforces the never-start-stopped invariant: only a
+// container this backup stopped is ever started again.
+type quiesce struct {
+	h        *ContainerHandler
+	ctx      context.Context
+	id, name string
+	progress ProgressFunc
+	report   SnapshotResumeReport
+
+	stopped    bool // stopped by this backup and not yet restarted
+	stoppedAt  time.Time
+	restartErr error
+	session    snapshotSession
+	view       SnapshotView
+	once       sync.Once
+}
+
+// beginQuiesce is the per-container sequence after the live work (config,
+// differential check, Database Dump) is done: plan snapshots (reads only)
+// → docker stop → read-only snapshot(s) → immediate docker start. When
+// snapshots cannot be planned or taken the container stays stopped and is
+// archived the standard way. sources lists the resolved sources of every
+// included volume; it is called only when a snapshot may be used.
+func (h *ContainerHandler) beginQuiesce(ctx context.Context, item BackupItem, containerID string, needsStop bool, sources func() []string, progress ProgressFunc) (q *quiesce, err error) {
+	q = &quiesce{h: h, ctx: ctx, id: containerID, name: item.Name, progress: progress,
+		report: SnapshotResumeReport{Mode: SnapshotModeDisabled}}
+	if v := snapshotViewFrom(ctx); v != nil && !needsStop && viewCovers(v, sources()) {
+		q.view = v
+		q.report.Mode = string(v.Filesystem())
+	}
+	if !needsStop {
+		return q, nil
+	}
+	var plan snapshotPlan
+	if snapshotResumeEnabled(item.Settings) {
+		p, perr := h.snapshotter().Plan(sources())
+		if perr != nil {
+			q.fallback(ineligibleReason(perr), false)
+		} else {
+			plan = p
+		}
+	}
+	q.note(20, "stopping container")
+	q.stoppedAt = time.Now()
+	if err := h.stopForBackup(ctx, containerID, item.Name, item.Settings); err != nil {
+		return nil, err
+	}
+	q.stopped = true
+	// From here on a panic must not leave the container down.
+	defer func() {
+		if r := recover(); r != nil {
+			q.cleanup()
+			panic(r)
+		}
+	}()
+	if plan == nil {
+		return q, nil
+	}
+	q.note(25, fmt.Sprintf("taking %s snapshot", fsLabel(plan.Filesystem())))
+	sess, terr := plan.Take(ctx)
+	if terr != nil {
+		var inel *snapresume.IneligibleError
+		if errors.As(terr, &inel) {
+			// Re-checked after the stop and no longer eligible (the
+			// mover spread the share, a symlink moved): a plain fallback.
+			q.fallback(inel.Reason, false)
+		} else {
+			q.fallback("creating the snapshot failed: "+terr.Error(), true)
+		}
+		return q, nil
+	}
+	q.session = sess
+	q.report.Mode = string(sess.Filesystem())
+	q.note(30, "restarting container (Snapshot-and-Resume)")
+	q.restart()
+	return q, nil
+}
+
+func (q *quiesce) note(pct int, msg string) {
+	if q.progress != nil {
+		q.progress(q.name, pct, msg)
+	}
+}
+
+func (q *quiesce) fallback(reason string, createFailed bool) {
+	q.report.Mode = SnapshotModeFallback
+	q.report.FallbackReason = reason
+	q.report.CreateFailed = createFailed
+	log.Printf("engine: container %s: Snapshot-and-Resume not used, archiving while stopped: %s", q.name, reason)
+}
+
+// readPath maps a volume's resolved source to the path it is archived
+// from. With a snapshot (this backup's or a shared view) every volume must
+// come from it: the container is running again, so a source the snapshot
+// does not cover is an error, never a silent read of the live tree while
+// the item reports snapshot mode.
+//
+// This is the hook for anything else that reads volume files after the
+// quiesce, such as #791's SQLite online copy: read from the returned path,
+// never from the live resolved source.
+func (q *quiesce) readPath(source string) (string, error) {
+	switch {
+	case q.session != nil:
+		if p, ok := q.session.ReadPath(source); ok {
+			return p, nil
+		}
+		return "", fmt.Errorf("volume %s is not in the Snapshot-and-Resume snapshot; refusing to read it live from the running container", source)
+	case q.view != nil:
+		if p, ok := q.view.ReadPath(source); ok {
+			return p, nil
+		}
+		return "", fmt.Errorf("volume %s is not in the shared snapshot; refusing to read it live from the running container", source)
+	}
+	return source, nil
+}
+
+// liveCopyBeforeStop reports whether the item copies data out of the
+// running container before it is stopped: a Database Dump today, and
+// #791's SQLite online backup when it lands (add its setting here). Such a
+// container is never skipped by the differential "unchanged" check — the
+// copy itself writes while the container runs, so its volumes are always
+// archived stopped (the same rule #800's batch spec states).
+func liveCopyBeforeStop(settings map[string]any) bool {
+	return databaseDumpEnabled(settings)
+}
+
+// restart starts the container again if this backup stopped it. It is
+// detached from cancellation (StartContainer) and runs at most once.
+func (q *quiesce) restart() {
+	if !q.stopped {
+		return
+	}
+	q.stopped = false
+	if err := q.h.StartContainer(q.ctx, q.id); err != nil {
+		q.restartErr = fmt.Errorf("restarting container: %w", err)
+	}
+	q.report.Downtime = time.Since(q.stoppedAt)
+}
+
+// release destroys this backup's own snapshots (never a shared view).
+func (q *quiesce) release() {
+	q.once.Do(func() {
+		if q.session != nil {
+			q.session.Release()
+		}
+	})
+}
+
+// finish ends a normal backup: restart a container still stopped (the
+// stop-and-archive path), destroy the snapshots, and join any restart
+// failure to the archive's error.
+func (q *quiesce) finish(runErr error) error {
+	if q.stopped {
+		q.note(92, "restarting container")
+		q.restart()
+	}
+	q.release()
+	if q.restartErr == nil {
+		return runErr
+	}
+	if runErr != nil {
+		return errors.Join(runErr, q.restartErr)
+	}
+	return q.restartErr
+}
+
+// cleanup is the deferred safety net for a panic or early return.
+func (q *quiesce) cleanup() {
+	q.restart()
+	q.release()
+}
+
+func viewCovers(v SnapshotView, sources []string) bool {
+	if len(sources) == 0 {
+		return false
+	}
+	for _, s := range sources {
+		if _, ok := v.ReadPath(s); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func ineligibleReason(err error) string {
+	var inel *snapresume.IneligibleError
+	if errors.As(err, &inel) {
+		return inel.Reason
+	}
+	return err.Error()
+}
+
+func fsLabel(fs snapresume.Filesystem) string {
+	if fs == snapresume.ZFS {
+		return "ZFS"
+	}
+	return string(fs)
+}
+
+// snapshotSources lists the resolved source of every volume the archive
+// loops of Backup and BackupChunked would read, applying the same filters
+// in the same order. Snapshot-and-Resume is all-or-nothing over this list.
+func snapshotSources(mounts []container.MountPoint, exclusions, includedMounts []string, appdataOnly bool, prefixes []string) []string {
+	var out []string
+	for _, mnt := range mounts {
+		if !backupableMount(string(mnt.Type)) || mnt.Source == "" || mnt.Destination == "" {
+			continue
+		}
+		if !restorableVolume(string(mnt.Type), mnt.Name) {
+			continue
+		}
+		if skip, _, overridable := shouldSkipVolumeFiltered(mnt.Source, string(mnt.Type), appdataOnly, prefixes); skip &&
+			(!overridable || !isMountForceIncluded(includedMounts, mnt.Destination)) {
+			continue
+		}
+		if shouldExcludeMount(exclusions, mnt.Destination) {
+			continue
+		}
+		resolved := resolveMountSource(mnt.Source)
+		if resolvesIntoProtectedTree(mnt, resolved) {
+			continue
+		}
+		out = append(out, resolved)
+	}
+	return out
+}
