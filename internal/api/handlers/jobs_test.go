@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -527,7 +528,7 @@ func TestJobHandler_ItemType(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			point := db.RestorePoint{Metadata: `{"item_types":{"removed":"container"}}`}
-			if got := h.itemType(tc.jobID, point, tc.itemName); got != tc.want {
+			if got := h.itemType(context.Background(), tc.jobID, point, tc.itemName); got != tc.want {
 				t.Errorf("itemType(%d, %q) = %q, want %q", tc.jobID, tc.itemName, got, tc.want)
 			}
 		})

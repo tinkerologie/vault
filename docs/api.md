@@ -107,6 +107,12 @@ The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `d
 | POST   | `/jobs/{id}/restore`                               | Start a restore. Set `destination` to an absolute path or, for a ZFS item, a dataset name                                                                       |
 | GET    | `/jobs/{id}/next-run`                              | Next scheduled run for one job                                                                                                                                  |
 
+Older Restore Points may record which items they hold but not their types.
+For those items, `historical_items` takes the type from another Restore Point
+of the job or from the log of the backup run that made the point. An item
+whose type can't be established, or whose evidence disagrees, is left out.
+Preflight, write targets, contents and restore resolve such an item the same way.
+
 Preflight accepts optional `items`, `passphrase` and `destination` fields.
 Pass Backup Item names in `items`. Omitting it or passing an empty array
 uses the whole Restore Point size. A malformed request body returns HTTP 400.
