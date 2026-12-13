@@ -267,6 +267,28 @@ describe('Jobs page — Imported History visibility & read-only Destination filt
     expect(JSON.parse(payload.items[0].settings)).toMatchObject({ stop_timeout_seconds: 120, no_stop: true })
   })
 
+  it('saves a SQLite Online Backup opt-out for a container kept running (#791)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{"no_stop":true}', sort_order: 0 }
+    const job = { ...standardJob, items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const sqlite = await screen.findByRole('checkbox', { name: /SQLite Online Backup for plex/i })
+    expect(sqlite.checked).toBe(true)
+    await fireEvent.click(sqlite)
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(JSON.parse(payload.items[0].settings)).toMatchObject({ no_stop: true, sqlite_online_backup: false })
+  })
+
   it('saves Snapshot-and-Resume and its per-container override (#799)', async () => {
     const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
     const job = { ...standardJob, snapshot_resume: false, items: [item] }

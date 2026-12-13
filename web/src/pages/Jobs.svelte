@@ -25,6 +25,7 @@
   import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
   import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
+  import SQLiteBackupToggle from '../components/SQLiteBackupToggle.svelte'
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
   import SnapshotResumeOption from '../components/SnapshotResumeOption.svelte'
   import ScriptBrowser from '../components/ScriptBrowser.svelte'
@@ -641,6 +642,21 @@
           if (value === null || value === false) delete settings[key]
           else settings[key] = value
         }
+        return { ...item, settings: JSON.stringify(settings) }
+      }),
+    }
+  }
+
+  // SQLite Online Backup (#791). null returns the item to its default (on for
+  // a container kept running, off otherwise); true/false store an override.
+  function updateSQLiteBackup(itemType, itemName, value) {
+    form = {
+      ...form,
+      items: form.items.map((item) => {
+        if (item.item_type !== itemType || item.item_name !== itemName) return item
+        const settings = { ...parseItemSettings(item) }
+        if (value === null) delete settings.sqlite_online_backup
+        else settings.sqlite_online_backup = value
         return { ...item, settings: JSON.stringify(settings) }
       }),
     }
@@ -2536,6 +2552,13 @@
                     onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
                   />
 
+                  <SQLiteBackupToggle
+                    name={cItem.item_name}
+                    itemType="container"
+                    settings={parseItemSettings(cItem)}
+                    onchange={(value) => updateSQLiteBackup('container', cItem.item_name, value)}
+                  />
+
                   <!-- Database Dump (issues #259, #792). Offered only for containers
                        discovery recognised as a database server. -->
                   {#if isDatabaseContainer(cItem)}
@@ -2659,7 +2682,7 @@
           <details class="group">
             <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
               <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Folder Path Exclusions
+              Folder Settings &amp; Exclusions
               {#if configured.folders}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
             </summary>
             <div class="space-y-4 mt-3 pl-6">
@@ -2670,6 +2693,13 @@
                   <label for={fExclId} class="block text-sm font-medium text-text" title={itemDisplayLabel(fItem)}><span class="sr-only">Exclusions for </span>{itemDisplayLabel(fItem)}</label>
                   {#if isFlashItem(fItem)}
                     <FlashDriveOptions item={fItem} onchange={replaceFormItem} />
+                  {:else}
+                    <SQLiteBackupToggle
+                      name={itemDisplayLabel(fItem)}
+                      itemType="folder"
+                      settings={parseItemSettings(fItem)}
+                      onchange={(value) => updateSQLiteBackup('folder', fItem.item_name, value)}
+                    />
                   {/if}
                   {#if getRecommendedExclusions(fItem).length > 0}
                     <p class="text-xs text-vault-text">Recycle Bin plugin detected "{getRecommendedExclusions(fItem).join(', ')}" excluded automatically. Edit below to change.</p>
