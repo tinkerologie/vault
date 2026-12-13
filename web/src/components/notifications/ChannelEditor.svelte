@@ -7,7 +7,7 @@
   import PasswordInput from '../PasswordInput.svelte'
   import InlineSpinner from '../InlineSpinner.svelte'
   import { api } from '../../lib/api.js'
-  import { PROVIDER_FIELDS, SEVERITY_OPTIONS, channelPayload, missingField } from '../../lib/notificationChannels.js'
+  import { SEVERITY_OPTIONS, channelPayload, formProblem, missingField, plaintextFields, visibleFields } from '../../lib/notificationChannels.js'
 
   /** @type {{ form: any, events: { key: string, label: string, group: string }[], providerLabel?: string, onsaved?: (ch: any) => void, onclose?: () => void }} */
   let { form, events, providerLabel = '', onsaved = () => {}, onclose = () => {} } = $props()
@@ -21,8 +21,11 @@
   let error = $state('')
   let testResult = $state(/** @type {{ ok: boolean, text: string } | null} */ (null))
 
-  let fields = $derived(PROVIDER_FIELDS[draft.type] || [])
+  let fields = $derived(visibleFields(draft))
   let missing = $derived(missingField(draft))
+  let problem = $derived(missing ? null : formProblem(draft))
+  let plaintext = $derived(plaintextFields(draft))
+  let blocked = $derived(!!missing || !!problem)
   let groups = $derived([...new Set(events.map((e) => e.group))])
   let title = $derived(draft.id == null ? `Add ${providerLabel || draft.type} Channel` : `Edit ${draft.name || 'Channel'}`)
 
@@ -31,7 +34,7 @@
   }
 
   async function save() {
-    if (missing) return
+    if (blocked) return
     saving = true
     error = ''
     try {
@@ -48,7 +51,7 @@
   }
 
   async function sendTest() {
-    if (missing) return
+    if (blocked) return
     testing = true
     testResult = null
     try {
@@ -84,6 +87,9 @@
     </div>
 
     {#each fields as f (f.key)}
+      {@const invalid = problem?.key === f.key}
+      {@const warned = !!f.warn && draft.config[f.key] === f.warn.value}
+      {@const describedBy = [f.help && `${uid}-${f.key}-help`, invalid && `${uid}-${f.key}-error`, plaintext.includes(f.key) && `${uid}-${f.key}-plain`, warned && `${uid}-${f.key}-warn`].filter(Boolean).join(' ') || undefined}
       <div>
         <label for="{uid}-{f.key}" class="block text-sm font-medium text-text mb-1.5">{f.label}{#if f.required}<span class="text-text-muted"> (required)</span>{/if}</label>
         {#if f.kind === 'secret'}
@@ -92,12 +98,14 @@
             bind:value={draft.config[f.key]}
             placeholder={f.placeholder}
             toggleLabel="Show {f.label}"
-            aria-describedby={f.help ? `${uid}-${f.key}-help` : undefined}
+            aria-describedby={describedBy}
+            aria-invalid={invalid ? 'true' : undefined}
           />
         {:else if f.kind === 'select'}
           <select
             id="{uid}-{f.key}"
             bind:value={draft.config[f.key]}
+            aria-describedby={describedBy}
             class="w-full sm:w-auto text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text max-lg:min-h-11"
           >
             {#each f.options || [] as o (o.value)}
@@ -108,14 +116,24 @@
           <input
             id="{uid}-{f.key}"
             type={f.kind === 'url' ? 'url' : 'text'}
-            inputmode={f.inputmode}
+            inputmode={f.kind === 'number' ? 'numeric' : f.inputmode}
             bind:value={draft.config[f.key]}
             placeholder={f.placeholder}
-            aria-describedby={f.help ? `${uid}-${f.key}-help` : undefined}
-            class="w-full text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted max-lg:min-h-11"
+            aria-describedby={describedBy}
+            aria-invalid={invalid ? 'true' : undefined}
+            class="w-full text-sm px-3 py-2 bg-surface-3 border rounded-lg text-text placeholder:text-text-muted max-lg:min-h-11 {invalid ? 'border-danger' : 'border-border'}"
           />
         {/if}
         {#if f.help}<p id="{uid}-{f.key}-help" class="mt-1 text-xs text-text-muted">{f.help}</p>{/if}
+        {#if invalid}<p id="{uid}-{f.key}-error" class="mt-1 text-xs text-danger">{problem?.message}</p>{/if}
+        {#if plaintext.includes(f.key)}
+          <p id="{uid}-{f.key}-plain" class="mt-1 text-xs text-warning">
+            <span class="font-semibold">Plain HTTP:</span> alerts and any credentials for this channel cross your network unencrypted. Vault allows this only to private LAN addresses; use https:// where you can.
+          </p>
+        {/if}
+        {#if warned}
+          <p id="{uid}-{f.key}-warn" role="note" class="mt-1.5 text-xs text-warning"><span class="font-semibold">Warning:</span> {f.warn.text}</p>
+        {/if}
       </div>
     {/each}
 
@@ -165,11 +183,11 @@
     {/if}
 
     <div class="flex flex-wrap items-center justify-end gap-3 pt-2">
-      {#if missing}<p class="mr-auto text-xs text-text-muted">Enter {missing} to continue.</p>{/if}
+      {#if missing}<p class="mr-auto text-xs text-text-muted">Enter {missing} to continue.</p>{:else if problem}<p class="mr-auto text-xs text-text-muted">Fix {fields.find((f) => f.key === problem?.key)?.label || 'the settings'} to continue.</p>{/if}
       <button
         type="button"
         onclick={sendTest}
-        disabled={testing || saving || !!missing}
+        disabled={testing || saving || blocked}
         class="px-3 py-2 text-sm font-medium text-text-muted bg-surface-3 border border-border rounded-lg hover:bg-surface-4 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
       >
         {#if testing}<InlineSpinner />{/if}
@@ -182,7 +200,7 @@
       >Cancel</button>
       <button
         type="submit"
-        disabled={saving || !!missing}
+        disabled={saving || blocked}
         class="px-4 py-2 text-sm font-semibold text-on-vault bg-vault rounded-lg hover:bg-vault-dark transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
       >
         {#if saving}<InlineSpinner />{/if}

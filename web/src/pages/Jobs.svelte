@@ -23,7 +23,9 @@
   import ScheduleBuilder from '../components/ScheduleBuilder.svelte'
   import BackupModeSelector from '../components/BackupModeSelector.svelte'
   import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
+  import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
+  import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
   import SnapshotResumeOption from '../components/SnapshotResumeOption.svelte'
   import ScriptBrowser from '../components/ScriptBrowser.svelte'
   import TypePicker from '../components/TypePicker.svelte'
@@ -437,6 +439,9 @@
       default_stop_timeout_seconds: 0,
       // Snapshot-and-Resume is opt-in (#799).
       snapshot_resume: false,
+      // Cold VM backups (#836): wait 5 minutes, then force a power-off.
+      vm_shutdown_timeout_seconds: 300,
+      vm_shutdown_failure_policy: 'force',
       encryption: 'none',
       storage_dest_id: 0,
       retry_max_override: '',
@@ -842,6 +847,8 @@
         respect_autostart_delays: data.job.respect_autostart_delays ?? false,
         default_stop_timeout_seconds: data.job.default_stop_timeout_seconds || 0,
         snapshot_resume: data.job.snapshot_resume ?? false,
+        vm_shutdown_timeout_seconds: data.job.vm_shutdown_timeout_seconds || 300,
+        vm_shutdown_failure_policy: data.job.vm_shutdown_failure_policy || 'force',
         encryption: data.job.encryption || 'none',
         storage_dest_id: data.job.storage_dest_id || 0,
         // Backend uses null to mean "fall back to the global default". The
@@ -992,6 +999,8 @@
         respect_autostart_delays: fullJob.respect_autostart_delays ?? false,
         default_stop_timeout_seconds: fullJob.default_stop_timeout_seconds || 0,
         snapshot_resume: fullJob.snapshot_resume ?? false,
+        vm_shutdown_timeout_seconds: fullJob.vm_shutdown_timeout_seconds || 300,
+        vm_shutdown_failure_policy: fullJob.vm_shutdown_failure_policy || 'force',
         retry_max_override: fullJob.retry_max_override == null ? '' : String(fullJob.retry_max_override),
         retry_delays_override: fullJob.retry_delays_override == null ? '' : String(fullJob.retry_delays_override),
         anomaly_sensitivity: fullJob.anomaly_sensitivity || '',
@@ -2398,6 +2407,25 @@
           </div>
         {/if}
 
+        {#if hasVMs && form.vm_mode === 'cold'}
+          <div class="relative">
+            {@render summaryTip("Cold VM Shutdown", "A cold backup asks each running VM to shut down, waits for the graceful shutdown timeout, then follows your choice if the VM is still running.")}
+            <details class="group" open>
+              <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+                Cold VM Shutdown
+                {#if configured.vmShutdown}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
+              </summary>
+              <div class="mt-3 pl-6">
+                <VMShutdownOptions
+                  bind:timeout={form.vm_shutdown_timeout_seconds}
+                  bind:policy={form.vm_shutdown_failure_policy}
+                />
+              </div>
+            </details>
+          </div>
+        {/if}
+
         {#if hasVMs}
           <div class="relative">
             {@render summaryTip("VM Restore Verification", "After restoring a VM that was running at backup time, Vault auto-starts it and checks that it came up successfully.")}
@@ -2515,26 +2543,15 @@
                     onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
                   />
 
-                  <!-- Database dump (issue #259). Offered only for containers
+                  <!-- Database Dump (issues #259, #792). Offered only for containers
                        discovery recognised as a database server. -->
                   {#if isDatabaseContainer(cItem)}
-                    <label class="flex items-start gap-2.5 py-1 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={getDatabaseDump(cItem)}
-                        onchange={(e) => updateDatabaseDump(cItem.item_type, cItem.item_name, e.currentTarget.checked)}
-                        class="mt-0.5 w-4 h-4 rounded border-border bg-surface-3 text-vault-text focus:ring-2 focus:ring-vault/50"
-                      />
-                      <span class="text-xs">
-                        <span class="font-medium text-text">Also save a {getDatabaseKind(cItem)} dump</span>
-                        <span class="block text-text-dim mt-0.5">
-                          Exports the databases with the server running, alongside the files below. Copying a database's
-                          files while it is writing can capture a torn state; a dump is always consistent and can be
-                          reloaded into a different version. (For file-based databases like SQLite, back up their directory
-                          mount below instead.) Uses the credentials already in the container.
-                        </span>
-                      </span>
-                    </label>
+                    <DatabaseDumpToggle
+                      name={cItem.item_name}
+                      kind={getDatabaseKind(cItem)}
+                      checked={getDatabaseDump(cItem)}
+                      onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
+                    />
                   {/if}
 
                   <!-- Mount point toggles -->

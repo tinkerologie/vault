@@ -364,9 +364,13 @@ func TestChannelSecretsCannotFollowARetypedWebhookURL(t *testing.T) {
 	if !strings.Contains(stored.Config, "hooks.good.example") {
 		t.Fatalf("stored config changed: %s", stored.Config)
 	}
-	// Same server keeps the header; retyping it allows a new server.
-	if w, _ := f.do(http.MethodPut, "/channels/"+id(chID), `{"config":{"webhook_url":"https://hooks.good.example/y","auth_header":"`+m+`"}}`); w.Code != http.StatusOK {
-		t.Fatalf("same-origin edit = %d %s", w.Code, w.Body.String())
+	// A new path on the same host is a new destination (#786 review): many
+	// receivers put each tenant in the path. The unchanged URL keeps the header.
+	if w, _ := f.do(http.MethodPut, "/channels/"+id(chID), `{"config":{"webhook_url":"https://hooks.good.example/y","auth_header":"`+m+`"}}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("same-origin new path edit = %d %s", w.Code, w.Body.String())
+	}
+	if w, _ := f.do(http.MethodPut, "/channels/"+id(chID), `{"config":{"webhook_url":"https://hooks.good.example/x","auth_header":"`+m+`"}}`); w.Code != http.StatusOK {
+		t.Fatalf("unchanged URL edit = %d %s", w.Code, w.Body.String())
 	}
 	if w, _ := f.do(http.MethodPut, "/channels/"+id(chID), `{"config":{"webhook_url":"https://new.example/z","auth_header":"Bearer typed"}}`); w.Code != http.StatusOK {
 		t.Fatalf("fully retyped edit = %d %s", w.Code, w.Body.String())

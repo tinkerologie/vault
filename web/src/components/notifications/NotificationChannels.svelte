@@ -25,7 +25,13 @@
   let deleteBusy = $state(false)
 
   // Only providers the UI knows how to configure can be added here.
-  let addable = $derived(providers.filter((p) => p.type !== 'unraid' && PROVIDER_FIELDS[p.type]))
+  let addable = $derived(
+    providers
+      .filter((p) => p.type !== 'unraid' && PROVIDER_FIELDS[p.type])
+      .sort((a, b) => a.label.localeCompare(b.label)),
+  )
+  let addType = $state('')
+  let chosenType = $derived(addable.some((p) => p.type === addType) ? addType : addable[0]?.type || '')
   const providerLabel = (type) => providers.find((p) => p.type === type)?.label || type
 
   async function load() {
@@ -128,13 +134,25 @@
       <p class="text-xs text-text-muted mt-0.5">Where Vault sends backup, restore and Anomaly alerts. Jobs use every enabled channel unless they pick their own.</p>
     </div>
     {#if !readOnly}
-      {#each addable as p (p.type)}
-        <button
-          type="button"
-          onclick={() => openEditor(blankChannel(p.type, events))}
-          class="px-3 py-2 text-sm font-semibold text-on-vault bg-vault rounded-lg hover:bg-vault-dark transition-colors"
-        >Add {p.label}</button>
-      {/each}
+      {#if addable.length > 0}
+        <div class="flex items-center gap-2">
+          <select
+            aria-label="Provider for the new channel"
+            value={chosenType}
+            onchange={(e) => { addType = e.currentTarget.value }}
+            class="text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text max-lg:min-h-11"
+          >
+            {#each addable as p (p.type)}
+              <option value={p.type}>{p.label}</option>
+            {/each}
+          </select>
+          <button
+            type="button"
+            onclick={() => openEditor(blankChannel(chosenType, events))}
+            class="px-3 py-2 text-sm font-semibold text-on-vault bg-vault rounded-lg hover:bg-vault-dark transition-colors whitespace-nowrap max-lg:min-h-11"
+          >Add Channel</button>
+        </div>
+      {/if}
     {/if}
   </div>
 
@@ -156,7 +174,11 @@
                 <span class="text-xs px-2.5 py-1 rounded-full bg-danger/10 text-danger font-medium whitespace-nowrap" title="This server’s vault.key can’t open the stored secret. Edit the channel and enter it again, or restore the original vault.key.">Credentials Locked</span>
               {/if}
               {#if ch.warnings?.includes('plaintext_lan')}
-                <span class="text-xs px-2 py-0.5 rounded-full bg-warning/10 text-warning" title="This channel sends over plain HTTP on your local network.">Plain HTTP</span>
+                {#if ch.type === 'email'}
+                  <span class="text-xs px-2 py-0.5 rounded-full bg-warning/10 text-warning" title="This channel sends mail unencrypted on your local network.">Unencrypted SMTP</span>
+                {:else}
+                  <span class="text-xs px-2 py-0.5 rounded-full bg-warning/10 text-warning" title="This channel sends over plain HTTP on your local network.">Plain HTTP</span>
+                {/if}
               {/if}
               {#if ch.job_count > 0}
                 <span class="text-xs text-text-dim">{ch.job_count} Job{ch.job_count === 1 ? '' : 's'}</span>

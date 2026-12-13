@@ -39,6 +39,8 @@ export function configuredSections(form) {
     deferred: !!form.defer_remote_upload,
     adaptive: !!form.adaptive_enabled,
     autoInclude: !!form.auto_include_containers,
+    vmShutdown:
+      Number(form.vm_shutdown_timeout_seconds || 300) !== 300 || (form.vm_shutdown_failure_policy || 'force') !== 'force',
     vmVerify: settingsOf('vm').some((s) => s.restore_verify_mode && s.restore_verify_mode !== 'running'),
     containers: settingsOf('container').some(
       (s) =>

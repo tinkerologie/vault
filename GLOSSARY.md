@@ -32,6 +32,10 @@ _Avoid_: stop-only, skip when referring to a group member left out of the backup
 The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
 _Avoid_: start delay, sleep
 
+**Cold VM Shutdown Policy**:
+A Job's **Graceful shutdown timeout** (30–3600 seconds, default 300) and **If graceful shutdown fails** choice for cold VM backups: **Force power-off** powers a VM that did not shut down in time off and continues, with a warning and a `vm.forced_poweroff` notification; **Abort** fails that VM's item without powering it off or backing anything up, and starts it again if it finishes shutting down while Vault keeps watching. Cancelling a run never forces a power-off.
+_Avoid_: kill VM, hard stop timeout
+
 **Destination**:
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location
@@ -171,6 +175,10 @@ _Avoid_: repair, failed run
 **Notification Channel**:
 A configured outbound alerting destination that receives Vault operational events such as backup, restore, anomaly, or drill notifications.
 _Avoid_: webhook when referring to all channel types, alert rule
+
+**Generic Webhook**:
+A Notification Channel provider that POSTs a versioned JSON envelope (`schema_version: 1`) for each Notification Event to an operator-chosen URL, optionally with an Authorization header and an `X-Vault-Signature-256` HMAC signature.
+_Avoid_: webhook when referring to Discord or Slack webhooks
 
 **Notification Event**:
 A registered kind of alert, such as `backup.failure`, `restore.success` or `anomaly`, that a Notification Channel subscribes to. Backup events also need the Job's Notify On to allow them.
