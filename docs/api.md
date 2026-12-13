@@ -133,20 +133,40 @@ preset gets none of these rules.
 Vault never restores a Flash Drive Backup onto the running boot drive. The
 Restore API, pre-flight, the restore engine, Restore Requests and
 `vault recover extract` refuse `/boot` and any destination that resolves to
-it: a symlink, a `..` alias such as `/mnt/../boot`, a trailing slash or a
-bind mount of the boot device. This covers Restore Points made before
-`flash_scope` existed, which Vault recognises from the Job's `"preset":
-"flash"` item. `POST /jobs/{id}/restore` answers such a request with HTTP
-409 and `{"code": "flash_boot_overwrite"}`, and pre-flight adds a failing
-`boot_drive` check ("Live boot drive protected"). Restore to a staging
-folder under `/mnt` or `/tmp` instead. A configuration-only backup extracts
-under `<destination>/config`, keeping the flash drive's layout.
+it: a symlink (dangling ones too), a `..` alias such as `/mnt/../boot`, a
+trailing slash or a bind mount of the boot device. Vault knows a Flash Drive
+Backup from the Restore Point's `flash_items` metadata, from the Job's
+`"preset": "flash"` item, from a plain folder item whose path is `/boot` or
+`/boot/config`, from the source path a classic archive recorded in
+`folder_meta.json`, or, for a deduplicated point, from its files (`bzroot`,
+`config/super.dat`, `config/disk.cfg`, and so on). So an older point still
+counts after its Job item was renamed, removed or replaced.
+`POST /jobs/{id}/restore` answers such a request with HTTP 409 and
+`{"code": "flash_boot_overwrite"}`, and pre-flight adds a failing
+`boot_drive` check ("Live boot drive protected"), also for a whole-point
+restore of a point that records no item list. Restore to a staging folder
+under `/mnt` or `/tmp` instead. A configuration-only backup extracts under
+`<destination>/config`, keeping the flash drive's layout.
+
+No restore of any folder may write over `/boot`, `/boot/config` or a folder
+that contains them, such as `/`. `POST /jobs/{id}/restore` answers with HTTP
+409 and `{"code": "boot_drive_target"}`, pre-flight fails its `boot_drive`
+check, and a Restore Request for the original location is ineligible with
+reason `boot_drive_target`. Deeper folders such as
+`/boot/config/plugins/<name>` stay allowed for other items.
+`vault recover extract` also checks each item's folder under `--to`, and
+refuses `/proc`, `/sys` and `/dev`.
 
 `POST /jobs/{id}/restore` accepts `disable_autostart` (default `true`). While
 it is on, Vault sets `startArray="no"` in `config/disk.cfg` in the extracted
 copy after a Flash Drive restore, so the array does not start on its own with
-stale assignments. A missing `disk.cfg` is left alone, a selective restore that
-does not write it changes nothing, and the Restore Point is never changed.
+stale assignments. It rewrites `yes` in any case, quoted with `"` or `'` or
+bare, keeps the quoting, and logs the change in the Restore Run log. A value
+other than yes or no is left alone with a warning in the log. The destination
+is opened before the restore and rewritten through that handle, so swapping
+the folder for a link meanwhile cannot redirect the write. A missing
+`disk.cfg` is left alone, a selective restore that does not write it changes
+nothing, and the Restore Point is never changed.
 
 The two download endpoints restore the item into a private staging folder,
 then stream it. Both accept a JSON body:
@@ -545,7 +565,11 @@ Vault retains requests after withdrawal or expiry. The review window is 24 hours
 
 A Flash Drive Backup cannot be restored to its original location. Vault
 marks such a request ineligible with reason `flash_boot_overwrite`, and
-returns `400` for a `destination` on the boot drive. A request to a staging
+returns `400` for a `destination` on the boot drive. A folder whose original
+location is `/boot`, `/boot/config` or a folder that contains them is
+ineligible with reason `boot_drive_target`, and such a `destination` returns
+`400`. A folder that is no longer in the Job may be an older Flash Drive
+Backup, so Vault also returns `400` for a `destination` on the boot drive. A request to a staging
 folder carries the warning `flash_start_array_disabled`: Vault always sets
 `startArray="no"` in the extracted `config/disk.cfg`.
 

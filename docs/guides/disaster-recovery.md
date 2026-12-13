@@ -83,7 +83,8 @@ array:
 3. The licence key is tied to the flash drive's GUID. On a replacement drive,
    transfer it with **Tools → Registration → Replace key**.
 
-`vault recover extract` also refuses to write to the boot drive.
+`vault recover extract` also refuses to write to the boot drive, checks each
+item's folder under `--to`, and refuses `/proc`, `/sys` and `/dev`.
 
 ---
 

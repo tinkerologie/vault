@@ -35,7 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
-- Never restore a Flash Drive Backup onto the running boot drive. The restore engine, pre-flight (`boot_drive` check), the Restore API (`409` with code `flash_boot_overwrite`), Assistant Key Restore Requests and `vault recover extract` all refuse `/boot` and any path that resolves to it, including symlinks, `..` aliases and bind mounts, for new and older Flash Drive Restore Points (#797).
+- Never restore a Flash Drive Backup onto the running boot drive. The restore engine, pre-flight (`boot_drive` check), the Restore API (`409` with code `flash_boot_overwrite`), Assistant Key Restore Requests (REST and MCP) and `vault recover extract` all refuse `/boot` and any path that resolves to it, including symlinks (dangling ones too), `..` aliases and, on Linux, bind mounts of the boot device. Older Restore Points count whether Vault knows them from the Job's Flash Drive item, a plain folder item at `/boot` or `/boot/config`, the source path a classic backup recorded, or a deduplicated backup's boot-drive files, so renaming, removing or replacing the Job item does not lift the rule. Separately, no folder restore may write over `/boot`, `/boot/config` or a folder that contains them (`409` with code `boot_drive_target`), and `vault recover extract` checks each item's folder and refuses `/proc`, `/sys` and `/dev` (#797).
 
 ## [v2026.12.00] - 2026-12-05
 
