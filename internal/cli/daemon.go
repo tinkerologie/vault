@@ -576,10 +576,6 @@ var daemonCmd = &cobra.Command{
 			log.Printf("Warning: startup Restore Request expiry reconciliation failed: %v", err)
 		}
 		srv.SetStartupDiagnostics(startupDiag)
-		// Restore Drills left running by a previous daemon are recorded as
-		// cancelled and their staging removed, before any drill can start
-		// (#793, ADR 0016).
-		srv.Drills().Startup(cmd.Context())
 
 		// Discover NVMe-backed ZFS pools and wire them into the staging
 		// cascade and browse handler for ZFS-aware path browsing.
@@ -603,6 +599,11 @@ var daemonCmd = &cobra.Command{
 		} else {
 			log.Printf("Warning: ZFS support disabled: %v", zfsErr)
 		}
+
+		// Restore Drills left running by a previous daemon are recorded as
+		// cancelled and their staging removed (on every staging location,
+		// NVMe pools included) before any drill can start (#793, ADR 0016).
+		srv.Drills().Startup(cmd.Context())
 
 		// Register the snapshot manager with the runner so it can save
 		// snapshots after each backup/restore operation.

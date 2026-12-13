@@ -32,4 +32,6 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 
 - [0015: Multi-channel notifications and a shared outbound transport](0015-notification-channels-and-outbound-transport.md)
 
+- [0016: Restore Drills](0016-restore-drills.md)
+
 - [0017: Container Snapshot-and-Resume and its orchestration](0017-container-snapshot-and-resume.md)

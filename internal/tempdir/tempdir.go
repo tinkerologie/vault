@@ -221,7 +221,7 @@ const drillPrefix = "drill-"
 // ErrNoDrillStaging reports that no staging location other than the system
 // temp directory is usable. Restore Drills never stage there: on Unraid it is
 // RAM, and a drill extracts whole Backup Items.
-var ErrNoDrillStaging = errors.New("no staging location for a Restore Drill: set a staging directory under /mnt in Settings, or add a cache pool")
+var ErrNoDrillStaging = errors.New("no staging location for a Restore Drill: set a staging directory under /mnt in Settings → Temporary Work Area, or add a cache pool")
 
 // CreateDrillDir creates a mode-0700 Restore Drill staging directory with the
 // restore cascade (override, then cache pools), never in the system temp

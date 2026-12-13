@@ -148,6 +148,10 @@ _Avoid_: restore test, application health check
 An automated, isolated recovery test that extracts backed-up data into a temporary environment and validates that it can be restored and loaded cleanly without touching production workloads.
 _Avoid_: verification, restore run, production restore
 
+**Proven Restorable**:
+A Backup Item whose Database Dump passed a Restore Drill. It is stated as of the Restore Point the drill tested, not the time of the drill.
+_Avoid_: verified, healthy
+
 **Protected Item**:
 A discovered item with recorded backup data in a retained Restore Point.
 _Avoid_: configured item
