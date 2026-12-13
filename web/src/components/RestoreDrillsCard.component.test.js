@@ -139,4 +139,34 @@ describe('RestoreDrillsCard', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(row('plex')).toBeTruthy())
   })
+
+  it('warns about a missing image and shows container notes (#794)', async () => {
+    const missing = {
+      ...passed, drill_run_id: 7, status: 'skipped_image_missing', db_engine: 'postgres', probe_detail: '',
+      error_summary: 'The image postgres:16 is not on this server, and Restore Drills never download images', image_ref: 'postgres:16',
+    }
+    const oom = {
+      ...passed, drill_run_id: 8, status: 'failed', db_engine: 'mysql', probe_detail: '',
+      error_summary: 'The database server ran out of its 1.0 GiB memory limit', image_ref: 'mysql:8 (image 222222222222)', used_tag_fallback: true, oom_killed: true,
+    }
+    api.getRecoveryDrills.mockResolvedValue({
+      active: null,
+      items: [
+        { job_id: 3, job_name: 'DBs', item_name: 'nextcloud-db', dump_kind: 'postgres', latest: missing, last_passed: null },
+        { job_id: 3, job_name: 'DBs', item_name: 'wiki-db', dump_kind: 'mysql', latest: oom, last_passed: null },
+      ],
+    })
+    render(RestoreDrillsCard)
+    const pg = await waitFor(() => row('nextcloud-db'))
+    const label = within(pg).getByText('Skipped: image missing')
+    expect(label.className).toMatch(/text-warning/)
+    await fireEvent.click(within(pg).getByRole('button', { name: 'Show details' }))
+    expect(within(pg).getByText(/never download images/).className).toMatch(/text-warning/)
+
+    const my = row('wiki-db')
+    await fireEvent.click(within(my).getByRole('button', { name: 'Show details' }))
+    expect(within(my).getByText('Image: mysql:8 (image 222222222222)')).toBeTruthy()
+    expect(within(my).getByText(/local image with the same tag/)).toBeTruthy()
+    expect(within(my).getByText(/ran out of memory/)).toBeTruthy()
+  })
 })
