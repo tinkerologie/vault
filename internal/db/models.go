@@ -243,10 +243,33 @@ type StorageDestination struct {
 	StageBesideDestination bool `json:"stage_beside_destination"`
 	// ReadOnly and MigrationSource mark read-only legacy storage destinations
 	// created during guided migration (ADR 0011 / #758).
-	ReadOnly        bool      `json:"read_only"`
-	MigrationSource string    `json:"migration_source,omitempty"`
+	ReadOnly        bool   `json:"read_only"`
+	MigrationSource string `json:"migration_source,omitempty"`
+	// CountsAsOffsite overrides whether Restore Points here count as an
+	// offsite copy (#785). nil uses the backend default; see IsOffsite.
+	CountsAsOffsite *bool     `json:"counts_as_offsite"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// offsiteBackendTypes are the backends that default to an offsite copy: they
+// write to another machine. A local path is on this server unless the
+// operator says otherwise (an Unassigned Devices drive taken off-site).
+var offsiteBackendTypes = map[string]bool{
+	"s3":     true,
+	"sftp":   true,
+	"webdav": true,
+	"smb":    true,
+	"nfs":    true,
+}
+
+// IsOffsite reports whether Restore Points on this destination count as an
+// offsite copy: the explicit override when set, else the backend default.
+func (d StorageDestination) IsOffsite() bool {
+	if d.CountsAsOffsite != nil {
+		return *d.CountsAsOffsite
+	}
+	return offsiteBackendTypes[d.Type]
 }
 
 // IsReadOnlyLegacy reports whether this storage destination is a read-only
