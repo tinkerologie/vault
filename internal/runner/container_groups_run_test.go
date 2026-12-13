@@ -95,8 +95,8 @@ type groupProber struct {
 	noVolumes  map[string]bool
 	fail       map[string]bool
 	notRunning map[string]bool
-	items     map[string]engine.BackupItem
-	mu        sync.Mutex
+	items      map[string]engine.BackupItem
+	mu         sync.Mutex
 }
 
 func (p *groupProber) Close() error { return nil }
