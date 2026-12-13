@@ -79,6 +79,13 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 		delays := job.ContainerOrder == db.ContainerOrderUnraid
 		job.RespectAutostartDelays = &delays
 	}
+	// Cold VM backups keep the pre-#836 behaviour unless the caller chose.
+	if job.VMShutdownTimeoutSeconds == 0 {
+		job.VMShutdownTimeoutSeconds = db.DefaultVMShutdownTimeoutSeconds
+	}
+	if job.VMShutdownFailurePolicy == "" {
+		job.VMShutdownFailurePolicy = db.VMShutdownPolicyForce
+	}
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
@@ -124,6 +131,13 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		}
 		if job.DefaultStopTimeoutSeconds == nil {
 			job.DefaultStopTimeoutSeconds = current.DefaultStopTimeoutSeconds
+		}
+		// Likewise a caller that predates #836.
+		if job.VMShutdownTimeoutSeconds == 0 {
+			job.VMShutdownTimeoutSeconds = current.VMShutdownTimeoutSeconds
+		}
+		if job.VMShutdownFailurePolicy == "" {
+			job.VMShutdownFailurePolicy = current.VMShutdownFailurePolicy
 		}
 	}
 	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
