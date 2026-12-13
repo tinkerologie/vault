@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/scheduler"
@@ -173,6 +175,9 @@ func validateContainerItemSettings(items []db.JobItem) error {
 				return invalid("no_stop", "no_stop for %s must be true or false", item.ItemName)
 			}
 		}
+		if err := validateContainerGroup(item.ItemName, settings); err != nil {
+			return err
+		}
 		if v, ok := settings["snapshot_resume"]; ok && v != nil {
 			if s, isStr := v.(string); !isStr || (s != "inherit" && s != "on" && s != "off") {
 				return invalid("snapshot_resume", "snapshot_resume for %s must be inherit, on or off", item.ItemName)
@@ -188,6 +193,35 @@ func validateContainerItemSettings(items []db.JobItem) error {
 		}
 		if err := validateStopTimeout("stop_timeout_seconds", int(n)); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// validateContainerGroup checks Container Group membership (#800): group is
+// a name of at most db.MaxContainerGroupNameRunes runes without control
+// characters, and skip_backup (Coordinate stop/start only) is a boolean that
+// may be true only for a grouped container.
+func validateContainerGroup(name string, settings map[string]any) error {
+	if v, ok := settings["group"]; ok && v != nil {
+		g, isStr := v.(string)
+		if !isStr {
+			return invalid("group", "group for %s must be a name", name)
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(g)) > db.MaxContainerGroupNameRunes {
+			return invalid("group", "group for %s must be at most %d characters", name, db.MaxContainerGroupNameRunes)
+		}
+		if strings.IndexFunc(g, unicode.IsControl) >= 0 {
+			return invalid("group", "group for %s must not contain control characters", name)
+		}
+	}
+	if v, ok := settings["skip_backup"]; ok && v != nil {
+		skip, isBool := v.(bool)
+		if !isBool {
+			return invalid("skip_backup", "skip_backup for %s must be true or false", name)
+		}
+		if skip && db.ContainerGroupName(settings) == "" {
+			return invalid("skip_backup", "skip_backup for %s needs a Container Group: a container that is not backed up is only stopped and started with its group", name)
 		}
 	}
 	return nil
