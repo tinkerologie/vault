@@ -313,7 +313,8 @@ type sqliteBackupStepper interface {
 
 // stepSQLiteBackup runs backup steps until the copy is done, retrying a busy
 // source within opts' busy budget, and returns the time spent waiting. A
-// stepped rollback-journal copy that keeps starting over (Remaining grows)
+// stepped rollback-journal copy that keeps starting over (Remaining does not
+// drop between steps, because a restarted step recopies from page 1)
 // finishes in one step after sqliteRollbackMaxRestarts restarts.
 func stepSQLiteBackup(ctx context.Context, bk sqliteBackupStepper, opts sqliteSnapshotOpts) (time.Duration, error) {
 	pages := int32(-1)
@@ -334,7 +335,7 @@ func stepSQLiteBackup(ctx context.Context, bk sqliteBackupStepper, opts sqliteSn
 			// restarted by a change. Let writers in, then go on.
 			if pages > 0 {
 				now := bk.Remaining()
-				if remaining >= 0 && now > remaining {
+				if remaining >= 0 && now >= remaining {
 					if restarts++; restarts >= sqliteRollbackMaxRestarts {
 						pages = -1
 					}

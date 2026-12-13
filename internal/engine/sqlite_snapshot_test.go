@@ -514,7 +514,7 @@ func TestStepSQLiteBackupStepsARollbackJournalSource(t *testing.T) {
 	if !slices.Equal(f.steps, []int32{sqliteRollbackStepPages, sqliteRollbackStepPages, sqliteRollbackStepPages}) {
 		t.Fatalf("steps = %v", f.steps)
 	}
-	// Remaining grows twice: the writer changed the source each time.
+	// Remaining fails to drop twice: the writer changed the source each time.
 	f = &fakeStepper{results: []bool{true, true, true, true, false}, remaining: []int{10, 20, 15, 25, 0}}
 	if _, err := stepSQLiteBackup(context.Background(), f, sqliteSnapshotOpts{}); err != nil {
 		t.Fatal(err)
@@ -522,6 +522,16 @@ func TestStepSQLiteBackupStepsARollbackJournalSource(t *testing.T) {
 	want := []int32{sqliteRollbackStepPages, sqliteRollbackStepPages, sqliteRollbackStepPages, sqliteRollbackStepPages, -1}
 	if !slices.Equal(f.steps, want) {
 		t.Fatalf("steps = %v, want %v", f.steps, want)
+	}
+	// A writer that commits in every pause restarts the copy on every step,
+	// so Remaining never drops: that is a restart too (R2-3).
+	f = &fakeStepper{results: []bool{true, true, true, false}, remaining: []int{10, 10, 10, 0}}
+	if _, err := stepSQLiteBackup(context.Background(), f, sqliteSnapshotOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	want = []int32{sqliteRollbackStepPages, sqliteRollbackStepPages, sqliteRollbackStepPages, -1}
+	if !slices.Equal(f.steps, want) {
+		t.Fatalf("steady restarts: steps = %v, want %v", f.steps, want)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
