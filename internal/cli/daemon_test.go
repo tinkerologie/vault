@@ -139,7 +139,7 @@ func TestBuildAnomalyEvaluator_Enabled(t *testing.T) {
 	}
 	srv := api.NewServer(d, cfg)
 
-	ev := buildAnomalyEvaluator(d, srv)
+	ev := buildAnomalyEvaluator(d, srv, nil)
 	if ev == nil {
 		t.Fatal("buildAnomalyEvaluator returned nil when enabled=true")
 	}
@@ -172,7 +172,7 @@ func TestBuildAnomalyEvaluator_Disabled(t *testing.T) {
 	}
 	srv := api.NewServer(d, cfg)
 
-	ev := buildAnomalyEvaluator(d, srv)
+	ev := buildAnomalyEvaluator(d, srv, nil)
 	if ev != nil {
 		t.Fatal("buildAnomalyEvaluator returned non-nil when enabled=false")
 	}
@@ -192,7 +192,7 @@ func TestBuildAnomalyEvaluator_DefaultEnabled(t *testing.T) {
 	}
 	srv := api.NewServer(d, cfg)
 
-	ev := buildAnomalyEvaluator(d, srv)
+	ev := buildAnomalyEvaluator(d, srv, nil)
 	if ev == nil {
 		t.Fatal("buildAnomalyEvaluator returned nil for default (unset) setting — expected enabled")
 	}

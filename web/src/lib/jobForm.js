@@ -31,7 +31,7 @@ export function configuredSections(form) {
     verifySchedule: !blank(form.verify_schedule),
     fullSchedule: !blank(form.full_backup_schedule),
     scripts: !blank(form.pre_script) || !blank(form.post_script),
-    notifications: (form.notify_on || 'failure') !== 'failure',
+    notifications: (form.notify_on || 'failure') !== 'failure' || nonEmpty(form.notification_channel_ids),
     verification: form.verify_backup === false,
     retry: !blank(form.retry_max_override) || !blank(form.retry_delays_override),
     anomaly: !blank(form.anomaly_sensitivity),

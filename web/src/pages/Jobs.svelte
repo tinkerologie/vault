@@ -1,4 +1,5 @@
 <script>
+  import JobChannelPicker from '../components/notifications/JobChannelPicker.svelte'
   import { createStepFocus } from '../lib/dialog.js'
   import { onMount, tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
@@ -425,6 +426,7 @@
       pre_script: '',
       post_script: '',
       notify_on: 'failure',
+      notification_channel_ids: [],
       verify_backup: true,
       defer_remote_upload: false,
       adaptive_enabled: false,
@@ -844,6 +846,7 @@
         pre_script: data.job.pre_script || '',
         post_script: data.job.post_script || '',
         notify_on: data.job.notify_on || 'failure',
+        notification_channel_ids: [...(data.job.notification_channel_ids || [])],
         verify_backup: data.job.verify_backup ?? true,
         defer_remote_upload: data.job.defer_remote_upload ?? false,
         adaptive_enabled: data.job.adaptive_enabled ?? false,
@@ -992,6 +995,7 @@
         pre_script: fullJob.pre_script || '',
         post_script: fullJob.post_script || '',
         notify_on: fullJob.notify_on || 'failure',
+        notification_channel_ids: [...(fullJob.notification_channel_ids || [])],
         verify_backup: fullJob.verify_backup ?? true,
         defer_remote_upload: fullJob.defer_remote_upload ?? false,
         adaptive_enabled: fullJob.adaptive_enabled ?? false,
@@ -2157,7 +2161,7 @@
 
         <!-- Advanced: Notifications -->
         <div class="relative">
-          {@render summaryTip("Notifications", "Always and On Failure set the job’s Unraid backup alerts. Never mutes the job on both Unraid and Discord. Discord backup alerts have their own Notify On control in Settings.")}
+          {@render summaryTip("Notifications", "Notify On picks which backup outcomes alert. Each Notification Channel must also subscribe to the event. Never mutes this Job’s backup alerts on every channel.")}
           <details class="group">
             <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
               <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
@@ -2175,6 +2179,7 @@
                 <option value="failure">Failures only</option>
                 <option value="never">Never</option>
               </select>
+              <JobChannelPicker bind:selected={form.notification_channel_ids} />
             </div>
           </details>
         </div>

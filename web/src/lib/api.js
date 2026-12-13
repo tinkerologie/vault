@@ -309,8 +309,16 @@ export const api = {
   getAppdataPath: () => request('GET', '/settings/appdata'),
   setAppdataPath: (path) => request('PUT', '/settings/appdata', { path }),
 
-  // Discord
-  testDiscordWebhook: (webhookUrl) => request('POST', '/settings/discord/test', { webhook_url: webhookUrl }),
+  // Notification Channels (ADR 0015). A test send may wait on a slow
+  // endpoint, so it gets the long timeout.
+  getNotificationEvents: () => request('GET', '/notifications/events'),
+  listNotificationChannels: () => request('GET', '/notifications/channels'),
+  getNotificationChannel: (id) => request('GET', `/notifications/channels/${id}`),
+  createNotificationChannel: (data) => request('POST', '/notifications/channels', data),
+  updateNotificationChannel: (id, data) => request('PUT', `/notifications/channels/${id}`, data),
+  deleteNotificationChannel: (id) => request('DELETE', `/notifications/channels/${id}`),
+  testNotificationChannel: (id) => request('POST', `/notifications/channels/${id}/test`, null, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+  testNotificationDraft: (draft) => request('POST', '/notifications/channels/test', draft, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
 
   // Server key (vault.key) as the raw file, for an off-server copy (#451).
   downloadServerKey: async () => {

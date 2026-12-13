@@ -164,6 +164,10 @@ _Avoid_: repair, failed run
 A configured outbound alerting destination that receives Vault operational events such as backup, restore, anomaly, or drill notifications.
 _Avoid_: webhook when referring to all channel types, alert rule
 
+**Notification Event**:
+A registered kind of alert, such as `backup.failure`, `restore.success` or `anomaly`, that a Notification Channel subscribes to. Backup events also need the Job's Notify On to allow them.
+_Avoid_: notification type, trigger
+
 **Dead Man's Switch**:
 An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running.
 _Avoid_: pull health check, notification channel

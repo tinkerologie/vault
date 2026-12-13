@@ -210,9 +210,9 @@ type Runner struct {
 	// classic backup path so tests can drive a container backup to success.
 	containerBackupHandler func() (engine.Handler, error)
 
-	// Backup notification senders can be replaced per runner in tests.
-	sendBackupUnraid  func(jobName, status string, done, failed int, sizeBytes int64) error
-	sendBackupDiscord func(string, notify.DiscordEmbed, notify.DiscordOptions)
+	// notifier fans Backup Run and Restore Run outcomes out to Notification
+	// Channels (ADR 0015). Nil sends nothing.
+	notifier Notifier
 
 	// autoPruneGracePeriod optionally overrides defaultAutoPruneGracePeriod for tests.
 	autoPruneGracePeriod time.Duration
@@ -1086,11 +1086,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			if err := r.db.MarkJobItemsMissing(staleIDs, time.Now().UTC().Format(time.RFC3339)); err != nil {
 				log.Printf("runner: job %d: mark stale items: %v", jobID, err)
 			}
-			if err := notify.Send("Vault",
-				fmt.Sprintf("Backup job %q has %d missing item(s)", job.Name, len(staleIDs)),
-				"Some backed-up items no longer exist on this server and were skipped. Open Vault → Jobs to review and remove them.",
-				notify.ImportanceWarning); err != nil {
-				log.Printf("runner: job %d: stale notify: %v", jobID, err)
+			if r.notifier != nil {
+				r.notifier.Dispatch(notify.ItemsMissingMessage(job.Name, len(staleIDs)), notify.Route{JobID: jobID})
 			}
 			r.broadcast(map[string]any{
 				"type":   "stale_items_detected",
@@ -2472,15 +2469,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	}
 	r.runLog(runID, level, msg, summaryData)
 
-	// Send Unraid + Discord notifications. notify.Send is now bounded (30s
-	// exec timeout). Belt-and-braces: wrap the whole sendNotification call in
-	// runFinalizationStep so any other delay (Discord HTTP, DB lookup) is also
-	// bounded. Captures all needed locals in stable copies.
+	// Dispatch to Notification Channels. Delivery runs in the background, so
+	// only the channel lookup happens here; runFinalizationStep still bounds
+	// it. Captures all needed locals in stable copies.
 	localJob := job
 	notificationStatus := status
 	if status == "cancelled" && !userCancelled {
-		// A watchdog stop counts as a Discord backup failure while the run
-		// itself keeps its cancelled status.
+		// A watchdog stop is a backup.failure event while the run itself
+		// keeps its cancelled status.
 		notificationStatus = "stalled"
 	}
 	localDone := itemsDone
@@ -2488,8 +2484,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	localSize := totalSize
 	localDuration := runElapsed
 	localFailedNames := failedNames
-	// notify.Send is already bounded internally (30s exec timeout), so the
-	// step context is unused here.
+	// Dispatch does not block on delivery, so the step context is unused.
 	r.runFinalizationStep("notify", jobID, runID, finalizeNotifyTimeout, func(context.Context) {
 		r.sendNotification(localJob, notificationStatus, localDone, localFailed, localSize, localDuration, localFailedNames)
 	})
@@ -4603,7 +4598,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 				operatorDiagnostic = approvedRestoreOperatorDiagnostic(restoreErr)
 				restoreErr = errors.New(requestReason)
 			}
-			r.sendRestoreNotification(t.Name, t.Type, restoreErr)
+			r.sendRestoreNotification(restorePoint.JobID, t.Name, t.Type, restoreErr)
 		}
 		elapsed := time.Since(start)
 		itemDiag := diagDelta(diagBefore, runDiag.Snapshot())
@@ -4961,7 +4956,7 @@ func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.Re
 	// Notify exactly once per item restore, after the whole chain (if any)
 	// has been replayed — not once per chain step.
 	err := r.restoreItemChain(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
-	r.sendRestoreNotification(itemName, itemType, err)
+	r.sendRestoreNotification(restorePoint.JobID, itemName, itemType, err)
 	return err
 }
 
@@ -6602,196 +6597,50 @@ func (r *Runner) logActivity(level, category, message, details string) {
 	})
 }
 
-// sendNotification dispatches backup outcomes independently to Unraid and Discord.
-// A per-job mute applies to both destinations.
+// Notifier delivers notifications without blocking the caller.
+// *notify.Dispatcher implements it.
+type Notifier interface {
+	Dispatch(msg notify.Message, route notify.Route)
+}
+
+// SetNotifier installs the Notification Channel dispatcher. Call it during
+// daemon start-up, before any run starts.
+func (r *Runner) SetNotifier(n Notifier) { r.notifier = n }
+
+// sendNotification dispatches a Backup Run outcome to the Job's matching
+// Notification Channels. The Job's Notify On policy and each channel's event
+// subscriptions both have to allow it.
 func (r *Runner) sendNotification(job db.Job, status string, done, failed int, sizeBytes int64, duration time.Duration, failedNames []string) {
-	if job.NotifyOn == "never" {
+	if r.notifier == nil {
 		return
 	}
-
-	unraidEnabled, unraidErr := r.db.GetSetting("notifications_enabled", docsmeta.DefaultFor("notifications_enabled"))
-	webhookURL, webhookErr := r.db.GetSetting("discord_webhook_url", docsmeta.DefaultFor("discord_webhook_url"))
-	discordPref, discordErr := r.db.GetSetting("discord_notify_on", docsmeta.DefaultFor("discord_notify_on"))
-	unraid, discord := backupNotificationRecipients(job.NotifyOn, status, discordPref,
-		unraidErr == nil && unraidEnabled == "true",
-		webhookErr == nil && discordErr == nil && webhookURL != "")
-	if unraid {
-		send := r.sendBackupUnraid
-		if send == nil {
-			send = sendUnraidBackupOutcome
-		}
-		if err := send(job.Name, status, done, failed, sizeBytes); err != nil {
-			log.Printf("runner: notification error: %v", err)
-		}
-	}
-
-	if discord {
-		embed := r.buildDiscordEmbed(job.Name, status, done, failed, sizeBytes, duration, failedNames)
-		opts := r.discordOptions(status)
-		send := r.sendBackupDiscord
-		if send == nil {
-			send = sendDiscordBackupOutcome
-		}
-		send(webhookURL, embed, opts)
-	}
-}
-
-func backupNotificationRecipients(jobPref, status, discordPref string, unraidEnabled, discordConfigured bool) (unraid, discord bool) {
-	failed := status == "failed" || status == "partial"
-	unraid = unraidEnabled && (failed || (status == "completed" && jobPref == "always"))
-	discordFailure := failed || status == "stalled"
-	discord = discordConfigured && (discordPref == "always" || (discordPref == "failure" && discordFailure))
-	return unraid, discord
-}
-
-func sendUnraidBackupOutcome(jobName, status string, done, failed int, sizeBytes int64) error {
-	switch status {
-	case "completed":
-		return notify.JobSuccess(jobName, done, sizeBytes)
-	case "failed":
-		return notify.JobFailed(jobName, fmt.Sprintf("all %d items failed", done+failed))
-	case "partial":
-		return notify.JobPartial(jobName, done, failed)
-	default:
-		return nil
-	}
-}
-
-func sendDiscordBackupOutcome(webhookURL string, embed notify.DiscordEmbed, opts notify.DiscordOptions) {
-	go func() {
-		if err := notify.SendDiscord(webhookURL, embed, opts); err != nil {
-			log.Printf("runner: discord notification error: %v", err)
-		}
-	}()
-}
-
-// discordOptions reads the Discord personalization settings (bot name/avatar and
-// optional role mention) for a webhook notification. The role mention is only
-// attached when a role ID is configured and the outcome matches the
-// discord_mention_on preference, so a healthy backup doesn't ping anyone.
-func (r *Runner) discordOptions(status string) notify.DiscordOptions {
-	username, _ := r.db.GetSetting("discord_bot_username", docsmeta.DefaultFor("discord_bot_username"))
-	avatarURL, _ := r.db.GetSetting("discord_bot_avatar_url", docsmeta.DefaultFor("discord_bot_avatar_url"))
-	opts := notify.DiscordOptions{Username: username, AvatarURL: avatarURL}
-
-	roleID, _ := r.db.GetSetting("discord_mention_role_id", docsmeta.DefaultFor("discord_mention_role_id"))
-	mentionOn, _ := r.db.GetSetting("discord_mention_on", docsmeta.DefaultFor("discord_mention_on"))
-	if roleID != "" && shouldMentionDiscord(mentionOn, status) {
-		opts.MentionRoleID = roleID
-	}
-	return opts
-}
-
-// shouldMentionDiscord decides whether to attach the role mention for a given
-// outcome: "always" pings on every send, "failure" pings on failed/partial
-// runs only, and anything else (including "never") never pings.
-func shouldMentionDiscord(mentionOn, status string) bool {
-	switch mentionOn {
-	case "always":
-		return true
-	case "failure":
-		return status != "completed"
-	default:
-		return false
-	}
-}
-
-func (r *Runner) buildDiscordEmbed(jobName, status string, done, failed int, sizeBytes int64, duration time.Duration, failedNames []string) notify.DiscordEmbed {
-	var title string
-	var color int
-	switch status {
-	case "completed":
-		title = "✅ Backup Completed"
-		color = notify.ColorSuccess
-	case "partial":
-		title = "⚠️ Backup Partially Completed"
-		color = notify.ColorWarning
-	default:
-		title = "❌ Backup Failed"
-		color = notify.ColorDanger
-	}
-
-	fields := []notify.DiscordField{
-		{Name: "Duration", Value: discordDuration(duration), Inline: true},
-		{Name: "Size", Value: format.Bytes(float64(sizeBytes)), Inline: true},
-	}
-	if speed, ok := format.Throughput(sizeBytes, duration); ok {
-		fields = append(fields, notify.DiscordField{Name: "Speed", Value: speed, Inline: true})
-	}
-	fields = append(fields, notify.DiscordField{
-		Name:   "Items",
-		Value:  fmt.Sprintf("%d/%d succeeded", done, done+failed),
-		Inline: true,
+	msg, ok := notify.BackupMessage(notify.BackupOutcome{
+		JobName: job.Name, Status: status, Done: done, Failed: failed,
+		SizeBytes: sizeBytes, Duration: duration, FailedNames: failedNames,
 	})
-	if len(failedNames) > 0 {
-		names := strings.Join(failedNames, ", ")
-		if len(names) > 200 {
-			names = names[:200] + "..."
-		}
-		fields = append(fields, notify.DiscordField{Name: "Failed Items", Value: names})
-	}
-
-	return notify.DiscordEmbed{
-		Title:       title,
-		Description: jobName,
-		Color:       color,
-		Fields:      fields,
-	}
-}
-
-// discordDuration renders a run's duration for notifications: "<1s" for
-// sub-second work (#455), otherwise fmtDuration's "Xm Ys" style.
-func discordDuration(d time.Duration) string {
-	if d >= 0 && d < time.Second {
-		return "<1s"
-	}
-	return fmtDuration(int(d.Round(time.Second).Seconds()))
-}
-
-func fmtDuration(seconds int) string {
-	if seconds < 60 {
-		return fmt.Sprintf("%ds", seconds)
-	}
-	if seconds < 3600 {
-		return fmt.Sprintf("%dm %ds", seconds/60, seconds%60)
-	}
-	return fmt.Sprintf("%dh %dm", seconds/3600, (seconds%3600)/60)
-}
-
-// sendRestoreNotification sends an Unraid notification for restore outcomes.
-func (r *Runner) sendRestoreNotification(itemName, itemType string, err error) {
-	globalEnabled, _ := r.db.GetSetting("notifications_enabled", docsmeta.DefaultFor("notifications_enabled"))
-	if globalEnabled != "true" {
+	if !ok {
 		return
 	}
+	r.notifier.Dispatch(msg, notify.Route{JobID: job.ID, NotifyOn: job.NotifyOn})
+}
 
+// sendRestoreNotification records a restore outcome in the Activity Log and
+// dispatches it to the Job's matching Notification Channels.
+func (r *Runner) sendRestoreNotification(jobID int64, itemName, itemType string, err error) {
 	if err != nil {
 		r.logActivity("error", "restore", fmt.Sprintf("Restore failed: %s", itemName),
 			structuredDetails(map[string]any{
 				"item_name": itemName, "item_type": itemType,
 				"error": err.Error(),
 			}))
-		if notifyErr := notify.Send(
-			"Vault",
-			fmt.Sprintf("Restore of '%s' failed", itemName),
-			err.Error(),
-			notify.ImportanceAlert,
-		); notifyErr != nil {
-			log.Printf("runner: restore notification error: %v", notifyErr)
-		}
 	} else {
 		r.logActivity("info", "restore", fmt.Sprintf("Restore completed: %s", itemName),
 			structuredDetails(map[string]any{
 				"item_name": itemName, "item_type": itemType,
 			}))
-		if notifyErr := notify.Send(
-			"Vault",
-			fmt.Sprintf("Restore of '%s' completed", itemName),
-			"Item was restored successfully",
-			notify.ImportanceNormal,
-		); notifyErr != nil {
-			log.Printf("runner: restore notification error: %v", notifyErr)
-		}
+	}
+	if r.notifier != nil {
+		r.notifier.Dispatch(notify.RestoreMessage(itemName, itemType, err), notify.Route{JobID: jobID})
 	}
 }
 
