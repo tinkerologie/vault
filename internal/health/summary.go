@@ -61,6 +61,8 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 	var outstandingFailed, outstandingPartial, outstandingSkipped, outstandingCancelled int
 	var lastSuccessTime *time.Time
 	staleJobs := []staleJob{}
+	// Setup Readiness Checklist step 1 (#789), from what the loop already reads.
+	firstCleanBackup := false
 
 	// Counts are per distinct item (type:name), not per job-item pair: the same
 	// container or VM is often covered by several jobs, and one key must never be
@@ -100,6 +102,10 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		}
 		if lastSuccess != nil && (lastSuccessTime == nil || lastSuccess.After(*lastSuccessTime)) {
 			lastSuccessTime = lastSuccess
+		}
+		// A replicated Job's backups were made by its source server.
+		if lastSuccess != nil && job.SourceID == 0 && hasOwnRestorePoint(rps) {
+			firstCleanBackup = true
 		}
 		newestBackup := lastSuccess
 		for i := range rps {
@@ -200,6 +206,22 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		log.Printf("health summary: reading dead man's switch status: %v", dmsErr)
 	}
 
+	keyAtRisk := serverKeyAtRisk(database, jobs)
+
+	// Setup Readiness Checklist (#789): built from the values above plus a
+	// few settings reads and one channel count.
+	addedChannels, chErr := database.CountEnabledAddedNotificationChannels(ctx)
+	if chErr != nil {
+		log.Printf("health summary: counting notification channels: %v", chErr)
+	}
+	checklist := buildChecklist(database, checklistFacts{
+		firstCleanBackup:     firstCleanBackup,
+		offsiteCopy:          offsiteErr == nil && offsite.Met(),
+		alertsConfigured:     addedChannels > 0 || deadMansSwitch.AnyEnabled(),
+		recoveryKeyProtected: !keyAtRisk,
+		drKitExported:        drKitExported(database),
+	}, options.ReadOnly, now)
+
 	result := map[string]any{
 		"health_score":          healthScore,
 		"total_items":           totalItems,
@@ -211,7 +233,7 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		"out_of_date_items":     len(outOfDateKeys),
 		"up_to_date_items":      upToDateItems,
 		"item_last_backup_at":   classes.newestBackups(),
-		"server_key_at_risk":    serverKeyAtRisk(database, jobs),
+		"server_key_at_risk":    keyAtRisk,
 		"protection_pct":        protectionPct,
 		"success_rate":          successRate,
 		"recent_success":        recentSuccess,
@@ -230,6 +252,19 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		// Dead Man's Switch (#788).
 		"dead_mans_switch":                deadMansSwitch,
 		"dead_mans_switch_delivery_error": deadMansSwitch.DeliveryErrors > 0,
+		// Setup Readiness Checklist (#789).
+		"setup_checklist": checklist,
 	}
 	return result, nil
+}
+
+// hasOwnRestorePoint reports whether a Job keeps a Restore Point it made
+// itself, not one imported from AppData Backup (ADR 0011).
+func hasOwnRestorePoint(rps []db.RestorePoint) bool {
+	for _, rp := range rps {
+		if rp.LegacySource == "" && rp.LegacySetID == 0 {
+			return true
+		}
+	}
+	return false
 }

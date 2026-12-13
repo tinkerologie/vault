@@ -575,6 +575,8 @@ var protectedSettingKeys = map[string]bool{
 	db.ServerKeyFingerprintSetting: true,
 	// Written only by a Disaster Recovery Kit export (#784).
 	drkit.ExportedAtSetting: true,
+	// Written only by the health summary when every checklist step is met (#789).
+	health.SetupChecklistCompletedSetting: true,
 }
 
 // Update accepts a JSON object of key-value pairs and upserts them.
@@ -609,15 +611,20 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// The external offsite copy acknowledgement (#785) is a plain boolean,
-	// stored canonically so every reader agrees.
-	if v, ok := incoming[health.OffsiteAcknowledgedSetting]; ok {
-		ack, err := strconv.ParseBool(strings.TrimSpace(v))
+	// The external offsite copy acknowledgement (#785) and the Setup
+	// Readiness Checklist's "Hide checklist" choice (#789) are plain
+	// booleans, stored canonically so every reader agrees.
+	for _, key := range []string{health.OffsiteAcknowledgedSetting, health.SetupChecklistDismissedSetting} {
+		v, ok := incoming[key]
+		if !ok {
+			continue
+		}
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
 		if err != nil {
-			respondError(w, http.StatusBadRequest, health.OffsiteAcknowledgedSetting+" must be true or false")
+			respondError(w, http.StatusBadRequest, key+" must be true or false")
 			return
 		}
-		incoming[health.OffsiteAcknowledgedSetting] = strconv.FormatBool(ack)
+		incoming[key] = strconv.FormatBool(b)
 	}
 
 	var memLimitMB int64

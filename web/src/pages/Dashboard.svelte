@@ -15,6 +15,7 @@
   import ComplianceBadge from '../components/ComplianceBadge.svelte'
   import StatusBanner from '../components/StatusBanner.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
+  import SetupChecklist from '../components/SetupChecklist.svelte'
   import ActivityTimeline from '../components/ActivityTimeline.svelte'
   import PullToRefresh from '../components/PullToRefresh.svelte'
   import LoadError from '../components/LoadError.svelte'
@@ -217,6 +218,17 @@
   // After the No Offsite Copy acknowledgement changes (#785).
   async function refreshHealthSummary() {
     healthSummary = await api.getHealthSummary().catch(() => healthSummary)
+  }
+
+  // Setup Readiness Checklist (#789). The summary says when it collapses
+  // (every step met once, or hidden); a hide takes effect at once, even if
+  // the summary can't be read again straight away.
+  let setupChecklistHidden = $state(false)
+  const setupChecklist = $derived(healthSummary?.setup_checklist ?? null)
+  const showSetupChecklist = $derived(Boolean(setupChecklist) && !setupChecklist.collapsed && !setupChecklistHidden && !isReplicaMode() && !layout.editMode)
+  function onSetupChecklistHidden() {
+    setupChecklistHidden = true
+    refreshHealthSummary()
   }
 
   async function loadDashboard() {
@@ -1808,6 +1820,8 @@
           </div>
         </div>
       </div>
+    {:else if showSetupChecklist}
+      <SetupChecklist checklist={setupChecklist} onchange={onSetupChecklistHidden} />
     {/if}
 
     <!-- Edit-mode banner -->

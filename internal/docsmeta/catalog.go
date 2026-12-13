@@ -56,6 +56,7 @@ var AppSettings = []SettingDoc{
 	{"replication_enabled", "string", "", "Set to true to enable replication scheduling. Set to false to disable it. If the value is empty, Vault enables scheduling when a replication source exists.", GroupGeneral},
 	{"fuse_mount_base_dir", "string", "", "Directory for read-only FUSE backup mounts. An empty value uses /mnt/addons/vault-fuse. If /mnt/addons does not exist, Vault uses a temporary directory.", GroupGeneral},
 	{"fuse_mount_idle_minutes", "int", "30", "Time in minutes before Vault unmounts an inactive FUSE backup mount.", GroupGeneral},
+	{"setup_checklist_dismissed", "bool", "false", "If true, the Setup Readiness Checklist stays collapsed on the Dashboard. It is still shown on the Disaster Recovery page. Set to false to show it on the Dashboard again until every step is complete.", GroupGeneral},
 	{"offsite_copy_acknowledged", "bool", "false", "If true, you confirm that backups are copied offsite outside Vault, or pulled by another Vault. Vault then does not show the No Offsite Copy warning. Set to false to show the warning again.", GroupGeneral},
 	{"memory_limit_mb", "int", "0", "Soft memory limit for the daemon, in MiB. Set to 0 to disable the limit. Other permitted values are 512 to 1048576. Set the limit to a value more than the memory necessary for the backup. Each S3 upload stream can use five times its part size. If memory use is more than the limit, the Go garbage collector runs more frequently. The GOMEMLIMIT environment variable overrides this setting.", GroupGeneral},
 
@@ -93,6 +94,7 @@ var AppSettings = []SettingDoc{
 	{"discord_mention_on", "string", "", "Retired: moved into the migrated Discord channel on upgrade.", GroupInternal},
 
 	// Internal / secrets — persisted but never rendered in the reference.
+	{"setup_checklist_completed_at", "string", "", "When every Setup Readiness Checklist step was first complete (RFC 3339). Written only by the health summary.", GroupInternal},
 	{"encryption_passphrase", "string", "", "Legacy plaintext backup encryption passphrase (migrated to a sealed value; retained for compatibility).", GroupInternal},
 	{"encryption_passphrase_hash", "string", "", "Verification hash of the configured backup encryption passphrase.", GroupInternal},
 	{"encryption_passphrase_sealed", "string", "", "Backup encryption passphrase sealed with the server key.", GroupInternal},
