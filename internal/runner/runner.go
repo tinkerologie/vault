@@ -1431,15 +1431,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	}
 
 	// Snapshot-and-Resume (#799): clear leftovers of an earlier crash before
-	// this run takes snapshots of its own. stop_all keeps every container
-	// stopped for the whole batch, so it takes no per-container snapshots.
+	// this run takes snapshots of its own (per container, per Container
+	// Group, or shared across a stop_all batch, #800).
 	if anySnapshotResume(job, items) {
-		if job.ContainerMode == "stop_all" {
-			r.runLog(runID, runLogLevelInfo,
-				"Snapshot-and-Resume is not used in Stop all containers mode: the batch keeps containers stopped while they are archived", nil)
-		} else {
-			r.reapSnapshots(ctx, runID)
-		}
+		r.reapSnapshots(ctx, runID)
 	}
 
 	// Read once per run rather than per item: both are global settings, and a
@@ -1490,22 +1485,35 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// order, set no_stop so the individual handler skips stop/start, then
 	// restart them in start order after the loop (#798). A container that
 	// fails to stop is failed, never silently backed up live.
+	//
+	// With Snapshot-and-Resume, one shared snapshot per dataset or subvolume
+	// is taken across the batch once it is stopped, and the containers it
+	// covers restart at once; only the others stay stopped while archived
+	// (#800). The snapshots are released after the loop, and by the deferred
+	// release on a panic (registered first, so it runs after the restart).
 	var stoppedContainers []engine.ContainerStopTarget
 	stopFailures := map[string]error{}
 	restartPending := false
-	if job.ContainerMode == "stop_all" {
-		stoppedContainers, stopFailures = r.stopAllContainers(ctx, runID, job, containerPlan, resolvedIDs)
-		if len(stoppedContainers) > 0 {
-			restartPending = true
-			// Never leave a container Vault stopped down: if the run panics
-			// or returns before the normal restart below, restart here. The
-			// starts themselves ignore cancellation.
-			defer func() {
-				if restartPending {
-					r.restartStoppedContainers(ctx, runID, stoppedContainers, containerPlan)
-				}
-			}()
+	var stopAll *stopAllBatch
+	if job.ContainerMode == "stop_all" && hasContainerItems(items) {
+		stopAll = r.newStopAllBatch(runID, job, containerPlan, probeItem)
+		defer stopAll.release()
+		if anySnapshotResume(job, items) {
+			stopAll.planSnapshots(ctx)
 		}
+		stopAll.stoppedAt = time.Now()
+		stoppedContainers, stopFailures = r.stopAllContainers(ctx, runID, job, containerPlan, resolvedIDs)
+		// Never leave a container Vault stopped down: if the run panics
+		// or returns before the normal restart below, restart here. The
+		// starts themselves ignore cancellation.
+		restartPending = len(stoppedContainers) > 0
+		defer func() {
+			if restartPending {
+				r.restartStoppedContainers(ctx, runID, stoppedContainers, containerPlan)
+			}
+		}()
+		stoppedContainers = stopAll.afterStop(ctx, stoppedContainers, stopFailures)
+		restartPending = len(stoppedContainers) > 0
 	}
 
 	// Deferred remote upload mode (#77): stage every item locally first, restart
@@ -1600,8 +1608,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			maps.Copy(backupItem.Settings, containerItemSettings(job, settings, globalExcludes, appdataPath, labelExclusions))
 			if job.ContainerMode == "stop_all" {
 				backupItem.Settings["no_stop"] = true
+				itemCtx = stopAll.prepare(ctx, item.ItemName, backupItem.Settings)
+			} else {
+				itemCtx = groups.prepare(ctx, item.ItemName, backupItem.Settings)
 			}
-			itemCtx = groups.prepare(ctx, item.ItemName, backupItem.Settings)
 		}
 
 		// VM items need the backup mode (snapshot or cold).
@@ -1986,6 +1996,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		r.runLog(runID, runLogLevelInfo,
 			fmt.Sprintf("Restarting %d container(s)", len(stoppedContainerIDs)), nil)
 		restartFailures = r.restartStoppedContainers(ctx, runID, stoppedContainers, containerPlan)
+		stopAll.markRestarted(stoppedContainers, restartFailures)
 
 		// Verify container health after restarts (informational — does not affect status).
 		r.broadcast(map[string]any{
@@ -2205,12 +2216,18 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// A container stop_all could not restart fails its item (#798): the
 	// never-start-stopped invariant has a twin — never report green while a
 	// container Vault stopped is still down.
+	// Every archive is done: the shared stop_all snapshots can go.
+	stopAll.release()
+	if restartFailures == nil {
+		restartFailures = map[string]error{}
+	}
 	if groups != nil {
-		if restartFailures == nil {
-			restartFailures = map[string]error{}
-		}
 		maps.Copy(restartFailures, groups.restartFailures)
 		annotateBatchResults(itemResults, groups.outcomes)
+	}
+	if stopAll != nil {
+		maps.Copy(restartFailures, stopAll.restartFailures)
+		annotateBatchResults(itemResults, stopAll.outcomes)
 	}
 	for _, name := range applyRestartFailures(itemResults, restartFailures) {
 		itemsDone--

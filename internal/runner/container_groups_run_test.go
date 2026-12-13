@@ -631,3 +631,111 @@ func TestContainerGroupNeverStartsWhatItDidNotStop(t *testing.T) {
 		t.Error("a kept-running member has no downtime")
 	}
 }
+
+// stop_all with Snapshot-and-Resume (#800): Database Dumps first, every
+// container stopped in reverse start order, one shared snapshot across the
+// eligible containers, those restarted at once in start order, and only the
+// container that cannot be snapshotted kept stopped while it archives.
+func TestStopAllSharedSnapshotRestartsEligibleContainersEarly(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"db\"\n1=\"app\"\n2=\"media\"\n", "db 5\n", [][2]string{
+		{"media", ""}, {"app", ""}, {"db", `{"database_dump":true}`},
+	})
+	f.snaps.ineligible = map[string]string{"/mnt/cache/appdata/media": "/mnt/disk1/media is on a filesystem that is not ZFS or btrfs"}
+	run := f.run(t)
+	if run.Status != "completed" || run.ItemsDone != 3 {
+		t.Fatalf("run = %s done=%d failed=%d", run.Status, run.ItemsDone, run.ItemsFailed)
+	}
+	want := "dump:db stop:media stop:app stop:db snapshot start:db wait:5s start:app archive:db archive:app archive:media start:media release"
+	if got := f.ev.only("dump:", "stop:", "start:", "snapshot", "wait:", "archive:", "release"); got != want {
+		t.Fatalf("sequence =\n %s\nwant\n %s", got, want)
+	}
+	last := f.snaps.plans[len(f.snaps.plans)-1]
+	if strings.Join(last, ",") != "/mnt/cache/appdata/app,/mnt/cache/appdata/db" {
+		t.Fatalf("the batch snapshot must cover db and app together: %v", f.snaps.plans)
+	}
+	for _, n := range []string{"db", "app"} {
+		if !f.backup.views[n] || f.backup.settings[n][engine.SettingSnapshotViewRequired] != true {
+			t.Errorf("%s must archive from the shared snapshot", n)
+		}
+	}
+	if f.backup.views["media"] || f.backup.settings["media"][engine.SettingSnapshotViewRequired] != nil {
+		t.Error("media stays stopped and archives its live (stopped) tree")
+	}
+	if !f.backup.dumps["db"] {
+		t.Error("db's pre-stop dump must reach its backup")
+	}
+	res := f.results(t, run)
+	if res["db"]["snapshot_mode"] != "zfs" || res["media"]["snapshot_mode"] != "fallback" {
+		t.Errorf("modes: db=%v media=%v", res["db"], res["media"])
+	}
+	for _, n := range []string{"db", "app", "media"} {
+		if _, ok := res[n]["container_downtime_ms"]; !ok {
+			t.Errorf("%s downtime missing: %v", n, res[n])
+		}
+	}
+	if !strings.Contains(f.logText(t, run.ID), "Stop all containers: ZFS snapshot of 1 dataset(s) shared by db, app") {
+		t.Errorf("run log:\n%s", f.logText(t, run.ID))
+	}
+}
+
+// In stop_all a Container Group restarts early only as a whole: one member
+// that cannot be snapshotted keeps the whole group stopped until archived.
+// A skip_backup member is coordinated with its group and never archived.
+func TestStopAllGroupRestartsEarlyOnlyAsAWhole(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"vpn\"\n1=\"db\"\n2=\"app\"\n3=\"web\"\n", "", [][2]string{
+		{"web", ""}, {"app", `{"group":"stack"}`}, {"db", `{"group":"stack","database_dump":true}`},
+		{"vpn", `{"group":"stack","skip_backup":true,"database_dump":true}`},
+	})
+	f.snaps.ineligible = map[string]string{"/mnt/cache/appdata/app": "app is on XFS"}
+	run := f.run(t)
+	if run.Status != "completed" || run.ItemsTotal != 3 || run.ItemsDone != 3 {
+		t.Fatalf("run = %s total=%d done=%d", run.Status, run.ItemsTotal, run.ItemsDone)
+	}
+	want := "dump:db stop:web stop:app stop:db stop:vpn snapshot start:web archive:db archive:app archive:web start:vpn start:db start:app release"
+	if got := f.ev.only("dump:", "stop:", "start:", "snapshot", "archive:", "release"); got != want {
+		t.Fatalf("sequence =\n %s\nwant\n %s", got, want)
+	}
+	res := f.results(t, run)
+	if res["db"]["container_group"] != "stack" || res["db"]["snapshot_mode"] != "fallback" {
+		t.Errorf("db = %v", res["db"])
+	}
+}
+
+// A container stop_all could not stop fails its item and keeps its group
+// from restarting early; the rest of the batch still uses the snapshot.
+func TestStopAllStopFailureKeepsItsGroupOutOfTheSnapshot(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"db\"\n1=\"app\"\n2=\"web\"\n", "", [][2]string{
+		{"web", ""}, {"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	f.docker.stopFail = map[string]bool{"app": true}
+	run := f.run(t)
+	if run.Status != "partial" || run.ItemsFailed != 1 {
+		t.Fatalf("run = %s failed=%d", run.Status, run.ItemsFailed)
+	}
+	if got := f.ev.only("start:", "archive:"); got != "start:web archive:db archive:web start:db" {
+		t.Fatalf("sequence = %s", got)
+	}
+	if f.backup.views["db"] {
+		t.Error("db's group partner did not stop, so db must archive stopped")
+	}
+}
+
+// A panic in a stop_all batch with a shared snapshot restarts every
+// container still stopped and releases the snapshot exactly once.
+func TestStopAllPanicWithSnapshotRestartsAndReleases(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"db\"\n1=\"media\"\n", "", [][2]string{
+		{"media", ""}, {"db", ""},
+	})
+	f.snaps.ineligible = map[string]string{"/mnt/cache/appdata/media": "XFS"}
+	f.backup.panicOn = "media"
+	run := f.run(t)
+	if run.Status != "failed" {
+		t.Fatalf("status = %s", run.Status)
+	}
+	if !f.running("db") || !f.running("media") {
+		t.Fatal("panic left containers down")
+	}
+	if f.snaps.released != 1 {
+		t.Fatalf("released %d times", f.snaps.released)
+	}
+}

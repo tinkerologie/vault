@@ -143,6 +143,10 @@ func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []
 		if noStop, _ := settings["no_stop"].(bool); noStop {
 			continue
 		}
+		// Coordinate stop/start only (#800): never archived, so no dump.
+		if db.CoordinateOnly(settings) {
+			continue
+		}
 		wanted = append(wanted, item)
 	}
 	if len(wanted) == 0 {

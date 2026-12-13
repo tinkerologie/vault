@@ -113,14 +113,20 @@ func TestRunRecordsSnapshotResumePerItem(t *testing.T) {
 	}
 }
 
-func TestStopAllSkipsSnapshotResume(t *testing.T) {
+// stop_all now shares batch snapshots (#800), so it reaps leftovers first;
+// a batch that cannot inspect its containers says so and archives stopped.
+func TestStopAllReapsAndFallsBackWhenContainersCannotBeInspected(t *testing.T) {
 	f, _, reaps := newSnapshotFixture(t, "stop_all", nil)
+	f.r.containerProbe = func() (containerProber, error) { return nil, errors.New("no docker socket") }
 	run := f.run(t)
-	if *reaps != 0 {
-		t.Fatal("stop_all takes no per-container snapshots, so it must not reap")
+	if *reaps != 1 {
+		t.Fatalf("pre-run reaper ran %d times, want 1", *reaps)
 	}
-	if !strings.Contains(f.logText(t, run.ID), "Snapshot-and-Resume is not used in Stop all containers mode") {
+	if !strings.Contains(f.logText(t, run.ID), "Snapshot-and-Resume not used: could not inspect the containers: no docker socket") {
 		t.Errorf("run log:\n%s", f.logText(t, run.ID))
+	}
+	if got := strings.Join(f.docker.starts, ","); got != "id-db,id-vpn,id-app" {
+		t.Errorf("everything restarts after archiving: %s", got)
 	}
 }
 
