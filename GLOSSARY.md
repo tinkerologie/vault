@@ -172,6 +172,10 @@ _Avoid_: repair, failed run
 A configured outbound alerting destination that receives Vault operational events such as backup, restore, anomaly, or drill notifications.
 _Avoid_: webhook when referring to all channel types, alert rule
 
+**Generic Webhook**:
+A Notification Channel provider that POSTs a versioned JSON envelope (`schema_version: 1`) for each Notification Event to an operator-chosen URL, optionally with an Authorization header and an `X-Vault-Signature-256` HMAC signature.
+_Avoid_: webhook when referring to Discord or Slack webhooks
+
 **Notification Event**:
 A registered kind of alert, such as `backup.failure`, `restore.success` or `anomaly`, that a Notification Channel subscribes to. Backup events also need the Job's Notify On to allow them.
 _Avoid_: notification type, trigger

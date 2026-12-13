@@ -112,21 +112,21 @@ For an incremental or differential restore point, Vault shows the full backup th
 
 ## What's Next
 
-| Task                                               | Location                                                                                 |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Configure a storage destination                    | [Storage Destinations](guides/storage-destinations.md)                                   |
-| Change retention, encryption, or deduplication     | [Backup Jobs](guides/backup-jobs.md)                                                     |
-| Set a backup password                              | **Settings** → **Security** → **Encryption**                                             |
-| Add a Discord or Email Notification Channel        | **Settings** → **Notifications**                                                         |
-| Replicate backups to a second Vault server         | **Replication**                                                                          |
-| Verify a restore point                             | **Restore** → restore point → **Verify**                                                 |
-| Repair deduplicated storage                        | `vault dedup repair --dest <id>`                                                         |
-| Remove unreferenced data from deduplicated storage | `vault dedup gc --dest <id>`                                                             |
-| Recover files without a Vault server               | [Disaster Recovery](guides/disaster-recovery.md#recovering-files-without-a-vault-server) |
-| Download diagnostics                               | **Settings** → **Support** → **Download diagnostics bundle**                             |
-| Use Home Assistant                                 | [ha-vault](https://github.com/tinkerologie/ha-vault)                                     |
-| Use the REST API                                   | [API Reference](api.md)                                                                  |
-| Use the MCP server                                 | [MCP](mcp.md)                                                                            |
+| Task                                                 | Location                                                                                 |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Configure a storage destination                      | [Storage Destinations](guides/storage-destinations.md)                                   |
+| Change retention, encryption, or deduplication       | [Backup Jobs](guides/backup-jobs.md)                                                     |
+| Set a backup password                                | **Settings** → **Security** → **Encryption**                                             |
+| Add a Notification Channel (Discord, Email, ntfy, …) | **Settings** → **Notifications**                                                         |
+| Replicate backups to a second Vault server           | **Replication**                                                                          |
+| Verify a restore point                               | **Restore** → restore point → **Verify**                                                 |
+| Repair deduplicated storage                          | `vault dedup repair --dest <id>`                                                         |
+| Remove unreferenced data from deduplicated storage   | `vault dedup gc --dest <id>`                                                             |
+| Recover files without a Vault server                 | [Disaster Recovery](guides/disaster-recovery.md#recovering-files-without-a-vault-server) |
+| Download diagnostics                                 | **Settings** → **Support** → **Download diagnostics bundle**                             |
+| Use Home Assistant                                   | [ha-vault](https://github.com/tinkerologie/ha-vault)                                     |
+| Use the REST API                                     | [API Reference](api.md)                                                                  |
+| Use the MCP server                                   | [MCP](mcp.md)                                                                            |
 
 ### Prepare for recovery
 

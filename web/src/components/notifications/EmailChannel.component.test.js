@@ -40,6 +40,12 @@ async function renderList() {
   await screen.findByTestId('channel-4')
 }
 
+// Settings adds a channel by picking its provider, then Add Channel (#786).
+async function addEmail() {
+  await fireEvent.change(screen.getByRole('combobox', { name: 'Provider for the new channel' }), { target: { value: 'email' } })
+  await fireEvent.click(screen.getByRole('button', { name: 'Add Channel' }))
+}
+
 const field = (dialog, label) => within(dialog).getByLabelText(new RegExp(`^${label}`), { selector: 'input, select' })
 
 describe('Email (SMTP) channel', () => {
@@ -52,7 +58,7 @@ describe('Email (SMTP) channel', () => {
   it('adds a channel, warns about None and sends a draft test', async () => {
     vi.mocked(api.testNotificationDraft).mockResolvedValue({ message: 'ok' })
     await renderList()
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Email (SMTP)' }))
+    await addEmail()
     const dialog = await screen.findByRole('dialog', { name: 'Add Email (SMTP) Channel' })
     expect(field(dialog, 'Encryption').value).toBe('starttls')
     expect(within(dialog).queryByRole('note')).toBeNull()
@@ -76,7 +82,7 @@ describe('Email (SMTP) channel', () => {
 
   it('requires the server, sender and recipients before saving', async () => {
     await renderList()
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Email (SMTP)' }))
+    await addEmail()
     const dialog = await screen.findByRole('dialog', { name: 'Add Email (SMTP) Channel' })
     await fireEvent.input(within(dialog).getByLabelText('Name'), { target: { value: 'Mail' } })
     expect(within(dialog).getByText('Enter SMTP Server to continue.')).toBeTruthy()

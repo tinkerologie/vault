@@ -170,7 +170,14 @@ func Warnings(typ string, cfg Config) []string {
 		return w.Warnings(cfg)
 	}
 	var out []string
-	for _, f := range p.DestinationFields() {
+	fields := p.DestinationFields()
+	// A masked URL (a Generic Webhook's webhook_url) is a destination too.
+	for k := range cfg {
+		if credentials.IsMaskedKey(k) && strings.HasSuffix(strings.ToLower(k), "_url") {
+			fields = append(fields, k)
+		}
+	}
+	for _, f := range fields {
 		if outbound.IsPlaintext(cfg.String(f)) {
 			out = append(out, "plaintext_lan")
 			break
