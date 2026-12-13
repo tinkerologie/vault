@@ -146,6 +146,34 @@ On a differential run, a group whose containers are all unchanged and have no Da
 
 Vault names its snapshots `vault_appdata_<date>_<time>_<n>` on ZFS and `.vault_snap_<date>_<time>_<n>` on btrfs (inside the subvolume, briefly visible there). It deletes each one as soon as the container's backup ends, also when the run fails or is cancelled. It removes leftovers with these names when the daemon starts and before each run, and it never deletes any other snapshot or dataset. Backups skip `.vault_snap_*` folders. Restores are unchanged: the backup records the original host paths.
 
+#### Auto-update containers after backup
+
+**Auto-update containers after backup** (off by default) keeps containers on their latest image without a separate updater. Once every container in the Job is backed up, its Restore Point is recorded and before the post-script runs, Vault asks each container's registry for the digest its image tag names now. This is a manifest `HEAD` request: Docker Hub does not count it as a pull. Vault pulls (at most 2 minutes per container) only when that digest differs from the local image. When the new image arrives, Vault:
+
+1. Records the update in its database (in hybrid mode it also saves the database to disk first, and does not update the container if it cannot), then stops the container and renames it aside (`<name>-vault-rollback-<container ID>`); nothing is deleted yet.
+2. Creates a new container with the same name and settings on the new image, labelled `net.tinkerologie.vault.update-of=<old container ID>` so Vault can tell it is its own: mappings, networks and fixed IP addresses, MAC address, environment, labels, restart policy and anonymous volumes. Settings that came from the old image itself (such as its default environment) are taken from the new image instead.
+3. Starts it and checks it. A container with a Docker HEALTHCHECK must become healthy within its start period plus its retries (at most 10 minutes). A container without one must keep running for **Keep running for** seconds (30 by default, up to 300) without restarting or exiting.
+4. If that works, removes the old container. If create, start or the check fails, removes the new container, renames the original back and starts it on its previous image, with a warning in the run log.
+
+**A rollback restores the previous image, not the appdata.** If the new version changed its data (a database migration, for example) before it failed, restore the container from that run's Restore Point. Vault keeps the previous image until the container's next successful update, so the Restore Point can be restored without the registry. Vault does not try a rolled-back image again; it waits until the tag names a different one.
+
+Vault then updates Unraid's update status (`/var/lib/docker/unraid-update-status.json`), so the Docker tab shows the container as up to date, or as having an update available after a rollback.
+
+Vault only updates a container that it stopped and started again in this run and whose backup fully succeeded: no skipped files and no failed Database Dump. That way there is always a complete backup to go back to. It skips, with the reason in the run log:
+
+- containers pinned to a digest (`image@sha256:…`) or created from an image ID, and images that were never pulled from a registry or have lost their tag;
+- containers managed by Docker Compose (`com.docker.compose.project` label), containers removed when they stop (`--rm`), and containers whose network other containers share (`--network container:…`);
+- containers set to **Keep running**, **Coordinate stop/start only**, that were not running, or that a differential run left running because nothing had changed;
+- any container when the registry cannot be reached. After a rate limit (`429`), Vault stops asking that registry for the rest of the run. Vault uses no registry credentials: an image that needs them is reported as a warning once a day, and as information in between.
+
+When a member of a Container Group has a new image, the whole group stops in reverse start order and starts in start order with the autostart delays; only the members with a new image are recreated. If one member cannot be stopped, none is updated. If one member rolls back, the rest of the group keeps its current image in that run.
+
+Cancelling the run before a container is stopped abandons its update. Once it is stopped, Vault finishes the update or rolls it back. When Vault shuts down mid-update, it cuts a long stop and the health check short, rolls back and starts the containers again within a few seconds each. If Vault stops before it can (a crash or power loss), it repairs the container when it starts again, before any scheduled backup, and again before each Backup Run until the repair is done: it puts the original back under its name and starts it, removes the new container it had created, and starts Container Group members it had stopped.
+
+The repair only touches what the update made. If you have since re-created or edited the container from the Docker tab, removed the renamed-aside original, or renamed it, Vault changes nothing and tells you. An update interrupted more than 6 hours earlier has its names put back, but Vault starts nothing, in case you stopped the container on purpose since. If Docker refuses a repair 5 times (attempts while Docker is not answering at all do not count), Vault stops trying and tells you what to rename back.
+
+An update, rollback or failed update never changes the backup result: it is a warning. If an update leaves a container not running, the run log and Activity Log show an error and Notification Channels subscribed to **Container auto-update needs attention** (`container.update_failed`) are notified; so they are when a repair stops short as described above. The Backup Run item details show **Updated** (with the old and new digests), **Rolled back**, **Update failed** or **Update failed: stopped**. Each container can override the Job setting under **Container Settings, Mounts & Exclusions** with **Use the Job setting**, **On** or **Off**.
+
 #### Auto-include new containers
 
 You can enable **Auto-Include New Containers** for a container backup job.

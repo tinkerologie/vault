@@ -30,6 +30,7 @@
   import SQLiteBackupToggle from '../components/SQLiteBackupToggle.svelte'
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
   import SnapshotResumeOption from '../components/SnapshotResumeOption.svelte'
+  import AutoUpdateOption from '../components/AutoUpdateOption.svelte'
   import ScriptBrowser from '../components/ScriptBrowser.svelte'
   import TypePicker from '../components/TypePicker.svelte'
   import Tooltip from '../components/Tooltip.svelte'
@@ -443,6 +444,9 @@
       default_stop_timeout_seconds: 0,
       // Snapshot-and-Resume is opt-in (#799).
       snapshot_resume: false,
+      // Post-backup container auto-update is opt-in (#801).
+      auto_update_containers: false,
+      auto_update_observe_seconds: 30,
       // Cold VM backups (#836): wait 5 minutes, then force a power-off.
       vm_shutdown_timeout_seconds: 300,
       vm_shutdown_failure_policy: 'force',
@@ -867,6 +871,8 @@
         respect_autostart_delays: data.job.respect_autostart_delays ?? false,
         default_stop_timeout_seconds: data.job.default_stop_timeout_seconds || 0,
         snapshot_resume: data.job.snapshot_resume ?? false,
+        auto_update_containers: data.job.auto_update_containers ?? false,
+        auto_update_observe_seconds: data.job.auto_update_observe_seconds || 30,
         vm_shutdown_timeout_seconds: data.job.vm_shutdown_timeout_seconds || 300,
         vm_shutdown_failure_policy: data.job.vm_shutdown_failure_policy || 'force',
         encryption: data.job.encryption || 'none',
@@ -1020,6 +1026,8 @@
         respect_autostart_delays: fullJob.respect_autostart_delays ?? false,
         default_stop_timeout_seconds: fullJob.default_stop_timeout_seconds || 0,
         snapshot_resume: fullJob.snapshot_resume ?? false,
+        auto_update_containers: fullJob.auto_update_containers ?? false,
+        auto_update_observe_seconds: fullJob.auto_update_observe_seconds || 30,
         vm_shutdown_timeout_seconds: fullJob.vm_shutdown_timeout_seconds || 300,
         vm_shutdown_failure_policy: fullJob.vm_shutdown_failure_policy || 'force',
         retry_max_override: fullJob.retry_max_override == null ? '' : String(fullJob.retry_max_override),
@@ -1955,6 +1963,10 @@
             bind:enabled={form.snapshot_resume}
             {snapshotFilesystem}
             containerMode={form.container_mode}
+          />
+          <AutoUpdateOption
+            bind:enabled={form.auto_update_containers}
+            bind:observeSeconds={form.auto_update_observe_seconds}
           />
         {/if}
 

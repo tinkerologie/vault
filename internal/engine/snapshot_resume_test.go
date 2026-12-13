@@ -465,3 +465,26 @@ type failingRunSystem struct{ *zfsOnlySystem }
 func (*failingRunSystem) Run(context.Context, string, ...string) ([]byte, error) {
 	return nil, errors.New("exit status 1")
 }
+
+// Restarted tells the post-backup auto-update (#801) that this backup took
+// the container down and brought it back; Keep running never sets it.
+func TestBackupReportsWhetherItRestartedTheContainer(t *testing.T) {
+	f := newSnapFixture(t)
+	res, err := f.h.Backup(context.Background(), f.item, t.TempDir(), f.progress())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep, _ := SnapshotResumeReportFrom(res); !rep.Restarted {
+		t.Fatalf("report = %+v, want Restarted", rep)
+	}
+
+	f = newSnapFixture(t)
+	f.item.Settings["no_stop"] = true
+	res, err = f.h.Backup(context.Background(), f.item, t.TempDir(), f.progress())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep, _ := SnapshotResumeReportFrom(res); rep.Restarted {
+		t.Fatalf("report = %+v, Keep running must not report a restart", rep)
+	}
+}

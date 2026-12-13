@@ -47,6 +47,10 @@ type SnapshotResumeReport struct {
 	// Downtime is how long the container was down because of this backup:
 	// from the stop until the restart returned. Zero when not stopped.
 	Downtime time.Duration
+	// Restarted reports that this backup stopped the container and started
+	// it again successfully. The post-backup auto-update (#801) only touches
+	// containers Vault took down and brought back in the same run.
+	Restarted bool
 }
 
 type snapshotReporterKey struct{}
@@ -306,6 +310,8 @@ func (q *quiesce) restart() {
 	q.stopped = false
 	if err := q.h.StartContainer(q.ctx, q.id); err != nil {
 		q.restartErr = fmt.Errorf("restarting container: %w", err)
+	} else {
+		q.report.Restarted = true
 	}
 	q.report.Downtime = time.Since(q.stoppedAt)
 }

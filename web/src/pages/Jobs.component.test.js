@@ -342,6 +342,32 @@ describe('Jobs page — Imported History visibility & read-only Destination filt
     expect(payload.snapshot_resume).toBe(true)
     expect(JSON.parse(payload.items[0].settings)).toMatchObject({ snapshot_resume: 'off' })
   })
+
+  it('saves auto-update and its per-container override (#801)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, auto_update_containers: false, items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const toggle = await screen.findByRole('checkbox', { name: 'Auto-update containers after backup' })
+    expect(toggle.checked).toBe(false)
+    await fireEvent.click(toggle)
+    await fireEvent.change(screen.getByLabelText(/Auto-update for plex/i), { target: { value: 'off' } })
+    await fireEvent.change(screen.getByLabelText(/Keep running for/i), { target: { value: '120' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload.auto_update_containers).toBe(true)
+    expect(payload.auto_update_observe_seconds).toBe(120)
+    expect(JSON.parse(payload.items[0].settings)).toMatchObject({ auto_update: 'off' })
+  })
 })
 
 describe('Jobs page — Flash Drive Backup (#796)', () => {

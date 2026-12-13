@@ -747,6 +747,12 @@ var daemonCmd = &cobra.Command{
 		// restore_drill_failed Anomalies. Independent of the Dead Man's Switch.
 		srv.Drills().AddObserver(drillops.Alerts(database, notifyDispatcher, anomalyEvaluator))
 
+		// Repair containers an interrupted post-backup auto-update left
+		// renamed aside or stopped (#801), before the scheduler can start a
+		// Backup Run. Bounded; a repair Docker cannot do yet is retried
+		// before the next Backup Run with containers.
+		srv.Runner().ReconcileContainerUpdates(cmd.Context())
+
 		// Heartbeat for external monitoring. Writes to a RAM-backed dir in
 		// hybrid mode so it doesn't wear flash. Cancelled by the signal ctx
 		// below so it stops cleanly on SIGTERM.

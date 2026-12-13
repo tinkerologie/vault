@@ -28,6 +28,10 @@ const (
 	// off after its graceful shutdown failed (#836). It is a warning, sent
 	// even when the backup then succeeds, and not gated by Notify On.
 	EventVMForcedPoweroff Event = "vm.forced_poweroff"
+	// EventContainerUpdateFailed reports a post-backup auto-update (#801)
+	// that left a container not running. Failure-level, not gated by
+	// Notify On; it follows the Job's channel selection.
+	EventContainerUpdateFailed Event = "container.update_failed"
 	// EventDrillFailure reports a Restore Drill (#795) that failed, or was
 	// partial with a failed Database Dump. Channels get it by default.
 	EventDrillFailure Event = "drill.failure"
@@ -68,6 +72,7 @@ func init() {
 		{Key: EventRestoreFailure, Label: "Restore failed", Group: "Restore Run", Failure: true},
 		{Key: EventAnomaly, Label: "Anomaly raised", Group: "Anomaly", Failure: true},
 		{Key: EventVMForcedPoweroff, Label: "VM forced off during backup", Group: "Backup Run", Failure: true},
+		{Key: EventContainerUpdateFailed, Label: "Container auto-update needs attention", Group: "Backup Run", Failure: true},
 		{Key: EventDrillFailure, Label: "Restore Drill failed", Group: "Restore Drill", Failure: true},
 		{Key: EventDrillSuccess, Label: "Restore Drill passed", Group: "Restore Drill", OffByDefault: true},
 	} {
