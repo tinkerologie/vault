@@ -83,7 +83,7 @@ The job payload's `schedule`, `verify_schedule` and `full_backup_schedule` field
 
 `full_backup_schedule` sets a separate schedule for full backups on an `incremental` or `differential` job. If `backup_type_chain` is `full`, Vault clears this field when you save. All runs for a full job are full backups.
 
-`notification_channel_ids` lists the Notification Channels this Job's alerts go to. An empty list means every enabled channel. On update, omit it to keep the saved selection, or send a list (`[]` included) to replace it. An unknown channel ID returns `400`; at most 32 IDs are accepted. Deleting a channel removes it from every Job.
+`notification_channel_ids` lists the Notification Channels this Job's alerts go to. An empty list means every enabled channel. On update, omit it to keep the saved selection, or send a list (`[]` included) to replace it. An unknown channel ID returns `400`, as does a list of more than 32 IDs. Deleting a channel removes it from every Job.
 
 Container orchestration fields on the job payload (#798):
 
@@ -316,9 +316,11 @@ Notification Channels are where Vault sends backup, restore and Anomaly alerts (
 
 A channel has `id`, `name` (1–64 characters, unique ignoring case), `type`, `enabled`, `builtin`, `events` (event keys), `min_anomaly_severity` (`""`, `info`, `warning` or `critical`; empty defers to the global and per-Job Anomaly settings), and `config`, the provider settings. Responses add `credentials_locked`, `warnings` (`plaintext_lan` when the channel sends over plain HTTP on the LAN), `job_count`, `last_sent_at`, `last_error` and `last_error_at`.
 
-Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the like) are sealed at rest and every read returns them as `"••••••••"`. Send the marker back to keep the stored value. Changing a destination field, such as a webhook or server URL, while sending a marker is refused with `400`: re-enter the secret so it cannot be sent somewhere new. A sealed value or a marker with no stored value is refused. The draft test accepts an optional `id`, applying the same rules against that saved channel.
+Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the like) are sealed at rest and every read returns them as `"••••••••"`. Send the marker back to keep the stored value. Changing a destination while sending a marker is refused with `400`: re-enter the secrets so they cannot be sent somewhere new. A destination is a provider's server URL, or a masked URL such as `webhook_url` retyped to another scheme, host or port. A sealed value or a marker with no stored value is refused. The draft test accepts an optional `id`, applying the same rules against that saved channel.
 
-The built-in Unraid channel cannot be created, renamed or deleted (`409`). A channel's `type` cannot change. A duplicate name returns `409`. A test to a channel whose secrets this server's `vault.key` cannot open returns `409` (Credentials Locked); a failed delivery returns `502` with the provider's error, secrets removed.
+The built-in Unraid channel cannot be created, renamed or deleted (`409`). A channel's `type` cannot change. A duplicate name returns `409`. A test to a channel whose secrets this server's `vault.key` cannot open returns `409` (Credentials Locked); a failed delivery returns `502` with the provider's error, secrets removed. Create, update and the draft test validate every setting; a saved channel's own test and real alerts send with invalid optional settings left out.
+
+Operator endpoints must not resolve to loopback, link-local, multicast, cloud metadata or Tailscale service addresses, to this server's own addresses or Docker bridge networks, or to an IPv6 form carrying one of those. Plain HTTP is allowed only to private LAN addresses (RFC 1918, IPv6 ULA, `100.64.0.0/10`).
 
 Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
 
