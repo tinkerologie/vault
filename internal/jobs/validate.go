@@ -96,6 +96,10 @@ func normalize(job *db.Job) error {
 	if err := scheduler.ValidateSchedule(job.VerifySchedule); err != nil {
 		return invalidCause("verify_schedule", err, "invalid verify schedule: %s", err.Error())
 	}
+	job.DrillSchedule = strings.TrimSpace(job.DrillSchedule)
+	if err := scheduler.ValidateSchedule(job.DrillSchedule); err != nil {
+		return invalidCause("drill_schedule", err, "invalid drill schedule: %s", err.Error())
+	}
 	job.FullBackupSchedule = strings.TrimSpace(job.FullBackupSchedule)
 	// A "full" chain has nothing to schedule a full *alongside* — every run is
 	// already a full — so the field is dropped rather than silently doubling

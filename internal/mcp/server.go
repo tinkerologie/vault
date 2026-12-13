@@ -571,6 +571,8 @@ type updateJobInput struct {
 	// Cold VM graceful shutdown (#836).
 	VMShutdownTimeoutSeconds *int   `json:"vm_shutdown_timeout_seconds,omitempty" jsonschema:"cold VM backups: seconds to wait for a graceful guest shutdown, 30-3600 (default 300)"`
 	VMShutdownFailurePolicy  string `json:"vm_shutdown_failure_policy,omitempty" jsonschema:"cold VM backups when the guest does not shut down in time: force (power off and continue) or abort (fail the item and notify)"`
+	// Scheduled Restore Drills (#795).
+	DrillSchedule *string `json:"drill_schedule,omitempty" jsonschema:"cron expression for scheduled Restore Drills of the latest Restore Point, or an empty string for manual drills only"`
 }
 
 func (s *MCPServer) addUpdateJobTool() {
@@ -646,6 +648,9 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.VMShutdownFailurePolicy != "" {
 			job.VMShutdownFailurePolicy = input.VMShutdownFailurePolicy
+		}
+		if input.DrillSchedule != nil {
+			job.DrillSchedule = *input.DrillSchedule
 		}
 		// The merge above is this tool's own concern — it is how an
 		// optional-field MCP schema turns into a whole Job. The write itself

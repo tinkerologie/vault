@@ -28,6 +28,11 @@ type HealthChecker func()
 // not need to depend on the runner package.
 type VerifyRunner func(jobID int64, mode string)
 
+// DrillRunner is called when a Job's scheduled Restore Drill is due (#795).
+// The daemon wires in the drill scheduler, which jitters, defers and runs the
+// drill off the cron goroutine; the callback must return at once.
+type DrillRunner func(jobID int64)
+
 // FullBackupRunner is called when a job's scheduled FULL backup is due. It
 // forces a full run regardless of the job's backup_type_chain, so an
 // incremental or differential job can keep its own cadence and still have a
@@ -47,11 +52,13 @@ type Scheduler struct {
 	replicationRunner ReplicationRunner
 	healthChecker     HealthChecker
 	verifyRunner      VerifyRunner
+	drillRunner       DrillRunner
 	fullBackupRunner  FullBackupRunner
 	retryDispatcher   RetryDispatcher
 	entries           map[int64]cron.EntryID
 	lastDayEntries    map[int64]cron.EntryID // daily-trigger entries for L (last day) schedules
 	verifyEntries     map[int64]cron.EntryID
+	drillEntries      map[int64]cron.EntryID
 	fullBackupEntries map[int64]cron.EntryID
 	replEntries       map[int64]cron.EntryID
 	mu                sync.Mutex
@@ -66,6 +73,7 @@ func New(database *db.DB, runner JobRunner) *Scheduler {
 		entries:           make(map[int64]cron.EntryID),
 		lastDayEntries:    make(map[int64]cron.EntryID),
 		verifyEntries:     make(map[int64]cron.EntryID),
+		drillEntries:      make(map[int64]cron.EntryID),
 		fullBackupEntries: make(map[int64]cron.EntryID),
 		replEntries:       make(map[int64]cron.EntryID),
 	}
@@ -92,6 +100,15 @@ func (s *Scheduler) SetVerifyRunner(fn VerifyRunner) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.verifyRunner = fn
+}
+
+// SetDrillRunner installs the per-Job scheduled Restore Drill callback. Must
+// be called before Start() / Reload() for drill entries to register. A
+// read-only replica never sets it, so it schedules no drills.
+func (s *Scheduler) SetDrillRunner(fn DrillRunner) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drillRunner = fn
 }
 
 // SetFullBackupRunner installs the per-job scheduled full-backup callback.
@@ -129,6 +146,10 @@ func (s *Scheduler) Start() error {
 		// a user can run nightly backups but only verify weekly.
 		if job.Enabled && job.VerifySchedule != "" && s.verifyRunner != nil {
 			s.addVerifyJob(job)
+		}
+		// Scheduled Restore Drills are likewise independent (#795).
+		if job.Enabled && job.DrillSchedule != "" && s.drillRunner != nil {
+			s.addDrillJob(job)
 		}
 		// A scheduled full backup is likewise independent: hourly
 		// incrementals with a weekly full is the shape issue #322 asks for.
@@ -190,6 +211,12 @@ func (s *Scheduler) Reload() error {
 		delete(s.verifyEntries, jobID)
 	}
 
+	// Remove all existing drill entries.
+	for jobID, entryID := range s.drillEntries {
+		s.cron.Remove(entryID)
+		delete(s.drillEntries, jobID)
+	}
+
 	// Remove all existing full-backup entries.
 	for jobID, entryID := range s.fullBackupEntries {
 		s.cron.Remove(entryID)
@@ -216,6 +243,10 @@ func (s *Scheduler) Reload() error {
 		}
 		if job.Enabled && job.VerifySchedule != "" && s.verifyRunner != nil {
 			s.addVerifyJob(job)
+		}
+		// Scheduled Restore Drills are likewise independent (#795).
+		if job.Enabled && job.DrillSchedule != "" && s.drillRunner != nil {
+			s.addDrillJob(job)
 		}
 		// A scheduled full backup is likewise independent: hourly
 		// incrementals with a weekly full is the shape issue #322 asks for.
@@ -276,6 +307,29 @@ func (s *Scheduler) addVerifyJob(job db.Job) {
 		return
 	}
 	s.verifyEntries[job.ID] = entryID
+}
+
+// addDrillJob registers the per-Job scheduled Restore Drill cron entry. The
+// "L" (last day of month) token is handled as addJob does. The cron library
+// does not run entries missed while the daemon was down, so a restart never
+// starts a burst of drills.
+func (s *Scheduler) addDrillJob(job db.Job) {
+	jobID := job.ID
+	spec, fire := job.DrillSchedule, func() { s.drillRunner(jobID) }
+	if normalized, ok := parseLastDaySchedule(job.DrillSchedule); ok {
+		spec = normalized
+		fire = func() {
+			if isLastDayOfMonth(time.Now()) {
+				s.drillRunner(jobID)
+			}
+		}
+	}
+	entryID, err := s.cron.AddFunc(spec, fire)
+	if err != nil {
+		log.Printf("Failed to schedule Restore Drills for job %d (%s): %v", job.ID, job.Name, err)
+		return
+	}
+	s.drillEntries[job.ID] = entryID
 }
 
 // addFullBackupJob registers the per-job scheduled full-backup cron entry.

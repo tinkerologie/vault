@@ -75,3 +75,34 @@ func TestMCPHealthSummaryDrillParity(t *testing.T) {
 		t.Fatalf("steps = %v", steps)
 	}
 }
+
+// update_job sets, keeps and clears drill_schedule, and rejects a bad cron.
+func TestMCPUpdateJobDrillSchedule(t *testing.T) {
+	session, database, _ := setupCountingReloads(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	storage := callTool(t, session, ctx, "create_storage", map[string]any{
+		"name": "S-drill", "type": "local", "config": `{"path":"/tmp/drill-test"}`,
+	})
+	created := callTool(t, session, ctx, "create_job", map[string]any{
+		"name": "drills", "schedule": "", "storage_dest_id": jsonField[float64](t, storage, "id"),
+		"items": []map[string]any{{"item_type": "container", "item_name": "x", "item_id": "1"}},
+	})
+	jobID := int64(jsonField[float64](t, created, "id"))
+
+	callTool(t, session, ctx, "update_job", map[string]any{"id": jobID, "drill_schedule": "0 5 * * 0"})
+	if job, _ := database.GetJob(jobID); job.DrillSchedule != "0 5 * * 0" {
+		t.Fatalf("set: %q", job.DrillSchedule)
+	}
+	callTool(t, session, ctx, "update_job", map[string]any{"id": jobID, "name": "renamed"})
+	if job, _ := database.GetJob(jobID); job.DrillSchedule != "0 5 * * 0" {
+		t.Fatalf("kept: %q", job.DrillSchedule)
+	}
+	if r := callToolRaw(t, session, ctx, "update_job", map[string]any{"id": jobID, "drill_schedule": "weekly-ish"}); !r.IsError {
+		t.Fatal("accepted an invalid drill schedule")
+	}
+	callTool(t, session, ctx, "update_job", map[string]any{"id": jobID, "drill_schedule": ""})
+	if job, _ := database.GetJob(jobID); job.DrillSchedule != "" {
+		t.Fatalf("cleared: %q", job.DrillSchedule)
+	}
+}
