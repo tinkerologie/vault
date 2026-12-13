@@ -17,7 +17,9 @@ Vault sends alerts through **Notification Channels**: database rows (`notificati
   - this server's own interface addresses and its Docker bridge subnets (`docker0`, `br-*`), read live on each dial. Reaching them would turn an alert into a request to Vault's host or its containers. To alert a service on the same server, address it through another host or the LAN gateway, not this server's own address.
 
   IPv6 forms that carry an IPv4 address are judged by that address: NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, IPv4-compatible `::/96`, 6to4 `2002::/16` and SIIT. It allows RFC 1918, IPv6 ULA and the Tailscale `100.64.0.0/10` range, and plain HTTP only on those private addresses. Both tiers ignore proxy settings, never follow redirects, time out after 10 seconds, read at most 4 KB of a response and remove URLs and secrets from errors.
+
 - **Secrets follow ADR 0005.** Reads return the redaction marker. Sending the marker back keeps the stored secret only while the destination stays the same; otherwise the edit returns `ErrSecretRetarget`. "Destination" covers two things:
+
   - the provider's declared visible destination fields
   - any masked field holding a URL, such as `webhook_url`, retyped to another origin. This holds whatever the provider declares, so a webhook URL can't be moved to carry a kept auth header or signing key elsewhere.
 
