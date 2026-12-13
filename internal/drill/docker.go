@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -21,9 +22,41 @@ import (
 // and turns the outcome into a drill row.
 
 // DumpDriller runs one Database Dump drill in a throwaway container.
-// *engine.ContainerHandler implements it.
+// *engine.ContainerHandler implements it. Close releases its Docker client.
 type DumpDriller interface {
 	DrillDatabaseDump(ctx context.Context, req engine.DumpDrillRequest) engine.DumpDrillResult
+	Close() error
+}
+
+// drillerCache shares one DumpDriller between the Docker kinds for a drill
+// run: opened at the first container drill, closed when the run ends.
+type drillerCache struct {
+	mu   sync.Mutex
+	open DrillerFactory
+	d    DumpDriller
+}
+
+func (c *drillerCache) get() (DumpDriller, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.d != nil {
+		return c.d, nil
+	}
+	d, err := c.open()
+	if err != nil {
+		return nil, err
+	}
+	c.d = d
+	return d, nil
+}
+
+func (c *drillerCache) end() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.d != nil {
+		_ = c.d.Close()
+		c.d = nil
+	}
 }
 
 // DrillerFactory returns a DumpDriller, connecting to Docker only when a
@@ -99,9 +132,10 @@ var containerKinds = []engine.DatabaseKind{
 // when a drill needs it; settings supplies the limit overrides at each
 // drill.
 func ContainerKinds(open DrillerFactory, settings SettingsReader) []Kind {
+	cache := &drillerCache{open: open}
 	out := make([]Kind, 0, len(containerKinds))
 	for _, k := range containerKinds {
-		out = append(out, ContainerKind{kind: k, open: open, settings: settings})
+		out = append(out, ContainerKind{kind: k, drivers: cache, settings: settings})
 	}
 	return out
 }
@@ -109,9 +143,14 @@ func ContainerKinds(open DrillerFactory, settings SettingsReader) []Kind {
 // ContainerKind drills one engine's Database Dumps in a throwaway container.
 type ContainerKind struct {
 	kind     engine.DatabaseKind
-	open     DrillerFactory
+	drivers  *drillerCache
 	settings SettingsReader
 }
+
+// EndRun closes the Docker client the run's container drills shared. The
+// kinds share one cache, so the first call closes it and the rest find
+// nothing to close.
+func (k ContainerKind) EndRun() { k.drivers.end() }
 
 // Engine is the database kind, such as "postgres".
 func (k ContainerKind) Engine() string { return string(k.kind) }
@@ -153,7 +192,7 @@ func (k ContainerKind) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 	if ctx.Err() != nil {
 		return Result{Status: db.DrillItemCancelled, Error: "Not tested: the Restore Drill stopped first"}
 	}
-	d, err := k.open()
+	d, err := k.drivers.get()
 	if err != nil {
 		return Result{Status: db.DrillItemSkipped, Error: "Docker is not available to run the drill: " + err.Error()}
 	}

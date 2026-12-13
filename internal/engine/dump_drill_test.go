@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	cerrdefs "github.com/containerd/errdefs"
 	dockerspec "github.com/moby/docker-image-spec/specs-go/v1"
@@ -34,16 +35,18 @@ type drillDocker struct {
 	mu         sync.Mutex
 	images     map[string]image.InspectResponse // by reference or ID
 	inspectErr error
-	creates    []client.ContainerCreateOptions
-	created    map[string]bool // live drill containers by ID
-	removed    []client.ContainerRemoveOptions
-	removedIDs []string
-	started    []string
-	state      container.State
-	list       []container.Summary
-	reaping    bool
-	logs       string
-	execs      []execCall
+	// inspectHook, when set, runs before each image lookup.
+	inspectHook func()
+	creates     []client.ContainerCreateOptions
+	created     map[string]bool // live drill containers by ID
+	removed     []client.ContainerRemoveOptions
+	removedIDs  []string
+	started     []string
+	state       container.State
+	list        []container.Summary
+	reaping     bool
+	logs        string
+	execs       []execCall
 	// exec decides each command's output, stderr and exit code.
 	exec   func(cmd, env []string) (stdout, stderr string, exit int)
 	execID int
@@ -79,6 +82,9 @@ func (d *drillDocker) addImage(id string, refs []string, volumes []string, user 
 }
 
 func (d *drillDocker) ImageInspect(_ context.Context, ref string, _ ...client.ImageInspectOption) (client.ImageInspectResult, error) {
+	if d.inspectHook != nil {
+		d.inspectHook()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.inspectErr != nil {
@@ -472,6 +478,34 @@ func TestDrillDatabaseDumpImageFallbacks(t *testing.T) {
 			t.Fatalf("result = %+v", res)
 		}
 	})
+	t.Run("tag of another engine is not used", func(t *testing.T) {
+		d := newDrillDocker(t)
+		// An imported point names a local image that is not PostgreSQL.
+		d.addImage("sha256:web", []string{"nginx:latest"}, nil, "")
+		req := drillRequest(t, DatabasePostgres, "x")
+		req.Image = DrillImage{Ref: "nginx:latest", ID: "sha256:" + strings.Repeat("9", 64)}
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+		if res.Status != DumpDrillImageMissing || !strings.Contains(res.Error, "does not look like a PostgreSQL image") || len(d.creates) != 0 {
+			t.Fatalf("result = %+v", res)
+		}
+		// MariaDB reads a MySQL dump; Valkey a Redis one.
+		if !drillImageMatchesKind(DatabaseMySQL, "mariadb:11") || !drillImageMatchesKind(DatabaseRedis, "valkey/valkey:8") || drillImageMatchesKind(DatabaseMongoDB, "redis:7") {
+			t.Fatal("engine families")
+		}
+	})
+	t.Run("time limit during image lookup is a timeout", func(t *testing.T) {
+		d := newDrillDocker(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := drillRequest(t, DatabasePostgres, "x")
+		req.Limits = DumpDrillLimits{Timeout: 20 * time.Millisecond}
+		d.inspectErr = context.DeadlineExceeded
+		d.inspectHook = func() { time.Sleep(40 * time.Millisecond) }
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(ctx, req)
+		if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "did not finish within") || strings.Contains(res.Error, "not available") {
+			t.Fatalf("result = %+v", res)
+		}
+	})
 	t.Run("docker unavailable", func(t *testing.T) {
 		d := newDrillDocker(t)
 		d.inspectErr = errors.New("Cannot connect to the Docker daemon")
@@ -493,17 +527,30 @@ func TestDrillDatabaseDumpReplayFailureCarriesSanitisedLog(t *testing.T) {
 			}
 		}
 		if slices.Contains(cmd, "ON_ERROR_STOP=1") {
-			return "", "psql:<stdin>:12: ERROR:  syntax error at or near \"CRATE\"", 3
+			return "", "psql:<stdin>:12: ERROR:  duplicate key value violates unique constraint \"users_email_key\"\nDETAIL:  Key (email)=(alice@example.com) already exists.\nCONTEXT:  COPY users, line 2", 3
 		}
 		return healthyExec(cmd, env)
 	}
 	d.mu.Lock()
-	d.logs = "LOG:  database system is ready\x1b[31m"
+	// The server log quotes the dump's data; only its error line is kept.
+	d.logs = "LOG:  database system is ready\n" +
+		"ERROR:  duplicate key value violates unique constraint \"users_email_key\"\x1b[31m\n" +
+		"DETAIL:  Key (email)=(alice@example.com) already exists.\n" +
+		"STATEMENT:  COPY public.users (id, email) FROM stdin;\n" +
+		"LOG:  checkpoint starting: time\n"
 	d.mu.Unlock()
 	h := &ContainerHandler{cli: d}
-	res := h.DrillDatabaseDump(context.Background(), drillRequest(t, DatabasePostgres, "CRATE TABLE x;"))
-	if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "syntax error") || !strings.Contains(res.Error, "database system is ready") {
+	res := h.DrillDatabaseDump(context.Background(), drillRequest(t, DatabasePostgres, "COPY users;"))
+	if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "duplicate key value") || !strings.Contains(res.Error, "Server log: ERROR:") {
 		t.Fatalf("result = %+v", res)
+	}
+	for _, leak := range []string{"alice@example.com", "STATEMENT", "DETAIL", "COPY public.users", "checkpoint", "\x1b"} {
+		if strings.Contains(res.Error, leak) {
+			t.Fatalf("error keeps %q: %q", leak, res.Error)
+		}
+	}
+	if len(res.Error) > maxDrillErrorBytes {
+		t.Fatalf("error is %d bytes", len(res.Error))
 	}
 	if pw == "" || strings.Contains(res.Error, pw) {
 		t.Fatalf("error leaks the password or none was used: %q", res.Error)
@@ -738,5 +785,64 @@ func TestListItemsHidesDrillContainers(t *testing.T) {
 	}
 	if !slices.Equal(names, []string{"nextcloud-db", "copycat"}) {
 		t.Fatalf("listed %v", names)
+	}
+}
+
+func TestSummarizeDrillErrorCaps(t *testing.T) {
+	long := strings.Repeat("é", 400)
+	got := summarizeDrillError("Replaying failed: " + long)
+	if len(got) > maxDrillErrorBytes || !strings.HasSuffix(got, "…") || !utf8.ValidString(got) {
+		t.Fatalf("got %d bytes %q", len(got), got)
+	}
+	if lastDrillLogError("LOG: ready\nLOG: shutting down") != "" {
+		t.Fatal("a log without errors gave a line")
+	}
+	if got := lastDrillLogError(`{"t":1,"s":"F","msg":"Fatal assertion"}`); got == "" {
+		t.Fatal("MongoDB fatal line missed")
+	}
+}
+
+// The engine's data directory is always on a drill mount, even when the
+// image declares no VOLUME for it, so replayed data never fills docker.img;
+// one inside a declared volume is not mounted twice (#794 review).
+func TestDrillDatabaseDumpBindsTheDataDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		kind    DatabaseKind
+		ref     string
+		volumes []string
+		env     []string
+		want    []string
+	}{
+		{"pg without volume", DatabasePostgres, "custom/postgres:16", nil, []string{"PGDATA=/srv/pg/data"}, []string{"/srv/pg/data"}},
+		{"pg18 nested", DatabasePostgres, "postgres:18", []string{"/var/lib/postgresql"}, []string{"PGDATA=/var/lib/postgresql/18/docker"}, []string{"/var/lib/postgresql"}},
+		{"mysql without volume", DatabaseMySQL, "my/mysql:8", nil, nil, []string{"/var/lib/mysql"}},
+		{"mongo without volume", DatabaseMongoDB, "my/mongo:7", nil, nil, []string{"/data/db"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDrillDocker(t)
+			id := "sha256:" + strings.Repeat("4", 64)
+			d.addImage(id, []string{tc.ref}, tc.volumes, "")
+			img := d.images[id]
+			img.Config.Env = tc.env
+			d.images[id], d.images[tc.ref] = img, img
+			d.exec = healthyExec
+			req := drillRequest(t, tc.kind, "dump-bytes")
+			req.Image = DrillImage{Ref: tc.ref, ID: id}
+			if res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req); res.Status != DumpDrillPassed {
+				t.Fatalf("result = %+v", res)
+			}
+			var got []string
+			for _, m := range d.creates[0].HostConfig.Mounts {
+				got = append(got, m.Target)
+				if !strings.HasPrefix(m.Source, req.ServerDir) {
+					t.Errorf("mount %s is outside the drill staging", m.Source)
+				}
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("mounts = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

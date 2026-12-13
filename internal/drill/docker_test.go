@@ -18,10 +18,18 @@ import (
 // fakeDriller records what a Docker drill kind asked for and answers with
 // res (or with what run decides).
 type fakeDriller struct {
-	mu   sync.Mutex
-	reqs []engine.DumpDrillRequest
-	res  engine.DumpDrillResult
-	run  func(ctx context.Context, req engine.DumpDrillRequest) engine.DumpDrillResult
+	mu     sync.Mutex
+	reqs   []engine.DumpDrillRequest
+	res    engine.DumpDrillResult
+	run    func(ctx context.Context, req engine.DumpDrillRequest) engine.DumpDrillResult
+	closed int
+}
+
+func (d *fakeDriller) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed++
+	return nil
 }
 
 func (d *fakeDriller) DrillDatabaseDump(ctx context.Context, req engine.DumpDrillRequest) engine.DumpDrillResult {
@@ -351,5 +359,30 @@ func TestContainerKindDrillGuards(t *testing.T) {
 	cancel()
 	if r := k.Drill(cancelled, Workspace{DumpPath: p, Dump: &DumpRecord{Kind: "postgres"}}, Plan{Dump: true}); r.Status != db.DrillItemCancelled {
 		t.Errorf("cancelled = %+v", r)
+	}
+}
+
+// One Docker client serves every container drill of a run and is closed
+// when the run ends (#794 review).
+func TestDockerDrillSharesOneClientPerRun(t *testing.T) {
+	d := &fakeDriller{res: engine.DumpDrillResult{Status: engine.DumpDrillPassed}}
+	opened := 0
+	open := func() (DumpDriller, error) { opened++; return d, nil }
+	f := newFixture(t, ContainerKinds(open, nil)...)
+	f.host.list = func(string) (Listing, error) {
+		return Listing{Dump: &DumpRecord{Kind: "postgres", Bytes: 9, Image: pgImage}}, nil
+	}
+	f.host.dump = func(_ context.Context, _ string, dir string) (string, error) {
+		p := filepath.Join(dir, "database.sql")
+		return p, os.WriteFile(p, []byte("SELECT 1;"), 0o600)
+	}
+	run := f.drill(f.restorePoint(item{"a", "container", "postgres", 1}, item{"b", "container", "postgres", 1}))
+	if run.Status != db.DrillStatusPassed || len(d.reqs) != 2 || opened != 1 || d.closed != 1 {
+		t.Fatalf("run = %s, drills %d, opened %d, closed %d", run.Status, len(d.reqs), opened, d.closed)
+	}
+	// The next run opens a new client.
+	f.drill(f.restorePoint(item{"a", "container", "postgres", 1}))
+	if opened != 2 || d.closed != 2 {
+		t.Fatalf("second run: opened %d, closed %d", opened, d.closed)
 	}
 }

@@ -182,6 +182,21 @@ func (s *Service) Startup(ctx context.Context) {
 	s.prune(ctx)
 }
 
+// RunEnder is a Kind that holds something for the length of a drill run,
+// such as a Docker client, and releases it when the run ends.
+type RunEnder interface {
+	EndRun()
+}
+
+// endRun lets every kind release what it held for the run.
+func (s *Service) endRun() {
+	for _, k := range s.kinds {
+		if e, ok := k.(RunEnder); ok {
+			e.EndRun()
+		}
+	}
+}
+
 // SetContainerReaper installs the removal of throwaway drill containers left
 // by a crash (engine.ContainerHandler.ReapDrillContainers). Call it during
 // start-up, before Startup.
@@ -394,6 +409,9 @@ func (s *Service) execute(ctx context.Context, run db.RestoreDrillRun, req Reque
 		s.prune(finishCtx)
 		s.report(finishCtx, run, status, summary, counts, observers)
 	}()
+	// Kinds release what they held for the run (the Docker client) before
+	// the slot is freed above, so the next run never shares it.
+	defer s.endRun()
 
 	s.host.Broadcast(map[string]any{
 		"type": "restore_drill_started", "drill_run_id": run.ID, "job_id": run.JobID,

@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -145,6 +147,27 @@ type DumpDrillResult struct {
 
 // errDrillImageMissing: no local copy of the recorded image exists.
 var errDrillImageMissing = errors.New("image not on this server")
+
+// errDrillImageMismatch: only a local tag stood in for the recorded image,
+// and its name is not one of the dump's engine.
+var errDrillImageMismatch = errors.New("the local image with the recorded tag is not this engine's")
+
+// drillImageMatchesKind reports whether an image name belongs to the dump's
+// engine, by the same image-name detection the backup used. MySQL and
+// MariaDB, and Redis and Valkey, read each other's dumps.
+func drillImageMatchesKind(kind DatabaseKind, ref string) bool {
+	family := func(k DatabaseKind) DatabaseKind {
+		switch k {
+		case DatabaseMariaDB:
+			return DatabaseMySQL
+		case DatabaseValkey:
+			return DatabaseRedis
+		}
+		return k
+	}
+	got := DetectDatabaseByImage(ref)
+	return got != DatabaseNone && family(got) == family(kind)
+}
 
 // drillPoll is how often a starting server is probed. A variable so tests
 // can shorten it.
@@ -379,7 +402,7 @@ func DrillsDatabaseKind(kind DatabaseKind) bool {
 // resolveDrillImage finds a local copy of the recorded image, never pulling:
 // the recorded image ID first, then a recorded digest of the same
 // repository, then the tag (a fallback that may be newer code).
-func (h *ContainerHandler) resolveDrillImage(ctx context.Context, img DrillImage) (id, ref string, tagFallback bool, err error) {
+func (h *ContainerHandler) resolveDrillImage(ctx context.Context, kind DatabaseKind, img DrillImage) (id, ref string, tagFallback bool, err error) {
 	try := func(r string) (string, bool, error) {
 		res, err := h.cli.ImageInspect(ctx, r)
 		if cerrdefs.IsNotFound(err) {
@@ -414,6 +437,11 @@ func (h *ContainerHandler) resolveDrillImage(ctx context.Context, img DrillImage
 		if got, ok, err := try(img.Ref); err != nil {
 			return "", "", false, err
 		} else if ok {
+			// A tag is only a name: an imported or replicated point can
+			// record any one. Run it only when it names the dump's engine.
+			if !drillImageMatchesKind(kind, img.Ref) {
+				return "", "", false, errDrillImageMismatch
+			}
 			return got, describeDrillImage(img.Ref, got), true, nil
 		}
 	}
@@ -436,6 +464,34 @@ func describeDrillImage(ref, id string) string {
 
 // drillMount is one directory Vault mounts into a drill container.
 type drillMount struct{ host, target string }
+
+// drillDataDir is where an engine keeps its data inside the container:
+// PGDATA from the image (the official default otherwise), /var/lib/mysql or
+// /data/db.
+func drillDataDir(kind DatabaseKind, imageEnv []string) string {
+	switch kind {
+	case DatabasePostgres:
+		for _, e := range imageEnv {
+			if v, ok := strings.CutPrefix(e, "PGDATA="); ok && path.IsAbs(v) && path.Clean(v) != "/" {
+				return path.Clean(v)
+			}
+		}
+		return "/var/lib/postgresql/data"
+	case DatabaseMongoDB:
+		return "/data/db"
+	}
+	return "/var/lib/mysql"
+}
+
+// coveredByVolume reports whether dir is a declared volume or inside one.
+func coveredByVolume(volumes map[string]struct{}, dir string) bool {
+	for v := range volumes {
+		if dir == v || strings.HasPrefix(dir, strings.TrimSuffix(v, "/")+"/") {
+			return true
+		}
+	}
+	return false
+}
 
 // drillMounts creates one directory under serverDir for every volume the
 // image declares (plus extra container paths), so the server writes only
@@ -578,27 +634,40 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 		default:
 			res.Status, res.Error = status, msg
 		}
-		res.Error = redactDrillSecret(res.Error, secrets.Password)
+		res.Error = summarizeDrillError(redactDrillSecret(res.Error, secrets.Password))
 		return res
 	}
 
-	imageID, ref, tagFallback, err := h.resolveDrillImage(ctx, req.Image)
+	// dockerDown reports a Docker error while looking up the image: the
+	// drill's own time limit running out (or the caller stopping it) is said
+	// as such, never as Docker being unavailable.
+	dockerDown := func(err error) DumpDrillResult {
+		if ctx.Err() != nil {
+			return finish(DumpDrillFailed, "Looking up the image timed out: "+err.Error())
+		}
+		return finish(DumpDrillSkipped, "Docker is not available to run the drill: "+err.Error())
+	}
+	imageID, ref, tagFallback, err := h.resolveDrillImage(ctx, req.Kind, req.Image)
 	switch {
+	case errors.Is(err, errDrillImageMismatch):
+		res.ImageRef = req.Image.Ref
+		return finish(DumpDrillImageMissing, fmt.Sprintf("The image the backup recorded is gone, and the local image %s does not look like a %s image, so it was not used", displayRef(req.Image), eng.label))
 	case errors.Is(err, errDrillImageMissing):
 		res.ImageRef = req.Image.Ref
 		return finish(DumpDrillImageMissing, fmt.Sprintf("The image %s is not on this server, and a Restore Drill never downloads one; pull it, or run the container once, then drill again", displayRef(req.Image)))
 	case err != nil:
-		return finish(DumpDrillSkipped, "Docker is not available to run the drill: "+err.Error())
+		return dockerDown(err)
 	}
 	res.ImageRef, res.UsedTagFallback = ref, tagFallback
 	inspected, err := h.cli.ImageInspect(ctx, imageID)
 	if err != nil {
-		return finish(DumpDrillSkipped, "Docker is not available to run the drill: "+err.Error())
+		return dockerDown(err)
 	}
 	var volumes map[string]struct{}
 	var user string
+	var imageEnv []string
 	if inspected.Config != nil {
-		volumes, user = inspected.Config.Volumes, inspected.Config.User
+		volumes, user, imageEnv = inspected.Config.Volumes, inspected.Config.User, inspected.Config.Env
 	}
 
 	pw, err := randomHex(24)
@@ -611,9 +680,16 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 	}
 	secrets.Password, secrets.User = pw, "vault_drill_"+suffix
 
+	// The engine's data directory is always on a drill mount, so the
+	// replayed data lands in the drill's staging, where the disk guard
+	// watches it, never in the container's writable layer (docker.img).
 	var extra []string
 	if eng.placeDump {
 		secrets.DataDir = RedisDataLayoutFor(req.Kind, req.Image.Ref, nil, nil).Dir
+	} else {
+		secrets.DataDir = drillDataDir(req.Kind, imageEnv)
+	}
+	if !coveredByVolume(volumes, secrets.DataDir) {
 		extra = append(extra, secrets.DataDir)
 	}
 	mounts, err := drillMounts(req.ServerDir, volumes, extra, user)
@@ -651,14 +727,14 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 	fail := func(stage string, err error) DumpDrillResult {
 		st := h.drillContainerState(context.WithoutCancel(ctx), id)
 		res.OOMKilled = st.OOMKilled
-		msg := fmt.Sprintf("%s: %v", stage, err)
+		msg := fmt.Sprintf("%s: %s", stage, summarizeDrillError(err.Error()))
 		if st.OOMKilled {
 			msg = fmt.Sprintf("%s: the database server ran out of its %s memory limit and was killed", stage, humanizeBytes(float64(limits.MemoryBytes)))
 		} else if st.exited {
 			msg = fmt.Sprintf("%s: the database server stopped (exit code %d)", stage, st.ExitCode)
 		}
-		if logs := h.drillContainerLog(context.WithoutCancel(ctx), id); logs != "" {
-			msg += ". Server log: " + logs
+		if line := h.drillContainerLog(context.WithoutCancel(ctx), id); line != "" {
+			msg += ". Server log: " + line
 		}
 		return finish(DumpDrillFailed, redactDrillSecret(msg, secrets.Password))
 	}
@@ -783,7 +859,70 @@ func (h *ContainerHandler) drillContainerLog(ctx context.Context, id string) str
 	if _, err := stdcopy.StdCopy(w, w, io.LimitReader(rc, 1<<20)); err != nil && buf.Len() == 0 {
 		return ""
 	}
-	return strings.Join(strings.Fields(buf.String()), " ")
+	return lastDrillLogError(buf.String())
+}
+
+// drillDataLines mark server log and client error lines that quote the
+// dump's own statements or row values; a drill row never keeps them.
+var drillDataLines = []string{"STATEMENT:", "DETAIL:", "CONTEXT:", "QUERY:", "HINT:", "LINE ", "Failing row"}
+
+func quotesDumpData(line string) bool {
+	for _, m := range drillDataLines {
+		if strings.Contains(line, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// lastDrillLogError returns the server log's last error line (one naming an
+// error, fatal or panic, MongoDB "s":"E"/"F", Redis "#"), never
+// one quoting the dump's data, or "" when there is none.
+func lastDrillLogError(logs string) string {
+	lines := strings.Split(logs, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := strings.TrimSpace(lines[i])
+		if l == "" || quotesDumpData(l) {
+			continue
+		}
+		low := strings.ToLower(l)
+		if strings.Contains(low, "error") || strings.Contains(low, "fatal") || strings.Contains(low, "panic") ||
+			strings.Contains(l, `"s":"E"`) || strings.Contains(l, `"s":"F"`) || strings.Contains(l, " # ") {
+			return strings.Join(strings.Fields(l), " ")
+		}
+	}
+	return ""
+}
+
+// maxDrillErrorBytes caps a drill's stored error summary.
+const maxDrillErrorBytes = 512
+
+// summarizeDrillError keeps a drill's error short and free of dump data:
+// lines quoting statements or row values are dropped, whitespace is folded
+// and the text is cut at 512 bytes on a rune boundary.
+func summarizeDrillError(msg string) string {
+	var kept []string
+	for _, l := range strings.Split(msg, "\n") {
+		if quotesDumpData(l) {
+			continue
+		}
+		kept = append(kept, l)
+	}
+	joined := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.Join(kept, " "))
+	out := strings.Join(strings.Fields(joined), " ")
+	if len(out) <= maxDrillErrorBytes {
+		return out
+	}
+	cut := maxDrillErrorBytes - len("…")
+	for cut > 0 && !utf8.RuneStart(out[cut]) {
+		cut--
+	}
+	return out[:cut] + "…"
 }
 
 // removeDrillContainer force-removes a drill container and its anonymous

@@ -7,7 +7,8 @@ import (
 	"github.com/tinkerologie/vault/internal/engine"
 )
 
-// openDumpDriller connects to Docker for a Docker Restore Drill (#794).
+// openDumpDriller connects to Docker for a drill run's Docker Restore Drills
+// (#794); the drill package closes it when the run ends.
 func openDumpDriller() (drill.DumpDriller, error) {
 	return engine.NewContainerHandler()
 }
@@ -19,5 +20,6 @@ func reapDrillContainers(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = h.Close() }()
 	return h.ReapDrillContainers(ctx)
 }
