@@ -197,7 +197,7 @@ func TestChunkedBackupWritesDatabaseDumpMeta(t *testing.T) {
 
 	// Restore materialises the metadata beside the dump, so classic and
 	// deduplicated Restore Points look the same to a reader.
-	dir, cleanup, err := writeChunkedRestoreSidecars(repo, m)
+	dir, cleanup, err := writeChunkedRestoreSidecars("", repo, m)
 	if err != nil {
 		t.Fatal(err)
 	}

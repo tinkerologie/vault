@@ -214,6 +214,28 @@ If the destination has a recovery copy of the key, anyone with its password and 
 
 ---
 
+## Prove your database backups restore
+
+A backup you have never restored is a hope, not a plan. A **Restore Drill** restores the databases in a backup to temporary storage on this server and checks that they open cleanly, without touching your apps.
+
+The **Restore Drills** card on the Disaster Recovery page lists every Backup Item with a Database Dump, such as a folder or container with SQLite Online Backup turned on. For each one it shows:
+
+- the latest result in words (**Passed**, **Failed**, **Partly passed**, **Incomplete**, **Skipped**, **Cancelled** or **Not drilled yet**);
+- **Proven restorable as of** the time of the newest backup whose drill fully passed, and how long ago that drill ran. When the latest drill did not pass, this reads **Last proven restorable as of** and says the proof is from an older drill;
+- **Show details**, with the databases checked and any problem found.
+
+Select **Run Drill Now** to drill the Job's newest backup. To drill an older backup, open **Restore**, choose the items, and use the shield button beside a Restore Point. Restore Points show **Drilled** only when the whole drill passed, **Drill Failed** when an item failed, and **Partly drilled** when some items passed and others could not be fully checked.
+
+What a drill does, and what it never does:
+
+- It reads the list of files your backup recorded and restores only the databases on it, into a private folder that Vault creates in your staging directory (**Settings → Temporary Work Area**) or on a cache pool, never in RAM and never over your appdata, shares, VMs or flash drive. Drills do not stage on the flash drive or under `/mnt/user` or `/mnt/user0`; if your staging directory is there, Settings warns you and drills use a cache pool instead. If there is nowhere suitable, the item is skipped and the drill says why.
+- It checks each SQLite database read-only with `PRAGMA integrity_check` (`quick_check` for databases over 1 GiB, at most 5 minutes each). An item passes only when every database the backup recorded was restored and passed. An item with more than 128 databases is checked up to that limit and shown as **Incomplete**, never as passed.
+- It reads from your backup storage and never writes to it, never starts a container or VM, and never connects to the network.
+- It removes its folder when it ends, including after a failure, a cancel or a daemon restart.
+- Only one drill runs at a time. A drill stops after 2 hours, skips an item whose databases (and, for backups without deduplication, the archives it downloads) come to more than 100 GiB, and stops an item when the staging disk would fall below 2 GiB free or its free space cannot be read.
+
+A drill that finds a problem means that backup would not restore cleanly. Run a new backup, then drill again. Drill history is kept for 90 days, and the latest passed and failed result for each item is always kept.
+
 ## Recovering without the web UI (CLI fallback)
 
 If you cannot reach the web UI, use the API from a device that can connect to Vault.

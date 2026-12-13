@@ -3244,7 +3244,7 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	}
 
 	if isolatedDrill {
-		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(repo, m)
+		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(RestoreScratch(ctx), repo, m)
 		if err != nil {
 			return fmt.Errorf("extracting database dump for isolated drill: %w", err)
 		}
@@ -3275,7 +3275,7 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	//    not silently ignore a dump the backup went to the trouble of taking,
 	//    and the Unraid template, so the Docker page's Edit form matches the
 	//    container that was just recreated (issue #379).
-	sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(repo, m)
+	sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(RestoreScratch(ctx), repo, m)
 	if err != nil {
 		return err
 	}
@@ -3543,7 +3543,7 @@ func restoreChunkedVolumeFile(ctx context.Context, repo ContainerRestoreReposito
 // template — into one temporary directory shaped like a classic backup's
 // source directory, so the shared restore path finds them with no
 // special-casing. Returns an empty path when the manifest carries neither.
-func writeChunkedRestoreSidecars(repo ContainerRestoreRepository, m dedup.Manifest) (string, func(), error) {
+func writeChunkedRestoreSidecars(parent string, repo ContainerRestoreRepository, m dedup.Manifest) (string, func(), error) {
 	dumpEntry, hasDump := m.Files[ContainerDBDumpKey]
 	hasDump = hasDump && len(dumpEntry.Chunks) > 0
 	templateEntry, hasTemplate := m.Files[containerTemplateKey]
@@ -3552,7 +3552,9 @@ func writeChunkedRestoreSidecars(repo ContainerRestoreRepository, m dedup.Manife
 		return "", nil, nil
 	}
 
-	dir, err := os.MkdirTemp("", "vault-chunked-restore-*")
+	// parent is the restore's scratch directory (WithRestoreScratch); ""
+	// means the system temp directory.
+	dir, err := os.MkdirTemp(parent, "vault-chunked-restore-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("creating restore sidecar directory: %w", err)
 	}
@@ -4211,14 +4213,6 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		return nil
 	})
 	return skipped, err
-}
-
-// untarDirectory extracts a tar archive from srcPath into destDir. The archive
-// may be plain, gzip-compressed, or zstd-compressed — the compression layer
-// is auto-detected from the leading magic bytes so legacy and new archives
-// both restore correctly.
-func untarDirectory(ctx context.Context, srcPath, destDir string) error {
-	return untarDirectoryFiltered(ctx, srcPath, destDir, nil)
 }
 
 // dirRestoreMeta records a directory target path and the metadata its archive

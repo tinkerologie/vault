@@ -583,3 +583,30 @@ describe('flash downloads', () => {
     await expect(api.downloadFlashZip(1, {})).rejects.toMatchObject({ message: 'a backup is running', status: 409 })
   })
 })
+
+describe('restore drills (#793)', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('pins every Restore Drill request', async () => {
+    const fetch = vi.fn(async () => Response.json({}))
+    vi.stubGlobal('fetch', fetch)
+
+    await api.getRecoveryDrills()
+    await api.startJobDrill(3)
+    await api.startRestorePointDrill(3, 17)
+    await api.listJobDrills(3)
+    await api.listJobDrills(3, 5)
+    await api.getJobDrill(3, 9)
+    await api.cancelJobDrill(3, 9)
+
+    expect(fetch.mock.calls.map(([path, req]) => `${req.method} ${path}`)).toEqual([
+      'GET /api/v1/recovery/drills',
+      'POST /api/v1/jobs/3/drills',
+      'POST /api/v1/jobs/3/restore-points/17/drills',
+      'GET /api/v1/jobs/3/drills?limit=50',
+      'GET /api/v1/jobs/3/drills?limit=5',
+      'GET /api/v1/jobs/3/drills/9',
+      'POST /api/v1/jobs/3/drills/9/cancel',
+    ])
+  })
+})

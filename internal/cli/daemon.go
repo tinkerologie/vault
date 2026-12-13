@@ -602,6 +602,11 @@ var daemonCmd = &cobra.Command{
 			log.Printf("Warning: ZFS support disabled: %v", zfsErr)
 		}
 
+		// Restore Drills left running by a previous daemon are recorded as
+		// cancelled and their staging removed (on every staging location,
+		// NVMe pools included) before any drill can start (#793, ADR 0016).
+		srv.Drills().Startup(cmd.Context())
+
 		// Register the snapshot manager with the runner so it can save
 		// snapshots after each backup/restore operation.
 		if hybridMode && snapshotMgr != nil {

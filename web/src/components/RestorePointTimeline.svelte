@@ -19,6 +19,8 @@
     /** Optional item type for type-specific nouns in count labels */
     itemType = '',
     selectedItems = [],
+    /** Optional DrillTracker (#793): Drilled / Drill Failed badges and a Run Restore Drill action. */
+    drills = null,
   } = $props()
 
   function isSelected(rp) {
@@ -164,6 +166,9 @@
 </script>
 
 <div class="space-y-4">
+  {#if drills?.error}
+    <p class="text-xs text-danger" role="alert">{drills.error}</p>
+  {/if}
   <!-- Density overview: one bar per day with backups (oldest -> newest). Each
        bar is a full-height target at least 24px wide; a long history scrolls. -->
   {#if strip.length > 1}
@@ -244,6 +249,12 @@
                   {#if meta.verified}
                     <span class="text-xs px-1.5 py-0.5 rounded-full bg-success/15 text-success font-medium">Verified</span>
                   {/if}
+                  {#if drills?.badgeFor(rp)}
+                    {@const badge = drills.badgeFor(rp)}
+                    <span class="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded-full font-medium {badge.tone}" data-drill-badge>
+                      <svg aria-hidden="true" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={badge.icon}/></svg>{badge.label}
+                    </span>
+                  {/if}
                   {#if rp.chain_status === 'broken'}
                     <span class="text-xs px-1.5 py-0.5 rounded-full font-medium bg-danger/15 text-danger">Broken chain</span>
                   {:else if chainDeps(rp) > 0}
@@ -299,8 +310,26 @@
               </span>
             </button>
 
-            {#if onDelete}
-              <div class="shrink-0 flex items-start p-2">
+            {#if drills?.canDrill(rp) || onDelete}
+              <div class="shrink-0 flex items-start gap-1 p-2">
+                {#if drills?.canDrill(rp)}
+                  {@const running = drills.isRunning(rp)}
+                  <button
+                    type="button"
+                    onclick={() => drills.start(rp)}
+                    disabled={running || drills.startingId != null || drills.running != null}
+                    title={running ? 'A Restore Drill is testing this restore point' : 'Run a Restore Drill: restore its databases to temporary storage and check them'}
+                    aria-label="{running ? 'Restore Drill running on' : 'Run Restore Drill on'} restore point {pointLabel(rp).replace(/^Restore point /, '')}"
+                    class="hit-target inline-flex items-center justify-center w-8 h-8 rounded-lg text-text-dim hover:text-vault-text hover:bg-vault/10 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    {#if running || drills.startingId === rp.id}
+                      <InlineSpinner size="sm" />
+                    {:else}
+                      <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.shield}/></svg>
+                    {/if}
+                  </button>
+                {/if}
+                {#if onDelete}
                 <button
                   type="button"
                   onclick={() => onDelete(rp)}
@@ -315,6 +344,7 @@
                     <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.trash}/></svg>
                   {/if}
                 </button>
+                {/if}
               </div>
             {/if}
           </li>

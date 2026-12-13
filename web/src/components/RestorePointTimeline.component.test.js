@@ -81,3 +81,47 @@ describe('RestorePointTimeline points (#704)', () => {
     expect(screen.getByText('Contains the selected item')).toBeTruthy()
   })
 })
+
+describe('RestorePointTimeline Restore Drills (#793)', () => {
+  const rp = (id) => ({ ...point(id, '2026-11-01T10:00:00Z'), job_id: 3, jobName: 'Apps' })
+  function tracker(over = {}) {
+    return {
+      error: '',
+      running: null,
+      startingId: null,
+      canDrill: () => true,
+      badgeFor: (p) => (p.id === 1 ? { label: 'Drilled', tone: 'bg-success/15 text-success', icon: 'M0 0' } : p.id === 2 ? { label: 'Drill Failed', tone: 'bg-danger/15 text-danger', icon: 'M0 0' } : null),
+      isRunning: () => false,
+      start: vi.fn(),
+      ...over,
+    }
+  }
+
+  it('shows Drilled and Drill Failed badges in words and a separate drill action', async () => {
+    const drills = tracker()
+    render(RestorePointTimeline, { points: [rp(1), rp(2), rp(3)], drills })
+    expect(screen.getByText('Drilled')).toBeTruthy()
+    expect(screen.getByText('Drill Failed')).toBeTruthy()
+    const actions = screen.getAllByRole('button', { name: /^Run Restore Drill on restore point/ })
+    expect(actions).toHaveLength(3)
+    const choose = screen.getAllByRole('button', { name: /^Restore point / })[0]
+    expect(choose.contains(actions[0])).toBe(false)
+    await fireEvent.click(actions[0])
+    expect(drills.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('disables the action while a drill runs and shows start errors', () => {
+    render(RestorePointTimeline, {
+      points: [rp(1), rp(2)],
+      drills: tracker({ running: { id: 9, restore_point_id: 1 }, isRunning: (p) => p.id === 1, error: 'Another Restore Drill is running. Try again when it finishes.' }),
+    })
+    expect(screen.getByRole('button', { name: /^Restore Drill running on/ }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: /^Run Restore Drill on/ }).disabled).toBe(true)
+    expect(screen.getByRole('alert').textContent).toMatch(/Another Restore Drill/)
+  })
+
+  it('offers no drill action when the Job has no Database Dumps', () => {
+    render(RestorePointTimeline, { points: [rp(3)], drills: tracker({ canDrill: () => false }) })
+    expect(screen.queryByRole('button', { name: /Restore Drill/ })).toBeNull()
+  })
+})

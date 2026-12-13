@@ -99,3 +99,46 @@ func TestDestinationLock(t *testing.T) {
 	}
 	rel()
 }
+
+func TestHoldDestinationContextHonoursCancellation(t *testing.T) {
+	scope := new(int)
+	release, ok := TryExclusiveDestination(scope, 7)
+	if !ok {
+		t.Fatal("exclusive claim refused")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	got := make(chan error, 1)
+	go func() {
+		_, err := HoldDestinationContext(ctx, scope, 7)
+		got <- err
+	}()
+	cancel()
+	if err := <-got; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting on a claimed Destination = %v, want context.Canceled", err)
+	}
+	release()
+
+	hold, err := HoldDestinationContext(context.Background(), scope, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := TryExclusiveDestination(scope, 7); ok {
+		t.Fatal("deletion claimed a Destination a reader holds")
+	}
+	hold()
+
+	// A reader waits for the claim to end, then holds.
+	release, _ = TryExclusiveDestination(scope, 7)
+	done := make(chan error, 1)
+	go func() {
+		h, err := HoldDestinationContext(context.Background(), scope, 7)
+		if err == nil {
+			h()
+		}
+		done <- err
+	}()
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("hold after the claim ended = %v", err)
+	}
+}

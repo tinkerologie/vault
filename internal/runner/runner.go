@@ -188,6 +188,9 @@ type Runner struct {
 	onAdmitted func()
 	// untrackedRestoreFn stands in for restoreItem in tests; nil in production.
 	untrackedRestoreFn func(ctx context.Context, rp db.RestorePoint, itemName, itemType, destination, passphrase string, opts ...RestoreItemOptions) error
+	// drillRestoreFn stands in for restoreItemChain in ExtractForDrill tests;
+	// nil in production.
+	drillRestoreFn func(ctx context.Context, rp db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error
 
 	// evaluator is an optional anomaly evaluator. When non-nil, EnqueueRun is
 	// called (non-blocking) after every run completes so the anomaly engine can
@@ -2842,6 +2845,9 @@ func (r *Runner) openDedupRepoContext(ctx context.Context, adapter storage.Adapt
 	if _, err := adapter.Stat("_vault/repo.json"); err == nil {
 		return r.openExistingDedupRepoContext(ctx, adapter, dest)
 	}
+	if destinationReadOnly(ctx) {
+		return nil, errDrillRepositoryMissing
+	}
 	return dedup.InitRepo(r.db, adapter, dest.ID, r.serverKey)
 }
 
@@ -3315,7 +3321,7 @@ func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
 	// for a long sync would stall every backup.
 	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
 	if !claimed {
-		log.Printf("gc: refusing to run on dest %d (%q) during an import or replication sync", dest.ID, dest.Name)
+		log.Printf("gc: refusing to run on dest %d (%q) while an import, replication sync or Restore Drill reads it", dest.ID, dest.Name)
 		r.Broadcast(map[string]any{
 			"type":        "dedup_gc_complete",
 			"gc_run_id":   runID,
@@ -6004,6 +6010,26 @@ func guardPanic(label string) {
 	}
 }
 
+// createRestoreStage makes the directory a restore downloads archives into:
+// inside the restore's scratch directory when it has one (a Restore Drill
+// keeps everything in its own staging, #793), otherwise in the staging
+// cascade.
+func (r *Runner) createRestoreStage(ctx context.Context) (string, func(), error) {
+	if scratch := engine.RestoreScratch(ctx); scratch != "" {
+		dir, err := os.MkdirTemp(scratch, "restore-*")
+		if err != nil {
+			return "", nil, err
+		}
+		return dir, func() {
+			if err := os.RemoveAll(dir); err != nil {
+				log.Printf("runner: removing restore scratch %s: %v", dir, err)
+			}
+		}, nil
+	}
+	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
+	return tempdir.CreateRestoreDir(tempdir.StorageConfig{}, stageOverride)
+}
+
 func usesMergedRestoreChain(itemType string) bool {
 	switch itemType {
 	case "container", "vm":
@@ -6014,8 +6040,7 @@ func usesMergedRestoreChain(itemType string) bool {
 }
 
 func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
-	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
-	tmpDir, cleanup, err := tempdir.CreateRestoreDir(tempdir.StorageConfig{}, stageOverride)
+	tmpDir, cleanup, err := r.createRestoreStage(ctx)
 	if err != nil {
 		return fmt.Errorf("creating temp dir: %w", err)
 	}
@@ -6143,7 +6168,13 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 	}
 
 	mergedDir := filepath.Join(tmpDir, "merged")
-	if err := engine.MergeContainerChainStaging(ctx, stepDirs, mergedDir); err != nil {
+	// A Restore Drill restores a few files: merge only those, so a large
+	// container chain is not unpacked whole into the drill's staging.
+	var selection []string
+	if engine.IsIsolatedDrill(ctx) {
+		selection = engine.RestoreSelection(ctx)
+	}
+	if err := engine.MergeContainerChainStagingSelected(ctx, stepDirs, mergedDir, selection); err != nil {
 		return "", nil, fmt.Errorf("merging container chain: %w", err)
 	}
 	// The step directories stay in place for the caller's prune; they live
@@ -6169,8 +6200,7 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 		return r.restoreSinglePointChunked(ctx, restorePoint, manifestID, itemName, itemType, destination, filePaths, cleanDestination, reporter)
 	}
 
-	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
-	tmpDir, cleanup, err := tempdir.CreateRestoreDir(tempdir.StorageConfig{}, stageOverride)
+	tmpDir, cleanup, err := r.createRestoreStage(ctx)
 	if err != nil {
 		return fmt.Errorf("creating temp dir: %w", err)
 	}

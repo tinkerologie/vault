@@ -98,7 +98,7 @@ func TestWriteChunkedRestoreSidecars(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			dir, cleanupDir, err := writeChunkedRestoreSidecars(repo, m)
+			dir, cleanupDir, err := writeChunkedRestoreSidecars("", repo, m)
 			if err != nil {
 				t.Fatalf("writeChunkedRestoreSidecars: %v", err)
 			}
@@ -183,7 +183,7 @@ func TestWriteChunkedRestoreSidecarsFailures(t *testing.T) {
 		// MkdirTemp reads TMPDIR; pointing it at a path that does not exist
 		// is the portable way to make it fail.
 		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "not-created"))
-		_, _, err := writeChunkedRestoreSidecars(repo, dedup.Manifest{Files: map[string]dedup.ManifestEntry{
+		_, _, err := writeChunkedRestoreSidecars("", repo, dedup.Manifest{Files: map[string]dedup.ManifestEntry{
 			containerTemplateKey: good,
 		}})
 		if err == nil {
@@ -212,7 +212,7 @@ func TestWriteChunkedRestoreSidecarsFailures(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, cleanupFn, err := writeChunkedRestoreSidecars(repo, dedup.Manifest{Files: tc.files})
+			dir, cleanupFn, err := writeChunkedRestoreSidecars("", repo, dedup.Manifest{Files: tc.files})
 			if cleanupFn != nil {
 				cleanupFn()
 			}
@@ -438,5 +438,39 @@ func TestRestoreChunkedStagesSidecarsForTheRecreate(t *testing.T) {
 	}
 	if string(written) != templateXML {
 		t.Errorf("restored template = %q, want %q", written, templateXML)
+	}
+}
+
+// A Restore Drill keeps its scratch files in its own staging (#793): the
+// sidecars land under the scratch directory set on the context, never in the
+// system temp directory.
+func TestChunkedRestoreSidecarsUseTheRestoreScratch(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	staging := t.TempDir()
+	m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{
+		containerTemplateKey: chunkTestFile(t, repo, filepath.Join(staging, "template"), "<Container/>"),
+	}}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	ctx := WithRestoreScratch(context.Background(), scratch)
+	if got := RestoreScratch(ctx); got != scratch {
+		t.Fatalf("RestoreScratch = %q", got)
+	}
+	if RestoreScratch(context.Background()) != "" || RestoreScratch(nil) != "" { //nolint:staticcheck // a nil context must not panic
+		t.Fatal("no scratch was set")
+	}
+	dir, cleanupDir, err := writeChunkedRestoreSidecars(RestoreScratch(ctx), repo, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(dir) != scratch {
+		t.Fatalf("sidecars at %s, want under %s", dir, scratch)
+	}
+	cleanupDir()
+	if entries, _ := os.ReadDir(scratch); len(entries) != 0 {
+		t.Fatalf("cleanup left %v", entries)
 	}
 }

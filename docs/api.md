@@ -150,6 +150,11 @@ The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `d
 | POST   | `/jobs/{id}/restore-points/{rpid}/verify`          | Start SHA-256 verification of a restore point                                                                                                                   |
 | GET    | `/jobs/{id}/restore-points/{rpid}/verify-runs`     | List verification runs for a restore point                                                                                                                      |
 | GET    | `/jobs/{id}/verify-runs/{vrid}`                    | Get a single verification run record                                                                                                                            |
+| POST   | `/jobs/{id}/drills`                                | Start a Restore Drill of the Job's latest Restore Point. See [Restore Drills](#restore-drills)                                                                  |
+| POST   | `/jobs/{id}/restore-points/{rpid}/drills`          | Start a Restore Drill of one Restore Point                                                                                                                      |
+| GET    | `/jobs/{id}/drills?limit=`                         | List the Job's Restore Drills, newest first (default 50, 1–200)                                                                                                 |
+| GET    | `/jobs/{id}/drills/{drid}`                         | Get one Restore Drill with its item results                                                                                                                     |
+| POST   | `/jobs/{id}/drills/{drid}/cancel`                  | Cancel a running Restore Drill                                                                                                                                  |
 | POST   | `/jobs/{id}/run`                                   | Start a backup immediately                                                                                                                                      |
 | POST   | `/jobs/{id}/cancel`                                | Cancel a running backup or manual restore, or remove a queued operation                                                                                         |
 | POST   | `/jobs/{id}/restore`                               | Start a restore. Set `destination` to an absolute path or, for a ZFS item, a dataset name                                                                       |
@@ -372,30 +377,30 @@ Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for th
 
 ## Settings
 
-| Method | Endpoint                           | Description                                                                                              |
-| ------ | ---------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| GET    | `/settings`                        | List settings                                                                                            |
-| PUT    | `/settings`                        | Update settings                                                                                          |
-| GET    | `/settings/encryption`             | Encryption status                                                                                        |
-| POST   | `/settings/encryption`             | Set encryption passphrase                                                                                |
-| POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                             |
-| GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                   |
-| GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited)   |
-| POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)         |
-| GET    | `/settings/staging`                | Staging directory info                                                                                   |
-| GET    | `/settings/appdata`                | Appdata path (`path`, `default`) and `snapshot_filesystem`: `zfs`, `btrfs` or `""` for the appdata share |
-| PUT    | `/settings/staging`                | Override the staging directory                                                                           |
-| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)               |
-| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                         |
-| GET    | `/settings/api-key`                | API key status (configured / not configured)                                                             |
-| GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                    |
-| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                        |
-| POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                   |
-| DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                          |
-| GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                     |
-| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                  |
-| DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                       |
-| GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)     |
+| Method | Endpoint                           | Description                                                                                                                                 |
+| ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/settings`                        | List settings                                                                                                                               |
+| PUT    | `/settings`                        | Update settings                                                                                                                             |
+| GET    | `/settings/encryption`             | Encryption status                                                                                                                           |
+| POST   | `/settings/encryption`             | Set encryption passphrase                                                                                                                   |
+| POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                                                                |
+| GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                                                      |
+| GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited)                                      |
+| POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)                                            |
+| GET    | `/settings/staging`                | Staging directory info; `drill_staging_warning` says why Restore Drills will not stage in the override (`/boot`, `/mnt/user`, `/mnt/user0`) |
+| GET    | `/settings/appdata`                | Appdata path (`path`, `default`) and `snapshot_filesystem`: `zfs`, `btrfs` or `""` for the appdata share                                    |
+| PUT    | `/settings/staging`                | Override the staging directory                                                                                                              |
+| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)                                                  |
+| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                                                            |
+| GET    | `/settings/api-key`                | API key status (configured / not configured)                                                                                                |
+| GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                                                       |
+| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                                                           |
+| POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                                                      |
+| DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                                                             |
+| GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                                                        |
+| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                                                     |
+| DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                                                          |
+| GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)                                        |
 
 Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant_key` value. The response sets `Cache-Control: no-store`. A duplicate name returns `409`. A database restore in progress also returns `409` to a create or revoke request. Revoke returns `204` and closes that key's MCP sessions.
 
@@ -618,6 +623,7 @@ Responses never contain a source's API key: `config` shows `••••••�
 | GET    | `/recovery/restore-points`                 | Find Restore Points across Jobs and check recorded Backup Item membership                                        |
 | GET    | `/recovery/restore-points/{rpid}/evidence` | Inspect one Backup Item at a Restore Point                                                                       |
 | GET    | `/recovery/plan`                           | Get the recovery plan and item status for each step. A step has status `warning` if an item has no restore point |
+| GET    | `/recovery/drills`                         | Restore Drill status per DB-backed Backup Item and the running drill. See [Restore Drills](#restore-drills)      |
 | GET    | `/recovery/path-audit`                     | Find job and item paths that do not exist on this server. The Recover Vault wizard uses this operation           |
 | POST   | `/recovery/path-remap`                     | Rewrite audited paths to new locations (e.g. after a share or disk was renamed)                                  |
 | POST   | `/recovery/kit`                            | Download the Disaster Recovery Kit ZIP. See [Disaster Recovery Kit](#disaster-recovery-kit)                      |
@@ -629,6 +635,20 @@ Responses never contain a source's API key: `config` shows `••••••�
 The ZIP always holds `recovery-guide.html`, `recovery-manifest.json`, `README.txt`, and one `templates/destination-<id>-<type>.json` per S3, SFTP, SMB or WebDAV Destination. The manifest has `format_version`, `server` (`hostname`, `unraid_version`, `vault_version`, `exported_at`, `server_key_fingerprint`, `backup_passphrase_configured`, `server_key_included`), `destinations` (`name`, `type`, `deduplicated`, `database_backup`, `details`, `secrets_needed`, `recover_template`, `template_file`, `recover_command`), `jobs` (`name`, `enabled`, `schedule`, `destination`, `items`, `latest_restore_point`) and `steps`. Destination details come from an allowlist of non-secret fields per backend; URLs keep only scheme, host and path, and an S3 endpoint saved without a scheme gets `https://` as the adapter adds it. Secrets appear only as the `<ENTER_SECRET>` placeholder in templates. A URL whose login is in it keeps its user name (WebDAV) and asks for the password; a URL Vault cannot open with this server's `vault.key` becomes a placeholder and is listed in `secrets_needed`.
 
 With `"include_server_key": true` the ZIP also holds `vault.key` and `SECURITY-WARNING.txt` at its root. That request is local only (`403` over an API key) and shares the 5-per-minute limit of `GET /settings/server-key` (`429` past it); with no server key loaded it answers `503`. After the daemon has sent the ZIP, Vault records the `vault.key` copy, which clears `server_key_at_risk`. Every export the daemon has sent sets the `dr_kit_exported_at` setting (RFC 3339, UTC) and `server_key_fingerprint`; neither can be changed through `PUT /settings`. "Sent" means the daemon finished writing the response: an export still counts if the client then disconnects, the Unraid proxy fails, or the browser blocks the download, as with `GET /settings/server-key`.
+
+### Restore Drills
+
+A Restore Drill reads the backup's own file list for every Backup Item of a Restore Point that recorded a Database Dump, restores only the databases it lists (and their sidecars) into a Vault-owned `0700` staging directory, and checks each database read-only on the host. An item passes only when every database the backup recorded was restored and passed. SQLite databases get `PRAGMA integrity_check` (`quick_check` above 1 GiB, 5 minutes per database). A drill never writes to the Destination, never starts a container or VM, and never opens a network connection. Its staging directory is removed when it ends, and at daemon start. See [ADR 0016](adr/0016-restore-drills.md).
+
+Starting a drill answers `202` with the run record (`status: "running"`). A second drill while one runs answers `409`; a Restore Point with no Database Dumps, or imported AppData Backup history, answers `422`; another Job's Restore Point answers `404`; a draining daemon answers `503`. Read-only replicas refuse the `POST` routes with `403`, and Assistant Keys are refused on every drill route.
+
+A run record has `id`, `job_id`, `restore_point_id` (null once the Restore Point is deleted), `restore_point_created_at`, `trigger` (`manual` or `scheduled`), `status` (`running`, `passed`, `partial`, `failed`, `skipped`, `cancelled`), `started_at`, `completed_at`, `duration_ms`, `summary`, `items_total`, `items_passed`, `items_failed`, `items_skipped`, and, from `GET /jobs/{id}/drills/{drid}`, `items`. Each item has `item_name`, `db_engine`, `status` (`passed`, `failed`, `incomplete`, `skipped`, `skipped_image_missing`, `cancelled`; `incomplete` means some databases were checked but not all, and counts towards `items_skipped`), `duration_ms`, `probe_detail` and `error_summary`, plus `image_ref`, `used_tag_fallback` and `oom_killed` for drill kinds that use a container. Text fields are capped at 4 KiB and never contain the staging path.
+
+The status is `passed` when every item passed, `failed` when none passed and one failed, `skipped` when nothing could be tested, `cancelled` when the drill was cancelled, timed out or interrupted, and `partial` otherwise. A drill with an `incomplete` item is never `passed`. History older than 90 days is pruned, except the latest passed and the latest failed result per Job, Backup Item and drill kind, and the latest drill in which every result of an item passed.
+
+`GET /recovery/drills` returns `{"active": <run or null>, "items": [...]}`. Each item has `job_id`, `job_name`, `item_name`, `dump_kind`, `latest` and `last_passed` (each null or `drill_run_id`, `restore_point_id`, `restore_point_created_at`, `drilled_at`, `status`, `db_engine`, `probe_detail`, `error_summary`) and, for an item drilled by more than one kind, `engines`. `latest` is the worst result of the item's latest drill; `last_passed` is from the latest drill in which every result of the item passed.
+
+The WebSocket sends `restore_drill_started` (`drill_run_id`, `job_id`, `restore_point_id`, `items_total`) and `restore_drill_completed` (`drill_run_id`, `job_id`, `restore_point_id`, `status`, `items_passed`, `items_failed`, `items_skipped`). Each finished drill also writes an Activity Log entry in the `restore` category.
 
 ### Recovery catalog
 

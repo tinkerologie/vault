@@ -400,7 +400,7 @@ func TestMongoChunkedDumpRestoresAsArchive(t *testing.T) {
 	if len(reports) != 1 || !reports[0].Captured || !reports[0].Meta.Oplog {
 		t.Fatalf("reports = %+v", reports)
 	}
-	dir, cleanup, err := writeChunkedRestoreSidecars(repo, m)
+	dir, cleanup, err := writeChunkedRestoreSidecars("", repo, m)
 	if err != nil {
 		t.Fatal(err)
 	}
