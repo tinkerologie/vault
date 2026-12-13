@@ -191,3 +191,17 @@ func Duration(d time.Duration) string {
 		return fmt.Sprintf("%dh %dm", seconds/3600, (seconds%3600)/60)
 	}
 }
+
+// ItemsMissingMessage reports Job items that no longer exist on this server
+// and were skipped by a Backup Run.
+func ItemsMissingMessage(jobName string, count int) Message {
+	return Message{
+		Event:    EventItemsMissing,
+		Severity: SeverityWarning,
+		Title:    "⚠️ Items Missing",
+		Subject:  fmt.Sprintf("Backup job %q has %d missing item(s)", jobName, count),
+		Body:     "Some backed-up items no longer exist on this server and were skipped. Open Vault → Jobs to review and remove them.",
+		Source:   jobName,
+		Time:     time.Now(),
+	}
+}

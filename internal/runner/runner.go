@@ -1086,11 +1086,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			if err := r.db.MarkJobItemsMissing(staleIDs, time.Now().UTC().Format(time.RFC3339)); err != nil {
 				log.Printf("runner: job %d: mark stale items: %v", jobID, err)
 			}
-			if err := notify.Send("Vault",
-				fmt.Sprintf("Backup job %q has %d missing item(s)", job.Name, len(staleIDs)),
-				"Some backed-up items no longer exist on this server and were skipped. Open Vault → Jobs to review and remove them.",
-				notify.ImportanceWarning); err != nil {
-				log.Printf("runner: job %d: stale notify: %v", jobID, err)
+			if r.notifier != nil {
+				r.notifier.Dispatch(notify.ItemsMissingMessage(job.Name, len(staleIDs)), notify.Route{JobID: jobID})
 			}
 			r.broadcast(map[string]any{
 				"type":   "stale_items_detected",

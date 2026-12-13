@@ -1,8 +1,11 @@
 package runner
 
 import (
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -122,4 +125,29 @@ func TestBackupRunNotifiesThroughChannels(t *testing.T) {
 	if len(subjects) != 2 {
 		t.Fatalf("a Job restricted to another channel still reached Unraid: %v", subjects)
 	}
+}
+
+// Items that no longer exist are reported through Notification Channels, so
+// the Unraid channel's toggle and events control them like any other alert.
+func TestMissingItemsAreDispatched(t *testing.T) {
+	r, d := newTestRunner(t)
+	n := &recordingNotifier{}
+	r.SetNotifier(n)
+	gone, _ := json.Marshal(map[string]string{"path": filepath.Join(t.TempDir(), "deleted")})
+	jobID := d458Seed(t, d, "", d458Job{items: []db.JobItem{
+		d458FolderItem(t, "still-here"),
+		{ItemType: "folder", ItemName: "gone", Settings: string(gone)},
+	}})
+	r.RunJob(jobID)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, s := range n.sent {
+		if s.msg.Event == notify.EventItemsMissing {
+			if s.route.JobID != jobID || s.msg.Severity != notify.SeverityWarning || !strings.Contains(s.msg.Subject, "1 missing item") {
+				t.Fatalf("missing-items alert = %+v %+v", s.msg, s.route)
+			}
+			return
+		}
+	}
+	t.Fatalf("no missing-items alert among %+v", n.sent)
 }

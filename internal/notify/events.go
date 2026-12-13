@@ -21,6 +21,9 @@ const (
 	EventRestoreSuccess Event = "restore.success"
 	EventRestoreFailure Event = "restore.failure"
 	EventAnomaly        Event = "anomaly"
+	// EventItemsMissing reports Job items that no longer exist on the server
+	// and were skipped. It is not gated by Notify On.
+	EventItemsMissing Event = "backup.items_missing"
 )
 
 // EventSpec describes one registered event for the API and UI.
@@ -49,6 +52,7 @@ func init() {
 		{Key: EventBackupSuccess, Label: "Backup succeeded", Group: "Backup Run", BackupOutcome: true},
 		{Key: EventBackupPartial, Label: "Partial Backup", Group: "Backup Run", BackupOutcome: true, Failure: true},
 		{Key: EventBackupFailure, Label: "Backup failed or stalled", Group: "Backup Run", BackupOutcome: true, Failure: true},
+		{Key: EventItemsMissing, Label: "Items missing", Group: "Backup Run", Failure: true},
 		{Key: EventRestoreSuccess, Label: "Restore succeeded", Group: "Restore Run"},
 		{Key: EventRestoreFailure, Label: "Restore failed", Group: "Restore Run", Failure: true},
 		{Key: EventAnomaly, Label: "Anomaly raised", Group: "Anomaly", Failure: true},

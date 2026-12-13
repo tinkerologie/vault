@@ -628,6 +628,10 @@ const NotificationChannelsMigrationKey = "notification_channels_migrated"
 // not change what an upgraded channel subscribes to.
 var m1NotificationEvents = []string{"backup.success", "backup.partial", "backup.failure", "restore.success", "restore.failure", "anomaly"}
 
+// unraidNotificationEvents adds missing-item alerts, which always went to
+// Unraid whatever its toggle said and never went to Discord.
+var unraidNotificationEvents = []string{"backup.success", "backup.partial", "backup.failure", "backup.items_missing", "restore.success", "restore.failure", "anomaly"}
+
 // migrateNotificationChannels seeds the built-in Unraid channel and turns a
 // configured Discord webhook into a "Discord" channel, once. The marker and
 // rows commit together so a failure is retried on the next open. The legacy
@@ -666,11 +670,12 @@ func migrateNotificationChannels(database *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("reading Unraid setting: %w", err)
 	}
-	// The toggle muted Unraid backup and restore alerts only: Anomalies
-	// still reached Unraid, so a muted install keeps just those.
-	unraidEvents := m1NotificationEvents
+	// The toggle muted Unraid backup and restore alerts only: Anomalies and
+	// missing-item alerts still reached Unraid, so a muted install keeps
+	// just those.
+	unraidEvents := unraidNotificationEvents
 	if unraid != "true" {
-		unraidEvents = []string{"anomaly"}
+		unraidEvents = []string{"backup.items_missing", "anomaly"}
 	}
 	if _, err := tx.Exec(`INSERT INTO notification_channels (name, type, enabled, builtin, events, config)
 		VALUES ('Unraid', 'unraid', 1, 1, ?, '{}') ON CONFLICT DO NOTHING`, eventsJSON(unraidEvents)); err != nil {

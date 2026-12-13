@@ -6,7 +6,7 @@ import (
 )
 
 func TestMilestoneOneEventsAreRegistered(t *testing.T) {
-	want := []string{"backup.success", "backup.partial", "backup.failure", "restore.success", "restore.failure", "anomaly"}
+	want := []string{"backup.success", "backup.partial", "backup.failure", "backup.items_missing", "restore.success", "restore.failure", "anomaly"}
 	if got := EventKeys(); !slices.Equal(got[:len(want)], want) {
 		t.Fatalf("EventKeys = %v", got)
 	}

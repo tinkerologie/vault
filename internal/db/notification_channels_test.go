@@ -15,6 +15,9 @@ const fixtureWebhook = "https://discord.com/api/webhooks/123456789/test-fixture-
 
 var allM1Events = []string{"backup.success", "backup.partial", "backup.failure", "restore.success", "restore.failure", "anomaly"}
 
+// Missing-item alerts always went to Unraid, whatever its toggle said.
+var unraidAllEvents = []string{"backup.success", "backup.partial", "backup.failure", "backup.items_missing", "restore.success", "restore.failure", "anomaly"}
+
 // legacyDB writes a pre-upgrade database holding only the given settings.
 func legacyDB(t *testing.T, settings map[string]string) string {
 	t.Helper()
@@ -65,7 +68,7 @@ func TestFreshDatabaseSeedsUnraidChannel(t *testing.T) {
 		t.Fatalf("channels = %+v, want only the Unraid channel", byType)
 	}
 	u := byType["unraid"][0]
-	if u.Name != "Unraid" || !u.Builtin || !u.Enabled || !slices.Equal(u.Events, allM1Events) {
+	if u.Name != "Unraid" || !u.Builtin || !u.Enabled || !slices.Equal(u.Events, unraidAllEvents) {
 		t.Fatalf("Unraid channel = %+v", u)
 	}
 }
@@ -76,7 +79,7 @@ func TestUpgradeSeedsUnraidFromLegacySetting(t *testing.T) {
 	for _, tc := range []struct {
 		value  string
 		events []string
-	}{{"true", allM1Events}, {"false", []string{"anomaly"}}, {"", []string{"anomaly"}}} {
+	}{{"true", unraidAllEvents}, {"false", []string{"backup.items_missing", "anomaly"}}, {"", []string{"backup.items_missing", "anomaly"}}} {
 		d := openAt(t, legacyDB(t, map[string]string{"notifications_enabled": tc.value}))
 		u := channelsByType(t, d)["unraid"]
 		if len(u) != 1 || !u[0].Enabled || !slices.Equal(u[0].Events, tc.events) {

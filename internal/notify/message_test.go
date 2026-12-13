@@ -71,3 +71,14 @@ func TestTestMessageNeverMentions(t *testing.T) {
 		t.Fatal("a channel test must not mention anyone")
 	}
 }
+
+func TestItemsMissingMessage(t *testing.T) {
+	m := ItemsMissingMessage("Nightly", 2)
+	if m.Event != EventItemsMissing || m.Severity != SeverityWarning || m.Subject != `Backup job "Nightly" has 2 missing item(s)` || m.Source != "Nightly" {
+		t.Fatalf("message = %+v", m)
+	}
+	spec, ok := LookupEvent(EventItemsMissing)
+	if !ok || spec.BackupOutcome || spec.Group != "Backup Run" {
+		t.Fatalf("spec = %+v, registered %v", spec, ok)
+	}
+}
