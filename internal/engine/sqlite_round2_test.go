@@ -1,8 +1,12 @@
 package engine
 
 import (
+	"bufio"
 	"database/sql"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -251,5 +255,97 @@ func TestHasSQLiteJournal(t *testing.T) {
 	}
 	if hasSQLiteJournal(db) {
 		t.Fatal("a -shm holds no pages")
+	}
+}
+
+const childWriterEnv = "VAULT_TEST_SQLITE_CHILD_WRITER"
+
+// TestSQLiteChildWriter is not a test on its own: it is the writer process
+// TestSnapshotWithAWriterInAnotherProcess starts. It creates the bank
+// database, commits, says "ready", then keeps committing (holding its
+// connection, and so its locks, open) until its stdin closes.
+func TestSQLiteChildWriter(t *testing.T) {
+	path := os.Getenv(childWriterEnv)
+	if path == "" {
+		t.Skip("helper process for TestSnapshotWithAWriterInAnotherProcess")
+	}
+	db := newBankDB(t, path)
+	commit(t, db, 25, "child")
+	fmt.Println("ready")
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		close(done)
+	}()
+	for i := 0; ; i++ {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if err := transfer(db, 2, fmt.Sprintf("late%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// R2-1 follow-up: the application writing the database is another process,
+// as in production, so this process holds no lock on it and SQLite closes
+// the snapshot's descriptors as it would on the host. The snapshot runs
+// with the real open guard (on Linux, the /proc/self/fd check).
+func TestSnapshotWithAWriterInAnotherProcess(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(root, "app.db")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSQLiteChildWriter$", "-test.count=1") // #nosec G204 -- re-executes this test binary
+	cmd.Env = append(os.Environ(), childWriterEnv+"="+db)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	stop := func() {
+		if !stopped {
+			stopped = true
+			_ = stdin.Close()
+			_ = cmd.Wait()
+		}
+	}
+	t.Cleanup(stop)
+	ready := false
+	sc := bufio.NewScanner(stdout)
+	for sc.Scan() {
+		if sc.Text() == "ready" {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		t.Fatal("the writer process never became ready")
+	}
+	go func() { _, _ = io.Copy(io.Discard, stdout) }()
+
+	sq := newSQLiteItemSnapshots("app", t.TempDir())
+	ctx, release := sq.prepareVolume(t.Context(), sqliteVolume{Root: root, Label: "/config"})
+	defer release()
+	sub, ok := sqliteVolumeSetFrom(ctx).substitute(db)
+	if rep, _ := sq.report(); !ok || rep.Failed() || !rep.Captured {
+		t.Fatalf("snapshot taken = %v, report = %+v", ok, rep)
+	}
+	stop()
+	acct2, rows := bankState(t, sub.staged)
+	if rows < 25 || acct2 != 2*rows {
+		t.Fatalf("snapshot holds acct2=%d rows=%d: not one consistent state", acct2, rows)
 	}
 }
