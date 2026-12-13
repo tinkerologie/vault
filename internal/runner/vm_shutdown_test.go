@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/net/webdav"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -67,7 +70,29 @@ func runVMJob(t *testing.T, job db.Job, deferred bool) (*Runner, *db.DB, *record
 	job.NotifyOn = "failure"
 	job.Compression, job.Encryption = "none", "none"
 	job.DeferRemoteUpload = deferred
-	jobID := d458Seed(t, d, destPath, d458Job{job: job, items: []db.JobItem{{ItemType: "vm", ItemName: "win11", ItemID: "win11", Settings: "{}"}}})
+	items := []db.JobItem{{ItemType: "vm", ItemName: "win11", ItemID: "win11", Settings: "{}"}}
+	var jobID int64
+	if !deferred {
+		jobID = d458Seed(t, d, destPath, d458Job{job: job, items: items})
+	} else {
+		// Deferred upload needs a remote Destination: an in-memory WebDAV
+		// server backed by destPath.
+		server := httptest.NewServer(&webdav.Handler{FileSystem: webdav.Dir(destPath), LockSystem: webdav.NewMemLS()})
+		t.Cleanup(server.Close)
+		cfg, _ := json.Marshal(map[string]any{"url": server.URL})
+		destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "webdav-vm-" + nextUniqueRunner(t), Type: "webdav", Config: string(cfg)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		job.StorageDestID, job.BackupTypeChain, job.Enabled = destID, "full", true
+		if jobID, err = d.CreateJob(job); err != nil {
+			t.Fatal(err)
+		}
+		items[0].JobID = jobID
+		if _, err := d.AddJobItem(items[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r.RunJob(jobID)
 	return r, d, n, jobID, destPath
 }
