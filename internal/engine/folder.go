@@ -610,10 +610,9 @@ func (h *FolderHandler) restoreChunkedTree(ctx context.Context, item BackupItem,
 		return err
 	}
 	destPath = normalizedDestPath
-	if err := refuseFlashBootRestore(item, "", destPath); err != nil {
-		return err
-	}
-	if err := flash.CheckBootRootTarget(destPath); err != nil {
+	// Refuse what the item and target alone settle before fetching the
+	// manifest; its files are checked once it is here.
+	if err := refuseBootDriveChunked(item, dedup.Manifest{}, destPath); err != nil {
 		return err
 	}
 

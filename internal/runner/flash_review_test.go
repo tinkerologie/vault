@@ -243,3 +243,30 @@ func TestArrayStartSafeguardLogsWhatItDid(t *testing.T) {
 		t.Errorf("run log = %+v", entries)
 	}
 }
+
+func TestRestoreItemRefusesAPlainFolderOverTheBootDriveRoot(t *testing.T) {
+	f := newLegacyFlashFixture(t, false)
+	if err := f.db.UpdateJobItemSettings(f.itemID, `{"path":"/mnt/user/x"}`); err != nil {
+		t.Fatal(err)
+	}
+	// folder_meta.json still says /boot, so make it a plain archive too.
+	plain := f.point
+	for _, dest := range []string{"/boot/config", "/"} {
+		if err := f.r.CheckFlashRestoreTarget(plain, "other", "folder", dest); !errors.Is(err, flash.ErrBootDriveRoot) {
+			t.Errorf("CheckFlashRestoreTarget to %s = %v, want ErrBootDriveRoot", dest, err)
+		}
+		if err := f.r.RestoreItem(plain, "other", "folder", dest, ""); !errors.Is(err, flash.ErrBootDriveRoot) {
+			t.Errorf("RestoreItem to %s = %v, want ErrBootDriveRoot", dest, err)
+		}
+	}
+	// A Flash Drive restore whose staging folder cannot be created fails
+	// before anything is restored.
+	f2 := newFlashFixture(t, map[string]string{"config/disk.cfg": "startArray=\"yes\"\n"})
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f2.r.RestoreItem(f2.point, "Flash Drive", "folder", filepath.Join(blocker, "sub"), ""); err == nil {
+		t.Error("restore into a folder under a file succeeded")
+	}
+}

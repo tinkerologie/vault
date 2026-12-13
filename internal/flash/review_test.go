@@ -221,3 +221,14 @@ func TestCheckRestoreTargetUsesTheKernelPathForTheDeviceRule(t *testing.T) {
 		t.Errorf("path whose kernel view is the boot device = %v, want ErrBootOverwrite", err)
 	}
 }
+
+func TestPinRestoreRootReportsAnUnusableFolder(t *testing.T) {
+	fakeBoot(t, nil)
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PinRestoreRoot(filepath.Join(blocker, "sub")); err == nil {
+		t.Error("a folder under a file must be an error")
+	}
+}
