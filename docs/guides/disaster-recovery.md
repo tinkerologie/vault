@@ -35,6 +35,29 @@ Vault still refuses a snapshot with an incorrect signature. Use **Recover Vault*
 
 ---
 
+## Flash Drive Backups
+
+The copy of Vault's database on the flash drive is the **USB Database Shadow**
+(Settings → Database Location). It holds Vault's own state only. To protect the
+rest of the flash drive, such as array assignments, the licence key and plugin
+settings, add the **Flash Drive** to a backup job. Disaster Recovery shows a
+hint while the flash drive is in no backup job.
+
+A Flash Drive item backs up the whole drive (`/boot`, the default) or the
+configuration only (`/boot/config`). Every Flash Drive Backup leaves out
+earlier Unraid OS images (`prev/`, `previous/`), desktop trash and index
+folders, earlier flash backup ZIPs, `*.tmp` files, and Vault's live and shadow
+database files. It keeps `vault.cfg`, `vault.key` and `snapshot-auth.enrolled`.
+The `logs/` folder is left out unless the item includes it. The Job Editor
+shows this list as **Always excluded for safety**.
+
+`/boot/config` holds server secrets. Vault warns, without blocking, when a
+Flash Drive Backup goes to a Destination without encryption. Turn on age
+encryption or use a Deduplicated Destination, unless the Destination is
+already encrypted or kept offline.
+
+---
+
 ## Recovering with the wizard
 
 Open **Disaster Recovery**. Click **Recover Vault**. On first run, you can select **Recover from a backup** instead.
@@ -92,6 +115,8 @@ The wizard shows the restored jobs and storage destinations. Open **Restore** to
 ---
 
 ## Prepare before disaster strikes
+
+Export a **Disaster Recovery Kit** from **Disaster Recovery** → **Export Disaster Recovery Kit** and keep it off the server. The ZIP holds a printable `recovery-guide.html`, a `recovery-manifest.json`, a `README.txt` and `vault recover` templates for each Destination: server facts, non-secret Destination details, your Jobs and Backup Items with their latest Restore Points, and step-by-step recovery instructions. It never holds storage passwords, S3 keys, API keys or your Backup Passphrase, so keep those in a password manager. From the Unraid web UI (not over an API key) you can tick **Include vault.key** to add the Server Key and a `SECURITY-WARNING.txt`; that kit then counts as your saved copy of `vault.key`, so keep it encrypted or offline. Export a new kit after you add or change Destinations or Jobs.
 
 - Keep the backup password outside the server. The password is necessary to decrypt encrypted backups.
 - Keep a copy of `vault.key` outside the server. To download the key, open **Settings** → **Security** → **Server key**. For a deduplicated destination, use the original key if the destination has no recovery copy. Vault also encrypts storage passwords and replication API keys with this key. See [Stored credentials and vault.key](#stored-credentials-and-vaultkey).

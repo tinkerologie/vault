@@ -143,12 +143,12 @@ func TestNormalizeS3Endpoint(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := normalizeS3Endpoint(tt.in)
+			got, err := NormalizeS3Endpoint(tt.in)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("normalizeS3Endpoint(%q) err=%v wantErr=%v", tt.in, err, tt.wantErr)
+				t.Fatalf("NormalizeS3Endpoint(%q) err=%v wantErr=%v", tt.in, err, tt.wantErr)
 			}
 			if !tt.wantErr && got != tt.want {
-				t.Errorf("normalizeS3Endpoint(%q) = %q, want %q", tt.in, got, tt.want)
+				t.Errorf("NormalizeS3Endpoint(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
 	}

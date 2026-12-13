@@ -37,7 +37,7 @@ docker exec vault-replica vault api-key generate # a Docker replica
 
 `vault api-key` also has `show`, `rotate`, `revoke`, and `status` commands. These commands connect to the daemon on this host. They use the address in `vault.cfg` unless you set `--addr ip:port`. If the daemon uses TLS, specify its certificate with `--tls-cert <file>`.
 
-**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge` and `POST /restore-runs/{runID}/stop`.
+**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge`, `POST /recovery/kit` when it asks for `vault.key`, and `POST /restore-runs/{runID}/stop`.
 
 **Failed attempts:** key checks are rate limited per address and in total, and answer `429` past the limit. A client using the correct key is not affected once it has authenticated.
 
@@ -73,7 +73,7 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `item_last_backup_at`: the newest Restore Point time per `type:name` key.
 - `no_offsite_copy`: `true` when retained Restore Points exist, none is on a Destination that counts as offsite, the instance is not a read-only replica, and `offsite_copy_acknowledged` is not `true` (#785). A fresh install with no Restore Points never warns. Imported History and replicated Jobs are not counted.
 - `offsite_copy`: the evaluation behind `no_offsite_copy`: `retained_restore_points`, `offsite_restore_points`, `acknowledged`, `read_only` and `no_offsite_copy`.
-- `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key or `POST /settings/server-key/acknowledge` records a copy for the current key.
+- `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key, exporting a Disaster Recovery Kit with `vault.key`, or `POST /settings/server-key/acknowledge` records a copy for the current key.
 
 ## Jobs
 
@@ -82,6 +82,13 @@ Create and update responses contain the Job and items read from the committed mu
 The job payload's `schedule`, `verify_schedule` and `full_backup_schedule` fields accept standard 5-field cron expressions (`minute hour day-of-month month day-of-week`). An empty `schedule` means manual-only for backups — the scheduler skips regular runs entirely. Similarly, an empty `verify_schedule` or `full_backup_schedule` disables that secondary schedule. Arbitrary expressions are accepted, including steps, ranges and lists, along with the `@daily`-style descriptors and Vault's `L` day-of-month token (last day of the month). An expression the scheduler cannot parse is rejected at create/update time rather than stored and silently never run.
 
 `full_backup_schedule` sets a separate schedule for full backups on an `incremental` or `differential` job. If `backup_type_chain` is `full`, Vault clears this field when you save. All runs for a full job are full backups.
+
+Container orchestration fields on the job payload (#798):
+
+- `container_order`: `unraid` (Unraid Docker-tab order, falling back to the item order at run time when `userprefs.cfg` is absent) or `custom` (item `sort_order`). `POST` defaults it to `unraid`; a `PUT` that omits it keeps the saved value. Jobs created before this field are `custom`.
+- `respect_autostart_delays`: apply Unraid's post-start waits from `unraid-autostart` (capped at 300 s) when restarting stopped containers. `POST` defaults it to `true` for `unraid` and `false` for `custom`; a `PUT` that omits it keeps the saved value.
+- `default_stop_timeout_seconds`: graceful stop timeout for container items, `1`–`600`, or `0` for Docker's default. A `PUT` that omits it keeps the saved value.
+- Per container item `settings`: `no_stop` (boolean, honoured in both `one_by_one` and `stop_all`) and `stop_timeout_seconds` (`1`–`600`; `0` or absent uses the job default). Out-of-range values are rejected with `400`.
 
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
@@ -109,10 +116,39 @@ The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `d
 | POST   | `/jobs/{id}/restore`                               | Start a restore. Set `destination` to an absolute path or, for a ZFS item, a dataset name                                                                       |
 | GET    | `/jobs/{id}/next-run`                              | Next scheduled run for one job                                                                                                                                  |
 
+A Flash Drive item stays a `folder` item whose `settings` carry
+`"preset": "flash"`. Two more settings choose what it backs up:
+`flash_scope` (`"full"` for `/boot`, the default, or `"config"` for
+`/boot/config`) and `include_logs` (default `false`, which leaves `/boot/logs`
+out). Create and update reject any other `flash_scope` value, or a
+non-boolean `include_logs`, with HTTP 400. Every Flash Drive Backup also
+excludes the list from `GET /presets/flash`, whatever the item's own
+`exclude_paths` say. A custom folder item that points at `/boot` without the
+preset gets none of these rules.
+
+`POST /jobs`, `GET /jobs/{id}` and `PUT /jobs/{id}` add an `advisories`
+array when there is something to point out. Advisories never block a save
+or a run. `flash_unencrypted_destination` (severity `warning`) means the
+Job backs up the Flash Drive without age encryption to a Destination that is
+not deduplicated, so `/boot/config` secrets are stored unencrypted.
+
+```json
+{
+  "advisories": [
+    {
+      "code": "flash_unencrypted_destination",
+      "severity": "warning",
+      "message": "…"
+    }
+  ]
+}
+```
+
 Older Restore Points may record which items they hold but not their types.
-For those items, `historical_items` takes the type from another Restore Point
-of the job or from the log of the backup run that made the point. An item
-whose type can't be established, or whose evidence disagrees, is left out.
+For those items, `historical_items` takes the type that the job's other
+Restore Points record, or that the job's backup runs logged, for the same
+name. An item whose type can't be established, or whose evidence disagrees
+anywhere in the job, is left out.
 Preflight, write targets, contents and restore resolve such an item the same way.
 
 Preflight accepts optional `items`, `passphrase` and `destination` fields.
@@ -264,17 +300,18 @@ Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant
 
 ## Discovery
 
-| Method | Endpoint               | Description                                                                                                                                 |
-| ------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/browse?path=…`       | Browse filesystem paths. Vault permits only paths that pass the safepath check, such as paths under `/mnt`                                  |
-| GET    | `/path-exists?path=…`  | Safepath-gated `os.Stat` (used by the Folder picker for staleness)                                                                          |
-| GET    | `/containers`          | Discover Docker containers                                                                                                                  |
-| GET    | `/vms`                 | Find libvirt VMs. Each item has `disk_format` (`qcow2`, `raw`, `mixed`, or `unknown`) and `supports_incremental` (qcow2 only) in `settings` |
-| GET    | `/folders`             | Discover folder presets (engine-known paths)                                                                                                |
-| GET    | `/plugins`             | Discover installed Unraid plugins                                                                                                           |
-| GET    | `/zfs`                 | Discover ZFS datasets                                                                                                                       |
-| GET    | `/presets/exclusions`  | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                  |
-| GET    | `/icons/{type}/{name}` | Cached Unraid icon for a `container` or `vm` (PNG, JPEG or WebP only; 404 when none). Read-only and confined to Unraid's icon directories   |
+| Method | Endpoint               | Description                                                                                                                                            |
+| ------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| GET    | `/browse?path=…`       | Browse filesystem paths. Vault permits only paths that pass the safepath check, such as paths under `/mnt`                                             |
+| GET    | `/path-exists?path=…`  | Safepath-gated `os.Stat` (used by the Folder picker for staleness)                                                                                     |
+| GET    | `/containers`          | Discover Docker containers                                                                                                                             |
+| GET    | `/vms`                 | Find libvirt VMs. Each item has `disk_format` (`qcow2`, `raw`, `mixed`, or `unknown`) and `supports_incremental` (qcow2 only) in `settings`            |
+| GET    | `/folders`             | Discover folder presets (engine-known paths)                                                                                                           |
+| GET    | `/plugins`             | Discover installed Unraid plugins                                                                                                                      |
+| GET    | `/zfs`                 | Discover ZFS datasets                                                                                                                                  |
+| GET    | `/presets/exclusions`  | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                             |
+| GET    | `/presets/flash`       | Flash Drive Backup scopes (`scopes`, `default_scope`), the safety exclusions every Flash Drive Backup applies (`safety_exclusions`) and `logs_pattern` |
+| GET    | `/icons/{type}/{name}` | Cached Unraid icon for a `container` or `vm` (PNG, JPEG or WebP only; 404 when none). Read-only and confined to Unraid's icon directories              |
 
 ## Activity Logs
 
@@ -374,6 +411,15 @@ Responses never contain a source's API key: `config` shows `••••••�
 | GET    | `/recovery/plan`                           | Get the recovery plan and item status for each step. A step has status `warning` if an item has no restore point |
 | GET    | `/recovery/path-audit`                     | Find job and item paths that do not exist on this server. The Recover Vault wizard uses this operation           |
 | POST   | `/recovery/path-remap`                     | Rewrite audited paths to new locations (e.g. after a share or disk was renamed)                                  |
+| POST   | `/recovery/kit`                            | Download the Disaster Recovery Kit ZIP. See [Disaster Recovery Kit](#disaster-recovery-kit)                      |
+
+### Disaster Recovery Kit
+
+`POST /recovery/kit` takes `{"include_server_key": false}` (an empty body means `false`; other fields are refused with `400`) and returns `application/zip` with `Cache-Control: no-store` and `Content-Disposition: attachment; filename="vault-dr-kit-<host>-<YYYY-MM-DD>.zip"`. Read-only replicas and Assistant Keys get `403`.
+
+The ZIP always holds `recovery-guide.html`, `recovery-manifest.json`, `README.txt`, and one `templates/destination-<id>-<type>.json` per S3, SFTP, SMB or WebDAV Destination. The manifest has `format_version`, `server` (`hostname`, `unraid_version`, `vault_version`, `exported_at`, `server_key_fingerprint`, `backup_passphrase_configured`, `server_key_included`), `destinations` (`name`, `type`, `deduplicated`, `database_backup`, `details`, `secrets_needed`, `recover_template`, `template_file`, `recover_command`), `jobs` (`name`, `enabled`, `schedule`, `destination`, `items`, `latest_restore_point`) and `steps`. Destination details come from an allowlist of non-secret fields per backend; URLs keep only scheme, host and path, and an S3 endpoint saved without a scheme gets `https://` as the adapter adds it. Secrets appear only as the `<ENTER_SECRET>` placeholder in templates. A URL whose login is in it keeps its user name (WebDAV) and asks for the password; a URL Vault cannot open with this server's `vault.key` becomes a placeholder and is listed in `secrets_needed`.
+
+With `"include_server_key": true` the ZIP also holds `vault.key` and `SECURITY-WARNING.txt` at its root. That request is local only (`403` over an API key) and shares the 5-per-minute limit of `GET /settings/server-key` (`429` past it); with no server key loaded it answers `503`. After the daemon has sent the ZIP, Vault records the `vault.key` copy, which clears `server_key_at_risk`. Every export the daemon has sent sets the `dr_kit_exported_at` setting (RFC 3339, UTC) and `server_key_fingerprint`; neither can be changed through `PUT /settings`. "Sent" means the daemon finished writing the response: an export still counts if the client then disconnects, the Unraid proxy fails, or the browser blocks the download, as with `GET /settings/server-key`.
 
 ### Recovery catalog
 

@@ -22,6 +22,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/docsmeta"
+	"github.com/tinkerologie/vault/internal/drkit"
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/notify"
@@ -470,18 +471,18 @@ func rollbackCfgFile(cfgPath string, origCfg []byte, origExisted bool) {
 func usbBackupWarningFromFlush(res db.FlushResult, enabling bool) string {
 	if !enabling {
 		if res.ShadowErr != nil {
-			return fmt.Sprintf("USB flash backup was disabled, but removing existing shadow files failed: %v", res.ShadowErr)
+			return fmt.Sprintf("USB Database Shadow was disabled, but removing existing shadow files failed: %v", res.ShadowErr)
 		}
 		return ""
 	}
 	switch res.ShadowOutcome {
 	case db.USBShadowSkipped:
 		if res.ShadowReason != "" {
-			return "USB flash backup enabled, but immediate shadow copy was skipped: " + res.ShadowReason
+			return "USB Database Shadow enabled, but immediate shadow copy was skipped: " + res.ShadowReason
 		}
-		return "USB flash backup enabled, but immediate shadow copy was skipped"
+		return "USB Database Shadow enabled, but immediate shadow copy was skipped"
 	case db.USBShadowFailed:
-		return fmt.Sprintf("USB flash backup enabled, but immediate shadow refresh failed: %v", res.ShadowErr)
+		return fmt.Sprintf("USB Database Shadow enabled, but immediate shadow refresh failed: %v", res.ShadowErr)
 	default:
 		return ""
 	}
@@ -553,6 +554,8 @@ var protectedSettingKeys = map[string]bool{
 	// only by the download, the acknowledge endpoint and daemon start-up (#714).
 	health.ServerKeySavedSetting:   true,
 	db.ServerKeyFingerprintSetting: true,
+	// Written only by a Disaster Recovery Kit export (#784).
+	drkit.ExportedAtSetting: true,
 }
 
 // Update accepts a JSON object of key-value pairs and upserts them.

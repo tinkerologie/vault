@@ -70,8 +70,26 @@ Vault includes application data by default and excludes most other bind mounts.
 
 - **Appdata path.** Open **Settings** → **General** → **Docker Appdata Path**. Set **Appdata Directory**. The default is `/mnt/user/appdata`. Vault includes mounts under this path and `/mnt/cache/appdata`. It also includes Unraid configurations under `/boot`.
 - **Other bind mounts.** Vault excludes paths such as `/mnt/user/media`, `/mnt/user/downloads`, and custom array paths by default. Vault includes Docker named volumes (for example, Compose volumes under `/var/lib/docker/volumes`).
-- **Include a mount.** Open the container under **Container Mounts & Exclusions**. Select the shared data mount or other permitted mount.
+- **Include a mount.** Open the container under **Container Settings, Mounts & Exclusions**. Select the shared data mount or other permitted mount.
 - **System paths.** You cannot include device and virtual filesystem mounts (for example, `/dev`, `/proc`, `/sys`, `/mnt/disk*`, or root `/mnt`).
+
+#### Container order, autostart delays and stop timeouts
+
+Under **How**, **Container Order** sets the order Vault stops and restarts containers.
+
+- **Unraid Docker tab** (default for new jobs). Vault reads the order you set by dragging containers on the Docker tab (`/boot/config/plugins/dockerMan/userprefs.cfg`). Containers start in that order and stop in reverse. Containers that are not on the tab come last, in alphabetical order. If the file is missing, for example on a server that is not running Unraid or after **Reset** on the Docker tab, the run uses the job item order and the run log says so.
+- **Job item order** (kept by jobs created before this option existed). Containers start in the order they are listed in the job and stop in reverse.
+
+**Respect Unraid autostart delays** (on by default with the Unraid order) applies the wait set for each container on the Docker tab (`/var/lib/docker/unraid-autostart`). After Vault restarts a container it stopped, it waits that many seconds before it starts the next one. Vault caps each wait at 300 seconds, skips the wait after the last container, and cuts the wait short if the run is cancelled; it still restarts every container it stopped. The waits apply when Vault restarts several containers together (**Batch** mode); in **Sequential** mode only one container is down at a time, so there is nothing to wait for. The run log lists the order used and each wait.
+
+**Default stop timeout** sets how many seconds a container may take to shut down cleanly before Docker forces it (1–600). Leave it at 0 to use the container's own timeout or Docker's default of 10 seconds.
+
+Each container also has these settings under **Container Settings, Mounts & Exclusions**:
+
+- **Keep running** (`no_stop`). Vault backs up the container without stopping it, in both Sequential and Batch mode.
+- **Stop timeout**. Overrides the job's default stop timeout for this container (1–600 seconds).
+
+Vault never starts a container that was not running when the backup began, and always restarts a container it stopped, even when the run is cancelled, a stop times out after the container went down, or the backup fails unexpectedly. A container that fails to stop, or that Vault cannot restart, fails its item, so the run reports a partial backup rather than success.
 
 #### Auto-include new containers
 

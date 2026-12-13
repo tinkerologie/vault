@@ -11,6 +11,7 @@ import (
 	"log"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
@@ -68,6 +69,16 @@ func (i *Intake) SetConfigChangeHook(fn ConfigChangeHook) { i.onChange = fn }
 
 // Create validates and commits a new Job and its items, then runs the effects.
 func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, error) {
+	// New Jobs follow the Unraid Docker-tab order unless the caller chose
+	// otherwise; the runner falls back to custom where userprefs.cfg is
+	// absent (#798).
+	if job.ContainerOrder == "" {
+		job.ContainerOrder = db.ContainerOrderUnraid
+	}
+	if job.RespectAutostartDelays == nil {
+		delays := job.ContainerOrder == db.ContainerOrderUnraid
+		job.RespectAutostartDelays = &delays
+	}
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
@@ -104,6 +115,16 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		job.JobKind = current.JobKind
 		job.MigrationSessionID = current.MigrationSessionID
 		job.ScheduleLocked = current.ScheduleLocked
+		// A caller that predates #798 omits these; keep the saved values.
+		if job.ContainerOrder == "" {
+			job.ContainerOrder = current.ContainerOrder
+		}
+		if job.RespectAutostartDelays == nil {
+			job.RespectAutostartDelays = current.RespectAutostartDelays
+		}
+		if job.DefaultStopTimeoutSeconds == nil {
+			job.DefaultStopTimeoutSeconds = current.DefaultStopTimeoutSeconds
+		}
 	}
 	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
 	if errors.Is(err, db.ErrNotFound) {
@@ -222,6 +243,9 @@ func (i *Intake) checkRequest(job *db.Job, items []db.JobItem) error {
 	if err := normalize(job); err != nil {
 		return err
 	}
+	if err := validateContainerItemSettings(items); err != nil {
+		return err
+	}
 	return i.checkFolderPaths(items)
 }
 
@@ -279,6 +303,9 @@ func (i *Intake) checkFolderPaths(items []db.JobItem) error {
 		if item.ItemType != "folder" {
 			continue
 		}
+		if err := checkFlashSettings(item); err != nil {
+			return err
+		}
 		path, err := folderSourcePath(item)
 		if err != nil {
 			return invalid("items", "folder item settings must be valid JSON")
@@ -335,4 +362,17 @@ func (i *Intake) applyEffects() {
 			"entity": "job",
 		})
 	}
+}
+
+// checkFlashSettings validates the scope settings of a Flash Drive item. Other
+// folder items are left alone; malformed JSON is reported by the path check.
+func checkFlashSettings(item db.JobItem) error {
+	var settings map[string]any
+	if json.Unmarshal([]byte(item.Settings), &settings) != nil || !flash.IsItem(item.ItemType, settings) {
+		return nil
+	}
+	if err := flash.ValidateSettings(settings); err != nil {
+		return invalidCause("items", err, "Flash Drive item: %s", err.Error())
+	}
+	return nil
 }
