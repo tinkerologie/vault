@@ -220,10 +220,10 @@ type Runner struct {
 	batchSnapshots batchSnapshotter
 	// containerUpdate replaces the engine's post-backup auto-update (#801).
 	containerUpdate func() (containerUpdater, error)
-	// healthChecks tracks the background container health checks of the
-	// current run, so the auto-update phase does not replace a container
-	// while its post-backup health check still watches it (#801).
-	healthChecks sync.WaitGroup
+	// healthChecks tracks each run's background container health checks,
+	// so the auto-update phase does not replace a container while its
+	// post-backup health check still watches it (#801).
+	healthChecks runHealthChecks
 
 	// notifier fans Backup Run and Restore Run outcomes out to Notification
 	// Channels (ADR 0015). Nil sends nothing.
@@ -1208,6 +1208,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 	run.ID = runID
+	defer r.forgetHealthGroup(runID)
 
 	// Per-Job Dead Man's Switch (#788): /start now, the outcome once every
 	// other deferred step (including panic recovery) has settled the run.
@@ -1433,6 +1434,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			items = layoutContainerUnits(items, groupContainerUnits(containerPlan.Start))
 		}
 		r.logContainerOrder(runID, containerPlan)
+	}
+
+	// Repair containers an interrupted auto-update left (#801) before the
+	// run looks them up by name.
+	if hasContainerItems(items) {
+		r.reconcileContainerUpdates(ctx, runID)
 	}
 
 	// Resolve container IDs by name — stored IDs may be stale after
@@ -2001,9 +2008,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			// In per-item mode the engine handler restarts each container after backup.
 			// A Container Group member is checked when its group restarts.
 			if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
-				r.healthChecks.Add(1)
+				healthChecks := r.healthGroup(runID)
+				healthChecks.Add(1)
 				go func(itemID, itemName string) {
-					defer r.healthChecks.Done()
+					defer healthChecks.Done()
 					defer guardPanic("container health check")
 					result, err := r.verifyContainerHealth(itemID, itemName, 60*time.Second)
 					if err != nil {

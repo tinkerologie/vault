@@ -2,56 +2,82 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/unraid"
 )
 
 // Post-backup container auto-update (#801). After every container of the
 // run has been backed up and restarted, and the Restore Point recorded, the
-// containers opted in are pulled and, when the pull brings a newer image,
-// replaced (engine.PendingContainerUpdate). The phase only touches a
-// container that:
+// containers opted in are checked against their registry and, when the tag
+// names a new image, replaced (engine.PendingContainerUpdate). The phase only
+// touches a container that:
 //
-//   - was backed up successfully in this run, so the Restore Point just
-//     written is a rollback target for its data;
+//   - was backed up fully in this run (no skipped files, no failed Database
+//     Dump), so the Restore Point just written holds its data;
 //   - Vault itself stopped and started again in this run (never one that was
 //     not running, Keep running, or left running as unchanged);
 //   - is not Coordinate stop/start only.
 //
-// Members of one Container Group that need an update stop together in
-// reverse start order and are replaced in start order with the autostart
-// waits. Update problems are warnings: they never change the run's status.
+// Every step is journalled in the database before it is taken, and the
+// journal is reconciled at daemon start and before each Backup Run, so a
+// crash never leaves a container renamed or stopped. When any member of a
+// Container Group is updated, the whole group stops in reverse start order
+// and starts in start order; after a rollback the rest of the group keeps
+// its image. Update problems are warnings and never change the run's
+// status; a container left not running raises container.update_failed.
 
 // containerUpdater is the engine's auto-update; a seam for tests.
 type containerUpdater interface {
-	PrepareContainerUpdate(ctx context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, engine.ContainerUpdateOutcome)
+	Prepare(ctx context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, engine.ContainerUpdateOutcome)
+	Hold(ctx context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, error)
+	Reconcile(ctx context.Context, e engine.UpdateJournalEntry) engine.ReconcileResult
 	Close() error
 }
 
-// pendingContainerUpdate is a container whose tag names a newer image.
+// pendingContainerUpdate is a container whose tag names a newer image, or a
+// group member held down while another is replaced.
 type pendingContainerUpdate interface {
 	Stop(ctx context.Context) error
-	Replace(ctx context.Context) engine.ContainerUpdateOutcome
+	Replace(abort context.Context) engine.ContainerUpdateOutcome
 	Abandon(ctx context.Context, reason string) engine.ContainerUpdateOutcome
 	Failed(err error) engine.ContainerUpdateOutcome
 }
 
-type engineUpdater struct{ h *engine.ContainerHandler }
+type engineUpdater struct {
+	h *engine.ContainerHandler
+	u *engine.ContainerUpdater
+}
 
-func (u engineUpdater) PrepareContainerUpdate(ctx context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, engine.ContainerUpdateOutcome) {
-	p, out := u.h.PrepareContainerUpdate(ctx, t)
+func (e engineUpdater) Prepare(ctx context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, engine.ContainerUpdateOutcome) {
+	p, out := e.u.Prepare(ctx, t)
 	if p == nil {
 		return nil, out
 	}
 	return p, out
 }
 
-func (u engineUpdater) Close() error { return u.h.Close() }
+func (e engineUpdater) Hold(ctx context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, error) {
+	p, err := e.u.Hold(ctx, t)
+	if p == nil {
+		return nil, err
+	}
+	return p, err
+}
+
+func (e engineUpdater) Reconcile(ctx context.Context, j engine.UpdateJournalEntry) engine.ReconcileResult {
+	return e.h.ReconcileContainerUpdate(ctx, j)
+}
+
+func (e engineUpdater) Close() error { return e.h.Close() }
 
 func (r *Runner) newContainerUpdater() (containerUpdater, error) {
 	if r.containerUpdate != nil {
@@ -61,8 +87,15 @@ func (r *Runner) newContainerUpdater() (containerUpdater, error) {
 	if err != nil {
 		return nil, err
 	}
-	return engineUpdater{h}, nil
+	return engineUpdater{h: h, u: h.NewUpdater(nil)}, nil
 }
+
+// autoUpdateNow is the auto-update's clock; tests replace it.
+var autoUpdateNow = time.Now
+
+// privateWarnInterval is how often a private image is reported at warning
+// level; in between it is logged as information.
+const privateWarnInterval = 24 * time.Hour
 
 // effectiveAutoUpdate resolves auto-update for one container item: the
 // item's "on"/"off" override wins, "inherit" or no override follows the Job.
@@ -110,10 +143,32 @@ type autoUpdatePhase struct {
 	resolvedIDs map[string]string
 }
 
-// updateCandidate is a container the phase may update.
+// updateCandidate is a container the phase stops: a pending update, or a
+// group member held down (hold) while another member is replaced.
 type updateCandidate struct {
 	item    db.JobItem
 	pending pendingContainerUpdate
+	hold    bool
+	journal *journalRow
+}
+
+// journalRow is one container's open journal row.
+type journalRow struct {
+	mu    sync.Mutex
+	id    int64
+	entry engine.UpdateJournalEntry
+}
+
+// autoUpdateRun is the state of one run's update phase.
+type autoUpdateRun struct {
+	r       *Runner
+	in      autoUpdatePhase
+	updater containerUpdater
+	abort   context.Context
+	byName  map[string]map[string]any
+	changed bool
+	// open lists journal rows of updates that did not end cleanly.
+	open []*journalRow
 }
 
 // autoUpdateContainers runs the update phase and records each opted-in
@@ -143,126 +198,264 @@ func (r *Runner) autoUpdateContainers(ctx context.Context, in autoUpdatePhase) b
 	r.runLog(in.runID, runLogLevelInfo, fmt.Sprintf("Auto-update: checking %d container(s) for newer images", opted),
 		map[string]any{"containers": opted})
 
-	changed := false
-	record := func(name string, out engine.ContainerUpdateOutcome) {
-		r.logUpdateOutcome(in.runID, name, out)
-		if res := byName[name]; res != nil {
-			res["auto_update"] = updateEntry(out)
-			changed = true
-		}
-	}
+	abort, stopAbort := r.drainContext()
+	defer stopAbort()
+	run := &autoUpdateRun{r: r, in: in, abort: abort, byName: byName}
 
 	updater, err := r.newContainerUpdater()
 	if err != nil {
 		for _, u := range units {
 			for _, m := range u.Members {
 				if s, _ := m.ParsedSettings(); effectiveAutoUpdate(in.job, s) && !m.IsCoordinateOnly() {
-					record(m.ItemName, engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped, Warning: true,
+					run.record(m.ItemName, engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped, Warning: true,
 						Reason: fmt.Sprintf("cannot connect to Docker: %v", err)})
 				}
 			}
 		}
-		return changed
+		return run.changed
 	}
 	defer func() { _ = updater.Close() }()
+	run.updater = updater
 
 	for _, u := range units {
-		var pending []updateCandidate
-		for _, m := range u.Members {
-			settings, _ := m.ParsedSettings()
-			if !effectiveAutoUpdate(in.job, settings) {
-				continue
-			}
-			if reason := in.skipReason(m, settings, byName[m.ItemName]); reason != "" {
-				if m.IsCoordinateOnly() {
-					r.runLog(in.runID, runLogLevelInfo, fmt.Sprintf("Not updating %s: %s", m.ItemName, reason),
-						map[string]any{"item_name": m.ItemName})
-					continue
-				}
-				record(m.ItemName, engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped, Reason: reason})
-				continue
-			}
-			if ctx.Err() != nil {
-				record(m.ItemName, engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped, Reason: "the Backup Run was cancelled"})
-				continue
-			}
-			target := engine.ContainerUpdateTarget{ID: in.containerID(m), Name: m.ItemName,
-				StopTimeoutSeconds: effectiveStopTimeout(in.job, settings)}
-			p, out := updater.PrepareContainerUpdate(ctx, target)
-			if p == nil {
-				record(m.ItemName, out)
-				continue
-			}
-			pending = append(pending, updateCandidate{item: m, pending: p})
-		}
-		for name, out := range r.updateUnit(ctx, in, u.Group, pending) {
-			record(name, out)
-		}
+		run.unit(ctx, u)
 	}
-	return changed
+	run.repairOpen(ctx)
+	return run.changed
 }
 
-// updateUnit stops a unit's pending updates in reverse start order, then
-// replaces them in start order with the autostart waits between them. When
-// one cannot be stopped none of the unit is updated and the ones already
-// stopped are started again. Any update left open (a panic) is abandoned,
-// which restarts the original container.
-func (r *Runner) updateUnit(ctx context.Context, in autoUpdatePhase, group string, pending []updateCandidate) (outcomes map[string]engine.ContainerUpdateOutcome) {
-	outcomes = map[string]engine.ContainerUpdateOutcome{}
+// record logs an outcome and stores it on the item's result entry.
+func (a *autoUpdateRun) record(name string, out engine.ContainerUpdateOutcome) {
+	a.r.logUpdateOutcome(a.in.runID, name, out)
+	if res := a.byName[name]; res != nil {
+		res["auto_update"] = updateEntry(out)
+		a.changed = true
+	}
+	if out.ContainerDown {
+		a.r.reportContainerDown(a.in.job, a.in.runID, name, out.Error)
+	}
+}
+
+// stopping reports why no further container may be stopped, or "".
+func (a *autoUpdateRun) stopping(ctx context.Context) string {
+	switch {
+	case a.abort.Err() != nil:
+		return "Vault is shutting down"
+	case ctx.Err() != nil:
+		return "the Backup Run was cancelled"
+	}
+	return ""
+}
+
+// unit checks one unit's opted-in members and updates the ones that need it.
+func (a *autoUpdateRun) unit(ctx context.Context, u containerUnit) {
+	var pending []updateCandidate
+	for _, m := range u.Members {
+		settings, _ := m.ParsedSettings()
+		if !effectiveAutoUpdate(a.in.job, settings) {
+			continue
+		}
+		if reason := a.in.skipReason(m, settings, a.byName[m.ItemName]); reason != "" {
+			if m.IsCoordinateOnly() {
+				a.r.runLog(a.in.runID, runLogLevelInfo, fmt.Sprintf("Not updating %s: %s", m.ItemName, reason),
+					map[string]any{"item_name": m.ItemName})
+				continue
+			}
+			a.record(m.ItemName, engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped, Reason: reason})
+			continue
+		}
+		if reason := a.stopping(ctx); reason != "" {
+			a.record(m.ItemName, engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped, Reason: reason})
+			continue
+		}
+		state, err := a.r.db.GetContainerUpdateState(m.ItemName)
+		if err != nil {
+			log.Printf("runner: auto-update: %v", err)
+		}
+		row := &journalRow{}
+		target := a.target(m, settings, row)
+		target.FailedDigest, target.RetainedImageID = state.FailedDigest, state.RetainedImageID
+		p, out := a.updater.Prepare(ctx, target)
+		if p == nil {
+			a.record(m.ItemName, a.r.notePrepared(m.ItemName, state, out))
+			continue
+		}
+		pending = append(pending, updateCandidate{item: m, pending: p, journal: row})
+	}
 	if len(pending) == 0 {
-		return outcomes
+		return
+	}
+	if u.Group != "" {
+		pending = a.holdGroup(ctx, u, pending)
+	}
+	a.update(ctx, u.Group, pending)
+}
+
+// target builds the engine target of one member, journalling into row.
+func (a *autoUpdateRun) target(m db.JobItem, settings map[string]any, row *journalRow) engine.ContainerUpdateTarget {
+	return engine.ContainerUpdateTarget{
+		ID: a.in.containerID(m), Name: m.ItemName,
+		StopTimeoutSeconds: effectiveStopTimeout(a.in.job, settings),
+		HealthObserve:      time.Duration(a.in.job.EffectiveAutoUpdateObserve()) * time.Second,
+		Journal:            a.r.journalInto(a.in.jobID, a.in.runID, row),
+	}
+}
+
+// holdGroup adds every other running member of the group (Keep running
+// excepted) as a hold, so the whole group is down while a member is
+// replaced, and returns the candidates in start order.
+func (a *autoUpdateRun) holdGroup(ctx context.Context, u containerUnit, pending []updateCandidate) []updateCandidate {
+	byItem := map[string]updateCandidate{}
+	for _, c := range pending {
+		byItem[c.item.ItemName] = c
+	}
+	var all []updateCandidate
+	for _, m := range u.Members {
+		if c, ok := byItem[m.ItemName]; ok {
+			all = append(all, c)
+			continue
+		}
+		settings, _ := m.ParsedSettings()
+		if keep, _ := settings["no_stop"].(bool); keep {
+			continue
+		}
+		row := &journalRow{}
+		p, err := a.updater.Hold(ctx, a.target(m, settings, row))
+		if err != nil {
+			a.r.runLog(a.in.runID, runLogLevelWarn, fmt.Sprintf("Auto-update: cannot check %s in Container Group %q: %v", m.ItemName, u.Group, err),
+				map[string]any{"item_name": m.ItemName, "container_group": u.Group})
+			continue
+		}
+		if p != nil {
+			all = append(all, updateCandidate{item: m, pending: p, hold: true, journal: row})
+		}
+	}
+	return all
+}
+
+// update stops the candidates in reverse start order, then replaces the
+// updates (and starts the holds) in start order with the autostart waits.
+// When one cannot be stopped none is updated and the ones stopped are
+// started again. After a rollback, a cancellation or the daemon shutting
+// down, the rest are started again on their current image. Anything left
+// open (a panic) is abandoned.
+func (a *autoUpdateRun) update(ctx context.Context, group string, cands []updateCandidate) {
+	finished := map[string]bool{}
+	finish := func(c updateCandidate, out engine.ContainerUpdateOutcome) {
+		finished[c.item.ItemName] = true
+		a.close(c, out)
 	}
 	defer func() {
-		for _, c := range pending {
-			if _, done := outcomes[c.item.ItemName]; !done {
-				outcomes[c.item.ItemName] = c.pending.Abandon(ctx, "the update was interrupted")
+		for _, c := range cands {
+			if !finished[c.item.ItemName] {
+				finish(c, c.pending.Abandon(context.WithoutCancel(ctx), "the update was interrupted"))
 			}
 		}
 	}()
-	if group != "" && len(pending) > 1 {
-		names := make([]string, len(pending))
-		for i, c := range pending {
+	if group != "" {
+		names := make([]string, len(cands))
+		for i, c := range cands {
 			names[i] = c.item.ItemName
 		}
-		r.runLog(in.runID, runLogLevelInfo,
-			fmt.Sprintf("Auto-update: updating Container Group %q together: %s", group, strings.Join(names, ", ")),
+		a.r.runLog(a.in.runID, runLogLevelInfo,
+			fmt.Sprintf("Auto-update: stopping Container Group %q for its update: %s", group, strings.Join(names, ", ")),
 			map[string]any{"container_group": group, "members": names})
 	}
 
-	var stopFailed string
-	for i := len(pending) - 1; i >= 0; i-- {
-		c := pending[i]
-		if err := c.pending.Stop(ctx); err != nil {
-			outcomes[c.item.ItemName] = c.pending.Failed(err)
-			stopFailed = c.item.ItemName
+	stopFailed := ""
+	for i := len(cands) - 1; i >= 0; i-- {
+		c := cands[i]
+		reason := a.stopping(ctx)
+		if reason == "" {
+			if err := c.pending.Stop(ctx); err != nil {
+				finish(c, c.pending.Failed(err))
+				stopFailed = fmt.Sprintf("%s could not be stopped", c.item.ItemName)
+			}
+		} else {
+			stopFailed = reason
+		}
+		if stopFailed != "" {
 			break
 		}
 	}
 	if stopFailed != "" {
-		for _, c := range pending {
-			if _, done := outcomes[c.item.ItemName]; !done {
-				outcomes[c.item.ItemName] = c.pending.Abandon(ctx,
-					fmt.Sprintf("%s in Container Group %q could not be stopped for its update", stopFailed, group))
+		for _, c := range cands {
+			if !finished[c.item.ItemName] {
+				why := stopFailed
+				if group != "" {
+					why = fmt.Sprintf("%s (Container Group %q)", stopFailed, group)
+				}
+				finish(c, c.pending.Abandon(context.WithoutCancel(ctx), why))
 			}
 		}
-		return outcomes
+		return
 	}
 
-	for i, c := range pending {
-		out := c.pending.Replace(ctx)
-		outcomes[c.item.ItemName] = out
-		wait := in.plan.PostStartWait(c.item.ItemName)
-		if i == len(pending)-1 || wait <= 0 || ctx.Err() != nil ||
-			(out.Status != engine.UpdateUpdated && out.Status != engine.UpdateRolledBack) {
+	halt := ""
+	for i, c := range cands {
+		if halt == "" {
+			halt = a.stopping(ctx)
+		}
+		var out engine.ContainerUpdateOutcome
+		switch {
+		case c.hold:
+			out = c.pending.Replace(a.abort)
+		case halt != "":
+			out = c.pending.Abandon(context.WithoutCancel(ctx), halt)
+		default:
+			out = c.pending.Replace(a.abort)
+			if group != "" && (out.Status == engine.UpdateRolledBack || out.Status == engine.UpdateFailed) {
+				halt = fmt.Sprintf("%s in Container Group %q was not updated, so the rest of the group keeps its current image this run", c.item.ItemName, group)
+			}
+		}
+		finish(c, out)
+		wait := a.in.plan.PostStartWait(c.item.ItemName)
+		if i == len(cands)-1 || wait <= 0 || out.ContainerDown || a.stopping(ctx) != "" {
 			continue
 		}
 		wait = min(wait, unraid.MaxAutostartWaitSeconds)
-		r.runLog(in.runID, runLogLevelInfo,
+		a.r.runLog(a.in.runID, runLogLevelInfo,
 			fmt.Sprintf("Waiting %ds after starting %s (Unraid autostart delay)", wait, c.item.ItemName),
 			map[string]any{"item_name": c.item.ItemName, "post_start_wait_seconds": wait})
-		_ = unraid.SleepPostStart(ctx, wait, r.sleep)
+		_ = unraid.SleepPostStart(a.abort, wait, a.r.sleep)
 	}
-	return outcomes
+}
+
+// close records a candidate's outcome and settles its journal row and
+// remembered state.
+func (a *autoUpdateRun) close(c updateCandidate, out engine.ContainerUpdateOutcome) {
+	name := c.item.ItemName
+	if c.hold {
+		if out.ContainerDown {
+			out.Status = engine.UpdateFailed
+			out.Error = "stopped while its Container Group was updated and could not be started again: " + out.Error
+			a.record(name, out)
+		}
+	} else {
+		a.record(name, out)
+		a.r.rememberOutcome(name, out)
+	}
+	if out.Status == engine.UpdateFailed || out.ContainerDown {
+		a.open = append(a.open, c.journal)
+		return
+	}
+	a.r.closeJournal(c.journal)
+}
+
+// repairOpen reconciles, once, each update that did not end cleanly, so a
+// container left renamed or stopped is put back now rather than at the next
+// start. A repair that cannot finish keeps its row for the next try.
+func (a *autoUpdateRun) repairOpen(ctx context.Context) {
+	for _, row := range a.open {
+		row.mu.Lock()
+		id, entry := row.id, row.entry
+		row.mu.Unlock()
+		if id == 0 {
+			continue
+		}
+		res := a.updater.Reconcile(context.WithoutCancel(ctx), entry)
+		a.r.settleRepair(a.in.job.Name, a.in.jobID, a.in.runID, id, entry, res, false)
+	}
 }
 
 // skipReason says why the runner itself will not update a container, or "".
@@ -272,6 +465,12 @@ func (in autoUpdatePhase) skipReason(m db.JobItem, settings map[string]any, res 
 	}
 	if res == nil || res["status"] != "ok" {
 		return "its backup did not succeed in this run"
+	}
+	if files, _ := res["skipped_files"].([]string); len(files) > 0 {
+		return "its backup skipped files, so this run's Restore Point does not hold all its data"
+	}
+	if dump, _ := res["database_dump"].(map[string]any); dump != nil && dump["error"] != nil && dump["error"] != "" {
+		return "its Database Dump failed, so this run's Restore Point does not hold a clean copy of its data"
 	}
 	if keep, _ := settings["no_stop"].(bool); keep {
 		return "Keep running is on, so Vault never stops it"
@@ -292,6 +491,179 @@ func (in autoUpdatePhase) containerID(m db.JobItem) string {
 	return m.ItemName
 }
 
+// notePrepared adjusts a prepare-time outcome with what Vault remembers: a
+// private image is reported at warning level once a day.
+func (r *Runner) notePrepared(name string, state db.ContainerUpdateState, out engine.ContainerUpdateOutcome) engine.ContainerUpdateOutcome {
+	if !out.Private {
+		return out
+	}
+	now := autoUpdateNow()
+	if !state.PrivateWarnedAt.IsZero() && now.Sub(state.PrivateWarnedAt) < privateWarnInterval {
+		out.Warning = false
+		out.Reason += " (reported once a day)"
+		return out
+	}
+	state.ContainerName, state.PrivateWarnedAt = name, now
+	if err := r.db.SaveContainerUpdateState(state); err != nil {
+		log.Printf("runner: auto-update: %v", err)
+	}
+	return out
+}
+
+// rememberOutcome keeps a rolled-back digest (not tried again until the
+// registry offers another) and the image an update replaced (kept until the
+// next update, so this run's Restore Point restores without the registry).
+func (r *Runner) rememberOutcome(name string, out engine.ContainerUpdateOutcome) {
+	var save bool
+	state, err := r.db.GetContainerUpdateState(name)
+	if err != nil {
+		log.Printf("runner: auto-update: %v", err)
+		return
+	}
+	switch out.Status {
+	case engine.UpdateUpdated:
+		state.FailedDigest, state.FailedError, state.FailedAt = "", "", time.Time{}
+		state.RetainedImageID = out.RetainedImageID
+		save = true
+	case engine.UpdateRolledBack:
+		if out.RemoteDigest != "" {
+			state.FailedDigest, state.FailedError, state.FailedAt = out.RemoteDigest, out.Error, autoUpdateNow()
+			save = true
+		}
+	}
+	if !save {
+		return
+	}
+	state.ContainerName = name
+	if err := r.db.SaveContainerUpdateState(state); err != nil {
+		log.Printf("runner: auto-update: %v", err)
+	}
+}
+
+// journalInto returns the engine's journal hook for one container: each
+// entry is written to its row before the step it names.
+func (r *Runner) journalInto(jobID, runID int64, row *journalRow) func(engine.UpdateJournalEntry) error {
+	return func(e engine.UpdateJournalEntry) error {
+		row.mu.Lock()
+		defer row.mu.Unlock()
+		id, err := r.db.SaveContainerUpdateJournal(db.ContainerUpdateJournal{
+			ID: row.id, JobID: jobID, RunID: runID, ContainerName: e.Name, OriginalID: e.OriginalID,
+			RollbackName: e.RollbackName, NewID: e.NewID, ImageRef: e.ImageRef, OldImageID: e.OldImageID,
+			NewImageID: e.NewImageID, OldDigest: e.OldDigest, NewDigest: e.NewDigest, Hold: e.Hold, Phase: e.Phase,
+		})
+		if err != nil {
+			return err
+		}
+		row.id, row.entry = id, e
+		return nil
+	}
+}
+
+func (r *Runner) closeJournal(row *journalRow) {
+	row.mu.Lock()
+	id := row.id
+	row.mu.Unlock()
+	if id == 0 {
+		return
+	}
+	if err := r.db.DeleteContainerUpdateJournal(id); err != nil {
+		log.Printf("runner: auto-update: %v", err)
+	}
+}
+
+// reconcileTimeout bounds the repair of interrupted updates at daemon start
+// and before a Backup Run.
+const reconcileTimeout = 2 * time.Minute
+
+// ReconcileContainerUpdates repairs containers left by auto-updates the
+// daemon did not finish (#801): it puts each original container back under
+// its name and starts it, removes an unverified replacement, starts Container
+// Group members Vault held down, and finishes a verified update. It runs at
+// daemon start, before the scheduler, and before each Backup Run with
+// containers. A repair Docker cannot do now is tried again next time.
+func (r *Runner) ReconcileContainerUpdates(ctx context.Context) {
+	r.reconcileContainerUpdates(ctx, 0)
+}
+
+func (r *Runner) reconcileContainerUpdates(ctx context.Context, runID int64) {
+	rows, err := r.db.ListContainerUpdateJournal()
+	if err != nil {
+		log.Printf("runner: auto-update journal: %v", err)
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	updater, err := r.newContainerUpdater()
+	if err != nil {
+		msg := fmt.Sprintf("Cannot repair %d interrupted container auto-update(s) yet: cannot connect to Docker: %v", len(rows), err)
+		log.Printf("runner: %s", msg)
+		r.runLog(runID, runLogLevelWarn, msg, nil)
+		return
+	}
+	defer func() { _ = updater.Close() }()
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconcileTimeout)
+	defer cancel()
+	for _, row := range rows {
+		entry := engine.UpdateJournalEntry{Phase: row.Phase, Name: row.ContainerName, OriginalID: row.OriginalID,
+			RollbackName: row.RollbackName, NewID: row.NewID, ImageRef: row.ImageRef, OldImageID: row.OldImageID,
+			NewImageID: row.NewImageID, OldDigest: row.OldDigest, NewDigest: row.NewDigest, Hold: row.Hold}
+		res := updater.Reconcile(rctx, entry)
+		jobName := ""
+		if job, err := r.db.GetJob(row.JobID); err == nil {
+			jobName = job.Name
+		}
+		r.settleRepair(jobName, row.JobID, runID, row.ID, entry, res, true)
+	}
+}
+
+// settleRepair logs a repair and closes its row unless it should be tried
+// again. A container that is still down is reported once and its row closed:
+// Vault cannot bring it back by itself.
+func (r *Runner) settleRepair(jobName string, jobID, runID, rowID int64, e engine.UpdateJournalEntry, res engine.ReconcileResult, interrupted bool) {
+	what := "a failed auto-update"
+	if interrupted {
+		what = "an interrupted auto-update"
+	}
+	details := map[string]any{"job_id": jobID, "container": e.Name, "phase": e.Phase, "actions": res.Actions}
+	switch {
+	case res.Down:
+		detail := fmt.Sprintf("repairing %s: %v", what, res.Err)
+		r.reportContainerDownFor(jobName, jobID, runID, e.Name, detail)
+	case res.Err != nil:
+		msg := fmt.Sprintf("Could not finish repairing %s of %s yet: %v; Vault tries again before the next Backup Run", what, e.Name, res.Err)
+		log.Printf("runner: %s", msg)
+		r.runLog(runID, runLogLevelWarn, msg, map[string]any{"item_name": e.Name})
+		r.logActivity("warn", "backup", msg, terminalDetails(details))
+		return
+	case len(res.Actions) > 0:
+		msg := fmt.Sprintf("Repaired %s of %s: %s", what, e.Name, strings.Join(res.Actions, "; "))
+		log.Printf("runner: %s", msg)
+		r.runLog(runID, runLogLevelInfo, msg, map[string]any{"item_name": e.Name})
+		r.logActivity("info", "backup", msg, terminalDetails(details))
+	}
+	if err := r.db.DeleteContainerUpdateJournal(rowID); err != nil {
+		log.Printf("runner: auto-update: %v", err)
+	}
+}
+
+// reportContainerDown raises a container the update phase left not running:
+// a run-log error, an Activity Log error and container.update_failed on the
+// Job's Notification Channels.
+func (r *Runner) reportContainerDown(job db.Job, runID int64, name, detail string) {
+	r.reportContainerDownFor(job.Name, job.ID, runID, name, detail)
+}
+
+func (r *Runner) reportContainerDownFor(jobName string, jobID, runID int64, name, detail string) {
+	msg := fmt.Sprintf("Auto-update left %s NOT RUNNING: %s", name, detail)
+	r.runLog(runID, runLogLevelError, msg, map[string]any{"item_name": name, "error": detail})
+	details, _ := json.Marshal(map[string]any{"job_id": jobID, "run_id": runID, "container": name, "error": detail})
+	r.logActivity("error", "backup", msg, string(details))
+	if r.notifier != nil {
+		r.notifier.Dispatch(notify.ContainerUpdateFailedMessage(jobName, name, detail), notify.Route{JobID: jobID})
+	}
+}
+
 // updateEntry is the "auto_update" field of an item result.
 func updateEntry(out engine.ContainerUpdateOutcome) map[string]any {
 	e := map[string]any{"status": out.Status}
@@ -307,8 +679,11 @@ func updateEntry(out engine.ContainerUpdateOutcome) map[string]any {
 	if out.NewDigest != "" {
 		e["new_digest"] = out.NewDigest
 	}
-	if out.ImageRemoved {
-		e["old_image_removed"] = true
+	if out.RetainedImageID != "" {
+		e["retained_image"] = engine.ShortID(strings.TrimPrefix(out.RetainedImageID, "sha256:"))
+	}
+	if out.ContainerDown {
+		e["container_down"] = true
 	}
 	return e
 }
@@ -318,15 +693,20 @@ func (r *Runner) logUpdateOutcome(runID int64, name string, out engine.Container
 	level, msg := runLogLevelInfo, ""
 	switch out.Status {
 	case engine.UpdateUpdated:
-		msg = fmt.Sprintf("Updated %s: %s → %s", name, out.OldDigest, out.NewDigest)
+		msg = fmt.Sprintf("Updated %s: %s → %s (the previous image is kept until its next update)", name, out.OldDigest, out.NewDigest)
 	case engine.UpdateUpToDate:
 		msg = fmt.Sprintf("Auto-update: %s is up to date", name)
 	case engine.UpdateRolledBack:
 		level = runLogLevelWarn
-		msg = fmt.Sprintf("Auto-update ROLLED BACK for %s: the new image failed (%s); %s runs its previous image again", name, out.Error, name)
+		msg = fmt.Sprintf("Auto-update ROLLED BACK for %s: the new image failed (%s); %s runs its previous image again. "+
+			"Rollback restores the image, not the appdata: if the new version changed its data, restore it from this run's Restore Point. "+
+			"Vault will not try %s again", name, out.Error, name, out.NewDigest)
 		fields["error"] = out.Error
 	case engine.UpdateFailed:
 		level = runLogLevelWarn
+		if out.ContainerDown {
+			level = runLogLevelError
+		}
 		msg = fmt.Sprintf("Auto-update failed for %s: %s", name, out.Error)
 		fields["error"] = out.Error
 	default:
@@ -339,22 +719,70 @@ func (r *Runner) logUpdateOutcome(runID int64, name string, out engine.Container
 	r.runLog(runID, level, msg, fields)
 }
 
+// drainContext is cancelled when the daemon starts shutting down.
+func (r *Runner) drainContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if r.drainStarted == nil {
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-r.drainStarted:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
 // healthWaitBound bounds how long the update phase waits for the
 // background health checks of the containers it may replace (each check is
 // itself bounded at 60 s). A var so tests can shorten it.
 var healthWaitBound = 90 * time.Second
 
+// runHealthChecks counts each run's background post-backup health checks.
+// A WaitGroup per run is never reused, so a wait that timed out cannot race
+// a later run's Add.
+type runHealthChecks struct {
+	mu   sync.Mutex
+	runs map[int64]*sync.WaitGroup
+}
+
+// healthGroup returns runID's health-check WaitGroup.
+func (r *Runner) healthGroup(runID int64) *sync.WaitGroup {
+	r.healthChecks.mu.Lock()
+	defer r.healthChecks.mu.Unlock()
+	if r.healthChecks.runs == nil {
+		r.healthChecks.runs = map[int64]*sync.WaitGroup{}
+	}
+	wg := r.healthChecks.runs[runID]
+	if wg == nil {
+		wg = &sync.WaitGroup{}
+		r.healthChecks.runs[runID] = wg
+	}
+	return wg
+}
+
+// forgetHealthGroup drops runID's WaitGroup once the run is over.
+func (r *Runner) forgetHealthGroup(runID int64) {
+	r.healthChecks.mu.Lock()
+	defer r.healthChecks.mu.Unlock()
+	delete(r.healthChecks.runs, runID)
+}
+
 // waitForHealthChecks lets the run's background post-backup health checks
 // finish before a container is replaced under them, so a check does not
 // report a container the update removed as failed.
 func (r *Runner) waitForHealthChecks(runID int64) {
+	wg := r.healthGroup(runID)
 	done := make(chan struct{})
 	go func() {
-		r.healthChecks.Wait()
+		wg.Wait()
 		close(done)
 	}()
 	select {
 	case <-done:
+	case <-r.drainStarted: // nil (never ready) for a Runner built without New
 	case <-time.After(healthWaitBound):
 		r.runLog(runID, runLogLevelWarn, "Auto-update: post-backup health checks still running; continuing", nil)
 	}

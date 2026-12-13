@@ -72,3 +72,36 @@ func TestAutoUpdateItemOverrideValidation(t *testing.T) {
 		}
 	}
 }
+
+// The auto-update observation window defaults to 30 s, is kept when omitted
+// and must stay within 30-300 s (#801).
+func TestAutoUpdateObserveSeconds(t *testing.T) {
+	i, d, _ := newIntake(t)
+	created, _, err := i.Create(validJob(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.AutoUpdateObserveSeconds != db.DefaultAutoUpdateObserveSeconds {
+		t.Fatalf("default = %d", created.AutoUpdateObserveSeconds)
+	}
+	update := created
+	update.AutoUpdateObserveSeconds = 120
+	if _, _, err := i.Update(created.ID, update, nil); err != nil {
+		t.Fatal(err)
+	}
+	update.AutoUpdateObserveSeconds = 0
+	if _, _, err := i.Update(created.ID, update, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetJob(created.ID); got.AutoUpdateObserveSeconds != 120 {
+		t.Fatalf("omitting kept %d", got.AutoUpdateObserveSeconds)
+	}
+	for _, bad := range []int{-1, 29, 301} {
+		update.AutoUpdateObserveSeconds = bad
+		_, _, err := i.Update(created.ID, update, nil)
+		var verr *ValidationError
+		if !errors.As(err, &verr) || verr.Field != "auto_update_observe_seconds" {
+			t.Fatalf("%d: err = %v", bad, err)
+		}
+	}
+}

@@ -606,6 +606,34 @@ var alterMigrations = []string{
 	// Post-backup container auto-update (#801): opt-in per Job, off for
 	// existing and new Jobs alike.
 	"ALTER TABLE jobs ADD COLUMN auto_update_containers INTEGER NOT NULL DEFAULT 0",
+	// Auto-update hardening (#801 review): the health observation window,
+	// the crash-safe update journal and what Vault remembers per container.
+	"ALTER TABLE jobs ADD COLUMN auto_update_observe_seconds INTEGER NOT NULL DEFAULT 30",
+	`CREATE TABLE IF NOT EXISTS container_update_journal (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id INTEGER NOT NULL DEFAULT 0,
+		run_id INTEGER NOT NULL DEFAULT 0,
+		container_name TEXT NOT NULL,
+		original_id TEXT NOT NULL,
+		rollback_name TEXT NOT NULL DEFAULT '',
+		new_id TEXT NOT NULL DEFAULT '',
+		image_ref TEXT NOT NULL DEFAULT '',
+		old_image_id TEXT NOT NULL DEFAULT '',
+		new_image_id TEXT NOT NULL DEFAULT '',
+		old_digest TEXT NOT NULL DEFAULT '',
+		new_digest TEXT NOT NULL DEFAULT '',
+		hold INTEGER NOT NULL DEFAULT 0,
+		phase TEXT NOT NULL,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	`CREATE TABLE IF NOT EXISTS container_update_state (
+		container_name TEXT PRIMARY KEY,
+		failed_digest TEXT NOT NULL DEFAULT '',
+		failed_error TEXT NOT NULL DEFAULT '',
+		failed_at DATETIME,
+		private_warned_at DATETIME,
+		retained_image_id TEXT NOT NULL DEFAULT '',
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
@@ -800,6 +828,27 @@ const VMForcedPoweroffEventMigrationKey = "vm_forced_poweroff_event_migrated"
 // The marker keeps a later unsubscribe from being undone. A row whose events
 // cannot be read is left as it is.
 func migrateVMForcedPoweroffEvent(database *sql.DB) error {
+	return subscribeFailureChannelsOnce(database, VMForcedPoweroffEvent, VMForcedPoweroffEventMigrationKey)
+}
+
+// ContainerUpdateFailedEvent is the Notification Channel event for a
+// post-backup auto-update that left a container not running (#801).
+const ContainerUpdateFailedEvent = "container.update_failed"
+
+// ContainerUpdateFailedEventMigrationKey records the one-time #801
+// subscription.
+const ContainerUpdateFailedEventMigrationKey = "container_update_failed_event_migrated"
+
+// migrateContainerUpdateFailedEvent subscribes every channel that receives
+// backup.failure to container.update_failed, once, like vm.forced_poweroff.
+func migrateContainerUpdateFailedEvent(database *sql.DB) error {
+	return subscribeFailureChannelsOnce(database, ContainerUpdateFailedEvent, ContainerUpdateFailedEventMigrationKey)
+}
+
+// subscribeFailureChannelsOnce subscribes every channel that receives
+// backup.failure to event, once (the marker keeps a later unsubscribe from
+// being undone). A row whose events cannot be read is left as it is.
+func subscribeFailureChannelsOnce(database *sql.DB, event, markerKey string) error {
 	tx, err := database.Begin()
 	if err != nil {
 		return err
@@ -807,7 +856,7 @@ func migrateVMForcedPoweroffEvent(database *sql.DB) error {
 	defer func() { _ = tx.Rollback() }()
 
 	marker, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')
-		ON CONFLICT(key) DO NOTHING`, VMForcedPoweroffEventMigrationKey)
+		ON CONFLICT(key) DO NOTHING`, markerKey)
 	if err != nil {
 		return fmt.Errorf("recording migration: %w", err)
 	}
@@ -833,8 +882,8 @@ func migrateVMForcedPoweroffEvent(database *sql.DB) error {
 		if json.Unmarshal([]byte(raw), &events) != nil {
 			continue
 		}
-		if slices.Contains(events, "backup.failure") && !slices.Contains(events, VMForcedPoweroffEvent) {
-			updates[id] = eventsJSON(append(events, VMForcedPoweroffEvent))
+		if slices.Contains(events, "backup.failure") && !slices.Contains(events, event) {
+			updates[id] = eventsJSON(append(events, event))
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -842,7 +891,7 @@ func migrateVMForcedPoweroffEvent(database *sql.DB) error {
 	}
 	for id, events := range updates {
 		if _, err := tx.Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, events, id); err != nil {
-			return fmt.Errorf("subscribing channel %d to %s: %w", id, VMForcedPoweroffEvent, err)
+			return fmt.Errorf("subscribing channel %d to %s: %w", id, event, err)
 		}
 	}
 	return tx.Commit()

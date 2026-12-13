@@ -19,7 +19,7 @@ func TestEngineUpdaterSkipsAMissingContainer(t *testing.T) {
 	defer func() { _ = u.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	p, out := u.PrepareContainerUpdate(ctx, engine.ContainerUpdateTarget{ID: "vault-test-missing-801", Name: "vault-test-missing-801"})
+	p, out := u.Prepare(ctx, engine.ContainerUpdateTarget{ID: "vault-test-missing-801", Name: "vault-test-missing-801"})
 	if p != nil || out.Status != engine.UpdateSkipped {
 		t.Fatalf("pending = %v, outcome = %+v", p, out)
 	}
@@ -61,10 +61,11 @@ func TestWaitForHealthChecksIsBounded(t *testing.T) {
 	orig := healthWaitBound
 	healthWaitBound = 10 * time.Millisecond
 	t.Cleanup(func() { healthWaitBound = orig })
-	r.healthChecks.Add(1)
-	defer r.healthChecks.Done()
+	wg := r.healthGroup(7)
+	wg.Add(1)
+	defer wg.Done()
 	start := time.Now()
-	r.waitForHealthChecks(0)
+	r.waitForHealthChecks(7)
 	if time.Since(start) > 5*time.Second {
 		t.Fatal("waitForHealthChecks did not give up")
 	}

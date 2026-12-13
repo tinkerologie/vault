@@ -13,8 +13,15 @@ func TestAutoUpdateContainersColumnUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := d.Exec("ALTER TABLE jobs DROP COLUMN auto_update_containers"); err != nil {
-		t.Fatalf("dropping column: %v", err)
+	for _, stmt := range []string{
+		"ALTER TABLE jobs DROP COLUMN auto_update_containers",
+		"ALTER TABLE jobs DROP COLUMN auto_update_observe_seconds",
+		"DROP TABLE container_update_journal",
+		"DROP TABLE container_update_state",
+	} {
+		if _, err := d.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
 	}
 	if _, err := d.Exec("INSERT INTO jobs (name, backup_type_chain) VALUES ('old', 'full')"); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -31,8 +38,14 @@ func TestAutoUpdateContainersColumnUpgrade(t *testing.T) {
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("ListJobs: %v %v", jobs, err)
 		}
-		if j := jobs[0]; j.AutoUpdateContainers == nil || j.AutoUpdateContainersEnabled() {
-			t.Errorf("pass %d: auto_update_containers = %v, want false", pass, j.AutoUpdateContainers)
+		if j := jobs[0]; j.AutoUpdateContainers == nil || j.AutoUpdateContainersEnabled() || j.AutoUpdateObserveSeconds != DefaultAutoUpdateObserveSeconds {
+			t.Errorf("pass %d: auto_update_containers = %v, observe %d", pass, j.AutoUpdateContainers, j.AutoUpdateObserveSeconds)
+		}
+		if _, err := d2.ListContainerUpdateJournal(); err != nil {
+			t.Errorf("pass %d: journal table: %v", pass, err)
+		}
+		if _, err := d2.GetContainerUpdateState("x"); err != nil {
+			t.Errorf("pass %d: state table: %v", pass, err)
 		}
 		_ = d2.Close()
 	}

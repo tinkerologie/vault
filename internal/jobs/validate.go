@@ -147,6 +147,10 @@ func normalize(job *db.Job) error {
 	}
 
 	// 0 means the default (create) or the saved value (update).
+	if t := job.AutoUpdateObserveSeconds; t != 0 && (t < db.MinAutoUpdateObserveSeconds || t > db.MaxAutoUpdateObserveSeconds) {
+		return invalid("auto_update_observe_seconds", "auto_update_observe_seconds must be between %d and %d seconds",
+			db.MinAutoUpdateObserveSeconds, db.MaxAutoUpdateObserveSeconds)
+	}
 	if t := job.VMShutdownTimeoutSeconds; t != 0 && (t < MinVMShutdownTimeoutSeconds || t > MaxVMShutdownTimeoutSeconds) {
 		return invalid("vm_shutdown_timeout_seconds", "vm_shutdown_timeout_seconds must be between %d and %d seconds",
 			MinVMShutdownTimeoutSeconds, MaxVMShutdownTimeoutSeconds)

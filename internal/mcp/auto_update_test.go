@@ -32,4 +32,8 @@ func TestMCPAutoUpdateContainers(t *testing.T) {
 	if job, _ := database.GetJob(jobID); !job.AutoUpdateContainersEnabled() {
 		t.Fatal("omitting auto_update_containers switched it off")
 	}
+	callTool(t, session, ctx, "update_job", map[string]any{"id": jobID, "auto_update_observe_seconds": 90})
+	if job, _ := database.GetJob(jobID); job.AutoUpdateObserveSeconds != 90 {
+		t.Fatalf("observe = %d, want 90", job.AutoUpdateObserveSeconds)
+	}
 }

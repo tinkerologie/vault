@@ -14,68 +14,122 @@ import (
 )
 
 // fakeUpdater is the engine's post-backup auto-update (#801) for runner
-// tests: it records pulls, stops and replacements in the shared event log.
+// tests: it records checks, stops and replacements in the shared event log
+// and journals like the engine does.
 type fakeUpdater struct {
 	ev *orchEvents
 	mu sync.Mutex
-	// prepared answers PrepareContainerUpdate without a pending update
-	// (skipped, up to date).
+	// prepared answers Prepare without a pending update (skipped, up to
+	// date).
 	prepared map[string]engine.ContainerUpdateOutcome
 	// replaced is Replace's outcome; updated by default.
 	replaced map[string]engine.ContainerUpdateOutcome
 	stopFail map[string]bool
-	targets  map[string]engine.ContainerUpdateTarget
+	// downAfterAbandon makes Abandon (and a hold's restart) fail.
+	downAfterAbandon map[string]bool
+	// holdErr / notRunning shape Hold.
+	holdErr    map[string]error
+	notRunning map[string]bool
+	reconciled map[string]engine.ReconcileResult
+	targets    map[string]engine.ContainerUpdateTarget
 	// onReplace runs when a replacement starts (to observe ordering).
 	onReplace func(name string)
+	onPrepare func(name string)
 	closed    int
 }
 
 func newFakeUpdater(ev *orchEvents) *fakeUpdater {
 	return &fakeUpdater{ev: ev, prepared: map[string]engine.ContainerUpdateOutcome{},
 		replaced: map[string]engine.ContainerUpdateOutcome{}, stopFail: map[string]bool{},
-		targets: map[string]engine.ContainerUpdateTarget{}}
+		downAfterAbandon: map[string]bool{}, holdErr: map[string]error{}, notRunning: map[string]bool{},
+		reconciled: map[string]engine.ReconcileResult{}, targets: map[string]engine.ContainerUpdateTarget{}}
 }
 
 func (u *fakeUpdater) Close() error { u.mu.Lock(); u.closed++; u.mu.Unlock(); return nil }
 
-func (u *fakeUpdater) PrepareContainerUpdate(_ context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, engine.ContainerUpdateOutcome) {
+func (u *fakeUpdater) Prepare(_ context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, engine.ContainerUpdateOutcome) {
 	u.mu.Lock()
 	u.targets[t.Name] = t
 	out, final := u.prepared[t.Name]
 	u.mu.Unlock()
 	u.ev.add("pull:" + t.Name)
+	if u.onPrepare != nil {
+		u.onPrepare(t.Name)
+	}
 	if final {
 		return nil, out
 	}
-	return &fakePending{u: u, name: t.Name}, engine.ContainerUpdateOutcome{OldDigest: "sha256:aaaaaaaaaaaa", NewDigest: "sha256:bbbbbbbbbbbb"}
+	return &fakePending{u: u, t: t}, engine.ContainerUpdateOutcome{OldDigest: "sha256:aaaaaaaaaaaa", NewDigest: "sha256:bbbbbbbbbbbb"}
+}
+
+func (u *fakeUpdater) Hold(_ context.Context, t engine.ContainerUpdateTarget) (pendingContainerUpdate, error) {
+	if err := u.holdErr[t.Name]; err != nil {
+		return nil, err
+	}
+	if u.notRunning[t.Name] {
+		return nil, nil
+	}
+	return &fakePending{u: u, t: t, hold: true}, nil
+}
+
+func (u *fakeUpdater) Reconcile(_ context.Context, e engine.UpdateJournalEntry) engine.ReconcileResult {
+	u.ev.add("reconcile:" + e.Name)
+	if res, ok := u.reconciled[e.Name]; ok {
+		return res
+	}
+	return engine.ReconcileResult{Actions: []string{"started " + e.Name}}
 }
 
 type fakePending struct {
 	u       *fakeUpdater
-	name    string
+	t       engine.ContainerUpdateTarget
+	hold    bool
 	stopped bool
 	done    bool
 }
 
-func (p *fakePending) Stop(context.Context) error {
-	p.u.ev.add("upd-stop:" + p.name)
-	if p.u.stopFail[p.name] {
+func (p *fakePending) journal(phase string) error {
+	if p.t.Journal == nil {
+		return nil
+	}
+	return p.t.Journal(engine.UpdateJournalEntry{Phase: phase, Name: p.t.Name, OriginalID: p.t.ID, Hold: p.hold})
+}
+
+func (p *fakePending) Stop(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := p.journal(engine.JournalStopping); err != nil {
+		return err
+	}
+	p.u.ev.add("upd-stop:" + p.t.Name)
+	if p.u.stopFail[p.t.Name] {
 		return errors.New("stop timed out")
 	}
 	p.stopped = true
 	return nil
 }
 
-func (p *fakePending) Replace(context.Context) engine.ContainerUpdateOutcome {
-	p.done = true
-	p.u.ev.add("replace:" + p.name)
-	if p.u.onReplace != nil {
-		p.u.onReplace(p.name)
+func (p *fakePending) Replace(abort context.Context) engine.ContainerUpdateOutcome {
+	if p.hold {
+		p.done = true
+		p.u.ev.add("upd-start:" + p.t.Name)
+		if p.u.downAfterAbandon[p.t.Name] {
+			return engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped, ContainerDown: true, Error: "start refused"}
+		}
+		return engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped}
 	}
-	if out, ok := p.u.replaced[p.name]; ok {
+	p.done = true
+	_ = p.journal(engine.JournalRenaming)
+	p.u.ev.add("replace:" + p.t.Name)
+	if p.u.onReplace != nil {
+		p.u.onReplace(p.t.Name)
+	}
+	if out, ok := p.u.replaced[p.t.Name]; ok {
 		return out
 	}
-	return engine.ContainerUpdateOutcome{Status: engine.UpdateUpdated, OldDigest: "sha256:aaaaaaaaaaaa", NewDigest: "sha256:bbbbbbbbbbbb"}
+	return engine.ContainerUpdateOutcome{Status: engine.UpdateUpdated, OldDigest: "sha256:aaaaaaaaaaaa", NewDigest: "sha256:bbbbbbbbbbbb",
+		RetainedImageID: "sha256:old-" + p.t.Name}
 }
 
 func (p *fakePending) Abandon(_ context.Context, reason string) engine.ContainerUpdateOutcome {
@@ -84,7 +138,10 @@ func (p *fakePending) Abandon(_ context.Context, reason string) engine.Container
 	}
 	p.done = true
 	if p.stopped {
-		p.u.ev.add("upd-restart:" + p.name)
+		p.u.ev.add("upd-restart:" + p.t.Name)
+		if p.u.downAfterAbandon[p.t.Name] {
+			return engine.ContainerUpdateOutcome{Status: engine.UpdateFailed, ContainerDown: true, Error: reason + "; starting it again failed"}
+		}
 	}
 	return engine.ContainerUpdateOutcome{Status: engine.UpdateSkipped, Reason: reason, Warning: true}
 }
@@ -288,10 +345,10 @@ func TestAutoUpdateRollbackIsAWarningNotAPartialBackup(t *testing.T) {
 	}
 }
 
-// Containers of one Container Group that need an update stop together in
-// reverse start order and are replaced in start order with the autostart
-// wait between them. Up-to-date members are not touched; Coordinate
-// stop/start only members are skipped.
+// When any member of a Container Group is updated the whole group stops in
+// reverse start order and starts in start order with the autostart waits;
+// only the members with a new image are replaced. Coordinate stop/start
+// only members are never updated.
 func TestAutoUpdateCoordinatesAContainerGroup(t *testing.T) {
 	f := newUpdateFixture(t, "one_by_one", "0=\"db\"\n1=\"cache\"\n2=\"app\"\n3=\"vpn\"\n", "db 5\ncache 3\n", true, [][2]string{
 		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`}, {"cache", `{"group":"stack"}`},
@@ -299,8 +356,10 @@ func TestAutoUpdateCoordinatesAContainerGroup(t *testing.T) {
 	})
 	f.upd.prepared["cache"] = engine.ContainerUpdateOutcome{Status: engine.UpdateUpToDate}
 	run := f.run(t)
-	want := "pull:db pull:cache pull:app upd-stop:app upd-stop:db replace:db wait:5s replace:app"
-	if got := f.ev.only("pull:", "upd-stop:", "replace:", "wait:"); !strings.HasSuffix(got, want) {
+	// The whole group goes down while db and app are replaced: the
+	// up-to-date cache and the Coordinate stop/start only vpn are held too.
+	want := "pull:db pull:cache pull:app upd-stop:vpn upd-stop:app upd-stop:cache upd-stop:db replace:db wait:5s upd-start:cache wait:3s replace:app upd-start:vpn"
+	if got := f.ev.only("pull:", "upd-stop:", "replace:", "wait:", "upd-start:"); !strings.HasSuffix(got, want) {
 		t.Fatalf("sequence =\n %s\nwant suffix\n %s", got, want)
 	}
 	res := f.results(t, run)
