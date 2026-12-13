@@ -1296,7 +1296,10 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// needsStop is final here. A dump is only worth reloading over the restored
 	// volume when that volume was read from a still-running server and so may be
 	// torn — see DatabaseReplayMarker.
-	if dumpCaptured && wasRunning && !needsStop {
+	volumeSources := func() []string {
+		return snapshotSources(inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes)
+	}
+	if dumpCaptured && wasRunning && !needsStop && !sharedViewCovers(ctx, needsStop, volumeSources) {
 		if err := writeDatabaseReplayMarker(destDir); err != nil {
 			return nil, fmt.Errorf("recording database replay marker for %s: %w", item.Name, err)
 		}
@@ -1307,9 +1310,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 
 	// Stop, then (Snapshot-and-Resume) snapshot and start again at once;
 	// otherwise the container stays stopped until its volumes are archived.
-	q, err := h.beginQuiesce(ctx, item, containerID, needsStop, func() []string {
-		return snapshotSources(inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes)
-	}, progress)
+	q, err := h.beginQuiesce(ctx, item, containerID, needsStop, volumeSources, progress)
 	if err != nil {
 		return nil, err
 	}
@@ -2856,12 +2857,13 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	}
 
 	// needsStop is final here — see the matching comment on the classic path.
-	if _, hasDump := m.Files[ContainerDBDumpKey]; hasDump && wasRunning && !needsStop {
+	volumeSources := func() []string {
+		return snapshotSources(inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes)
+	}
+	if _, hasDump := m.Files[ContainerDBDumpKey]; hasDump && wasRunning && !needsStop && !sharedViewCovers(ctx, needsStop, volumeSources) {
 		m.Files[ContainerDBReplayKey] = dedup.ManifestEntry{}
 	}
-	q, err := h.beginQuiesce(ctx, item, containerID, needsStop, func() []string {
-		return snapshotSources(inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes)
-	}, progress)
+	q, err := h.beginQuiesce(ctx, item, containerID, needsStop, volumeSources, progress)
 	if err != nil {
 		return dedup.ID{}, err
 	}

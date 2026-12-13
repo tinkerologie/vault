@@ -105,9 +105,15 @@ Container orchestration fields on the job payload (#798):
 
 Snapshot-and-Resume (#799):
 
-- `snapshot_resume` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value. It applies to `one_by_one` container backups; `stop_all` keeps containers stopped for the whole batch and does not use it.
+- `snapshot_resume` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value. It applies to `one_by_one` container backups, Container Groups and `stop_all` batches; in `stop_all` and in a group, one snapshot per dataset or subvolume is shared by every container that qualifies.
 - Per container item `settings.snapshot_resume`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. `no_stop` wins over it.
 - Each container entry in a Backup Run's per-item `log` can carry `snapshot_mode` (`zfs`, `btrfs`, `fallback` or `disabled`), `snapshot_fallback_reason` (only with `fallback`) and `container_downtime_ms`. A fallback is informational and does not make the run partial.
+
+Container Groups (#800):
+
+- Per container item `settings.group`: a string, trimmed, at most 64 characters, no control characters. Container items with the same group stop, back up and start together. A non-string value returns `400`.
+- Per container item `settings.skip_backup`: boolean, **Coordinate stop/start only**. `true` needs a non-empty `group` (otherwise `400`), and each group needs at least one container without it (otherwise `400`): the container is stopped and started with its group but not backed up, and it does not count in the run's `items_total`. A run whose remaining containers are all Coordinate stop/start only fails (nothing was backed up).
+- Each container entry in a Backup Run's per-item `log` can carry `container_group`. A Coordinate stop/start only container that Vault could not restart adds a `failed` entry; one that failed to stop is a run-log warning.
 
 Cold VM backup fields on the job payload (#836). They apply only when `vm_mode` is `cold`:
 

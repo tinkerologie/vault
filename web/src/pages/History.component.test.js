@@ -221,6 +221,14 @@ describe('labels and error hints (#694, #711)', () => {
     expect(screen.queryByText('btrfs Snapshot')).toBeNull()
   })
 
+  it('names the Container Group of a container item (#800)', async () => {
+    const log = JSON.stringify([{ name: 'immich', type: 'container', status: 'ok', container_group: 'photos', snapshot_mode: 'zfs' }])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+    render(History)
+    const chip = await screen.findByText('Group: photos')
+    expect(chip.getAttribute('title')).toMatch(/Stopped and started together with its Container Group "photos"/)
+  })
+
   it('shows an unknown error as raw text', async () => {
     api.getHistory.mockResolvedValue([{ ...failed, log: JSON.stringify([{ name: 'db', type: 'container', status: 'failed', error: 'checksum mismatch in chunk 42' }]) }])
     render(History)

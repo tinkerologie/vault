@@ -24,6 +24,10 @@ _Avoid_: stack, batch when referring to a subset of a Job's containers
 The order a Job stops and restarts its containers: the Unraid Docker-tab order, or the Job's own item order. Containers stop in the reverse of their start order.
 _Avoid_: priority, boot order when referring to a Job's container sequence
 
+**Coordinate stop/start only**:
+A grouped container that Vault stops and starts with its Container Group but does not back up (`skip_backup`).
+_Avoid_: stop-only, skip when referring to a group member left out of the backup
+
 **Autostart Delay**:
 The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
 _Avoid_: start delay, sleep
