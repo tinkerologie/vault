@@ -172,7 +172,6 @@ type batchMember struct {
 func (m batchMember) name() string         { return m.item.ItemName }
 func (m batchMember) coordinateOnly() bool { return db.CoordinateOnly(m.settings) }
 func (m batchMember) keepRunning() bool    { b, _ := m.settings["no_stop"].(bool); return b }
-func (m batchMember) databaseDump() bool   { b, _ := m.settings["database_dump"].(bool); return b }
 
 // stoppable: a member a batch stops. One that could not be inspected is
 // still stopped (the stop inspects it again and a failure aborts the
@@ -433,14 +432,16 @@ func (g *groupRun) probeMembers(ctx context.Context) {
 }
 
 // needsStop applies the group skip rule: the group is left running only
-// when every member that is backed up is unchanged and none takes a
-// Database Dump.
+// when every member that is backed up is unchanged and none makes a live
+// copy before its stop (a Database Dump or SQLite Online Backup, #791) —
+// the engine's own rule, so it never stops such a member alone. A Keep
+// running member is never stopped, so only its changes count.
 func (g *groupRun) needsStop() bool {
 	for _, m := range g.members {
 		if m.coordinateOnly() {
 			continue
 		}
-		if m.databaseDump() || m.changedOrUnknown() {
+		if m.changedOrUnknown() || (!m.keepRunning() && engine.LiveCopyBeforeStop(m.settings)) {
 			return true
 		}
 	}

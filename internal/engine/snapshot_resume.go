@@ -292,6 +292,11 @@ func liveCopyBeforeStop(settings map[string]any) bool {
 	return databaseDumpEnabled(settings) || SQLiteOnlineBackupEnabled("container", settings)
 }
 
+// LiveCopyBeforeStop is liveCopyBeforeStop for a container item's own
+// settings, so a batch (#800 Container Groups) applies the same "never
+// unchanged" rule as the container's backup.
+func LiveCopyBeforeStop(settings map[string]any) bool { return liveCopyBeforeStop(settings) }
+
 // restart starts the container again if this backup stopped it. It is
 // detached from cancellation (StartContainer) and runs at most once.
 func (q *quiesce) restart() {

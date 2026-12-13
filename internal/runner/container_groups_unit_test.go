@@ -407,3 +407,47 @@ func TestStopAllEarlyPrefixKeepsAGroupWhole(t *testing.T) {
 		t.Fatalf("sequence =\n %s\nwant\n %s", got, want)
 	}
 }
+
+// SQLite Online Backup (#791) is a live copy like a Database Dump: the
+// engine never skips such a container as unchanged, so neither does its
+// group (otherwise the engine would stop that member alone).
+func TestContainerGroupSQLiteOnlineBackupForcesTheGroupStop(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack","sqlite_online_backup":true}`}, {"db", `{"group":"stack"}`},
+	})
+	f.prober.unchanged = map[string]bool{"db": true, "app": true}
+	f.run(t)
+	if got := f.ev.only("stop:"); got != "stop:app stop:db" {
+		t.Fatalf("stops = %q", got)
+	}
+
+	// A Keep running member's live copy (SQLite on by default for it) does
+	// not stop an unchanged group: it is never stopped itself.
+	g := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"side\"\n", "", [][2]string{
+		{"side", `{"group":"stack","no_stop":true}`}, {"db", `{"group":"stack"}`},
+	})
+	g.prober.unchanged = map[string]bool{"db": true, "side": true}
+	g.run(t)
+	if got := g.ev.only("stop:"); got != "" {
+		t.Fatalf("stops = %q", got)
+	}
+}
+
+// The SQLite setting is resolved from the item's own settings: the group's
+// forced no_stop (the group stopped it) must not switch SQLite Online
+// Backup on, while a real Keep running member keeps the #791 default.
+func TestContainerGroupSQLiteSettingFollowsTheItem(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n2=\"side\"\n", "", [][2]string{
+		{"side", `{"group":"stack","no_stop":true}`}, {"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	f.run(t)
+	if f.backup.settings["db"]["no_stop"] != true {
+		t.Fatal("db was stopped by the group")
+	}
+	if got := f.backup.settings["db"][engine.SettingSQLiteOnlineBackup]; got != false {
+		t.Errorf("db sqlite_online_backup = %v, want false", got)
+	}
+	if got := f.backup.settings["side"][engine.SettingSQLiteOnlineBackup]; got != true {
+		t.Errorf("side (Keep running) sqlite_online_backup = %v, want true", got)
+	}
+}
