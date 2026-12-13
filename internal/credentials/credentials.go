@@ -387,9 +387,26 @@ func destinationValue(storageType, field string, v any) string {
 		return originOf(s)
 	}
 	if strings.HasSuffix(field, "_url") {
-		return originOf(s)
+		return urlIdentity(s)
 	}
 	return s
+}
+
+// urlIdentity reduces a URL to what decides where a request lands: its
+// origin, path and query. Many receivers (Zapier, Make, webhook.site, a
+// reverse proxy in front of several apps) put each tenant in the path, so a
+// new path on the same host is a new destination. Scheme and host case, a
+// default port and a trailing slash are cosmetic.
+func urlIdentity(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+	id := originOf(u.String()) + strings.TrimRight(u.EscapedPath(), "/")
+	if u.RawQuery != "" {
+		id += "?" + u.RawQuery
+	}
+	return id
 }
 
 // originOf reduces a URL to its scheme, host and port.
@@ -462,9 +479,10 @@ func MergeStorageEdit(storedType, newType, incoming, existing string) (string, e
 // fields that decide where its secrets go, such as Notification Channel
 // providers. A nil destFields applies the strict rule (any visible change
 // counts); an empty slice declares no visible destination field, as for a
-// fixed SaaS host. Whatever is declared, a masked field holding a URL (such
-// as webhook_url) that is retyped to another origin is always a destination
-// change while any other secret keeps its marker.
+// fixed SaaS host. Declared *_url fields are compared by origin, path and
+// query. Whatever is declared, a masked field holding a URL (such as
+// webhook_url) that is retyped to anything but its stored URL is always a
+// destination change while any other secret keeps its marker.
 func MergeConfigEdit(typeChanged bool, destFields []string, incoming, existing string) (string, error) {
 	return mergeEdit(typeChanged, func(in, ex map[string]any) bool {
 		return fieldsChanged("", destFields, destFields != nil, in, ex)
@@ -505,18 +523,21 @@ func mergeEdit(typeChanged bool, destChanged func(in, ex map[string]any) bool, i
 	return Preserve(incoming, existing), nil
 }
 
-// maskedURLMoved reports whether a retyped masked field holds a URL on a
-// different origin from its stored value. Such a field is a secret and a
+// maskedURLMoved reports whether a retyped masked URL field differs from its
+// stored value in origin, path or query. Such a field is a secret and a
 // destination at once (a webhook URL), so visible destination checks miss it.
 // A stored value that can't be read (still sealed) counts as moved.
 func maskedURLMoved(in, ex map[string]any) bool {
 	for k, v := range in {
 		s, ok := v.(string)
-		if !ok || s == RedactionMarker || !IsMaskedKey(k) || !looksLikeURL(s) {
+		if !ok || s == RedactionMarker || !IsMaskedKey(k) {
 			continue
 		}
 		old, _ := foldGet(ex, k).(string)
-		if old == "" || isSealed(old) || originOf(s) != originOf(old) {
+		if !looksLikeURL(s) && !looksLikeURL(old) {
+			continue
+		}
+		if old == "" || isSealed(old) || urlIdentity(s) != urlIdentity(old) {
 			return true
 		}
 	}

@@ -20,7 +20,9 @@ Vault sends alerts through **Notification Channels**: database rows (`notificati
 - **Secrets follow ADR 0005.** Reads return the redaction marker. Sending the marker back keeps the stored secret only while the destination stays the same; otherwise the edit returns `ErrSecretRetarget`. "Destination" covers two things:
 
   - the provider's declared visible destination fields
-  - any masked field holding a URL, such as `webhook_url`, retyped to another origin. This holds whatever the provider declares, so a webhook URL can't be moved to carry a kept auth header or signing key elsewhere.
+  - any masked field holding a URL, such as `webhook_url`, retyped to anything but its stored URL. This holds whatever the provider declares, so a webhook URL can't be moved to carry a kept auth header or signing key elsewhere.
+
+  URLs are compared by origin, path and query (scheme and host case, a default port and a trailing slash don't count), for declared `*_url` fields such as a server URL too. Many receivers (Zapier, Make, webhook.site, a reverse proxy in front of several apps) put each tenant in the path, so a new path on the same host is a new destination (#786 review).
 
   The draft test endpoint applies the same rule when given a saved channel's ID.
 

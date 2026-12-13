@@ -382,7 +382,7 @@ Notification Channels are where Vault sends backup, restore and Anomaly alerts (
 
 A channel has `id`, `name` (1–64 characters, unique ignoring case), `type`, `enabled`, `builtin`, `events` (event keys), `min_anomaly_severity` (`""`, `info`, `warning` or `critical`; empty defers to the global and per-Job Anomaly settings), and `config`, the provider settings. Responses add `credentials_locked`, `warnings` (`plaintext_lan` when the channel sends over plain HTTP on the LAN), `job_count`, `last_sent_at`, `last_error` and `last_error_at`.
 
-Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the like) are sealed at rest and every read returns them as `"••••••••"`. Send the marker back to keep the stored value. Changing a destination while sending a marker is refused with `400`: re-enter the secrets so they cannot be sent somewhere new. A destination is a provider's server URL, or a masked URL such as `webhook_url` retyped to another scheme, host or port. A sealed value or a marker with no stored value is refused. The draft test accepts an optional `id`, applying the same rules against that saved channel.
+Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the like) are sealed at rest and every read returns them as `"••••••••"`. Send the marker back to keep the stored value. Changing a destination while sending a marker is refused with `400`: re-enter the secrets so they cannot be sent somewhere new. A destination is a provider's server URL, or a masked URL such as `webhook_url`; either counts as changed when its scheme, host, port, path or query differs (host case, a default port and a trailing slash don't count). A sealed value or a marker with no stored value is refused. The draft test accepts an optional `id`, applying the same rules against that saved channel.
 
 The built-in Unraid channel cannot be created, renamed or deleted (`409`). A channel's `type` cannot change. A duplicate name returns `409`. A test to a channel whose secrets this server's `vault.key` cannot open returns `409` (Credentials Locked); a failed delivery returns `502` with the provider's error, secrets removed. Create, update and the draft test validate every setting; a saved channel's own test and real alerts send with invalid optional settings left out.
 
@@ -402,7 +402,7 @@ Operator endpoints must not resolve to loopback, link-local, multicast, cloud me
 | `telegram` | `token` _(secret, bot token)_, `chat_id` (numeric ID or `@channel`), `message_thread_id` (forum topic, optional)                                                                                                                                                   |
 | `webhook`  | `webhook_url` _(secret)_, `auth_header` _(secret, sent as `Authorization`)_, `secret` _(secret, 16–512 characters)_                                                                                                                                                |
 
-Discord, Slack, Pushover and Telegram reach only their fixed HTTPS hosts. ntfy, Gotify and the Generic Webhook use the operator endpoint rules below.
+Discord, Slack, Pushover and Telegram reach only their fixed HTTPS hosts. ntfy, Gotify and the Generic Webhook use the operator endpoint rules above.
 
 The Generic Webhook POSTs `application/json` with an `X-Vault-Event` header and this body:
 

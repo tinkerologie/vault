@@ -97,6 +97,13 @@ func TestPushChannelSecretsCannotBeRetargeted(t *testing.T) {
 	if w, _ := f.do(http.MethodPost, "/channels/test", `{"id":`+id(hook)+`,"type":"webhook",`+moved+`}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("draft test moving the webhook = %d %s", w.Code, w.Body.String())
 	}
+	samehost := `"config":{"webhook_url":"https://hooks.good.example/other-tenant","auth_header":"` + m + `","secret":"` + m + `"}`
+	if w, _ := f.do(http.MethodPut, "/channels/"+id(hook), `{`+samehost+`}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("PUT to a new path on the same host = %d %s", w.Code, w.Body.String())
+	}
+	if w, _ := f.do(http.MethodPost, "/channels/test", `{"id":`+id(hook)+`,"type":"webhook",`+samehost+`}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("draft test to a new path on the same host = %d %s", w.Code, w.Body.String())
+	}
 	ntfy := f.create(`{"name":"N","type":"ntfy","config":{"server_url":"https://ntfy.good.example","topic":"t","token":"tk_kept"}}`)
 	if w, _ := f.do(http.MethodPut, "/channels/"+id(ntfy), `{"config":{"server_url":"https://ntfy.evil.example","topic":"t","token":"`+m+`"}}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("PUT moving ntfy = %d %s", w.Code, w.Body.String())
