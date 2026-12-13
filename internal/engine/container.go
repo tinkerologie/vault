@@ -1815,9 +1815,10 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 
 	// The image archive is located first so a backup without one still fails
 	// with that error, but nothing reaches Docker until the config is approved:
-	// loading an image can retarget shared tags.
+	// loading an image can retarget shared tags. An isolated drill never loads
+	// the image, so its selective chain merge leaves it out.
 	imagePath, err := findArchive(sourceDir, "image.tar")
-	if err != nil {
+	if err != nil && !IsIsolatedDrill(ctx) {
 		return fmt.Errorf("locating image archive: %w", err)
 	}
 

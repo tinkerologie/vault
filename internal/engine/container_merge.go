@@ -31,7 +31,8 @@ func MergeContainerChainStaging(ctx context.Context, stepDirs []string, outDir s
 // the selection names nothing in. A Restore Drill restores a few databases
 // from a large container chain this way without unpacking every volume of
 // every step (#793). An archive whose mount the step's volumes.json does not
-// describe is overlaid whole. A nil selection merges everything.
+// describe is overlaid whole, and the saved image is left out (a drill
+// never loads it). A nil selection merges everything.
 func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, outDir string, selection []string) error {
 	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return fmt.Errorf("creating merge dir: %w", err)
@@ -50,14 +51,21 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 	}
 
-	// image.tar: locate across steps (compression suffix varies).
+	// image.tar: locate across steps (compression suffix varies). A
+	// selective merge serves an isolated Restore Drill, which never loads
+	// the image, so a second copy of it is not staged (#794).
 	for _, stepDir := range slices.Backward(stepDirs) {
-		if src, err := findArchive(stepDir, "image.tar"); err == nil {
-			if err := mergeCopyFile(src, filepath.Join(outDir, filepath.Base(src))); err != nil {
-				return fmt.Errorf("merge image archive: %w", err)
-			}
+		if selection != nil {
 			break
 		}
+		src, err := findArchive(stepDir, "image.tar")
+		if err != nil {
+			continue
+		}
+		if err := mergeCopyFile(src, filepath.Join(outDir, filepath.Base(src))); err != nil {
+			return fmt.Errorf("merge image archive: %w", err)
+		}
+		break
 	}
 
 	// Group each step's volume archives by the VOLUME they hold rather than by
