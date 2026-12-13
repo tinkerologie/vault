@@ -25,6 +25,12 @@ var ErrBootOverwrite = errors.New("a Flash Drive Backup cannot be restored onto 
 // check fails closed.
 var ErrUnresolvedTarget = errors.New("cannot resolve restore location")
 
+// ErrBootDriveRoot refuses any restore whose target is the boot drive itself,
+// its config folder, or a folder that contains the boot drive (such as /),
+// whatever the item: such a restore would replace the running server's boot
+// files. Plugin folders under /boot/config/plugins stay allowed.
+var ErrBootDriveRoot = errors.New("a restore cannot write over the boot drive (/boot), its config folder (/boot/config) or a folder that contains them; choose a staging folder under /mnt or /tmp, or a plugin folder under /boot/config/plugins")
+
 // bootRoot is Root, and a fixture directory in tests.
 var bootRoot = Root
 
@@ -67,7 +73,67 @@ func CheckRestoreTarget(target string) error {
 			return ErrBootOverwrite
 		}
 	}
+	// The kernel's own view of the path as written: a magic link such as
+	// /proc/<pid>/root reads as "/" but leads into another mount namespace,
+	// where the boot drive may be bind-mounted.
+	if sameDeviceAsBootMount(resolvedBoot, trimmed) {
+		return ErrBootOverwrite
+	}
 	return nil
+}
+
+// CheckBootRootTarget applies ErrBootDriveRoot to a folder restore target of
+// any item, Flash Drive or not. A target equal to /boot or /boot/config, or
+// an ancestor of /boot, is refused, as written, after cleaning and after
+// resolving links (dangling ones too), and so is another name for the same
+// folder (a bind mount). A blank target (the item's original location, which
+// callers resolve first) or a relative one (a ZFS dataset) is not a path and
+// passes. Deeper folders such as /boot/config/plugins/<name> pass.
+func CheckBootRootTarget(target string) error {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return nil
+	}
+	cleaned := filepath.Clean(trimmed)
+	boot := filepath.Clean(bootRoot)
+	bootReadings := []string{boot}
+	if rb, err := followLinks(boot); err == nil && rb != boot {
+		bootReadings = append(bootReadings, rb)
+	}
+	readings := []string{cleaned}
+	for _, p := range []string{trimmed, cleaned} {
+		// An unresolvable path cannot be written either; the lexical
+		// reading above still applies.
+		if resolved, err := followLinks(p); err == nil {
+			readings = append(readings, resolved)
+		}
+	}
+	for _, r := range readings {
+		for _, b := range bootReadings {
+			if r == b || r == filepath.Join(b, configDir) || isUnder(r, b) {
+				return ErrBootDriveRoot
+			}
+		}
+		if sameFileAsBoot(boot, r) {
+			return ErrBootDriveRoot
+		}
+	}
+	return nil
+}
+
+// sameFileAsBoot reports whether target is the boot drive's root or config
+// folder under another name, such as a bind mount.
+func sameFileAsBoot(boot, target string) bool {
+	info, err := os.Stat(target)
+	if err != nil {
+		return false
+	}
+	for _, b := range []string{boot, filepath.Join(boot, configDir)} {
+		if bi, err := os.Stat(b); err == nil && os.SameFile(info, bi) {
+			return true
+		}
+	}
+	return false
 }
 
 // maxLinks bounds the symlinks followLinks resolves, like the kernel's
@@ -195,51 +261,123 @@ func (o Options) WritesDiskCfg(filePaths []string) bool {
 	return false
 }
 
-var startArrayYes = regexp.MustCompile(`(?m)^([ \t]*startArray[ \t]*=[ \t]*)"yes"`)
+// startArrayLine matches a startArray setting in any form Unraid's ini parser
+// reads: double-quoted, single-quoted or bare, with any spacing.
+var startArrayLine = regexp.MustCompile(`(?m)^([ \t]*startArray[ \t]*=[ \t]*)(["']?)([^"'\r\n]*?)(["']?)([ \t]*\r?)$`)
 
-// DisableArrayAutostart rewrites startArray="yes" to startArray="no" in the
-// contents of a disk.cfg and leaves every other byte as it was.
-func DisableArrayAutostart(diskCfg []byte) []byte {
-	return startArrayYes.ReplaceAll(diskCfg, []byte(`${1}"no"`))
+// AutostartResult says what the Array Start Safeguard did to a disk.cfg.
+type AutostartResult struct {
+	// Changed is true when a startArray "yes" was rewritten to "no".
+	Changed bool
+	// Before is the value that was rewritten, as written (case kept).
+	Before string
+	// Unrecognised holds a startArray value that is neither yes nor no, as
+	// written with its quotes. It is left alone and callers warn about it.
+	Unrecognised string
+}
+
+// DisableArrayAutostart rewrites a startArray "yes" (any case, quoted or not)
+// to "no" in the contents of a disk.cfg, keeping the quotes and every other
+// byte, and reports what it found.
+func DisableArrayAutostart(diskCfg []byte) ([]byte, AutostartResult) {
+	var res AutostartResult
+	out := startArrayLine.ReplaceAllFunc(diskCfg, func(line []byte) []byte {
+		m := startArrayLine.FindSubmatch(line)
+		value := string(m[3])
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "yes":
+			res.Changed = true
+			res.Before = value
+			return []byte(string(m[1]) + string(m[2]) + "no" + string(m[4]) + string(m[5]))
+		case "no":
+		default:
+			res.Unrecognised = string(m[2]) + value + string(m[4])
+		}
+		return line
+	})
+	return out, res
 }
 
 // DisableArrayAutostartIn applies DisableArrayAutostart to config/disk.cfg
-// under dir, a restored tree in boot-drive layout. A missing disk.cfg is a
-// clean no-op. It works through a handle confined to dir and refuses a
-// disk.cfg that is not a regular file, so a symlink in restored data can
-// never redirect the write. It reports whether the file changed.
-func DisableArrayAutostartIn(dir string) (bool, error) {
+// under dir. Restores pin their destination with PinRestoreRoot and use
+// DisableArrayAutostartInRoot instead.
+func DisableArrayAutostartIn(dir string) (AutostartResult, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return false, fmt.Errorf("opening restored tree: %w", err)
+		return AutostartResult{}, fmt.Errorf("opening restored tree: %w", err)
 	}
 	defer root.Close()
+	return DisableArrayAutostartInRoot(root)
+}
+
+// DisableArrayAutostartInRoot applies DisableArrayAutostart to
+// config/disk.cfg in root, a restored tree in boot-drive layout. A missing
+// disk.cfg is a clean no-op. Every access goes through the handle, so a path
+// swapped after the restore cannot redirect the write, and a disk.cfg that
+// is not a regular file is refused.
+func DisableArrayAutostartInRoot(root *os.Root) (AutostartResult, error) {
 	info, err := root.Lstat(DiskCfg)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return AutostartResult{}, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("inspecting %s: %w", DiskCfg, err)
+		return AutostartResult{}, fmt.Errorf("inspecting %s: %w", DiskCfg, err)
 	}
 	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("%s is not a regular file", DiskCfg)
+		return AutostartResult{}, fmt.Errorf("%s is not a regular file", DiskCfg)
 	}
 	if info.Size() > maxDiskCfgSize {
-		return false, fmt.Errorf("%s is larger than %d bytes", DiskCfg, maxDiskCfgSize)
+		return AutostartResult{}, fmt.Errorf("%s is larger than %d bytes", DiskCfg, maxDiskCfgSize)
 	}
 	data, err := root.ReadFile(DiskCfg)
 	if err != nil {
-		return false, fmt.Errorf("reading %s: %w", DiskCfg, err)
+		return AutostartResult{}, fmt.Errorf("reading %s: %w", DiskCfg, err)
 	}
-	out := DisableArrayAutostart(data)
+	out, res := DisableArrayAutostart(data)
 	if bytes.Equal(out, data) {
-		return false, nil
+		return res, nil
 	}
 	if err := root.WriteFile(DiskCfg, out, info.Mode().Perm()); err != nil {
-		return false, fmt.Errorf("rewriting %s: %w", DiskCfg, err)
+		return AutostartResult{}, fmt.Errorf("rewriting %s: %w", DiskCfg, err)
 	}
 	_ = root.Chtimes(DiskCfg, info.ModTime(), info.ModTime())
-	return true, nil
+	return res, nil
+}
+
+// PinRestoreRoot creates dir if needed and opens it as a handle for the
+// Array Start Safeguard, after checking it is not on the boot drive. The
+// handle keeps pointing at this folder even if its path is swapped for a
+// link later, so the rewrite after the restore cannot reach /boot.
+func PinRestoreRoot(dir string) (*os.Root, error) {
+	if err := CheckRestoreTarget(dir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, fmt.Errorf("creating restore location: %w", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("opening restore location: %w", err)
+	}
+	pinned, err := root.Stat(".")
+	if err == nil {
+		// Re-check now that the folder is open: the path must still be
+		// allowed and still name the folder the handle holds.
+		if err = CheckRestoreTarget(dir); err == nil {
+			var info os.FileInfo
+			if info, err = os.Stat(dir); err == nil && !os.SameFile(info, pinned) {
+				err = fmt.Errorf("restore location %q changed while it was opened", dir)
+			}
+		}
+	}
+	if err == nil && sameFileAsBoot(filepath.Clean(bootRoot), dir) {
+		err = ErrBootOverwrite
+	}
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return root, nil
 }
 
 // ExportFileName names a Flash Drive ZIP export the way Unraid names its own

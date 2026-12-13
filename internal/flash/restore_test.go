@@ -182,7 +182,7 @@ func TestDisableArrayAutostartRewritesOnlyStartArray(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := string(DisableArrayAutostart([]byte(c.in))); got != c.out {
+			if got, _ := DisableArrayAutostart([]byte(c.in)); string(got) != c.out {
 				t.Fatalf("got %q, want %q", got, c.out)
 			}
 		})
@@ -192,8 +192,8 @@ func TestDisableArrayAutostartRewritesOnlyStartArray(t *testing.T) {
 func TestDisableArrayAutostartInTree(t *testing.T) {
 	dir := t.TempDir()
 	// Absent disk.cfg: a clean no-op.
-	if changed, err := DisableArrayAutostartIn(dir); err != nil || changed {
-		t.Fatalf("absent = %v, %v", changed, err)
+	if res, err := DisableArrayAutostartIn(dir); err != nil || res.Changed {
+		t.Fatalf("absent = %+v, %v", res, err)
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "config"), 0o750); err != nil {
 		t.Fatal(err)
@@ -202,9 +202,9 @@ func TestDisableArrayAutostartInTree(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte("startArray=\"yes\"\nfsAutoFormat=\"no\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := DisableArrayAutostartIn(dir)
-	if err != nil || !changed {
-		t.Fatalf("rewrite = %v, %v", changed, err)
+	res, err := DisableArrayAutostartIn(dir)
+	if err != nil || !res.Changed {
+		t.Fatalf("rewrite = %+v, %v", res, err)
 	}
 	got, _ := os.ReadFile(cfg)
 	if string(got) != "startArray=\"no\"\nfsAutoFormat=\"no\"\n" {
@@ -214,8 +214,8 @@ func TestDisableArrayAutostartInTree(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %v, want 0600 kept", info.Mode().Perm())
 	}
-	if changed, err := DisableArrayAutostartIn(dir); err != nil || changed {
-		t.Fatalf("second pass = %v, %v, want no change", changed, err)
+	if res, err := DisableArrayAutostartIn(dir); err != nil || res.Changed {
+		t.Fatalf("second pass = %+v, %v, want no change", res, err)
 	}
 }
 
