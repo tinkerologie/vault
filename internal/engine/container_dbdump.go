@@ -198,9 +198,9 @@ func WithDatabaseDumpReporter(ctx context.Context, fn func(DatabaseDumpReport)) 
 	return context.WithValue(ctx, dumpReporterKey{}, fn)
 }
 
-// reportDatabaseDump hands rep to the classic result (when there is one) and
+// ReportDatabaseDump hands rep to the classic result (when there is one) and
 // to any context reporter.
-func reportDatabaseDump(ctx context.Context, res *BackupResult, rep DatabaseDumpReport) {
+func ReportDatabaseDump(ctx context.Context, res *BackupResult, rep DatabaseDumpReport) {
 	if rep.Failed() {
 		log.Printf("engine: %s: database dump failed, continuing with the volume files: %s", rep.ItemName, rep.Failure)
 	}

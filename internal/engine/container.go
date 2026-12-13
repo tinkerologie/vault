@@ -1234,7 +1234,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
 		files, rep := h.classicDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), destDir, item.Compression)
 		if rep != nil {
-			reportDatabaseDump(ctx, result, *rep)
+			ReportDatabaseDump(ctx, result, *rep)
 			dumpCaptured = rep.Captured
 		}
 		if len(files) > 0 {
@@ -2778,7 +2778,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	// Fail-soft like the classic path: a failed dump is reported, never fatal.
 	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
 		if rep := h.chunkedDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), repo, &m); rep != nil {
-			reportDatabaseDump(ctx, nil, *rep)
+			ReportDatabaseDump(ctx, nil, *rep)
 		}
 	}
 
