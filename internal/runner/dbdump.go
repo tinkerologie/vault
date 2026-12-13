@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sync"
@@ -93,4 +94,67 @@ func backupRunStatus(itemsDone, itemsFailed, itemsWithSkips, itemsWithDumpFailur
 	default:
 		return "completed"
 	}
+}
+
+// preStopDumper is the engine seam for the pre-stop live-dump hook.
+type preStopDumper interface {
+	PreStopDatabaseDumpFor(ctx context.Context, containerID, itemName, stageDir string) *engine.LiveDatabaseDump
+}
+
+// newPreStopDumper builds the real dumper; tests replace it.
+var newPreStopDumper = func() (preStopDumper, error) { return engine.NewContainerHandler() }
+
+// preStopDatabaseDumps runs the pre-stop live-dump hook for every container
+// item that asked for a Database Dump, BEFORE stop_all stops them, so the
+// dump talks to a running server. It returns ctx carrying the captured dumps
+// for the container backups to consume, and a cleanup for the staged files.
+// Failures are carried in each dump's report (fail-soft Partial Backup).
+func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []db.JobItem, resolvedIDs map[string]string) (context.Context, func()) {
+	noop := func() {}
+	var wanted []db.JobItem
+	for _, item := range items {
+		if item.ItemType == "container" && itemWantsDatabaseDump(item.Settings) {
+			wanted = append(wanted, item)
+		}
+	}
+	if len(wanted) == 0 {
+		return ctx, noop
+	}
+	dumper, err := newPreStopDumper()
+	if err != nil {
+		// The container backups will report each dump as failed.
+		log.Printf("runner: pre-stop database dumps unavailable: %v", err)
+		return ctx, noop
+	}
+	r.runLog(runID, runLogLevelInfo,
+		fmt.Sprintf("Taking %d Database Dump(s) before stopping containers (stop_all mode)", len(wanted)), nil)
+	dumps := make(map[string]*engine.LiveDatabaseDump, len(wanted))
+	for _, item := range wanted {
+		if ctx.Err() != nil {
+			break
+		}
+		id := item.ItemID
+		if resolved, ok := resolvedIDs[item.ItemName]; ok {
+			id = resolved
+		}
+		if d := dumper.PreStopDatabaseDumpFor(ctx, id, item.ItemName, ""); d != nil {
+			dumps[item.ItemName] = d
+		}
+	}
+	return engine.WithPreStopDatabaseDumps(ctx, dumps), func() {
+		for _, d := range dumps {
+			d.Cleanup()
+		}
+	}
+}
+
+// itemWantsDatabaseDump reads the per-item database_dump opt-in from a Job
+// Item's settings JSON.
+func itemWantsDatabaseDump(settings string) bool {
+	var s map[string]any
+	if json.Unmarshal([]byte(settings), &s) != nil {
+		return false
+	}
+	v, _ := s["database_dump"].(bool)
+	return v
 }

@@ -143,3 +143,56 @@ func TestBackupRunStatus(t *testing.T) {
 		}
 	}
 }
+
+type fakePreStopDumper790 struct {
+	calls []string
+}
+
+func (f *fakePreStopDumper790) PreStopDatabaseDumpFor(_ context.Context, id, name, _ string) *engine.LiveDatabaseDump {
+	f.calls = append(f.calls, name+"@"+id)
+	if name == "nodb" {
+		return nil
+	}
+	return &engine.LiveDatabaseDump{Report: engine.DatabaseDumpReport{ItemName: name, Failure: "x"}}
+}
+
+// stop_all runs the pre-stop hook only for container items that opted in,
+// with resolved IDs, and hands the results to the backups through ctx.
+// Not parallel: swaps the package-level dumper factory.
+func TestPreStopDatabaseDumps(t *testing.T) {
+	r, database, _ := setupTestRunner(t)
+	_, runID := seedDumpRun790(t, database)
+	fake := &fakePreStopDumper790{}
+	orig := newPreStopDumper
+	t.Cleanup(func() { newPreStopDumper = orig })
+	newPreStopDumper = func() (preStopDumper, error) { return fake, nil }
+
+	items := []db.JobItem{
+		{ItemType: "container", ItemName: "pg", ItemID: "old", Settings: `{"database_dump":true}`},
+		{ItemType: "container", ItemName: "web", ItemID: "w", Settings: `{}`},
+		{ItemType: "container", ItemName: "nodb", ItemID: "n", Settings: `{"database_dump":true}`},
+		{ItemType: "folder", ItemName: "f", Settings: `{"database_dump":true}`},
+		{ItemType: "container", ItemName: "bad", ItemID: "b", Settings: `not json`},
+	}
+	ctx, cleanup := r.preStopDatabaseDumps(context.Background(), runID, items, map[string]string{"pg": "new"})
+	defer cleanup()
+	if strings.Join(fake.calls, ",") != "pg@new,nodb@n" {
+		t.Errorf("calls = %v", fake.calls)
+	}
+	if !strings.Contains(runLogMessages790(t, database, runID), "Taking 2 Database Dump(s) before stopping containers") {
+		t.Error("run log does not mention the pre-stop dumps")
+	}
+
+	if ctx == context.Background() {
+		t.Error("ctx carries no dumps for the container backups")
+	}
+
+	// No opted-in items, or no dumper: ctx unchanged.
+	if c, _ := r.preStopDatabaseDumps(context.Background(), runID, items[1:2], nil); c != context.Background() {
+		t.Error("ctx changed with nothing to dump")
+	}
+	newPreStopDumper = func() (preStopDumper, error) { return nil, context.Canceled }
+	if c, _ := r.preStopDatabaseDumps(context.Background(), runID, items, nil); c != context.Background() {
+		t.Error("ctx changed without a dumper")
+	}
+}

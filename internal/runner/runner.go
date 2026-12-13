@@ -1380,6 +1380,15 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
+	// stop_all mode: Database Dumps need a running server, so the pre-stop
+	// live-dump hook runs first and the container backups consume its results
+	// (#790).
+	if job.ContainerMode == "stop_all" {
+		var cleanupDumps func()
+		ctx, cleanupDumps = r.preStopDatabaseDumps(ctx, runID, items, resolvedIDs)
+		defer cleanupDumps()
+	}
+
 	// stop_all mode: stop all container items up-front, set no_stop so the
 	// individual handler skips stop/start, then restart them all after the loop.
 	var stoppedContainerIDs []string

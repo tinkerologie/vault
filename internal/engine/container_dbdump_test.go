@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	containertypes "github.com/moby/moby/api/types/container"
 	mounttypes "github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
 
 	"github.com/tinkerologie/vault/internal/dedup"
 )
@@ -379,7 +381,7 @@ type fakeMetaRepo790 struct {
 	err  error
 }
 
-func (f fakeMetaRepo790) Get(dedup.ID) ([]byte, error)                { return f.body, f.err }
+func (f fakeMetaRepo790) Get(dedup.ID) ([]byte, error)                 { return f.body, f.err }
 func (f fakeMetaRepo790) GetManifest(dedup.ID) (dedup.Manifest, error) { return dedup.Manifest{}, nil }
 
 func TestDatabaseDumpMetaFromManifestErrors(t *testing.T) {
@@ -494,4 +496,32 @@ func TestCapturedDumpStorageFailuresFailSoft(t *testing.T) {
 			t.Errorf("rep = %+v", rep)
 		}
 	})
+}
+
+// The orchestrator entry point resolves the container itself, by stale ID
+// or name, and reports an inspect failure instead of dropping the dump.
+func TestPreStopDatabaseDumpFor(t *testing.T) {
+	t.Parallel()
+
+	c := dbContainer458(true, false)
+	f := backupFake458(c)
+	f.containerInspect = func(_ context.Context, id string) (client.ContainerInspectResult, error) {
+		if id == "stale" {
+			return client.ContainerInspectResult{}, errInspectMissing
+		}
+		return client.ContainerInspectResult{Container: c}, nil
+	}
+	rec := installExec(f, execScript{output: muxFrame(1, pgDumpOutput790)})
+	d := (&ContainerHandler{cli: f}).PreStopDatabaseDumpFor(t.Context(), "stale", "db", t.TempDir())
+	if d == nil || !d.Report.Captured || rec.lastCreate().Env == nil {
+		t.Fatalf("dump = %+v", d)
+	}
+	d.Cleanup()
+
+	missing := &fakeDocker458{}
+	missing.inspectErr = errInspectMissing
+	d = (&ContainerHandler{cli: missing}).PreStopDatabaseDumpFor(t.Context(), "x", "db", "")
+	if d == nil || d.Report.Captured || !strings.Contains(d.Report.Failure, "inspecting container") {
+		t.Errorf("dump = %+v", d)
+	}
 }

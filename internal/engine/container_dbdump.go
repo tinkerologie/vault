@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"github.com/tinkerologie/vault/internal/dedup"
 )
@@ -540,4 +541,27 @@ func liveDumpRequest(containerID, itemName string, inspect container.InspectResp
 		req.Running, req.Restarting, req.Status = inspect.State.Running, inspect.State.Restarting, string(inspect.State.Status)
 	}
 	return req
+}
+
+// PreStopDatabaseDumpFor inspects a container (by ID, falling back to its
+// name, as the backup paths do) and runs PreStopDatabaseDump for it. It is the
+// entry point for orchestrators that hold only an item's name and ID — the
+// runner's stop_all mode, Snapshot-and-Resume, Container Groups. Like the
+// hook, it returns nil for a container running no supported database and
+// never returns an error.
+func (h *ContainerHandler) PreStopDatabaseDumpFor(ctx context.Context, containerID, itemName, stageDir string) *LiveDatabaseDump {
+	res, err := h.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+	if err != nil {
+		res, err = h.cli.ContainerInspect(ctx, itemName, client.ContainerInspectOptions{})
+		if err != nil {
+			return &LiveDatabaseDump{Artifact: DatabaseDumpFile, Report: DatabaseDumpReport{
+				ItemName: itemName,
+				Failure:  fmt.Sprintf("database dump for %s: inspecting container: %v", itemName, err),
+			}}
+		}
+		containerID = res.Container.ID
+	}
+	req := liveDumpRequest(containerID, itemName, res.Container, nil)
+	req.StageDir = stageDir
+	return h.PreStopDatabaseDump(ctx, req)
 }
