@@ -147,6 +147,10 @@ func normalize(job *db.Job) error {
 	}
 
 	// 0 means the default (create) or the saved value (update).
+	if t := job.AutoUpdateObserveSeconds; t != 0 && (t < db.MinAutoUpdateObserveSeconds || t > db.MaxAutoUpdateObserveSeconds) {
+		return invalid("auto_update_observe_seconds", "auto_update_observe_seconds must be between %d and %d seconds",
+			db.MinAutoUpdateObserveSeconds, db.MaxAutoUpdateObserveSeconds)
+	}
 	if t := job.VMShutdownTimeoutSeconds; t != 0 && (t < MinVMShutdownTimeoutSeconds || t > MaxVMShutdownTimeoutSeconds) {
 		return invalid("vm_shutdown_timeout_seconds", "vm_shutdown_timeout_seconds must be between %d and %d seconds",
 			MinVMShutdownTimeoutSeconds, MaxVMShutdownTimeoutSeconds)
@@ -227,6 +231,11 @@ func validateContainerItemFields(items []db.JobItem) error {
 		if v, ok := settings["snapshot_resume"]; ok && v != nil {
 			if s, isStr := v.(string); !isStr || (s != "inherit" && s != "on" && s != "off") {
 				return invalid("snapshot_resume", "snapshot_resume for %s must be inherit, on or off", item.ItemName)
+			}
+		}
+		if v, ok := settings["auto_update"]; ok && v != nil {
+			if s, isStr := v.(string); !isStr || (s != "inherit" && s != "on" && s != "off") {
+				return invalid("auto_update", "auto_update for %s must be inherit, on or off", item.ItemName)
 			}
 		}
 		v, ok := settings["stop_timeout_seconds"]

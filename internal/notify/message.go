@@ -230,3 +230,37 @@ func VMForcedPoweroffMessage(jobName, vm string, timeout time.Duration, reason s
 		Time: time.Now().UTC(),
 	}
 }
+
+// ContainerUpdateFailedMessage reports a post-backup auto-update (#801), or
+// the repair of an interrupted one, that left a container not running.
+// jobName is empty for a repair at daemon start.
+func ContainerUpdateFailedMessage(jobName, container, detail string) Message {
+	source := jobName
+	if source == "" {
+		source = "Vault"
+	}
+	return Message{
+		Event:    EventContainerUpdateFailed,
+		Severity: SeverityCritical,
+		Title:    "❌ Container Left Stopped",
+		Subject:  fmt.Sprintf("Container %q is not running after its auto-update", container),
+		Body: fmt.Sprintf("Vault could not bring %s back after updating its image: %s. "+
+			"Start it from the Unraid Docker tab; the Backup Run's Restore Point holds its data from before the update.", container, detail),
+		Source: source,
+		Fields: []Field{{Name: "Container", Value: container}},
+		Time:   time.Now().UTC(),
+	}
+}
+
+// ContainerUpdateAttentionMessage reports the repair of an interrupted
+// post-backup auto-update (#801) that Vault stopped short of: it left a
+// container it does not own alone, found the original gone, left a stale
+// update's container stopped, or Docker refused the repair too often.
+func ContainerUpdateAttentionMessage(jobName, container, detail string) Message {
+	m := ContainerUpdateFailedMessage(jobName, container, detail)
+	m.Title = "⚠️ Container Update Needs Attention"
+	m.Subject = fmt.Sprintf("Vault stopped repairing the auto-update of %q", container)
+	m.Body = fmt.Sprintf("Vault did not finish repairing an interrupted auto-update of %s: %s. "+
+		"Check %s in the Unraid Docker tab; the Backup Run's Restore Point holds its data from before the update.", container, detail, container)
+	return m
+}

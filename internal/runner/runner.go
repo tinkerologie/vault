@@ -221,6 +221,12 @@ type Runner struct {
 	// batches (#800).
 	containerProbe func() (containerProber, error)
 	batchSnapshots batchSnapshotter
+	// containerUpdate replaces the engine's post-backup auto-update (#801).
+	containerUpdate func() (containerUpdater, error)
+	// healthChecks tracks each run's background container health checks,
+	// so the auto-update phase does not replace a container while its
+	// post-backup health check still watches it (#801).
+	healthChecks runHealthChecks
 
 	// notifier fans Backup Run and Restore Run outcomes out to Notification
 	// Channels (ADR 0015). Nil sends nothing.
@@ -1205,6 +1211,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 	run.ID = runID
+	defer r.forgetHealthGroup(runID)
 
 	// Per-Job Dead Man's Switch (#788): /start now, the outcome once every
 	// other deferred step (including panic recovery) has settled the run.
@@ -1412,6 +1419,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		dedupVerified bool
 		failedNames   []string
 		jobStart      = time.Now()
+		// vaultRestarted names the containers Vault stopped and started
+		// again in this run: the only ones auto-update may touch (#801).
+		vaultRestarted = map[string]bool{}
 	)
 
 	// Resolve the container order once per run (#798): container items run,
@@ -1427,6 +1437,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			items = layoutContainerUnits(items, groupContainerUnits(containerPlan.Start))
 		}
 		r.logContainerOrder(runID, containerPlan)
+	}
+
+	// Repair containers an interrupted auto-update left (#801) before the
+	// run looks them up by name.
+	if hasContainerItems(items) {
+		r.reconcileContainerUpdates(ctx, runID)
 	}
 
 	// Resolve container IDs by name — stored IDs may be stale after
@@ -1922,6 +1938,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemsWithDumpFailures++
 			}
 			r.noteSnapshotResume(runID, item.ItemName, resEntry, result)
+			markVaultRestarted(vaultRestarted, item.ItemName, result)
 			// For ZFS items, capture the snapshot the engine created so future
 			// incremental/differential backups can reference it as their -i
 			// parent (issue #180).
@@ -1994,9 +2011,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			// In per-item mode the engine handler restarts each container after backup.
 			// A Container Group member is checked when its group restarts.
 			if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
+				healthChecks := r.healthGroup(runID)
+				healthChecks.Add(1)
 				go func(itemID, itemName string) {
+					defer healthChecks.Done()
 					defer guardPanic("container health check")
-					result, err := engine.VerifyContainerHealth(itemID, itemName, 60*time.Second)
+					result, err := r.verifyContainerHealth(itemID, itemName, 60*time.Second)
 					if err != nil {
 						log.Printf("runner: health check error for %s: %v", itemName, err)
 						return
@@ -2229,6 +2249,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					itemsWithDumpFailures++
 				}
 				r.noteSnapshotResume(runID, s.dbItem.ItemName, resEntry, s.result)
+				markVaultRestarted(vaultRestarted, s.dbItem.ItemName, s.result)
 				if s.dbItem.ItemType == "zfs" {
 					captureZFSResult(s.engineItem.Settings, s.result, s.dbItem.ItemName, zfsSnapshots, resEntry)
 				}
@@ -2294,6 +2315,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	if stopAll != nil {
 		maps.Copy(restartFailures, stopAll.restartFailures)
 		annotateBatchResults(itemResults, stopAll.outcomes)
+	}
+	if groups != nil {
+		markBatchRestarted(vaultRestarted, groups.outcomes, restartFailures)
+	}
+	if stopAll != nil {
+		markBatchRestarted(vaultRestarted, stopAll.outcomes, restartFailures)
 	}
 	for _, name := range applyRestartFailures(itemResults, restartFailures) {
 		itemsDone--
@@ -2415,6 +2442,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
+	restorePointRecorded := false
 	if itemsDone > 0 {
 		rpMeta := map[string]any{
 			"items":        itemsDone,
@@ -2497,6 +2525,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			}
 		}
 		rpID, err := r.db.CreateRestorePoint(rp)
+		restorePointRecorded = err == nil
 		if err != nil {
 			log.Printf("runner: failed to create restore point for run %d: %v", runID, err)
 		} else if rp.ManifestID != nil {
@@ -2557,6 +2586,20 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		r.runFinalizationStep("retention", jobID, runID, finalizeRetentionTimeout, func(stepCtx context.Context) {
 			r.enforceRetention(stepCtx, localDest, jobID, keepCount, keepDays)
 		})
+	}
+
+	// Post-backup container auto-update (#801): only once the backups are
+	// recorded in a Restore Point, and before the post-script. Its outcomes
+	// are warnings and never change the run's status.
+	if restorePointRecorded && ctx.Err() == nil && !zeroItemsProcessed && hasContainerItems(items) {
+		r.waitForHealthChecks(runID)
+		if r.autoUpdateContainers(ctx, autoUpdatePhase{runID: runID, jobID: jobID, job: job, plan: containerPlan,
+			results: itemResults, restarted: vaultRestarted, resolvedIDs: resolvedIDs}) {
+			run.Log = structuredDetails(itemResults)
+			if err := r.db.UpdateJobRun(run); err != nil {
+				log.Printf("runner: recording auto-update outcomes for run %d: %v", runID, err)
+			}
+		}
 	}
 
 	// Execute post-script if configured. runScript already enforces

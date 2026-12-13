@@ -86,6 +86,9 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 	if job.VMShutdownFailurePolicy == "" {
 		job.VMShutdownFailurePolicy = db.VMShutdownPolicyForce
 	}
+	if job.AutoUpdateObserveSeconds == 0 {
+		job.AutoUpdateObserveSeconds = db.DefaultAutoUpdateObserveSeconds
+	}
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
@@ -135,6 +138,13 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		// A caller that predates #799 omits snapshot_resume.
 		if job.SnapshotResume == nil {
 			job.SnapshotResume = current.SnapshotResume
+		}
+		// A caller that predates #801 omits auto_update_containers.
+		if job.AutoUpdateContainers == nil {
+			job.AutoUpdateContainers = current.AutoUpdateContainers
+		}
+		if job.AutoUpdateObserveSeconds == 0 {
+			job.AutoUpdateObserveSeconds = current.AutoUpdateObserveSeconds
 		}
 		// Likewise a caller that predates #836.
 		if job.VMShutdownTimeoutSeconds == 0 {
