@@ -528,8 +528,15 @@ var alterMigrations = []string{
 	// db_dump_size_drop Anomaly (#790). run_id deliberately has no foreign key:
 	// history must outlive Backup Run log retention. Bounded per item by
 	// RecordDBDumpSample.
-	"CREATE TABLE IF NOT EXISTS db_dump_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, run_id INTEGER NOT NULL, item_name TEXT NOT NULL, uncompressed_bytes INTEGER NOT NULL, recorded_at DATETIME NOT NULL, UNIQUE(run_id, item_name))",
+	"CREATE TABLE IF NOT EXISTS db_dump_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, run_id INTEGER NOT NULL, item_name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', uncompressed_bytes INTEGER NOT NULL, recorded_at DATETIME NOT NULL, UNIQUE(run_id, item_name))",
 	"CREATE INDEX IF NOT EXISTS idx_db_dump_samples_job_item ON db_dump_samples(job_id, item_name, run_id DESC)",
+	// Each new sample bounds its item's history: a different database kind
+	// under the same item name is a different database, so older samples of
+	// another kind are dropped, and at most 30 samples are kept.
+	"CREATE TRIGGER IF NOT EXISTS db_dump_samples_bound AFTER INSERT ON db_dump_samples BEGIN " +
+		"DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND kind <> NEW.kind; " +
+		"DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND id NOT IN (" +
+		"SELECT id FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name ORDER BY run_id DESC LIMIT 30); END",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
@@ -643,4 +650,7 @@ var dataMigrations = []string{
 	// exempt from write-probe health checks, so pre-existing failure state
 	// would otherwise remain stuck forever. Idempotent on re-open.
 	"UPDATE storage_destinations SET last_health_check_at = NULL, last_health_check_status = '', last_health_check_error = '', consecutive_failures = 0, breaker_state = 'closed', breaker_opened_at = NULL WHERE (read_only = 1 OR TRIM(COALESCE(migration_source, '')) != '') AND (last_health_check_at IS NOT NULL OR COALESCE(last_health_check_status, '') != '' OR COALESCE(last_health_check_error, '') != '' OR COALESCE(consecutive_failures, 0) != 0 OR COALESCE(breaker_state, 'closed') != 'closed' OR breaker_opened_at IS NOT NULL)",
+	// Drop Database Dump size history of Job Items that no longer exist
+	// (#790), so a re-added item starts a fresh baseline. Idempotent.
+	pruneOrphanDBDumpSamplesSQL,
 }

@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +14,9 @@ import (
 	mounttypes "github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/storage"
 )
 
 const pgDumpOutput790 = "-- PostgreSQL database cluster dump\nCREATE TABLE t();\n"
@@ -427,9 +431,9 @@ func capturedDump790(t *testing.T, path string) *LiveDatabaseDump {
 	}
 }
 
-// Storing a captured dump can still fail (staged file gone, destination not
-// writable); that too is a soft, reported failure.
-func TestCapturedDumpStorageFailuresFailSoft(t *testing.T) {
+// A staged dump that cannot be read back is a capture failure (soft), and a
+// consumed staged dump is removed at once rather than at the end of the run.
+func TestCapturedDumpCaptureFailuresFailSoft(t *testing.T) {
 	t.Parallel()
 
 	h := &ContainerHandler{cli: &fakeDocker458{}}
@@ -438,36 +442,9 @@ func TestCapturedDumpStorageFailuresFailSoft(t *testing.T) {
 	t.Run("staged dump missing (classic)", func(t *testing.T) {
 		t.Parallel()
 		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, filepath.Join(t.TempDir(), "gone"))})
-		files, rep := h.classicDatabaseDump(ctx, req, t.TempDir(), "")
-		if len(files) != 0 || rep == nil || rep.Captured || !strings.Contains(rep.Failure, "opening staged database dump") {
-			t.Errorf("files=%v rep=%+v", files, rep)
-		}
-	})
-	t.Run("destination missing (classic)", func(t *testing.T) {
-		t.Parallel()
-		staged := filepath.Join(t.TempDir(), "dump")
-		writeFile458(t, staged, "abc")
-		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, staged)})
-		_, rep := h.classicDatabaseDump(ctx, req, filepath.Join(t.TempDir(), "missing"), CompressionGzip)
-		if rep == nil || !strings.Contains(rep.Failure, "creating database dump file") {
-			t.Errorf("rep=%+v", rep)
-		}
-	})
-	t.Run("metadata not writable (classic)", func(t *testing.T) {
-		t.Parallel()
-		staged := filepath.Join(t.TempDir(), "dump")
-		writeFile458(t, staged, "abc")
-		dest := t.TempDir()
-		if err := os.Mkdir(filepath.Join(dest, DatabaseDumpMetaFile), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, staged)})
-		files, rep := h.classicDatabaseDump(ctx, req, dest, "")
-		if len(files) != 0 || rep == nil || !strings.Contains(rep.Failure, "writing database dump metadata") {
-			t.Errorf("files=%v rep=%+v", files, rep)
-		}
-		if _, err := os.Stat(filepath.Join(dest, DatabaseDumpFile)); !os.IsNotExist(err) {
-			t.Error("dump left behind without its metadata")
+		files, rep, err := h.classicDatabaseDump(ctx, req, t.TempDir(), "")
+		if err != nil || len(files) != 0 || rep == nil || rep.Captured || !strings.Contains(rep.Failure, "opening staged database dump") {
+			t.Errorf("files=%v rep=%+v err=%v", files, rep, err)
 		}
 	})
 	t.Run("staged dump missing (chunked)", func(t *testing.T) {
@@ -475,9 +452,9 @@ func TestCapturedDumpStorageFailuresFailSoft(t *testing.T) {
 		repo := newChunkTestRepo(t)
 		m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{}}
 		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, filepath.Join(t.TempDir(), "gone"))})
-		rep := h.chunkedDatabaseDump(ctx, req, repo, &m)
-		if rep == nil || rep.Captured || !strings.Contains(rep.Failure, "chunking database dump") || len(m.Files) != 0 {
-			t.Errorf("rep=%+v files=%v", rep, m.Files)
+		rep, err := h.chunkedDatabaseDump(ctx, req, repo, &m)
+		if err != nil || rep == nil || rep.Captured || !strings.Contains(rep.Failure, "opening staged database dump") || len(m.Files) != 0 {
+			t.Errorf("rep=%+v err=%v files=%v", rep, err, m.Files)
 		}
 	})
 	t.Run("staging directory missing (hook)", func(t *testing.T) {
@@ -492,10 +469,173 @@ func TestCapturedDumpStorageFailuresFailSoft(t *testing.T) {
 	t.Run("non-database container with database_dump (chunked)", func(t *testing.T) {
 		t.Parallel()
 		m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{}}
-		if rep := h.chunkedDatabaseDump(t.Context(), LiveDumpRequest{ItemName: "web", Image: "nginx", Running: true}, newChunkTestRepo(t), &m); rep != nil {
-			t.Errorf("rep = %+v", rep)
+		if rep, err := h.chunkedDatabaseDump(t.Context(), LiveDumpRequest{ItemName: "web", Image: "nginx", Running: true}, newChunkTestRepo(t), &m); rep != nil || err != nil {
+			t.Errorf("rep = %+v, err = %v", rep, err)
 		}
 	})
+	t.Run("consumed staged dump is removed (classic and chunked)", func(t *testing.T) {
+		t.Parallel()
+		for _, chunked := range []bool{false, true} {
+			staged := filepath.Join(t.TempDir(), StagedDumpPrefix+"x")
+			writeFile458(t, staged, "abc")
+			dump := capturedDump790(t, staged)
+			ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": dump})
+			var err error
+			if chunked {
+				m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{}}
+				_, err = h.chunkedDatabaseDump(ctx, req, newChunkTestRepo(t), &m)
+			} else {
+				_, _, err = h.classicDatabaseDump(ctx, req, t.TempDir(), CompressionZstd)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, statErr := os.Stat(staged); !os.IsNotExist(statErr) || dump.Path != "" {
+				t.Errorf("chunked=%v: staged dump still present after it was stored", chunked)
+			}
+		}
+	})
+}
+
+// Failing to write the dump into the Restore Point is not a dump problem: the
+// item fails, as any other destination write failure does.
+func TestDumpDestinationWriteFailuresFailTheItem(t *testing.T) {
+	t.Parallel()
+
+	h := &ContainerHandler{cli: &fakeDocker458{}}
+	req := LiveDumpRequest{ItemName: "db", Running: true}
+
+	t.Run("destination missing (classic, pre-stop dump)", func(t *testing.T) {
+		t.Parallel()
+		staged := filepath.Join(t.TempDir(), "dump")
+		writeFile458(t, staged, "abc")
+		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, staged)})
+		if _, _, err := h.classicDatabaseDump(ctx, req, filepath.Join(t.TempDir(), "missing"), CompressionGzip); err == nil ||
+			!strings.Contains(err.Error(), "creating database dump file") {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("metadata not writable (classic)", func(t *testing.T) {
+		t.Parallel()
+		staged := filepath.Join(t.TempDir(), "dump")
+		writeFile458(t, staged, "abc")
+		dest := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dest, DatabaseDumpMetaFile), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, staged)})
+		_, _, err := h.classicDatabaseDump(ctx, req, dest, "")
+		if err == nil || !strings.Contains(err.Error(), "writing database dump metadata") {
+			t.Errorf("err = %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dest, DatabaseDumpFile)); !os.IsNotExist(statErr) {
+			t.Error("dump left behind without its metadata")
+		}
+	})
+	t.Run("destination missing (classic, live dump)", func(t *testing.T) {
+		t.Parallel()
+		f := backupFake458(dbContainer458(true, false))
+		installExec(f, execScript{output: muxFrame(1, pgDumpOutput790)})
+		_, _, err := (&ContainerHandler{cli: f}).classicDatabaseDump(t.Context(),
+			LiveDumpRequest{ContainerID: "dbid", ItemName: "db", Image: "postgres", Env: pgEnv458, Running: true},
+			filepath.Join(t.TempDir(), "missing"), "")
+		if err == nil || !strings.Contains(err.Error(), "creating database dump file") {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+// newClosableChunkTestRepo is newChunkTestRepo with the database exposed, so
+// a test can break pack registration.
+func newClosableChunkTestRepo(t *testing.T) (*dedup.Repo, *db.DB) {
+	t.Helper()
+	database, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	repoDir := t.TempDir()
+	adapter, err := storage.NewAdapter("local", `{"path":"`+repoDir+`"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { storage.CloseAdapter(adapter) })
+	destID, err := database.CreateStorageDestination(db.StorageDestination{
+		Name: "closable", Type: "local", Config: `{"path":"` + repoDir + `"}`, DedupEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := dedup.InitRepo(database, adapter, destID, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo, database
+}
+
+// The repository reports a failed pack registration through the next Put,
+// once. When that Put is the dump's, the error must fail the item: the
+// manifest would otherwise reference chunks the index never registered.
+func TestChunkedDumpRepositoryErrorFailsTheItem(t *testing.T) {
+	t.Parallel()
+
+	// More than one pack of incompressible data, so chunking the dump flushes
+	// a pack mid-dump.
+	big := make([]byte, dedup.PackTargetSize+(2<<20))
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(t.TempDir(), StagedDumpPrefix+"big")
+	if err := os.WriteFile(staged, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := backupFake458(dbContainer458(false, false, dbVolume790(t)))
+	repo, database := newClosableChunkTestRepo(t)
+	// Pack upload still works (local adapter), but registering it in SQLite
+	// fails — the deferred error path of Repo.Put.
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, staged)})
+	item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
+	_, err := (&ContainerHandler{cli: f}).BackupChunked(ctx, item, repo, nil, noopProgress)
+	if err == nil || !strings.Contains(err.Error(), "storing database dump for db") {
+		t.Fatalf("err = %v, want the repository error to fail the item", err)
+	}
+}
+
+// Dumps staged without an explicit StageDir go to the directory the context
+// names, and a startup sweep removes leftovers of a crashed run.
+func TestDumpStagingDirectoryAndSweep(t *testing.T) {
+	t.Parallel()
+
+	c := dbContainer458(true, false)
+	f := backupFake458(c)
+	installExec(f, execScript{output: muxFrame(1, pgDumpOutput790)})
+	stage := t.TempDir()
+	ctx := WithDatabaseDumpStageDir(t.Context(), stage)
+	d := (&ContainerHandler{cli: f}).PreStopDatabaseDump(ctx, LiveDumpRequest{
+		ContainerID: "dbid", ItemName: "db", Image: c.Config.Image, Env: c.Config.Env, Running: true,
+	})
+	if d == nil || !d.Report.Captured || filepath.Dir(d.Path) != stage || !strings.HasPrefix(filepath.Base(d.Path), StagedDumpPrefix) {
+		t.Fatalf("dump = %+v, want it staged in %s", d, stage)
+	}
+
+	// A second, unrelated file survives the sweep.
+	writeFile458(t, filepath.Join(stage, "keep.txt"), "k")
+	if err := os.Mkdir(filepath.Join(stage, StagedDumpPrefix+"dir"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if n := CleanupStaleDatabaseDumps(stage); n != 2 {
+		t.Errorf("removed %d, want 2", n)
+	}
+	if _, err := os.Stat(filepath.Join(stage, "keep.txt")); err != nil {
+		t.Error("sweep removed an unrelated file")
+	}
+	if n := CleanupStaleDatabaseDumps(filepath.Join(stage, "missing")); n != 0 {
+		t.Errorf("missing dir: removed %d", n)
+	}
 }
 
 // The orchestrator entry point resolves the container itself, by stale ID
@@ -512,15 +652,22 @@ func TestPreStopDatabaseDumpFor(t *testing.T) {
 		return client.ContainerInspectResult{Container: c}, nil
 	}
 	rec := installExec(f, execScript{output: muxFrame(1, pgDumpOutput790)})
-	d := (&ContainerHandler{cli: f}).PreStopDatabaseDumpFor(t.Context(), "stale", "db", t.TempDir())
+	var progress []string
+	d := (&ContainerHandler{cli: f}).PreStopDatabaseDumpFor(t.Context(), "stale", "db", t.TempDir(),
+		func(_ string, pct int, msg string) { progress = append(progress, fmt.Sprintf("%d %s", pct, msg)) })
 	if d == nil || !d.Report.Captured || rec.lastCreate().Env == nil {
 		t.Fatalf("dump = %+v", d)
+	}
+	// A milestone when the dump starts, and a byte heartbeat while it streams.
+	joined := strings.Join(progress, "|")
+	if !strings.Contains(joined, "70 dumping postgres database") || !strings.Contains(joined, "-1 dumping postgres database (") {
+		t.Errorf("progress = %v", progress)
 	}
 	d.Cleanup()
 
 	missing := &fakeDocker458{}
 	missing.inspectErr = errInspectMissing
-	d = (&ContainerHandler{cli: missing}).PreStopDatabaseDumpFor(t.Context(), "x", "db", "")
+	d = (&ContainerHandler{cli: missing}).PreStopDatabaseDumpFor(t.Context(), "x", "db", "", nil)
 	if d == nil || d.Report.Captured || !strings.Contains(d.Report.Failure, "inspecting container") {
 		t.Errorf("dump = %+v", d)
 	}

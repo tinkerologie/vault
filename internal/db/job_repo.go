@@ -375,8 +375,10 @@ func deleteJobItems(ctx context.Context, q jobSQL, jobID int64) error {
 // stale-item remediation endpoint; does not touch restore points (those
 // reference the job, not the item, so existing backups stay restorable).
 func (d *DB) DeleteJobItem(id int64) error {
-	_, err := d.Exec("DELETE FROM job_items WHERE id = ?", id)
-	return err
+	if _, err := d.Exec("DELETE FROM job_items WHERE id = ?", id); err != nil {
+		return err
+	}
+	return pruneOrphanDBDumpSamples(context.Background(), d)
 }
 
 // DeleteJobItemsByIDs removes several job items by primary key in one
@@ -393,8 +395,10 @@ func (d *DB) DeleteJobItemsByIDs(ids []int64) error {
 	}
 	// aikido-ignore-next-line AIK_go_G202 -- placeholders are constant "?" tokens; the id values are bound via args and are never interpolated into the SQL string.
 	q := "DELETE FROM job_items WHERE id IN (" + strings.Join(placeholders, ",") + ")"
-	_, err := d.Exec(q, args...)
-	return err
+	if _, err := d.Exec(q, args...); err != nil {
+		return err
+	}
+	return pruneOrphanDBDumpSamples(context.Background(), d)
 }
 
 // MarkJobItemsMissing stamps missing_since=ts on the given items (only those

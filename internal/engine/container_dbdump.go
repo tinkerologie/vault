@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -225,7 +226,9 @@ type LiveDumpRequest struct {
 	Restarting  bool
 	Status      string
 	// StageDir is where the uncompressed dump is staged until a backup path
-	// compresses or chunks it. Empty means the system temp directory.
+	// compresses or chunks it. Empty means the directory set with
+	// WithDatabaseDumpStageDir, and only then the system temp directory —
+	// which is RAM on Unraid, so callers should always provide one.
 	StageDir string
 	Progress ProgressFunc
 }
@@ -242,7 +245,8 @@ type LiveDatabaseDump struct {
 	Path string
 }
 
-// Cleanup removes the staged dump. Safe on nil and after a failed capture.
+// Cleanup removes the staged dump. Safe on nil, after a failed capture, and
+// after a backup has already consumed (and removed) it.
 func (d *LiveDatabaseDump) Cleanup() {
 	if d == nil || d.Path == "" {
 		return
@@ -265,7 +269,52 @@ func (d *LiveDatabaseDump) Cleanup() {
 // that stops every container up front (Snapshot-and-Resume, Container Groups)
 // dumps first, then stops.
 func (h *ContainerHandler) PreStopDatabaseDump(ctx context.Context, req LiveDumpRequest) *LiveDatabaseDump {
-	return h.captureDatabaseDump(ctx, req, &tempDumpSink{dir: req.StageDir})
+	dir := req.StageDir
+	if dir == "" {
+		dir, _ = ctx.Value(dumpStageDirKey{}).(string)
+	}
+	// Staging is a capture step: every tempDumpSink error is soft, so the
+	// error return is always nil here.
+	dump, _ := h.captureDatabaseDump(ctx, req, &tempDumpSink{dir: dir})
+	return dump
+}
+
+type dumpStageDirKey struct{}
+
+// WithDatabaseDumpStageDir sets where container backups under ctx stage
+// uncompressed dumps (the dedup path and the pre-stop hook) when a request
+// names no StageDir. The runner passes a Vault staging directory so dumps
+// never land in RAM-backed /tmp.
+func WithDatabaseDumpStageDir(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, dumpStageDirKey{}, dir)
+}
+
+// StagedDumpPrefix starts the name of every staged dump file, so a startup
+// sweep can find leftovers of a crashed run (CleanupStaleDatabaseDumps).
+const StagedDumpPrefix = "vault-dbdump-"
+
+// CleanupStaleDatabaseDumps removes staged dumps (files or directories named
+// StagedDumpPrefix*) left in dir by a run that never finished. Call at daemon
+// startup, before any backup can be staging. Returns how many were removed.
+func CleanupStaleDatabaseDumps(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), StagedDumpPrefix) {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if err := os.RemoveAll(p); err != nil {
+			log.Printf("engine: removing stale database dump %s: %v", p, err)
+			continue
+		}
+		log.Printf("engine: removed stale database dump %s", p)
+		removed++
+	}
+	return removed
 }
 
 type preStopDumpsKey struct{}
@@ -300,7 +349,7 @@ type tempDumpSink struct {
 }
 
 func (s *tempDumpSink) open(artifact string) (io.Writer, error) {
-	f, err := os.CreateTemp(s.dir, "vault-dbdump-*-"+artifact)
+	f, err := os.CreateTemp(s.dir, StagedDumpPrefix+"*-"+artifact)
 	if err != nil {
 		return nil, fmt.Errorf("creating database dump temp file: %w", err)
 	}
@@ -323,6 +372,14 @@ func (s *tempDumpSink) abort() {
 	}
 }
 
+// destinationError marks a failure to write the Restore Point itself (staging
+// directory, destination, dedup repository). Unlike a capture failure it is
+// not soft: it fails the item, as any other write failure does.
+type destinationError struct{ err error }
+
+func (e destinationError) Error() string { return e.err.Error() }
+func (e destinationError) Unwrap() error { return e.err }
+
 // compressedDumpSink writes the classic <artifact><ext> file into destDir with
 // the job's codec, streaming rather than staging a second copy.
 type compressedDumpSink struct {
@@ -336,13 +393,13 @@ func (s *compressedDumpSink) open(artifact string) (io.Writer, error) {
 	s.path = filepath.Join(s.destDir, artifact+archiveExt(s.compression))
 	out, err := os.Create(s.path) // #nosec G304 -- destDir is a vault-controlled staging directory
 	if err != nil {
-		return nil, fmt.Errorf("creating database dump file: %w", err)
+		return nil, destinationError{fmt.Errorf("creating database dump file: %w", err)}
 	}
 	cw, closeCompress, err := compressedWriter(out, s.compression)
 	if err != nil {
 		_ = out.Close()
 		_ = os.Remove(s.path)
-		return nil, fmt.Errorf("compressing database dump: %w", err)
+		return nil, destinationError{fmt.Errorf("compressing database dump: %w", err)}
 	}
 	s.out, s.closeCompress = out, closeCompress
 	return cw, nil
@@ -351,11 +408,11 @@ func (s *compressedDumpSink) open(artifact string) (io.Writer, error) {
 func (s *compressedDumpSink) commit() (string, error) {
 	if err := s.closeCompress(); err != nil {
 		s.abort()
-		return "", fmt.Errorf("finalising database dump compression: %w", err)
+		return "", destinationError{fmt.Errorf("finalising database dump compression: %w", err)}
 	}
 	if err := s.out.Close(); err != nil {
 		_ = os.Remove(s.path)
-		return "", fmt.Errorf("closing database dump: %w", err)
+		return "", destinationError{fmt.Errorf("closing database dump: %w", err)}
 	}
 	return s.path, nil
 }
@@ -371,20 +428,27 @@ func (s *compressedDumpSink) abort() {
 	_ = os.Remove(s.path)
 }
 
-// captureDatabaseDump runs the live dump for req into sink. nil means the
-// container runs no supported database.
-func (h *ContainerHandler) captureDatabaseDump(ctx context.Context, req LiveDumpRequest, sink dumpSink) *LiveDatabaseDump {
+// captureDatabaseDump runs the live dump for req into sink. A nil dump means
+// the container runs no supported database. Capture failures (container
+// state, credentials, the dump command, empty output, staging) are soft and
+// recorded in the dump's report; the error return is reserved for
+// destinationError — a failure to write the Restore Point.
+func (h *ContainerHandler) captureDatabaseDump(ctx context.Context, req LiveDumpRequest, sink dumpSink) (*LiveDatabaseDump, error) {
 	kind := DetectDatabase(req.Image, req.Env)
 	if kind == DatabaseNone {
-		return nil
+		return nil, nil
 	}
 	dump := &LiveDatabaseDump{
 		Artifact: DatabaseDumpFile,
 		Report:   DatabaseDumpReport{ItemName: req.ItemName, Meta: DatabaseDumpMeta{Kind: kind}},
 	}
-	fail := func(err error) *LiveDatabaseDump {
+	fail := func(err error) (*LiveDatabaseDump, error) {
+		var dest destinationError
+		if errors.As(err, &dest) {
+			return nil, err
+		}
 		dump.Report.Failure = err.Error()
-		return dump
+		return dump, nil
 	}
 
 	// State.Running is true for a container caught mid-restart, and exec
@@ -401,7 +465,7 @@ func (h *ContainerHandler) captureDatabaseDump(ctx context.Context, req LiveDump
 	}
 	cmd, cmdEnv := dumpCommand(kind, creds)
 	if len(cmd) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	if req.Progress != nil {
@@ -417,6 +481,11 @@ func (h *ContainerHandler) captureDatabaseDump(ctx context.Context, req LiveDump
 	// emits a header frame, so the resulting file is never zero bytes and a
 	// file-size check would accept a command that produced no output at all.
 	counted := &dumpByteCounter{w: w}
+	if req.Progress != nil {
+		counted.tick = func(n int64) {
+			req.Progress(req.ItemName, -1, fmt.Sprintf("dumping %s database (%d bytes so far)", kind, n))
+		}
+	}
 	if err := h.execInContainer(ctx, req.ContainerID, cmd, cmdEnv, nil, counted); err != nil {
 		sink.abort()
 		return fail(fmt.Errorf("dumping %s database for %s: %w", kind, req.ItemName, err))
@@ -437,48 +506,56 @@ func (h *ContainerHandler) captureDatabaseDump(ctx context.Context, req LiveDump
 	dump.Report.Captured = true
 	dump.Report.Meta.UncompressedBytes = counted.n
 	dump.Report.Meta.Validated = true
-	return dump
+	return dump, nil
 }
 
 // classicDatabaseDump produces the classic Restore Point's dump files in
 // destDir — consuming a pre-stop dump when the context carries one — and
-// returns the files to register plus the item's report. It never fails the
-// item: every failure is in the report.
-func (h *ContainerHandler) classicDatabaseDump(ctx context.Context, req LiveDumpRequest, destDir, compression string) ([]BackupFile, *DatabaseDumpReport) {
-	var dump *LiveDatabaseDump
+// returns the files to register plus the item's report. Capture failures are
+// in the report; an error means the Restore Point itself could not be written
+// and fails the item.
+func (h *ContainerHandler) classicDatabaseDump(ctx context.Context, req LiveDumpRequest, destDir, compression string) ([]BackupFile, *DatabaseDumpReport, error) {
 	if pre, ok := preStopDumpFor(ctx, req.ItemName); ok {
-		dump = pre
-		if dump.Report.Captured {
-			path, err := compressStagedDump(dump, destDir, compression)
-			if err != nil {
-				return nil, failedReport(dump.Report, err)
-			}
-			return h.finishClassicDump(dump.Report, path, destDir)
+		// The staged copy is released as soon as it is stored: with every
+		// stop_all dump staged up front, holding them all to the end of the
+		// run would multiply the staging space needed.
+		defer pre.Cleanup()
+		rep := pre.Report
+		if !rep.Captured {
+			return nil, &rep, nil
 		}
-		rep := dump.Report
-		return nil, &rep
+		path, err := compressStagedDump(pre, destDir, compression)
+		if err != nil {
+			var dest destinationError
+			if errors.As(err, &dest) {
+				return nil, nil, err
+			}
+			return nil, failedReport(rep, err), nil
+		}
+		return finishClassicDump(rep, path, destDir)
 	}
-	dump = h.captureDatabaseDump(ctx, req, &compressedDumpSink{destDir: destDir, compression: compression})
-	if dump == nil {
-		return nil, nil
+	dump, err := h.captureDatabaseDump(ctx, req, &compressedDumpSink{destDir: destDir, compression: compression})
+	if err != nil || dump == nil {
+		return nil, nil, err
 	}
 	if !dump.Report.Captured {
 		rep := dump.Report
-		return nil, &rep
+		return nil, &rep, nil
 	}
-	return h.finishClassicDump(dump.Report, dump.Path, destDir)
+	return finishClassicDump(dump.Report, dump.Path, destDir)
 }
 
-func (h *ContainerHandler) finishClassicDump(rep DatabaseDumpReport, dumpPath, destDir string) ([]BackupFile, *DatabaseDumpReport) {
+func finishClassicDump(rep DatabaseDumpReport, dumpPath, destDir string) ([]BackupFile, *DatabaseDumpReport, error) {
 	if err := WriteDatabaseDumpMeta(destDir, rep.Meta); err != nil {
 		_ = os.Remove(dumpPath)
-		return nil, failedReport(rep, err)
+		return nil, nil, fmt.Errorf("storing database dump for %s: %w", rep.ItemName, err)
 	}
-	return []BackupFile{backupFileInfo(dumpPath), backupFileInfo(filepath.Join(destDir, DatabaseDumpMetaFile))}, &rep
+	return []BackupFile{backupFileInfo(dumpPath), backupFileInfo(filepath.Join(destDir, DatabaseDumpMetaFile))}, &rep, nil
 }
 
 // compressStagedDump copies a staged pre-stop dump into destDir under the
-// classic name with the job's codec.
+// classic name with the job's codec. A staged file that cannot be read is a
+// capture failure; a write failure is a destinationError.
 func compressStagedDump(dump *LiveDatabaseDump, destDir, compression string) (string, error) {
 	in, err := os.Open(dump.Path) // #nosec G304 -- a vault-created staged dump
 	if err != nil {
@@ -492,37 +569,46 @@ func compressStagedDump(dump *LiveDatabaseDump, destDir, compression string) (st
 	}
 	if _, err := io.Copy(w, in); err != nil {
 		sink.abort()
-		return "", fmt.Errorf("compressing staged database dump: %w", err)
+		return "", destinationError{fmt.Errorf("compressing staged database dump: %w", err)}
 	}
 	return sink.commit()
 }
 
 // chunkedDatabaseDump adds the dump and its metadata to a dedup manifest,
-// consuming a pre-stop dump when the context carries one. Returns the item's
-// report, or nil when the container runs no supported database.
-func (h *ContainerHandler) chunkedDatabaseDump(ctx context.Context, req LiveDumpRequest, repo *dedup.Repo, m *dedup.Manifest) *DatabaseDumpReport {
+// consuming a pre-stop dump when the context carries one. It returns the
+// item's report, or nil when the container runs no supported database.
+//
+// Only capture failures are soft. A repository write error is returned: the
+// repo reports a failed pack registration through the next Put exactly once,
+// so swallowing it here would let the item commit a manifest that references
+// chunks the index never registered.
+func (h *ContainerHandler) chunkedDatabaseDump(ctx context.Context, req LiveDumpRequest, repo *dedup.Repo, m *dedup.Manifest) (*DatabaseDumpReport, error) {
 	dump, pre := preStopDumpFor(ctx, req.ItemName)
 	if !pre {
 		dump = h.PreStopDatabaseDump(ctx, req)
 		if dump == nil {
-			return nil
+			return nil, nil
 		}
-		defer dump.Cleanup()
 	}
+	defer dump.Cleanup()
 	rep := dump.Report
 	if !rep.Captured {
-		return &rep
+		return &rep, nil
 	}
-	entry, err := chunkFileIntoRepo(repo, dump.Path)
+	f, err := os.Open(dump.Path) // #nosec G304 -- a vault-created staged dump
 	if err != nil {
-		return failedReport(rep, fmt.Errorf("chunking database dump for %s: %w", req.ItemName, err))
+		return failedReport(rep, fmt.Errorf("opening staged database dump: %w", err)), nil
+	}
+	defer f.Close()
+	entry, err := chunkReaderIntoRepo(repo, f)
+	if err != nil {
+		return nil, fmt.Errorf("storing database dump for %s: %w", req.ItemName, err)
 	}
 	if err := putDatabaseDumpMeta(repo, m, rep.Meta); err != nil {
-		delete(m.Files, ContainerDBDumpMetaKey)
-		return failedReport(rep, err)
+		return nil, fmt.Errorf("storing database dump for %s: %w", req.ItemName, err)
 	}
 	m.Files[ContainerDBDumpKey] = entry
-	return &rep
+	return &rep, nil
 }
 
 func failedReport(rep DatabaseDumpReport, err error) *DatabaseDumpReport {
@@ -549,7 +635,7 @@ func liveDumpRequest(containerID, itemName string, inspect container.InspectResp
 // runner's stop_all mode, Snapshot-and-Resume, Container Groups. Like the
 // hook, it returns nil for a container running no supported database and
 // never returns an error.
-func (h *ContainerHandler) PreStopDatabaseDumpFor(ctx context.Context, containerID, itemName, stageDir string) *LiveDatabaseDump {
+func (h *ContainerHandler) PreStopDatabaseDumpFor(ctx context.Context, containerID, itemName, stageDir string, progress ProgressFunc) *LiveDatabaseDump {
 	res, err := h.cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		res, err = h.cli.ContainerInspect(ctx, itemName, client.ContainerInspectOptions{})
@@ -561,7 +647,7 @@ func (h *ContainerHandler) PreStopDatabaseDumpFor(ctx context.Context, container
 		}
 		containerID = res.Container.ID
 	}
-	req := liveDumpRequest(containerID, itemName, res.Container, nil)
+	req := liveDumpRequest(containerID, itemName, res.Container, progress)
 	req.StageDir = stageDir
 	return h.PreStopDatabaseDump(ctx, req)
 }

@@ -82,9 +82,12 @@ func TestDumpDatabase458(t *testing.T) {
 // classicDumpForTest runs the classic dump path for a running container and
 // returns the dump file it registered, or the reported failure as an error.
 func classicDumpForTest(h *ContainerHandler, ctx context.Context, image string, env []string, dest, compression string) (*BackupFile, error) {
-	files, rep := h.classicDatabaseDump(ctx, LiveDumpRequest{
+	files, rep, err := h.classicDatabaseDump(ctx, LiveDumpRequest{
 		ContainerID: "cid", ItemName: "db", Image: image, Env: env, Running: true, Progress: noopProgress,
 	}, dest, compression)
+	if err != nil {
+		return nil, err
+	}
 	if rep == nil {
 		return nil, nil
 	}

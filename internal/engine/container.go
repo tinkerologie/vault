@@ -1227,12 +1227,16 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// that would otherwise have been taken, which is also why a running server
 	// is required rather than started for the purpose.
 	//
-	// Fail-soft (#790): a dump that cannot be taken is recorded in the item's
-	// DatabaseDumpReport and the volume files are archived regardless; the
-	// runner then classifies the Backup Run as a Partial Backup.
+	// Fail-soft (#790): a dump that cannot be captured is recorded in the
+	// item's DatabaseDumpReport and the volume files are archived regardless;
+	// the runner then classifies the Backup Run as a Partial Backup. Failing
+	// to write the dump into the Restore Point still fails the item.
 	var dumpCaptured bool
 	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
-		files, rep := h.classicDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), destDir, item.Compression)
+		files, rep, err := h.classicDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), destDir, item.Compression)
+		if err != nil {
+			return nil, err
+		}
 		if rep != nil {
 			ReportDatabaseDump(ctx, result, *rep)
 			dumpCaptured = rep.Captured
@@ -2775,9 +2779,14 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	// path: the dump talks to the live server. Chunked into the repo rather
 	// than compressed to a file, so successive dumps deduplicate against each
 	// other instead of each one landing as an entirely new blob.
-	// Fail-soft like the classic path: a failed dump is reported, never fatal.
+	// Fail-soft like the classic path: a dump that cannot be captured is
+	// reported, but a repository write error fails the item.
 	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
-		if rep := h.chunkedDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), repo, &m); rep != nil {
+		rep, err := h.chunkedDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), repo, &m)
+		if err != nil {
+			return dedup.ID{}, err
+		}
+		if rep != nil {
 			ReportDatabaseDump(ctx, nil, *rep)
 		}
 	}

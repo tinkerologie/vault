@@ -332,22 +332,24 @@ func (h *ContainerHandler) restoreDatabase(ctx context.Context, containerID, ite
 // entry describing it. Mirrors FolderHandler.BackupChunked's per-file loop so
 // the dump is stored exactly like any other chunked content.
 func chunkFileIntoRepo(repo *dedup.Repo, path string) (dedup.ManifestEntry, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return dedup.ManifestEntry{}, err
-	}
 	f, err := os.Open(path) // #nosec G304 — path is a vault-created temp file
 	if err != nil {
 		return dedup.ManifestEntry{}, err
 	}
 	defer f.Close()
+	return chunkReaderIntoRepo(repo, f)
+}
 
+// chunkReaderIntoRepo splits r into the dedup repo; the entry's size is the
+// number of bytes read.
+func chunkReaderIntoRepo(repo *dedup.Repo, r io.Reader) (dedup.ManifestEntry, error) {
 	chunker, err := dedup.NewChunker(repo.SplitterSecret())
 	if err != nil {
 		return dedup.ManifestEntry{}, err
 	}
+	counted := &dumpByteReader{r: r}
 	ids := []dedup.ID{}
-	if err := chunker.Split(f, func(chunk []byte) error {
+	if err := chunker.Split(counted, func(chunk []byte) error {
 		id, err := repo.Put(chunk)
 		if err != nil {
 			return err
@@ -357,7 +359,18 @@ func chunkFileIntoRepo(repo *dedup.Repo, path string) (dedup.ManifestEntry, erro
 	}); err != nil {
 		return dedup.ManifestEntry{}, err
 	}
-	return dedup.ManifestEntry{Size: info.Size(), Chunks: ids}, nil
+	return dedup.ManifestEntry{Size: counted.n, Chunks: ids}, nil
+}
+
+type dumpByteReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *dumpByteReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // databaseReadyProbe returns a cheap command that succeeds once the server is
@@ -475,11 +488,23 @@ func validateDumpCredentials(kind DatabaseKind, creds dbCredentials) error {
 type dumpByteCounter struct {
 	w io.Writer
 	n int64
+	// tick, when set, is called with the running total at most once per
+	// dumpHeartbeatEvery, so a long dump keeps the run visibly alive (the
+	// stall watchdog and the UI) while the exec streams.
+	tick     func(n int64)
+	lastTick time.Time
 }
+
+// dumpHeartbeatEvery bounds how often a running dump reports its progress.
+const dumpHeartbeatEvery = 5 * time.Second
 
 func (c *dumpByteCounter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
+	if c.tick != nil && time.Since(c.lastTick) >= dumpHeartbeatEvery {
+		c.lastTick = time.Now()
+		c.tick(c.n)
+	}
 	return n, err
 }
 
