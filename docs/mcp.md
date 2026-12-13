@@ -145,7 +145,7 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 | Tool                 | Description                                                                     |
 | -------------------- | ------------------------------------------------------------------------------- |
 | `get_health`         | Basic health check                                                              |
-| `get_health_summary` | Dashboard health metrics, including `no_offsite_copy` and `offsite_copy`        |
+| `get_health_summary` | Dashboard health metrics, including `no_offsite_copy`, `offsite_copy` and `dead_mans_switch_delivery_error` |
 | `get_runner_status`  | Current backup/restore state, with phase, byte and file counters, rate, and ETA |
 | `get_activity_log`   | Recent activity log                                                             |
 | `get_run_logs`       | Per-run streaming log entries                                                   |
