@@ -1,0 +1,17 @@
+{
+    "lscr.io/linuxserver/plex:latest": {
+        "local": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "remote": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "status": "false"
+    },
+    "library/mariadb:11": {
+        "local": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "remote": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "status": "true"
+    },
+    "ghcr.io/home-assistant/home-assistant:stable": {
+        "local": null,
+        "remote": null,
+        "status": "undef"
+    }
+}
