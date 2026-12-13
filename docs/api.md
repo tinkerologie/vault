@@ -322,6 +322,40 @@ The built-in Unraid channel cannot be created, renamed or deleted (`409`). A cha
 
 Operator endpoints must not resolve to loopback, link-local, multicast, cloud metadata or Tailscale service addresses, or to an IPv6 form carrying one of those. Private LAN hosts are allowed, including this server's own LAN address and its Docker containers, so a receiver such as ntfy or Gotify can run on the same server. Plain HTTP is allowed only to private LAN addresses (RFC 1918, IPv6 ULA, `100.64.0.0/10`).
 
+### Provider settings
+
+`config` holds these settings. Secrets are marked *(secret)*. Numbers may be sent as JSON numbers or strings.
+
+| `type`     | Settings                                                                                                                                                                                                                                                                                              |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `discord`  | `webhook_url` *(secret)*, `bot_username`, `bot_avatar_url`, `mention_role_id`, `mention_on` (`never`, `failure`, `always`)                                                                                                                                                                            |
+| `ntfy`     | `server_url` (default `https://ntfy.sh`), `topic` (1–64 of `A–Z a–z 0–9 - _`), either `token` *(secret)* or `username` and `password` *(secret)*, `priority` (1–5; default: failures 4, warnings and info 3, successes 2)                                                                              |
+| `pushover` | `token` *(secret, application token)*, `user_key` *(secret)*, `device` (comma-separated names), `sound`, `priority` (-2–2; default: failures 1, successes -1, otherwise 0), and for priority 2 `retry` (≥ 30 s, default 60) and `expire` (≤ 10800 s, default 3600)                                     |
+| `gotify`   | `server_url`, `token` *(secret, application token; sent only as `X-Gotify-Key`)*, `priority` (0–10; default: failures 8, warnings 5, info 4, successes 2)                                                                                                                                              |
+| `slack`    | `webhook_url` *(secret, `https://hooks.slack.com/services/…`)*                                                                                                                                                                                                                                        |
+| `telegram` | `token` *(secret, bot token)*, `chat_id` (numeric ID or `@channel`), `message_thread_id` (forum topic, optional)                                                                                                                                                                                       |
+| `webhook`  | `webhook_url` *(secret)*, `auth_header` *(secret, sent as `Authorization`)*, `secret` *(secret, 16–512 characters)*                                                                                                                                                                                    |
+
+Discord, Slack, Pushover and Telegram reach only their fixed HTTPS hosts. ntfy, Gotify and the Generic Webhook use the operator endpoint rules below.
+
+The Generic Webhook POSTs `application/json` with an `X-Vault-Event` header and this body:
+
+```json
+{
+  "schema_version": 1,
+  "event": "backup.failure",
+  "severity": "critical",
+  "title": "❌ Backup Failed",
+  "summary": "Backup job 'Nightly' failed",
+  "details": "all 3 items failed",
+  "timestamp": "2026-12-13T01:02:03Z",
+  "job": "Nightly",
+  "fields": [{ "name": "Duration", "value": "5m 3s" }]
+}
+```
+
+`event` is a registered event key, or `test` for a channel test. `severity` is `success`, `info`, `warning` or `critical`. `job` is set for Backup Run events and `null` otherwise. New fields may be added without changing `schema_version`. With a `secret`, the request carries `X-Vault-Signature-256: sha256=<hex>`, the HMAC-SHA256 of the raw body keyed with the secret; compare it in constant time before trusting the body. A receiver's response body is never shown, only its HTTP status.
+
 Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
 
 ## Discovery
