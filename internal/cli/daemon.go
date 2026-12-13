@@ -1121,6 +1121,7 @@ func buildAnomalyEvaluator(database *db.DB, srv *api.Server) *anomaly.Evaluator 
 	reg.Register(anomaly.NewDurationDriftDetector())
 	reg.Register(anomaly.NewReliabilityDetector(database))
 	reg.Register(anomaly.NewCapacityTrajectoryDetector(database))
+	reg.Register(anomaly.NewDBDumpSizeDropDetector(database))
 
 	ev := anomaly.NewEvaluator(database, srv.Hub(), reg, anomaly.RealClock{})
 
