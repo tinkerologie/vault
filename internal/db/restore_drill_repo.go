@@ -436,3 +436,18 @@ func (d *DB) PruneRestoreDrillHistory(ctx context.Context, now time.Time, maxAge
 	}
 	return n, nil
 }
+
+// GetJobRunLogContext returns a Backup Run's log column: for a backup, the
+// JSON item results a drill reads its candidates from. ErrNotFound when the
+// run is gone.
+func (d *DB) GetJobRunLogContext(ctx context.Context, id int64) (string, error) {
+	var log sql.NullString
+	err := d.QueryRowContext(ctx, `SELECT log FROM job_runs WHERE id = ?`, id).Scan(&log)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("read log of run %d: %w", id, err)
+	}
+	return log.String, nil
+}
