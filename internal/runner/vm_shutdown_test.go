@@ -218,6 +218,29 @@ func TestVMJobForcedPoweroffIsNotifiedWhenTheBackupFails(t *testing.T) {
 	if len(sentEvents(n, notify.EventVMForcedPoweroff)) != 1 || len(sentEvents(n, notify.EventBackupFailure)) != 1 {
 		t.Fatalf("sent = %+v", n.sent)
 	}
+	// An ordinary failure still gets the automatic retry.
+	if run.RetryNextAt == nil {
+		t.Fatal("no retry scheduled for an ordinary VM failure")
+	}
+}
+
+// A run whose only failures are aborted cold shutdowns is not retried: the
+// abort is the Job's chosen outcome, and a retry would send the guest
+// another shutdown request it just ignored.
+func TestVMJobShutdownAbortIsNotRetried(t *testing.T) {
+	h := &fakeVMHandler{}
+	h.backup = func(_ context.Context, item engine.BackupItem, _ string) (*engine.BackupResult, error) {
+		return nil, &engine.VMShutdownAbortedError{VM: item.Name, Timeout: 5 * time.Minute, FinalState: "running", Watched: 5 * time.Minute}
+	}
+	withFakeVMHandler(t, h)
+	_, d, _, jobID, _ := runVMJob(t, db.Job{VMShutdownFailurePolicy: db.VMShutdownPolicyAbort}, false)
+	run := d458LatestRun(t, d, jobID)
+	if run.Status != "failed" || run.RetryNextAt != nil {
+		t.Fatalf("status = %q retry = %v", run.Status, run.RetryNextAt)
+	}
+	if logs := runLogMessages(t, d, run.ID); !strings.Contains(logs, "No automatic retry") {
+		t.Fatalf("run log = %s", logs)
+	}
 }
 
 // Abort: no data is written for the VM, the item fails with the reason, the
@@ -237,8 +260,8 @@ func testVMJobAbort(t *testing.T, deferred bool) {
 		if err := os.WriteFile(filepath.Join(dest, "domain.xml"), []byte("<domain/>"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return nil, &engine.VMShutdownAbortedError{VM: item.Name, Timeout: 5 * time.Minute, FinalState: "paused",
-			RestoreErr: errors.New("resuming VM: denied")}
+		return nil, &engine.VMShutdownAbortedError{VM: item.Name, Timeout: 5 * time.Minute, FinalState: "shutoff",
+			RestoreErr: errors.New("restarting VM: denied")}
 	}
 	withFakeVMHandler(t, h)
 	_, d, n, jobID, destPath := runVMJob(t, db.Job{VMShutdownFailurePolicy: db.VMShutdownPolicyAbort}, deferred)
@@ -252,7 +275,8 @@ func testVMJobAbort(t *testing.T, deferred bool) {
 		t.Fatalf("item = %v", res)
 	}
 	aborted, ok := res["vm_shutdown_aborted"].(map[string]any)
-	if !ok || aborted["final_state"] != "paused" || aborted["timeout_seconds"] != float64(300) || aborted["restore_error"] != "resuming VM: denied" {
+	if !ok || aborted["final_state"] != "shutoff" || aborted["timeout_seconds"] != float64(300) || aborted["restarted"] != false ||
+		aborted["restore_error"] != "restarting VM: denied" {
 		t.Fatalf("abort metadata = %v", res)
 	}
 	var files []string
@@ -267,7 +291,7 @@ func testVMJobAbort(t *testing.T, deferred bool) {
 			t.Fatalf("backup data written for an aborted VM: %v", files)
 		}
 	}
-	if logs := runLogMessages(t, d, run.ID); !strings.Contains(logs, "error Could not return VM win11 to running: resuming VM: denied") {
+	if logs := runLogMessages(t, d, run.ID); !strings.Contains(logs, "error Could not return VM win11 to running: restarting VM: denied") {
 		t.Fatalf("run log = %s", logs)
 	}
 	failure := sentEvents(n, notify.EventBackupFailure)
@@ -280,7 +304,7 @@ func testVMJobAbort(t *testing.T, deferred bool) {
 			notes = f.Value
 		}
 	}
-	if !strings.Contains(notes, "win11 did not shut down") || !strings.Contains(notes, "resuming VM: denied") {
+	if !strings.Contains(notes, "win11 did not shut down") || !strings.Contains(notes, "restarting VM: denied") {
 		t.Fatalf("failure notification notes = %q", notes)
 	}
 }
@@ -316,5 +340,18 @@ func TestVMForcedPoweroffReachesTheUnraidChannel(t *testing.T) {
 	defer mu.Unlock()
 	if len(subjects) != 1 || subjects[0] != `VM "win11" was forced off during backup job "VMs"` {
 		t.Fatalf("Unraid subjects = %v", subjects)
+	}
+}
+
+// Any other failure in the run keeps the automatic retry.
+func TestSkipRetryOnlyWhenEveryFailureIsAShutdownAbort(t *testing.T) {
+	r, _ := newTestRunner(t)
+	for _, tc := range []struct {
+		failed, aborts int
+		want           bool
+	}{{0, 0, false}, {2, 1, false}, {1, 1, true}, {2, 2, true}} {
+		if got := r.skipRetryForShutdownAborts(0, tc.failed, tc.aborts); got != tc.want {
+			t.Errorf("failed=%d aborts=%d: skip = %v, want %v", tc.failed, tc.aborts, got, tc.want)
+		}
 	}
 }

@@ -84,6 +84,7 @@ func (r *Runner) noteVMShutdown(runID int64, job db.Job, itemName string, c *vmS
 	entry := map[string]any{
 		"timeout_seconds": int(aborted.Timeout.Seconds()),
 		"final_state":     aborted.FinalState,
+		"restarted":       aborted.Restarted,
 	}
 	if aborted.RestoreErr != nil {
 		entry["restore_error"] = aborted.RestoreErr.Error()
@@ -93,4 +94,17 @@ func (r *Runner) noteVMShutdown(runID int64, job db.Job, itemName string, c *vmS
 	}
 	meta["vm_shutdown_aborted"] = entry
 	return meta, aborted.Error()
+}
+
+// skipRetryForShutdownAborts reports whether a failed run should not be
+// retried automatically: every failed item failed because its cold VM
+// shutdown was aborted. The abort is the Job's chosen outcome, not a
+// transient fault, and a retry would send the guest another shutdown request.
+func (r *Runner) skipRetryForShutdownAborts(runID int64, itemsFailed, shutdownAborts int) bool {
+	if itemsFailed == 0 || shutdownAborts < itemsFailed {
+		return false
+	}
+	r.runLog(runID, runLogLevelInfo,
+		"No automatic retry: every failed item is a VM whose graceful shutdown was aborted (If graceful shutdown fails: abort)", nil)
+	return true
 }

@@ -1467,6 +1467,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// vmShutdownNotes explain aborted cold VM shutdowns in the run's
 	// notification (#836).
 	var vmShutdownNotes []string
+	var vmShutdownAborts int
 	defer func() {
 		for _, s := range stagedItems {
 			if s.cleanup != nil {
@@ -1702,6 +1703,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, stageErr)
 			if vmNote != "" {
 				vmShutdownNotes = append(vmShutdownNotes, vmNote)
+				vmShutdownAborts++
 			}
 			if stageErr != nil {
 				if ctx.Err() != nil {
@@ -1767,6 +1769,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, backupErr)
 		if vmNote != "" {
 			vmShutdownNotes = append(vmShutdownNotes, vmNote)
+			vmShutdownAborts++
 		}
 		if backupErr != nil {
 			// If the context was cancelled, stop processing remaining items.
@@ -2247,9 +2250,13 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	//   - "cancelled" UNLESS the operator pressed Cancel (stall/timeout
 	//     paths set Cancelling=false and benefit from a retry).
 	// "completed" / "partial" / user-cancel → no retry.
+	// A run that failed only because cold VM shutdowns were aborted is not
+	// retried (#836).
 	switch status {
 	case "failed":
-		r.scheduleRetryIfDue(&run, job, dest, opts)
+		if !r.skipRetryForShutdownAborts(runID, itemsFailed, vmShutdownAborts) {
+			r.scheduleRetryIfDue(&run, job, dest, opts)
+		}
 	case "cancelled":
 		if !userCancelled {
 			r.scheduleRetryIfDue(&run, job, dest, opts)
