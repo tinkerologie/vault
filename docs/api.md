@@ -98,6 +98,11 @@ Snapshot-and-Resume (#799):
 - Per container item `settings.snapshot_resume`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. `no_stop` wins over it.
 - Each container entry in a Backup Run's per-item `log` can carry `snapshot_mode` (`zfs`, `btrfs`, `fallback` or `disabled`), `snapshot_fallback_reason` (only with `fallback`) and `container_downtime_ms`. A fallback is informational and does not make the run partial.
 
+Cold VM backup fields on the job payload (#836). They apply only when `vm_mode` is `cold`:
+
+- `vm_shutdown_timeout_seconds`: how long Vault waits for each running VM to shut down gracefully, `30`–`3600`. `POST` defaults it to `300`; a `PUT` that omits it (or sends `0`) keeps the saved value. Jobs created before this field have `300`.
+- `vm_shutdown_failure_policy`: `force` (default; power the VM off, continue, write a run-log warning, record `vm_forced_poweroff` in the item's run result and send the `vm.forced_poweroff` notification even when the backup succeeds) or `abort` (do not power the VM off or back it up; the item fails with the VM, timeout, policy and final domain state, its run result records `vm_shutdown_aborted`, and the Backup Run's failure or partial notification includes the reason). With `abort`, Vault sends no further shutdown and no power-off. It keeps watching for the same timeout again (at most 5 minutes) and starts the VM if it reaches shut off, since the shutdown request cannot be withdrawn; `vm_shutdown_aborted` holds `timeout_seconds`, `final_state`, `restarted` and any `restore_error`. A VM found paused is left paused. A failed run whose only failed items are aborted shutdowns is not retried automatically. A `PUT` that omits it keeps the saved value. Out-of-range values are rejected with `400`. Cancelling a run never forces a power-off.
+
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
 | Method | Endpoint                                           | Description                                                                                                                                                     |
@@ -429,7 +434,7 @@ The Generic Webhook POSTs `application/json` with an `X-Vault-Event` header and 
 
 `event` is a registered event key, or `test` for a channel test. `severity` is `success`, `info`, `warning` or `critical`. `job` is set for Backup Run events and `null` otherwise. New fields may be added without changing `schema_version`. With a `secret`, the request carries `X-Vault-Signature-256: sha256=<hex>`, the HMAC-SHA256 of the raw body keyed with the secret; compare it in constant time before trusting the body. A receiver's response body is never shown, only its HTTP status.
 
-Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
+Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. The warning event `vm.forced_poweroff` (a cold VM backup powered a guest off) and `backup.items_missing` are not gated by `notify_on` but follow the Job's channel selection. New channels subscribe to every event; on upgrade, every channel subscribed to `backup.failure` is subscribed to `vm.forced_poweroff` once. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
 
 An `email` channel (Email (SMTP), #787) takes these `config` settings:
 

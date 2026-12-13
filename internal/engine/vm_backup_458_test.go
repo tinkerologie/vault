@@ -636,3 +636,31 @@ func TestVMListItems458(t *testing.T) {
 		}
 	})
 }
+
+// The Job's failure policy reaches the cold shutdown (#836): with abort, a
+// guest that ignores the request is never destroyed, no disks are copied and
+// the item fails with the abort error.
+func TestVMBackupColdRunningAbortPolicy836(t *testing.T) {
+	fastVMPolling(t, time.Hour)
+	tmp := t.TempDir()
+	disk := filepath.Join(tmp, "src", "vdisk1.img")
+	writeTestFile(t, disk, "x")
+	fake := &fakeLibvirt{
+		DomainGetStateFn:   stateSeq(libvirt.DomainRunning),
+		DomainGetXMLDescFn: xmlReturning(testDomainXML("raw", "", disk)),
+	}
+	item := BackupItem{Name: "vm1", Settings: map[string]any{
+		"backup_mode": "cold", "vm_shutdown_timeout_seconds": 1, "vm_shutdown_failure_policy": "abort",
+	}}
+	res, err := (&VMHandler{conn: fake}).Backup(context.Background(), item, filepath.Join(tmp, "dest"), noProgress)
+	if res != nil || !errors.Is(err, ErrVMShutdownAborted) {
+		t.Fatalf("Backup = %+v, %v", res, err)
+	}
+	for name, want := range map[string]int{
+		"DomainShutdownFlags": 1, "DomainDestroy": 0, "DomainCreateWithFlags": 0, "DomainBackupBegin": 0,
+	} {
+		if got := fake.count(name); got != want {
+			t.Errorf("%s calls = %d, want %d", name, got, want)
+		}
+	}
+}

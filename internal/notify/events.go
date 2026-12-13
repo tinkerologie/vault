@@ -24,6 +24,10 @@ const (
 	// EventItemsMissing reports Job items that no longer exist on the server
 	// and were skipped. It is not gated by Notify On.
 	EventItemsMissing Event = "backup.items_missing"
+	// EventVMForcedPoweroff reports a cold VM backup that powered a guest
+	// off after its graceful shutdown failed (#836). It is a warning, sent
+	// even when the backup then succeeds, and not gated by Notify On.
+	EventVMForcedPoweroff Event = "vm.forced_poweroff"
 )
 
 // EventSpec describes one registered event for the API and UI.
@@ -56,6 +60,7 @@ func init() {
 		{Key: EventRestoreSuccess, Label: "Restore succeeded", Group: "Restore Run"},
 		{Key: EventRestoreFailure, Label: "Restore failed", Group: "Restore Run", Failure: true},
 		{Key: EventAnomaly, Label: "Anomaly raised", Group: "Anomaly", Failure: true},
+		{Key: EventVMForcedPoweroff, Label: "VM forced off during backup", Group: "Backup Run", Failure: true},
 	} {
 		if err := RegisterEvent(spec); err != nil {
 			panic(err)
