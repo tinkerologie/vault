@@ -77,6 +77,7 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `dead_mans_switch_delivery_error`: `true` when an enabled Dead Man's Switch's last check-in could not be delivered. Quiet when no switch is configured or every switch is healthy.
 - `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key, exporting a Disaster Recovery Kit with `vault.key`, or `POST /settings/server-key/acknowledge` records a copy for the current key.
 - `setup_checklist`: the Setup Readiness Checklist (#789). `steps` is an ordered list of `{id, title, description, href, action, complete}`; `href` is the in-app route without the leading `#`. The list can grow (Milestone 2 adds a Restore Drill step), so clients must handle any number of steps and ignore unknown `id`s. The Milestone 1 steps are:
+
   - `first_clean_backup`: a Job other than an Imported History or replicated Job has a finished, successful Backup Run and keeps one of its own Restore Points.
   - `offsite_copy`: `offsite_copy` has an offsite Restore Point, or the external copy is acknowledged.
   - `alerts`: a Notification Channel the operator added is enabled, or any Dead Man's Switch is enabled. The built-in Unraid channel does not count: every install has it.

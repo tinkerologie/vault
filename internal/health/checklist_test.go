@@ -308,4 +308,3 @@ func TestChecklistMalformedCompletionRecordIsReplaced(t *testing.T) {
 		t.Fatalf("completed_at = %v, want %v", cl.CompletedAt, checklistNow)
 	}
 }
-
