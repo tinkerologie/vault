@@ -623,7 +623,7 @@ func (p *PendingContainerUpdate) createAndStart(abort context.Context) (string, 
 		return created.ID, 0, fmt.Errorf("the tag %s moved to another image during the update", p.imageRef)
 	}
 	if abort.Err() != nil {
-		return created.ID, 0, errors.New("Vault is shutting down")
+		return created.ID, 0, errUpdateShuttingDown
 	}
 	if _, err := p.cli.ContainerStart(cctx, created.ID, client.ContainerStartOptions{}); err != nil {
 		return created.ID, 0, fmt.Errorf("starting the updated container: %w", err)

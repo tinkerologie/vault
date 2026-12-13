@@ -71,7 +71,7 @@ func verifyUpdatedContainer(abort context.Context, cli dockerClient, id string, 
 	for {
 		select {
 		case <-abort.Done():
-			return errors.New("Vault is shutting down")
+			return errUpdateShuttingDown
 		case <-deadline.C:
 			if withCheck {
 				return fmt.Errorf("no healthy HEALTHCHECK within %s", limit.Round(time.Second))
@@ -118,3 +118,7 @@ func verifyUpdatedContainer(abort context.Context, cli dockerClient, id string, 
 		}
 	}
 }
+
+// errUpdateShuttingDown ends a health check or start cut short by the
+// daemon shutting down; the update is then rolled back.
+var errUpdateShuttingDown = errors.New("the Vault daemon is shutting down")
