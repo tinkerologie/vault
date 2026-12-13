@@ -1,0 +1,445 @@
+package dms
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/health"
+	"github.com/tinkerologie/vault/internal/outbound/outboundtest"
+)
+
+type serviceFixture struct {
+	t    *testing.T
+	d    *db.DB
+	fake *monitorFake
+	svc  *Service
+	now  time.Time
+	logs []string
+	mu   sync.Mutex
+}
+
+func newServiceFixture(t *testing.T, replies ...reply) *serviceFixture {
+	t.Helper()
+	d, err := db.Open(filepath.Join(t.TempDir(), "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	fake := &monitorFake{replies: replies}
+	srv := outboundtest.New(t, fake, map[string]string{"monitor.example": "203.0.113.10"})
+	f := &serviceFixture{t: t, d: d, fake: fake, now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
+	f.svc = NewService(d, "v2026.12.01", srv.Options())
+	f.svc.client.sleep = func(context.Context, time.Duration) error { return nil }
+	f.svc.now = func() time.Time { return f.now }
+	f.svc.logf = func(format string, args ...any) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.logs = append(f.logs, format)
+	}
+	t.Cleanup(func() { _ = f.svc.Shutdown(context.Background()) })
+	return f
+}
+
+func (f *serviceFixture) global(mutate func(*db.DeadMansSwitch)) db.DeadMansSwitch {
+	f.t.Helper()
+	s := db.DeadMansSwitch{Enabled: true, Mode: ModeHealthchecks, Interval: "15m",
+		Config: `{"push_url":"https://monitor.example/ping/global-uuid-0001"}`}
+	if mutate != nil {
+		mutate(&s)
+	}
+	saved, err := f.d.SaveDeadMansSwitch(s)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return saved
+}
+
+func (f *serviceFixture) reload(id int64) db.DeadMansSwitch {
+	f.t.Helper()
+	if id == 0 {
+		g, err := f.d.GetGlobalDeadMansSwitch()
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		return g
+	}
+	s, err := f.d.GetJobDeadMansSwitch(id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return s
+}
+
+func (f *serviceFixture) warnings() []db.ActivityLogEntry {
+	f.t.Helper()
+	all, err := f.d.ListActivityLogs(100, "system", 0)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var out []db.ActivityLogEntry
+	for _, e := range all {
+		if strings.Contains(e.Message, "Dead Man's Switch") {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestGlobalCheckInHealthy(t *testing.T) {
+	f := newServiceFixture(t)
+	f.global(nil)
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := f.fake.got()
+	if len(got) != 1 || got[0].Path != "/ping/global-uuid-0001" || got[0].Body != "Vault v2026.12.01: OK (no scheduled jobs)" {
+		t.Fatalf("requests = %+v", got)
+	}
+	g := f.reload(0)
+	if g.LastStatus != db.DeadMansSwitchOK || g.LastPingAt == nil || !g.LastPingAt.Equal(f.now) {
+		t.Fatalf("global = %+v", g)
+	}
+}
+
+func TestGlobalCheckInDisabledOrUnconfiguredSendsNothing(t *testing.T) {
+	f := newServiceFixture(t)
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.global(func(s *db.DeadMansSwitch) { s.Enabled = false })
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.fake.got()) != 0 {
+		t.Fatal("disabled switch checked in")
+	}
+}
+
+func unhealthyPosture(context.Context, *db.DB, time.Time, health.CheckInOptions) (health.CheckInPosture, error) {
+	return health.CheckInPosture{JobsMonitored: 1, FailedJobs: []string{"Appdata"}}, nil
+}
+
+func TestGlobalCheckInUnhealthySendsFail(t *testing.T) {
+	f := newServiceFixture(t)
+	f.global(nil)
+	f.svc.evaluate = unhealthyPosture
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := f.fake.got()
+	if len(got) != 1 || got[0].Path != "/ping/global-uuid-0001/fail" || got[0].Body != `Vault v2026.12.01: UNHEALTHY: 1 failed job ("Appdata")` {
+		t.Fatalf("requests = %+v", got)
+	}
+	if g := f.reload(0); g.LastStatus != db.DeadMansSwitchUnhealthy || g.LastPingAt == nil {
+		t.Fatalf("global = %+v", g)
+	}
+}
+
+func TestGlobalCheckInUnhealthyWithheld(t *testing.T) {
+	f := newServiceFixture(t)
+	f.global(func(s *db.DeadMansSwitch) { s.WithholdUnhealthy = true })
+	f.svc.evaluate = unhealthyPosture
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.fake.got()) != 0 {
+		t.Fatal("withheld check-in was sent")
+	}
+	if g := f.reload(0); g.LastStatus != db.DeadMansSwitchUnhealthy || g.LastPingAt != nil {
+		t.Fatalf("global = %+v", g)
+	}
+}
+
+func TestGlobalCheckInPassesPartialPolicy(t *testing.T) {
+	f := newServiceFixture(t)
+	f.global(func(s *db.DeadMansSwitch) { s.TreatPartialUnhealthy = true })
+	var gotOpts health.CheckInOptions
+	f.svc.evaluate = func(_ context.Context, _ *db.DB, _ time.Time, o health.CheckInOptions) (health.CheckInPosture, error) {
+		gotOpts = o
+		return health.CheckInPosture{}, nil
+	}
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !gotOpts.TreatPartialUnhealthy {
+		t.Fatal("partial policy not passed to the evaluation")
+	}
+}
+
+func TestGlobalCheckInEvaluationErrorReportsUnhealthy(t *testing.T) {
+	f := newServiceFixture(t)
+	f.global(nil)
+	f.svc.evaluate = func(context.Context, *db.DB, time.Time, health.CheckInOptions) (health.CheckInPosture, error) {
+		return health.CheckInPosture{}, errors.New("database is locked at /mnt/cache/secret/path")
+	}
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := f.fake.got()
+	if len(got) != 1 || !strings.HasSuffix(got[0].Path, "/fail") || strings.Contains(got[0].Body, "/mnt") {
+		t.Fatalf("requests = %+v", got)
+	}
+}
+
+func TestDeliveryErrorIsRecordedAndWarnedHourly(t *testing.T) {
+	f := newServiceFixture(t, reply{500, "boom"})
+	f.global(nil)
+	for range 3 {
+		if err := f.svc.CheckIn(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g := f.reload(0)
+	if g.LastStatus != db.DeadMansSwitchDeliveryError || !strings.Contains(g.LastError, "HTTP 500") || strings.Contains(g.LastError, "global-uuid") {
+		t.Fatalf("global = %+v", g)
+	}
+	if w := f.warnings(); len(w) != 1 || w[0].Level != "warn" || strings.Contains(w[0].Details, "global-uuid") {
+		t.Fatalf("warnings = %+v", w)
+	}
+	f.now = f.now.Add(61 * time.Minute)
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.warnings(); len(w) != 2 {
+		t.Fatalf("warnings after an hour = %d", len(w))
+	}
+}
+
+func TestLockedCredentialsAreSkipped(t *testing.T) {
+	f := newServiceFixture(t)
+	f.d.SetCredentialKey([]byte("0123456789abcdef0123456789abcdef"))
+	f.global(nil)
+	f.d.SetCredentialKey([]byte("fedcba9876543210fedcba9876543210"))
+	if err := f.svc.CheckIn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.fake.got()) != 0 || len(f.logs) == 0 {
+		t.Fatalf("locked switch: requests=%d logs=%v", len(f.fake.got()), f.logs)
+	}
+}
+
+// --- per-Job lifecycle ---
+
+func (f *serviceFixture) jobSwitch(mode string, mutate func(*db.DeadMansSwitch)) int64 {
+	f.t.Helper()
+	jobID, err := f.d.CreateJob(db.Job{Name: "Appdata", Enabled: true, Schedule: "0 2 * * *"})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	s := db.DeadMansSwitch{JobID: jobID, Enabled: true, Mode: mode, Config: `{"push_url":"https://monitor.example/ping/job-uuid-0002"}`}
+	if mutate != nil {
+		mutate(&s)
+	}
+	if _, err := f.d.SaveDeadMansSwitch(s); err != nil {
+		f.t.Fatal(err)
+	}
+	return jobID
+}
+
+func (f *serviceFixture) drain() {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f.svc.wait(ctx)
+}
+
+func TestJobLifecycleHealthchecks(t *testing.T) {
+	f := newServiceFixture(t)
+	jobID := f.jobSwitch(ModeHealthchecks, nil)
+	f.svc.JobStarted(jobID)
+	f.svc.JobFinished(JobOutcome{JobID: jobID, JobName: "Appdata", Status: "completed", ItemsTotal: 5, ItemsDone: 5})
+	f.drain()
+	got := f.fake.got()
+	if len(got) != 2 || got[0].Path != "/ping/job-uuid-0002/start" || got[1].Path != "/ping/job-uuid-0002" {
+		t.Fatalf("requests = %+v", got)
+	}
+	if got[1].Body != `Vault v2026.12.01: Job "Appdata": completed (5/5 items)` {
+		t.Errorf("body = %q", got[1].Body)
+	}
+	if s := f.reload(jobID); s.LastStatus != db.DeadMansSwitchOK {
+		t.Fatalf("switch = %+v", s)
+	}
+}
+
+func TestJobOutcomeSignals(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		outcome        JobOutcome
+		partialHealthy bool
+		wantPath       string // "" = withheld
+	}{
+		{"manual success", JobOutcome{Status: "completed", Manual: true, ItemsTotal: 1, ItemsDone: 1}, false, "/ping/job-uuid-0002"},
+		{"partial fails by default", JobOutcome{Status: "partial", ItemsTotal: 5, ItemsDone: 4, ItemsFailed: 1}, false, "/ping/job-uuid-0002/fail"},
+		{"partial healthy override", JobOutcome{Status: "partial", ItemsTotal: 5, ItemsDone: 4, ItemsFailed: 1}, true, "/ping/job-uuid-0002"},
+		{"failure after final retry", JobOutcome{Status: "failed", ItemsTotal: 5, ItemsFailed: 5}, false, "/ping/job-uuid-0002/fail"},
+		{"failure with retry pending", JobOutcome{Status: "failed", RetryPending: true}, false, ""},
+		{"skipped", JobOutcome{Status: "skipped"}, false, ""},
+		{"cancelled", JobOutcome{Status: "cancelled"}, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newServiceFixture(t)
+			jobID := f.jobSwitch(ModeHealthchecks, func(s *db.DeadMansSwitch) { s.PartialHealthy = tc.partialHealthy })
+			o := tc.outcome
+			o.JobID, o.JobName = jobID, "Appdata"
+			f.svc.JobFinished(o)
+			f.drain()
+			got := f.fake.got()
+			if tc.wantPath == "" {
+				if len(got) != 0 {
+					t.Fatalf("withheld outcome sent %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Path != tc.wantPath {
+				t.Fatalf("requests = %+v, want %s", got, tc.wantPath)
+			}
+		})
+	}
+}
+
+func TestJobPartialSummary(t *testing.T) {
+	f := newServiceFixture(t)
+	jobID := f.jobSwitch(ModeHealthchecks, nil)
+	f.svc.JobFinished(JobOutcome{JobID: jobID, JobName: "Appdata", Status: "partial", ItemsTotal: 5, ItemsDone: 4, ItemsFailed: 1})
+	f.drain()
+	if body := f.fake.got()[0].Body; body != `Vault v2026.12.01: Job "Appdata": partial (1/5 items failed)` {
+		t.Errorf("body = %q", body)
+	}
+}
+
+func TestJobStartIsHealthchecksOnly(t *testing.T) {
+	f := newServiceFixture(t)
+	jobID := f.jobSwitch(ModeUptimeKuma, nil)
+	f.svc.JobStarted(jobID)
+	f.drain()
+	if len(f.fake.got()) != 0 {
+		t.Fatal("start sent for Uptime Kuma")
+	}
+}
+
+func TestJobWithoutSwitchOrDisabledSendsNothing(t *testing.T) {
+	f := newServiceFixture(t)
+	f.svc.JobStarted(12345)
+	f.svc.JobFinished(JobOutcome{JobID: 12345, Status: "completed"})
+	jobID := f.jobSwitch(ModeHealthchecks, func(s *db.DeadMansSwitch) { s.Enabled = false })
+	f.svc.JobFinished(JobOutcome{JobID: jobID, Status: "completed"})
+	f.drain()
+	if len(f.fake.got()) != 0 {
+		t.Fatal("unconfigured or disabled switch sent")
+	}
+}
+
+func TestJobDeliveryErrorNeverBlocksAndIsRecorded(t *testing.T) {
+	f := newServiceFixture(t, reply{503, ""})
+	jobID := f.jobSwitch(ModeHealthchecks, nil)
+	block := make(chan struct{})
+	f.svc.client.sleep = func(ctx context.Context, _ time.Duration) error {
+		<-block
+		return nil
+	}
+	start := time.Now()
+	f.svc.JobFinished(JobOutcome{JobID: jobID, JobName: "Appdata", Status: "completed"})
+	if time.Since(start) > time.Second {
+		t.Fatal("JobFinished blocked the caller")
+	}
+	close(block)
+	f.drain()
+	if s := f.reload(jobID); s.LastStatus != db.DeadMansSwitchDeliveryError {
+		t.Fatalf("switch = %+v", s)
+	}
+	if w := f.warnings(); len(w) != 1 || !strings.Contains(w[0].Message, `"Appdata"`) {
+		t.Fatalf("warnings = %+v", w)
+	}
+}
+
+func TestShutdownRefusesNewPingsAndIsBounded(t *testing.T) {
+	f := newServiceFixture(t, reply{503, ""})
+	jobID := f.jobSwitch(ModeHealthchecks, nil)
+	f.svc.client.sleep = func(ctx context.Context, _ time.Duration) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	f.svc.JobFinished(JobOutcome{JobID: jobID, JobName: "Appdata", Status: "completed"})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := f.svc.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v", err)
+	}
+	f.svc.JobFinished(JobOutcome{JobID: jobID, JobName: "Appdata", Status: "completed"})
+	f.drain()
+	if n := len(f.fake.got()); n != 1 {
+		t.Fatalf("requests after shutdown = %d", n)
+	}
+}
+
+// --- the Global loop ---
+
+func TestRunChecksInAfterStartupThenOnInterval(t *testing.T) {
+	f := newServiceFixture(t)
+	f.global(nil)
+	f.svc.now = time.Now
+	f.svc.startupDelay = 10 * time.Millisecond
+	f.svc.interval = func(string) time.Duration { return 30 * time.Millisecond }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.svc.Run(ctx); close(done) }()
+	waitFor(t, func() bool { return len(f.fake.got()) >= 3 })
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop on cancel")
+	}
+}
+
+func TestRunIdlesWhileDisabledAndWakesOnReconfigure(t *testing.T) {
+	f := newServiceFixture(t)
+	f.svc.now = time.Now
+	f.svc.startupDelay = 10 * time.Millisecond
+	f.svc.interval = func(string) time.Duration { return time.Hour }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { f.svc.Run(ctx); close(done) }()
+	time.Sleep(50 * time.Millisecond)
+	if len(f.fake.got()) != 0 {
+		t.Fatal("disabled switch checked in")
+	}
+	f.global(nil)
+	f.svc.Reconfigure()
+	waitFor(t, func() bool { return len(f.fake.got()) == 1 })
+	cancel()
+	<-done
+}
+
+func TestIntervals(t *testing.T) {
+	for preset, want := range map[string]time.Duration{"5m": 5 * time.Minute, "15m": 15 * time.Minute, "30m": 30 * time.Minute,
+		"1h": time.Hour, "6h": 6 * time.Hour, "24h": 24 * time.Hour} {
+		if got, ok := ParseInterval(preset); !ok || got != want {
+			t.Errorf("%s = %v %v", preset, got, ok)
+		}
+	}
+	for _, bad := range []string{"", "1m", "2h", "15", "-15m"} {
+		if _, ok := ParseInterval(bad); ok {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition not met in time")
+}
