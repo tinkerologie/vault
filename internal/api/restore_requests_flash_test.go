@@ -81,3 +81,30 @@ func TestFlashDownloadsAreRefusedOnReplicasAndToAssistants(t *testing.T) {
 		}
 	}
 }
+
+// TestMCPRestoreItemRefusesFlashDriveBootOverwrite covers the MCP entry
+// point: restore_item on a Flash Drive item prepares an ineligible request
+// for the original location and refuses a boot-drive alias.
+func TestMCPRestoreItemRefusesFlashDriveBootOverwrite(t *testing.T) {
+	d := testDB(t)
+	srv := NewServer(d, ServerConfig{})
+	t.Cleanup(srv.mcp.Close)
+	key := issueAssistantKey(t, srv, "Flash MCP assistant")
+	grantRestoreRequests(t, srv, key.ID, true)
+	job, point, _, _ := requestFolderFixture(t, d)
+	items, err := d.GetJobItems(job)
+	items = requireFixture(t, items, err)
+	if err := d.UpdateJobItemSettings(items[0].ID, `{"path":"/boot","preset":"flash"}`); err != nil {
+		t.Fatal(err)
+	}
+	client := legacyMCPClient(t, srv, loopbackPeer, key.Key)
+
+	view, toolError, body := legacyMCPRestore(t, client, fmt.Sprintf(`{"job_id":%d,"restore_point_id":%d,"item_type":"folder","item_name":"archive","clean_destination":false}`, job, point))
+	if toolError || view.Eligible || !slices.Contains(view.Reasons, "flash_boot_overwrite") {
+		t.Fatalf("MCP in-place flash restore: %s", body)
+	}
+	_, toolError, body = legacyMCPRestore(t, client, fmt.Sprintf(`{"job_id":%d,"restore_point_id":%d,"item_type":"folder","item_name":"archive","clean_destination":false,"destination":"/mnt/../boot/"}`, job, point))
+	if !toolError || !strings.Contains(body, "boot drive") {
+		t.Fatalf("MCP boot-drive alias was not refused: %s", body)
+	}
+}
