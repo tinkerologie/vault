@@ -544,6 +544,9 @@ var alterMigrations = []string{
 		"DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND kind <> NEW.kind; " +
 		"DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND id NOT IN (" +
 		"SELECT id FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name ORDER BY run_id DESC LIMIT 30); END",
+	// Snapshot-and-Resume (#799, ADR 0017): opt-in per Job, off for existing
+	// and new Jobs alike.
+	"ALTER TABLE jobs ADD COLUMN snapshot_resume INTEGER NOT NULL DEFAULT 0",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

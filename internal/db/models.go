@@ -92,6 +92,12 @@ type Job struct {
 	// the saved value on update (0 on create); rows read from the database
 	// always carry a value.
 	DefaultStopTimeoutSeconds *int `json:"default_stop_timeout_seconds"`
+	// SnapshotResume opts the Job's container items into Snapshot-and-Resume
+	// (#799, ADR 0017): stop, take a read-only ZFS/btrfs snapshot, start
+	// again at once and archive from the snapshot. Items may override it
+	// with settings.snapshot_resume ("inherit", "on", "off"). nil on input
+	// means off on create and keeps the saved value on update.
+	SnapshotResume *bool `json:"snapshot_resume"`
 	// Guided AppData Backup migration fields (ADR 0011 / #758).
 	JobKind            string    `json:"job_kind"`
 	MigrationSessionID int64     `json:"migration_session_id"`
@@ -109,6 +115,11 @@ const (
 // AutostartDelaysEnabled reports whether Unraid post-start waits apply.
 func (j Job) AutostartDelaysEnabled() bool {
 	return j.RespectAutostartDelays != nil && *j.RespectAutostartDelays
+}
+
+// SnapshotResumeEnabled reports the Job-level Snapshot-and-Resume toggle.
+func (j Job) SnapshotResumeEnabled() bool {
+	return j.SnapshotResume != nil && *j.SnapshotResume
 }
 
 // DefaultStopTimeout returns the Job-level stop timeout in seconds, 0 when

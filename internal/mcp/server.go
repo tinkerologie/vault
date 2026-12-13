@@ -566,6 +566,8 @@ type updateJobInput struct {
 	ContainerOrder            string `json:"container_order,omitempty" jsonschema:"unraid (Docker-tab order) or custom (item order)"`
 	RespectAutostartDelays    *bool  `json:"respect_autostart_delays,omitempty" jsonschema:"apply Unraid post-start waits when restarting stopped containers"`
 	DefaultStopTimeoutSeconds *int   `json:"default_stop_timeout_seconds,omitempty" jsonschema:"graceful stop timeout 1-600 s, or 0 for the Docker default"`
+	// Snapshot-and-Resume (#799).
+	SnapshotResume *bool `json:"snapshot_resume,omitempty" jsonschema:"stop each container only long enough for a read-only ZFS or btrfs snapshot, then archive from the snapshot"`
 }
 
 func (s *MCPServer) addUpdateJobTool() {
@@ -627,6 +629,9 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.DefaultStopTimeoutSeconds != nil {
 			job.DefaultStopTimeoutSeconds = input.DefaultStopTimeoutSeconds
+		}
+		if input.SnapshotResume != nil {
+			job.SnapshotResume = input.SnapshotResume
 		}
 		// The merge above is this tool's own concern — it is how an
 		// optional-field MCP schema turns into a whole Job. The write itself
