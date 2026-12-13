@@ -10,6 +10,8 @@
    * - groups: Container Group names already used in the Job (suggestions)
    * - onchange(patch): called with the changed keys; a null value removes the key
    */
+  import { MAX_STOP_TIMEOUT_SECONDS } from '../lib/jobForm.js'
+
   let { name, settings = {}, groups = [], onchange } = $props()
 
   const MAX_GROUP_LENGTH = 64
@@ -36,7 +38,7 @@
   /** @param {Event & { currentTarget: HTMLInputElement }} e */
   function setTimeoutValue(e) {
     const n = Number.parseInt(e.currentTarget.value, 10)
-    const value = Number.isFinite(n) && n > 0 ? Math.min(n, 600) : null
+    const value = Number.isFinite(n) && n > 0 ? Math.min(n, MAX_STOP_TIMEOUT_SECONDS) : null
     e.currentTarget.value = value === null ? '' : String(value)
     onchange({ stop_timeout_seconds: value })
   }
@@ -65,7 +67,7 @@
       type="number"
       inputmode="numeric"
       min="1"
-      max="600"
+      max={MAX_STOP_TIMEOUT_SECONDS}
       step="1"
       placeholder="Job default"
       value={timeout}

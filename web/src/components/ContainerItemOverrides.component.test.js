@@ -3,6 +3,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/svelte'
 import ContainerItemOverrides from './ContainerItemOverrides.svelte'
+import { MAX_STOP_TIMEOUT_SECONDS } from '../lib/jobForm.js'
 
 describe('ContainerItemOverrides', () => {
   it('shows the saved values', () => {
@@ -33,7 +34,8 @@ describe('ContainerItemOverrides', () => {
     render(ContainerItemOverrides, { name: 'plex', settings: {}, onchange })
     const input = screen.getByLabelText(/Stop timeout.*for plex/i)
     await fireEvent.change(input, { target: { value: '9000' } })
-    expect(onchange).toHaveBeenLastCalledWith({ stop_timeout_seconds: 600 })
+    expect(onchange).toHaveBeenLastCalledWith({ stop_timeout_seconds: MAX_STOP_TIMEOUT_SECONDS })
+    expect(input.getAttribute('max')).toBe(String(MAX_STOP_TIMEOUT_SECONDS))
     await fireEvent.change(input, { target: { value: '0' } })
     expect(onchange).toHaveBeenLastCalledWith({ stop_timeout_seconds: null })
   })

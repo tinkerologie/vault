@@ -3,6 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -230,5 +233,21 @@ func TestContainerHandlerCloseClosesClient(t *testing.T) {
 	}
 	if err := (&ContainerHandler{cli: &mockDockerClient{}}).Close(); err != nil {
 		t.Fatalf("a client without Close must be a no-op: %v", err)
+	}
+}
+
+// The web editor clamps stop timeouts with MAX_STOP_TIMEOUT_SECONDS; it must
+// stay equal to the cap the engine applies.
+func TestMaxStopTimeoutMatchesWebConstant(t *testing.T) {
+	src, err := os.ReadFile("../../web/src/lib/jobForm.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`export const MAX_STOP_TIMEOUT_SECONDS = (\d+)`).FindSubmatch(src)
+	if m == nil {
+		t.Fatal("MAX_STOP_TIMEOUT_SECONDS not found in web/src/lib/jobForm.js")
+	}
+	if got := string(m[1]); got != strconv.Itoa(MaxStopTimeoutSeconds) {
+		t.Fatalf("web MAX_STOP_TIMEOUT_SECONDS = %s, engine.MaxStopTimeoutSeconds = %d", got, MaxStopTimeoutSeconds)
 	}
 }

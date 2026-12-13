@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/svelte'
 import ContainerOrderOptions from './ContainerOrderOptions.svelte'
+import { MAX_STOP_TIMEOUT_SECONDS } from '../lib/jobForm.js'
 
 describe('ContainerOrderOptions', () => {
   it('offers the Unraid and custom orders and reports the choice', async () => {
@@ -35,6 +36,15 @@ describe('ContainerOrderOptions', () => {
     const input = screen.getByLabelText(/Default stop timeout/i)
     expect(input.value).toBe('45')
     expect(input.getAttribute('min')).toBe('0')
-    expect(input.getAttribute('max')).toBe('600')
+    expect(input.getAttribute('max')).toBe(String(MAX_STOP_TIMEOUT_SECONDS))
+  })
+
+  it('clamps a typed default stop timeout to the engine limit', async () => {
+    render(ContainerOrderOptions, { containerOrder: 'custom', respectAutostartDelays: false, defaultStopTimeout: 0 })
+    const input = screen.getByLabelText(/Default stop timeout/i)
+    await fireEvent.change(input, { target: { value: '9000' } })
+    expect(input.value).toBe(String(MAX_STOP_TIMEOUT_SECONDS))
+    await fireEvent.change(input, { target: { value: '-5' } })
+    expect(input.value).toBe('0')
   })
 })
