@@ -1,0 +1,294 @@
+package health
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
+)
+
+// checkInNow is a fixed clock; schedules are daily at 02:00 local.
+var checkInNow = time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
+
+type checkInFixture struct {
+	t    *testing.T
+	d    *db.DB
+	dest int64
+}
+
+func newCheckInFixture(t *testing.T) *checkInFixture {
+	d := openOffsiteDB(t)
+	return &checkInFixture{t: t, d: d, dest: newDest(t, d, "NAS", "smb", nil)}
+}
+
+func (f *checkInFixture) job(name string, mutate func(*db.Job)) int64 {
+	f.t.Helper()
+	j := db.Job{Name: name, Enabled: true, Schedule: "0 2 * * *", StorageDestID: f.dest}
+	if mutate != nil {
+		mutate(&j)
+	}
+	id, err := f.d.CreateJob(j)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+// run records a finished backup run of jobID that started age ago.
+func (f *checkInFixture) run(jobID int64, status string, age time.Duration, mutate func(id int64)) int64 {
+	f.t.Helper()
+	id, err := f.d.CreateJobRun(db.JobRun{JobID: jobID, Status: status, BackupType: "full"})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	at := checkInNow.Add(-age).UTC()
+	if _, err := f.d.Exec(`UPDATE job_runs SET started_at = ?, completed_at = ? WHERE id = ?`, at, at.Add(time.Minute), id); err != nil {
+		f.t.Fatal(err)
+	}
+	if mutate != nil {
+		mutate(id)
+	}
+	return id
+}
+
+func (f *checkInFixture) eval(opts CheckInOptions) CheckInPosture {
+	f.t.Helper()
+	p, err := EvaluateCheckIn(context.Background(), f.d, checkInNow, opts)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return p
+}
+
+func TestCheckInZeroJobsIsHealthy(t *testing.T) {
+	f := newCheckInFixture(t)
+	p := f.eval(CheckInOptions{})
+	if !p.Healthy() || p.JobsMonitored != 0 {
+		t.Fatalf("posture = %+v", p)
+	}
+	if got := p.Summary(); got != "OK (no scheduled jobs)" {
+		t.Errorf("summary = %q", got)
+	}
+}
+
+func TestCheckInHealthyJobs(t *testing.T) {
+	f := newCheckInFixture(t)
+	a := f.job("Appdata", nil)
+	b := f.job("VMs", nil)
+	f.run(a, "completed", 10*time.Hour, nil)
+	f.run(b, "completed", 10*time.Hour, nil)
+	p := f.eval(CheckInOptions{})
+	if !p.Healthy() || p.JobsMonitored != 2 {
+		t.Fatalf("posture = %+v", p)
+	}
+	if got := p.Summary(); got != "OK (2 jobs healthy)" {
+		t.Errorf("summary = %q", got)
+	}
+}
+
+func TestCheckInStaleScheduledJobIsUnhealthy(t *testing.T) {
+	f := newCheckInFixture(t)
+	a := f.job("Appdata", nil)
+	f.run(a, "completed", 4*24*time.Hour, nil)
+	p := f.eval(CheckInOptions{})
+	if p.Healthy() || !slices.Equal(p.StaleJobs, []string{"Appdata"}) {
+		t.Fatalf("posture = %+v", p)
+	}
+	if got := p.Summary(); got != `UNHEALTHY: 1 overdue job ("Appdata")` {
+		t.Errorf("summary = %q", got)
+	}
+}
+
+func TestCheckInExcludesDisabledManualLegacyAndReplicatedJobs(t *testing.T) {
+	f := newCheckInFixture(t)
+	for name, mutate := range map[string]func(*db.Job){
+		"Disabled":   func(j *db.Job) { j.Enabled = false },
+		"Manual":     func(j *db.Job) { j.Schedule = "" },
+		"Legacy":     func(j *db.Job) { j.JobKind = db.JobKindLegacyHistory },
+		"Replicated": nil,
+	} {
+		id := f.job(name, mutate)
+		if name == "Replicated" {
+			// A replicated Job runs on its source server.
+			if _, err := f.d.Exec(`UPDATE jobs SET source_id = 7 WHERE id = ?`, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.run(id, "completed", 90*24*time.Hour, nil)
+		f.run(id, "failed", time.Hour, nil)
+	}
+	if err := f.d.UpdateStorageDestinationHealth(f.dest, "failed", "unreachable"); err != nil {
+		t.Fatal(err)
+	}
+	p := f.eval(CheckInOptions{})
+	if !p.Healthy() || p.JobsMonitored != 0 {
+		t.Fatalf("excluded jobs made the posture unhealthy: %+v", p)
+	}
+}
+
+func TestCheckInFailedRunNeedsAcknowledgementOrLaterSuccess(t *testing.T) {
+	f := newCheckInFixture(t)
+	a := f.job("Appdata", nil)
+	f.run(a, "completed", 30*time.Hour, nil)
+	failed := f.run(a, "failed", 2*time.Hour, nil)
+	if p := f.eval(CheckInOptions{}); p.Healthy() || !slices.Equal(p.FailedJobs, []string{"Appdata"}) {
+		t.Fatalf("unacknowledged failure: %+v", p)
+	}
+	// A retry still pending is not final yet.
+	retryAt := checkInNow.Add(time.Hour).UTC()
+	if _, err := f.d.Exec(`UPDATE job_runs SET retry_next_at = ? WHERE id = ?`, retryAt, failed); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("pending retry counted as failure: %+v", p)
+	}
+	if _, err := f.d.Exec(`UPDATE job_runs SET retry_next_at = NULL WHERE id = ?`, failed); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.d.AcknowledgeJobRuns(context.Background(), []int64{failed}, "op", "known"); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("acknowledged failure still unhealthy: %+v", p)
+	}
+	// A later success supersedes an unacknowledged failure; skipped and
+	// cancelled runs neither raise nor clear it.
+	b := f.job("VMs", nil)
+	f.run(b, "failed", 5*time.Hour, nil)
+	f.run(b, "completed", 3*time.Hour, nil)
+	f.run(b, "skipped", 2*time.Hour, nil)
+	f.run(b, "cancelled", time.Hour, nil)
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("superseded failure: %+v", p)
+	}
+}
+
+func TestCheckInPartialIsHealthyUnlessOptedIn(t *testing.T) {
+	f := newCheckInFixture(t)
+	a := f.job("Appdata", nil)
+	f.run(a, "partial", time.Hour, nil)
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("partial unhealthy by default: %+v", p)
+	}
+	p := f.eval(CheckInOptions{TreatPartialUnhealthy: true})
+	if p.Healthy() || !slices.Equal(p.PartialJobs, []string{"Appdata"}) {
+		t.Fatalf("opted-in partial: %+v", p)
+	}
+}
+
+func TestCheckInDestinationHealth(t *testing.T) {
+	f := newCheckInFixture(t)
+	a := f.job("Appdata", nil)
+	f.run(a, "completed", time.Hour, nil)
+	unused := newDest(t, f.d, "Spare", "sftp", nil)
+	if err := f.d.UpdateStorageDestinationHealth(unused, "failed", "down"); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("unused destination counted: %+v", p)
+	}
+	if err := f.d.OpenBreaker(f.dest, 5); err != nil {
+		t.Fatal(err)
+	}
+	p := f.eval(CheckInOptions{})
+	if p.Healthy() || !slices.Equal(p.UnhealthyDestinations, []string{"NAS"}) {
+		t.Fatalf("open breaker: %+v", p)
+	}
+	if err := f.d.CloseBreaker(f.dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.UpdateStorageDestinationHealth(f.dest, "failed", "auth failed"); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{}); p.Healthy() {
+		t.Fatalf("failed health check: %+v", p)
+	}
+	if err := f.d.UpdateStorageDestinationHealth(f.dest, "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("healthy destination: %+v", p)
+	}
+}
+
+func TestCheckInCriticalAnomalies(t *testing.T) {
+	f := newCheckInFixture(t)
+	insert := func(fp, severity string) {
+		t.Helper()
+		if _, err := f.d.InsertOpenAnomaly(db.Anomaly{Fingerprint: fp, Detector: "size_drift", Severity: severity,
+			ScopeKind: "job", ScopeID: 1, Metric: "bytes", Summary: "x", Details: "{}", State: "open", FirstSeenAt: checkInNow, LastSeenAt: checkInNow}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("warn-1", "warning")
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("warning anomaly counted: %+v", p)
+	}
+	insert("crit-1", "critical")
+	p := f.eval(CheckInOptions{})
+	if p.Healthy() || p.CriticalAnomalies != 1 {
+		t.Fatalf("critical anomaly: %+v", p)
+	}
+	crit, err := f.d.GetOpenAnomalyByFingerprint("crit-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.AckAnomaly(crit.ID, "expected", "op", "", checkInNow); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("acknowledged critical anomaly: %+v", p)
+	}
+}
+
+func TestCheckInSummaryListsEveryReasonAndStaysShort(t *testing.T) {
+	p := CheckInPosture{
+		JobsMonitored:         30,
+		StaleJobs:             []string{"A", "B"},
+		FailedJobs:            []string{"C"},
+		PartialJobs:           []string{"D"},
+		UnhealthyDestinations: []string{"NAS"},
+		CriticalAnomalies:     2,
+	}
+	want := `UNHEALTHY: 2 overdue jobs ("A", "B"); 1 failed job ("C"); 1 partial job ("D"); 1 unhealthy destination ("NAS"); 2 critical anomalies`
+	if got := p.Summary(); got != want {
+		t.Errorf("summary =\n%q\nwant\n%q", got, want)
+	}
+	many := CheckInPosture{}
+	for i := range 40 {
+		many.StaleJobs = append(many.StaleJobs, string(rune('a'+i%26))+"-job-with-a-long-name")
+	}
+	if got := many.Summary(); len([]rune(got)) > 600 {
+		t.Errorf("summary too long: %d runes", len([]rune(got)))
+	}
+}
+
+func TestSummaryCarriesDeadMansSwitchStatus(t *testing.T) {
+	d := openOffsiteDB(t)
+	ctx := context.Background()
+	sum, err := BuildSummary(ctx, d, checkInNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov, ok := sum["dead_mans_switch"].(db.DeadMansSwitchOverview)
+	if !ok || ov.AnyEnabled() || sum["dead_mans_switch_delivery_error"] != false {
+		t.Fatalf("unconfigured summary = %#v / %#v", sum["dead_mans_switch"], sum["dead_mans_switch_delivery_error"])
+	}
+	s, err := d.SaveDeadMansSwitch(db.DeadMansSwitch{Enabled: true, Mode: "generic", Config: `{"push_url":"https://example.com/b"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordDeadMansSwitchPing(s.ID, checkInNow, db.DeadMansSwitchDeliveryError, false, "endpoint returned HTTP 500"); err != nil {
+		t.Fatal(err)
+	}
+	sum, err = BuildSummary(ctx, d, checkInNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov = sum["dead_mans_switch"].(db.DeadMansSwitchOverview)
+	if !ov.GlobalEnabled || ov.DeliveryErrors != 1 || sum["dead_mans_switch_delivery_error"] != true {
+		t.Fatalf("summary = %#v", sum["dead_mans_switch"])
+	}
+}
