@@ -157,3 +157,109 @@ func TestLocalManifestDigestMatchesTheRepository(t *testing.T) {
 		t.Fatalf("none = %q", got)
 	}
 }
+
+// registryWith801 serves handler over TLS and points a checker at it.
+func registryWith801(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *RegistryChecker) {
+	t.Helper()
+	srv := httptest.NewTLSServer(handler)
+	t.Cleanup(srv.Close)
+	rc := NewRegistryChecker()
+	rc.client.Transport = srv.Client().Transport
+	rc.baseURL = func(string) string { return srv.URL }
+	return srv, rc
+}
+
+// The token service's answers and the manifest's headers are checked.
+func TestRegistryCheckerTokenAndDigestAnswers(t *testing.T) {
+	cases := []struct {
+		name      string
+		token     func(w http.ResponseWriter)
+		digest    string
+		want      string
+		wantError error
+	}{
+		{"access_token", func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"access_token":"anon-token"}`)) }, regDigest801, regDigest801, nil},
+		{"no token", func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{}`)) }, regDigest801, "", ErrRegistryUnauthorized},
+		{"bad token body", func(w http.ResponseWriter) { _, _ = w.Write([]byte(`not json`)) }, regDigest801, "", nil},
+		{"token service error", func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) }, regDigest801, "", nil},
+		{"no digest", func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"token":"anon-token"}`)) }, "md5:abc", "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv, rc := registryWith801(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/token" {
+					tc.token(w)
+					return
+				}
+				if r.Header.Get("Authorization") != "Bearer anon-token" {
+					w.Header().Set("WWW-Authenticate", `Bearer realm="`+srv.URL+`/token"`)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Docker-Content-Digest", tc.digest)
+			})
+			got, _, err := rc.ManifestDigest(context.Background(), "lscr.io/linuxserver/plex")
+			if got != tc.want || (tc.want == "") != (err != nil) || (tc.wantError != nil && !errors.Is(err, tc.wantError)) {
+				t.Fatalf("ManifestDigest = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestRegistryCheckerTransportFailures(t *testing.T) {
+	srv, rc := registryWith801(t, func(http.ResponseWriter, *http.Request) {})
+	srv.Close()
+	if _, _, err := rc.ManifestDigest(context.Background(), "lscr.io/linuxserver/plex"); err == nil || !strings.Contains(err.Error(), "asking the registry") {
+		t.Fatalf("closed registry: %v", err)
+	}
+	if _, err := rc.anonymousToken(context.Background(), srv.URL, `Bearer realm="`+srv.URL+`/token"`); err == nil {
+		t.Fatal("closed token service answered")
+	}
+	if _, err := rc.anonymousToken(context.Background(), "https://lscr.io", "Bearer realm=\"https://x\x7f\""); err == nil {
+		t.Fatal("invalid realm accepted")
+	}
+	if _, _, err := rc.ManifestDigest(context.Background(), "bad ref!"); err == nil {
+		t.Fatal("invalid reference accepted")
+	}
+	// The second HEAD (with the token) fails too.
+	var hits int
+	var srv2 *httptest.Server
+	srv2, rc2 := registryWith801(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_, _ = w.Write([]byte(`{"token":"t"}`))
+			return
+		}
+		hits++
+		if hits > 1 {
+			srv2.CloseClientConnections()
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+srv2.URL+`/token"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	if _, _, err := rc2.ManifestDigest(context.Background(), "lscr.io/linuxserver/plex"); err == nil {
+		t.Fatal("dropped connection answered")
+	}
+}
+
+func TestRegistryCheckerRedirectsAndDockerHub(t *testing.T) {
+	rc := NewRegistryChecker()
+	if got := rc.baseURL("docker.io"); got != "https://registry-1.docker.io" {
+		t.Fatalf("docker.io base = %s", got)
+	}
+	if got := rc.baseURL("ghcr.io"); got != "https://ghcr.io" {
+		t.Fatalf("ghcr.io base = %s", got)
+	}
+	plain, _ := http.NewRequest(http.MethodHead, "http://lscr.io/v2/", nil)
+	secure, _ := http.NewRequest(http.MethodHead, "https://cdn.lscr.io/v2/", nil)
+	if err := rc.client.CheckRedirect(plain, nil); err == nil {
+		t.Fatal("redirect to plain HTTP allowed")
+	}
+	if err := rc.client.CheckRedirect(secure, nil); err != nil {
+		t.Fatalf("https redirect refused: %v", err)
+	}
+	if err := rc.client.CheckRedirect(secure, make([]*http.Request, 5)); err == nil {
+		t.Fatal("sixth redirect allowed")
+	}
+}

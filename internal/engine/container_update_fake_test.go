@@ -53,6 +53,8 @@ type updateDaemon801 struct {
 	pullCtxErr    error
 	beforeCreate  func() // runs with the lock held, before the tag is resolved
 	regErr        error  // the registry's answer to a HEAD
+	inspectErr    func(ref string) error
+	removeErr     func(ref string) error
 }
 
 // ManifestDigest is the registry's HEAD: the digest the tag names there.
@@ -137,6 +139,11 @@ func notFound801(what string) error {
 func (d *updateDaemon801) ContainerInspect(_ context.Context, ref string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.inspectErr != nil {
+		if err := d.inspectErr(ref); err != nil {
+			return client.ContainerInspectResult{}, err
+		}
+	}
 	c := d.find(ref)
 	if c == nil {
 		return client.ContainerInspectResult{}, notFound801("container: " + ref)
@@ -264,6 +271,11 @@ func (d *updateDaemon801) ContainerRemove(_ context.Context, ref string, opts cl
 		return client.ContainerRemoveResult{}, notFound801("container: " + ref)
 	}
 	d.call("remove %s", c.name())
+	if d.removeErr != nil {
+		if err := d.removeErr(ref); err != nil {
+			return client.ContainerRemoveResult{}, err
+		}
+	}
 	if c.inspect.State.Running && !opts.Force {
 		return client.ContainerRemoveResult{}, fmt.Errorf("cannot remove a running container: %w", cerrdefs.ErrConflict)
 	}

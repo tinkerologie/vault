@@ -309,3 +309,81 @@ func TestContainerUpdateHealthcheckTimesOut(t *testing.T) {
 	}
 	assertRolledBack801(t, d, runUpdate801(t, &ContainerHandler{cli: d}), "did not keep running")
 }
+
+// Repairs Docker refuses are reported, and kept for another try unless the
+// container is down for good.
+func TestReconcileReportsWhatDockerRefuses(t *testing.T) {
+	busy := errors.New("daemon busy")
+	h := func(d *updateDaemon801) *ContainerHandler { return &ContainerHandler{cli: d} }
+
+	t.Run("verified: the replaced original cannot be removed", func(t *testing.T) {
+		d := appDaemon801(t)
+		entry, _ := runUntilCrash(t, d, JournalVerified)
+		d.removeErr = func(string) error { return busy }
+		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
+		if res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "removing the replaced container") {
+			t.Fatalf("reconcile = %+v", res)
+		}
+	})
+	t.Run("verified: inspect fails", func(t *testing.T) {
+		d := appDaemon801(t)
+		entry, _ := runUntilCrash(t, d, JournalVerified)
+		d.inspectErr = func(string) error { return busy }
+		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
+		if res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "inspecting") {
+			t.Fatalf("reconcile = %+v", res)
+		}
+	})
+	t.Run("verified: the new container will not start", func(t *testing.T) {
+		d := appDaemon801(t)
+		entry, _ := runUntilCrash(t, d, JournalVerified)
+		d.byName("app").inspect.State.Running = false
+		d.startErr = func(*fakeContainer801) error { return busy }
+		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
+		if !res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "starting the updated app") {
+			t.Fatalf("reconcile = %+v", res)
+		}
+	})
+	t.Run("unverified replacement cannot be removed", func(t *testing.T) {
+		d := appDaemon801(t)
+		entry, _ := runUntilCrash(t, d, JournalStarting)
+		d.removeErr = func(string) error { return busy }
+		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
+		if !res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "removing the unverified new app") {
+			t.Fatalf("reconcile = %+v", res)
+		}
+	})
+	t.Run("the name cannot be inspected", func(t *testing.T) {
+		d := appDaemon801(t)
+		entry, _ := runUntilCrash(t, d, JournalStarting)
+		d.inspectErr = func(string) error { return busy }
+		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
+		if res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "inspecting app") {
+			t.Fatalf("reconcile = %+v", res)
+		}
+	})
+	t.Run("the original cannot be inspected", func(t *testing.T) {
+		d := appDaemon801(t)
+		entry, _ := runUntilCrash(t, d, JournalRenaming)
+		d.inspectErr = func(ref string) error {
+			if ref == appID801 {
+				return busy
+			}
+			return nil
+		}
+		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
+		if res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "inspecting the original") {
+			t.Fatalf("reconcile = %+v", res)
+		}
+	})
+	t.Run("the original cannot be renamed back or started", func(t *testing.T) {
+		d := appDaemon801(t)
+		entry, _ := runUntilCrash(t, d, JournalCreating)
+		d.renameErr = func(string) error { return busy }
+		d.startErr = func(*fakeContainer801) error { return busy }
+		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
+		if res.Err == nil || !strings.Contains(res.Err.Error(), "renaming") {
+			t.Fatalf("reconcile = %+v", res)
+		}
+	})
+}
