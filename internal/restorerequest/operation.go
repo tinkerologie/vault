@@ -14,6 +14,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/recovery"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -258,6 +259,25 @@ func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 	} else {
 		op.TargetChoice = "alternate"
 	}
+	flashOpts, isFlash, err := op.flashPoint(ctx, database)
+	if err != nil {
+		return err
+	}
+	flashRoot := ""
+	if isFlash {
+		// A Flash Drive Backup never goes back onto the live boot drive. Its
+		// original location always is that drive, so such a request cannot
+		// be approved; an alternate location must be off the boot drive and
+		// receives the backup in boot-drive layout.
+		if original {
+			op.Reasons = append(op.Reasons, "flash_boot_overwrite")
+		} else if flash.CheckRestoreTarget(target) != nil {
+			return Invalid("a Flash Drive Backup cannot be restored onto the boot drive; choose a staging folder under /mnt or /tmp, or download the bootable ZIP in Vault")
+		} else {
+			flashRoot = target
+			target = flashOpts.ExtractionDir(target)
+		}
+	}
 	if target == "" {
 		op.Reasons = append(op.Reasons, "original_target_unknown")
 	} else {
@@ -277,7 +297,10 @@ func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 	}
 	op.plan.Work = runner.FolderRestoreWork{Target: engine.ReviewedFolderTarget{
 		Configured: target, Resolved: op.ResolvedPath, Original: original, Clean: op.EffectiveWriteMode == "replace",
-	}}
+	}, Flash: isFlash, FlashRoot: flashRoot}
+	if isFlash {
+		op.Warnings = append(op.Warnings, "flash_start_array_disabled")
+	}
 	if op.EffectiveWriteMode == "replace" {
 		op.Effects = []string{"clear_target_contents", "write_backed_up_entries"}
 	} else {
@@ -289,6 +312,17 @@ func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 		op.Effects = append(op.Effects, "prune_replayed_entries")
 	}
 	return nil
+}
+
+// flashPoint reports whether the requested item is a Flash Drive Backup,
+// including legacy points recognised through the Job's flash-preset item.
+func (op *Operation) flashPoint(ctx context.Context, database *db.DB) (flash.Options, bool, error) {
+	items, err := database.GetJobItemsContext(ctx, op.Input.JobID)
+	if err != nil {
+		return flash.Options{}, false, fmt.Errorf("loading Job items: %w", err)
+	}
+	opts, ok := flash.FromRestorePoint(op.plan.Point, op.Item.ItemName, items)
+	return opts, ok, nil
 }
 
 // Invalid exposes only a fixed, user-actionable validation message.
