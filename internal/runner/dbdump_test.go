@@ -400,3 +400,58 @@ func TestRunJobDedupDumpFailureIsPartial(t *testing.T) {
 		t.Fatalf("runs = %+v, want one partial run with the item done", runs)
 	}
 }
+
+// A dedup container backup that takes its own dump gets a Vault staging
+// directory; other items, and items without a dump, are left alone.
+func TestWithChunkedDumpStaging(t *testing.T) {
+	r, database, storageDir := setupTestRunner(t)
+	dest := createLocalDest(t, database, storageDir)
+	ctx := context.Background()
+	for _, item := range []engine.BackupItem{
+		{Name: "f", Type: "folder", Settings: map[string]any{"database_dump": true}},
+		{Name: "web", Type: "container", Settings: map[string]any{}},
+	} {
+		if c, cleanup := r.withChunkedDumpStaging(ctx, item, dest); c != ctx {
+			t.Errorf("%s: ctx changed", item.Name)
+		} else {
+			cleanup()
+		}
+	}
+	c, cleanup := r.withChunkedDumpStaging(ctx, engine.BackupItem{Name: "pg", Type: "container", Settings: map[string]any{"database_dump": true}}, dest)
+	if c == ctx {
+		t.Fatal("no staging directory for a container that dumps")
+	}
+	cleanup()
+}
+
+// When no staging directory can be created at all, the dedup backup falls
+// back to the engine default and stop_all skips the pre-stop phase with a
+// warning — each backup then reports its dump as failed.
+func TestDumpStagingUnavailable(t *testing.T) {
+	r, database, _ := setupTestRunner(t)
+	_, runID := seedDumpRun790(t, database)
+	missing := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("TMPDIR", missing)
+	cfg, _ := json.Marshal(map[string]string{"path": missing})
+	dest := db.StorageDestination{Type: "local", Config: string(cfg)}
+	if _, _, err := r.dumpStagingDir(dest); err == nil {
+		t.Skip("a staging directory was still available on this host")
+	}
+	item := engine.BackupItem{Name: "pg", Type: "container", Settings: map[string]any{"database_dump": true}}
+	if c, cleanup := r.withChunkedDumpStaging(context.Background(), item, dest); c != context.Background() {
+		t.Error("ctx changed without a staging directory")
+	} else {
+		cleanup()
+	}
+	fake := &fakePreStopDumper790{}
+	useFakeDumper790(t, fake)
+	c, cleanup := r.preStopDatabaseDumps(context.Background(), runID,
+		[]db.JobItem{{ItemType: "container", ItemName: "pg", ItemID: "p", Settings: `{"database_dump":true}`}}, nil, dest)
+	cleanup()
+	if c != context.Background() || len(fake.calls) != 0 {
+		t.Errorf("dumps taken without staging: %v", fake.calls)
+	}
+	if logs := runLogMessages790(t, database, runID); !strings.Contains(logs, "Database Dumps skipped before stopping containers") {
+		t.Errorf("run log = %q", logs)
+	}
+}

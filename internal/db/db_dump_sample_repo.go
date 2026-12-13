@@ -7,11 +7,6 @@ import (
 	"time"
 )
 
-// dbDumpSamplesKept bounds the Database Dump size history kept per
-// (job_id, item_name); the db_dump_samples_bound trigger enforces it. The
-// db_dump_size_drop detector reads at most the last ten prior samples.
-const dbDumpSamplesKept = 30
-
 // pruneOrphanDBDumpSamplesSQL deletes the size history of Job Items that no
 // longer exist. Run after any Job Item removal and on every open.
 const pruneOrphanDBDumpSamplesSQL = `DELETE FROM db_dump_samples WHERE NOT EXISTS (

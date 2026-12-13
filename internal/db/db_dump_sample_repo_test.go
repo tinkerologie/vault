@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 )
@@ -68,7 +69,7 @@ func TestDBDumpSamplesRoundTrip(t *testing.T) {
 func TestDBDumpSamplesArePrunedAndCascade(t *testing.T) {
 	d := setupTestDB(t)
 	job := seedDumpJob790(t, d, "prune-job")
-	for run := int64(1); run <= dbDumpSamplesKept+5; run++ {
+	for run := int64(1); run <= samplesKept790+5; run++ {
 		if err := d.RecordDBDumpSample(DBDumpSample{JobID: job, RunID: run, ItemName: "db", UncompressedBytes: run}); err != nil {
 			t.Fatal(err)
 		}
@@ -77,8 +78,8 @@ func TestDBDumpSamplesArePrunedAndCascade(t *testing.T) {
 	if err := d.QueryRow("SELECT COUNT(*) FROM db_dump_samples WHERE job_id = ?", job).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != dbDumpSamplesKept {
-		t.Errorf("kept %d samples, want %d", n, dbDumpSamplesKept)
+	if n != samplesKept790 {
+		t.Errorf("kept %d samples, want %d", n, samplesKept790)
 	}
 	oldest, _ := d.ListDBDumpSamplesBefore(job, "db", 1<<40, 1000)
 	if last := oldest[len(oldest)-1]; last.RunID != 6 {
@@ -153,6 +154,9 @@ func TestDBDumpSamplesClosedDB(t *testing.T) {
 	}
 	if _, err := d.ListDBDumpSamplesForRun(1); err == nil {
 		t.Error("list on a closed database succeeded")
+	}
+	if err := pruneOrphanDBDumpSamples(context.Background(), d); err == nil {
+		t.Error("prune on a closed database succeeded")
 	}
 }
 
@@ -280,3 +284,7 @@ func TestDBDumpSamplesOrphansSweptOnOpen(t *testing.T) {
 		t.Error("orphan sweep kept the wrong rows")
 	}
 }
+
+// samplesKept790 is the per-item history bound the db_dump_samples_bound
+// trigger enforces (internal/db/migrations.go).
+const samplesKept790 = 30

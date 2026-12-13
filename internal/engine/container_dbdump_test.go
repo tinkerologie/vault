@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -726,5 +727,13 @@ func TestLegacyChunkedRestorePointRestoresWithoutMeta(t *testing.T) {
 	})
 	if !found {
 		t.Error("no database dump in the drill destination")
+	}
+}
+
+func TestDestinationErrorUnwraps(t *testing.T) {
+	t.Parallel()
+	err := destinationError{os.ErrPermission}
+	if !errors.Is(err, os.ErrPermission) || err.Error() != os.ErrPermission.Error() {
+		t.Errorf("destinationError = %v", err)
 	}
 }
