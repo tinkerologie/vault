@@ -431,7 +431,9 @@ func (d *DB) CleanupStaleRestoreDrillRuns(ctx context.Context) (int64, error) {
 // now-maxAge, always keeping, per (Job, Backup Item, drill engine), the latest
 // passed and the latest failed record and the runs that hold them. It returns
 // the number of runs deleted. It also keeps the latest drill in which every
-// row of an item passed, which is that item's "Proven Restorable" point.
+// row of an item passed, which is that item's "Proven Restorable" point. An
+// item's rows of one drill are kept or deleted together, so a kept partial
+// drill never loses the row that kept it from passing.
 func (d *DB) PruneRestoreDrillHistory(ctx context.Context, now time.Time, maxAge time.Duration) (int64, error) {
 	cutoff := now.Add(-maxAge).UTC()
 	tx, err := d.BeginTx(ctx, nil)
@@ -443,10 +445,16 @@ func (d *DB) PruneRestoreDrillHistory(ctx context.Context, now time.Time, maxAge
 		`DELETE FROM restore_drill_items WHERE id IN (
 			SELECT i.id FROM restore_drill_items i JOIN restore_drill_runs r ON r.id = i.drill_run_id
 			WHERE r.started_at < ? AND r.status <> ?
-			  AND i.id NOT IN (
-				SELECT MAX(i2.id) FROM restore_drill_items i2 JOIN restore_drill_runs r2 ON r2.id = i2.drill_run_id
-				WHERE i2.status IN (?, ?) AND r2.status <> ?
-				GROUP BY r2.job_id, i2.item_name, i2.db_engine, i2.status)
+			  -- An item's rows of one drill go together or not at all: keep
+			  -- the whole group when any row in it is the newest passed or
+			  -- failed result for its engine.
+			  AND NOT EXISTS (
+				SELECT 1 FROM restore_drill_items k
+				WHERE k.drill_run_id = i.drill_run_id AND k.item_name = i.item_name
+				  AND k.id IN (
+					SELECT MAX(i2.id) FROM restore_drill_items i2 JOIN restore_drill_runs r2 ON r2.id = i2.drill_run_id
+					WHERE i2.status IN (?, ?) AND r2.status <> ?
+					GROUP BY r2.job_id, i2.item_name, i2.db_engine, i2.status))
 			  AND r.id IS NOT (
 				SELECT MAX(r3.id) FROM restore_drill_runs r3 JOIN restore_drill_items i3 ON i3.drill_run_id = r3.id
 				WHERE r3.job_id = r.job_id AND i3.item_name = i.item_name AND r3.status <> ?

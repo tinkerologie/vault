@@ -1,15 +1,18 @@
 package drill
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -146,6 +149,10 @@ func (k SQLite) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 		return Result{Status: db.DrillItemFailed, Error: "Could not read the restored files: " + err.Error()}
 	}
 	located := locate(ws.Item.Type, p.Expected, staged)
+	planned := make(map[string]bool, len(p.Paths))
+	for _, path := range p.Paths {
+		planned[cleanListed(path)] = true
+	}
 
 	var passed, failed []string
 	checked, notChecked := 0, 0
@@ -167,11 +174,15 @@ func (k SQLite) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 			continue
 		}
 		if !engine.IsSQLiteDatabaseFile(abs) {
-			if f.SQLiteSnapshot {
+			switch {
+			case f.SQLiteSnapshot:
 				failed = append(failed, name+": the backup verified it as an SQLite database, but the restored file is not one")
+			case expectsSQLite(name, planned, abs, info.Size()):
+				failed = append(failed, name+": restored, but it is not a readable SQLite database (its header is damaged)")
 			}
-			// Named like a database but not one (Thumbs.db, a cache): the
-			// backup did not treat it as a database either.
+			// Otherwise named like a database but recognisably not one
+			// (Thumbs.db, Berkeley DB, text): the backup did not treat it
+			// as a database either.
 			continue
 		}
 		if checked == maxSQLiteDatabases {
@@ -217,6 +228,52 @@ func (k SQLite) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 		out.Error = "None of the files the backup listed as SQLite databases is one"
 	}
 	return out
+}
+
+// expectsSQLite reports whether a name-matched file that is not SQLite after
+// the restore was a database before it: an SQLite-only extension, a listed
+// -wal, -shm or -journal beside it, or at least 512 bytes that are not a
+// recognisable other format. Such a file is a damaged database, not a
+// look-alike.
+func expectsSQLite(name string, planned map[string]bool, abs string, size int64) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".sqlite", ".sqlite3", ".db3":
+		return true
+	}
+	for _, suffix := range sqliteSidecars {
+		if planned[name+suffix] {
+			return true
+		}
+	}
+	if size < 512 {
+		return false
+	}
+	return !otherKnownFormat(abs)
+}
+
+// otherKnownFormat reports whether the start of a file is a format commonly
+// named *.db that is not SQLite: an OLE compound file (Thumbs.db), a Berkeley
+// DB file, or text.
+func otherKnownFormat(abs string) bool {
+	f, err := os.Open(abs) // #nosec G304 -- a file Vault restored into its own drill staging
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	head = head[:n]
+	if bytes.HasPrefix(head, []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}) {
+		return true
+	}
+	if len(head) >= 16 {
+		for _, magic := range [][]byte{{0x62, 0x31, 0x05, 0x00}, {0x00, 0x05, 0x31, 0x62}, {0x61, 0x15, 0x06, 0x00}, {0x00, 0x06, 0x15, 0x61}} {
+			if bytes.Equal(head[12:16], magic) {
+				return true
+			}
+		}
+	}
+	return len(head) > 0 && utf8.Valid(head) && !bytes.ContainsRune(head, 0)
 }
 
 func probeDetail(passed, failed []string, more int) string {

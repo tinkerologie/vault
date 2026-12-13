@@ -76,17 +76,38 @@ func (r *Runner) ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemNa
 	if err != nil {
 		return fmt.Errorf("getting job: %w", err)
 	}
-	release, err := maintlock.HoldDestinationContext(ctx, r.db, job.StorageDestID)
-	if err != nil {
-		return fmt.Errorf("waiting for Destination maintenance to finish: %w", err)
+	if held, _ := ctx.Value(drillHeldKey{}).(int64); held == 0 || held != job.StorageDestID {
+		release, err := maintlock.HoldDestinationContext(ctx, r.db, job.StorageDestID)
+		if err != nil {
+			return fmt.Errorf("waiting for Destination maintenance to finish: %w", err)
+		}
+		defer release()
 	}
-	defer release()
-	ctx = withReadOnlyDestination(engine.WithRestoreScratch(engine.WithIsolatedDrill(ctx), scratch))
+	ctx = withReadOnlyDestination(engine.WithRestoreSelection(engine.WithRestoreScratch(engine.WithIsolatedDrill(ctx), scratch), paths))
 	restore := r.restoreItemChain
 	if r.drillRestoreFn != nil {
 		restore = r.drillRestoreFn
 	}
 	return restore(ctx, rp, itemName, itemType, dir, r.resolvePassphrase(), paths, false, restoreProgressReporter{})
+}
+
+// drillHeldKey marks a context under which the drill already holds the
+// Destination's shared maintenance lock; the value is the Destination ID.
+type drillHeldKey struct{}
+
+// HoldDestinationForDrill takes the shared maintenance lock of rp's
+// Destination, waiting with ctx (Cancel, the time limit and shutdown end the
+// wait). Listing and extraction under the returned context reuse the hold.
+func (r *Runner) HoldDestinationForDrill(ctx context.Context, rp db.RestorePoint) (context.Context, func(), error) {
+	job, err := r.db.GetJob(rp.JobID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("getting job: %w", err)
+	}
+	release, err := maintlock.HoldDestinationContext(ctx, r.db, job.StorageDestID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("waiting for Destination maintenance to finish: %w", err)
+	}
+	return context.WithValue(ctx, drillHeldKey{}, job.StorageDestID), release, nil
 }
 
 // LogActivity records an Activity Log entry and tells the UI.

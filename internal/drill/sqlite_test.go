@@ -469,3 +469,47 @@ func writeDBErr(path string, rows int) error {
 	}
 	return nil
 }
+
+// A name-matched database whose restored header is damaged fails the item;
+// files that are recognisably something else are still ignored (#793 R2-4).
+func TestSQLiteKindFailsADamagedHeader(t *testing.T) {
+	write := func(dir, name string, data []byte) {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ole := append([]byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, make([]byte, 1016)...)
+	berkeley := make([]byte, 4096)
+	copy(berkeley[12:], []byte{0x62, 0x31, 0x05, 0x00})
+	text := []byte(strings.Repeat("key=value\n", 80))
+	for _, tc := range []struct {
+		name  string
+		files map[string][]byte
+		fail  string
+	}{
+		{"zeroed first page", map[string][]byte{"app.db": make([]byte, 4096)}, "app.db: restored, but it is not a readable SQLite database"},
+		{"sqlite extension", map[string][]byte{"tiny.sqlite": []byte("garbage")}, "tiny.sqlite"},
+		{"listed sidecar", map[string][]byte{"w.db": []byte("garbage"), "w.db-wal": []byte("x")}, "w.db"},
+		{"thumbnail cache", map[string][]byte{"Thumbs.db": ole}, ""},
+		{"berkeley db", map[string][]byte{"users.db": berkeley}, ""},
+		{"text file", map[string][]byte{"notes.db": text}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeDB(t, filepath.Join(dir, "good.db"), 1)
+			for name, data := range tc.files {
+				write(dir, name, data)
+			}
+			_, res := planAndDrill(t, SQLite{}, context.Background(), dir, "sqlite")
+			if tc.fail == "" {
+				if res.Status != db.DrillItemPassed {
+					t.Fatalf("result = %+v", res)
+				}
+				return
+			}
+			if res.Status != db.DrillItemFailed || !strings.Contains(res.Error, tc.fail) {
+				t.Fatalf("result = %+v", res)
+			}
+		})
+	}
+}

@@ -26,6 +26,11 @@ type Host interface {
 	// drill, and returns a context cancelled when the daemon starts draining.
 	// done must be called once the drill has cleaned up.
 	AdmitDrill() (ctx context.Context, done func(), err error)
+	// HoldDestinationForDrill takes rp's Destination's shared maintenance
+	// lock, waiting with ctx, so garbage collection and deletion cannot
+	// remove what the drill reads. The drill lists and extracts under the
+	// returned context and calls release once extraction has returned.
+	HoldDestinationForDrill(ctx context.Context, rp db.RestorePoint) (held context.Context, release func(), err error)
 	// ListForDrill returns what the backup recorded for one Backup Item of
 	// rp. It fails, never under-reports: a volume or chain step whose list
 	// cannot be read is an error. A backup with no list is ErrNoListing.
@@ -470,7 +475,20 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 		return early(db.DrillItemSkipped, fmt.Sprintf("%s Backup Items cannot be drilled", c.Type))
 	}
 
-	listing, err := s.host.ListForDrill(ctx, rp, c.Name, c.Type)
+	// The file list is read and the item extracted under one hold of the
+	// Destination's lock, so nothing can remove the point in between.
+	heldCtx, release, err := s.host.HoldDestinationForDrill(ctx, rp)
+	if err != nil {
+		if ctx.Err() != nil {
+			return early(db.DrillItemCancelled, "Cancelled while waiting for Destination maintenance to finish")
+		}
+		return early(db.DrillItemFailed, "Could not hold the Destination for the drill: "+sanitize(err.Error()))
+	}
+	var releaseOnce sync.Once
+	releaseDest := func() { releaseOnce.Do(release) }
+	defer releaseDest()
+
+	listing, err := s.host.ListForDrill(heldCtx, rp, c.Name, c.Type)
 	if err != nil {
 		switch {
 		case ctx.Err() != nil:
@@ -543,7 +561,7 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 			humanBytes(need), humanBytes(int64(s.limits.ReserveBytes)))) // #nosec G115 -- a reserve fits in int64
 	}
 
-	itemCtx, cancel := context.WithCancelCause(ctx)
+	itemCtx, cancel := context.WithCancelCause(heldCtx)
 	defer cancel(nil)
 	if len(paths) > 0 {
 		stopGuard := s.guard(itemCtx, cancel, staging, need+budgetSlack(need))
@@ -568,6 +586,9 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 			return every(db.DrillItemFailed, "Stopped: "+errStagingMoved.Error()+"; nothing it restored was tested")
 		}
 	}
+	// Kinds run after the Destination is released: one that starts a
+	// container (#794) must never do so while holding it.
+	releaseDest()
 
 	ws := Workspace{Dir: data, Item: c, RestorePoint: rp}
 	var out []db.RestoreDrillItem

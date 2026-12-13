@@ -27,6 +27,9 @@ type fakeHost struct {
 	list      func(item string) (Listing, error)
 	paths     [][]string
 	scratches []string
+	holdErr   error
+	held      int
+	order     []string
 	admitErr  error
 	admitted  atomic.Int32
 	finished  atomic.Int32
@@ -44,7 +47,26 @@ func (h *fakeHost) AdmitDrill() (context.Context, func(), error) {
 	return context.Background(), func() { h.finished.Add(1) }, nil
 }
 
+func (h *fakeHost) HoldDestinationForDrill(ctx context.Context, _ db.RestorePoint) (context.Context, func(), error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.holdErr != nil {
+		return nil, nil, h.holdErr
+	}
+	h.held++
+	h.order = append(h.order, "hold")
+	return ctx, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.held--
+		h.order = append(h.order, "release")
+	}, nil
+}
+
 func (h *fakeHost) ListForDrill(_ context.Context, _ db.RestorePoint, item, _ string) (Listing, error) {
+	h.mu.Lock()
+	h.order = append(h.order, fmt.Sprintf("list held=%d", h.held))
+	h.mu.Unlock()
 	if h.list != nil {
 		return h.list(item)
 	}
@@ -57,6 +79,7 @@ func (h *fakeHost) ExtractForDrill(ctx context.Context, rp db.RestorePoint, item
 	h.dirs = append(h.dirs, dir)
 	h.paths = append(h.paths, paths)
 	h.scratches = append(h.scratches, scratch)
+	h.order = append(h.order, fmt.Sprintf("extract held=%d", h.held))
 	fill := h.fill
 	h.mu.Unlock()
 	if fill == nil {
@@ -918,5 +941,53 @@ func TestDirUsage(t *testing.T) {
 	}
 	if _, err := dirUsage(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("missing directory has a usage")
+	}
+}
+
+// A refused .vault-stage is named, with the reason, in the skip (#793 R2-5).
+func TestDrillSkipNamesARefusedStageDir(t *testing.T) {
+	f := newFixture(t)
+	stage := filepath.Join(f.stage, tempdir.StageDirName)
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Something of another run keeps it from being pruned as empty.
+	if err := os.WriteFile(filepath.Join(stage, "keep"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stage, 0o777); err != nil { // #nosec G302 -- the test plants an unsafe directory
+		t.Fatal(err)
+	}
+	run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+	if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, stage) ||
+		!strings.Contains(run.Items[0].ErrorSummary, "other users can write to it") {
+		t.Fatalf("run = %+v", run)
+	}
+}
+
+// The file list is read and the item restored under one hold of the
+// Destination, released before any kind runs (#793 R2-6).
+func TestDrillListsAndExtractsUnderOneDestinationHold(t *testing.T) {
+	f := newFixture(t)
+	f.host.fill = fillDB(1)
+	run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+	if run.Status != db.DrillStatusPassed {
+		t.Fatalf("run = %+v", run)
+	}
+	if got := strings.Join(f.host.order, ","); got != "hold,list held=1,extract held=1,release" {
+		t.Fatalf("order = %s", got)
+	}
+
+	f.host.holdErr = errors.New("job is gone")
+	if run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1})); run.Status != db.DrillStatusFailed ||
+		!strings.Contains(run.Items[0].ErrorSummary, "Could not hold the Destination") {
+		t.Fatalf("hold failure = %+v", run)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.host.holdErr = context.Canceled
+	res := f.svc.drillItem(ctx, "", db.RestorePoint{}, Candidate{Name: "plex", Type: "container", DumpKind: "sqlite"})
+	if len(res) != 1 || res[0].Status != db.DrillItemCancelled {
+		t.Fatalf("cancelled hold = %+v", res)
 	}
 }

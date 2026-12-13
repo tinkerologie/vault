@@ -156,8 +156,13 @@ func TestCreateDrillDirRefusesAWritableStageDir(t *testing.T) {
 	if err := os.Chmod(stage, 0o777); err != nil { // #nosec G302 -- the test plants an unsafe directory
 		t.Fatal(err)
 	}
-	if _, err := CreateDrillDir(override); !errors.Is(err, ErrNoDrillStaging) {
+	_, err := CreateDrillDir(override)
+	if !errors.Is(err, ErrNoDrillStaging) {
 		t.Fatalf("a world-writable .vault-stage = %v, want refused", err)
+	}
+	// The refusal names the directory and why, for the drill's skip reason.
+	if !strings.Contains(err.Error(), stage) || !strings.Contains(err.Error(), "other users can write to it") {
+		t.Fatalf("refusal = %q, want the directory and the reason", err)
 	}
 	entries, _ := os.ReadDir(stage)
 	if len(entries) != 0 {

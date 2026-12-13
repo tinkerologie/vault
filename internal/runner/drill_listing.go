@@ -112,9 +112,10 @@ func (r *Runner) ListForDrill(ctx context.Context, rp db.RestorePoint, itemName,
 	// No listing: merge every step's tar index. A volume may be archived
 	// in an earlier step only, but each must be in at least one.
 	merged := map[string]engine.TarIndexEntry{}
+	newestStep := map[string]int{}
 	covered := map[string]bool{}
 	var missing []string
-	for _, step := range steps {
+	for i, step := range steps {
 		idx, err := r.drillSidecarFiles(ctx, adapter, step, itemName, itemType, engine.IndexSuffix, pass)
 		if err != nil {
 			return drill.Listing{}, err
@@ -131,6 +132,18 @@ func (r *Runner) ListForDrill(ctx context.Context, rp db.RestorePoint, itemName,
 		missing = append(missing, idx.missing...)
 		for _, f := range idx.files {
 			merged[f.Path] = f
+			newestStep[f.Path] = i
+		}
+	}
+	// A sidecar archived in an older step than its database belongs to the
+	// older database; restoring it beside the newer one replays a stale WAL.
+	for p := range merged {
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if base, ok := strings.CutSuffix(p, suffix); ok {
+				if dbStep, listed := newestStep[base]; listed && newestStep[p] < dbStep {
+					delete(merged, p)
+				}
+			}
 		}
 	}
 	for _, v := range missing {

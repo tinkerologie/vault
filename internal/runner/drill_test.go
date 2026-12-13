@@ -237,6 +237,32 @@ func TestExtractForDrillHoldsTheDestinationAndIsolates(t *testing.T) {
 		t.Fatalf("Flash Drive Backup = %v (restored %v)", err, called)
 	}
 
+	// Under the drill's own hold, extraction does not take the lock again,
+	// and the hold keeps deletion out until it is released.
+	held, releaseHeld, err := r.HoldDestinationForDrill(context.Background(), rp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := maintlock.TryExclusiveDestination(d, destID); ok {
+		t.Fatal("the Destination could be claimed during the drill's hold")
+	}
+	called = false
+	if err := r.ExtractForDrill(held, rp, "plex", "container", want, dir, scratch); err != nil || !called {
+		t.Fatalf("extract under the hold = %v (called %v)", err, called)
+	}
+	releaseHeld()
+	called = false
+	if _, _, err := r.HoldDestinationForDrill(context.Background(), db.RestorePoint{JobID: 9999}); err == nil {
+		t.Fatal("held the Destination of a missing job")
+	}
+	claim, _ := maintlock.TryExclusiveDestination(d, destID)
+	cancelled, stop := context.WithCancel(context.Background())
+	stop()
+	if _, _, err := r.HoldDestinationForDrill(cancelled, rp); !errors.Is(err, context.Canceled) {
+		t.Fatalf("hold on a claimed Destination = %v", err)
+	}
+	claim()
+
 	// Waiting for Destination maintenance ends with the drill's context
 	// (Cancel, the time limit, daemon shutdown) instead of blocking it.
 	release, _ = maintlock.TryExclusiveDestination(d, destID)

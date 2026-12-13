@@ -53,10 +53,11 @@ type DrillDir struct {
 // owned by root or this process and writable by nobody else, so no other
 // user can swap entries in it. ReapDrillDirs removes what a crash left.
 func CreateDrillDir(override string) (DrillDir, error) {
-	var bases []string
+	var bases, refused []string
 	if override != "" {
 		if problem := DrillStagingProblem(override); problem != "" {
 			log.Printf("tempdir: not staging a Restore Drill in %s: %s", override, problem)
+			refused = append(refused, override+": "+problem)
 		} else {
 			bases = append(bases, override)
 		}
@@ -72,6 +73,12 @@ func CreateDrillDir(override string) (DrillDir, error) {
 			return dir, nil
 		}
 		log.Printf("tempdir: Restore Drill staging in %s unusable: %v", base, err)
+		refused = append(refused, err.Error())
+	}
+	if len(refused) > 0 {
+		// Say which staging was refused and why: a .vault-stage another
+		// user can change is refused, and the operator must see that.
+		return DrillDir{}, fmt.Errorf("%w (refused: %s)", ErrNoDrillStaging, strings.Join(refused, "; "))
 	}
 	return DrillDir{}, ErrNoDrillStaging
 }

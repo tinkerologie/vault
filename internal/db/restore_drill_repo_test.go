@@ -392,3 +392,40 @@ func TestDrillItemStatusesNeedEveryRowPassed(t *testing.T) {
 		t.Fatalf("the latest fully passed drill was pruned: %+v %v", run, err)
 	}
 }
+
+// Pruning removes an item's rows of one drill together or not at all: a
+// mixed drill (sqlite passed, postgres skipped) older than the cutoff must
+// not turn into a "fully passed" drill by losing its skipped row (#793 R2-1).
+func TestPruneKeepsAnItemsDrillRowsTogether(t *testing.T) {
+	d := openDrillDB(t)
+	ctx := context.Background()
+	jobID, rpID, _ := seedDrillJob(t, d, "apps")
+	now := time.Now()
+	mixed := drillRows(t, d, jobID, &rpID, now.Add(-200*24*time.Hour), "nextcloud",
+		[2]string{"sqlite", DrillItemPassed}, [2]string{"postgres", DrillItemSkipped})
+	if _, err := d.PruneRestoreDrillHistory(ctx, now, RestoreDrillRetention); err != nil {
+		t.Fatal(err)
+	}
+	if run, err := d.GetRestoreDrillRun(ctx, mixed); err != nil || len(run.Items) != 2 {
+		t.Fatalf("the mixed drill was pruned in part: %+v %v", run, err)
+	}
+	got, err := d.ListDrillItemStatuses(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range got {
+		if s.ItemName == "nextcloud" && s.LastPassed != nil {
+			t.Fatalf("a partly skipped drill proves the item: %+v", s.LastPassed)
+		}
+	}
+
+	// A drill whose rows of an item are all superseded goes as a whole.
+	old := drillRows(t, d, jobID, &rpID, now.Add(-300*24*time.Hour), "radarr",
+		[2]string{"sqlite", DrillItemSkipped}, [2]string{"postgres", DrillItemSkipped})
+	if _, err := d.PruneRestoreDrillHistory(ctx, now, RestoreDrillRetention); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GetRestoreDrillRun(ctx, old); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("an all-skipped old drill was kept: %v", err)
+	}
+}

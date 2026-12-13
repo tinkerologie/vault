@@ -337,3 +337,19 @@ func TestListForDrillEncryptedList(t *testing.T) {
 		t.Fatalf("wrong passphrase = %v", err)
 	}
 }
+
+// In a pre-listing chain a sidecar from an older step than its database
+// belonged to the older database: it is left out of the list, so a stale
+// -wal is never replayed over a newer database (#793 R2-3).
+func TestListForDrillDropsSidecarsOlderThanTheirDatabase(t *testing.T) {
+	f := newListingFixture(t)
+	f.sidecar("full", "data", "data.tar"+engine.IndexSuffix,
+		engine.TarIndexEntry{Path: "a.db"}, engine.TarIndexEntry{Path: "a.db-wal"},
+		engine.TarIndexEntry{Path: "b.db"}, engine.TarIndexEntry{Path: "b.db-wal"})
+	full := f.point("full", "full", 0, "")
+	f.sidecar("inc", "data", "data.tar"+engine.IndexSuffix, engine.TarIndexEntry{Path: "a.db"}, engine.TarIndexEntry{Path: "c.db-shm"})
+	l, err := f.r.ListForDrill(context.Background(), f.point("inc", "incremental", full.ID, ""), "data", "folder")
+	if err != nil || paths(l) != "a.db,b.db,b.db-wal,c.db-shm" {
+		t.Fatalf("listing = %s, %v", paths(l), err)
+	}
+}

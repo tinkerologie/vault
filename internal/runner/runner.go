@@ -6125,7 +6125,13 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 	}
 
 	mergedDir := filepath.Join(tmpDir, "merged")
-	if err := engine.MergeContainerChainStaging(ctx, stepDirs, mergedDir); err != nil {
+	// A Restore Drill restores a few files: merge only those, so a large
+	// container chain is not unpacked whole into the drill's staging.
+	var selection []string
+	if engine.IsIsolatedDrill(ctx) {
+		selection = engine.RestoreSelection(ctx)
+	}
+	if err := engine.MergeContainerChainStagingSelected(ctx, stepDirs, mergedDir, selection); err != nil {
 		return "", nil, fmt.Errorf("merging container chain: %w", err)
 	}
 	// The step directories stay in place for the caller's prune; they live

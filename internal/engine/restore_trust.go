@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	mounttypes "github.com/moby/moby/api/types/mount"
@@ -30,6 +31,23 @@ type RestoreTrust struct {
 type restoreTrustKey struct{}
 type isolatedDrillKey struct{}
 type restoreScratchKey struct{}
+type restoreSelectionKey struct{}
+
+// WithRestoreSelection records the container-internal paths a selective
+// restore under ctx restores, for steps (a classic chain merge) that run
+// before the item's own filter.
+func WithRestoreSelection(ctx context.Context, paths []string) context.Context {
+	return context.WithValue(ctx, restoreSelectionKey{}, slices.Clone(paths))
+}
+
+// RestoreSelection returns the paths set by WithRestoreSelection, or nil.
+func RestoreSelection(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(restoreSelectionKey{}).([]string)
+	return v
+}
 
 // WithRestoreScratch makes dir the parent of every scratch directory a
 // restore under ctx creates (sidecars materialised from a deduplicated

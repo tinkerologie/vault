@@ -36,6 +36,10 @@ func (h *drillHost) AdmitDrill() (context.Context, func(), error) {
 	return context.Background(), func() {}, nil
 }
 
+func (h *drillHost) HoldDestinationForDrill(ctx context.Context, _ db.RestorePoint) (context.Context, func(), error) {
+	return ctx, func() {}, nil
+}
+
 func (h *drillHost) ListForDrill(context.Context, db.RestorePoint, string, string) (drill.Listing, error) {
 	return drill.Listing{Files: []engine.TarIndexEntry{{Path: "/config/app.db", Size: 8192}}}, nil
 }

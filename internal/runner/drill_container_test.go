@@ -73,6 +73,14 @@ func (f *fakeDockerForDrill) serve(name, source string) http.Handler {
 // databases, through the real container engine against a fake Docker.
 func runSQLiteContainerJob(t *testing.T, fake *fakeDockerForDrill, source string, dedupDest bool) (db.JobRun, *db.DB) {
 	t.Helper()
+	return runSQLiteContainerChain(t, fake, source, dedupDest, "full", nil)
+}
+
+// runSQLiteContainerChain backs the container up with the given chain, then
+// runs between(), backs up again, and returns the second run. With a nil
+// between it backs up once.
+func runSQLiteContainerChain(t *testing.T, fake *fakeDockerForDrill, source string, dedupDest bool, chain string, between func()) (db.JobRun, *db.DB) {
+	t.Helper()
 	srv := httptest.NewServer(fake.serve("plex", source))
 	t.Cleanup(srv.Close)
 	t.Setenv("DOCKER_HOST", "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
@@ -87,7 +95,7 @@ func runSQLiteContainerJob(t *testing.T, fake *fakeDockerForDrill, source string
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobID, err := d.CreateJob(db.Job{Name: "ct-" + nextUniqueRunner(t), StorageDestID: destID, BackupTypeChain: "full",
+	jobID, err := d.CreateJob(db.Job{Name: "ct-" + nextUniqueRunner(t), StorageDestID: destID, BackupTypeChain: chain,
 		Enabled: true, Compression: "none", Encryption: "none", ContainerMode: "one_by_one"})
 	if err != nil {
 		t.Fatal(err)
@@ -97,6 +105,10 @@ func runSQLiteContainerJob(t *testing.T, fake *fakeDockerForDrill, source string
 		t.Fatal(err)
 	}
 	r.RunJob(jobID)
+	if between != nil {
+		between()
+		r.RunJob(jobID)
+	}
 	runs, err := d.GetJobRuns(jobID, 1)
 	if err != nil || len(runs) != 1 {
 		t.Fatalf("runs = %+v, %v", runs, err)
@@ -144,5 +156,35 @@ func TestSQLiteRestoreDrillOfAContainer(t *testing.T) {
 				t.Fatal("the container's appdata changed during the drill")
 			}
 		})
+	}
+}
+
+// A classic incremental container chain is drilled within its budget: each
+// step's volume archive is merged for the selected databases only, never
+// unpacked whole into the drill's staging (#793 R2-2).
+func TestSQLiteRestoreDrillOfAContainerChain(t *testing.T) {
+	src := t.TempDir()
+	writeSQLiteDB791(t, filepath.Join(src, "library.db"))
+	writeSQLiteDB791(t, filepath.Join(src, "old.sqlite"))
+	if err := os.WriteFile(filepath.Join(src, "media.bin"), make([]byte, 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeDockerForDrill{t: t}
+	backup, d := runSQLiteContainerChain(t, fake, src, false, "incremental", func() {
+		writeSQLiteDB791(t, filepath.Join(src, "plugins.db"))
+	})
+	rp, err := d.GetLastRestorePoint(backup.JobID)
+	if err != nil || rp.BackupType == "full" {
+		t.Fatalf("latest point = %+v, %v; want an incremental", rp, err)
+	}
+	fake.drilling.Store(true)
+	run, staged := drillRunStaged(t, d, backup)
+	if run.Status != db.DrillStatusPassed || len(run.Items) != 1 || !strings.Contains(run.Items[0].ProbeDetail, "3 of 3 SQLite databases passed") {
+		t.Fatalf("drill = %+v", run)
+	}
+	for _, f := range staged {
+		if strings.HasSuffix(f, "media.bin") {
+			t.Fatalf("restored %v", staged)
+		}
 	}
 }
