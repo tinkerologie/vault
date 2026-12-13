@@ -1559,6 +1559,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// Finish the previous Container Group, or begin this item's group
 		// at its first member (#800).
 		groups.step(ctx, item, stopFailures)
+		stopAll.step(item.ItemName)
 
 		var settings map[string]any
 		if err := json.Unmarshal([]byte(item.Settings), &settings); err != nil {
@@ -2009,6 +2010,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// Restart and release the Container Group the loop ended in (also after
 	// a cancelled loop).
 	groups.finishActive(ctx)
+	// Every archive is done (or the run was cancelled): the shared stop_all
+	// snapshots go now, before the restart, health checks and uploads.
+	stopAll.release()
 
 	// stop_all mode: restart all containers that were stopped before the loop.
 	var restartFailures map[string]error
@@ -2249,8 +2253,6 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// A container stop_all could not restart fails its item (#798): the
 	// never-start-stopped invariant has a twin — never report green while a
 	// container Vault stopped is still down.
-	// Every archive is done: the shared stop_all snapshots can go.
-	stopAll.release()
 	if restartFailures == nil {
 		restartFailures = map[string]error{}
 	}

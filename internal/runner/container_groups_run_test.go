@@ -658,7 +658,8 @@ func TestStopAllSharedSnapshotRestartsEligibleContainersEarly(t *testing.T) {
 	if run.Status != "completed" || run.ItemsDone != 3 {
 		t.Fatalf("run = %s done=%d failed=%d", run.Status, run.ItemsDone, run.ItemsFailed)
 	}
-	want := "dump:db stop:media stop:app stop:db snapshot start:db wait:5s start:app archive:db archive:app archive:media start:media release"
+	// The snapshot is destroyed as soon as its last reader (app) is archived.
+	want := "dump:db stop:media stop:app stop:db snapshot start:db wait:5s start:app archive:db archive:app release archive:media start:media"
 	if got := f.ev.only("dump:", "stop:", "start:", "snapshot", "wait:", "archive:", "release"); got != want {
 		t.Fatalf("sequence =\n %s\nwant\n %s", got, want)
 	}
@@ -704,7 +705,9 @@ func TestStopAllGroupRestartsEarlyOnlyAsAWhole(t *testing.T) {
 	if run.Status != "completed" || run.ItemsTotal != 3 || run.ItemsDone != 3 {
 		t.Fatalf("run = %s total=%d done=%d", run.Status, run.ItemsTotal, run.ItemsDone)
 	}
-	want := "dump:db stop:web stop:app stop:db stop:vpn snapshot start:web archive:db archive:app archive:web start:vpn start:db start:app release"
+	// web is covered, but the stack before it in the start order is not, so
+	// web waits: nothing starts ahead of a container it may depend on.
+	want := "dump:db stop:web stop:app stop:db stop:vpn snapshot archive:db archive:app archive:web release start:vpn start:db start:app start:web"
 	if got := f.ev.only("dump:", "stop:", "start:", "snapshot", "archive:", "release"); got != want {
 		t.Fatalf("sequence =\n %s\nwant\n %s", got, want)
 	}
@@ -725,7 +728,9 @@ func TestStopAllStopFailureKeepsItsGroupOutOfTheSnapshot(t *testing.T) {
 	if run.Status != "partial" || run.ItemsFailed != 1 {
 		t.Fatalf("run = %s failed=%d", run.Status, run.ItemsFailed)
 	}
-	if got := f.ev.only("start:", "archive:"); got != "start:web archive:db archive:web start:db" {
+	// web is covered but comes after the uncovered stack in the start
+	// order, so it waits for the restart after archiving.
+	if got := f.ev.only("start:", "archive:"); got != "archive:db archive:web start:db start:web" {
 		t.Fatalf("sequence = %s", got)
 	}
 	if f.backup.views["db"] {

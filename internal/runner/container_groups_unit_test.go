@@ -322,3 +322,88 @@ func TestContainerGroupProbeUsesTheParentRestorePoint(t *testing.T) {
 		t.Fatal("probe needs the container ID")
 	}
 }
+
+// Early restart covers only the start-order prefix up to the first container
+// the snapshot does not cover; the containers after it stay stopped (still
+// archiving from the snapshot) and start in order after archiving.
+func TestStopAllEarlyRestartStopsAtTheFirstUncoveredContainer(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"db\"\n1=\"media\"\n2=\"app\"\n", "", [][2]string{
+		{"app", ""}, {"media", ""}, {"db", ""},
+	})
+	f.snaps.ineligible = map[string]string{"/mnt/cache/appdata/media": "media is on XFS"}
+	run := f.run(t)
+	if run.Status != "completed" || run.ItemsDone != 3 {
+		t.Fatalf("run = %s done=%d failed=%d", run.Status, run.ItemsDone, run.ItemsFailed)
+	}
+	want := "stop:app stop:media stop:db snapshot start:db archive:db archive:media archive:app release start:media start:app"
+	if got := f.ev.only("stop:", "start:", "snapshot", "archive:", "release"); got != want {
+		t.Fatalf("sequence =\n %s\nwant\n %s", got, want)
+	}
+	if !f.backup.views["app"] || f.backup.settings["app"][engine.SettingSnapshotViewRequired] != true {
+		t.Error("app is still covered: it archives from the snapshot while it waits")
+	}
+	if !strings.Contains(f.logText(t, run.ID), "app stays stopped until after archiving") {
+		t.Errorf("run log:\n%s", f.logText(t, run.ID))
+	}
+}
+
+// A container that was not running when the batch inspected it (crash
+// looping, or started meanwhile) but that the batch stopped has no snapshot
+// plan: it is archived while still stopped, and its unit does not restart
+// early. It is never archived live.
+func TestStopAllNeverArchivesAContainerItStoppedWithoutCoverage(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"app\"\n1=\"worker\"\n2=\"solo\"\n", "", [][2]string{
+		{"solo", ""}, {"worker", `{"group":"stack"}`}, {"app", `{"group":"stack"}`},
+	})
+	f.prober.notRunning = map[string]bool{"worker": true, "solo": true}
+	run := f.run(t)
+	if run.Status != "completed" || run.ItemsDone != 3 {
+		t.Fatalf("run = %s done=%d failed=%d", run.Status, run.ItemsDone, run.ItemsFailed)
+	}
+	want := "stop:solo stop:worker stop:app archive:app archive:worker archive:solo start:app start:worker start:solo"
+	if got := f.ev.only("stop:", "start:", "snapshot", "archive:", "release"); got != want {
+		t.Fatalf("sequence =\n %s\nwant\n %s", got, want)
+	}
+	for _, n := range []string{"app", "worker", "solo"} {
+		if f.backup.views[n] {
+			t.Errorf("%s must not read a snapshot", n)
+		}
+	}
+	res := f.results(t, run)
+	if r, _ := res["worker"]["snapshot_fallback_reason"].(string); !strings.Contains(r, "worker was not running when inspected") {
+		t.Errorf("worker = %v", res["worker"])
+	}
+}
+
+// stop_all never reads a probe's Changed, so its probe skips the change walk
+// (an I/O error there would also drop the unit to the fallback for nothing).
+func TestStopAllProbeSkipsTheChangeWalk(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"db\"\n", "", [][2]string{{"db", ""}})
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.BackupTypeChain = "differential"
+	if err := f.d.UpdateJob(job); err != nil {
+		t.Fatal(err)
+	}
+	f.run(t)
+	f.r.RunJob(f.jobID)
+	if _, ok := f.prober.items["db"].Settings["changed_since"]; ok {
+		t.Fatal("stop_all never reads Changed, so its probe must not walk the volumes")
+	}
+}
+
+// A covered group that straddles the first uncovered container is held back
+// as a whole: a group never runs half started.
+func TestStopAllEarlyPrefixKeepsAGroupWhole(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"db\"\n1=\"app\"\n2=\"media\"\n3=\"worker\"\n", "", [][2]string{
+		{"worker", `{"group":"stack"}`}, {"media", ""}, {"app", `{"group":"stack"}`}, {"db", ""},
+	})
+	f.snaps.ineligible = map[string]string{"/mnt/cache/appdata/media": "media is on XFS"}
+	f.run(t)
+	want := "snapshot start:db archive:db archive:app archive:media archive:worker release start:app start:media start:worker"
+	if got := f.ev.only("start:", "snapshot", "archive:", "release"); got != want {
+		t.Fatalf("sequence =\n %s\nwant\n %s", got, want)
+	}
+}

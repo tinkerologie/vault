@@ -36,6 +36,8 @@ type stopAllBatch struct {
 
 	views    map[string]batchSnapshotSession // member name -> its snapshot
 	sessions []batchSnapshotSession
+	readers  map[batchSnapshotSession][]string // covered members of each session
+	archived map[string]bool                   // items the run loop has moved past
 	outcomes map[string]*memberOutcome
 
 	restartFailures map[string]error
@@ -55,7 +57,7 @@ type stopAllUnit struct {
 
 func (r *Runner) newStopAllBatch(runID int64, job db.Job, plan containerOrderPlan, probeItem func(db.JobItem) engine.BackupItem) *stopAllBatch {
 	b := &stopAllBatch{r: r, runID: runID, jobID: job.ID, job: job, plan: plan, probeItem: probeItem,
-		views: map[string]batchSnapshotSession{}, outcomes: map[string]*memberOutcome{}, restartFailures: map[string]error{}}
+		views: map[string]batchSnapshotSession{}, readers: map[batchSnapshotSession][]string{}, archived: map[string]bool{}, outcomes: map[string]*memberOutcome{}, restartFailures: map[string]error{}}
 	for _, u := range groupContainerUnits(plan.Start) {
 		unit := stopAllUnit{group: u.Group}
 		for _, it := range u.Members {
@@ -98,7 +100,10 @@ func (b *stopAllBatch) planSnapshots(ctx context.Context) {
 			if m.keepRunning() {
 				continue
 			}
-			m.probe, m.probeErr = prober.ProbeContainer(ctx, b.probeItem(m.item))
+			// stop_all never reads Changed: skip the change walk.
+			pi := b.probeItem(m.item)
+			delete(pi.Settings, "changed_since")
+			m.probe, m.probeErr = prober.ProbeContainer(ctx, pi)
 		}
 		b.planUnit(u)
 	}
@@ -164,8 +169,19 @@ func (b *stopAllBatch) afterStop(ctx context.Context, stopped []engine.Container
 		if !u.planned {
 			continue
 		}
+		// Coverage is decided from what the stop actually did: a member
+		// the batch stopped that was not running when it was inspected
+		// (crash looping, or started meanwhile) has no planned sources, so
+		// its unit is archived while stopped, never live.
 		for _, m := range u.members {
-			if m.coordinateOnly() || !m.stoppable() {
+			if m.coordinateOnly() || m.keepRunning() {
+				continue
+			}
+			if !m.probe.Running {
+				if down[m.name()] || failures[m.name()] != nil {
+					u.planned, u.reason = false, fmt.Sprintf("%s was not running when inspected", m.name())
+					break
+				}
 				continue
 			}
 			if !down[m.name()] || failures[m.name()] != nil {
@@ -209,16 +225,56 @@ func (b *stopAllBatch) afterStop(ctx context.Context, stopped []engine.Container
 	if len(early) == 0 {
 		return stopped
 	}
-	var restart, remaining []engine.ContainerStopTarget
-	for _, t := range stopped {
-		if early[t.Name] {
-			restart = append(restart, t)
-		} else {
-			remaining = append(remaining, t)
-		}
-	}
+	restart, remaining := b.earlyPrefix(stopped, early)
 	b.restart(ctx, restart, "restarted from the shared snapshot")
 	return remaining
+}
+
+// earlyPrefix splits the stopped containers (stop order) into those that
+// restart now and those that wait for the restart after archiving. Only the
+// longest start-order prefix of covered containers restarts early, so no
+// container starts while one before it in the start order (a dependency) is
+// still down; a group is kept whole by cutting the prefix before any group
+// that would straddle it. Both results are in stop order.
+func (b *stopAllBatch) earlyPrefix(stopped []engine.ContainerStopTarget, early map[string]bool) (restart, remaining []engine.ContainerStopTarget) {
+	start := slices.Clone(stopped)
+	slices.Reverse(start)
+	pos := map[string]int{}
+	for i, t := range start {
+		pos[t.Name] = i
+	}
+	cut := 0
+	for cut < len(start) && early[start[cut].Name] {
+		cut++
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, u := range b.units {
+			lo, hi := len(start), -1
+			for _, m := range u.members {
+				if i, ok := pos[m.name()]; ok {
+					lo, hi = min(lo, i), max(hi, i)
+				}
+			}
+			if lo < cut && hi >= cut {
+				cut, changed = lo, true
+			}
+		}
+	}
+	var held []string
+	for i, t := range start {
+		if i >= cut && early[t.Name] {
+			held = append(held, t.Name)
+		}
+	}
+	if len(held) > 0 && cut < len(start) {
+		b.log(runLogLevelInfo, fmt.Sprintf("%s stays stopped until after archiving, to keep the start order (%s is not covered by the snapshot)",
+			strings.Join(held, ", "), start[cut].Name), map[string]any{"held": held, "blocked_by": start[cut].Name})
+	}
+	restart, remaining = slices.Clone(start[:cut]), slices.Clone(start[cut:])
+	slices.Reverse(restart)
+	slices.Reverse(remaining)
+	return restart, remaining
 }
 
 func unitMemberNames(u *stopAllUnit) []string {
@@ -262,11 +318,16 @@ func (b *stopAllBatch) takeShared(ctx context.Context, idx []int, early map[stri
 	b.sessions = append(b.sessions, sess)
 	for _, ui := range idx {
 		for _, m := range b.units[ui].members {
-			early[m.name()] = true
-			if m.coordinateOnly() || !m.stoppable() {
+			if m.coordinateOnly() {
+				early[m.name()] = true
 				continue
 			}
+			if m.keepRunning() || !m.probe.Running {
+				continue
+			}
+			early[m.name()] = true
 			b.views[m.name()] = sess
+			b.readers[sess] = append(b.readers[sess], m.name())
 			b.outcomes[m.name()].mode = string(sess.Filesystem())
 			covered = append(covered, m.name())
 		}
@@ -357,6 +418,29 @@ func (b *stopAllBatch) prepare(ctx context.Context, name string, settings map[st
 	}
 	settings[engine.SettingSnapshotViewRequired] = true
 	return engine.WithSnapshotView(ctx, v)
+}
+
+// step is called as the run loop reaches each item: every item before it
+// has been archived (or staged), so a shared snapshot whose readers are all
+// behind is destroyed now rather than after the run's uploads and health
+// checks.
+func (b *stopAllBatch) step(name string) {
+	if b == nil {
+		return
+	}
+	for _, sess := range b.sessions {
+		done := true
+		for _, n := range b.readers[sess] {
+			if !b.archived[n] {
+				done = false
+				break
+			}
+		}
+		if done {
+			sess.Release()
+		}
+	}
+	b.archived[name] = true
 }
 
 // release destroys the shared snapshots, once, after every container that
