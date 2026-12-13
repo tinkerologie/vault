@@ -98,6 +98,7 @@
           <select
             id="{uid}-{f.key}"
             bind:value={draft.config[f.key]}
+            aria-describedby={f.warn && draft.config[f.key] === f.warn.value ? `${uid}-${f.key}-warn` : undefined}
             class="w-full sm:w-auto text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text max-lg:min-h-11"
           >
             {#each f.options || [] as o (o.value)}
@@ -116,6 +117,9 @@
           />
         {/if}
         {#if f.help}<p id="{uid}-{f.key}-help" class="mt-1 text-xs text-text-muted">{f.help}</p>{/if}
+        {#if f.warn && draft.config[f.key] === f.warn.value}
+          <p id="{uid}-{f.key}-warn" role="note" class="mt-1.5 text-xs text-warning"><span class="font-semibold">Warning:</span> {f.warn.text}</p>
+        {/if}
       </div>
     {/each}
 

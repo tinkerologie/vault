@@ -397,6 +397,17 @@ Operator endpoints must not resolve to loopback, link-local, multicast, cloud me
 
 Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
 
+An `email` channel (Email (SMTP), #787) takes these `config` settings:
+
+- `host`: a host name or IP address, without a scheme or port. Required.
+- `port`: optional. It defaults to `587` for STARTTLS, `465` for SMTPS and `25` for `none`.
+- `tls_mode`: `starttls` (the default; the server must offer STARTTLS), `smtps` (TLS from the first byte) or `none`.
+- `username` and `password`: optional, but each needs the other. The `password` is sealed and masked. `none` refuses a password.
+- `from`: one address, such as `Vault <vault@example.com>`. Required.
+- `to`: up to 10 comma-separated addresses. Required.
+
+Changing `host`, `port` or `tls_mode` while sending the password marker returns `400`: a blank port follows the mode, so a mode change can move the password to another port. `none` is allowed only to private LAN addresses and adds the `plaintext_lan` warning. Settings containing line breaks or other control characters are refused. Mail is sent as `text/plain` and `text/html`. A delivery stops after 15 seconds, when its request is cancelled, or once the server has sent 64 KiB, and its error text is capped at 512 bytes.
+
 ## Discovery
 
 | Method | Endpoint               | Description                                                                                                                                            |

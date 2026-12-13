@@ -8,7 +8,8 @@ export const REDACTION_MARKER = '••••••••'
 /**
  * @typedef {{ key: string, label: string, kind?: 'secret' | 'url' | 'text' | 'select',
  *   required?: boolean, placeholder?: string, help?: string, inputmode?: string,
- *   options?: { value: string, label: string }[] }} ProviderField
+ *   options?: { value: string, label: string }[],
+ *   warn?: { value: string, text: string } }} ProviderField
  */
 
 /** @type {Record<string, ProviderField[]>} */
@@ -31,6 +32,23 @@ export const PROVIDER_FIELDS = {
         { value: 'always', label: 'Every alert' },
       ],
     },
+  ],
+  email: [
+    { key: 'host', label: 'SMTP Server', required: true, placeholder: 'smtp.example.com', help: 'A host name or IP address, without smtp:// or a port.' },
+    {
+      key: 'tls_mode', label: 'Encryption', kind: 'select',
+      options: [
+        { value: 'starttls', label: 'STARTTLS (recommended)' },
+        { value: 'smtps', label: 'SMTPS (TLS from the start)' },
+        { value: 'none', label: 'None (local network relay only)' },
+      ],
+      warn: { value: 'none', text: 'Mail is sent unencrypted. Vault allows this only to a relay on your private network, and never with a password.' },
+    },
+    { key: 'port', label: 'Port', inputmode: 'numeric', placeholder: '587', help: 'Leave blank for the standard port: 587 for STARTTLS, 465 for SMTPS, 25 for None.' },
+    { key: 'username', label: 'Username', placeholder: 'vault@example.com', help: 'Leave blank if the server doesn’t need a login.' },
+    { key: 'password', label: 'Password', kind: 'secret', help: 'An app password if your provider offers one. Stored encrypted.' },
+    { key: 'from', label: 'From', required: true, placeholder: 'Vault <vault@example.com>' },
+    { key: 'to', label: 'To', required: true, placeholder: 'you@example.com, partner@example.com', help: 'Up to 10 addresses, separated by commas.' },
   ],
 }
 
