@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 type e2eProvider struct {
 	mu   sync.Mutex
 	sent []string // "<channel name>|<event>"
+	text []string // every outbound title, body and field value
 }
 
 var e2eSent = &e2eProvider{}
@@ -40,14 +42,25 @@ func (p *e2eProvider) Send(_ context.Context, _ notify.Env, cfg notify.Config, m
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.sent = append(p.sent, cfg.String("name")+"|"+string(m.Event))
+	p.text = append(p.text, m.Title, m.Subject, m.Body)
+	for _, f := range m.Fields {
+		p.text = append(p.text, f.Value)
+	}
 	return nil
+}
+
+// outbound returns everything sent so far as one string.
+func (p *e2eProvider) outbound() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return strings.Join(p.text, "\n")
 }
 
 func (p *e2eProvider) take() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := p.sent
-	p.sent = nil
+	p.sent, p.text = nil, nil
 	slices.Sort(out)
 	return out
 }
@@ -127,7 +140,8 @@ func TestScheduledDrillAlertsEndToEnd(t *testing.T) {
 	}
 
 	// Channels: "ops" gets the defaults of a new channel, "chat" opted in
-	// to drill.success, "other" is not selected by the Job.
+	// to drill.success, "watch" takes only Anomalies, "other" is not
+	// selected by the Job.
 	newChannel := func(name string, events []string) db.NotificationChannel {
 		ch, err := d.CreateNotificationChannel(db.NotificationChannel{Name: name, Type: "testonly-drillops", Enabled: true, Events: events, Config: `{"name":"` + name + `"}`})
 		if err != nil {
@@ -137,8 +151,9 @@ func TestScheduledDrillAlertsEndToEnd(t *testing.T) {
 	}
 	ops := newChannel("ops", notify.DefaultEventKeys())
 	chat := newChannel("chat", []string{string(notify.EventDrillFailure), string(notify.EventDrillSuccess)})
+	watch := newChannel("watch", []string{string(notify.EventAnomaly)})
 	newChannel("other", notify.DefaultEventKeys())
-	for _, id := range []int64{ops.ID, chat.ID} {
+	for _, id := range []int64{ops.ID, chat.ID, watch.ID} {
 		if _, err := d.Exec(`INSERT INTO job_notification_channels (job_id, channel_id) VALUES (?, ?)`, job.ID, id); err != nil {
 			t.Fatal(err)
 		}
@@ -149,18 +164,29 @@ func TestScheduledDrillAlertsEndToEnd(t *testing.T) {
 	svc.SetRAMCheck(func(string) bool { return false })
 	dispatcher := notify.NewDispatcher(d, notify.Env{})
 	evaluator := anomaly.NewEvaluator(d, ws.NewHub(), &anomaly.Registry{}, anomaly.RealClock{})
+	evaluator.SetNotifier(anomaly.NewRealNotifier(dispatcher))
 	svc.AddObserver(Alerts(d, dispatcher, evaluator))
 
 	schedule := NewSchedule(d, svc, Options{})
 	schedule.wait = func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil }
 	fp := anomaly.RestoreDrillFailedFingerprint(job.ID, "postgres")
 
-	kind.set(drill.Result{Status: db.DrillItemFailed, OOMKilled: true, Error: "replay was killed"})
+	// The error text names a remote path; it stays inside Vault.
+	kind.set(drill.Result{Status: db.DrillItemFailed, OOMKilled: true, Error: "replay was killed reading sftp://nas.lan/backups/pg"})
 	schedule.Trigger(job.ID)
 	schedule.Wait()
 	dispatcher.Wait()
-	if got := e2eSent.take(); !slices.Equal(got, []string{"chat|drill.failure", "ops|drill.failure"}) {
+	// A channel that got drill.failure does not also get the Anomaly for
+	// the same failure; a channel that takes only Anomalies does.
+	out := e2eSent.outbound()
+	if got := e2eSent.take(); !slices.Equal(got, []string{"chat|drill.failure", "ops|drill.failure", "watch|anomaly"}) {
 		t.Fatalf("failure sent to %v", got)
+	}
+	if strings.Contains(out, "nas.lan") || strings.Contains(out, "replay was killed") {
+		t.Fatalf("raw error text sent outbound: %q", out)
+	}
+	if !strings.Contains(out, "postgres (postgres): ran out of memory") {
+		t.Fatalf("no reason category sent: %q", out)
 	}
 	open, err := d.GetOpenAnomalyByFingerprint(fp)
 	if err != nil || open.Severity != "critical" {

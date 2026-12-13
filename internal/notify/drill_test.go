@@ -127,3 +127,23 @@ func TestDrillEventsFollowTheJobsChannels(t *testing.T) {
 		})
 	}
 }
+
+// Alerts name a reason category, never the drill's error text (#795).
+func TestDrillFailureReason(t *testing.T) {
+	for _, tc := range []struct {
+		item db.RestoreDrillItem
+		want string
+	}{
+		{db.RestoreDrillItem{OOMKilled: true, ErrorSummary: "Restoring the item failed: x"}, DrillReasonOutOfMemory},
+		{db.RestoreDrillItem{ErrorSummary: "Could not hold the Destination for the drill: sftp://nas/x"}, DrillReasonDestination},
+		{db.RestoreDrillItem{ErrorSummary: "Could not read the backup's file list: 403"}, DrillReasonDestination},
+		{db.RestoreDrillItem{ErrorSummary: "Restoring the item failed: EOF"}, DrillReasonDestination},
+		{db.RestoreDrillItem{ErrorSummary: "The backup recorded SQLite databases for this item, but its file list holds none"}, DrillReasonMissingDatabase},
+		{db.RestoreDrillItem{ErrorSummary: "integrity_check: malformed"}, DrillReasonCheckFailed},
+		{db.RestoreDrillItem{}, DrillReasonCheckFailed},
+	} {
+		if got := DrillFailureReason(tc.item); got != tc.want {
+			t.Errorf("DrillFailureReason(%q) = %q, want %q", tc.item.ErrorSummary, got, tc.want)
+		}
+	}
+}

@@ -1186,7 +1186,8 @@ func buildAnomalyEvaluator(database *db.DB, srv *api.Server, dispatcher anomaly.
 	return ev
 }
 
-// runAnomalyTrendTicker fires EvaluateTrendDetectors and pruneOldAnomalies every
+// runAnomalyTrendTicker fires EvaluateTrendDetectors, ReconcileRestoreDrills
+// (#795) and pruneOldAnomalies every
 // 5 minutes until ctx is cancelled. The ticker is stopped cleanly on cancellation.
 //
 // Pruning is piggybacked onto the trend tick (no separate maintenance ticker
@@ -1200,6 +1201,7 @@ func runAnomalyTrendTicker(ctx context.Context, ev *anomaly.Evaluator) {
 			return
 		case <-ticker.C:
 			ev.EvaluateTrendDetectors()
+			ev.ReconcileRestoreDrills()
 			ev.PruneOldAnomalies()
 		}
 	}

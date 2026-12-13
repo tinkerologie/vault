@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/notify"
 )
 
 // RestoreDrillFailedName is the detector name of the Anomaly a failed
@@ -41,7 +42,9 @@ type drillItemVerdict struct {
 // touches only its own fingerprints. A nil Evaluator (Anomaly detection
 // disabled) does nothing.
 func (e *Evaluator) ObserveRestoreDrill(run db.RestoreDrillRun) {
-	if e == nil {
+	if e == nil || run.Status == db.DrillStatusCancelled {
+		// A cancelled drill proved nothing; it sends no drill.failure
+		// either.
 		return
 	}
 	verdicts := map[string]*drillItemVerdict{}
@@ -79,7 +82,7 @@ func restoreDrillFailed(run db.RestoreDrillRun, jobName, item string, failed []d
 	type failure struct {
 		Engine    string `json:"db_engine"`
 		OOMKilled bool   `json:"oom_killed"`
-		Error     string `json:"error_summary"`
+		Reason    string `json:"reason"`
 	}
 	var (
 		engines  []string
@@ -88,7 +91,7 @@ func restoreDrillFailed(run db.RestoreDrillRun, jobName, item string, failed []d
 	)
 	for _, f := range failed {
 		engines = append(engines, f.DBEngine)
-		failures = append(failures, failure{f.DBEngine, f.OOMKilled, f.ErrorSummary})
+		failures = append(failures, failure{f.DBEngine, f.OOMKilled, notify.DrillFailureReason(f)})
 		oom = oom || f.OOMKilled
 	}
 	reason := "could not be restored and loaded"
@@ -118,7 +121,10 @@ func restoreDrillFailed(run db.RestoreDrillRun, jobName, item string, failed []d
 
 // resolveRestoreDrill resolves an item's open restore_drill_failed Anomaly.
 func (e *Evaluator) resolveRestoreDrill(jobID int64, item string) {
-	fp := RestoreDrillFailedFingerprint(jobID, item)
+	e.resolveDrillFingerprint(RestoreDrillFailedFingerprint(jobID, item), item)
+}
+
+func (e *Evaluator) resolveDrillFingerprint(fp, item string) {
 	open, err := e.db.GetOpenAnomalyByFingerprint(fp)
 	if errors.Is(err, db.ErrNotFound) {
 		return
@@ -139,4 +145,21 @@ func (e *Evaluator) resolveRestoreDrill(jobID int64, item string) {
 	}
 	e.broadcastAnomaly("anomaly.updated", resolved)
 	e.logActivity(resolved, "resolved")
+}
+
+// ReconcileRestoreDrills resolves each open restore_drill_failed Anomaly
+// whose Backup Item is no longer in its Job, or whose Job was deleted: no
+// later drill can resolve it. The daemon's Anomaly trend ticker calls it.
+func (e *Evaluator) ReconcileRestoreDrills() {
+	if e == nil {
+		return
+	}
+	orphans, err := e.db.ListOrphanedDrillAnomalies(RestoreDrillFailedName)
+	if err != nil {
+		log.Printf("WARN anomaly: listing orphaned restore_drill_failed: %v", err)
+		return
+	}
+	for _, o := range orphans {
+		e.resolveDrillFingerprint(o.Fingerprint, o.ItemName)
+	}
 }

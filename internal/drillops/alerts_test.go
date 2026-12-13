@@ -1,7 +1,6 @@
 package drillops
 
 import (
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -39,7 +38,7 @@ func TestAlertsSendDrillEventsAndObserveAnomalies(t *testing.T) {
 
 	failed := db.RestoreDrillRun{ID: 4, JobID: job.ID, Status: db.DrillStatusPartial, Summary: "1 of 2 passed, 1 failed", RestorePointCreatedAt: &rpAt,
 		Items: []db.RestoreDrillItem{
-			{ItemName: "postgres", DBEngine: "postgres", Status: db.DrillItemFailed, OOMKilled: true, ErrorSummary: "killed"},
+			{ItemName: "postgres", DBEngine: "postgres", Status: db.DrillItemFailed, OOMKilled: true, ErrorSummary: "killed at s3://bucket/key"},
 			{ItemName: "plex", DBEngine: "sqlite", Status: db.DrillItemPassed},
 		}}
 	observe(failed)
@@ -59,7 +58,7 @@ func TestAlertsSendDrillEventsAndObserveAnomalies(t *testing.T) {
 			failedField = f.Value
 		}
 	}
-	if !strings.Contains(failedField, "postgres (postgres): out of memory: killed") {
+	if failedField != "postgres (postgres): ran out of memory" {
 		t.Fatalf("Failed field = %q", failedField)
 	}
 	if disp.sent[1].msg.Event != notify.EventDrillSuccess || disp.sent[1].route.JobID != job.ID {

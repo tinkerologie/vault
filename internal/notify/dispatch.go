@@ -37,6 +37,10 @@ type Route struct {
 	// channel's minimum. The caller has already applied the global and
 	// per-Job Anomaly rules.
 	AnomalySeverity string
+	// SupersededBy skips every channel subscribed to that event: it has
+	// already been told about the same thing by that event. A
+	// restore_drill_failed Anomaly sets it to drill.failure (#795).
+	SupersededBy Event
 }
 
 // Dispatcher fans an event out to every matching Notification Channel
@@ -151,6 +155,8 @@ func (d *Dispatcher) match(event Event, route Route) []db.NotificationChannel {
 		case len(allow) > 0 && !slices.Contains(allow, ch.ID):
 			continue
 		case event == EventAnomaly && !severityAtLeast(route.AnomalySeverity, ch.MinAnomalySeverity):
+			continue
+		case route.SupersededBy != "" && slices.Contains(ch.Events, string(route.SupersededBy)):
 			continue
 		case credentials.IsLocked(ch.Config):
 			d.logf("WARN notify: channel %q skipped: Credentials Locked (restore the original vault.key or re-enter its secrets)", ch.Name)

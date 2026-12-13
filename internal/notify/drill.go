@@ -17,7 +17,8 @@ type DrillOutcome struct {
 	// Summary is the drill's own summary, such as "1 of 2 passed, 1 failed".
 	Summary        string
 	RestorePointAt *time.Time
-	// Failed names each failed Database Dump with its reason.
+	// Failed names each failed Database Dump with its reason category
+	// (DrillFailureReason), never the drill's raw error text.
 	Failed []string
 }
 
@@ -51,4 +52,31 @@ func DrillMessage(o DrillOutcome) (Message, bool) {
 		m.Fields = append(m.Fields, Field{Name: "Failed", Value: truncate(strings.Join(o.Failed, "\n"), 1000)})
 	}
 	return m, true
+}
+
+// Drill failure reason categories. Alerts and Anomaly details carry one of
+// these instead of the drill's error text, which can name remote paths,
+// hosts or buckets; the full text stays on the Restore Drills card.
+const (
+	DrillReasonOutOfMemory     = "ran out of memory"
+	DrillReasonDestination     = "could not read from the Destination"
+	DrillReasonMissingDatabase = "a database the backup recorded is missing"
+	DrillReasonCheckFailed     = "restore or integrity check failed"
+)
+
+// DrillFailureReason classifies a failed Restore Drill result.
+func DrillFailureReason(it db.RestoreDrillItem) string {
+	e := it.ErrorSummary
+	switch {
+	case it.OOMKilled:
+		return DrillReasonOutOfMemory
+	case strings.HasPrefix(e, "Could not hold the Destination"),
+		strings.HasPrefix(e, "Could not read the backup's file list"),
+		strings.HasPrefix(e, "Restoring the item failed"):
+		return DrillReasonDestination
+	case strings.HasPrefix(e, "The backup recorded"):
+		return DrillReasonMissingDatabase
+	default:
+		return DrillReasonCheckFailed
+	}
 }

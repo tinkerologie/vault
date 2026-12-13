@@ -107,3 +107,35 @@ func (d *DB) ResolveOpenAnomalyByFingerprint(fingerprint string, resolvedAt time
 	}
 	return n > 0, nil
 }
+
+// OrphanedDrillAnomaly is an open Restore Drill Anomaly whose Backup Item is
+// no longer in its Job.
+type OrphanedDrillAnomaly struct {
+	Fingerprint string
+	ItemName    string
+}
+
+// ListOrphanedDrillAnomalies lists the open Anomalies of a Restore Drill
+// detector whose Job was deleted or no longer holds the item named in the
+// Anomaly's details (#795).
+func (d *DB) ListOrphanedDrillAnomalies(detector string) ([]OrphanedDrillAnomaly, error) {
+	rows, err := d.Query(`SELECT a.fingerprint, COALESCE(json_extract(a.details, '$.item_name'), '')
+		FROM anomalies a
+		WHERE a.state = 'open' AND a.detector = ? AND a.scope_kind = 'job'
+		  AND json_valid(a.details)
+		  AND NOT EXISTS (SELECT 1 FROM job_items i
+		      WHERE i.job_id = a.scope_id AND i.item_name = json_extract(a.details, '$.item_name'))`, detector)
+	if err != nil {
+		return nil, fmt.Errorf("list orphaned drill anomalies: %w", err)
+	}
+	defer rows.Close()
+	var out []OrphanedDrillAnomaly
+	for rows.Next() {
+		var o OrphanedDrillAnomaly
+		if err := rows.Scan(&o.Fingerprint, &o.ItemName); err != nil {
+			return nil, fmt.Errorf("scan orphaned drill anomaly: %w", err)
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}

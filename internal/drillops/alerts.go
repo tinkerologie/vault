@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/notify"
 )
@@ -32,19 +33,19 @@ func Alerts(database *db.DB, dispatcher Dispatcher, anomalies AnomalyObserver) d
 			if job, err := database.GetJob(run.JobID); err == nil {
 				jobName = job.Name
 			}
+			// Outbound alerts carry a reason category per item, never the
+			// drill's error text: it can name remote paths, hosts or
+			// buckets. The full text stays on the Restore Drills card.
 			var failed []string
 			for _, it := range run.Items {
 				if it.Status != db.DrillItemFailed {
 					continue
 				}
-				reason := it.ErrorSummary
-				if it.OOMKilled {
-					reason = "out of memory: " + reason
-				}
-				failed = append(failed, fmt.Sprintf("%s (%s): %s", it.ItemName, it.DBEngine, reason))
+				failed = append(failed, diagnostics.RedactText(fmt.Sprintf("%s (%s): %s",
+					it.ItemName, it.DBEngine, notify.DrillFailureReason(it))))
 			}
 			if msg, ok := notify.DrillMessage(notify.DrillOutcome{
-				JobName: jobName, Status: run.Status, Summary: run.Summary,
+				JobName: jobName, Status: run.Status, Summary: diagnostics.RedactText(run.Summary),
 				RestorePointAt: run.RestorePointCreatedAt, Failed: failed,
 			}); ok {
 				dispatcher.Dispatch(msg, notify.Route{JobID: run.JobID})

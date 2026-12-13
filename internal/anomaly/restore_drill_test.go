@@ -56,7 +56,9 @@ func TestRestoreDrillFailedRaisesAndAutoResolves(t *testing.T) {
 	if !strings.Contains(pg.Summary, "postgres") || !strings.Contains(pg.Summary, "out of memory") {
 		t.Fatalf("summary = %q", pg.Summary)
 	}
-	if !strings.Contains(pg.Details, `"oom_killed":true`) || !strings.Contains(pg.Details, "replay stopped") {
+	// Details reach Notification Channels, so they carry a reason
+	// category, never the drill's raw error text.
+	if !strings.Contains(pg.Details, `"oom_killed":true`) || !strings.Contains(pg.Details, `"reason":"ran out of memory"`) || strings.Contains(pg.Details, "replay stopped") {
 		t.Fatalf("details = %q", pg.Details)
 	}
 	if _, ok := openDrillAnomaly(t, d, jobID, "plex"); !ok {
@@ -115,4 +117,85 @@ func TestObserveRestoreDrillNoop(t *testing.T) {
 	d := openTestDB(t)
 	ev = newNotifyEvaluator(t, d, &recordingNotifier{})
 	ev.ObserveRestoreDrill(drillRun(1))
+}
+
+// A cancelled drill proves nothing either way: like drill.failure, it raises
+// no Anomaly even for an item that failed before the cancel.
+func TestCancelledDrillRaisesNoAnomaly(t *testing.T) {
+	d := openTestDB(t)
+	rec := &recordingNotifier{}
+	ev := newNotifyEvaluator(t, d, rec)
+	jobID, _ := seedJobAndRun(t, d)
+	run := drillRun(jobID, drillItem("postgres", "postgres", db.DrillItemFailed), drillItem("plex", "sqlite", db.DrillItemCancelled))
+	run.Status = db.DrillStatusCancelled
+	ev.ObserveRestoreDrill(run)
+	if _, ok := openDrillAnomaly(t, d, jobID, "postgres"); ok {
+		t.Fatal("a cancelled drill raised restore_drill_failed")
+	}
+	if rec.callCount() != 0 {
+		t.Fatal("a cancelled drill notified")
+	}
+}
+
+// An open restore_drill_failed whose item left the Job, or whose Job was
+// deleted, is resolved: no later drill could ever resolve it.
+func TestReconcileRestoreDrillsResolvesRemovedItems(t *testing.T) {
+	d := openTestDB(t)
+	ev := newNotifyEvaluator(t, d, &recordingNotifier{})
+	hub := ev.hub.(*recordingBroadcaster)
+	jobID, _ := seedJobAndRun(t, d)
+	for _, name := range []string{"postgres", "plex"} {
+		if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "container", ItemName: name, ItemID: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone, err := d.CreateJob(db.Job{Name: "gone", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddJobItem(db.JobItem{JobID: gone, ItemType: "container", ItemName: "mariadb", ItemID: "mariadb"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []db.RestoreDrillRun{
+		drillRun(jobID, drillItem("postgres", "postgres", db.DrillItemFailed), drillItem("plex", "sqlite", db.DrillItemFailed)),
+		drillRun(gone, drillItem("mariadb", "mariadb", db.DrillItemFailed)),
+	} {
+		r.Status = db.DrillStatusFailed
+		ev.ObserveRestoreDrill(r)
+	}
+
+	ev.ReconcileRestoreDrills()
+	for _, item := range []string{"postgres", "plex"} {
+		if _, ok := openDrillAnomaly(t, d, jobID, item); !ok {
+			t.Fatalf("%s resolved while still in the Job", item)
+		}
+	}
+
+	items, _ := d.GetJobItems(jobID)
+	for _, it := range items {
+		if it.ItemName == "plex" {
+			if err := d.DeleteJobItem(it.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := d.DeleteJob(gone); err != nil {
+		t.Fatal(err)
+	}
+	before := len(hub.msgs)
+	ev.ReconcileRestoreDrills()
+	if _, ok := openDrillAnomaly(t, d, jobID, "plex"); ok {
+		t.Fatal("a removed item's Anomaly stayed open")
+	}
+	if _, ok := openDrillAnomaly(t, d, gone, "mariadb"); ok {
+		t.Fatal("a deleted Job's Anomaly stayed open")
+	}
+	if _, ok := openDrillAnomaly(t, d, jobID, "postgres"); !ok {
+		t.Fatal("an item still in the Job was resolved")
+	}
+	types := extractEventTypes(t, &recordingBroadcaster{msgs: hub.msgs[before:]})
+	assertEventCount(t, types, "anomaly.updated", 2)
+
+	var nilEv *Evaluator
+	nilEv.ReconcileRestoreDrills()
 }
