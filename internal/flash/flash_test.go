@@ -175,8 +175,22 @@ func TestFromRestorePoint(t *testing.T) {
 	if !ok || o.Scope != ScopeFull || !o.IncludeLogs {
 		t.Fatalf("legacy = %+v %v, want full with logs", o, ok)
 	}
-	if _, ok := FromRestorePoint(legacy, "Flash Drive", customJob); ok {
-		t.Fatal("custom /boot folder Restore Point detected as flash")
+	// A plain folder item at /boot or /boot/config (which may have replaced
+	// a Flash Drive item) counts for the restore boundary; deeper ones not.
+	if o, ok := FromRestorePoint(legacy, "Flash Drive", customJob); !ok || o.Scope != ScopeFull {
+		t.Fatalf("custom /boot folder = %+v %v, want full", o, ok)
+	}
+	configJob := []db.JobItem{{ItemName: "Flash Drive", ItemType: "folder", Settings: `{"path":"/boot/config/"}`}}
+	if o, ok := FromRestorePoint(legacy, "Flash Drive", configJob); !ok || o.Scope != ScopeConfig {
+		t.Fatalf("custom /boot/config folder = %+v %v, want config", o, ok)
+	}
+	pluginJob := []db.JobItem{{ItemName: "Flash Drive", ItemType: "folder", Settings: `{"path":"/boot/config/plugins/x"}`}}
+	if _, ok := FromRestorePoint(legacy, "Flash Drive", pluginJob); ok {
+		t.Fatal("plugin folder detected as flash")
+	}
+	containerJob := []db.JobItem{{ItemName: "Flash Drive", ItemType: "container", Settings: `{"path":"/boot"}`}}
+	if _, ok := FromRestorePoint(legacy, "Flash Drive", containerJob); ok {
+		t.Fatal("container item detected as flash")
 	}
 	if _, ok := FromRestorePoint(legacy, "Other", flashJob); ok {
 		t.Fatal("unrelated item detected as flash")
@@ -195,8 +209,8 @@ func TestFromFolderMeta(t *testing.T) {
 	if !ok || o.Scope != ScopeFull {
 		t.Fatalf("got %+v %v", o, ok)
 	}
-	if _, ok := FromFolderMeta([]byte(`{"path":"/boot","name":"x"}`)); ok {
-		t.Fatal("folder_meta without preset detected as flash")
+	if _, ok := FromFolderMeta([]byte(`{"path":"/boot/config/plugins/x","name":"x"}`)); ok {
+		t.Fatal("plugin folder_meta without preset detected as flash")
 	}
 	if _, ok := FromFolderMeta([]byte(`nope`)); ok {
 		t.Fatal("malformed folder_meta detected as flash")

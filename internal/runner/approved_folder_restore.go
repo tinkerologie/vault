@@ -11,6 +11,7 @@ import (
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/tempdir"
@@ -18,12 +19,29 @@ import (
 
 type FolderRestoreWork struct {
 	Target engine.ReviewedFolderTarget
+	// Flash marks a Flash Drive Backup: Target is FlashRoot in boot-drive
+	// layout, never on the live boot drive, and the restored
+	// config/disk.cfg gets startArray="no".
+	Flash     bool
+	FlashRoot string
 }
 
 func (FolderRestoreWork) RequiresPassphrase() bool { return false }
 
 func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *ApprovedRestore, passphrase string, reporter restoreProgressReporter) error {
 	plan := approved.Plan
+	if err := r.checkApprovedFlashTarget(plan, work); err != nil {
+		return err
+	}
+	var flashRoot *os.Root
+	if work.Flash {
+		pinned, err := flash.PinRestoreRoot(work.FlashRoot)
+		if err != nil {
+			return err
+		}
+		flashRoot = pinned
+		defer flashRoot.Close()
+	}
 	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
 	stage, cleanup, err := tempdir.CreateRestoreDirOutside(stageOverride, work.Target.Resolved)
 	if err != nil {
@@ -107,8 +125,35 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 		}
 		pruneStagedFolder(plan.Point.ID, work.Target.Resolved, steps, writes)
 	}
+	if flashRoot != nil {
+		res, err := flash.DisableArrayAutostartInRoot(flashRoot)
+		if err != nil {
+			return fmt.Errorf("applying the startArray safeguard: %w", err)
+		}
+		r.logArrayStartSafeguard(reporter.RunID, res)
+	}
 	approved.checks = append(approved.checks, FolderRestoreCompleted)
 	return nil
+}
+
+// checkApprovedFlashTarget re-applies the boot-drive boundary when an
+// approved request runs: the point is looked up again, so a request captured
+// before the item was known as a Flash Drive Backup still cannot reach /boot.
+func (r *Runner) checkApprovedFlashTarget(plan ApprovedRestorePlan, work FolderRestoreWork) error {
+	_, isFlash, err := r.FlashRestorePoint(plan.Point, plan.Item.ItemName, "folder")
+	if err != nil {
+		return err
+	}
+	if !isFlash && !work.Flash {
+		return flash.CheckBootRootTarget(work.Target.Resolved)
+	}
+	if !work.Flash || work.Target.Original {
+		return errFlashInPlace
+	}
+	if err := checkFlashDestination(work.FlashRoot); err != nil {
+		return err
+	}
+	return checkFlashDestination(work.Target.Resolved)
 }
 
 func (r *Runner) approvedFolderProgress(reporter restoreProgressReporter, start, end int) engine.ProgressFunc {

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/snapresume"
 )
 
 var (
@@ -76,6 +78,10 @@ func pathChangedSinceWithPrev(ctx context.Context, path string, changedSince tim
 		// not block backup cancellation (issue #251).
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// A leftover Snapshot-and-Resume btrfs snapshot is not data.
+		if walkInfo.IsDir() && current != path && snapresume.IsVaultSnapshotName(walkInfo.Name()) {
+			return filepath.SkipDir
 		}
 		if walkInfo.ModTime().After(changedSince) {
 			return errPathChanged

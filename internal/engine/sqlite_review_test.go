@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -773,5 +774,82 @@ func TestPrepareVolumeCapsRAMBackedStaging(t *testing.T) {
 	}
 	if rep, _ := sq.report(); !rep.Failed() || !strings.Contains(rep.Failure, "RAM-backed") {
 		t.Fatalf("report = %+v", rep)
+	}
+}
+
+// #799 hook: with Snapshot-and-Resume, the SQLite Online Backup reads the
+// database from the snapshot, never from the restarted container's live tree.
+func TestSnapshotResumeSQLiteCopyReadsFromTheSnapshot(t *testing.T) {
+	setup := func(t *testing.T) *snapFixture {
+		f := newSnapFixture(t)
+		f.item.Settings[SettingSQLiteOnlineBackup] = true
+		f.docker.inspectResp.Container.Mounts[0].RW = true
+		snap := f.snaps.snapDirs[f.live]
+		snapDB := newBankDB(t, filepath.Join(snap, "app.db"))
+		commit(t, snapDB, 25, "snap")
+		liveDB := newBankDB(t, filepath.Join(f.live, "app.db"))
+		commit(t, liveDB, 3, "live")
+		return f
+	}
+	t.Run("classic", func(t *testing.T) {
+		f := setup(t)
+		dest := t.TempDir()
+		res, err := f.h.Backup(t.Context(), f.item, dest, f.progress())
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := readArchive(t, filepath.Join(dest, volumeArchiveBase(f.live)))
+		if _, ok := entries["app.db-wal"]; ok {
+			t.Fatal("the snapshot's -wal must be replaced by the SQLite copy")
+		}
+		if _, rows := bankFromBytes(t, entries["app.db"]); rows != 25 {
+			t.Fatalf("archived %d rows, want the snapshot's 25 (live has 3)", rows)
+		}
+		if rep := dumpReport790(t, res); !rep.Captured || rep.Failed() {
+			t.Fatalf("report = %+v", rep)
+		}
+	})
+	t.Run("chunked", func(t *testing.T) {
+		f := setup(t)
+		repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+		defer cleanup()
+		ctx := WithDatabaseDumpStageDir(t.Context(), t.TempDir())
+		id, err := f.h.BackupChunked(ctx, f.item, repo, nil, f.progress())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		m, _ := repo.GetManifest(id)
+		sub, err := repo.GetManifest(m.Files[containerVolPrefix+"/config"].Chunks[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := sub.Files["app.db"]
+		if !e.SQLiteSnapshot {
+			t.Fatal("the database must be stored as a SQLite copy")
+		}
+		if _, rows := bankFromBytes(t, manifestFileBytes(t, repo, e)); rows != 25 {
+			t.Fatalf("stored %d rows, want the snapshot's 25", rows)
+		}
+	})
+}
+
+// #799 hook: a container with SQLite Online Backup is never skipped as
+// unchanged, like one with a Database Dump.
+func TestUnchangedCheckNeverSkipsAContainerWithSQLiteOnlineBackup(t *testing.T) {
+	if !liveCopyBeforeStop(map[string]any{SettingSQLiteOnlineBackup: true}) || liveCopyBeforeStop(map[string]any{SettingSQLiteOnlineBackup: false}) {
+		t.Fatal("liveCopyBeforeStop must follow the SQLite Online Backup setting")
+	}
+	f := newSnapFixture(t)
+	f.item.Settings["snapshot_resume"] = false
+	f.item.Settings["changed_since"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	f.item.Settings[SettingSQLiteOnlineBackup] = true
+	if _, err := f.h.Backup(t.Context(), f.item, t.TempDir(), f.progress()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(f.ev.list(), "stop") {
+		t.Fatalf("a SQLite Online Backup container was skipped as unchanged: %v", f.ev.list())
 	}
 }

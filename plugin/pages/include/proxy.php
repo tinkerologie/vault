@@ -67,6 +67,14 @@ if (vault_is_long_migration_request($forwardMethod, $path)) {
     set_time_limit(VAULT_HTTP_TIMEOUT_CONTENTS + 10);
 }
 
+if (vault_is_stream_download($forwardMethod, $path)) {
+    set_time_limit(VAULT_HTTP_TIMEOUT_DOWNLOAD + 10);
+    if (!vault_stream_request($forwardMethod, $path, $payload, $forwardHeaders)) {
+        vault_proxy_error(502, 'vault daemon unavailable');
+    }
+    exit;
+}
+
 $result = vault_http_request($forwardMethod, $path, $payload, $forwardHeaders);
 if (!$result['ok']) {
     // A timeout means the daemon is up but slow; don't report it as down.

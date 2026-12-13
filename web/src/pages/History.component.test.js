@@ -207,6 +207,20 @@ describe('labels and error hints (#694, #711)', () => {
     expect(within(details).getByText(raw)).toBeTruthy()
   })
 
+  it('badges Snapshot-and-Resume per container item (#799)', async () => {
+    const log = JSON.stringify([
+      { name: 'plex', type: 'container', status: 'ok', snapshot_mode: 'zfs', container_downtime_ms: 3100 },
+      { name: 'sonarr', type: 'container', status: 'ok', snapshot_mode: 'fallback', snapshot_fallback_reason: '/mnt/user/tv spans 2 disks or pools' },
+      { name: 'db', type: 'container', status: 'failed', error: 'checksum mismatch in chunk 42', snapshot_mode: 'disabled' },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+    render(History)
+    const zfs = await screen.findByText('ZFS Snapshot')
+    expect(zfs.getAttribute('title')).toMatch(/down for 3.1s/)
+    expect(screen.getByText('Fallback').getAttribute('title')).toMatch(/spans 2 disks or pools/)
+    expect(screen.queryByText('btrfs Snapshot')).toBeNull()
+  })
+
   it('shows an unknown error as raw text', async () => {
     api.getHistory.mockResolvedValue([{ ...failed, log: JSON.stringify([{ name: 'db', type: 'container', status: 'failed', error: 'checksum mismatch in chunk 42' }]) }])
     render(History)

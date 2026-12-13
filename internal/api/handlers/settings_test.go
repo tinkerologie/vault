@@ -18,6 +18,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
+	"github.com/tinkerologie/vault/internal/snapresume"
 )
 
 // newTestSettingsHandler creates a SettingsHandler backed by an in-memory DB
@@ -202,6 +203,33 @@ func TestGetAppdataPath(t *testing.T) {
 	}
 	if resp["default"] != "/mnt/user/appdata" {
 		t.Errorf("default = %q, want /mnt/user/appdata", resp["default"])
+	}
+}
+
+// The appdata response tells the Job editor whether Snapshot-and-Resume is
+// worth suggesting (#799).
+func TestGetAppdataPathReportsSnapshotFilesystem(t *testing.T) {
+	t.Parallel()
+	h := newTestSettingsHandler(t)
+	var probed string
+	h.probeSnapshotFS = func(p string) snapresume.Filesystem { probed = p; return snapresume.ZFS }
+	w := httptest.NewRecorder()
+	h.GetAppdataPath(w, httptest.NewRequest(http.MethodGet, "/api/v1/settings/appdata", nil))
+	var resp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["snapshot_filesystem"] != "zfs" || probed != "/mnt/user/appdata" {
+		t.Fatalf("snapshot_filesystem = %q (probed %q)", resp["snapshot_filesystem"], probed)
+	}
+	// Without a probe the real one answers "" on a host without Unraid pools.
+	h.probeSnapshotFS = nil
+	w = httptest.NewRecorder()
+	h.GetAppdataPath(w, httptest.NewRequest(http.MethodGet, "/api/v1/settings/appdata", nil))
+	resp = map[string]string{}
+	_ = json.NewDecoder(w.Body).Decode(&resp)
+	if v, ok := resp["snapshot_filesystem"]; !ok || v != "" {
+		t.Fatalf("snapshot_filesystem = %q, %v", v, ok)
 	}
 }
 

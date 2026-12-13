@@ -93,6 +93,12 @@ Container orchestration fields on the job payload (#798):
 - Per container item `settings`: `no_stop` (boolean, honoured in both `one_by_one` and `stop_all`) and `stop_timeout_seconds` (`1`–`600`; `0` or absent uses the job default). Out-of-range values are rejected with `400`.
 - Per container and folder item `settings`: `sqlite_online_backup` (boolean, #791). Absent means the default: on for a container kept running (`no_stop`), off for stopped containers and folder items. A value that is not a boolean is rejected with `400`.
 
+Snapshot-and-Resume (#799):
+
+- `snapshot_resume` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value. It applies to `one_by_one` container backups; `stop_all` keeps containers stopped for the whole batch and does not use it.
+- Per container item `settings.snapshot_resume`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. `no_stop` wins over it.
+- Each container entry in a Backup Run's per-item `log` can carry `snapshot_mode` (`zfs`, `btrfs`, `fallback` or `disabled`), `snapshot_fallback_reason` (only with `fallback`) and `container_downtime_ms`. A fallback is informational and does not make the run partial.
+
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
 | Method | Endpoint                                           | Description                                                                                                                                                     |
@@ -117,6 +123,8 @@ The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `d
 | POST   | `/jobs/{id}/run`                                   | Start a backup immediately                                                                                                                                      |
 | POST   | `/jobs/{id}/cancel`                                | Cancel a running backup or manual restore, or remove a queued operation                                                                                         |
 | POST   | `/jobs/{id}/restore`                               | Start a restore. Set `destination` to an absolute path or, for a ZFS item, a dataset name                                                                       |
+| POST   | `/restore-points/{id}/flash-zip`                   | Download a Flash Drive Backup as a USB Flash Creator compatible ZIP                                                                                             |
+| POST   | `/restore-points/{id}/flash-file`                  | Download one file from a Flash Drive Backup                                                                                                                     |
 | GET    | `/jobs/{id}/next-run`                              | Next scheduled run for one job                                                                                                                                  |
 
 A Flash Drive item stays a `folder` item whose `settings` carry
@@ -128,6 +136,70 @@ non-boolean `include_logs`, with HTTP 400. Every Flash Drive Backup also
 excludes the list from `GET /presets/flash`, whatever the item's own
 `exclude_paths` say. A custom folder item that points at `/boot` without the
 preset gets none of these rules.
+
+#### Restoring a Flash Drive Backup
+
+Vault never restores a Flash Drive Backup onto the running boot drive. The
+Restore API, pre-flight, the restore engine, Restore Requests and
+`vault recover extract` refuse `/boot` and any destination that resolves to
+it: a symlink (dangling ones too), a `..` alias such as `/mnt/../boot`, a
+trailing slash or a bind mount of the boot device. Vault knows a Flash Drive
+Backup from the Restore Point's `flash_items` metadata, from the Job's
+`"preset": "flash"` item, from a plain folder item whose path is `/boot` or
+`/boot/config`, from the source path a classic archive recorded in
+`folder_meta.json`, or, for a deduplicated point, from its files (`bzroot`,
+`config/super.dat`, `config/disk.cfg`, and so on). So an older point still
+counts after its Job item was renamed, removed or replaced.
+`POST /jobs/{id}/restore` answers such a request with HTTP 409 and
+`{"code": "flash_boot_overwrite"}`, and pre-flight adds a failing
+`boot_drive` check ("Live boot drive protected"), also for a whole-point
+restore of a point that records no item list. Restore to a staging folder
+under `/mnt` or `/tmp` instead. A configuration-only backup extracts under
+`<destination>/config`, keeping the flash drive's layout.
+
+No restore of any folder may write over `/boot`, `/boot/config` or a folder
+that contains them, such as `/`. `POST /jobs/{id}/restore` answers with HTTP
+409 and `{"code": "boot_drive_target"}`, pre-flight fails its `boot_drive`
+check, and a Restore Request for the original location is ineligible with
+reason `boot_drive_target`. Deeper folders such as
+`/boot/config/plugins/<name>` stay allowed for other items.
+`vault recover extract` also checks each item's folder under `--to`, and
+refuses `/proc`, `/sys` and `/dev`.
+
+`POST /jobs/{id}/restore` accepts `disable_autostart` (default `true`). While
+it is on, Vault sets `startArray="no"` in `config/disk.cfg` in the extracted
+copy after a Flash Drive restore, so the array does not start on its own with
+stale assignments. It rewrites `yes` in any case, quoted with `"` or `'` or
+bare, keeps the quoting, and logs the change in the Restore Run log. A value
+other than yes or no is left alone with a warning in the log. The destination
+is opened before the restore and rewritten through that handle, so swapping
+the folder for a link meanwhile cannot redirect the write. A missing
+`disk.cfg` is left alone, a selective restore that does not write it changes
+nothing, and the Restore Point is never changed.
+
+The two download endpoints restore the item into a private staging folder,
+then stream it. Both accept a JSON body:
+
+| Field               | Description                                                                                            |
+| ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `item`              | Flash Drive item name. Optional when the Restore Point holds exactly one                               |
+| `disable_autostart` | Set `startArray="no"` in `config/disk.cfg` in the download (default `true`)                            |
+| `passphrase`        | Backup Passphrase, when the backup is age encrypted                                                    |
+| `paths`             | `flash-zip` only: relative paths to include instead of the whole item                                  |
+| `path`              | `flash-file` only, required: one file's path relative to the boot drive, for example `config/disk.cfg` |
+
+`flash-zip` returns `application/zip`. A whole-drive backup holds entries
+relative to the boot drive and is named
+`<hostname>-boot-backup-<YYYYMMDD-HHMM>.zip`. A configuration-only backup holds
+`config/...` entries and is named `<hostname>-flash-config-<YYYYMMDD-HHMM>.zip`.
+The time is the Restore Point's, in the server's time zone. `flash-file`
+returns the file as `application/octet-stream`. Errors: `400` for a bad body,
+a non-Flash item or several Flash Drive items without `item`; `404` for an
+unknown Restore Point, no Flash Drive item or a missing file; `409` while
+another backup or restore holds the Runner; `424` when the deduplicated
+Destination's key does not match; `503` while the daemon is shutting down. A
+read-only replica refuses both with `403`, and Assistant Keys cannot call them.
+The Unraid proxy streams these downloads with a 30-minute limit.
 
 `POST /jobs`, `GET /jobs/{id}` and `PUT /jobs/{id}` add an `advisories`
 array when there is something to point out. Advisories never block a save
@@ -270,29 +342,30 @@ Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for th
 
 ## Settings
 
-| Method | Endpoint                           | Description                                                                                            |
-| ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| GET    | `/settings`                        | List settings                                                                                          |
-| PUT    | `/settings`                        | Update settings                                                                                        |
-| GET    | `/settings/encryption`             | Encryption status                                                                                      |
-| POST   | `/settings/encryption`             | Set encryption passphrase                                                                              |
-| POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                           |
-| GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                 |
-| GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited) |
-| POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)       |
-| GET    | `/settings/staging`                | Staging directory info                                                                                 |
-| PUT    | `/settings/staging`                | Override the staging directory                                                                         |
-| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)             |
-| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                       |
-| GET    | `/settings/api-key`                | API key status (configured / not configured)                                                           |
-| GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                  |
-| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                      |
-| POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                 |
-| DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                        |
-| GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                   |
-| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                |
-| DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                     |
-| GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)   |
+| Method | Endpoint                           | Description                                                                                              |
+| ------ | ---------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| GET    | `/settings`                        | List settings                                                                                            |
+| PUT    | `/settings`                        | Update settings                                                                                          |
+| GET    | `/settings/encryption`             | Encryption status                                                                                        |
+| POST   | `/settings/encryption`             | Set encryption passphrase                                                                                |
+| POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                             |
+| GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                   |
+| GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited)   |
+| POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)         |
+| GET    | `/settings/staging`                | Staging directory info                                                                                   |
+| GET    | `/settings/appdata`                | Appdata path (`path`, `default`) and `snapshot_filesystem`: `zfs`, `btrfs` or `""` for the appdata share |
+| PUT    | `/settings/staging`                | Override the staging directory                                                                           |
+| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)               |
+| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                         |
+| GET    | `/settings/api-key`                | API key status (configured / not configured)                                                             |
+| GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                    |
+| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                        |
+| POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                   |
+| DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                          |
+| GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                     |
+| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                  |
+| DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                       |
+| GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)     |
 
 Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant_key` value. The response sets `Cache-Control: no-store`. A duplicate name returns `409`. A database restore in progress also returns `409` to a create or revoke request. Revoke returns `204` and closes that key's MCP sessions.
 
@@ -523,6 +596,16 @@ An exact repeat of a pending submission returns `200` with `reused: true`, the e
 During classic Backup Chain replay, Vault can remove earlier writes that the final listing excludes when it can read the listing and the earlier steps' indexes.
 
 Vault retains requests after withdrawal or expiry. The review window is 24 hours from creation. At the exact expiry time, a pending request becomes expired even if withdrawal arrives first. Repeated withdrawal returns the recorded state. If flash persistence failed, the warning stays visible until Vault confirms the withdrawal is saved. A repeated withdrawal can retry the flash write at most once per minute. List defaults to `status=pending`. Use `status=withdrawn,expired,invalidated,completed,failed,interrupted,cancelled` to see terminal requests, and pass `next_before` from the result as `before` for the next page. The default `limit` is 50, with a maximum of 200.
+
+A Flash Drive Backup cannot be restored to its original location. Vault
+marks such a request ineligible with reason `flash_boot_overwrite`, and
+returns `400` for a `destination` on the boot drive. A folder whose original
+location is `/boot`, `/boot/config` or a folder that contains them is
+ineligible with reason `boot_drive_target`, and such a `destination` returns
+`400`. A folder that is no longer in the Job may be an older Flash Drive
+Backup, so Vault also returns `400` for a `destination` on the boot drive. A request to a staging
+folder carries the warning `flash_start_array_disabled`: Vault always sets
+`startArray="no"` in the extracted `config/disk.cfg`.
 
 Vault returns `400` for invalid inputs or an item known to be absent, `403` for insufficient permission, and `404` for unknown or non-owned requests. A database maintenance conflict returns `409`. A committed change with a failed hybrid flash flush includes `persistence_warning`. Assistant responses omit resolved paths, raw point metadata, credentials, and internal source identifiers. The operator review includes the resolved target path. Enter any required Backup Passphrase in Vault. Use the manual Restore wizard for selected-file restores and explicit container overrides.
 
