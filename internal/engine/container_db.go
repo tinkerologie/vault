@@ -67,6 +67,13 @@ func databaseReplayRequested(sourceDir string) bool {
 	return err == nil
 }
 
+// partialFileRestore reports whether the restore is limited to files picked
+// in the restore file picker. Such a restore never replays a Database Dump:
+// the dump covers the whole database, not only the selected files.
+func partialFileRestore(item BackupItem) bool {
+	return len(extractRestoreFilePaths(item.Settings)) > 0
+}
+
 // How long a restored database server is given to accept connections before
 // the dump reload gives up, and how often it is polled.
 const (

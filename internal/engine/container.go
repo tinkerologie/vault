@@ -2496,11 +2496,18 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	if !inspect.State.Running {
 		dumpReason = "the container was not running"
 	}
+	// A file-picker restore writes only the selected paths. Replaying the
+	// dump would rewrite the whole database, including data the operator
+	// chose not to restore, so the dump is preserved for manual replay.
+	replayAllowed := databaseReplayRequested(sourceDir) && !partialFileRestore(item)
+	if partialFileRestore(item) {
+		dumpReason = "only selected files were restored"
+	}
 
 	// Redis/Valkey load dump.rdb at start-up, so their snapshot is placed
 	// into the restored data directory before the container starts — and
 	// only when no AOF files would make the server ignore it (#792).
-	if pendingDump != "" && databaseReplayRequested(sourceDir) && replay.beforeStart() {
+	if pendingDump != "" && replayAllowed && replay.beforeStart() {
 		progress(item.Name, 88, "placing database snapshot")
 		if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, restoredHostMounts(mounts, inspect, restoreDest), inspect.restored.has); placed {
 			recordContainerCheck(ctx, ContainerDatabaseReplayed)
@@ -2530,7 +2537,7 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 		// Failing to become ready is different: nothing has been replayed, the
 		// volume restore stands on its own, so that is a warning and the dump
 		// is preserved below rather than lost.
-		if pendingDump != "" && databaseReplayRequested(sourceDir) && !replay.beforeStart() {
+		if pendingDump != "" && replayAllowed && !replay.beforeStart() {
 			progress(item.Name, 95, "reloading database dump")
 			if err := h.waitForDumpReplay(ctx, created.ID, replay); err != nil {
 				log.Printf("engine: %s: WARNING database did not become ready, dump not reloaded (the file-level restore stands): %v", item.Name, err)

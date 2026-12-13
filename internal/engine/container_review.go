@@ -209,7 +209,7 @@ func (h *ContainerHandler) reviewContainerRestore(ctx context.Context, item Back
 	result := ContainerRestoreReview{
 		InspectDigest: sha256.Sum256(config), TemplateDigest: sha256.Sum256(template),
 		Effects: ContainerRestoreEffects{Name: name, Image: inspect.Config.Image, ImageID: inspect.ImageID, Start: inspect.State.Running,
-			Template: template != nil, DatabaseDump: hasDump, DatabaseReplay: replay && inspect.State.Running,
+			Template: template != nil, DatabaseDump: hasDump, DatabaseReplay: replay && inspect.State.Running && !partialFileRestore(item),
 			Volumes: []ContainerVolumeEffect{}},
 	}
 	if digests != nil {
