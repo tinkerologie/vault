@@ -5,13 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/tinkerologie/vault/internal/flash"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/flash"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
