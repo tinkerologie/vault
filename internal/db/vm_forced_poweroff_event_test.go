@@ -1,7 +1,10 @@
 package db
 
 import (
+	"database/sql"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -74,5 +77,31 @@ func TestVMForcedPoweroffMigrationSkipsUnreadableEvents(t *testing.T) {
 	var events string
 	if err := d.writer().QueryRow(`SELECT events FROM notification_channels WHERE name = 'Broken'`).Scan(&events); err != nil || events != "not json" {
 		t.Fatalf("broken row = %q, %v", events, err)
+	}
+}
+
+func TestVMForcedPoweroffMigrationReportsDatabaseErrors(t *testing.T) {
+	raw, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "bare.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := migrateVMForcedPoweroffEvent(raw); err == nil || !strings.Contains(err.Error(), "recording migration") {
+		t.Fatalf("no settings table: err = %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateVMForcedPoweroffEvent(raw); err == nil || !strings.Contains(err.Error(), "reading notification channels") {
+		t.Fatalf("no channels table: err = %v", err)
+	}
+	// The failed attempt rolled back, so the marker is not left behind.
+	var n int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM settings`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("marker rows = %d, %v", n, err)
+	}
+	_ = raw.Close()
+	if err := migrateVMForcedPoweroffEvent(raw); err == nil {
+		t.Fatal("closed database accepted")
 	}
 }

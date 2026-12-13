@@ -397,3 +397,19 @@ func TestDomainStateNames(t *testing.T) {
 }
 
 func noColdProgress(string, int, string) {}
+
+func TestColdShutdownPostDestroyWaitFailureIsReturned(t *testing.T) {
+	withFastColdPolling(t, 5*time.Millisecond)
+	d := &fakeColdDomain{states: []libvirt.DomainState{libvirt.DomainRunning}}
+	d.onState = func(int) {
+		if d.count("destroy") > 0 {
+			d.mu.Lock()
+			d.stateErr = errors.New("rpc")
+			d.mu.Unlock()
+		}
+	}
+	err := coldStopDomain(context.Background(), d, "vm1", ColdShutdownPolicy{}, noColdProgress)
+	if err == nil || err.Error() != "waiting for domain vm1 to shut off: rpc" {
+		t.Fatalf("err = %v", err)
+	}
+}

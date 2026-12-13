@@ -199,6 +199,12 @@ func TestVMJobForcedPoweroffIsNotifiedWhenTheBackupFails(t *testing.T) {
 // run fails, and the failure notification explains it, including a failed
 // return to running.
 func TestVMJobAbortFailsTheItemAndNotifies(t *testing.T) {
+	for _, deferred := range []bool{false, true} {
+		t.Run(map[bool]string{false: "inline", true: "deferred"}[deferred], func(t *testing.T) { testVMJobAbort(t, deferred) })
+	}
+}
+
+func testVMJobAbort(t *testing.T, deferred bool) {
 	h := &fakeVMHandler{}
 	h.backup = func(_ context.Context, item engine.BackupItem, dest string) (*engine.BackupResult, error) {
 		// The engine wrote its XML before shutting down; the runner must
@@ -210,7 +216,7 @@ func TestVMJobAbortFailsTheItemAndNotifies(t *testing.T) {
 			RestoreErr: errors.New("resuming VM: denied")}
 	}
 	withFakeVMHandler(t, h)
-	_, d, n, jobID, destPath := runVMJob(t, db.Job{VMShutdownFailurePolicy: db.VMShutdownPolicyAbort}, false)
+	_, d, n, jobID, destPath := runVMJob(t, db.Job{VMShutdownFailurePolicy: db.VMShutdownPolicyAbort}, deferred)
 
 	run := d458LatestRun(t, d, jobID)
 	if run.Status != "failed" || run.ItemsFailed != 1 {
