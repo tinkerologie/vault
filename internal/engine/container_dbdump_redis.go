@@ -687,6 +687,13 @@ type hostMount struct{ Source, Target string }
 // container's (already rewritten) binds and the restore's own mount targets.
 // ok is false when no mount covers the path.
 func containerHostPath(containerPath string, binds []string, mounts []hostMount) (hostPath, source string, ok bool) {
+	hostPath, source, _, ok = matchContainerMount(containerPath, binds, mounts)
+	return hostPath, source, ok
+}
+
+// matchContainerMount is containerHostPath that also returns the container
+// destination of the mount that holds containerPath.
+func matchContainerMount(containerPath string, binds []string, mounts []hostMount) (hostPath, source, dest string, ok bool) {
 	cp := path.Clean(containerPath)
 	bestLen := -1
 	consider := func(src, dst string) {
@@ -701,7 +708,7 @@ func containerHostPath(containerPath string, binds []string, mounts []hostMount)
 			return
 		}
 		if len(dst) > bestLen {
-			hostPath, source, bestLen = filepath.Join(src, filepath.FromSlash(rel)), filepath.Clean(src), len(dst)
+			hostPath, source, dest, bestLen = filepath.Join(src, filepath.FromSlash(rel)), filepath.Clean(src), dst, len(dst)
 		}
 	}
 	for _, b := range binds {
@@ -713,7 +720,7 @@ func containerHostPath(containerPath string, binds []string, mounts []hostMount)
 	for _, m := range mounts {
 		consider(m.Source, m.Target)
 	}
-	return hostPath, source, bestLen >= 0
+	return hostPath, source, dest, bestLen >= 0
 }
 
 // restoredHostPath maps containerPath to the host path a restored mount
@@ -863,8 +870,11 @@ func redisPlacementLayout(r dumpReplay, binds []string, mounts []hostMount) (Red
 
 // placeDumpBeforeStart places a Redis/Valkey snapshot into the restored data
 // directory before the container starts. placed reports success; otherwise
-// reason says why the dump is preserved beside appdata instead.
-func placeDumpBeforeStart(ctx context.Context, itemName string, r dumpReplay, dumpPath string, binds []string, mounts []hostMount) (placed bool, reason string) {
+// reason says why the dump is preserved beside appdata instead. wrote, when
+// set, reports whether the restore wrote a mount (by container destination)
+// whole: the snapshot never goes into a mount it left alone, such as one
+// excluded at backup or outside the selected files.
+func placeDumpBeforeStart(ctx context.Context, itemName string, r dumpReplay, dumpPath string, binds []string, mounts []hostMount, wrote func(dest string) bool) (placed bool, reason string) {
 	notPlaced := func(why string) (bool, string) {
 		log.Printf("engine: %s: WARNING %s snapshot not placed: %s", itemName, r.Kind, why)
 		return false, why
@@ -878,6 +888,9 @@ func placeDumpBeforeStart(ctx context.Context, itemName string, r dumpReplay, du
 	}
 	if !validRedisFileName(layout.DBFilename) {
 		return notPlaced(fmt.Sprintf("the RDB file name %q is not a plain file name", layout.DBFilename))
+	}
+	if _, _, dest, ok := matchContainerMount(layout.Dir, binds, mounts); ok && wrote != nil && !wrote(dest) {
+		return notPlaced(fmt.Sprintf("this restore did not write the mount %s that holds the %s data directory %s", dest, r.Kind, layout.Dir))
 	}
 	hostDir, why := restoredHostPath(layout.Dir, binds, mounts)
 	if why != "" {

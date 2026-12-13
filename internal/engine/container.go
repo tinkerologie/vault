@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -1835,6 +1836,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	if err := json.Unmarshal(configData, &inspect); err != nil {
 		return fmt.Errorf("parsing config: %w", err)
 	}
+	inspect.restored = newRestoredMounts()
 	if err := enforceRestorePrivileges(ctx, item, inspect); err != nil {
 		return err
 	}
@@ -2031,6 +2033,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 			if err := untarFile(ctx, volArchive, targetPath); err != nil {
 				return fmt.Errorf("restoring volume file %s: %w", targetPath, err)
 			}
+			inspect.restored.add(mount.Destination)
 		} else {
 			if err := mkdirRestored(targetPath, 0750); err != nil {
 				return fmt.Errorf("creating volume dir %s: %w", targetPath, err)
@@ -2045,6 +2048,9 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 				return fmt.Errorf("restoring volume %s: %w", targetPath, err)
 			}
 			applyVolumeRootMeta(targetPath, savedEntry.RootMode, savedEntry.RootUID, savedEntry.RootGID)
+			if len(volIncludes) == 0 {
+				inspect.restored.add(mount.Destination)
+			}
 		}
 	}
 
@@ -2145,6 +2151,27 @@ type restoreInspect struct {
 	// pinnedImage is the backup-time digest the tag was pointed at, or "". It is
 	// decided during the restore and never read from the backup.
 	pinnedImage string
+	// restored lists the mounts this restore wrote whole; nil when unknown.
+	// Shared by copies of the inspect, so the volume restore can fill it.
+	restored *restoredMounts
+}
+
+// restoredMounts is the set of container mount destinations a restore wrote
+// whole. A mount excluded at backup, outside the selected files or only
+// partly selected is not in it, so nothing else is written there (#792).
+type restoredMounts struct{ dests map[string]bool }
+
+func newRestoredMounts() *restoredMounts { return &restoredMounts{dests: map[string]bool{}} }
+
+func (r *restoredMounts) add(dest string) {
+	if r != nil {
+		r.dests[path.Clean(dest)] = true
+	}
+}
+
+// has reports whether dest was written whole; false when r is nil.
+func (r *restoredMounts) has(dest string) bool {
+	return r != nil && r.dests[path.Clean(dest)]
 }
 
 // mountInfo carries the mount fields needed to route a chunked volume
@@ -2451,7 +2478,7 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// only when no AOF files would make the server ignore it (#792).
 	if pendingDump != "" && databaseReplayRequested(sourceDir) && replay.beforeStart() {
 		progress(item.Name, 88, "placing database snapshot")
-		if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, restoredHostMounts(mounts, inspect, restoreDest)); placed {
+		if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, restoredHostMounts(mounts, inspect, restoreDest), inspect.restored.has); placed {
 			recordContainerCheck(ctx, ContainerDatabaseReplayed)
 			pendingDump = ""
 		} else {
@@ -3165,6 +3192,7 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	if err := json.Unmarshal(inspectBody, &inspect); err != nil {
 		return fmt.Errorf("parse inspect: %w", err)
 	}
+	inspect.restored = newRestoredMounts()
 
 	if err := enforceRestorePrivileges(ctx, item, inspect); err != nil {
 		return err
@@ -3414,6 +3442,9 @@ func restoreChunkedVolumes(ctx context.Context, m dedup.Manifest, repo Container
 		}
 		rootUID, rootGID := v.Owner()
 		applyVolumeRootMeta(src, v.Mode, rootUID, rootGID)
+		if len(volIncludes) == 0 {
+			inspect.restored.add(dest)
+		}
 	}
 
 	// Single-file bind mounts, whose chunks hang off the manifest directly
@@ -3460,6 +3491,7 @@ func restoreChunkedVolumes(ctx context.Context, m dedup.Manifest, repo Container
 		if err := restoreChunkedVolumeFile(ctx, repo, v, target); err != nil {
 			return fmt.Errorf("restore volume file %s: %w", dest, err)
 		}
+		inspect.restored.add(dest)
 		fileCounter := itemProgressFrom(ctx)
 		fileCounter.addBytes(v.Size)
 		fileCounter.addFile()

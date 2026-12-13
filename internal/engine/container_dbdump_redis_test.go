@@ -770,21 +770,21 @@ func TestPlaceDumpBeforeStartReasons(t *testing.T) {
 		t.Fatalf("mounts = %+v", mounts)
 	}
 
-	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, nil, nil); placed || !strings.Contains(reason, "no restored mount") {
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, nil, nil, nil); placed || !strings.Contains(reason, "no restored mount") {
 		t.Errorf("no mount: %t %q", placed, reason)
 	}
-	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, filepath.Join(dataDir, "missing"), nil, mounts); placed || !strings.Contains(reason, "opening the dump failed") {
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, filepath.Join(dataDir, "missing"), nil, mounts, nil); placed || !strings.Contains(reason, "opening the dump failed") {
 		t.Errorf("missing dump: %t %q", placed, reason)
 	}
-	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, broken, nil, mounts); placed || !strings.Contains(reason, "placing the snapshot failed") {
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, broken, nil, mounts, nil); placed || !strings.Contains(reason, "placing the snapshot failed") {
 		t.Errorf("broken dump: %t %q", placed, reason)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if placed, _ := placeDumpBeforeStart(ctx, "r", r, staged, nil, mounts); placed {
+	if placed, _ := placeDumpBeforeStart(ctx, "r", r, staged, nil, mounts, nil); placed {
 		t.Error("placed despite a cancelled restore")
 	}
-	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, nil, mounts); !placed || reason != "" {
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, nil, mounts, nil); !placed || reason != "" {
 		t.Errorf("placement: %t %q", placed, reason)
 	}
 	if got := readFile458(t, filepath.Join(dataDir, "dump.rdb")); got != string(rdb) {
@@ -861,7 +861,7 @@ func TestPlaceDumpBeforeStartRefusesTamperedBackup(t *testing.T) {
 	_, staged := placeFixture792(t)
 	r := dumpReplay{Kind: DatabaseRedis, Image: "redis:7", Args: []string{"redis-server", "--dbfilename", "authorized_keys"}}
 
-	placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{"/root/.ssh:/data"}, nil)
+	placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{"/root/.ssh:/data"}, nil, nil)
 	if placed || !strings.Contains(reason, "/root/.ssh") || !strings.Contains(reason, "outside the approved locations") {
 		t.Errorf("bind: %t %q", placed, reason)
 	}
@@ -870,14 +870,14 @@ func TestPlaceDumpBeforeStartRefusesTamperedBackup(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"Mounts":[{"Type":"volume","Name":"keys","Source":"/root/.ssh","Destination":"/data"}]}`), &ins); err != nil {
 		t.Fatal(err)
 	}
-	placed, reason = placeDumpBeforeStart(t.Context(), "r", r, staged, nil, restoredHostMounts(nil, ins, ""))
+	placed, reason = placeDumpBeforeStart(t.Context(), "r", r, staged, nil, restoredHostMounts(nil, ins, ""), nil)
 	if placed || !strings.Contains(reason, "outside the approved locations") {
 		t.Errorf("named volume: %t %q", placed, reason)
 	}
 
 	// A path the data directory reaches through the mount may not be one
 	// either: /mnt itself is not an in-place target.
-	placed, reason = placeDumpBeforeStart(t.Context(), "r", r, staged, []string{"/mnt:/data"}, nil)
+	placed, reason = placeDumpBeforeStart(t.Context(), "r", r, staged, []string{"/mnt:/data"}, nil, nil)
 	if placed || !strings.Contains(reason, "outside the approved locations") {
 		t.Errorf("mount at /mnt: %t %q", placed, reason)
 	}
@@ -885,7 +885,7 @@ func TestPlaceDumpBeforeStartRefusesTamperedBackup(t *testing.T) {
 	// File names are checked too: a dbfilename with a path is refused.
 	dataDir, _ := placeFixture792(t)
 	r.Args = []string{"redis-server", "--dbfilename", "../../etc/cron.d/x"}
-	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{dataDir + ":/data"}, nil); placed || !strings.Contains(reason, "not a plain file name") {
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{dataDir + ":/data"}, nil, nil); placed || !strings.Contains(reason, "not a plain file name") {
 		t.Errorf("path in dbfilename: %t %q", placed, reason)
 	}
 }
@@ -906,7 +906,7 @@ func TestPlaceDumpBeforeStartRefusesPlantedSymlink(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := dumpReplay{Kind: DatabaseRedis, Image: "redis:7", Args: []string{"redis-server", "--dir", dir}}
-		placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{dataDir + ":/data"}, nil)
+		placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{dataDir + ":/data"}, nil, nil)
 		if placed || !strings.Contains(reason, "through a symlink") {
 			t.Errorf("%s: %t %q", dir, placed, reason)
 		}
@@ -984,7 +984,7 @@ func TestPlaceDumpBeforeStartHonoursRedisConf(t *testing.T) {
 				binds = append(binds, confDir+":/opt/bitnami/redis/mounted-etc")
 			}
 			r := dumpReplay{Kind: DatabaseRedis, Image: image, Env: tt.env, Args: tt.args, WorkingDir: tt.workDir}
-			placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, binds, nil)
+			placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, binds, nil, nil)
 			if tt.wantPlaced != "" {
 				if !placed || readFile458(t, filepath.Join(dataDir, tt.wantPlaced)) != string(rdbFixture("REDIS0011")) {
 					t.Fatalf("placed %t %q, want %s", placed, reason, tt.wantPlaced)
@@ -1112,5 +1112,33 @@ func TestRedisDumpWithoutChecksumIsUnverified(t *testing.T) {
 	rep := dumpReport790(t, res)
 	if !rep.Captured || rep.Meta.Validated || len(rep.Warnings) != 1 || !strings.Contains(rep.Warnings[0], "rdbchecksum no") {
 		t.Fatalf("report = %+v", rep)
+	}
+}
+
+// The snapshot goes only into a mount this restore wrote: a data directory
+// the restore left alone (excluded at backup, or outside the selected
+// files) keeps its own dump.rdb, and the snapshot is preserved instead.
+func TestRestoreDoesNotPlaceRedisSnapshotInAMountItDidNotRestore(t *testing.T) {
+	t.Parallel()
+
+	rdb := rdbFixture("REDIS0011")
+	fx := restoreWithDump792(t, "redis:7", nil, RedisDumpFile, rdb, DatabaseDumpMeta{Kind: DatabaseRedis, UncompressedBytes: int64(len(rdb)), Validated: true}, true)
+	writeFile458(t, filepath.Join(fx.namedDir, "dump.rdb"), "live data")
+	f, _ := newRestoreDaemon458()
+	var saved string
+	progress := func(_ string, _ int, msg string) {
+		if after, ok := strings.CutPrefix(msg, "database dump saved to "); ok {
+			saved = after
+		}
+	}
+	item := BackupItem{Name: "redis", Settings: map[string]any{"restore_file_paths": []any{"/config/a.txt"}}}
+	if err := (&ContainerHandler{cli: f}).Restore(sameServerRestore(t), item, fx.sourceDir, progress); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(fx.namedDir, "dump.rdb")); string(b) != "live data" { // #nosec G304 -- test path
+		t.Fatalf("dump.rdb in the unrestored /data = %q", b)
+	}
+	if saved == "" {
+		t.Fatal("the snapshot was neither placed nor preserved")
 	}
 }
