@@ -6,6 +6,7 @@ import Recovery from './Recovery.svelte'
 import { api } from '../lib/api.js'
 
 vi.mock('../lib/api.js', () => ({
+  isReplicaMode: () => false,
   api: {
     getRecoveryPlan: vi.fn(),
     listContainers: vi.fn(async () => ({ items: [], available: true })),

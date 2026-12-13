@@ -37,7 +37,7 @@ docker exec vault-replica vault api-key generate # a Docker replica
 
 `vault api-key` also has `show`, `rotate`, `revoke`, and `status` commands. These commands connect to the daemon on this host. They use the address in `vault.cfg` unless you set `--addr ip:port`. If the daemon uses TLS, specify its certificate with `--tls-cert <file>`.
 
-**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge` and `POST /restore-runs/{runID}/stop`.
+**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge`, `POST /recovery/kit` when it asks for `vault.key`, and `POST /restore-runs/{runID}/stop`.
 
 **Failed attempts:** key checks are rate limited per address and in total, and answer `429` past the limit. A client using the correct key is not affected once it has authenticated.
 
@@ -73,7 +73,7 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `item_last_backup_at`: the newest Restore Point time per `type:name` key.
 - `no_offsite_copy`: `true` when retained Restore Points exist, none is on a Destination that counts as offsite, the instance is not a read-only replica, and `offsite_copy_acknowledged` is not `true` (#785). A fresh install with no Restore Points never warns. Imported History and replicated Jobs are not counted.
 - `offsite_copy`: the evaluation behind `no_offsite_copy`: `retained_restore_points`, `offsite_restore_points`, `acknowledged`, `read_only` and `no_offsite_copy`.
-- `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key or `POST /settings/server-key/acknowledge` records a copy for the current key.
+- `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key, exporting a Disaster Recovery Kit with `vault.key`, or `POST /settings/server-key/acknowledge` records a copy for the current key.
 
 ## Jobs
 
@@ -397,6 +397,15 @@ Responses never contain a source's API key: `config` shows `••••••�
 | GET    | `/recovery/plan`                           | Get the recovery plan and item status for each step. A step has status `warning` if an item has no restore point |
 | GET    | `/recovery/path-audit`                     | Find job and item paths that do not exist on this server. The Recover Vault wizard uses this operation           |
 | POST   | `/recovery/path-remap`                     | Rewrite audited paths to new locations (e.g. after a share or disk was renamed)                                  |
+| POST   | `/recovery/kit`                            | Download the Disaster Recovery Kit ZIP. See [Disaster Recovery Kit](#disaster-recovery-kit)                      |
+
+### Disaster Recovery Kit
+
+`POST /recovery/kit` takes `{"include_server_key": false}` (an empty body means `false`; other fields are refused with `400`) and returns `application/zip` with `Cache-Control: no-store` and `Content-Disposition: attachment; filename="vault-dr-kit-<host>-<YYYY-MM-DD>.zip"`. Read-only replicas and Assistant Keys get `403`.
+
+The ZIP always holds `recovery-guide.html`, `recovery-manifest.json`, `README.txt`, and one `templates/destination-<id>-<type>.json` per S3, SFTP, SMB or WebDAV Destination. The manifest has `format_version`, `server` (`hostname`, `unraid_version`, `vault_version`, `exported_at`, `server_key_fingerprint`, `backup_passphrase_configured`, `server_key_included`), `destinations` (`name`, `type`, `deduplicated`, `database_backup`, `details`, `secrets_needed`, `recover_template`, `template_file`, `recover_command`), `jobs` (`name`, `enabled`, `schedule`, `destination`, `items`, `latest_restore_point`) and `steps`. Destination details come from an allowlist of non-secret fields per backend; URLs keep only scheme, host and path, and an S3 endpoint saved without a scheme gets `https://` as the adapter adds it. Secrets appear only as the `<ENTER_SECRET>` placeholder in templates. A URL whose login is in it keeps its user name (WebDAV) and asks for the password; a URL Vault cannot open with this server's `vault.key` becomes a placeholder and is listed in `secrets_needed`.
+
+With `"include_server_key": true` the ZIP also holds `vault.key` and `SECURITY-WARNING.txt` at its root. That request is local only (`403` over an API key) and shares the 5-per-minute limit of `GET /settings/server-key` (`429` past it); with no server key loaded it answers `503`. After the daemon has sent the ZIP, Vault records the `vault.key` copy, which clears `server_key_at_risk`. Every export the daemon has sent sets the `dr_kit_exported_at` setting (RFC 3339, UTC) and `server_key_fingerprint`; neither can be changed through `PUT /settings`. "Sent" means the daemon finished writing the response: an export still counts if the client then disconnects, the Unraid proxy fails, or the browser blocks the download, as with `GET /settings/server-key`.
 
 ### Recovery catalog
 
