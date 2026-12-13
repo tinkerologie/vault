@@ -28,6 +28,10 @@ _Avoid_: priority, boot order when referring to a Job's container sequence
 The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
 _Avoid_: start delay, sleep
 
+**Cold VM Shutdown Policy**:
+A Job's **Graceful shutdown timeout** (30–3600 seconds, default 300) and **If graceful shutdown fails** choice for cold VM backups: **Force power-off** powers a VM that did not shut down in time off and continues, with a warning and a `vm.forced_poweroff` notification; **Abort** fails that VM's item without powering it off or backing anything up, and starts it again if it finishes shutting down while Vault keeps watching. Cancelling a run never forces a power-off.
+_Avoid_: kill VM, hard stop timeout
+
 **Destination**:
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location

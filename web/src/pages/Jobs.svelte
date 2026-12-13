@@ -23,6 +23,7 @@
   import ScheduleBuilder from '../components/ScheduleBuilder.svelte'
   import BackupModeSelector from '../components/BackupModeSelector.svelte'
   import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
+  import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
   import SnapshotResumeOption from '../components/SnapshotResumeOption.svelte'
@@ -438,6 +439,9 @@
       default_stop_timeout_seconds: 0,
       // Snapshot-and-Resume is opt-in (#799).
       snapshot_resume: false,
+      // Cold VM backups (#836): wait 5 minutes, then force a power-off.
+      vm_shutdown_timeout_seconds: 300,
+      vm_shutdown_failure_policy: 'force',
       encryption: 'none',
       storage_dest_id: 0,
       retry_max_override: '',
@@ -843,6 +847,8 @@
         respect_autostart_delays: data.job.respect_autostart_delays ?? false,
         default_stop_timeout_seconds: data.job.default_stop_timeout_seconds || 0,
         snapshot_resume: data.job.snapshot_resume ?? false,
+        vm_shutdown_timeout_seconds: data.job.vm_shutdown_timeout_seconds || 300,
+        vm_shutdown_failure_policy: data.job.vm_shutdown_failure_policy || 'force',
         encryption: data.job.encryption || 'none',
         storage_dest_id: data.job.storage_dest_id || 0,
         // Backend uses null to mean "fall back to the global default". The
@@ -993,6 +999,8 @@
         respect_autostart_delays: fullJob.respect_autostart_delays ?? false,
         default_stop_timeout_seconds: fullJob.default_stop_timeout_seconds || 0,
         snapshot_resume: fullJob.snapshot_resume ?? false,
+        vm_shutdown_timeout_seconds: fullJob.vm_shutdown_timeout_seconds || 300,
+        vm_shutdown_failure_policy: fullJob.vm_shutdown_failure_policy || 'force',
         retry_max_override: fullJob.retry_max_override == null ? '' : String(fullJob.retry_max_override),
         retry_delays_override: fullJob.retry_delays_override == null ? '' : String(fullJob.retry_delays_override),
         anomaly_sensitivity: fullJob.anomaly_sensitivity || '',
@@ -2388,6 +2396,25 @@
                     <p class="text-xs text-text-dim mt-0.5">New Docker containers on this server are automatically enrolled into this job on each backup run. Auto-added containers default to backing up appdata mounts and named volumes; non-appdata bind mounts (e.g. large media shares) are excluded by default until reviewed under Container Mounts &amp; Exclusions. Containers carrying the <code class="text-vault-text font-mono text-2xs">vault.exclude</code> label are skipped.</p>
                   </div>
                 </div>
+              </div>
+            </details>
+          </div>
+        {/if}
+
+        {#if hasVMs && form.vm_mode === 'cold'}
+          <div class="relative">
+            {@render summaryTip("Cold VM Shutdown", "A cold backup asks each running VM to shut down, waits for the graceful shutdown timeout, then follows your choice if the VM is still running.")}
+            <details class="group" open>
+              <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+                Cold VM Shutdown
+                {#if configured.vmShutdown}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
+              </summary>
+              <div class="mt-3 pl-6">
+                <VMShutdownOptions
+                  bind:timeout={form.vm_shutdown_timeout_seconds}
+                  bind:policy={form.vm_shutdown_failure_policy}
+                />
               </div>
             </details>
           </div>

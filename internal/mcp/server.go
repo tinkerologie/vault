@@ -568,6 +568,9 @@ type updateJobInput struct {
 	DefaultStopTimeoutSeconds *int   `json:"default_stop_timeout_seconds,omitempty" jsonschema:"graceful stop timeout 1-600 s, or 0 for the Docker default"`
 	// Snapshot-and-Resume (#799).
 	SnapshotResume *bool `json:"snapshot_resume,omitempty" jsonschema:"stop each container only long enough for a read-only ZFS or btrfs snapshot, then archive from the snapshot"`
+	// Cold VM graceful shutdown (#836).
+	VMShutdownTimeoutSeconds *int   `json:"vm_shutdown_timeout_seconds,omitempty" jsonschema:"cold VM backups: seconds to wait for a graceful guest shutdown, 30-3600 (default 300)"`
+	VMShutdownFailurePolicy  string `json:"vm_shutdown_failure_policy,omitempty" jsonschema:"cold VM backups when the guest does not shut down in time: force (power off and continue) or abort (fail the item and notify)"`
 }
 
 func (s *MCPServer) addUpdateJobTool() {
@@ -632,6 +635,17 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.SnapshotResume != nil {
 			job.SnapshotResume = input.SnapshotResume
+		}
+		if input.VMShutdownTimeoutSeconds != nil {
+			// 0 would mean "keep" to Job Intake; send it as an out-of-range
+			// value so the caller gets the validation error.
+			job.VMShutdownTimeoutSeconds = *input.VMShutdownTimeoutSeconds
+			if job.VMShutdownTimeoutSeconds == 0 {
+				job.VMShutdownTimeoutSeconds = -1
+			}
+		}
+		if input.VMShutdownFailurePolicy != "" {
+			job.VMShutdownFailurePolicy = input.VMShutdownFailurePolicy
 		}
 		// The merge above is this tool's own concern — it is how an
 		// optional-field MCP schema turns into a whole Job. The write itself

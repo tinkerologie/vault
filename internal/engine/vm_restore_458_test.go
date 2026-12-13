@@ -484,7 +484,7 @@ func TestPrepareDomainForBackup458(t *testing.T) {
 	t.Run("shutoff start fails", func(t *testing.T) {
 		fastVMPolling(t, time.Minute)
 		fake := &fakeLibvirt{DomainCreateWithFlagsFn: func(libvirt.Domain, uint32) (libvirt.Domain, error) { return libvirt.Domain{}, boom }}
-		_, _, err := (&VMHandler{conn: fake}).prepareDomainForBackup(context.Background(), "vm1", dom, libvirt.DomainShutoff, "cold", noProgress)
+		_, _, err := (&VMHandler{conn: fake}).prepareDomainForBackup(context.Background(), "vm1", dom, libvirt.DomainShutoff, "cold", ColdShutdownPolicy{}, noProgress)
 		if err == nil || err.Error() != "starting domain paused for backup: boom" {
 			t.Fatalf("err = %v", err)
 		}
@@ -497,7 +497,7 @@ func TestPrepareDomainForBackup458(t *testing.T) {
 			startFlags = flags
 			return d, nil
 		}}
-		_, restore, err := (&VMHandler{conn: fake}).prepareDomainForBackup(context.Background(), "vm1", dom, libvirt.DomainShutoff, "cold", noProgress)
+		_, restore, err := (&VMHandler{conn: fake}).prepareDomainForBackup(context.Background(), "vm1", dom, libvirt.DomainShutoff, "cold", ColdShutdownPolicy{}, noProgress)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -520,7 +520,7 @@ func TestPrepareDomainForBackup458(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fastVMPolling(t, time.Minute)
 			fake := &fakeLibvirt{}
-			got, restore, err := (&VMHandler{conn: fake}).prepareDomainForBackup(context.Background(), "vm1", dom, tc.state, tc.mode, noProgress)
+			got, restore, err := (&VMHandler{conn: fake}).prepareDomainForBackup(context.Background(), "vm1", dom, tc.state, tc.mode, ColdShutdownPolicy{}, noProgress)
 			if err != nil || got != dom || restore() != nil || len(fake.calls) != 0 {
 				t.Fatalf("got=%v err=%v calls=%v", got, err, fake.calls)
 			}
@@ -646,7 +646,7 @@ func TestPrepareDomainForBackup458(t *testing.T) {
 		t.Run("cold running: "+tt.name, func(t *testing.T) {
 			fastVMPolling(t, tt.timeout)
 			fake := tt.fake()
-			_, restore, err := (&VMHandler{conn: fake}).prepareDomainForBackup(context.Background(), "vm1", dom, libvirt.DomainRunning, "cold", noProgress)
+			_, restore, err := (&VMHandler{conn: fake}).prepareDomainForBackup(context.Background(), "vm1", dom, libvirt.DomainRunning, "cold", ColdShutdownPolicy{}, noProgress)
 			if tt.wantErr != "" {
 				if err == nil || !strings.HasPrefix(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want prefix %q", err, tt.wantErr)
@@ -674,7 +674,7 @@ func TestPrepareDomainForBackup458(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		fake := &fakeLibvirt{}
-		_, _, err := (&VMHandler{conn: fake}).prepareDomainForBackup(ctx, "vm1", dom, libvirt.DomainRunning, "cold", noProgress)
+		_, _, err := (&VMHandler{conn: fake}).prepareDomainForBackup(ctx, "vm1", dom, libvirt.DomainRunning, "cold", ColdShutdownPolicy{}, noProgress)
 		if !errors.Is(err, context.Canceled) || fake.count("DomainDestroy") != 0 {
 			t.Fatalf("err=%v calls=%v", err, fake.calls)
 		}

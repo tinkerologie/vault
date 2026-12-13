@@ -54,6 +54,9 @@ type BackupOutcome struct {
 	SizeBytes   int64
 	Duration    time.Duration
 	FailedNames []string
+	// Notes are short per-item explanations, such as why a cold VM backup
+	// was aborted.
+	Notes []string
 }
 
 // BackupMessage renders a Backup Run outcome. ok is false for statuses that
@@ -90,6 +93,9 @@ func BackupMessage(o BackupOutcome) (Message, bool) {
 	m.Fields = append(m.Fields, Field{Name: "Items", Value: fmt.Sprintf("%d/%d succeeded", o.Done, o.Done+o.Failed)})
 	if len(o.FailedNames) > 0 {
 		m.Fields = append(m.Fields, Field{Name: "Failed Items", Value: truncate(strings.Join(o.FailedNames, ", "), 200)})
+	}
+	if len(o.Notes) > 0 {
+		m.Fields = append(m.Fields, Field{Name: "Notes", Value: truncate(strings.Join(o.Notes, "\n"), 1000)})
 	}
 	return m, true
 }
@@ -203,5 +209,24 @@ func ItemsMissingMessage(jobName string, count int) Message {
 		Body:     "Some backed-up items no longer exist on this server and were skipped. Open Vault → Jobs to review and remove them.",
 		Source:   jobName,
 		Time:     time.Now(),
+	}
+}
+
+// VMForcedPoweroffMessage reports a cold VM backup that powered a guest off
+// because its graceful shutdown failed (#836).
+func VMForcedPoweroffMessage(jobName, vm string, timeout time.Duration, reason string) Message {
+	return Message{
+		Event:    EventVMForcedPoweroff,
+		Severity: SeverityWarning,
+		Title:    "⚠️ VM Forced Off",
+		Subject:  fmt.Sprintf("VM %q was forced off during backup job %q", vm, jobName),
+		Body: fmt.Sprintf("The VM %s, so the cold backup powered it off and continued. "+
+			"The guest may need a disk check. Raise the Job's Graceful shutdown timeout, or choose to abort instead.", reason),
+		Source: jobName,
+		Fields: []Field{
+			{Name: "VM", Value: vm},
+			{Name: "Graceful shutdown timeout", Value: Duration(timeout)},
+		},
+		Time: time.Now().UTC(),
 	}
 }
