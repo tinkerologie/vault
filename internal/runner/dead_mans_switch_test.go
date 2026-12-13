@@ -1,0 +1,111 @@
+package runner
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dms"
+)
+
+type recordingSwitch struct {
+	mu       sync.Mutex
+	started  []int64
+	finished []dms.JobOutcome
+}
+
+func (s *recordingSwitch) JobStarted(jobID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.started = append(s.started, jobID)
+}
+
+func (s *recordingSwitch) JobFinished(o dms.JobOutcome) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.finished = append(s.finished, o)
+}
+
+func TestBackupRunLifecycleReachesDeadMansSwitch(t *testing.T) {
+	r, database, storageDir := setupTestRunner(t)
+	sw := &recordingSwitch{}
+	r.SetDeadMansSwitch(sw)
+	jobID := d458Seed(t, database, storageDir, d458Job{
+		job:   db.Job{Name: "dms fixture", Compression: "none", Encryption: "none"},
+		items: []db.JobItem{d458FolderItem(t, "dms-source")},
+	})
+	r.RunJob(jobID)
+	r.RunJobManual(jobID)
+	if len(sw.started) != 2 || sw.started[0] != jobID || len(sw.finished) != 2 {
+		t.Fatalf("started=%v finished=%+v", sw.started, sw.finished)
+	}
+	first, second := sw.finished[0], sw.finished[1]
+	if first.JobID != jobID || first.JobName != "dms fixture" || first.Status != "completed" || first.Manual ||
+		first.ItemsTotal != 1 || first.ItemsDone != 1 || first.RetryPending {
+		t.Errorf("scheduled outcome = %+v", first)
+	}
+	if !second.Manual || second.Status != "completed" {
+		t.Errorf("manual outcome = %+v", second)
+	}
+}
+
+func TestFailedRunReportsWhetherARetryIsPending(t *testing.T) {
+	r, database, storageDir := setupTestRunner(t)
+	sw := &recordingSwitch{}
+	r.SetDeadMansSwitch(sw)
+	if err := database.SetSetting("retry_max_default", "1"); err != nil {
+		t.Fatal(err)
+	}
+	jobID := d458Seed(t, database, storageDir, d458Job{
+		job:   db.Job{Name: "broken", Compression: "none", Encryption: "none"},
+		items: []db.JobItem{d458BrokenItem("broken-item")},
+	})
+	r.RunJob(jobID) // scheduled: a retry is scheduled
+	failedRun := d458LatestRun(t, database, jobID)
+	r.RunJobRetry(jobID, failedRun.ID, 1) // final attempt: no retry left
+	r.RunJobManual(jobID)                 // manual runs never retry
+	if len(sw.finished) != 3 {
+		t.Fatalf("finished = %+v", sw.finished)
+	}
+	if o := sw.finished[0]; o.Status != "failed" || !o.RetryPending {
+		t.Errorf("first failure = %+v, want a pending retry", o)
+	}
+	if o := sw.finished[1]; o.Status != "failed" || o.RetryPending {
+		t.Errorf("final retry = %+v, want no pending retry", o)
+	}
+	if o := sw.finished[2]; o.Status != "failed" || o.RetryPending || !o.Manual {
+		t.Errorf("manual failure = %+v", o)
+	}
+}
+
+func TestAllItemsMissingIsAFinalFailure(t *testing.T) {
+	r, d := newTestRunner(t)
+	sw := &recordingSwitch{}
+	r.SetDeadMansSwitch(sw)
+	gone, _ := json.Marshal(map[string]string{"path": filepath.Join(t.TempDir(), "deleted")})
+	jobID := d458Seed(t, d, "", d458Job{items: []db.JobItem{{ItemType: "folder", ItemName: "gone", Settings: string(gone)}}})
+	r.RunJob(jobID)
+	if len(sw.finished) != 1 || sw.finished[0].Status != "failed" || sw.finished[0].RetryPending || len(sw.started) != 0 {
+		t.Fatalf("started=%v finished=%+v", sw.started, sw.finished)
+	}
+}
+
+func TestBreakerSkipSendsNothing(t *testing.T) {
+	r, database, storageDir := setupTestRunner(t)
+	sw := &recordingSwitch{}
+	r.SetDeadMansSwitch(sw)
+	jobID := d458Seed(t, database, storageDir, d458Job{
+		job:   db.Job{Name: "skipped", Compression: "none", Encryption: "none"},
+		items: []db.JobItem{d458FolderItem(t, "skip-source")},
+	})
+	job, _ := database.GetJob(jobID)
+	if err := database.OpenBreaker(job.StorageDestID, 5); err != nil {
+		t.Fatal(err)
+	}
+	r.RunJob(jobID)
+	if len(sw.started) != 0 || len(sw.finished) != 0 {
+		t.Fatalf("breaker skip reached the switch: %v %+v", sw.started, sw.finished)
+	}
+}

@@ -32,6 +32,7 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -213,6 +214,10 @@ type Runner struct {
 	// notifier fans Backup Run and Restore Run outcomes out to Notification
 	// Channels (ADR 0015). Nil sends nothing.
 	notifier Notifier
+
+	// deadMansSwitch receives per-Job Backup Run lifecycle check-ins
+	// (#788). Nil sends nothing.
+	deadMansSwitch DeadMansSwitch
 
 	// autoPruneGracePeriod optionally overrides defaultAutoPruneGracePeriod for tests.
 	autoPruneGracePeriod time.Duration
@@ -1151,6 +1156,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		if r.evaluator != nil {
 			r.evaluator.EnqueueRun(runID)
 		}
+		// Nothing to retry: the targets are gone, so the failure is final.
+		r.reportDeadMansSwitch(job, failed, opts)
 		return
 	}
 
@@ -1168,6 +1175,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 	run.ID = runID
+
+	// Per-Job Dead Man's Switch (#788): /start now, the outcome once every
+	// other deferred step (including panic recovery) has settled the run.
+	// Both return at once; delivery runs in the background.
+	if r.deadMansSwitch != nil {
+		r.deadMansSwitch.JobStarted(job.ID)
+		defer func() { r.reportDeadMansSwitch(job, run, opts) }()
+	}
 
 	// Create a cancellable context with NO wall-clock timeout (issue #110).
 	// A backup that is actively transferring data must never be killed by an
@@ -6597,6 +6612,30 @@ func (r *Runner) logActivity(level, category, message, details string) {
 // *notify.Dispatcher implements it.
 type Notifier interface {
 	Dispatch(msg notify.Message, route notify.Route)
+}
+
+// DeadMansSwitch receives per-Job Backup Run lifecycle check-ins without
+// blocking the caller. *dms.Service implements it.
+type DeadMansSwitch interface {
+	JobStarted(jobID int64)
+	JobFinished(o dms.JobOutcome)
+}
+
+// SetDeadMansSwitch installs the per-Job Dead Man's Switch. Call it during
+// daemon start-up, before any run starts.
+func (r *Runner) SetDeadMansSwitch(d DeadMansSwitch) { r.deadMansSwitch = d }
+
+// reportDeadMansSwitch passes a settled Backup Run to the per-Job Dead
+// Man's Switch, which decides what (if anything) to send.
+func (r *Runner) reportDeadMansSwitch(job db.Job, run db.JobRun, opts runOptions) {
+	if r.deadMansSwitch == nil {
+		return
+	}
+	r.deadMansSwitch.JobFinished(dms.JobOutcome{
+		JobID: job.ID, JobName: job.Name, Status: run.Status, Manual: opts.manual,
+		ItemsTotal: run.ItemsTotal, ItemsDone: run.ItemsDone, ItemsFailed: run.ItemsFailed,
+		RetryPending: run.RetryNextAt != nil,
+	})
 }
 
 // SetNotifier installs the Notification Channel dispatcher. Call it during
