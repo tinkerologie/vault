@@ -25,8 +25,15 @@ describe('SnapshotResumeOption', () => {
     expect(screen.queryByTestId('snapshot-resume-hint')).toBeNull()
   })
 
-  it('explains that Stop all containers does not use it', () => {
-    render(SnapshotResumeOption, { enabled: true, containerMode: 'stop_all' })
-    expect(screen.getByRole('note').textContent).toMatch(/Not used with Stop all containers/)
+  it('explains how Stop all containers shares the snapshots (#800)', () => {
+    const { unmount } = render(SnapshotResumeOption, { enabled: true, containerMode: 'stop_all' })
+    const note = screen.getByRole('note').textContent ?? ''
+    expect(note).toMatch(/one snapshot per dataset or subvolume/)
+    expect(note).toMatch(/in start order/)
+    expect(note).toMatch(/Container Group starts early only as a whole/)
+    expect(note).not.toMatch(/Not used/)
+    unmount()
+    render(SnapshotResumeOption, { enabled: true, containerMode: 'one_by_one' })
+    expect(screen.queryByRole('note')).toBeNull()
   })
 })
