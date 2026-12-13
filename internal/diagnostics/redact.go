@@ -30,6 +30,11 @@ var sensitiveSubstrings = []string{
 	"key",
 	"token",
 	"webhook",
+	// Dead Man's Switch push URLs and Generic Webhook auth headers carry
+	// the credential whole (#788, #783). TestEveryMaskedKeyIsRedacted keeps
+	// this list covering credentials.MaskedKeys.
+	"push_url",
+	"auth_header",
 }
 
 // unparseableConfig replaces JSON that cannot be read, since it may hold anything.
