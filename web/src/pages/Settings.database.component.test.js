@@ -48,7 +48,7 @@ async function openDatabaseSettings() {
   return screen.findByRole('heading', { name: 'Database Location' })
 }
 
-describe('Settings Database Location — USB flash backup toggle', () => {
+describe('Settings Database Location — USB Database Shadow toggle', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(isReplicaMode).mockReturnValue(false)
@@ -70,8 +70,11 @@ describe('Settings Database Location — USB flash backup toggle', () => {
     })
 
     await openDatabaseSettings()
-    const toggle = await screen.findByRole('switch', { name: 'Toggle USB flash backup' })
+    const toggle = await screen.findByRole('switch', { name: 'Toggle USB Database Shadow' })
     expect(toggle.getAttribute('aria-checked')).toBe('true')
+    expect(document.body.textContent).toContain('USB Database Shadow')
+    // Never called a flash backup: that name belongs to Flash Drive Backups (#796).
+    expect(document.body.textContent).not.toMatch(/USB flash backup/i)
     expect(document.body.textContent).toContain('Configuration Snapshot')
     expect(document.body.textContent).toContain('Database Backups')
   })
@@ -83,7 +86,7 @@ describe('Settings Database Location — USB flash backup toggle', () => {
       usb_backup_enabled: true,
     })
     await openDatabaseSettings()
-    expect(screen.queryByRole('switch', { name: 'Toggle USB flash backup' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: 'Toggle USB Database Shadow' })).toBeNull()
   })
 
   it('hides the switch in read-only replica mode', async () => {
@@ -95,12 +98,12 @@ describe('Settings Database Location — USB flash backup toggle', () => {
       usb_backup_enabled: true,
     })
     await openDatabaseSettings()
-    expect(screen.queryByRole('switch', { name: 'Toggle USB flash backup' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: 'Toggle USB Database Shadow' })).toBeNull()
   })
 
   it('sends immediate PUT, disables controls while pending, and preserves dirty snapshot path draft', async () => {
     await openDatabaseSettings()
-    const toggle = await screen.findByRole('switch', { name: 'Toggle USB flash backup' })
+    const toggle = await screen.findByRole('switch', { name: 'Toggle USB Database Shadow' })
 
     // Dirty the custom snapshot path input first.
     const pathInput = /** @type {HTMLInputElement} */ (document.querySelector('#set-database input[type="text"]'))
@@ -146,7 +149,7 @@ describe('Settings Database Location — USB flash backup toggle', () => {
       usb_backup_enabled: false,
     })
     await openDatabaseSettings()
-    const toggle = await screen.findByRole('switch', { name: 'Toggle USB flash backup' })
+    const toggle = await screen.findByRole('switch', { name: 'Toggle USB Database Shadow' })
     expect(toggle.getAttribute('aria-checked')).toBe('false')
 
     vi.mocked(api.setUSBBackupEnabled).mockResolvedValueOnce({
@@ -154,7 +157,7 @@ describe('Settings Database Location — USB flash backup toggle', () => {
       working_path: '/var/local/vault/vault.db',
       snapshot_path: '/mnt/cache/.vault/vault.db',
       usb_backup_enabled: true,
-      usb_backup_warning: 'USB flash backup enabled, but immediate shadow copy was skipped: FAT32 limit',
+      usb_backup_warning: 'USB Database Shadow enabled, but immediate shadow copy was skipped: FAT32 limit',
     })
 
     await fireEvent.click(toggle)

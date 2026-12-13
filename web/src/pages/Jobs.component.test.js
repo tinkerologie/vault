@@ -36,6 +36,7 @@ vi.mock('../lib/api.js', () => ({
     getGlobalSettings: vi.fn(),
     previewSchedule: vi.fn(),
     listScripts: vi.fn(),
+    getFlashPreset: vi.fn(async () => ({ logs_pattern: 'logs', safety_exclusions: [{ pattern: 'prev', reason: 'Previous Unraid OS image' }] })),
   },
 }))
 
@@ -236,5 +237,50 @@ describe('Jobs page — Imported History visibility & read-only Destination filt
     const [, savedPayload] = api.updateJob.mock.calls[0]
     expect(savedPayload.items).toHaveLength(1)
     expect(JSON.parse(savedPayload.items[0].settings)).toMatchObject({ group: 'media', appdata_only: true })
+  })
+})
+
+describe('Jobs page — Flash Drive Backup (#796)', () => {
+  const flashItem = { id: 5, item_type: 'folder', item_name: 'Flash Drive', item_id: '', settings: '{"path":"/boot","preset":"flash"}', sort_order: 0 }
+  const flashJob = { ...standardJob, id: 201, name: 'Flash nightly', encryption: 'none', items: [flashItem] }
+  const dedupDest = { ...writableDest, id: 11, name: 'Dedup', dedup_enabled: true }
+
+  it('warns on the Job card when the Flash Drive goes to an unencrypted Destination', async () => {
+    api.listJobs.mockResolvedValue([flashJob])
+    api.listStorage.mockResolvedValue([writableDest])
+    render(Jobs)
+    expect(await screen.findByText('Flash Drive Backup not encrypted')).toBeTruthy()
+  })
+
+  it('does not warn for a Deduplicated Destination or an age-encrypted Job', async () => {
+    api.listJobs.mockResolvedValue([
+      { ...flashJob, storage_dest_id: 11 },
+      { ...flashJob, id: 202, name: 'Flash age', encryption: 'age' },
+    ])
+    api.listStorage.mockResolvedValue([writableDest, dedupDest])
+    render(Jobs)
+    await screen.findByText('Flash age')
+    expect(screen.queryByText('Flash Drive Backup not encrypted')).toBeNull()
+  })
+
+  it('edits the scope in the Job Editor and keeps the legacy item a folder with the flash preset', async () => {
+    api.listJobs.mockResolvedValue([flashJob])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job: flashJob, items: [flashItem] })
+    api.updateJob.mockResolvedValue(flashJob)
+    render(Jobs)
+
+    await fireEvent.click(await screen.findByRole('button', { name: /Edit job: Flash nightly/i }))
+    await screen.findByLabelText(/Job Name/i)
+    expect(screen.getAllByText(/Flash Drive Backup without encryption/).length).toBeGreaterThan(0)
+
+    await fireEvent.click(await screen.findByRole('radio', { name: /Configuration only/ }))
+    expect(await screen.findByRole('list', { name: 'Always excluded for safety' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, saved] = api.updateJob.mock.calls[0]
+    expect(saved.items[0].item_type).toBe('folder')
+    expect(JSON.parse(saved.items[0].settings)).toMatchObject({ path: '/boot', preset: 'flash', flash_scope: 'config' })
   })
 })

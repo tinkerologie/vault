@@ -475,13 +475,13 @@
         usbBackupWarning = ''
         showToast(
           updated?.usb_backup_enabled !== false
-            ? 'USB flash backup enabled'
-            : 'USB flash backup disabled',
+            ? 'USB Database Shadow enabled'
+            : 'USB Database Shadow disabled',
           'success',
         )
       }
     } catch (e) {
-      usbBackupError = e?.message || 'Failed to update USB flash backup setting'
+      usbBackupError = e?.message || 'Failed to update USB Database Shadow setting'
       showToast(usbBackupError, 'error')
     } finally {
       usbBackupSaving = false
@@ -2521,14 +2521,14 @@
         <div class="px-5 py-4 border-t border-border flex items-start justify-between gap-4">
           <div class="space-y-1">
             <div class="flex items-center gap-1.5">
-              <span class="text-sm font-medium text-text">USB flash backup</span>
-              <Tooltip label="USB flash backup" text="Keeps a shadow copy (vault.db.backup) on the boot flash drive for pool-loss recovery. Your mounted pool Configuration Snapshot and any remote Database Backups are stored separately." />
+              <span class="text-sm font-medium text-text">USB Database Shadow</span>
+              <Tooltip label="USB Database Shadow" text="Keeps a shadow copy of Vault's own database (vault.db.backup) on the boot flash drive for pool-loss recovery. It is not a Flash Drive Backup: to back up the flash drive itself, add the Flash Drive to a backup job. Your mounted pool Configuration Snapshot and any remote Database Backups are stored separately." />
             </div>
             <p class="text-xs text-text-muted">
               Keep a shadow copy on the boot flash drive. Disabling removes the boot-device recovery copy (<code class="font-mono">vault.db.backup</code>), while your mounted pool Configuration Snapshot and any remote Database Backups remain separate.
             </p>
             {#if usbBackupSaving}
-              <p class="text-xs text-text-muted flex items-center gap-1.5"><InlineSpinner /> Updating USB flash backup…</p>
+              <p class="text-xs text-text-muted flex items-center gap-1.5"><InlineSpinner /> Updating USB Database Shadow…</p>
             {/if}
             {#if usbBackupWarning}
               <p class="text-xs text-hue-amber" role="status">{usbBackupWarning}</p>
@@ -2542,7 +2542,7 @@
             checked={usbBackupEnabled}
             onchange={toggleUSBBackup}
             disabled={usbBackupSaving || snapshotPathSaving || readOnly}
-            label="Toggle USB flash backup"
+            label="Toggle USB Database Shadow"
           />
         </div>
         <div class="px-5 py-4 border-t border-border">

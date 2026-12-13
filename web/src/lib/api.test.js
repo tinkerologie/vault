@@ -498,3 +498,17 @@ describe('assistant keys', () => {
     expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ name: record.name })
   })
 })
+
+describe('flash preset', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('requests the Flash Drive safety rules', async () => {
+    const fetch = vi.fn(async () => Response.json({ safety_exclusions: [] }))
+    vi.stubGlobal('fetch', fetch)
+
+    await api.getFlashPreset()
+
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/presets/flash')
+  })
+})
