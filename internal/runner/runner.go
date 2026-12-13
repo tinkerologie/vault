@@ -212,6 +212,11 @@ type Runner struct {
 	containerBackupHandler func() (engine.Handler, error)
 	// snapshotReaper replaces the Snapshot-and-Resume orphan reaper (#799).
 	snapshotReaper func(context.Context) snapresume.ReapReport
+	// containerProbe and batchSnapshots replace the read-only container
+	// probe and the shared snapshot planner of Container Groups and stop_all
+	// batches (#800).
+	containerProbe func() (containerProber, error)
+	batchSnapshots batchSnapshotter
 
 	// notifier fans Backup Run and Restore Run outcomes out to Notification
 	// Channels (ADR 0015). Nil sends nothing.
@@ -600,6 +605,18 @@ func (r *Runner) updateRunProgress(done, failed int, currentItem string) {
 		}
 	}
 	r.statusMu.Unlock()
+}
+
+// setCurrentItem names the item in progress without touching the run's
+// done and failed counts.
+func (r *Runner) setCurrentItem(name string) {
+	r.statusMu.RLock()
+	done, failed := 0, 0
+	if r.currentRun != nil {
+		done, failed = r.currentRun.ItemsDone, r.currentRun.ItemsFailed
+	}
+	r.statusMu.RUnlock()
+	r.updateRunProgress(done, failed, name)
 }
 
 func (r *Runner) updateCurrentItemProgress(itemType string, percent int, message string) {
@@ -1157,11 +1174,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 
+	// Containers only coordinated with their Container Group (skip_backup)
+	// are stopped and started but never backed up (#800).
+	itemsToBackUp := len(items) - countCoordinateOnly(items)
 	run := db.JobRun{
 		JobID:        job.ID,
 		Status:       "running",
 		BackupType:   btResult.BackupType,
-		ItemsTotal:   len(items),
+		ItemsTotal:   itemsToBackUp,
 		RetryAttempt: opts.retryAttempt,
 		RetryOfRunID: opts.retryOfRunIDPtr(),
 	}
@@ -1250,7 +1270,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		RunID:      runID,
 		JobName:    job.Name,
 		RunType:    "backup",
-		ItemsTotal: len(items),
+		ItemsTotal: itemsToBackUp,
 		StartedAt:  time.Now().Format(time.RFC3339),
 	})
 
@@ -1374,7 +1394,13 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	var containerPlan containerOrderPlan
 	if hasContainerItems(items) {
 		containerPlan = r.resolveContainerOrder(job, items)
-		items = applyContainerOrder(items, containerPlan.Start)
+		if job.ContainerMode == "stop_all" {
+			items = applyContainerOrder(items, containerPlan.Start)
+		} else {
+			// A Container Group runs at its first member's position, its
+			// members back to back (#800).
+			items = layoutContainerUnits(items, groupContainerUnits(containerPlan.Start))
+		}
 		r.logContainerOrder(runID, containerPlan)
 	}
 
@@ -1414,6 +1440,41 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		} else {
 			r.reapSnapshots(ctx, runID)
 		}
+	}
+
+	// Read once per run rather than per item: both are global settings, and a
+	// mid-run change should not apply to only some of a job's items.
+	globalExcludes := r.globalExcludePaths()
+	labelExclusions, lblErr := r.db.GetSettingBool("label_exclusions_enabled", docsmeta.DefaultBool("label_exclusions_enabled"))
+	if lblErr != nil {
+		log.Printf("runner: reading label_exclusions_enabled: %v", lblErr)
+	}
+	appdataPath := r.appdataPath()
+
+	// probeItem is the engine view of a container item a batch inspects
+	// before stopping it: the same volume filters as its backup, and the
+	// differential reference when the parent Restore Point holds it.
+	probeItem := func(item db.JobItem) engine.BackupItem {
+		settings, _ := item.ParsedSettings()
+		bi := engine.BackupItem{Name: item.ItemName, Type: item.ItemType,
+			Settings: containerItemSettings(job, settings, globalExcludes, appdataPath, labelExclusions)}
+		bi.Settings["id"] = item.ItemID
+		if resolved, ok := resolvedIDs[item.ItemName]; ok {
+			bi.Settings["id"] = resolved
+		}
+		if btResult.ParentRP != nil && itemCapturedInParentRP(btResult.ParentRP, item.ItemName) {
+			bi.Settings["changed_since"] = btResult.ParentRP.CreatedAt.Format(time.RFC3339)
+		}
+		return bi
+	}
+
+	// one_by_one Container Groups (#800): each group stops, backs up and
+	// starts as one unit. The deferred abandon restarts anything a group
+	// still holds stopped on a panic or early return.
+	var groups *containerOrchestration
+	if job.ContainerMode != "stop_all" && hasContainerItems(items) {
+		groups = r.newContainerOrchestration(runID, job, containerPlan, dest, probeItem)
+		defer groups.abandon()
 	}
 
 	// stop_all mode: Database Dumps need a running server, so the pre-stop
@@ -1470,14 +1531,6 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}()
 
-	// Read once per run rather than per item: both are global settings, and a
-	// mid-run change should not apply to only some of a job's items.
-	globalExcludes := r.globalExcludePaths()
-	labelExclusions, lblErr := r.db.GetSettingBool("label_exclusions_enabled", docsmeta.DefaultBool("label_exclusions_enabled"))
-	if lblErr != nil {
-		log.Printf("runner: reading label_exclusions_enabled: %v", lblErr)
-	}
-	appdataPath := r.appdataPath()
 	// Flash Drive items backed up this run, recorded in the Restore Point so
 	// restore and ZIP export know each one's scope (#796).
 	flashRuns := map[string]flash.Options{}
@@ -1488,6 +1541,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			log.Printf("runner: job %d cancelled between items", jobID)
 			break
 		}
+
+		// Finish the previous Container Group, or begin this item's group
+		// at its first member (#800).
+		groups.step(ctx, item, stopFailures)
 
 		var settings map[string]any
 		if err := json.Unmarshal([]byte(item.Settings), &settings); err != nil {
@@ -1529,42 +1586,22 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			continue
 		}
 
+		// skip_backup (Coordinate stop/start only): stopped and started with
+		// its Container Group, never archived (#800).
+		if db.CoordinateOnly(settings) && item.ItemType == "container" {
+			r.runLog(runID, runLogLevelInfo,
+				fmt.Sprintf("Not backing up %s: only stopped and started with Container Group %q (Coordinate stop/start only)", item.ItemName, db.ContainerGroupName(settings)),
+				map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "skip_backup": true})
+			continue
+		}
+
+		itemCtx := ctx
 		if item.ItemType == "container" {
-			backupItem.Settings["container_mode"] = job.ContainerMode
-			if t := effectiveStopTimeout(job, settings); t > 0 {
-				backupItem.Settings["stop_timeout_seconds"] = t
-			}
-			if effectiveSnapshotResume(job, settings) {
-				backupItem.Settings["snapshot_resume"] = true
-			}
+			maps.Copy(backupItem.Settings, containerItemSettings(job, settings, globalExcludes, appdataPath, labelExclusions))
 			if job.ContainerMode == "stop_all" {
 				backupItem.Settings["no_stop"] = true
-			} else if noStop, ok := settings["no_stop"].(bool); ok && noStop {
-				backupItem.Settings["no_stop"] = true
 			}
-			// Merge here rather than in the engine: this is the only layer with
-			// both the settings table and the per-item blob, and every engine
-			// consumer already reads exclude_paths, so they all pick the global
-			// list up without change.
-			if merged := mergeExclusions(settings["exclude_paths"], globalExcludes); len(merged) > 0 {
-				backupItem.Settings["exclude_paths"] = merged
-			}
-			if em, ok := settings["excluded_mounts"]; ok {
-				backupItem.Settings["excluded_mounts"] = em
-			}
-			if im, ok := settings["included_mounts"]; ok {
-				backupItem.Settings["included_mounts"] = im
-			}
-			if ao, ok := settings["appdata_only"]; ok {
-				backupItem.Settings["appdata_only"] = ao
-			}
-			backupItem.Settings["appdata_path"] = appdataPath
-			backupItem.Settings["label_exclusions_enabled"] = labelExclusions
-			// Opt-in per item: a dump runs commands inside a live container and
-			// costs extra space, so it is never assumed.
-			if dd, ok := settings["database_dump"]; ok {
-				backupItem.Settings["database_dump"] = dd
-			}
+			itemCtx = groups.prepare(ctx, item.ItemName, backupItem.Settings)
 		}
 
 		// VM items need the backup mode (snapshot or cold).
@@ -1691,7 +1728,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				"item_name": item.ItemName,
 				"item_type": item.ItemType,
 			})
-			tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(ctx, runID, backupItem, dest)
+			tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(itemCtx, runID, backupItem, dest)
 			if stageErr != nil {
 				if ctx.Err() != nil {
 					log.Printf("runner: job %d item %s cancelled during staging: %v", jobID, item.ItemName, stageErr)
@@ -1748,7 +1785,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			continue
 		}
 
-		result, checksums, backupErr := r.backupItem(ctx, runID, backupItem, dest, itemPath, job.VerifyBackup, encryptPassphrase, job.Compression, job.EffectiveUploadConcurrency(), btResult.ParentRP)
+		result, checksums, backupErr := r.backupItem(itemCtx, runID, backupItem, dest, itemPath, job.VerifyBackup, encryptPassphrase, job.Compression, job.EffectiveUploadConcurrency(), btResult.ParentRP)
 		if backupErr != nil {
 			// If the context was cancelled, stop processing remaining items.
 			if ctx.Err() != nil {
@@ -1883,7 +1920,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 
 			// After successful backup of a container item (per-item mode), verify health.
 			// In per-item mode the engine handler restarts each container after backup.
-			if item.ItemType == "container" && job.ContainerMode != "stop_all" {
+			// A Container Group member is checked when its group restarts.
+			if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
 				go func(itemID, itemName string) {
 					defer guardPanic("container health check")
 					result, err := engine.VerifyContainerHealth(itemID, itemName, 60*time.Second)
@@ -1927,6 +1965,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		_ = r.db.UpdateJobRunProgress(runID, itemsDone, itemsFailed, totalSize)
 		r.updateRunProgress(itemsDone, itemsFailed, "")
 	}
+
+	// Restart and release the Container Group the loop ended in (also after
+	// a cancelled loop).
+	groups.finishActive(ctx)
 
 	// stop_all mode: restart all containers that were stopped before the loop.
 	var restartFailures map[string]error
@@ -2163,10 +2205,26 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// A container stop_all could not restart fails its item (#798): the
 	// never-start-stopped invariant has a twin — never report green while a
 	// container Vault stopped is still down.
+	if groups != nil {
+		if restartFailures == nil {
+			restartFailures = map[string]error{}
+		}
+		maps.Copy(restartFailures, groups.restartFailures)
+		annotateBatchResults(itemResults, groups.outcomes)
+	}
 	for _, name := range applyRestartFailures(itemResults, restartFailures) {
 		itemsDone--
 		itemsFailed++
 		failedNames = append(failedNames, name)
+	}
+	var unreported []string
+	itemResults, unreported = addUnreportedRestartFailures(itemResults, restartFailures)
+	for _, name := range unreported {
+		itemsFailed++
+		failedNames = append(failedNames, name)
+		r.runLog(runID, runLogLevelError,
+			fmt.Sprintf("Failed: %s (container): left stopped: %v", name, restartFailures[name]),
+			map[string]any{"item_name": name, "item_type": "container", "error": restartFailures[name].Error()})
 	}
 
 	var status string

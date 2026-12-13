@@ -96,7 +96,8 @@ func WithSnapshotView(ctx context.Context, v SnapshotView) context.Context {
 	return context.WithValue(ctx, snapshotViewKey{}, v)
 }
 
-func snapshotViewFrom(ctx context.Context) SnapshotView {
+// SnapshotViewFrom returns the shared snapshot view on ctx, or nil.
+func SnapshotViewFrom(ctx context.Context) SnapshotView {
 	v, _ := ctx.Value(snapshotViewKey{}).(SnapshotView)
 	return v
 }
@@ -179,7 +180,7 @@ type quiesce struct {
 func (h *ContainerHandler) beginQuiesce(ctx context.Context, item BackupItem, containerID string, needsStop bool, sources func() []string, progress ProgressFunc) (q *quiesce, err error) {
 	q = &quiesce{h: h, ctx: ctx, id: containerID, name: item.Name, progress: progress,
 		report: SnapshotResumeReport{Mode: SnapshotModeDisabled}}
-	if v := snapshotViewFrom(ctx); v != nil && !needsStop && viewCovers(v, sources()) {
+	if v := SnapshotViewFrom(ctx); v != nil && !needsStop && viewCovers(v, sources()) {
 		q.view = v
 		q.report.Mode = string(v.Filesystem())
 	}
@@ -335,7 +336,7 @@ func (q *quiesce) cleanup() {
 // stopped container are not torn, so such a backup writes no Database Dump
 // replay marker even though the container is running again.
 func sharedViewCovers(ctx context.Context, needsStop bool, sources func() []string) bool {
-	v := snapshotViewFrom(ctx)
+	v := SnapshotViewFrom(ctx)
 	return v != nil && !needsStop && viewCovers(v, sources())
 }
 
