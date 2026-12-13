@@ -310,4 +310,31 @@ describe('Jobs page — Flash Drive Backup (#796)', () => {
     expect(saved.items[0].item_type).toBe('folder')
     expect(JSON.parse(saved.items[0].settings)).toMatchObject({ path: '/boot', preset: 'flash', flash_scope: 'config' })
   })
+
+  it('shows cold VM shutdown options only in cold mode and saves them (#836)', async () => {
+    const item = { id: 1, item_type: 'vm', item_name: 'win11', item_id: 'win11', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, name: 'VM Nightly', vm_mode: 'snapshot', vm_shutdown_timeout_seconds: 300, vm_shutdown_failure_policy: 'force', items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('VM Nightly')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: VM Nightly/i }))
+    await screen.findByRole('button', { name: /Save Changes/i })
+    expect(screen.queryByLabelText(/Graceful shutdown timeout/i)).toBeNull()
+
+    await fireEvent.click(screen.getByRole('radio', { name: /Cold/i }))
+    const timeout = await screen.findByLabelText(/Graceful shutdown timeout/i)
+    expect(timeout.value).toBe('300')
+    expect(screen.getByRole('radio', { name: /Force power-off and continue/i }).checked).toBe(true)
+    await fireEvent.change(timeout, { target: { value: '900' } })
+    await fireEvent.click(screen.getByRole('radio', { name: /Abort backup and notify/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload).toMatchObject({ vm_mode: 'cold', vm_shutdown_timeout_seconds: 900, vm_shutdown_failure_policy: 'abort' })
+  })
 })

@@ -19,7 +19,7 @@ describe('configuredSections', () => {
       retention_days: 14, keep_weekly: 4, verify_schedule: '0 4 * * 0', full_backup_schedule: '0 4 1 * *',
       post_script: '/boot/x.sh', notify_on: 'always', verify_backup: false, retry_max_override: '2',
       anomaly_sensitivity: 'strict', max_parallel_uploads: 1, defer_remote_upload: true, adaptive_enabled: true,
-      auto_include_containers: true,
+      auto_include_containers: true, vm_shutdown_failure_policy: 'abort',
       items: [
         { item_type: 'vm', settings: '{"restore_verify_mode":"tcp"}' },
         { item_type: 'container', settings: { excluded_mounts: ['/data'] } },
@@ -37,6 +37,13 @@ describe('configuredSections', () => {
   it('marks container settings configured for a per-container stop override (#798)', () => {
     expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{"no_stop":true}' }] }).containers).toBe(true)
     expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: { stop_timeout_seconds: 90 } }] }).containers).toBe(true)
+  })
+
+  it('marks cold VM shutdown configured when it differs from 300 s and force (#836)', () => {
+    expect(configuredSections({ ...defaults }).vmShutdown).toBe(false)
+    expect(configuredSections({ ...defaults, vm_shutdown_timeout_seconds: 300, vm_shutdown_failure_policy: 'force' }).vmShutdown).toBe(false)
+    expect(configuredSections({ ...defaults, vm_shutdown_timeout_seconds: 600 }).vmShutdown).toBe(true)
+    expect(configuredSections({ ...defaults, vm_shutdown_failure_policy: 'abort' }).vmShutdown).toBe(true)
   })
 
   it('tolerates malformed item settings', () => {
