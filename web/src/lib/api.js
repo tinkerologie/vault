@@ -256,6 +256,9 @@ export const api = {
   listFolders: () => discovery('/folders'),
   listPlugins: () => discovery('/plugins'),
   listZFSDatasets: () => discovery('/zfs'),
+  // Flash Drive Backup scopes and the safety exclusions the engine always
+  // applies, for the Job Editor's read-only chips (#796).
+  getFlashPreset: () => request('GET', '/presets/flash'),
 
   // Settings
   getSettings: () => request('GET', '/settings'),

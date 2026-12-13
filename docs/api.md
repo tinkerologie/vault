@@ -109,6 +109,34 @@ The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `d
 | POST   | `/jobs/{id}/restore`                               | Start a restore. Set `destination` to an absolute path or, for a ZFS item, a dataset name                                                                       |
 | GET    | `/jobs/{id}/next-run`                              | Next scheduled run for one job                                                                                                                                  |
 
+A Flash Drive item stays a `folder` item whose `settings` carry
+`"preset": "flash"`. Two more settings choose what it backs up:
+`flash_scope` (`"full"` for `/boot`, the default, or `"config"` for
+`/boot/config`) and `include_logs` (default `false`, which leaves `/boot/logs`
+out). Create and update reject any other `flash_scope` value, or a
+non-boolean `include_logs`, with HTTP 400. Every Flash Drive Backup also
+excludes the list from `GET /presets/flash`, whatever the item's own
+`exclude_paths` say. A custom folder item that points at `/boot` without the
+preset gets none of these rules.
+
+`POST /jobs`, `GET /jobs/{id}` and `PUT /jobs/{id}` add an `advisories`
+array when there is something to point out. Advisories never block a save
+or a run. `flash_unencrypted_destination` (severity `warning`) means the
+Job backs up the Flash Drive without age encryption to a Destination that is
+not deduplicated, so `/boot/config` secrets are stored unencrypted.
+
+```json
+{
+  "advisories": [
+    {
+      "code": "flash_unencrypted_destination",
+      "severity": "warning",
+      "message": "…"
+    }
+  ]
+}
+```
+
 Preflight accepts optional `items`, `passphrase` and `destination` fields.
 Pass Backup Item names in `items`. Omitting it or passing an empty array
 uses the whole Restore Point size. A malformed request body returns HTTP 400.
@@ -258,17 +286,18 @@ Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant
 
 ## Discovery
 
-| Method | Endpoint               | Description                                                                                                                                 |
-| ------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/browse?path=…`       | Browse filesystem paths. Vault permits only paths that pass the safepath check, such as paths under `/mnt`                                  |
-| GET    | `/path-exists?path=…`  | Safepath-gated `os.Stat` (used by the Folder picker for staleness)                                                                          |
-| GET    | `/containers`          | Discover Docker containers                                                                                                                  |
-| GET    | `/vms`                 | Find libvirt VMs. Each item has `disk_format` (`qcow2`, `raw`, `mixed`, or `unknown`) and `supports_incremental` (qcow2 only) in `settings` |
-| GET    | `/folders`             | Discover folder presets (engine-known paths)                                                                                                |
-| GET    | `/plugins`             | Discover installed Unraid plugins                                                                                                           |
-| GET    | `/zfs`                 | Discover ZFS datasets                                                                                                                       |
-| GET    | `/presets/exclusions`  | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                  |
-| GET    | `/icons/{type}/{name}` | Cached Unraid icon for a `container` or `vm` (PNG, JPEG or WebP only; 404 when none). Read-only and confined to Unraid's icon directories   |
+| Method | Endpoint               | Description                                                                                                                                            |
+| ------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| GET    | `/browse?path=…`       | Browse filesystem paths. Vault permits only paths that pass the safepath check, such as paths under `/mnt`                                             |
+| GET    | `/path-exists?path=…`  | Safepath-gated `os.Stat` (used by the Folder picker for staleness)                                                                                     |
+| GET    | `/containers`          | Discover Docker containers                                                                                                                             |
+| GET    | `/vms`                 | Find libvirt VMs. Each item has `disk_format` (`qcow2`, `raw`, `mixed`, or `unknown`) and `supports_incremental` (qcow2 only) in `settings`            |
+| GET    | `/folders`             | Discover folder presets (engine-known paths)                                                                                                           |
+| GET    | `/plugins`             | Discover installed Unraid plugins                                                                                                                      |
+| GET    | `/zfs`                 | Discover ZFS datasets                                                                                                                                  |
+| GET    | `/presets/exclusions`  | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                             |
+| GET    | `/presets/flash`       | Flash Drive Backup scopes (`scopes`, `default_scope`), the safety exclusions every Flash Drive Backup applies (`safety_exclusions`) and `logs_pattern` |
+| GET    | `/icons/{type}/{name}` | Cached Unraid icon for a `container` or `vm` (PNG, JPEG or WebP only; 404 when none). Read-only and confined to Unraid's icon directories              |
 
 ## Activity Logs
 

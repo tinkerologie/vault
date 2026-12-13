@@ -345,8 +345,9 @@ func (h *JobHandler) Create(w http.ResponseWriter, r *http.Request) {
 	// server-assigned IDs, alongside.
 	respondJSON(w, http.StatusCreated, struct {
 		db.Job
-		Items []db.JobItem `json:"items"`
-	}{job, items})
+		Items      []db.JobItem  `json:"items"`
+		Advisories []jobAdvisory `json:"advisories,omitempty"`
+	}{job, items, h.jobAdvisories(job, items)})
 }
 
 func (h *JobHandler) Get(w http.ResponseWriter, r *http.Request) {
@@ -360,7 +361,11 @@ func (h *JobHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items, _ := h.db.GetJobItems(id)
-	respondJSON(w, http.StatusOK, map[string]any{"job": job, "items": items})
+	resp := map[string]any{"job": job, "items": items}
+	if adv := h.jobAdvisories(job, items); len(adv) > 0 {
+		resp["advisories"] = adv
+	}
+	respondJSON(w, http.StatusOK, resp)
 }
 
 func (h *JobHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -386,8 +391,9 @@ func (h *JobHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	respondJSON(w, http.StatusOK, struct {
 		db.Job
-		Items []db.JobItem `json:"items"`
-	}{job, items})
+		Items      []db.JobItem  `json:"items"`
+		Advisories []jobAdvisory `json:"advisories,omitempty"`
+	}{job, items, h.jobAdvisories(job, items)})
 }
 
 func (h *JobHandler) Delete(w http.ResponseWriter, r *http.Request) {

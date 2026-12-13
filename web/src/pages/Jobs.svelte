@@ -34,10 +34,15 @@
   import { ICONS, PAGE_ICONS } from '../lib/icons.js'
   import { isImportedHistoryJob, isReadOnlyLegacyDestination } from '../lib/imported-history.js'
   import Switch from '../components/Switch.svelte'
+  import FlashDriveOptions from '../components/FlashDriveOptions.svelte'
+  import FlashEncryptionWarning from '../components/FlashEncryptionWarning.svelte'
+  import { flashUnencrypted, isFlashItem } from '../lib/flash.js'
 
   let loading = $state(true)
   let jobs = $state([])
   let storageList = $state([])
+  // Flash Drive items per job, for the unencrypted-Destination warning (#796).
+  let flashItemsByJob = $state({})
   let writableStorageList = $derived(storageList.filter(d => !isReadOnlyLegacyDestination(d)))
   let showModal = $state(false)
   let editing = $state(null)
@@ -667,17 +672,20 @@
 	  if (loadId !== dataLoadId) return
       const baselineMap = {}
       const staleMap = {}
+      const flashMap = {}
       jobs = (details || [])
         .filter((job) => !isImportedHistoryJob(job))
         .map(({ items = [], baseline, ...job }) => {
           baselineMap[job.id] = baseline || { job_id: job.id, sample_count: 0 }
           staleMap[job.id] = items.filter(item => item.missing_since)
+          flashMap[job.id] = items.filter(isFlashItem)
           return job
         })
 	  storageList = s || []
 	  nextRuns = nr || {}
       baselines = baselineMap
       staleItems = staleMap
+      flashItemsByJob = flashMap
     } catch (e) {
 	  if (loadId === dataLoadId) showToast(e.message, 'error')
     } finally {
@@ -1023,6 +1031,17 @@
     }
   }
 
+  function jobFlashUnencrypted(job) {
+    return flashUnencrypted({ encryption: job.encryption, items: flashItemsByJob[job.id] }, storageList.find(s => s.id === job.storage_dest_id))
+  }
+
+  function replaceFormItem(next) {
+    form = {
+      ...form,
+      items: form.items.map((item) => (item.item_type === next.item_type && item.item_name === next.item_name ? next : item)),
+    }
+  }
+
   function getStorageName(id) {
     return storageList.find(s => s.id === id)?.name || 'Unknown'
   }
@@ -1153,6 +1172,7 @@
   let hasVMs = $derived(form.items.some(i => i.item_type === 'vm'))
   let hasFolders = $derived(form.items.some(i => i.item_type === 'folder' && parseItemSettings(i).preset !== 'flash'))
   let hasFlash = $derived(form.items.some(i => i.item_type === 'folder' && parseItemSettings(i).preset === 'flash'))
+  let formFlashUnencrypted = $derived(flashUnencrypted(form, storageList.find(s => s.id === form.storage_dest_id)))
   let hasPlugins = $derived(form.items.some(i => i.item_type === 'plugin'))
   let hasZFS = $derived(form.items.some(i => i.item_type === 'zfs'))
   let selectedVMItems = $derived(form.items.filter(i => i.item_type === 'vm'))
@@ -1578,6 +1598,9 @@
               {#if job.description}
                 <p class="text-xs text-text-dim mt-1">{job.description}</p>
               {/if}
+              {#if jobFlashUnencrypted(job)}
+                <p class="mt-1"><FlashEncryptionWarning compact /></p>
+              {/if}
               <div class="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-xs text-text-muted">
                 <span class="flex items-center gap-1" class:text-text-dim={!job.schedule}>
                   <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.clock}/></svg>
@@ -1893,6 +1916,9 @@
             </select>
             {#if form.encryption === 'age'}
               <p class="text-xs text-text-dim mt-1">Requires a global encryption passphrase in Settings.</p>
+            {/if}
+            {#if formFlashUnencrypted}
+              <FlashEncryptionWarning id="{uid}-flash-unencrypted" />
             {/if}
           </div>
         </div>
@@ -2555,6 +2581,9 @@
                 {@const fExclId = `${uid}-fexcl-${fItem.item_name}`}
                 <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
                   <label for={fExclId} class="block text-sm font-medium text-text" title={itemDisplayLabel(fItem)}><span class="sr-only">Exclusions for </span>{itemDisplayLabel(fItem)}</label>
+                  {#if isFlashItem(fItem)}
+                    <FlashDriveOptions item={fItem} onchange={replaceFormItem} />
+                  {/if}
                   {#if getRecommendedExclusions(fItem).length > 0}
                     <p class="text-xs text-vault-text">Recycle Bin plugin detected "{getRecommendedExclusions(fItem).join(', ')}" excluded automatically. Edit below to change.</p>
                   {/if}
@@ -2670,6 +2699,9 @@
             <span class="text-text-muted">Encryption</span>
             <span class="text-text capitalize">{form.encryption === 'age' ? 'Age (encrypted)' : 'None'}</span>
           </div>
+          {#if formFlashUnencrypted}
+            <FlashEncryptionWarning compact />
+          {/if}
           <div class="flex justify-between">
             <span class="text-text-muted">Retention</span>
             {#if (form.keep_latest || 0) + (form.keep_daily || 0) + (form.keep_weekly || 0) + (form.keep_monthly || 0) + (form.keep_yearly || 0) > 0}

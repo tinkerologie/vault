@@ -9,7 +9,7 @@ Unraid boots from USB flash (or an internal boot pool on Unraid 7.3+). Vault wri
 ## Optional USB flash shadow (`usb_backup_enabled` / `USB_BACKUP_ENABLED`)
 
 - **Default and precedence:** Vault persists `usb_backup_enabled` in SQLite (`settings`) and `vault.cfg` (`USB_BACKUP_ENABLED=true|false`), defaulting to `true`. At startup, `vault.cfg` overrides the restored SQLite setting so an older snapshot cannot undo an opt-out.
-- **Disabling in Hybrid mode:** Turning off **USB flash backup** under **Settings → Database Location** (`PUT /api/v1/settings/database` with `{"usb_backup_enabled": false}`) stops future USB shadow writes. It also clears the active shadow target in `SnapshotManager` and removes owned `vault.db.backup` and `.tmp` artifacts from `/boot`. Disabling it does not affect the pool **Configuration Snapshot**, remote **Database Backups**, or USB-direct mode.
+- **Disabling in Hybrid mode:** Turning off **USB Database Shadow** under **Settings → Database Location** (`PUT /api/v1/settings/database` with `{"usb_backup_enabled": false}`) stops future USB shadow writes. It also clears the active shadow target in `SnapshotManager` and removes owned `vault.db.backup` and `.tmp` artifacts from `/boot`. Disabling it does not affect the pool **Configuration Snapshot**, remote **Database Backups**, or USB-direct mode.
 - **Re-enabling:** Turning it back on persists `true` and immediately writes a fresh USB shadow, bypassing the hourly throttle.
 - **Recovery consequence:** With the USB shadow disabled, startup fallback cannot recover from `/boot/config/plugins/vault/vault.db.backup` if the pool snapshot is lost. Keep remote **Database Backups** enabled.
 
