@@ -1445,8 +1445,13 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		tmpDir     string
 		cleanup    func()
 		result     *engine.BackupResult
+		// vmMeta is the cold VM shutdown record for the item entry (#836).
+		vmMeta map[string]any
 	}
 	var stagedItems []stagedItemEntry
+	// vmShutdownNotes explain aborted cold VM shutdowns in the run's
+	// notification (#836).
+	var vmShutdownNotes []string
 	defer func() {
 		for _, s := range stagedItems {
 			if s.cleanup != nil {
@@ -1556,6 +1561,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			backupItem.Settings["backup_mode"] = job.VMMode
 			backupItem.Settings["backup_type"] = btResult.BackupType
 			backupItem.Settings["backup_run_id"] = runID
+			applyVMShutdownSettings(backupItem.Settings, job)
 			// For incremental/differential, read the parent libvirt checkpoint
 			// from the parent restore point metadata. The engine falls back
 			// to a full backup if the named checkpoint no longer exists.
@@ -1673,7 +1679,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				"item_name": item.ItemName,
 				"item_type": item.ItemType,
 			})
-			tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(ctx, runID, backupItem, dest)
+			stageCtx, vmCapture := withVMShutdownCapture(ctx, item.ItemType)
+			tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(stageCtx, runID, backupItem, dest)
+			vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, stageErr)
+			if vmNote != "" {
+				vmShutdownNotes = append(vmShutdownNotes, vmNote)
+			}
 			if stageErr != nil {
 				if ctx.Err() != nil {
 					log.Printf("runner: job %d item %s cancelled during staging: %v", jobID, item.ItemName, stageErr)
@@ -1682,14 +1693,16 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemsProcessed++
 				itemsFailed++
 				failedNames = append(failedNames, item.ItemName)
-				itemResults = append(itemResults, map[string]any{
+				failedEntry := map[string]any{
 					"name":     item.ItemName,
 					"type":     item.ItemType,
 					"item_id":  item.ItemID,
 					"settings": item.Settings,
 					"status":   "failed",
 					"error":    stageErr.Error(),
-				})
+				}
+				maps.Copy(failedEntry, vmMeta)
+				itemResults = append(itemResults, failedEntry)
 				log.Printf("runner: stage item %s failed: %v", item.ItemName, stageErr)
 				r.broadcast(map[string]any{
 					"type":        "item_backup_failed",
@@ -1712,6 +1725,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					tmpDir:     tmpDir,
 					cleanup:    cleanup,
 					result:     stageResult,
+					vmMeta:     vmMeta,
 				})
 				r.broadcast(map[string]any{
 					"type":        "item_staged",
@@ -1730,7 +1744,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			continue
 		}
 
-		result, checksums, backupErr := r.backupItem(ctx, runID, backupItem, dest, itemPath, job.VerifyBackup, encryptPassphrase, job.Compression, job.EffectiveUploadConcurrency(), btResult.ParentRP)
+		backupCtx, vmCapture := withVMShutdownCapture(ctx, item.ItemType)
+		result, checksums, backupErr := r.backupItem(backupCtx, runID, backupItem, dest, itemPath, job.VerifyBackup, encryptPassphrase, job.Compression, job.EffectiveUploadConcurrency(), btResult.ParentRP)
+		vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, backupErr)
+		if vmNote != "" {
+			vmShutdownNotes = append(vmShutdownNotes, vmNote)
+		}
 		if backupErr != nil {
 			// If the context was cancelled, stop processing remaining items.
 			if ctx.Err() != nil {
@@ -1740,14 +1759,16 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			itemsProcessed++
 			itemsFailed++
 			failedNames = append(failedNames, item.ItemName)
-			itemResults = append(itemResults, map[string]any{
+			failedEntry := map[string]any{
 				"name":     item.ItemName,
 				"type":     item.ItemType,
 				"item_id":  item.ItemID,
 				"settings": item.Settings,
 				"status":   "failed",
 				"error":    backupErr.Error(),
-			})
+			}
+			maps.Copy(failedEntry, vmMeta)
+			itemResults = append(itemResults, failedEntry)
 			log.Printf("runner: backup item %s failed: %v", item.ItemName, backupErr)
 
 			r.broadcast(map[string]any{
@@ -1813,6 +1834,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					resEntry["vm_backup_type"] = bt
 				}
 			}
+			maps.Copy(resEntry, vmMeta)
 			itemResults = append(itemResults, resEntry)
 
 			// Store checksums per item for restore-point metadata.
@@ -2035,14 +2057,16 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemsProcessed++
 				itemsFailed++
 				failedNames = append(failedNames, s.dbItem.ItemName)
-				itemResults = append(itemResults, map[string]any{
+				failedEntry := map[string]any{
 					"name":     s.dbItem.ItemName,
 					"type":     s.dbItem.ItemType,
 					"item_id":  s.dbItem.ItemID,
 					"settings": s.dbItem.Settings,
 					"status":   "failed",
 					"error":    uploadErr.Error(),
-				})
+				}
+				maps.Copy(failedEntry, s.vmMeta)
+				itemResults = append(itemResults, failedEntry)
 				log.Printf("runner: upload item %s failed: %v", s.dbItem.ItemName, uploadErr)
 				r.broadcast(map[string]any{
 					"type":        "item_backup_failed",
@@ -2101,6 +2125,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 						resEntry["vm_backup_type"] = bt
 					}
 				}
+				maps.Copy(resEntry, s.vmMeta)
 				itemResults = append(itemResults, resEntry)
 				if len(checksums) > 0 {
 					itemChecksums[s.dbItem.ItemName] = checksums
@@ -2480,9 +2505,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	localSize := totalSize
 	localDuration := runElapsed
 	localFailedNames := failedNames
+	localNotes := vmShutdownNotes
 	// Dispatch does not block on delivery, so the step context is unused.
 	r.runFinalizationStep("notify", jobID, runID, finalizeNotifyTimeout, func(context.Context) {
-		r.sendNotification(localJob, notificationStatus, localDone, localFailed, localSize, localDuration, localFailedNames)
+		r.sendNotification(localJob, notificationStatus, localDone, localFailed, localSize, localDuration, localFailedNames, localNotes...)
 	})
 }
 
@@ -2607,7 +2633,7 @@ func newHandler(itemType string) (engine.Handler, error) {
 	case "container":
 		return engine.NewContainerHandler()
 	case "vm":
-		return engine.NewVMHandler()
+		return newVMHandler()
 	case "folder":
 		return engine.NewFolderHandler()
 	case "plugin":
@@ -3664,7 +3690,7 @@ func (r *Runner) stageItemLocally(ctx context.Context, runID int64, item engine.
 	case "container":
 		handler, err = r.newContainerBackupHandler()
 	case "vm":
-		handler, err = engine.NewVMHandler()
+		handler, err = newVMHandler()
 	case "folder":
 		handler, err = engine.NewFolderHandler()
 	case "plugin":
@@ -6440,7 +6466,7 @@ func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, i
 	case "container":
 		handler, err = engine.NewContainerHandler()
 	case "vm":
-		handler, err = engine.NewVMHandler()
+		handler, err = newVMHandler()
 	case "folder":
 		handler, err = engine.NewFolderHandler()
 	case "plugin":
@@ -6606,13 +6632,16 @@ func (r *Runner) SetNotifier(n Notifier) { r.notifier = n }
 // sendNotification dispatches a Backup Run outcome to the Job's matching
 // Notification Channels. The Job's Notify On policy and each channel's event
 // subscriptions both have to allow it.
-func (r *Runner) sendNotification(job db.Job, status string, done, failed int, sizeBytes int64, duration time.Duration, failedNames []string) {
+//
+// notes are per-item explanations for the message, such as an aborted cold
+// VM shutdown (#836).
+func (r *Runner) sendNotification(job db.Job, status string, done, failed int, sizeBytes int64, duration time.Duration, failedNames []string, notes ...string) {
 	if r.notifier == nil {
 		return
 	}
 	msg, ok := notify.BackupMessage(notify.BackupOutcome{
 		JobName: job.Name, Status: status, Done: done, Failed: failed,
-		SizeBytes: sizeBytes, Duration: duration, FailedNames: failedNames,
+		SizeBytes: sizeBytes, Duration: duration, FailedNames: failedNames, Notes: notes,
 	})
 	if !ok {
 		return
