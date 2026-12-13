@@ -69,6 +69,8 @@ export interface MockStorageDestination {
   dedup_enabled?: boolean;
   backup_database_enabled?: boolean;
   stage_beside_destination?: boolean;
+  counts_as_offsite?: boolean | null;
+  offsite?: boolean;
   last_health_check_at?: string;
   last_health_check_status?: string;
   last_health_check_error?: string;
@@ -1044,6 +1046,10 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           dedup_enabled: !!payload.dedup_enabled,
           backup_database_enabled: !!payload.backup_database_enabled,
           stage_beside_destination: !!payload.stage_beside_destination,
+          counts_as_offsite: typeof payload.counts_as_offsite === 'boolean' ? payload.counts_as_offsite : null,
+          offsite: typeof payload.counts_as_offsite === 'boolean'
+            ? payload.counts_as_offsite
+            : ['s3', 'sftp', 'webdav', 'smb', 'nfs'].includes(payload.type),
           capacity: { free_bytes: 1000000000000, total_bytes: 4000000000000 },
         };
         storageList.push(createdStorage);

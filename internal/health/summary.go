@@ -28,11 +28,30 @@ func isBackupRun(run db.JobRun) bool {
 	return run.RunType == "" || run.RunType == "backup"
 }
 
+// SummaryOptions carries instance facts that the database does not hold.
+type SummaryOptions struct {
+	// ReadOnly is true on a read-only replica (#785).
+	ReadOnly bool
+}
+
+// SummaryOption sets one of the SummaryOptions.
+type SummaryOption func(*SummaryOptions)
+
+// WithReadOnly marks the summary as built for a read-only replica, which
+// never raises installation-wide warnings such as no_offsite_copy.
+func WithReadOnly(readOnly bool) SummaryOption {
+	return func(o *SummaryOptions) { o.ReadOnly = readOnly }
+}
+
 // BuildSummary aggregates the health score, protection classification
 // and recent backup outcomes. The REST summary and the MCP get_health_summary
 // tool both serve it, so the Dashboard, assistants and Home Assistant agree
 // on what is protected (#708).
-func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[string]any, error) {
+func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...SummaryOption) (map[string]any, error) {
+	var options SummaryOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	jobs, err := database.ListJobsContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing jobs: %w", err)
@@ -166,6 +185,14 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[stri
 	}
 	healthScore := (upToDatePct*40 + outstandingSuccessRate*60 + 50) / 100
 
+	// An offsite evaluation that can't be read is logged and left quiet: a
+	// false warning would teach operators to ignore it.
+	offsite, offsiteErr := EvaluateOffsite(ctx, database, options.ReadOnly)
+	if offsiteErr != nil {
+		log.Printf("health summary: evaluating offsite copy: %v", offsiteErr)
+		offsite.NoOffsiteCopy = false
+	}
+
 	result := map[string]any{
 		"health_score":          healthScore,
 		"total_items":           totalItems,
@@ -191,6 +218,8 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[stri
 		"outstanding_cancelled": outstandingCancelled,
 		"last_success_at":       lastSuccessTime,
 		"stale_jobs":            staleJobs,
+		"no_offsite_copy":       offsite.NoOffsiteCopy,
+		"offsite_copy":          offsite,
 	}
 	return result, nil
 }
