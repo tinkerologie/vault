@@ -160,3 +160,13 @@ func TestCountRetainedRestorePointsByDestination(t *testing.T) {
 		t.Fatalf("counts = %v, want {%d:2, %d:1}", got, local, remote)
 	}
 }
+
+func TestCountRetainedRestorePointsByDestinationReportsQueryErrors(t *testing.T) {
+	d := setupTestDB(t)
+	if _, err := d.Exec(`DROP TABLE restore_points`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CountRetainedRestorePointsByDestination(context.Background()); err == nil {
+		t.Fatal("expected an error when restore points cannot be read")
+	}
+}
