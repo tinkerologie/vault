@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/notify/smtptest"
 	"github.com/tinkerologie/vault/internal/outbound"
 )
 
@@ -73,28 +74,28 @@ func emailParts(t *testing.T, data string) (*mail.Message, map[string]string) {
 }
 
 func TestEmailDeliversMultipartOverStartTLS(t *testing.T) {
-	f := newSMTPFake(t)
+	f := smtptest.New(t)
 	m, _ := BackupMessage(BackupOutcome{JobName: "Nightly <b>", Status: "failed", Failed: 2})
-	if err := Deliver(context.Background(), f.env(), "email", emailConfig(t, nil), m); err != nil {
+	if err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, nil), m); err != nil {
 		t.Fatalf("Deliver: %v", err)
 	}
-	s := f.last()
-	if !s.startTLS || s.implicitTLS {
-		t.Fatalf("session TLS = starttls %v implicit %v, want STARTTLS", s.startTLS, s.implicitTLS)
+	s := f.Last()
+	if !s.StartTLS || s.ImplicitTLS {
+		t.Fatalf("session TLS = starttls %v implicit %v, want STARTTLS", s.StartTLS, s.ImplicitTLS)
 	}
-	if s.authUser != "vault@example.com" || s.authPass != testSMTPPassword {
-		t.Fatalf("auth = %q/%q", s.authUser, s.authPass)
+	if s.AuthUser != "vault@example.com" || s.AuthPass != testSMTPPassword {
+		t.Fatalf("auth = %q/%q", s.AuthUser, s.AuthPass)
 	}
-	if s.mailFrom != "vault@example.com" {
-		t.Fatalf("MAIL FROM = %q", s.mailFrom)
+	if s.MailFrom != "vault@example.com" {
+		t.Fatalf("MAIL FROM = %q", s.MailFrom)
 	}
-	if strings.Join(s.rcpts, ",") != "ops@example.com,oncall@example.org" {
-		t.Fatalf("RCPT TO = %v", s.rcpts)
+	if strings.Join(s.Rcpts, ",") != "ops@example.com,oncall@example.org" {
+		t.Fatalf("RCPT TO = %v", s.Rcpts)
 	}
 	if got := f.Dialled(); len(got) != 1 || got[0] != "198.51.100.7:587" {
 		t.Fatalf("dialled %v, want the resolved public address on 587", got)
 	}
-	msg, parts := emailParts(t, s.data)
+	msg, parts := emailParts(t, s.Data)
 	dec := new(mime.WordDecoder)
 	subject, _ := dec.DecodeHeader(msg.Header.Get("Subject"))
 	if subject != "[Vault] Backup job 'Nightly <b>' failed" {
@@ -110,26 +111,26 @@ func TestEmailDeliversMultipartOverStartTLS(t *testing.T) {
 }
 
 func TestEmailImplicitTLSAndPlainLANRelay(t *testing.T) {
-	f := newSMTPFake(t)
+	f := smtptest.New(t)
 	cfg := emailConfig(t, map[string]any{"tls_mode": "smtps", "port": "465"})
-	if err := Deliver(context.Background(), f.env(), "email", cfg, TestMessage()); err != nil {
+	if err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", cfg, TestMessage()); err != nil {
 		t.Fatalf("SMTPS Deliver: %v", err)
 	}
-	if s := f.last(); !s.implicitTLS || s.authPass != testSMTPPassword {
+	if s := f.Last(); !s.ImplicitTLS || s.AuthPass != testSMTPPassword {
 		t.Fatalf("SMTPS session = %+v", s)
 	}
 
 	relay := emailConfig(t, map[string]any{"tls_mode": "none", "host": "mail.lan", "port": "25", "username": nil, "password": nil})
-	if err := Deliver(context.Background(), f.env(), "email", relay, TestMessage()); err != nil {
+	if err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", relay, TestMessage()); err != nil {
 		t.Fatalf("LAN relay Deliver: %v", err)
 	}
-	if s := f.last(); s.startTLS || s.implicitTLS || s.authMech != "" || len(s.rcpts) != 2 {
+	if s := f.Last(); s.StartTLS || s.ImplicitTLS || s.AuthMech != "" || len(s.Rcpts) != 2 {
 		t.Fatalf("relay session = %+v", s)
 	}
 }
 
 func TestEmailDialPolicy(t *testing.T) {
-	f := newSMTPFake(t)
+	f := smtptest.New(t)
 	cases := []struct {
 		name string
 		cfg  map[string]any
@@ -141,7 +142,7 @@ func TestEmailDialPolicy(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := Deliver(context.Background(), f.env(), "email", emailConfig(t, tc.cfg), TestMessage())
+			err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, tc.cfg), TestMessage())
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
@@ -153,21 +154,21 @@ func TestEmailDialPolicy(t *testing.T) {
 }
 
 func TestEmailRefusesWithoutStartTLS(t *testing.T) {
-	f := newSMTPFake(t)
-	f.noStartTLS = true
-	err := Deliver(context.Background(), f.env(), "email", emailConfig(t, nil), TestMessage())
+	f := smtptest.New(t)
+	f.NoStartTLS = true
+	err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, nil), TestMessage())
 	if err == nil || !strings.Contains(err.Error(), "STARTTLS") {
 		t.Fatalf("err = %v, want a STARTTLS refusal", err)
 	}
-	if s := f.last(); s.authPass != "" || s.data != "" {
+	if s := f.Last(); s.AuthPass != "" || s.Data != "" {
 		t.Fatalf("credentials or mail sent without TLS: %+v", s)
 	}
 }
 
 func TestEmailErrorsNeverLeakThePassword(t *testing.T) {
-	f := newSMTPFake(t)
-	f.authFail = true
-	err := Deliver(context.Background(), f.env(), "email", emailConfig(t, nil), TestMessage())
+	f := smtptest.New(t)
+	f.AuthFail = true
+	err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, nil), TestMessage())
 	if err == nil {
 		t.Fatal("expected an authentication error")
 	}
@@ -175,17 +176,17 @@ func TestEmailErrorsNeverLeakThePassword(t *testing.T) {
 		t.Fatalf("error leaks the password: %v", err)
 	}
 
-	f.authFail, f.rcptFail = false, true
-	err = Deliver(context.Background(), f.env(), "email", emailConfig(t, nil), TestMessage())
+	f.AuthFail, f.RcptFail = false, true
+	err = Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, nil), TestMessage())
 	if err == nil || strings.Contains(err.Error(), testSMTPPassword) {
 		t.Fatalf("rcpt failure err = %v", err)
 	}
 }
 
 func TestEmailSendRefusesPasswordWithoutEncryption(t *testing.T) {
-	f := newSMTPFake(t)
+	f := smtptest.New(t)
 	cfg := emailConfig(t, map[string]any{"tls_mode": "none", "host": "mail.lan", "port": "25"})
-	err := Deliver(context.Background(), f.env(), "email", cfg, TestMessage())
+	err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", cfg, TestMessage())
 	if err == nil || !strings.Contains(err.Error(), "STARTTLS or SMTPS") {
 		t.Fatalf("err = %v, want refusal to send a password unencrypted", err)
 	}
@@ -195,19 +196,19 @@ func TestEmailSendRefusesPasswordWithoutEncryption(t *testing.T) {
 }
 
 func TestEmailHeaderInjectionIsNeutralised(t *testing.T) {
-	f := newSMTPFake(t)
+	f := smtptest.New(t)
 	m := TestMessage()
 	m.Subject = "Hello\r\nBcc: victim@example.net\r\nX-Evil: 1"
-	if err := Deliver(context.Background(), f.env(), "email", emailConfig(t, nil), m); err != nil {
+	if err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, nil), m); err != nil {
 		t.Fatalf("Deliver: %v", err)
 	}
-	s := f.last()
-	msg, _ := emailParts(t, s.data)
+	s := f.Last()
+	msg, _ := emailParts(t, s.Data)
 	if msg.Header.Get("Bcc") != "" || msg.Header.Get("X-Evil") != "" {
 		t.Fatalf("injected headers reached the message: %v", msg.Header)
 	}
-	if strings.Join(s.rcpts, ",") != "ops@example.com,oncall@example.org" {
-		t.Fatalf("injected recipient reached the envelope: %v", s.rcpts)
+	if strings.Join(s.Rcpts, ",") != "ops@example.com,oncall@example.org" {
+		t.Fatalf("injected recipient reached the envelope: %v", s.Rcpts)
 	}
 }
 
@@ -296,12 +297,12 @@ func TestEmailDestinationAndWarnings(t *testing.T) {
 }
 
 func TestEmailUnresponsiveServerIsBounded(t *testing.T) {
-	f := newSMTPFake(t)
-	f.silent = true
+	f := smtptest.New(t)
+	f.Silent = true
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := Deliver(ctx, f.env(), "email", emailConfig(t, nil), TestMessage())
+	err := Deliver(ctx, Env{Outbound: f.Options()}, "email", emailConfig(t, nil), TestMessage())
 	if err == nil {
 		t.Fatal("expected a timeout")
 	}
@@ -311,8 +312,8 @@ func TestEmailUnresponsiveServerIsBounded(t *testing.T) {
 }
 
 func TestEmailImplicitTLSVerifiesTheCertificate(t *testing.T) {
-	f := newSMTPFake(t)
-	env := f.env()
+	f := smtptest.New(t)
+	env := Env{Outbound: f.Options()}
 	env.Outbound.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12} // system roots: the fake's CA is unknown
 	cfg := emailConfig(t, map[string]any{"tls_mode": "smtps", "port": "465"})
 	// net.Pipe has no buffer, so the client's alert and the server's flight
@@ -371,5 +372,25 @@ func TestDeadlineConnClampsDeadlines(t *testing.T) {
 	unbounded := &deadlineConn{Conn: a}
 	if got := unbounded.clamp(earlier); !got.Equal(earlier) {
 		t.Fatalf("no limit changed the deadline to %v", got)
+	}
+}
+
+func TestEmailAuthMechanisms(t *testing.T) {
+	f := smtptest.New(t)
+	f.LoginOnly = true
+	if err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, nil), TestMessage()); err != nil {
+		t.Fatalf("LOGIN-only server: %v", err)
+	}
+	if s := f.Last(); s.AuthMech != "LOGIN" || s.AuthUser != "vault@example.com" || s.AuthPass != testSMTPPassword {
+		t.Fatalf("LOGIN session = %+v", s)
+	}
+
+	f.LoginOnly, f.NoAuth = false, true
+	err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, nil), TestMessage())
+	if err == nil || !strings.Contains(err.Error(), "AUTH") {
+		t.Fatalf("server without AUTH: err = %v", err)
+	}
+	if s := f.Last(); s.Data != "" {
+		t.Fatal("mail was sent although the server could not authenticate")
 	}
 }
