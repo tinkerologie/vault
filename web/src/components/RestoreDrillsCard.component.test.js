@@ -121,6 +121,15 @@ describe('RestoreDrillsCard', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('Could not cancel the Restore Drill: gone'))
   })
 
+  it('still offers Cancel for a running drill after Restore Drills are turned off', async () => {
+    api.getRecoveryDrills.mockResolvedValue({ ...CARD, enabled: false, active: { id: 7, job_id: 1 } })
+    render(RestoreDrillsCard)
+    const btn = await waitFor(() => screen.getByRole('button', { name: 'Cancel drill' }))
+    expect(screen.queryByRole('button', { name: 'Run Drill Now' })).toBeNull()
+    await fireEvent.click(btn)
+    expect(api.cancelJobDrill).toHaveBeenCalledWith(1, 7)
+  })
+
   it('offers no actions on a read-only replica', async () => {
     api.getRecoveryDrills.mockResolvedValue({ ...CARD, active: { id: 7, job_id: 1 } })
     render(RestoreDrillsCard, { readOnly: true })

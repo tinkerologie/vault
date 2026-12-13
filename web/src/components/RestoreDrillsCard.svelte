@@ -156,7 +156,8 @@
       <div class="flex items-center gap-2 text-xs text-info" role="status">
         <InlineSpinner size="sm" />
         <span>Restore Drill running</span>
-        {#if actions}
+        <!-- Cancel stays offered with drills turned off: it stops work, never starts it. -->
+        {#if !readOnly}
           <button type="button" class="btn btn-secondary text-xs" onclick={cancel} disabled={cancelling}>
             {cancelling ? 'Cancelling…' : 'Cancel drill'}
           </button>
