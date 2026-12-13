@@ -54,6 +54,9 @@ var maskedKeys = map[string]bool{
 	"user_key":    true,
 	"auth_header": true,
 	"secret":      true,
+	// A Dead Man's Switch push URL carries its bearer token in the path or
+	// query (#788), so it is sealed and masked whole like a webhook URL.
+	"push_url": true,
 }
 
 // sealedKeys are encrypted at rest. The S3 access key is sealed but stays

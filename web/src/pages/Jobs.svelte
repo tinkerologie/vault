@@ -1,5 +1,6 @@
 <script>
   import JobChannelPicker from '../components/notifications/JobChannelPicker.svelte'
+  import JobDeadMansSwitch from '../components/deadMansSwitch/JobDeadMansSwitch.svelte'
   import { createStepFocus } from '../lib/dialog.js'
   import { onMount, tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
@@ -2213,6 +2214,13 @@
               <JobChannelPicker bind:selected={form.notification_channel_ids} />
             </div>
           </details>
+        </div>
+
+        <!-- Advanced: Dead Man's Switch (#788) -->
+        <div class="relative">
+          {#key editing?.id}
+            <JobDeadMansSwitch jobId={editing?.id ?? null} />
+          {/key}
         </div>
 
         <!-- Advanced: Verification -->

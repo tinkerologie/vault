@@ -185,8 +185,16 @@ A registered kind of alert, such as `backup.failure`, `restore.success` or `anom
 _Avoid_: notification type, trigger
 
 **Dead Man's Switch**:
-An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running.
+An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running. The **Global** switch checks in on a fixed interval with the installation's backup health; a **per-Job** switch checks in after each Backup Run of one Job. Modes: Healthchecks.io, Uptime Kuma and Generic URL.
 _Avoid_: pull health check, notification channel
+
+**Check-in**:
+One ping a Dead Man's Switch sends to its monitor: healthy, fail, or (Healthchecks.io, per-Job) start. An unhealthy check-in is withheld instead when the operator asks, or always in Generic URL mode, so the monitor alerts when its grace period runs out.
+_Avoid_: heartbeat when referring to one ping, notification
+
+**Test Ping**:
+A healthy check-in sent on demand from Settings or the Job Editor to prove a Dead Man's Switch reaches its monitor. It reports the HTTP status and latency and does not change the switch's Last ping status.
+_Avoid_: test notification
 
 ## Replication and recovery
 

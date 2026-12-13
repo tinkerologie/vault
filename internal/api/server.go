@@ -81,6 +81,8 @@ type Server struct {
 	migrationService    *migration.Service
 	migrationHandler    *handlers.MigrationHandler
 	notificationHandler *handlers.NotificationHandler
+	// deadMansSwitchHandler serves the Dead Man's Switch settings (#788).
+	deadMansSwitchHandler *handlers.DeadMansSwitchHandler
 
 	// configChangeHook is called after any handler mutates persistent
 	// configuration. It flushes the DB to USB flash.
@@ -209,8 +211,19 @@ func (s *Server) SetConfigChangeHook(fn handlers.ConfigChangeHook) {
 	if s.notificationHandler != nil {
 		s.notificationHandler.SetConfigChangeHook(fn)
 	}
+	if s.deadMansSwitchHandler != nil {
+		s.deadMansSwitchHandler.SetConfigChangeHook(fn)
+	}
 	if s.syncer != nil {
 		s.syncer.SetConfigChangeHook(fn)
+	}
+}
+
+// SetDeadMansSwitchReconfigure installs the callback that wakes the Global
+// Dead Man's Switch loop after its settings change (#788).
+func (s *Server) SetDeadMansSwitchReconfigure(fn func()) {
+	if s.deadMansSwitchHandler != nil {
+		s.deadMansSwitchHandler.SetReconfigure(fn)
 	}
 }
 

@@ -314,6 +314,26 @@ While a job is running:
 - The **History** page lists the run with status "Running"
 - The **Logs** page shows per-item progress entries including container name, backup type, storage destination, and elapsed time
 
+### Dead Man's Switch
+
+Notifications cannot tell you that Vault itself has stopped. A **Dead Man's Switch** can: Vault checks in with an external monitor, and the monitor alerts you when check-ins stop or report a problem.
+
+1. Create a check in [Healthchecks.io](https://healthchecks.io) (hosted or self-hosted), or a **Push** monitor in Uptime Kuma, and copy its URL. Any other monitor that accepts a plain GET works in **Generic URL** mode.
+2. Open **Settings → Notifications → Global Dead Man's Switch**, paste the URL and turn the switch on. Vault suggests the mode from the URL; change it if it guessed wrong.
+3. Pick the **Check-in interval** (15 minutes by default) and set the monitor's period to match, with some grace.
+4. Select **Send Test Ping**. Vault shows the HTTP status and how long the monitor took to answer.
+
+The Global switch checks in about 30 seconds after Vault starts, then on every interval. It reports unhealthy when a scheduled Job is overdue, an unacknowledged failed run has no retry left, a Destination a Job uses is failing, or a critical Anomaly is unacknowledged. Disabled and manual-only Jobs, Imported History and warning Anomalies never count. Two options change the policy:
+
+- **Treat Partial Backups as unhealthy**: count a Job whose newest run was a Partial Backup.
+- **Withhold ping instead of sending explicit fail**: when backups are unhealthy, Vault skips the check-in instead of reporting a failure, so the monitor alerts when its grace period runs out rather than at once. Generic URL mode always works this way.
+
+To watch one Job on its own, open the Job Editor, expand **Dead Man's Switch**, enter the Job's own monitor URL and select **Save Dead Man's Switch**. Vault sends `/start` when a Backup Run begins (Healthchecks.io only), healthy when it succeeds, and fail on a Partial Backup or once every retry has failed. A run the stall watchdog stops counts as a failure, and so does a retry that is skipped because the Destination is unavailable and has no retry left after it. Turn on **Treat Partial Backup as healthy** to report Partial Backups as success.
+
+Vault sends nothing when a first scheduled run is skipped or when you cancel a run. **If you cancel a run after it has started, Healthchecks.io has already received `/start`, so it alerts when the check's grace time runs out** (any monitor that tracks a start signal does the same). The next successful run clears the alert.
+
+Push URLs contain the monitor's token, so Vault stores them encrypted and never shows them again. Check-ins carry only Job names and counts: never paths, settings or credentials. When a check-in can't be delivered, Settings shows **Delivery Error** and the Activity Log records a warning at most once an hour.
+
 ---
 
 ## Cancelling a Running Job

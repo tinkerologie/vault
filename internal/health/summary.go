@@ -193,6 +193,13 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		offsite.NoOffsiteCopy = false
 	}
 
+	// Dead Man's Switch status (#788): quiet when unconfigured or healthy, a
+	// delivery error raises the flag. #789 reads AnyEnabled for its checklist.
+	deadMansSwitch, dmsErr := database.DeadMansSwitchOverview(ctx)
+	if dmsErr != nil {
+		log.Printf("health summary: reading dead man's switch status: %v", dmsErr)
+	}
+
 	result := map[string]any{
 		"health_score":          healthScore,
 		"total_items":           totalItems,
@@ -220,6 +227,9 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		"stale_jobs":            staleJobs,
 		"no_offsite_copy":       offsite.NoOffsiteCopy,
 		"offsite_copy":          offsite,
+		// Dead Man's Switch (#788).
+		"dead_mans_switch":                deadMansSwitch,
+		"dead_mans_switch_delivery_error": deadMansSwitch.DeliveryErrors > 0,
 	}
 	return result, nil
 }
