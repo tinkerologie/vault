@@ -443,6 +443,15 @@ export const api = {
 
   // Recovery
   getRecoveryPlan: () => request('GET', '/recovery/plan'),
+  // Restore Drills (#793): restore Database Dumps into Vault-owned staging
+  // and check them. Starting resolves to the running drill; 409 means another
+  // drill is running.
+  getRecoveryDrills: () => request('GET', '/recovery/drills'),
+  startJobDrill: (jobId) => request('POST', `/jobs/${jobId}/drills`, {}),
+  startRestorePointDrill: (jobId, rpId) => request('POST', `/jobs/${jobId}/restore-points/${rpId}/drills`, {}),
+  listJobDrills: (jobId, limit = 50) => request('GET', `/jobs/${jobId}/drills?limit=${limit}`),
+  getJobDrill: (jobId, drillId) => request('GET', `/jobs/${jobId}/drills/${drillId}`),
+  cancelJobDrill: (jobId, drillId) => request('POST', `/jobs/${jobId}/drills/${drillId}/cancel`, {}),
   // Disaster recovery: audit configured storage/job-item paths against this
   // server's filesystem, then remap the ones that no longer exist.
   pathAudit: () => request('GET', '/recovery/path-audit'),

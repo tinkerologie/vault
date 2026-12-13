@@ -27,6 +27,7 @@
   import ItemIcon from './ItemIcon.svelte'
   import FlashRestorePanel from './FlashRestorePanel.svelte'
   import { flashScopeOfPoint } from '../lib/flash.js'
+  import { DrillTracker } from '../lib/drill-tracker.svelte.js'
 
   let { jobs = [], onrestore = () => {}, initialJobId = null, initialType = null, initialName = null, onmount = null } = $props()
 
@@ -49,6 +50,8 @@
   let restorePoints = $state([])
   let typeFilter = $state('all')
   let deletingRpId = $state(null)
+  // Restore Drill badges and actions on the Restore Points list (#793).
+  const drills = new DrillTracker()
   // Deleting a restore point from step 2 asks for typed confirmation naming
   // its date and job, and reports a failure in place (#704).
   let confirmDeletePoint = $state(null)
@@ -552,6 +555,7 @@
   onMount(() => {
     reconcileRestoring()
     const unsub = onWsMessage((msg) => {
+      if (drills.handle(msg)) return
       if (msg.type === 'job_run_started') {
         if (msg.run_type === 'restore') {
           const runEntry = unitRuns.get(msg.job_id)
@@ -788,6 +792,7 @@
     restorePoints = all
       .filter(p => getPointCoverage(p, selectedItemsArray).coverageCount > 0)
       .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+    drills.load(relevantJobs.map(j => j.id))
   }
 
   async function retryJobFetch(jobId) {
@@ -1741,6 +1746,7 @@
         sizeFor={selectedRestoreSize}
         itemType={commonItemType(selectedItemsArray)}
         selectedItems={selectedItemsArray}
+        {drills}
       />
       <p class="text-xs text-text-dim mt-3 text-center">{restorePoints.length} restore point{restorePoints.length !== 1 ? 's' : ''}</p>
 

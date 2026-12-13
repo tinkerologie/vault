@@ -10,6 +10,7 @@
   import RecoveryKitExport from '../components/RecoveryKitExport.svelte'
   import FlashProtectionHint from '../components/FlashProtectionHint.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
+  import RestoreDrillsCard from '../components/RestoreDrillsCard.svelte'
   import { ICONS } from '../lib/icons.js'
 
   let loading = $state(true)
@@ -247,6 +248,9 @@
     {#if !noOffsiteCopy && summary?.offsite_copy?.acknowledged}
       <div class="mb-6"><OffsiteCopyWarning {summary} showAcknowledged onchange={refreshSummary} /></div>
     {/if}
+
+    <!-- Restore Drills (#793): proof each database backup restores. -->
+    <RestoreDrillsCard readOnly={isReplicaMode()} />
 
     <!-- Recovery Steps -->
     <div class="space-y-4">
