@@ -417,11 +417,24 @@ func TestWithChunkedDumpStaging(t *testing.T) {
 			cleanup()
 		}
 	}
-	c, cleanup := r.withChunkedDumpStaging(ctx, engine.BackupItem{Name: "pg", Type: "container", Settings: map[string]any{"database_dump": true}}, dest)
-	if c == ctx {
-		t.Fatal("no staging directory for a container that dumps")
+	for _, item := range []engine.BackupItem{
+		{Name: "pg", Type: "container", Settings: map[string]any{"database_dump": true}},
+		// SQLite Online Backup (#791): a live container by default, a folder
+		// that opted in.
+		{Name: "sonarr", Type: "container", Settings: map[string]any{"no_stop": true}},
+		{Name: "appdata", Type: "folder", Settings: map[string]any{engine.SettingSQLiteOnlineBackup: true}},
+	} {
+		c, cleanup := r.withChunkedDumpStaging(ctx, item, dest)
+		if c == ctx {
+			t.Fatalf("%s: no staging directory", item.Name)
+		}
+		cleanup()
 	}
-	cleanup()
+	if c, cleanup := r.withChunkedDumpStaging(ctx, engine.BackupItem{Name: "quiet", Type: "container", Settings: map[string]any{"no_stop": true, engine.SettingSQLiteOnlineBackup: false}}, dest); c != ctx {
+		t.Error("an opted-out live container needs no staging")
+	} else {
+		cleanup()
+	}
 }
 
 // When no staging directory can be created at all, the dedup backup falls

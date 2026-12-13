@@ -1622,6 +1622,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			}
 		}
 
+		// SQLite Online Backup (#791) is decided from the item's own settings,
+		// before stop_all marks every container no_stop for the engine.
+		forwardSQLiteSetting(backupItem.Settings, item.ItemType, settings)
+
 		// Plugin items take exclusions the same way, but no path: the handler
 		// derives the config directory from the plugin name, and the "path"
 		// key is a test-only seam (issue #351).
