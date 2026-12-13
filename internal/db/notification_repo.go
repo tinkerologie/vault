@@ -321,3 +321,16 @@ func (d *DB) NotificationChannelJobCounts() (map[int64]int, error) {
 	}
 	return out, rows.Err()
 }
+
+// CountEnabledAddedNotificationChannels counts the enabled channels the
+// operator added. The built-in Unraid channel is left out: every install has
+// it enabled from the start, so it says nothing about configured alerts. It
+// is the channel half of the "Alerts configured" checklist step (#789).
+func (d *DB) CountEnabledAddedNotificationChannels(ctx context.Context) (int, error) {
+	var n int
+	err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_channels WHERE enabled = 1 AND builtin = 0`).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("count enabled notification channels: %w", err)
+	}
+	return n, nil
+}

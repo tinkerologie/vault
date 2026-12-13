@@ -154,6 +154,18 @@ Export a **Disaster Recovery Kit** from **Disaster Recovery** → **Export Disas
 - Keep at least one storage destination outside the server. The backups stay available if the server fails.
 - Keep the storage connection settings in a safe place. Use these settings to connect to storage during recovery.
 
+### Setup Readiness Checklist
+
+While you set Vault up, the Dashboard shows a **Setup Readiness Checklist**. Each step ticks itself off when Vault sees it done:
+
+1. **First clean Backup Run**: a Job finished a successful Backup Run and kept its Restore Point.
+2. **Offsite copy configured**: a Restore Point is on a Destination that counts as offsite, or you confirmed your backups are copied offsite another way.
+3. **Alerts configured**: a Notification Channel you added, or a Dead Man's Switch, is enabled. The built-in Unraid channel does not count, because every install has it.
+4. **Recovery key protected**: a copy of `vault.key` is recorded, or a Backup Passphrase protects your deduplicated backups.
+5. **Disaster Recovery Kit exported**: exporting the kit with **Include vault.key** ticked completes steps 4 and 5 together.
+
+Once every step is complete, or you choose **Hide checklist**, the Dashboard stops showing it. It stays hidden if a step later stops being true: the **No offsite copy** warning, the `vault.key` caution and Anomalies report those problems instead. You can view the checklist at any time from **Disaster Recovery** → **Setup Readiness Checklist** → **View checklist**. If you hid it before finishing, **Show on the Dashboard again** brings it back.
+
 ### Restoring vault.key
 
 `vault.key` lives beside the Vault database: on Unraid,

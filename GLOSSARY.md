@@ -172,6 +172,10 @@ _Avoid_: remote copy, replication
 An installation-wide warning raised when retained Restore Points exist but none is an Offsite Copy, unless the operator has acknowledged an external offsite copy or the instance is a read-only replica.
 _Avoid_: 3-2-1 rule, per-run alert
 
+**Setup Readiness Checklist**:
+A guided list of steps towards a trustworthy setup (first clean Backup Run, Offsite Copy, alerts, protected Server Key, exported Disaster Recovery Kit) that Vault ticks off from recorded state. It collapses for good once every step has been complete or the operator hides it; later regressions are reported by the dedicated warnings.
+_Avoid_: onboarding wizard, Recovery Readiness (the Disaster Recovery protection score)
+
 **Anomaly**:
 A recorded condition requiring attention in backup operations or protection coverage.
 _Avoid_: repair, failed run
