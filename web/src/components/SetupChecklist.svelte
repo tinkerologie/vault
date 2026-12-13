@@ -95,7 +95,7 @@
           {#each steps as step (step.id)}
             <li class="flex items-start gap-3" data-step={step.id} data-complete={step.complete}>
               <span class="w-5 h-5 mt-0.5 rounded-full flex items-center justify-center shrink-0 {step.complete ? 'bg-success/15 text-success' : 'border border-border text-text-dim'}" aria-hidden="true">
-                {#if step.complete}<svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d={ICONS.check}/></svg>{/if}
+                {#if step.complete}<svg class="w-3 h-3" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d={ICONS.check}/></svg>{/if}
               </span>
               <div class="min-w-0 flex-1">
                 <p class="text-sm font-medium {step.complete ? 'text-text-muted' : 'text-text'}">
