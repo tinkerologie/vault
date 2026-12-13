@@ -3,6 +3,7 @@ package drill
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -48,6 +49,40 @@ func TestDisabledDrillsRefuseToStart(t *testing.T) {
 	}
 	if run := f.drill(rp); run.ID == 0 {
 		t.Error("turning drills back on did not resume them")
+	}
+}
+
+// A scheduled drill queued behind another re-checks the switch once it holds
+// the slot, so turning drills off while it waits stops it (#855).
+func TestQueuedDrillRechecksTheSwitch(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	rp := f.restorePoint(item{"plex", "container", "sqlite", 1})
+	f.svc.sem <- struct{}{} // another drill holds the slot
+	errc := make(chan error, 1)
+	go func() {
+		_, err := f.svc.Run(ctx, Request{JobID: f.jobID, RestorePoint: rp, Trigger: db.DrillTriggerScheduled})
+		errc <- err
+	}()
+	// Wait until Run is past prepare and queued on the slot.
+	for f.svc.queued.Load() == 0 {
+		runtime.Gosched()
+	}
+	if err := f.db.SetSetting(SettingEnabled, "false"); err != nil {
+		t.Fatal(err)
+	}
+	<-f.svc.sem
+	if err := <-errc; !errors.Is(err, ErrDisabled) {
+		t.Errorf("Run = %v, want ErrDisabled", err)
+	}
+	if runs, _ := f.db.ListRestoreDrillRunsForJob(ctx, f.jobID, 0); len(runs) != 0 {
+		t.Errorf("recorded %d drills", len(runs))
+	}
+	select {
+	case f.svc.sem <- struct{}{}:
+		<-f.svc.sem
+	default:
+		t.Error("the refused drill kept the slot")
 	}
 }
 

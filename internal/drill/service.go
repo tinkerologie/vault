@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -114,6 +115,8 @@ type Service struct {
 	usage         func(path string) (int64, error)
 
 	sem chan struct{} // host-wide concurrency of one
+	// queued counts Run calls waiting for the slot (a seam for tests).
+	queued atomic.Int32
 
 	// reapContainers removes throwaway drill containers a crash left
 	// behind (#794); nil when no container kind is wired.
@@ -335,9 +338,12 @@ func (s *Service) Run(ctx context.Context, req Request) (db.RestoreDrillRun, err
 	if err != nil {
 		return db.RestoreDrillRun{}, err
 	}
+	s.queued.Add(1)
 	select {
 	case s.sem <- struct{}{}:
+		s.queued.Add(-1)
 	case <-ctx.Done():
+		s.queued.Add(-1)
 		return db.RestoreDrillRun{}, ctx.Err()
 	}
 	run, runCtx, done, err := s.begin(ctx, req)
@@ -373,8 +379,12 @@ func (s *Service) prepare(ctx context.Context, req Request) ([]Candidate, error)
 }
 
 // begin admits the drill with the Runner and records it. The caller holds the
-// semaphore.
+// semaphore. The switch is read again here: a drill that waited for the slot
+// must not start after drills were turned off (#855).
 func (s *Service) begin(ctx context.Context, req Request) (db.RestoreDrillRun, context.Context, func(), error) {
+	if s.db != nil && !Enabled(s.db) {
+		return db.RestoreDrillRun{}, nil, nil, ErrDisabled
+	}
 	hostCtx, done, err := s.host.AdmitDrill()
 	if err != nil {
 		return db.RestoreDrillRun{}, nil, nil, err
