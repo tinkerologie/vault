@@ -271,7 +271,9 @@ const VAULT_CURLE_OPERATION_TIMEDOUT = 28;
 
 // Reports whether a request is one of the long-running routes above: GET
 // restore-point contents, POST dedup key rewrap, POST restore-request approval/review,
-// or POST storage health-check. The query string is ignored and the path must match exactly.
+// POST storage health-check, or POST alert tests (Notification Channel and Dead
+// Man's Switch, which may wait on a slow endpoint and retry). The query string is
+// ignored and the path must match exactly.
 function vault_is_long_request($method, $path) {
     $route = parse_url((string) $path, PHP_URL_PATH);
     if (!is_string($route)) {
@@ -281,7 +283,9 @@ function vault_is_long_request($method, $path) {
     return ($method === 'GET' && preg_match('#^/api/v1/jobs/[^/]+/restore-points/[^/]+/contents$#', $route) === 1)
         || ($method === 'POST' && $route === '/api/v1/storage/dedup-keys/rewrap')
         || ($method === 'POST' && preg_match('#^/api/v1/restore-requests/[a-f0-9]{32}/(approve|review)$#', $route) === 1)
-        || ($method === 'POST' && preg_match('#^/api/v1/storage/[1-9][0-9]*/health-check$#', $route) === 1);
+        || ($method === 'POST' && preg_match('#^/api/v1/storage/[1-9][0-9]*/health-check$#', $route) === 1)
+        || ($method === 'POST' && preg_match('#^/api/v1/notifications/channels/([1-9][0-9]*/)?test$#', $route) === 1)
+        || ($method === 'POST' && preg_match('#^/api/v1/(jobs/[1-9][0-9]*/)?dead-mans-switch/test$#', $route) === 1);
 }
 
 // Reports whether a request is a long-running guided migration operation whose

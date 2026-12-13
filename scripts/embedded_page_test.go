@@ -241,3 +241,23 @@ func TestIsLongRequestSelectorMatchesStorageHealthCheck(t *testing.T) {
 		})
 	}
 }
+
+// Alert tests may wait on a slow endpoint (an SMTP test up to 15 s, a Dead
+// Man's Switch test two 10 s attempts and a retry), so the proxy gives them
+// the long budget the browser already allows (#787, #788).
+func TestIsLongRequestSelectorMatchesAlertTests(t *testing.T) {
+	for _, tc := range []struct{ method, path, want string }{
+		{"POST", "/api/v1/notifications/channels/test", "true"},
+		{"POST", "/api/v1/notifications/channels/7/test", "true"},
+		{"POST", "/api/v1/dead-mans-switch/test", "true"},
+		{"POST", "/api/v1/jobs/3/dead-mans-switch/test", "true"},
+		{"GET", "/api/v1/dead-mans-switch/test", "false"},
+		{"POST", "/api/v1/notifications/channels/7", "false"},
+		{"POST", "/api/v1/notifications/channels/0/test", "false"},
+		{"POST", "/api/v1/jobs/x/dead-mans-switch/test", "false"},
+	} {
+		if got := strings.TrimSpace(runPHP(t, fmt.Sprintf("vault_is_long_request(%q, %q)", tc.method, tc.path))); got != tc.want {
+			t.Errorf("vault_is_long_request(%q, %q) = %s, want %s", tc.method, tc.path, got, tc.want)
+		}
+	}
+}

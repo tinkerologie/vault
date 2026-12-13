@@ -427,6 +427,11 @@ func TestContainerGroupFallbackArchivesWhileStopped(t *testing.T) {
 	if f.backup.views["db"] || f.backup.settings["db"][engine.SettingSnapshotViewRequired] != nil {
 		t.Error("no snapshot was taken, so none may be required")
 	}
+	for _, n := range []string{"db", "app"} {
+		if f.backup.settings[n][engine.SettingRunningBeforeStop] != true {
+			t.Errorf("%s was running before the group stopped it, so its backup must say so: %v", n, f.backup.settings[n])
+		}
+	}
 	res := f.results(t, run)
 	if res["db"]["snapshot_mode"] != "fallback" || !strings.Contains(res["db"]["snapshot_fallback_reason"].(string), "not ZFS or btrfs") {
 		t.Errorf("db = %v", res["db"])
@@ -636,6 +641,11 @@ func TestContainerGroupNeverStartsWhatItDidNotStop(t *testing.T) {
 	if f.running("idle") {
 		t.Fatal("a container that was not running was started")
 	}
+	for _, n := range []string{"app", "idle"} {
+		if _, set := f.backup.settings[n][engine.SettingRunningBeforeStop]; set {
+			t.Errorf("%s was not stopped by the group: %v", n, f.backup.settings[n])
+		}
+	}
 	if f.backup.views["app"] || f.backup.views["idle"] {
 		t.Error("only members the group stopped read the shared snapshot")
 	}
@@ -674,6 +684,9 @@ func TestStopAllSharedSnapshotRestartsEligibleContainersEarly(t *testing.T) {
 	}
 	if f.backup.views["media"] || f.backup.settings["media"][engine.SettingSnapshotViewRequired] != nil {
 		t.Error("media stays stopped and archives its live (stopped) tree")
+	}
+	if f.backup.settings["media"][engine.SettingRunningBeforeStop] != true {
+		t.Errorf("media was running before the batch stop, so its backup must say so: %v", f.backup.settings["media"])
 	}
 	if !f.backup.dumps["db"] {
 		t.Error("db's pre-stop dump must reach its backup")

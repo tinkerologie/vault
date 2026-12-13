@@ -660,8 +660,12 @@ func TestLiveContainerChunkedDifferentialCarriesUnchangedDatabase(t *testing.T) 
 	if err := repo.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if len(reports) != 0 {
-		t.Fatalf("an unchanged database needs no snapshot: %+v", reports)
+	// Nothing was snapshotted again, but the Restore Point still holds the
+	// carried snapshots: the report names them, so a Restore Drill finds
+	// them and the size history sees the whole set.
+	if len(reports) != 1 || !reports[0].Captured || !reports[0].Meta.Validated || reports[0].Meta.Kind != DatabaseSQLite ||
+		reports[0].Meta.UncompressedBytes <= 0 || reports[0].Failed() {
+		t.Fatalf("reports = %+v, want the carried databases reported", reports)
 	}
 	m, _ := repo.GetManifest(secondID)
 	sub, err := repo.GetManifest(m.Files[containerVolPrefix+"/config"].Chunks[0])
@@ -685,5 +689,28 @@ func TestFolderChunkedBackupRefusesAnUnauthorisedPath(t *testing.T) {
 	ctx := WithDatabaseDumpStageDir(context.Background(), t.TempDir())
 	if _, err := (&FolderHandler{}).BackupChunked(ctx, folderItem("/etc", nil), repo, nil, nil); err == nil || !strings.Contains(err.Error(), "refusing") {
 		t.Fatalf("err = %v, want a refusal before any SQLite work", err)
+	}
+}
+
+// When only some databases changed, the size reported is the whole set the
+// Restore Point holds, not just the new copies, so the size history does
+// not see a false drop.
+func TestReportCountsCarriedDatabases(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "old.db")
+	writeFile458(t, path, strings.Repeat("x", 4096))
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := newSQLiteVolumeSet(dir)
+	set.carried[path] = sqliteCandidate{abs: path, rel: "old.db", info: info}
+	sq := newSQLiteItemSnapshots("app", t.TempDir())
+	sq.sets = []*sqliteVolumeSet{set}
+	sq.attempted, sq.bytes = 1, 1000
+	sq.records = []SQLiteSnapshotRecord{{Volume: "/config", Path: "new.db", Bytes: 1000}}
+	rep, ok := sq.report()
+	if !ok || !rep.Captured || !rep.Meta.Validated || rep.Meta.UncompressedBytes != 1000+4096 {
+		t.Fatalf("report = %+v, want both databases counted", rep)
 	}
 }

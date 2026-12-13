@@ -297,6 +297,7 @@ func (o *containerOrchestration) prepare(ctx context.Context, name string, setti
 		return ctx
 	}
 	settings["no_stop"] = true
+	settings[engine.SettingRunningBeforeStop] = true
 	if g.dumpCtx != nil {
 		if d, ok := engine.PreStopDatabaseDumpFrom(g.dumpCtx, name); ok {
 			ctx = engine.WithPreStopDatabaseDumps(ctx, map[string]*engine.LiveDatabaseDump{name: d})

@@ -407,10 +407,14 @@ func (b *stopAllBatch) markRestarted(stopped []engine.ContainerStopTarget, failu
 }
 
 // prepare makes a container that restarted from the shared snapshot
-// archive from it, and only from it.
+// archive from it, and only from it, and has a container the batch stopped
+// saved as running.
 func (b *stopAllBatch) prepare(ctx context.Context, name string, settings map[string]any) context.Context {
 	if b == nil {
 		return ctx
+	}
+	if out := b.outcomes[name]; out != nil && out.managed {
+		settings[engine.SettingRunningBeforeStop] = true
 	}
 	v, ok := b.views[name]
 	if !ok {

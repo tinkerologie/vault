@@ -452,7 +452,8 @@ func shortDigest(sha string) string {
 }
 
 // journal records phase before its step. Errors are returned for the
-// caller to decide; after the stop they are only logged.
+// caller to decide: the stop and the create need their entry, the other
+// steps only log a failure.
 func (p *PendingContainerUpdate) journal(phase string) error {
 	p.entry.Phase = phase
 	if p.target.Journal == nil {
@@ -493,7 +494,7 @@ func (p *PendingContainerUpdate) Stop(ctx, abort context.Context) error {
 	if err := p.journal(JournalStopping); err != nil {
 		return fmt.Errorf("not stopping %s: recording the update: %w", p.target.Name, err)
 	}
-	opts := client.ContainerStopOptions{Timeout: StopTimeoutOption(p.target.StopTimeoutSeconds)}
+	opts := withOwnStopTimeout(client.ContainerStopOptions{Timeout: StopTimeoutOption(p.target.StopTimeoutSeconds)}, ownStopTimeout(p.inspect.Config))
 	sctx, cancel := detachedStopCtx(ctx, opts.Timeout)
 	defer cancel()
 	stopped := context.AfterFunc(abort, cancel)
@@ -588,7 +589,17 @@ func (p *PendingContainerUpdate) Replace(abort context.Context) ContainerUpdateO
 		return out
 	}
 
-	_ = p.journal(JournalCreating)
+	// A replacement the journal does not know of could not be removed by
+	// the repair after a crash, so the update stops here when the create
+	// step cannot be recorded.
+	if err := p.journal(JournalCreating); err != nil {
+		out := p.rollback(abort, "", fmt.Errorf("recording the update before creating the replacement: %w", err))
+		if out.Status == UpdateRolledBack {
+			// Not the new image's fault: do not skip its digest later.
+			out.Status = UpdateFailed
+		}
+		return out
+	}
 	newID, baseline, err := p.createAndStart(abort)
 	if err == nil {
 		if herr := verifyUpdatedContainer(abort, p.cli, newID, baseline, p.target.HealthObserve); herr != nil {

@@ -129,3 +129,27 @@ func TestLeftRenamedReasonNamesThePendingRepair(t *testing.T) {
 		t.Fatalf("app = %v", au)
 	}
 }
+
+// The journal of the create step is saved to disk too: a power loss after
+// the replacement exists must find a row that lets the repair remove it and
+// put the original back, and a failed save stops the update.
+func TestCreatingJournalIsWrittenThroughInHybridMode(t *testing.T) {
+	f := newUpdateFixture(t, "one_by_one", "", "", true, [][2]string{{"app", ""}})
+	sm := db.NewSnapshotManager(f.d, filepath.Join(t.TempDir(), "vault.db"), "")
+	f.r.SetSnapshotManager(sm)
+	hook := f.r.journalInto(f.jobID, 0, &journalRow{})
+	if err := hook(engine.UpdateJournalEntry{Name: "app", OriginalID: "orig", Phase: engine.JournalCreating}); err != nil {
+		t.Fatal(err)
+	}
+	if sm.LastSnapshot().IsZero() {
+		t.Fatal("the creating journal was not saved to disk")
+	}
+
+	g := newUpdateFixture(t, "one_by_one", "", "", true, [][2]string{{"app", ""}})
+	g.r.SetSnapshotManager(db.NewSnapshotManager(g.d, "", ""))
+	hook = g.r.journalInto(g.jobID, 0, &journalRow{})
+	err := hook(engine.UpdateJournalEntry{Name: "app", OriginalID: "orig", Phase: engine.JournalCreating})
+	if err == nil || !strings.Contains(err.Error(), "saving the update journal to disk") {
+		t.Fatalf("hook = %v, want a save error", err)
+	}
+}
