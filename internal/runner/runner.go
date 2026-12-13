@@ -1343,9 +1343,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// Items that succeeded but could not archive every file intact
 		// (issue #393) — enough on its own to make the run partial.
 		itemsWithSkips int
-		itemResults    []map[string]any
-		itemChecksums  = make(map[string]map[string]string)
-		vmCheckpoints  = make(map[string]string)
+		// Items whose Database Dump failed while their volume files were
+		// still archived (#790) — also enough to make the run partial.
+		itemsWithDumpFailures int
+		itemResults           []map[string]any
+		itemChecksums         = make(map[string]map[string]string)
+		vmCheckpoints         = make(map[string]string)
 		// zfsSnapshots records the ZFS snapshot created per item so the next
 		// incremental/differential run can resolve its -i parent from the
 		// restore point instead of guessing (issue #180).
@@ -1399,6 +1402,15 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				}
 			}
 		}
+	}
+
+	// stop_all mode: Database Dumps need a running server, so the pre-stop
+	// live-dump hook runs immediately before the ordered stop and the
+	// container backups consume its results (#790).
+	if job.ContainerMode == "stop_all" {
+		var cleanupDumps func()
+		ctx, cleanupDumps = r.preStopDatabaseDumps(ctx, runID, items, resolvedIDs, dest)
+		defer cleanupDumps()
 	}
 
 	// stop_all mode: stop all container items up-front in reverse start
@@ -1783,6 +1795,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					skippedFilesMessage(item.ItemName, item.ItemType, skipped),
 					map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "skipped_files": skipped})
 			}
+			if r.noteDatabaseDump(runID, jobID, item.ItemName, resEntry, result) {
+				itemsWithDumpFailures++
+			}
 			// For ZFS items, capture the snapshot the engine created so future
 			// incremental/differential backups can reference it as their -i
 			// parent (issue #180).
@@ -2074,6 +2089,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 						skippedFilesMessage(s.dbItem.ItemName, s.dbItem.ItemType, skipped),
 						map[string]any{"item_name": s.dbItem.ItemName, "item_type": s.dbItem.ItemType, "skipped_files": skipped})
 				}
+				if r.noteDatabaseDump(runID, jobID, s.dbItem.ItemName, resEntry, s.result) {
+					itemsWithDumpFailures++
+				}
 				if s.dbItem.ItemType == "zfs" {
 					captureZFSResult(s.engineItem.Settings, s.result, s.dbItem.ItemName, zfsSnapshots, resEntry)
 				}
@@ -2134,7 +2152,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		failedNames = append(failedNames, name)
 	}
 
-	status := "completed"
+	var status string
 	// userCancelled tells us whether the cancellation came from the API
 	// (operator action) vs. ctx timeout / stall-detector goroutine.
 	// Operator cancels MUST NOT trigger retry; stall/timeout SHOULD.
@@ -2155,16 +2173,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			log.Printf("runner: job %d cancelled by stall watchdog (no progress for %v) after %v", jobID, stallCancelTimeout, time.Since(jobStart).Truncate(time.Second))
 			run.Log = fmt.Sprintf("Job cancelled: no data transferred for %v (stall watchdog)", stallCancelTimeout)
 		}
-	} else if itemsFailed > 0 && itemsDone == 0 {
-		status = "failed"
-	} else if itemsFailed > 0 {
-		status = "partial"
-	} else if itemsWithSkips > 0 {
-		// Every item succeeded, but at least one could not read every file it
-		// was asked to archive. Reporting that as a clean "completed" would
-		// hide the gap, so it reuses the existing partial status and its
-		// JobPartial notification (issue #393).
-		status = "partial"
+	} else {
+		// Skipped unreadable files (issue #393) and failed Database Dumps
+		// (#790) make an otherwise clean run partial: reporting "completed"
+		// would hide the gap, so both reuse the partial status and its
+		// JobPartial notification.
+		status = backupRunStatus(itemsDone, itemsFailed, itemsWithSkips, itemsWithDumpFailures)
 	}
 
 	// Safety net (#138): items were configured and survived stale detection, yet
@@ -3324,6 +3338,9 @@ func itemManifestIDs(metadata string) ([]dedup.ID, error) {
 func (r *Runner) backupItem(ctx context.Context, runID int64, item engine.BackupItem, dest db.StorageDestination, storagePath string, verify bool, passphrase string, compression string, concurrency int, parentRP *db.RestorePoint) (*engine.BackupResult, map[string]string, error) {
 	if dest.DedupEnabled {
 		handler, err := newHandler(item.Type)
+		if item.Type == "container" {
+			handler, err = r.newContainerBackupHandler()
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -3437,7 +3454,12 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 
 	engine.ReportDetail(ctx, item.Name, engine.ProgressDetail{Phase: engine.PhaseProcessing})
 	store := r.beginPhase(runID, item.Name, "dedup store")
-	manifestID, err := handler.BackupChunked(ctx, item, repo, parent, progress)
+	// BackupChunked returns only an ID, so a container's Database Dump outcome
+	// travels back through the context (#790).
+	dumpCtx, attachDumpReport := captureDatabaseDumpReport(ctx)
+	dumpCtx, cleanupDumpStaging := r.withChunkedDumpStaging(dumpCtx, item, dest)
+	defer cleanupDumpStaging()
+	manifestID, err := handler.BackupChunked(dumpCtx, item, repo, parent, progress)
 	if err == nil {
 		if flushErr := repo.Flush(); flushErr != nil {
 			err = fmt.Errorf("repo flush: %w", flushErr)
@@ -3525,6 +3547,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 	if verified {
 		result.Meta[metaDedupVerified] = true
 	}
+	attachDumpReport(result)
 	return result, nil, nil
 }
 

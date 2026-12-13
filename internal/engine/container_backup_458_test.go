@@ -41,9 +41,7 @@ func TestContainerBackupDatabaseDump458(t *testing.T) {
 		script     execScript
 		wantErr    string
 	}{
-		{name: "stopped container", wantErr: "a dump needs the server running"},
-		{name: "crash-looping container", running: true, restarting: true, wantErr: "it may be in a crash loop"},
-		{name: "dump fails", running: true, script: execScript{exitCode: 1}, wantErr: "dumping postgres database for db"},
+		// Dump failures fail soft (#790); see TestClassicBackupDumpFailureFailsSoft.
 		{name: "dump taken live", running: true, script: execScript{output: muxFrame(1, "-- dump\n")}},
 	}
 	for _, tt := range tests {
