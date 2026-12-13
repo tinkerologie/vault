@@ -69,6 +69,8 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
     if (data && data.conflicts) err.conflicts = data.conflicts
     if (data && data.unmet_gates) err.unmet_gates = data.unmet_gates
     if (data && data.validation) err.validation = data.validation
+    // A failed Dead Man's Switch Test Ping still reports what the monitor said.
+    if (data && 'latency_ms' in data) err.ping = { status_code: data.status_code, latency_ms: data.latency_ms }
     throw err
   }
   return data
@@ -319,6 +321,14 @@ export const api = {
   deleteNotificationChannel: (id) => request('DELETE', `/notifications/channels/${id}`),
   testNotificationChannel: (id) => request('POST', `/notifications/channels/${id}/test`, null, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
   testNotificationDraft: (draft) => request('POST', '/notifications/channels/test', draft, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+  // Dead Man's Switch (#788). Test Pings may retry once, so they get the long timeout.
+  getDeadMansSwitch: () => request('GET', '/dead-mans-switch'),
+  updateDeadMansSwitch: (data) => request('PUT', '/dead-mans-switch', data),
+  testDeadMansSwitch: (draft = null) => request('POST', '/dead-mans-switch/test', draft, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+  getJobDeadMansSwitch: (jobId) => request('GET', `/jobs/${jobId}/dead-mans-switch`),
+  updateJobDeadMansSwitch: (jobId, data) => request('PUT', `/jobs/${jobId}/dead-mans-switch`, data),
+  deleteJobDeadMansSwitch: (jobId) => request('DELETE', `/jobs/${jobId}/dead-mans-switch`),
+  testJobDeadMansSwitch: (jobId, draft = null) => request('POST', `/jobs/${jobId}/dead-mans-switch/test`, draft, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
 
   // Server key (vault.key) as the raw file, for an off-server copy (#451).
   downloadServerKey: async () => {
