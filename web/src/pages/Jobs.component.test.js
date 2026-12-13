@@ -238,6 +238,33 @@ describe('Jobs page — Imported History visibility & read-only Destination filt
     expect(savedPayload.items).toHaveLength(1)
     expect(JSON.parse(savedPayload.items[0].settings)).toMatchObject({ group: 'media', appdata_only: true })
   })
+
+  it('saves Container Options and per-container overrides (#798)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, container_order: 'custom', respect_autostart_delays: false, default_stop_timeout_seconds: 0, items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const custom = await screen.findByRole('radio', { name: /Job item order/i })
+    expect(custom.checked).toBe(true)
+    await fireEvent.click(screen.getByRole('radio', { name: /Unraid Docker tab/i }))
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Respect Unraid autostart delays/i }))
+    await fireEvent.change(screen.getByLabelText(/Default stop timeout/i), { target: { value: '30' } })
+    await fireEvent.change(screen.getByLabelText(/Stop timeout.*for plex/i), { target: { value: '120' } })
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Keep plex running/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload).toMatchObject({ container_order: 'unraid', respect_autostart_delays: true, default_stop_timeout_seconds: 30 })
+    expect(JSON.parse(payload.items[0].settings)).toMatchObject({ stop_timeout_seconds: 120, no_stop: true })
+  })
 })
 
 describe('Jobs page — Flash Drive Backup (#796)', () => {

@@ -20,6 +20,14 @@ _Avoid_: job item when referring to resolved execution
 A named set of container Job Items within a Job that stop, back up, and start together as a coordinated unit.
 _Avoid_: stack, batch when referring to a subset of a Job's containers
 
+**Container Order**:
+The order a Job stops and restarts its containers: the Unraid Docker-tab order, or the Job's own item order. Containers stop in the reverse of their start order.
+_Avoid_: priority, boot order when referring to a Job's container sequence
+
+**Autostart Delay**:
+The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
+_Avoid_: start delay, sleep
+
 **Destination**:
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location

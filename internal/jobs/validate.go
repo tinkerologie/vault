@@ -36,9 +36,11 @@ var jobEnums = map[string][]string{
 	// This list said "all_at_once", so saving a job in Batch mode was rejected
 	// (issue #261).
 	"container_mode": {"one_by_one", "stop_all"},
-	"vm_mode":        {"snapshot", "cold"},
-	"verify_mode":    {"quick", "deep"},
-	"notify_on":      {"always", "failure", "never"},
+	// #798: "unraid" follows the Docker-tab order, "custom" the item order.
+	"container_order": {db.ContainerOrderUnraid, db.ContainerOrderCustom},
+	"vm_mode":         {"snapshot", "cold"},
+	"verify_mode":     {"quick", "deep"},
+	"notify_on":       {"always", "failure", "never"},
 }
 
 // validateEnum reports whether value is allowed for field. An empty value is
@@ -104,6 +106,7 @@ func normalize(job *db.Job) error {
 		"compression":       job.Compression,
 		"encryption":        job.Encryption,
 		"container_mode":    job.ContainerMode,
+		"container_order":   job.ContainerOrder,
 		"vm_mode":           job.VMMode,
 		"verify_mode":       job.VerifyMode,
 		"notify_on":         job.NotifyOn,
@@ -134,7 +137,54 @@ func normalize(job *db.Job) error {
 		job.MaxParallelUploads = 0
 	}
 
+	if err := validateStopTimeout("default_stop_timeout_seconds", job.DefaultStopTimeout()); err != nil {
+		return err
+	}
+
 	job.CompressionLevel = normalizeCompressionLevel(job.Compression, job.CompressionLevel)
+	return nil
+}
+
+// MaxStopTimeoutSeconds bounds a graceful container stop timeout (#798).
+const MaxStopTimeoutSeconds = 600
+
+// validateStopTimeout accepts 0 (use the next fallback) or 1-600 seconds.
+func validateStopTimeout(field string, seconds int) error {
+	if seconds < 0 || seconds > MaxStopTimeoutSeconds {
+		return invalid(field, "%s must be between 1 and %d seconds, or 0 for the default", field, MaxStopTimeoutSeconds)
+	}
+	return nil
+}
+
+// validateContainerItemSettings checks the per-container orchestration
+// overrides (#798). Settings that do not parse are left to the existing
+// item handling, which treats them as empty.
+func validateContainerItemSettings(items []db.JobItem) error {
+	for _, item := range items {
+		if item.ItemType != "container" {
+			continue
+		}
+		settings, err := item.ParsedSettings()
+		if err != nil {
+			continue
+		}
+		if v, ok := settings["no_stop"]; ok && v != nil {
+			if _, isBool := v.(bool); !isBool {
+				return invalid("no_stop", "no_stop for %s must be true or false", item.ItemName)
+			}
+		}
+		v, ok := settings["stop_timeout_seconds"]
+		if !ok || v == nil {
+			continue
+		}
+		n, isNum := v.(float64)
+		if !isNum || n != float64(int(n)) {
+			return invalid("stop_timeout_seconds", "stop_timeout_seconds for %s must be a whole number of seconds", item.ItemName)
+		}
+		if err := validateStopTimeout("stop_timeout_seconds", int(n)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
