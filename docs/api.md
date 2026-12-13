@@ -469,15 +469,15 @@ A switch has `job_id` (`0` for Global), `configured`, `enabled`, `mode` (`health
 
 Each mode speaks its monitor's own protocol:
 
-- `healthchecks`: `POST` with a plain-text summary of at most 10 KB; `/start` is appended when a Job's Backup Run starts and `/fail` when unhealthy. A `200` answer of `OK (not found)` or `OK (rate limited)` counts as a delivery error.
+- `healthchecks`: `POST` with a plain-text summary of at most 10 KB; `/start` is appended when a Job's Backup Run starts and `/fail` when unhealthy. A `200` answer of `OK (not found)` or `OK (rate limited)` (any `OK (…)` answer) counts as a delivery error.
 - `uptime_kuma`: `GET` with `status=up` or `status=down` and `msg` (at most 250 characters) set in the query; other query keys and the path are left as entered.
 - `generic`: `GET` the URL exactly as entered, only when healthy. Unhealthy check-ins are always withheld.
 
-Every request times out after 10 seconds and is retried once after 3 seconds on a network error or a `5xx`, never on a `4xx`. Check-ins never delay a Backup Run.
+Every request times out after 10 seconds and is retried once after 3 seconds on a timeout, a network error or a `5xx`, never on a `4xx`. Check-ins never delay a Backup Run. Error text that Vault stores or returns is cut to 256 printable bytes, and a monitor's own reply text is never echoed.
 
-The Global switch checks in about 30 seconds after the daemon starts, then every `interval`. It reports unhealthy when an enabled, scheduled, local Job is overdue, its newest decisive run failed without acknowledgement and with no retry pending, a Destination one of those Jobs uses has an open breaker or a failed health check, or an unacknowledged critical Anomaly is open. Disabled, manual-only, Legacy History and replicated Jobs, warning Anomalies and `server_key_at_risk` never count; Partial Backups count only with `treat_partial_unhealthy`. `withhold_unhealthy` sends nothing instead of an explicit fail.
+The Global switch checks in about 30 seconds after the daemon starts, then every `interval`. It reports unhealthy when an enabled, scheduled, local Job is overdue (a Job that has never succeeded is overdue a day after its first scheduled run), its newest decisive run failed without acknowledgement and with no retry pending, a Destination one of those Jobs uses has an open breaker or a failed health check, or an unacknowledged critical Anomaly is open. Disabled, manual-only, Imported History and replicated Jobs, warning Anomalies and `server_key_at_risk` never count; Partial Backups count only with `treat_partial_unhealthy`. With `withhold_unhealthy`, Vault skips an unhealthy check-in instead of sending an explicit fail. If the switch's settings cannot be read, Vault records a `delivery_error` and tries again after 1 minute, doubling up to the interval.
 
-A Job's switch reports healthy after a successful scheduled or manual Backup Run, fail after a Partial Backup (healthy with `partial_healthy`) or a failure once retries are used up, and nothing for skipped or cancelled runs.
+A Job's switch reports healthy after a successful scheduled or manual Backup Run, and fail after a Partial Backup (healthy with `partial_healthy`), a failure once retries are used up, a stall-cancelled run with no retry pending, or a retry that is skipped with none left. A skipped first attempt and an operator's cancel send nothing; after `/start`, Healthchecks.io then alerts when its grace time runs out.
 
 A Test Ping always sends the healthy signal and returns `200` with `ok`, `sent`, `status_code` and `latency_ms`, or `502` with the same fields and `error`. It does not change `last_status`. A switch whose URL this server's `vault.key` cannot open returns `409` (Credentials Locked). A failed check-in records `delivery_error` and writes one Activity Log warning per switch per hour.
 

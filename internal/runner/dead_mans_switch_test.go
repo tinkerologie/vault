@@ -92,7 +92,7 @@ func TestAllItemsMissingIsAFinalFailure(t *testing.T) {
 	}
 }
 
-func TestBreakerSkipSendsNothing(t *testing.T) {
+func TestBreakerSkipOfAFirstAttemptIsReportedAsSkipped(t *testing.T) {
 	r, database, storageDir := setupTestRunner(t)
 	sw := &recordingSwitch{}
 	r.SetDeadMansSwitch(sw)
@@ -105,7 +105,102 @@ func TestBreakerSkipSendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.RunJob(jobID)
-	if len(sw.started) != 0 || len(sw.finished) != 0 {
-		t.Fatalf("breaker skip reached the switch: %v %+v", sw.started, sw.finished)
+	// No /start: the run never began. The switch decides that a first
+	// attempt's skip sends nothing.
+	if len(sw.started) != 0 || len(sw.finished) != 1 {
+		t.Fatalf("started=%v finished=%+v", sw.started, sw.finished)
+	}
+	if o := sw.finished[0]; o.Status != "skipped" || o.RetryAttempt != 0 || o.RetryPending {
+		t.Fatalf("outcome = %+v", o)
+	}
+}
+
+// A failed run's retry can end in a breaker skip, which schedules nothing
+// more: the outcome must say this was a retry with none left, so the switch
+// sends the fail the first failure withheld.
+func TestBreakerSkippedRetryClosesTheChain(t *testing.T) {
+	r, database, storageDir := setupTestRunner(t)
+	sw := &recordingSwitch{}
+	r.SetDeadMansSwitch(sw)
+	if err := database.SetSetting("retry_max_default", "3"); err != nil {
+		t.Fatal(err)
+	}
+	jobID := d458Seed(t, database, storageDir, d458Job{
+		job:   db.Job{Name: "broken", Compression: "none", Encryption: "none"},
+		items: []db.JobItem{d458BrokenItem("broken-item")},
+	})
+	r.RunJob(jobID)
+	failedRun := d458LatestRun(t, database, jobID)
+	job, _ := database.GetJob(jobID)
+	if err := database.OpenBreaker(job.StorageDestID, 5); err != nil {
+		t.Fatal(err)
+	}
+	r.RunJobRetry(jobID, failedRun.ID, 1)
+	if len(sw.finished) != 2 {
+		t.Fatalf("finished = %+v", sw.finished)
+	}
+	if o := sw.finished[1]; o.Status != "skipped" || o.RetryAttempt != 1 || o.RetryPending {
+		t.Fatalf("breaker-skipped retry = %+v", o)
+	}
+}
+
+func TestPreflightSkippedFinalRetryClosesTheChain(t *testing.T) {
+	r, d := newTestRunner(t)
+	sw := &recordingSwitch{}
+	r.SetDeadMansSwitch(sw)
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	jobID := d458Seed(t, d, missing, d458Job{
+		job:   db.Job{RetryMaxOverride: new(int64(1))},
+		items: []db.JobItem{d458FolderItem(t, "a")},
+	})
+	r.RunJob(jobID) // preflight skip, retry pending
+	first := d458LatestRun(t, d, jobID)
+	r.RunJobRetry(jobID, first.ID, 1) // final attempt, skipped again
+	if len(sw.finished) != 2 {
+		t.Fatalf("finished = %+v", sw.finished)
+	}
+	if o := sw.finished[0]; o.Status != "skipped" || !o.RetryPending {
+		t.Errorf("first preflight skip = %+v", o)
+	}
+	if o := sw.finished[1]; o.Status != "skipped" || o.RetryAttempt != 1 || o.RetryPending {
+		t.Errorf("final preflight skip = %+v", o)
+	}
+}
+
+func TestStallCancelledRunIsNotAUserCancel(t *testing.T) {
+	r, d := newTestRunner(t)
+	sw := &recordingSwitch{}
+	r.SetDeadMansSwitch(sw)
+	script, started, release := d458GatedPreScript(t)
+	jobID := d458Seed(t, d, "", d458Job{
+		job:   db.Job{PreScript: script, RetryMaxOverride: new(int64(0))},
+		items: []db.JobItem{d458FolderItem(t, "a")},
+	})
+	d458RunGated(t, r, jobID, started, release, func() {
+		r.cancelMu.Lock()
+		fn := r.cancelFn
+		r.cancelMu.Unlock()
+		fn() // the watchdog's cancel: no Cancelling flag
+	})
+	if len(sw.finished) != 1 {
+		t.Fatalf("finished = %+v", sw.finished)
+	}
+	if o := sw.finished[0]; o.Status != "cancelled" || o.UserCancelled || o.RetryPending {
+		t.Fatalf("stall-cancelled outcome = %+v", o)
+	}
+}
+
+func TestUserCancelledRunIsMarked(t *testing.T) {
+	r, d := newTestRunner(t)
+	sw := &recordingSwitch{}
+	r.SetDeadMansSwitch(sw)
+	script, started, release := d458GatedPreScript(t)
+	jobID := d458Seed(t, d, "", d458Job{
+		job:   db.Job{PreScript: script},
+		items: []db.JobItem{d458FolderItem(t, "a")},
+	})
+	d458RunGated(t, r, jobID, started, release, func() { _ = r.CancelJob(jobID) })
+	if len(sw.finished) != 1 || sw.finished[0].Status != "cancelled" || !sw.finished[0].UserCancelled {
+		t.Fatalf("finished = %+v", sw.finished)
 	}
 }

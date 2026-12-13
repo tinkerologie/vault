@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/health"
@@ -279,8 +283,13 @@ func TestJobOutcomeSignals(t *testing.T) {
 		{"partial healthy override", JobOutcome{Status: "partial", ItemsTotal: 5, ItemsDone: 4, ItemsFailed: 1}, true, "/ping/job-uuid-0002"},
 		{"failure after final retry", JobOutcome{Status: "failed", ItemsTotal: 5, ItemsFailed: 5}, false, "/ping/job-uuid-0002/fail"},
 		{"failure with retry pending", JobOutcome{Status: "failed", RetryPending: true}, false, ""},
-		{"skipped", JobOutcome{Status: "skipped"}, false, ""},
-		{"cancelled", JobOutcome{Status: "cancelled"}, false, ""},
+		{"skipped first attempt", JobOutcome{Status: "skipped"}, false, ""},
+		{"skipped retry, more pending", JobOutcome{Status: "skipped", RetryAttempt: 1, RetryPending: true}, false, ""},
+		{"skipped retry closes the chain", JobOutcome{Status: "skipped", RetryAttempt: 2}, false, "/ping/job-uuid-0002/fail"},
+		{"user cancel", JobOutcome{Status: "cancelled", UserCancelled: true}, false, ""},
+		{"user cancel of a retry", JobOutcome{Status: "cancelled", UserCancelled: true, RetryAttempt: 1}, false, ""},
+		{"stall cancel with retry pending", JobOutcome{Status: "cancelled", RetryPending: true}, false, ""},
+		{"stall cancel, no retry left", JobOutcome{Status: "cancelled"}, false, "/ping/job-uuid-0002/fail"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newServiceFixture(t)
@@ -542,5 +551,125 @@ func TestLockedJobSwitchIsSkipped(t *testing.T) {
 func TestJobScopeFallsBackToID(t *testing.T) {
 	if got := jobScope(db.DeadMansSwitch{JobID: 7}, ""); got != "Job #7" {
 		t.Fatalf("scope = %q", got)
+	}
+}
+
+func TestClosingSummariesSayWhy(t *testing.T) {
+	for _, tc := range []struct {
+		o    JobOutcome
+		want string
+	}{
+		{JobOutcome{JobName: "A", Status: "skipped", RetryAttempt: 2}, `Job "A": retry 2 skipped (destination unavailable); backup failed`},
+		{JobOutcome{JobName: "A", Status: "cancelled"}, `Job "A": stalled and cancelled; backup failed`},
+	} {
+		if got := jobSummary(tc.o); got != tc.want {
+			t.Errorf("summary = %q, want %q", got, tc.want)
+		}
+	}
+}
+
+// One failed read of the Global switch must not end check-ins: the loop
+// records the error where the health summary sees it and tries again.
+func TestRunRetriesAFailedGlobalRead(t *testing.T) {
+	f := newServiceFixture(t)
+	f.global(nil)
+	f.svc.now = time.Now
+	f.svc.startupDelay = time.Millisecond
+	f.svc.readRetry = 5 * time.Millisecond
+	f.svc.interval = func(string) time.Duration { return time.Hour }
+	var mu sync.Mutex
+	failures := 3
+	real := f.svc.loadGlobal
+	f.svc.loadGlobal = func() (db.DeadMansSwitch, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if failures > 0 {
+			failures--
+			return db.DeadMansSwitch{}, errors.New("database is locked")
+		}
+		return real()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.svc.Run(ctx); close(done) }()
+	waitFor(t, func() bool { return len(f.fake.got()) == 1 })
+	cancel()
+	<-done
+	if g := f.reload(0); g.LastStatus != db.DeadMansSwitchOK || g.LastError != "" {
+		t.Fatalf("after recovery = %+v", g)
+	}
+}
+
+func TestFailedGlobalReadIsRecordedForTheHealthSummary(t *testing.T) {
+	f := newServiceFixture(t)
+	f.global(nil)
+	f.svc.now = time.Now
+	f.svc.readRetry = 2 * time.Millisecond
+	var calls atomic.Int32
+	f.svc.loadGlobal = func() (db.DeadMansSwitch, error) {
+		calls.Add(1)
+		return db.DeadMansSwitch{}, errors.New("disk I/O error")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.svc.Run(ctx); close(done) }()
+	waitFor(t, func() bool { return calls.Load() >= 3 })
+	cancel()
+	<-done
+	g := f.reload(0)
+	if g.LastStatus != db.DeadMansSwitchDeliveryError || !strings.Contains(g.LastError, "could not be read") {
+		t.Fatalf("global = %+v", g)
+	}
+	o, err := f.d.DeadMansSwitchOverview(context.Background())
+	if err != nil || o.DeliveryErrors != 1 {
+		t.Fatalf("overview = %+v, %v", o, err)
+	}
+}
+
+func TestReadBackoffDoublesUpToTheInterval(t *testing.T) {
+	s := &Service{readRetry: time.Minute}
+	got := []time.Duration{}
+	for i := 1; i <= 6; i++ {
+		got = append(got, s.readBackoff(i, 15*time.Minute))
+	}
+	want := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 15 * time.Minute, 15 * time.Minute}
+	if !slices.Equal(got, want) {
+		t.Fatalf("backoff = %v, want %v", got, want)
+	}
+}
+
+func TestErrorTextIsPrintableAndShort(t *testing.T) {
+	raw := "line one\nline\ttwo\x1b[31m" + strings.Repeat("é", 400)
+	got := ErrorText(errors.New(raw))
+	if len(got) > MaxErrorBytes || !utf8.ValidString(got) {
+		t.Fatalf("len=%d valid=%v", len(got), utf8.ValidString(got))
+	}
+	for _, r := range got {
+		if !unicode.IsPrint(r) {
+			t.Fatalf("unprintable %q in %q", r, got)
+		}
+	}
+	if !strings.HasPrefix(got, "line one line two [31m") {
+		t.Fatalf("got %q", got)
+	}
+	if ErrorText(nil) != "" {
+		t.Fatal("nil error has text")
+	}
+}
+
+func TestRecordedErrorsAreSanitised(t *testing.T) {
+	f := newServiceFixture(t)
+	jobID := f.jobSwitch(ModeHealthchecks, nil)
+	sw := f.reload(jobID)
+	long := errors.New("bad\n" + strings.Repeat("x", 2000))
+	if err := f.svc.record(sw, "Job \"Appdata\"", "", false, long); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.reload(jobID).LastError; len(got) > MaxErrorBytes || strings.ContainsAny(got, "\n") {
+		t.Fatalf("last_error = %q", got)
+	}
+	w := f.warnings()
+	if len(w) != 1 || len(w[0].Details) > 1024 || strings.Contains(w[0].Details, `\n`) {
+		t.Fatalf("warning = %+v", w)
 	}
 }

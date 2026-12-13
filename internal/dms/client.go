@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/outbound"
@@ -68,6 +69,8 @@ const (
 	MaxKumaMsgRunes = 250
 	// MaxURLLength bounds a stored push URL.
 	MaxURLLength = 2048
+	// MaxErrorBytes caps error text Vault stores or shows from a check-in.
+	MaxErrorBytes = 256
 	// RetryDelay is the wait before the single retry of a transient error.
 	RetryDelay = 3 * time.Second
 )
@@ -145,7 +148,7 @@ func (c *Client) Send(ctx context.Context, mode, pushURL string, sig Signal, sum
 		return Result{}, err
 	}
 	res, err := c.attempt(ctx, method, target, body)
-	if err != nil && retryable(err) {
+	if err != nil && retryable(ctx, err) {
 		if serr := c.sleep(ctx, RetryDelay); serr != nil {
 			return res, serr
 		}
@@ -173,21 +176,36 @@ func (c *Client) attempt(ctx context.Context, method, target string, body []byte
 	}
 	if err == nil && resp != nil {
 		if b := strings.TrimSpace(string(resp.Body)); strings.HasPrefix(b, "OK (") {
-			// Healthchecks.io: "OK (not found)", "OK (rate limited)".
-			return res, fmt.Errorf("%w: %s", ErrMonitorRejected, strings.TrimSuffix(strings.TrimPrefix(b, "OK ("), ")"))
+			return res, rejection(b)
 		}
 	}
 	return res, err
 }
 
-// retryable reports a transient failure: a 5xx answer or a network error.
+// rejection maps a Healthchecks.io "OK (...)" answer to a fixed error. The
+// body is the endpoint's own text, so it is never echoed: only the two
+// documented answers get a specific reason.
+func rejection(body string) error {
+	switch body {
+	case "OK (not found)":
+		return fmt.Errorf("%w: check not found", ErrMonitorRejected)
+	case "OK (rate limited)":
+		return fmt.Errorf("%w: rate limited", ErrMonitorRejected)
+	}
+	return ErrMonitorRejected
+}
+
+// retryable reports a transient failure: a 5xx answer, a network error, or
+// an attempt that timed out while the caller's own deadline still holds.
 // A policy refusal, 4xx, redirect or rejected ping would fail again.
-func retryable(err error) bool {
+func retryable(ctx context.Context, err error) bool {
 	var se *outbound.StatusError
 	switch {
 	case errors.As(err, &se):
 		return se.Code >= 500
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+	case errors.Is(err, context.DeadlineExceeded):
+		return ctx.Err() == nil
+	case errors.Is(err, context.Canceled),
 		errors.Is(err, outbound.ErrBlockedAddress), errors.Is(err, outbound.ErrPlaintextPublic),
 		errors.Is(err, outbound.ErrSchemeNotAllowed), errors.Is(err, outbound.ErrUserinfo),
 		errors.Is(err, outbound.ErrRedirect), errors.Is(err, ErrMonitorRejected):
@@ -276,4 +294,27 @@ func secretParts(pushURL string) []string {
 		}
 	}
 	return out
+}
+
+// ErrorText is err's message made safe to store and show: whitespace and
+// control characters collapse to single spaces, and the result is capped at
+// MaxErrorBytes of valid UTF-8. It returns "" for a nil error.
+func ErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	var b strings.Builder
+	gap := false
+	for _, r := range err.Error() {
+		if unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			gap = b.Len() > 0
+			continue
+		}
+		if gap {
+			b.WriteByte(' ')
+			gap = false
+		}
+		b.WriteRune(r)
+	}
+	return capBytes(b.String(), MaxErrorBytes)
 }

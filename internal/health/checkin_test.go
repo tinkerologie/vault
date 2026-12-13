@@ -352,3 +352,28 @@ func TestCheckInStopsOnCancelAndStorageErrors(t *testing.T) {
 		}
 	}
 }
+
+// A scheduled Job that has never succeeded is overdue once its first
+// scheduled run after creation, plus the usual day of grace, has passed.
+func TestCheckInNeverSucceededJobBecomesOverdue(t *testing.T) {
+	f := newCheckInFixture(t)
+	old := f.job("Never ran", nil)
+	young := f.job("Brand new", nil)
+	skippedOnly := f.job("Always skipped", nil)
+	f.run(skippedOnly, "skipped", 30*time.Hour, nil)
+	// Daily at 02:00 and now is 12:00 on the 13th.
+	for id, created := range map[int64]time.Time{
+		old:         time.Date(2026, 12, 12, 1, 0, 0, 0, time.Local), // first run 12th 02:00, grace ended 13th 02:00
+		young:       time.Date(2026, 12, 12, 3, 0, 0, 0, time.Local), // first run 13th 02:00, grace ends 14th 02:00
+		skippedOnly: time.Date(2026, 12, 10, 9, 0, 0, 0, time.Local),
+	} {
+		if _, err := f.d.Exec(`UPDATE jobs SET created_at = ? WHERE id = ?`, created.UTC(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := f.eval(CheckInOptions{})
+	slices.Sort(p.StaleJobs)
+	if !slices.Equal(p.StaleJobs, []string{"Always skipped", "Never ran"}) {
+		t.Fatalf("stale = %v", p.StaleJobs)
+	}
+}

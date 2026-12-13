@@ -384,7 +384,7 @@ func (h *DeadMansSwitchHandler) test(w http.ResponseWriter, r *http.Request, sto
 	res, err := h.client.Send(ctx, s.Mode, s.PushURL(), dms.SignalHealthy, "Vault "+h.version+": Test ping from Vault")
 	body := map[string]any{"ok": err == nil, "sent": res.Sent, "status_code": res.StatusCode, "latency_ms": res.Latency.Milliseconds()}
 	if err != nil {
-		body["error"] = "Test ping failed: " + err.Error()
+		body["error"] = "Test ping failed: " + dms.ErrorText(err)
 		respondJSON(w, http.StatusBadGateway, body)
 		return
 	}

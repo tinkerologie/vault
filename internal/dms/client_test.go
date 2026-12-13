@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -328,5 +329,64 @@ func TestSecretPartsIncludesQueryTokens(t *testing.T) {
 	}
 	if secretParts("https://monitor.example/%zz") != nil {
 		t.Fatal("unparsable URL produced parts")
+	}
+}
+
+// hangingClient serves a monitor that accepts the request and never
+// answers, with the given per-attempt timeout.
+func hangingClient(t *testing.T, timeout time.Duration) (*Client, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	release := make(chan struct{})
+	srv := outboundtest.New(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}), map[string]string{"monitor.example": "203.0.113.10"})
+	// Cleanups run last-in first-out: free the hung handlers before the
+	// server shuts down and waits for them.
+	t.Cleanup(func() { close(release) })
+	opts := srv.Options()
+	opts.Timeout = timeout
+	c := &Client{http: outbound.NewEndpoint(opts), sleep: func(context.Context, time.Duration) error { return nil }}
+	return c, &hits
+}
+
+func TestTimedOutAttemptIsRetriedOnce(t *testing.T) {
+	c, hits := hangingClient(t, 50*time.Millisecond)
+	_, err := c.Send(context.Background(), ModeHealthchecks, "https://monitor.example/ping/abcdefgh-uuid", SignalHealthy, "x")
+	if err == nil || hits.Load() != 2 {
+		t.Fatalf("hits=%d err=%v", hits.Load(), err)
+	}
+	if strings.Contains(err.Error(), "abcdefgh-uuid") {
+		t.Fatalf("error leaks the token: %v", err)
+	}
+}
+
+func TestCallerDeadlineIsNotRetried(t *testing.T) {
+	c, hits := hangingClient(t, time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := c.Send(ctx, ModeHealthchecks, "https://monitor.example/ping/x", SignalHealthy, "x"); err == nil {
+		t.Fatal("no error")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestRejectedPingNeverEchoesTheBody(t *testing.T) {
+	for body, want := range map[string]string{
+		"OK (not found)":    "monitor ignored the ping: check not found",
+		"OK (rate limited)": "monitor ignored the ping: rate limited",
+		"OK (\x1b[31m" + strings.Repeat("attacker text ", 200) + ")": "monitor ignored the ping",
+	} {
+		_, c, _ := newFake(t, reply{200, body})
+		_, err := c.Send(context.Background(), ModeHealthchecks, "https://monitor.example/u", SignalHealthy, "x")
+		if err == nil || err.Error() != want || !errors.Is(err, ErrMonitorRejected) {
+			t.Errorf("%.20q: err = %v, want %q", body, err, want)
+		}
 	}
 }

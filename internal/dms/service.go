@@ -21,6 +21,10 @@ const StartupDelay = 30 * time.Second
 // WarningEvery rate-limits the delivery-error Activity Log warning per switch.
 const WarningEvery = time.Hour
 
+// ReadRetry is the first wait after the Global switch could not be read; it
+// doubles on each failure, up to the check-in interval.
+const ReadRetry = time.Minute
+
 // maxConcurrentPings bounds per-Job check-ins in flight at once.
 const maxConcurrentPings = 4
 
@@ -55,9 +59,15 @@ type JobOutcome struct {
 	ItemsTotal  int
 	ItemsDone   int
 	ItemsFailed int
-	// RetryPending is true when a retry of this failed run is scheduled, so
-	// the failure is not final yet.
+	// RetryPending is true when a retry of this run is scheduled, so its
+	// failure is not final yet.
 	RetryPending bool
+	// RetryAttempt is 0 for a first attempt and n for the nth retry of a
+	// failed run. A retry that is skipped with none left closes the chain.
+	RetryAttempt int
+	// UserCancelled is true when the operator cancelled the run; any other
+	// cancellation is the stall watchdog's.
+	UserCancelled bool
 }
 
 // Service runs the Global Dead Man's Switch loop and the per-Job lifecycle
@@ -76,6 +86,10 @@ type Service struct {
 	startupDelay time.Duration
 	interval     func(preset string) time.Duration
 	reconfigure  chan struct{}
+	// loadGlobal reads the Global switch; readRetry is the first wait
+	// after a failed read, doubling up to the check-in interval.
+	loadGlobal func() (db.DeadMansSwitch, error)
+	readRetry  time.Duration
 
 	sem    chan struct{}
 	wg     sync.WaitGroup
@@ -104,6 +118,8 @@ func NewService(database *db.DB, version string, opts outbound.Options) *Service
 			return intervals[db.DefaultDeadMansSwitchInterval]
 		},
 		reconfigure: make(chan struct{}, 1),
+		loadGlobal:  database.GetGlobalDeadMansSwitch,
+		readRetry:   ReadRetry,
 		sem:         make(chan struct{}, maxConcurrentPings),
 		starts:      map[int64]chan struct{}{},
 		base:        base,
@@ -124,26 +140,40 @@ func (s *Service) Reconfigure() {
 
 // Run is the Global check-in loop: the first check-in StartupDelay after it
 // starts, then one per configured interval. A disabled switch costs one
-// goroutine blocked on Reconfigure and ctx, with no timer. It returns when
-// ctx is cancelled; an in-flight check-in is cancelled with it.
+// goroutine blocked on Reconfigure and ctx, with no timer. A failed read of
+// the switch is recorded and retried after ReadRetry, doubling up to the
+// interval, so one database hiccup never ends check-ins. It returns when ctx
+// is cancelled; an in-flight check-in is cancelled with it.
 func (s *Service) Run(ctx context.Context) {
 	first := s.now().Add(s.startupDelay)
 	var last time.Time
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
+	readFailures := 0
+	every := s.interval(db.DefaultDeadMansSwitchInterval)
 	for {
-		g, err := s.db.GetGlobalDeadMansSwitch()
+		g, err := s.loadGlobal()
 		var wake <-chan time.Time
-		if err != nil {
+		reread := false
+		switch {
+		case err != nil:
+			readFailures++
 			s.logf("dead man's switch: reading global switch: %v", err)
-		} else if g.Enabled && g.PushURL() != "" {
+			s.recordReadError()
+			timer.Reset(s.readBackoff(readFailures, every))
+			wake, reread = timer.C, true
+		case g.Enabled && g.PushURL() != "":
+			readFailures = 0
+			every = s.interval(g.Interval)
 			next := first
 			if !last.IsZero() {
-				next = last.Add(s.interval(g.Interval))
+				next = last.Add(every)
 			}
 			timer.Reset(max(next.Sub(s.now()), 0))
 			wake = timer.C
+		default:
+			readFailures = 0
 		}
 		select {
 		case <-ctx.Done():
@@ -156,6 +186,9 @@ func (s *Service) Run(ctx context.Context) {
 				}
 			}
 		case <-wake:
+			if reread {
+				continue
+			}
 			if err := s.CheckInGlobal(ctx); err != nil && ctx.Err() == nil {
 				s.logf("dead man's switch: global check-in: %v", err)
 			}
@@ -164,11 +197,31 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
+// readBackoff is the wait before the nth retry of a failed read: ReadRetry
+// doubling each time, never longer than the check-in interval.
+func (s *Service) readBackoff(n int, limit time.Duration) time.Duration {
+	d := s.readRetry
+	for i := 1; i < n && d < limit; i++ {
+		d *= 2
+	}
+	return min(d, limit)
+}
+
+// recordReadError marks the Global switch so Settings and the health
+// summary show the problem. When the database is down this fails too and
+// only the daemon log has it.
+func (s *Service) recordReadError() {
+	const msg = "Global Dead Man's Switch settings could not be read; retrying"
+	if err := s.db.RecordGlobalDeadMansSwitchError(s.now(), msg); err != nil {
+		s.logf("dead man's switch: recording global read error: %v", err)
+	}
+}
+
 // CheckInGlobal evaluates the posture and sends one Global check-in now. It does
 // nothing while the switch is disabled or has no push URL. Delivery problems
 // are recorded on the switch, not returned.
 func (s *Service) CheckInGlobal(ctx context.Context) error {
-	g, err := s.db.GetGlobalDeadMansSwitch()
+	g, err := s.loadGlobal()
 	if err != nil {
 		return fmt.Errorf("reading global switch: %w", err)
 	}
@@ -218,7 +271,7 @@ func (s *Service) prefix(summary string) string {
 func (s *Service) record(sw db.DeadMansSwitch, scope, status string, sent bool, sendErr error) error {
 	at := s.now()
 	if sendErr != nil {
-		msg := sendErr.Error()
+		msg := ErrorText(sendErr)
 		if err := s.db.RecordDeadMansSwitchPing(sw.ID, at, db.DeadMansSwitchDeliveryError, false, msg); err != nil {
 			return err
 		}
@@ -277,8 +330,9 @@ func (s *Service) clearStart(jobID int64, done chan struct{}) {
 
 // JobFinished reports a finished Backup Run: healthy on success (scheduled
 // or manual), fail on a Partial Backup unless the Job treats it as healthy,
-// fail on a failure only once no retry is pending, and nothing for skipped
-// or cancelled runs. It returns at once.
+// and fail on a failure, a stall-cancelled run or a skipped retry once no
+// retry is pending. A first attempt's skip and an operator's cancel send
+// nothing. It returns at once.
 func (s *Service) JobFinished(o JobOutcome) {
 	if s == nil {
 		return
@@ -337,12 +391,24 @@ func jobSignal(o JobOutcome, partialHealthy bool) (Signal, bool) {
 		return SignalFail, true
 	case "failed", "error":
 		return SignalFail, !o.RetryPending
+	case "skipped":
+		// A skipped retry with none left closes the failed run's chain.
+		return SignalFail, o.RetryAttempt > 0 && !o.RetryPending
+	case "cancelled":
+		// The stall watchdog's cancel is a failure; the operator's is not.
+		return SignalFail, !o.UserCancelled && !o.RetryPending
 	}
 	return 0, false
 }
 
 func jobSummary(o JobOutcome) string {
 	head := fmt.Sprintf("Job %q: %s", o.JobName, o.Status)
+	switch {
+	case o.Status == "skipped" && o.RetryAttempt > 0:
+		return fmt.Sprintf("Job %q: retry %d skipped (destination unavailable); backup failed", o.JobName, o.RetryAttempt)
+	case o.Status == "cancelled" && !o.UserCancelled:
+		head = fmt.Sprintf("Job %q: stalled and cancelled; backup failed", o.JobName)
+	}
 	switch {
 	case o.ItemsTotal == 0:
 		return head

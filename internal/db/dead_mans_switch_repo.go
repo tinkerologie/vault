@@ -188,6 +188,18 @@ func (d *DB) RecordDeadMansSwitchPing(id int64, at time.Time, status string, sen
 	return nil
 }
 
+// RecordGlobalDeadMansSwitchError marks an enabled Global switch with a
+// delivery error that is not about one ping, such as its own settings
+// failing to load. It keeps the last ping time.
+func (d *DB) RecordGlobalDeadMansSwitchError(at time.Time, msg string) error {
+	if _, err := d.Exec(`UPDATE dead_mans_switches SET last_status = ?, last_error = ?, last_error_at = ?,
+		updated_at = CURRENT_TIMESTAMP WHERE job_id = 0 AND enabled = 1`,
+		DeadMansSwitchDeliveryError, msg, at.UTC()); err != nil {
+		return fmt.Errorf("record global dead man's switch error: %w", err)
+	}
+	return nil
+}
+
 // ClaimDeadMansSwitchWarning reports whether a delivery-error Activity Log
 // warning may be written now, at most once per every for each switch. The
 // claim is atomic and survives restarts.

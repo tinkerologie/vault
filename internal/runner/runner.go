@@ -963,6 +963,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			"run_id": runID,
 			"status": "skipped",
 		})
+		// A breaker-skipped retry ends a failed run's chain (#788).
+		r.reportDeadMansSwitch(job, skipped, opts, false)
 		return
 	}
 
@@ -1002,6 +1004,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			"status": "skipped",
 		})
 		r.breaker.RecordFailure(r.db, dest)
+		// A preflight-skipped retry with none left ends a failed run's chain.
+		r.reportDeadMansSwitch(job, skippedRun, opts, false)
 		return
 	}
 
@@ -1160,7 +1164,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			r.evaluator.EnqueueRun(runID)
 		}
 		// Nothing to retry: the targets are gone, so the failure is final.
-		r.reportDeadMansSwitch(job, failed, opts)
+		r.reportDeadMansSwitch(job, failed, opts, false)
 		return
 	}
 
@@ -1182,9 +1186,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// Per-Job Dead Man's Switch (#788): /start now, the outcome once every
 	// other deferred step (including panic recovery) has settled the run.
 	// Both return at once; delivery runs in the background.
+	// userCancelled is set below when the run ends cancelled: the operator
+	// pressed Cancel, rather than the stall watchdog stopping it.
+	userCancelled := false
 	if r.deadMansSwitch != nil {
 		r.deadMansSwitch.JobStarted(job.ID)
-		defer func() { r.reportDeadMansSwitch(job, run, opts) }()
+		defer func() { r.reportDeadMansSwitch(job, run, opts, userCancelled) }()
 	}
 
 	// Create a cancellable context with NO wall-clock timeout (issue #110).
@@ -2216,7 +2223,6 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// userCancelled tells us whether the cancellation came from the API
 	// (operator action) vs. ctx timeout / stall-detector goroutine.
 	// Operator cancels MUST NOT trigger retry; stall/timeout SHOULD.
-	userCancelled := false
 	if ctx.Err() != nil {
 		status = "cancelled"
 		r.statusMu.RLock()
@@ -6709,14 +6715,14 @@ func (r *Runner) SetDeadMansSwitch(d DeadMansSwitch) { r.deadMansSwitch = d }
 
 // reportDeadMansSwitch passes a settled Backup Run to the per-Job Dead
 // Man's Switch, which decides what (if anything) to send.
-func (r *Runner) reportDeadMansSwitch(job db.Job, run db.JobRun, opts runOptions) {
+func (r *Runner) reportDeadMansSwitch(job db.Job, run db.JobRun, opts runOptions, userCancelled bool) {
 	if r.deadMansSwitch == nil {
 		return
 	}
 	r.deadMansSwitch.JobFinished(dms.JobOutcome{
 		JobID: job.ID, JobName: job.Name, Status: run.Status, Manual: opts.manual,
 		ItemsTotal: run.ItemsTotal, ItemsDone: run.ItemsDone, ItemsFailed: run.ItemsFailed,
-		RetryPending: run.RetryNextAt != nil,
+		RetryPending: run.RetryNextAt != nil, RetryAttempt: run.RetryAttempt, UserCancelled: userCancelled,
 	})
 }
 

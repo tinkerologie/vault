@@ -32,6 +32,7 @@ type dmsFixture struct {
 	mu          sync.Mutex
 	requests    []string
 	status      atomic.Int32
+	body        atomic.Value // string; "" means "OK"
 	changes     atomic.Int32
 	reconfigure atomic.Int32
 	jobID       int64
@@ -49,7 +50,11 @@ func newDMSFixture(t *testing.T) *dmsFixture {
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path+" "+string(body))
 		f.mu.Unlock()
 		w.WriteHeader(int(f.status.Load()))
-		_, _ = io.WriteString(w, "OK")
+		reply, _ := f.body.Load().(string)
+		if reply == "" {
+			reply = "OK"
+		}
+		_, _ = io.WriteString(w, reply)
 	}), map[string]string{"hc-ping.com": "203.0.113.5", "evil.example": "203.0.113.66"})
 	h := NewDeadMansSwitchHandler(f.db, "v2026.12.01")
 	h.SetOutboundOptions(srv.Options())
@@ -340,5 +345,17 @@ func TestDeadMansSwitchStorageFailuresAre500(t *testing.T) {
 	}
 	if w, _ := f.do(http.MethodGet, jobPath, ""); w.Code != http.StatusInternalServerError {
 		t.Errorf("job lookup failure = %d, want 500", w.Code)
+	}
+}
+
+func TestTestPingNeverEchoesMonitorText(t *testing.T) {
+	f := newDMSFixture(t)
+	f.body.Store("OK (\x1b[2J" + strings.Repeat("call 555-0100 now ", 100) + ")")
+	w, body := f.do(http.MethodPost, "/dead-mans-switch/test", `{"mode":"healthchecks","push_url":"`+pushA+`"}`)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if got := body["error"]; got != "Test ping failed: monitor ignored the ping" {
+		t.Fatalf("error = %q", got)
 	}
 }

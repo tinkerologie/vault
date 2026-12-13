@@ -26,7 +26,7 @@ type CheckInOptions struct {
 
 // CheckInPosture is the installation's backup posture as the Global Dead
 // Man's Switch reports it (#788). Only enabled, scheduled, local Jobs count;
-// disabled, manual-only, Legacy History and replicated Jobs never make it
+// disabled, manual-only, Imported History and replicated Jobs never make it
 // unhealthy, and neither do warning Anomalies or server_key_at_risk.
 type CheckInPosture struct {
 	// JobsMonitored counts the Jobs the posture judged.
@@ -141,7 +141,7 @@ func EvaluateCheckIn(ctx context.Context, database *db.DB, now time.Time, opts C
 				}
 			}
 		}
-		if newest != nil && jobIsStale(job, *newest, now) {
+		if newest != nil && jobIsStale(job, *newest, now) || newest == nil && neverSucceededIsOverdue(job, now) {
 			p.StaleJobs = append(p.StaleJobs, job.Name)
 		}
 
@@ -199,4 +199,20 @@ func newestDecisiveRun(runs []db.JobRun) *db.JobRun {
 		}
 	}
 	return nil
+}
+
+// neverSucceededIsOverdue reports whether a scheduled Job with no success
+// and no Restore Point has had its chance: its first scheduled run after
+// creation has come and gone, plus the day of grace jobIsStale allows.
+func neverSucceededIsOverdue(job db.Job, now time.Time) bool {
+	if job.CreatedAt.IsZero() {
+		return false
+	}
+	next, err := scheduleStepper(job.Schedule)
+	if err != nil {
+		return now.Sub(job.CreatedAt) > defaultStaleAfter
+	}
+	// Schedules run in the daemon's local time; the database returns UTC.
+	first, ok := next(job.CreatedAt.In(now.Location()))
+	return ok && now.After(first.Add(24*time.Hour))
 }

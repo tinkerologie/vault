@@ -85,7 +85,7 @@
     {#if saved?.configured}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">{saved.enabled ? 'On' : 'Off'}</span>{/if}
   </summary>
   <div class="mt-3 pl-6 space-y-4">
-    <p class="text-xs text-text-muted">Checks in with an external monitor after each Backup Run of this Job: healthy on success, fail on a Partial Backup or a failure once retries are used up. Skipped and cancelled runs send nothing.</p>
+    <p class="text-xs text-text-muted">Checks in with an external monitor after each Backup Run of this Job: healthy on success, fail on a Partial Backup or a failure once retries are used up. Cancelling a run after it starts sends nothing more, so Healthchecks.io alerts when its grace time runs out.</p>
     {#if !jobId}
       <p class="text-sm text-text-muted">Save the Job first, then add its Dead Man’s Switch here.</p>
     {:else if loading}
