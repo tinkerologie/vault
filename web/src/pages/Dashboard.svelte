@@ -16,6 +16,7 @@
   import StatusBanner from '../components/StatusBanner.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
   import SetupChecklist from '../components/SetupChecklist.svelte'
+  import DrillHealthSummary from '../components/DrillHealthSummary.svelte'
   import ActivityTimeline from '../components/ActivityTimeline.svelte'
   import PullToRefresh from '../components/PullToRefresh.svelte'
   import LoadError from '../components/LoadError.svelte'
@@ -1726,6 +1727,9 @@
     <div role="region" aria-label="No offsite copy" class="bg-warning/10 border border-warning/30 rounded-xl px-4 py-3 mb-4">
       <OffsiteCopyWarning summary={healthSummary} onchange={refreshHealthSummary} />
     </div>
+  {/if}
+  {#if !isReplicaMode()}
+    <DrillHealthSummary summary={healthSummary} />
   {/if}
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-progress-announcer>{progressAnnouncementText}</p>
 

@@ -237,7 +237,7 @@ func (h *NotificationHandler) Create(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "type must be a supported notification channel type")
 		return
 	}
-	ch := db.NotificationChannel{Type: req.Type, Enabled: true, Events: notify.EventKeys()}
+	ch := db.NotificationChannel{Type: req.Type, Enabled: true, Events: notify.DefaultEventKeys()}
 	var err error
 	if req.Name == nil {
 		respondError(w, http.StatusBadRequest, "name is required")

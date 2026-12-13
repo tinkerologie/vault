@@ -574,6 +574,8 @@ type updateJobInput struct {
 	AutoUpdateObserveSeconds *int   `json:"auto_update_observe_seconds,omitempty" jsonschema:"auto-update: seconds a container without a HEALTHCHECK must keep running on its new image, 30-300 (default 30)"`
 	VMShutdownTimeoutSeconds *int   `json:"vm_shutdown_timeout_seconds,omitempty" jsonschema:"cold VM backups: seconds to wait for a graceful guest shutdown, 30-3600 (default 300)"`
 	VMShutdownFailurePolicy  string `json:"vm_shutdown_failure_policy,omitempty" jsonschema:"cold VM backups when the guest does not shut down in time: force (power off and continue) or abort (fail the item and notify)"`
+	// Scheduled Restore Drills (#795).
+	DrillSchedule *string `json:"drill_schedule,omitempty" jsonschema:"cron expression for scheduled Restore Drills of the latest Restore Point, or an empty string for manual drills only"`
 }
 
 func (s *MCPServer) addUpdateJobTool() {
@@ -658,6 +660,9 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.VMShutdownFailurePolicy != "" {
 			job.VMShutdownFailurePolicy = input.VMShutdownFailurePolicy
+		}
+		if input.DrillSchedule != nil {
+			job.DrillSchedule = *input.DrillSchedule
 		}
 		// The merge above is this tool's own concern — it is how an
 		// optional-field MCP schema turns into a whole Job. The write itself
@@ -960,7 +965,8 @@ func (s *MCPServer) addGetHealthSummaryTool() {
 		Description: "Get an aggregated health summary including health score, protection rate, and recent backup statistics. " +
 			"Items are classified as protected (a recent enough restore point), out of date (the newest restore point is older " +
 			"than the job's schedule allows), or pending (in a job, not yet backed up), the same way the Vault Dashboard counts them. " +
-			"setup_checklist lists the Setup Readiness Checklist steps (stable id, complete) and whether the Dashboard keeps it collapsed",
+			"setup_checklist lists the Setup Readiness Checklist steps (stable id, complete) and whether the Dashboard keeps it collapsed. " +
+			"drills_passing and drills_failing count Database Dump items by their latest Restore Drill; last_drill_at is when the latest drill finished",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ getHealthSummaryInput) (*mcp.CallToolResult, any, error) {
 		// One computation with GET /health/summary, so assistants and the
 		// Dashboard never disagree about what is protected (#708).

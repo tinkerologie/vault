@@ -91,6 +91,31 @@ describe('NotificationChannels', () => {
     expect(toasts[0][0]).toContain('1 Job now notify every enabled channel')
   })
 
+  it('groups the Restore Drill events and leaves drill.success off a new channel (#795)', async () => {
+    vi.mocked(api.getNotificationEvents).mockResolvedValue({
+      ...catalog,
+      events: [
+        ...catalog.events,
+        { key: 'drill.failure', label: 'Restore Drill failed', group: 'Restore Drill' },
+        { key: 'drill.success', label: 'Restore Drill passed', group: 'Restore Drill', opt_in: true },
+      ],
+    })
+    vi.mocked(api.createNotificationChannel).mockImplementation(async (body) => ({ ...discord, ...body, id: 3, config: { webhook_url: MARKER } }))
+    await renderList()
+    await fireEvent.click(screen.getByRole('button', { name: 'Add Channel' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Add Discord Channel' })
+    expect(within(dialog).getByText('Restore Drill')).toBeTruthy()
+    expect(within(dialog).getByLabelText('Restore Drill failed').checked).toBe(true)
+    const success = within(dialog).getByLabelText('Restore Drill passed')
+    expect(success.checked).toBe(false)
+    await fireEvent.click(success)
+    await fireEvent.input(within(dialog).getByLabelText('Name'), { target: { value: 'Drills' } })
+    await fireEvent.input(within(dialog).getByLabelText(/^Webhook URL/, { selector: 'input' }), { target: { value: 'https://discord.com/api/webhooks/1/t' } })
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Save Channel' }))
+    await waitFor(() => expect(api.createNotificationChannel).toHaveBeenCalled())
+    expect(vi.mocked(api.createNotificationChannel).mock.calls.at(-1)[0].events).toEqual(['backup.failure', 'anomaly', 'drill.failure', 'drill.success'])
+  })
+
   it('adds a Discord channel after a draft test', async () => {
     vi.mocked(api.testNotificationDraft).mockResolvedValue({ message: 'ok' })
     vi.mocked(api.createNotificationChannel).mockImplementation(async (body) => ({ ...discord, ...body, id: 3, config: { webhook_url: MARKER } }))

@@ -188,6 +188,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"Job.VMShutdownTimeoutSeconds":  "Cold VM backups: seconds to wait for a graceful guest shutdown (30-3600, default 300).",
 	"Job.VMShutdownFailurePolicy":   "Cold VM backups when the guest does not shut down in time: force powers it off and continues (default), abort fails the item and notifies.",
 	"Job.VerifySchedule":            "Cron expression for scheduled verification. An empty value disables scheduled verification.",
+	"Job.DrillSchedule":             "Cron expression for scheduled Restore Drills of the latest Restore Point. An empty value means manual drills only.",
 	"Job.VerifyMode":                "Mode for scheduled verification (quick or deep).",
 	"Job.FullBackupSchedule":        "Cron expression for full backups on an incremental or differential job. An empty value disables the separate schedule. Vault ignores this value for a full backup job.",
 	"Job.RetryMaxOverride":          "Maximum number of times Vault retries this job. A null value uses the global default.",

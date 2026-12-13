@@ -440,6 +440,49 @@ describe('Jobs page — Flash Drive Backup (#796)', () => {
     const [, payload] = api.updateJob.mock.calls[0]
     expect(payload).toMatchObject({ vm_mode: 'cold', vm_shutdown_timeout_seconds: 900, vm_shutdown_failure_policy: 'abort' })
   })
+
+  it('schedules Restore Drills with the weekly preset and keeps manual only by default (#795)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'postgres', item_id: 'postgres', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, name: 'Databases', drill_schedule: '', items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Databases')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Databases/i }))
+    await screen.findByRole('button', { name: /Save Changes/i })
+    const toggle = screen.getByRole('checkbox', { name: 'Run Restore Drills on a schedule' })
+    expect(toggle.checked).toBe(false)
+    await fireEvent.click(toggle)
+    expect(screen.getByRole('button', { name: 'Use weekly preset (Sunday 05:00)' }).getAttribute('aria-pressed')).toBe('true')
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload.drill_schedule).toBe('0 5 * * 0')
+  })
+
+  it('loads a saved drill schedule and clears it to manual only (#795)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'postgres', item_id: 'postgres', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, name: 'Databases', drill_schedule: '0 3 * * 1', items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Databases')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Databases/i }))
+    await screen.findByRole('button', { name: /Save Changes/i })
+    const toggle = screen.getByRole('checkbox', { name: 'Run Restore Drills on a schedule' })
+    expect(toggle.checked).toBe(true)
+    await fireEvent.click(toggle)
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    expect(api.updateJob.mock.calls[0][1].drill_schedule).toBe('')
+  })
 })
 
 describe('Jobs page — MongoDB and Redis/Valkey Database Dumps (#792)', () => {

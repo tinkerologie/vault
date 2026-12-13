@@ -16,7 +16,7 @@ describe('configuredSections', () => {
   it('marks each section that differs from its default', () => {
     const got = configuredSections({
       ...defaults,
-      retention_days: 14, keep_weekly: 4, verify_schedule: '0 4 * * 0', full_backup_schedule: '0 4 1 * *',
+      retention_days: 14, keep_weekly: 4, verify_schedule: '0 4 * * 0', drill_schedule: '0 5 * * 0', full_backup_schedule: '0 4 1 * *',
       post_script: '/boot/x.sh', notify_on: 'always', verify_backup: false, retry_max_override: '2',
       anomaly_sensitivity: 'strict', max_parallel_uploads: 1, defer_remote_upload: true, adaptive_enabled: true,
       auto_include_containers: true, vm_shutdown_failure_policy: 'abort',
@@ -33,6 +33,12 @@ describe('configuredSections', () => {
     expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{"sqlite_online_backup":false}' }] }).containers).toBe(true)
     expect(configuredSections({ ...defaults, items: [{ item_type: 'folder', settings: { sqlite_online_backup: true } }] }).folders).toBe(true)
     expect(configuredSections({ ...defaults, items: [{ item_type: 'folder', settings: {} }] }).folders).toBe(false)
+  })
+
+  it('marks scheduled Restore Drills configured only when a drill schedule is set (#795)', () => {
+    expect(configuredSections({ ...defaults, drill_schedule: '' }).drillSchedule).toBe(false)
+    expect(configuredSections({ ...defaults, drill_schedule: '  ' }).drillSchedule).toBe(false)
+    expect(configuredSections({ ...defaults, drill_schedule: '0 5 * * 0' }).drillSchedule).toBe(true)
   })
 
   it('marks notifications when the job picks its own channels (#783)', () => {

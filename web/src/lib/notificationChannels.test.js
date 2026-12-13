@@ -13,6 +13,11 @@ describe('notification channel forms', () => {
     expect(missingField(f)).toBe('Webhook URL')
   })
 
+  it('leaves opt-in events such as drill.success off a new channel (#795)', () => {
+    const f = blankChannel('ntfy', [{ key: 'drill.failure' }, { key: 'drill.success', opt_in: true }, { key: 'anomaly' }])
+    expect(f.events).toEqual(['drill.failure', 'anomaly'])
+  })
+
   it('round-trips a masked secret and drops blank optional settings', () => {
     const f = editableChannel({ id: 7, name: 'Ops', type: 'discord', enabled: true, builtin: false, events: ['anomaly'], config: { webhook_url: REDACTION_MARKER, mention_on: 'failure' } })
     expect(missingField(f)).toBe('')

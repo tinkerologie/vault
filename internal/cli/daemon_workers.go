@@ -32,6 +32,11 @@ type daemonWorkers struct {
 		Run(context.Context)
 		Shutdown(context.Context) error
 	}
+	// drillSchedule runs scheduled Restore Drills until shutdown (#795).
+	// Nil on replicas, which never drill.
+	drillSchedule interface {
+		Run(context.Context)
+	}
 	heartbeatPath string
 	discovery     bool
 	addr          string
@@ -85,6 +90,10 @@ func (w daemonWorkers) start(ctx context.Context) api.WorkerShutdown {
 		// One goroutine on a timer: StartupDelay, then the configured
 		// interval (5m to 24h). Stops with ctx.
 		loops.Go(func() { w.deadMansSwitch.Run(ctx) })
+	}
+	if w.drillSchedule != nil {
+		// Idle until a drill is due; stops waiting drills with ctx.
+		loops.Go(func() { w.drillSchedule.Run(ctx) })
 	}
 	joinDiscovery := startDiscovery(ctx, w.discovery, w.addr, w.tls)
 	return api.WorkerShutdown{

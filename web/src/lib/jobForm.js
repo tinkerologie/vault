@@ -13,6 +13,9 @@ function itemSettings(item) {
 
 const nonEmpty = (v) => Array.isArray(v) && v.length > 0
 
+/** The one-click weekly Restore Drill preset: Sundays at 05:00 (#795). */
+export const WEEKLY_DRILL_SCHEDULE = '0 5 * * 0'
+
 /**
  * Which collapsed advanced sections hold something other than the defaults, so
  * the editor can mark them "Configured" (#712). Keys match the sections in
@@ -29,6 +32,7 @@ export function configuredSections(form) {
     retention: Number(form.retention_count) !== 5 || Number(form.retention_days) !== 30,
     ltr: ['keep_latest', 'keep_daily', 'keep_weekly', 'keep_monthly', 'keep_yearly'].some((k) => Number(form[k] || 0) > 0),
     verifySchedule: !blank(form.verify_schedule),
+    drillSchedule: !blank(form.drill_schedule),
     fullSchedule: !blank(form.full_backup_schedule),
     scripts: !blank(form.pre_script) || !blank(form.post_script),
     notifications: (form.notify_on || 'failure') !== 'failure' || nonEmpty(form.notification_channel_ids),

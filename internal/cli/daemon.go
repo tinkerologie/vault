@@ -26,6 +26,7 @@ import (
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/docsmeta"
+	"github.com/tinkerologie/vault/internal/drillops"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/logbuf"
 	"github.com/tinkerologie/vault/internal/logx"
@@ -700,6 +701,11 @@ var daemonCmd = &cobra.Command{
 			srv.Runner().RunScheduledVerify(jobID, mode)
 		})
 
+		// Per-Job scheduled Restore Drills (#795): jittered, deferred while
+		// the Destination is busy, one at a time through the drill service.
+		drillSchedule := drillops.NewSchedule(database, srv.Drills(), drillops.Options{})
+		sched.SetDrillRunner(drillSchedule.Trigger)
+
 		// Per-job scheduled FULL backup for incremental/differential
 		// chains (issue #322).
 		sched.SetFullBackupRunner(func(jobID int64) {
@@ -737,6 +743,9 @@ var daemonCmd = &cobra.Command{
 			srv.Runner().SetEvaluator(anomalyEvaluator)
 			srv.SetAnomalyEvaluator(anomalyEvaluator)
 		}
+		// Restore Drill alerts (#795): drill.failure / drill.success and
+		// restore_drill_failed Anomalies. Independent of the Dead Man's Switch.
+		srv.Drills().AddObserver(drillops.Alerts(database, notifyDispatcher, anomalyEvaluator))
 
 		// Repair containers an interrupted post-backup auto-update left
 		// renamed aside or stopped (#801), before the scheduler can start a
@@ -765,6 +774,7 @@ var daemonCmd = &cobra.Command{
 			evaluator:            anomalyEvaluator,
 			notifications:        notifyDispatcher,
 			deadMansSwitch:       deadMansSwitch,
+			drillSchedule:        drillSchedule,
 			heartbeatPath:        filepath.Join(hbDir, "heartbeat"),
 			discovery:            mdns,
 			addr:                 addr,
@@ -1176,7 +1186,8 @@ func buildAnomalyEvaluator(database *db.DB, srv *api.Server, dispatcher anomaly.
 	return ev
 }
 
-// runAnomalyTrendTicker fires EvaluateTrendDetectors and pruneOldAnomalies every
+// runAnomalyTrendTicker fires EvaluateTrendDetectors, ReconcileRestoreDrills
+// (#795) and pruneOldAnomalies every
 // 5 minutes until ctx is cancelled. The ticker is stopped cleanly on cancellation.
 //
 // Pruning is piggybacked onto the trend tick (no separate maintenance ticker
@@ -1190,6 +1201,7 @@ func runAnomalyTrendTicker(ctx context.Context, ev *anomaly.Evaluator) {
 			return
 		case <-ticker.C:
 			ev.EvaluateTrendDetectors()
+			ev.ReconcileRestoreDrills()
 			ev.PruneOldAnomalies()
 		}
 	}

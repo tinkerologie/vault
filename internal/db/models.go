@@ -53,6 +53,9 @@ type Job struct {
 	// "quick" or "deep".
 	VerifySchedule string `json:"verify_schedule"`
 	VerifyMode     string `json:"verify_mode"`
+	// DrillSchedule is a cron expression for scheduled Restore Drills of the
+	// Job's latest Restore Point (#795, ADR 0016); empty means manual only.
+	DrillSchedule string `json:"drill_schedule"`
 	// FullBackupSchedule is a second cron expression that forces a FULL
 	// backup on its own cadence, so an incremental or differential job can
 	// keep its chain short without a duplicate job existing purely to run
