@@ -280,7 +280,7 @@ func TestEmailValidate(t *testing.T) {
 
 func TestEmailDestinationAndWarnings(t *testing.T) {
 	p, _ := LookupProvider("email")
-	if got := strings.Join(p.DestinationFields(), ","); got != "host,port" {
+	if got := strings.Join(p.DestinationFields(), ","); got != "host,port,tls_mode" {
 		t.Fatalf("DestinationFields = %q", got)
 	}
 	plain, _ := ParseConfig(emailConfig(t, map[string]any{"tls_mode": "none"}))

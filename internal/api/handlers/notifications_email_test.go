@@ -149,3 +149,55 @@ func TestEmailChannelTestsAndWarnings(t *testing.T) {
 		}
 	}
 }
+
+// Changing the encryption mode can change the port a blank-port channel
+// connects to (587 → 465 → 25), so it counts as a new destination: the
+// password must be entered again. A switch to None is refused either way,
+// since None never carries a password.
+func TestEmailChannelTLSModeChangeNeedsThePassword(t *testing.T) {
+	f, smtp := newEmailFixture(t)
+	blankPort := strings.Replace(emailFields, `"port":"587",`, "", 1)
+	chID := f.create(emailBody(blankPort))
+	kept := strings.Replace(blankPort, emailPassword, credentials.RedactionMarker, 1)
+
+	for _, mode := range []string{"smtps", "none"} {
+		fields := strings.Replace(kept, `"tls_mode":"starttls"`, `"tls_mode":"`+mode+`"`, 1)
+		if w, _ := f.do(http.MethodPut, "/channels/"+id(chID), emailBody(fields)); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "re-enter") {
+			t.Errorf("PUT tls_mode=%s with a kept password = %d %s", mode, w.Code, w.Body.String())
+		}
+		draft := `{"id":` + id(chID) + `,"type":"email","config":{` + fields + `}}`
+		if w, _ := f.do(http.MethodPost, "/channels/test", draft); w.Code != http.StatusBadRequest {
+			t.Errorf("draft test tls_mode=%s with a kept password = %d %s", mode, w.Code, w.Body.String())
+		}
+	}
+
+	// None with the password retyped is still refused: it would travel unencrypted.
+	none := strings.Replace(blankPort, `"tls_mode":"starttls"`, `"tls_mode":"none"`, 1)
+	for _, path := range []string{"/channels/" + id(chID), "/channels/test"} {
+		method, body := http.MethodPut, emailBody(none)
+		if path == "/channels/test" {
+			method, body = http.MethodPost, `{"id":`+id(chID)+`,"type":"email","config":{`+none+`}}`
+		}
+		if w, _ := f.do(method, path, body); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "STARTTLS or SMTPS") {
+			t.Errorf("%s %s to None with a password = %d %s", method, path, w.Code, w.Body.String())
+		}
+	}
+	if got := smtp.Dialled(); len(got) != 0 {
+		t.Fatalf("a refused change reached a server: %v", got)
+	}
+
+	// A retyped password may follow the new mode.
+	smtps := strings.Replace(blankPort, `"tls_mode":"starttls"`, `"tls_mode":"smtps"`, 1)
+	if w, _ := f.do(http.MethodPut, "/channels/"+id(chID), emailBody(smtps)); w.Code != http.StatusOK {
+		t.Fatalf("PUT tls_mode=smtps with the password = %d %s", w.Code, w.Body.String())
+	}
+	if w, _ := f.do(http.MethodPost, "/channels/"+id(chID)+"/test", ""); w.Code != http.StatusOK {
+		t.Fatalf("saved SMTPS test = %d %s", w.Code, w.Body.String())
+	}
+	if got := smtp.Dialled(); len(got) != 1 || got[0] != "198.51.100.7:465" {
+		t.Fatalf("dialled %v, want the SMTPS default port", got)
+	}
+	if s := smtp.Last(); !s.ImplicitTLS || s.AuthPass != emailPassword {
+		t.Fatalf("SMTPS session = %+v", s)
+	}
+}

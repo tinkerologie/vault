@@ -63,8 +63,10 @@ func init() { mustRegisterProvider(emailProvider{}) }
 func (emailProvider) Type() string  { return "email" }
 func (emailProvider) Label() string { return "Email (SMTP)" }
 
-// The host and port decide who receives the stored password.
-func (emailProvider) DestinationFields() []string { return []string{"host", "port"} }
+// The host and port decide who receives the stored password. The TLS mode
+// counts too: a blank port follows the mode (587, 465 or 25), so changing it
+// moves the password to another port, and None would drop encryption.
+func (emailProvider) DestinationFields() []string { return []string{"host", "port", "tls_mode"} }
 
 // Warnings reports an unencrypted LAN relay, which DestinationFields alone
 // cannot show because the host is not a URL.
