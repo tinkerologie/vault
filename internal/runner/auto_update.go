@@ -291,7 +291,10 @@ func (a *autoUpdateRun) unit(ctx context.Context, u containerUnit) {
 		return
 	}
 	if u.Group != "" {
-		pending = a.holdGroup(ctx, u, pending)
+		var ok bool
+		if pending, ok = a.holdGroup(ctx, u, pending); !ok {
+			return
+		}
 	}
 	a.update(ctx, u.Group, pending)
 }
@@ -308,8 +311,10 @@ func (a *autoUpdateRun) target(m db.JobItem, settings map[string]any, row *journ
 
 // holdGroup adds every other running member of the group (Keep running
 // excepted) as a hold, so the whole group is down while a member is
-// replaced, and returns the candidates in start order.
-func (a *autoUpdateRun) holdGroup(ctx context.Context, u containerUnit, pending []updateCandidate) []updateCandidate {
+// replaced, and returns the candidates in start order. When a member's state
+// cannot be checked it might be running, so the group's update is abandoned
+// (every candidate is closed as skipped) and ok is false.
+func (a *autoUpdateRun) holdGroup(ctx context.Context, u containerUnit, pending []updateCandidate) (cands []updateCandidate, ok bool) {
 	byItem := map[string]updateCandidate{}
 	for _, c := range pending {
 		byItem[c.item.ItemName] = c
@@ -329,13 +334,22 @@ func (a *autoUpdateRun) holdGroup(ctx context.Context, u containerUnit, pending 
 		if err != nil {
 			a.r.runLog(a.in.runID, runLogLevelWarn, fmt.Sprintf("Auto-update: cannot check %s in Container Group %q: %v", m.ItemName, u.Group, err),
 				map[string]any{"item_name": m.ItemName, "container_group": u.Group})
-			continue
+			why := fmt.Sprintf("%s in Container Group %q could not be checked, so the group was not updated this run", m.ItemName, u.Group)
+			for _, c := range all {
+				if c.hold {
+					a.close(c, c.pending.Abandon(context.WithoutCancel(ctx), why))
+				}
+			}
+			for _, c := range pending {
+				a.close(c, c.pending.Abandon(context.WithoutCancel(ctx), why))
+			}
+			return nil, false
 		}
 		if p != nil {
 			all = append(all, updateCandidate{item: m, pending: p, hold: true, journal: row})
 		}
 	}
-	return all
+	return all, true
 }
 
 // update stops the candidates in reverse start order, then replaces the
