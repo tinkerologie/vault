@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
 )
 
@@ -27,7 +28,8 @@ type CheckInOptions struct {
 // CheckInPosture is the installation's backup posture as the Global Dead
 // Man's Switch reports it (#788). Only enabled, scheduled, local Jobs count;
 // disabled, manual-only, Imported History and replicated Jobs never make it
-// unhealthy, and neither do warning Anomalies or server_key_at_risk.
+// unhealthy, and neither do warning Anomalies, server_key_at_risk or
+// restore_drill_failed Anomalies.
 type CheckInPosture struct {
 	// JobsMonitored counts the Jobs the posture judged.
 	JobsMonitored int `json:"jobs_monitored"`
@@ -42,7 +44,8 @@ type CheckInPosture struct {
 	// UnhealthyDestinations are used by a monitored Job and have an open
 	// circuit breaker or a failed last health check.
 	UnhealthyDestinations []string `json:"unhealthy_destinations"`
-	// CriticalAnomalies counts open, unacknowledged critical Anomalies.
+	// CriticalAnomalies counts open, unacknowledged critical Anomalies other
+	// than restore_drill_failed.
 	CriticalAnomalies int `json:"critical_anomalies"`
 }
 
@@ -176,7 +179,9 @@ func EvaluateCheckIn(ctx context.Context, database *db.DB, now time.Time, opts C
 		return p, fmt.Errorf("listing anomalies: %w", err)
 	}
 	for _, a := range anomalies {
-		if a.AcknowledgedAt == nil {
+		// A failed Restore Drill reports on drill posture, which the Restore
+		// Drill alerts carry; it never takes the Global check-in down.
+		if a.AcknowledgedAt == nil && a.Detector != anomaly.RestoreDrillFailedName {
 			p.CriticalAnomalies++
 		}
 	}
