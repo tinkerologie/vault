@@ -13,6 +13,12 @@ import (
 	"github.com/tinkerologie/vault/internal/snapresume"
 )
 
+// SettingSnapshotViewRequired is the item setting a batch orchestrator
+// (#800) sets on a container it restarted right after a shared snapshot:
+// the backup must archive from the snapshot view on its context and fails
+// rather than read the running container's live volumes.
+const SettingSnapshotViewRequired = "snapshot_view_required"
+
 // MetaSnapshotResume is the BackupResult.Meta key holding a container's
 // SnapshotResumeReport (#799).
 const MetaSnapshotResume = "snapshot_resume"
@@ -90,7 +96,8 @@ func WithSnapshotView(ctx context.Context, v SnapshotView) context.Context {
 	return context.WithValue(ctx, snapshotViewKey{}, v)
 }
 
-func snapshotViewFrom(ctx context.Context) SnapshotView {
+// SnapshotViewFrom returns the shared snapshot view on ctx, or nil.
+func SnapshotViewFrom(ctx context.Context) SnapshotView {
 	v, _ := ctx.Value(snapshotViewKey{}).(SnapshotView)
 	return v
 }
@@ -173,9 +180,14 @@ type quiesce struct {
 func (h *ContainerHandler) beginQuiesce(ctx context.Context, item BackupItem, containerID string, needsStop bool, sources func() []string, progress ProgressFunc) (q *quiesce, err error) {
 	q = &quiesce{h: h, ctx: ctx, id: containerID, name: item.Name, progress: progress,
 		report: SnapshotResumeReport{Mode: SnapshotModeDisabled}}
-	if v := snapshotViewFrom(ctx); v != nil && !needsStop && viewCovers(v, sources()) {
+	if v := SnapshotViewFrom(ctx); v != nil && !needsStop && viewCovers(v, sources()) {
 		q.view = v
 		q.report.Mode = string(v.Filesystem())
+	}
+	if required, _ := item.Settings[SettingSnapshotViewRequired].(bool); required && q.view == nil && len(sources()) > 0 {
+		// The orchestrator restarted this container after a shared
+		// snapshot; without that snapshot only the live tree is left.
+		return nil, fmt.Errorf("the shared snapshot does not cover every volume of %s; refusing to read it live from the running container", item.Name)
 	}
 	if !needsStop {
 		return q, nil
@@ -280,6 +292,11 @@ func liveCopyBeforeStop(settings map[string]any) bool {
 	return databaseDumpEnabled(settings) || SQLiteOnlineBackupEnabled("container", settings)
 }
 
+// LiveCopyBeforeStop is liveCopyBeforeStop for a container item's own
+// settings, so a batch (#800 Container Groups) applies the same "never
+// unchanged" rule as the container's backup.
+func LiveCopyBeforeStop(settings map[string]any) bool { return liveCopyBeforeStop(settings) }
+
 // restart starts the container again if this backup stopped it. It is
 // detached from cancellation (StartContainer) and runs at most once.
 func (q *quiesce) restart() {
@@ -324,6 +341,15 @@ func (q *quiesce) finish(runErr error) error {
 func (q *quiesce) cleanup() {
 	q.restart()
 	q.release()
+}
+
+// sharedViewCovers reports whether this backup will archive from a shared
+// snapshot view (see beginQuiesce). Volumes read from a snapshot of the
+// stopped container are not torn, so such a backup writes no Database Dump
+// replay marker even though the container is running again.
+func sharedViewCovers(ctx context.Context, needsStop bool, sources func() []string) bool {
+	v := SnapshotViewFrom(ctx)
+	return v != nil && !needsStop && viewCovers(v, sources())
 }
 
 func viewCovers(v SnapshotView, sources []string) bool {

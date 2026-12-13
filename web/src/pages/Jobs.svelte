@@ -1253,6 +1253,12 @@
   let hasZFS = $derived(form.items.some(i => i.item_type === 'zfs'))
   let selectedVMItems = $derived(form.items.filter(i => i.item_type === 'vm'))
   let selectedContainerItems = $derived(form.items.filter(i => i.item_type === 'container'))
+  // Container Group names already used in this Job, offered as suggestions (#800).
+  let jobContainerGroups = $derived(
+    [...new Set(selectedContainerItems.map((i) => parseItemSettings(i).group).filter((g) => typeof g === 'string' && g.trim()).map((g) => g.trim()))].sort((a, b) =>
+      a.localeCompare(b),
+    ),
+  )
   let selectedFolderItems = $derived(form.items.filter(i => i.item_type === 'folder'))
   let vmRestoreVerifyErrors = $derived(selectedVMItems.map(getVMRestoreVerifyError).filter(Boolean))
 
@@ -2557,6 +2563,7 @@
                   <ContainerItemOverrides
                     name={cItem.item_name}
                     settings={parseItemSettings(cItem)}
+                    groups={jobContainerGroups}
                     onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
                   />
 

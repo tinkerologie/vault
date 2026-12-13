@@ -122,7 +122,8 @@ func (r *Runner) dumpStagingDir(dest db.StorageDestination) (string, func(), err
 }
 
 // preStopDatabaseDumps runs the pre-stop live-dump hook for every container
-// item that asked for a Database Dump and that stop_all will stop (Keep
+// item that asked for a Database Dump and that a batch (stop_all or a
+// Container Group, #800) will stop (Keep
 // running items stay up and dump in their own turn), BEFORE the ordered stop,
 // so each dump talks to a running server. It returns ctx carrying the dumps
 // for the container backups — each backup removes its staged dump as soon as
@@ -140,6 +141,10 @@ func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []
 			continue
 		}
 		if noStop, _ := settings["no_stop"].(bool); noStop {
+			continue
+		}
+		// Coordinate stop/start only (#800): never archived, so no dump.
+		if db.CoordinateOnly(settings) {
 			continue
 		}
 		wanted = append(wanted, item)
@@ -161,7 +166,7 @@ func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []
 		return ctx, noop
 	}
 	r.runLog(runID, runLogLevelInfo,
-		fmt.Sprintf("Taking %d Database Dump(s) before stopping containers (stop_all mode)", len(wanted)), nil)
+		fmt.Sprintf("Taking %d Database Dump(s) before stopping containers", len(wanted)), nil)
 	dumps := make(map[string]*engine.LiveDatabaseDump, len(wanted))
 	for _, item := range wanted {
 		if ctx.Err() != nil {
@@ -173,14 +178,14 @@ func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []
 		}
 		// The phase shows as the item being dumped, and every milestone and
 		// byte heartbeat refreshes the stall watchdog.
-		r.updateRunProgress(0, 0, item.ItemName)
+		r.setCurrentItem(item.ItemName)
 		progress := r.preStopProgress(runID)
 		progress(item.ItemName, 0, "dumping database before stopping containers")
 		if d := dumper.PreStopDatabaseDumpFor(ctx, id, item.ItemName, stageDir, progress); d != nil {
 			dumps[item.ItemName] = d
 		}
 	}
-	r.updateRunProgress(0, 0, "")
+	r.setCurrentItem("")
 	return engine.WithPreStopDatabaseDumps(ctx, dumps), func() {
 		for _, d := range dumps {
 			d.Cleanup()
