@@ -403,15 +403,15 @@ Backup events are also gated by each Job's `notify_on`: a channel receives a bac
 
 A Dead Man's Switch checks in with an external push monitor (Healthchecks.io, Uptime Kuma or any GET URL), so the monitor alerts when Vault goes quiet or reports a problem (#788). Assistant Keys cannot reach these routes, and replicas serve them read-only. The Global switch's loop never runs on a replica.
 
-| Method | Endpoint                            | Description                                                                                    |
-| ------ | ----------------------------------- | ---------------------------------------------------------------------------------------------- |
-| GET    | `/dead-mans-switch`                 | Get the Global switch (defaults when never saved)                                              |
-| PUT    | `/dead-mans-switch`                 | Update the Global switch; the loop picks up the change at once                                 |
-| POST   | `/dead-mans-switch/test`            | Send a Test Ping through the saved switch or an optional draft (rate limited, 10 per minute)   |
-| GET    | `/jobs/{id}/dead-mans-switch`       | Get a Job's switch; `configured: false` with defaults when it has none                         |
-| PUT    | `/jobs/{id}/dead-mans-switch`       | Create or update a Job's switch                                                                |
-| DELETE | `/jobs/{id}/dead-mans-switch`       | Remove a Job's switch; `404` when it has none                                                  |
-| POST   | `/jobs/{id}/dead-mans-switch/test`  | Send a Test Ping through the Job's switch or an optional draft (rate limited, 10 per minute)   |
+| Method | Endpoint                           | Description                                                                                  |
+| ------ | ---------------------------------- | -------------------------------------------------------------------------------------------- |
+| GET    | `/dead-mans-switch`                | Get the Global switch (defaults when never saved)                                            |
+| PUT    | `/dead-mans-switch`                | Update the Global switch; the loop picks up the change at once                               |
+| POST   | `/dead-mans-switch/test`           | Send a Test Ping through the saved switch or an optional draft (rate limited, 10 per minute) |
+| GET    | `/jobs/{id}/dead-mans-switch`      | Get a Job's switch; `configured: false` with defaults when it has none                       |
+| PUT    | `/jobs/{id}/dead-mans-switch`      | Create or update a Job's switch                                                              |
+| DELETE | `/jobs/{id}/dead-mans-switch`      | Remove a Job's switch; `404` when it has none                                                |
+| POST   | `/jobs/{id}/dead-mans-switch/test` | Send a Test Ping through the Job's switch or an optional draft (rate limited, 10 per minute) |
 
 A switch has `job_id` (`0` for Global), `configured`, `enabled`, `mode` (`healthchecks`, `uptime_kuma` or `generic`) and `push_url` (at most 2048 characters, no fragment). The Global switch adds `interval` (`5m`, `15m` (default), `30m`, `1h`, `6h` or `24h`), `treat_partial_unhealthy` and `withhold_unhealthy`; a Job's switch adds `partial_healthy`. Sending a field that belongs to the other scope returns `400`. Responses add `credentials_locked`, `plaintext_http`, `last_ping_at`, `last_status` (`""`, `ok`, `unhealthy` or `delivery_error`), `last_error`, `last_error_at` and the allowed `modes` (and `intervals` for Global). Unknown fields and bodies over 8 KB are refused. Enabling a switch requires a push URL.
 

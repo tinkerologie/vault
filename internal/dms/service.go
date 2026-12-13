@@ -156,7 +156,7 @@ func (s *Service) Run(ctx context.Context) {
 				}
 			}
 		case <-wake:
-			if err := s.CheckIn(ctx); err != nil && ctx.Err() == nil {
+			if err := s.CheckInGlobal(ctx); err != nil && ctx.Err() == nil {
 				s.logf("dead man's switch: global check-in: %v", err)
 			}
 			last = s.now()
@@ -164,10 +164,10 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// CheckIn evaluates the posture and sends one Global check-in now. It does
+// CheckInGlobal evaluates the posture and sends one Global check-in now. It does
 // nothing while the switch is disabled or has no push URL. Delivery problems
 // are recorded on the switch, not returned.
-func (s *Service) CheckIn(ctx context.Context) error {
+func (s *Service) CheckInGlobal(ctx context.Context) error {
 	g, err := s.db.GetGlobalDeadMansSwitch()
 	if err != nil {
 		return fmt.Errorf("reading global switch: %w", err)

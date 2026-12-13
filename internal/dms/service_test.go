@@ -94,7 +94,7 @@ func (f *serviceFixture) warnings() []db.ActivityLogEntry {
 func TestGlobalCheckInHealthy(t *testing.T) {
 	f := newServiceFixture(t)
 	f.global(nil)
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := f.fake.got()
@@ -109,11 +109,11 @@ func TestGlobalCheckInHealthy(t *testing.T) {
 
 func TestGlobalCheckInDisabledOrUnconfiguredSendsNothing(t *testing.T) {
 	f := newServiceFixture(t)
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	f.global(func(s *db.DeadMansSwitch) { s.Enabled = false })
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.fake.got()) != 0 {
@@ -129,7 +129,7 @@ func TestGlobalCheckInUnhealthySendsFail(t *testing.T) {
 	f := newServiceFixture(t)
 	f.global(nil)
 	f.svc.evaluate = unhealthyPosture
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := f.fake.got()
@@ -145,7 +145,7 @@ func TestGlobalCheckInUnhealthyWithheld(t *testing.T) {
 	f := newServiceFixture(t)
 	f.global(func(s *db.DeadMansSwitch) { s.WithholdUnhealthy = true })
 	f.svc.evaluate = unhealthyPosture
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.fake.got()) != 0 {
@@ -164,7 +164,7 @@ func TestGlobalCheckInPassesPartialPolicy(t *testing.T) {
 		gotOpts = o
 		return health.CheckInPosture{}, nil
 	}
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if !gotOpts.TreatPartialUnhealthy {
@@ -178,7 +178,7 @@ func TestGlobalCheckInEvaluationErrorReportsUnhealthy(t *testing.T) {
 	f.svc.evaluate = func(context.Context, *db.DB, time.Time, health.CheckInOptions) (health.CheckInPosture, error) {
 		return health.CheckInPosture{}, errors.New("database is locked at /mnt/cache/secret/path")
 	}
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := f.fake.got()
@@ -191,7 +191,7 @@ func TestDeliveryErrorIsRecordedAndWarnedHourly(t *testing.T) {
 	f := newServiceFixture(t, reply{500, "boom"})
 	f.global(nil)
 	for range 3 {
-		if err := f.svc.CheckIn(context.Background()); err != nil {
+		if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -203,7 +203,7 @@ func TestDeliveryErrorIsRecordedAndWarnedHourly(t *testing.T) {
 		t.Fatalf("warnings = %+v", w)
 	}
 	f.now = f.now.Add(61 * time.Minute)
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if w := f.warnings(); len(w) != 2 {
@@ -216,7 +216,7 @@ func TestLockedCredentialsAreSkipped(t *testing.T) {
 	f.d.SetCredentialKey([]byte("0123456789abcdef0123456789abcdef"))
 	f.global(nil)
 	f.d.SetCredentialKey([]byte("fedcba9876543210fedcba9876543210"))
-	if err := f.svc.CheckIn(context.Background()); err != nil {
+	if err := f.svc.CheckInGlobal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.fake.got()) != 0 || len(f.logs) == 0 {
@@ -472,8 +472,8 @@ func TestStorageFailuresAreReportedNotFatal(t *testing.T) {
 	if _, err := f.d.Exec(`DROP TABLE dead_mans_switches`); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.svc.CheckIn(context.Background()); err == nil {
-		t.Fatal("CheckIn on a broken database succeeded")
+	if err := f.svc.CheckInGlobal(context.Background()); err == nil {
+		t.Fatal("CheckInGlobal on a broken database succeeded")
 	}
 	f.svc.JobStarted(jobID)
 	f.svc.JobFinished(JobOutcome{JobID: jobID, Status: "completed"})
@@ -511,8 +511,8 @@ func TestRecordFailureIsLogged(t *testing.T) {
 	f.svc.JobFinished(JobOutcome{JobID: jobID, JobName: "Appdata", Status: "completed"})
 	f.drain()
 	f.global(nil)
-	if err := f.svc.CheckIn(context.Background()); err == nil {
-		t.Fatal("CheckIn hid a failed record")
+	if err := f.svc.CheckInGlobal(context.Background()); err == nil {
+		t.Fatal("CheckInGlobal hid a failed record")
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
