@@ -69,10 +69,7 @@ func ParseUserPrefs(r io.Reader) (map[string]int, error) {
 func ParseAutostart(r io.Reader) (map[string]int, error) {
 	waits := make(map[string]int)
 	err := scanBounded(r, func(line string) {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			return
-		}
+		fields := strings.Fields(line) // scanBounded never passes a blank line
 		wait := 0
 		if len(fields) > 1 {
 			if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {

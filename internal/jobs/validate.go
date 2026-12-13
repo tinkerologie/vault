@@ -38,9 +38,9 @@ var jobEnums = map[string][]string{
 	"container_mode": {"one_by_one", "stop_all"},
 	// #798: "unraid" follows the Docker-tab order, "custom" the item order.
 	"container_order": {db.ContainerOrderUnraid, db.ContainerOrderCustom},
-	"vm_mode":        {"snapshot", "cold"},
-	"verify_mode":    {"quick", "deep"},
-	"notify_on":      {"always", "failure", "never"},
+	"vm_mode":         {"snapshot", "cold"},
+	"verify_mode":     {"quick", "deep"},
+	"notify_on":       {"always", "failure", "never"},
 }
 
 // validateEnum reports whether value is allowed for field. An empty value is

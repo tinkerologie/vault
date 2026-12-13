@@ -163,3 +163,25 @@ func TestSleepPostStart(t *testing.T) {
 		t.Fatal("real sleep returned too early")
 	}
 }
+
+func TestDockerOrderTiesAndDuplicates(t *testing.T) {
+	got := SortByDockerOrder([]string{"b", "a", "z"}, map[string]int{"a": 1, "b": 1})
+	if strings.Join(got, ",") != "a,b,z" {
+		t.Fatalf("equal indexes sort by name, unlisted last: %v", got)
+	}
+	waits, _ := ParseAutostart(strings.NewReader("dup 5\ndup 9\n"))
+	if waits["dup"] != 5 {
+		t.Fatalf("first entry wins: %v", waits)
+	}
+	dir := t.TempDir()
+	big := filepath.Join(dir, "big")
+	if err := os.WriteFile(big, []byte(strings.Repeat("x 1\n", maxDockerFileBytes/4+10)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := LoadUserPrefs(big); err == nil || ok {
+		t.Fatal("oversized userprefs must error")
+	}
+	if _, err := LoadAutostart(big); err == nil {
+		t.Fatal("oversized autostart must error")
+	}
+}

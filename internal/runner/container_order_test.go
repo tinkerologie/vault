@@ -352,3 +352,39 @@ func TestRunJobOneByOneRunsContainersInDockerTabOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestStopAndRestartWithoutDockerFailEveryContainer(t *testing.T) {
+	r, _ := newTestRunner(t)
+	r.containerControl = func() (containerController, error) { return nil, errors.New("no docker socket") }
+	plan := containerOrderPlan{Start: []db.JobItem{ctr("a", 0, ""), ctr("b", 1, "")}}
+	stopped, failures := r.stopAllContainers(context.Background(), 0, db.Job{}, plan, map[string]string{"a": "id-a2"})
+	if len(stopped) != 0 || len(failures) != 2 || failures["a"] == nil || failures["b"] == nil {
+		t.Fatalf("stopped=%v failures=%v", stopped, failures)
+	}
+	restart := r.restartStoppedContainers(context.Background(), 0, []engine.ContainerStopTarget{{ID: "x", Name: "a"}}, plan)
+	if restart["a"] == nil {
+		t.Fatalf("restart failures = %v", restart)
+	}
+	if stopped, failures := r.stopAllContainers(context.Background(), 0, db.Job{}, containerOrderPlan{}, nil); stopped != nil || len(failures) != 0 {
+		t.Fatal("no containers must be a no-op")
+	}
+}
+
+func TestRestartStoppedContainersLogsFailures(t *testing.T) {
+	r, _ := newTestRunner(t)
+	f := &fakeContainers{running: map[string]bool{}, startFail: map[string]bool{"id-b": true}}
+	r.containerControl = func() (containerController, error) { return f, nil }
+	// stopped is in stop order; restart reverses it.
+	errs := r.restartStoppedContainers(context.Background(), 0,
+		[]engine.ContainerStopTarget{{ID: "id-b", Name: "b"}, {ID: "id-a", Name: "a"}}, containerOrderPlan{})
+	if strings.Join(f.starts, ",") != "id-a,id-b" || errs["b"] == nil {
+		t.Fatalf("starts=%v errs=%v", f.starts, errs)
+	}
+}
+
+func TestDockerFileDefaults(t *testing.T) {
+	r := &Runner{}
+	if r.userPrefsPath() != "/boot/config/plugins/dockerMan/userprefs.cfg" || r.autostartPath() != "/var/lib/docker/unraid-autostart" {
+		t.Fatalf("defaults = %q %q", r.userPrefsPath(), r.autostartPath())
+	}
+}
