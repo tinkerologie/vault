@@ -294,3 +294,11 @@ func domainStateString(state libvirt.DomainState) string {
 		return "unknown"
 	}
 }
+
+// The libvirt adapter in vm.go is linux-only; these references keep the
+// shared decision code linted as used on other hosts too.
+var (
+	_ coldShutdownDomain
+	_ = coldStopDomain
+	_ = ColdShutdownPolicy.wait
+)
