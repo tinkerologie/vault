@@ -1746,6 +1746,10 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		// AllowUnpinnedImage accepts a container image's current tag when the
 		// backup-time digest is missing or cannot be obtained.
 		AllowUnpinnedImage bool `json:"allow_unpinned_image"`
+		// DisableAutostart sets startArray="no" in a restored Flash Drive
+		// Backup's config/disk.cfg. A pointer so an omitted field keeps the
+		// safe default, on.
+		DisableAutostart *bool `json:"disable_autostart"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
@@ -1875,6 +1879,16 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The boot-drive boundary is enforced again inside the runner; checking
+	// here answers the caller straight away instead of failing the run.
+	for _, t := range targets {
+		if err := h.runner.CheckFlashRestoreTarget(*found, t.Name, t.Type, req.Destination); err != nil {
+			respondFlashRestoreError(w, err)
+			return
+		}
+	}
+	keepAutostart := req.DisableAutostart != nil && !*req.DisableAutostart
+
 	// Build runner targets and execute tracked restore asynchronously.
 	runnerTargets := make([]runner.RestoreTarget, 0, len(targets))
 	for _, t := range targets {
@@ -1886,6 +1900,7 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 
 			AllowHostPrivileges: req.AllowHostPrivileges,
 			AllowUnpinnedImage:  req.AllowUnpinnedImage,
+			KeepArrayAutostart:  keepAutostart,
 		})
 	}
 

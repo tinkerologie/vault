@@ -269,6 +269,18 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Delete("/{id}/items/{itemId}", jobH.DeleteJobItem)
 		})
 
+		// Flash Drive Backup downloads (#797). They restore into private
+		// staging, so a replica refuses them like any restore.
+		flashH := handlers.NewFlashExportHandler(s.db, s.runner)
+		r.Route("/restore-points/{id}", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(ReadOnlyGuard)
+			}
+			long := r.With(ExtendWriteDeadline(handlers.FlashExportWriteTimeout))
+			long.Post("/flash-zip", flashH.FlashZIP)
+			long.Post("/flash-file", flashH.FlashFile)
+		})
+
 		r.Route("/mounts", func(r chi.Router) {
 			if s.config.ReadOnly {
 				r.Use(ReadOnlyGuard)

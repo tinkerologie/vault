@@ -68,6 +68,10 @@ func (r *Runner) PreflightRestore(job db.Job, rp db.RestorePoint, opts Preflight
 		checks = append(checks, c)
 	}
 
+	if c, ok := r.checkFlashPreflight(rp, opts); ok {
+		add(c)
+	}
+
 	dest, err := r.db.GetStorageDestination(job.StorageDestID)
 	if err != nil {
 		add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "fail", Detail: "storage destination not found"})
@@ -355,4 +359,46 @@ func humanBytes(b int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
+// checkFlashPreflight is the pre-flight face of the boot-drive boundary: when
+// the selection holds a Flash Drive Backup it reports, as a blocking check,
+// whether the destination would overwrite the live boot drive. It reports
+// nothing for selections without one.
+func (r *Runner) checkFlashPreflight(rp db.RestorePoint, opts PreflightRestoreOptions) (PreflightCheck, bool) {
+	names := opts.Items
+	if len(names) == 0 {
+		if members, known := rp.BackedUpItems(); known {
+			for name := range members {
+				names = append(names, name)
+			}
+		}
+	}
+	recorded := rp.RecordedItemTypes()
+	c := PreflightCheck{ID: "boot_drive", Label: "Live boot drive protected"}
+	found := false
+	for _, name := range names {
+		itemType := opts.ItemTypes[name]
+		if itemType == "" {
+			itemType = recorded[name]
+		}
+		_, isFlash, err := r.FlashRestorePoint(rp, name, itemType)
+		if err != nil {
+			c.Status, c.Detail = "fail", err.Error()
+			return c, true
+		}
+		if !isFlash {
+			continue
+		}
+		found = true
+		if err := checkFlashDestination(opts.Destination); err != nil {
+			c.Status, c.Detail = "fail", name+": "+err.Error()
+			return c, true
+		}
+	}
+	if !found {
+		return PreflightCheck{}, false
+	}
+	c.Status, c.Detail = "ok", "The Flash Drive Backup goes to a staging location, not the running boot drive."
+	return c, true
 }

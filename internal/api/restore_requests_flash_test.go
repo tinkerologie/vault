@@ -63,3 +63,21 @@ func TestRestoreRequestPutsConfigScopeUnderConfig(t *testing.T) {
 		t.Fatalf("operator review of config-scope request: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestFlashDownloadsAreRefusedOnReplicasAndToAssistants(t *testing.T) {
+	for _, path := range []string{"/api/v1/restore-points/1/flash-zip", "/api/v1/restore-points/1/flash-file"} {
+		replica := NewServer(testDB(t), ServerConfig{ReadOnly: true})
+		if w := serve(replica, boundaryRequest(http.MethodPost, path, loopbackPeer, daemonHost, nil)); w.Code != http.StatusForbidden {
+			t.Errorf("replica %s = %d, want 403", path, w.Code)
+		}
+		srv := NewServer(testDB(t), ServerConfig{})
+		key := issueAssistantKey(t, srv, "Flash assistant")
+		grantRestoreRequests(t, srv, key.ID, true)
+		if w := serve(srv, boundaryRequest(http.MethodPost, path, loopbackPeer, daemonHost, map[string]string{"X-API-Key": key.Key})); w.Code != http.StatusForbidden {
+			t.Errorf("assistant %s = %d, want 403", path, w.Code)
+		}
+		if w := serve(srv, boundaryRequest(http.MethodPost, path, loopbackPeer, daemonHost, nil)); w.Code != http.StatusNotFound {
+			t.Errorf("local operator %s on a missing point = %d, want 404", path, w.Code)
+		}
+	}
+}

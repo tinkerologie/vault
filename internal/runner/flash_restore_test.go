@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -222,4 +223,42 @@ func TestApprovedFlashRestoreRechecksTheBootDrive(t *testing.T) {
 
 func engineTarget(p string, original bool) engine.ReviewedFolderTarget {
 	return engine.ReviewedFolderTarget{Configured: p, Resolved: p, Original: original}
+}
+
+func TestPreflightBlocksFlashBootOverwrite(t *testing.T) {
+	f := newFlashFixture(t, map[string]string{"bzimage": "k"})
+	job, err := f.db.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	find := func(res PreflightResult) (PreflightCheck, bool) {
+		for _, c := range res.Checks {
+			if c.ID == "boot_drive" {
+				return c, true
+			}
+		}
+		return PreflightCheck{}, false
+	}
+	for _, opts := range []PreflightRestoreOptions{
+		{},
+		{Items: []string{"Flash Drive"}},
+		{Items: []string{"Flash Drive"}, Destination: "/boot/config"},
+	} {
+		res := f.r.PreflightRestore(job, f.point, opts)
+		c, ok := find(res)
+		if !ok || c.Status != "fail" || res.OK || !strings.Contains(c.Detail, "boot drive") {
+			t.Errorf("%+v: check=%+v ok=%v result.OK=%v", opts, c, ok, res.OK)
+		}
+	}
+	res := f.r.PreflightRestore(job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, Destination: t.TempDir()})
+	if c, ok := find(res); !ok || c.Status != "ok" {
+		t.Errorf("staging destination: %+v %v", c, ok)
+	}
+
+	// A selection without a Flash Drive Backup gets no boot-drive check.
+	other := f.point
+	other.Metadata = `{"item_types":{"x":"container"},"item_sizes":{"x":1}}`
+	if c, ok := find(f.r.PreflightRestore(job, other, PreflightRestoreOptions{})); ok {
+		t.Errorf("non-flash selection got %+v", c)
+	}
 }
