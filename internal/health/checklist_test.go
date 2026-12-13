@@ -308,3 +308,30 @@ func TestChecklistMalformedCompletionRecordIsReplaced(t *testing.T) {
 		t.Fatalf("completed_at = %v, want %v", cl.CompletedAt, checklistNow)
 	}
 }
+
+// Unreadable state keeps each flag at its safe default: shown, incomplete
+// and unrecorded, and the rest of the summary is unaffected.
+func TestChecklistToleratesUnreadableState(t *testing.T) {
+	d := openOffsiteDB(t)
+	if _, err := d.Exec(`DROP TABLE settings`); err != nil {
+		t.Fatal(err)
+	}
+	cl := buildChecklist(d, checklistFacts{true, true, true, true, drKitExported(d)}, false, checklistNow)
+	if cl.AllComplete || stepComplete(t, cl, "dr_kit") || cl.Dismissed || cl.Collapsed || cl.CompletedAt != nil {
+		t.Fatalf("unreadable settings = %+v", cl)
+	}
+	all := buildChecklist(d, checklistFacts{true, true, true, true, true}, false, checklistNow)
+	if !all.AllComplete || !all.Collapsed || all.CompletedAt != nil {
+		t.Fatalf("unwritable completion = %+v, want complete and collapsed but unrecorded", all)
+	}
+}
+
+func TestChecklistAlertsStepWhenChannelsCannotBeCounted(t *testing.T) {
+	d := openOffsiteDB(t)
+	if _, err := d.Exec(`ALTER TABLE notification_channels RENAME TO notification_channels_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if stepComplete(t, checklistOf(t, d), "alerts") {
+		t.Fatal("alerts complete although channels could not be counted")
+	}
+}
