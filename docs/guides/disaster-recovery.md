@@ -35,6 +35,29 @@ Vault still refuses a snapshot with an incorrect signature. Use **Recover Vault*
 
 ---
 
+## Flash Drive Backups
+
+The copy of Vault's database on the flash drive is the **USB Database Shadow**
+(Settings → Database Location). It holds Vault's own state only. To protect the
+rest of the flash drive, such as array assignments, the licence key and plugin
+settings, add the **Flash Drive** to a backup job. Disaster Recovery shows a
+hint while the flash drive is in no backup job.
+
+A Flash Drive item backs up the whole drive (`/boot`, the default) or the
+configuration only (`/boot/config`). Every Flash Drive Backup leaves out
+earlier Unraid OS images (`prev/`, `previous/`), desktop trash and index
+folders, earlier flash backup ZIPs, `*.tmp` files, and Vault's live and shadow
+database files. It keeps `vault.cfg`, `vault.key` and `snapshot-auth.enrolled`.
+The `logs/` folder is left out unless the item includes it. The Job Editor
+shows this list as **Always excluded for safety**.
+
+`/boot/config` holds server secrets. Vault warns, without blocking, when a
+Flash Drive Backup goes to a Destination without encryption. Turn on age
+encryption or use a Deduplicated Destination, unless the Destination is
+already encrypted or kept offline.
+
+---
+
 ## Recovering with the wizard
 
 Open **Disaster Recovery**. Click **Recover Vault**. On first run, you can select **Recover from a backup** instead.
