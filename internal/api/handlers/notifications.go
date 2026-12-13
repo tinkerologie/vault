@@ -478,6 +478,11 @@ func (h *NotificationHandler) TestDraft(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// A draft is about to be saved, so it gets the save-time checks; a saved
+	// channel's own test sends exactly as alerts do.
+	if !credentials.IsLocked(config) && !validateProvider(w, provider, config) {
+		return
+	}
 	err := h.send(r.Context(), req.Type, config)
 	if errors.Is(err, credentials.ErrLocked) {
 		respondError(w, http.StatusConflict, err.Error())

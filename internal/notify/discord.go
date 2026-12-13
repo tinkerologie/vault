@@ -88,11 +88,8 @@ func (discordProvider) Validate(cfg Config) error {
 	if len([]rune(cfg.String("bot_username"))) > 80 {
 		return errors.New("bot_username must be at most 80 characters")
 	}
-	if avatar := cfg.String("bot_avatar_url"); avatar != "" {
-		u, err := url.Parse(avatar)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || len(avatar) > 2048 {
-			return errors.New("bot_avatar_url must be an http(s) URL")
-		}
+	if avatar := cfg.String("bot_avatar_url"); avatar != "" && !validAvatarURL(avatar) {
+		return errors.New("bot_avatar_url must be an http(s) URL")
 	}
 	if role := cfg.String("mention_role_id"); role != "" && sanitizeSnowflake(role) == "" {
 		return errors.New("mention_role_id must be a Discord role ID (digits only)")
@@ -103,6 +100,19 @@ func (discordProvider) Validate(cfg Config) error {
 		return errors.New("mention_on must be never, failure or always")
 	}
 	return nil
+}
+
+func validAvatarURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(s) <= 2048
+}
+
+// avatarOrEmpty drops an avatar Discord would reject, so it can't fail a send.
+func avatarOrEmpty(s string) string {
+	if validAvatarURL(s) {
+		return s
+	}
+	return ""
 }
 
 // normalizeDiscordWebhookURL accepts a Discord webhook URL in any of its
@@ -179,7 +189,7 @@ func discordPayload(cfg Config, m Message) DiscordPayload {
 	}
 	payload := DiscordPayload{
 		Username:        truncate(cfg.String("bot_username"), 80),
-		AvatarURL:       cfg.String("bot_avatar_url"),
+		AvatarURL:       avatarOrEmpty(cfg.String("bot_avatar_url")),
 		Embeds:          []DiscordEmbed{embed},
 		AllowedMentions: &DiscordAllowedMentions{Parse: []string{}},
 	}

@@ -372,3 +372,20 @@ func TestChannelSecretsCannotFollowARetypedWebhookURL(t *testing.T) {
 		t.Fatalf("fully retyped edit = %d %s", w.Code, w.Body.String())
 	}
 }
+
+// A stored channel with settings that no longer validate keeps sending; a
+// draft with the same settings is refused before it is saved.
+func TestChannelWithInvalidOptionalSettingsStillSends(t *testing.T) {
+	f := newChannelFixture(t)
+	bad := `"webhook_url":"` + hookA + `","mention_role_id":"<@&123>","bot_avatar_url":"avatar.png"`
+	saved, err := f.db.CreateNotificationChannel(db.NotificationChannel{Name: "Legacy", Type: "discord", Enabled: true, Events: notify.EventKeys(), Config: `{` + bad + `}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := f.do(http.MethodPost, "/channels/"+id(saved.ID)+"/test", ""); w.Code != http.StatusOK {
+		t.Fatalf("saved test = %d %s", w.Code, w.Body.String())
+	}
+	if w, _ := f.do(http.MethodPost, "/channels/test", `{"type":"discord","config":{`+bad+`}}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("draft test = %d, want 400", w.Code)
+	}
+}

@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 const schema = `
@@ -663,8 +666,14 @@ func migrateNotificationChannels(database *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("reading Unraid setting: %w", err)
 	}
+	// The toggle muted Unraid backup and restore alerts only: Anomalies
+	// still reached Unraid, so a muted install keeps just those.
+	unraidEvents := m1NotificationEvents
+	if unraid != "true" {
+		unraidEvents = []string{"anomaly"}
+	}
 	if _, err := tx.Exec(`INSERT INTO notification_channels (name, type, enabled, builtin, events, config)
-		VALUES ('Unraid', 'unraid', ?, 1, ?, '{}') ON CONFLICT DO NOTHING`, unraid == "true", eventsJSON(m1NotificationEvents)); err != nil {
+		VALUES ('Unraid', 'unraid', 1, 1, ?, '{}') ON CONFLICT DO NOTHING`, eventsJSON(unraidEvents)); err != nil {
 		return fmt.Errorf("seeding Unraid channel: %w", err)
 	}
 
@@ -674,6 +683,7 @@ func migrateNotificationChannels(database *sql.DB) error {
 	}
 	if strings.TrimSpace(webhook) != "" {
 		cfg := map[string]string{"webhook_url": strings.TrimSpace(webhook)}
+		var dropped []string
 		for field, key := range map[string]string{
 			"bot_username":    "discord_bot_username",
 			"bot_avatar_url":  "discord_bot_avatar_url",
@@ -684,8 +694,13 @@ func migrateNotificationChannels(database *sql.DB) error {
 			if err != nil {
 				return fmt.Errorf("reading %s: %w", key, err)
 			}
-			if v != "" {
-				cfg[field] = v
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			if fixed, ok := legacyDiscordOption(field, v); ok {
+				cfg[field] = fixed
+			} else {
+				dropped = append(dropped, field)
 			}
 		}
 		notifyOn, err := setting("discord_notify_on", "always")
@@ -708,8 +723,68 @@ func migrateNotificationChannels(database *sql.DB) error {
 		if _, err := tx.Exec(`UPDATE settings SET value = '' WHERE key = 'discord_webhook_url'`); err != nil {
 			return fmt.Errorf("retiring Discord webhook setting: %w", err)
 		}
+		if len(dropped) > 0 {
+			slices.Sort(dropped)
+			if err := migrationWarning(tx, "Discord channel: invalid legacy settings dropped",
+				"Vault moved the Discord webhook into the Discord Notification Channel but could not use these settings, so they were left out: "+
+					strings.Join(dropped, ", ")+". Set them again under Settings → Notifications."); err != nil {
+				return err
+			}
+		}
+		if slices.Contains(events, "backup.success") {
+			var muted int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE TRIM(LOWER(substr(COALESCE(notify_on, '') || ',', 1,
+				instr(COALESCE(notify_on, '') || ',', ',') - 1))) <> 'always'`).Scan(&muted); err != nil {
+				return fmt.Errorf("checking Notify On: %w", err)
+			}
+			if muted > 0 {
+				if err := migrationWarning(tx, "Discord now follows each Job's Notify On: success alerts stop for some Jobs",
+					fmt.Sprintf("%d Job(s) have Notify On set to Failures only or Never, so the Discord channel no longer receives their backup success alerts. "+
+						"Set a Job's Notify On to All backups to keep them.", muted)); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return tx.Commit()
+}
+
+// legacyDiscordOption repairs a legacy Discord option the old settings page
+// never validated. It reports false for a value the channel cannot use, so
+// one bad cosmetic setting cannot stop every alert after the upgrade.
+func legacyDiscordOption(field, raw string) (string, bool) {
+	v := strings.TrimSpace(raw)
+	switch field {
+	case "bot_username":
+		return v, utf8.RuneCountInString(v) <= 80
+	case "bot_avatar_url":
+		u, err := url.Parse(v)
+		return v, err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(v) <= 2048
+	case "mention_role_id":
+		// Accept a pasted role mention, <@&123>, as well as the bare ID.
+		v = strings.TrimSuffix(strings.TrimPrefix(v, "<@&"), ">")
+		if v == "" || len(v) > 20 {
+			return "", false
+		}
+		for _, r := range v {
+			if r < '0' || r > '9' {
+				return "", false
+			}
+		}
+		return v, true
+	case "mention_on":
+		v = strings.ToLower(v)
+		return v, v == "never" || v == "failure" || v == "always"
+	}
+	return v, true
+}
+
+// migrationWarning writes an Activity Log warning inside a migration.
+func migrationWarning(tx *sql.Tx, message, details string) error {
+	if _, err := tx.Exec(`INSERT INTO activity_log (level, category, message, details) VALUES ('warn', 'system', ?, ?)`, message, details); err != nil {
+		return fmt.Errorf("recording upgrade notice: %w", err)
+	}
+	return nil
 }
 
 // dataMigrations are idempotent row rewrites, applied after alterMigrations.

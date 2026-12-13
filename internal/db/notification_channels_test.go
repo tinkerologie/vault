@@ -71,15 +71,111 @@ func TestFreshDatabaseSeedsUnraidChannel(t *testing.T) {
 }
 
 func TestUpgradeSeedsUnraidFromLegacySetting(t *testing.T) {
+	// The legacy toggle muted Unraid backup and restore alerts only;
+	// Anomalies still reached Unraid, so a muted install keeps just those.
 	for _, tc := range []struct {
-		value   string
-		enabled bool
-	}{{"true", true}, {"false", false}, {"", false}} {
+		value  string
+		events []string
+	}{{"true", allM1Events}, {"false", []string{"anomaly"}}, {"", []string{"anomaly"}}} {
 		d := openAt(t, legacyDB(t, map[string]string{"notifications_enabled": tc.value}))
 		u := channelsByType(t, d)["unraid"]
-		if len(u) != 1 || u[0].Enabled != tc.enabled {
-			t.Errorf("notifications_enabled=%q: Unraid channel = %+v, want enabled=%v", tc.value, u, tc.enabled)
+		if len(u) != 1 || !u[0].Enabled || !slices.Equal(u[0].Events, tc.events) {
+			t.Errorf("notifications_enabled=%q: Unraid channel = %+v, want enabled with %v", tc.value, u, tc.events)
 		}
+	}
+}
+
+// activityMessages returns the Activity Log messages at a level.
+func activityMessages(t *testing.T, d *DB, level string) []string {
+	t.Helper()
+	rows, err := d.writer().Query(`SELECT message || ' ' || COALESCE(details, '') FROM activity_log WHERE level = ? ORDER BY id`, level)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// Legacy Discord options were never validated, and the old sender tolerated
+// bad ones. The migration repairs what it can and drops the rest, with a
+// warning, so the migrated channel keeps sending.
+func TestUpgradeRepairsLegacyDiscordOptions(t *testing.T) {
+	d := openAt(t, legacyDB(t, map[string]string{
+		"discord_webhook_url":     fixtureWebhook,
+		"discord_bot_username":    strings.Repeat("v", 81),
+		"discord_bot_avatar_url":  "avatar.png",
+		"discord_mention_role_id": " <@&123456789012345678> ",
+		"discord_mention_on":      " Failure ",
+	}))
+	ch := channelsByType(t, d)["discord"][0]
+	for _, want := range []string{`"mention_role_id":"123456789012345678"`, `"mention_on":"failure"`} {
+		if !strings.Contains(ch.Config, want) {
+			t.Errorf("config %s is missing %s", ch.Config, want)
+		}
+	}
+	for _, gone := range []string{"bot_username", "bot_avatar_url"} {
+		if strings.Contains(ch.Config, gone) {
+			t.Errorf("invalid %s was kept: %s", gone, ch.Config)
+		}
+	}
+	warnings := strings.Join(activityMessages(t, d, "warn"), "\n")
+	if !strings.Contains(warnings, "bot_username") || !strings.Contains(warnings, "bot_avatar_url") || strings.Contains(warnings, "mention_role_id") {
+		t.Fatalf("warnings = %q, want the two dropped fields named", warnings)
+	}
+
+	// An unrecognisable role is dropped too.
+	d = openAt(t, legacyDB(t, map[string]string{"discord_webhook_url": fixtureWebhook, "discord_mention_role_id": "@Admins", "discord_mention_on": "sometimes"}))
+	ch = channelsByType(t, d)["discord"][0]
+	if strings.Contains(ch.Config, "mention_role_id") || strings.Contains(ch.Config, "mention_on") {
+		t.Fatalf("config kept invalid options: %s", ch.Config)
+	}
+}
+
+// Notify On now gates every channel, so a Discord channel that took every
+// backup outcome loses success alerts for Jobs on the default. The upgrade
+// says so once, naming the remedy.
+func TestUpgradeNoticeWhenDiscordLosesSuccessAlerts(t *testing.T) {
+	notice := func(t *testing.T, notifyOn, jobNotify string) []string {
+		t.Helper()
+		d := setupTestDB(t)
+		if _, err := d.writer().Exec(`DELETE FROM notification_channels; DELETE FROM settings WHERE key = ?`, NotificationChannelsMigrationKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.writer().Exec(`INSERT INTO jobs (name, notify_on) VALUES ('Nightly', ?)`, jobNotify); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{"discord_webhook_url": fixtureWebhook, "discord_notify_on": notifyOn} {
+			if err := d.SetSetting(k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := migrateNotificationChannels(d.writer()); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, m := range activityMessages(t, d, "warn") {
+			if strings.Contains(m, "success") {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	if got := notice(t, "always", "failure"); len(got) != 1 || !strings.Contains(got[0], "Notify On") {
+		t.Fatalf("notice = %q, want one naming Notify On", got)
+	}
+	if got := notice(t, "always", "always"); len(got) != 0 {
+		t.Fatalf("notice with every Job on always = %q", got)
+	}
+	if got := notice(t, "failure", "failure"); len(got) != 0 {
+		t.Fatalf("notice for a failures-only channel = %q", got)
 	}
 }
 

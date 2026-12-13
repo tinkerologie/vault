@@ -222,3 +222,22 @@ func TestProvidersAndWarnings(t *testing.T) {
 		t.Fatal("String on missing or non-string field")
 	}
 }
+
+// A saved channel with bad optional settings (from an upgrade, say) still
+// sends: the bad settings are left out, as the pre-channel sender did.
+func TestDiscordSendIgnoresInvalidOptionalSettings(t *testing.T) {
+	s := newDiscordServer(t)
+	cfg := discordConfig(`,"bot_username":"` + strings.Repeat("v", 100) + `","bot_avatar_url":"avatar.png","mention_role_id":"@Admins","mention_on":"sometimes"`)
+	msg, _ := BackupMessage(BackupOutcome{JobName: "Nightly", Status: "failed"})
+	if err := Deliver(context.Background(), s.env, "discord", cfg, msg); err != nil {
+		t.Fatalf("Deliver = %v", err)
+	}
+	p := s.last(t)
+	if p.AvatarURL != "" || p.Content != "" || len(p.AllowedMentions.Roles) != 0 || len([]rune(p.Username)) != 80 {
+		t.Fatalf("payload = %+v", p)
+	}
+	// The webhook itself is still required.
+	if err := Deliver(context.Background(), s.env, "discord", `{"webhook_url":"https://evil.example/api/webhooks/1/t"}`, msg); err == nil {
+		t.Fatal("Deliver to a non-Discord host succeeded")
+	}
+}

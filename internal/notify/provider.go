@@ -57,8 +57,9 @@ type Provider interface {
 	Type() string
 	// Label is the display name, such as "Discord".
 	Label() string
-	// Validate checks a config before it is saved or tested. Fields that are
-	// still sealed (Credentials Locked) must be accepted as they are.
+	// Validate checks a config before it is saved or a draft is tested.
+	// Fields that are still sealed (Credentials Locked) must be accepted as
+	// they are. Deliver does not call it.
 	Validate(cfg Config) error
 	// DestinationFields names the visible config fields that decide where
 	// the channel's secrets are sent, such as a server URL. Changing one
@@ -68,7 +69,9 @@ type Provider interface {
 	// secrets, as for a fixed SaaS host.
 	DestinationFields() []string
 	// Send delivers msg. It must respect ctx, use the outbound transport for
-	// network access, and return errors that carry no secrets or URLs.
+	// network access, and return errors that carry no secrets or URLs. It
+	// checks the settings it cannot do without (the destination) and leaves
+	// out optional settings that are invalid rather than failing.
 	Send(ctx context.Context, env Env, cfg Config, msg Message) error
 }
 
@@ -139,9 +142,9 @@ func Deliver(ctx context.Context, env Env, typ, config string, msg Message) erro
 	if err != nil {
 		return err
 	}
-	if err := p.Validate(cfg); err != nil {
-		return SafeError(err, config)
-	}
+	// Validate runs when a channel is saved or a draft is tested, not here:
+	// a stored channel must keep sending even if a cosmetic setting it holds
+	// (from an upgrade, say) would no longer pass. Send enforces what it needs.
 	return SafeError(p.Send(ctx, env, cfg, msg), config)
 }
 
