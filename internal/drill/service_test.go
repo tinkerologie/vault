@@ -37,6 +37,21 @@ type fakeHost struct {
 	dirs      []string
 	events    []map[string]any
 	activity  []string
+	// dump "restores" an item's Database Dump into dir (#794).
+	dump     func(ctx context.Context, item, dir string) (string, error)
+	dumpDirs []string
+}
+
+func (h *fakeHost) ExtractDumpForDrill(ctx context.Context, _ db.RestorePoint, item, dir string) (string, error) {
+	h.mu.Lock()
+	h.dumpDirs = append(h.dumpDirs, dir)
+	h.order = append(h.order, fmt.Sprintf("dump held=%d", h.held))
+	fn := h.dump
+	h.mu.Unlock()
+	if fn == nil {
+		return "", errors.New("no dump")
+	}
+	return fn(ctx, item, dir)
 }
 
 func (h *fakeHost) AdmitDrill() (context.Context, func(), error) {

@@ -41,6 +41,10 @@ type Host interface {
 	// Destination, never loads an image, never stops, creates or starts a
 	// container or VM, and keeps every scratch file under scratch.
 	ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string, paths []string, dir, scratch string) error
+	// ExtractDumpForDrill restores the Database Dump artefact of one
+	// container Backup Item of rp, uncompressed, into a new file in dir and
+	// returns its path. It only reads from the Destination.
+	ExtractDumpForDrill(ctx context.Context, rp db.RestorePoint, itemName, dir string) (string, error)
 	// Broadcast sends a WebSocket event.
 	Broadcast(msg map[string]any)
 	// LogActivity records an Activity Log entry.
@@ -111,6 +115,10 @@ type Service struct {
 
 	sem chan struct{} // host-wide concurrency of one
 
+	// reapContainers removes throwaway drill containers a crash left
+	// behind (#794); nil when no container kind is wired.
+	reapContainers func(ctx context.Context) (int, error)
+
 	mu        sync.Mutex
 	active    *activeDrill
 	observers []Observer
@@ -167,10 +175,52 @@ func (s *Service) Startup(ctx context.Context) {
 	} else if n > 0 {
 		log.Printf("drill: marked %d interrupted Restore Drill(s) cancelled", n)
 	}
+	s.reapLeftoverContainers(ctx)
 	if n := s.reapStaging(s.stagingOverride()); n > 0 {
 		log.Printf("drill: removed %d leftover Restore Drill staging director(ies)", n)
 	}
 	s.prune(ctx)
+}
+
+// SetContainerReaper installs the removal of throwaway drill containers left
+// by a crash (engine.ContainerHandler.ReapDrillContainers). Call it during
+// start-up, before Startup.
+func (s *Service) SetContainerReaper(fn func(ctx context.Context) (int, error)) {
+	s.reapContainers = fn
+}
+
+// containerReapTimeout bounds one reaper pass.
+const containerReapTimeout = 2 * time.Minute
+
+func (s *Service) reapLeftoverContainers(ctx context.Context) {
+	if s.reapContainers == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, containerReapTimeout)
+	defer cancel()
+	n, err := s.reapContainers(ctx)
+	if n > 0 {
+		log.Printf("drill: removed %d leftover Restore Drill container(s)", n)
+	}
+	if err != nil {
+		log.Printf("drill: removing leftover Restore Drill containers: %v", err)
+	}
+}
+
+// Maintain is the periodic maintenance pass: it removes throwaway drill
+// containers and staging a crash left behind. It does nothing while a drill
+// runs, so it never removes that drill's container. It reports whether it
+// ran.
+func (s *Service) Maintain(ctx context.Context) bool {
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		return false
+	}
+	defer func() { <-s.sem }()
+	s.reapLeftoverContainers(ctx)
+	s.reapStaging(s.stagingOverride())
+	return true
 }
 
 func (s *Service) prune(ctx context.Context) {
@@ -356,6 +406,13 @@ func (s *Service) execute(ctx context.Context, run db.RestoreDrillRun, req Reque
 	for _, c := range candidates {
 		for _, res := range s.drillItem(ctx, override, req.RestorePoint, c) {
 			res.DrillRunID = run.ID
+			if res.Status == db.DrillItemSkippedImageMissing {
+				// Not a failed backup, and never an Anomaly: a warning the
+				// operator can act on (#794).
+				s.host.LogActivity("warn", "restore", fmt.Sprintf("Restore Drill skipped %s: %s", c.Name, res.ErrorSummary), map[string]any{
+					"drill_run_id": run.ID, "job_id": run.JobID, "item_name": c.Name, "db_engine": res.DBEngine, "image_ref": res.ImageRef,
+				})
+			}
 			if _, err := s.db.AddRestoreDrillItem(finishCtx, res); err != nil {
 				log.Printf("drill: recording item %q of Restore Drill %d: %v", c.Name, run.ID, err)
 			}
@@ -532,6 +589,14 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 	if len(paths) > 0 {
 		need += listing.DownloadBytes
 	}
+	wantDump := false
+	for _, p := range plans {
+		need += max(p.plan.StageBytes, 0)
+		wantDump = wantDump || (p.plan.Dump && listing.Dump != nil)
+	}
+	if wantDump {
+		need += max(listing.Dump.Bytes, 0)
+	}
 	if need > s.limits.MaxItemBytes {
 		return every(db.DrillItemSkipped, fmt.Sprintf("Restoring the databases of this item needs %s; Restore Drills stage at most %s",
 			humanBytes(need), humanBytes(s.limits.MaxItemBytes)))
@@ -547,7 +612,8 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 		return every(db.DrillItemSkipped, "Drill staging would be in RAM; set a staging directory on a disk or cache pool")
 	}
 	data, scratch := filepath.Join(stage, "data"), filepath.Join(stage, "scratch")
-	for _, d := range []string{data, scratch} {
+	dumpDir, serverDir := filepath.Join(stage, "dump"), filepath.Join(stage, "server")
+	for _, d := range []string{data, scratch, dumpDir, serverDir} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return every(db.DrillItemSkipped, "No drill staging: "+sanitize(err.Error(), stage))
 		}
@@ -563,25 +629,45 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 
 	itemCtx, cancel := context.WithCancelCause(heldCtx)
 	defer cancel(nil)
-	if len(paths) > 0 {
-		stopGuard := s.guard(itemCtx, cancel, staging, need+budgetSlack(need))
-		err := s.host.ExtractForDrill(itemCtx, rp, c.Name, c.Type, paths, data, scratch)
-		stopGuard()
-		if cause := context.Cause(itemCtx); err != nil || cause != nil {
-			switch {
-			case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
-				return every(db.DrillItemSkipped, "Stopped: "+cause.Error())
-			case errors.Is(cause, errStagingMoved):
-				return every(db.DrillItemFailed, "Stopped: "+errStagingMoved.Error()+"; nothing it restored was tested")
-			case ctx.Err() != nil:
-				return every(db.DrillItemCancelled, "Cancelled while restoring the item into drill staging")
-			case s.restorePointGone(ctx, rp.ID):
-				return every(db.DrillItemSkipped, "The Restore Point was removed while the drill ran")
-			case errors.Is(err, engine.ErrRestoreNeedsApproval):
-				return every(db.DrillItemSkipped, "This backup was imported or replicated and grants host access, so it can only be restored with approval in the Restore page")
-			}
-			return every(db.DrillItemFailed, "Restoring the item failed: "+sanitize(err.Error(), stage))
+	// The guard watches the staging for the whole item: extraction and any
+	// throwaway server the kinds run (#794), whose data lives there too.
+	stopGuard := s.guard(itemCtx, cancel, staging, need+budgetSlack(need))
+	defer stopGuard()
+	stopped := func(err error) ([]db.RestoreDrillItem, bool) {
+		cause := context.Cause(itemCtx)
+		if err == nil && cause == nil {
+			return nil, false
 		}
+		switch {
+		case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
+			return every(db.DrillItemSkipped, "Stopped: "+cause.Error()), true
+		case errors.Is(cause, errStagingMoved):
+			return every(db.DrillItemFailed, "Stopped: "+errStagingMoved.Error()+"; nothing it restored was tested"), true
+		case ctx.Err() != nil:
+			return every(db.DrillItemCancelled, "Cancelled while restoring the item into drill staging"), true
+		case s.restorePointGone(ctx, rp.ID):
+			return every(db.DrillItemSkipped, "The Restore Point was removed while the drill ran"), true
+		case errors.Is(err, engine.ErrRestoreNeedsApproval):
+			return every(db.DrillItemSkipped, "This backup was imported or replicated and grants host access, so it can only be restored with approval in the Restore page"), true
+		}
+		if err == nil {
+			err = cause
+		}
+		return every(db.DrillItemFailed, "Restoring the item failed: "+sanitize(err.Error(), stage)), true
+	}
+	if len(paths) > 0 {
+		if rows, stop := stopped(s.host.ExtractForDrill(itemCtx, rp, c.Name, c.Type, paths, data, scratch)); stop {
+			return rows
+		}
+	}
+	var dumpPath string
+	if wantDump {
+		dumpPath, err = s.host.ExtractDumpForDrill(itemCtx, rp, c.Name, dumpDir)
+		if rows, stop := stopped(err); stop {
+			return rows
+		}
+	}
+	if len(paths) > 0 || wantDump {
 		if err := staging.Intact(); err != nil {
 			return every(db.DrillItemFailed, "Stopped: "+errStagingMoved.Error()+"; nothing it restored was tested")
 		}
@@ -590,12 +676,19 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 	// container (#794) must never do so while holding it.
 	releaseDest()
 
-	ws := Workspace{Dir: data, Item: c, RestorePoint: rp}
+	ws := Workspace{Dir: data, Item: c, RestorePoint: rp, DumpPath: dumpPath, Dump: listing.Dump, ServerDir: serverDir}
 	var out []db.RestoreDrillItem
 	for _, p := range plans {
 		res := p.kind.Drill(itemCtx, ws, p.plan)
 		if res.Status == "" {
 			res = Result{Status: db.DrillItemFailed, Error: fmt.Sprintf("The %s drill reported no result", p.kind.Engine())}
+		}
+		// A guard stop overrides what the kind made of its cancelled ctx.
+		switch cause := context.Cause(itemCtx); {
+		case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
+			res = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback}
+		case errors.Is(cause, errStagingMoved):
+			res = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted", ImageRef: res.ImageRef}
 		}
 		out = append(out, db.RestoreDrillItem{
 			ItemName: c.Name, DBEngine: p.kind.Engine(), Status: res.Status, ImageRef: res.ImageRef,

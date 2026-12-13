@@ -693,6 +693,9 @@ var daemonCmd = &cobra.Command{
 		// Daily storage destination health check (Feature F).
 		sched.SetHealthChecker(func() {
 			srv.Runner().RunHealthChecks()
+			// The same daily tick removes Restore Drill containers and
+			// staging a crash left behind, when no drill runs (#794).
+			srv.Drills().Maintain(context.Background())
 		})
 
 		// Per-job scheduled verification (Feature A).

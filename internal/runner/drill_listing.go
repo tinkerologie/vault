@@ -41,6 +41,17 @@ var errDrillListingIncomplete = errors.New("part of the backup's file list is mi
 // classic restore downloads. A backup with no list at all is
 // drill.ErrNoListing.
 func (r *Runner) ListForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string) (drill.Listing, error) {
+	listing, err := r.listFilesForDrill(ctx, rp, itemName, itemType)
+	if err != nil || itemType != "container" {
+		return listing, err
+	}
+	// A container's Database Dump artefact is not one of its files: it is
+	// read from the point's own records (#794).
+	listing.Dump, err = r.drillDumpRecord(ctx, rp, itemName)
+	return listing, err
+}
+
+func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string) (drill.Listing, error) {
 	job, err := r.db.GetJob(rp.JobID)
 	if err != nil {
 		return drill.Listing{}, fmt.Errorf("getting job: %w", err)
