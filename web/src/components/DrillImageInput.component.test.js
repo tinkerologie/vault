@@ -26,4 +26,13 @@ describe('DrillImageInput (#855)', () => {
     await fireEvent.change(input(), { target: { value: 'bad image' } })
     expect(onchange).not.toHaveBeenCalled()
   })
+
+  it('reports its validity so the Job cannot save over an invalid edit', async () => {
+    const onvalidity = vi.fn()
+    render(DrillImageInput, { name: 'pg', kind: 'postgres', value: 'postgres:16', onchange: vi.fn(), onvalidity })
+    await fireEvent.input(input(), { target: { value: 'bad image' } })
+    expect(onvalidity).toHaveBeenLastCalledWith(false)
+    await fireEvent.input(input(), { target: { value: 'postgres:17' } })
+    expect(onvalidity).toHaveBeenLastCalledWith(true)
+  })
 })

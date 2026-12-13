@@ -551,4 +551,33 @@ describe('Jobs page — MongoDB and Redis/Valkey Database Dumps (#792)', () => {
     expect(byName.pg.drill_image).toBe('postgres:17')
     expect(byName.cache.drill_image).toBeUndefined()
   })
+
+  it('blocks saving while a Restore Drill image is invalid (#855)', async () => {
+    const items = [
+      { id: 1, item_type: 'container', item_name: 'pg', item_id: 'cid-pg', settings: '{"database_kind":"postgres","database_dump":true,"drill_image":"postgres:16"}', sort_order: 0 },
+    ]
+    const job = { ...standardJob, items }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const pg = await screen.findByLabelText('Restore Drill image for pg (optional)')
+    await fireEvent.input(pg, { target: { value: 'bad image' } })
+    await fireEvent.change(pg, { target: { value: 'bad image' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+    await waitFor(() => expect(screen.getByText(/Fix the Restore Drill image for pg/)).toBeTruthy())
+    expect(api.updateJob).not.toHaveBeenCalled()
+
+    await fireEvent.input(pg, { target: { value: 'postgres:17' } })
+    await fireEvent.change(pg, { target: { value: 'postgres:17' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(JSON.parse(payload.items[0].settings).drill_image).toBe('postgres:17')
+  })
 })

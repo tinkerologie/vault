@@ -12,8 +12,10 @@
    * - kind: the database kind (postgres, mysql, ...)
    * - value: the stored drill_image, or ''
    * - onchange(next): the trimmed image name, or null to clear it
+   * - onvalidity(valid): told as the text is typed whether it is an image
+   *   name, so the Job can refuse to save while it is not
    */
-  let { name, kind = '', value = '', onchange } = $props()
+  let { name, kind = '', value = '', onchange, onvalidity } = $props()
 
   const LABELS = { postgres: 'PostgreSQL', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB', redis: 'Redis', valkey: 'Valkey' }
   // The same shape the server accepts (engine.ValidateDrillImageRef).
@@ -24,6 +26,11 @@
   const trimmed = $derived(text.trim())
   const valid = $derived(trimmed === '' || REF.test(trimmed))
   const engine = $derived(LABELS[kind] || 'database')
+
+  function check(e) {
+    const next = e.currentTarget.value.trim()
+    onvalidity?.(next === '' || REF.test(next))
+  }
 
   function commit(e) {
     const next = e.currentTarget.value.trim()
@@ -41,6 +48,7 @@
     spellcheck="false"
     placeholder="Image the backup recorded"
     bind:value={text}
+    oninput={check}
     onchange={commit}
     aria-invalid={!valid}
     aria-describedby="{uid}-image-help"
