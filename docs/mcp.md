@@ -114,7 +114,7 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 | `list_jobs`       | List all backup jobs                                                                                                                       |
 | `get_job`         | Get a job and its items                                                                                                                    |
 | `create_job`      | Create a new backup job                                                                                                                    |
-| `update_job`      | Update an existing job. Accepts `container_order`, `respect_autostart_delays` and `default_stop_timeout_seconds` among its optional fields |
+| `update_job`      | Update an existing job. Accepts `container_order`, `respect_autostart_delays`, `default_stop_timeout_seconds` and `snapshot_resume` among its optional fields |
 | `delete_job`      | Delete a job                                                                                                                               |
 | `run_job`         | Start a backup immediately                                                                                                                 |
 | `get_job_history` | Job run history                                                                                                                            |

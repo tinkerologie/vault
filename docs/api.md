@@ -90,6 +90,12 @@ Container orchestration fields on the job payload (#798):
 - `default_stop_timeout_seconds`: graceful stop timeout for container items, `1`–`600`, or `0` for Docker's default. A `PUT` that omits it keeps the saved value.
 - Per container item `settings`: `no_stop` (boolean, honoured in both `one_by_one` and `stop_all`) and `stop_timeout_seconds` (`1`–`600`; `0` or absent uses the job default). Out-of-range values are rejected with `400`.
 
+Snapshot-and-Resume (#799):
+
+- `snapshot_resume` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value. It applies to `one_by_one` container backups; `stop_all` keeps containers stopped for the whole batch and does not use it.
+- Per container item `settings.snapshot_resume`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. `no_stop` wins over it.
+- Each container entry in a Backup Run's per-item `log` can carry `snapshot_mode` (`zfs`, `btrfs`, `fallback` or `disabled`), `snapshot_fallback_reason` (only with `fallback`) and `container_downtime_ms`. A fallback is informational and does not make the run partial.
+
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
 | Method | Endpoint                                           | Description                                                                                                                                                     |
@@ -278,6 +284,7 @@ Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for th
 | GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited) |
 | POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)       |
 | GET    | `/settings/staging`                | Staging directory info                                                                                 |
+| GET    | `/settings/appdata`                | Appdata path (`path`, `default`) and `snapshot_filesystem`: `zfs`, `btrfs` or `""` for the appdata share |
 | PUT    | `/settings/staging`                | Override the staging directory                                                                         |
 | GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)             |
 | PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                       |
