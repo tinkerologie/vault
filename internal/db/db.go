@@ -325,6 +325,10 @@ func openWithWriterDSN(path, dsn string, openReaderFn func(string) (*sql.DB, err
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate notification channels: %w", err)
 	}
+	if err := migrateVMForcedPoweroffEvent(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate %s subscriptions: %w", VMForcedPoweroffEvent, err)
+	}
 
 	readerDB := sqlDB
 	if !isMemoryDB(path) && strings.EqualFold(mode, "wal") {

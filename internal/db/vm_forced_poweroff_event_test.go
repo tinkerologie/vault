@@ -1,0 +1,78 @@
+package db
+
+import (
+	"slices"
+	"testing"
+)
+
+// Channels subscribed to backup.failure also get vm.forced_poweroff on
+// upgrade (#836); other channels are left alone, and an operator who later
+// unsubscribes is not re-subscribed on the next open.
+func TestUpgradeSubscribesFailureChannelsToForcedPoweroff(t *testing.T) {
+	path := legacyDB(t, map[string]string{"discord_webhook_url": fixtureWebhook, "discord_notify_on": "failure"})
+	d := openAt(t, path)
+	byType := channelsByType(t, d)
+	if u := byType["unraid"][0]; !slices.Contains(u.Events, VMForcedPoweroffEvent) {
+		t.Fatalf("Unraid events = %v", u.Events)
+	}
+	discord := byType["discord"][0]
+	if !slices.Contains(discord.Events, VMForcedPoweroffEvent) {
+		t.Fatalf("Discord events = %v", discord.Events)
+	}
+
+	// A channel without backup.failure is not subscribed.
+	quiet, err := d.CreateNotificationChannel(NotificationChannel{Name: "Quiet", Type: "discord", Enabled: true, Events: []string{"anomaly"}, Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.writer().Exec(`DELETE FROM settings WHERE key = ?`, VMForcedPoweroffEventMigrationKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateVMForcedPoweroffEvent(d.writer()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.GetNotificationChannel(quiet.ID)
+	if err != nil || slices.Contains(got.Events, VMForcedPoweroffEvent) {
+		t.Fatalf("quiet channel = %v, %v", got.Events, err)
+	}
+	// Already subscribed: no duplicate.
+	got, _ = d.GetNotificationChannel(discord.ID)
+	n := 0
+	for _, e := range got.Events {
+		if e == VMForcedPoweroffEvent {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("Discord events after re-run = %v", got.Events)
+	}
+
+	// The operator unsubscribes; the marker stops a later open re-adding it.
+	got.Events = slices.DeleteFunc(got.Events, func(e string) bool { return e == VMForcedPoweroffEvent })
+	if _, err := d.writer().Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, eventsJSON(got.Events), got.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateVMForcedPoweroffEvent(d.writer()); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := d.GetNotificationChannel(discord.ID); slices.Contains(again.Events, VMForcedPoweroffEvent) {
+		t.Fatalf("unsubscribed channel was re-subscribed: %v", again.Events)
+	}
+}
+
+func TestVMForcedPoweroffMigrationSkipsUnreadableEvents(t *testing.T) {
+	d := setupTestDB(t)
+	if _, err := d.writer().Exec(`INSERT INTO notification_channels (name, type, events) VALUES ('Broken', 'discord', 'not json')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.writer().Exec(`DELETE FROM settings WHERE key = ?`, VMForcedPoweroffEventMigrationKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateVMForcedPoweroffEvent(d.writer()); err != nil {
+		t.Fatalf("migration failed on an unreadable row: %v", err)
+	}
+	var events string
+	if err := d.writer().QueryRow(`SELECT events FROM notification_channels WHERE name = 'Broken'`).Scan(&events); err != nil || events != "not json" {
+		t.Fatalf("broken row = %q, %v", events, err)
+	}
+}

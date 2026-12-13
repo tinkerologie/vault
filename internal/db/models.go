@@ -96,6 +96,16 @@ type Job struct {
 	// the saved value on update (0 on create); rows read from the database
 	// always carry a value.
 	DefaultStopTimeoutSeconds *int `json:"default_stop_timeout_seconds"`
+	// VMShutdownTimeoutSeconds is how long a cold VM backup waits for a
+	// graceful guest shutdown (#836), 30-3600. 0 on input means the default
+	// on create and keeps the saved value on update; rows read from the
+	// database always carry a value.
+	VMShutdownTimeoutSeconds int `json:"vm_shutdown_timeout_seconds"`
+	// VMShutdownFailurePolicy is what a cold VM backup does when the guest
+	// does not shut down in time: "force" powers it off and continues,
+	// "abort" fails the item without powering it off. Empty on input means
+	// "force" on create and keeps the saved value on update.
+	VMShutdownFailurePolicy string `json:"vm_shutdown_failure_policy"`
 	// Guided AppData Backup migration fields (ADR 0011 / #758).
 	JobKind            string    `json:"job_kind"`
 	MigrationSessionID int64     `json:"migration_session_id"`
@@ -110,9 +120,38 @@ const (
 	ContainerOrderCustom = "custom"
 )
 
+// Cold VM graceful shutdown settings (#836).
+const (
+	// DefaultVMShutdownTimeoutSeconds is the cold VM graceful shutdown wait
+	// before #836 made it configurable, and still the default.
+	DefaultVMShutdownTimeoutSeconds = 300
+	// VMShutdownPolicyForce powers a VM off when its graceful shutdown
+	// fails (the default); VMShutdownPolicyAbort fails the item instead.
+	VMShutdownPolicyForce = "force"
+	VMShutdownPolicyAbort = "abort"
+)
+
 // AutostartDelaysEnabled reports whether Unraid post-start waits apply.
 func (j Job) AutostartDelaysEnabled() bool {
 	return j.RespectAutostartDelays != nil && *j.RespectAutostartDelays
+}
+
+// EffectiveVMShutdownTimeout returns the cold VM graceful shutdown wait in
+// seconds, the default when unset.
+func (j Job) EffectiveVMShutdownTimeout() int {
+	if j.VMShutdownTimeoutSeconds <= 0 {
+		return DefaultVMShutdownTimeoutSeconds
+	}
+	return j.VMShutdownTimeoutSeconds
+}
+
+// EffectiveVMShutdownPolicy returns the cold VM shutdown failure policy,
+// force unless the Job says abort.
+func (j Job) EffectiveVMShutdownPolicy() string {
+	if j.VMShutdownFailurePolicy == VMShutdownPolicyAbort {
+		return VMShutdownPolicyAbort
+	}
+	return VMShutdownPolicyForce
 }
 
 // DefaultStopTimeout returns the Job-level stop timeout in seconds, 0 when
