@@ -161,6 +161,21 @@ func TestRecoverCommandErrors(t *testing.T) {
 		{"unknown item", []string{"extract", "--path", root, "--point", "Docs/latest", "--item", "nope", "--to", dir}, `an item named "nope"`},
 		{"bad safe-names", []string{"extract", "--path", root, "--point", "Docs/latest", "--to", dir, "--safe-names", "maybe"}, "must be auto, on or off"},
 	}
+	if runtime.GOOS != "windows" {
+		// #797: recovery never writes onto the live boot drive.
+		cases = append(cases,
+			struct {
+				name string
+				args []string
+				want string
+			}{"boot drive", []string{"extract", "--path", root, "--point", "Docs/latest", "--to", "/boot/vault-recover-test"}, "live boot drive"},
+			struct {
+				name string
+				args []string
+				want string
+			}{"boot drive alias", []string{"extract", "--path", root, "--point", "Docs/latest", "--to", "/mnt/../boot/"}, "live boot drive"},
+		)
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := runRecover(t, tc.args...)

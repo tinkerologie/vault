@@ -19,6 +19,7 @@ import (
 	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -93,6 +94,12 @@ func (s *Session) Extract(ctx context.Context, p Point, opts ExtractOptions) (Re
 	dest, err := filepath.Abs(opts.Dest)
 	if err != nil {
 		return Report{}, fmt.Errorf("resolve destination: %w", err)
+	}
+	// Recovery never writes onto a live boot drive. The DR tool cannot tell a
+	// Flash Drive Backup from other items (it has no Job database), so the
+	// rule covers every item: a recovered copy belongs in a staging folder.
+	if err := flash.CheckRestoreTarget(dest); err != nil {
+		return Report{}, fmt.Errorf("--to %s: %w", dest, err)
 	}
 	if err := os.MkdirAll(dest, 0o750); err != nil {
 		return Report{}, fmt.Errorf("create destination %s: %w", dest, err)

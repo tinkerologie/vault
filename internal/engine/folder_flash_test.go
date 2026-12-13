@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -268,5 +270,34 @@ func TestFolderListItems_FlashDriveDefaults(t *testing.T) {
 	s := items[0].Settings
 	if s["path"] != "/boot" || s["preset"] != "flash" || s["flash_scope"] != "full" || s["include_logs"] != false {
 		t.Errorf("Flash Drive defaults = %v", s)
+	}
+}
+
+// TestFlashRestoreNeverWritesTheBootDrive: the engine refuses a Flash Drive
+// item onto the boot drive before writing anything, even through the custom
+// restore policy's /boot/config/plugins allowance, and recognises legacy
+// archives from folder_meta.json.
+func TestFlashRestoreNeverWritesTheBootDrive(t *testing.T) {
+	h := &FolderHandler{}
+	noop := func(string, int, string) {}
+	target := "/boot/config/plugins/vault-flash-restore-test"
+	preset := BackupItem{Name: "Flash Drive", Type: "folder", Settings: map[string]any{"preset": "flash", "restore_destination": target}}
+	if err := h.Restore(context.Background(), preset, t.TempDir(), noop); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Fatalf("classic preset restore = %v, want ErrBootOverwrite", err)
+	}
+	if err := h.RestoreChunked(context.Background(), preset, nil, dedup.ID{}, "", noop); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Fatalf("chunked preset restore = %v, want ErrBootOverwrite", err)
+	}
+
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "folder_meta.json"), []byte(`{"path":"/boot","preset":"flash","flash_scope":"full"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain := BackupItem{Name: "Flash Drive", Type: "folder", Settings: map[string]any{"restore_destination": target}}
+	if err := h.Restore(context.Background(), plain, src, noop); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Fatalf("folder_meta flash restore = %v, want ErrBootOverwrite", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("restore target was created: %v", err)
 	}
 }

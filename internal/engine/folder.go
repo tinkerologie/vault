@@ -297,6 +297,10 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 		}
 	}
 
+	if err := refuseFlashBootRestore(item, sourceDir, destPath); err != nil {
+		return err
+	}
+
 	progress(item.Name, 30, "restoring to "+destPath)
 
 	archivePath, err := findArchive(sourceDir, "data.tar")
@@ -597,6 +601,9 @@ func (h *FolderHandler) restoreChunkedTree(ctx context.Context, item BackupItem,
 		return err
 	}
 	destPath = normalizedDestPath
+	if err := refuseFlashBootRestore(item, "", destPath); err != nil {
+		return err
+	}
 
 	m, err := repo.GetManifest(manifestID)
 	if err != nil {
@@ -843,4 +850,21 @@ func extractExcludePaths(settings map[string]any) []string {
 		return out
 	}
 	return nil
+}
+
+// refuseFlashBootRestore is the engine's own copy of the boot-drive boundary
+// the runner enforces: a Flash Drive item (flash preset in its settings, or a
+// folder_meta.json in sourceDir that says so) is never extracted onto the
+// live boot drive, whichever caller reached the engine.
+func refuseFlashBootRestore(item BackupItem, sourceDir, destPath string) error {
+	isFlash := flash.IsPresetSettings(item.Settings)
+	if !isFlash && sourceDir != "" {
+		if data, err := os.ReadFile(filepath.Join(sourceDir, "folder_meta.json")); err == nil { // #nosec G304 -- sourceDir is private staging plus a fixed name
+			_, isFlash = flash.FromFolderMeta(data)
+		}
+	}
+	if !isFlash {
+		return nil
+	}
+	return flash.CheckRestoreTarget(destPath)
 }
