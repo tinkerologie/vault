@@ -140,7 +140,7 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 // channelSelectionError reports a Notification Channel selection naming a
 // missing channel as a validation error.
 func channelSelectionError(err error) error {
-	if errors.Is(err, db.ErrUnknownNotificationChannel) {
+	if errors.Is(err, db.ErrUnknownNotificationChannel) || errors.Is(err, db.ErrTooManyNotificationChannels) {
 		return invalidCause("notification_channel_ids", err, "%s", err.Error())
 	}
 	return err

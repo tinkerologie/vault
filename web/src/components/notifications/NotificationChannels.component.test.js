@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/sve
 import { api } from '../../lib/api.js'
 import NotificationChannels from './NotificationChannels.svelte'
 import JobChannelPicker from './JobChannelPicker.svelte'
+import JobChannelPickerHarness from '../../test-support/JobChannelPickerHarness.svelte'
 
 vi.mock('../../lib/api.js', () => ({
   api: {
@@ -151,10 +152,12 @@ describe('JobChannelPicker', () => {
     view.unmount()
   })
 
-  it('ignores a channel deleted since the Job was saved', async () => {
-    render(JobChannelPicker, { selected: [99, 2] })
+  it('drops a channel deleted since the Job was saved, so the Job still saves', async () => {
+    const values = []
+    render(JobChannelPickerHarness, { initial: [99, 2], onvalue: (ids) => values.push(ids) })
     await screen.findByRole('checkbox', { name: /Ops/ })
     expect(screen.getByText(/only to the channel picked/)).toBeTruthy()
+    await waitFor(() => expect(values.at(-1)).toEqual([2]))
   })
 
   it('reports a load failure', async () => {

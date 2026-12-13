@@ -439,8 +439,9 @@ func TestJobNotificationChannelAllowlistIsBounded(t *testing.T) {
 	for i := range ids {
 		ids[i] = int64(i + 1)
 	}
-	if _, _, err := d.CreateJobWithItems(context.Background(), Job{Name: "j", NotificationChannelIDs: &ids}, nil, nil); !errors.Is(err, ErrUnknownNotificationChannel) {
-		t.Fatalf("err = %v", err)
+	_, _, err := d.CreateJobWithItems(context.Background(), Job{Name: "j", NotificationChannelIDs: &ids}, nil, nil)
+	if !errors.Is(err, ErrTooManyNotificationChannels) || errors.Is(err, ErrUnknownNotificationChannel) || !strings.Contains(err.Error(), "32") {
+		t.Fatalf("err = %v, want ErrTooManyNotificationChannels naming the limit", err)
 	}
 }
 

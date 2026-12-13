@@ -49,6 +49,8 @@ var (
 	ErrBuiltinNotificationChannel = errors.New("the built-in Unraid notification channel cannot be deleted")
 	// ErrUnknownNotificationChannel reports a Job selection naming a missing channel.
 	ErrUnknownNotificationChannel = errors.New("notification channel selection names a channel that does not exist")
+	// ErrTooManyNotificationChannels reports a Job selection over the limit.
+	ErrTooManyNotificationChannels = fmt.Errorf("a Job can select at most %d notification channels", MaxJobNotificationChannels)
 )
 
 const selectNotificationChannel = `SELECT id, name, type, enabled, builtin, events,
@@ -260,7 +262,7 @@ func setJobChannelIDs(ctx context.Context, q jobSQL, jobID int64, ids []int64) e
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	if len(ids) > MaxJobNotificationChannels {
-		return fmt.Errorf("%w: at most %d channels", ErrUnknownNotificationChannel, MaxJobNotificationChannels)
+		return ErrTooManyNotificationChannels
 	}
 	for _, id := range ids {
 		var exists int

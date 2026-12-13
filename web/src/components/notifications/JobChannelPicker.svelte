@@ -14,6 +14,11 @@
   onMount(async () => {
     try {
       channels = (await api.listNotificationChannels()) || []
+      // A channel deleted since the Job was saved would make the save fail,
+      // so it leaves the selection here.
+      const ids = selected || []
+      const live = ids.filter((id) => channels.some((c) => c.id === id))
+      if (live.length !== ids.length) selected = live
     } catch (e) {
       loadError = e.message
     }
@@ -24,7 +29,6 @@
     selected = on ? [...ids, id] : ids.filter((x) => x !== id)
   }
 
-  // A channel deleted since the Job was saved drops out of the selection.
   let known = $derived((selected || []).filter((id) => channels.some((c) => c.id === id)))
 </script>
 
