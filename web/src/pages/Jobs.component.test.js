@@ -311,3 +311,38 @@ describe('Jobs page — Flash Drive Backup (#796)', () => {
     expect(JSON.parse(saved.items[0].settings)).toMatchObject({ path: '/boot', preset: 'flash', flash_scope: 'config' })
   })
 })
+
+describe('Jobs page — MongoDB and Redis/Valkey Database Dumps (#792)', () => {
+  it('offers the Database Dump for MongoDB and Valkey containers and saves the opt-in', async () => {
+    const items = [
+      { id: 1, item_type: 'container', item_name: 'unifi-db', item_id: 'cid-mongo', settings: '{"database_kind":"mongodb"}', sort_order: 0 },
+      { id: 2, item_type: 'container', item_name: 'cache', item_id: 'cid-valkey', settings: '{"database_kind":"valkey","database_dump":true}', sort_order: 1 },
+      { id: 3, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 2 },
+    ]
+    const job = { ...standardJob, items }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const mongo = await screen.findByRole('checkbox', { name: 'Also save a MongoDB Database Dump for unifi-db' })
+    const valkey = screen.getByRole('checkbox', { name: 'Also save a Valkey Database Dump for cache' })
+    expect(mongo.checked).toBe(false)
+    expect(valkey.checked).toBe(true)
+    expect(screen.queryByRole('checkbox', { name: /Database Dump for plex/ })).toBeNull()
+
+    await fireEvent.click(mongo)
+    await fireEvent.click(valkey)
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    const byName = Object.fromEntries(payload.items.map((i) => [i.item_name, JSON.parse(i.settings)]))
+    expect(byName['unifi-db']).toMatchObject({ database_kind: 'mongodb', database_dump: true })
+    expect(byName.cache.database_dump).toBeUndefined()
+  })
+})

@@ -702,3 +702,71 @@ func TestRestoreDumpReplayWithoutMeta(t *testing.T) {
 		t.Errorf("no dump = %+v", r)
 	}
 }
+
+// placeDumpBeforeStart reports why a snapshot was not placed instead of
+// failing the restore.
+func TestPlaceDumpBeforeStartReasons(t *testing.T) {
+	t.Parallel()
+
+	rdb := rdbFixture("REDIS0011")
+	dataDir := t.TempDir()
+	staged := filepath.Join(t.TempDir(), RedisDumpFile)
+	writeFile458(t, staged, string(rdb))
+	broken := filepath.Join(t.TempDir(), RedisDumpFile)
+	writeFile458(t, broken, "REDIS0011-not-really")
+	r := dumpReplay{Kind: DatabaseRedis, Image: "redis:7"}
+	var ins restoreInspect
+	mounts := structuredHostMounts([]mounttypes.Mount{{Type: mounttypes.TypeBind, Source: dataDir, Target: "/data"}, {Type: mounttypes.TypeTmpfs, Target: "/tmp"}}, ins)
+	if len(mounts) != 1 {
+		t.Fatalf("mounts = %+v", mounts)
+	}
+
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, nil, nil); placed || !strings.Contains(reason, "no restored mount") {
+		t.Errorf("no mount: %t %q", placed, reason)
+	}
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, filepath.Join(dataDir, "missing"), nil, mounts); placed || !strings.Contains(reason, "opening the dump failed") {
+		t.Errorf("missing dump: %t %q", placed, reason)
+	}
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, broken, nil, mounts); placed || !strings.Contains(reason, "placing the snapshot failed") {
+		t.Errorf("broken dump: %t %q", placed, reason)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if placed, _ := placeDumpBeforeStart(ctx, "r", r, staged, nil, mounts); placed {
+		t.Error("placed despite a cancelled restore")
+	}
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, nil, mounts); !placed || reason != "" {
+		t.Errorf("placement: %t %q", placed, reason)
+	}
+	if got := readFile458(t, filepath.Join(dataDir, "dump.rdb")); got != string(rdb) {
+		t.Error("snapshot not placed")
+	}
+}
+
+// A save that ends in an error status without advancing is reported.
+func TestRedisBGSaveFailedStatus(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeDocker458{}
+	infos := 0
+	installRoutedExec(f, func(o client.ExecCreateOptions) execScript {
+		switch {
+		case cmdHas(o, "INFO"):
+			infos++
+			if infos == 1 {
+				return execOut(redisInfoPersistence(0, 100, "ok", 2))
+			}
+			return execOut(redisInfoPersistence(0, 100, "err", 2))
+		case cmdHas(o, "BGSAVE"):
+			return execOut("Background saving scheduled\n")
+		}
+		return execFail(1, "")
+	})
+	err := (&ContainerHandler{cli: f}).redisBGSave(t.Context(), "c", RedisConnection{CLI: "redis-cli"})
+	if err == nil || !strings.Contains(err.Error(), "rdb_last_bgsave_status:err") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := parseRedisPersistence("# Persistence\r\nloading:0\r\n"); err == nil {
+		t.Error("INFO without rdb_bgsave_in_progress accepted")
+	}
+}
