@@ -62,6 +62,10 @@ const (
 	DrillReasonDestination     = "could not read from the Destination"
 	DrillReasonMissingDatabase = "a database the backup recorded is missing"
 	DrillReasonCheckFailed     = "restore or integrity check failed"
+	// Docker Restore Drills (#794).
+	DrillReasonTimedOut     = "did not finish in time"
+	DrillReasonImageMissing = "the database image is not on this server"
+	DrillReasonDocker       = "Docker could not run the drill container"
 )
 
 // DrillFailureReason classifies a failed Restore Drill result.
@@ -70,11 +74,21 @@ func DrillFailureReason(it db.RestoreDrillItem) string {
 	switch {
 	case it.OOMKilled:
 		return DrillReasonOutOfMemory
+	case it.Status == db.DrillItemSkippedImageMissing:
+		return DrillReasonImageMissing
+	case strings.Contains(e, " drill did not finish within "):
+		return DrillReasonTimedOut
+	case strings.HasPrefix(e, "Docker is not available"),
+		strings.HasPrefix(e, "Could not create the throwaway"),
+		strings.HasPrefix(e, "Starting the throwaway"):
+		return DrillReasonDocker
 	case strings.HasPrefix(e, "Could not hold the Destination"),
 		strings.HasPrefix(e, "Could not read the backup's file list"),
 		strings.HasPrefix(e, "Restoring the item failed"):
 		return DrillReasonDestination
-	case strings.HasPrefix(e, "The backup recorded"):
+	case strings.HasPrefix(e, "The backup recorded"),
+		strings.HasPrefix(e, "The Backup Run could not capture"),
+		strings.HasPrefix(e, "The Restore Point's Database Dump is"):
 		return DrillReasonMissingDatabase
 	default:
 		return DrillReasonCheckFailed

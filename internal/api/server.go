@@ -125,8 +125,11 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 		config: cfg,
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
-	// Restore Drills (#793, ADR 0016). #794 adds its drill kinds here.
-	s.drills = drill.NewService(database, s.runner, drill.Limits{}, drill.DefaultKinds()...)
+	// Restore Drills (#793, ADR 0016): SQLite on the host, and the Docker
+	// kinds (#794), which connect to Docker only when a drill needs it.
+	s.drills = drill.NewService(database, s.runner, drill.Limits{},
+		append(drill.DefaultKinds(), drill.ContainerKinds(openDumpDriller, database)...)...)
+	s.drills.SetContainerReaper(reapDrillContainers)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
 	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)
 	migOpts = append(migOpts,

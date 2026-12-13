@@ -253,6 +253,31 @@ func TestListDrillItemStatuses(t *testing.T) {
 	}
 }
 
+// A Docker drill's container details reach the item status (#794).
+func TestListDrillItemStatusesCarriesContainerDetails(t *testing.T) {
+	d := openDrillDB(t)
+	ctx := context.Background()
+	jobID, rpID, _ := seedDrillJob(t, d, "apps")
+	run, err := d.CreateRestoreDrillRun(ctx, RestoreDrillRun{JobID: jobID, RestorePointID: &rpID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddRestoreDrillItem(ctx, RestoreDrillItem{DrillRunID: run, ItemName: "pg", DBEngine: "postgres", Status: DrillItemFailed,
+		ImageRef: "postgres:16 (image 111111111111)", UsedTagFallback: true, OOMKilled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishRestoreDrillRun(ctx, run, DrillStatusFailed, "0 of 1 passed", RestoreDrillCounts{}, time.Now(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.ListDrillItemStatuses(ctx)
+	if err != nil || len(got) != 1 || got[0].Latest == nil {
+		t.Fatalf("statuses = %+v, %v", got, err)
+	}
+	if l := got[0].Latest; l.ImageRef != "postgres:16 (image 111111111111)" || !l.UsedTagFallback || !l.OOMKilled {
+		t.Fatalf("latest = %+v", l)
+	}
+}
+
 func TestCleanupStaleRestoreDrillRuns(t *testing.T) {
 	d := openDrillDB(t)
 	ctx := context.Background()

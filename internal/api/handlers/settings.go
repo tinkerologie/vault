@@ -21,6 +21,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/docsmeta"
+	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/drkit"
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/memlimit"
@@ -506,6 +507,9 @@ func (h *SettingsHandler) List(w http.ResponseWriter, r *http.Request) {
 		"folder_backup_enabled":    "true",
 		"flash_backup_enabled":     "true",
 		"memory_limit_mb":          docsmeta.DefaultFor("memory_limit_mb"),
+		// Restore Drill throwaway container limits (#794).
+		drill.SettingContainerMemoryMiB:     docsmeta.DefaultFor(drill.SettingContainerMemoryMiB),
+		drill.SettingContainerTimeoutMinute: docsmeta.DefaultFor(drill.SettingContainerTimeoutMinute),
 	}
 	for k, v := range defaults {
 		if _, ok := settings[k]; !ok {
@@ -625,6 +629,23 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		incoming[key] = strconv.FormatBool(b)
+	}
+
+	// Restore Drill throwaway container limits are bounded (#794).
+	for key, parse := range map[string]func(string) (int, error){
+		drill.SettingContainerMemoryMiB:     drill.ParseContainerMemoryMiB,
+		drill.SettingContainerTimeoutMinute: drill.ParseContainerTimeoutMinutes,
+	} {
+		v, ok := incoming[key]
+		if !ok {
+			continue
+		}
+		n, err := parse(v)
+		if err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		incoming[key] = strconv.Itoa(n)
 	}
 
 	var memLimitMB int64

@@ -44,6 +44,10 @@ func (h *drillHost) ListForDrill(context.Context, db.RestorePoint, string, strin
 	return drill.Listing{Files: []engine.TarIndexEntry{{Path: "/config/app.db", Size: 8192}}}, nil
 }
 
+func (h *drillHost) ExtractDumpForDrill(context.Context, db.RestorePoint, string, string) (string, error) {
+	return "", errors.New("no Database Dump in this test")
+}
+
 func (h *drillHost) ExtractForDrill(ctx context.Context, _ db.RestorePoint, _, _ string, _ []string, dir, _ string) error {
 	h.mu.Lock()
 	block := h.block

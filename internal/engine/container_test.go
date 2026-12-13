@@ -649,6 +649,9 @@ func (m *mockDockerClient) ContainerRemove(ctx context.Context, _ string, _ clie
 func (m *mockDockerClient) ContainerStats(ctx context.Context, _ string, _ client.ContainerStatsOptions) (client.ContainerStatsResult, error) {
 	return client.ContainerStatsResult{}, errors.New("mockDockerClient: ContainerStats not implemented")
 }
+func (m *mockDockerClient) ContainerLogs(context.Context, string, client.ContainerLogsOptions) (client.ContainerLogsResult, error) {
+	return nil, errors.New("mockDockerClient: ContainerLogs not implemented")
+}
 func (m *mockDockerClient) ImageSave(ctx context.Context, _ []string, _ ...client.ImageSaveOption) (client.ImageSaveResult, error) {
 	if m.imageSaveErr != nil {
 		return nil, m.imageSaveErr
