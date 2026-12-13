@@ -479,25 +479,31 @@ func ValidateDrillImageRef(ref string) error {
 // resolveCustomDrillImage finds the operator's drill image on this server,
 // never pulling it, and checks it is an image of the dump's engine by its
 // name or one of its local tags.
-func (h *ContainerHandler) resolveCustomDrillImage(ctx context.Context, kind DatabaseKind, ref string) (id, display string, err error) {
+func (h *ContainerHandler) resolveCustomDrillImage(ctx context.Context, kind DatabaseKind, ref string) (id, display string, imageKind DatabaseKind, err error) {
 	res, err := h.cli.ImageInspect(ctx, ref)
 	if cerrdefs.IsNotFound(err) {
-		return "", "", errDrillImageMissing
+		return "", "", "", errDrillImageMissing
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("checking for image %s: %w", ref, err)
+		return "", "", "", fmt.Errorf("checking for image %s: %w", ref, err)
 	}
 	if res.ID == "" {
-		return "", "", errDrillImageMissing
+		return "", "", "", errDrillImageMissing
 	}
-	matches := drillImageMatchesKind(kind, ref)
-	for _, tag := range res.RepoTags {
-		matches = matches || drillImageMatchesKind(kind, tag)
+	// The image's own engine, which may be the dump's sibling (Valkey for
+	// Redis, MariaDB for MySQL); the dump's own engine wins when both match.
+	for _, r := range append([]string{ref}, res.RepoTags...) {
+		if !drillImageMatchesKind(kind, r) {
+			continue
+		}
+		if got := DetectDatabaseByImage(r); imageKind == "" || got == kind {
+			imageKind = got
+		}
 	}
-	if !matches {
-		return "", "", errDrillImageMismatch
+	if imageKind == "" {
+		return "", "", "", errDrillImageMismatch
 	}
-	return res.ID, describeDrillImage(ref, res.ID), nil
+	return res.ID, describeDrillImage(ref, res.ID), imageKind, nil
 }
 
 func isDigestReference(ref string) bool { return strings.Contains(ref, "@sha256:") }
@@ -701,7 +707,7 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 	}
 	if req.CustomImage != "" {
 		res.CustomImage = true
-		imageID, ref, err := h.resolveCustomDrillImage(ctx, req.Kind, req.CustomImage)
+		imageID, ref, imageKind, err := h.resolveCustomDrillImage(ctx, req.Kind, req.CustomImage)
 		switch {
 		case errors.Is(err, errDrillImageMismatch):
 			res.ImageRef = req.CustomImage
@@ -713,6 +719,11 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 			return dockerDown(err)
 		}
 		res.ImageRef = ref
+		// Run the selected image's own server: a Redis image has no
+		// valkey-server, and the reverse (#855).
+		if own, ok := drillEngines[imageKind]; ok {
+			eng = own
+		}
 		return h.drillWithImage(ctx, req, eng, limits, imageID, req.CustomImage, &res, &secrets, finish)
 	}
 	imageID, ref, tagFallback, err := h.resolveDrillImage(ctx, req.Kind, req.Image)

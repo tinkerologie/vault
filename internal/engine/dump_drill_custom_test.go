@@ -50,6 +50,32 @@ func TestDrillDatabaseDumpCustomImage(t *testing.T) {
 			t.Fatalf("result = %+v", res)
 		}
 	})
+	// Redis and Valkey read each other's dumps, so either image may drill
+	// either; the server runs the selected image's own binary.
+	for _, tc := range []struct {
+		kind         DatabaseKind
+		image        string
+		server, gone string
+	}{
+		{DatabaseValkey, "redis:7", "redis-server", "valkey-server"},
+		{DatabaseRedis, "valkey/valkey:8", "valkey-server", "redis-server"},
+	} {
+		t.Run(string(tc.kind)+" dump on "+tc.image, func(t *testing.T) {
+			d := newDrillDocker(t)
+			d.addImage("sha256:"+strings.Repeat("e", 64), []string{tc.image}, []string{"/data"}, "")
+			d.exec = healthyExec
+			req := drillRequest(t, tc.kind, "dump-bytes")
+			req.CustomImage = tc.image
+			res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+			if res.Status != DumpDrillPassed {
+				t.Fatalf("result = %+v", res)
+			}
+			cmd := strings.Join(d.creates[0].Config.Cmd, " ")
+			if !strings.HasPrefix(cmd, tc.server+" ") || strings.Contains(cmd, tc.gone) {
+				t.Errorf("server command = %q, want %s", cmd, tc.server)
+			}
+		})
+	}
 	t.Run("missing is never pulled", func(t *testing.T) {
 		d := newDrillDocker(t)
 		d.addImage(pgImageID, []string{"postgres:16"}, nil, "")
