@@ -83,6 +83,8 @@ The job payload's `schedule`, `verify_schedule` and `full_backup_schedule` field
 
 `full_backup_schedule` sets a separate schedule for full backups on an `incremental` or `differential` job. If `backup_type_chain` is `full`, Vault clears this field when you save. All runs for a full job are full backups.
 
+`notification_channel_ids` lists the Notification Channels this Job's alerts go to. An empty list means every enabled channel. On update, omit it to keep the saved selection, or send a list (`[]` included) to replace it. An unknown channel ID returns `400`, as does a list of more than 32 IDs. Deleting a channel removes it from every Job.
+
 Container orchestration fields on the job payload (#798):
 
 - `container_order`: `unraid` (Unraid Docker-tab order, falling back to the item order at run time when `userprefs.cfg` is absent) or `custom` (item `sort_order`). `POST` defaults it to `unraid`; a `PUT` that omits it keeps the saved value. Jobs created before this field are `custom`.
@@ -288,7 +290,6 @@ Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for th
 | PUT    | `/settings/staging`                | Override the staging directory                                                                         |
 | GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)             |
 | PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                       |
-| POST   | `/settings/discord/test`           | Test the Discord webhook                                                                               |
 | GET    | `/settings/api-key`                | API key status (configured / not configured)                                                           |
 | GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                  |
 | POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                      |
@@ -304,6 +305,31 @@ Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant
 `GET /settings/database` returns `usb_backup_enabled`, which defaults to `true`. `PUT /settings/database` updates `snapshot_path`, `usb_backup_enabled` (Hybrid mode only), or both. Vault persists `usb_backup_enabled` in SQLite and `vault.cfg` (`USB_BACKUP_ENABLED`). At startup, `vault.cfg` takes precedence so restoring an older snapshot cannot re-enable a disabled shadow. Disabling `usb_backup_enabled` stops USB shadow writes and removes owned `vault.db.backup` artifacts from `/boot`. When disabled, startup fallback cannot recover from `/boot/config/plugins/vault/vault.db.backup` if the pool copy is unavailable. Before writing the USB shadow, Vault checks that `vfat`/`msdos` files stay below `4 GiB - 1`. Vault also requires `artifactSize + 64 MiB` free space on `/boot`, or skips the shadow write and keeps any prior copy. After non-fresh Hybrid restoration persists the pool snapshot and enabled USB shadow, Vault removes retired `vault.db.migrated` artifacts from `/boot`.
 
 `PUT /settings` accepts `offsite_copy_acknowledged` (`true` or `false`, stored as `"true"` or `"false"`; other values return `400`). `true` records that backups are copied offsite outside Vault, or pulled by another Vault, and stops the `no_offsite_copy` warning. `false` turns the warning back on (#785).
+
+## Notifications
+
+Notification Channels are where Vault sends backup, restore and Anomaly alerts ([ADR 0015](adr/0015-notification-channels-and-outbound-transport.md)). Assistant Keys cannot reach these routes, and replicas serve them read-only.
+
+| Method | Endpoint                            | Description                                                                              |
+| ------ | ----------------------------------- | ---------------------------------------------------------------------------------------- |
+| GET    | `/notifications/events`             | Registered events (`key`, `label`, `group`) and channel providers (`type`, `label`)      |
+| GET    | `/notifications/channels`           | List channels, built-in Unraid first                                                     |
+| POST   | `/notifications/channels`           | Create a channel; returns `201`                                                          |
+| GET    | `/notifications/channels/{id}`      | Get a channel and the Jobs that select it (`jobs`)                                       |
+| PUT    | `/notifications/channels/{id}`      | Update a channel                                                                         |
+| DELETE | `/notifications/channels/{id}`      | Delete a channel; returns `jobs_reverted`, the Jobs left with no explicit channel        |
+| POST   | `/notifications/channels/{id}/test` | Send a test through a saved channel and record the outcome (rate limited, 10 per minute) |
+| POST   | `/notifications/channels/test`      | Send a test through an unsaved draft (rate limited, 10 per minute)                       |
+
+A channel has `id`, `name` (1–64 characters, unique ignoring case), `type`, `enabled`, `builtin`, `events` (event keys), `min_anomaly_severity` (`""`, `info`, `warning` or `critical`; empty defers to the global and per-Job Anomaly settings), and `config`, the provider settings. Responses add `credentials_locked`, `warnings` (`plaintext_lan` when the channel sends over plain HTTP on the LAN), `job_count`, `last_sent_at`, `last_error` and `last_error_at`.
+
+Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the like) are sealed at rest and every read returns them as `"••••••••"`. Send the marker back to keep the stored value. Changing a destination while sending a marker is refused with `400`: re-enter the secrets so they cannot be sent somewhere new. A destination is a provider's server URL, or a masked URL such as `webhook_url` retyped to another scheme, host or port. A sealed value or a marker with no stored value is refused. The draft test accepts an optional `id`, applying the same rules against that saved channel.
+
+The built-in Unraid channel cannot be created, renamed or deleted (`409`). A channel's `type` cannot change. A duplicate name returns `409`. A test to a channel whose secrets this server's `vault.key` cannot open returns `409` (Credentials Locked); a failed delivery returns `502` with the provider's error, secrets removed. Create, update and the draft test validate every setting; a saved channel's own test and real alerts send with invalid optional settings left out.
+
+Operator endpoints must not resolve to loopback, link-local, multicast, cloud metadata or Tailscale service addresses, or to an IPv6 form carrying one of those. Private LAN hosts are allowed, including this server's own LAN address and its Docker containers, so a receiver such as ntfy or Gotify can run on the same server. Plain HTTP is allowed only to private LAN addresses (RFC 1918, IPv6 ULA, `100.64.0.0/10`).
+
+Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
 
 ## Discovery
 
@@ -329,7 +355,7 @@ Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant
 | GET    | `/runs/{runId}`                         | One backup/restore run with its status and item counters, however old. Replication reads it for a run outside the newest page of a job's history. Vault returns `404` for an unknown run and `400` for an invalid run ID              |
 | GET    | `/runs/{runId}/logs?after=<id>&limit=N` | Get a run log, from oldest to newest. Use `?after=<id>` for newer lines. Vault limits `?limit=N` to 1 through 1000. Vault returns `404` for an unknown run. An invalid run ID, negative `after`, or nonpositive `limit` returns `400` |
 
-Run log durations keep sub-second precision: messages show `<1s`, `2.4s`, or `1m5s`, and the structured `data` carries `duration_ms` beside the existing `duration_seconds`. A transfer rate is only reported for operations that take at least one second. Vault shows a rate only if `size_bytes` is positive. A run of at least one second that moved data sets `data.throughput_bytes_per_sec`. A shorter run that moved data says `throughput not calculated: duration below 1.0s` and sets `data.throughput_not_calculated`. A zero-byte run omits both fields. The web UI and Discord notifications apply the same one-second rule.
+Run log durations keep sub-second precision: messages show `<1s`, `2.4s`, or `1m5s`, and the structured `data` carries `duration_ms` beside the existing `duration_seconds`. A transfer rate is only reported for operations that take at least one second. Vault shows a rate only if `size_bytes` is positive. A run of at least one second that moved data sets `data.throughput_bytes_per_sec`. A shorter run that moved data says `throughput not calculated: duration below 1.0s` and sets `data.throughput_not_calculated`. A zero-byte run omits both fields. The web UI and notification messages apply the same one-second rule.
 
 Each backup and restore run log also records:
 
@@ -463,7 +489,7 @@ List the available backups first with `GET /storage/{id}/db-backups`.
 
 Restoring a database preserves the configured API Key and the current Assistant Key set. The daemon keeps Assistant Key revocations alongside `vault.key` so an older snapshot cannot reactivate a revoked key.
 
-The response's `locked_credentials` counts restored storage destinations and replication sources sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
+The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
 ### Unlocking dedup destinations (`dedup-keys/rewrap`)
 

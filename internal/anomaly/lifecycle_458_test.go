@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/ws"
 )
 
@@ -255,13 +256,35 @@ func TestNotify458_JobOverrideTokens(t *testing.T) {
 	}
 }
 
+type recordingDispatcher struct {
+	msgs   []notify.Message
+	routes []notify.Route
+}
+
+func (d *recordingDispatcher) Dispatch(m notify.Message, r notify.Route) {
+	d.msgs = append(d.msgs, m)
+	d.routes = append(d.routes, r)
+}
+
 func TestNotify458_RealNotifierDispatch(t *testing.T) {
-	a := Anomaly{Severity: SeverityCritical, ScopeKind: ScopeJob, Summary: "s", Details: `{"window_size":3}`}
-	(&realNotifier{}).SendAnomaly(a, "job", false) // nil URL func: Unraid only
-	NewRealNotifier(func() string { return "" }).SendAnomaly(a, "job", true)
-	// An invalid (non-https) webhook is rejected inside the async sender
-	// without any network I/O.
-	NewRealNotifier(func() string { return "ftp://invalid.example" }).SendAnomaly(a, "job", false)
+	a := Anomaly{Severity: SeverityCritical, ScopeKind: ScopeJob, ScopeID: 12, Summary: "s", Details: `{"window_size":3}`}
+	(&realNotifier{}).SendAnomaly(a, "job", false) // no dispatcher: nothing happens
+	rec := &recordingDispatcher{}
+	n := NewRealNotifier(rec)
+	n.SendAnomaly(a, "job", true)
+	n.SendAnomaly(Anomaly{Severity: SeverityWarning, ScopeKind: ScopeDestination, ScopeID: 3, Summary: "d"}, "nas", false)
+	if len(rec.msgs) != 2 {
+		t.Fatalf("dispatched %d", len(rec.msgs))
+	}
+	if m := rec.msgs[0]; m.Event != notify.EventAnomaly || m.Title != "Anomaly Escalated: s" || m.Body != "Based on the last 3 samples" {
+		t.Fatalf("message = %+v", m)
+	}
+	if rec.routes[0] != (notify.Route{JobID: 12, AnomalySeverity: "critical"}) {
+		t.Fatalf("job route = %+v", rec.routes[0])
+	}
+	if rec.routes[1] != (notify.Route{AnomalySeverity: "warning"}) {
+		t.Fatalf("destination route = %+v (a Destination Anomaly has no Job selection)", rec.routes[1])
+	}
 }
 
 func TestReliability458_VerifyQueryFailureIsNonFatal(t *testing.T) {

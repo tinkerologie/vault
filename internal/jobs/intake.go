@@ -84,7 +84,7 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 	}
 	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, checkMutation(job, items))
 	if err != nil {
-		return db.Job{}, nil, err
+		return db.Job{}, nil, channelSelectionError(err)
 	}
 	i.applyEffects()
 	return saved, savedItems, nil
@@ -135,10 +135,19 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		return db.Job{}, nil, ErrJobNotFound
 	}
 	if err != nil {
-		return db.Job{}, nil, err
+		return db.Job{}, nil, channelSelectionError(err)
 	}
 	i.applyEffects()
 	return saved, savedItems, nil
+}
+
+// channelSelectionError reports a Notification Channel selection naming a
+// missing channel as a validation error.
+func channelSelectionError(err error) error {
+	if errors.Is(err, db.ErrUnknownNotificationChannel) || errors.Is(err, db.ErrTooManyNotificationChannels) {
+		return invalidCause("notification_channel_ids", err, "%s", err.Error())
+	}
+	return err
 }
 
 // DeleteOptions controls how far a Delete goes.

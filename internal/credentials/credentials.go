@@ -48,6 +48,12 @@ var maskedKeys = map[string]bool{
 	"api_key":           true,
 	"private_key":       true,
 	"token":             true,
+	// Notification Channel secrets (ADR 0015). A Discord or Slack webhook URL
+	// is itself the credential, so the whole URL is sealed and masked.
+	"webhook_url": true,
+	"user_key":    true,
+	"auth_header": true,
+	"secret":      true,
 }
 
 // sealedKeys are encrypted at rest. The S3 access key is sealed but stays
@@ -380,6 +386,9 @@ func destinationValue(storageType, field string, v any) string {
 	case "url", "endpoint":
 		return originOf(s)
 	}
+	if strings.HasSuffix(field, "_url") {
+		return originOf(s)
+	}
 	return s
 }
 
@@ -408,6 +417,12 @@ func visibleFields(m map[string]any) map[string]any {
 
 func destinationChanged(storageType string, in, ex map[string]any) bool {
 	fields, known := destinationFields[storageType]
+	return fieldsChanged(storageType, fields, known, in, ex)
+}
+
+// fieldsChanged reports whether any destination field differs. When the
+// owner does not declare its fields (known is false) the strict rule applies.
+func fieldsChanged(storageType string, fields []string, known bool, in, ex map[string]any) bool {
 	if !known {
 		// An unknown type gets the strict rule: any visible field counts.
 		return !reflect.DeepEqual(visibleFields(in), visibleFields(ex))
@@ -438,6 +453,25 @@ func destinationChanged(storageType string, in, ex map[string]any) bool {
 // can edit a destination could point it at their own server and collect the
 // secret. A retyped secret is always accepted.
 func MergeStorageEdit(storedType, newType, incoming, existing string) (string, error) {
+	return mergeEdit(storedType != newType, func(in, ex map[string]any) bool {
+		return destinationChanged(newType, in, ex)
+	}, incoming, existing)
+}
+
+// MergeConfigEdit is MergeStorageEdit for configs whose owner declares the
+// fields that decide where its secrets go, such as Notification Channel
+// providers. A nil destFields applies the strict rule (any visible change
+// counts); an empty slice declares no visible destination field, as for a
+// fixed SaaS host. Whatever is declared, a masked field holding a URL (such
+// as webhook_url) that is retyped to another origin is always a destination
+// change while any other secret keeps its marker.
+func MergeConfigEdit(typeChanged bool, destFields []string, incoming, existing string) (string, error) {
+	return mergeEdit(typeChanged, func(in, ex map[string]any) bool {
+		return fieldsChanged("", destFields, destFields != nil, in, ex)
+	}, incoming, existing)
+}
+
+func mergeEdit(typeChanged bool, destChanged func(in, ex map[string]any) bool, incoming, existing string) (string, error) {
 	in, inOK := parseObject(incoming)
 	ex, exOK := parseObject(existing)
 	if !inOK || !exOK {
@@ -465,10 +499,33 @@ func MergeStorageEdit(storedType, newType, incoming, existing string) (string, e
 			reusesSecret = true
 		}
 	}
-	if reusesSecret && (storedType != newType || destinationChanged(newType, in, ex)) {
+	if reusesSecret && (typeChanged || destChanged(in, ex) || maskedURLMoved(in, ex)) {
 		return "", ErrSecretRetarget
 	}
 	return Preserve(incoming, existing), nil
+}
+
+// maskedURLMoved reports whether a retyped masked field holds a URL on a
+// different origin from its stored value. Such a field is a secret and a
+// destination at once (a webhook URL), so visible destination checks miss it.
+// A stored value that can't be read (still sealed) counts as moved.
+func maskedURLMoved(in, ex map[string]any) bool {
+	for k, v := range in {
+		s, ok := v.(string)
+		if !ok || s == RedactionMarker || !IsMaskedKey(k) || !looksLikeURL(s) {
+			continue
+		}
+		old, _ := foldGet(ex, k).(string)
+		if old == "" || isSealed(old) || originOf(s) != originOf(old) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeURL(s string) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	return err == nil && u.Scheme != "" && u.Host != ""
 }
 
 // LockedForValidation returns a config that can be checked by building an
@@ -490,6 +547,28 @@ func LockedForValidation(config string) string {
 		}
 	}
 	return marshal(m)
+}
+
+// IsSealedValue reports whether s is a sealed secret as stored at rest.
+func IsSealedValue(s string) bool { return isSealed(s) }
+
+// SecretValues returns the plaintext secrets at a config's top level, so an
+// error that echoes one back can be redacted. Markers, empty and still-sealed
+// values are left out.
+func SecretValues(config string) []string {
+	m, ok := parseObject(config)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for k, v := range m {
+		s, isStr := v.(string)
+		if !isStr || !IsMaskedKey(k) || s == "" || s == RedactionMarker || isSealed(s) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // HasMarker reports whether a config still holds a masked value at its top level.

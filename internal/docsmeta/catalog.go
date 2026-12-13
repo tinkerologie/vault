@@ -81,14 +81,16 @@ var AppSettings = []SettingDoc{
 	{"anomaly_sensitivity_default", "string", "balanced", "Default sensitivity for anomaly detection. The values are strict, balanced, and permissive. A job or destination can set a different value.", GroupAnomaly},
 	{"anomaly_notify_min_severity", "string", "critical", "Minimum anomaly severity for a notification. The values are info, warning, and critical.", GroupAnomaly},
 
-	// Notifications
-	{"notifications_enabled", "bool", "true", "Enables native Unraid notifications. Discord backup alerts use discord_notify_on.", GroupNotifications},
-	{"discord_webhook_url", "string", "", "Discord webhook URL for notifications. An empty value disables Discord notifications.", GroupNotifications},
-	{"discord_notify_on", "string", "always", "Sets Discord backup delivery independently. Use always for all backups, failure for failed, partial, and watchdog-stalled backups, or never to disable backup alerts. A job set to Never mutes both backup channels. Upgrades with Unraid notifications off keep the existing webhook and set Discord to Disabled. Selecting another value enables Discord backup alerts again.", GroupNotifications},
-	{"discord_bot_username", "string", "", "Optional user name for Discord webhook messages.", GroupNotifications},
-	{"discord_bot_avatar_url", "string", "", "Optional URL for the image in Discord webhook messages.", GroupNotifications},
-	{"discord_mention_role_id", "string", "", "ID of the Discord role to mention in notifications. An empty value disables role mentions.", GroupNotifications},
-	{"discord_mention_on", "string", "never", "When Vault mentions the Discord role. The values are never, failure, and always.", GroupNotifications},
+	// Retired by Notification Channels (#783 / ADR 0015). Upgrades move these
+	// values into the built-in Unraid channel and a sealed Discord channel once;
+	// Vault no longer reads them at run time.
+	{"notifications_enabled", "string", "", "Retired: moved into the built-in Unraid Notification Channel on upgrade.", GroupInternal},
+	{"discord_webhook_url", "string", "", "Retired: moved into a sealed Discord Notification Channel on upgrade.", GroupInternal},
+	{"discord_notify_on", "string", "", "Retired: mapped onto the migrated Discord channel's events on upgrade.", GroupInternal},
+	{"discord_bot_username", "string", "", "Retired: moved into the migrated Discord channel on upgrade.", GroupInternal},
+	{"discord_bot_avatar_url", "string", "", "Retired: moved into the migrated Discord channel on upgrade.", GroupInternal},
+	{"discord_mention_role_id", "string", "", "Retired: moved into the migrated Discord channel on upgrade.", GroupInternal},
+	{"discord_mention_on", "string", "", "Retired: moved into the migrated Discord channel on upgrade.", GroupInternal},
 
 	// Internal / secrets — persisted but never rendered in the reference.
 	{"encryption_passphrase", "string", "", "Legacy plaintext backup encryption passphrase (migrated to a sealed value; retained for compatibility).", GroupInternal},
@@ -164,7 +166,8 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"Job.VMMode":                    "Virtual machine backup mode (snapshot or cold).",
 	"Job.PreScript":                 "Shell script that Vault runs before the backup starts.",
 	"Job.PostScript":                "Shell script that Vault runs after the backup ends.",
-	"Job.NotifyOn":                  "Sets when this job sends native Unraid backup alerts. The values are always, failure, and never. The never value mutes both Unraid and Discord backup alerts from this job.",
+	"Job.NotifyOn":                  "Sets which Backup Run outcomes this job reports to Notification Channels. The values are always, failure (partial, failed and stalled runs; the default), and never. A channel also has to subscribe to the event, so never mutes the job on every channel.",
+	"Job.NotificationChannelIDs":    "Optional list of Notification Channel IDs. When set, this job's Backup Run, Restore Run and Anomaly alerts go only to these channels; an empty list sends to every enabled channel.",
 	"Job.VerifyBackup":              "If true, Vault does an integrity check after it writes the backup.",
 	"Job.StorageDestID":             "Foreign key to the storage destination this job writes to.",
 	"Job.SourceID":                  "Foreign key to the replication source, when applicable.",

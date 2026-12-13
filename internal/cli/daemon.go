@@ -29,6 +29,7 @@ import (
 	"github.com/tinkerologie/vault/internal/logbuf"
 	"github.com/tinkerologie/vault/internal/logx"
 	"github.com/tinkerologie/vault/internal/memlimit"
+	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/operatorproof"
 	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -715,7 +716,11 @@ var daemonCmd = &cobra.Command{
 		// setting (default "true") so operators can disable it via Settings.
 		// buildAnomalyEvaluator is a testable helper that constructs the
 		// evaluator and registers the four built-in detectors.
-		anomalyEvaluator := buildAnomalyEvaluator(database, srv)
+		// One Notification Channel dispatcher serves Backup Runs, Restore
+		// Runs and Anomalies (ADR 0015). It holds no goroutines while idle.
+		notifyDispatcher := notify.NewDispatcher(database, notify.Env{})
+		srv.Runner().SetNotifier(notifyDispatcher)
+		anomalyEvaluator := buildAnomalyEvaluator(database, srv, notifyDispatcher)
 		if anomalyEvaluator != nil {
 			srv.Runner().SetEvaluator(anomalyEvaluator)
 			srv.SetAnomalyEvaluator(anomalyEvaluator)
@@ -740,6 +745,7 @@ var daemonCmd = &cobra.Command{
 			throttle:             srv.Runner().RunAutoThrottleLoop,
 			snapshots:            snapshotMgr,
 			evaluator:            anomalyEvaluator,
+			notifications:        notifyDispatcher,
 			heartbeatPath:        filepath.Join(hbDir, "heartbeat"),
 			discovery:            mdns,
 			addr:                 addr,
@@ -1129,7 +1135,7 @@ func cleanupMigratedUSBArtifacts(dbPath string) {
 //
 // The helper is extracted from RunE so the gating logic is unit-testable
 // without spinning up the full daemon (see daemon_test.go).
-func buildAnomalyEvaluator(database *db.DB, srv *api.Server) *anomaly.Evaluator {
+func buildAnomalyEvaluator(database *db.DB, srv *api.Server, dispatcher anomaly.Dispatcher) *anomaly.Evaluator {
 	enabled, _ := database.GetSetting("anomaly_detection_enabled", docsmeta.DefaultFor("anomaly_detection_enabled"))
 	if enabled != "true" {
 		return nil
@@ -1144,14 +1150,9 @@ func buildAnomalyEvaluator(database *db.DB, srv *api.Server) *anomaly.Evaluator 
 
 	ev := anomaly.NewEvaluator(database, srv.Hub(), reg, anomaly.RealClock{})
 
-	// Wire the notifier so anomaly raise/escalation events are dispatched to
-	// Unraid + Discord. The webhook URL closure reads the DB at send time so
-	// settings changes take effect without restarting the daemon.
-	notifier := anomaly.NewRealNotifier(func() string {
-		url, _ := database.GetSetting("discord_webhook_url", docsmeta.DefaultFor("discord_webhook_url"))
-		return url
-	})
-	ev.SetNotifier(notifier)
+	// Anomaly raise/escalation events go to every matching Notification
+	// Channel. Channels are read at send time, so edits apply immediately.
+	ev.SetNotifier(anomaly.NewRealNotifier(dispatcher))
 
 	return ev
 }
