@@ -937,6 +937,10 @@
   // first (#687, #719). Switching Settings tabs keeps the edits, so it never
   // asks. Switches and selects that save as soon as they change aren't here.
   const text = (v) => String(v ?? '')
+  /** @type {any} */
+  let deadMansDraft = $state(null)
+  /** @type {any} */
+  let deadMansSaved = $state(null)
   const sections = {
     // RetryDelaysEditor fills an empty value with one 15-minute row when it
     // first shows, which isn't an edit.
@@ -950,6 +954,9 @@
     history: { label: 'History Retention', value: () => [text(historyRetention)] },
     database: { label: 'Database', value: () => [text(snapshotPathInput)] },
     memory: { label: 'Memory', value: () => [text(memoryLimitMb)] },
+    // GlobalDeadMansSwitch edits this draft; it lives here so switching tabs
+    // keeps it, and is null until the switch has loaded.
+    deadMans: { label: 'Dead Man’s Switch', value: () => [deadMansDraft] },
     // Passphrase fields start empty and are cleared once saved or cancelled.
     encryption: {
       label: 'Encryption',
@@ -991,7 +998,7 @@
     general: ['appdata', 'staging', 'history'],
     engine: ['retry', 'throttle', 'exclusions', 'dedup', 'anomaly'],
     security: ['encryption'],
-    notifications: [],
+    notifications: ['deadMans'],
     system: ['memory', 'database'],
   }
   function tabHasDirty(tabId) {
@@ -1690,7 +1697,8 @@
       <!-- === NOTIFICATIONS TAB === -->
       {#if activeTab === 'notifications'}
       <NotificationChannels {readOnly} ontoast={showToast} />
-      <GlobalDeadMansSwitch {readOnly} ontoast={showToast} />
+      <GlobalDeadMansSwitch {readOnly} ontoast={showToast} bind:draft={deadMansDraft} bind:saved={deadMansSaved}
+        dirty={dirty.deadMans} onadopt={() => markSaved('deadMans')} />
 
       {/if}
 

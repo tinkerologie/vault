@@ -73,7 +73,7 @@
       value={timeout}
       onchange={setTimeoutValue}
       disabled={noStop}
-      class="w-32 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60"
+      class="w-32 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60 max-lg:min-h-11"
     />
   </div>
   <div>
@@ -90,7 +90,7 @@
       value={group}
       onchange={setGroup}
       aria-describedby="{uid}-group-help"
-      class="w-48 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text"
+      class="w-48 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text max-lg:min-h-11"
     />
     <datalist id="{uid}-groups">
       {#each groups as g (g)}
@@ -130,7 +130,7 @@
       onchange={(e) => onchange({ snapshot_resume: e.currentTarget.value === 'inherit' ? null : e.currentTarget.value })}
       disabled={noStop}
       aria-describedby={noStop ? `${uid}-snapshot-help` : undefined}
-      class="w-48 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60"
+      class="w-48 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60 max-lg:min-h-11"
     >
       <option value="inherit">Use the Job setting</option>
       <option value="on">On</option>
@@ -150,7 +150,7 @@
       onchange={(e) => onchange({ auto_update: e.currentTarget.value === 'inherit' ? null : e.currentTarget.value })}
       disabled={autoUpdateBlocked}
       aria-describedby={autoUpdateBlocked ? `${uid}-update-help` : undefined}
-      class="w-48 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60"
+      class="w-48 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60 max-lg:min-h-11"
     >
       <option value="inherit">Use the Job setting</option>
       <option value="on">On</option>

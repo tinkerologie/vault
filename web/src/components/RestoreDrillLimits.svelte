@@ -65,13 +65,13 @@
       Memory per container (MiB)
       <input id="{id}-memory" type="number" inputmode="numeric" min={MEMORY.min} max={MEMORY.max} step="1"
         bind:value={memory} disabled={readOnly} aria-invalid={memoryValue === null} aria-describedby="{id}-memory-hint"
-        class="mt-1 block w-32 px-2.5 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text tabular-nums" />
+        class="mt-1 block w-32 px-2.5 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text tabular-nums max-lg:min-h-11" />
     </label>
     <label class="text-xs text-text-muted" for="{id}-timeout">
       Time per database (minutes)
       <input id="{id}-timeout" type="number" inputmode="numeric" min={TIMEOUT.min} max={TIMEOUT.max} step="1"
         bind:value={timeout} disabled={readOnly} aria-invalid={timeoutValue === null} aria-describedby="{id}-timeout-hint"
-        class="mt-1 block w-32 px-2.5 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text tabular-nums" />
+        class="mt-1 block w-32 px-2.5 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text tabular-nums max-lg:min-h-11" />
     </label>
     {#if !readOnly}
       <button type="button" onclick={save} disabled={saving || !dirty || !valid}

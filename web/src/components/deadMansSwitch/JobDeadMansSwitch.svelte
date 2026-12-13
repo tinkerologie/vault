@@ -103,9 +103,9 @@
       </div>
       <PushTarget bind:mode={draft.mode} bind:pushUrl={draft.push_url} disabled={readOnly} />
       <div class="flex items-start gap-3">
-        <Switch native bind:checked={draft.partial_healthy} disabled={readOnly} aria-labelledby="{uid}-partial" aria-describedby="{uid}-partial-help" />
+        <Switch native bind:checked={draft.partial_healthy} disabled={readOnly} id="{uid}-partial-input" aria-describedby="{uid}-partial-help" />
         <div>
-          <span id="{uid}-partial" class="text-sm text-text">Treat Partial Backup as healthy</span>
+          <label for="{uid}-partial-input" class="text-sm text-text cursor-pointer">Treat Partial Backup as healthy</label>
           <p id="{uid}-partial-help" class="text-xs text-text-muted">Off: a Partial Backup reports a failure to the monitor.</p>
         </div>
       </div>

@@ -9,15 +9,31 @@
   import PingStatus from './PingStatus.svelte'
   import { api } from '../../lib/api.js'
   import { INTERVAL_OPTIONS, pingResult } from '../../lib/deadMansSwitch.js'
+  import { ICONS } from '../../lib/icons.js'
 
-  /** @type {{ readOnly?: boolean, ontoast?: (message: string, type: string) => void }} */
-  let { readOnly = false, ontoast = () => {} } = $props()
+  // Settings binds draft and saved so an unsaved edit survives switching
+  // tabs. onadopt tells it when the draft matches the server again, which is
+  // its baseline for unsaved changes (#719).
+  /** @type {{
+   *   readOnly?: boolean,
+   *   ontoast?: (message: string, type: string) => void,
+   *   draft?: any,
+   *   saved?: any,
+   *   dirty?: boolean,
+   *   onadopt?: () => void,
+   * }} */
+  let {
+    readOnly = false,
+    ontoast = () => {},
+    draft = $bindable(null),
+    saved = $bindable(null),
+    dirty = false,
+    onadopt = () => {},
+  } = $props()
 
   const uid = $props.id()
   let loading = $state(true)
   let loadError = $state('')
-  let saved = $state(/** @type {any} */ (null))
-  let draft = $state({ enabled: false, mode: 'healthchecks', push_url: '', interval: '15m', treat_partial_unhealthy: false, withhold_unhealthy: false })
   let saving = $state(false)
   let testing = $state(false)
   let testOutcome = $state(/** @type {{ ok: boolean, text: string } | null} */ (null))
@@ -29,11 +45,15 @@
       enabled: sw.enabled, mode: sw.mode, push_url: sw.push_url, interval: sw.interval || '15m',
       treat_partial_unhealthy: sw.treat_partial_unhealthy, withhold_unhealthy: sw.withhold_unhealthy,
     }
+    onadopt()
   }
 
   onMount(async () => {
     try {
-      adopt(await api.getDeadMansSwitch())
+      const sw = await api.getDeadMansSwitch()
+      // Back on this tab with an edit in progress: refresh the status, keep the edit.
+      if (draft) saved = sw
+      else adopt(sw)
     } catch (e) {
       loadError = e.message
     } finally {
@@ -81,7 +101,7 @@
     <div class="px-5 py-6 flex justify-center"><InlineSpinner /></div>
   {:else if loadError}
     <p role="alert" class="px-5 py-4 text-sm text-danger">Couldn’t load the Dead Man’s Switch: {loadError}</p>
-  {:else}
+  {:else if draft}
     <form class="px-5 py-4 space-y-4" onsubmit={(e) => { e.preventDefault(); save() }}>
       <div class="flex items-center gap-3">
         <Switch size="md" native bind:checked={draft.enabled} disabled={readOnly} aria-labelledby="{uid}-enabled" />
@@ -109,16 +129,16 @@
       <fieldset class="space-y-3">
         <legend class="text-sm font-medium text-text mb-1">Health policy</legend>
         <div class="flex items-start gap-3">
-          <Switch native bind:checked={draft.treat_partial_unhealthy} disabled={readOnly} aria-labelledby="{uid}-partial" aria-describedby="{uid}-partial-help" />
+          <Switch native bind:checked={draft.treat_partial_unhealthy} disabled={readOnly} id="{uid}-partial-input" aria-describedby="{uid}-partial-help" />
           <div>
-            <span id="{uid}-partial" class="text-sm text-text">Treat Partial Backups as unhealthy</span>
+            <label for="{uid}-partial-input" class="text-sm text-text cursor-pointer">Treat Partial Backups as unhealthy</label>
             <p id="{uid}-partial-help" class="text-xs text-text-muted">Off: only overdue Jobs, unacknowledged failures, unhealthy Destinations and critical Anomalies count.</p>
           </div>
         </div>
         <div class="flex items-start gap-3">
-          <Switch native bind:checked={draft.withhold_unhealthy} disabled={readOnly} aria-labelledby="{uid}-withhold" aria-describedby="{uid}-withhold-help" />
+          <Switch native bind:checked={draft.withhold_unhealthy} disabled={readOnly} id="{uid}-withhold-input" aria-describedby="{uid}-withhold-help" />
           <div>
-            <span id="{uid}-withhold" class="text-sm text-text">Withhold ping instead of sending explicit fail</span>
+            <label for="{uid}-withhold-input" class="text-sm text-text cursor-pointer">Withhold ping instead of sending explicit fail</label>
             <p id="{uid}-withhold-help" class="text-xs text-text-muted">Your monitor alerts when its grace period runs out rather than at once. Generic URL always withholds.</p>
           </div>
         </div>
@@ -130,10 +150,11 @@
       {/if}
 
       {#if !readOnly}
-        <div class="flex flex-wrap gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button
             type="submit"
             disabled={saving}
+            aria-describedby={dirty ? 'unsaved-dead-mans' : undefined}
             class="px-4 py-2 text-sm font-semibold text-on-vault bg-vault rounded-lg hover:bg-vault-dark transition-colors disabled:opacity-50 flex items-center gap-1.5"
           >{#if saving}<InlineSpinner />{/if}Save</button>
           <button
@@ -142,6 +163,12 @@
             disabled={testing || !draft.push_url || saved?.credentials_locked}
             class="px-4 py-2 text-sm font-medium text-text-muted bg-surface-3 border border-border rounded-lg hover:bg-surface-4 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
           >{#if testing}<InlineSpinner />{/if}Send Test Ping</button>
+          <span id="unsaved-dead-mans" role="status" class="text-xs font-medium text-warning flex items-center gap-1.5">
+            {#if dirty}
+              <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.error}/></svg>
+              Unsaved changes
+            {/if}
+          </span>
         </div>
       {/if}
     </form>

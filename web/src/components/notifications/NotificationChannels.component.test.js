@@ -110,7 +110,7 @@ describe('NotificationChannels', () => {
     expect(success.checked).toBe(false)
     await fireEvent.click(success)
     await fireEvent.input(within(dialog).getByLabelText('Name'), { target: { value: 'Drills' } })
-    await fireEvent.input(within(dialog).getByLabelText(/^Webhook URL/, { selector: 'input' }), { target: { value: 'https://discord.com/api/webhooks/1/t' } })
+    await fireEvent.input(within(dialog).getByLabelText('Webhook URL (required)', { selector: 'input' }), { target: { value: 'https://discord.com/api/webhooks/1/t' } })
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Save Channel' }))
     await waitFor(() => expect(api.createNotificationChannel).toHaveBeenCalled())
     expect(vi.mocked(api.createNotificationChannel).mock.calls.at(-1)[0].events).toEqual(['backup.failure', 'anomaly', 'drill.failure', 'drill.success'])

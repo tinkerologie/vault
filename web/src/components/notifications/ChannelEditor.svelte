@@ -91,7 +91,7 @@
       {@const warned = !!f.warn && draft.config[f.key] === f.warn.value}
       {@const describedBy = [f.help && `${uid}-${f.key}-help`, invalid && `${uid}-${f.key}-error`, plaintext.includes(f.key) && `${uid}-${f.key}-plain`, warned && `${uid}-${f.key}-warn`].filter(Boolean).join(' ') || undefined}
       <div>
-        <label for="{uid}-{f.key}" class="block text-sm font-medium text-text mb-1.5">{f.label}{#if f.required}<span class="text-text-muted"> (required)</span>{/if}</label>
+        <label for="{uid}-{f.key}" class="block text-sm font-medium text-text mb-1.5">{f.required ? `${f.label} ` : f.label}{#if f.required}<span class="text-text-muted">(required)</span>{/if}</label>
         {#if f.kind === 'secret'}
           <PasswordInput
             id="{uid}-{f.key}"

@@ -58,7 +58,7 @@ describe('GlobalDeadMansSwitch', () => {
     render(GlobalDeadMansSwitch, { ontoast: (m, t) => toasts.push([m, t]) })
     const url = await screen.findByLabelText('Push URL')
     await fireEvent.input(url, { target: { value: 'http://192.168.1.20:3001/api/push/AbC?status=up&msg=OK&ping=' } })
-    expect(screen.getByRole('status').textContent).toContain('Uptime Kuma')
+    expect(screen.getByText(/^Looks like Uptime Kuma/).getAttribute('role')).toBe('status')
     expect(screen.getByLabelText('Monitor').value).toBe('uptime_kuma')
     expect(screen.getByText(/Plain HTTP is allowed only/)).toBeTruthy()
     await fireEvent.change(screen.getByLabelText('Check-in interval'), { target: { value: '1h' } })
@@ -106,6 +106,23 @@ describe('GlobalDeadMansSwitch', () => {
     render(GlobalDeadMansSwitch, { readOnly: true })
     await screen.findByTestId('dms-status')
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull()
+  })
+
+  it('reports each adopted server state, shows unsaved edits and keeps a draft it is handed (#719)', async () => {
+    vi.mocked(api.getDeadMansSwitch).mockResolvedValue(on)
+    const onadopt = vi.fn()
+    const draft = { enabled: true, mode: 'generic', push_url: 'https://example.com/ping', interval: '1h', treat_partial_unhealthy: false, withhold_unhealthy: false }
+    const view = render(GlobalDeadMansSwitch, { draft, dirty: true, onadopt })
+    expect(await screen.findByText('Unsaved changes')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Save' }).getAttribute('aria-describedby')).toBe('unsaved-dead-mans')
+    await waitFor(() => expect(screen.getAllByText(/Last ping/).length).toBeGreaterThan(0))
+    expect(screen.getByLabelText('Check-in interval').value).toBe('1h')
+    expect(onadopt).not.toHaveBeenCalled()
+    view.unmount()
+
+    render(GlobalDeadMansSwitch, { onadopt })
+    await waitFor(() => expect(onadopt).toHaveBeenCalledTimes(1))
+    expect(screen.queryByText('Unsaved changes')).toBeNull()
   })
 
   it('reports a load failure', async () => {
