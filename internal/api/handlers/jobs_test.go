@@ -51,9 +51,25 @@ func newJobHandlerDB(t *testing.T) (*JobHandler, *db.DB) {
 	go hub.Run()
 	serverKey := bytes.Repeat([]byte{0xab}, 32)
 	r := runner.New(d, hub, serverKey)
+	// Registered after newTestDB's cleanups, so it runs first: every Backup or
+	// Restore Run a handler admitted finishes before the database closes and
+	// its temp directory is removed.
+	t.Cleanup(func() { drainRunner(t, r) })
 	intake := jobintake.New(d, r, func() error { return nil }, nil, nil)
 	h := NewJobHandler(d, r, func() error { return nil }, intake)
 	return h, d
+}
+
+// drainRunner waits for the runs r admitted and its background work.
+// t.Context is already cancelled during cleanup, so it uses its own deadline.
+func drainRunner(t *testing.T, r *runner.Runner) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := r.Drain(ctx); err != nil {
+		t.Errorf("draining the runner: %v", err)
+	}
+	r.WaitForBackgroundWork()
 }
 
 // nextUnique returns a monotonically increasing integer as a string, used to
