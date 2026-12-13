@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -114,10 +113,6 @@ func eventsJSON(events []string) string {
 	return string(raw)
 }
 
-func isUniqueViolation(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
-}
-
 // CreateNotificationChannel stores a new channel with its secrets sealed.
 func (d *DB) CreateNotificationChannel(ch NotificationChannel) (NotificationChannel, error) {
 	config, err := d.sealConfig(ch.Config)
@@ -126,7 +121,7 @@ func (d *DB) CreateNotificationChannel(ch NotificationChannel) (NotificationChan
 	}
 	res, err := d.Exec(`INSERT INTO notification_channels (name, type, enabled, builtin, events, min_anomaly_severity, config)
 		VALUES (?, ?, ?, 0, ?, ?, ?)`, ch.Name, ch.Type, ch.Enabled, eventsJSON(ch.Events), ch.MinAnomalySeverity, config)
-	if isUniqueViolation(err) {
+	if IsUniqueViolation(err) {
 		return NotificationChannel{}, ErrNotificationChannelName
 	}
 	if err != nil {
@@ -149,7 +144,7 @@ func (d *DB) UpdateNotificationChannel(ch NotificationChannel) error {
 	res, err := d.Exec(`UPDATE notification_channels SET name = ?, enabled = ?, events = ?, min_anomaly_severity = ?,
 		config = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
 		ch.Name, ch.Enabled, eventsJSON(ch.Events), ch.MinAnomalySeverity, config, ch.ID)
-	if isUniqueViolation(err) {
+	if IsUniqueViolation(err) {
 		return ErrNotificationChannelName
 	}
 	if err != nil {

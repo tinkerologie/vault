@@ -628,3 +628,28 @@ func TestMutationReturnsStoredRecordsAndRunsEffectsAfterCommit(t *testing.T) {
 	}
 	assertCommitted(saved, items, 0)
 }
+
+// A Notification Channel selection naming a missing channel is the caller's
+// fault on create and update (#783), and leaves nothing behind.
+func TestUnknownNotificationChannelIsAValidationError(t *testing.T) {
+	i, d, _ := newIntake(t)
+	ids := []int64{4242}
+	job := validJob()
+	job.NotificationChannelIDs = &ids
+	_, _, err := i.Create(job, nil)
+	if ve, ok := IsValidation(err); !ok || ve.Field != "notification_channel_ids" {
+		t.Fatalf("create err = %v", err)
+	}
+	if jobs, _ := d.ListJobs(); len(jobs) != 0 {
+		t.Fatalf("a rejected create left %d jobs", len(jobs))
+	}
+	saved, _, err := i.Create(validJob(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := i.Update(saved.ID, job, nil); err == nil {
+		t.Fatal("update with an unknown channel succeeded")
+	} else if _, ok := IsValidation(err); !ok {
+		t.Fatalf("update err = %v", err)
+	}
+}

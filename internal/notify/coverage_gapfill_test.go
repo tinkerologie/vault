@@ -4,15 +4,6 @@ import (
 	"testing"
 )
 
-// TestJobPartial exercises JobPartial, mirroring TestJobSuccess/JobFailed.
-// On non-Linux platforms Send no-ops, so the call returns nil.
-func TestJobPartial(t *testing.T) {
-	t.Parallel()
-	if err := JobPartial("test-job", 3, 2); err != nil {
-		t.Errorf("JobPartial() error = %v", err)
-	}
-}
-
 // TestNormalizeDiscordWebhookURL_Errors targets the remaining error branches
 // of normalizeDiscordWebhookURL that the existing tests don't reach.
 func TestNormalizeDiscordWebhookURL_Errors(t *testing.T) {
@@ -21,8 +12,8 @@ func TestNormalizeDiscordWebhookURL_Errors(t *testing.T) {
 		input   string
 		wantErr bool
 	}{
-		{name: "empty returns empty", input: "", wantErr: false},
-		{name: "whitespace returns empty", input: "   ", wantErr: false},
+		{name: "empty rejected", input: "", wantErr: true},
+		{name: "port rejected", input: "https://discord.com:8443/api/webhooks/1/t", wantErr: true},
 		{name: "invalid url with control bytes", input: "https://discord.com/\x7f", wantErr: true},
 		{name: "http scheme rejected", input: "http://discord.com/api/webhooks/1/t", wantErr: true},
 		{name: "userinfo rejected", input: "https://user:pass@discord.com/api/webhooks/1/t", wantErr: true},

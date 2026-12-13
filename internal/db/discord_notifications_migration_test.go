@@ -4,8 +4,6 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
-
-	"github.com/tinkerologie/vault/internal/docsmeta"
 )
 
 func TestDiscordBackupMuteMigration(t *testing.T) {
@@ -52,9 +50,11 @@ func TestDiscordBackupMuteMigration(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = d.Close() })
+			// Defaults these keys had before #783 retired them.
+			legacyDefaults := map[string]string{"notifications_enabled": "true", "discord_notify_on": "always"}
 			check := func(key, want string) {
 				t.Helper()
-				got, err := d.GetSetting(key, docsmeta.DefaultFor(key))
+				got, err := d.GetSetting(key, legacyDefaults[key])
 				if err != nil || got != want {
 					// The webhook is a credential in production. Avoid printing its value.
 					t.Errorf("migrated setting %q did not match the expected value: %v", key, err)

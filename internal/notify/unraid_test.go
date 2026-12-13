@@ -38,14 +38,15 @@ func recordingUnraidSender(t *testing.T, wantArgs []string) unraidSender {
 	}
 }
 
-func TestUnraidSenderLowFreeAnomaly(t *testing.T) {
+func TestUnraidProviderLowFreeAnomaly(t *testing.T) {
 	t.Parallel()
 	const summary = `"test-dest" is critically low on free space — only 2% left.`
 	sender := recordingUnraidSender(t, []string{
 		"-e", "Vault", "-s", "Anomaly detected: " + summary,
 		"-d", "Free space: 1000 B of 48.8 KB", "-i", "alert",
 	})
-	if err := sender.sendAnomaly(summary, lowFreeDetails, "critical"); err != nil {
+	msg := AnomalyMessage(AnomalyParams{Severity: "critical", Summary: summary, Details: lowFreeDetails})
+	if err := (unraidProvider{}).Send(context.Background(), Env{Unraid: sender.send}, nil, msg); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -138,20 +139,6 @@ func TestSendOnNonLinux(t *testing.T) {
 	err := Send("Vault", "Test", "Test notification", ImportanceNormal)
 	if err != nil {
 		t.Errorf("Send() error = %v", err)
-	}
-}
-
-func TestJobSuccess(t *testing.T) {
-	err := JobSuccess("test-job", 5, 1073741824)
-	if err != nil {
-		t.Errorf("JobSuccess() error = %v", err)
-	}
-}
-
-func TestJobFailed(t *testing.T) {
-	err := JobFailed("test-job", "disk full")
-	if err != nil {
-		t.Errorf("JobFailed() error = %v", err)
 	}
 }
 
