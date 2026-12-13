@@ -4207,6 +4207,9 @@ type RestoreTarget struct {
 	// AllowUnpinnedImage accepts the image's current tag when a chunked backup's
 	// digest is missing or cannot be obtained.
 	AllowUnpinnedImage bool
+	// KeepArrayAutostart leaves config/disk.cfg as backed up when a Flash
+	// Drive Backup is extracted. By default startArray="yes" becomes "no".
+	KeepArrayAutostart bool
 }
 
 // startStallWatchdog launches a goroutine that cancels ctx when no progress
@@ -4600,6 +4603,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		tally := &engine.RestoreTally{}
 		diagBefore := runDiag.Snapshot()
 		itemCtx := engine.WithRestoreTrust(engine.WithRestoreTally(ctx, tally), engine.RestoreTrust{AllowHostPrivileges: t.AllowHostPrivileges, AllowUnpinnedImage: t.AllowUnpinnedImage})
+		itemCtx = withFlashKeepAutostart(itemCtx, t.KeepArrayAutostart)
 		var vmReadiness *engine.VMReadinessResult
 		if t.Type == "vm" {
 			vmReadiness = &engine.VMReadinessResult{}
@@ -4989,6 +4993,24 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 	if isUnrepairedAppdataRestorePoint(restorePoint) {
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
+	flashOpts, isFlash, err := r.FlashRestorePoint(restorePoint, itemName, itemType)
+	if err != nil {
+		return err
+	}
+	if isFlash {
+		return r.restoreFlashItem(ctx, flashOpts, destination, filePaths, reporter.RunID, func(dest string) error {
+			return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, dest, passphrase, filePaths, cleanDestination, reporter)
+		})
+	}
+	if err := r.checkBootDriveRoot(restorePoint, itemName, itemType, destination); err != nil {
+		return err
+	}
+	return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+}
+
+// restoreItemChainTo is restoreItemChain once the Flash Drive boundary has
+// settled the destination.
+func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
 	trust := engine.RestoreTrustFrom(ctx)
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
@@ -6131,6 +6153,11 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	}
 	// Replace-don't-merge (issue #321).
 	item.Settings[engine.SettingCleanDestination] = cleanDestination
+	// The engine re-applies the boot-drive boundary to a Flash Drive item;
+	// it knows one from the preset, as a classic restore's settings carry.
+	if _, isFlash, _ := r.FlashRestorePoint(rp, itemName, itemType); isFlash {
+		item.Settings["preset"] = flash.Preset
+	}
 
 	admit := newBroadcastThrottle()
 	progress := func(name string, pct int, msg string) {
