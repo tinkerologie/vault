@@ -3,6 +3,7 @@ package handlers
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -285,4 +286,72 @@ func TestRestoreHandlerRefusesFlashBootOverwrite(t *testing.T) {
 			t.Errorf("in-place = %d %s, want 409 %s", w.Code, w.Body, flashBootOverwriteCode)
 		}
 	}
+}
+
+func TestFlashExportReportsStagingFailures(t *testing.T) {
+	f := newFlashHandlerFixture(t, flashBoot, "")
+
+	// Entries the point does not hold leave nothing to download.
+	if w := f.post(f.h.FlashZIP, f.point.ID, `{"paths":["nothing-here"]}`); w.Code != http.StatusNotFound {
+		t.Errorf("selective ZIP of absent entries = %d %s, want 404", w.Code, w.Body)
+	}
+
+	// A client that has gone away gets no answer and no staging left behind.
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	w := httptest.NewRecorder()
+	f.h.FlashZIP(w, withURLParam(req.WithContext(ctx), "id", fmt.Sprint(f.point.ID)))
+	if w.Code != http.StatusOK || w.Body.Len() != 0 {
+		t.Errorf("cancelled export = %d %q, want no response", w.Code, w.Body)
+	}
+
+	// Backup data that is gone cannot be prepared.
+	var cfg struct{ Path string }
+	dest, err := f.db.GetStorageDestination(mustJob(t, f.db, f.jobID).StorageDestID)
+	if err != nil || json.Unmarshal([]byte(dest.Config), &cfg) != nil {
+		t.Fatalf("destination: %v", err)
+	}
+	if err := os.RemoveAll(cfg.Path); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.post(f.h.FlashFile, f.point.ID, `{"path":"bzimage"}`); w.Code != http.StatusInternalServerError {
+		t.Errorf("file with missing data = %d %s, want 500", w.Code, w.Body)
+	}
+	if w := f.post(f.h.FlashZIP, f.point.ID, ``); w.Code != http.StatusInternalServerError ||
+		!strings.Contains(w.Body.String(), "could not be prepared") {
+		t.Errorf("ZIP with missing data = %d %s, want 500", w.Code, w.Body)
+	}
+}
+
+func TestFlashExportRefusesWhileDraining(t *testing.T) {
+	f := newFlashHandlerFixture(t, flashBoot, "")
+	if err := f.runner.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.post(f.h.FlashZIP, f.point.ID, ``); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("ZIP while draining = %d, want 503", w.Code)
+	}
+	if w := f.post(f.h.FlashFile, f.point.ID, `{"path":"bzimage"}`); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("file while draining = %d, want 503", w.Code)
+	}
+}
+
+func TestFlashExportReportsADatabaseFailure(t *testing.T) {
+	f := newFlashHandlerFixture(t, flashBoot, "")
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.post(f.h.FlashZIP, f.point.ID, ``); w.Code != http.StatusInternalServerError {
+		t.Errorf("closed database = %d, want 500", w.Code)
+	}
+}
+
+func mustJob(t *testing.T, d *db.DB, id int64) db.Job {
+	t.Helper()
+	job, err := d.GetJob(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return job
 }

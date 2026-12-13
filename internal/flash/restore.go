@@ -4,15 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/tinkerologie/vault/internal/safepath"
 )
 
 // ErrBootOverwrite refuses restoring a Flash Drive Backup onto the live USB
@@ -39,7 +37,7 @@ const maxDiskCfgSize = 1 << 20
 
 // CheckRestoreTarget refuses a restore target that is, or lies on, the live
 // boot drive: the path as written (after cleaning, so /boot/, //boot and
-// /mnt/../boot are caught), its symlink-resolved form, and, when /boot is a
+// /mnt/../boot are caught), its symlink-resolved form (dangling links too), and, when /boot is a
 // separate mount, any path on the same device (a bind mount or another alias
 // of the boot drive). A target that is blank, relative or cannot be resolved
 // is refused too: it fails closed.
@@ -53,21 +51,87 @@ func CheckRestoreTarget(target string) error {
 	if onBoot(boot, cleaned) {
 		return ErrBootOverwrite
 	}
-	resolved, err := safepath.ResolveExistingPrefix(cleaned)
-	if err != nil {
-		return fmt.Errorf("%w: %w %q: %v", ErrBootOverwrite, ErrUnresolvedTarget, cleaned, err)
-	}
 	resolvedBoot := boot
-	if rb, err := safepath.ResolveExistingPrefix(boot); err == nil {
+	if rb, err := followLinks(boot); err == nil {
 		resolvedBoot = rb
 	}
-	if onBoot(boot, resolved) || onBoot(resolvedBoot, resolved) {
-		return ErrBootOverwrite
-	}
-	if sameDeviceAsBootMount(resolvedBoot, resolved) {
-		return ErrBootOverwrite
+	// Both readings count: the kernel's, which applies ".." after the links
+	// before it (from the path as written), and the cleaned one a restore
+	// that cleans the path first would use.
+	for _, p := range []string{trimmed, cleaned} {
+		resolved, err := followLinks(p)
+		if err != nil {
+			return fmt.Errorf("%w: %w %q: %v", ErrBootOverwrite, ErrUnresolvedTarget, cleaned, err)
+		}
+		if onBoot(boot, resolved) || onBoot(resolvedBoot, resolved) || sameDeviceAsBootMount(resolvedBoot, resolved) {
+			return ErrBootOverwrite
+		}
 	}
 	return nil
+}
+
+// maxLinks bounds the symlinks followLinks resolves, like the kernel's
+// ELOOP limit, so a loop fails closed.
+const maxLinks = 40
+
+// followLinks resolves every symlink in p, component by component, and keeps
+// the part that does not exist yet. Unlike filepath.EvalSymlinks it also
+// follows a dangling link, so dest -> /boot/new (not created yet) still
+// resolves onto the boot drive. Any error but "does not exist" is returned.
+func followLinks(p string) (string, error) {
+	resolved := string(filepath.Separator)
+	rest := splitPath(p)
+	links := 0
+	for len(rest) > 0 {
+		part := rest[0]
+		rest = rest[1:]
+		if part == ".." {
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, part)
+		info, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Nothing below a missing component exists, so no more links.
+			return filepath.Join(append([]string{next}, rest...)...), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		if links++; links > maxLinks {
+			return "", fmt.Errorf("more than %d symbolic links in %q", maxLinks, p)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		// A relative target continues from the link's (resolved) folder.
+		// Its ".." components are applied one at a time, never cleaned
+		// lexically, because a component before them may be a link too.
+		more := splitPath(target)
+		if !filepath.IsAbs(target) {
+			more = append(splitPath(resolved), more...)
+		}
+		rest = append(more, rest...)
+		resolved = string(filepath.Separator)
+	}
+	return resolved, nil
+}
+
+// splitPath returns the components of an absolute path, without empty or
+// "." ones; ".." is kept for followLinks to apply after resolving links.
+func splitPath(p string) []string {
+	var parts []string
+	for _, part := range strings.Split(p, string(filepath.Separator)) {
+		if part != "" && part != "." {
+			parts = append(parts, part)
+		}
+	}
+	return parts
 }
 
 func onBoot(boot, p string) bool {
@@ -95,15 +159,11 @@ func sameDeviceAsBootMount(boot, target string) bool {
 		return false
 	}
 	existing := target
-	for {
+	for existing != filepath.Dir(existing) {
 		if _, err := os.Lstat(existing); err == nil {
 			break
 		}
-		parent := filepath.Dir(existing)
-		if parent == existing {
-			return false
-		}
-		existing = parent
+		existing = filepath.Dir(existing)
 	}
 	dev, ok := deviceOf(existing)
 	return ok && dev == bootDev
@@ -167,12 +227,7 @@ func DisableArrayAutostartIn(dir string) (bool, error) {
 	if info.Size() > maxDiskCfgSize {
 		return false, fmt.Errorf("%s is larger than %d bytes", DiskCfg, maxDiskCfgSize)
 	}
-	f, err := root.Open(DiskCfg)
-	if err != nil {
-		return false, fmt.Errorf("reading %s: %w", DiskCfg, err)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxDiskCfgSize+1))
-	_ = f.Close()
+	data, err := root.ReadFile(DiskCfg)
 	if err != nil {
 		return false, fmt.Errorf("reading %s: %w", DiskCfg, err)
 	}
@@ -180,15 +235,7 @@ func DisableArrayAutostartIn(dir string) (bool, error) {
 	if bytes.Equal(out, data) {
 		return false, nil
 	}
-	w, err := root.OpenFile(DiskCfg, os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
-	if err != nil {
-		return false, fmt.Errorf("rewriting %s: %w", DiskCfg, err)
-	}
-	if _, err := w.Write(out); err != nil {
-		_ = w.Close()
-		return false, fmt.Errorf("rewriting %s: %w", DiskCfg, err)
-	}
-	if err := w.Close(); err != nil {
+	if err := root.WriteFile(DiskCfg, out, info.Mode().Perm()); err != nil {
 		return false, fmt.Errorf("rewriting %s: %w", DiskCfg, err)
 	}
 	_ = root.Chtimes(DiskCfg, info.ModTime(), info.ModTime())

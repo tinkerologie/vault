@@ -60,12 +60,8 @@ func WriteZIP(ctx context.Context, w io.Writer, dir string) (int, error) {
 }
 
 func writeZIPFile(zw *zip.Writer, root *os.Root, name string, info fs.FileInfo) error {
-	hdr, err := zip.FileInfoHeader(info)
-	if err != nil {
-		return err
-	}
-	hdr.Name = name
-	hdr.Method = zip.Deflate
+	hdr := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: info.ModTime()}
+	hdr.SetMode(info.Mode())
 	out, err := zw.CreateHeader(hdr)
 	if err != nil {
 		return err

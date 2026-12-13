@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -261,6 +262,7 @@ func TestExportFileName(t *testing.T) {
 		{"../evil\"name", ScopeFull, "evilname-boot-backup-20261213-0905.zip"},
 		{"", ScopeFull, "tower-boot-backup-20261213-0905.zip"},
 		{"\"/\\", ScopeConfig, "tower-flash-config-20261213-0905.zip"},
+		{strings.Repeat("a", 70), ScopeFull, strings.Repeat("a", 63) + "-boot-backup-20261213-0905.zip"},
 	}
 	for _, c := range cases {
 		if got := ExportFileName(c.host, Options{Scope: c.scope}, ts); got != c.want {
@@ -276,4 +278,88 @@ func mustTime(t *testing.T, s string) time.Time {
 		t.Fatal(err)
 	}
 	return ts
+}
+
+func TestDisableArrayAutostartInReportsUnusableTrees(t *testing.T) {
+	if _, err := DisableArrayAutostartIn(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Error("a missing tree must be an error")
+	}
+	// config is a file, so config/disk.cfg cannot be inspected.
+	notDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(notDir, "config"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DisableArrayAutostartIn(notDir); err == nil {
+		t.Error("config as a file must be an error")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks do not apply to root")
+	}
+	for _, mode := range []os.FileMode{0o000, 0o400} {
+		dir := t.TempDir()
+		cfg := filepath.Join(dir, "config", "disk.cfg")
+		if err := os.MkdirAll(filepath.Dir(cfg), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg, []byte("startArray=\"yes\"\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DisableArrayAutostartIn(dir); err == nil {
+			t.Errorf("disk.cfg with mode %v must be an error", mode)
+		}
+	}
+}
+
+func TestIsUnderTheFilesystemRoot(t *testing.T) {
+	if !isUnder("/", "/boot") || isUnder("/", "/") {
+		t.Error("isUnder(\"/\", ...) is wrong")
+	}
+}
+
+func TestDeviceOfReadsTheRealDevice(t *testing.T) {
+	if _, ok := deviceOf(t.TempDir()); !ok {
+		t.Error("deviceOf an existing directory failed")
+	}
+	if _, ok := deviceOf(filepath.Join(t.TempDir(), "missing")); ok {
+		t.Error("deviceOf a missing path succeeded")
+	}
+}
+
+func TestCheckRestoreTargetFollowsDanglingAndRelativeLinks(t *testing.T) {
+	boot := fakeBoot(t, nil)
+	base := filepath.Dir(boot)
+	stage := filepath.Join(base, "stage")
+	if err := os.MkdirAll(filepath.Join(stage, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	links := map[string]string{
+		// Points at a boot-drive folder that does not exist yet.
+		"dangling": filepath.Join(boot, "new-folder"),
+		// Relative, climbing out of stage into boot.
+		"relative": "../boot/config",
+		// A link inside a link: sub/up resolves through sub before "..".
+		"chained": "sub/up/boot",
+	}
+	if err := os.Symlink("..", filepath.Join(stage, "sub", "up")); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(stage, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// sub/up is "..", so stage/chained resolves to stage/boot, which is
+	// not the boot drive.
+	for _, name := range []string{"dangling", "relative"} {
+		if err := CheckRestoreTarget(filepath.Join(stage, name, "x")); !errors.Is(err, ErrBootOverwrite) {
+			t.Errorf("%s link = %v, want ErrBootOverwrite", name, err)
+		}
+	}
+	if err := CheckRestoreTarget(filepath.Join(stage, "chained", "x")); err != nil {
+		t.Errorf("chained link that stays in stage = %v", err)
+	}
+	// Built by hand: filepath.Join would clean the ".." away lexically.
+	if err := CheckRestoreTarget(stage + "/sub/up/../boot"); !errors.Is(err, ErrBootOverwrite) {
+		t.Errorf("link then .. onto boot = %v, want ErrBootOverwrite", err)
+	}
 }

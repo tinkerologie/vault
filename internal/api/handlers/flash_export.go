@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"mime"
 	"net/http"
@@ -84,7 +85,7 @@ func (h *FlashExportHandler) FlashZIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer export.Cleanup()
-	if _, err := os.Stat(export.Dir); err != nil {
+	if !holdsAFile(export.Dir) {
 		respondError(w, http.StatusNotFound, "none of the chosen entries are in this Restore Point")
 		return
 	}
@@ -299,4 +300,23 @@ func respondFlashRestoreError(w http.ResponseWriter, err error) {
 		return
 	}
 	respondInternalError(w, err)
+}
+
+// holdsAFile reports whether the staged tree has at least one regular file,
+// so a selection the Restore Point does not hold is a 404, not an empty ZIP.
+func holdsAFile(dir string) bool {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	found := false
+	_ = fs.WalkDir(root.FS(), ".", func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
 }

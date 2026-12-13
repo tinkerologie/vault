@@ -108,3 +108,34 @@ func TestWriteZIPStopsOnCancel(t *testing.T) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestWriteZIPReportsFailures(t *testing.T) {
+	if _, err := WriteZIP(context.Background(), io.Discard, filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Error("a missing tree must be an error")
+	}
+	small := t.TempDir()
+	writeTree(t, small, map[string]string{"bzimage": "kernel"})
+	if _, err := WriteZIP(context.Background(), failingWriter{}, small); err == nil {
+		t.Error("a failing writer must be an error")
+	}
+	big := t.TempDir()
+	writeTree(t, big, map[string]string{"a": string(bytes.Repeat([]byte{1}, 1<<16)), "b": "x"})
+	if _, err := WriteZIP(context.Background(), failingWriter{}, big); err == nil {
+		t.Error("a failing writer must be an error for a large tree")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks do not apply to root")
+	}
+	locked := t.TempDir()
+	writeTree(t, locked, map[string]string{"secret": "x"})
+	if err := os.Chmod(filepath.Join(locked, "secret"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteZIP(context.Background(), io.Discard, locked); err == nil {
+		t.Error("an unreadable file must be an error")
+	}
+}

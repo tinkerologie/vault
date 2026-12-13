@@ -262,3 +262,78 @@ func TestPreflightBlocksFlashBootOverwrite(t *testing.T) {
 		t.Errorf("non-flash selection got %+v", c)
 	}
 }
+
+func TestRestoreFlashItemReportsEveryStep(t *testing.T) {
+	r, _, _ := setupTestRunner(t)
+	ctx := context.Background()
+	full := flash.Options{Scope: flash.ScopeFull}
+
+	// A config-scope extraction whose config folder is a link to the boot
+	// drive is refused before anything is written.
+	linked := t.TempDir()
+	if err := os.Symlink("/boot/config", filepath.Join(linked, "config")); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err := r.restoreFlashItem(ctx, flash.Options{Scope: flash.ScopeConfig}, linked, nil, 0, func(string) error { called = true; return nil })
+	if !errors.Is(err, flash.ErrBootOverwrite) || called {
+		t.Errorf("config linked to the boot drive = %v (restore called %v), want ErrBootOverwrite", err, called)
+	}
+
+	failed := errors.New("restore failed")
+	if err := r.restoreFlashItem(ctx, full, t.TempDir(), nil, 0, func(string) error { return failed }); !errors.Is(err, failed) {
+		t.Errorf("restore failure = %v", err)
+	}
+
+	// A restored disk.cfg that is not a regular file is never rewritten.
+	odd := t.TempDir()
+	err = r.restoreFlashItem(ctx, full, odd, nil, 0, func(dest string) error {
+		return os.MkdirAll(filepath.Join(dest, "config", "disk.cfg"), 0o750)
+	})
+	if err == nil || !strings.Contains(err.Error(), "startArray safeguard") {
+		t.Errorf("disk.cfg as a folder = %v", err)
+	}
+}
+
+func TestStageFlashExportRefusals(t *testing.T) {
+	f := newFlashFixture(t, map[string]string{"bzimage": "k"})
+	ctx := context.Background()
+	if _, err := f.r.StageFlashExport(ctx, f.point, "not-flash", "", nil, false); !errors.Is(err, ErrNotFlashBackup) {
+		t.Errorf("non-flash item = %v, want ErrNotFlashBackup", err)
+	}
+}
+
+func TestFlashChecksReportADatabaseFailure(t *testing.T) {
+	f := newFlashFixture(t, map[string]string{"bzimage": "k"})
+	job, err := f.db.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.r.StageFlashExport(context.Background(), f.point, "Flash Drive", "", nil, false); err == nil {
+		t.Error("StageFlashExport with a closed database succeeded")
+	}
+	plan := ApprovedRestorePlan{Point: f.point, Item: ItemSelection{ItemType: "folder", ItemName: "Flash Drive"}}
+	if err := f.r.checkApprovedFlashTarget(plan, FolderRestoreWork{Target: engineTarget(t.TempDir(), false)}); err == nil {
+		t.Error("checkApprovedFlashTarget with a closed database succeeded")
+	}
+	res := f.r.PreflightRestore(job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, Destination: t.TempDir()})
+	failed := false
+	for _, c := range res.Checks {
+		failed = failed || (c.ID == "boot_drive" && c.Status == "fail")
+	}
+	if !failed || res.OK {
+		t.Errorf("boot_drive with a closed database did not fail: %+v", res.Checks)
+	}
+}
+
+func TestApprovedFlashRestoreRefusesBeforeStaging(t *testing.T) {
+	f := newFlashFixture(t, map[string]string{"config/disk.cfg": "startArray=\"yes\"\n"})
+	approved := &ApprovedRestore{Plan: ApprovedRestorePlan{Point: f.point, Item: ItemSelection{ItemType: "folder", ItemName: "Flash Drive"}}}
+	work := FolderRestoreWork{Target: engineTarget("/boot", true), Flash: true}
+	if err := work.restore(context.Background(), f.r, approved, "", restoreProgressReporter{}); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Errorf("approved in-place flash restore = %v, want ErrBootOverwrite", err)
+	}
+}
