@@ -173,8 +173,20 @@ func (m batchMember) name() string         { return m.item.ItemName }
 func (m batchMember) coordinateOnly() bool { return db.CoordinateOnly(m.settings) }
 func (m batchMember) keepRunning() bool    { b, _ := m.settings["no_stop"].(bool); return b }
 func (m batchMember) databaseDump() bool   { b, _ := m.settings["database_dump"].(bool); return b }
+
+// stoppable: a member a batch stops. One that could not be inspected is
+// still stopped (the stop inspects it again and a failure aborts the
+// group), so it is never archived live by mistake.
 func (m batchMember) stoppable() bool {
-	return !m.keepRunning() && m.probeErr == nil && m.probe.Running
+	return !m.keepRunning() && (m.probeErr != nil || m.probe.Running)
+}
+
+// containerID is the ID to stop and start: the probe's, else the item's.
+func (m batchMember) containerID() string {
+	if m.probeErr == nil && m.probe.ID != "" {
+		return m.probe.ID
+	}
+	return m.item.ItemID
 }
 func (m batchMember) changedOrUnknown() bool { return m.probeErr != nil || m.probe.Changed }
 
@@ -277,6 +289,12 @@ func (o *containerOrchestration) prepare(ctx context.Context, name string, setti
 	}
 	g := o.groups[name]
 	if g == nil || !g.stopped {
+		return ctx
+	}
+	// Only a container the group took down skips its own stop; anything
+	// else keeps the engine's normal decision, so nothing running is ever
+	// archived live because of the group.
+	if out := o.outcomes[name]; out == nil || !out.managed {
 		return ctx
 	}
 	settings["no_stop"] = true
@@ -432,9 +450,7 @@ func (g *groupRun) needsStop() bool {
 func (g *groupRun) currentIDs() map[string]string {
 	ids := map[string]string{}
 	for _, m := range g.members {
-		if m.probeErr == nil && m.probe.ID != "" {
-			ids[m.name()] = m.probe.ID
-		}
+		ids[m.name()] = m.containerID()
 	}
 	return ids
 }
@@ -444,7 +460,7 @@ func (g *groupRun) currentIDs() map[string]string {
 // the group cannot use one (reason "" when Snapshot-and-Resume is off for
 // every member).
 func (g *groupRun) planSnapshot() (batchSnapshotPlan, string) {
-	var sources, off []string
+	var sources, off, unknown []string
 	on := 0
 	for _, m := range g.members {
 		if m.coordinateOnly() || !m.stoppable() {
@@ -455,11 +471,16 @@ func (g *groupRun) planSnapshot() (batchSnapshotPlan, string) {
 			continue
 		}
 		on++
+		if m.probeErr != nil {
+			unknown = append(unknown, m.name())
+		}
 		sources = append(sources, m.probe.Sources...)
 	}
 	switch {
 	case on == 0:
 		return nil, ""
+	case len(unknown) > 0:
+		return nil, "could not inspect " + strings.Join(unknown, ", ")
 	case len(off) > 0:
 		return nil, fmt.Sprintf("Snapshot-and-Resume is off for %s in this Container Group", strings.Join(off, ", "))
 	case len(sources) == 0:
@@ -491,7 +512,7 @@ func (g *groupRun) stopMembers(ctx context.Context) error {
 			continue
 		}
 		targets = append(targets, engine.ContainerStopTarget{
-			ID: m.probe.ID, Name: m.name(), TimeoutSeconds: effectiveStopTimeout(g.o.job, m.settings),
+			ID: m.containerID(), Name: m.name(), TimeoutSeconds: effectiveStopTimeout(g.o.job, m.settings),
 		})
 	}
 	if len(targets) == 0 {

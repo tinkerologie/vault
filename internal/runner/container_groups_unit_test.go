@@ -1,0 +1,295 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/snapresume"
+)
+
+// oneDatasetSystem is a snapresume.System with one ZFS dataset,
+// cache/appdata, mounted at /mnt/cache/appdata; every command succeeds and
+// is recorded.
+type oneDatasetSystem struct{ cmds []string }
+
+func (*oneDatasetSystem) EvalSymlinks(p string) (string, error) { return p, nil }
+func (*oneDatasetSystem) Stat(string) (snapresume.FileID, error) {
+	return snapresume.FileID{IsDir: true}, nil
+}
+func (*oneDatasetSystem) FSMagic(string) (int64, error)           { return 0x2fc12fc1, nil }
+func (*oneDatasetSystem) Getxattr(string, string) ([]byte, error) { return nil, errors.New("none") }
+func (*oneDatasetSystem) MountInfo() ([]snapresume.Mount, error) {
+	return []snapresume.Mount{{Root: "/", MountPoint: "/mnt/cache/appdata", FSType: "zfs", Source: "cache/appdata"}}, nil
+}
+func (s *oneDatasetSystem) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	s.cmds = append(s.cmds, name+" "+strings.Join(args, " "))
+	return nil, nil
+}
+func (*oneDatasetSystem) MkdirAll(string, os.FileMode) error   { return nil }
+func (*oneDatasetSystem) Remove(string) error                  { return nil }
+func (*oneDatasetSystem) DeleteSubvolume(string, string) error { return nil }
+
+// Several containers whose volumes sit on one dataset share one snapshot,
+// created once and destroyed once, through the real planner.
+func TestBatchSnapshotOnePerDatasetAcrossContainers(t *testing.T) {
+	sys := &oneDatasetSystem{}
+	plan, err := snapresumeBatch{snapresume.New(sys)}.Plan([]string{"/mnt/cache/appdata/db", "/mnt/cache/appdata/app", "/mnt/cache/appdata/db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Filesystem() != snapresume.ZFS || len(plan.Targets()) != 1 {
+		t.Fatalf("plan fs=%s targets=%v", plan.Filesystem(), plan.Targets())
+	}
+	sess, err := plan.Take(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{"/mnt/cache/appdata/db", "/mnt/cache/appdata/app"} {
+		if p, ok := sess.ReadPath(src); !ok || !strings.Contains(p, "/.zfs/snapshot/vault_appdata_") {
+			t.Fatalf("ReadPath(%s) = %q", src, p)
+		}
+	}
+	sess.Release()
+	sess.Release()
+	if len(sys.cmds) != 2 || !strings.HasPrefix(sys.cmds[0], "zfs snapshot cache/appdata@") || !strings.HasPrefix(sys.cmds[1], "zfs destroy cache/appdata@") {
+		t.Fatalf("commands = %q, want one snapshot and one destroy", sys.cmds)
+	}
+	if _, err := (snapresumeBatch{snapresume.New(sys)}).Plan(nil); err == nil {
+		t.Fatal("an empty plan must be declined")
+	}
+}
+
+func TestBatchSeamDefaults(t *testing.T) {
+	r := &Runner{}
+	if _, ok := r.batchSnapshotter().(snapresumeBatch); !ok {
+		t.Fatal("default batch snapshotter must be snapresume.Default")
+	}
+	if p, err := r.newContainerProber(); err == nil {
+		_ = p.Close()
+	}
+	if fsLabel(snapresume.Btrfs) != "btrfs" || fsLabel(snapresume.ZFS) != "ZFS" {
+		t.Fatal("labels")
+	}
+	if ineligibleReason(errors.New("plain")) != "plain" {
+		t.Fatal("plain errors pass through")
+	}
+}
+
+// A member Vault could not inspect is still stopped (by its item ID) and
+// archived stopped; the group declines the shared snapshot.
+func TestContainerGroupProbeFailureStillStopsTheMember(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	f.prober.fail = map[string]bool{"db": true}
+	run := f.run(t)
+	if run.Status != "completed" {
+		t.Fatalf("status = %s", run.Status)
+	}
+	if got := f.ev.only("stop:", "start:", "snapshot", "archive:"); got != "stop:app stop:db archive:db archive:app start:db start:app" {
+		t.Fatalf("sequence = %s", got)
+	}
+	if f.backup.settings["db"]["no_stop"] != true {
+		t.Error("db was stopped by the group")
+	}
+	res := f.results(t, run)
+	if !strings.Contains(res["db"]["snapshot_fallback_reason"].(string), "could not inspect db") {
+		t.Errorf("db = %v", res["db"])
+	}
+
+	// Docker unreachable for the probe: every member is still stopped.
+	g := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	g.r.containerProbe = func() (containerProber, error) { return nil, errors.New("no docker socket") }
+	g.run(t)
+	if got := g.ev.only("stop:"); got != "stop:app stop:db" {
+		t.Fatalf("stops = %q", got)
+	}
+}
+
+// A member that was not running when the group was inspected is not stopped
+// by the group, so its backup is not told to skip its own stop.
+func TestContainerGroupDoesNotForceKeepRunningOnContainersItDidNotStop(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	f.prober.notRunning = map[string]bool{"app": true}
+	f.run(t)
+	if _, forced := f.backup.settings["app"]["no_stop"]; forced {
+		t.Fatal("app was not stopped by the group; its own stop decision must stand")
+	}
+	if f.backup.settings["db"]["no_stop"] != true {
+		t.Fatal("db was stopped by the group")
+	}
+}
+
+// A group whose Docker connection fails for the stop is aborted (members
+// failed, nothing stopped); one whose restart cannot connect fails the
+// items left down.
+func TestContainerGroupDockerUnavailable(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack","snapshot_resume":"off"}`}, {"db", `{"group":"stack","snapshot_resume":"off"}`},
+	})
+	f.r.containerControl = func() (containerController, error) { return nil, errors.New("no docker socket") }
+	run := f.run(t)
+	if run.Status != "failed" || run.ItemsFailed != 2 {
+		t.Fatalf("run = %s failed=%d", run.Status, run.ItemsFailed)
+	}
+	if !strings.Contains(f.results(t, run)["db"]["error"].(string), "no docker socket") {
+		t.Errorf("db = %v", f.results(t, run)["db"])
+	}
+
+	g := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack","snapshot_resume":"off"}`}, {"db", `{"group":"stack","snapshot_resume":"off"}`},
+	})
+	calls := 0
+	g.r.containerControl = func() (containerController, error) {
+		calls++
+		if calls > 1 {
+			return nil, errors.New("socket gone")
+		}
+		return g.docker, nil
+	}
+	run = g.run(t)
+	if run.Status != "failed" || run.ItemsFailed != 2 {
+		t.Fatalf("run = %s done=%d failed=%d", run.Status, run.ItemsDone, run.ItemsFailed)
+	}
+	if !strings.Contains(g.logText(t, run.ID), "restart failed: db") {
+		t.Errorf("run log:\n%s", g.logText(t, run.ID))
+	}
+}
+
+// Members with Snapshot-and-Resume off, or without volumes, keep the group
+// on the stopped path with a reason; btrfs groups say subvolume.
+func TestContainerGroupSnapshotEligibilityReasons(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack","snapshot_resume":"off"}`}, {"db", `{"group":"stack"}`},
+	})
+	run := f.run(t)
+	res := f.results(t, run)
+	if !strings.Contains(res["db"]["snapshot_fallback_reason"].(string), "Snapshot-and-Resume is off for app") || res["app"]["snapshot_mode"] != "disabled" {
+		t.Errorf("db=%v app=%v", res["db"], res["app"])
+	}
+
+	g := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	g.prober.noVolumes = map[string]bool{"db": true, "app": true}
+	run = g.run(t)
+	if r := g.results(t, run)["db"]["snapshot_fallback_reason"]; r != "no volumes to snapshot" {
+		t.Errorf("reason = %v", r)
+	}
+
+	h := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	h.snaps.fs = snapresume.Btrfs
+	run = h.run(t)
+	if !strings.Contains(h.logText(t, run.ID), "btrfs snapshot of 1 subvolume(s) shared by db, app") {
+		t.Errorf("run log:\n%s", h.logText(t, run.ID))
+	}
+	if h.results(t, run)["db"]["snapshot_mode"] != "btrfs" {
+		t.Errorf("db = %v", h.results(t, run)["db"])
+	}
+
+	// A post-stop re-check that declines is a plain fallback (info).
+	k := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	k.snaps.takeErr = &snapresume.IneligibleError{Reason: "the mover spread the share"}
+	run = k.run(t)
+	if r := k.results(t, run)["db"]["snapshot_fallback_reason"]; r != "the mover spread the share" {
+		t.Errorf("reason = %v", r)
+	}
+}
+
+// stop_all eligibility reasons and failures: a take failure is a warning
+// and keeps everything stopped; units with Snapshot-and-Resume off, no
+// volumes or an uninspectable member fall back; btrfs batches say so.
+func TestStopAllSnapshotFallbacks(t *testing.T) {
+	f := newGroupFixture(t, "stop_all", "0=\"db\"\n1=\"app\"\n", "", [][2]string{{"app", ""}, {"db", ""}})
+	f.snaps.takeErr = errors.New("pool full")
+	run := f.run(t)
+	if run.Status != "completed" {
+		t.Fatalf("status = %s", run.Status)
+	}
+	if got := f.ev.only("start:", "archive:"); got != "archive:db archive:app start:db start:app" {
+		t.Fatalf("sequence = %s", got)
+	}
+	if !strings.Contains(f.logText(t, run.ID), "creating the snapshot failed: pool full") {
+		t.Errorf("run log:\n%s", f.logText(t, run.ID))
+	}
+
+	g := newGroupFixture(t, "stop_all", "0=\"db\"\n1=\"app\"\n2=\"web\"\n3=\"vol\"\n", "", [][2]string{
+		{"web", ""}, {"app", `{"group":"stack","snapshot_resume":"off"}`}, {"db", `{"group":"stack"}`}, {"vol", ""},
+	})
+	g.prober.fail = map[string]bool{"web": true}
+	g.prober.noVolumes = map[string]bool{"vol": true}
+	run = g.run(t)
+	res := g.results(t, run)
+	for name, want := range map[string]string{"db": "Snapshot-and-Resume is off for app", "web": "could not inspect web", "vol": "no volumes to snapshot"} {
+		if r, _ := res[name]["snapshot_fallback_reason"].(string); !strings.Contains(r, want) {
+			t.Errorf("%s reason = %q, want %q", name, r, want)
+		}
+	}
+
+	h := newGroupFixture(t, "stop_all", "0=\"db\"\n", "", [][2]string{{"db", ""}})
+	h.snaps.fs = snapresume.Btrfs
+	run = h.run(t)
+	if !strings.Contains(h.logText(t, run.ID), "btrfs snapshot of 1 subvolume(s) shared by db") {
+		t.Errorf("run log:\n%s", h.logText(t, run.ID))
+	}
+
+	k := newGroupFixture(t, "stop_all", "0=\"db\"\n", "", [][2]string{{"db", ""}})
+	k.snaps.takeErr = &snapresume.IneligibleError{Reason: "moved"}
+	run = k.run(t)
+	if r := k.results(t, run)["db"]["snapshot_fallback_reason"]; r != "moved" {
+		t.Errorf("reason = %v", r)
+	}
+
+	// Docker gone for the early restart: the item fails, nothing is lost.
+	m := newGroupFixture(t, "stop_all", "0=\"db\"\n", "", [][2]string{{"db", ""}})
+	calls := 0
+	m.r.containerControl = func() (containerController, error) {
+		calls++
+		if calls == 2 {
+			return nil, errors.New("socket gone")
+		}
+		return m.docker, nil
+	}
+	run = m.run(t)
+	if run.Status == "completed" {
+		t.Fatalf("a container left down must not be a completed run")
+	}
+}
+
+// Restarted containers are health-checked in the background: errors are
+// logged, unhealthy ones are warnings.
+func TestCheckRestartedHealth(t *testing.T) {
+	r, _ := newTestRunner(t)
+	done := make(chan string, 3)
+	r.containerHealth = func(id, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
+		defer func() { done <- name }()
+		switch name {
+		case "a":
+			return nil, errors.New("gone")
+		case "b":
+			return &engine.HealthCheckResult{ContainerName: name, Status: "unhealthy"}, nil
+		}
+		return &engine.HealthCheckResult{ContainerName: name, Status: "healthy"}, nil
+	}
+	r.checkRestartedHealth(1, 1, []string{"id-a", "id-b", "id-c"}, []string{"a", "b", "c"})
+	for range 3 {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("health checks did not run")
+		}
+	}
+}

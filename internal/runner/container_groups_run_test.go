@@ -90,9 +90,11 @@ func (d *groupDocker) StartContainer(_ context.Context, id string) error {
 // groupProber answers ProbeContainer from the fake Docker's running state;
 // every container's volume source is /mnt/cache/appdata/<name>.
 type groupProber struct {
-	docker    *groupDocker
-	unchanged map[string]bool
-	noVolumes map[string]bool
+	docker     *groupDocker
+	unchanged  map[string]bool
+	noVolumes  map[string]bool
+	fail       map[string]bool
+	notRunning map[string]bool
 	items     map[string]engine.BackupItem
 	mu        sync.Mutex
 }
@@ -106,10 +108,13 @@ func (p *groupProber) ProbeContainer(_ context.Context, item engine.BackupItem) 
 		p.items = map[string]engine.BackupItem{}
 	}
 	p.items[item.Name] = item
+	if p.fail[item.Name] {
+		return engine.ContainerProbe{}, errors.New("inspect refused")
+	}
 	p.docker.mu.Lock()
 	running := p.docker.running["id-"+item.Name]
 	p.docker.mu.Unlock()
-	probe := engine.ContainerProbe{ID: "id-" + item.Name, Running: running, Changed: !p.unchanged[item.Name]}
+	probe := engine.ContainerProbe{ID: "id-" + item.Name, Running: running && !p.notRunning[item.Name], Changed: !p.unchanged[item.Name]}
 	if !p.noVolumes[item.Name] {
 		probe.Sources = []string{"/mnt/cache/appdata/" + item.Name}
 	}
@@ -119,6 +124,7 @@ func (p *groupProber) ProbeContainer(_ context.Context, item engine.BackupItem) 
 // groupSnaps plans one ZFS snapshot covering whatever it is given, unless
 // a source is listed as ineligible.
 type groupSnaps struct {
+	fs         snapresume.Filesystem
 	ev         *orchEvents
 	ineligible map[string]string
 	takeErr    error
@@ -146,7 +152,7 @@ type groupSnapPlan struct {
 	sources []string
 }
 
-func (p *groupSnapPlan) Filesystem() snapresume.Filesystem { return snapresume.ZFS }
+func (p *groupSnapPlan) Filesystem() snapresume.Filesystem { return p.s.filesystem() }
 func (p *groupSnapPlan) Targets() []string                 { return []string{"cache/appdata"} }
 func (p *groupSnapPlan) Take(context.Context) (batchSnapshotSession, error) {
 	p.s.ev.add("snapshot")
@@ -167,7 +173,14 @@ func (s *groupSnapSession) ReadPath(src string) (string, bool) {
 	}
 	return "", false
 }
-func (s *groupSnapSession) Filesystem() snapresume.Filesystem { return snapresume.ZFS }
+func (s *groupSnapSession) Filesystem() snapresume.Filesystem { return s.p.s.filesystem() }
+
+func (s *groupSnaps) filesystem() snapresume.Filesystem {
+	if s.fs == "" {
+		return snapresume.ZFS
+	}
+	return s.fs
+}
 func (s *groupSnapSession) Release() {
 	s.once.Do(func() {
 		s.p.s.ev.add("release")
