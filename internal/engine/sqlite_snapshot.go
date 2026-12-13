@@ -293,15 +293,8 @@ func snapshotSQLite(ctx context.Context, src, dst string, opts sqliteSnapshotOpt
 		return stats, err
 	}
 	// The source connection is still open, so the files SQLite read from
-	// are still held and can be identified; closing it tells them apart
-	// from anything else the process has open.
-	obs, err := opts.Guard.observe(ctx, conn)
-	if err != nil {
-		return stats, err
-	}
-	_ = conn.Close()
-	_ = db.Close()
-	if err := opts.Guard.confirm(obs); err != nil {
+	// are still held and can be identified.
+	if err := opts.Guard.verify(ctx, conn); err != nil {
 		return stats, err
 	}
 	info, err := os.Stat(dst)

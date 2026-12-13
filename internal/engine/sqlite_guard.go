@@ -63,16 +63,30 @@ var sqliteGuardMu sync.Mutex
 //   - The path is resolved beneath the volume root with no symbolic links
 //     (openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS on Linux) before and after
 //     the copy, and must lead to the discovered file both times.
-//   - The descriptors that appear while the source connection is open and
-//     close with it are SQLite's. Each must be the database, or a sidecar,
-//     at its expected path inside the volume, and the same file. A database
-//     or -wal SQLite opened through a swapped directory shows up under its
-//     real, host path and fails the copy. This needs /proc/self/fd (Linux).
+//   - While the source connection is still open, the process's open
+//     descriptors are compared by device and inode (Linux /proc/self/fd):
+//     SQLite must report the database at its expected path inside the
+//     volume; a descriptor open at that path, or at a sidecar's, must hold
+//     the very file resolved beneath the root; at least one must hold the
+//     database itself; and no descriptor that appeared during the copy may
+//     name the database or a sidecar anywhere else. A database or -wal
+//     SQLite opened through a swapped directory is held under its real,
+//     host path, so it fails one of these.
+//
+// Descriptors are matched by what they hold, not by when they close:
+// SQLite keeps a closed connection's descriptors open while another
+// connection in the process still holds a lock on the same file, and may
+// reuse them for a new connection.
 type sqliteOpenGuard struct {
-	root  string      // the volume root, symbolic links resolved
-	rel   string      // the database, relative to root
-	want  os.FileInfo // the discovered database file
-	fdDir string      // the open-descriptor directory; "" skips that check
+	root string      // the volume root, symbolic links resolved
+	rel  string      // the database, relative to root
+	want os.FileInfo // the discovered database file
+
+	// listFDs maps each open descriptor to the path it holds, and statFD
+	// returns the file a descriptor holds. Both are nil off Linux, which
+	// skips the descriptor check; tests stand in for /proc/self/fd.
+	listFDs func() map[string]string
+	statFD  func(fd string) (os.FileInfo, error)
 
 	before map[string]string
 }
@@ -83,11 +97,23 @@ func newSQLiteOpenGuard(root, rel string, want os.FileInfo) (*sqliteOpenGuard, e
 	if real, err := filepath.EvalSymlinks(root); err == nil {
 		root = real
 	}
-	g := &sqliteOpenGuard{root: root, rel: filepath.FromSlash(rel), want: want, fdDir: sqliteFDDir}
+	g := &sqliteOpenGuard{root: root, rel: filepath.FromSlash(rel), want: want}
+	g.useFDDir(sqliteFDDir)
 	if err := g.checkPath(); err != nil {
 		return nil, err
 	}
 	return g, nil
+}
+
+// useFDDir points the descriptor check at a directory of descriptor links
+// such as /proc/self/fd; "" turns it off.
+func (g *sqliteOpenGuard) useFDDir(dir string) {
+	if dir == "" {
+		g.listFDs, g.statFD = nil, nil
+		return
+	}
+	g.listFDs = func() map[string]string { return readFDLinks(dir) }
+	g.statFD = func(fd string) (os.FileInfo, error) { return os.Stat(filepath.Join(dir, fd)) }
 }
 
 // checkPath confirms the path still leads to the discovered file.
@@ -106,95 +132,81 @@ func (g *sqliteOpenGuard) begin() func() {
 		return func() {}
 	}
 	sqliteGuardMu.Lock()
-	g.before = readFDLinks(g.fdDir)
+	if g.listFDs != nil {
+		g.before = g.listFDs()
+	}
 	return sqliteGuardMu.Unlock
 }
 
-// sqliteObservedFD is a descriptor that appeared during a snapshot and names
-// the database or one of its sidecars.
-type sqliteObservedFD struct {
-	target string
-	info   os.FileInfo // the file the descriptor holds
-	expect os.FileInfo // the file at target inside the volume, or nil
-}
-
-// sqliteOpenFiles is what observe saw while the source connection was open.
-type sqliteOpenFiles struct {
-	fds map[string]sqliteObservedFD
-}
-
-// observe runs the after-copy path check and, while conn (the source
-// connection) is still open, records the descriptors that appeared since
-// begin and name the database or a sidecar. A nil guard does nothing.
-func (g *sqliteOpenGuard) observe(ctx context.Context, conn *sql.Conn) (sqliteOpenFiles, error) {
-	var obs sqliteOpenFiles
+// verify runs the after-copy checks while conn, the source connection, is
+// still open. A nil guard does nothing.
+func (g *sqliteOpenGuard) verify(ctx context.Context, conn *sql.Conn) error {
 	if g == nil {
-		return obs, nil
+		return nil
 	}
 	if err := g.checkPath(); err != nil {
-		return obs, err
+		return err
 	}
-	if g.fdDir == "" {
-		return obs, nil
+	if g.listFDs == nil {
+		return nil
 	}
 	var opened string
 	if err := conn.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&opened); err != nil {
-		return obs, fmt.Errorf("confirming which database SQLite read: %w", err)
+		return fmt.Errorf("confirming which database SQLite read: %w", err)
 	}
+	return g.checkOpenFiles(opened)
+}
+
+// checkOpenFiles compares the open descriptors with the database's expected
+// path and file. opened is the path SQLite reports for the database.
+func (g *sqliteOpenGuard) checkOpenFiles(opened string) error {
 	want := filepath.Join(g.root, g.rel)
 	if opened != want {
-		return obs, errors.New("SQLite resolved the database to a path outside the volume")
+		return errors.New("SQLite resolved the database to a path outside the volume")
 	}
 	base := filepath.Base(want)
 	suffixOf := map[string]string{base: ""}
 	for _, s := range sqliteSidecarSuffixes {
 		suffixOf[base+s] = s
 	}
-	obs.fds = map[string]sqliteObservedFD{}
-	for fd, target := range readFDLinks(g.fdDir) {
+	expected := map[string]os.FileInfo{"": g.want}
+	expect := func(suffix string) os.FileInfo {
+		if info, ok := expected[suffix]; ok {
+			return info
+		}
+		info, err := resolveSQLiteFile(g.root, g.rel+suffix)
+		if err != nil {
+			info = nil
+		}
+		expected[suffix] = info
+		return info
+	}
+	sawMain := false
+	for fd, target := range g.listFDs() {
 		suffix, named := suffixOf[filepath.Base(target)]
-		if !named || g.before[fd] == target {
+		if !named {
 			continue
 		}
-		info, err := os.Stat(filepath.Join(g.fdDir, fd))
+		if target != want+suffix {
+			// The same name somewhere else. Something the process had
+			// open before the copy is not SQLite's; anything new is.
+			if g.before[fd] != target {
+				return errors.New("SQLite opened a file outside the volume")
+			}
+			continue
+		}
+		got, err := g.statFD(fd)
 		if err != nil {
 			continue // closed since it was listed
 		}
-		o := sqliteObservedFD{target: target, info: info}
-		if target == want+suffix {
-			if suffix == "" {
-				o.expect = g.want
-			} else if expect, err := resolveSQLiteFile(g.root, g.rel+suffix); err == nil {
-				o.expect = expect
-			}
+		exp := expect(suffix)
+		if exp == nil {
+			return fmt.Errorf("SQLite opened a %s file that is not in the volume", suffix)
 		}
-		obs.fds[fd] = o
-	}
-	return obs, nil
-}
-
-// confirm checks, once the source connection is closed, the descriptors
-// observe recorded. Those that closed with the connection were SQLite's:
-// each must be the database or a sidecar at its expected path inside the
-// volume, and one of them must be the database itself. Descriptors still
-// open belong to something else in the process and are ignored.
-func (g *sqliteOpenGuard) confirm(obs sqliteOpenFiles) error {
-	if g == nil || g.fdDir == "" {
-		return nil
-	}
-	after := readFDLinks(g.fdDir)
-	sawMain := false
-	for fd, o := range obs.fds {
-		if after[fd] == o.target {
-			continue
-		}
-		if o.expect == nil {
-			return errors.New("SQLite opened a file outside the volume")
-		}
-		if !os.SameFile(o.info, o.expect) {
+		if !os.SameFile(got, exp) {
 			return errors.New("the file SQLite read is not the one in the volume")
 		}
-		if os.SameFile(o.expect, g.want) {
+		if suffix == "" {
 			sawMain = true
 		}
 	}

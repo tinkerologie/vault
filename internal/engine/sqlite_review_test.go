@@ -586,38 +586,21 @@ func TestSnapshotRefusesADirectorySwappedForALink(t *testing.T) {
 	}
 
 	// Swapped only while SQLite opens the file, and back before the after
-	// check: only the open-descriptor check can see it.
-	if sqliteFDDir == "" {
-		t.Skip("needs /proc/self/fd")
-	}
+	// check: only the open-descriptor check can see it. A stand-in
+	// descriptor table plays /proc/self/fd so this runs everywhere.
 	_ = os.Remove(cfg)
 	_ = os.Rename(cfg+".old", cfg)
 	g, err := newSQLiteOpenGuard(fx.root, "config/app.db", cands[0].info)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Rename(cfg, cfg+".old")
-	_ = os.Symlink(host, cfg)
+	fds := &fakeFDs{links: map[string]string{}, files: map[string]string{}}
+	fds.install(g)
 	release := g.begin()
-	db, err := sql.Open("sqlite", sqliteURI(filepath.Join(cfg, "app.db"), "mode=ro"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err := db.Conn(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM sqlite_master`).Scan(new(int)); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(cfg)
-	_ = os.Rename(cfg+".old", cfg)
-	obs, obsErr := g.observe(t.Context(), conn)
-	_ = conn.Close()
-	_ = db.Close()
-	confirmErr := g.confirm(obs)
-	release()
-	if obsErr == nil && confirmErr == nil {
+	defer release()
+	// SQLite, redirected, holds the host database.
+	fds.open("7", filepath.Join(host, "app.db"))
+	if err := g.checkOpenFiles(filepath.Join(g.root, "config", "app.db")); err == nil {
 		t.Fatal("a database read through a swapped directory must be refused")
 	}
 }
@@ -651,72 +634,134 @@ func TestResolveSQLiteFileByComponent(t *testing.T) {
 	}
 }
 
-// Finding 6: the open-descriptor check, against a stand-in for
-// /proc/self/fd built from links.
+// fakeFDs stands in for /proc/self/fd: descriptor -> the path it was
+// opened at, and the file it holds (by default the file at that path).
+type fakeFDs struct {
+	links map[string]string
+	files map[string]string
+}
+
+func (f *fakeFDs) install(g *sqliteOpenGuard) {
+	g.listFDs = func() map[string]string {
+		out := make(map[string]string, len(f.links))
+		for k, v := range f.links {
+			out[k] = v
+		}
+		return out
+	}
+	g.statFD = func(fd string) (os.FileInfo, error) {
+		p, ok := f.files[fd]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return os.Stat(p)
+	}
+}
+
+func (f *fakeFDs) open(fd, path string)          { f.links[fd], f.files[fd] = path, path }
+func (f *fakeFDs) openAs(fd, path, holds string) { f.links[fd], f.files[fd] = path, holds }
+func (f *fakeFDs) close(fd string)               { delete(f.links, fd); delete(f.files, fd) }
+
+// Finding 6: the open-descriptor check compares what each descriptor holds
+// (device and inode), not when it opened or closed. On Linux SQLite keeps,
+// and reuses, a closed connection's descriptors while another connection in
+// the process holds a lock on the file, which the earlier "closes with the
+// connection" rule misread as an unconfirmed read.
 func TestSQLiteOpenGuardChecksTheFilesSQLiteOpened(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "config"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	dbPath := filepath.Join(root, "config", "app.db")
-	newBankDB(t, dbPath)
+	newBankDB(t, dbPath) // the writer stays open, like the app
 	info, _ := os.Lstat(dbPath)
-	g, err := newSQLiteOpenGuard(root, "config/app.db", info)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := filepath.Join(g.root, "config", "app.db")
 	host := filepath.Join(t.TempDir(), "app.db")
 	newBankDB(t, host)
-	hostInfo, _ := os.Stat(host)
-	wal, _ := os.Stat(want + "-wal")
-	mainInfo, _ := os.Stat(want)
 
-	g.fdDir = t.TempDir()
-	run := func(obs map[string]sqliteObservedFD, stillOpen map[string]string) error {
-		for fd := range obs {
-			_ = os.Remove(filepath.Join(g.fdDir, fd))
+	newGuard := func() (*sqliteOpenGuard, *fakeFDs, string) {
+		g, err := newSQLiteOpenGuard(root, "config/app.db", info)
+		if err != nil {
+			t.Fatal(err)
 		}
-		for fd, target := range stillOpen {
-			_ = os.Symlink(target, filepath.Join(g.fdDir, fd))
-		}
-		defer func() {
-			for fd := range stillOpen {
-				_ = os.Remove(filepath.Join(g.fdDir, fd))
+		f := &fakeFDs{links: map[string]string{}, files: map[string]string{}}
+		f.install(g)
+		return g, f, filepath.Join(g.root, "config", "app.db")
+	}
+	cases := []struct {
+		name   string
+		before func(f *fakeFDs, want string)
+		during func(f *fakeFDs, want string)
+		ok     bool
+	}{
+		{"new descriptors for the database and its -wal", nil, func(f *fakeFDs, want string) {
+			f.open("5", want)
+			f.open("6", want+"-wal")
+		}, true},
+		{"a reused descriptor that was already open", func(f *fakeFDs, want string) {
+			f.open("3", want)
+			f.open("4", want+"-wal")
+		}, nil, true},
+		{"the same name elsewhere, open before the copy", func(f *fakeFDs, want string) {
+			f.open("9", host)
+		}, func(f *fakeFDs, want string) { f.open("5", want) }, true},
+		{"a host database opened during the copy", nil, func(f *fakeFDs, want string) {
+			f.open("5", want)
+			f.open("7", host)
+		}, false},
+		{"a host -wal opened during the copy", nil, func(f *fakeFDs, want string) {
+			f.open("5", want)
+			f.open("7", filepath.Join(filepath.Dir(host), "app.db-wal"))
+		}, false},
+		{"another file held at the database's path", nil, func(f *fakeFDs, want string) {
+			f.openAs("5", want, host)
+		}, false},
+		{"another file held at the -wal's path", nil, func(f *fakeFDs, want string) {
+			f.open("5", want)
+			f.openAs("6", want+"-wal", host)
+		}, false},
+		{"a sidecar that is not in the volume", nil, func(f *fakeFDs, want string) {
+			f.open("5", want)
+			// The descriptor holds a file, but none is at that path in the
+			// volume now.
+			f.openAs("6", want+"-journal", host)
+		}, false},
+		{"no descriptor for the database", nil, func(f *fakeFDs, want string) {
+			f.open("6", want+"-wal")
+		}, false},
+		{"a descriptor closed while listed", nil, func(f *fakeFDs, want string) {
+			f.open("5", want)
+			f.links["8"] = want + "-shm"
+		}, true},
+		{"unrelated files", nil, func(f *fakeFDs, want string) {
+			f.open("5", want)
+			f.open("11", filepath.Join(root, "settings.json"))
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, f, want := newGuard()
+			if tc.before != nil {
+				tc.before(f, want)
 			}
-		}()
-		return g.confirm(sqliteOpenFiles{fds: obs})
-	}
-	if err := run(map[string]sqliteObservedFD{
-		"5": {target: want, info: mainInfo, expect: info},
-		"6": {target: want + "-wal", info: wal, expect: wal},
-	}, nil); err != nil {
-		t.Fatalf("SQLite's own files: %v", err)
-	}
-	if err := run(map[string]sqliteObservedFD{"5": {target: host, info: hostInfo}}, nil); err == nil {
-		t.Fatal("a host file SQLite opened must be refused")
-	}
-	if err := run(map[string]sqliteObservedFD{"5": {target: want, info: hostInfo, expect: info}}, nil); err == nil {
-		t.Fatal("another file at the expected path must be refused")
-	}
-	if err := run(map[string]sqliteObservedFD{"6": {target: want + "-wal", info: wal, expect: wal}}, nil); err == nil {
-		t.Fatal("without the database itself the read is unconfirmed")
-	}
-	// A descriptor still open after SQLite closed belongs to someone else.
-	if err := run(map[string]sqliteObservedFD{
-		"5": {target: want, info: mainInfo, expect: info},
-		"7": {target: host, info: hostInfo},
-	}, map[string]string{"7": host}); err != nil {
-		t.Fatalf("an unrelated open file must be ignored: %v", err)
+			release := g.begin()
+			defer release()
+			if tc.during != nil {
+				tc.during(f, want)
+			}
+			err := g.checkOpenFiles(want)
+			if (err == nil) != tc.ok {
+				t.Fatalf("err = %v, want ok=%v", err, tc.ok)
+			}
+		})
 	}
 
-	// observe, against the stand-in directory.
-	g.fdDir = t.TempDir()
-	_ = os.Symlink(want, filepath.Join(g.fdDir, "3"))
-	_ = os.Symlink(want+"-wal", filepath.Join(g.fdDir, "4"))
-	_ = os.Symlink(host, filepath.Join(g.fdDir, "9"))
-	_ = os.Symlink(filepath.Join(root, "unrelated"), filepath.Join(g.fdDir, "10"))
-	g.before = map[string]string{"9": host}
+	g, f, want := newGuard()
+	if err := g.checkOpenFiles(host); err == nil {
+		t.Fatal("a database SQLite resolved elsewhere must be refused")
+	}
+	// verify, through a real connection: SQLite reports the expected path.
+	release := g.begin()
+	f.open("5", want)
 	db, err := sql.Open("sqlite", sqliteURI(dbPath, "mode=ro"))
 	if err != nil {
 		t.Fatal(err)
@@ -727,23 +772,31 @@ func TestSQLiteOpenGuardChecksTheFilesSQLiteOpened(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	obs, err := g.observe(t.Context(), conn)
-	if err != nil {
-		t.Fatal(err)
+	if err := g.verify(t.Context(), conn); err != nil {
+		t.Fatalf("verify: %v", err)
 	}
-	if len(obs.fds) != 2 || obs.fds["3"].expect == nil || obs.fds["4"].expect == nil {
-		t.Fatalf("observed %+v, want the database and its -wal only", obs.fds)
+	f.close("5")
+	if err := g.verify(t.Context(), conn); err == nil {
+		t.Fatal("verify must fail without a descriptor for the database")
 	}
-	g.root = t.TempDir()
-	if _, err := g.observe(t.Context(), conn); err == nil {
-		t.Fatal("a database SQLite resolved elsewhere must be refused")
+	release()
+	g.useFDDir("")
+	if err := g.verify(t.Context(), conn); err != nil {
+		t.Fatalf("without a descriptor table only the path checks apply: %v", err)
+	}
+	g.useFDDir(t.TempDir())
+	if g.listFDs() == nil || len(g.listFDs()) != 0 {
+		t.Fatal("an empty descriptor directory lists nothing")
+	}
+	if _, err := g.statFD("3"); err == nil {
+		t.Fatal("a missing descriptor cannot be stat'ed")
 	}
 	var nilGuard *sqliteOpenGuard
 	nilGuard.begin()()
-	if _, err := nilGuard.observe(t.Context(), conn); err != nil || nilGuard.confirm(sqliteOpenFiles{}) != nil {
+	if err := nilGuard.verify(t.Context(), conn); err != nil {
 		t.Fatal("a nil guard checks nothing")
 	}
-	if readFDLinks(filepath.Join(root, "missing")) != nil {
+	if readFDLinks(filepath.Join(root, "missing")) != nil || readFDLinks("") != nil {
 		t.Fatal("an unreadable descriptor directory yields nothing")
 	}
 }
