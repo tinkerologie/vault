@@ -233,14 +233,14 @@ func (discordProvider) Send(ctx context.Context, env Env, cfg Config, m Message)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := outbound.NewSaaS(discordHosts, env.Outbound).Do(req)
 	if err != nil {
-		return fmt.Errorf("discord: %w%s", err, discordReason(resp))
+		return fmt.Errorf("discord: %w%s", err, discordReason(resp, cfg))
 	}
 	return nil
 }
 
 // discordReason extracts Discord's own error message, such as "Unknown
 // Webhook", from an error response.
-func discordReason(resp *outbound.Response) string {
+func discordReason(resp *outbound.Response, cfg Config) string {
 	if resp == nil {
 		return ""
 	}
@@ -250,7 +250,9 @@ func discordReason(resp *outbound.Response) string {
 	if json.Unmarshal(resp.Body, &body) != nil || body.Message == "" {
 		return ""
 	}
-	return " (" + truncate(body.Message, 120) + ")"
+	// Redacted before it is shortened, so a cut cannot leave a prefix of
+	// an echoed secret.
+	return " (" + truncate(redactText(body.Message, cfg), 120) + ")"
 }
 
 // sanitizeSnowflake returns s only when it is a plausible Discord snowflake

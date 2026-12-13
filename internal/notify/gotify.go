@@ -87,7 +87,7 @@ func (gotifyProvider) Send(ctx context.Context, env Env, cfg Config, m Message) 
 	}
 	resp, err := postJSON(ctx, outbound.NewEndpoint(env.Outbound), target, header, body)
 	if err != nil {
-		return fmt.Errorf("gotify: %w%s", err, reasonFrom(resp, "errorDescription", "error"))
+		return fmt.Errorf("gotify: %w%s", err, reasonFrom(resp, cfg, "errorDescription", "error"))
 	}
 	return nil
 }
