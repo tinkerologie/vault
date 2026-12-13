@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 
 const nav = vi.hoisted(() => ({ subpath: '' }))
-vi.mock('../lib/router.svelte.js', () => ({ getSubpath: () => nav.subpath, navigate: vi.fn() }))
+vi.mock('../lib/router.svelte.js', () => ({ getSubpath: () => nav.subpath, navigate: vi.fn(), onBeforeLeave: () => () => {} }))
 
 let replica = false
 vi.mock('../lib/api.js', () => ({

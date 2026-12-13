@@ -44,7 +44,7 @@
     onchange={commit}
     aria-invalid={!valid}
     aria-describedby="{uid}-image-help"
-    class="block w-full max-w-sm px-2.5 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text font-mono"
+    class="block w-full max-w-sm px-2.5 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text font-mono max-lg:min-h-11"
   />
   <p id="{uid}-image-help" class="text-xs {valid ? 'text-text-dim' : 'text-danger'}">
     {#if valid}
