@@ -2,14 +2,27 @@ package recovery
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+// skipOffUnraidPaths skips on Windows. /boot (the live Unraid boot drive) and
+// /proc, /sys and /dev are paths of the Linux host; on Windows "/" names a
+// drive root such as C:\, where neither rule applies, so these tests would
+// reach item extraction instead of a refusal.
+func skipOffUnraidPaths(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the boot drive and kernel pseudo-filesystems are Linux host paths")
+	}
+}
 
 // TestExtractRefusesEachItemFolderOnTheBootDrive is review finding 2: --to /
 // passes the destination check, but an item named "boot" would land in
 // /boot itself, so each item's folder is checked too.
 func TestExtractRefusesEachItemFolderOnTheBootDrive(t *testing.T) {
+	skipOffUnraidPaths(t)
 	s := &Session{}
 	p := Point{StoragePath: "p", Items: []Item{{Name: "boot", Type: "folder"}}}
 	rep, err := s.Extract(context.Background(), p, ExtractOptions{Dest: "/"})
@@ -25,6 +38,7 @@ func TestExtractRefusesEachItemFolderOnTheBootDrive(t *testing.T) {
 // magic links lead into other mount namespaces), /sys and /dev are never a
 // recovery destination.
 func TestExtractRefusesPseudoFilesystems(t *testing.T) {
+	skipOffUnraidPaths(t)
 	s := &Session{}
 	for _, dest := range []string{"/proc/1/root/flash/config", "/proc", "/sys/kernel/x", "/dev/shm/x", "/mnt/../proc/self/cwd"} {
 		_, err := s.Extract(context.Background(), Point{}, ExtractOptions{Dest: dest})
