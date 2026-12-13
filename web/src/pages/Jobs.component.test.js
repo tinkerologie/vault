@@ -267,6 +267,35 @@ describe('Jobs page — Imported History visibility & read-only Destination filt
     expect(JSON.parse(payload.items[0].settings)).toMatchObject({ stop_timeout_seconds: 120, no_stop: true })
   })
 
+  it('suggests the Job\'s Container Groups and saves membership and skip_backup (#800)', async () => {
+    const items = [
+      { id: 1, item_type: 'container', item_name: 'db', item_id: 'cid-db', settings: JSON.stringify({ group: 'stack' }), sort_order: 0 },
+      { id: 2, item_type: 'container', item_name: 'vpn', item_id: 'cid-vpn', settings: '{}', sort_order: 1 },
+    ]
+    const job = { ...standardJob, items }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const vpnGroup = /** @type {HTMLInputElement} */ (await screen.findByRole('combobox', { name: /Container Group for vpn/i }))
+    const list = /** @type {HTMLDataListElement} */ (document.getElementById(vpnGroup.getAttribute('list') ?? ''))
+    expect([...list.options].map((o) => o.value)).toEqual(['stack'])
+    await fireEvent.change(vpnGroup, { target: { value: 'stack' } })
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Coordinate stop\/start only for vpn/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    const byName = Object.fromEntries(payload.items.map((/** @type {any} */ i) => [i.item_name, JSON.parse(i.settings)]))
+    expect(byName.vpn).toMatchObject({ group: 'stack', skip_backup: true })
+    expect(byName.db).toMatchObject({ group: 'stack' })
+  })
+
   it('saves Snapshot-and-Resume and its per-container override (#799)', async () => {
     const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
     const job = { ...standardJob, snapshot_resume: false, items: [item] }
