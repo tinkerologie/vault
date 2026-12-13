@@ -25,6 +25,7 @@ import (
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/tempdir"
 )
 
@@ -58,6 +59,9 @@ type SettingsHandler struct {
 	cfgPath              string
 	logLevelMu           sync.Mutex
 	databaseMu           *sync.Mutex
+	// probeSnapshotFS reports whether a path is on a single ZFS or btrfs
+	// pool (Snapshot-and-Resume hint, #799); nil uses snapresume.Default.
+	probeSnapshotFS func(path string) snapresume.Filesystem
 }
 
 // NewSettingsHandler creates a new SettingsHandler.
@@ -895,11 +899,21 @@ func (h *SettingsHandler) SetStagingOverride(w http.ResponseWriter, r *http.Requ
 // GetAppdataPath returns the configured appdata path and its default.
 //
 //	GET /api/v1/settings/appdata
+//
+// snapshot_filesystem is "zfs" or "btrfs" when the appdata path sits on a
+// single ZFS or btrfs pool, so the Job editor can suggest
+// Snapshot-and-Resume; "" otherwise. The probe only reads (statfs, xattr,
+// mount table) and runs no command.
 func (h *SettingsHandler) GetAppdataPath(w http.ResponseWriter, _ *http.Request) {
 	current, _ := h.db.GetSetting("appdata_path", docsmeta.DefaultFor("appdata_path"))
+	probe := h.probeSnapshotFS
+	if probe == nil {
+		probe = snapresume.Default.ProbeFilesystem
+	}
 	respondJSON(w, http.StatusOK, map[string]string{
-		"path":    current,
-		"default": docsmeta.DefaultFor("appdata_path"),
+		"path":                current,
+		"default":             docsmeta.DefaultFor("appdata_path"),
+		"snapshot_filesystem": string(probe(current)),
 	})
 }
 

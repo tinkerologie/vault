@@ -104,6 +104,16 @@ Each container also has these settings under **Container Settings, Mounts & Excl
 
 Vault never starts a container that was not running when the backup began, and always restarts a container it stopped, even when the run is cancelled, a stop times out after the container went down, or the backup fails unexpectedly. A container that fails to stop, or that Vault cannot restart, fails its item, so the run reports a partial backup rather than success.
 
+#### Snapshot-and-Resume
+
+**Snapshot-and-Resume** (off by default) shortens container downtime on ZFS and btrfs pools. In **Sequential** mode, Vault saves the container's configuration, takes any Database Dump, stops the container, takes a read-only snapshot of its appdata, starts it again straight away and then backs up from the snapshot. The container is down only for the stop, the snapshot and the start. The Job editor shows a hint when your appdata share is on a ZFS or btrfs pool. A differential run that finds nothing changed skips the stop and the snapshot.
+
+A container uses a snapshot only when every folder Vault backs up for it is on a single ZFS dataset or btrfs subvolume on one pool or disk, with no other dataset, subvolume or mount inside it. On ZFS, shares set to a single pool (including Exclusive Shares) qualify, because Unraid makes each share a dataset. On btrfs, Unraid creates shares as plain folders, so the appdata share (or each container's folder) must first be made its own subvolume; Vault never snapshots a whole btrfs pool. Vault checks again right after the container stops and falls back if the data has moved meanwhile. A container with a Database Dump is always stopped for its backup, even on a differential run that finds nothing changed. A share that spans several disks, the array on XFS, Docker volumes inside `docker.img`, or a mix of ZFS and btrfs do not: Vault then stops the container for the whole backup as usual, and the run log and the **Fallback** badge in the Backup Run item details say why. A fallback is not a partial backup.
+
+Each container can override the Job setting under **Container Settings, Mounts & Exclusions** with **Use the Job setting**, **On** or **Off**. A container set to **Keep running** is never stopped or snapshotted. **Batch** mode does not use Snapshot-and-Resume; it keeps every container stopped while the batch is backed up.
+
+Vault names its snapshots `vault_appdata_<date>_<time>_<n>` on ZFS and `.vault_snap_<date>_<time>_<n>` on btrfs (inside the subvolume, briefly visible there). It deletes each one as soon as the container's backup ends, also when the run fails or is cancelled. It removes leftovers with these names when the daemon starts and before each run, and it never deletes any other snapshot or dataset. Backups skip `.vault_snap_*` folders. Restores are unchanged: the backup records the original host paths.
+
 #### Auto-include new containers
 
 You can enable **Auto-Include New Containers** for a container backup job.
