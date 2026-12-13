@@ -30,6 +30,11 @@ type fakeColdDomain struct {
 	final       libvirt.DomainState
 	finalErr    error
 	sawDeadline bool
+	// finalDelay is how many further post-deadline reads still return the
+	// scripted state before final takes over: a guest that finishes its
+	// shutdown only after Vault's first check.
+	finalDelay   int
+	postDeadline int
 }
 
 func (f *fakeColdDomain) record(c string) {
@@ -48,6 +53,12 @@ func (f *fakeColdDomain) count(c string) int {
 		}
 	}
 	return n
+}
+
+func (f *fakeColdDomain) pastDeadlineReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.postDeadline
 }
 
 func (f *fakeColdDomain) Shutdown() error { f.record("shutdown"); return f.shutdownErr }
@@ -69,7 +80,8 @@ func (f *fakeColdDomain) State() (libvirt.DomainState, error) {
 	hook := f.onState
 	useFinal := false
 	if !f.deadline.IsZero() && time.Now().After(f.deadline) {
-		useFinal = f.sawDeadline
+		f.postDeadline++
+		useFinal = f.postDeadline > 1+f.finalDelay
 		f.sawDeadline = true
 	}
 	f.mu.Unlock()
@@ -246,47 +258,97 @@ func TestColdShutdownAbortNeverTouchesAShuttingDownVM(t *testing.T) {
 
 func TestColdShutdownAbortReturnsTheVMToRunning(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		final      libvirt.DomainState
-		failWith   string
-		wantCall   string
-		wantRetErr string
+		name        string
+		final       libvirt.DomainState
+		finalDelay  int
+		failCreate  bool
+		wantCreate  int
+		wantState   string
+		wantRestart bool
+		wantMsg     string
 	}{
-		{name: "paused guest is resumed", final: libvirt.DomainPaused, wantCall: "resume"},
-		{name: "late shut-off guest is restarted", final: libvirt.DomainShutoff, wantCall: "create"},
-		{name: "resume fails", final: libvirt.DomainPaused, failWith: "resume", wantCall: "resume", wantRetErr: "resuming VM: nope"},
-		{name: "restart fails", final: libvirt.DomainShutoff, failWith: "create", wantCall: "create", wantRetErr: "restarting VM: nope"},
+		{name: "shut off at the first check is started again", final: libvirt.DomainShutoff,
+			wantCreate: 1, wantState: "shutoff", wantRestart: true, wantMsg: "finished shutting down after the timeout, so Vault started it again"},
+		// The request cannot be withdrawn: a guest still running at the
+		// first check may finish later, and Vault keeps watching for it.
+		{name: "running at the check, shut off later, is started again", final: libvirt.DomainShutoff, finalDelay: 3,
+			wantCreate: 1, wantState: "shutoff", wantRestart: true, wantMsg: "started it again"},
+		{name: "restart fails", final: libvirt.DomainShutoff, failCreate: true,
+			wantCreate: 1, wantState: "shutoff", wantMsg: "starting it again failed: restarting VM: nope"},
+		// Vault never pauses a guest on the cold path, so a paused one was
+		// paused by someone else (or by qemu on an I/O error): leave it.
+		{name: "paused guest is left paused", final: libvirt.DomainPaused,
+			wantState: "paused", wantMsg: "Vault did not pause it and left it paused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withFastColdPolling(t, 5*time.Millisecond)
-			// The wait sees running until the deadline; the final read sees
-			// the guest's state after the timeout.
-			d := &fakeColdDomain{states: []libvirt.DomainState{libvirt.DomainRunning}, deadline: time.Now().Add(5 * time.Millisecond), final: tc.final}
-			nope := errors.New("nope")
-			switch tc.failWith {
-			case "resume":
-				d.resumeErr = nope
-			case "create":
-				d.createErr = nope
+			withFastColdPolling(t, 50*time.Millisecond)
+			d := &fakeColdDomain{states: []libvirt.DomainState{libvirt.DomainRunning}, deadline: time.Now().Add(50 * time.Millisecond),
+				final: tc.final, finalDelay: tc.finalDelay}
+			if tc.failCreate {
+				d.createErr = errors.New("nope")
 			}
 			err := coldStopDomain(context.Background(), d, "vm1", ColdShutdownPolicy{Abort: true}, noColdProgress)
 			var aborted *VMShutdownAbortedError
 			if !errors.As(err, &aborted) {
 				t.Fatalf("err = %v", err)
 			}
-			if d.count(tc.wantCall) != 1 || d.count("destroy") != 0 {
+			if d.count("create") != tc.wantCreate || d.count("resume") != 0 || d.count("destroy") != 0 || d.count("shutdown") != 1 {
 				t.Fatalf("calls = %v", d.calls)
 			}
-			if tc.wantRetErr == "" {
-				if aborted.RestoreErr != nil {
-					t.Fatalf("restore error = %v", aborted.RestoreErr)
-				}
-				return
+			if aborted.FinalState != tc.wantState || aborted.Restarted != tc.wantRestart || (tc.failCreate != (aborted.RestoreErr != nil)) {
+				t.Fatalf("aborted = %+v", aborted)
 			}
-			if aborted.RestoreErr == nil || aborted.RestoreErr.Error() != tc.wantRetErr || !strings.Contains(err.Error(), tc.wantRetErr) {
-				t.Fatalf("restore error = %v, message %q", aborted.RestoreErr, err)
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("message %q lacks %q", err, tc.wantMsg)
 			}
 		})
+	}
+}
+
+// A guest still running when Vault stops watching may yet finish the
+// shutdown it was asked for; the message says so rather than calling it
+// running.
+func TestColdShutdownAbortWarnsTheGuestMayStillShutDown(t *testing.T) {
+	withFastColdPolling(t, 5*time.Millisecond)
+	d := &fakeColdDomain{states: []libvirt.DomainState{libvirt.DomainRunning}}
+	err := coldStopDomain(context.Background(), d, "vm1", ColdShutdownPolicy{Abort: true}, noColdProgress)
+	var aborted *VMShutdownAbortedError
+	if !errors.As(err, &aborted) || aborted.Watched != 5*time.Millisecond {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "may still finish shutting down") || d.count("create") != 0 {
+		t.Fatalf("message %q calls %v", err, d.calls)
+	}
+}
+
+// The watch is bounded: never longer than five minutes, even for a long
+// Job timeout.
+func TestColdShutdownAbortWatchIsBounded(t *testing.T) {
+	if got := abortWatch(time.Hour); got != 5*time.Minute {
+		t.Fatalf("abortWatch(1h) = %s", got)
+	}
+	if got := abortWatch(90 * time.Second); got != 90*time.Second {
+		t.Fatalf("abortWatch(90s) = %s", got)
+	}
+}
+
+// The watch runs after a cancel too: Vault's own request may still power
+// the guest off, so it must be able to start it again.
+func TestColdShutdownAbortWatchOutlivesACancel(t *testing.T) {
+	withFastColdPolling(t, 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &fakeColdDomain{states: []libvirt.DomainState{libvirt.DomainRunning}, deadline: time.Now().Add(50 * time.Millisecond),
+		final: libvirt.DomainShutoff, finalDelay: 2}
+	d.onState = func(int) {
+		if d.pastDeadlineReads() > 1 {
+			cancel()
+		}
+	}
+	defer cancel()
+	err := coldStopDomain(ctx, d, "vm1", ColdShutdownPolicy{Abort: true}, noColdProgress)
+	var aborted *VMShutdownAbortedError
+	if !errors.As(err, &aborted) || !aborted.Restarted || d.count("create") != 1 {
+		t.Fatalf("err = %v calls = %v", err, d.calls)
 	}
 }
 

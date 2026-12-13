@@ -113,10 +113,16 @@ type VMShutdownAbortedError struct {
 	// ShutdownErr is set when libvirt refused the shutdown request, so
 	// there was no wait.
 	ShutdownErr error
-	// FinalState is the domain state read after the wait ("unknown" when
-	// it could not be read).
+	// FinalState is the last domain state Vault saw ("unknown" when it
+	// could not be read).
 	FinalState string
-	// RestoreErr is set when returning the VM to running failed.
+	// Watched is how long Vault kept watching after the timeout for the
+	// guest to finish the shutdown it had accepted.
+	Watched time.Duration
+	// Restarted is true when the guest finished shutting down after the
+	// timeout and Vault started it again.
+	Restarted bool
+	// RestoreErr is set when starting the VM again failed.
 	RestoreErr error
 }
 
@@ -127,15 +133,35 @@ func (e *VMShutdownAbortedError) Error() string {
 	} else {
 		msg = fmt.Sprintf("VM %s did not shut down within %s", e.VM, e.Timeout)
 	}
-	msg += fmt.Sprintf("; failure policy is abort, so it was not powered off and no backup was taken (final state: %s)", e.FinalState)
-	if e.RestoreErr != nil {
-		msg += fmt.Sprintf("; returning it to running failed: %v", e.RestoreErr)
+	msg += "; failure policy is abort, so it was not powered off and no backup was taken"
+	switch {
+	case e.RestoreErr != nil:
+		msg += fmt.Sprintf(". It finished shutting down after the timeout, but starting it again failed: %v", e.RestoreErr)
+	case e.Restarted:
+		msg += ". It finished shutting down after the timeout, so Vault started it again"
+	case e.FinalState == "paused":
+		msg += " (state: paused). Vault did not pause it and left it paused"
+	case e.ShutdownErr != nil:
+		msg += fmt.Sprintf(" (state: %s)", e.FinalState)
+	default:
+		msg += fmt.Sprintf(" (state: %s after watching a further %s). The shutdown request cannot be withdrawn, so the guest may still finish shutting down; if it does, start it again from the VMs tab",
+			e.FinalState, e.Watched)
 	}
 	return msg
 }
 
 // Unwrap lets errors.Is match ErrVMShutdownAborted.
 func (e *VMShutdownAbortedError) Unwrap() error { return ErrVMShutdownAborted }
+
+// maxAbortWatch caps how long an aborted cold backup keeps watching a guest
+// that accepted the shutdown request.
+const maxAbortWatch = 5 * time.Minute
+
+// abortWatch is how long to keep watching after the timeout: the Job's
+// timeout again, at most maxAbortWatch.
+func abortWatch(timeout time.Duration) time.Duration {
+	return min(timeout, maxAbortWatch)
+}
 
 // coldShutdownDomain is the part of a libvirt domain the cold shutdown
 // needs. Destroy retries a stuck kill and refuses a cancelled context.
@@ -194,33 +220,47 @@ func coldStopDomain(ctx context.Context, d coldShutdownDomain, name string, poli
 	return nil
 }
 
-// abortColdShutdown leaves the guest alone after a failed graceful shutdown
-// and returns it to running only where that is safe: a running or
-// mid-shutdown guest is left as it is (no second shutdown, no destroy), a
-// guest paused meanwhile is resumed, and one that finished shutting down
-// just after the deadline is started again.
+// abortColdShutdown leaves the guest alone after a failed graceful
+// shutdown. The request Vault sent cannot be withdrawn, so a guest that
+// accepted it may still power off after the timeout. Vault keeps watching
+// for a bounded time (abortWatch) and starts the guest again if it gets to
+// shut off. The watch ignores cancellation, like the backup teardown: Vault's
+// own request is what powered the guest off. A guest found paused is left
+// paused — the cold path never pauses one, so someone else (or qemu, on an
+// I/O error) did — and nothing else is ever sent: no second shutdown, no
+// destroy, no resume.
 func abortColdShutdown(d coldShutdownDomain, name string, timeout time.Duration, shutdownErr error) error {
 	abortErr := &VMShutdownAbortedError{VM: name, Timeout: timeout, ShutdownErr: shutdownErr, FinalState: "unknown"}
-	state, err := d.State()
-	if err != nil {
-		log.Printf("engine/vm: %s: reading state after the failed shutdown: %v — leaving the VM as it is", name, err)
-	} else {
-		abortErr.FinalState = domainStateString(state)
-		switch {
-		case state == libvirt.DomainPaused:
-			if rerr := d.Resume(); rerr != nil {
-				abortErr.RestoreErr = fmt.Errorf("resuming VM: %w", rerr)
-			}
-		case libvirtDomainIsShutOff(state):
-			if rerr := d.Create(); rerr != nil {
-				abortErr.RestoreErr = fmt.Errorf("restarting VM: %w", rerr)
-			}
-		default:
-			log.Printf("engine/vm: %s is %s after the failed shutdown — left as it is", name, abortErr.FinalState)
-		}
+	watch := time.Duration(0)
+	if shutdownErr == nil {
+		watch = abortWatch(timeout)
 	}
-	if abortErr.RestoreErr != nil {
-		log.Printf("engine/vm: %s: %v", name, abortErr.RestoreErr)
+	abortErr.Watched = watch
+	deadline := time.Now().Add(watch)
+	for {
+		state, err := d.State()
+		if err != nil {
+			log.Printf("engine/vm: %s: reading state after the failed shutdown: %v — leaving the VM as it is", name, err)
+			break
+		}
+		abortErr.FinalState = domainStateString(state)
+		if libvirtDomainIsShutOff(state) {
+			abortErr.Restarted = true
+			if rerr := d.Create(); rerr != nil {
+				abortErr.Restarted = false
+				abortErr.RestoreErr = fmt.Errorf("restarting VM: %w", rerr)
+				log.Printf("engine/vm: %s: %v", name, abortErr.RestoreErr)
+			}
+			break
+		}
+		if state == libvirt.DomainPaused || state == libvirt.DomainCrashed || state == libvirt.DomainPmsuspended {
+			log.Printf("engine/vm: %s is %s after the failed shutdown — left as it is", name, abortErr.FinalState)
+			break
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		_ = sleepCtx(context.Background(), vmShutdownPollInterval)
 	}
 	log.Printf("engine/vm: WARN %v", abortErr)
 	return abortErr
