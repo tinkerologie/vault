@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/moby/moby/client"
+	"github.com/tinkerologie/vault/internal/db"
 )
 
 // MaxStopTimeoutSeconds caps a graceful container stop timeout (#798).
@@ -90,16 +91,7 @@ func StopTimeoutOption(seconds int) *int {
 // containerStopOptions builds the stop options for a backup item from its
 // resolved "stop_timeout_seconds" setting (set by the runner).
 func containerStopOptions(settings map[string]any) client.ContainerStopOptions {
-	var seconds int
-	switch v := settings["stop_timeout_seconds"].(type) {
-	case int:
-		seconds = v
-	case int64:
-		seconds = int(v)
-	case float64:
-		seconds = int(v)
-	}
-	return client.ContainerStopOptions{Timeout: StopTimeoutOption(seconds)}
+	return client.ContainerStopOptions{Timeout: StopTimeoutOption(db.ItemStopTimeoutSeconds(settings))}
 }
 
 // ContainerStopTarget names one container for an ordered batch stop.

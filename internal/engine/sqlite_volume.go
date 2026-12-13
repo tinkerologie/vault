@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 )
 
@@ -89,8 +90,7 @@ func SQLiteOnlineBackupEnabled(itemType string, settings map[string]any) bool {
 	if itemType != "container" {
 		return false
 	}
-	noStop, _ := settings["no_stop"].(bool)
-	return noStop
+	return db.KeepRunning(settings)
 }
 
 // SQLiteSnapshotRecord describes one database archived as a verified Online

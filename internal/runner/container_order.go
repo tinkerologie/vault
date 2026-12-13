@@ -162,10 +162,7 @@ func (r *Runner) logContainerOrder(runID int64, plan containerOrderPlan) {
 // stop_timeout_seconds, else the Job default, else 0 (Docker's default).
 // Values are capped at engine.MaxStopTimeoutSeconds.
 func effectiveStopTimeout(job db.Job, settings map[string]any) int {
-	seconds := 0
-	if v, ok := settings["stop_timeout_seconds"].(float64); ok && v > 0 {
-		seconds = int(v)
-	}
+	seconds := db.ItemStopTimeoutSeconds(settings)
 	if seconds == 0 {
 		seconds = job.DefaultStopTimeout()
 	}
@@ -265,7 +262,7 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 		settings, _ := item.ParsedSettings()
 		// Keep running is authoritative in every mode: the container is
 		// backed up live and is neither stopped nor restarted.
-		if noStop, _ := settings["no_stop"].(bool); noStop {
+		if db.KeepRunning(settings) {
 			continue
 		}
 		id := item.ItemID
@@ -342,7 +339,7 @@ func containerItemSettings(job db.Job, settings map[string]any, globalExcludes [
 	if effectiveSnapshotResume(job, settings) {
 		out["snapshot_resume"] = true
 	}
-	if noStop, ok := settings["no_stop"].(bool); ok && noStop {
+	if db.KeepRunning(settings) {
 		out["no_stop"] = true
 	}
 	// Merge here rather than in the engine: this is the only layer with
