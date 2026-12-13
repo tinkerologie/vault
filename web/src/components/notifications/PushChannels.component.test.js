@@ -101,6 +101,11 @@ describe('push provider forms', () => {
     await fireEvent.input(input(dialog, 'Application Token'), { target: { value: 'AppToken' } })
     expect(within(dialog).getByText('Server URL must start with http:// or https://.')).toBeTruthy()
     await fireEvent.input(input(dialog, 'Server URL'), { target: { value: 'https://push.example.de' } })
+    // Letters are not dropped as if the field were blank (Firefox lets them in).
+    expect(input(dialog, 'Priority').getAttribute('inputmode')).toBe('numeric')
+    await fireEvent.input(input(dialog, 'Priority'), { target: { value: '6o' } })
+    expect(within(dialog).getByText('Priority must be a whole number from 0 to 10.')).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: 'Save Channel' }).hasAttribute('disabled')).toBe(true)
     await fireEvent.input(input(dialog, 'Priority'), { target: { value: '11' } })
     expect(within(dialog).getByText('Priority must be a whole number from 0 to 10.')).toBeTruthy()
     await fireEvent.input(input(dialog, 'Priority'), { target: { value: '0' } })

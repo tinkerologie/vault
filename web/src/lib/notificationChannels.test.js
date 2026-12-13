@@ -78,6 +78,14 @@ describe('HTTP push provider forms (#786)', () => {
     p.config.expire = ''
     expect(formProblem(p)).toBeNull()
 
+    // Text that is not a whole number is reported, never silently dropped.
+    for (const bad of ['6o', '1e2', '2.5', '-', '0x40']) {
+      p.config.retry = bad
+      expect(formProblem(p)?.key, bad).toBe('retry')
+    }
+    p.config.retry = ' 45 '
+    expect(formProblem(p)).toBeNull()
+
     const g = blankChannel('gotify', events)
     Object.assign(g.config, { server_url: 'gotify.lan', token: 'x' })
     expect(formProblem(g)).toEqual({ key: 'server_url', message: 'Server URL must start with http:// or https://.' })

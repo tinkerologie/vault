@@ -114,11 +114,8 @@
         {:else}
           <input
             id="{uid}-{f.key}"
-            type={f.kind === 'url' ? 'url' : f.kind === 'number' ? 'number' : 'text'}
+            type={f.kind === 'url' ? 'url' : 'text'}
             inputmode={f.kind === 'number' ? 'numeric' : f.inputmode}
-            min={f.min}
-            max={f.max}
-            step={f.kind === 'number' ? 1 : undefined}
             bind:value={draft.config[f.key]}
             placeholder={f.placeholder}
             aria-describedby={describedBy}

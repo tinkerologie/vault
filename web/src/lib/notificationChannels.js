@@ -11,6 +11,8 @@ export const REDACTION_MARKER = '••••••••'
  *   options?: { value: string, label: string }[], min?: number, max?: number,
  *   lanUrl?: boolean, showIf?: { key: string, equals: string } }} ProviderField
  *
+ * Number fields are text inputs with a numeric keypad, so text that isn't a
+ * number reaches the form's check instead of being read as blank.
  * `lanUrl` marks an operator-chosen address that may use plain http:// on the
  * LAN (the form warns); `showIf` shows a field only while another setting
  * has a given value.
@@ -140,7 +142,9 @@ export function formProblem(form) {
     const raw = String(form.config?.[f.key] ?? '').trim()
     if (raw === '' || raw === REDACTION_MARKER) continue
     if (f.kind === 'number') {
-      const n = Number(raw)
+      // Only plain digits: Number() would also take '1e2' or '0x40', which
+      // the server refuses.
+      const n = /^-?\d+$/.test(raw) ? Number(raw) : NaN
       const lo = f.min ?? -Infinity
       const hi = f.max ?? Infinity
       if (!Number.isInteger(n) || n < lo || n > hi) {
