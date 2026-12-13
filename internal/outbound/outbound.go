@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -95,21 +96,63 @@ var (
 	// Tailscale and other carrier-grade NAT overlays (RFC 6598).
 	cgnat     = netip.MustParsePrefix("100.64.0.0/10")
 	broadcast = netip.MustParseAddr("255.255.255.255")
+	// Inside 100.64/10 but not a LAN peer: Tailscale's local service
+	// (Quad100) and Alibaba Cloud's instance metadata.
+	blockedCGNAT = []netip.Addr{netip.MustParseAddr("100.100.100.100"), netip.MustParseAddr("100.100.100.200")}
+
+	// IPv6 forms that carry an IPv4 address (RFC 6052, 4291, 3056, 7915).
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	nat64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
+	v4Compatible   = netip.MustParsePrefix("::/96")
+	sixToFour      = netip.MustParsePrefix("2002::/16")
+	siit           = netip.MustParsePrefix("::ffff:0:0:0/96")
 )
 
-// Classify reports how the transport treats ip.
+// Classify reports how the transport treats ip. An IPv6 address that embeds
+// an IPv4 address (NAT64, IPv4-compatible, 6to4, SIIT) is judged by the
+// IPv4 address, since a translator or tunnel may deliver it there.
 func Classify(ip netip.Addr) AddrClass {
 	ip = ip.Unmap()
 	switch {
 	case !ip.IsValid(), ip.IsUnspecified(), ip.IsLoopback(),
 		ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(), ip.IsInterfaceLocalMulticast(),
-		ip.IsMulticast(), ip == broadcast, ip == awsMetadataV6, thisNetwork.Contains(ip):
+		ip.IsMulticast(), ip == broadcast, ip == awsMetadataV6, thisNetwork.Contains(ip),
+		slices.Contains(blockedCGNAT, ip):
 		return AddrBlocked
+	}
+	if embedded := embeddedIPv4(ip); len(embedded) > 0 {
+		class := AddrPublic
+		for _, v4 := range embedded {
+			class = min(class, Classify(v4))
+		}
+		return class
+	}
+	switch {
 	case ip.IsPrivate(), cgnat.Contains(ip):
 		return AddrPrivate
 	default:
 		return AddrPublic
 	}
+}
+
+// embeddedIPv4 returns the IPv4 addresses an IPv6 address may stand for.
+// The local-use NAT64 prefix may embed at either of two offsets, so both are
+// returned and the strictest class wins.
+func embeddedIPv4(ip netip.Addr) []netip.Addr {
+	if !ip.Is6() {
+		return nil
+	}
+	b := ip.As16()
+	last := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	switch {
+	case nat64WellKnown.Contains(ip), v4Compatible.Contains(ip), siit.Contains(ip):
+		return []netip.Addr{last}
+	case nat64Local.Contains(ip):
+		return []netip.Addr{netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]}), last}
+	case sixToFour.Contains(ip):
+		return []netip.Addr{netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})}
+	}
+	return nil
 }
 
 // Resolver looks up a host's addresses. *net.Resolver satisfies it.
@@ -132,6 +175,9 @@ type Options struct {
 	Dial DialFunc
 	// TLSConfig replaces the default TLS settings.
 	TLSConfig *tls.Config
+	// HostNetworks replaces the networks treated as this server itself. Nil
+	// reads the live interface list on every dial (see HostNetworks).
+	HostNetworks func() []netip.Prefix
 }
 
 // Response is a completed request with its body already read (and capped).
@@ -147,6 +193,7 @@ type Client struct {
 	timeout   time.Duration
 	resolver  Resolver
 	dial      DialFunc
+	hostNets  func() []netip.Prefix
 	secure    *http.Client
 	plain     *http.Client
 }
@@ -168,7 +215,10 @@ func NewEndpoint(opts Options) *Client {
 }
 
 func newClient(opts Options) *Client {
-	c := &Client{timeout: opts.Timeout, resolver: opts.Resolver, dial: opts.Dial}
+	c := &Client{timeout: opts.Timeout, resolver: opts.Resolver, dial: opts.Dial, hostNets: opts.HostNetworks}
+	if c.hostNets == nil {
+		c.hostNets = HostNetworks
+	}
 	if c.timeout <= 0 {
 		c.timeout = DefaultTimeout
 	}
@@ -240,7 +290,7 @@ func (c *Client) checkURL(u *url.URL) error {
 		return fmt.Errorf("%w: use http or https", ErrSchemeNotAllowed)
 	}
 	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
-		return checkAddr(ip, scheme == "http")
+		return c.checkAddr(ip, scheme == "http")
 	}
 	return nil
 }
@@ -320,7 +370,7 @@ func (c *Client) DialContext(plaintext bool) DialFunc {
 		}
 		lastErr := ErrBlockedAddress
 		for _, ip := range addrs {
-			if err := checkAddr(ip, plaintext); err != nil {
+			if err := c.checkAddr(ip, plaintext); err != nil {
 				lastErr = err
 				continue
 			}
@@ -343,20 +393,90 @@ func (c *Client) dialChecked(ctx context.Context, network, address string, plain
 		Timeout: c.timeout,
 		// Belt and braces: re-check the exact socket address at connect time.
 		Control: func(network, address string, _ syscall.RawConn) error {
-			return CheckDialAddress(network, address, plaintext)
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return fmt.Errorf("dial address %q is not an IP address and port", address)
+			}
+			return c.checkAddr(ap.Addr(), plaintext)
 		},
 	}
 	return d.DialContext(ctx, network, address)
 }
 
-// CheckDialAddress applies the address policy to an "ip:port" socket address.
-// It is the net.Dialer Control hook of the default dialer.
+// CheckDialAddress applies the address policy, including this server's own
+// networks, to an "ip:port" socket address. Clients that dial without the
+// transport (raw TCP providers) call it before connecting.
 func CheckDialAddress(_, address string, plaintext bool) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return fmt.Errorf("dial address %q is not an IP address and port", address)
 	}
-	return checkAddr(ap.Addr(), plaintext)
+	return (&Client{hostNets: HostNetworks}).checkAddr(ap.Addr(), plaintext)
+}
+
+// checkAddr applies Classify, then refuses this server's own addresses and
+// its Docker bridge networks: reaching them would turn an alert into a
+// request to Vault's own host or its containers' private network.
+func (c *Client) checkAddr(ip netip.Addr, plaintext bool) error {
+	if err := checkAddr(ip, plaintext); err != nil {
+		return err
+	}
+	ip = ip.Unmap()
+	for _, p := range c.hostNets() {
+		if p.Contains(ip) {
+			return fmt.Errorf("%w: it belongs to this server", ErrBlockedAddress)
+		}
+	}
+	return nil
+}
+
+// HostNetworks returns this server's own interface addresses and the
+// subnets of its Docker bridges (docker0 and br-*). The list is read on each
+// call so networks created after start-up are covered.
+func HostNetworks() []netip.Prefix {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		out = append(out, hostPrefixes(iface.Name, addrs)...)
+	}
+	return out
+}
+
+// hostPrefixes turns one interface's addresses into blocked prefixes: the
+// address itself, or the whole subnet for a Docker bridge.
+func hostPrefixes(name string, addrs []net.Addr) []netip.Prefix {
+	bridge := name == "docker0" || strings.HasPrefix(name, "br-")
+	var out []netip.Prefix
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(n.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		bits := ip.BitLen()
+		if bridge {
+			ones, _ := n.Mask.Size()
+			if ip.Is4() && ones > 32 {
+				ones -= 96
+			}
+			bits = ones
+		}
+		if p, err := ip.Prefix(bits); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // Sanitize removes the URL from a *url.Error (or anything carrying one) so a

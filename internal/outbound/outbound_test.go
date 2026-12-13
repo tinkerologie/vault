@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,6 +49,23 @@ func TestClassify(t *testing.T) {
 		{"172.32.0.1", outbound.AddrPublic},
 		{"100.128.0.1", outbound.AddrPublic},
 		{"2606:4700::1111", outbound.AddrPublic},
+		// Tailscale Quad100 and Alibaba Cloud metadata sit inside 100.64/10.
+		{"100.100.100.100", outbound.AddrBlocked},
+		{"100.100.100.200", outbound.AddrBlocked},
+		// IPv6 forms that carry an IPv4 address are judged by that address.
+		{"64:ff9b::7f00:1", outbound.AddrBlocked},
+		{"64:ff9b::a9fe:a9fe", outbound.AddrBlocked},
+		{"64:ff9b::808:808", outbound.AddrPublic},
+		{"64:ff9b::c0a8:114", outbound.AddrPrivate},
+		{"64:ff9b:1:7f00:1::", outbound.AddrBlocked},
+		{"64:ff9b:1::7f00:1", outbound.AddrBlocked},
+		{"::7f00:1", outbound.AddrBlocked},
+		{"::a9fe:a9fe", outbound.AddrBlocked},
+		{"2002:a9fe:a9fe::1", outbound.AddrBlocked},
+		{"2002:7f00:1::1", outbound.AddrBlocked},
+		{"2002:808:808::1", outbound.AddrPublic},
+		{"::ffff:0:7f00:1", outbound.AddrBlocked},
+		{"::ffff:0:a9fe:a9fe", outbound.AddrBlocked},
 	} {
 		got := outbound.Classify(netip.MustParseAddr(tc.addr))
 		if got != tc.want {
@@ -408,5 +426,68 @@ func TestAddrClassString(t *testing.T) {
 func TestIsPlaintext(t *testing.T) {
 	if !outbound.IsPlaintext("http://nas.lan/x") || outbound.IsPlaintext("https://nas.lan") || outbound.IsPlaintext("::bad") {
 		t.Fatal("IsPlaintext misclassified")
+	}
+}
+
+func TestHostPrefixes(t *testing.T) {
+	ipnet := func(s string) net.Addr {
+		ip, n, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.IP = ip
+		return n
+	}
+	for _, tc := range []struct {
+		name  string
+		addrs []net.Addr
+		want  []string
+	}{
+		{"eth0", []net.Addr{ipnet("192.168.1.20/24"), ipnet("fd12::5/64")}, []string{"192.168.1.20/32", "fd12::5/128"}},
+		{"docker0", []net.Addr{ipnet("172.17.0.1/16")}, []string{"172.17.0.0/16"}},
+		{"br-3f2a", []net.Addr{ipnet("172.18.0.1/16"), ipnet("fd00:d0c::1/64")}, []string{"172.18.0.0/16", "fd00:d0c::/64"}},
+		{"br0", []net.Addr{ipnet("192.168.1.2/24")}, []string{"192.168.1.2/32"}},
+		{"lo", []net.Addr{&net.IPAddr{IP: net.IPv4(127, 0, 0, 1)}}, nil},
+	} {
+		var got []string
+		for _, p := range outbound.HostPrefixes(tc.name, tc.addrs) {
+			got = append(got, p.String())
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: prefixes = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Vault's own address and its Docker bridges are not alert destinations:
+// reaching them would be a request to Vault's host or its containers.
+func TestEndpointRefusesThisServer(t *testing.T) {
+	var hits atomic.Int32
+	srv := outboundtest.New(t, okHandler(&hits), map[string]string{"self.lan": "192.168.1.2", "app.docker": "172.17.0.5", "ntfy.lan": "192.168.1.20"})
+	opts := srv.Options()
+	opts.HostNetworks = func() []netip.Prefix {
+		return []netip.Prefix{netip.MustParsePrefix("192.168.1.2/32"), netip.MustParsePrefix("172.17.0.0/16")}
+	}
+	c := outbound.NewEndpoint(opts)
+	for _, raw := range []string{"http://self.lan/x", "http://192.168.1.2/x", "https://app.docker/x", "http://[::ffff:192.168.1.2]/x"} {
+		if _, err := get(t, c, raw); !errors.Is(err, outbound.ErrBlockedAddress) {
+			t.Errorf("%s: err = %v, want ErrBlockedAddress", raw, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatal("a request to this server got through")
+	}
+	if _, err := get(t, c, "http://ntfy.lan/x"); err != nil {
+		t.Fatalf("another LAN host: %v", err)
+	}
+}
+
+func TestLiveHostNetworksCoverLoopbackAndDialCheck(t *testing.T) {
+	nets := outbound.HostNetworks()
+	if !slices.ContainsFunc(nets, func(p netip.Prefix) bool { return p.Contains(netip.MustParseAddr("127.0.0.1")) }) {
+		t.Skipf("no loopback interface listed: %v", nets)
+	}
+	if err := outbound.CheckDialAddress("tcp", "8.8.8.8:443", false); err != nil {
+		t.Fatalf("public https dial refused: %v", err)
 	}
 }

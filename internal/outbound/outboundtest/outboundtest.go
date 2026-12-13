@@ -83,6 +83,9 @@ func (s *Server) Options() outbound.Options {
 		Resolver:  s.resolver,
 		Dial:      s.dial,
 		TLSConfig: &tls.Config{RootCAs: s.roots, MinVersion: tls.VersionTLS12},
+		// Fixture addresses are fake; don't let the test machine's own
+		// interfaces decide which of them are reachable.
+		HostNetworks: func() []netip.Prefix { return nil },
 	}
 }
 
