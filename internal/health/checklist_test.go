@@ -316,11 +316,11 @@ func TestChecklistToleratesUnreadableState(t *testing.T) {
 	if _, err := d.Exec(`DROP TABLE settings`); err != nil {
 		t.Fatal(err)
 	}
-	cl := buildChecklist(d, checklistFacts{true, true, true, true, drKitExported(d)}, false, checklistNow)
+	cl := buildChecklist(d, checklistFacts{true, true, true, true, drKitExported(d), false, false}, false, checklistNow)
 	if cl.AllComplete || stepComplete(t, cl, "dr_kit") || cl.Dismissed || cl.Collapsed || cl.CompletedAt != nil {
 		t.Fatalf("unreadable settings = %+v", cl)
 	}
-	all := buildChecklist(d, checklistFacts{true, true, true, true, true}, false, checklistNow)
+	all := buildChecklist(d, checklistFacts{true, true, true, true, true, false, false}, false, checklistNow)
 	if !all.AllComplete || !all.Collapsed || all.CompletedAt != nil {
 		t.Fatalf("unwritable completion = %+v, want complete and collapsed but unrecorded", all)
 	}

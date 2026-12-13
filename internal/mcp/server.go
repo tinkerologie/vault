@@ -948,7 +948,8 @@ func (s *MCPServer) addGetHealthSummaryTool() {
 		Description: "Get an aggregated health summary including health score, protection rate, and recent backup statistics. " +
 			"Items are classified as protected (a recent enough restore point), out of date (the newest restore point is older " +
 			"than the job's schedule allows), or pending (in a job, not yet backed up), the same way the Vault Dashboard counts them. " +
-			"setup_checklist lists the Setup Readiness Checklist steps (stable id, complete) and whether the Dashboard keeps it collapsed",
+			"setup_checklist lists the Setup Readiness Checklist steps (stable id, complete) and whether the Dashboard keeps it collapsed. " +
+			"drills_passing and drills_failing count Database Dump items by their latest Restore Drill; last_drill_at is when the latest drill finished",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ getHealthSummaryInput) (*mcp.CallToolResult, any, error) {
 		// One computation with GET /health/summary, so assistants and the
 		// Dashboard never disagree about what is protected (#708).
