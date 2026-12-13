@@ -293,3 +293,32 @@ func TestCheckRestartedHealth(t *testing.T) {
 		}
 	}
 }
+
+// On a differential run the group inspects its members against the parent
+// Restore Point, with the resolved container ID.
+func TestContainerGroupProbeUsesTheParentRestorePoint(t *testing.T) {
+	f := newGroupFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", [][2]string{
+		{"app", `{"group":"stack"}`}, {"db", `{"group":"stack"}`},
+	})
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.BackupTypeChain = "differential"
+	if err := f.d.UpdateJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if run := f.run(t); run.Status != "completed" {
+		t.Fatalf("first run = %s", run.Status)
+	}
+	if _, ok := f.prober.items["db"].Settings["changed_since"]; ok {
+		t.Fatal("a first (full) run has no reference")
+	}
+	f.r.RunJob(f.jobID)
+	if since, _ := f.prober.items["db"].Settings["changed_since"].(string); since == "" {
+		t.Fatalf("second run probe settings = %v", f.prober.items["db"].Settings)
+	}
+	if id := f.prober.items["db"].Settings["id"]; id == "" {
+		t.Fatal("probe needs the container ID")
+	}
+}

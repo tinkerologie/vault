@@ -147,4 +147,18 @@ func TestProbeContainer(t *testing.T) {
 	if p, err = f.h.ProbeContainer(context.Background(), f.item); err != nil || p.ID != "plex-id" {
 		t.Fatalf("resolve by name: %+v %v", p, err)
 	}
+
+	// A cancelled change check is an error, never "unchanged".
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err = f.h.ProbeContainer(cancelled, f.item); err == nil {
+		t.Fatal("a cancelled change check must fail the probe")
+	}
+
+	// Without a stored ID the name is used; a container that is gone fails.
+	delete(f.item.Settings, "id")
+	f.docker.inspectErrFor = f.item.Name
+	if _, err = f.h.ProbeContainer(context.Background(), f.item); err == nil || !strings.Contains(err.Error(), "inspecting container") {
+		t.Fatalf("missing container: %v", err)
+	}
 }
