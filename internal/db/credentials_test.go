@@ -662,3 +662,22 @@ func TestSealPersistentCopiesRetainsMarkerWhenEnabledShadowSkipped(t *testing.T)
 		t.Fatal("skipped USB shadow was modified directly by SealPersistentCopies")
 	}
 }
+
+// A database restored from another server locks Notification Channel secrets
+// too; the restore's locked count must include them (#783).
+func TestCountLockedCredentialsIncludesNotificationChannels(t *testing.T) {
+	d := openCredDB(t)
+	d.SetCredentialKey(credKeyA)
+	if _, err := d.CreateNotificationChannel(NotificationChannel{Name: "Ops", Type: "discord", Enabled: true,
+		Config: `{"webhook_url":"https://discord.com/api/webhooks/1/` + plaintextSecret + `"}`}); err != nil {
+		t.Fatal(err)
+	}
+	d.SetCredentialKey(credKeyB)
+	if n, err := d.CountLockedCredentials(); err != nil || n != 1 {
+		t.Fatalf("locked = %d (err %v), want the channel counted", n, err)
+	}
+	d.SetCredentialKey(credKeyA)
+	if n, _ := d.CountLockedCredentials(); n != 0 {
+		t.Fatalf("locked = %d after key restored", n)
+	}
+}

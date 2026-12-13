@@ -31,7 +31,8 @@ func sentinel(name string) string { return "SENTINEL-" + name + "-7f3a" }
 
 // seedSecrets fills every secret-bearing place Vault stores: each storage
 // backend's secret fields (and URLs with logins or tokens in them), settings,
-// replication sources, job scripts, item settings and Restore Point metadata.
+// replication sources, Notification Channels, job scripts, item settings and
+// Restore Point metadata.
 // It returns the sentinels, none of which may appear in a kit.
 func seedSecrets(t *testing.T, d *db.DB) []string {
 	t.Helper()
@@ -93,6 +94,21 @@ func seedSecrets(t *testing.T, d *db.DB) []string {
 		if err := d.SetSetting(k, v); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Notification Channel secrets (#783): a webhook URL that is itself the
+	// secret, plus the header and signing key a generic webhook carries.
+	if _, err := d.CreateNotificationChannel(db.NotificationChannel{Name: "Ops Discord", Type: "discord", Enabled: true,
+		Events: []string{"backup.failure"}, Config: mustJSON(map[string]any{
+			"webhook_url": "https://discord.com/api/webhooks/2/" + s("channel-webhook-token"), "bot_username": "Vault",
+		})}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateNotificationChannel(db.NotificationChannel{Name: "LAN hook", Type: "webhook", Enabled: true,
+		Events: []string{"anomaly"}, Config: mustJSON(map[string]any{
+			"webhook_url": "http://hooks.lan/" + s("channel-hook-path"), "auth_header": "Bearer " + s("channel-auth-header"),
+			"secret": s("channel-hmac-secret"), "user_key": s("channel-user-key"),
+		})}); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := d.CreateReplicationSource(db.ReplicationSource{
 		Name: "Primary", URL: "https://" + s("repl-url-user") + ":" + s("repl-url-pass") + "@primary.lan:24085",

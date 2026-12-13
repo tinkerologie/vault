@@ -70,6 +70,14 @@ _Avoid_: USB Database Shadow, Configuration Snapshot, Database Backup
 The part of the boot device a Flash Drive Backup captures: the whole drive (`full`, `/boot`) or the server configuration only (`config`, `/boot/config`).
 _Avoid_: flash mode, backup type
 
+**Guided Flash Restore Checklist**:
+The steps the Restore wizard shows before a restored or rebuilt flash drive starts the array: check stale `config/super.dat` disk assignments on the Main tab, keep the Array Start Safeguard on, and transfer the licence key with Tools → Registration → Replace key.
+_Avoid_: flash restore wizard, recovery checklist
+
+**Array Start Safeguard**:
+Setting `startArray="no"` in `config/disk.cfg` in a downloaded or extracted Flash Drive Backup, so the array waits for the operator after the first boot; the Restore Point itself is never changed.
+_Avoid_: autostart lock, disable autostart
+
 **USB Database Shadow**:
 A copy of Vault's own database kept on the boot device for recovery when the pool is lost; it holds Vault's state only, never the rest of the flash drive.
 _Avoid_: USB flash backup, Flash Drive Backup
@@ -159,6 +167,10 @@ _Avoid_: repair, failed run
 **Notification Channel**:
 A configured outbound alerting destination that receives Vault operational events such as backup, restore, anomaly, or drill notifications.
 _Avoid_: webhook when referring to all channel types, alert rule
+
+**Notification Event**:
+A registered kind of alert, such as `backup.failure`, `restore.success` or `anomaly`, that a Notification Channel subscribes to. Backup events also need the Job's Notify On to allow them.
+_Avoid_: notification type, trigger
 
 **Dead Man's Switch**:
 An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running.

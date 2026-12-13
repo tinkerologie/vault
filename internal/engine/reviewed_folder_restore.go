@@ -140,6 +140,9 @@ func (h *FolderHandler) RestorePreparedChunked(ctx context.Context, item BackupI
 	if err := target.Check(); err != nil {
 		return err
 	}
+	if err := refuseBootDriveChunked(item, manifest, target.Resolved); err != nil {
+		return err
+	}
 	if err := createReviewedFolder(target.Resolved); err != nil {
 		return err
 	}

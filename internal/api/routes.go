@@ -46,6 +46,10 @@ func keyByRemoteAddr(r *http.Request) (string, error) {
 // submitted passphrase with bcrypt (issue #564).
 const setEncryptionRatePerMinute = 10
 
+// channelTestRatePerMinute limits Notification Channel test sends, which
+// make outbound requests to operator-chosen endpoints.
+const channelTestRatePerMinute = 10
+
 const (
 	recoveryCatalogRoute  = "/recovery/catalog"
 	restorePointsRoute    = "/recovery/restore-points"
@@ -272,6 +276,18 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Delete("/{id}/items/{itemId}", jobH.DeleteJobItem)
 		})
 
+		// Flash Drive Backup downloads (#797). They restore into private
+		// staging, so a replica refuses them like any restore.
+		flashH := handlers.NewFlashExportHandler(s.db, s.runner)
+		r.Route("/restore-points/{id}", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(ReadOnlyGuard)
+			}
+			long := r.With(ExtendWriteDeadline(handlers.FlashExportWriteTimeout))
+			long.Post("/flash-zip", flashH.FlashZIP)
+			long.Post("/flash-file", flashH.FlashFile)
+		})
+
 		r.Route("/mounts", func(r chi.Router) {
 			if s.config.ReadOnly {
 				r.Use(ReadOnlyGuard)
@@ -346,11 +362,29 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Put("/staging", settingsH.SetStagingOverride)
 			r.Get("/appdata", settingsH.GetAppdataPath)
 			r.Put("/appdata", settingsH.SetAppdataPath)
-			r.Post("/discord/test", settingsH.TestDiscordWebhook)
 			r.Get("/database", settingsH.GetDatabaseInfo)
 			r.Put("/database", settingsH.SetSnapshotPath)
 			r.Get("/diagnostics", settingsH.GetDiagnostics)
 			r.Get("/runtime", settingsH.GetRuntime)
+		})
+
+		// Notification Channels (ADR 0015). Test sends reach operator-chosen
+		// endpoints through the outbound SSRF policy, and are rate limited.
+		notifyH := handlers.NewNotificationHandler(s.db)
+		s.notificationHandler = notifyH
+		r.Route("/notifications", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(ReadOnlyGuard)
+			}
+			testLimit := httprate.LimitBy(channelTestRatePerMinute, time.Minute, keyByRemoteAddr)
+			r.Get("/events", notifyH.Events)
+			r.Get("/channels", notifyH.List)
+			r.Post("/channels", notifyH.Create)
+			r.With(testLimit).Post("/channels/test", notifyH.TestDraft)
+			r.Get("/channels/{id}", notifyH.Get)
+			r.Put("/channels/{id}", notifyH.Update)
+			r.Delete("/channels/{id}", notifyH.Delete)
+			r.With(testLimit).Post("/channels/{id}/test", notifyH.TestSaved)
 		})
 
 		// API key management sits outside /settings so a replica can use it: a
