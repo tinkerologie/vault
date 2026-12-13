@@ -4525,41 +4525,30 @@ func VerifyContainerHealth(containerID, containerName string, timeout time.Durat
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
 	defer cli.Close()
-	return waitForContainerHealth(context.Background(), cli, containerID, containerName, timeout, 0), nil
-}
 
-// healthPollInterval is how often a health verification inspects the
-// container. A var so tests can shorten it.
-var healthPollInterval = 2 * time.Second
-
-// waitForContainerHealth polls a container until it is healthy, failed or
-// timeout passes. With a Docker HEALTHCHECK it waits for its verdict. Without
-// one the container must be running; settle > 0 additionally requires it to
-// stay running, without a restart, for that long (post-backup auto-update,
-// #801, where "it started" is not proof that the new image works).
-func waitForContainerHealth(ctx context.Context, cli dockerClient, containerID, containerName string, timeout, settle time.Duration) *HealthCheckResult {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	start := time.Now()
-	ticker := time.NewTicker(healthPollInterval)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	result := func(status, msg string) *HealthCheckResult {
-		return &HealthCheckResult{ContainerName: containerName, Status: status, Duration: time.Since(start), Message: msg}
-	}
 
-	var runningSince time.Time
-	restarts := -1
 	for {
 		select {
 		case <-ctx.Done():
-			return result("failed", "Timed out waiting for healthy state")
+			return &HealthCheckResult{
+				ContainerName: containerName,
+				Status:        "failed",
+				Duration:      time.Since(start),
+				Message:       "Timed out waiting for healthy state",
+			}, nil
 		case <-ticker.C:
-			res, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+			result, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 			if err != nil {
 				continue
 			}
-			state := res.Container.State
+
+			state := result.Container.State
 			if state == nil {
 				continue
 			}
@@ -4569,32 +4558,43 @@ func waitForContainerHealth(ctx context.Context, cli dockerClient, containerID, 
 				if state.Restarting {
 					continue // still restarting, keep polling
 				}
-				return result("failed", fmt.Sprintf("Container is %s (exit code %d)", state.Status, state.ExitCode))
+				return &HealthCheckResult{
+					ContainerName: containerName,
+					Status:        "failed",
+					Duration:      time.Since(start),
+					Message:       fmt.Sprintf("Container is %s (exit code %d)", state.Status, state.ExitCode),
+				}, nil
 			}
 
 			// If container defines a HEALTHCHECK, wait for it.
 			if state.Health != nil {
 				switch state.Health.Status {
 				case "healthy":
-					return result("healthy", "Docker HEALTHCHECK passed")
+					return &HealthCheckResult{
+						ContainerName: containerName,
+						Status:        "healthy",
+						Duration:      time.Since(start),
+						Message:       "Docker HEALTHCHECK passed",
+					}, nil
 				case "unhealthy":
-					return result("unhealthy", "Docker HEALTHCHECK reports unhealthy")
+					return &HealthCheckResult{
+						ContainerName: containerName,
+						Status:        "unhealthy",
+						Duration:      time.Since(start),
+						Message:       "Docker HEALTHCHECK reports unhealthy",
+					}, nil
 				default:
 					continue // "starting" — keep polling
 				}
 			}
 
-			// No HEALTHCHECK defined — "running" is good enough, once it
-			// has stayed up for the settle window without restarting.
-			if restarts < 0 {
-				restarts, runningSince = res.Container.RestartCount, time.Now()
-			} else if res.Container.RestartCount != restarts {
-				return result("failed", fmt.Sprintf("Container restarted %d time(s) after it started", res.Container.RestartCount-restarts))
-			}
-			if time.Since(runningSince) < settle {
-				continue
-			}
-			return result("running", "Container is running (no HEALTHCHECK defined)")
+			// No HEALTHCHECK defined — "running" is good enough.
+			return &HealthCheckResult{
+				ContainerName: containerName,
+				Status:        "running",
+				Duration:      time.Since(start),
+				Message:       "Container is running (no HEALTHCHECK defined)",
+			}, nil
 		}
 	}
 }

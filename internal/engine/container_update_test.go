@@ -29,10 +29,10 @@ const (
 // milliseconds.
 func fastUpdates801(t *testing.T) {
 	t.Helper()
-	origPoll, origSettle, origHealth := healthPollInterval, updateHealthSettle, updateHealthTimeout
-	healthPollInterval, updateHealthSettle, updateHealthTimeout = time.Millisecond, 5*time.Millisecond, 2*time.Second
+	origPoll, origObserve, origHealth, origRetry := healthPollInterval, updateObserveDefault, updateHealthTimeout, updateRetryDelay
+	healthPollInterval, updateObserveDefault, updateHealthTimeout, updateRetryDelay = time.Millisecond, 5*time.Millisecond, 2*time.Second, time.Millisecond
 	t.Cleanup(func() {
-		healthPollInterval, updateHealthSettle, updateHealthTimeout = origPoll, origSettle, origHealth
+		healthPollInterval, updateObserveDefault, updateHealthTimeout, updateRetryDelay = origPoll, origObserve, origHealth, origRetry
 	})
 }
 
@@ -97,7 +97,7 @@ func updateTarget801() ContainerUpdateTarget {
 func runUpdate801(t *testing.T, h *ContainerHandler) ContainerUpdateOutcome {
 	t.Helper()
 	ctx := context.Background()
-	p, out := h.PrepareContainerUpdate(ctx, updateTarget801())
+	p, out := h.NewUpdater(h.cli.(*updateDaemon801)).Prepare(ctx, updateTarget801())
 	if p == nil {
 		return out
 	}
@@ -124,11 +124,13 @@ func TestContainerUpdateReplacesTheContainerAndCleansUp(t *testing.T) {
 	if app == nil || app.inspect.Image != newImageID || !app.inspect.State.Running {
 		t.Fatalf("app = %+v, want running on the new image", app)
 	}
-	if d.find(appID801) != nil || d.byName(rollbackName("app")) != nil {
+	if d.find(appID801) != nil || d.byName(rollbackName("app", appID801)) != nil {
 		t.Error("the replaced container is still there")
 	}
-	if !slices.Contains(d.removedImages, oldImageID) || !out.ImageRemoved {
-		t.Errorf("old image not removed: %v", d.removedImages)
+	// The replaced image stays until the next update, so this run's
+	// Restore Point can be restored without the registry.
+	if slices.Contains(d.removedImages, oldImageID) || out.RetainedImageID != oldImageID {
+		t.Errorf("old image not retained: removed %v, outcome %+v", d.removedImages, out)
 	}
 	entry := readStatus458(t, status)[appRef801]
 	if entry["local"] != shaB801 || entry["remote"] != shaB801 || entry["status"] != "true" {
@@ -186,7 +188,7 @@ func TestContainerUpdateUpToDate(t *testing.T) {
 	d := appDaemon801(t)
 	d.registry[appRef801] = d.images[oldImageID]
 	h := &ContainerHandler{cli: d}
-	p, out := h.PrepareContainerUpdate(context.Background(), updateTarget801())
+	p, out := h.NewUpdater(h.cli.(*updateDaemon801)).Prepare(context.Background(), updateTarget801())
 	if p != nil || out.Status != UpdateUpToDate {
 		t.Fatalf("outcome = %+v", out)
 	}
@@ -203,7 +205,7 @@ func TestContainerUpdateUpToDate(t *testing.T) {
 func TestContainerUpdatePullFailureSkips(t *testing.T) {
 	d := appDaemon801(t)
 	d.pullErr = errors.New("toomanyrequests: You have reached your pull rate limit")
-	p, out := (&ContainerHandler{cli: d}).PrepareContainerUpdate(context.Background(), updateTarget801())
+	p, out := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), updateTarget801())
 	if p != nil || out.Status != UpdateSkipped || !out.Warning || !strings.Contains(out.Reason, "rate limit") {
 		t.Fatalf("outcome = %+v", out)
 	}
@@ -234,9 +236,9 @@ func TestContainerUpdateAutomaticSkips(t *testing.T) {
 				HostConfig: &containertypes.HostConfig{NetworkMode: "container:app"}})
 		}, "share its network (qbit)"},
 		{"leftover rollback", func(d *updateDaemon801) {
-			d.addContainer(containertypes.InspectResponse{ID: "left", Name: "/" + rollbackName("app"),
+			d.addContainer(containertypes.InspectResponse{ID: "left", Name: "/" + rollbackName("app", appID801),
 				State: &containertypes.State{}, Config: &containertypes.Config{Image: "x"}, HostConfig: &containertypes.HostConfig{}})
-		}, "earlier update"},
+		}, "already exists"},
 		{"gone", func(d *updateDaemon801) { delete(d.containers, appID801) }, "cannot inspect"},
 		{"list fails", func(d *updateDaemon801) { d.listErr = errors.New("daemon busy") }, "cannot check"},
 	}
@@ -244,7 +246,7 @@ func TestContainerUpdateAutomaticSkips(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := appDaemon801(t)
 			tc.mutate(d)
-			p, out := (&ContainerHandler{cli: d}).PrepareContainerUpdate(context.Background(), updateTarget801())
+			p, out := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), updateTarget801())
 			if p != nil || out.Status != UpdateSkipped || !strings.Contains(out.Reason, tc.want) {
 				t.Fatalf("outcome = %+v, want skipped containing %q", out, tc.want)
 			}
@@ -324,9 +326,9 @@ func TestContainerUpdateRollsBackWhenUnhealthy(t *testing.T) {
 
 func TestContainerUpdateRollsBackWhenCrashLooping(t *testing.T) {
 	d := appDaemon801(t)
-	orig := updateHealthSettle
-	updateHealthSettle = 50 * time.Millisecond
-	t.Cleanup(func() { updateHealthSettle = orig })
+	orig := updateObserveDefault
+	updateObserveDefault = 50 * time.Millisecond
+	t.Cleanup(func() { updateObserveDefault = orig })
 	d.afterStart = func(c *fakeContainer801) {
 		if c.inspect.Image != newImageID {
 			return
@@ -341,40 +343,77 @@ func TestContainerUpdateRollsBackWhenCrashLooping(t *testing.T) {
 	assertRolledBack801(t, d, runUpdate801(t, &ContainerHandler{cli: d}), "restarted")
 }
 
-// An image another container still uses stays; the update still succeeds.
-func TestContainerUpdateKeepsAnImageInUse(t *testing.T) {
-	d := appDaemon801(t)
-	d.addContainer(containertypes.InspectResponse{ID: "sibling", Name: "/app2", Image: oldImageID,
-		State: &containertypes.State{Running: true}, Config: &containertypes.Config{Image: appRef801},
-		HostConfig: &containertypes.HostConfig{}})
-	out := runUpdate801(t, &ContainerHandler{cli: d})
-	if out.Status != UpdateUpdated || out.ImageRemoved || out.Error != "" {
-		t.Fatalf("outcome = %+v", out)
-	}
-	if _, ok := d.images[oldImageID]; !ok {
-		t.Fatal("image in use removed")
+// The image kept from the previous update is removed once this update
+// succeeds; one another container still uses stays (#801).
+func TestContainerUpdateRemovesThePreviouslyRetainedImage(t *testing.T) {
+	for _, tc := range []struct{ retained, removed string }{{"sha256:prev", "sha256:prev"}, {"sha256:inuse", ""}} {
+		d := appDaemon801(t)
+		d.addImage("sha256:prev", nil, nil, ocispec.ImageConfig{})
+		d.addImage("sha256:inuse", nil, nil, ocispec.ImageConfig{})
+		d.addContainer(containertypes.InspectResponse{ID: "sibling", Name: "/app2", Image: "sha256:inuse",
+			State: &containertypes.State{Running: true}, Config: &containertypes.Config{Image: "x"},
+			HostConfig: &containertypes.HostConfig{}})
+		h := &ContainerHandler{cli: d}
+		target := updateTarget801()
+		target.RetainedImageID = tc.retained
+		p, out := h.NewUpdater(d).Prepare(context.Background(), target)
+		if p == nil {
+			t.Fatalf("outcome = %+v", out)
+		}
+		if err := p.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		out = p.Replace(context.Background())
+		if out.Status != UpdateUpdated || out.RemovedImageID != tc.removed || out.RetainedImageID != oldImageID {
+			t.Fatalf("retained %s: outcome = %+v", tc.retained, out)
+		}
+		if _, ok := d.images[oldImageID]; !ok {
+			t.Fatal("the image just replaced was removed")
+		}
 	}
 }
 
-// A cancelled run never leaves the container removed or renamed: once the
-// stop is issued the replacement runs to the end on its own bounded context.
-func TestContainerUpdateIgnoresCancellationOnceStarted(t *testing.T) {
+// A cancel before the stop abandons the update and leaves the container
+// running untouched (#801).
+func TestContainerUpdateCancelBeforeTheStopAbandons(t *testing.T) {
 	d := appDaemon801(t)
 	h := &ContainerHandler{cli: d}
 	ctx, cancel := context.WithCancel(context.Background())
-	p, out := h.PrepareContainerUpdate(ctx, updateTarget801())
+	p, out := h.NewUpdater(d).Prepare(ctx, updateTarget801())
 	if p == nil {
 		t.Fatalf("outcome = %+v", out)
 	}
 	cancel()
+	if err := p.Stop(ctx); err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("Stop after cancel = %v", err)
+	}
+	if out := p.Abandon(ctx, "cancelled"); out.Status != UpdateSkipped || out.ContainerDown {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if slices.ContainsFunc(d.calls, func(c string) bool { return strings.HasPrefix(c, "stop") }) {
+		t.Fatal("a cancelled update stopped the container")
+	}
+}
+
+// Once stopped, a cancelled run still finishes the replacement: only the
+// daemon shutting down (Replace's abort) cuts it short.
+func TestContainerUpdateIgnoresRunCancellationAfterTheStop(t *testing.T) {
+	d := appDaemon801(t)
+	h := &ContainerHandler{cli: d}
+	ctx, cancel := context.WithCancel(context.Background())
+	p, out := h.NewUpdater(d).Prepare(ctx, updateTarget801())
+	if p == nil {
+		t.Fatalf("outcome = %+v", out)
+	}
 	if err := p.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if out := p.Replace(ctx); out.Status != UpdateUpdated {
+	cancel()
+	if out := p.Replace(context.Background()); out.Status != UpdateUpdated {
 		t.Fatalf("outcome = %+v", out)
 	}
 	if app := d.byName("app"); app == nil || !app.inspect.State.Running {
-		t.Fatal("app not running after a cancelled update")
+		t.Fatal("app not running")
 	}
 }
 
@@ -382,7 +421,7 @@ func TestContainerUpdateIgnoresCancellationOnceStarted(t *testing.T) {
 // starts the original container again.
 func TestContainerUpdateAbandonRestartsTheOriginal(t *testing.T) {
 	d := appDaemon801(t)
-	p, _ := (&ContainerHandler{cli: d}).PrepareContainerUpdate(context.Background(), updateTarget801())
+	p, _ := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), updateTarget801())
 	if err := p.Stop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -420,10 +459,10 @@ func TestContainerUpdateRollbackFailureNamesTheContainer(t *testing.T) {
 		return nil
 	}
 	out := runUpdate801(t, &ContainerHandler{cli: d})
-	if out.Status != UpdateFailed || !strings.Contains(out.Error, rollbackName("app")) {
+	if out.Status != UpdateFailed || !strings.Contains(out.Error, rollbackName("app", appID801)) {
 		t.Fatalf("outcome = %+v", out)
 	}
-	if c := d.byName(rollbackName("app")); c == nil || !c.inspect.State.Running {
+	if c := d.byName(rollbackName("app", appID801)); c == nil || !c.inspect.State.Running {
 		t.Fatal("original not started under its rollback name")
 	}
 }
@@ -442,7 +481,7 @@ func TestContainerUpdateRenameFailureKeepsTheOriginal(t *testing.T) {
 
 // A Docker client without rename/remove/connect cannot update.
 func TestContainerUpdateNeedsAFullDockerClient(t *testing.T) {
-	_, out := (&ContainerHandler{cli: &mockDockerClient{}}).PrepareContainerUpdate(context.Background(), updateTarget801())
+	_, out := (&ContainerHandler{cli: &mockDockerClient{}}).NewUpdater(nil).Prepare(context.Background(), updateTarget801())
 	if out.Status != UpdateSkipped {
 		t.Fatalf("outcome = %+v", out)
 	}

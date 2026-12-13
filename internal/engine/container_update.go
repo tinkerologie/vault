@@ -21,15 +21,20 @@ import (
 
 // Post-backup container auto-update (#801).
 //
-// After a Backup Run has backed up a container, Vault may pull its image tag
-// and, when the pull brings a different image, replace the container with
-// one created from the same configuration on the new image. The original
-// container is never removed until the new one has passed its health check:
-// it is stopped and renamed aside, so a failed create, start or health check
-// puts it back under its own name and starts it again, on the image it ran
-// before (which it still references, so Docker keeps it). Every step after
-// the stop is detached from the run's cancellation and bounded, so a
-// cancelled run never leaves a container removed or renamed.
+// After a Backup Run has backed up a container, Vault asks the registry
+// (HEAD, see registry_digest.go) whether the container's tag names a new
+// manifest, pulls it only then, and replaces the container with one created
+// from the same configuration on the new image. The original container is
+// never removed until the new one has passed its health check: it is stopped
+// and renamed aside, so a failed create, start or health check puts it back
+// under its own name and starts it again on the image it ran before.
+//
+// Every step is written to the caller's journal before it is taken, so a
+// daemon killed part-way through leaves a record ReconcileContainerUpdate
+// can repair from at the next start. The run's cancellation is honoured up
+// to the stop; after it every step is detached and bounded. The abort
+// context given to Replace (the daemon shutting down) cuts the health check
+// short and rolls back with shortened step bounds.
 
 // Update outcomes recorded per container item.
 const (
@@ -40,30 +45,87 @@ const (
 	UpdateFailed     = "failed"
 )
 
-// rollbackSuffix names the original container while its replacement is
-// checked. Docker names allow [a-zA-Z0-9][a-zA-Z0-9_.-]*.
-const rollbackSuffix = "-vault-rollback"
+// Journal phases, written before the step they name.
+const (
+	JournalStopping    = "stopping"
+	JournalRenaming    = "renaming"
+	JournalCreating    = "creating"
+	JournalStarting    = "starting"
+	JournalVerified    = "verified"
+	JournalRollingBack = "rolling_back"
+)
+
+// rollbackSuffix starts the name of the original container while its
+// replacement is checked; the original's short ID follows, so the name
+// cannot collide with another update's. Docker names allow
+// [a-zA-Z0-9][a-zA-Z0-9_.-]*.
+const rollbackSuffix = "-vault-rollback-"
 
 // composeProjectLabel marks a container Docker Compose manages.
 const composeProjectLabel = "com.docker.compose.project"
 
 // Bounds of one container's update. Vars so tests can shorten them.
 var (
-	updatePullTimeout   = 2 * time.Minute
-	updateStepTimeout   = time.Minute
+	updatePullTimeout = 2 * time.Minute
+	updateStepTimeout = time.Minute
+	// updateShutdownStepTimeout bounds each step once the daemon is
+	// shutting down, so a rollback ends well inside rc.vault's kill window.
+	updateShutdownStepTimeout = 5 * time.Second
+	// updateHealthTimeout is the least time a new container gets to become
+	// healthy (or, without a HEALTHCHECK, to start running).
 	updateHealthTimeout = 2 * time.Minute
-	// updateHealthSettle is how long a container without a HEALTHCHECK must
-	// stay running, without restarting, before the new image counts as good.
-	updateHealthSettle = 15 * time.Second
+	// updateHealthMax caps the wait for a HEALTHCHECK with a long start
+	// period.
+	updateHealthMax = 10 * time.Minute
+	// updateObserveDefault is how long a container without a HEALTHCHECK
+	// must keep running, without restarting, when the caller sets nothing.
+	updateObserveDefault = 30 * time.Second
+	// healthPollInterval is how often the health check inspects the new
+	// container.
+	healthPollInterval = 2 * time.Second
+	// updateRetryDelay separates the two attempts of a rollback step.
+	updateRetryDelay = 2 * time.Second
 )
 
+// UpdateHealthMaxSeconds is the documented cap of the HEALTHCHECK wait.
+const UpdateHealthMaxSeconds = 600
+
 // ContainerUpdateTarget is a container the runner asks to update: the ID it
-// backed up and the name it runs under.
+// backed up, the name it runs under, and what the runner remembers about it.
 type ContainerUpdateTarget struct {
 	ID   string
 	Name string
 	// StopTimeoutSeconds is the graceful stop timeout; 0 means Docker's.
 	StopTimeoutSeconds int
+	// HealthObserve is how long a new container without a HEALTHCHECK must
+	// keep running without a restart; 0 means updateObserveDefault.
+	HealthObserve time.Duration
+	// FailedDigest is a manifest digest whose update was rolled back; Vault
+	// does not try it again.
+	FailedDigest string
+	// RetainedImageID is the image kept after this container's previous
+	// update; it is removed once this update succeeds.
+	RetainedImageID string
+	// Journal records each step before it is taken. An error before the
+	// stop cancels the update; later errors are logged.
+	Journal func(UpdateJournalEntry) error
+}
+
+// UpdateJournalEntry is what a crash-safe journal row holds.
+type UpdateJournalEntry struct {
+	Phase        string
+	Name         string
+	OriginalID   string
+	RollbackName string
+	NewID        string
+	ImageRef     string
+	OldImageID   string
+	NewImageID   string
+	OldDigest    string
+	NewDigest    string
+	// Hold marks a Container Group member stopped only so its group is down
+	// while another member is replaced.
+	Hold bool
 }
 
 // ContainerUpdateOutcome is what one container's update did.
@@ -71,18 +133,27 @@ type ContainerUpdateOutcome struct {
 	Status string
 	// Reason explains a skip.
 	Reason string
-	// Warning marks a skip the operator should look at (the registry could
-	// not be reached, Docker could not be asked); other skips are
-	// informational.
+	// Warning marks a skip the operator should look at.
 	Warning bool
 	// Error explains a rollback or failure.
 	Error string
 	// OldDigest and NewDigest are short sha256 digests for display.
 	OldDigest, NewDigest string
+	// RemoteDigest is the full manifest digest the registry offered.
+	RemoteDigest string
 	// OldImageID and NewImageID are Docker image IDs.
 	OldImageID, NewImageID string
-	// ImageRemoved reports that the replaced image was removed.
-	ImageRemoved bool
+	// Registry is the registry host asked.
+	Registry string
+	// RateLimited reports a 429 from the registry; Private a registry that
+	// wants credentials.
+	RateLimited, Private bool
+	// ContainerDown reports that the container is not running afterwards.
+	ContainerDown bool
+	// RetainedImageID is the replaced image, kept until the next update.
+	RetainedImageID string
+	// RemovedImageID is the image kept from the previous update, removed now.
+	RemovedImageID string
 }
 
 // updateDockerClient is what an update needs beyond the backup's client.
@@ -96,9 +167,35 @@ type updateDockerClient interface {
 
 var _ updateDockerClient = (*client.Client)(nil)
 
-// PendingContainerUpdate is a container whose tag now names a newer image.
-// The runner stops it (Stop), then replaces it (Replace); Abandon undoes a
-// stop that is not followed by a replacement.
+// ContainerUpdater updates the containers of one Backup Run. It remembers
+// registries that rate-limited it, so it stops asking them for the rest of
+// the run.
+type ContainerUpdater struct {
+	cli      updateDockerClient
+	err      error
+	registry ManifestChecker
+	limited  map[string]bool
+}
+
+// NewUpdater returns the run's updater; a nil checker uses the HTTPS
+// registry checker.
+func (h *ContainerHandler) NewUpdater(registry ManifestChecker) *ContainerUpdater {
+	if registry == nil {
+		registry = NewRegistryChecker()
+	}
+	u := &ContainerUpdater{registry: registry, limited: map[string]bool{}}
+	if cli, ok := h.cli.(updateDockerClient); ok {
+		u.cli = cli
+	} else {
+		u.err = errors.New("the Docker client cannot recreate containers")
+	}
+	return u
+}
+
+// PendingContainerUpdate is a container whose tag now names a newer image,
+// or (Hold) a Container Group member stopped while another is replaced. The
+// runner stops it (Stop), then replaces it (Replace); Abandon undoes a stop
+// that is not followed by a replacement.
 type PendingContainerUpdate struct {
 	cli      updateDockerClient
 	target   ContainerUpdateTarget
@@ -106,29 +203,43 @@ type PendingContainerUpdate struct {
 	imageRef string
 	imageCfg *dockerspec.DockerOCIImageConfig
 	outcome  ContainerUpdateOutcome
+	entry    UpdateJournalEntry
+	hold     bool
 	stopped  bool
 	done     bool
 }
 
-func rollbackName(name string) string { return name + rollbackSuffix }
+func rollbackName(name, id string) string {
+	short := id
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	return name + rollbackSuffix + short
+}
 
 func skipped(reason string, warning bool) ContainerUpdateOutcome {
 	return ContainerUpdateOutcome{Status: UpdateSkipped, Reason: reason, Warning: warning}
 }
 
-func stepCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), updateStepTimeout)
+// stepCtx bounds one Docker call after the stop. It ignores cancellation of
+// abort; once abort is done (the daemon is shutting down) the bound shrinks.
+func stepCtx(abort context.Context) (context.Context, context.CancelFunc) {
+	timeout := updateStepTimeout
+	if abort.Err() != nil {
+		timeout = updateShutdownStepTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(abort), timeout)
 }
 
-// PrepareContainerUpdate checks whether a container may be updated and pulls
-// its tag. It returns a pending update when the pull brought a different
+// Prepare checks whether a container may be updated and whether its tag
+// names a new image. It returns a pending update when it pulled a different
 // image; otherwise nil and the final outcome (skipped or up to date).
 // Nothing is stopped or changed here, so it honours cancellation.
-func (h *ContainerHandler) PrepareContainerUpdate(ctx context.Context, t ContainerUpdateTarget) (*PendingContainerUpdate, ContainerUpdateOutcome) {
-	cli, ok := h.cli.(updateDockerClient)
-	if !ok {
-		return nil, skipped("the Docker client cannot recreate containers", true)
+func (u *ContainerUpdater) Prepare(ctx context.Context, t ContainerUpdateTarget) (*PendingContainerUpdate, ContainerUpdateOutcome) {
+	if u.err != nil {
+		return nil, skipped(u.err.Error(), true)
 	}
+	cli := u.cli
 	inspectCtx, cancel := context.WithTimeout(ctx, updateStepTimeout)
 	defer cancel()
 	res, err := cli.ContainerInspect(inspectCtx, t.ID, client.ContainerInspectOptions{})
@@ -139,7 +250,10 @@ func (h *ContainerHandler) PrepareContainerUpdate(ctx context.Context, t Contain
 	if c.Config == nil || c.HostConfig == nil {
 		return nil, skipped("Docker returned no configuration for the container", true)
 	}
-	if strings.TrimPrefix(c.Name, "/") != t.Name {
+	if name := strings.TrimPrefix(c.Name, "/"); name != t.Name {
+		if strings.HasPrefix(name, t.Name+rollbackSuffix) {
+			return nil, skipped(fmt.Sprintf("an interrupted update left it renamed %s; Vault puts it back at its next start or Backup Run", name), true)
+		}
 		return nil, skipped("the container was replaced during the Backup Run", false)
 	}
 	if c.State == nil || !c.State.Running {
@@ -154,7 +268,7 @@ func (h *ContainerHandler) PrepareContainerUpdate(ctx context.Context, t Contain
 	if c.HostConfig.AutoRemove {
 		return nil, skipped("the container is removed when it stops (--rm)", false)
 	}
-	if reason, warn := h.blockedByOtherContainers(inspectCtx, cli, c); reason != "" {
+	if reason, warn := blockedByOtherContainers(inspectCtx, cli, c); reason != "" {
 		return nil, skipped(reason, warn)
 	}
 	oldImg, err := cli.ImageInspect(inspectCtx, c.Image)
@@ -167,24 +281,83 @@ func (h *ContainerHandler) PrepareContainerUpdate(ctx context.Context, t Contain
 	if len(oldImg.RepoDigests) == 0 {
 		return nil, skipped("the image is local-only (never pulled from a registry)", false)
 	}
+	ref := c.Config.Image
+	local := localManifestDigest(ref, oldImg.RepoDigests)
+	out := ContainerUpdateOutcome{OldImageID: c.Image, OldDigest: shortDigest(local)}
 
-	newImg, err := pullImage(ctx, cli, c.Config.Image)
-	if err != nil {
-		return nil, skipped(fmt.Sprintf("could not pull %s: %v", c.Config.Image, err), true)
-	}
-	out := ContainerUpdateOutcome{
-		OldImageID: c.Image, NewImageID: newImg.ID,
-		OldDigest: shortDigest(lastRepoDigestSHA(oldImg.RepoDigests)),
-		NewDigest: shortDigest(lastRepoDigestSHA(newImg.RepoDigests)),
-	}
-	if newImg.ID == c.Image {
-		out.Status = UpdateUpToDate
-		sha := lastRepoDigestSHA(newImg.RepoDigests)
-		recordUnraidUpdateStatus(c.Config.Image, sha, sha)
+	if domain, _, _, err := registryRepoTag(ref); err == nil && u.limited[domain] {
+		out.Status, out.Warning, out.RateLimited, out.Registry = UpdateSkipped, true, true, domain
+		out.Reason = fmt.Sprintf("%s rate-limited Vault earlier in this Backup Run; not checked again until the next run", domain)
 		return nil, out
 	}
-	return &PendingContainerUpdate{cli: cli, target: t, inspect: c, imageRef: c.Config.Image,
-		imageCfg: oldImg.Config, outcome: out}, out
+	remote, registry, err := u.registry.ManifestDigest(ctx, ref)
+	out.Registry = registry
+	switch {
+	case errors.Is(err, ErrRegistryRateLimited):
+		u.limited[registry] = true
+		out.Status, out.Warning, out.RateLimited = UpdateSkipped, true, true
+		out.Reason = fmt.Sprintf("%s is rate-limiting requests; Vault stops checking it for the rest of this Backup Run", registry)
+		return nil, out
+	case errors.Is(err, ErrRegistryUnauthorized):
+		out.Status, out.Warning, out.Private = UpdateSkipped, true, true
+		out.Reason = fmt.Sprintf("%s wants credentials for %s (a private image); Vault checks registries anonymously", registry, ref)
+		return nil, out
+	case err != nil:
+		out.Status, out.Warning = UpdateSkipped, true
+		out.Reason = fmt.Sprintf("could not check %s for a newer image: %v", registry, err)
+		return nil, out
+	}
+	out.RemoteDigest, out.NewDigest = remote, shortDigest(remote)
+	if remote == local {
+		out.Status, out.NewImageID = UpdateUpToDate, c.Image
+		recordUnraidUpdateStatus(ref, local, remote)
+		return nil, out
+	}
+	if t.FailedDigest != "" && remote == t.FailedDigest {
+		out.Status, out.Warning = UpdateSkipped, true
+		out.Reason = fmt.Sprintf("%s still names %s, which failed and was rolled back on an earlier run; Vault waits for a different image", ref, shortDigest(remote))
+		return nil, out
+	}
+
+	newImg, err := pullImage(ctx, cli, ref)
+	if err != nil {
+		out.Status, out.Warning = UpdateSkipped, true
+		if strings.Contains(err.Error(), "toomanyrequests") || strings.Contains(err.Error(), "429") {
+			u.limited[registry], out.RateLimited = true, true
+		}
+		out.Reason = fmt.Sprintf("could not pull %s: %v", ref, err)
+		return nil, out
+	}
+	out.NewImageID = newImg.ID
+	if newImg.ID == c.Image {
+		out.Status = UpdateUpToDate
+		sha := localManifestDigest(ref, newImg.RepoDigests)
+		recordUnraidUpdateStatus(ref, sha, sha)
+		return nil, out
+	}
+	p := &PendingContainerUpdate{cli: cli, target: t, inspect: c, imageRef: ref, imageCfg: oldImg.Config, outcome: out}
+	p.entry = UpdateJournalEntry{Name: t.Name, OriginalID: c.ID, RollbackName: rollbackName(t.Name, c.ID),
+		ImageRef: ref, OldImageID: c.Image, NewImageID: newImg.ID, OldDigest: local, NewDigest: remote}
+	return p, out
+}
+
+// Hold returns a running Container Group member to stop while another
+// member is replaced, or nil when it is not running.
+func (u *ContainerUpdater) Hold(ctx context.Context, t ContainerUpdateTarget) (*PendingContainerUpdate, error) {
+	if u.err != nil {
+		return nil, u.err
+	}
+	ictx, cancel := context.WithTimeout(ctx, updateStepTimeout)
+	defer cancel()
+	res, err := u.cli.ContainerInspect(ictx, t.ID, client.ContainerInspectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("inspecting %s: %w", t.Name, err)
+	}
+	if res.Container.State == nil || !res.Container.State.Running {
+		return nil, nil
+	}
+	return &PendingContainerUpdate{cli: u.cli, target: t, inspect: res.Container, hold: true,
+		entry: UpdateJournalEntry{Name: t.Name, OriginalID: res.Container.ID, Hold: true}}, nil
 }
 
 // unpullableImage returns why a container's image reference cannot be
@@ -205,10 +378,12 @@ func unpullableImage(ref string) string {
 
 // blockedByOtherContainers refuses a container whose network other
 // containers share (network mode container:<it>): they would lose their
-// network when its ID changes. It also refuses when a container left by an
-// earlier, interrupted update still holds the rollback name.
-func (h *ContainerHandler) blockedByOtherContainers(ctx context.Context, cli updateDockerClient, c container.InspectResponse) (string, bool) {
+// network when its ID changes. It also refuses when another container
+// already has the name the original would be renamed to; Vault never
+// touches a container it did not journal.
+func blockedByOtherContainers(ctx context.Context, cli updateDockerClient, c container.InspectResponse) (string, bool) {
 	name := strings.TrimPrefix(c.Name, "/")
+	aside := rollbackName(name, c.ID)
 	list, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		return fmt.Sprintf("cannot check which containers depend on it: %v", err), true
@@ -219,8 +394,8 @@ func (h *ContainerHandler) blockedByOtherContainers(ctx context.Context, cli upd
 		if len(other.Names) > 0 {
 			otherName = strings.TrimPrefix(other.Names[0], "/")
 		}
-		if otherName == rollbackName(name) {
-			return fmt.Sprintf("a container named %s from an earlier update is still present; remove or rename it", otherName), true
+		if otherName == aside {
+			return fmt.Sprintf("a container named %s already exists; Vault leaves it alone", otherName), true
 		}
 		mode := container.NetworkMode(other.HostConfig.NetworkMode)
 		if other.ID == c.ID || !mode.IsContainer() {
@@ -261,27 +436,51 @@ func shortDigest(sha string) string {
 	return shortSHA(sha)
 }
 
-// Failed returns the pending update's outcome as failed with err; nothing
-// was changed.
+// journal records phase before its step. Errors are returned for the
+// caller to decide; after the stop they are only logged.
+func (p *PendingContainerUpdate) journal(phase string) error {
+	p.entry.Phase = phase
+	if p.target.Journal == nil {
+		return nil
+	}
+	if err := p.target.Journal(p.entry); err != nil {
+		if phase != JournalStopping {
+			log.Printf("engine: update: %s: journalling %s: %v", p.target.Name, phase, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// Failed returns the pending update's outcome as failed with err.
 func (p *PendingContainerUpdate) Failed(err error) ContainerUpdateOutcome {
 	p.done = true
 	out := p.outcome
 	out.Status, out.Error = UpdateFailed, err.Error()
+	out.ContainerDown = p.stopped
 	return out
 }
 
-// Stop stops the container before its replacement. The stop is detached
-// from cancellation and bounded; if it fails but the container went down
-// anyway, it is started again, so a failed stop never leaves it down.
+// Stop stops the container before its replacement. It refuses once ctx is
+// cancelled, and journals the stop first; the stop itself is detached from
+// cancellation and bounded. If it fails but the container went down anyway,
+// it is started again, so a failed stop never leaves it down.
 func (p *PendingContainerUpdate) Stop(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("not stopping %s: the Backup Run was cancelled: %w", p.target.Name, err)
+	}
+	if err := p.journal(JournalStopping); err != nil {
+		return fmt.Errorf("not stopping %s: recording the update: %w", p.target.Name, err)
+	}
 	opts := client.ContainerStopOptions{Timeout: StopTimeoutOption(p.target.StopTimeoutSeconds)}
 	sctx, cancel := detachedStopCtx(ctx, opts.Timeout)
 	defer cancel()
 	if _, err := p.cli.ContainerStop(sctx, p.inspect.ID, opts); err != nil {
-		err = fmt.Errorf("stopping %s for its update: %w", p.target.Name, err)
+		err = fmt.Errorf("stopping %s: %w", p.target.Name, err)
 		h := &ContainerHandler{cli: p.cli}
 		if h.stoppedDespiteError(ctx, p.inspect.ID) {
-			if startErr := h.StartContainer(ctx, p.inspect.ID); startErr != nil {
+			if startErr := p.startOriginal(ctx); startErr != nil {
+				p.stopped = true
 				return errors.Join(err, startErr)
 			}
 		}
@@ -291,82 +490,107 @@ func (p *PendingContainerUpdate) Stop(ctx context.Context) error {
 	return nil
 }
 
+// startOriginal starts the original container, trying twice.
+func (p *PendingContainerUpdate) startOriginal(abort context.Context) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(updateRetryDelay)
+		}
+		sctx, cancel := stepCtx(abort)
+		_, err = p.cli.ContainerStart(sctx, p.inspect.ID, client.ContainerStartOptions{})
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("starting %s: %w", p.target.Name, err)
+}
+
 // Abandon starts the original container again when it was stopped for an
-// update that will not happen, and returns a skipped outcome with reason.
-// It runs at most once and never after Replace.
+// update that will not happen, and returns a skipped outcome with reason
+// (failed, with ContainerDown, when it cannot be started). It runs at most
+// once and never after Replace.
 func (p *PendingContainerUpdate) Abandon(ctx context.Context, reason string) ContainerUpdateOutcome {
-	out := skipped(reason, true)
+	out := p.outcome
+	out.Status, out.Reason, out.Warning = UpdateSkipped, reason, true
 	if p.done {
 		return out
 	}
 	p.done = true
 	if p.stopped {
-		h := &ContainerHandler{cli: p.cli}
-		if err := h.StartContainer(ctx, p.inspect.ID); err != nil {
-			return ContainerUpdateOutcome{Status: UpdateFailed, Error: fmt.Sprintf("%s; starting it again: %v", reason, err)}
+		if err := p.startOriginal(ctx); err != nil {
+			out.Status, out.ContainerDown = UpdateFailed, true
+			out.Error = fmt.Sprintf("%s; starting it again failed: %v", reason, err)
 		}
 	}
 	return out
 }
 
 // Replace swaps the stopped container for one on the pulled image and
-// verifies it; on any failure it rolls back to the original. It runs to the
-// end whatever happens to ctx: every step is detached and bounded.
-func (p *PendingContainerUpdate) Replace(ctx context.Context) ContainerUpdateOutcome {
+// verifies it; on any failure it rolls back to the original. The run's
+// cancellation does not reach it; abort (the daemon shutting down) ends the
+// health check and rolls back within shortened bounds. A Hold is started
+// again.
+func (p *PendingContainerUpdate) Replace(abort context.Context) ContainerUpdateOutcome {
+	if p.hold {
+		return p.Abandon(abort, "held while its Container Group was updated")
+	}
 	if p.done {
 		return p.outcome
 	}
 	p.done = true
-	ctx = context.WithoutCancel(ctx)
 	name := p.target.Name
-	aside := rollbackName(name)
 
-	rctx, cancel := stepCtx(ctx)
-	_, err := p.cli.ContainerRename(rctx, p.inspect.ID, client.ContainerRenameOptions{NewName: aside})
+	_ = p.journal(JournalRenaming)
+	rctx, cancel := stepCtx(abort)
+	_, err := p.cli.ContainerRename(rctx, p.inspect.ID, client.ContainerRenameOptions{NewName: p.entry.RollbackName})
 	cancel()
 	if err != nil {
 		out := p.outcome
 		out.Status, out.Error = UpdateFailed, fmt.Sprintf("renaming the container aside: %v; it was left on the old image", err)
-		if startErr := (&ContainerHandler{cli: p.cli}).StartContainer(ctx, p.inspect.ID); startErr != nil {
+		if startErr := p.startOriginal(abort); startErr != nil {
 			out.Error += fmt.Sprintf("; starting it again failed: %v", startErr)
+			out.ContainerDown = true
 		}
 		return out
 	}
 
-	newID, err := p.createAndStart(ctx)
+	_ = p.journal(JournalCreating)
+	newID, baseline, err := p.createAndStart(abort)
 	if err == nil {
-		res := waitForContainerHealth(ctx, p.cli, newID, name, updateHealthTimeout, updateHealthSettle)
-		if res.Status != "healthy" && res.Status != "running" {
-			err = fmt.Errorf("health check %s: %s", res.Status, res.Message)
+		if herr := verifyUpdatedContainer(abort, p.cli, newID, baseline, p.target.HealthObserve); herr != nil {
+			err = fmt.Errorf("health check failed: %w", herr)
 		}
 	}
 	if err != nil {
-		return p.rollback(ctx, newID, err)
+		return p.rollback(abort, newID, err)
 	}
 
+	_ = p.journal(JournalVerified)
 	out := p.outcome
 	out.Status = UpdateUpdated
-	rmCtx, cancel := stepCtx(ctx)
+	out.RetainedImageID = p.inspect.Image
+	rmCtx, cancel := stepCtx(abort)
 	defer cancel()
 	if _, err := p.cli.ContainerRemove(rmCtx, p.inspect.ID, client.ContainerRemoveOptions{}); err != nil {
-		log.Printf("engine: update: %s: could not remove the replaced container %s: %v", name, aside, err)
-	} else {
-		out.ImageRemoved = removeReplacedImage(rmCtx, p.cli, p.inspect.Image)
+		log.Printf("engine: update: %s: could not remove the replaced container %s: %v", name, p.entry.RollbackName, err)
 	}
-	newImg, err := p.cli.ImageInspect(rmCtx, p.outcome.NewImageID)
-	if err == nil {
-		sha := lastRepoDigestSHA(newImg.RepoDigests)
-		recordUnraidUpdateStatus(p.imageRef, sha, sha)
+	if prev := p.target.RetainedImageID; prev != "" && prev != p.inspect.Image && prev != p.outcome.NewImageID {
+		if removeImage(rmCtx, p.cli, prev) {
+			out.RemovedImageID = prev
+		}
 	}
+	recordUnraidUpdateStatus(p.imageRef, p.entry.NewDigest, p.entry.NewDigest)
 	return out
 }
 
-// removeReplacedImage removes the image the container ran before, best
-// effort: an image another container (or tag) still uses stays.
-func removeReplacedImage(ctx context.Context, cli updateDockerClient, imageID string) bool {
+// removeImage removes an image Vault kept, best effort: an image another
+// container (or tag) still uses stays.
+func removeImage(ctx context.Context, cli updateDockerClient, imageID string) bool {
 	if _, err := cli.ImageRemove(ctx, imageID, client.ImageRemoveOptions{PruneChildren: true}); err != nil {
-		if !cerrdefs.IsConflict(err) {
-			log.Printf("engine: update: could not remove the replaced image %s: %v", ShortID(imageID), err)
+		if !cerrdefs.IsConflict(err) && !cerrdefs.IsNotFound(err) {
+			log.Printf("engine: update: could not remove the kept image %s: %v", ShortID(imageID), err)
 		}
 		return false
 	}
@@ -374,67 +598,94 @@ func removeReplacedImage(ctx context.Context, cli updateDockerClient, imageID st
 }
 
 // createAndStart creates the replacement under the original name, connects
-// its other networks and starts it, checking it runs the pulled image.
-func (p *PendingContainerUpdate) createAndStart(ctx context.Context) (string, error) {
+// its other networks and starts it, checking it runs the pulled image. It
+// returns the new ID and its restart count before the start.
+func (p *PendingContainerUpdate) createAndStart(abort context.Context) (string, int, error) {
 	opts, extra := updateCreateOptions(p.inspect, p.imageCfg, p.imageRef, p.target.Name)
-	cctx, cancel := stepCtx(ctx)
+	cctx, cancel := stepCtx(abort)
 	defer cancel()
 	created, err := p.cli.ContainerCreate(cctx, opts)
 	if err != nil {
-		return "", fmt.Errorf("creating the updated container: %w", err)
+		return "", 0, fmt.Errorf("creating the updated container: %w", err)
 	}
+	p.entry.NewID = created.ID
+	_ = p.journal(JournalStarting)
 	for _, netName := range slices.Sorted(maps.Keys(extra)) {
 		if _, err := p.cli.NetworkConnect(cctx, netName, client.NetworkConnectOptions{Container: created.ID, EndpointConfig: extra[netName]}); err != nil {
-			return created.ID, fmt.Errorf("connecting the updated container to network %s: %w", netName, err)
+			return created.ID, 0, fmt.Errorf("connecting the updated container to network %s: %w", netName, err)
 		}
 	}
 	got, err := p.cli.ContainerInspect(cctx, created.ID, client.ContainerInspectOptions{})
 	if err != nil {
-		return created.ID, fmt.Errorf("inspecting the updated container: %w", err)
+		return created.ID, 0, fmt.Errorf("inspecting the updated container: %w", err)
 	}
 	if got.Container.Image != p.outcome.NewImageID {
-		return created.ID, fmt.Errorf("the tag %s moved to another image during the update", p.imageRef)
+		return created.ID, 0, fmt.Errorf("the tag %s moved to another image during the update", p.imageRef)
+	}
+	if abort.Err() != nil {
+		return created.ID, 0, errors.New("Vault is shutting down")
 	}
 	if _, err := p.cli.ContainerStart(cctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		return created.ID, fmt.Errorf("starting the updated container: %w", err)
+		return created.ID, 0, fmt.Errorf("starting the updated container: %w", err)
 	}
-	return created.ID, nil
+	return created.ID, got.Container.RestartCount, nil
 }
 
 // rollback removes the replacement (when one was created), puts the original
 // container back under its name and starts it on its old image.
-func (p *PendingContainerUpdate) rollback(ctx context.Context, newID string, cause error) ContainerUpdateOutcome {
+func (p *PendingContainerUpdate) rollback(abort context.Context, newID string, cause error) ContainerUpdateOutcome {
 	name := p.target.Name
 	out := p.outcome
 	out.Status, out.Error = UpdateRolledBack, cause.Error()
-	rctx, cancel := stepCtx(ctx)
-	defer cancel()
+	_ = p.journal(JournalRollingBack)
 	if newID != "" {
-		if _, err := p.cli.ContainerRemove(rctx, newID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
-			out.Status = UpdateFailed
-			out.Error = fmt.Sprintf("%v; removing the broken container failed: %v; the original is stopped as %s", cause, err, rollbackName(name))
+		if err := retryStep(abort, func(ctx context.Context) error {
+			_, err := p.cli.ContainerRemove(ctx, newID, client.ContainerRemoveOptions{Force: true})
+			if cerrdefs.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}); err != nil {
+			out.Status, out.ContainerDown = UpdateFailed, true
+			out.Error = fmt.Sprintf("%v; removing the broken container failed: %v; the original is stopped as %s", cause, err, p.entry.RollbackName)
 			return out
 		}
 	}
 	renamed := true
-	if _, err := p.cli.ContainerRename(rctx, p.inspect.ID, client.ContainerRenameOptions{NewName: name}); err != nil {
+	if err := retryStep(abort, func(ctx context.Context) error {
+		_, err := p.cli.ContainerRename(ctx, p.inspect.ID, client.ContainerRenameOptions{NewName: name})
+		return err
+	}); err != nil {
 		renamed = false
 		out.Status = UpdateFailed
-		out.Error = fmt.Sprintf("%v; renaming the original back failed: %v; it runs as %s", cause, err, rollbackName(name))
+		out.Error = fmt.Sprintf("%v; renaming the original back failed: %v; it runs as %s", cause, err, p.entry.RollbackName)
 	}
-	if err := (&ContainerHandler{cli: p.cli}).StartContainer(ctx, p.inspect.ID); err != nil {
-		out.Status = UpdateFailed
+	if err := p.startOriginal(abort); err != nil {
+		out.Status, out.ContainerDown = UpdateFailed, true
 		out.Error = fmt.Sprintf("%v; starting the original again failed: %v", cause, err)
 		return out
 	}
 	if renamed {
-		newImg, err := p.cli.ImageInspect(rctx, p.outcome.NewImageID)
-		oldImg, oldErr := p.cli.ImageInspect(rctx, p.inspect.Image)
-		if err == nil && oldErr == nil {
-			recordUnraidUpdateStatus(p.imageRef, lastRepoDigestSHA(oldImg.RepoDigests), lastRepoDigestSHA(newImg.RepoDigests))
-		}
+		recordUnraidUpdateStatus(p.imageRef, p.entry.OldDigest, p.entry.NewDigest)
 	}
 	return out
+}
+
+// retryStep runs fn twice at most, each attempt bounded by stepCtx.
+func retryStep(abort context.Context, fn func(context.Context) error) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(updateRetryDelay)
+		}
+		ctx, cancel := stepCtx(abort)
+		err = fn(ctx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // updateCreateOptions builds the replacement's create options from the

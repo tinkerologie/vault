@@ -52,6 +52,22 @@ type updateDaemon801 struct {
 	removedImages []string
 	pullCtxErr    error
 	beforeCreate  func() // runs with the lock held, before the tag is resolved
+	regErr        error  // the registry's answer to a HEAD
+}
+
+// ManifestDigest is the registry's HEAD: the digest the tag names there.
+func (d *updateDaemon801) ManifestDigest(_ context.Context, ref string) (string, string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.call("head %s", ref)
+	if d.regErr != nil {
+		return "", "lscr.io", d.regErr
+	}
+	img, ok := d.registry[ref]
+	if !ok {
+		return "", "lscr.io", ErrRegistryUnauthorized
+	}
+	return lastRepoDigestSHA(img.RepoDigests), "lscr.io", nil
 }
 
 type fakeContainer801 struct {
