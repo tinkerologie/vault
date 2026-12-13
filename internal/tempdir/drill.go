@@ -15,12 +15,6 @@ import (
 // array or a pool the operator did not pick for scratch data.
 var drillRefusedRoots = []string{"/boot", "/mnt/user", "/mnt/user0"}
 
-func setDrillRefusedRootsForTest(roots []string) func() {
-	prev := drillRefusedRoots
-	drillRefusedRoots = roots
-	return func() { drillRefusedRoots = prev }
-}
-
 // DrillStagingProblem returns why path cannot hold Restore Drill staging, or
 // "" when it can. It checks the path as written and as its links resolve.
 func DrillStagingProblem(path string) string {

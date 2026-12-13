@@ -153,7 +153,7 @@ An automated, isolated recovery test that extracts backed-up data into a tempora
 _Avoid_: verification, restore run, production restore
 
 **Proven Restorable**:
-A Backup Item whose Database Dump passed a Restore Drill. It is stated as of the Restore Point the drill tested, not the time of the drill.
+A Backup Item every database of which, as the backup recorded them, passed a Restore Drill. It is stated as of the Restore Point the drill tested, not the time of the drill.
 _Avoid_: verified, healthy
 
 **Protected Item**:

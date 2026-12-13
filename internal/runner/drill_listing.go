@@ -169,9 +169,6 @@ func drillManifestFiles(itemType string, m dedup.Manifest, getManifest func(dedu
 		if !ok || engine.IsSkippedVolumeEntry(e) {
 			continue
 		}
-		if len(e.Chunks) == 0 {
-			return nil, fmt.Errorf("volume %s: %w", dest, errDrillListingIncomplete)
-		}
 		sub, err := getManifest(e.Chunks[0])
 		if err != nil {
 			return nil, fmt.Errorf("volume %s: %w: %w", dest, errDrillListingIncomplete, err)

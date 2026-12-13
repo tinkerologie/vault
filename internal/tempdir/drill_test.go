@@ -226,3 +226,52 @@ func TestResolveInfoWarnsAboutARefusedDrillOverride(t *testing.T) {
 		t.Fatalf("an accepted override warns: %q", w)
 	}
 }
+
+func setDrillRefusedRootsForTest(roots []string) func() {
+	prev := drillRefusedRoots
+	drillRefusedRoots = roots
+	return func() { drillRefusedRoots = prev }
+}
+
+func TestDrillDirRefusalsAndLifecycle(t *testing.T) {
+	t.Cleanup(SetCachePathsForTest([]string{"/nonexistent-cache-path"}))
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createDrillDirIn(file); err == nil {
+		t.Error("a file used as drill staging")
+	}
+	if err := checkPrivateDir(file, false); err == nil {
+		t.Error("a file passed as a private directory")
+	}
+	if err := checkPrivateDir(filepath.Join(t.TempDir(), "missing"), false); err == nil {
+		t.Error("a missing directory passed as private")
+	}
+	loose := filepath.Join(t.TempDir(), "loose")
+	if err := os.Mkdir(loose, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPrivateDir(loose, false); err != nil {
+		t.Errorf("a 0750 directory refused: %v", err)
+	}
+	if err := checkPrivateDir(loose, true); err == nil {
+		t.Error("a 0750 drill directory passed as 0700")
+	}
+
+	staging, err := CreateDrillDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := staging.Intact(); err != nil {
+		t.Fatalf("a fresh drill dir is not intact: %v", err)
+	}
+	if err := os.Remove(staging.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := staging.Intact(); err == nil {
+		t.Fatal("a removed drill dir reads as intact")
+	}
+	staging.Cleanup()
+	staging.Cleanup() // idempotent
+}
