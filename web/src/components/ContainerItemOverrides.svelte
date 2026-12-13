@@ -1,8 +1,8 @@
 <script>
   /**
    * ContainerItemOverrides – per-container orchestration settings (#798),
-   * the Snapshot-and-Resume override (#799) and Container Group membership
-   * (#800).
+   * the Snapshot-and-Resume override (#799), Container Group membership
+   * (#800) and the post-backup auto-update override (#801).
    *
    * Props:
    * - name: container name, used in accessible labels
@@ -21,6 +21,9 @@
   let timeout = $derived(Number(settings?.stop_timeout_seconds) > 0 ? Number(settings.stop_timeout_seconds) : '')
   let group = $derived(typeof settings?.group === 'string' ? settings.group.trim() : '')
   let skipBackup = $derived(group !== '' && settings?.skip_backup === true)
+  let autoUpdate = $derived(['on', 'off'].includes(settings?.auto_update) ? settings.auto_update : 'inherit')
+  // Auto-update replaces a container Vault stopped and backed up in the run.
+  let autoUpdateBlocked = $derived(noStop || skipBackup)
 
   /** @param {Event & { currentTarget: HTMLInputElement }} e */
   function setGroup(e) {
@@ -133,6 +136,30 @@
     </select>
     {#if noStop}
       <p id="{uid}-snapshot-help" class="text-xs text-text-dim mt-1">A container kept running is never stopped or snapshotted.</p>
+    {/if}
+  </div>
+  <div class="sm:col-span-2">
+    <label for="{uid}-update" class="block text-xs font-medium text-text-muted mb-1">
+      Auto-update<span class="sr-only">{` for ${name}`}</span>
+    </label>
+    <select
+      id="{uid}-update"
+      value={autoUpdate}
+      onchange={(e) => onchange({ auto_update: e.currentTarget.value === 'inherit' ? null : e.currentTarget.value })}
+      disabled={autoUpdateBlocked}
+      aria-describedby={autoUpdateBlocked ? `${uid}-update-help` : undefined}
+      class="w-48 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60"
+    >
+      <option value="inherit">Use the Job setting</option>
+      <option value="on">On</option>
+      <option value="off">Off</option>
+    </select>
+    {#if autoUpdateBlocked}
+      <p id="{uid}-update-help" class="text-xs text-text-dim mt-1">
+        {noStop
+          ? 'A container kept running is never stopped, so it is never auto-updated.'
+          : 'A Coordinate stop/start only container is not backed up, so it is never auto-updated.'}
+      </p>
     {/if}
   </div>
 </div>

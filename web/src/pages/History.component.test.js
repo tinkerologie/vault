@@ -229,6 +229,19 @@ describe('labels and error hints (#694, #711)', () => {
     expect(chip.getAttribute('title')).toMatch(/Stopped and started together with its Container Group "photos"/)
   })
 
+  it('badges post-backup auto-update outcomes (#801)', async () => {
+    const log = JSON.stringify([
+      { name: 'plex', type: 'container', status: 'ok', auto_update: { status: 'updated', old_digest: 'sha256:aaaaaaaaaaaa', new_digest: 'sha256:bbbbbbbbbbbb' } },
+      { name: 'sonarr', type: 'container', status: 'ok', auto_update: { status: 'rolled_back', error: 'health check failed' } },
+      { name: 'radarr', type: 'container', status: 'ok', auto_update: { status: 'up_to_date' } },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+    render(History)
+    expect((await screen.findByText('Updated')).closest('[data-auto-update]').getAttribute('title')).toMatch(/sha256:aaaaaaaaaaaa → sha256:bbbbbbbbbbbb/)
+    expect(screen.getByText('Rolled back').closest('[data-auto-update]').getAttribute('title')).toMatch(/health check failed/)
+    expect(screen.queryByText('Update failed')).toBeNull()
+  })
+
   it('shows an unknown error as raw text', async () => {
     api.getHistory.mockResolvedValue([{ ...failed, log: JSON.stringify([{ name: 'db', type: 'container', status: 'failed', error: 'checksum mismatch in chunk 42' }]) }])
     render(History)
