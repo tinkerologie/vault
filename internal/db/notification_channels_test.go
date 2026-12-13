@@ -393,3 +393,55 @@ func TestUpdateNotificationChannelRejectsDuplicateName(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// A failed channel migration reports which step failed and changes nothing,
+// so the next start retries it.
+func TestNotificationChannelMigrationFailuresRollBack(t *testing.T) {
+	open := func(t *testing.T, ddl ...string) *sql.DB {
+		t.Helper()
+		raw, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "raw.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = raw.Close() })
+		for _, s := range append([]string{
+			`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')`,
+			`INSERT INTO settings (key, value) VALUES ('discord_webhook_url', 'https://discord.com/api/webhooks/1/t')`,
+		}, ddl...) {
+			if _, err := raw.Exec(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return raw
+	}
+	channels := `CREATE TABLE notification_channels (id INTEGER PRIMARY KEY, name TEXT, type TEXT, enabled INTEGER,
+		builtin INTEGER DEFAULT 0, events TEXT, config TEXT)`
+	for name, tc := range map[string]struct {
+		ddl  []string
+		want string
+	}{
+		"no channel table": {nil, "seeding Unraid channel"},
+		"discord insert refused": {[]string{channels, `CREATE TRIGGER no_discord BEFORE INSERT ON notification_channels
+			WHEN NEW.type = 'discord' BEGIN SELECT RAISE(ABORT, 'refused'); END`}, "migrating Discord channel"},
+		"webhook retire refused": {[]string{channels, `CREATE TRIGGER keep_hook BEFORE UPDATE ON settings
+			WHEN OLD.key = 'discord_webhook_url' BEGIN SELECT RAISE(ABORT, 'refused'); END`}, "retiring Discord webhook setting"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := open(t, tc.ddl...)
+			err := migrateNotificationChannels(raw)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			var n int
+			_ = raw.QueryRow(`SELECT COUNT(*) FROM settings WHERE key = ?`, NotificationChannelsMigrationKey).Scan(&n)
+			if n != 0 {
+				t.Fatal("a failed migration was marked done")
+			}
+		})
+	}
+	raw := open(t)
+	_ = raw.Close()
+	if err := migrateNotificationChannels(raw); err == nil {
+		t.Fatal("migration on a closed database succeeded")
+	}
+}
