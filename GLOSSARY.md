@@ -152,6 +152,10 @@ _Avoid_: restore test, application health check
 An automated, isolated recovery test that extracts backed-up data into a temporary environment and validates that it can be restored and loaded cleanly without touching production workloads.
 _Avoid_: verification, restore run, production restore
 
+**Drill Container**:
+The throwaway, network-less container a Restore Drill starts from a backup's recorded image to replay a PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey Database Dump. It is labelled `vault.restore_drill=true` and always removed.
+_Avoid_: test container, sandbox, restored container
+
 **Proven Restorable**:
 A Backup Item every database of which, as the backup recorded them, passed a Restore Drill. It is stated as of the Restore Point the drill tested, not the time of the drill.
 _Avoid_: verified, healthy

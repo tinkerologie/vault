@@ -218,9 +218,9 @@ If the destination has a recovery copy of the key, anyone with its password and 
 
 A backup you have never restored is a hope, not a plan. A **Restore Drill** restores the databases in a backup to temporary storage on this server and checks that they open cleanly, without touching your apps.
 
-The **Restore Drills** card on the Disaster Recovery page lists every Backup Item with a Database Dump, such as a folder or container with SQLite Online Backup turned on. For each one it shows:
+The **Restore Drills** card on the Disaster Recovery page lists every Backup Item with a Database Dump, such as a folder or container with SQLite Online Backup turned on, or a PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey container with a Database Dump. For each one it shows:
 
-- the latest result in words (**Passed**, **Failed**, **Partly passed**, **Incomplete**, **Skipped**, **Cancelled** or **Not drilled yet**);
+- the latest result in words (**Passed**, **Failed**, **Partly passed**, **Incomplete**, **Skipped**, **Skipped: image missing**, **Cancelled** or **Not drilled yet**);
 - **Proven restorable as of** the time of the newest backup whose drill fully passed, and how long ago that drill ran. When the latest drill did not pass, this reads **Last proven restorable as of** and says the proof is from an older drill;
 - **Show details**, with the databases checked and any problem found.
 
@@ -230,7 +230,10 @@ What a drill does, and what it never does:
 
 - It reads the list of files your backup recorded and restores only the databases on it, into a private folder that Vault creates in your staging directory (**Settings → Temporary Work Area**) or on a cache pool, never in RAM and never over your appdata, shares, VMs or flash drive. Drills do not stage on the flash drive or under `/mnt/user` or `/mnt/user0`; if your staging directory is there, Settings warns you and drills use a cache pool instead. If there is nowhere suitable, the item is skipped and the drill says why.
 - It checks each SQLite database read-only with `PRAGMA integrity_check` (`quick_check` for databases over 1 GiB, at most 5 minutes each). An item passes only when every database the backup recorded was restored and passed. An item with more than 128 databases is checked up to that limit and shown as **Incomplete**, never as passed.
-- It reads from your backup storage and never writes to it, never starts a container or VM, and never connects to the network.
+- For PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey it restores only the Database Dump, then replays it into a throwaway container started from the same image your container used, and checks that the database answers and lists its databases (or keys). The container has no network, no published ports, no extra privileges, only the drill's own folder mounted and a password made up for that drill. It is removed with its volumes when the check ends, and Vault removes any left by a crash when it starts and once a day. Your own database container and its data are never touched.
+- Drills never download images. If the image your backup recorded has been removed, the drill uses the local image with the same tag and says so in **Show details**, because it may be a newer version. If there is no such image, the item shows **Skipped: image missing** as a warning; pull the image again to drill it.
+- Each throwaway container gets 1 GiB of memory and no swap, 1 CPU, 256 processes and 10 minutes per database. If a large database runs out of memory, the drill fails and says so; raise the limits under **Settings → Restore Drill Containers** (256 to 8192 MiB, 2 to 60 minutes).
+- It reads from your backup storage and never writes to it, never starts, stops or recreates your own containers or VMs, and never connects to the network.
 - It removes its folder when it ends, including after a failure, a cancel or a daemon restart.
 - Only one drill runs at a time. A drill stops after 2 hours, skips an item whose databases (and, for backups without deduplication, the archives it downloads) come to more than 100 GiB, and stops an item when the staging disk would fall below 2 GiB free or its free space cannot be read.
 
