@@ -33,6 +33,7 @@ import (
 	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/scheduler"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/tempdir"
@@ -501,6 +502,21 @@ var daemonCmd = &cobra.Command{
 		} else {
 			log.Printf("Warning: failed to list storage destinations for cleanup: %v", err)
 		}
+
+		// Snapshot-and-Resume leftovers of a crash (#799, ADR 0017): only
+		// Vault's own @vault_appdata_* / .vault_snap_* snapshots and its
+		// temporary snapshot mounts. In the background so a slow zfs or
+		// btrfs command never delays startup; Backup Runs reap again
+		// before taking snapshots.
+		go func() {
+			rep := snapresume.Default.ReapOrphans(context.Background())
+			if len(rep.Removed) > 0 {
+				log.Printf("Removed %d leftover Snapshot-and-Resume snapshot(s): %v", len(rep.Removed), rep.Removed)
+			}
+			for _, err := range rep.Errors {
+				log.Printf("Warning: Snapshot-and-Resume orphan reaper: %v", err)
+			}
+		}()
 
 		// Load or generate the server key for sealing secrets at rest.
 		// Stored alongside the database file.
