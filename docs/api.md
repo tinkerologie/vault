@@ -320,7 +320,7 @@ Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the 
 
 The built-in Unraid channel cannot be created, renamed or deleted (`409`). A channel's `type` cannot change. A duplicate name returns `409`. A test to a channel whose secrets this server's `vault.key` cannot open returns `409` (Credentials Locked); a failed delivery returns `502` with the provider's error, secrets removed. Create, update and the draft test validate every setting; a saved channel's own test and real alerts send with invalid optional settings left out.
 
-Operator endpoints must not resolve to loopback, link-local, multicast, cloud metadata or Tailscale service addresses, to this server's own addresses or Docker bridge networks, or to an IPv6 form carrying one of those. Plain HTTP is allowed only to private LAN addresses (RFC 1918, IPv6 ULA, `100.64.0.0/10`).
+Operator endpoints must not resolve to loopback, link-local, multicast, cloud metadata or Tailscale service addresses, or to an IPv6 form carrying one of those. Private LAN hosts are allowed, including this server's own LAN address and its Docker containers, so a receiver such as ntfy or Gotify can run on the same server. Plain HTTP is allowed only to private LAN addresses (RFC 1918, IPv6 ULA, `100.64.0.0/10`).
 
 Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
 

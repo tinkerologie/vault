@@ -14,9 +14,8 @@ Vault sends alerts through **Notification Channels**: database rows (`notificati
 
   - loopback, link-local, multicast and unspecified addresses
   - cloud metadata addresses (AWS IPv4 and IPv6, Alibaba `100.100.100.200`) and Tailscale's own `100.100.100.100`
-  - this server's own interface addresses and its Docker bridge subnets (`docker0`, `br-*`), read live on each dial. Reaching them would turn an alert into a request to Vault's host or its containers. To alert a service on the same server, address it through another host or the LAN gateway, not this server's own address.
 
-  IPv6 forms that carry an IPv4 address are judged by that address: NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, IPv4-compatible `::/96`, 6to4 `2002::/16` and SIIT. It allows RFC 1918, IPv6 ULA and the Tailscale `100.64.0.0/10` range, and plain HTTP only on those private addresses. Both tiers ignore proxy settings, never follow redirects, time out after 10 seconds, read at most 4 KB of a response and remove URLs and secrets from errors.
+  IPv6 forms that carry an IPv4 address are judged by that address: NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, IPv4-compatible `::/96`, 6to4 `2002::/16` and SIIT. It allows RFC 1918, IPv6 ULA and the Tailscale `100.64.0.0/10` range, and plain HTTP only on those private addresses. This includes this server's own LAN address and its Docker bridge networks. Self-hosted receivers (ntfy, Gotify, Uptime Kuma, webhook services) commonly run as containers on the same Unraid server, and the operator chooses the URL. The SaaS tier still reaches only its fixed public HTTPS hostnames. Both tiers ignore proxy settings, never follow redirects, time out after 10 seconds, read at most 4 KB of a response and remove URLs and secrets from errors.
 
 - **Secrets follow ADR 0005.** Reads return the redaction marker. Sending the marker back keeps the stored secret only while the destination stays the same; otherwise the edit returns `ErrSecretRetarget`. "Destination" covers two things:
 

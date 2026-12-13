@@ -175,9 +175,6 @@ type Options struct {
 	Dial DialFunc
 	// TLSConfig replaces the default TLS settings.
 	TLSConfig *tls.Config
-	// HostNetworks replaces the networks treated as this server itself. Nil
-	// reads the live interface list on every dial (see HostNetworks).
-	HostNetworks func() []netip.Prefix
 }
 
 // Response is a completed request with its body already read (and capped).
@@ -193,7 +190,6 @@ type Client struct {
 	timeout   time.Duration
 	resolver  Resolver
 	dial      DialFunc
-	hostNets  func() []netip.Prefix
 	secure    *http.Client
 	plain     *http.Client
 }
@@ -215,10 +211,7 @@ func NewEndpoint(opts Options) *Client {
 }
 
 func newClient(opts Options) *Client {
-	c := &Client{timeout: opts.Timeout, resolver: opts.Resolver, dial: opts.Dial, hostNets: opts.HostNetworks}
-	if c.hostNets == nil {
-		c.hostNets = HostNetworks
-	}
+	c := &Client{timeout: opts.Timeout, resolver: opts.Resolver, dial: opts.Dial}
 	if c.timeout <= 0 {
 		c.timeout = DefaultTimeout
 	}
@@ -290,7 +283,7 @@ func (c *Client) checkURL(u *url.URL) error {
 		return fmt.Errorf("%w: use http or https", ErrSchemeNotAllowed)
 	}
 	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
-		return c.checkAddr(ip, scheme == "http")
+		return checkAddr(ip, scheme == "http")
 	}
 	return nil
 }
@@ -370,7 +363,7 @@ func (c *Client) DialContext(plaintext bool) DialFunc {
 		}
 		lastErr := ErrBlockedAddress
 		for _, ip := range addrs {
-			if err := c.checkAddr(ip, plaintext); err != nil {
+			if err := checkAddr(ip, plaintext); err != nil {
 				lastErr = err
 				continue
 			}
@@ -397,86 +390,21 @@ func (c *Client) dialChecked(ctx context.Context, network, address string, plain
 			if err != nil {
 				return fmt.Errorf("dial address %q is not an IP address and port", address)
 			}
-			return c.checkAddr(ap.Addr(), plaintext)
+			return checkAddr(ap.Addr(), plaintext)
 		},
 	}
 	return d.DialContext(ctx, network, address)
 }
 
-// CheckDialAddress applies the address policy, including this server's own
-// networks, to an "ip:port" socket address. Clients that dial without the
-// transport (raw TCP providers) call it before connecting.
+// CheckDialAddress applies the address policy to an "ip:port" socket
+// address. Clients that dial without the transport (raw TCP providers) call
+// it before connecting.
 func CheckDialAddress(_, address string, plaintext bool) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return fmt.Errorf("dial address %q is not an IP address and port", address)
 	}
-	return (&Client{hostNets: HostNetworks}).checkAddr(ap.Addr(), plaintext)
-}
-
-// checkAddr applies Classify, then refuses this server's own addresses and
-// its Docker bridge networks: reaching them would turn an alert into a
-// request to Vault's own host or its containers' private network.
-func (c *Client) checkAddr(ip netip.Addr, plaintext bool) error {
-	if err := checkAddr(ip, plaintext); err != nil {
-		return err
-	}
-	ip = ip.Unmap()
-	for _, p := range c.hostNets() {
-		if p.Contains(ip) {
-			return fmt.Errorf("%w: it belongs to this server", ErrBlockedAddress)
-		}
-	}
-	return nil
-}
-
-// HostNetworks returns this server's own interface addresses and the
-// subnets of its Docker bridges (docker0 and br-*). The list is read on each
-// call so networks created after start-up are covered.
-func HostNetworks() []netip.Prefix {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	var out []netip.Prefix
-	for _, iface := range ifaces {
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		out = append(out, hostPrefixes(iface.Name, addrs)...)
-	}
-	return out
-}
-
-// hostPrefixes turns one interface's addresses into blocked prefixes: the
-// address itself, or the whole subnet for a Docker bridge.
-func hostPrefixes(name string, addrs []net.Addr) []netip.Prefix {
-	bridge := name == "docker0" || strings.HasPrefix(name, "br-")
-	var out []netip.Prefix
-	for _, a := range addrs {
-		n, ok := a.(*net.IPNet)
-		if !ok {
-			continue
-		}
-		ip, ok := netip.AddrFromSlice(n.IP)
-		if !ok {
-			continue
-		}
-		ip = ip.Unmap()
-		bits := ip.BitLen()
-		if bridge {
-			ones, _ := n.Mask.Size()
-			if ip.Is4() && ones > 32 {
-				ones -= 96
-			}
-			bits = ones
-		}
-		if p, err := ip.Prefix(bits); err == nil {
-			out = append(out, p)
-		}
-	}
-	return out
+	return checkAddr(ap.Addr(), plaintext)
 }
 
 // Sanitize removes the URL from a *url.Error (or anything carrying one) so a

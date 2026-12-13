@@ -36,7 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
-- Send all notification traffic through a shared outbound transport that pins SaaS providers to HTTPS on fixed hostnames and, for operator endpoints, blocks at dial time loopback, link-local, multicast and cloud metadata addresses, Tailscale's local service, this server's own addresses and Docker bridges, and IPv6 forms (NAT64, 6to4, IPv4-compatible, SIIT) that carry such an address. Redirects are off, proxies ignored and responses capped. Channel secrets are sealed at rest, masked on every read, counted as locked after a database restore from another server, and cannot be sent to a changed destination, including a retyped webhook URL, without being re-entered ([#783](https://github.com/tinkerologie/vault/issues/783)).
+- Send all notification traffic through a shared outbound transport that pins SaaS providers to HTTPS on fixed hostnames and, for operator endpoints, blocks at dial time loopback, link-local, multicast and cloud metadata addresses, Tailscale's local service and IPv6 forms (NAT64, 6to4, IPv4-compatible, SIIT) that carry such an address, while still allowing private LAN hosts, this server's own LAN address and its Docker containers, so self-hosted receivers on the same server work. Redirects are off, proxies ignored and responses capped. Channel secrets are sealed at rest, masked on every read, counted as locked after a database restore from another server, and cannot be sent to a changed destination, including a retyped webhook URL, without being re-entered ([#783](https://github.com/tinkerologie/vault/issues/783)).
 
 ## [v2026.12.00] - 2026-12-05
 

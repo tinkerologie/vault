@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -429,68 +428,52 @@ func TestIsPlaintext(t *testing.T) {
 	}
 }
 
-func TestHostPrefixes(t *testing.T) {
-	ipnet := func(s string) net.Addr {
-		ip, n, err := net.ParseCIDR(s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		n.IP = ip
-		return n
-	}
-	for _, tc := range []struct {
-		name  string
-		addrs []net.Addr
-		want  []string
-	}{
-		{"eth0", []net.Addr{ipnet("192.168.1.20/24"), ipnet("fd12::5/64")}, []string{"192.168.1.20/32", "fd12::5/128"}},
-		{"docker0", []net.Addr{ipnet("172.17.0.1/16")}, []string{"172.17.0.0/16"}},
-		{"br-3f2a", []net.Addr{ipnet("172.18.0.1/16"), ipnet("fd00:d0c::1/64")}, []string{"172.18.0.0/16", "fd00:d0c::/64"}},
-		{"br0", []net.Addr{ipnet("192.168.1.2/24")}, []string{"192.168.1.2/32"}},
-		{"lo", []net.Addr{&net.IPAddr{IP: net.IPv4(127, 0, 0, 1)}}, nil},
-		// An IPv4 bridge address reported in 16-byte form with a 16-byte mask.
-		{"br-16byte", []net.Addr{&net.IPNet{IP: net.ParseIP("172.19.0.1"), Mask: net.CIDRMask(112, 128)}}, []string{"172.19.0.0/16"}},
-		{"eth1", []net.Addr{&net.IPNet{IP: net.IP{1, 2, 3}, Mask: net.CIDRMask(24, 32)}}, nil},
-	} {
-		var got []string
-		for _, p := range outbound.HostPrefixes(tc.name, tc.addrs) {
-			got = append(got, p.String())
-		}
-		if !slices.Equal(got, tc.want) {
-			t.Errorf("%s: prefixes = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-// Vault's own address and its Docker bridges are not alert destinations:
-// reaching them would be a request to Vault's host or its containers.
-func TestEndpointRefusesThisServer(t *testing.T) {
+// Same-host receivers (ntfy, Gotify, Uptime Kuma, webhook containers) are a
+// primary use: this server's LAN address and its Docker bridge networks are
+// ordinary private destinations on the endpoint tier (#783, decided).
+func TestEndpointAllowsSameHostReceivers(t *testing.T) {
 	var hits atomic.Int32
-	srv := outboundtest.New(t, okHandler(&hits), map[string]string{"self.lan": "192.168.1.2", "app.docker": "172.17.0.5", "ntfy.lan": "192.168.1.20"})
-	opts := srv.Options()
-	opts.HostNetworks = func() []netip.Prefix {
-		return []netip.Prefix{netip.MustParsePrefix("192.168.1.2/32"), netip.MustParsePrefix("172.17.0.0/16")}
-	}
-	c := outbound.NewEndpoint(opts)
-	for _, raw := range []string{"http://self.lan/x", "http://192.168.1.2/x", "https://app.docker/x", "http://[::ffff:192.168.1.2]/x"} {
-		if _, err := get(t, c, raw); !errors.Is(err, outbound.ErrBlockedAddress) {
-			t.Errorf("%s: err = %v, want ErrBlockedAddress", raw, err)
+	srv := outboundtest.New(t, okHandler(&hits), map[string]string{"tower.lan": "192.168.1.2", "ntfy.docker": "172.17.0.5", "gotify.bridge": "172.18.0.7"})
+	c := outbound.NewEndpoint(srv.Options())
+	for _, raw := range []string{"http://tower.lan:8080/x", "http://ntfy.docker/x", "http://gotify.bridge/x", "http://192.168.1.2:8080/x"} {
+		if _, err := get(t, c, raw); err != nil {
+			t.Errorf("%s: %v", raw, err)
 		}
 	}
-	if hits.Load() != 0 {
-		t.Fatal("a request to this server got through")
-	}
-	if _, err := get(t, c, "http://ntfy.lan/x"); err != nil {
-		t.Fatalf("another LAN host: %v", err)
+	if hits.Load() != 4 {
+		t.Fatalf("hits = %d, want 4", hits.Load())
 	}
 }
 
-func TestLiveHostNetworksCoverLoopbackAndDialCheck(t *testing.T) {
-	nets := outbound.HostNetworks()
-	if !slices.ContainsFunc(nets, func(p netip.Prefix) bool { return p.Contains(netip.MustParseAddr("127.0.0.1")) }) {
-		t.Skipf("no loopback interface listed: %v", nets)
+// The raw-dial check allows this machine's own non-loopback addresses.
+func TestCheckDialAddressAllowsThisServer(t *testing.T) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Skip(err)
 	}
-	if err := outbound.CheckDialAddress("tcp", "8.8.8.8:443", false); err != nil {
-		t.Fatalf("public https dial refused: %v", err)
+	checked := 0
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(n.IP)
+		if !ok || outbound.Classify(ip.Unmap()) != outbound.AddrPrivate {
+			continue
+		}
+		checked++
+		if err := outbound.CheckDialAddress("tcp", netip.AddrPortFrom(ip.Unmap(), 80).String(), true); err != nil {
+			t.Errorf("a private interface address of this machine was refused: %v", err)
+		}
 	}
+	if err := outbound.CheckDialAddress("tcp", "127.0.0.1:80", true); !errors.Is(err, outbound.ErrBlockedAddress) {
+		t.Errorf("loopback: err = %v", err)
+	}
+	if err := outbound.CheckDialAddress("tcp", "100.100.100.200:80", true); !errors.Is(err, outbound.ErrBlockedAddress) {
+		t.Errorf("Alibaba metadata: err = %v", err)
+	}
+	if err := outbound.CheckDialAddress("tcp", "not-an-address", true); err == nil {
+		t.Error("malformed address accepted")
+	}
+	t.Logf("checked %d private interface addresses", checked)
 }
