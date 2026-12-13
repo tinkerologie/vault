@@ -2,13 +2,15 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/tempdir"
 )
 
 // noteDatabaseDump applies the fail-soft Database Dump policy (#790) to one
@@ -48,7 +50,7 @@ func (r *Runner) noteDatabaseDump(runID, jobID int64, itemName string, resEntry 
 	}
 	if rep.Captured {
 		if err := r.db.RecordDBDumpSample(db.DBDumpSample{
-			JobID: jobID, RunID: runID, ItemName: itemName, UncompressedBytes: rep.Meta.UncompressedBytes,
+			JobID: jobID, RunID: runID, ItemName: itemName, Kind: string(rep.Meta.Kind), UncompressedBytes: rep.Meta.UncompressedBytes,
 		}); err != nil {
 			log.Printf("runner: recording database dump size for %s: %v", itemName, err)
 		}
@@ -98,24 +100,49 @@ func backupRunStatus(itemsDone, itemsFailed, itemsWithSkips, itemsWithDumpFailur
 
 // preStopDumper is the engine seam for the pre-stop live-dump hook.
 type preStopDumper interface {
-	PreStopDatabaseDumpFor(ctx context.Context, containerID, itemName, stageDir string) *engine.LiveDatabaseDump
+	PreStopDatabaseDumpFor(ctx context.Context, containerID, itemName, stageDir string, progress engine.ProgressFunc) *engine.LiveDatabaseDump
 }
 
 // newPreStopDumper builds the real dumper; tests replace it.
 var newPreStopDumper = func() (preStopDumper, error) { return engine.NewContainerHandler() }
 
+// dumpStagingDir creates a Vault staging directory for uncompressed Database
+// Dumps — the same cache/array cascade classic backups stage in, never the
+// RAM-backed /tmp unless nothing else is usable. Leftovers of a crashed run
+// are removed by tempdir.CleanupStale at startup.
+func (r *Runner) dumpStagingDir(dest db.StorageDestination) (string, func(), error) {
+	override, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
+	dir, cleanup, err := tempdir.CreateBackupDir(tempdir.StorageConfig{
+		Type: dest.Type, Config: dest.Config, StageBeside: dest.StageBesideDestination,
+	}, override)
+	if err != nil {
+		return "", nil, fmt.Errorf("creating database dump staging directory: %w", err)
+	}
+	return dir, cleanup, nil
+}
+
 // preStopDatabaseDumps runs the pre-stop live-dump hook for every container
-// item that asked for a Database Dump, BEFORE stop_all stops them, so the
-// dump talks to a running server. It returns ctx carrying the captured dumps
-// for the container backups to consume, and a cleanup for the staged files.
+// item that asked for a Database Dump and that stop_all will stop (Keep
+// running items stay up and dump in their own turn), BEFORE the ordered stop,
+// so each dump talks to a running server. It returns ctx carrying the dumps
+// for the container backups — each backup removes its staged dump as soon as
+// it is stored — and a cleanup for whatever was never consumed.
 // Failures are carried in each dump's report (fail-soft Partial Backup).
-func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []db.JobItem, resolvedIDs map[string]string) (context.Context, func()) {
+func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []db.JobItem, resolvedIDs map[string]string, dest db.StorageDestination) (context.Context, func()) {
 	noop := func() {}
 	var wanted []db.JobItem
 	for _, item := range items {
-		if item.ItemType == "container" && itemWantsDatabaseDump(item.Settings) {
-			wanted = append(wanted, item)
+		if item.ItemType != "container" {
+			continue
 		}
+		settings, _ := item.ParsedSettings()
+		if dump, _ := settings["database_dump"].(bool); !dump {
+			continue
+		}
+		if noStop, _ := settings["no_stop"].(bool); noStop {
+			continue
+		}
+		wanted = append(wanted, item)
 	}
 	if len(wanted) == 0 {
 		return ctx, noop
@@ -124,6 +151,13 @@ func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []
 	if err != nil {
 		// The container backups will report each dump as failed.
 		log.Printf("runner: pre-stop database dumps unavailable: %v", err)
+		return ctx, noop
+	}
+	stageDir, cleanupStage, err := r.dumpStagingDir(dest)
+	if err != nil {
+		// Without staging the dumps cannot be held across the stop; each
+		// backup then reports its dump as failed (the container is stopped).
+		r.runLog(runID, runLogLevelWarn, fmt.Sprintf("Database Dumps skipped before stopping containers: %v", err), nil)
 		return ctx, noop
 	}
 	r.runLog(runID, runLogLevelInfo,
@@ -137,24 +171,58 @@ func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []
 		if resolved, ok := resolvedIDs[item.ItemName]; ok {
 			id = resolved
 		}
-		if d := dumper.PreStopDatabaseDumpFor(ctx, id, item.ItemName, ""); d != nil {
+		// The phase shows as the item being dumped, and every milestone and
+		// byte heartbeat refreshes the stall watchdog.
+		r.updateRunProgress(0, 0, item.ItemName)
+		progress := r.preStopProgress(runID)
+		progress(item.ItemName, 0, "dumping database before stopping containers")
+		if d := dumper.PreStopDatabaseDumpFor(ctx, id, item.ItemName, stageDir, progress); d != nil {
 			dumps[item.ItemName] = d
 		}
 	}
+	r.updateRunProgress(0, 0, "")
 	return engine.WithPreStopDatabaseDumps(ctx, dumps), func() {
 		for _, d := range dumps {
 			d.Cleanup()
 		}
+		cleanupStage()
 	}
 }
 
-// itemWantsDatabaseDump reads the per-item database_dump opt-in from a Job
-// Item's settings JSON.
-func itemWantsDatabaseDump(settings string) bool {
-	var s map[string]any
-	if json.Unmarshal([]byte(settings), &s) != nil {
-		return false
+// preStopProgress is the progress callback for pre-stop dumps: it refreshes
+// the stall watchdog and the polled run status on every call, and broadcasts
+// at most once a second.
+func (r *Runner) preStopProgress(runID int64) engine.ProgressFunc {
+	admit := newBroadcastThrottle()
+	return func(name string, pct int, msg string) {
+		r.lastProgressMu.Lock()
+		r.lastProgress = time.Now()
+		r.lastProgressMu.Unlock()
+		r.updateCurrentItemProgress("container", pct, msg)
+		r.mirrorEngineMilestone(runID, "container", name, pct, msg)
+		if !admit(pct) {
+			return
+		}
+		r.broadcastProgress(map[string]any{
+			"type": "backup_progress", "item": name, "item_type": "container", "percent": pct, "message": msg,
+		})
 	}
-	v, _ := s["database_dump"].(bool)
-	return v
+}
+
+// withChunkedDumpStaging gives a dedup container backup that will take its
+// own Database Dump a Vault staging directory for it, instead of /tmp.
+func (r *Runner) withChunkedDumpStaging(ctx context.Context, item engine.BackupItem, dest db.StorageDestination) (context.Context, func()) {
+	if item.Type != "container" {
+		return ctx, func() {}
+	}
+	if dump, _ := item.Settings["database_dump"].(bool); !dump {
+		return ctx, func() {}
+	}
+	dir, cleanup, err := r.dumpStagingDir(dest)
+	if err != nil {
+		// The engine falls back to the system temp directory.
+		log.Printf("runner: %s: %v", item.Name, err)
+		return ctx, func() {}
+	}
+	return engine.WithDatabaseDumpStageDir(ctx, dir), cleanup
 }

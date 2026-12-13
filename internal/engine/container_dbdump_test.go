@@ -672,3 +672,59 @@ func TestPreStopDatabaseDumpFor(t *testing.T) {
 		t.Errorf("dump = %+v", d)
 	}
 }
+
+// A Restore Point written before the metadata contract (no __dbdump_meta__)
+// still restores through the real chunked restore path: the isolated drill
+// extracts and preserves the dump, and simply finds no metadata beside it.
+func TestLegacyChunkedRestorePointRestoresWithoutMeta(t *testing.T) {
+	t.Parallel()
+
+	f := backupFake458(dbContainer458(true, false, dbVolume790(t)))
+	installExec(f, execScript{output: muxFrame(1, pgDumpOutput790)})
+	repo := newChunkTestRepo(t)
+	h := &ContainerHandler{cli: f}
+	item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true, "no_stop": true}}
+	id, err := h.BackupChunked(t.Context(), item, repo, nil, noopProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := repo.GetManifest(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(m.Files, ContainerDBDumpMetaKey)
+	legacyID, err := repo.PutManifest("db", m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	dest := t.TempDir()
+	var progress []string
+	ctx := WithIsolatedDrill(sameServerRestore(t))
+	if err := h.RestoreChunked(ctx, BackupItem{Name: "db", Settings: map[string]any{}}, repo, legacyID, dest,
+		func(_ string, _ int, msg string) { progress = append(progress, msg) }); err != nil {
+		t.Fatalf("legacy restore: %v", err)
+	}
+	if !strings.Contains(strings.Join(progress, "|"), "database dump saved to") {
+		t.Errorf("the legacy dump was not preserved; progress = %v", progress)
+	}
+	var found bool
+	_ = filepath.WalkDir(dest, func(p string, d os.DirEntry, _ error) error {
+		if d != nil && d.Name() == DatabaseDumpMetaFile {
+			t.Errorf("metadata invented for a legacy Restore Point: %s", p)
+		}
+		if d != nil && !d.IsDir() && strings.Contains(d.Name(), "database") {
+			found = true
+		}
+		return nil
+	})
+	if !found {
+		t.Error("no database dump in the drill destination")
+	}
+}

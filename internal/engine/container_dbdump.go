@@ -327,6 +327,13 @@ func WithPreStopDatabaseDumps(ctx context.Context, dumps map[string]*LiveDatabas
 	return context.WithValue(ctx, preStopDumpsKey{}, dumps)
 }
 
+// PreStopDatabaseDumpFrom returns the pre-stop dump WithPreStopDatabaseDumps
+// handed over for itemName, if any — for container backup implementations
+// other than ContainerHandler.
+func PreStopDatabaseDumpFrom(ctx context.Context, itemName string) (*LiveDatabaseDump, bool) {
+	return preStopDumpFor(ctx, itemName)
+}
+
 func preStopDumpFor(ctx context.Context, itemName string) (*LiveDatabaseDump, bool) {
 	dumps, _ := ctx.Value(preStopDumpsKey{}).(map[string]*LiveDatabaseDump)
 	d, ok := dumps[itemName]

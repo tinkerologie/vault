@@ -13,7 +13,7 @@ const api = vi.hoisted(() => ({
   updateSettings: vi.fn(async () => ({})),
 }))
 
-vi.mock('../lib/api.js', () => ({ api }))
+vi.mock('../lib/api.js', () => ({ api, isReplicaMode: () => false }))
 
 import Recovery from './Recovery.svelte'
 

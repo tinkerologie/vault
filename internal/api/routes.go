@@ -128,6 +128,9 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// Settings handler is shared between public and authenticated routes.
 		settingsH := handlers.NewSettingsHandler(s.db, s.config.ServerKey)
 		s.settingsHandler = settingsH
+		// One budget for every route that hands out vault.key (#451, #784), so
+		// alternating between them gives no extra copies.
+		serverKeyLimit := httprate.LimitBy(5, time.Minute, keyByRemoteAddr)
 		settingsH.SetScheduleReloadHook(func() error {
 			if s.schedReload != nil {
 				return s.schedReload()
@@ -337,7 +340,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.With(LocalOnly).Get("/encryption/passphrase", settingsH.GetEncryptionPassphrase)
 			// Recovery copy of vault.key (#451): as sensitive as the API key,
 			// so it gets the same rate limit.
-			r.With(LocalOnly, httprate.LimitBy(5, time.Minute, keyByRemoteAddr)).Get("/server-key", settingsH.GetServerKey)
+			r.With(LocalOnly, serverKeyLimit).Get("/server-key", settingsH.GetServerKey)
 			r.With(LocalOnly, httprate.LimitBy(5, time.Minute, keyByRemoteAddr)).Post("/server-key/acknowledge", settingsH.AcknowledgeServerKey)
 			r.Get("/staging", settingsH.GetStagingInfo)
 			r.Put("/staging", settingsH.SetStagingOverride)
@@ -387,6 +390,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 
 		presetsH := handlers.NewPresetsHandler()
 		r.Get("/presets/exclusions", presetsH.GetExclusions)
+		r.Get("/presets/flash", presetsH.GetFlash)
 
 		replH := handlers.NewReplicationHandler(s.db, s.Syncer, s.config.ServerKey, func() error {
 			if s.schedReload != nil {
@@ -426,6 +430,10 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// while restore-db is swapping the database file out from under it.
 		recoveryH.SetMaintenanceLock(storageH.MaintenanceLock())
 		r.Get("/recovery/plan", recoveryH.GetPlan)
+		// Disaster Recovery Kit (#784): vault.key only from the host, within
+		// the Server Key budget. Replicas don't record exports.
+		kitH := handlers.NewRecoveryKitHandler(s.db, s.config.Version, s.config.ServerKey)
+		r.With(guardReplica(s.config.ReadOnly), serverKeyGuard(LocalOnly, serverKeyLimit)).Post("/recovery/kit", kitH.Export)
 		r.Get("/recovery/path-audit", recoveryH.PathAudit)
 		if s.config.ReadOnly {
 			r.With(ReadOnlyGuard).Post("/recovery/path-remap", recoveryH.PathRemap)

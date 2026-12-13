@@ -2,11 +2,18 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/tempdir"
 )
 
 func seedDumpRun790(t *testing.T, database *db.DB) (jobID, runID int64) {
@@ -145,54 +152,251 @@ func TestBackupRunStatus(t *testing.T) {
 }
 
 type fakePreStopDumper790 struct {
-	calls []string
+	mu        sync.Mutex
+	calls     []string
+	stageDirs []string
+	// stopsSeen records how many containers the fake Docker had stopped when
+	// each dump ran; the hook must run before any stop.
+	stopsSeen []int
+	docker    *fakeContainers
+	fail      bool
 }
 
-func (f *fakePreStopDumper790) PreStopDatabaseDumpFor(_ context.Context, id, name, _ string) *engine.LiveDatabaseDump {
+func (f *fakePreStopDumper790) PreStopDatabaseDumpFor(_ context.Context, id, name, stageDir string, progress engine.ProgressFunc) *engine.LiveDatabaseDump {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, name+"@"+id)
+	f.stageDirs = append(f.stageDirs, stageDir)
+	if f.docker != nil {
+		f.docker.mu.Lock()
+		f.stopsSeen = append(f.stopsSeen, len(f.docker.stops))
+		f.docker.mu.Unlock()
+	}
+	if progress != nil {
+		progress(name, -1, "dumping postgres database (10 bytes so far)")
+	}
 	if name == "nodb" {
 		return nil
 	}
-	return &engine.LiveDatabaseDump{Report: engine.DatabaseDumpReport{ItemName: name, Failure: "x"}}
+	d := &engine.LiveDatabaseDump{Report: engine.DatabaseDumpReport{ItemName: name, Meta: engine.DatabaseDumpMeta{Kind: engine.DatabasePostgres}}}
+	if f.fail {
+		d.Report.Failure = "dumping postgres database for " + name + ": exited 1"
+	} else {
+		d.Report.Captured = true
+		d.Report.Meta.UncompressedBytes = 2048
+		d.Report.Meta.Validated = true
+	}
+	return d
 }
 
-// stop_all runs the pre-stop hook only for container items that opted in,
-// with resolved IDs, and hands the results to the backups through ctx.
-// Not parallel: swaps the package-level dumper factory.
-func TestPreStopDatabaseDumps(t *testing.T) {
-	r, database, _ := setupTestRunner(t)
-	_, runID := seedDumpRun790(t, database)
-	fake := &fakePreStopDumper790{}
+func useFakeDumper790(t *testing.T, f *fakePreStopDumper790) {
+	t.Helper()
 	orig := newPreStopDumper
 	t.Cleanup(func() { newPreStopDumper = orig })
-	newPreStopDumper = func() (preStopDumper, error) { return fake, nil }
+	newPreStopDumper = func() (preStopDumper, error) { return f, nil }
+}
+
+// stop_all runs the pre-stop hook only for container items that opted in and
+// will be stopped (Keep running items dump in their own turn), with resolved
+// IDs and a Vault staging directory, and hands the results over through ctx.
+// Not parallel: swaps the package-level dumper factory.
+func TestPreStopDatabaseDumps(t *testing.T) {
+	r, database, storageDir := setupTestRunner(t)
+	_, runID := seedDumpRun790(t, database)
+	dest := createLocalDest(t, database, storageDir)
+	fake := &fakePreStopDumper790{}
+	useFakeDumper790(t, fake)
 
 	items := []db.JobItem{
 		{ItemType: "container", ItemName: "pg", ItemID: "old", Settings: `{"database_dump":true}`},
 		{ItemType: "container", ItemName: "web", ItemID: "w", Settings: `{}`},
 		{ItemType: "container", ItemName: "nodb", ItemID: "n", Settings: `{"database_dump":true}`},
+		{ItemType: "container", ItemName: "live", ItemID: "l", Settings: `{"database_dump":true,"no_stop":true}`},
 		{ItemType: "folder", ItemName: "f", Settings: `{"database_dump":true}`},
 		{ItemType: "container", ItemName: "bad", ItemID: "b", Settings: `not json`},
 	}
-	ctx, cleanup := r.preStopDatabaseDumps(context.Background(), runID, items, map[string]string{"pg": "new"})
-	defer cleanup()
+	ctx, cleanup := r.preStopDatabaseDumps(context.Background(), runID, items, map[string]string{"pg": "new"}, dest)
 	if strings.Join(fake.calls, ",") != "pg@new,nodb@n" {
 		t.Errorf("calls = %v", fake.calls)
 	}
-	if !strings.Contains(runLogMessages790(t, database, runID), "Taking 2 Database Dump(s) before stopping containers") {
-		t.Error("run log does not mention the pre-stop dumps")
+	stage := fake.stageDirs[0]
+	if stage == "" || strings.HasPrefix(stage, os.TempDir()) && !strings.Contains(stage, tempdir.StageDirName) {
+		t.Errorf("stage dir = %q, want a Vault staging directory", stage)
 	}
-
-	if ctx == context.Background() {
-		t.Error("ctx carries no dumps for the container backups")
+	if _, err := os.Stat(stage); err != nil {
+		t.Errorf("stage dir missing during the run: %v", err)
+	}
+	if d, ok := engine.PreStopDatabaseDumpFrom(ctx, "pg"); !ok || !d.Report.Captured {
+		t.Errorf("ctx does not carry pg's dump: %+v", d)
+	}
+	if _, ok := engine.PreStopDatabaseDumpFrom(ctx, "live"); ok {
+		t.Error("a Keep running item was dumped before the stop")
+	}
+	logs := runLogMessages790(t, database, runID)
+	if !strings.Contains(logs, "Taking 2 Database Dump(s) before stopping containers") {
+		t.Errorf("run log = %q", logs)
+	}
+	cleanup()
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Error("staging directory survived cleanup")
 	}
 
 	// No opted-in items, or no dumper: ctx unchanged.
-	if c, _ := r.preStopDatabaseDumps(context.Background(), runID, items[1:2], nil); c != context.Background() {
+	if c, _ := r.preStopDatabaseDumps(context.Background(), runID, items[1:2], nil, dest); c != context.Background() {
 		t.Error("ctx changed with nothing to dump")
 	}
 	newPreStopDumper = func() (preStopDumper, error) { return nil, context.Canceled }
-	if c, _ := r.preStopDatabaseDumps(context.Background(), runID, items, nil); c != context.Background() {
+	if c, _ := r.preStopDatabaseDumps(context.Background(), runID, items, nil, dest); c != context.Background() {
 		t.Error("ctx changed without a dumper")
+	}
+}
+
+// The pre-stop phase keeps the run visibly alive: every progress callback
+// refreshes the stall watchdog's clock and the polled current item.
+func TestPreStopDatabaseDumpsReportProgress(t *testing.T) {
+	r, database, storageDir := setupTestRunner(t)
+	_, runID := seedDumpRun790(t, database)
+	dest := createLocalDest(t, database, storageDir)
+	useFakeDumper790(t, &fakePreStopDumper790{})
+	r.lastProgressMu.Lock()
+	r.lastProgress = time.Time{}
+	r.lastProgressMu.Unlock()
+
+	_, cleanup := r.preStopDatabaseDumps(context.Background(), runID,
+		[]db.JobItem{{ItemType: "container", ItemName: "pg", ItemID: "p", Settings: `{"database_dump":true}`}}, nil, dest)
+	defer cleanup()
+	r.lastProgressMu.Lock()
+	last := r.lastProgress
+	r.lastProgressMu.Unlock()
+	if last.IsZero() {
+		t.Error("the pre-stop dump phase never refreshed the stall watchdog")
+	}
+}
+
+// dumpReportingBackup is a container backup handler that consumes the
+// pre-stop dump the runner hands over, as ContainerHandler does, and can also
+// produce a dedup manifest.
+type dumpReportingBackup struct {
+	mu       sync.Mutex
+	consumed []string
+	selfFail bool // report a failed dump when no pre-stop dump was handed over
+}
+
+func (b *dumpReportingBackup) report(ctx context.Context, res *engine.BackupResult, name string) {
+	if d, ok := engine.PreStopDatabaseDumpFrom(ctx, name); ok {
+		b.mu.Lock()
+		b.consumed = append(b.consumed, name)
+		b.mu.Unlock()
+		engine.ReportDatabaseDump(ctx, res, d.Report)
+		d.Cleanup()
+		return
+	}
+	if b.selfFail && name == "db" {
+		engine.ReportDatabaseDump(ctx, res, engine.DatabaseDumpReport{ItemName: name, Failure: "dumping postgres database for db: exited 1"})
+	}
+}
+
+func (b *dumpReportingBackup) Backup(ctx context.Context, item engine.BackupItem, dest string, _ engine.ProgressFunc) (*engine.BackupResult, error) {
+	p := filepath.Join(dest, "config.json")
+	if err := os.WriteFile(p, []byte(`{"name":"`+item.Name+`"}`), 0o600); err != nil {
+		return nil, err
+	}
+	res := &engine.BackupResult{ItemName: item.Name, Success: true, Files: []engine.BackupFile{{Name: "config.json", Size: 16}}}
+	b.report(ctx, res, item.Name)
+	return res, nil
+}
+
+func (b *dumpReportingBackup) BackupChunked(ctx context.Context, item engine.BackupItem, repo *dedup.Repo, _ *dedup.Manifest, _ engine.ProgressFunc) (dedup.ID, error) {
+	id, err := repo.Put([]byte(`{"name":"` + item.Name + `"}`))
+	if err != nil {
+		return dedup.ID{}, err
+	}
+	b.report(ctx, nil, item.Name)
+	return repo.PutManifest(item.Name, dedup.Manifest{Version: dedup.ManifestVersion, Item: item.Name,
+		Files: map[string]dedup.ManifestEntry{"__inspect": {Size: 1, Chunks: []dedup.ID{id}}}})
+}
+
+func (b *dumpReportingBackup) RestoreChunked(context.Context, engine.BackupItem, *dedup.Repo, dedup.ID, string, engine.ProgressFunc) error {
+	return nil
+}
+func (b *dumpReportingBackup) Restore(context.Context, engine.BackupItem, string, engine.ProgressFunc) error {
+	return nil
+}
+func (b *dumpReportingBackup) ListItems() ([]engine.BackupItem, error) { return nil, nil }
+
+// End to end through RunJob in stop_all mode: the dump is taken before any
+// container stops, the backup consumes it, and a failed dump makes the run a
+// Partial Backup with every item done.
+func TestRunJobStopAllDumpsBeforeStopping(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fail       bool
+		wantStatus string
+	}{
+		{name: "dump captured", wantStatus: "completed"},
+		{name: "dump failed", fail: true, wantStatus: "partial"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStopAllFixture(t, map[string]string{"db": `{"database_dump":true}`})
+			backups := &dumpReportingBackup{}
+			f.r.containerBackupHandler = func() (engine.Handler, error) { return backups, nil }
+			dumper := &fakePreStopDumper790{docker: f.docker, fail: tc.fail}
+			useFakeDumper790(t, dumper)
+
+			run := f.run(t)
+			if strings.Join(dumper.calls, ",") != "db@id-db" || len(dumper.stopsSeen) != 1 || dumper.stopsSeen[0] != 0 {
+				t.Errorf("dump calls=%v stops already done=%v, want db dumped before any stop", dumper.calls, dumper.stopsSeen)
+			}
+			if len(f.docker.stops) != 3 {
+				t.Errorf("stops = %v", f.docker.stops)
+			}
+			if strings.Join(backups.consumed, ",") != "db" {
+				t.Errorf("consumed = %v, want the backup to use db's pre-stop dump", backups.consumed)
+			}
+			if run.Status != tc.wantStatus || run.ItemsDone != 3 || run.ItemsFailed != 0 {
+				t.Errorf("run = %s done=%d failed=%d, want %s 3/0", run.Status, run.ItemsDone, run.ItemsFailed, tc.wantStatus)
+			}
+			logs := f.logText(t, run.ID)
+			if tc.fail != strings.Contains(logs, "Database Dump failed for db") {
+				t.Errorf("run log:\n%s", logs)
+			}
+			samples, _ := f.d.ListDBDumpSamplesForRun(run.ID)
+			if tc.fail != (len(samples) == 0) {
+				t.Errorf("samples = %+v", samples)
+			}
+		})
+	}
+}
+
+// The dedup path reaches the same verdict: the chunked backup reports the
+// failed dump through the context and the run is a Partial Backup.
+func TestRunJobDedupDumpFailureIsPartial(t *testing.T) {
+	r, d := newTestRunner(t)
+	r.serverKey = make([]byte, 32)
+	backups := &dumpReportingBackup{selfFail: true}
+	r.containerBackupHandler = func() (engine.Handler, error) { return backups, nil }
+	r.containerControl = func() (containerController, error) {
+		return &fakeContainers{running: map[string]bool{}}, nil
+	}
+	r.containerLister = func() ([]engine.BackupItem, error) { return []engine.BackupItem{{Name: "db"}}, nil }
+	cfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "dd-" + nextUniqueRunner(t), Type: "local", Config: string(cfg), DedupEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "dd-" + nextUniqueRunner(t), StorageDestID: destID, BackupTypeChain: "full",
+		Enabled: true, Compression: "none", Encryption: "none", ContainerMode: "one_by_one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := ctr("db", 0, `{"database_dump":true}`)
+	it.JobID = jobID
+	if _, err := d.AddJobItem(it); err != nil {
+		t.Fatal(err)
+	}
+	r.RunJob(jobID)
+	runs, _ := d.GetJobRuns(jobID, 1)
+	if len(runs) != 1 || runs[0].Status != "partial" || runs[0].ItemsDone != 1 || runs[0].ItemsFailed != 0 {
+		t.Fatalf("runs = %+v, want one partial run with the item done", runs)
 	}
 }
