@@ -264,17 +264,13 @@ func (p *Plan) recheck() error {
 	m := p.m
 	mounts, err := m.sys.MountInfo()
 	if err != nil {
-		return ineligible("cannot read the mount table: %v", err)
+		return ineligible("cannot read the mount table after the container stopped: %v", err)
 	}
 	realBySource := map[string]string{}
 	for src, ref := range p.sources {
 		real, t, err := m.resolve(src, mounts)
 		if err != nil {
-			var inel *IneligibleError
-			if errors.As(err, &inel) {
-				return ineligible("%s changed after the container stopped: %s", src, inel.Reason)
-			}
-			return err
+			return ineligible("%s changed after the container stopped: %s", src, reasonOf(err))
 		}
 		want := p.targets[ref.target]
 		rel, relErr := filepath.Rel(t.base(), real)
@@ -285,14 +281,19 @@ func (p *Plan) recheck() error {
 	}
 	if p.fs == Btrfs {
 		if err := m.checkNestedSubvolumes(p, realBySource, mounts); err != nil {
-			var inel *IneligibleError
-			if errors.As(err, &inel) {
-				return ineligible("eligibility changed after the container stopped: %s", inel.Reason)
-			}
-			return err
+			return ineligible("eligibility changed after the container stopped: %s", reasonOf(err))
 		}
 	}
 	return nil
+}
+
+// reasonOf is an IneligibleError's reason, or the error's text.
+func reasonOf(err error) string {
+	var inel *IneligibleError
+	if errors.As(err, &inel) {
+		return inel.Reason
+	}
+	return err.Error()
 }
 
 // track counts in-flight snapshots so the orphan reaper leaves them alone.

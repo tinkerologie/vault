@@ -199,3 +199,61 @@ func TestBtrfsDeleteGoesThroughTheHeldDirectoryCall(t *testing.T) {
 		t.Fatalf("commands = %q", got)
 	}
 }
+
+// Every way the re-check can find a changed host is a decline.
+func TestTakeRecheckDeclinesEveryKindOfChange(t *testing.T) {
+	cases := map[string]struct {
+		host   func() *fakeSystem
+		src    string
+		change func(f *fakeSystem)
+		reason string
+	}{
+		"mount table unreadable": {zfsHost, "/mnt/cache/appdata/plex/db", func(f *fakeSystem) { f.mounts = nil }, "has no ZFS mount"},
+		"now another dataset": {zfsHost, "/mnt/cache/appdata/plex/db", func(f *fakeSystem) {
+			f.mounts = append(f.mounts, Mount{Root: "/", MountPoint: "/mnt/cache/appdata/plex", FSType: "zfs", Source: "cache/appdata/plex"})
+		}, "it now resolves to /mnt/cache/appdata/plex/db"},
+		"nested subvolume appeared": {btrfsHost, "/mnt/fast/appdata/plex/config", func(f *fakeSystem) {
+			f.btrfsLst["/mnt/fast"] += "ID 300 gen 9 top level 256 path appdata/plex/config/cache\n"
+		}, "eligibility changed after the container stopped"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := tc.host()
+			m := newTestManager(f)
+			plan, err := m.Plan([]string{tc.src})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.change(f)
+			_, err = plan.Take(context.Background())
+			wantIneligible(t, err, tc.reason)
+			if m.activeCount() != 0 {
+				t.Fatal("registry not empty")
+			}
+		})
+	}
+}
+
+// A mount table that cannot be read at all is a decline, and the reaper
+// lock is released so later sessions and reaps still run.
+func TestTakeRecheckWithoutAMountTable(t *testing.T) {
+	f := zfsHost()
+	m := newTestManager(&mountInfoFails{fakeSystem: f})
+	plan, err := newTestManager(f).Plan([]string{"/mnt/cache/appdata/plex/db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.m = m
+	_, err = plan.Take(context.Background())
+	wantIneligible(t, err, "cannot read the mount table after the container stopped")
+	if rep := m.ReapOrphans(context.Background()); len(rep.Errors) != 1 || strings.Contains(rep.Errors[0].Error(), "in use") {
+		t.Fatalf("reaper after a declined Take = %+v", rep)
+	}
+	if reasonOf(errors.New("plain")) != "plain" {
+		t.Fatal("reasonOf")
+	}
+}
+
+type mountInfoFails struct{ *fakeSystem }
+
+func (*mountInfoFails) MountInfo() ([]Mount, error) { return nil, errors.New("proc unavailable") }
