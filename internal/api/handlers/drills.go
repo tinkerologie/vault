@@ -39,6 +39,13 @@ func NewDrillHandler(database *db.DB, drills *drill.Service) *DrillHandler {
 	return &DrillHandler{db: database, drills: drills}
 }
 
+// The two 409s of a drill start carry a code, so a client can tell "wait for
+// the running drill" from "Restore Drills are turned off" (#855).
+const (
+	drillRunningCode   = "restore_drill_running"
+	drillsDisabledCode = "restore_drills_disabled"
+)
+
 // maxDrillList bounds a history listing.
 const maxDrillList = 200
 
@@ -95,8 +102,10 @@ func (h *DrillHandler) start(w http.ResponseWriter, r *http.Request, jobID int64
 	switch {
 	case err == nil:
 		respondJSON(w, http.StatusAccepted, run)
-	case errors.Is(err, drill.ErrBusy), errors.Is(err, drill.ErrDisabled):
-		respondError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, drill.ErrBusy):
+		respondJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": drillRunningCode})
+	case errors.Is(err, drill.ErrDisabled):
+		respondJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": drillsDisabledCode})
 	case errors.Is(err, drill.ErrNoDatabaseDumps), errors.Is(err, drill.ErrLegacyRestorePoint):
 		respondError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, drill.ErrWrongJob):

@@ -23,7 +23,7 @@ func TestDrillHandlerDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := e.call(e.h.StartJobDrill, "POST", "/", "id", job)
-	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "turned off") {
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "turned off") || !strings.Contains(w.Body.String(), `"code":"restore_drills_disabled"`) {
 		t.Fatalf("start = %d %s", w.Code, w.Body)
 	}
 	var card struct {

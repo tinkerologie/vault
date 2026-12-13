@@ -3,7 +3,7 @@
   import { SvelteSet } from 'svelte/reactivity'
   import { api } from '../lib/api.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
-  import { containerNotes, drillStatus, provenText } from '../lib/drills.js'
+  import { DRILL_RUNNING, DRILLS_DISABLED, containerNotes, drillStatus, provenText } from '../lib/drills.js'
   import { describeSchedule, formatDate, relTime } from '../lib/utils.js'
   import DrillScheduleOptions from './DrillScheduleOptions.svelte'
   import InlineSpinner from './InlineSpinner.svelte'
@@ -76,7 +76,8 @@
       active = await api.startJobDrill(it.job_id)
       notice = `Restore Drill started for ${it.job_name}.`
     } catch (e) {
-      actionError = e?.status === 409 && !/turned off/.test(e?.message || '')
+      if (e?.code === DRILLS_DISABLED) drillsOn = false
+      actionError = e?.code === DRILL_RUNNING
         ? 'Another Restore Drill is running. Try again when it finishes.'
         : `Could not start the Restore Drill for ${it.job_name}: ${e?.message || 'request failed'}`
     } finally {

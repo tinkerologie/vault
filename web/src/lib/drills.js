@@ -81,3 +81,8 @@ export function containerNotes(outcome) {
   }
   return out
 }
+
+// Error codes of a refused drill start (#855): one drill at a time, and the
+// Restore Drills switch turned off.
+export const DRILL_RUNNING = 'restore_drill_running'
+export const DRILLS_DISABLED = 'restore_drills_disabled'

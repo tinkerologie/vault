@@ -3,13 +3,15 @@
 // now. It refreshes on the daemon's restore_drill_* events; it never polls.
 import { SvelteMap } from 'svelte/reactivity'
 import { api, isReplicaMode } from './api.js'
-import { latestDrillByPoint, pointDrillBadge } from './drills.js'
+import { DRILL_RUNNING, DRILLS_DISABLED, latestDrillByPoint, pointDrillBadge } from './drills.js'
 
 export class DrillTracker {
   /** Job ID → SvelteMap(Restore Point ID → newest finished drill). */
   byJob = new SvelteMap()
   /** The drill running on this server, or null. */
   running = $state(null)
+  /** False while the Restore Drills switch is off (#855): no drill starts. */
+  enabled = $state(true)
   /** Restore Point ID whose start request is in flight. */
   startingId = $state(null)
   error = $state('')
@@ -32,6 +34,7 @@ export class DrillTracker {
       return
     }
     this.running = card?.active || null
+    this.enabled = card?.enabled !== false
     const drillable = (card?.items || []).map(it => it.job_id)
     this.byJob.clear()
     await Promise.all(ids.filter(id => drillable.includes(id)).map(async (id) => {
@@ -46,7 +49,7 @@ export class DrillTracker {
 
   /** True when the point's Job has Database Dumps and drills may start. */
   canDrill(rp) {
-    return !isReplicaMode() && this.byJob.has(jobOf(rp))
+    return !isReplicaMode() && this.enabled && this.byJob.has(jobOf(rp))
   }
 
   badgeFor(rp) {
@@ -64,7 +67,8 @@ export class DrillTracker {
     try {
       this.running = await api.startRestorePointDrill(jobOf(rp), rp.id)
     } catch (e) {
-      if (e?.status === 409) this.error = 'Another Restore Drill is running. Try again when it finishes.'
+      if (e?.code === DRILLS_DISABLED) this.enabled = false
+      if (e?.code === DRILL_RUNNING) this.error = 'Another Restore Drill is running. Try again when it finishes.'
       else if (e?.status === 422) this.error = `Nothing to drill: ${e.message}.`
       else this.error = `Could not start the Restore Drill: ${e?.message || 'request failed'}`
     } finally {

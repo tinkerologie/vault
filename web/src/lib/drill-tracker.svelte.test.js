@@ -66,7 +66,7 @@ describe('DrillTracker', () => {
     expect(api.startRestorePointDrill).toHaveBeenCalledWith(1, 11)
     expect(t.isRunning({ id: 11 })).toBe(true)
 
-    api.startRestorePointDrill.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 409 }))
+    api.startRestorePointDrill.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 409, code: 'restore_drill_running' }))
     await t.start({ id: 12, jobId: 1 })
     expect(t.error).toMatch(/Another Restore Drill is running/)
     // A point whose backup recorded no Database Dump: the server's reason.
@@ -77,6 +77,31 @@ describe('DrillTracker', () => {
     await t.start({ id: 12, jobId: 1 })
     expect(t.error).toBe('Could not start the Restore Drill: boom')
     expect(t.startingId).toBeNull()
+  })
+
+  it('offers no drill while Restore Drills are turned off, but keeps the badges (#855)', async () => {
+    api.getRecoveryDrills.mockResolvedValue({ active: null, enabled: false, items: [{ job_id: 1, item_name: 'plex' }] })
+    const t = new DrillTracker()
+    await t.load([1])
+    expect(t.enabled).toBe(false)
+    expect(t.canDrill({ id: 11, job_id: 1 })).toBe(false)
+    expect(t.badgeFor({ id: 11, job_id: 1 }).label).toBe('Drilled')
+  })
+
+  it('says drills are turned off, not busy, when the server refuses for that (#855)', async () => {
+    const t = new DrillTracker()
+    await t.load([1])
+    const msg = 'the Restore Drills switch is off, so Restore Drills are turned off; turn them on in Disaster Recovery, Drill settings'
+    api.startRestorePointDrill.mockRejectedValueOnce(Object.assign(new Error(msg), { status: 409, code: 'restore_drills_disabled' }))
+    await t.start({ id: 11, job_id: 1 })
+    expect(t.error).toBe(`Could not start the Restore Drill: ${msg}`)
+    expect(t.error).not.toMatch(/Another Restore Drill/)
+    expect(t.canDrill({ id: 11, job_id: 1 })).toBe(false)
+    // Any other conflict is the server's own reason, not a guess.
+    t.enabled = true
+    api.startRestorePointDrill.mockRejectedValueOnce(Object.assign(new Error('something else'), { status: 409 }))
+    await t.start({ id: 11, job_id: 1 })
+    expect(t.error).toBe('Could not start the Restore Drill: something else')
   })
 
   it('follows drill events and ignores the rest', async () => {

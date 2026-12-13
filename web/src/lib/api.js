@@ -66,6 +66,7 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
       : (data && data.error) || `HTTP ${res.status}`
     const err = new Error(msg)
     err.status = res.status
+    if (data && data.code) err.code = data.code
     if (data && data.conflicts) err.conflicts = data.conflicts
     if (data && data.unmet_gates) err.unmet_gates = data.unmet_gates
     if (data && data.validation) err.validation = data.validation

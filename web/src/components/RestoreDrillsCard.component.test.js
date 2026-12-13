@@ -99,10 +99,20 @@ describe('RestoreDrillsCard', () => {
     expect(api.getRecoveryDrills).toHaveBeenCalledTimes(2)
   })
 
+  it('says drills were turned off, not busy, and hides the actions (#855)', async () => {
+    render(RestoreDrillsCard)
+    const btn = await waitFor(() => screen.getByRole('button', { name: 'Run Drill Now for plex in Apps' }))
+    const msg = 'the Restore Drills switch is off, so Restore Drills are turned off; turn them on in Disaster Recovery, Drill settings'
+    api.startJobDrill.mockRejectedValueOnce(Object.assign(new Error(msg), { status: 409, code: 'restore_drills_disabled' }))
+    await fireEvent.click(btn)
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(`Could not start the Restore Drill for Apps: ${msg}`))
+    expect(screen.queryByRole('button', { name: /Run Drill Now/ })).toBeNull()
+  })
+
   it('explains a busy server and other start failures', async () => {
     render(RestoreDrillsCard)
     const btn = await waitFor(() => screen.getByRole('button', { name: 'Run Drill Now for plex in Apps' }))
-    api.startJobDrill.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 409 }))
+    api.startJobDrill.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 409, code: 'restore_drill_running' }))
     await fireEvent.click(btn)
     await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/Another Restore Drill is running/))
     api.startJobDrill.mockRejectedValueOnce(new Error('No Database Dumps'))
