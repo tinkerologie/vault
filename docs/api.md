@@ -296,16 +296,16 @@ Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant
 
 Notification Channels are where Vault sends backup, restore and Anomaly alerts ([ADR 0015](adr/0015-notification-channels-and-outbound-transport.md)). Assistant Keys cannot reach these routes, and replicas serve them read-only.
 
-| Method | Endpoint                               | Description                                                                                       |
-| ------ | -------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| GET    | `/notifications/events`                | Registered events (`key`, `label`, `group`) and channel providers (`type`, `label`)               |
-| GET    | `/notifications/channels`              | List channels, built-in Unraid first                                                              |
-| POST   | `/notifications/channels`              | Create a channel; returns `201`                                                                   |
-| GET    | `/notifications/channels/{id}`         | Get a channel and the Jobs that select it (`jobs`)                                                |
-| PUT    | `/notifications/channels/{id}`         | Update a channel                                                                                  |
-| DELETE | `/notifications/channels/{id}`         | Delete a channel; returns `jobs_reverted`, the Jobs left with no explicit channel                 |
-| POST   | `/notifications/channels/{id}/test`    | Send a test through a saved channel and record the outcome (rate limited, 10 per minute)          |
-| POST   | `/notifications/channels/test`         | Send a test through an unsaved draft (rate limited, 10 per minute)                                |
+| Method | Endpoint                            | Description                                                                              |
+| ------ | ----------------------------------- | ---------------------------------------------------------------------------------------- |
+| GET    | `/notifications/events`             | Registered events (`key`, `label`, `group`) and channel providers (`type`, `label`)      |
+| GET    | `/notifications/channels`           | List channels, built-in Unraid first                                                     |
+| POST   | `/notifications/channels`           | Create a channel; returns `201`                                                          |
+| GET    | `/notifications/channels/{id}`      | Get a channel and the Jobs that select it (`jobs`)                                       |
+| PUT    | `/notifications/channels/{id}`      | Update a channel                                                                         |
+| DELETE | `/notifications/channels/{id}`      | Delete a channel; returns `jobs_reverted`, the Jobs left with no explicit channel        |
+| POST   | `/notifications/channels/{id}/test` | Send a test through a saved channel and record the outcome (rate limited, 10 per minute) |
+| POST   | `/notifications/channels/test`      | Send a test through an unsaved draft (rate limited, 10 per minute)                       |
 
 A channel has `id`, `name` (1–64 characters, unique ignoring case), `type`, `enabled`, `builtin`, `events` (event keys), `min_anomaly_severity` (`""`, `info`, `warning` or `critical`; empty defers to the global and per-Job Anomaly settings), and `config`, the provider settings. Responses add `credentials_locked`, `warnings` (`plaintext_lan` when the channel sends over plain HTTP on the LAN), `job_count`, `last_sent_at`, `last_error` and `last_error_at`.
 
