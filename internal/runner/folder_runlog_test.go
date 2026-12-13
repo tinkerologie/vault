@@ -30,7 +30,7 @@ func TestStageItemLocally_FolderRunLogMilestones(t *testing.T) {
 	item := engine.BackupItem{
 		Name:        "Flash Drive",
 		Type:        "folder",
-		Settings:    map[string]any{"path": src, "preset": "flash"},
+		Settings:    map[string]any{"path": src}, // no preset: the flash preset would read the real /boot (#796)
 		Compression: "none",
 	}
 
@@ -110,7 +110,7 @@ func TestBackupItem_FolderDedupRunLogMilestones(t *testing.T) {
 	item := engine.BackupItem{
 		Name:        "Flash Drive",
 		Type:        "folder",
-		Settings:    map[string]any{"path": src, "preset": "flash"},
+		Settings:    map[string]any{"path": src}, // no preset: the flash preset would read the real /boot (#796)
 		Compression: "none",
 	}
 	if _, _, err := r.backupItem(context.Background(), runID, item, dest, "rp", false, "", "none", 1, nil); err != nil {
