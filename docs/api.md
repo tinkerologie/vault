@@ -76,6 +76,14 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `dead_mans_switch`: `global_enabled`, `global_status`, `enabled_jobs` and `delivery_errors` for the Global and per-Job Dead Man's Switches (#788).
 - `dead_mans_switch_delivery_error`: `true` when an enabled Dead Man's Switch's last check-in could not be delivered. Quiet when no switch is configured or every switch is healthy.
 - `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key, exporting a Disaster Recovery Kit with `vault.key`, or `POST /settings/server-key/acknowledge` records a copy for the current key.
+- `setup_checklist`: the Setup Readiness Checklist (#789). `steps` is an ordered list of `{id, title, description, href, action, complete}`; `href` is the in-app route without the leading `#`. The list can grow (Milestone 2 adds a Restore Drill step), so clients must handle any number of steps and ignore unknown `id`s. The Milestone 1 steps are:
+  - `first_clean_backup`: a Job other than an Imported History or replicated Job has a finished, successful Backup Run and keeps one of its own Restore Points.
+  - `offsite_copy`: `offsite_copy` has an offsite Restore Point, or the external copy is acknowledged.
+  - `alerts`: a Notification Channel the operator added is enabled, or any Dead Man's Switch is enabled. The built-in Unraid channel does not count: every install has it.
+  - `recovery_key`: `server_key_at_risk` is `false`.
+  - `dr_kit`: `dr_kit_exported_at` holds an export time. An export with `vault.key` included also meets `recovery_key`.
+
+  The object also holds `completed_steps`, `total_steps`, `all_complete`, `completed_at` (when every step was first met, or `null`), `dismissed` (the `setup_checklist_dismissed` setting) and `collapsed`. `collapsed` is `true` once every step is or was met, or when the checklist is dismissed; a later regression leaves it collapsed and is reported by `server_key_at_risk`, `no_offsite_copy` and Anomalies instead. The summary records `completed_at` the first time every step is met; a read-only replica never records it.
 
 ## Jobs
 
@@ -379,6 +387,8 @@ Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant
 `GET /settings/database` returns `usb_backup_enabled`, which defaults to `true`. `PUT /settings/database` updates `snapshot_path`, `usb_backup_enabled` (Hybrid mode only), or both. Vault persists `usb_backup_enabled` in SQLite and `vault.cfg` (`USB_BACKUP_ENABLED`). At startup, `vault.cfg` takes precedence so restoring an older snapshot cannot re-enable a disabled shadow. Disabling `usb_backup_enabled` stops USB shadow writes and removes owned `vault.db.backup` artifacts from `/boot`. When disabled, startup fallback cannot recover from `/boot/config/plugins/vault/vault.db.backup` if the pool copy is unavailable. Before writing the USB shadow, Vault checks that `vfat`/`msdos` files stay below `4 GiB - 1`. Vault also requires `artifactSize + 64 MiB` free space on `/boot`, or skips the shadow write and keeps any prior copy. After non-fresh Hybrid restoration persists the pool snapshot and enabled USB shadow, Vault removes retired `vault.db.migrated` artifacts from `/boot`.
 
 `PUT /settings` accepts `offsite_copy_acknowledged` (`true` or `false`, stored as `"true"` or `"false"`; other values return `400`). `true` records that backups are copied offsite outside Vault, or pulled by another Vault, and stops the `no_offsite_copy` warning. `false` turns the warning back on (#785).
+
+`PUT /settings` also accepts `setup_checklist_dismissed` (`true` or `false`, stored canonically; other values return `400`). `true` is the Dashboard's "Hide checklist": the Setup Readiness Checklist stays collapsed there but is still shown on the Disaster Recovery page. `setup_checklist_completed_at` is written only by the health summary and cannot be set through `PUT /settings` (#789).
 
 ## Notifications
 

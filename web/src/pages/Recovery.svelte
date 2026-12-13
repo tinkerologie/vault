@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { api, isReplicaMode } from '../lib/api.js'
   import { formatBytes, formatDate, formatInt, relTime } from '../lib/utils.js'
@@ -10,6 +10,8 @@
   import RecoveryKitExport from '../components/RecoveryKitExport.svelte'
   import FlashProtectionHint from '../components/FlashProtectionHint.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
+  import SetupChecklist from '../components/SetupChecklist.svelte'
+  import { getSubpath } from '../lib/router.svelte.js'
   import { ICONS } from '../lib/icons.js'
 
   let loading = $state(true)
@@ -61,7 +63,18 @@
     try { await load() } finally { retrying = false }
   }
 
-  onMount(load)
+  // '#/recovery/setup-checklist' opens the Setup Readiness Checklist and
+  // '#/recovery/dr-kit' (its kit step) goes to the Disaster Recovery Kit (#789).
+  const RECOVERY_ANCHORS = new Set(['setup-checklist', 'dr-kit'])
+  const anchor = RECOVERY_ANCHORS.has(getSubpath()) ? getSubpath() : ''
+
+  onMount(async () => {
+    await load()
+    if (!anchor) return
+    await tick()
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    document.getElementById(anchor)?.scrollIntoView?.({ block: 'start', behavior: reduce ? 'auto' : 'smooth' })
+  })
 
   const enabled = $derived({
     containers: settings.container_backup_enabled !== 'false',
@@ -164,6 +177,10 @@
   {:else if error}
     <LoadError title="Couldn't load the recovery plan" message={error} onretry={retry} {retrying} />
   {:else if plan}
+    {#if !isReplicaMode() && summary?.setup_checklist}
+      <SetupChecklist checklist={summary.setup_checklist} variant="recovery" open={anchor === 'setup-checklist'} onchange={refreshSummary} />
+    {/if}
+
     <!-- Readiness Hero -->
     <div class="bg-surface-2 border border-border rounded-xl p-6 mb-8" data-readiness>
       <div class="flex items-center gap-6">
