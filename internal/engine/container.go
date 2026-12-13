@@ -1530,7 +1530,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				if filterVolume {
 					volCS = sqliteReference(item.Settings)
 				}
-				volCtx, releaseSQLite := sq.prepareMount(ctx, item.Name, mount, readSource, volExclusions, volCS, parentInListing(prevBySource[mount.Source]))
+				volCtx, releaseSQLite := sq.prepareMount(ctx, item.Name, mount, readSource, volExclusions, volCS, parentInListing(prevBySource[mount.Source]), q.readsSnapshot())
 
 				// Files the archiver could not read intact are reported
 				// rather than aborting the run (issue #393). The paths are
@@ -2996,7 +2996,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 			if real, rErr := filepath.EvalSymlinks(readSource); rErr == nil {
 				sqliteRoot = real
 			}
-			volCtx, releaseSQLite := sq.prepareMount(ctx, item.Name, mnt, sqliteRoot, mapExclusionsToVolume(exclusions, mnt.Destination), volCS, parentInManifest(volParent))
+			volCtx, releaseSQLite := sq.prepareMount(ctx, item.Name, mnt, sqliteRoot, mapExclusionsToVolume(exclusions, mnt.Destination), volCS, parentInManifest(volParent), q.readsSnapshot())
 			sqliteReleases = append(sqliteReleases, releaseSQLite)
 
 			if hasChangedSince {

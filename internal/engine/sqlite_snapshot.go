@@ -198,6 +198,12 @@ type sqliteSnapshotOpts struct {
 	// Guard, when set, confirms after the copy that SQLite read the very
 	// file discovery found, not one a swapped directory redirected it to.
 	Guard *sqliteOpenGuard
+	// Immutable opens the source with immutable=1: no locks, no -shm, and
+	// no -wal or -journal is read. Only for a database in a read-only
+	// snapshot of a stopped container with neither beside it, whose main
+	// file is then its whole, final state. Without it SQLite cannot open a
+	// WAL-mode database there, as it would have to create a -shm.
+	Immutable bool
 }
 
 // sqliteSnapshotStats reports what a snapshot cost.
@@ -257,7 +263,11 @@ func snapshotSQLite(ctx context.Context, src, dst string, opts sqliteSnapshotOpt
 	defer release()
 
 	dstURI := sqliteURI(dst, "mode=rw")
-	db, err := sql.Open("sqlite", sqliteURI(src, "mode=ro"))
+	query := "mode=ro"
+	if opts.Immutable {
+		query += "&immutable=1"
+	}
+	db, err := sql.Open("sqlite", sqliteURI(src, query))
 	if err != nil {
 		return stats, fmt.Errorf("opening SQLite database: %w", err)
 	}

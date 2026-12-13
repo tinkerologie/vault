@@ -25,8 +25,10 @@ func containerSQLite(item BackupItem, stageRoot string) *sqliteItemSnapshots {
 // databases are read through resolved — the path the walk archives and the
 // layer Docker bound into the container — never through a /mnt/user or
 // /mnt/<pool> twin of it. A read-only mount is skipped: the container cannot
-// be writing it, so its raw files are already consistent.
-func (s *sqliteItemSnapshots) prepareMount(ctx context.Context, itemName string, mnt container.MountPoint, resolved string, exclusions []string, changedSince time.Time, parent func(string) (bool, bool)) (context.Context, func()) {
+// be writing it, so its raw files are already consistent. snapshot is true
+// when resolved is in a read-only Snapshot-and-Resume snapshot taken while
+// the container was stopped.
+func (s *sqliteItemSnapshots) prepareMount(ctx context.Context, itemName string, mnt container.MountPoint, resolved string, exclusions []string, changedSince time.Time, parent func(string) (bool, bool), snapshot bool) (context.Context, func()) {
 	if s == nil {
 		return ctx, func() {}
 	}
@@ -36,7 +38,7 @@ func (s *sqliteItemSnapshots) prepareMount(ctx context.Context, itemName string,
 	}
 	return s.prepareVolume(ctx, sqliteVolume{
 		Root: resolved, Label: mnt.Destination, Exclusions: exclusions,
-		ChangedSince: changedSince, Parent: parent,
+		ChangedSince: changedSince, Parent: parent, Snapshot: snapshot,
 	})
 }
 

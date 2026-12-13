@@ -263,6 +263,13 @@ func (q *quiesce) readPath(source string) (string, error) {
 	return source, nil
 }
 
+// readsSnapshot reports whether readPath maps volumes into a read-only
+// snapshot (this backup's or a shared view) taken while the container was
+// stopped: nothing writes those files.
+func (q *quiesce) readsSnapshot() bool {
+	return q.session != nil || q.view != nil
+}
+
 // liveCopyBeforeStop reports whether the item copies data out of the
 // running container before it is stopped, or while it runs: a Database
 // Dump, or a SQLite Online Backup (#791). Such a

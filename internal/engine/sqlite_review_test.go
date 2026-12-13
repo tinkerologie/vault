@@ -838,11 +838,23 @@ func TestSnapshotResumeSQLiteCopyReadsFromTheSnapshot(t *testing.T) {
 		f.item.Settings[SettingSQLiteOnlineBackup] = true
 		f.docker.inspectResp.Container.Mounts[0].RW = true
 		snap := f.snaps.snapDirs[f.live]
+		// The app shut down cleanly before the snapshot: SQLite checkpointed
+		// and removed its -wal and -shm, and the snapshot is read-only.
 		snapDB := newBankDB(t, filepath.Join(snap, "app.db"))
 		commit(t, snapDB, 25, "snap")
+		if err := snapDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertNoSidecars(t, filepath.Join(snap, "app.db"))
+		readOnlyDir(t, snap)
 		liveDB := newBankDB(t, filepath.Join(f.live, "app.db"))
 		commit(t, liveDB, 3, "live")
 		return f
+	}
+	// R2-2: nothing is written into the snapshot, not even a -shm.
+	untouched := func(t *testing.T, f *snapFixture) {
+		t.Helper()
+		assertNoSidecars(t, filepath.Join(f.snaps.snapDirs[f.live], "app.db"))
 	}
 	t.Run("classic", func(t *testing.T) {
 		f := setup(t)
@@ -861,12 +873,15 @@ func TestSnapshotResumeSQLiteCopyReadsFromTheSnapshot(t *testing.T) {
 		if rep := dumpReport790(t, res); !rep.Captured || rep.Failed() {
 			t.Fatalf("report = %+v", rep)
 		}
+		untouched(t, f)
 	})
 	t.Run("chunked", func(t *testing.T) {
 		f := setup(t)
+		var reports []DatabaseDumpReport
 		repo, _, cleanup := dedup.NewTestRepoForEngine(t)
 		defer cleanup()
-		ctx := WithDatabaseDumpStageDir(t.Context(), t.TempDir())
+		ctx := WithDatabaseDumpReporter(t.Context(), func(r DatabaseDumpReport) { reports = append(reports, r) })
+		ctx = WithDatabaseDumpStageDir(ctx, t.TempDir())
 		id, err := f.h.BackupChunked(ctx, f.item, repo, nil, f.progress())
 		if err != nil {
 			t.Fatal(err)
@@ -885,6 +900,34 @@ func TestSnapshotResumeSQLiteCopyReadsFromTheSnapshot(t *testing.T) {
 		}
 		if _, rows := bankFromBytes(t, manifestFileBytes(t, repo, e)); rows != 25 {
 			t.Fatalf("stored %d rows, want the snapshot's 25", rows)
+		}
+		if len(reports) == 0 || reports[len(reports)-1].Failed() {
+			t.Fatalf("reports = %+v", reports)
+		}
+		untouched(t, f)
+	})
+}
+
+// readOnlyDir makes dir and its files read-only, as a btrfs/ZFS snapshot
+// is, and restores them for cleanup.
+func readOnlyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if err := os.Chmod(filepath.Join(dir, e.Name()), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(dir, 0o555); err != nil { // #nosec G302 -- a test directory made read-only
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o750) // #nosec G302 -- restoring a test directory
+		for _, e := range entries {
+			_ = os.Chmod(filepath.Join(dir, e.Name()), 0o600)
 		}
 	})
 }

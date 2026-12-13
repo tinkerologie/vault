@@ -197,3 +197,59 @@ func TestCarriedDatabaseWrittenBeforeTheWalkIsNotArchivedAsClean(t *testing.T) {
 		}
 	})
 }
+
+// R2-2: immutable=1 reads only the main file, so a snapshot database with a
+// -wal or -journal beside it (the app was stopped without a checkpoint) is
+// never opened that way: its committed frames are never dropped.
+func TestReadOnlySnapshotWithAWALNeverLosesItsFrames(t *testing.T) {
+	fx := newSQLiteFixture(t)
+	snap, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyLiveDB(t, filepath.Join(fx.root, "config"), snap)
+	if !hasSQLiteJournal(filepath.Join(snap, "app.db")) {
+		t.Fatal("the copied -wal must count")
+	}
+	wantAcct2, wantRows := bankState(t, filepath.Join(fx.root, "config", "app.db"))
+	readOnlyDir(t, snap)
+
+	sq := newSQLiteItemSnapshots("app", t.TempDir())
+	ctx, release := sq.prepareVolume(t.Context(), sqliteVolume{Root: snap, Label: "/config", Snapshot: true})
+	defer release()
+	sub, ok := sqliteVolumeSetFrom(ctx).substitute(filepath.Join(snap, "app.db"))
+	if !ok {
+		// SQLite could not open it read-only: the raw files (consistent,
+		// the container was stopped) are archived and the run says so.
+		if rep, _ := sq.report(); !rep.Failed() {
+			t.Fatalf("report = %+v", rep)
+		}
+		return
+	}
+	if acct2, rows := bankState(t, sub.staged); acct2 != wantAcct2 || rows != wantRows {
+		t.Fatalf("snapshot holds acct2=%d rows=%d, want %d/%d from the -wal", acct2, rows, wantAcct2, wantRows)
+	}
+}
+
+func TestHasSQLiteJournal(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "a.db")
+	if hasSQLiteJournal(db) {
+		t.Fatal("nothing beside the database")
+	}
+	for _, suffix := range []string{"-journal", "-wal"} {
+		if err := os.WriteFile(db+suffix, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !hasSQLiteJournal(db) {
+			t.Fatalf("an empty %s still counts", suffix)
+		}
+		_ = os.Remove(db + suffix)
+	}
+	if err := os.WriteFile(db+"-shm", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hasSQLiteJournal(db) {
+		t.Fatal("a -shm holds no pages")
+	}
+}

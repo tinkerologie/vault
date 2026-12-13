@@ -271,6 +271,10 @@ type sqliteVolume struct {
 	// verified SQLite snapshot there. Nil means there is no parent to
 	// compare with, so every database is snapshotted.
 	Parent func(rel string) (held, snapshot bool)
+	// Snapshot is true when Root is a read-only filesystem snapshot taken
+	// while the container was stopped (Snapshot-and-Resume): nothing can
+	// write it, and SQLite cannot create a -shm there.
+	Snapshot bool
 }
 
 // sqliteItemSnapshots runs SQLite Online Backup for every volume of one item
@@ -479,7 +483,7 @@ func (s *sqliteItemSnapshots) snapshotAndVerify(ctx context.Context, vol sqliteV
 	if err != nil {
 		return sqliteSubstitute{}, SQLiteCheck{}, err
 	}
-	opts := sqliteSnapshotOpts{WAL: c.wal, Guard: guard}
+	opts := sqliteSnapshotOpts{WAL: c.wal, Guard: guard, Immutable: vol.Snapshot && !hasSQLiteJournal(c.abs)}
 	if left := sqliteItemBusyBudget - s.busyWaited; left < opts.busyBudget() {
 		opts.BusyBudget = left
 	}
@@ -504,6 +508,18 @@ func (s *sqliteItemSnapshots) snapshotAndVerify(ctx context.Context, vol sqliteV
 		return sqliteSubstitute{}, check, fmt.Errorf("%s failed: %s", check.Mode, strings.Join(check.Problems, "; "))
 	}
 	return sqliteSubstitute{staged: dst, size: stats.Bytes}, check, nil
+}
+
+// hasSQLiteJournal reports whether anything stands beside a database that
+// may hold committed or rolled-back pages: a -wal or a -journal, even an
+// empty one. Only a database without either is complete in its main file.
+func hasSQLiteJournal(abs string) bool {
+	for _, suffix := range []string{"-wal", "-journal"} {
+		if _, err := os.Lstat(abs + suffix); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
 }
 
 // discoverSQLiteDatabases walks a volume once for SQLite databases. Only
