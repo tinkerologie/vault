@@ -208,6 +208,26 @@ func validateContainerItemSettings(items []db.JobItem) error {
 	return nil
 }
 
+// validateSQLiteItemSettings checks the per-item SQLite Online Backup switch
+// (#791): when present it must be a boolean, on container and folder items.
+func validateSQLiteItemSettings(items []db.JobItem) error {
+	for _, item := range items {
+		if item.ItemType != "container" && item.ItemType != "folder" {
+			continue
+		}
+		settings, err := item.ParsedSettings()
+		if err != nil {
+			continue
+		}
+		if v, ok := settings["sqlite_online_backup"]; ok && v != nil {
+			if _, isBool := v.(bool); !isBool {
+				return invalid("sqlite_online_backup", "sqlite_online_backup for %s must be true or false", item.ItemName)
+			}
+		}
+	}
+	return nil
+}
+
 // normalizeCompressionLevel constrains the level to the known set so junk values
 // never persist. The level only applies to gzip/zstd, so it is cleared for any
 // other algorithm (none/unknown) and for an empty/"default"/unknown level (the

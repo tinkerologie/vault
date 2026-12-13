@@ -29,6 +29,12 @@ describe('configuredSections', () => {
     expect(Object.entries(got).filter(([, v]) => !v)).toEqual([])
   })
 
+  it('marks container and folder settings configured for a SQLite Online Backup override (#791)', () => {
+    expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{"sqlite_online_backup":false}' }] }).containers).toBe(true)
+    expect(configuredSections({ ...defaults, items: [{ item_type: 'folder', settings: { sqlite_online_backup: true } }] }).folders).toBe(true)
+    expect(configuredSections({ ...defaults, items: [{ item_type: 'folder', settings: {} }] }).folders).toBe(false)
+  })
+
   it('marks notifications when the job picks its own channels (#783)', () => {
     expect(configuredSections({ ...defaults, notification_channel_ids: [] }).notifications).toBe(false)
     expect(configuredSections({ ...defaults, notification_channel_ids: [3] }).notifications).toBe(true)

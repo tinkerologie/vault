@@ -49,9 +49,10 @@ export function configuredSections(form) {
         nonEmpty(s.included_mounts) ||
         s.database_dump === true ||
         s.no_stop === true ||
+        typeof s.sqlite_online_backup === 'boolean' ||
         Number(s.stop_timeout_seconds) > 0,
     ),
-    folders: settingsOf('folder').some((s) => nonEmpty(s.exclude_paths)),
+    folders: settingsOf('folder').some((s) => nonEmpty(s.exclude_paths) || s.sqlite_online_backup === true),
   }
 }
 
