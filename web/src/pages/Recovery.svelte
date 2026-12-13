@@ -1,12 +1,13 @@
 <script>
   import { onMount } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
-  import { api } from '../lib/api.js'
+  import { api, isReplicaMode } from '../lib/api.js'
   import { formatBytes, formatDate, formatInt, relTime } from '../lib/utils.js'
   import { classifyProtection, protectedPercent, protectionDot } from '../lib/protection.js'
   import { SERVER_KEY_HREF } from '../lib/backupStatus.js'
   import Spinner from '../components/Spinner.svelte'
   import LoadError from '../components/LoadError.svelte'
+  import RecoveryKitExport from '../components/RecoveryKitExport.svelte'
   import FlashProtectionHint from '../components/FlashProtectionHint.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
   import { ICONS } from '../lib/icons.js'
@@ -103,6 +104,17 @@
     }
   }
 
+  // An export records dr_kit_exported_at, and one with vault.key also clears
+  // server_key_at_risk (#784), so both are read again.
+  async function afterKitExport() {
+    const [sett, hSummary] = await Promise.all([
+      api.getSettings().catch(() => null),
+      api.getHealthSummary().catch(() => null),
+    ])
+    if (sett) settings = sett
+    if (hSummary) summary = hSummary
+  }
+
   // After the No Offsite Copy acknowledgement changes (#785).
   async function refreshSummary() {
     summary = await api.getHealthSummary().catch(() => summary)
@@ -142,6 +154,10 @@
     </div>
     <a href="#/recover" class="btn btn-primary shrink-0 text-center">Recover Vault</a>
   </div>
+
+  {#if !isReplicaMode()}
+    <RecoveryKitExport exportedAt={settings.dr_kit_exported_at || ''} onexported={afterKitExport} />
+  {/if}
 
   {#if loading}
     <Spinner text="Loading recovery plan..." />

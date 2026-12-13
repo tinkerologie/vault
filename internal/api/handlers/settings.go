@@ -22,6 +22,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/docsmeta"
+	"github.com/tinkerologie/vault/internal/drkit"
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/notify"
@@ -553,6 +554,8 @@ var protectedSettingKeys = map[string]bool{
 	// only by the download, the acknowledge endpoint and daemon start-up (#714).
 	health.ServerKeySavedSetting:   true,
 	db.ServerKeyFingerprintSetting: true,
+	// Written only by a Disaster Recovery Kit export (#784).
+	drkit.ExportedAtSetting: true,
 }
 
 // Update accepts a JSON object of key-value pairs and upserts them.

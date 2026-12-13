@@ -499,6 +499,39 @@ describe('assistant keys', () => {
   })
 })
 
+describe('disaster recovery kit', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('posts the opt-in and returns the ZIP with the server-chosen name', async () => {
+    const fetch = vi.fn(async () => new Response(new Uint8Array([0x50, 0x4b, 3, 4]), {
+      status: 200,
+      headers: { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="vault-dr-kit-Tower-2026-12-13.zip"' },
+    }))
+    vi.stubGlobal('fetch', fetch)
+    const kit = await api.exportRecoveryKit(true)
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/recovery/kit')
+    expect(fetch.mock.calls[0][1].method).toBe('POST')
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ include_server_key: true })
+    expect(kit.filename).toBe('vault-dr-kit-Tower-2026-12-13.zip')
+    expect(kit.blob.size).toBe(4)
+  })
+
+  it('never asks for vault.key unless told to, and falls back to a safe name', async () => {
+    const fetch = vi.fn(async () => new Response(new Uint8Array(1), { status: 200, headers: { 'content-disposition': 'attachment; filename="../../evil"' } }))
+    vi.stubGlobal('fetch', fetch)
+    const kit = await api.exportRecoveryKit()
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ include_server_key: false })
+    expect(kit.filename).toBe('vault-dr-kit.zip')
+  })
+
+  it('surfaces the daemon error and status', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"only available from the Vault host"}', { status: 403 })))
+    const err = await api.exportRecoveryKit(true).catch(e => e)
+    expect(err.message).toBe('only available from the Vault host')
+    expect(err.status).toBe(403)
+  })
+})
+
 describe('flash preset', () => {
   afterEach(() => vi.unstubAllGlobals())
 
