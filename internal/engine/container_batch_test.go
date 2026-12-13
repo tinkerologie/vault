@@ -26,8 +26,8 @@ type batchDocker struct {
 	stopsAnyway bool
 	// onStop runs inside ContainerStop before it returns; tests use it to
 	// cancel the Backup Run mid-stop and to observe the stop's own context.
-	onStop  func(ctx context.Context)
-	closed  bool
+	onStop func(ctx context.Context)
+	closed bool
 }
 
 func (b *batchDocker) Close() error { b.closed = true; return nil }

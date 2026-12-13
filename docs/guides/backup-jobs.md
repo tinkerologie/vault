@@ -86,10 +86,10 @@ Under **How**, **Container Order** sets the order Vault stops and restarts conta
 
 Each container also has these settings under **Container Settings, Mounts & Exclusions**:
 
-- **Keep running** (`no_stop`). Vault backs up the container without stopping it.
+- **Keep running** (`no_stop`). Vault backs up the container without stopping it, in both Sequential and Batch mode.
 - **Stop timeout**. Overrides the job's default stop timeout for this container (1–600 seconds).
 
-Vault never starts a container that was not running when the backup began. A container that fails to stop, or that Vault cannot restart, fails its item, so the run reports a partial backup rather than success.
+Vault never starts a container that was not running when the backup began, and always restarts a container it stopped, even when the run is cancelled, a stop times out after the container went down, or the backup fails unexpectedly. A container that fails to stop, or that Vault cannot restart, fails its item, so the run reports a partial backup rather than success.
 
 #### Auto-include new containers
 
