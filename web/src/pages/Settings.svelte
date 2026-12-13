@@ -2040,6 +2040,12 @@
               {/if}
             </div>
             {@render unsavedNote(dirty.staging, 'staging', 'mt-2')}
+            {#if stagingInfo.drill_staging_warning}
+              <p class="mt-2 flex items-start gap-1.5 text-xs text-warning" role="status" data-drill-staging-warning>
+                <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+                <span>{stagingInfo.drill_staging_warning}. Backups can still use this location.</span>
+              </p>
+            {/if}
             {#if stagingInfo.override && !readOnly}
               <button onclick={resetStagingOverride} disabled={stagingSaving} class="mt-2 text-xs text-vault-text hover:underline">
                 Reset to automatic

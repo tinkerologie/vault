@@ -28,6 +28,10 @@ const (
 	DrillItemSkipped             = "skipped"
 	DrillItemSkippedImageMissing = "skipped_image_missing"
 	DrillItemCancelled           = "cancelled"
+	// DrillItemIncomplete: the databases checked passed, but not every
+	// database the backup recorded could be checked (a per-item bound). It
+	// is never a pass.
+	DrillItemIncomplete = "incomplete"
 )
 
 // Restore Drill triggers.
@@ -332,6 +336,14 @@ func (d *DB) ListDrillItemStatuses(ctx context.Context) ([]DrillItemStatus, erro
 		return nil, fmt.Errorf("list restore drill outcomes: %w", err)
 	}
 	defer rows.Close()
+	// One drill's rows for one item, newest drill first. An item passed a
+	// drill only when every one of its rows in that drill passed.
+	type runOutcome struct {
+		first, worst DrillItemOutcome
+		allPassed    bool
+	}
+	runsOf := map[key][]*runOutcome{}
+	runIndex := map[key]map[int64]*runOutcome{}
 	seenEngine := map[key]map[string]bool{}
 	for rows.Next() {
 		var (
@@ -361,22 +373,39 @@ func (d *DB) ListDrillItemStatuses(ctx context.Context) ([]DrillItemStatus, erro
 		k := key{jobID, item}
 		if seenEngine[k] == nil {
 			seenEngine[k] = map[string]bool{}
+			runIndex[k] = map[int64]*runOutcome{}
 		}
 		if !seenEngine[k][o.DBEngine] {
 			seenEngine[k][o.DBEngine] = true
 			s.Engines = append(s.Engines, DrillItemEngineStatus{DBEngine: o.DBEngine, Status: o.Status})
 		}
-		if s.Latest == nil {
-			out := o
-			s.Latest = &out
+		r := runIndex[k][o.DrillRunID]
+		if r == nil {
+			r = &runOutcome{first: o, worst: o, allPassed: true}
+			runIndex[k][o.DrillRunID] = r
+			runsOf[k] = append(runsOf[k], r)
 		}
-		if s.LastPassed == nil && o.Status == DrillItemPassed {
-			out := o
-			s.LastPassed = &out
+		if o.Status != DrillItemPassed {
+			if r.allPassed {
+				r.worst = o
+			}
+			r.allPassed = false
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	for k, runs := range runsOf {
+		s := byKey[k]
+		latest := runs[0].worst
+		s.Latest = &latest
+		for _, r := range runs {
+			if r.allPassed {
+				passed := r.first
+				s.LastPassed = &passed
+				break
+			}
+		}
 	}
 	out := make([]DrillItemStatus, 0, len(order))
 	for _, k := range order {
@@ -401,7 +430,8 @@ func (d *DB) CleanupStaleRestoreDrillRuns(ctx context.Context) (int64, error) {
 // PruneRestoreDrillHistory deletes finished drill history that started before
 // now-maxAge, always keeping, per (Job, Backup Item, drill engine), the latest
 // passed and the latest failed record and the runs that hold them. It returns
-// the number of runs deleted.
+// the number of runs deleted. It also keeps the latest drill in which every
+// row of an item passed, which is that item's "Proven Restorable" point.
 func (d *DB) PruneRestoreDrillHistory(ctx context.Context, now time.Time, maxAge time.Duration) (int64, error) {
 	cutoff := now.Add(-maxAge).UTC()
 	tx, err := d.BeginTx(ctx, nil)
@@ -416,8 +446,13 @@ func (d *DB) PruneRestoreDrillHistory(ctx context.Context, now time.Time, maxAge
 			  AND i.id NOT IN (
 				SELECT MAX(i2.id) FROM restore_drill_items i2 JOIN restore_drill_runs r2 ON r2.id = i2.drill_run_id
 				WHERE i2.status IN (?, ?) AND r2.status <> ?
-				GROUP BY r2.job_id, i2.item_name, i2.db_engine, i2.status))`,
-		cutoff, DrillStatusRunning, DrillItemPassed, DrillItemFailed, DrillStatusRunning); err != nil {
+				GROUP BY r2.job_id, i2.item_name, i2.db_engine, i2.status)
+			  AND r.id IS NOT (
+				SELECT MAX(r3.id) FROM restore_drill_runs r3 JOIN restore_drill_items i3 ON i3.drill_run_id = r3.id
+				WHERE r3.job_id = r.job_id AND i3.item_name = i.item_name AND r3.status <> ?
+				  AND NOT EXISTS (SELECT 1 FROM restore_drill_items i4
+					WHERE i4.drill_run_id = r3.id AND i4.item_name = i3.item_name AND i4.status <> ?)))`,
+		cutoff, DrillStatusRunning, DrillItemPassed, DrillItemFailed, DrillStatusRunning, DrillStatusRunning, DrillItemPassed); err != nil {
 		return 0, fmt.Errorf("prune restore drill items: %w", err)
 	}
 	res, err := tx.ExecContext(ctx,

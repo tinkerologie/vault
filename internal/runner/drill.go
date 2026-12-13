@@ -47,19 +47,25 @@ func (r *Runner) AdmitDrill() (context.Context, func(), error) {
 	}, nil
 }
 
-// ExtractForDrill restores one container or folder Backup Item of rp into
-// dir, a Vault-owned Restore Drill staging directory. It is the ordinary
-// restore (chains, deduplicated and encrypted points) in isolated drill mode:
-// container volumes land under dir and no image is loaded, and no container
-// is stopped, created or started. It reads from the Destination only, holding
-// the Destination's shared maintenance lock so deduplicated garbage collection
-// and orphan deletion cannot remove what it reads.
-func (r *Runner) ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType, dir string) error {
+// ExtractForDrill restores only paths of one container or folder Backup Item
+// of rp into dir, a Vault-owned Restore Drill staging directory. It is the
+// ordinary selective restore (chains, deduplicated and encrypted points) in
+// isolated drill mode: container volumes land under dir and no image is
+// loaded, and no container is stopped, created or started. Every scratch file
+// the restore makes (downloaded archives, sidecars) goes under scratch. It
+// reads from the Destination only, holding the Destination's shared
+// maintenance lock so deduplicated garbage collection and orphan deletion
+// cannot remove what it reads; waiting for that lock ends with ctx.
+func (r *Runner) ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string, paths []string, dir, scratch string) error {
 	if itemType != "container" && itemType != "folder" {
 		return fmt.Errorf("%s Backup Items cannot be drilled", itemType)
 	}
-	if dir == "" || !filepath.IsAbs(dir) {
+	if dir == "" || !filepath.IsAbs(dir) || scratch == "" || !filepath.IsAbs(scratch) {
 		return errors.New("drill staging must be an absolute path")
+	}
+	if len(paths) == 0 {
+		// An empty selection means the whole item to the restore path.
+		return errors.New("a Restore Drill restores only the files it checks")
 	}
 	if _, isFlash, err := r.FlashRestorePoint(rp, itemName, itemType); err != nil {
 		return err
@@ -70,13 +76,17 @@ func (r *Runner) ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemNa
 	if err != nil {
 		return fmt.Errorf("getting job: %w", err)
 	}
-	defer maintlock.HoldDestination(r.db, job.StorageDestID)()
-	ctx = withReadOnlyDestination(engine.WithIsolatedDrill(ctx))
+	release, err := maintlock.HoldDestinationContext(ctx, r.db, job.StorageDestID)
+	if err != nil {
+		return fmt.Errorf("waiting for Destination maintenance to finish: %w", err)
+	}
+	defer release()
+	ctx = withReadOnlyDestination(engine.WithRestoreScratch(engine.WithIsolatedDrill(ctx), scratch))
 	restore := r.restoreItemChain
 	if r.drillRestoreFn != nil {
 		restore = r.drillRestoreFn
 	}
-	return restore(ctx, rp, itemName, itemType, dir, r.resolvePassphrase(), nil, false, restoreProgressReporter{})
+	return restore(ctx, rp, itemName, itemType, dir, r.resolvePassphrase(), paths, false, restoreProgressReporter{})
 }
 
 // LogActivity records an Activity Log entry and tells the UI.

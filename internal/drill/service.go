@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -16,17 +19,23 @@ import (
 	"github.com/tinkerologie/vault/internal/tempdir"
 )
 
-// Host is what a drill needs from the Runner. *runner.Runner implements it.
+// Host is what a drill needs from the daemon. The API server builds it from
+// the Runner and the Restore Point file listing.
 type Host interface {
 	// AdmitDrill reserves Runner admission, so daemon shutdown waits for the
 	// drill, and returns a context cancelled when the daemon starts draining.
 	// done must be called once the drill has cleaned up.
 	AdmitDrill() (ctx context.Context, done func(), err error)
-	// ExtractForDrill restores one Backup Item of rp into dir, a Vault-owned
-	// drill staging directory, through the normal restore path in isolated
-	// drill mode: it only reads from the Destination, never loads an image,
-	// and never stops, creates or starts a container or VM.
-	ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType, dir string) error
+	// ListForDrill returns what the backup recorded for one Backup Item of
+	// rp. It fails, never under-reports: a volume or chain step whose list
+	// cannot be read is an error. A backup with no list is ErrNoListing.
+	ListForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string) (Listing, error)
+	// ExtractForDrill restores only paths (never the whole item; paths is
+	// never empty) of one Backup Item of rp into dir, through the normal
+	// restore path in isolated drill mode: it only reads from the
+	// Destination, never loads an image, never stops, creates or starts a
+	// container or VM, and keeps every scratch file under scratch.
+	ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string, paths []string, dir, scratch string) error
 	// Broadcast sends a WebSocket event.
 	Broadcast(msg map[string]any)
 	// LogActivity records an Activity Log entry.
@@ -37,15 +46,17 @@ type Host interface {
 type Limits struct {
 	// RunTimeout bounds a whole drill, every item included. Default 2 hours.
 	RunTimeout time.Duration
-	// MaxItemBytes is the largest Backup Item (its recorded backup size) a
-	// drill extracts. Default 100 GiB.
+	// MaxItemBytes is the most one item's drill may stage: the uncompressed
+	// size of the planned files plus what the restore downloads first.
+	// Default 100 GiB.
 	MaxItemBytes int64
 	// ReserveBytes is the free space the staging filesystem keeps: a drill
 	// does not start an item that would leave less, and stops one that does.
 	// Default 2 GiB.
 	ReserveBytes uint64
-	// DiskPoll is how often a running item's staging space is checked.
-	// Default 2 seconds.
+	// DiskPoll is how often a running item's staging is checked: free space,
+	// the item's own usage against its budget, and that the staging is
+	// intact. Default 500 ms.
 	DiskPoll time.Duration
 }
 
@@ -60,7 +71,7 @@ func (l Limits) withDefaults() Limits {
 		l.ReserveBytes = 2 << 30
 	}
 	if l.DiskPoll <= 0 {
-		l.DiskPoll = 2 * time.Second
+		l.DiskPoll = 500 * time.Millisecond
 	}
 	return l
 }
@@ -87,10 +98,11 @@ type Service struct {
 	limits Limits
 	// Seams for tests.
 	now           func() time.Time
-	createStaging func(override string) (string, func(), error)
+	createStaging func(override string) (tempdir.DrillDir, error)
 	reapStaging   func(override string) int
 	freeSpace     func(path string) (uint64, error)
 	ramBacked     func(path string) bool
+	usage         func(path string) (int64, error)
 
 	sem chan struct{} // host-wide concurrency of one
 
@@ -124,6 +136,7 @@ func NewService(database *db.DB, host Host, limits Limits, kinds ...Kind) *Servi
 			return u.Free, err
 		},
 		ramBacked: engine.IsRAMBackedFilesystem,
+		usage:     dirUsage,
 		sem:       make(chan struct{}, 1),
 	}
 }
@@ -396,106 +409,225 @@ func (s *Service) report(ctx context.Context, run db.RestoreDrillRun, status, su
 	}
 }
 
-// errLowSpace stops an item whose staging filesystem ran low on space.
-var errLowSpace = errors.New("the staging filesystem ran low on free space")
+// Reasons an item is stopped while it extracts.
+var (
+	errLowSpace     = errors.New("the staging filesystem ran low on free space")
+	errSpaceUnknown = errors.New("the staging filesystem's free space could not be read")
+	errOverBudget   = errors.New("the restore wrote more than the backup's file list accounts for")
+	errStagingMoved = errors.New("the drill staging directory was changed by another process")
+)
 
-// drillItem extracts one Backup Item into fresh staging, runs every kind on
-// it and removes the staging, whatever happens. It returns the item's results.
+// budgetSlack is the staging an item may use beyond its planned size:
+// directories, sidecars the restore materialises, and rounding.
+func budgetSlack(need int64) int64 { return max(64<<20, need/10) }
+
+// kindRows records one outcome for each kind.
+type kindRows struct {
+	start time.Time
+	now   func() time.Time
+	item  string
+	kinds []Kind
+}
+
+func (r kindRows) all(status, reason string) []db.RestoreDrillItem {
+	out := make([]db.RestoreDrillItem, 0, len(r.kinds))
+	for _, k := range r.kinds {
+		out = append(out, db.RestoreDrillItem{ItemName: r.item, DBEngine: k.Engine(), Status: status,
+			ErrorSummary: reason, DurationMS: elapsedMS(r.now().Sub(r.start))})
+	}
+	return out
+}
+
+// drillItem drills one Backup Item: it reads what the backup recorded,
+// restores only the files the applicable kinds need into fresh staging, runs
+// each of those kinds and removes the staging, whatever happens.
 func (s *Service) drillItem(ctx context.Context, override string, rp db.RestorePoint, c Candidate) []db.RestoreDrillItem {
 	start := s.now()
-	var wanted []Kind
+	// Before the list is read, outcomes are recorded against the kind of the
+	// recorded Database Dump.
+	recorded := kindRows{start: start, now: s.now, item: c.Name}
+	var dumpKind Kind
 	for _, k := range s.kinds {
-		if k.Wants(c) {
-			wanted = append(wanted, k)
+		if k.Engine() == c.DumpKind {
+			dumpKind = k
+			recorded.kinds = []Kind{k}
 		}
 	}
-	// every records the same outcome for each kind that wanted the item.
-	every := func(status, reason string) []db.RestoreDrillItem {
-		out := make([]db.RestoreDrillItem, 0, len(wanted))
-		for _, k := range wanted {
-			out = append(out, db.RestoreDrillItem{ItemName: c.Name, DBEngine: k.Engine(), Status: status,
-				ErrorSummary: reason, DurationMS: elapsedMS(s.now().Sub(start))})
+	unavailable := db.RestoreDrillItem{ItemName: c.Name, DBEngine: c.DumpKind, Status: db.DrillItemSkipped,
+		ErrorSummary: fmt.Sprintf("Restore Drills for %s Database Dumps are not available in this version", c.DumpKind)}
+	early := func(status, reason string) []db.RestoreDrillItem {
+		if dumpKind == nil {
+			row := unavailable
+			row.Status, row.ErrorSummary = status, reason
+			return []db.RestoreDrillItem{row}
 		}
-		return out
-	}
-	if len(wanted) == 0 {
-		return []db.RestoreDrillItem{{ItemName: c.Name, DBEngine: c.DumpKind, Status: db.DrillItemSkipped,
-			ErrorSummary: fmt.Sprintf("Restore Drills for %s Database Dumps are not available in this version", c.DumpKind)}}
+		return recorded.all(status, reason)
 	}
 	if ctx.Err() != nil {
-		return every(db.DrillItemCancelled, "Not tested: the Restore Drill stopped first")
+		return early(db.DrillItemCancelled, "Not tested: the Restore Drill stopped first")
 	}
 	if c.Type != "container" && c.Type != "folder" {
-		return every(db.DrillItemSkipped, fmt.Sprintf("%s Backup Items cannot be drilled", c.Type))
-	}
-	size := int64(-1)
-	if sizes, ok := rp.ItemSizes(); ok {
-		if n, found := sizes[c.Name]; found {
-			size = n
-		}
-	}
-	if size > s.limits.MaxItemBytes {
-		return every(db.DrillItemSkipped, fmt.Sprintf("The Backup Item is %s; Restore Drills extract at most %s",
-			humanBytes(size), humanBytes(s.limits.MaxItemBytes)))
+		return early(db.DrillItemSkipped, fmt.Sprintf("%s Backup Items cannot be drilled", c.Type))
 	}
 
-	stage, cleanup, err := s.createStaging(override)
+	listing, err := s.host.ListForDrill(ctx, rp, c.Name, c.Type)
+	if err != nil {
+		switch {
+		case ctx.Err() != nil:
+			return early(db.DrillItemCancelled, "Cancelled while reading the backup's file list")
+		case errors.Is(err, ErrNoListing):
+			return early(db.DrillItemSkipped, ErrNoListing.Error())
+		case s.restorePointGone(ctx, rp.ID):
+			return early(db.DrillItemSkipped, "The Restore Point was removed while the drill ran")
+		}
+		return early(db.DrillItemFailed, "Could not read the backup's file list: "+sanitize(err.Error()))
+	}
+
+	// Which kinds run is decided from what the backup recorded.
+	var plans []planned
+	for _, k := range s.kinds {
+		if p, ok := k.Plan(c, listing); ok {
+			plans = append(plans, planned{k, p})
+		}
+	}
+	var extra []db.RestoreDrillItem
+	if dumpKind == nil {
+		// The recorded dump has no kind here: the item cannot be proven
+		// restorable, whatever else is drilled on it.
+		extra = append(extra, unavailable)
+	}
+	if len(plans) == 0 {
+		if dumpKind != nil {
+			return recorded.all(db.DrillItemFailed, fmt.Sprintf("The backup recorded a %s Database Dump, but its file list holds nothing to drill", c.DumpKind))
+		}
+		return extra
+	}
+	applicable := kindRows{start: start, now: s.now, item: c.Name}
+	for _, p := range plans {
+		applicable.kinds = append(applicable.kinds, p.kind)
+	}
+	every := func(status, reason string) []db.RestoreDrillItem {
+		return append(applicable.all(status, reason), extra...)
+	}
+
+	paths, need := selection(listing, plans)
+	if len(paths) > 0 {
+		need += listing.DownloadBytes
+	}
+	if need > s.limits.MaxItemBytes {
+		return every(db.DrillItemSkipped, fmt.Sprintf("Restoring the databases of this item needs %s; Restore Drills stage at most %s",
+			humanBytes(need), humanBytes(s.limits.MaxItemBytes)))
+	}
+
+	staging, err := s.createStaging(override)
 	if err != nil {
 		return every(db.DrillItemSkipped, "No drill staging: "+sanitize(err.Error()))
 	}
-	defer cleanup()
+	defer staging.Cleanup()
+	stage := staging.Path
 	if s.ramBacked(stage) {
 		return every(db.DrillItemSkipped, "Drill staging would be in RAM; set a staging directory on a disk or cache pool")
 	}
-	if free, err := s.freeSpace(stage); err == nil && size >= 0 && free < uint64(size)+s.limits.ReserveBytes { // #nosec G115 -- size is non-negative here
-		return every(db.DrillItemSkipped, fmt.Sprintf("Not enough free space to extract %s and keep %s free",
-			humanBytes(size), humanBytes(int64(s.limits.ReserveBytes)))) // #nosec G115 -- a reserve fits in int64
+	data, scratch := filepath.Join(stage, "data"), filepath.Join(stage, "scratch")
+	for _, d := range []string{data, scratch} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			return every(db.DrillItemSkipped, "No drill staging: "+sanitize(err.Error(), stage))
+		}
+	}
+	free, err := s.freeSpace(stage)
+	if err != nil {
+		return every(db.DrillItemSkipped, "Could not read the free space of the drill staging, so nothing was restored")
+	}
+	if free < uint64(need)+s.limits.ReserveBytes { // #nosec G115 -- need is non-negative
+		return every(db.DrillItemSkipped, fmt.Sprintf("Not enough free space to restore %s and keep %s free",
+			humanBytes(need), humanBytes(int64(s.limits.ReserveBytes)))) // #nosec G115 -- a reserve fits in int64
 	}
 
 	itemCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	stopGuard := s.guardSpace(itemCtx, cancel, stage)
-	defer stopGuard()
-
-	if err := s.host.ExtractForDrill(itemCtx, rp, c.Name, c.Type, stage); err != nil {
+	if len(paths) > 0 {
+		stopGuard := s.guard(itemCtx, cancel, staging, need+budgetSlack(need))
+		err := s.host.ExtractForDrill(itemCtx, rp, c.Name, c.Type, paths, data, scratch)
 		stopGuard()
-		switch {
-		case errors.Is(context.Cause(itemCtx), errLowSpace):
-			return every(db.DrillItemSkipped, "Stopped: "+errLowSpace.Error())
-		case ctx.Err() != nil:
-			return every(db.DrillItemCancelled, "Cancelled while restoring the item into drill staging")
-		case s.restorePointGone(ctx, rp.ID):
-			return every(db.DrillItemSkipped, "The Restore Point was removed while the drill ran")
-		case errors.Is(err, engine.ErrRestoreNeedsApproval):
-			return every(db.DrillItemSkipped, "This backup was imported or replicated and grants host access, so it can only be restored with approval in the Restore page")
+		if cause := context.Cause(itemCtx); err != nil || cause != nil {
+			switch {
+			case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
+				return every(db.DrillItemSkipped, "Stopped: "+cause.Error())
+			case errors.Is(cause, errStagingMoved):
+				return every(db.DrillItemFailed, "Stopped: "+errStagingMoved.Error()+"; nothing it restored was tested")
+			case ctx.Err() != nil:
+				return every(db.DrillItemCancelled, "Cancelled while restoring the item into drill staging")
+			case s.restorePointGone(ctx, rp.ID):
+				return every(db.DrillItemSkipped, "The Restore Point was removed while the drill ran")
+			case errors.Is(err, engine.ErrRestoreNeedsApproval):
+				return every(db.DrillItemSkipped, "This backup was imported or replicated and grants host access, so it can only be restored with approval in the Restore page")
+			}
+			return every(db.DrillItemFailed, "Restoring the item failed: "+sanitize(err.Error(), stage))
 		}
-		return every(db.DrillItemFailed, "Restoring the item failed: "+sanitize(err.Error(), stage))
+		if err := staging.Intact(); err != nil {
+			return every(db.DrillItemFailed, "Stopped: "+errStagingMoved.Error()+"; nothing it restored was tested")
+		}
 	}
 
-	ws := Workspace{Dir: stage, Item: c, RestorePoint: rp}
+	ws := Workspace{Dir: data, Item: c, RestorePoint: rp}
 	var out []db.RestoreDrillItem
-	for _, k := range s.kinds {
-		res, ok := k.Drill(itemCtx, ws)
-		if !ok {
-			continue
-		}
-		if errors.Is(context.Cause(itemCtx), errLowSpace) && res.Status != db.DrillItemPassed {
-			res.Status, res.Error = db.DrillItemSkipped, "Stopped: "+errLowSpace.Error()
+	for _, p := range plans {
+		res := p.kind.Drill(itemCtx, ws, p.plan)
+		if res.Status == "" {
+			res = Result{Status: db.DrillItemFailed, Error: fmt.Sprintf("The %s drill reported no result", p.kind.Engine())}
 		}
 		out = append(out, db.RestoreDrillItem{
-			ItemName: c.Name, DBEngine: k.Engine(), Status: res.Status, ImageRef: res.ImageRef,
+			ItemName: c.Name, DBEngine: p.kind.Engine(), Status: res.Status, ImageRef: res.ImageRef,
 			UsedTagFallback: res.UsedTagFallback, OOMKilled: res.OOMKilled,
 			ProbeDetail: sanitize(res.ProbeDetail, stage), ErrorSummary: sanitize(res.Error, stage),
 			DurationMS: elapsedMS(s.now().Sub(start)),
 		})
 	}
-	return out
+	return append(out, extra...)
 }
 
-// guardSpace cancels an item when its staging filesystem drops below the
-// reserve, checking every DiskPoll while the item runs. The returned stop is
-// safe to call more than once.
-func (s *Service) guardSpace(ctx context.Context, cancel context.CancelCauseFunc, stage string) func() {
+// planned is one applicable kind and its plan for an item.
+type planned struct {
+	kind Kind
+	plan Plan
+}
+
+// SetRAMCheck replaces the check that refuses drill staging on a RAM-backed
+// filesystem. Tests that run where the system temp directory is in RAM (an
+// Unraid host) use it to stage there anyway.
+func (s *Service) SetRAMCheck(ramBacked func(path string) bool) { s.ramBacked = ramBacked }
+
+// selection is the union of the plans' paths, in listing order, and the
+// uncompressed size the listing records for them.
+func selection(l Listing, plans []planned) ([]string, int64) {
+	want := map[string]bool{}
+	for _, p := range plans {
+		for _, path := range p.plan.Paths {
+			want[path] = true
+		}
+	}
+	var paths []string
+	var bytes int64
+	for _, f := range l.Files {
+		if want[f.Path] {
+			paths = append(paths, f.Path)
+			bytes += max(f.Size, 0)
+			delete(want, f.Path)
+		}
+	}
+	// A planned path the listing does not hold has no size to count, but is
+	// still asked for, so the kind reports it missing.
+	for path := range want {
+		paths = append(paths, path)
+	}
+	return paths, bytes
+}
+
+// guard stops an item, every DiskPoll while it extracts, when the staging
+// filesystem drops below the reserve or its free space cannot be read, when
+// the item's staging outgrows budget, or when the staging stops being the
+// directory Vault created. The returned stop is safe to call more than once.
+func (s *Service) guard(ctx context.Context, cancel context.CancelCauseFunc, staging tempdir.DrillDir, budget int64) func() {
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
@@ -509,10 +641,23 @@ func (s *Service) guardSpace(ctx context.Context, cancel context.CancelCauseFunc
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if free, err := s.freeSpace(stage); err == nil && free < s.limits.ReserveBytes {
-					cancel(errLowSpace)
-					return
-				}
+			}
+			free, err := s.freeSpace(staging.Path)
+			switch {
+			case err != nil:
+				cancel(errSpaceUnknown)
+				return
+			case free < s.limits.ReserveBytes:
+				cancel(errLowSpace)
+				return
+			}
+			if used, err := s.usage(staging.Path); err != nil || used > budget {
+				cancel(errOverBudget)
+				return
+			}
+			if staging.Intact() != nil {
+				cancel(errStagingMoved)
+				return
 			}
 		}
 	}()
@@ -521,6 +666,26 @@ func (s *Service) guardSpace(ctx context.Context, cancel context.CancelCauseFunc
 		once.Do(func() { close(stop) })
 		<-finished
 	}
+}
+
+// dirUsage sums the sizes of the regular files under dir, without following
+// links.
+func dirUsage(dir string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, err
 }
 
 func (s *Service) restorePointGone(ctx context.Context, id int64) bool {

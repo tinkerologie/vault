@@ -19,10 +19,14 @@ import (
 )
 
 // fakeHost stands in for the Runner. extract "restores" an item by running
-// fill on the staging directory.
+// fill on the staging directory. Unless list is set, every item's backup
+// lists one database, config/app.db.
 type fakeHost struct {
 	mu        sync.Mutex
 	fill      func(ctx context.Context, item, dir string) error
+	list      func(item string) (Listing, error)
+	paths     [][]string
+	scratches []string
 	admitErr  error
 	admitted  atomic.Int32
 	finished  atomic.Int32
@@ -40,10 +44,19 @@ func (h *fakeHost) AdmitDrill() (context.Context, func(), error) {
 	return context.Background(), func() { h.finished.Add(1) }, nil
 }
 
-func (h *fakeHost) ExtractForDrill(ctx context.Context, rp db.RestorePoint, item, typ, dir string) error {
+func (h *fakeHost) ListForDrill(_ context.Context, _ db.RestorePoint, item, _ string) (Listing, error) {
+	if h.list != nil {
+		return h.list(item)
+	}
+	return Listing{Files: []engine.TarIndexEntry{{Path: "config/app.db", Size: 1}, {Path: "config/readme.txt", Size: 1}}}, nil
+}
+
+func (h *fakeHost) ExtractForDrill(ctx context.Context, rp db.RestorePoint, item, typ string, paths []string, dir, scratch string) error {
 	h.mu.Lock()
 	h.extracted = append(h.extracted, item)
 	h.dirs = append(h.dirs, dir)
+	h.paths = append(h.paths, paths)
+	h.scratches = append(h.scratches, scratch)
 	fill := h.fill
 	h.mu.Unlock()
 	if fill == nil {
@@ -83,7 +96,10 @@ func newFixture(t *testing.T, kinds ...Kind) *fixture {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	t.Cleanup(tempdir.SetCachePathsForTest([]string{"/nonexistent-cache-path"}))
-	stage := t.TempDir()
+	stage, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := d.SetSetting("staging_dir_override", stage); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +113,8 @@ func newFixture(t *testing.T, kinds ...Kind) *fixture {
 	host := &fakeHost{}
 	svc := NewService(d, host, Limits{DiskPoll: 5 * time.Millisecond}, kinds...)
 	svc.freeSpace = func(string) (uint64, error) { return 1 << 50, nil }
-	svc.ramBacked = func(string) bool { return false }
+	svc.SetRAMCheck(func(string) bool { return false })
+	svc.usage = func(string) (int64, error) { return 0, nil }
 	return &fixture{t: t, db: d, host: host, svc: svc, jobID: jobID, stage: stage}
 }
 
@@ -198,7 +215,7 @@ func TestDrillPassesHealthySQLiteDatabases(t *testing.T) {
 			return err
 		}
 		mode = info.Mode().Perm()
-		if filepath.Dir(dir) != filepath.Join(f.stage, tempdir.StageDirName) {
+		if filepath.Dir(filepath.Dir(dir)) != filepath.Join(f.stage, tempdir.StageDirName) || filepath.Base(dir) != "data" {
 			return fmt.Errorf("staging %s is not under the override", dir)
 		}
 		return fillDB(5)(ctx, item, dir)
@@ -214,6 +231,16 @@ func TestDrillPassesHealthySQLiteDatabases(t *testing.T) {
 	}
 	if got := strings.Join(f.host.extracted, ","); got != "plex,sonarr" {
 		t.Fatalf("extracted %q: items run one at a time, DB-backed only", got)
+	}
+	// Only the listed database is restored, never the whole item, and
+	// scratch files stay inside the drill's own staging.
+	for i, paths := range f.host.paths {
+		if strings.Join(paths, ",") != "config/app.db" {
+			t.Errorf("extracted paths %v", paths)
+		}
+		if filepath.Dir(f.host.scratches[i]) != filepath.Dir(f.host.dirs[i]) || filepath.Base(f.host.scratches[i]) != "scratch" {
+			t.Errorf("scratch %s is not beside %s", f.host.scratches[i], f.host.dirs[i])
+		}
 	}
 	if mode != 0o700 {
 		t.Errorf("staging mode %o, want 0700", mode)
@@ -240,12 +267,12 @@ func TestDrillRollsUpFailuresAndSkips(t *testing.T) {
 	f.host.fill = func(_ context.Context, item, dir string) error {
 		switch item {
 		case "good":
-			return writeDBFile(filepath.Join(dir, "a.db"), 3)
+			return writeDBFile(filepath.Join(dir, "config", "app.db"), 3)
 		case "bad":
-			if err := os.MkdirAll(dir, 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(dir, "config"), 0o700); err != nil {
 				return err
 			}
-			return os.WriteFile(filepath.Join(dir, "a.db"), append([]byte("SQLite format 3\x00"), make([]byte, 200)...), 0o600)
+			return os.WriteFile(filepath.Join(dir, "config", "app.db"), append([]byte("SQLite format 3\x00"), make([]byte, 200)...), 0o600)
 		default:
 			return fmt.Errorf("reading %s/volume.tar: unexpected EOF", dir)
 		}
@@ -260,7 +287,7 @@ func TestDrillRollsUpFailuresAndSkips(t *testing.T) {
 	for _, it := range run.Items {
 		byName[it.ItemName] = it
 	}
-	if it := byName["broken"]; it.Status != db.DrillItemFailed || !strings.Contains(it.ErrorSummary, "<staging>/volume.tar") || strings.Contains(it.ErrorSummary, f.stage) {
+	if it := byName["broken"]; it.Status != db.DrillItemFailed || !strings.Contains(it.ErrorSummary, "<staging>/data/volume.tar") || strings.Contains(it.ErrorSummary, f.stage) {
 		t.Errorf("extraction failure = %+v", it)
 	}
 	if it := byName["pg"]; it.Status != db.DrillItemSkipped || it.DBEngine != "postgres" || !strings.Contains(it.ErrorSummary, "not available") {
@@ -329,7 +356,7 @@ func TestDrillConcurrencyIsOne(t *testing.T) {
 		entered <- struct{}{}
 		<-release
 		inside.Add(-1)
-		return writeDBFile(filepath.Join(dir, "a.db"), 1)
+		return writeDBFile(filepath.Join(dir, "config", "app.db"), 1)
 	}
 	rp := f.restorePoint(item{"plex", "container", "sqlite", 1})
 	first, err := f.svc.Start(context.Background(), Request{JobID: f.jobID, RestorePoint: rp})
@@ -376,7 +403,7 @@ func TestDrillCancelStopsAndCleansUp(t *testing.T) {
 	f := newFixture(t)
 	entered := make(chan struct{})
 	f.host.fill = func(ctx context.Context, _ string, dir string) error {
-		if err := writeDBFile(filepath.Join(dir, "a.db"), 1); err != nil {
+		if err := writeDBFile(filepath.Join(dir, "config", "app.db"), 1); err != nil {
 			return err
 		}
 		close(entered)
@@ -430,9 +457,11 @@ func TestDrillTimeLimit(t *testing.T) {
 
 type panicKind struct{}
 
-func (panicKind) Engine() string         { return "boom" }
-func (panicKind) Wants(c Candidate) bool { return true }
-func (panicKind) Drill(context.Context, Workspace) (Result, bool) {
+func (panicKind) Engine() string { return "boom" }
+func (panicKind) Plan(Candidate, Listing) (Plan, bool) {
+	return Plan{Paths: []string{"config/app.db"}}, true
+}
+func (panicKind) Drill(context.Context, Workspace, Plan) Result {
 	panic("kind exploded")
 }
 
@@ -452,10 +481,16 @@ func TestDrillPanicIsRecordedAndCleanedUp(t *testing.T) {
 }
 
 func TestDrillDiskAndSizeBounds(t *testing.T) {
+	big := func(f *fixture, size int64) {
+		f.host.list = func(string) (Listing, error) {
+			return Listing{Files: []engine.TarIndexEntry{{Path: "config/app.db", Size: size / 2}}, DownloadBytes: size / 2}, nil
+		}
+	}
 	t.Run("item larger than the cap is not extracted", func(t *testing.T) {
 		f := newFixture(t)
 		f.svc.limits.MaxItemBytes = 1 << 20
-		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 2 << 20}))
+		big(f, 2<<20)
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
 		if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, "at most 1.0 MiB") || len(f.host.extracted) != 0 {
 			t.Fatalf("run = %+v, extracted %v", run, f.host.extracted)
 		}
@@ -463,7 +498,8 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 	t.Run("not enough free space to start", func(t *testing.T) {
 		f := newFixture(t)
 		f.svc.freeSpace = func(string) (uint64, error) { return 3 << 30, nil }
-		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 2 << 30}))
+		big(f, 2<<30)
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
 		if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, "Not enough free space") || len(f.host.extracted) != 0 {
 			t.Fatalf("run = %+v", run)
 		}
@@ -500,7 +536,7 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 	})
 	t.Run("no staging location", func(t *testing.T) {
 		f := newFixture(t)
-		f.svc.createStaging = func(string) (string, func(), error) { return "", nil, tempdir.ErrNoDrillStaging }
+		f.svc.createStaging = func(string) (tempdir.DrillDir, error) { return tempdir.DrillDir{}, tempdir.ErrNoDrillStaging }
 		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
 		if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, "No drill staging") {
 			t.Fatalf("run = %+v", run)
@@ -552,10 +588,11 @@ func TestStartupRecoversFromACrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	leftover, _, err := tempdir.CreateDrillDir(f.stage)
+	staging, err := tempdir.CreateDrillDir(f.stage)
 	if err != nil {
 		t.Fatal(err)
 	}
+	leftover := staging.Path
 	if err := writeDBFile(filepath.Join(leftover, "app.db"), 1); err != nil {
 		t.Fatal(err)
 	}
@@ -640,6 +677,8 @@ func TestRollup(t *testing.T) {
 		{"passed and failed", []string{"passed", "failed"}, false, db.DrillStatusPartial},
 		{"passed and skipped", []string{"passed", "skipped_image_missing"}, false, db.DrillStatusPartial},
 		{"all skipped", []string{"skipped", "skipped_image_missing"}, false, db.DrillStatusSkipped},
+		{"incomplete", []string{"incomplete"}, false, db.DrillStatusPartial},
+		{"passed and incomplete", []string{"passed", "incomplete"}, false, db.DrillStatusPartial},
 		{"cancelled item", []string{"passed", "cancelled"}, false, db.DrillStatusCancelled},
 		{"stopped", []string{"passed"}, true, db.DrillStatusCancelled},
 	} {
@@ -673,5 +712,211 @@ func TestSummarize(t *testing.T) {
 	}
 	if got := summarize(db.DrillStatusPartial, db.RestoreDrillCounts{Total: 3, Passed: 1, Failed: 1, Skipped: 1}, context.Background()); got != "1 of 3 passed, 1 failed, 1 skipped" {
 		t.Errorf("partial summary = %q", got)
+	}
+}
+
+// fixedKind applies whenever its engine is the recorded dump, and reports res.
+type fixedKind struct {
+	engine string
+	apply  bool
+	res    Result
+}
+
+func (k fixedKind) Engine() string { return k.engine }
+func (k fixedKind) Plan(c Candidate, _ Listing) (Plan, bool) {
+	return Plan{Paths: []string{"config/app.db"}}, k.apply && c.DumpKind == k.engine
+}
+func (k fixedKind) Drill(context.Context, Workspace, Plan) Result { return k.res }
+
+// An item is proven restorable only when every applicable kind passed: a kind
+// that applies but reports nothing fails it, and a recorded dump with no kind
+// here keeps it from passing (#793 review).
+func TestDrillPassesOnlyWhenEveryApplicableKindPassed(t *testing.T) {
+	t.Run("a kind that reports no status fails the item", func(t *testing.T) {
+		f := newFixture(t, fixedKind{engine: "sqlite", apply: true})
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+		if run.Status != db.DrillStatusFailed || !strings.Contains(run.Items[0].ErrorSummary, "reported no result") {
+			t.Fatalf("run = %+v", run)
+		}
+	})
+	t.Run("a recorded dump whose kind does not apply fails the item", func(t *testing.T) {
+		f := newFixture(t, fixedKind{engine: "sqlite"})
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+		if run.Status != db.DrillStatusFailed || !strings.Contains(run.Items[0].ErrorSummary, "holds nothing to drill") || len(f.host.extracted) != 0 {
+			t.Fatalf("run = %+v", run)
+		}
+	})
+	t.Run("SQLite in an item with another dump engine is still drilled", func(t *testing.T) {
+		f := newFixture(t)
+		f.host.list = func(string) (Listing, error) {
+			return Listing{Files: []engine.TarIndexEntry{{Path: "config/app.db", Size: 1, SQLiteSnapshot: true}}}, nil
+		}
+		f.host.fill = fillDB(2)
+		run := f.drill(f.restorePoint(item{"nextcloud", "container", "postgres", 1}))
+		if run.Status != db.DrillStatusPartial || len(run.Items) != 2 {
+			t.Fatalf("run = %+v", run)
+		}
+		got := map[string]string{}
+		for _, it := range run.Items {
+			got[it.DBEngine] = it.Status
+		}
+		if got["sqlite"] != db.DrillItemPassed || got["postgres"] != db.DrillItemSkipped {
+			t.Fatalf("rows = %v", got)
+		}
+	})
+	t.Run("an incomplete item is never passed", func(t *testing.T) {
+		f := newFixture(t, fixedKind{engine: "sqlite", apply: true, res: Result{Status: db.DrillItemIncomplete, Error: "2 more not checked"}})
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+		if run.Status != db.DrillStatusPartial || run.ItemsPassed != 0 {
+			t.Fatalf("run = %+v", run)
+		}
+	})
+}
+
+func TestDrillListingOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, want string
+		err                error
+	}{
+		{"no file list", db.DrillStatusSkipped, "no file list", ErrNoListing},
+		{"unreadable file list", db.DrillStatusFailed, "Could not read the backup's file list: volume list unreadable", errors.New("volume list unreadable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.host.list = func(string) (Listing, error) { return Listing{}, tc.err }
+			run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}, item{"pg", "container", "postgres", 1}))
+			if run.Status != tc.status || len(f.host.extracted) != 0 {
+				t.Fatalf("run = %+v", run)
+			}
+			for _, it := range run.Items {
+				if !strings.Contains(it.ErrorSummary, tc.want) {
+					t.Errorf("item = %+v", it)
+				}
+			}
+		})
+	}
+	t.Run("restore point removed before listing", func(t *testing.T) {
+		f := newFixture(t)
+		var rpID int64
+		f.host.list = func(string) (Listing, error) {
+			if err := f.db.DeleteRestorePoint(rpID); err != nil {
+				return Listing{}, err
+			}
+			return Listing{}, errors.New("object not found")
+		}
+		rp := f.restorePoint(item{"plex", "container", "sqlite", 1})
+		rpID = rp.ID
+		if run := f.drill(rp); !strings.Contains(run.Items[0].ErrorSummary, "removed") {
+			t.Fatalf("run = %+v", run)
+		}
+	})
+	t.Run("cancelled while listing", func(t *testing.T) {
+		f := newFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		f.host.list = func(string) (Listing, error) { cancel(); return Listing{}, context.Canceled }
+		res := f.svc.drillItem(ctx, "", db.RestorePoint{}, Candidate{Name: "plex", Type: "container", DumpKind: "sqlite"})
+		if len(res) != 1 || res[0].Status != db.DrillItemCancelled {
+			t.Fatalf("results = %+v", res)
+		}
+		// Cancelled before it starts: no listing at all.
+		res = f.svc.drillItem(ctx, "", db.RestorePoint{}, Candidate{Name: "pg", Type: "container", DumpKind: "postgres"})
+		if len(res) != 1 || res[0].Status != db.DrillItemCancelled || res[0].DBEngine != "postgres" {
+			t.Fatalf("results = %+v", res)
+		}
+	})
+}
+
+// The guard stops an extraction that outgrows what the backup's file list
+// accounts for, whose free space cannot be read, or whose staging is swapped.
+// Free space that cannot be read before the start fails closed too.
+func TestDrillGuardFailsClosed(t *testing.T) {
+	block := func(f *fixture) {
+		f.host.fill = func(ctx context.Context, _ string, dir string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	t.Run("free space unreadable at the start", func(t *testing.T) {
+		f := newFixture(t)
+		f.svc.freeSpace = func(string) (uint64, error) { return 0, errors.New("statfs failed") }
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+		if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, "Could not read the free space") || len(f.host.extracted) != 0 {
+			t.Fatalf("run = %+v", run)
+		}
+	})
+	t.Run("free space unreadable while restoring", func(t *testing.T) {
+		f := newFixture(t)
+		var calls atomic.Int32
+		f.svc.freeSpace = func(string) (uint64, error) {
+			if calls.Add(1) > 1 {
+				return 0, errors.New("statfs failed")
+			}
+			return 1 << 50, nil
+		}
+		block(f)
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+		if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, "free space could not be read") {
+			t.Fatalf("run = %+v", run)
+		}
+		f.assertStagingGone()
+	})
+	t.Run("restore outgrows its budget", func(t *testing.T) {
+		f := newFixture(t)
+		f.svc.usage = func(string) (int64, error) { return 1 << 40, nil }
+		block(f)
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+		if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, "more than the backup's file list") {
+			t.Fatalf("run = %+v", run)
+		}
+		f.assertStagingGone()
+	})
+	t.Run("staging swapped while restoring", func(t *testing.T) {
+		f := newFixture(t)
+		f.svc.createStaging = func(o string) (tempdir.DrillDir, error) {
+			d, err := tempdir.CreateDrillDir(o)
+			d.Intact = func() error { return errors.New("swapped") }
+			return d, err
+		}
+		block(f)
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+		if run.Status != db.DrillStatusFailed || !strings.Contains(run.Items[0].ErrorSummary, "changed by another process") {
+			t.Fatalf("run = %+v", run)
+		}
+	})
+	t.Run("staging swapped just after restoring", func(t *testing.T) {
+		f := newFixture(t)
+		f.svc.limits.DiskPoll = time.Hour
+		f.svc.createStaging = func(o string) (tempdir.DrillDir, error) {
+			d, err := tempdir.CreateDrillDir(o)
+			d.Intact = func() error { return errors.New("swapped") }
+			return d, err
+		}
+		f.host.fill = fillDB(1)
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1}))
+		if run.Status != db.DrillStatusFailed || !strings.Contains(run.Items[0].ErrorSummary, "nothing it restored was tested") {
+			t.Fatalf("run = %+v", run)
+		}
+	})
+}
+
+func TestDirUsage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a"), make([]byte, 10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "s"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "s", "b"), make([]byte, 5), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc", filepath.Join(dir, "l")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := dirUsage(dir); err != nil || n != 15 {
+		t.Fatalf("dirUsage = %d, %v", n, err)
+	}
+	if _, err := dirUsage(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("missing directory has a usage")
 	}
 }

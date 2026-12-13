@@ -193,6 +193,9 @@ type StagingInfo struct {
 	DiskFreeBytes  uint64        `json:"disk_free_bytes"`
 	DiskTotalBytes uint64        `json:"disk_total_bytes"`
 	Cascade        []CascadeItem `json:"cascade"`
+	// DrillStagingWarning says why Restore Drills will not use the override
+	// (#793): it is on the flash drive or a user share. Backups still may.
+	DrillStagingWarning string `json:"drill_staging_warning,omitempty"`
 }
 
 // CascadeItem represents one level of the staging cascade.
@@ -222,13 +225,6 @@ const drillPrefix = "drill-"
 // temp directory is usable. Restore Drills never stage there: on Unraid it is
 // RAM, and a drill extracts whole Backup Items.
 var ErrNoDrillStaging = errors.New("no staging location for a Restore Drill: set a staging directory under /mnt in Settings → Temporary Work Area, or add a cache pool")
-
-// CreateDrillDir creates a mode-0700 Restore Drill staging directory with the
-// restore cascade (override, then cache pools), never in the system temp
-// directory. Cleanup removes it; ReapDrillDirs removes any a crash left.
-func CreateDrillDir(override string) (string, func(), error) {
-	return createDir(StorageConfig{}, drillPrefix+"*", override, nil, false)
-}
 
 // ReapDrillDirs removes leftover Restore Drill staging directories from the
 // override and every cache pool's .vault-stage. Call it only when no drill is
@@ -613,7 +609,7 @@ func cleanLegacyDirs(seen map[string]bool) {
 // ResolveInfo returns information about which staging directory would be used,
 // without actually creating any directories.
 func ResolveInfo(destinations []StorageConfig, override string) StagingInfo {
-	info := StagingInfo{Override: override}
+	info := StagingInfo{Override: override, DrillStagingWarning: DrillStagingProblem(override)}
 
 	// Separate StageBeside destinations from normal local destinations.
 	var besideDests []string

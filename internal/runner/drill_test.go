@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,10 +28,49 @@ func drillAfterBackup(t *testing.T, source string, dedupDest bool) (db.RestoreDr
 	return drillRun(t, d, run), d
 }
 
+// recordingHost is the Runner as a drill host, recording the files each
+// extraction left in the drill's staging.
+type recordingHost struct {
+	*Runner
+	mu     sync.Mutex
+	staged []string
+}
+
+func (h *recordingHost) ExtractForDrill(ctx context.Context, rp db.RestorePoint, item, typ string, paths []string, dir, scratch string) error {
+	err := h.Runner.ExtractForDrill(ctx, rp, item, typ, paths, dir, scratch)
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && d.Type().IsRegular() {
+			rel, _ := filepath.Rel(dir, p)
+			h.mu.Lock()
+			h.staged = append(h.staged, filepath.ToSlash(rel))
+			h.mu.Unlock()
+		}
+		return nil
+	})
+	return err
+}
+
 // drillRun drills the Restore Point of a finished Backup Run.
+//
+// While the drill runs the system temp directory is read-only, holding only
+// the drill's staging, so anything the restore tried to write there instead
+// of the drill's own staging fails the drill (when the test does not run as
+// root). The staging is in the test's temp directory, which is RAM on an
+// Unraid host, so the RAM check is relaxed.
 func drillRun(t *testing.T, d *db.DB, run db.JobRun) db.RestoreDrillRun {
 	t.Helper()
-	stage := t.TempDir()
+	got, _ := drillRunStaged(t, d, run)
+	return got
+}
+
+// drillRunStaged is drillRun, also returning the files the drill restored.
+func drillRunStaged(t *testing.T, d *db.DB, run db.JobRun) (db.RestoreDrillRun, []string) {
+	t.Helper()
+	tmp := t.TempDir()
+	stage := filepath.Join(tmp, "stage")
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.SetSetting("staging_dir_override", stage); err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +78,14 @@ func drillRun(t *testing.T, d *db.DB, run db.JobRun) db.RestoreDrillRun {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := New(d, nil, make([]byte, 32))
-	svc := drill.NewService(d, r, drill.Limits{}, drill.DefaultKinds()...)
+	t.Setenv("TMPDIR", tmp)
+	if err := os.Chmod(tmp, 0o500); err != nil { // #nosec G302 -- a read-only test directory
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tmp, 0o700) }) // #nosec G302 -- restored so the test can remove it
+	host := &recordingHost{Runner: New(d, nil, make([]byte, 32))}
+	svc := drill.NewService(d, host, drill.Limits{}, drill.DefaultKinds()...)
+	svc.SetRAMCheck(func(string) bool { return false })
 	started, err := svc.Start(context.Background(), drill.Request{JobID: run.JobID, RestorePoint: rp})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -49,14 +95,12 @@ func drillRun(t *testing.T, d *db.DB, run db.JobRun) db.RestoreDrillRun {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Every drill staging directory is gone afterwards.
+	// Every staging directory is gone afterwards.
 	entries, _ := os.ReadDir(filepath.Join(stage, ".vault-stage"))
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "drill-") {
-			t.Errorf("drill staging %s left behind", e.Name())
-		}
+		t.Errorf("staging %s left behind", e.Name())
 	}
-	return got
+	return got, host.staged
 }
 
 // snapshotTree records every file under dir with its bytes and mtime.
@@ -89,12 +133,21 @@ func TestSQLiteRestoreDrillEndToEnd(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeSQLiteDB791(t, filepath.Join(src, "sub", "other.sqlite"))
+			if err := os.WriteFile(filepath.Join(src, "notes.txt"), []byte("not a database"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			backup, d := runSQLiteFolderJob791(t, src, dedupDest)
 			before := snapshotTree(t, src)
 
-			run := drillRun(t, d, backup)
+			run, staged := drillRunStaged(t, d, backup)
 			if run.Status != db.DrillStatusPassed || len(run.Items) != 1 {
 				t.Fatalf("drill = %+v", run)
+			}
+			// Only the databases were restored.
+			for _, f := range staged {
+				if !strings.HasSuffix(f, ".db") && !strings.HasSuffix(f, ".sqlite") {
+					t.Errorf("restored %s, which is not a database", f)
+				}
 			}
 			it := run.Items[0]
 			if it.ItemName != "appdata" || it.DBEngine != "sqlite" || !strings.Contains(it.ProbeDetail, "2 of 2 SQLite databases passed") {
@@ -137,22 +190,23 @@ func TestExtractForDrillHoldsTheDestinationAndIsolates(t *testing.T) {
 		t.Fatal(err)
 	}
 	rp := db.RestorePoint{ID: 7, JobID: jobID}
-	dir := t.TempDir()
+	dir, scratch := t.TempDir(), t.TempDir()
+	want := []string{"/config/app.db"}
 	called := false
 	r.drillRestoreFn = func(ctx context.Context, got db.RestorePoint, item, typ, dest, _ string, paths []string, clean bool, _ restoreProgressReporter) error {
 		called = true
 		if _, ok := maintlock.TryExclusiveDestination(d, destID); ok {
 			t.Error("the Destination could be claimed for deletion during the drill")
 		}
-		if !engine.IsIsolatedDrill(ctx) || !destinationReadOnly(ctx) {
-			t.Error("drill context is not isolated and read-only")
+		if !engine.IsIsolatedDrill(ctx) || !destinationReadOnly(ctx) || engine.RestoreScratch(ctx) != scratch {
+			t.Error("drill context is not isolated, read-only and scratch-bound")
 		}
-		if got.ID != 7 || item != "plex" || typ != "container" || dest != dir || paths != nil || clean {
+		if got.ID != 7 || item != "plex" || typ != "container" || dest != dir || fmt.Sprint(paths) != fmt.Sprint(want) || clean {
 			t.Errorf("restore(%d, %s, %s, %s, %v, %v)", got.ID, item, typ, dest, paths, clean)
 		}
 		return nil
 	}
-	if err := r.ExtractForDrill(context.Background(), rp, "plex", "container", dir); err != nil || !called {
+	if err := r.ExtractForDrill(context.Background(), rp, "plex", "container", want, dir, scratch); err != nil || !called {
 		t.Fatalf("ExtractForDrill = %v (called %v)", err, called)
 	}
 	release, ok := maintlock.TryExclusiveDestination(d, destID)
@@ -161,24 +215,37 @@ func TestExtractForDrillHoldsTheDestinationAndIsolates(t *testing.T) {
 	}
 	release()
 
+	called = false
 	for _, tc := range []struct {
-		name, typ, dir string
-		rp             db.RestorePoint
+		name, typ, dir, scratch string
+		paths                   []string
+		rp                      db.RestorePoint
 	}{
-		{"vm", "vm", dir, rp},
-		{"relative staging", "folder", "stage", rp},
-		{"empty staging", "folder", "", rp},
-		{"missing job", "folder", dir, db.RestorePoint{ID: 8, JobID: 9999}},
+		{"vm", "vm", dir, scratch, want, rp},
+		{"relative staging", "folder", "stage", scratch, want, rp},
+		{"empty staging", "folder", "", scratch, want, rp},
+		{"relative scratch", "folder", dir, "scratch", want, rp},
+		{"whole item", "folder", dir, scratch, nil, rp},
+		{"missing job", "folder", dir, scratch, want, db.RestorePoint{ID: 8, JobID: 9999}},
 	} {
-		if err := r.ExtractForDrill(context.Background(), tc.rp, "x", tc.typ, tc.dir); err == nil {
+		if err := r.ExtractForDrill(context.Background(), tc.rp, "x", tc.typ, tc.paths, tc.dir, tc.scratch); err == nil {
 			t.Errorf("%s: want a refusal", tc.name)
 		}
 	}
-	called = false
 	flashRP := db.RestorePoint{ID: 9, JobID: jobID, Metadata: `{"flash_items":{"flash":{}}}`}
-	if err := r.ExtractForDrill(context.Background(), flashRP, "flash", "folder", dir); err == nil || !strings.Contains(err.Error(), "flash") || called {
+	if err := r.ExtractForDrill(context.Background(), flashRP, "flash", "folder", want, dir, scratch); err == nil || !strings.Contains(err.Error(), "flash") || called {
 		t.Fatalf("Flash Drive Backup = %v (restored %v)", err, called)
 	}
+
+	// Waiting for Destination maintenance ends with the drill's context
+	// (Cancel, the time limit, daemon shutdown) instead of blocking it.
+	release, _ = maintlock.TryExclusiveDestination(d, destID)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := r.ExtractForDrill(ctx, rp, "plex", "container", want, dir, scratch); !errors.Is(err, context.Canceled) || called {
+		t.Fatalf("waiting on a claimed Destination = %v (restored %v)", err, called)
+	}
+	release()
 }
 
 func TestDrillNeverCreatesADedupRepository(t *testing.T) {

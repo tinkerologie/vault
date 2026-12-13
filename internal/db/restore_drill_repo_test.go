@@ -332,3 +332,63 @@ func TestTruncateText(t *testing.T) {
 		t.Fatalf("cut inside a rune: %q", got)
 	}
 }
+
+// drillRows records one finished drill of item with one row per engine:status.
+func drillRows(t *testing.T, d *DB, jobID int64, rpID *int64, started time.Time, item string, rows ...[2]string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	id, err := d.CreateRestoreDrillRun(ctx, RestoreDrillRun{JobID: jobID, RestorePointID: rpID, StartedAt: started})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if _, err := d.AddRestoreDrillItem(ctx, RestoreDrillItem{DrillRunID: id, ItemName: item, DBEngine: r[0], Status: r[1]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.FinishRestoreDrillRun(ctx, id, DrillStatusPartial, "", RestoreDrillCounts{}, started.Add(time.Minute), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// An item is proven restorable by a drill only when every one of its rows in
+// that drill passed; the latest status shows the worst row (#793 review).
+func TestDrillItemStatusesNeedEveryRowPassed(t *testing.T) {
+	d := openDrillDB(t)
+	ctx := context.Background()
+	jobID, rpID, _ := seedDrillJob(t, d, "apps")
+	now := time.Now()
+	full := drillRows(t, d, jobID, &rpID, now.Add(-3*time.Hour), "nextcloud", [2]string{"sqlite", DrillItemPassed})
+	drillRows(t, d, jobID, &rpID, now.Add(-2*time.Hour), "nextcloud",
+		[2]string{"sqlite", DrillItemPassed}, [2]string{"postgres", DrillItemSkipped})
+
+	got, err := d.ListDrillItemStatuses(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nc DrillItemStatus
+	for _, s := range got {
+		if s.ItemName == "nextcloud" {
+			nc = s
+		}
+	}
+	if nc.Latest == nil || nc.Latest.Status != DrillItemSkipped || nc.Latest.DBEngine != "postgres" {
+		t.Fatalf("latest = %+v", nc.Latest)
+	}
+	if nc.LastPassed == nil || nc.LastPassed.DrillRunID != full {
+		t.Fatalf("last passed = %+v, want drill %d", nc.LastPassed, full)
+	}
+
+	// Pruning keeps that fully passed drill, even though a later drill holds
+	// a newer passed sqlite row.
+	old := drillRows(t, d, jobID, &rpID, now.Add(-300*24*time.Hour), "radarr", [2]string{"sqlite", DrillItemPassed})
+	drillRows(t, d, jobID, &rpID, now.Add(-200*24*time.Hour), "radarr",
+		[2]string{"sqlite", DrillItemPassed}, [2]string{"postgres", DrillItemSkipped})
+	if _, err := d.PruneRestoreDrillHistory(ctx, now, RestoreDrillRetention); err != nil {
+		t.Fatal(err)
+	}
+	if run, err := d.GetRestoreDrillRun(ctx, old); err != nil || len(run.Items) != 1 {
+		t.Fatalf("the latest fully passed drill was pruned: %+v %v", run, err)
+	}
+}

@@ -29,6 +29,25 @@ type RestoreTrust struct {
 
 type restoreTrustKey struct{}
 type isolatedDrillKey struct{}
+type restoreScratchKey struct{}
+
+// WithRestoreScratch makes dir the parent of every scratch directory a
+// restore under ctx creates (sidecars materialised from a deduplicated
+// manifest, downloaded archives), instead of the system temp directory or
+// the staging cascade. Restore Drills use it to keep everything inside the
+// drill's own staging (#793, ADR 0016).
+func WithRestoreScratch(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, restoreScratchKey{}, dir)
+}
+
+// RestoreScratch returns the directory set by WithRestoreScratch, or "".
+func RestoreScratch(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(restoreScratchKey{}).(string)
+	return v
+}
 
 // WithIsolatedDrill marks ctx as a non-destructive isolated restore drill.
 // Container restores under an isolated drill extract volumes into the isolated

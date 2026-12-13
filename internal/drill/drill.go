@@ -24,6 +24,7 @@ import (
 	"unicode"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 )
 
 // Candidate is a DB-backed Backup Item of a Restore Point: one whose backup
@@ -40,10 +41,39 @@ type Candidate struct {
 	Captured bool `json:"captured"`
 }
 
+// Listing is what the backup recorded for one Backup Item: its files at the
+// Restore Point (the whole chain merged for an incremental), read from the
+// backup's own file lists or deduplicated manifest, never from the restored
+// files. Container paths are container-internal ("/config/app.db"); folder
+// paths are relative to the folder.
+type Listing struct {
+	Files []engine.TarIndexEntry
+	// DownloadBytes is what the restore downloads before extracting: the
+	// classic archives of every chain step that holds the item. A
+	// deduplicated restore streams chunks and downloads nothing first.
+	DownloadBytes int64
+}
+
+// ErrNoListing reports a backup with no file list. A drill cannot tell which
+// databases such a backup holds, so it does not drill it.
+var ErrNoListing = errors.New("this backup has no file list, so a Restore Drill cannot tell which databases it holds")
+
+// Plan is what one kind needs from a Backup Item, decided from the Listing.
+type Plan struct {
+	// Paths are the listed files to extract: databases and their sidecars.
+	Paths []string
+	// Expected are the listed databases the kind must find and check.
+	Expected []engine.TarIndexEntry
+	// Omitted counts listed candidates left out of Expected by a bound. An
+	// item with omissions is never recorded as passed.
+	Omitted int
+}
+
 // Workspace is one Backup Item extracted for a drill.
 type Workspace struct {
-	// Dir is the mode-0700 staging directory Vault created for this item and
-	// removes after every kind has run. Nothing outside it may be written.
+	// Dir is the mode-0700 directory the planned files were restored into.
+	// Vault created it and removes it after every kind has run. Nothing
+	// outside it may be written.
 	Dir          string
 	Item         Candidate
 	RestorePoint db.RestorePoint
@@ -59,8 +89,8 @@ type Result struct {
 	// ProbeDetail says what was tested, for the operator ("2 SQLite
 	// databases passed: ..."). It must name paths relative to Workspace.Dir.
 	ProbeDetail string
-	// Error is the reason for a failed, skipped or cancelled result. The
-	// service strips the staging path and bounds it before storing.
+	// Error is the reason for a failed, incomplete, skipped or cancelled
+	// result. The service strips the staging path and bounds it.
 	Error string
 }
 
@@ -70,17 +100,20 @@ type Result struct {
 // Workspace.Dir, never start a container or VM from drilled data with access
 // to the network, production data or host devices, honour ctx, and return
 // within the service's time limit.
+//
+// Which kinds run on an item is decided from what the backup recorded, never
+// from what happens to be on disk: a kind applies when its Plan says so. The
+// item is proven restorable only when every applicable kind passed; a kind
+// that applies but reports no status fails the item.
 type Kind interface {
 	// Engine is the db_engine recorded on the kind's results, such as "sqlite".
 	Engine() string
-	// Wants reports whether this kind proves c's recorded Database Dump. An
-	// item is extracted only when some kind wants it; an item no kind wants
-	// is recorded as skipped without being extracted.
-	Wants(c Candidate) bool
-	// Drill tests the extracted item. Every kind runs on every extracted
-	// item; ok=false means the item holds nothing for this kind and no result
-	// is recorded. A kind that wants the item must return a result.
-	Drill(ctx context.Context, ws Workspace) (res Result, ok bool)
+	// Plan reports whether the kind applies to c, from c's recorded Database
+	// Dump and the item's Listing, and which listed files it needs.
+	Plan(c Candidate, l Listing) (Plan, bool)
+	// Drill tests the files the plan named, restored under ws.Dir. It must
+	// return a status.
+	Drill(ctx context.Context, ws Workspace, p Plan) Result
 }
 
 // maxCandidates bounds the Backup Items of one drill.
@@ -124,12 +157,13 @@ func CandidatesFromRunLog(runLog string, rp db.RestorePoint) []Candidate {
 
 // Rollup computes a drill's status and counts from its item results. A drill
 // stopped part-way is cancelled. Otherwise it passed when every result
-// passed, failed when results failed and none passed, partial when some
-// passed and others failed or were skipped, and skipped when nothing was
-// tested (no results, or every one skipped).
+// passed, failed when results failed and none passed, skipped when nothing
+// was tested (no results, or every one skipped), and partial otherwise: an
+// incomplete result (some databases checked, not all) is never passed.
 func Rollup(items []db.RestoreDrillItem, stopped bool) (string, db.RestoreDrillCounts) {
 	var c db.RestoreDrillCounts
 	cancelled := stopped
+	incomplete := 0
 	for _, it := range items {
 		c.Total++
 		switch it.Status {
@@ -139,6 +173,11 @@ func Rollup(items []db.RestoreDrillItem, stopped bool) (string, db.RestoreDrillC
 			c.Failed++
 		case db.DrillItemCancelled:
 			cancelled = true
+		case db.DrillItemIncomplete:
+			// Some databases checked, not all: never passed, counted with
+			// the skipped ones.
+			incomplete++
+			c.Skipped++
 		default:
 			c.Skipped++
 		}
@@ -146,7 +185,7 @@ func Rollup(items []db.RestoreDrillItem, stopped bool) (string, db.RestoreDrillC
 	switch {
 	case cancelled:
 		return db.DrillStatusCancelled, c
-	case c.Total == 0 || c.Skipped == c.Total:
+	case c.Total == 0 || (c.Skipped == c.Total && incomplete == 0):
 		return db.DrillStatusSkipped, c
 	case c.Passed == c.Total:
 		return db.DrillStatusPassed, c

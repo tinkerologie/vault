@@ -101,7 +101,42 @@ func writeCorruptDB(t *testing.T, path string) {
 }
 
 func sqliteWS(dir, dumpKind string) Workspace {
-	return Workspace{Dir: dir, Item: Candidate{Name: "plex", Type: "container", DumpKind: dumpKind}}
+	return Workspace{Dir: dir, Item: Candidate{Name: "plex", Type: "folder", DumpKind: dumpKind}}
+}
+
+// listingOf records dir as a folder backup's file list would: every regular
+// file, relative, with its size. Files in snapshots carry the SQLite Online
+// Backup mark.
+func listingOf(t *testing.T, dir string, snapshots ...string) Listing {
+	t.Helper()
+	marked := map[string]bool{}
+	for _, s := range snapshots {
+		marked[s] = true
+	}
+	files, err := stagedFiles(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var l Listing
+	for _, f := range files {
+		info, err := os.Stat(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Files = append(l.Files, engine.TarIndexEntry{Path: f, Size: info.Size(), SQLiteSnapshot: marked[f]})
+	}
+	return l
+}
+
+// planAndDrill plans from dir's listing and drills dir.
+func planAndDrill(t *testing.T, k SQLite, ctx context.Context, dir, dumpKind string, snapshots ...string) (Plan, Result) {
+	t.Helper()
+	ws := sqliteWS(dir, dumpKind)
+	p, ok := k.Plan(ws.Item, listingOf(t, dir, snapshots...))
+	if !ok {
+		t.Fatalf("the SQLite kind does not apply to %s", dir)
+	}
+	return p, k.Drill(ctx, ws, p)
 }
 
 func TestSQLiteKindPassesHealthyDatabases(t *testing.T) {
@@ -117,9 +152,9 @@ func TestSQLiteKindPassesHealthyDatabases(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res, ok := SQLite{}.Drill(context.Background(), sqliteWS(dir, "sqlite"))
-	if !ok || res.Status != db.DrillItemPassed {
-		t.Fatalf("Drill = %+v, %v", res, ok)
+	p, res := planAndDrill(t, SQLite{}, context.Background(), dir, "sqlite")
+	if res.Status != db.DrillItemPassed {
+		t.Fatalf("Drill = %+v", res)
 	}
 	for _, want := range []string{"3 of 3 SQLite databases passed", "config/app.db (integrity_check", "state (", "wal.sqlite ("} {
 		if !strings.Contains(res.ProbeDetail, want) {
@@ -129,34 +164,123 @@ func TestSQLiteKindPassesHealthyDatabases(t *testing.T) {
 	if strings.Contains(res.ProbeDetail, dir) {
 		t.Errorf("probe detail names the staging path: %q", res.ProbeDetail)
 	}
+	// Only databases and their sidecars are restored.
+	got := strings.Join(p.Paths, ",")
+	if strings.Contains(got, "notes.txt") || !strings.Contains(got, "state-wal") || !strings.Contains(got, "wal.sqlite-wal") {
+		t.Errorf("planned paths = %s", got)
+	}
 }
 
 func TestSQLiteKindFailsACorruptDatabase(t *testing.T) {
 	dir := t.TempDir()
 	writeDB(t, filepath.Join(dir, "good.db"), 5)
 	writeCorruptDB(t, filepath.Join(dir, "bad.db"))
-	res, ok := SQLite{}.Drill(context.Background(), sqliteWS(dir, "sqlite"))
-	if !ok || res.Status != db.DrillItemFailed {
-		t.Fatalf("Drill = %+v, %v", res, ok)
+	_, res := planAndDrill(t, SQLite{}, context.Background(), dir, "sqlite")
+	if res.Status != db.DrillItemFailed {
+		t.Fatalf("Drill = %+v", res)
 	}
 	if !strings.HasPrefix(res.Error, "bad.db: integrity_check failed") || !strings.Contains(res.ProbeDetail, "1 of 2 SQLite databases passed: good.db") {
 		t.Fatalf("result = %+v", res)
 	}
 }
 
-func TestSQLiteKindWithNoDatabases(t *testing.T) {
+func TestSQLiteKindPlan(t *testing.T) {
+	plex := Candidate{Name: "plex", Type: "container", DumpKind: "sqlite"}
+	pg := Candidate{Name: "pg", Type: "container", DumpKind: "postgres"}
+	listing := Listing{Files: []engine.TarIndexEntry{
+		{Path: "/config/notes.txt", Size: 1},
+		{Path: "/config/cache", IsDir: true},
+		{Path: "/config/link.db", IsSymlink: true},
+		{Path: "/config/app.db", Size: 10},
+		{Path: "/config/app.db-wal", Size: 3},
+		{Path: "/config/app.db-journal", Size: 2},
+	}}
+	p, ok := SQLite{}.Plan(plex, listing)
+	if !ok || len(p.Expected) != 1 || strings.Join(p.Paths, ",") != "/config/app.db,/config/app.db-wal,/config/app.db-journal" {
+		t.Fatalf("plan = %+v, %v", p, ok)
+	}
+	// Another engine's item has nothing for this kind unless the backup
+	// recorded a verified SQLite snapshot in it.
+	if p, ok := (SQLite{}).Plan(pg, listing); ok {
+		t.Fatalf("raw database files of a Postgres item planned: %+v", p)
+	}
+	listing.Files = append(listing.Files, engine.TarIndexEntry{Path: "/data/side.sqlite", SQLiteSnapshot: true})
+	p, ok = SQLite{}.Plan(pg, listing)
+	if !ok || len(p.Expected) != 1 || p.Expected[0].Path != "/data/side.sqlite" {
+		t.Fatalf("a verified snapshot in a Postgres item = %+v, %v", p, ok)
+	}
+	// Verified snapshots are planned before name matches.
+	p, _ = SQLite{}.Plan(plex, listing)
+	if len(p.Expected) != 2 || p.Expected[0].Path != "/data/side.sqlite" {
+		t.Fatalf("plan order = %+v", p.Expected)
+	}
+	// A recorded SQLite dump with no database listed still applies, and fails.
+	p, ok = SQLite{}.Plan(plex, Listing{Files: []engine.TarIndexEntry{{Path: "/config/a.txt"}}})
+	if !ok || len(p.Expected) != 0 {
+		t.Fatalf("empty plan = %+v, %v", p, ok)
+	}
+	if res := (SQLite{}).Drill(context.Background(), sqliteWS(t.TempDir(), "sqlite"), p); res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "holds none") {
+		t.Fatalf("drill of an empty plan = %+v", res)
+	}
+}
+
+func TestSQLiteKindFailsWhenAnExpectedDatabaseIsMissing(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("x"), 0o600); err != nil {
+	writeDB(t, filepath.Join(dir, "a.db"), 1)
+	writeDB(t, filepath.Join(dir, "b.db"), 1)
+	ws := sqliteWS(dir, "sqlite")
+	p, _ := SQLite{}.Plan(ws.Item, listingOf(t, dir, "b.db"))
+	// The restore did not bring back the verified snapshot.
+	if err := os.Remove(filepath.Join(dir, "b.db")); err != nil {
 		t.Fatal(err)
 	}
-	// The backup recorded SQLite, so finding none is a failure...
-	res, ok := SQLite{}.Drill(context.Background(), sqliteWS(dir, "sqlite"))
-	if !ok || res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "none were found") {
-		t.Fatalf("wanted item without databases = %+v, %v", res, ok)
+	res := SQLite{}.Drill(context.Background(), ws, p)
+	if res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "b.db: listed in the backup but not restored") {
+		t.Fatalf("missing database = %+v", res)
 	}
-	// ...while another engine's item simply has nothing for this kind.
-	if res, ok := (SQLite{}).Drill(context.Background(), sqliteWS(dir, "postgres")); ok {
-		t.Fatalf("other engine = %+v, want no result", res)
+	// A verified snapshot restored as something that is not SQLite fails.
+	if err := os.WriteFile(filepath.Join(dir, "b.db"), []byte("garbage, not a database at all"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res = SQLite{}.Drill(context.Background(), ws, p)
+	if res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "the restored file is not one") {
+		t.Fatalf("snapshot restored as junk = %+v", res)
+	}
+	// So does a database restored as a directory.
+	if err := os.Remove(filepath.Join(dir, "b.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "b.db"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res = SQLite{}.Drill(context.Background(), ws, Plan{Expected: []engine.TarIndexEntry{{Path: "b.db"}}})
+	if res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "not restored") {
+		t.Fatalf("database restored as a directory = %+v", res)
+	}
+	// Only look-alikes listed: nothing was proven.
+	junk := t.TempDir()
+	if err := os.WriteFile(filepath.Join(junk, "Thumbs.db"), []byte("not sqlite, a thumbnail cache"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, res := planAndDrill(t, SQLite{}, context.Background(), junk, "sqlite"); res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "None of the files") {
+		t.Fatalf("look-alikes only = %+v", res)
+	}
+}
+
+func TestLocateMatchesContainerVolumes(t *testing.T) {
+	expected := []engine.TarIndexEntry{{Path: "/config/app.db"}, {Path: "/data/app.db"}, {Path: "/config/sub/x.db"}, {Path: "/gone/y.db"}}
+	staged := []string{"appdata-config/app.db", "appdata-config/sub/x.db", "media/app.db"}
+	got := locate("container", expected, staged)
+	if got[0] == "" || got[1] == "" || got[0] == got[1] || got[2] != "appdata-config/sub/x.db" || got[3] != "" {
+		t.Fatalf("locate = %q", got)
+	}
+	// One restored file cannot prove two listed databases.
+	got = locate("container", []engine.TarIndexEntry{{Path: "/a/app.db"}, {Path: "/b/app.db"}}, []string{"v/app.db"})
+	if (got[0] == "") == (got[1] == "") {
+		t.Fatalf("one file claimed twice: %q", got)
+	}
+	if got := locate("folder", []engine.TarIndexEntry{{Path: "./x/app.db"}}, []string{"x/app.db"}); got[0] != "x/app.db" {
+		t.Fatalf("folder locate = %q", got)
 	}
 }
 
@@ -165,15 +289,16 @@ func TestSQLiteKindNeverFollowsLinks(t *testing.T) {
 	outside := t.TempDir()
 	writeDB(t, filepath.Join(outside, "live.db"), 3)
 	writeCorruptDB(t, filepath.Join(outside, "corrupt.db"))
-	// A restored link to a database, and a restored link to a directory of
-	// databases, must not be opened.
+	writeDB(t, filepath.Join(dir, "real.db"), 2)
+	// The backup listed linked.db and linkdir/corrupt.db as regular files,
+	// but the restore produced links: neither may be opened.
+	p := Plan{Expected: []engine.TarIndexEntry{{Path: "real.db"}, {Path: "linked.db"}, {Path: "linkdir/corrupt.db"}}}
 	if err := os.Symlink(filepath.Join(outside, "live.db"), filepath.Join(dir, "linked.db")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, filepath.Join(dir, "linkdir")); err != nil {
 		t.Fatal(err)
 	}
-	writeDB(t, filepath.Join(dir, "real.db"), 2)
 	// A restored -wal link beside a real database would make SQLite read a
 	// live file: it is removed from the staging, not followed.
 	walTarget := filepath.Join(outside, "live.db-wal")
@@ -188,9 +313,9 @@ func TestSQLiteKindNeverFollowsLinks(t *testing.T) {
 		opened = append(opened, p)
 		return engine.CheckSQLiteIntegrity(ctx, p)
 	}}
-	res, ok := k.Drill(context.Background(), sqliteWS(dir, "sqlite"))
-	if !ok || res.Status != db.DrillItemPassed {
-		t.Fatalf("Drill = %+v, %v", res, ok)
+	res := k.Drill(context.Background(), sqliteWS(dir, "sqlite"), p)
+	if res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "linked.db: listed in the backup but not restored") {
+		t.Fatalf("Drill = %+v", res)
 	}
 	if len(opened) != 1 || opened[0] != filepath.Join(dir, "real.db") {
 		t.Fatalf("opened %v, want only real.db", opened)
@@ -207,35 +332,47 @@ func TestSQLiteKindCancellationAndCheckErrors(t *testing.T) {
 	dir := t.TempDir()
 	writeDB(t, filepath.Join(dir, "a.db"), 1)
 	writeDB(t, filepath.Join(dir, "b.db"), 1)
+	ws := sqliteWS(dir, "sqlite")
+	p, _ := SQLite{}.Plan(ws.Item, listingOf(t, dir))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	k := SQLite{Check: func(_ context.Context, p string) (engine.SQLiteCheck, error) {
 		cancel() // the drill is cancelled during the first check
 		return engine.SQLiteCheck{}, context.Canceled
 	}}
-	res, ok := k.Drill(ctx, sqliteWS(dir, "sqlite"))
-	if !ok || res.Status != db.DrillItemCancelled {
-		t.Fatalf("cancelled = %+v, %v", res, ok)
+	if res := k.Drill(ctx, ws, p); res.Status != db.DrillItemCancelled {
+		t.Fatalf("cancelled = %+v", res)
 	}
 
 	timeout := SQLite{Check: func(context.Context, string) (engine.SQLiteCheck, error) {
 		return engine.SQLiteCheck{}, fmt.Errorf("integrity_check did not finish within 5m0s: %w", context.DeadlineExceeded)
 	}}
-	res, _ = timeout.Drill(context.Background(), sqliteWS(dir, "sqlite"))
-	if res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "a.db: integrity_check did not finish") {
+	if res := timeout.Drill(context.Background(), ws, p); res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "a.db: integrity_check did not finish") {
 		t.Fatalf("timed out check = %+v", res)
+	}
+
+	// Cancelled between databases.
+	between, cancelBetween := context.WithCancel(context.Background())
+	once := SQLite{Check: func(ctx context.Context, p string) (engine.SQLiteCheck, error) {
+		cancelBetween()
+		return engine.SQLiteCheck{Mode: engine.SQLiteIntegrityCheck, OK: true}, nil
+	}}
+	if res := once.Drill(between, ws, p); res.Status != db.DrillItemCancelled || !strings.Contains(res.ProbeDetail, "1 of 1") {
+		t.Fatalf("cancelled between databases = %+v", res)
 	}
 
 	gone, cancelGone := context.WithCancel(context.Background())
 	cancelGone()
-	if res, ok := (SQLite{}).Drill(gone, sqliteWS(dir, "sqlite")); !ok || res.Status != db.DrillItemCancelled {
-		t.Fatalf("cancelled before discovery = %+v, %v", res, ok)
+	if res := (SQLite{}).Drill(gone, ws, p); res.Status != db.DrillItemCancelled {
+		t.Fatalf("cancelled before discovery = %+v", res)
 	}
-	if res, ok := (SQLite{}).Drill(context.Background(), sqliteWS(filepath.Join(dir, "missing"), "sqlite")); !ok || res.Status != db.DrillItemFailed {
-		t.Fatalf("unreadable staging = %+v, %v", res, ok)
+	if res := (SQLite{}).Drill(context.Background(), sqliteWS(filepath.Join(dir, "missing"), "sqlite"), p); res.Status != db.DrillItemFailed {
+		t.Fatalf("unreadable staging = %+v", res)
 	}
 }
 
+// An item holding more databases than the per-item bound is never proven
+// restorable: the ones checked pass, the item is incomplete (#793 review).
 func TestSQLiteKindBoundsDatabasesAndProblems(t *testing.T) {
 	dir := t.TempDir()
 	template := filepath.Join(t.TempDir(), "t.db")
@@ -249,25 +386,41 @@ func TestSQLiteKindBoundsDatabasesAndProblems(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Look-alikes do not count towards the bound.
+	for i := range 5 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("a%d.db", i)), []byte("a thumbnail cache, not sqlite"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	checked := 0
 	k := SQLite{Check: func(context.Context, string) (engine.SQLiteCheck, error) {
 		checked++
 		return engine.SQLiteCheck{Mode: engine.SQLiteIntegrityCheck, OK: true, Bytes: 4096}, nil
 	}}
-	res, _ := k.Drill(context.Background(), sqliteWS(dir, "sqlite"))
-	if checked != maxSQLiteDatabases || res.Status != db.DrillItemPassed || !strings.Contains(res.ProbeDetail, "2 more not checked") {
+	_, res := planAndDrill(t, k, context.Background(), dir, "sqlite")
+	if checked != maxSQLiteDatabases || res.Status != db.DrillItemIncomplete ||
+		!strings.Contains(res.ProbeDetail, "2 more not checked") || !strings.Contains(res.Error, "not proven restorable") {
 		t.Fatalf("checked %d, result %+v", checked, res)
 	}
 
-	many := SQLite{Check: func(context.Context, string) (engine.SQLiteCheck, error) {
+	// The candidate bound: listed files beyond it are counted as not checked.
+	var many Listing
+	for i := range maxSQLiteCandidates + 3 {
+		many.Files = append(many.Files, engine.TarIndexEntry{Path: fmt.Sprintf("d%04d.db", i)})
+	}
+	p, _ := SQLite{}.Plan(Candidate{DumpKind: "sqlite"}, many)
+	if len(p.Expected) != maxSQLiteCandidates || p.Omitted != 3 {
+		t.Fatalf("candidate bound: %d expected, %d omitted", len(p.Expected), p.Omitted)
+	}
+
+	problems := SQLite{Check: func(context.Context, string) (engine.SQLiteCheck, error) {
 		return engine.SQLiteCheck{Mode: engine.SQLiteQuickCheck, Problems: []string{"p1", "p2", "p3", "p4", "p5"}}, nil
 	}}
 	one := t.TempDir()
 	if err := os.WriteFile(filepath.Join(one, "x.db"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res, _ = many.Drill(context.Background(), sqliteWS(one, "sqlite"))
-	if res.Error != "x.db: quick_check failed: p1; p2; p3 (+2 more)" {
+	if _, res := planAndDrill(t, problems, context.Background(), one, "sqlite"); res.Error != "x.db: quick_check failed: p1; p2; p3 (+2 more)" {
 		t.Fatalf("problems = %q", res.Error)
 	}
 }
@@ -275,6 +428,8 @@ func TestSQLiteKindBoundsDatabasesAndProblems(t *testing.T) {
 func TestDropLinkedSidecarsReportsFailures(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "a.db")
+	writeDB(t, dbPath, 1)
+	p, _ := SQLite{}.Plan(Candidate{DumpKind: "sqlite"}, listingOf(t, dir))
 	// A directory where a sidecar should be is not a regular file and is
 	// not empty, so it cannot be removed: the database fails, unopened.
 	if err := os.MkdirAll(filepath.Join(dbPath+"-shm", "x"), 0o700); err != nil {
@@ -283,8 +438,7 @@ func TestDropLinkedSidecarsReportsFailures(t *testing.T) {
 	if err := dropLinkedSidecars(dbPath); err == nil {
 		t.Fatal("want an error for a sidecar that cannot be removed")
 	}
-	writeDB(t, dbPath, 1)
-	res, _ := SQLite{}.Drill(context.Background(), sqliteWS(dir, "sqlite"))
+	res := SQLite{}.Drill(context.Background(), sqliteWS(dir, "sqlite"), p)
 	if res.Status != db.DrillItemFailed || !strings.Contains(res.Error, "a.db: removing the restored a.db-shm") {
 		t.Fatalf("result = %+v", res)
 	}

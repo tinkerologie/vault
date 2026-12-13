@@ -10,10 +10,14 @@ import (
 
 func TestCreateDrillDirUsesOverrideWithPrivateMode(t *testing.T) {
 	t.Cleanup(SetCachePathsForTest([]string{"/nonexistent-cache-path"}))
-	override := t.TempDir()
-	dir, cleanup, err := CreateDrillDir(override)
+	override := realTempDir(t)
+	staging, err := CreateDrillDir(override)
 	if err != nil {
 		t.Fatal(err)
+	}
+	dir, cleanup := staging.Path, staging.Cleanup
+	if err := staging.Intact(); err != nil {
+		t.Fatalf("a fresh drill dir is not intact: %v", err)
 	}
 	if filepath.Dir(dir) != filepath.Join(override, StageDirName) || !strings.HasPrefix(filepath.Base(dir), drillPrefix) {
 		t.Fatalf("drill dir = %s", dir)
@@ -33,7 +37,7 @@ func TestCreateDrillDirUsesOverrideWithPrivateMode(t *testing.T) {
 
 func TestCreateDrillDirNeverFallsBackToSystemTemp(t *testing.T) {
 	t.Cleanup(SetCachePathsForTest([]string{"/nonexistent-cache-path"}))
-	if _, _, err := CreateDrillDir(""); !errors.Is(err, ErrNoDrillStaging) {
+	if _, err := CreateDrillDir(""); !errors.Is(err, ErrNoDrillStaging) {
 		t.Fatalf("CreateDrillDir with no staging = %v, want ErrNoDrillStaging", err)
 	}
 	// A restore still falls back to the system temp directory, as before.
@@ -50,10 +54,11 @@ func TestReapDrillDirsRemovesOnlyDrillStaging(t *testing.T) {
 	t.Cleanup(SetCachePathsForTest([]string{cache}))
 	var drills []string
 	for _, base := range []string{cache, override} {
-		d, _, err := CreateDrillDir(base)
+		staging, err := CreateDrillDir(base)
 		if err != nil {
 			t.Fatal(err)
 		}
+		d := staging.Path
 		if err := os.WriteFile(filepath.Join(d, "app.db"), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -97,5 +102,127 @@ func TestReapDrillDirsNeverFollowsALinkedStageDir(t *testing.T) {
 	}
 	if _, err := os.Stat(keep); err != nil {
 		t.Fatalf("followed the link: %v", err)
+	}
+}
+
+func TestDrillStagingProblemRefusesFlashAndUserShares(t *testing.T) {
+	for path, refused := range map[string]bool{
+		"/boot":                 true,
+		"/boot/config/stage":    true,
+		"/mnt/user":             true,
+		"/mnt/user/appdata/stg": true,
+		"/mnt/user0/share":      true,
+		"/mnt/user/../user/x":   true,
+		"/mnt/userdata":         false,
+		"/mnt/cache/stage":      false,
+		"":                      false,
+	} {
+		if got := DrillStagingProblem(path) != ""; got != refused {
+			t.Errorf("DrillStagingProblem(%q) refused = %v, want %v", path, got, refused)
+		}
+	}
+}
+
+func TestCreateDrillDirSkipsARefusedOverride(t *testing.T) {
+	cache := realTempDir(t)
+	override := realTempDir(t)
+	t.Cleanup(SetCachePathsForTest([]string{cache}))
+	t.Cleanup(setDrillRefusedRootsForTest(append(drillRefusedRoots, override)))
+	staging, err := CreateDrillDir(override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staging.Cleanup()
+	if !strings.HasPrefix(staging.Path, filepath.Join(cache, StageDirName)) {
+		t.Fatalf("drill staged at %s, want the cache pool instead of the refused override", staging.Path)
+	}
+	if _, err := os.Stat(filepath.Join(override, StageDirName)); !os.IsNotExist(err) {
+		t.Fatalf("a refused override was written to: %v", err)
+	}
+
+	t.Cleanup(SetCachePathsForTest([]string{"/nonexistent-cache-path"}))
+	if _, err := CreateDrillDir(override); !errors.Is(err, ErrNoDrillStaging) {
+		t.Fatalf("only a refused override = %v, want ErrNoDrillStaging", err)
+	}
+}
+
+func TestCreateDrillDirRefusesAWritableStageDir(t *testing.T) {
+	t.Cleanup(SetCachePathsForTest([]string{"/nonexistent-cache-path"}))
+	override := t.TempDir()
+	stage := filepath.Join(override, StageDirName)
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stage, 0o777); err != nil { // #nosec G302 -- the test plants an unsafe directory
+		t.Fatal(err)
+	}
+	if _, err := CreateDrillDir(override); !errors.Is(err, ErrNoDrillStaging) {
+		t.Fatalf("a world-writable .vault-stage = %v, want refused", err)
+	}
+	entries, _ := os.ReadDir(stage)
+	if len(entries) != 0 {
+		t.Fatalf("a drill dir was created in an unsafe .vault-stage: %v", entries)
+	}
+	// Group-writable is refused too.
+	if err := os.Chmod(stage, 0o770); err != nil { // #nosec G302 -- the test plants an unsafe directory
+		t.Fatal(err)
+	}
+	if _, err := CreateDrillDir(override); !errors.Is(err, ErrNoDrillStaging) {
+		t.Fatalf("a group-writable .vault-stage = %v, want refused", err)
+	}
+}
+
+func TestDrillDirIntactDetectsASwap(t *testing.T) {
+	t.Cleanup(SetCachePathsForTest([]string{"/nonexistent-cache-path"}))
+	override := t.TempDir()
+	staging, err := CreateDrillDir(override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staging.Cleanup()
+	moved := staging.Path + "-moved"
+	if err := os.Rename(staging.Path, moved); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, staging.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := staging.Intact(); err == nil {
+		t.Fatal("a drill dir swapped for a link reads as intact")
+	}
+	// Replacing it with a fresh real directory is caught too.
+	if err := os.Remove(staging.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(staging.Path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := staging.Intact(); err == nil {
+		t.Fatal("a drill dir replaced by another directory reads as intact")
+	}
+	// Cleanup never follows the swap: the planted directory's sibling stays.
+	staging.Cleanup()
+	if _, err := os.Stat(elsewhere); err != nil {
+		t.Fatalf("cleanup removed a directory outside the staging: %v", err)
+	}
+}
+
+// realTempDir is t.TempDir with its links resolved, as drill paths are.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestResolveInfoWarnsAboutARefusedDrillOverride(t *testing.T) {
+	if w := ResolveInfo(nil, "/mnt/user/stage").DrillStagingWarning; !strings.Contains(w, "/mnt/user") {
+		t.Fatalf("warning = %q", w)
+	}
+	if w := ResolveInfo(nil, "/mnt/cache/stage").DrillStagingWarning; w != "" {
+		t.Fatalf("an accepted override warns: %q", w)
 	}
 }

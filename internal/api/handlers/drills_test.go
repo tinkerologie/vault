@@ -15,6 +15,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/drill"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/runner"
 
 	_ "modernc.org/sqlite"
@@ -35,7 +36,11 @@ func (h *drillHost) AdmitDrill() (context.Context, func(), error) {
 	return context.Background(), func() {}, nil
 }
 
-func (h *drillHost) ExtractForDrill(ctx context.Context, _ db.RestorePoint, _, _, dir string) error {
+func (h *drillHost) ListForDrill(context.Context, db.RestorePoint, string, string) (drill.Listing, error) {
+	return drill.Listing{Files: []engine.TarIndexEntry{{Path: "/config/app.db", Size: 8192}}}, nil
+}
+
+func (h *drillHost) ExtractForDrill(ctx context.Context, _ db.RestorePoint, _, _ string, _ []string, dir, _ string) error {
 	h.mu.Lock()
 	block := h.block
 	h.mu.Unlock()
@@ -78,6 +83,8 @@ func newDrillEnv(t *testing.T) *drillEnv {
 	}
 	host := &drillHost{}
 	svc := drill.NewService(d, host, drill.Limits{}, drill.DefaultKinds()...)
+	// The staging is in the test's temp directory, which is RAM on Unraid.
+	svc.SetRAMCheck(func(string) bool { return false })
 	return &drillEnv{db: d, host: host, svc: svc, h: NewDrillHandler(d, svc), jobID: jobID}
 }
 
