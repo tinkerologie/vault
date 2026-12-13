@@ -1,15 +1,18 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/drill"
@@ -301,5 +304,36 @@ func TestDrillManifestFiles(t *testing.T) {
 	m.Files["__vol__/data"] = dedup.ManifestEntry{Size: 1, Chunks: []dedup.ID{{2}}}
 	if _, err := drillManifestFiles("container", m, get); !errors.Is(err, errDrillListingIncomplete) {
 		t.Fatalf("unreadable sub-manifest = %v", err)
+	}
+}
+
+// An encrypted file list is read with the configured passphrase; a wrong
+// one fails the item.
+func TestListForDrillEncryptedList(t *testing.T) {
+	f := newListingFixture(t)
+	ctx := context.Background()
+	if err := f.d.SetSetting("encryption_passphrase", "correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	plain, _ := json.Marshal(engine.TarIndex{Version: 1, Archive: "data", Files: []engine.TarIndexEntry{{Path: "app.db", SQLiteSnapshot: true}}})
+	enc, err := crypto.EncryptReader("correct horse", bytes.NewReader(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := io.ReadAll(enc)
+	_ = enc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.raw("e1", "data", "data.tar"+engine.ListingSuffix+".age", sealed)
+	l, err := f.r.ListForDrill(ctx, f.point("e1", "full", 0, ""), "data", "folder")
+	if err != nil || paths(l) != "app.db*" {
+		t.Fatalf("encrypted listing = %+v, %v", l, err)
+	}
+	if err := f.d.SetSetting("encryption_passphrase", "wrong"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.r.ListForDrill(ctx, f.point("e1", "full", 0, ""), "data", "folder"); !errors.Is(err, errDrillListingIncomplete) {
+		t.Fatalf("wrong passphrase = %v", err)
 	}
 }
