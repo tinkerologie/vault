@@ -247,3 +247,48 @@ func TestUpgradedDatabaseGainsDeadMansSwitchTable(t *testing.T) {
 		t.Fatal("job delete trigger missing")
 	}
 }
+
+func TestDeadMansSwitchRefusesBadIDs(t *testing.T) {
+	d := setupTestDB(t)
+	if _, err := d.GetJobDeadMansSwitch(0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("job 0 = %v", err)
+	}
+	if _, err := d.SaveDeadMansSwitch(DeadMansSwitch{JobID: -1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("job -1 = %v", err)
+	}
+}
+
+func TestDeadMansSwitchStorageErrorsAreWrapped(t *testing.T) {
+	d := setupTestDB(t)
+	jobID := dmsJob(t, d, "Appdata")
+	if _, err := d.Exec(`DROP TABLE dead_mans_switches`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GetGlobalDeadMansSwitch(); err == nil {
+		t.Error("GetGlobalDeadMansSwitch succeeded without a table")
+	}
+	if _, err := d.SaveDeadMansSwitch(DeadMansSwitch{JobID: jobID, Mode: "generic", Config: "{}"}); err == nil {
+		t.Error("SaveDeadMansSwitch succeeded without a table")
+	}
+	if err := d.DeleteJobDeadMansSwitch(jobID); err == nil {
+		t.Error("DeleteJobDeadMansSwitch succeeded without a table")
+	}
+	if err := d.RecordDeadMansSwitchPing(1, time.Now(), DeadMansSwitchOK, true, ""); err == nil {
+		t.Error("RecordDeadMansSwitchPing succeeded without a table")
+	}
+	if _, err := d.ClaimDeadMansSwitchWarning(1, time.Now(), time.Hour); err == nil {
+		t.Error("ClaimDeadMansSwitchWarning succeeded without a table")
+	}
+	if _, err := d.DeadMansSwitchOverview(context.Background()); err == nil {
+		t.Error("DeadMansSwitchOverview succeeded without a table")
+	}
+	if _, err := d.CountLockedCredentials(); err == nil {
+		t.Error("CountLockedCredentials succeeded without a table")
+	}
+	if _, err := d.Exec(`PRAGMA foreign_keys = OFF; DROP TABLE jobs`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SaveDeadMansSwitch(DeadMansSwitch{JobID: jobID, Mode: "generic", Config: "{}"}); err == nil {
+		t.Error("SaveDeadMansSwitch succeeded without a jobs table")
+	}
+}

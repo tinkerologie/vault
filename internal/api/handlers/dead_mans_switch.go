@@ -163,11 +163,7 @@ func applyDeadMansSwitchRequest(stored db.DeadMansSwitch, req deadMansSwitchRequ
 	}
 	if req.PushURL != nil {
 		incoming, _ := json.Marshal(map[string]string{"push_url": *req.PushURL})
-		storedConfig := stored.Config
-		if storedConfig == "" {
-			storedConfig = "{}"
-		}
-		merged, err := credentials.MergeConfigEdit(false, []string{}, string(incoming), storedConfig)
+		merged, err := credentials.MergeConfigEdit(false, []string{}, string(incoming), stored.Config)
 		if err != nil {
 			return stored, err
 		}

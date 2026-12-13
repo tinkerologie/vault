@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -267,5 +268,77 @@ func TestLockedDeadMansSwitchStaysEditable(t *testing.T) {
 	}
 	if w, _ := f.do(http.MethodPost, "/dead-mans-switch/test", ""); w.Code != http.StatusConflict {
 		t.Fatalf("test locked = %d", w.Code)
+	}
+}
+
+func TestDeadMansSwitchMissingJobAndBadRequests(t *testing.T) {
+	f := newDMSFixture(t)
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodGet, "/jobs/999/dead-mans-switch", ""},
+		{http.MethodPut, "/jobs/999/dead-mans-switch", `{"enabled":false}`},
+		{http.MethodDelete, "/jobs/999/dead-mans-switch", ""},
+		{http.MethodPost, "/jobs/999/dead-mans-switch/test", ""},
+	} {
+		if w, _ := f.do(c.method, c.path, c.body); w.Code != http.StatusNotFound {
+			t.Errorf("%s %s = %d, want 404", c.method, c.path, w.Code)
+		}
+	}
+	for _, path := range []string{"/jobs/x/dead-mans-switch", "/jobs/x/dead-mans-switch/test"} {
+		if w, _ := f.do(http.MethodPost, path, ""); w.Code == http.StatusOK {
+			t.Errorf("POST %s accepted a bad id", path)
+		}
+	}
+	for _, c := range []struct{ method, path string }{
+		{http.MethodGet, "/jobs/x/dead-mans-switch"},
+		{http.MethodPut, "/jobs/x/dead-mans-switch"},
+		{http.MethodDelete, "/jobs/x/dead-mans-switch"},
+	} {
+		if w, _ := f.do(c.method, c.path, ""); w.Code != http.StatusBadRequest {
+			t.Errorf("%s %s = %d, want 400", c.method, c.path, w.Code)
+		}
+	}
+	huge := `{"push_url":"` + strings.Repeat("a", 9<<10) + `"}`
+	jobPath := "/jobs/" + strconv.FormatInt(f.jobID, 10) + "/dead-mans-switch"
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodPut, "/dead-mans-switch", huge},
+		{http.MethodPut, jobPath, `{"bogus":1}`},
+		{http.MethodPut, jobPath, `{"interval":"15m"}`},
+		{http.MethodPost, "/dead-mans-switch/test", `{"bogus":1}`},
+		{http.MethodPost, "/dead-mans-switch/test", `{"mode":"smoke"}`},
+		{http.MethodPost, jobPath + "/test", `{"push_url":"ftp://x"}`},
+	} {
+		if w, _ := f.do(c.method, c.path, c.body); w.Code != http.StatusBadRequest {
+			t.Errorf("%s %s %.40s = %d, want 400", c.method, c.path, c.body, w.Code)
+		}
+	}
+}
+
+func TestDeadMansSwitchStorageFailuresAre500(t *testing.T) {
+	f := newDMSFixture(t)
+	jobPath := "/jobs/" + strconv.FormatInt(f.jobID, 10) + "/dead-mans-switch"
+	if w, _ := f.do(http.MethodPut, jobPath, `{"push_url":"`+pushA+`"}`); w.Code != http.StatusOK {
+		t.Fatalf("seed = %d", w.Code)
+	}
+	if _, err := f.db.Exec(`DROP TABLE dead_mans_switches`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodGet, "/dead-mans-switch", ""},
+		{http.MethodPut, "/dead-mans-switch", `{"enabled":false}`},
+		{http.MethodPost, "/dead-mans-switch/test", ""},
+		{http.MethodGet, jobPath, ""},
+		{http.MethodPut, jobPath, `{"enabled":false}`},
+		{http.MethodDelete, jobPath, ""},
+		{http.MethodPost, jobPath + "/test", ""},
+	} {
+		if w, _ := f.do(c.method, c.path, c.body); w.Code != http.StatusInternalServerError {
+			t.Errorf("%s %s = %d, want 500", c.method, c.path, w.Code)
+		}
+	}
+	if _, err := f.db.Exec(`DROP TABLE jobs`); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := f.do(http.MethodGet, jobPath, ""); w.Code != http.StatusInternalServerError {
+		t.Errorf("job lookup failure = %d, want 500", w.Code)
 	}
 }

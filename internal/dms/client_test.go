@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -288,4 +289,44 @@ func parseQuery(t *testing.T, raw string) map[string]string {
 		out[k] = dv
 	}
 	return out
+}
+
+func TestSleepContext(t *testing.T) {
+	if err := sleepContext(context.Background(), time.Millisecond); err != nil {
+		t.Fatalf("elapsed sleep = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sleepContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled sleep = %v", err)
+	}
+}
+
+func TestCapBytesKeepsValidUTF8(t *testing.T) {
+	// "é" is two bytes; cutting through it must drop the whole rune.
+	if got := capBytes("aé", 2); got != "a" {
+		t.Fatalf("capBytes = %q", got)
+	}
+}
+
+func TestBuildRequestRefusesBadInput(t *testing.T) {
+	if _, _, _, _, err := buildRequest("smoke", "https://monitor.example/x", SignalHealthy, ""); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+	if _, _, _, _, err := buildRequest(ModeGeneric, "/no-host", SignalHealthy, ""); err == nil {
+		t.Fatal("URL without a host accepted")
+	}
+	if err := Validate(ModeGeneric, "https://monitor.example/%zz"); err == nil {
+		t.Fatal("unparsable URL accepted")
+	}
+}
+
+func TestSecretPartsIncludesQueryTokens(t *testing.T) {
+	got := secretParts("https://monitor.example/api/push/short?token=abcdefgh1234&x=1")
+	if !slices.Contains(got, "abcdefgh1234") || slices.Contains(got, "1") {
+		t.Fatalf("secretParts = %v", got)
+	}
+	if secretParts("https://monitor.example/%zz") != nil {
+		t.Fatal("unparsable URL produced parts")
+	}
 }

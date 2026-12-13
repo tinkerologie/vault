@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,5 +291,64 @@ func TestSummaryCarriesDeadMansSwitchStatus(t *testing.T) {
 	ov = sum["dead_mans_switch"].(db.DeadMansSwitchOverview)
 	if !ov.GlobalEnabled || ov.DeliveryErrors != 1 || sum["dead_mans_switch_delivery_error"] != true {
 		t.Fatalf("summary = %#v", sum["dead_mans_switch"])
+	}
+}
+
+func TestCheckInSingleJobAndLongNames(t *testing.T) {
+	f := newCheckInFixture(t)
+	a := f.job("Appdata", nil)
+	f.run(a, "completed", 10*time.Hour, nil)
+	if got := f.eval(CheckInOptions{}).Summary(); got != "OK (1 job healthy)" {
+		t.Fatalf("summary = %q", got)
+	}
+	long := strings.Repeat("x", 60)
+	p := CheckInPosture{JobsMonitored: 1, StaleJobs: []string{long}}
+	if got := p.Summary(); !strings.Contains(got, strings.Repeat("x", 39)+"…") || strings.Contains(got, strings.Repeat("x", 41)) {
+		t.Fatalf("summary = %q", got)
+	}
+}
+
+func TestCheckInRestorePointCountsAsFreshAndRunningDefers(t *testing.T) {
+	f := newCheckInFixture(t)
+	a := f.job("Appdata", nil)
+	// The last success is old, but a newer Restore Point keeps the Job fresh.
+	f.run(a, "completed", 72*time.Hour, nil)
+	runID := f.run(a, "completed", 10*time.Hour, nil)
+	if _, err := f.d.Exec(`UPDATE job_runs SET status = 'failed' WHERE id = ?`, runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: a, StoragePath: "a/b", BackupType: "full"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Exec(`UPDATE restore_points SET created_at = ? WHERE job_id = ?`, checkInNow.Add(-10*time.Hour).UTC(), a); err != nil {
+		t.Fatal(err)
+	}
+	// A run under way supersedes the failure until it settles.
+	f.run(a, "running", time.Minute, nil)
+	f.run(a, "completed", 2*time.Hour, func(id int64) {
+		if _, err := f.d.Exec(`UPDATE job_runs SET run_type = 'verify' WHERE id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("posture = %+v", p)
+	}
+}
+
+func TestCheckInStopsOnCancelAndStorageErrors(t *testing.T) {
+	f := newCheckInFixture(t)
+	f.job("Appdata", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := EvaluateCheckIn(ctx, f.d, checkInNow, CheckInOptions{}); err == nil {
+		t.Fatal("cancelled evaluation succeeded")
+	}
+	for _, table := range []string{"anomalies", "storage_destinations", "restore_points", "job_runs", "jobs"} {
+		if _, err := f.d.Exec(`PRAGMA foreign_keys = OFF; DROP TABLE ` + table); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := EvaluateCheckIn(context.Background(), f.d, checkInNow, CheckInOptions{}); err == nil {
+			t.Fatalf("evaluation succeeded without %s", table)
+		}
 	}
 }

@@ -443,3 +443,104 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 	t.Fatal("condition not met in time")
 }
+
+func TestNilServiceIsSafe(t *testing.T) {
+	var s *Service
+	s.Reconfigure()
+	s.JobStarted(1)
+	s.JobFinished(JobOutcome{JobID: 1, Status: "completed"})
+	if err := s.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDefaultIntervalFallsBackToFifteenMinutes(t *testing.T) {
+	s := NewService(nil, "v", outboundtest.New(t, &monitorFake{}, nil).Options())
+	if got := s.interval("1h"); got != time.Hour {
+		t.Fatalf("1h = %v", got)
+	}
+	if got := s.interval("bogus"); got != 15*time.Minute {
+		t.Fatalf("bogus = %v", got)
+	}
+	s.Reconfigure()
+	s.Reconfigure() // a pending wake-up already covers the second call
+}
+
+func TestStorageFailuresAreReportedNotFatal(t *testing.T) {
+	f := newServiceFixture(t)
+	jobID := f.jobSwitch(ModeHealthchecks, nil)
+	if _, err := f.d.Exec(`DROP TABLE dead_mans_switches`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.CheckIn(context.Background()); err == nil {
+		t.Fatal("CheckIn on a broken database succeeded")
+	}
+	f.svc.JobStarted(jobID)
+	f.svc.JobFinished(JobOutcome{JobID: jobID, Status: "completed"})
+	f.drain()
+	if len(f.fake.got()) != 0 {
+		t.Fatal("sent without a readable switch")
+	}
+	f.svc.now = time.Now
+	f.svc.startupDelay = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.svc.Run(ctx); close(done) }()
+	waitFor(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, l := range f.logs {
+			if strings.Contains(l, "reading global switch") {
+				return true
+			}
+		}
+		return false
+	})
+	cancel()
+	<-done
+}
+
+func TestRecordFailureIsLogged(t *testing.T) {
+	f := newServiceFixture(t, reply{404, ""})
+	jobID := f.jobSwitch(ModeHealthchecks, nil)
+	// The ping goes out, but the outcome cannot be stored.
+	if _, err := f.d.Exec(`CREATE TRIGGER block_dms BEFORE UPDATE ON dead_mans_switches BEGIN SELECT RAISE(ABORT, 'read only'); END`); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.JobStarted(jobID)
+	f.svc.JobFinished(JobOutcome{JobID: jobID, JobName: "Appdata", Status: "completed"})
+	f.drain()
+	f.global(nil)
+	if err := f.svc.CheckIn(context.Background()); err == nil {
+		t.Fatal("CheckIn hid a failed record")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var start, outcome bool
+	for _, l := range f.logs {
+		start = start || strings.Contains(l, "recording job %d start")
+		outcome = outcome || strings.Contains(l, "recording job %d outcome")
+	}
+	if !start || !outcome {
+		t.Fatalf("logs = %v", f.logs)
+	}
+}
+
+func TestLockedJobSwitchIsSkipped(t *testing.T) {
+	f := newServiceFixture(t)
+	f.d.SetCredentialKey([]byte("0123456789abcdef0123456789abcdef"))
+	jobID := f.jobSwitch(ModeHealthchecks, nil)
+	f.d.SetCredentialKey([]byte("fedcba9876543210fedcba9876543210"))
+	f.svc.JobStarted(jobID)
+	f.svc.JobFinished(JobOutcome{JobID: jobID, Status: "completed"})
+	f.drain()
+	if len(f.fake.got()) != 0 {
+		t.Fatal("locked job switch sent a ping")
+	}
+}
+
+func TestJobScopeFallsBackToID(t *testing.T) {
+	if got := jobScope(db.DeadMansSwitch{JobID: 7}, ""); got != "Job #7" {
+		t.Fatalf("scope = %q", got)
+	}
+}

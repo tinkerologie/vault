@@ -60,18 +60,6 @@ const (
 	SignalFail
 )
 
-func (s Signal) String() string {
-	switch s {
-	case SignalStart:
-		return "start"
-	case SignalHealthy:
-		return "healthy"
-	case SignalFail:
-		return "fail"
-	}
-	return "unknown"
-}
-
 const (
 	// MaxSummaryBytes caps a Healthchecks.io request body. The hosted
 	// service stores the first 100 kB; Vault's summaries are far shorter.
