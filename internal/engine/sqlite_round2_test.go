@@ -349,3 +349,29 @@ func TestSnapshotWithAWriterInAnotherProcess(t *testing.T) {
 		t.Fatalf("snapshot holds acct2=%d rows=%d: not one consistent state", acct2, rows)
 	}
 }
+
+// A carried database that is gone or replaced by the time the walk reaches
+// it is not snapshotted from whatever now stands there; the failure is
+// recorded and its sidecars are no longer left out.
+func TestRecheckCarriedRefusesAReplacedDatabase(t *testing.T) {
+	fx := newCarriedFixture(t)
+	sq := newSQLiteItemSnapshots("app", t.TempDir())
+	set := fx.prepare(t, sq, parentInListing(fx.prev))
+	if err := os.Remove(fx.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(fx.db, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	set.recheckCarried(fx.db, fx.ref.Add(-time.Hour), fx.ref)
+	if !set.carriedSnapshot(fx.db) {
+		t.Fatal("an mtime before the reference leaves the database carried")
+	}
+	set.recheckCarried(fx.db, time.Now(), fx.ref)
+	if set.carriedSnapshot(fx.db) || set.omitted(fx.db+"-journal") {
+		t.Fatal("a database written since discovery is no longer carried")
+	}
+	if rep, _ := sq.report(); !rep.Failed() || !strings.Contains(rep.Failure, "no longer a regular file") {
+		t.Fatalf("report = %+v", rep)
+	}
+}
