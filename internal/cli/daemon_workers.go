@@ -22,11 +22,32 @@ type daemonWorkers struct {
 	throttle             func(context.Context)
 	snapshots            *db.SnapshotManager
 	evaluator            *anomaly.Evaluator
-	heartbeatPath        string
-	discovery            bool
-	addr                 string
-	tls                  bool
+	// notifications drains Notification Channel deliveries at shutdown.
+	notifications interface {
+		Shutdown(context.Context) error
+	}
+	// deadMansSwitch runs the Global check-in loop and drains per-Job
+	// check-ins at shutdown (#788). Nil on replicas.
+	deadMansSwitch interface {
+		Run(context.Context)
+		Shutdown(context.Context) error
+	}
+	// drillSchedule runs scheduled Restore Drills until shutdown (#795).
+	// Nil on replicas, which never drill.
+	drillSchedule interface {
+		Run(context.Context)
+	}
+	heartbeatPath string
+	discovery     bool
+	addr          string
+	tls           bool
 }
+
+// notificationDrainTimeout bounds the shutdown wait for in-flight
+// Notification Channel deliveries. rc.vault allows the daemon 45 seconds
+// after SIGTERM before escalating, shared with the runner drain and the
+// final flush.
+const notificationDrainTimeout = 5 * time.Second
 
 func (w daemonWorkers) run(ctx context.Context, srv *api.Server) error {
 	// Preserve the immediate first write even if the listener or TLS
@@ -65,6 +86,15 @@ func (w daemonWorkers) start(ctx context.Context) api.WorkerShutdown {
 	if w.snapshots != nil {
 		loops.Go(func() { runPeriodicSnapshots(ctx, w.snapshots) })
 	}
+	if w.deadMansSwitch != nil {
+		// One goroutine on a timer: StartupDelay, then the configured
+		// interval (5m to 24h). Stops with ctx.
+		loops.Go(func() { w.deadMansSwitch.Run(ctx) })
+	}
+	if w.drillSchedule != nil {
+		// Idle until a drill is due; stops waiting drills with ctx.
+		loops.Go(func() { w.drillSchedule.Run(ctx) })
+	}
 	joinDiscovery := startDiscovery(ctx, w.discovery, w.addr, w.tls)
 	return api.WorkerShutdown{
 		WaitForDispatch: func() { <-schedulerDone },
@@ -73,6 +103,23 @@ func (w daemonWorkers) start(ctx context.Context) api.WorkerShutdown {
 			joinDiscovery()
 			if w.evaluator != nil {
 				_ = w.evaluator.Drain(context.WithoutCancel(ctx))
+			}
+			// The runner and evaluator are done, so nothing new is sent.
+			// Give deliveries already started a short, bounded wait so
+			// their status is in the final snapshot.
+			if w.notifications != nil {
+				drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), notificationDrainTimeout)
+				if err := w.notifications.Shutdown(drainCtx); err != nil {
+					log.Printf("Warning: notification deliveries still running at shutdown were abandoned: %v", err)
+				}
+				cancel()
+			}
+			if w.deadMansSwitch != nil {
+				drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), notificationDrainTimeout)
+				if err := w.deadMansSwitch.Shutdown(drainCtx); err != nil {
+					log.Printf("Warning: Dead Man's Switch check-ins still running at shutdown were abandoned: %v", err)
+				}
+				cancel()
 			}
 			if w.snapshots != nil {
 				if err := w.snapshots.Close(); err != nil {

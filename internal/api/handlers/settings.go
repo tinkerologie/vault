@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,10 +21,12 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/docsmeta"
+	"github.com/tinkerologie/vault/internal/drill"
+	"github.com/tinkerologie/vault/internal/drkit"
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/memlimit"
-	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/tempdir"
 )
 
@@ -59,6 +60,9 @@ type SettingsHandler struct {
 	cfgPath              string
 	logLevelMu           sync.Mutex
 	databaseMu           *sync.Mutex
+	// probeSnapshotFS reports whether a path is on a single ZFS or btrfs
+	// pool (Snapshot-and-Resume hint, #799); nil uses snapresume.Default.
+	probeSnapshotFS func(path string) snapresume.Filesystem
 }
 
 // NewSettingsHandler creates a new SettingsHandler.
@@ -470,18 +474,18 @@ func rollbackCfgFile(cfgPath string, origCfg []byte, origExisted bool) {
 func usbBackupWarningFromFlush(res db.FlushResult, enabling bool) string {
 	if !enabling {
 		if res.ShadowErr != nil {
-			return fmt.Sprintf("USB flash backup was disabled, but removing existing shadow files failed: %v", res.ShadowErr)
+			return fmt.Sprintf("USB Database Shadow was disabled, but removing existing shadow files failed: %v", res.ShadowErr)
 		}
 		return ""
 	}
 	switch res.ShadowOutcome {
 	case db.USBShadowSkipped:
 		if res.ShadowReason != "" {
-			return "USB flash backup enabled, but immediate shadow copy was skipped: " + res.ShadowReason
+			return "USB Database Shadow enabled, but immediate shadow copy was skipped: " + res.ShadowReason
 		}
-		return "USB flash backup enabled, but immediate shadow copy was skipped"
+		return "USB Database Shadow enabled, but immediate shadow copy was skipped"
 	case db.USBShadowFailed:
-		return fmt.Sprintf("USB flash backup enabled, but immediate shadow refresh failed: %v", res.ShadowErr)
+		return fmt.Sprintf("USB Database Shadow enabled, but immediate shadow refresh failed: %v", res.ShadowErr)
 	default:
 		return ""
 	}
@@ -498,12 +502,14 @@ func (h *SettingsHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	// Provide defaults for known settings if not yet stored.
 	defaults := map[string]string{
-		"notifications_enabled":    "true",
 		"container_backup_enabled": "true",
 		"vm_backup_enabled":        "true",
 		"folder_backup_enabled":    "true",
 		"flash_backup_enabled":     "true",
 		"memory_limit_mb":          docsmeta.DefaultFor("memory_limit_mb"),
+		// Restore Drill throwaway container limits (#794).
+		drill.SettingContainerMemoryMiB:     docsmeta.DefaultFor(drill.SettingContainerMemoryMiB),
+		drill.SettingContainerTimeoutMinute: docsmeta.DefaultFor(drill.SettingContainerTimeoutMinute),
 	}
 	for k, v := range defaults {
 		if _, ok := settings[k]; !ok {
@@ -521,6 +527,10 @@ func (h *SettingsHandler) List(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	delete(settings, db.DiscordBackupMuteMigrationKey)
+	delete(settings, db.NotificationChannelsMigrationKey)
+	for key := range retiredSettingKeys {
+		delete(settings, key)
+	}
 
 	respondJSON(w, http.StatusOK, settings)
 }
@@ -534,15 +544,29 @@ var sensitiveSettingKeys = []string{
 	"api_key_sealed",
 }
 
+// retiredSettingKeys were replaced by Notification Channels (#783 / ADR 0015).
+// Upgrades migrate them once; writes are refused so a stale client cannot
+// believe it changed an alert that Vault no longer reads.
+var retiredSettingKeys = map[string]bool{
+	"notifications_enabled":   true,
+	"discord_webhook_url":     true,
+	"discord_notify_on":       true,
+	"discord_bot_username":    true,
+	"discord_bot_avatar_url":  true,
+	"discord_mention_role_id": true,
+	"discord_mention_on":      true,
+}
+
 // protectedSettingKeys are keys that cannot be modified via the generic Update
 // endpoint. They must be managed through their dedicated handlers.
 var protectedSettingKeys = map[string]bool{
-	"api_key_hash":                   true,
-	"api_key_sealed":                 true,
-	"encryption_passphrase":          true,
-	"encryption_passphrase_hash":     true,
-	"encryption_passphrase_sealed":   true,
-	db.DiscordBackupMuteMigrationKey: true,
+	"api_key_hash":                      true,
+	"api_key_sealed":                    true,
+	"encryption_passphrase":             true,
+	"encryption_passphrase_hash":        true,
+	"encryption_passphrase_sealed":      true,
+	db.DiscordBackupMuteMigrationKey:    true,
+	db.NotificationChannelsMigrationKey: true,
 	// Path settings are validated by PUT /settings/database, /settings/staging
 	// and /settings/appdata. Later code treats them as authorized locations.
 	"snapshot_path_override": true,
@@ -553,6 +577,10 @@ var protectedSettingKeys = map[string]bool{
 	// only by the download, the acknowledge endpoint and daemon start-up (#714).
 	health.ServerKeySavedSetting:   true,
 	db.ServerKeyFingerprintSetting: true,
+	// Written only by a Disaster Recovery Kit export (#784).
+	drkit.ExportedAtSetting: true,
+	// Written only by the health summary when every checklist step is met (#789).
+	health.SetupChecklistCompletedSetting: true,
 }
 
 // Update accepts a JSON object of key-value pairs and upserts them.
@@ -564,6 +592,10 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for k := range incoming {
+		if retiredSettingKeys[k] {
+			respondError(w, http.StatusBadRequest, "setting "+k+" was replaced by Notification Channels: use /api/v1/notifications/channels")
+			return
+		}
 		if protectedSettingKeys[k] || strings.HasPrefix(k, db.SFTPHostKeyPinPrefix) || strings.HasPrefix(k, db.DedupEscrowConfirmedPrefix) {
 			respondError(w, http.StatusBadRequest, "cannot modify protected setting: "+k)
 			return
@@ -581,6 +613,39 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusBadRequest, fmt.Sprintf("invalid log_level %q: allowed values are debug, info, warn, error", lvl))
 			return
 		}
+	}
+
+	// The external offsite copy acknowledgement (#785) and the Setup
+	// Readiness Checklist's "Hide checklist" choice (#789) are plain
+	// booleans, stored canonically so every reader agrees.
+	for _, key := range []string{health.OffsiteAcknowledgedSetting, health.SetupChecklistDismissedSetting} {
+		v, ok := incoming[key]
+		if !ok {
+			continue
+		}
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			respondError(w, http.StatusBadRequest, key+" must be true or false")
+			return
+		}
+		incoming[key] = strconv.FormatBool(b)
+	}
+
+	// Restore Drill throwaway container limits are bounded (#794).
+	for key, parse := range map[string]func(string) (int, error){
+		drill.SettingContainerMemoryMiB:     drill.ParseContainerMemoryMiB,
+		drill.SettingContainerTimeoutMinute: drill.ParseContainerTimeoutMinutes,
+	} {
+		v, ok := incoming[key]
+		if !ok {
+			continue
+		}
+		n, err := parse(v)
+		if err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		incoming[key] = strconv.Itoa(n)
 	}
 
 	var memLimitMB int64
@@ -862,11 +927,21 @@ func (h *SettingsHandler) SetStagingOverride(w http.ResponseWriter, r *http.Requ
 // GetAppdataPath returns the configured appdata path and its default.
 //
 //	GET /api/v1/settings/appdata
+//
+// snapshot_filesystem is "zfs" or "btrfs" when the appdata path sits on a
+// single ZFS or btrfs pool, so the Job editor can suggest
+// Snapshot-and-Resume; "" otherwise. The probe only reads (statfs, xattr,
+// mount table) and runs no command.
 func (h *SettingsHandler) GetAppdataPath(w http.ResponseWriter, _ *http.Request) {
 	current, _ := h.db.GetSetting("appdata_path", docsmeta.DefaultFor("appdata_path"))
+	probe := h.probeSnapshotFS
+	if probe == nil {
+		probe = snapresume.Default.ProbeFilesystem
+	}
 	respondJSON(w, http.StatusOK, map[string]string{
-		"path":    current,
-		"default": docsmeta.DefaultFor("appdata_path"),
+		"path":                current,
+		"default":             docsmeta.DefaultFor("appdata_path"),
+		"snapshot_filesystem": string(probe(current)),
 	})
 }
 
@@ -936,48 +1011,6 @@ func (h *SettingsHandler) SetAppdataPath(w http.ResponseWriter, r *http.Request)
 		"path":    path,
 		"default": docsmeta.DefaultFor("appdata_path"),
 	})
-}
-
-// TestDiscordWebhook sends a test message to a Discord webhook URL.
-//
-//	POST /api/v1/settings/discord/test
-func (h *SettingsHandler) TestDiscordWebhook(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		WebhookURL string `json:"webhook_url"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "invalid JSON")
-		return
-	}
-	if req.WebhookURL == "" {
-		respondError(w, http.StatusBadRequest, "webhook_url is required")
-		return
-	}
-
-	parsed, err := url.Parse(req.WebhookURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		respondError(w, http.StatusBadRequest, "webhook_url must use http or https scheme")
-		return
-	}
-
-	embed := notify.DiscordEmbed{
-		Title:       "🔔 Test Notification",
-		Description: "Vault is connected to Discord!",
-		Color:       notify.ColorInfo,
-		Fields: []notify.DiscordField{
-			{Name: "Status", Value: "Connection verified", Inline: true},
-		},
-	}
-	// Reflect the configured bot name/avatar so the test matches real alerts.
-	// No role mention is attached — a connection test shouldn't ping anyone.
-	username, _ := h.db.GetSetting("discord_bot_username", docsmeta.DefaultFor("discord_bot_username"))
-	avatarURL, _ := h.db.GetSetting("discord_bot_avatar_url", docsmeta.DefaultFor("discord_bot_avatar_url"))
-	opts := notify.DiscordOptions{Username: username, AvatarURL: avatarURL}
-	if err := notify.SendDiscord(req.WebhookURL, embed, opts); err != nil {
-		respondError(w, http.StatusBadGateway, "Discord webhook failed: "+err.Error())
-		return
-	}
-	respondJSON(w, http.StatusOK, map[string]string{"message": "Test notification sent"})
 }
 
 // GetAPIKeyStatus returns whether an API key has been configured.

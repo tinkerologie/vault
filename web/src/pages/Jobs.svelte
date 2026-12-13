@@ -1,4 +1,6 @@
 <script>
+  import JobChannelPicker from '../components/notifications/JobChannelPicker.svelte'
+  import JobDeadMansSwitch from '../components/deadMansSwitch/JobDeadMansSwitch.svelte'
   import { createStepFocus } from '../lib/dialog.js'
   import { onMount, tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
@@ -21,6 +23,14 @@
   import ItemPicker from '../components/ItemPicker.svelte'
   import ScheduleBuilder from '../components/ScheduleBuilder.svelte'
   import BackupModeSelector from '../components/BackupModeSelector.svelte'
+  import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
+  import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
+  import DrillScheduleOptions from '../components/DrillScheduleOptions.svelte'
+  import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
+  import SQLiteBackupToggle from '../components/SQLiteBackupToggle.svelte'
+  import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
+  import SnapshotResumeOption from '../components/SnapshotResumeOption.svelte'
+  import AutoUpdateOption from '../components/AutoUpdateOption.svelte'
   import ScriptBrowser from '../components/ScriptBrowser.svelte'
   import TypePicker from '../components/TypePicker.svelte'
   import Tooltip from '../components/Tooltip.svelte'
@@ -34,10 +44,15 @@
   import { ICONS, PAGE_ICONS } from '../lib/icons.js'
   import { isImportedHistoryJob, isReadOnlyLegacyDestination } from '../lib/imported-history.js'
   import Switch from '../components/Switch.svelte'
+  import FlashDriveOptions from '../components/FlashDriveOptions.svelte'
+  import FlashEncryptionWarning from '../components/FlashEncryptionWarning.svelte'
+  import { flashUnencrypted, isFlashItem } from '../lib/flash.js'
 
   let loading = $state(true)
   let jobs = $state([])
   let storageList = $state([])
+  // Flash Drive items per job, for the unencrypted-Destination warning (#796).
+  let flashItemsByJob = $state({})
   let writableStorageList = $derived(storageList.filter(d => !isReadOnlyLegacyDestination(d)))
   let showModal = $state(false)
   let editing = $state(null)
@@ -408,6 +423,7 @@
       keep_monthly: 0,
       keep_yearly: 0,
       verify_schedule: '',
+      drill_schedule: '',
       full_backup_schedule: '',
       verify_mode: 'quick',
       compression: 'zstd',
@@ -417,10 +433,23 @@
       pre_script: '',
       post_script: '',
       notify_on: 'failure',
+      notification_channel_ids: [],
       verify_backup: true,
       defer_remote_upload: false,
       adaptive_enabled: false,
       auto_include_containers: false,
+      // Container orchestration (#798): new Jobs follow the Unraid Docker tab.
+      container_order: 'unraid',
+      respect_autostart_delays: true,
+      default_stop_timeout_seconds: 0,
+      // Snapshot-and-Resume is opt-in (#799).
+      snapshot_resume: false,
+      // Post-backup container auto-update is opt-in (#801).
+      auto_update_containers: false,
+      auto_update_observe_seconds: 30,
+      // Cold VM backups (#836): wait 5 minutes, then force a power-off.
+      vm_shutdown_timeout_seconds: 300,
+      vm_shutdown_failure_policy: 'force',
       encryption: 'none',
       storage_dest_id: 0,
       retry_max_override: '',
@@ -608,6 +637,38 @@
     }
   }
 
+  // Per-container orchestration overrides (#798). A null value removes the
+  // key so the Job default applies.
+  function updateContainerOverrides(itemName, patch) {
+    form = {
+      ...form,
+      items: form.items.map((item) => {
+        if (item.item_type !== 'container' || item.item_name !== itemName) return item
+        const settings = { ...parseItemSettings(item) }
+        for (const [key, value] of Object.entries(patch)) {
+          if (value === null || value === false) delete settings[key]
+          else settings[key] = value
+        }
+        return { ...item, settings: JSON.stringify(settings) }
+      }),
+    }
+  }
+
+  // SQLite Online Backup (#791). null returns the item to its default (on for
+  // a container kept running, off otherwise); true/false store an override.
+  function updateSQLiteBackup(itemType, itemName, value) {
+    form = {
+      ...form,
+      items: form.items.map((item) => {
+        if (item.item_type !== itemType || item.item_name !== itemName) return item
+        const settings = { ...parseItemSettings(item) }
+        if (value === null) delete settings.sqlite_online_backup
+        else settings.sqlite_online_backup = value
+        return { ...item, settings: JSON.stringify(settings) }
+      }),
+    }
+  }
+
   function updateExclusionPaths(itemType, itemName, paths) {
     form = {
       ...form,
@@ -667,17 +728,20 @@
 	  if (loadId !== dataLoadId) return
       const baselineMap = {}
       const staleMap = {}
+      const flashMap = {}
       jobs = (details || [])
         .filter((job) => !isImportedHistoryJob(job))
         .map(({ items = [], baseline, ...job }) => {
           baselineMap[job.id] = baseline || { job_id: job.id, sample_count: 0 }
           staleMap[job.id] = items.filter(item => item.missing_since)
+          flashMap[job.id] = items.filter(isFlashItem)
           return job
         })
 	  storageList = s || []
 	  nextRuns = nr || {}
       baselines = baselineMap
       staleItems = staleMap
+      flashItemsByJob = flashMap
     } catch (e) {
 	  if (loadId === dataLoadId) showToast(e.message, 'error')
     } finally {
@@ -785,6 +849,7 @@
         keep_monthly: data.job.keep_monthly || 0,
         keep_yearly: data.job.keep_yearly || 0,
         verify_schedule: data.job.verify_schedule || '',
+        drill_schedule: data.job.drill_schedule || '',
         full_backup_schedule: data.job.full_backup_schedule || '',
         verify_mode: data.job.verify_mode || 'quick',
         compression: data.job.compression || 'zstd',
@@ -797,10 +862,19 @@
         pre_script: data.job.pre_script || '',
         post_script: data.job.post_script || '',
         notify_on: data.job.notify_on || 'failure',
+        notification_channel_ids: [...(data.job.notification_channel_ids || [])],
         verify_backup: data.job.verify_backup ?? true,
         defer_remote_upload: data.job.defer_remote_upload ?? false,
         adaptive_enabled: data.job.adaptive_enabled ?? false,
         auto_include_containers: data.job.auto_include_containers ?? false,
+        container_order: data.job.container_order || 'custom',
+        respect_autostart_delays: data.job.respect_autostart_delays ?? false,
+        default_stop_timeout_seconds: data.job.default_stop_timeout_seconds || 0,
+        snapshot_resume: data.job.snapshot_resume ?? false,
+        auto_update_containers: data.job.auto_update_containers ?? false,
+        auto_update_observe_seconds: data.job.auto_update_observe_seconds || 30,
+        vm_shutdown_timeout_seconds: data.job.vm_shutdown_timeout_seconds || 300,
+        vm_shutdown_failure_policy: data.job.vm_shutdown_failure_policy || 'force',
         encryption: data.job.encryption || 'none',
         storage_dest_id: data.job.storage_dest_id || 0,
         // Backend uses null to mean "fall back to the global default". The
@@ -937,15 +1011,25 @@
         keep_monthly: fullJob.keep_monthly || 0,
         keep_yearly: fullJob.keep_yearly || 0,
         verify_schedule: fullJob.verify_schedule || '',
+        drill_schedule: fullJob.drill_schedule || '',
         full_backup_schedule: fullJob.full_backup_schedule || '',
         verify_mode: fullJob.verify_mode || 'quick',
         pre_script: fullJob.pre_script || '',
         post_script: fullJob.post_script || '',
         notify_on: fullJob.notify_on || 'failure',
+        notification_channel_ids: [...(fullJob.notification_channel_ids || [])],
         verify_backup: fullJob.verify_backup ?? true,
         defer_remote_upload: fullJob.defer_remote_upload ?? false,
         adaptive_enabled: fullJob.adaptive_enabled ?? false,
         auto_include_containers: fullJob.auto_include_containers ?? false,
+        container_order: fullJob.container_order || 'custom',
+        respect_autostart_delays: fullJob.respect_autostart_delays ?? false,
+        default_stop_timeout_seconds: fullJob.default_stop_timeout_seconds || 0,
+        snapshot_resume: fullJob.snapshot_resume ?? false,
+        auto_update_containers: fullJob.auto_update_containers ?? false,
+        auto_update_observe_seconds: fullJob.auto_update_observe_seconds || 30,
+        vm_shutdown_timeout_seconds: fullJob.vm_shutdown_timeout_seconds || 300,
+        vm_shutdown_failure_policy: fullJob.vm_shutdown_failure_policy || 'force',
         retry_max_override: fullJob.retry_max_override == null ? '' : String(fullJob.retry_max_override),
         retry_delays_override: fullJob.retry_delays_override == null ? '' : String(fullJob.retry_delays_override),
         anomaly_sensitivity: fullJob.anomaly_sensitivity || '',
@@ -1020,6 +1104,17 @@
       showToast(`Cancelling "${job.name}"…`, 'info')
     } catch (e) {
       showToast(e.message, 'error')
+    }
+  }
+
+  function jobFlashUnencrypted(job) {
+    return flashUnencrypted({ encryption: job.encryption, items: flashItemsByJob[job.id] }, storageList.find(s => s.id === job.storage_dest_id))
+  }
+
+  function replaceFormItem(next) {
+    form = {
+      ...form,
+      items: form.items.map((item) => (item.item_type === next.item_type && item.item_name === next.item_name ? next : item)),
     }
   }
 
@@ -1150,13 +1245,32 @@
   }
 
   let hasContainers = $derived(form.items.some(i => i.item_type === 'container'))
+
+  // Snapshot-and-Resume hint (#799): ask once, when a Job first has
+  // containers, whether the appdata share is on a ZFS or btrfs pool.
+  let snapshotFilesystem = $state('')
+  let snapshotFsAsked = false
+  $effect(() => {
+    if (!hasContainers || snapshotFsAsked) return
+    snapshotFsAsked = true
+    api.getAppdataPath()
+      .then((r) => { snapshotFilesystem = r?.snapshot_filesystem || '' })
+      .catch(() => {})
+  })
   let hasVMs = $derived(form.items.some(i => i.item_type === 'vm'))
   let hasFolders = $derived(form.items.some(i => i.item_type === 'folder' && parseItemSettings(i).preset !== 'flash'))
   let hasFlash = $derived(form.items.some(i => i.item_type === 'folder' && parseItemSettings(i).preset === 'flash'))
+  let formFlashUnencrypted = $derived(flashUnencrypted(form, storageList.find(s => s.id === form.storage_dest_id)))
   let hasPlugins = $derived(form.items.some(i => i.item_type === 'plugin'))
   let hasZFS = $derived(form.items.some(i => i.item_type === 'zfs'))
   let selectedVMItems = $derived(form.items.filter(i => i.item_type === 'vm'))
   let selectedContainerItems = $derived(form.items.filter(i => i.item_type === 'container'))
+  // Container Group names already used in this Job, offered as suggestions (#800).
+  let jobContainerGroups = $derived(
+    [...new Set(selectedContainerItems.map((i) => parseItemSettings(i).group).filter((g) => typeof g === 'string' && g.trim()).map((g) => g.trim()))].sort((a, b) =>
+      a.localeCompare(b),
+    ),
+  )
   let selectedFolderItems = $derived(form.items.filter(i => i.item_type === 'folder'))
   let vmRestoreVerifyErrors = $derived(selectedVMItems.map(getVMRestoreVerifyError).filter(Boolean))
 
@@ -1578,6 +1692,9 @@
               {#if job.description}
                 <p class="text-xs text-text-dim mt-1">{job.description}</p>
               {/if}
+              {#if jobFlashUnencrypted(job)}
+                <p class="mt-1"><FlashEncryptionWarning compact /></p>
+              {/if}
               <div class="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-xs text-text-muted">
                 <span class="flex items-center gap-1" class:text-text-dim={!job.schedule}>
                   <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.clock}/></svg>
@@ -1836,6 +1953,23 @@
           />
         </div>
 
+        {#if hasContainers}
+          <ContainerOrderOptions
+            bind:containerOrder={form.container_order}
+            bind:respectAutostartDelays={form.respect_autostart_delays}
+            bind:defaultStopTimeout={form.default_stop_timeout_seconds}
+          />
+          <SnapshotResumeOption
+            bind:enabled={form.snapshot_resume}
+            {snapshotFilesystem}
+            containerMode={form.container_mode}
+          />
+          <AutoUpdateOption
+            bind:enabled={form.auto_update_containers}
+            bind:observeSeconds={form.auto_update_observe_seconds}
+          />
+        {/if}
+
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label for="backup_type" class="block text-sm font-medium text-text-muted mb-1.5">Backup Type</label>
@@ -1893,6 +2027,9 @@
             </select>
             {#if form.encryption === 'age'}
               <p class="text-xs text-text-dim mt-1">Requires a global encryption passphrase in Settings.</p>
+            {/if}
+            {#if formFlashUnencrypted}
+              <FlashEncryptionWarning id="{uid}-flash-unencrypted" />
             {/if}
           </div>
         </div>
@@ -2030,6 +2167,21 @@
           </details>
         </div>
 
+        <!-- Advanced: Scheduled Restore Drills (#795) -->
+        <div class="relative">
+          {@render summaryTip("Scheduled Restore Drills", "Proves your Database Dumps actually restore and load, not only that the files are intact. Each drill restores the latest Restore Point's dumps into throwaway staging, checks them, and removes the staging. Empty means manual drills only; the weekly preset runs on Sundays at 05:00.")}
+          <details class="group">
+            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+              Scheduled Restore Drills
+              {#if configured.drillSchedule}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
+            </summary>
+            <div class="mt-3 pl-6">
+              <DrillScheduleOptions bind:value={form.drill_schedule} />
+            </div>
+          </details>
+        </div>
+
         <!-- Advanced: Scheduled full backup (issue #322) -->
         {#if form.backup_type_chain !== 'full'}
           <div class="relative">
@@ -2078,7 +2230,7 @@
 
         <!-- Advanced: Notifications -->
         <div class="relative">
-          {@render summaryTip("Notifications", "Always and On Failure set the job’s Unraid backup alerts. Never mutes the job on both Unraid and Discord. Discord backup alerts have their own Notify On control in Settings.")}
+          {@render summaryTip("Notifications", "Notify On picks which backup outcomes alert. Each Notification Channel must also subscribe to the event. Never mutes this Job’s backup alerts on every channel.")}
           <details class="group">
             <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
               <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
@@ -2096,8 +2248,16 @@
                 <option value="failure">Failures only</option>
                 <option value="never">Never</option>
               </select>
+              <JobChannelPicker bind:selected={form.notification_channel_ids} />
             </div>
           </details>
+        </div>
+
+        <!-- Advanced: Dead Man's Switch (#788) -->
+        <div class="relative">
+          {#key editing?.id}
+            <JobDeadMansSwitch jobId={editing?.id ?? null} />
+          {/key}
         </div>
 
         <!-- Advanced: Verification -->
@@ -2294,9 +2454,28 @@
                   />
                   <div>
                     <p class="text-sm text-text">Automatically back up newly discovered containers</p>
-                    <p class="text-xs text-text-dim mt-0.5">New Docker containers on this server are automatically enrolled into this job on each backup run. Auto-added containers default to backing up appdata mounts and named volumes; non-appdata bind mounts (e.g. large media shares) are excluded by default until reviewed under Container Mounts &amp; Exclusions. Containers carrying the <code class="text-vault-text font-mono text-2xs">vault.exclude</code> label are skipped.</p>
+                    <p class="text-xs text-text-dim mt-0.5">New Docker containers on this server are automatically enrolled into this job on each backup run. Auto-added containers default to backing up appdata mounts and named volumes; non-appdata bind mounts (e.g. large media shares) are excluded by default until reviewed under Container Settings, Mounts &amp; Exclusions. Containers carrying the <code class="text-vault-text font-mono text-2xs">vault.exclude</code> label are skipped.</p>
                   </div>
                 </div>
+              </div>
+            </details>
+          </div>
+        {/if}
+
+        {#if hasVMs && form.vm_mode === 'cold'}
+          <div class="relative">
+            {@render summaryTip("Cold VM Shutdown", "A cold backup asks each running VM to shut down, waits for the graceful shutdown timeout, then follows your choice if the VM is still running.")}
+            <details class="group" open>
+              <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+                Cold VM Shutdown
+                {#if configured.vmShutdown}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
+              </summary>
+              <div class="mt-3 pl-6">
+                <VMShutdownOptions
+                  bind:timeout={form.vm_shutdown_timeout_seconds}
+                  bind:policy={form.vm_shutdown_failure_policy}
+                />
               </div>
             </details>
           </div>
@@ -2398,7 +2577,7 @@
           <details class="group">
             <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
               <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Container Mounts &amp; Exclusions
+              Container Settings, Mounts &amp; Exclusions
               {#if configured.containers}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
             </summary>
             <div class="space-y-4 mt-3 pl-6">
@@ -2412,26 +2591,29 @@
                 <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
                   <p class="text-sm font-medium text-text">{cItem.item_name}</p>
 
-                  <!-- Database dump (issue #259). Offered only for containers
+                  <ContainerItemOverrides
+                    name={cItem.item_name}
+                    settings={parseItemSettings(cItem)}
+                    groups={jobContainerGroups}
+                    onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
+                  />
+
+                  <SQLiteBackupToggle
+                    name={cItem.item_name}
+                    itemType="container"
+                    settings={parseItemSettings(cItem)}
+                    onchange={(value) => updateSQLiteBackup('container', cItem.item_name, value)}
+                  />
+
+                  <!-- Database Dump (issues #259, #792). Offered only for containers
                        discovery recognised as a database server. -->
                   {#if isDatabaseContainer(cItem)}
-                    <label class="flex items-start gap-2.5 py-1 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={getDatabaseDump(cItem)}
-                        onchange={(e) => updateDatabaseDump(cItem.item_type, cItem.item_name, e.currentTarget.checked)}
-                        class="mt-0.5 w-4 h-4 rounded border-border bg-surface-3 text-vault-text focus:ring-2 focus:ring-vault/50"
-                      />
-                      <span class="text-xs">
-                        <span class="font-medium text-text">Also save a {getDatabaseKind(cItem)} dump</span>
-                        <span class="block text-text-dim mt-0.5">
-                          Exports the databases with the server running, alongside the files below. Copying a database's
-                          files while it is writing can capture a torn state; a dump is always consistent and can be
-                          reloaded into a different version. (For file-based databases like SQLite, back up their directory
-                          mount below instead.) Uses the credentials already in the container.
-                        </span>
-                      </span>
-                    </label>
+                    <DatabaseDumpToggle
+                      name={cItem.item_name}
+                      kind={getDatabaseKind(cItem)}
+                      checked={getDatabaseDump(cItem)}
+                      onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
+                    />
                   {/if}
 
                   <!-- Mount point toggles -->
@@ -2546,7 +2728,7 @@
           <details class="group">
             <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
               <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Folder Path Exclusions
+              Folder Settings &amp; Exclusions
               {#if configured.folders}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
             </summary>
             <div class="space-y-4 mt-3 pl-6">
@@ -2555,6 +2737,16 @@
                 {@const fExclId = `${uid}-fexcl-${fItem.item_name}`}
                 <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
                   <label for={fExclId} class="block text-sm font-medium text-text" title={itemDisplayLabel(fItem)}><span class="sr-only">Exclusions for </span>{itemDisplayLabel(fItem)}</label>
+                  {#if isFlashItem(fItem)}
+                    <FlashDriveOptions item={fItem} onchange={replaceFormItem} />
+                  {:else}
+                    <SQLiteBackupToggle
+                      name={itemDisplayLabel(fItem)}
+                      itemType="folder"
+                      settings={parseItemSettings(fItem)}
+                      onchange={(value) => updateSQLiteBackup('folder', fItem.item_name, value)}
+                    />
+                  {/if}
                   {#if getRecommendedExclusions(fItem).length > 0}
                     <p class="text-xs text-vault-text">Recycle Bin plugin detected "{getRecommendedExclusions(fItem).join(', ')}" excluded automatically. Edit below to change.</p>
                   {/if}
@@ -2670,6 +2862,9 @@
             <span class="text-text-muted">Encryption</span>
             <span class="text-text capitalize">{form.encryption === 'age' ? 'Age (encrypted)' : 'None'}</span>
           </div>
+          {#if formFlashUnencrypted}
+            <FlashEncryptionWarning compact />
+          {/if}
           <div class="flex justify-between">
             <span class="text-text-muted">Retention</span>
             {#if (form.keep_latest || 0) + (form.keep_daily || 0) + (form.keep_weekly || 0) + (form.keep_monthly || 0) + (form.keep_yearly || 0) > 0}

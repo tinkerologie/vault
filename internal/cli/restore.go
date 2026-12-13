@@ -92,7 +92,7 @@ func restoreWithFallback(sm *db.SnapshotManager, configuredPath, defaultCachePat
 	// The live USB DB is written by USB-direct boots (pool unavailable) and
 	// is then the freshest state on the system — see issue #241 above.
 	addCandidate("usb_direct", usbLiveDBPath, "restored from USB-direct database (newest available state)", 3)
-	addCandidate("usb_backup", usbBackupPath, "restored from USB flash backup", 4)
+	addCandidate("usb_backup", usbBackupPath, "restored from USB Database Shadow", 4)
 
 	// Newest first on raw mtime; tier order breaks exact ties only. Exact
 	// ties are the normal case for same-flush copies: rotated copies are

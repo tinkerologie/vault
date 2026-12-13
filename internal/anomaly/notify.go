@@ -9,69 +9,59 @@ import (
 )
 
 // AnomalyNotifier is the interface the Evaluator calls to dispatch anomaly
-// notifications. The real implementation wraps the package-level notify
-// functions (Unraid + Discord). Tests inject a recording fake.
+// notifications. The real implementation hands them to the Notification
+// Channel dispatcher. Tests inject a recording fake.
 //
-// Send is called with the anomaly data needed to build a notification payload.
-// The call is always synchronous from the Evaluator's perspective; the
-// implementation may spawn a goroutine internally (e.g. for Discord HTTP).
+// SendAnomaly must not block on delivery.
 type AnomalyNotifier interface {
 	// SendAnomaly dispatches a notification for the given anomaly.
 	// isUpdate is true when the anomaly was already open (escalation path).
 	SendAnomaly(a Anomaly, scopeName string, isUpdate bool)
 }
 
-// realNotifier is the production AnomalyNotifier. It reads the Discord
-// webhook URL from the DB at Send time (via the closure) so hot-reload of
-// settings works without restarting the daemon.
-type realNotifier struct {
-	// webhookURL returns the current Discord webhook URL (may be empty → skipped).
-	webhookURL func() string
+// Dispatcher is the part of notify.Dispatcher the anomaly notifier uses.
+type Dispatcher interface {
+	Dispatch(msg notify.Message, route notify.Route)
 }
 
-// NewRealNotifier returns an AnomalyNotifier that dispatches Unraid + Discord
-// notifications using the package-level notify functions. webhookURL is called
-// on every Send so settings changes take effect immediately.
-//
-// webhookURL must be non-nil; to disable Discord dispatch entirely pass
-// func() string { return "" }. The nil guard inside SendAnomaly is retained as
-// defensive code but callers should not rely on it.
-func NewRealNotifier(webhookURL func() string) AnomalyNotifier {
-	return &realNotifier{webhookURL: webhookURL}
+// realNotifier is the production AnomalyNotifier.
+type realNotifier struct {
+	dispatcher Dispatcher
+}
+
+// NewRealNotifier returns an AnomalyNotifier that routes Anomalies to every
+// matching Notification Channel. A Job-scoped Anomaly follows that Job's
+// channel selection; each channel's minimum severity is applied on top of
+// the global and per-Job rules maybeNotify enforces.
+func NewRealNotifier(d Dispatcher) AnomalyNotifier {
+	return &realNotifier{dispatcher: d}
 }
 
 func (r *realNotifier) SendAnomaly(a Anomaly, scopeName string, isUpdate bool) {
+	if r.dispatcher == nil {
+		return
+	}
 	sev := string(a.Severity)
-
-	// Unraid notification.
-	if err := notify.SendAnomalyUnraid(a.Summary, a.Details, sev); err != nil {
-		log.Printf("WARN anomaly: unraid notify: %v", err)
+	route := notify.Route{AnomalySeverity: sev}
+	if a.ScopeKind == ScopeJob {
+		route.JobID = a.ScopeID
 	}
-
-	// Discord notification — only when a webhook URL is configured.
-	if r.webhookURL != nil {
-		if url := r.webhookURL(); url != "" {
-			embed := notify.BuildAnomalyEmbed(notify.AnomalyEmbedParams{
-				Severity:  sev,
-				ScopeKind: string(a.ScopeKind),
-				ScopeName: scopeName,
-				Summary:   a.Summary,
-				Details:   a.Details,
-				IsUpdate:  isUpdate,
-			})
-			// Fire-and-forget, matching the runner's existing backup-notification
-			// pattern (see runner.sendNotification). The caller (maybeNotify)
-			// stamps notified_at synchronously BEFORE this goroutine is spawned,
-			// so dedup is guaranteed even if this async Discord HTTP call is slow,
-			// fails, or is abandoned at daemon shutdown. We intentionally do not
-			// track this goroutine with a WaitGroup.
-			go func() {
-				if err := notify.SendDiscord(url, embed); err != nil {
-					log.Printf("WARN anomaly: discord notify: %v", err)
-				}
-			}()
-		}
+	if a.Detector == RestoreDrillFailedName {
+		// The drill alerts sent drill.failure for this failure to the same
+		// Job's channels; send the Anomaly only to channels without it.
+		route.SupersededBy = notify.EventDrillFailure
 	}
+	// Dispatch returns before delivery. The caller (maybeNotify) stamps
+	// notified_at right after, so dedup holds even if a channel is slow,
+	// fails, or is abandoned at daemon shutdown.
+	r.dispatcher.Dispatch(notify.AnomalyMessage(notify.AnomalyParams{
+		Severity:  sev,
+		ScopeKind: string(a.ScopeKind),
+		ScopeName: scopeName,
+		Summary:   a.Summary,
+		Details:   a.Details,
+		IsUpdate:  isUpdate,
+	}), route)
 }
 
 // SetNotifier injects an AnomalyNotifier into the Evaluator. A nil notifier is

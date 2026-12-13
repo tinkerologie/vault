@@ -37,7 +37,7 @@ docker exec vault-replica vault api-key generate # a Docker replica
 
 `vault api-key` also has `show`, `rotate`, `revoke`, and `status` commands. These commands connect to the daemon on this host. They use the address in `vault.cfg` unless you set `--addr ip:port`. If the daemon uses TLS, specify its certificate with `--tls-cert <file>`.
 
-**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge` and `POST /restore-runs/{runID}/stop`.
+**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge`, `POST /recovery/kit` when it asks for `vault.key`, and `POST /restore-runs/{runID}/stop`.
 
 **Failed attempts:** key checks are rate limited per address and in total, and answer `429` past the limit. A client using the correct key is not affected once it has authenticated.
 
@@ -71,15 +71,68 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `out_of_date_items` and `out_of_date_keys`: items whose newest Restore Point is older than the schedule allows. Replica jobs are never out of date.
 - `pending_items`: items in a job that have no Restore Point yet.
 - `item_last_backup_at`: the newest Restore Point time per `type:name` key.
-- `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key or `POST /settings/server-key/acknowledge` records a copy for the current key.
+- `no_offsite_copy`: `true` when retained Restore Points exist, none is on a Destination that counts as offsite, the instance is not a read-only replica, and `offsite_copy_acknowledged` is not `true` (#785). A fresh install with no Restore Points never warns. Imported History and replicated Jobs are not counted.
+- `offsite_copy`: the evaluation behind `no_offsite_copy`: `retained_restore_points`, `offsite_restore_points`, `acknowledged`, `read_only` and `no_offsite_copy`.
+- `dead_mans_switch`: `global_enabled`, `global_status`, `enabled_jobs` and `delivery_errors` for the Global and per-Job Dead Man's Switches (#788).
+- `dead_mans_switch_delivery_error`: `true` when an enabled Dead Man's Switch's last check-in could not be delivered. Quiet when no switch is configured or every switch is healthy.
+- `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key, exporting a Disaster Recovery Kit with `vault.key`, or `POST /settings/server-key/acknowledge` records a copy for the current key.
+- `setup_checklist`: the Setup Readiness Checklist (#789). `steps` is an ordered list of `{id, title, description, href, action, complete}`; `href` is the in-app route without the leading `#`. The list can grow (Milestone 2 added the Restore Drill step), so clients must handle any number of steps and ignore unknown `id`s. The steps are:
+
+  - `first_clean_backup`: a Job other than an Imported History or replicated Job has a finished, successful Backup Run and keeps one of its own Restore Points.
+  - `offsite_copy`: `offsite_copy` has an offsite Restore Point, or the external copy is acknowledged.
+  - `alerts`: a Notification Channel the operator added is enabled, or any Dead Man's Switch is enabled. The built-in Unraid channel does not count: every install has it.
+  - `recovery_key`: `server_key_at_risk` is `false`.
+  - `dr_kit`: `dr_kit_exported_at` holds an export time. An export with `vault.key` included also meets `recovery_key`.
+  - `first_restore_drill` (#795, href `/recovery/drills`): listed only when a Backup Item has a recorded Database Dump of a kind a Restore Drill can test, or drill history; met once any item has passed a Restore Drill in full.
+
+  The object also holds `completed_steps`, `total_steps`, `all_complete`, `completed_at` (when every step was first met, or `null`), `dismissed` (the `setup_checklist_dismissed` setting) and `collapsed`. `collapsed` is `true` once every step is or was met, or when the checklist is dismissed; a later regression leaves it collapsed and is reported by `server_key_at_risk`, `no_offsite_copy` and Anomalies instead. The exception is a step added after completion was recorded: while `first_restore_drill` is listed and unmet, `collapsed` is `false` unless the checklist is dismissed. The summary records `completed_at` the first time every step is met; a read-only replica never records it.
+
+- `drills_passing`: DB-backed Backup Items whose latest Restore Drill passed in full (#795).
+- `drills_failing`: DB-backed Backup Items with a failed result in their latest Restore Drill. Items whose latest drill was skipped, incomplete or cancelled count in neither.
+- `last_drill_at`: when the latest finished Restore Drill ended, or `null`.
 
 ## Jobs
 
 Create and update responses contain the Job and items read from the committed mutation. For an update, omit `items` or send `null` to keep the current selection. Send `[]` to clear it. Request validation can reject an invalid update before Vault checks if the Job exists.
 
-The job payload's `schedule`, `verify_schedule` and `full_backup_schedule` fields accept standard 5-field cron expressions (`minute hour day-of-month month day-of-week`). An empty `schedule` means manual-only for backups — the scheduler skips regular runs entirely. Similarly, an empty `verify_schedule` or `full_backup_schedule` disables that secondary schedule. Arbitrary expressions are accepted, including steps, ranges and lists, along with the `@daily`-style descriptors and Vault's `L` day-of-month token (last day of the month). An expression the scheduler cannot parse is rejected at create/update time rather than stored and silently never run.
+The job payload's `schedule`, `verify_schedule`, `full_backup_schedule` and `drill_schedule` fields accept standard 5-field cron expressions (`minute hour day-of-month month day-of-week`). An empty `schedule` means manual-only for backups — the scheduler skips regular runs entirely. Similarly, an empty `verify_schedule` or `full_backup_schedule` disables that secondary schedule, and an empty `drill_schedule` (the default) means manual Restore Drills only. A scheduled Restore Drill tests the Job's latest Restore Point; see [Restore Drills](#restore-drills). Arbitrary expressions are accepted, including steps, ranges and lists, along with the `@daily`-style descriptors and Vault's `L` day-of-month token (last day of the month). An expression the scheduler cannot parse is rejected at create/update time rather than stored and silently never run.
 
 `full_backup_schedule` sets a separate schedule for full backups on an `incremental` or `differential` job. If `backup_type_chain` is `full`, Vault clears this field when you save. All runs for a full job are full backups.
+
+`notification_channel_ids` lists the Notification Channels this Job's alerts go to. An empty list means every enabled channel. On update, omit it to keep the saved selection, or send a list (`[]` included) to replace it. An unknown channel ID returns `400`, as does a list of more than 32 IDs. Deleting a channel removes it from every Job.
+
+Container orchestration fields on the job payload (#798):
+
+- `container_order`: `unraid` (Unraid Docker-tab order, falling back to the item order at run time when `userprefs.cfg` is absent) or `custom` (item `sort_order`). `POST` defaults it to `unraid`; a `PUT` that omits it keeps the saved value. Jobs created before this field are `custom`.
+- `respect_autostart_delays`: apply Unraid's post-start waits from `unraid-autostart` (capped at 300 s) when restarting stopped containers. `POST` defaults it to `true` for `unraid` and `false` for `custom`; a `PUT` that omits it keeps the saved value.
+- `default_stop_timeout_seconds`: graceful stop timeout for container items, `1`–`600`, or `0` for the container's own stop timeout (Docker's 10 s default when it has none; an unlimited or longer own timeout is capped at 600 s). A `PUT` that omits it keeps the saved value.
+- Per container item `settings`: `no_stop` (boolean, honoured in both `one_by_one` and `stop_all`) and `stop_timeout_seconds` (`1`–`600`; `0` or absent uses the job default). Out-of-range values are rejected with `400`.
+- Per container and folder item `settings`: `sqlite_online_backup` (boolean, #791). Absent means the default: on for a container kept running (`no_stop`), off for stopped containers and folder items. A value that is not a boolean is rejected with `400`.
+
+Snapshot-and-Resume (#799):
+
+- `snapshot_resume` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value. It applies to `one_by_one` container backups, Container Groups and `stop_all` batches; in `stop_all` and in a group, one snapshot per dataset or subvolume is shared by every container that qualifies.
+- Per container item `settings.snapshot_resume`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. `no_stop` wins over it.
+- Each container entry in a Backup Run's per-item `log` can carry `snapshot_mode` (`zfs`, `btrfs`, `fallback` or `disabled`), `snapshot_fallback_reason` (only with `fallback`) and `container_downtime_ms`. A fallback is informational and does not make the run partial.
+
+Container Groups (#800):
+
+- Per container item `settings.group`: a string, trimmed, at most 64 characters, no control characters. Container items with the same group stop, back up and start together. A non-string value returns `400`.
+- Per container item `settings.skip_backup`: boolean, **Coordinate stop/start only**. `true` needs a non-empty `group` (otherwise `400`), and each group needs at least one container without it (otherwise `400`): the container is stopped and started with its group but not backed up, and it does not count in the run's `items_total`. A run whose remaining containers are all Coordinate stop/start only fails (nothing was backed up).
+- Each container entry in a Backup Run's per-item `log` can carry `container_group`. A Coordinate stop/start only container that Vault could not restart adds a `failed` entry; one that failed to stop is a run-log warning.
+
+Post-backup container auto-update (#801):
+
+- `auto_update_containers` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value.
+- Per container item `settings.auto_update`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. Keep running (`no_stop`) and Coordinate stop/start only (`skip_backup`) containers are never updated.
+- `auto_update_observe_seconds` on the job payload: integer, `30`–`300`, default `30`. How long a container without a Docker HEALTHCHECK must keep running on its new image, with no restart, before the update is kept. `0` or omitted on a `PUT` keeps the saved value; out-of-range values are rejected with `400`.
+- Each container entry in a Backup Run's per-item `log` can carry `auto_update`: an object with `status` (`updated`, `up_to_date`, `skipped`, `rolled_back` or `failed`), `reason` (skips), `error` (rollbacks and failures), `old_digest` and `new_digest` (short `sha256:` digests), `retained_image` (short ID of the previous image, kept until the container's next successful update) and `container_down` (`true` when the container was left not running). An update outcome never changes the item's `status` or the run's status.
+- A container left not running by an update, a rollback or the repair of an interrupted update, or a repair Vault stops short of (another container holds the name, the original is gone, the update is more than 6 hours old, or Docker refused it 5 times), raises the failure event `container.update_failed` and an Activity Log error. The replacement container carries the label `net.tinkerologie.vault.update-of=<replaced container ID>`. Like `vm.forced_poweroff`, it is not gated by `notify_on` but follows the Job's channel selection; on upgrade, every channel subscribed to `backup.failure` is subscribed to it once.
+
+Cold VM backup fields on the job payload (#836). They apply only when `vm_mode` is `cold`:
+
+- `vm_shutdown_timeout_seconds`: how long Vault waits for each running VM to shut down gracefully, `30`–`3600`. `POST` defaults it to `300`; a `PUT` that omits it (or sends `0`) keeps the saved value. Jobs created before this field have `300`.
+- `vm_shutdown_failure_policy`: `force` (default; power the VM off, continue, write a run-log warning, record `vm_forced_poweroff` in the item's run result and send the `vm.forced_poweroff` notification even when the backup succeeds) or `abort` (do not power the VM off or back it up; the item fails with the VM, timeout, policy and final domain state, its run result records `vm_shutdown_aborted`, and the Backup Run's failure or partial notification includes the reason). With `abort`, Vault sends no further shutdown and no power-off. It keeps watching for the same timeout again (at most 5 minutes) and starts the VM if it reaches shut off, since the shutdown request cannot be withdrawn; `vm_shutdown_aborted` holds `timeout_seconds`, `final_state`, `restarted` and any `restore_error`. A VM found paused is left paused. A failed run whose only failed items are aborted shutdowns is not retried automatically. A `PUT` that omits it keeps the saved value. Out-of-range values are rejected with `400`. Cancelling a run never forces a power-off.
 
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
@@ -102,10 +155,116 @@ The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `d
 | POST   | `/jobs/{id}/restore-points/{rpid}/verify`          | Start SHA-256 verification of a restore point                                                                                                                   |
 | GET    | `/jobs/{id}/restore-points/{rpid}/verify-runs`     | List verification runs for a restore point                                                                                                                      |
 | GET    | `/jobs/{id}/verify-runs/{vrid}`                    | Get a single verification run record                                                                                                                            |
+| POST   | `/jobs/{id}/drills`                                | Start a Restore Drill of the Job's latest Restore Point. See [Restore Drills](#restore-drills)                                                                  |
+| POST   | `/jobs/{id}/restore-points/{rpid}/drills`          | Start a Restore Drill of one Restore Point                                                                                                                      |
+| GET    | `/jobs/{id}/drills?limit=`                         | List the Job's Restore Drills, newest first (default 50, 1–200)                                                                                                 |
+| GET    | `/jobs/{id}/drills/{drid}`                         | Get one Restore Drill with its item results                                                                                                                     |
+| POST   | `/jobs/{id}/drills/{drid}/cancel`                  | Cancel a running Restore Drill                                                                                                                                  |
 | POST   | `/jobs/{id}/run`                                   | Start a backup immediately                                                                                                                                      |
 | POST   | `/jobs/{id}/cancel`                                | Cancel a running backup or manual restore, or remove a queued operation                                                                                         |
 | POST   | `/jobs/{id}/restore`                               | Start a restore. Set `destination` to an absolute path or, for a ZFS item, a dataset name                                                                       |
+| POST   | `/restore-points/{id}/flash-zip`                   | Download a Flash Drive Backup as a USB Flash Creator compatible ZIP                                                                                             |
+| POST   | `/restore-points/{id}/flash-file`                  | Download one file from a Flash Drive Backup                                                                                                                     |
 | GET    | `/jobs/{id}/next-run`                              | Next scheduled run for one job                                                                                                                                  |
+
+A Flash Drive item stays a `folder` item whose `settings` carry
+`"preset": "flash"`. Two more settings choose what it backs up:
+`flash_scope` (`"full"` for `/boot`, the default, or `"config"` for
+`/boot/config`) and `include_logs` (default `false`, which leaves `/boot/logs`
+out). Create and update reject any other `flash_scope` value, or a
+non-boolean `include_logs`, with HTTP 400. Every Flash Drive Backup also
+excludes the list from `GET /presets/flash`, whatever the item's own
+`exclude_paths` say. A custom folder item that points at `/boot` without the
+preset gets none of these rules.
+
+#### Restoring a Flash Drive Backup
+
+Vault never restores a Flash Drive Backup onto the running boot drive. The
+Restore API, pre-flight, the restore engine, Restore Requests and
+`vault recover extract` refuse `/boot` and any destination that resolves to
+it: a symlink (dangling ones too), a `..` alias such as `/mnt/../boot`, a
+trailing slash or a bind mount of the boot device. Vault knows a Flash Drive
+Backup from the Restore Point's `flash_items` metadata, from the Job's
+`"preset": "flash"` item, from a plain folder item whose path is `/boot` or
+`/boot/config`, from the source path a classic archive recorded in
+`folder_meta.json`, or, for a deduplicated point, from its files (`bzroot`,
+`config/super.dat`, `config/disk.cfg`, and so on). So an older point still
+counts after its Job item was renamed, removed or replaced.
+`POST /jobs/{id}/restore` answers such a request with HTTP 409 and
+`{"code": "flash_boot_overwrite"}`, and pre-flight adds a failing
+`boot_drive` check ("Live boot drive protected"), also for a whole-point
+restore of a point that records no item list. Restore to a staging folder
+under `/mnt` or `/tmp` instead. A configuration-only backup extracts under
+`<destination>/config`, keeping the flash drive's layout.
+
+No restore of any folder may write over `/boot`, `/boot/config` or a folder
+that contains them, such as `/`. `POST /jobs/{id}/restore` answers with HTTP
+409 and `{"code": "boot_drive_target"}`, pre-flight fails its `boot_drive`
+check, and a Restore Request for the original location is ineligible with
+reason `boot_drive_target`. Deeper folders such as
+`/boot/config/plugins/<name>` stay allowed for other items.
+`vault recover extract` also checks each item's folder under `--to`, and
+refuses `/proc`, `/sys` and `/dev`.
+
+`POST /jobs/{id}/restore` accepts `disable_autostart` (default `true`). While
+it is on, Vault sets `startArray="no"` in `config/disk.cfg` in the extracted
+copy after a Flash Drive restore, so the array does not start on its own with
+stale assignments. It rewrites `yes` in any case, quoted with `"` or `'` or
+bare, keeps the quoting, and logs the change in the Restore Run log. A value
+other than yes or no is left alone with a warning in the log. The destination
+is opened before the restore and rewritten through that handle, so swapping
+the folder for a link meanwhile cannot redirect the write. A missing
+`disk.cfg` is left alone, a selective restore that does not write it changes
+nothing, and the Restore Point is never changed.
+
+The two download endpoints restore the item into a private staging folder,
+then stream it. Both accept a JSON body:
+
+| Field               | Description                                                                                            |
+| ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `item`              | Flash Drive item name. Optional when the Restore Point holds exactly one                               |
+| `disable_autostart` | Set `startArray="no"` in `config/disk.cfg` in the download (default `true`)                            |
+| `passphrase`        | Backup Passphrase, when the backup is age encrypted                                                    |
+| `paths`             | `flash-zip` only: relative paths to include instead of the whole item                                  |
+| `path`              | `flash-file` only, required: one file's path relative to the boot drive, for example `config/disk.cfg` |
+
+`flash-zip` returns `application/zip`. A whole-drive backup holds entries
+relative to the boot drive and is named
+`<hostname>-boot-backup-<YYYYMMDD-HHMM>.zip`. A configuration-only backup holds
+`config/...` entries and is named `<hostname>-flash-config-<YYYYMMDD-HHMM>.zip`.
+The time is the Restore Point's, in the server's time zone. `flash-file`
+returns the file as `application/octet-stream`. Errors: `400` for a bad body,
+a non-Flash item or several Flash Drive items without `item`; `404` for an
+unknown Restore Point, no Flash Drive item or a missing file; `409` while
+another backup or restore holds the Runner; `424` when the deduplicated
+Destination's key does not match; `503` while the daemon is shutting down. A
+read-only replica refuses both with `403`, and Assistant Keys cannot call them.
+The Unraid proxy streams these downloads with a 30-minute limit.
+
+`POST /jobs`, `GET /jobs/{id}` and `PUT /jobs/{id}` add an `advisories`
+array when there is something to point out. Advisories never block a save
+or a run. `flash_unencrypted_destination` (severity `warning`) means the
+Job backs up the Flash Drive without age encryption to a Destination that is
+not deduplicated, so `/boot/config` secrets are stored unencrypted.
+
+```json
+{
+  "advisories": [
+    {
+      "code": "flash_unencrypted_destination",
+      "severity": "warning",
+      "message": "…"
+    }
+  ]
+}
+```
+
+Older Restore Points may record which items they hold but not their types.
+For those items, `historical_items` takes the type that the job's other
+Restore Points record, or that the job's backup runs logged, for the same
+name. An item whose type can't be established, or whose evidence disagrees
+anywhere in the job, is left out.
+Preflight, write targets, contents and restore resolve such an item the same way.
 
 Preflight accepts optional `items`, `passphrase` and `destination` fields.
 Pass Backup Item names in `items`. Omitting it or passing an empty array
@@ -200,7 +359,7 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 | GET    | `/storage`                     | List storage destinations (credentials redacted in the response)                                                                                                                                                                                  |
 | POST   | `/storage`                     | Add a storage destination. Vault validates the configuration and removes secrets from the response                                                                                                                                                |
 | GET    | `/storage/{id}`                | Get storage destination (redacted)                                                                                                                                                                                                                |
-| PUT    | `/storage/{id}`                | Update specified fields. Vault rejects changes to `type` and `dedup_enabled`                                                                                                                                                                      |
+| PUT    | `/storage/{id}`                | Update specified fields. Vault rejects changes to `type` and `dedup_enabled`. `counts_as_offsite` takes `true`, `false` or `null` (null restores the backend default)                                                                             |
 | DELETE | `/storage/{id}`                | Delete a destination. Set `?force=true` to permit deletion with dependent jobs. Set `?deleteFiles=true` to also delete backup files                                                                                                               |
 | POST   | `/storage/{id}/test`           | Test storage connection (stateless connectivity probe; returns `{"success": bool, "error"?: string}`)                                                                                                                                             |
 | POST   | `/storage/{id}/health-check`   | Run and persist the storage health probe (`{"status": "ok"\|"failed", "error": string}`, 120s write deadline; broadcasts `storage_health` over WS). Also cleared automatically when a `completed` or `partial` Backup Run writes `items_done > 0` |
@@ -219,50 +378,159 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 | GET    | `/storage/{id}/list`           | List files under a storage path                                                                                                                                                                                                                   |
 | GET    | `/storage/{id}/files`          | Download a file from storage                                                                                                                                                                                                                      |
 
+Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for the backend default) and `offsite`, the effective classification: local paths are not offsite by default, and `s3`, `sftp`, `webdav`, `smb` and `nfs` are. `POST /storage` accepts `counts_as_offsite` too. The [health summary](#core) counts only Restore Points on offsite Destinations towards an offsite copy (#785).
+
 ## Settings
 
-| Method | Endpoint                           | Description                                                                                            |
-| ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| GET    | `/settings`                        | List settings                                                                                          |
-| PUT    | `/settings`                        | Update settings                                                                                        |
-| GET    | `/settings/encryption`             | Encryption status                                                                                      |
-| POST   | `/settings/encryption`             | Set encryption passphrase                                                                              |
-| POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                           |
-| GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                 |
-| GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited) |
-| POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)       |
-| GET    | `/settings/staging`                | Staging directory info                                                                                 |
-| PUT    | `/settings/staging`                | Override the staging directory                                                                         |
-| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)             |
-| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                       |
-| POST   | `/settings/discord/test`           | Test the Discord webhook                                                                               |
-| GET    | `/settings/api-key`                | API key status (configured / not configured)                                                           |
-| GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                  |
-| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                      |
-| POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                 |
-| DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                        |
-| GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                   |
-| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                |
-| DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                     |
-| GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)   |
+| Method | Endpoint                           | Description                                                                                                                                 |
+| ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/settings`                        | List settings                                                                                                                               |
+| PUT    | `/settings`                        | Update settings                                                                                                                             |
+| GET    | `/settings/encryption`             | Encryption status                                                                                                                           |
+| POST   | `/settings/encryption`             | Set encryption passphrase                                                                                                                   |
+| POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                                                                |
+| GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                                                      |
+| GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited)                                      |
+| POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)                                            |
+| GET    | `/settings/staging`                | Staging directory info; `drill_staging_warning` says why Restore Drills will not stage in the override (`/boot`, `/mnt/user`, `/mnt/user0`) |
+| GET    | `/settings/appdata`                | Appdata path (`path`, `default`) and `snapshot_filesystem`: `zfs`, `btrfs` or `""` for the appdata share                                    |
+| PUT    | `/settings/staging`                | Override the staging directory                                                                                                              |
+| GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)                                                  |
+| PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                                                            |
+| GET    | `/settings/api-key`                | API key status (configured / not configured)                                                                                                |
+| GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                                                       |
+| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                                                           |
+| POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                                                      |
+| DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                                                             |
+| GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                                                        |
+| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                                                     |
+| DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                                                          |
+| GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)                                        |
 
 Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant_key` value. The response sets `Cache-Control: no-store`. A duplicate name returns `409`. A database restore in progress also returns `409` to a create or revoke request. Revoke returns `204` and closes that key's MCP sessions.
 
 `GET /settings/database` returns `usb_backup_enabled`, which defaults to `true`. `PUT /settings/database` updates `snapshot_path`, `usb_backup_enabled` (Hybrid mode only), or both. Vault persists `usb_backup_enabled` in SQLite and `vault.cfg` (`USB_BACKUP_ENABLED`). At startup, `vault.cfg` takes precedence so restoring an older snapshot cannot re-enable a disabled shadow. Disabling `usb_backup_enabled` stops USB shadow writes and removes owned `vault.db.backup` artifacts from `/boot`. When disabled, startup fallback cannot recover from `/boot/config/plugins/vault/vault.db.backup` if the pool copy is unavailable. Before writing the USB shadow, Vault checks that `vfat`/`msdos` files stay below `4 GiB - 1`. Vault also requires `artifactSize + 64 MiB` free space on `/boot`, or skips the shadow write and keeps any prior copy. After non-fresh Hybrid restoration persists the pool snapshot and enabled USB shadow, Vault removes retired `vault.db.migrated` artifacts from `/boot`.
 
+`PUT /settings` accepts `offsite_copy_acknowledged` (`true` or `false`, stored as `"true"` or `"false"`; other values return `400`). `true` records that backups are copied offsite outside Vault, or pulled by another Vault, and stops the `no_offsite_copy` warning. `false` turns the warning back on (#785).
+
+`PUT /settings` also accepts `setup_checklist_dismissed` (`true` or `false`, stored canonically; other values return `400`). `true` is the Dashboard's "Hide checklist": the Setup Readiness Checklist stays collapsed there but is still shown on the Disaster Recovery page. `setup_checklist_completed_at` is written only by the health summary and cannot be set through `PUT /settings` (#789).
+
+## Notifications
+
+Notification Channels are where Vault sends backup, restore and Anomaly alerts ([ADR 0015](adr/0015-notification-channels-and-outbound-transport.md)). Assistant Keys cannot reach these routes, and replicas serve them read-only.
+
+| Method | Endpoint                            | Description                                                                              |
+| ------ | ----------------------------------- | ---------------------------------------------------------------------------------------- |
+| GET    | `/notifications/events`             | Registered events (`key`, `label`, `group`) and channel providers (`type`, `label`)      |
+| GET    | `/notifications/channels`           | List channels, built-in Unraid first                                                     |
+| POST   | `/notifications/channels`           | Create a channel; returns `201`                                                          |
+| GET    | `/notifications/channels/{id}`      | Get a channel and the Jobs that select it (`jobs`)                                       |
+| PUT    | `/notifications/channels/{id}`      | Update a channel                                                                         |
+| DELETE | `/notifications/channels/{id}`      | Delete a channel; returns `jobs_reverted`, the Jobs left with no explicit channel        |
+| POST   | `/notifications/channels/{id}/test` | Send a test through a saved channel and record the outcome (rate limited, 10 per minute) |
+| POST   | `/notifications/channels/test`      | Send a test through an unsaved draft (rate limited, 10 per minute)                       |
+
+A channel has `id`, `name` (1–64 characters, unique ignoring case), `type`, `enabled`, `builtin`, `events` (event keys), `min_anomaly_severity` (`""`, `info`, `warning` or `critical`; empty defers to the global and per-Job Anomaly settings), and `config`, the provider settings. Responses add `credentials_locked`, `warnings` (`plaintext_lan` when the channel sends over plain HTTP on the LAN), `job_count`, `last_sent_at`, `last_error` and `last_error_at`.
+
+Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the like) are sealed at rest and every read returns them as `"••••••••"`. Send the marker back to keep the stored value. Changing a destination while sending a marker is refused with `400`: re-enter the secrets so they cannot be sent somewhere new. A destination is a provider's server URL, or a masked URL such as `webhook_url`; either counts as changed when its scheme, host, port, path or query differs (host case, a default port and a trailing slash don't count). A sealed value or a marker with no stored value is refused. The draft test accepts an optional `id`, applying the same rules against that saved channel.
+
+The built-in Unraid channel cannot be created, renamed or deleted (`409`). A channel's `type` cannot change. A duplicate name returns `409`. A test to a channel whose secrets this server's `vault.key` cannot open returns `409` (Credentials Locked); a failed delivery returns `502` with the provider's error, secrets removed. Create, update and the draft test validate every setting; a saved channel's own test and real alerts send with invalid optional settings left out.
+
+Operator endpoints must not resolve to loopback, link-local, multicast, cloud metadata or Tailscale service addresses, or to an IPv6 form carrying one of those. Private LAN hosts are allowed, including this server's own LAN address and its Docker containers, so a receiver such as ntfy or Gotify can run on the same server. Plain HTTP is allowed only to private LAN addresses (RFC 1918, IPv6 ULA, `100.64.0.0/10`).
+
+### Provider settings
+
+`config` holds these settings. Secrets are marked _(secret)_. Numbers may be sent as JSON numbers or strings.
+
+| `type`     | Settings                                                                                                                                                                                                                                                           |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `discord`  | `webhook_url` _(secret)_, `bot_username`, `bot_avatar_url`, `mention_role_id`, `mention_on` (`never`, `failure`, `always`)                                                                                                                                         |
+| `ntfy`     | `server_url` (default `https://ntfy.sh`), `topic` (1–64 of `A–Z a–z 0–9 - _`), either `token` _(secret)_ or `username` and `password` _(secret)_, `priority` (1–5; default: failures 4, warnings and info 3, successes 2)                                          |
+| `pushover` | `token` _(secret, application token)_, `user_key` _(secret)_, `device` (comma-separated names), `sound`, `priority` (-2–2; default: failures 1, successes -1, otherwise 0), and for priority 2 `retry` (≥ 30 s, default 60) and `expire` (≤ 10800 s, default 3600) |
+| `gotify`   | `server_url`, `token` _(secret, application token; sent only as `X-Gotify-Key`)_, `priority` (0–10; default: failures 8, warnings 5, info 4, successes 2)                                                                                                          |
+| `slack`    | `webhook_url` _(secret, `https://hooks.slack.com/services/…`)_                                                                                                                                                                                                     |
+| `telegram` | `token` _(secret, bot token)_, `chat_id` (numeric ID or `@channel`), `message_thread_id` (forum topic, optional)                                                                                                                                                   |
+| `webhook`  | `webhook_url` _(secret)_, `auth_header` _(secret, sent as `Authorization`)_, `secret` _(secret, 16–512 characters)_                                                                                                                                                |
+
+Discord, Slack, Pushover and Telegram reach only their fixed HTTPS hosts. ntfy, Gotify and the Generic Webhook use the operator endpoint rules above.
+
+The Generic Webhook POSTs `application/json` with an `X-Vault-Event` header and this body:
+
+```json
+{
+  "schema_version": 1,
+  "event": "backup.failure",
+  "severity": "critical",
+  "title": "❌ Backup Failed",
+  "summary": "Backup job 'Nightly' failed",
+  "details": "all 3 items failed",
+  "timestamp": "2026-12-13T01:02:03Z",
+  "job": "Nightly",
+  "fields": [{ "name": "Duration", "value": "5m 3s" }]
+}
+```
+
+`event` is a registered event key, or `test` for a channel test. `severity` is `success`, `info`, `warning` or `critical`. `job` is set for Backup Run events and `null` otherwise. New fields may be added without changing `schema_version`. With a `secret`, the request carries `X-Vault-Signature-256: sha256=<hex>`, the HMAC-SHA256 of the raw body keyed with the secret; compare it in constant time before trusting the body. A receiver's response body is never shown, only its HTTP status.
+
+Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. The warning event `vm.forced_poweroff` (a cold VM backup powered a guest off), the failure event `container.update_failed` (a post-backup auto-update left a container not running) and `backup.items_missing` are not gated by `notify_on` but follow the Job's channel selection. `drill.failure` (a Restore Drill failed, or was partial with a failed Database Dump) and `drill.success` (a Restore Drill passed) also follow the Job's channel selection and ignore `notify_on`. New channels subscribe to every event except opt-in ones, which `GET /notifications/events` marks `"opt_in": true` (today only `drill.success`); on upgrade, every channel subscribed to `backup.failure` is subscribed to `vm.forced_poweroff`, `container.update_failed` and `drill.failure` once. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
+
+An `email` channel (Email (SMTP), #787) takes these `config` settings:
+
+- `host`: a host name or IP address, without a scheme or port. Required.
+- `port`: optional. It defaults to `587` for STARTTLS, `465` for SMTPS and `25` for `none`.
+- `tls_mode`: `starttls` (the default; the server must offer STARTTLS), `smtps` (TLS from the first byte) or `none`.
+- `username` and `password`: optional, but each needs the other. The `password` is sealed and masked. `none` refuses a password.
+- `from`: one address, such as `Vault <vault@example.com>`. Required.
+- `to`: up to 10 comma-separated addresses. Required.
+
+Changing `host`, `port` or `tls_mode` while sending the password marker returns `400`: a blank port follows the mode, so a mode change can move the password to another port. `none` is allowed only to private LAN addresses and adds the `plaintext_lan` warning. Settings containing line breaks or other control characters are refused. Mail is sent as `text/plain` and `text/html`. A delivery stops after 15 seconds, when its request is cancelled, or once the server has sent 64 KiB, and its error text is capped at 512 bytes.
+
+## Dead Man's Switch
+
+A Dead Man's Switch checks in with an external push monitor (Healthchecks.io, Uptime Kuma or any GET URL), so the monitor alerts when Vault goes quiet or reports a problem (#788). Assistant Keys cannot reach these routes, and replicas serve them read-only. The Global switch's loop never runs on a replica.
+
+| Method | Endpoint                           | Description                                                                                  |
+| ------ | ---------------------------------- | -------------------------------------------------------------------------------------------- |
+| GET    | `/dead-mans-switch`                | Get the Global switch (defaults when never saved)                                            |
+| PUT    | `/dead-mans-switch`                | Update the Global switch; the loop picks up the change at once                               |
+| POST   | `/dead-mans-switch/test`           | Send a Test Ping through the saved switch or an optional draft (rate limited, 10 per minute) |
+| GET    | `/jobs/{id}/dead-mans-switch`      | Get a Job's switch; `configured: false` with defaults when it has none                       |
+| PUT    | `/jobs/{id}/dead-mans-switch`      | Create or update a Job's switch                                                              |
+| DELETE | `/jobs/{id}/dead-mans-switch`      | Remove a Job's switch; `404` when it has none                                                |
+| POST   | `/jobs/{id}/dead-mans-switch/test` | Send a Test Ping through the Job's switch or an optional draft (rate limited, 10 per minute) |
+
+A switch has `job_id` (`0` for Global), `configured`, `enabled`, `mode` (`healthchecks`, `uptime_kuma` or `generic`) and `push_url` (at most 2048 characters, no fragment). The Global switch adds `interval` (`5m`, `15m` (default), `30m`, `1h`, `6h` or `24h`), `treat_partial_unhealthy` and `withhold_unhealthy`; a Job's switch adds `partial_healthy`. Sending a field that belongs to the other scope returns `400`. Responses add `credentials_locked`, `plaintext_http`, `last_ping_at`, `last_status` (`""`, `ok`, `unhealthy` or `delivery_error`), `last_error`, `last_error_at` and the allowed `modes` (and `intervals` for Global). Unknown fields and bodies over 8 KB are refused. Enabling a switch requires a push URL.
+
+`push_url` is sealed at rest and every read returns `"••••••••"`. Send the marker back to keep the stored URL; a marker with no stored URL returns `400`. A push URL follows the same address rules as Notification Channels: no loopback, link-local, metadata or Tailscale service addresses, and plain HTTP only to a private LAN address. Errors and logs never include the URL or its token.
+
+Each mode speaks its monitor's own protocol:
+
+- `healthchecks`: `POST` with a plain-text summary of at most 10 KB; `/start` is appended when a Job's Backup Run starts and `/fail` when unhealthy. A `200` answer of `OK (not found)` or `OK (rate limited)` (any `OK (…)` answer) counts as a delivery error.
+- `uptime_kuma`: `GET` with `status=up` or `status=down` and `msg` (at most 250 characters) set in the query; other query keys and the path are left as entered.
+- `generic`: `GET` the URL exactly as entered, only when healthy. Unhealthy check-ins are always withheld.
+
+Every request times out after 10 seconds and is retried once after 3 seconds on a timeout, a network error or a `5xx`, never on a `4xx`. Check-ins never delay a Backup Run. Error text that Vault stores or returns is cut to 256 printable bytes, and a monitor's own reply text is never echoed.
+
+The Global switch checks in about 30 seconds after the daemon starts, then every `interval`. It reports unhealthy when an enabled, scheduled, local Job is overdue (a Job that has never succeeded is overdue a day after its first scheduled run), its newest decisive run failed without acknowledgement and with no retry pending, a Destination one of those Jobs uses has an open breaker or a failed health check, or an unacknowledged critical Anomaly is open. Disabled, manual-only, Imported History and replicated Jobs, warning Anomalies, `server_key_at_risk` and `restore_drill_failed` never count; Partial Backups count only with `treat_partial_unhealthy`. With `withhold_unhealthy`, Vault skips an unhealthy check-in instead of sending an explicit fail. If the switch's settings cannot be read, Vault records a `delivery_error` and tries again after 1 minute, doubling up to the interval.
+
+A Job's switch reports healthy after a successful scheduled or manual Backup Run, and fail after a Partial Backup (healthy with `partial_healthy`), a failure once retries are used up, a stall-cancelled run with no retry pending, or a retry that is skipped with none left. A skipped first attempt and an operator's cancel send nothing; after `/start`, Healthchecks.io then alerts when its grace time runs out.
+
+A Test Ping always sends the healthy signal and returns `200` with `ok`, `sent`, `status_code` and `latency_ms`, or `502` with the same fields and `error`. It does not change `last_status`. A switch whose URL this server's `vault.key` cannot open returns `409` (Credentials Locked). A failed check-in records `delivery_error` and writes one Activity Log warning per switch per hour.
+
 ## Discovery
 
-| Method | Endpoint               | Description                                                                                                                                 |
-| ------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/browse?path=…`       | Browse filesystem paths. Vault permits only paths that pass the safepath check, such as paths under `/mnt`                                  |
-| GET    | `/path-exists?path=…`  | Safepath-gated `os.Stat` (used by the Folder picker for staleness)                                                                          |
-| GET    | `/containers`          | Discover Docker containers                                                                                                                  |
-| GET    | `/vms`                 | Find libvirt VMs. Each item has `disk_format` (`qcow2`, `raw`, `mixed`, or `unknown`) and `supports_incremental` (qcow2 only) in `settings` |
-| GET    | `/folders`             | Discover folder presets (engine-known paths)                                                                                                |
-| GET    | `/plugins`             | Discover installed Unraid plugins                                                                                                           |
-| GET    | `/zfs`                 | Discover ZFS datasets                                                                                                                       |
-| GET    | `/presets/exclusions`  | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                  |
-| GET    | `/icons/{type}/{name}` | Cached Unraid icon for a `container` or `vm` (PNG, JPEG or WebP only; 404 when none). Read-only and confined to Unraid's icon directories   |
+| Method | Endpoint               | Description                                                                                                                                            |
+| ------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| GET    | `/browse?path=…`       | Browse filesystem paths. Vault permits only paths that pass the safepath check, such as paths under `/mnt`                                             |
+| GET    | `/path-exists?path=…`  | Safepath-gated `os.Stat` (used by the Folder picker for staleness)                                                                                     |
+| GET    | `/containers`          | Discover Docker containers                                                                                                                             |
+| GET    | `/vms`                 | Find libvirt VMs. Each item has `disk_format` (`qcow2`, `raw`, `mixed`, or `unknown`) and `supports_incremental` (qcow2 only) in `settings`            |
+| GET    | `/folders`             | Discover folder presets (engine-known paths)                                                                                                           |
+| GET    | `/plugins`             | Discover installed Unraid plugins                                                                                                                      |
+| GET    | `/zfs`                 | Discover ZFS datasets                                                                                                                                  |
+| GET    | `/presets/exclusions`  | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                             |
+| GET    | `/presets/flash`       | Flash Drive Backup scopes (`scopes`, `default_scope`), the safety exclusions every Flash Drive Backup applies (`safety_exclusions`) and `logs_pattern` |
+| GET    | `/icons/{type}/{name}` | Cached Unraid icon for a `container` or `vm` (PNG, JPEG or WebP only; 404 when none). Read-only and confined to Unraid's icon directories              |
 
 ## Activity Logs
 
@@ -273,7 +541,7 @@ Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant
 | GET    | `/runs/{runId}`                         | One backup/restore run with its status and item counters, however old. Replication reads it for a run outside the newest page of a job's history. Vault returns `404` for an unknown run and `400` for an invalid run ID              |
 | GET    | `/runs/{runId}/logs?after=<id>&limit=N` | Get a run log, from oldest to newest. Use `?after=<id>` for newer lines. Vault limits `?limit=N` to 1 through 1000. Vault returns `404` for an unknown run. An invalid run ID, negative `after`, or nonpositive `limit` returns `400` |
 
-Run log durations keep sub-second precision: messages show `<1s`, `2.4s`, or `1m5s`, and the structured `data` carries `duration_ms` beside the existing `duration_seconds`. A transfer rate is only reported for operations that take at least one second. Vault shows a rate only if `size_bytes` is positive. A run of at least one second that moved data sets `data.throughput_bytes_per_sec`. A shorter run that moved data says `throughput not calculated: duration below 1.0s` and sets `data.throughput_not_calculated`. A zero-byte run omits both fields. The web UI and Discord notifications apply the same one-second rule.
+Run log durations keep sub-second precision: messages show `<1s`, `2.4s`, or `1m5s`, and the structured `data` carries `duration_ms` beside the existing `duration_seconds`. A transfer rate is only reported for operations that take at least one second. Vault shows a rate only if `size_bytes` is positive. A run of at least one second that moved data sets `data.throughput_bytes_per_sec`. A shorter run that moved data says `throughput not calculated: duration below 1.0s` and sets `data.throughput_not_calculated`. A zero-byte run omits both fields. The web UI and notification messages apply the same one-second rule.
 
 Each backup and restore run log also records:
 
@@ -360,8 +628,36 @@ Responses never contain a source's API key: `config` shows `••••••�
 | GET    | `/recovery/restore-points`                 | Find Restore Points across Jobs and check recorded Backup Item membership                                        |
 | GET    | `/recovery/restore-points/{rpid}/evidence` | Inspect one Backup Item at a Restore Point                                                                       |
 | GET    | `/recovery/plan`                           | Get the recovery plan and item status for each step. A step has status `warning` if an item has no restore point |
+| GET    | `/recovery/drills`                         | Restore Drill status per DB-backed Backup Item and the running drill. See [Restore Drills](#restore-drills)      |
 | GET    | `/recovery/path-audit`                     | Find job and item paths that do not exist on this server. The Recover Vault wizard uses this operation           |
 | POST   | `/recovery/path-remap`                     | Rewrite audited paths to new locations (e.g. after a share or disk was renamed)                                  |
+| POST   | `/recovery/kit`                            | Download the Disaster Recovery Kit ZIP. See [Disaster Recovery Kit](#disaster-recovery-kit)                      |
+
+### Disaster Recovery Kit
+
+`POST /recovery/kit` takes `{"include_server_key": false}` (an empty body means `false`; other fields are refused with `400`) and returns `application/zip` with `Cache-Control: no-store` and `Content-Disposition: attachment; filename="vault-dr-kit-<host>-<YYYY-MM-DD>.zip"`. Read-only replicas and Assistant Keys get `403`.
+
+The ZIP always holds `recovery-guide.html`, `recovery-manifest.json`, `README.txt`, and one `templates/destination-<id>-<type>.json` per S3, SFTP, SMB or WebDAV Destination. The manifest has `format_version`, `server` (`hostname`, `unraid_version`, `vault_version`, `exported_at`, `server_key_fingerprint`, `backup_passphrase_configured`, `server_key_included`), `destinations` (`name`, `type`, `deduplicated`, `database_backup`, `details`, `secrets_needed`, `recover_template`, `template_file`, `recover_command`), `jobs` (`name`, `enabled`, `schedule`, `destination`, `items`, `latest_restore_point`) and `steps`. Destination details come from an allowlist of non-secret fields per backend; URLs keep only scheme, host and path, and an S3 endpoint saved without a scheme gets `https://` as the adapter adds it. Secrets appear only as the `<ENTER_SECRET>` placeholder in templates. A URL whose login is in it keeps its user name (WebDAV) and asks for the password; a URL Vault cannot open with this server's `vault.key` becomes a placeholder and is listed in `secrets_needed`.
+
+With `"include_server_key": true` the ZIP also holds `vault.key` and `SECURITY-WARNING.txt` at its root. That request is local only (`403` over an API key) and shares the 5-per-minute limit of `GET /settings/server-key` (`429` past it); with no server key loaded it answers `503`. After the daemon has sent the ZIP, Vault records the `vault.key` copy, which clears `server_key_at_risk`. Every export the daemon has sent sets the `dr_kit_exported_at` setting (RFC 3339, UTC) and `server_key_fingerprint`; neither can be changed through `PUT /settings`. "Sent" means the daemon finished writing the response: an export still counts if the client then disconnects, the Unraid proxy fails, or the browser blocks the download, as with `GET /settings/server-key`.
+
+### Restore Drills
+
+A Restore Drill reads the backup's own file list for every Backup Item of a Restore Point that recorded a Database Dump, restores only the databases it lists (and their sidecars) into a Vault-owned `0700` staging directory, and checks each database read-only on the host. An item passes only when every database the backup recorded was restored and passed. SQLite databases get `PRAGMA integrity_check` (`quick_check` above 1 GiB, 5 minutes per database). PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey Database Dumps are replayed into a throwaway container started from the backed-up image, with no network, and removed with its volumes afterwards; the image is never pulled. A drill never writes to the Destination, never starts, stops or recreates the backed-up container or VM, and never opens a network connection. Its staging directory is removed when it ends, and at daemon start. See [ADR 0016](adr/0016-restore-drills.md).
+
+Starting a drill answers `202` with the run record (`status: "running"`). A second drill while one runs answers `409`; a Restore Point with no Database Dumps, or imported AppData Backup history, answers `422`; another Job's Restore Point answers `404`; a draining daemon answers `503`. Read-only replicas refuse the `POST` routes with `403`, and Assistant Keys are refused on every drill route.
+
+A run record has `id`, `job_id`, `restore_point_id` (null once the Restore Point is deleted), `restore_point_created_at`, `trigger` (`manual` or `scheduled`), `status` (`running`, `passed`, `partial`, `failed`, `skipped`, `cancelled`), `started_at`, `completed_at`, `duration_ms`, `summary`, `items_total`, `items_passed`, `items_failed`, `items_skipped`, and, from `GET /jobs/{id}/drills/{drid}`, `items`. Each item has `item_name`, `db_engine`, `status` (`passed`, `failed`, `incomplete`, `skipped`, `skipped_image_missing`, `cancelled`; `incomplete` means some databases were checked but not all, and counts towards `items_skipped`), `duration_ms`, `probe_detail` and `error_summary`, plus `image_ref`, `used_tag_fallback` and `oom_killed` for drill kinds that use a container. Text fields are capped at 4 KiB and never contain the staging path.
+
+The status is `passed` when every item passed, `failed` when none passed and one failed, `skipped` when nothing could be tested, `cancelled` when the drill was cancelled, timed out or interrupted, and `partial` otherwise. A drill with an `incomplete` item is never `passed`. History older than 90 days is pruned, except the latest passed and the latest failed result per Job, Backup Item and drill kind, and the latest drill in which every result of an item passed.
+
+`GET /recovery/drills` returns `{"active": <run or null>, "items": [...]}`. Items whose latest Database Dump kind has no drill kind are left out, here and in the drill counts and step 6 of the health summary. Each item has `job_id`, `job_name`, `item_name`, `dump_kind`, `latest` and `last_passed` (each null or `drill_run_id`, `restore_point_id`, `restore_point_created_at`, `drilled_at`, `status`, `db_engine`, `probe_detail`, `error_summary`, and for a container drill `image_ref`, `used_tag_fallback` and `oom_killed`, left out when empty) and, for an item drilled by more than one kind, `engines`. `latest` is the worst result of the item's latest drill; `last_passed` is from the latest drill in which every result of the item passed.
+
+`skipped_image_missing` means the image the backup recorded is not on this server; drills never download images. `used_tag_fallback` means the recorded image ID was gone and the local image with the recorded tag was used. `oom_killed` means the throwaway container ran out of memory. Settings `drill_container_memory_mib` (default `1024`, `256`–`8192`) and `drill_container_timeout_minutes` (default `10`, `2`–`60`, per database) set the container limits; other values answer `400`. Each container also gets 1 CPU, 256 processes and no swap.
+
+A Job's `drill_schedule` runs drills with `trigger: "scheduled"` (#795). A due drill waits a random 0–10 minutes, then defers while a Backup Run or Restore Run is running on the Job's Destination (an Activity Log entry, a check every 10 minutes, skipped after 6 hours). It waits for a running drill instead of answering `409`. Missed times are not caught up at start-up, at most one scheduled drill per Job waits at a time, and read-only replicas schedule none. A finished drill sends `drill.failure` or `drill.success` (see [Notifications](#notifications)) and updates the `restore_drill_failed` Anomaly of each item: a failed result raises or refreshes a critical Anomaly, a fully passed item resolves it, and `skipped`, `skipped_image_missing`, `incomplete` and `cancelled` results leave it as it is. A cancelled drill sends no `drill.failure` and raises no Anomaly, even for an item that failed before the cancel. The Anomaly is also resolved within 5 minutes once its item leaves the Job or the Job is deleted. Its notification goes only to channels not subscribed to `drill.failure`, which already told them. Alerts and Anomaly details name a reason per failed item (`ran out of memory`, `could not read from the Destination`, `a database the backup recorded is missing`, `did not finish in time`, `Docker could not run the drill container`, `the database image is not on this server` or `restore or integrity check failed`); the drill's error text stays in `GET /jobs/{id}/drills/{drid}` and the Restore Drills card.
+
+The WebSocket sends `restore_drill_started` (`drill_run_id`, `job_id`, `restore_point_id`, `items_total`) and `restore_drill_completed` (`drill_run_id`, `job_id`, `restore_point_id`, `status`, `items_passed`, `items_failed`, `items_skipped`). Each finished drill also writes an Activity Log entry in the `restore` category.
 
 ### Recovery catalog
 
@@ -398,7 +694,7 @@ List the available backups first with `GET /storage/{id}/db-backups`.
 
 Restoring a database preserves the configured API Key and the current Assistant Key set. The daemon keeps Assistant Key revocations alongside `vault.key` so an older snapshot cannot reactivate a revoked key.
 
-The response's `locked_credentials` counts restored storage destinations and replication sources sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
+The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
 ### Unlocking dedup destinations (`dedup-keys/rewrap`)
 
@@ -438,6 +734,16 @@ An exact repeat of a pending submission returns `200` with `reused: true`, the e
 During classic Backup Chain replay, Vault can remove earlier writes that the final listing excludes when it can read the listing and the earlier steps' indexes.
 
 Vault retains requests after withdrawal or expiry. The review window is 24 hours from creation. At the exact expiry time, a pending request becomes expired even if withdrawal arrives first. Repeated withdrawal returns the recorded state. If flash persistence failed, the warning stays visible until Vault confirms the withdrawal is saved. A repeated withdrawal can retry the flash write at most once per minute. List defaults to `status=pending`. Use `status=withdrawn,expired,invalidated,completed,failed,interrupted,cancelled` to see terminal requests, and pass `next_before` from the result as `before` for the next page. The default `limit` is 50, with a maximum of 200.
+
+A Flash Drive Backup cannot be restored to its original location. Vault
+marks such a request ineligible with reason `flash_boot_overwrite`, and
+returns `400` for a `destination` on the boot drive. A folder whose original
+location is `/boot`, `/boot/config` or a folder that contains them is
+ineligible with reason `boot_drive_target`, and such a `destination` returns
+`400`. A folder that is no longer in the Job may be an older Flash Drive
+Backup, so Vault also returns `400` for a `destination` on the boot drive. A request to a staging
+folder carries the warning `flash_start_array_disabled`: Vault always sets
+`startArray="no"` in the extracted `config/disk.cfg`.
 
 Vault returns `400` for invalid inputs or an item known to be absent, `403` for insufficient permission, and `404` for unknown or non-owned requests. A database maintenance conflict returns `409`. A committed change with a failed hybrid flash flush includes `persistence_warning`. Assistant responses omit resolved paths, raw point metadata, credentials, and internal source identifiers. The operator review includes the resolved target path. Enter any required Backup Passphrase in Vault. Use the manual Restore wizard for selected-file restores and explicit container overrides.
 

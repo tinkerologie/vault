@@ -1,0 +1,224 @@
+// Package drkit builds the Disaster Recovery Kit: an offline ZIP holding the
+// non-secret facts an operator needs to rebuild a server or read backups
+// without Vault (#784).
+//
+// The kit never contains storage passwords, S3 keys, API keys, Backup
+// Passphrases or sealed credentials. Destination settings are copied by an
+// allowlist of known non-secret fields per backend, so a field added to an
+// adapter later stays out until someone decides it is safe. The Server Key
+// (vault.key) is included only when the caller passes it to Write.
+package drkit
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/crypto"
+	"github.com/tinkerologie/vault/internal/db"
+)
+
+// FormatVersion is the recovery-manifest.json schema version.
+const FormatVersion = 1
+
+// ServerKeyPath is where Vault reads vault.key on Unraid.
+const ServerKeyPath = "/boot/config/plugins/vault/vault.key"
+
+// ExportedAtSetting records when a kit was last exported, as RFC 3339 UTC.
+// The key lives in package db so the health summary's Setup Readiness
+// Checklist can read it without importing this package (#789).
+const ExportedAtSetting = db.DRKitExportedAtSetting
+
+// Kit is the content of recovery-manifest.json; the HTML guide and README are
+// rendered from the same value.
+type Kit struct {
+	FormatVersion int           `json:"format_version"`
+	Server        Server        `json:"server"`
+	Destinations  []Destination `json:"destinations"`
+	Jobs          []Job         `json:"jobs"`
+	Steps         []string      `json:"steps"`
+}
+
+// Server describes the Vault installation the kit came from.
+type Server struct {
+	Hostname      string    `json:"hostname"`
+	UnraidVersion string    `json:"unraid_version"`
+	VaultVersion  string    `json:"vault_version"`
+	ExportedAt    time.Time `json:"exported_at"`
+	// ServerKeyFingerprint is the first 16 hex digits of vault.key's SHA-256,
+	// which identifies the key without revealing it.
+	ServerKeyFingerprint       string `json:"server_key_fingerprint"`
+	BackupPassphraseConfigured bool   `json:"backup_passphrase_configured"`
+	ServerKeyIncluded          bool   `json:"server_key_included"`
+}
+
+// Job is one Job's inventory.
+type Job struct {
+	Name               string        `json:"name"`
+	Enabled            bool          `json:"enabled"`
+	Schedule           string        `json:"schedule"`
+	Destination        string        `json:"destination"`
+	Items              []Item        `json:"items"`
+	LatestRestorePoint *RestorePoint `json:"latest_restore_point"`
+}
+
+// Item is one Backup Item of a Job.
+type Item struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// RestorePoint summarises a Job's newest Restore Point.
+type RestorePoint struct {
+	CreatedAt  time.Time `json:"created_at"`
+	SizeBytes  int64     `json:"size_bytes"`
+	BackupType string    `json:"backup_type"`
+}
+
+// Options carries the facts Collect cannot read from the database.
+type Options struct {
+	Now           time.Time
+	Hostname      string
+	UnraidVersion string
+	VaultVersion  string
+	// ServerKey is used only for its fingerprint here.
+	ServerKey []byte
+}
+
+// Collect reads the kit's content from the database. It reads settings,
+// Destinations, Jobs, their items and each Job's newest Restore Point, and
+// nothing else.
+func Collect(ctx context.Context, database *db.DB, opts Options) (Kit, error) {
+	hash, err := database.GetSetting("encryption_passphrase_hash", "")
+	if err != nil {
+		return Kit{}, fmt.Errorf("reading backup passphrase state: %w", err)
+	}
+	kit := Kit{
+		FormatVersion: FormatVersion,
+		Server: Server{
+			Hostname:                   opts.Hostname,
+			UnraidVersion:              opts.UnraidVersion,
+			VaultVersion:               opts.VaultVersion,
+			ExportedAt:                 opts.Now.UTC().Truncate(time.Second),
+			ServerKeyFingerprint:       crypto.ServerKeyFingerprint(opts.ServerKey),
+			BackupPassphraseConfigured: hash != "",
+		},
+		Destinations: []Destination{},
+		Jobs:         []Job{},
+	}
+
+	dests, err := database.ListStorageDestinations()
+	if err != nil {
+		return Kit{}, fmt.Errorf("listing destinations: %w", err)
+	}
+	names := make(map[int64]string, len(dests))
+	for _, d := range dests {
+		names[d.ID] = d.Name
+		kit.Destinations = append(kit.Destinations, describeDestination(d, kit.Server.BackupPassphraseConfigured))
+	}
+
+	jobs, err := database.ListJobsContext(ctx)
+	if err != nil {
+		return Kit{}, fmt.Errorf("listing jobs: %w", err)
+	}
+	for _, j := range jobs {
+		// Legacy History Jobs are imported records, not protection (ADR 0011).
+		if j.IsLegacyHistory() {
+			continue
+		}
+		job, err := describeJob(ctx, database, j, names[j.StorageDestID])
+		if err != nil {
+			return Kit{}, err
+		}
+		kit.Jobs = append(kit.Jobs, job)
+	}
+	kit.Steps = recoverySteps(kit)
+	return kit, nil
+}
+
+func describeJob(ctx context.Context, database *db.DB, j db.Job, destination string) (Job, error) {
+	job := Job{Name: j.Name, Enabled: j.Enabled, Schedule: j.Schedule, Destination: destination, Items: []Item{}}
+	items, err := database.GetJobItemsContext(ctx, j.ID)
+	if err != nil {
+		return Job{}, fmt.Errorf("listing items of job %d: %w", j.ID, err)
+	}
+	for _, it := range items {
+		job.Items = append(job.Items, Item{Name: it.ItemName, Type: it.ItemType})
+	}
+	rps, err := database.ListRestorePointsPage(ctx, j.ID, 1)
+	if err != nil {
+		return Job{}, fmt.Errorf("reading the newest restore point of job %d: %w", j.ID, err)
+	}
+	if len(rps) > 0 {
+		job.LatestRestorePoint = &RestorePoint{CreatedAt: rps[0].CreatedAt.UTC(), SizeBytes: rps[0].SizeBytes, BackupType: rps[0].BackupType}
+	}
+	return job, nil
+}
+
+func recoverySteps(kit Kit) []string {
+	steps := []string{
+		"Reinstall Unraid on the new or repaired server and install the Vault plugin from Community Applications.",
+		"Before starting Vault, copy your saved vault.key to " + ServerKeyPath + ". Deduplicated backups and stored credentials need the original key" +
+			keyHint(kit.Server) + ".",
+		"Open Vault, go to Disaster Recovery and choose Recover Vault. Connect one of the Destinations listed in this kit and restore the Vault database from it.",
+		"Re-enter any storage password or secret key Vault asks for. They are not in this kit: take them from your password manager.",
+	}
+	if kit.Server.BackupPassphraseConfigured {
+		steps = append(steps, "Enter your Backup Passphrase when Vault asks for it. It is not in this kit.")
+	}
+	return append(steps,
+		"Check folder paths on Disaster Recovery and remap any that differ on the new server, then restore your Backup Items from their Restore Points.",
+		"Without a running Vault server, read backups straight from a Destination with the vault recover commands in this kit. Save the Destination's template from recovery-manifest.json (or the templates folder) as a file and replace each "+SecretPlaceholder+" with the real value first.",
+	)
+}
+
+func keyHint(s Server) string {
+	if s.ServerKeyFingerprint == "" {
+		return ""
+	}
+	return " (fingerprint " + s.ServerKeyFingerprint + ")"
+}
+
+// Filename is the kit's download name: vault-dr-kit-<host>-<YYYY-MM-DD>.zip.
+// The host is reduced to characters that are safe in a header and on every
+// file system.
+func Filename(host string, now time.Time) string {
+	var b strings.Builder
+	for _, r := range host {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+		if b.Len() >= 63 {
+			break
+		}
+	}
+	safe := strings.Trim(b.String(), "-.")
+	if safe == "" {
+		safe = "unraid"
+	}
+	return "vault-dr-kit-" + safe + "-" + now.Format("2006-01-02") + ".zip"
+}
+
+var unraidVersionLine = regexp.MustCompile(`(?m)^version="?([0-9A-Za-z.+_-]{1,64})"?\s*$`)
+
+// ReadUnraidVersion parses /etc/unraid-version (version="7.2.0"). It returns
+// "unknown" off Unraid or when the file does not look as expected.
+func ReadUnraidVersion(path string) string {
+	f, err := os.Open(path) // #nosec G304 -- fixed system path chosen by the caller
+	if err != nil {
+		return "unknown"
+	}
+	defer f.Close()
+	buf := make([]byte, 4096)
+	n, _ := f.Read(buf)
+	if m := unraidVersionLine.FindSubmatch(buf[:n]); m != nil {
+		return string(m[1])
+	}
+	return "unknown"
+}

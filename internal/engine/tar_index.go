@@ -36,6 +36,10 @@ type TarIndexEntry struct {
 	// feedback). Absent in sidecars written before this field existed, which
 	// leaves those backups' symlinks unpruned exactly as before.
 	IsSymlink bool `json:"is_symlink,omitempty"`
+	// SQLiteSnapshot marks, in an effective listing, a database the backup
+	// holds as a verified SQLite Online Backup snapshot (#791). The next
+	// differential relies on it to skip an unchanged database safely.
+	SQLiteSnapshot bool `json:"sqlite_snapshot,omitempty"`
 }
 
 const tarIndexVersion = 1

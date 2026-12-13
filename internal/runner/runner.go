@@ -32,15 +32,19 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/format"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/tempdir"
+	"github.com/tinkerologie/vault/internal/unraid"
 	"github.com/tinkerologie/vault/internal/ws"
 )
 
@@ -184,6 +188,9 @@ type Runner struct {
 	onAdmitted func()
 	// untrackedRestoreFn stands in for restoreItem in tests; nil in production.
 	untrackedRestoreFn func(ctx context.Context, rp db.RestorePoint, itemName, itemType, destination, passphrase string, opts ...RestoreItemOptions) error
+	// drillRestoreFn stands in for restoreItemChain in ExtractForDrill tests;
+	// nil in production.
+	drillRestoreFn func(ctx context.Context, rp db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error
 
 	// evaluator is an optional anomaly evaluator. When non-nil, EnqueueRun is
 	// called (non-blocking) after every run completes so the anomaly engine can
@@ -195,9 +202,39 @@ type Runner struct {
 	// When nil, engine.NewContainerHandler().ListItems() is used.
 	containerLister func() ([]engine.BackupItem, error)
 
-	// Backup notification senders can be replaced per runner in tests.
-	sendBackupUnraid  func(jobName, status string, done, failed int, sizeBytes int64) error
-	sendBackupDiscord func(string, notify.DiscordEmbed, notify.DiscordOptions)
+	// Container orchestration seams (#798), all nil/empty in production:
+	// containerControl replaces the Docker batch stop/start, the two paths
+	// replace Unraid's userprefs.cfg and unraid-autostart, and sleep replaces
+	// the post-start wait timer.
+	containerControl    func() (containerController, error)
+	dockerUserPrefsPath string
+	dockerAutostartPath string
+	sleep               unraid.SleepFunc
+	containerHealth     func(id, name string, timeout time.Duration) (*engine.HealthCheckResult, error)
+	// containerBackupHandler replaces the engine container handler on the
+	// classic backup path so tests can drive a container backup to success.
+	containerBackupHandler func() (engine.Handler, error)
+	// snapshotReaper replaces the Snapshot-and-Resume orphan reaper (#799).
+	snapshotReaper func(context.Context) snapresume.ReapReport
+	// containerProbe and batchSnapshots replace the read-only container
+	// probe and the shared snapshot planner of Container Groups and stop_all
+	// batches (#800).
+	containerProbe func() (containerProber, error)
+	batchSnapshots batchSnapshotter
+	// containerUpdate replaces the engine's post-backup auto-update (#801).
+	containerUpdate func() (containerUpdater, error)
+	// healthChecks tracks each run's background container health checks,
+	// so the auto-update phase does not replace a container while its
+	// post-backup health check still watches it (#801).
+	healthChecks runHealthChecks
+
+	// notifier fans Backup Run and Restore Run outcomes out to Notification
+	// Channels (ADR 0015). Nil sends nothing.
+	notifier Notifier
+
+	// deadMansSwitch receives per-Job Backup Run lifecycle check-ins
+	// (#788). Nil sends nothing.
+	deadMansSwitch DeadMansSwitch
 
 	// autoPruneGracePeriod optionally overrides defaultAutoPruneGracePeriod for tests.
 	autoPruneGracePeriod time.Duration
@@ -584,6 +621,18 @@ func (r *Runner) updateRunProgress(done, failed int, currentItem string) {
 	r.statusMu.Unlock()
 }
 
+// setCurrentItem names the item in progress without touching the run's
+// done and failed counts.
+func (r *Runner) setCurrentItem(name string) {
+	r.statusMu.RLock()
+	done, failed := 0, 0
+	if r.currentRun != nil {
+		done, failed = r.currentRun.ItemsDone, r.currentRun.ItemsFailed
+	}
+	r.statusMu.RUnlock()
+	r.updateRunProgress(done, failed, name)
+}
+
 func (r *Runner) updateCurrentItemProgress(itemType string, percent int, message string) {
 	r.statusMu.Lock()
 	if r.currentRun != nil {
@@ -940,6 +989,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			"run_id": runID,
 			"status": "skipped",
 		})
+		// A breaker-skipped retry ends a failed run's chain (#788).
+		r.reportDeadMansSwitch(job, skipped, opts, false)
 		return
 	}
 
@@ -979,6 +1030,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			"status": "skipped",
 		})
 		r.breaker.RecordFailure(r.db, dest)
+		// A preflight-skipped retry with none left ends a failed run's chain.
+		r.reportDeadMansSwitch(job, skippedRun, opts, false)
 		return
 	}
 
@@ -1071,11 +1124,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			if err := r.db.MarkJobItemsMissing(staleIDs, time.Now().UTC().Format(time.RFC3339)); err != nil {
 				log.Printf("runner: job %d: mark stale items: %v", jobID, err)
 			}
-			if err := notify.Send("Vault",
-				fmt.Sprintf("Backup job %q has %d missing item(s)", job.Name, len(staleIDs)),
-				"Some backed-up items no longer exist on this server and were skipped. Open Vault → Jobs to review and remove them.",
-				notify.ImportanceWarning); err != nil {
-				log.Printf("runner: job %d: stale notify: %v", jobID, err)
+			if r.notifier != nil {
+				r.notifier.Dispatch(notify.ItemsMissingMessage(job.Name, len(staleIDs)), notify.Route{JobID: jobID})
 			}
 			r.broadcast(map[string]any{
 				"type":   "stale_items_detected",
@@ -1139,14 +1189,19 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		if r.evaluator != nil {
 			r.evaluator.EnqueueRun(runID)
 		}
+		// Nothing to retry: the targets are gone, so the failure is final.
+		r.reportDeadMansSwitch(job, failed, opts, false)
 		return
 	}
 
+	// Containers only coordinated with their Container Group (skip_backup)
+	// are stopped and started but never backed up (#800).
+	itemsToBackUp := len(items) - countCoordinateOnly(items)
 	run := db.JobRun{
 		JobID:        job.ID,
 		Status:       "running",
 		BackupType:   btResult.BackupType,
-		ItemsTotal:   len(items),
+		ItemsTotal:   itemsToBackUp,
 		RetryAttempt: opts.retryAttempt,
 		RetryOfRunID: opts.retryOfRunIDPtr(),
 	}
@@ -1156,6 +1211,18 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 	run.ID = runID
+	defer r.forgetHealthGroup(runID)
+
+	// Per-Job Dead Man's Switch (#788): /start now, the outcome once every
+	// other deferred step (including panic recovery) has settled the run.
+	// Both return at once; delivery runs in the background.
+	// userCancelled is set below when the run ends cancelled: the operator
+	// pressed Cancel, rather than the stall watchdog stopping it.
+	userCancelled := false
+	if r.deadMansSwitch != nil {
+		r.deadMansSwitch.JobStarted(job.ID)
+		defer func() { r.reportDeadMansSwitch(job, run, opts, userCancelled) }()
+	}
 
 	// Create a cancellable context with NO wall-clock timeout (issue #110).
 	// A backup that is actively transferring data must never be killed by an
@@ -1226,7 +1293,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		"run_id":      runID,
 		"job_name":    job.Name,
 		"run_type":    "backup",
-		"items_total": len(items),
+		"items_total": itemsToBackUp,
 	})
 
 	r.setRunStatus(&RunStatus{
@@ -1235,7 +1302,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		RunID:      runID,
 		JobName:    job.Name,
 		RunType:    "backup",
-		ItemsTotal: len(items),
+		ItemsTotal: itemsToBackUp,
 		StartedAt:  time.Now().Format(time.RFC3339),
 	})
 
@@ -1328,9 +1395,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// Items that succeeded but could not archive every file intact
 		// (issue #393) — enough on its own to make the run partial.
 		itemsWithSkips int
-		itemResults    []map[string]any
-		itemChecksums  = make(map[string]map[string]string)
-		vmCheckpoints  = make(map[string]string)
+		// Items whose Database Dump failed while their volume files were
+		// still archived (#790) — also enough to make the run partial.
+		itemsWithDumpFailures int
+		itemResults           []map[string]any
+		itemChecksums         = make(map[string]map[string]string)
+		vmCheckpoints         = make(map[string]string)
 		// zfsSnapshots records the ZFS snapshot created per item so the next
 		// incremental/differential run can resolve its -i parent from the
 		// restore point instead of guessing (issue #180).
@@ -1349,7 +1419,31 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		dedupVerified bool
 		failedNames   []string
 		jobStart      = time.Now()
+		// vaultRestarted names the containers Vault stopped and started
+		// again in this run: the only ones auto-update may touch (#801).
+		vaultRestarted = map[string]bool{}
 	)
+
+	// Resolve the container order once per run (#798): container items run,
+	// stop and start in this order; other items keep their positions.
+	var containerPlan containerOrderPlan
+	if hasContainerItems(items) {
+		containerPlan = r.resolveContainerOrder(job, items)
+		if job.ContainerMode == "stop_all" {
+			items = applyContainerOrder(items, containerPlan.Start)
+		} else {
+			// A Container Group runs at its first member's position, its
+			// members back to back (#800).
+			items = layoutContainerUnits(items, groupContainerUnits(containerPlan.Start))
+		}
+		r.logContainerOrder(runID, containerPlan)
+	}
+
+	// Repair containers an interrupted auto-update left (#801) before the
+	// run looks them up by name.
+	if hasContainerItems(items) {
+		r.reconcileContainerUpdates(ctx, runID)
+	}
 
 	// Resolve container IDs by name — stored IDs may be stale after
 	// container updates, reboots, or Docker Compose recreates.
@@ -1377,35 +1471,90 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
-	// stop_all mode: stop all container items up-front, set no_stop so the
-	// individual handler skips stop/start, then restart them all after the loop.
-	var stoppedContainerIDs []string
+	// Snapshot-and-Resume (#799): clear leftovers of an earlier crash before
+	// this run takes snapshots of its own (per container, per Container
+	// Group, or shared across a stop_all batch, #800).
+	if anySnapshotResume(job, items) {
+		r.reapSnapshots(ctx, runID)
+	}
+
+	// Read once per run rather than per item: both are global settings, and a
+	// mid-run change should not apply to only some of a job's items.
+	globalExcludes := r.globalExcludePaths()
+	labelExclusions, lblErr := r.db.GetSettingBool("label_exclusions_enabled", docsmeta.DefaultBool("label_exclusions_enabled"))
+	if lblErr != nil {
+		log.Printf("runner: reading label_exclusions_enabled: %v", lblErr)
+	}
+	appdataPath := r.appdataPath()
+
+	// probeItem is the engine view of a container item a batch inspects
+	// before stopping it: the same volume filters as its backup, and the
+	// differential reference when the parent Restore Point holds it.
+	probeItem := func(item db.JobItem) engine.BackupItem {
+		settings, _ := item.ParsedSettings()
+		bi := engine.BackupItem{Name: item.ItemName, Type: item.ItemType,
+			Settings: containerItemSettings(job, settings, globalExcludes, appdataPath, labelExclusions)}
+		bi.Settings["id"] = item.ItemID
+		if resolved, ok := resolvedIDs[item.ItemName]; ok {
+			bi.Settings["id"] = resolved
+		}
+		if btResult.ParentRP != nil && itemCapturedInParentRP(btResult.ParentRP, item.ItemName) {
+			bi.Settings["changed_since"] = btResult.ParentRP.CreatedAt.Format(time.RFC3339)
+		}
+		return bi
+	}
+
+	// one_by_one Container Groups (#800): each group stops, backs up and
+	// starts as one unit. The deferred abandon restarts anything a group
+	// still holds stopped on a panic or early return.
+	var groups *containerOrchestration
+	if job.ContainerMode != "stop_all" && hasContainerItems(items) {
+		groups = r.newContainerOrchestration(runID, job, containerPlan, dest, probeItem)
+		defer groups.abandon()
+	}
+
+	// stop_all mode: Database Dumps need a running server, so the pre-stop
+	// live-dump hook runs immediately before the ordered stop and the
+	// container backups consume its results (#790).
 	if job.ContainerMode == "stop_all" {
-		var containerIDs []string
-		for _, item := range items {
-			if item.ItemType == "container" {
-				id := item.ItemID
-				if resolved, ok := resolvedIDs[item.ItemName]; ok {
-					id = resolved
-				}
-				containerIDs = append(containerIDs, id)
-			}
+		var cleanupDumps func()
+		ctx, cleanupDumps = r.preStopDatabaseDumps(ctx, runID, items, resolvedIDs, dest)
+		defer cleanupDumps()
+	}
+
+	// stop_all mode: stop all container items up-front in reverse start
+	// order, set no_stop so the individual handler skips stop/start, then
+	// restart them in start order after the loop (#798). A container that
+	// fails to stop is failed, never silently backed up live.
+	//
+	// With Snapshot-and-Resume, one shared snapshot per dataset or subvolume
+	// is taken across the batch once it is stopped, and the containers it
+	// covers restart at once; only the others stay stopped while archived
+	// (#800). The snapshots are released after the loop, and by the deferred
+	// release on a panic (registered first, so it runs after the restart).
+	var stoppedContainers []engine.ContainerStopTarget
+	stopFailures := map[string]error{}
+	restartPending := false
+	var stopAll *stopAllBatch
+	if job.ContainerMode == "stop_all" && hasContainerItems(items) {
+		stopAll = r.newStopAllBatch(runID, job, containerPlan, probeItem)
+		defer stopAll.release()
+		if anySnapshotResume(job, items) {
+			stopAll.planSnapshots(ctx)
 		}
-		if len(containerIDs) > 0 {
-			r.broadcast(map[string]any{
-				"type":   "containers_stopping_all",
-				"job_id": jobID,
-				"count":  len(containerIDs),
-			})
-			r.runLog(runID, runLogLevelInfo,
-				fmt.Sprintf("Stopping %d container(s) (stop_all mode)", len(containerIDs)), nil)
-			stopped, err := engine.StopContainers(containerIDs)
-			stoppedContainerIDs = stopped
-			if err != nil {
-				log.Printf("runner: stop_all failed for job %d: %v (stopped %d of %d)",
-					jobID, err, len(stopped), len(containerIDs))
+		stopAll.stoppedAt = time.Now()
+		stoppedContainers, stopFailures = r.stopAllContainers(ctx, runID, job, containerPlan, resolvedIDs)
+		// Never leave a container Vault stopped down: if the run panics
+		// or returns before the normal restart below, restart here. The
+		// starts themselves ignore cancellation.
+		restartPending = len(stoppedContainers) > 0
+		defer func() {
+			if restartPending {
+				r.restartStoppedContainers(ctx, runID, stoppedContainers, containerPlan)
 			}
-		}
+		}()
+		stoppedContainers = stopAll.afterStop(ctx, stoppedContainers, stopFailures)
+		restartPending = len(stoppedContainers) > 0
 	}
 
 	// Deferred remote upload mode (#77): stage every item locally first, restart
@@ -1421,8 +1570,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		tmpDir     string
 		cleanup    func()
 		result     *engine.BackupResult
+		// vmMeta is the cold VM shutdown record for the item entry (#836).
+		vmMeta map[string]any
 	}
 	var stagedItems []stagedItemEntry
+	// vmShutdownNotes explain aborted cold VM shutdowns in the run's
+	// notification (#836).
+	var vmShutdownNotes []string
+	var vmShutdownAborts int
 	defer func() {
 		for _, s := range stagedItems {
 			if s.cleanup != nil {
@@ -1431,14 +1586,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}()
 
-	// Read once per run rather than per item: both are global settings, and a
-	// mid-run change should not apply to only some of a job's items.
-	globalExcludes := r.globalExcludePaths()
-	labelExclusions, lblErr := r.db.GetSettingBool("label_exclusions_enabled", docsmeta.DefaultBool("label_exclusions_enabled"))
-	if lblErr != nil {
-		log.Printf("runner: reading label_exclusions_enabled: %v", lblErr)
-	}
-	appdataPath := r.appdataPath()
+	// Flash Drive items backed up this run, recorded in the Restore Point so
+	// restore and ZIP export know each one's scope (#796).
+	flashRuns := map[string]flash.Options{}
 
 	for itemIdx, item := range items {
 		// Check for cancellation between items.
@@ -1446,6 +1596,11 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			log.Printf("runner: job %d cancelled between items", jobID)
 			break
 		}
+
+		// Finish the previous Container Group, or begin this item's group
+		// at its first member (#800).
+		groups.step(ctx, item, stopFailures)
+		stopAll.step(item.ItemName)
 
 		var settings map[string]any
 		if err := json.Unmarshal([]byte(item.Settings), &settings); err != nil {
@@ -1468,35 +1623,48 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			Compression: engine.JoinCompression(job.Compression, job.CompressionLevel),
 		}
 
+		// skip_backup (Coordinate stop/start only): stopped and started with
+		// its Container Group, never archived (#800). It is not a Backup
+		// Item, so a failed stop is a warning, not a failed item.
+		if db.CoordinateOnly(settings) && item.ItemType == "container" {
+			if stopErr := stopFailures[item.ItemName]; stopErr != nil {
+				r.runLog(runID, runLogLevelWarn,
+					fmt.Sprintf("%s (Coordinate stop/start only, Container Group %q) did not stop: %v", item.ItemName, db.ContainerGroupName(settings), stopErr),
+					map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "error": stopErr.Error()})
+			}
+			r.runLog(runID, runLogLevelInfo,
+				fmt.Sprintf("Not backing up %s: only stopped and started with Container Group %q (Coordinate stop/start only)", item.ItemName, db.ContainerGroupName(settings)),
+				map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "skip_backup": true})
+			continue
+		}
+
+		if item.ItemType == "container" && stopFailures[item.ItemName] != nil {
+			stopErr := stopFailures[item.ItemName]
+			itemsProcessed++
+			itemsFailed++
+			failedNames = append(failedNames, item.ItemName)
+			itemResults = append(itemResults, map[string]any{
+				"name":     item.ItemName,
+				"type":     item.ItemType,
+				"item_id":  item.ItemID,
+				"settings": item.Settings,
+				"status":   "failed",
+				"error":    stopErr.Error(),
+			})
+			r.runLog(runID, runLogLevelError,
+				fmt.Sprintf("Failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, stopErr, itemsProcessed, itemsToBackUp),
+				map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": stopErr.Error()})
+			continue
+		}
+
+		itemCtx := ctx
 		if item.ItemType == "container" {
-			backupItem.Settings["container_mode"] = job.ContainerMode
+			maps.Copy(backupItem.Settings, containerItemSettings(job, settings, globalExcludes, appdataPath, labelExclusions))
 			if job.ContainerMode == "stop_all" {
 				backupItem.Settings["no_stop"] = true
-			} else if noStop, ok := settings["no_stop"].(bool); ok && noStop {
-				backupItem.Settings["no_stop"] = true
-			}
-			// Merge here rather than in the engine: this is the only layer with
-			// both the settings table and the per-item blob, and every engine
-			// consumer already reads exclude_paths, so they all pick the global
-			// list up without change.
-			if merged := mergeExclusions(settings["exclude_paths"], globalExcludes); len(merged) > 0 {
-				backupItem.Settings["exclude_paths"] = merged
-			}
-			if em, ok := settings["excluded_mounts"]; ok {
-				backupItem.Settings["excluded_mounts"] = em
-			}
-			if im, ok := settings["included_mounts"]; ok {
-				backupItem.Settings["included_mounts"] = im
-			}
-			if ao, ok := settings["appdata_only"]; ok {
-				backupItem.Settings["appdata_only"] = ao
-			}
-			backupItem.Settings["appdata_path"] = appdataPath
-			backupItem.Settings["label_exclusions_enabled"] = labelExclusions
-			// Opt-in per item: a dump runs commands inside a live container and
-			// costs extra space, so it is never assumed.
-			if dd, ok := settings["database_dump"]; ok {
-				backupItem.Settings["database_dump"] = dd
+				itemCtx = stopAll.prepare(ctx, item.ItemName, backupItem.Settings)
+			} else {
+				itemCtx = groups.prepare(ctx, item.ItemName, backupItem.Settings)
 			}
 		}
 
@@ -1507,6 +1675,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			backupItem.Settings["backup_mode"] = job.VMMode
 			backupItem.Settings["backup_type"] = btResult.BackupType
 			backupItem.Settings["backup_run_id"] = runID
+			applyVMShutdownSettings(backupItem.Settings, job)
 			// For incremental/differential, read the parent libvirt checkpoint
 			// from the parent restore point metadata. The engine falls back
 			// to a full backup if the named checkpoint no longer exists.
@@ -1517,9 +1686,21 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			}
 		}
 
+		// Flash Drive items keep item_type "folder"; their scope settings ride
+		// along so the engine resolves the scope and safety floor (#796).
+		flashOpts, isFlash := forwardFlashSettings(backupItem.Settings, item.ItemType, settings)
+		if isFlash {
+			flashRuns[item.ItemName] = flashOpts
+		}
+
 		if btResult.ParentRP != nil && classicDiffListingType(item.ItemType) {
-			if itemCapturedInParentRP(btResult.ParentRP, item.ItemName) {
+			if isFlash && flashScopeChanged(btResult.ParentRP, item, flashOpts) {
+				// The parent holds a different part of the boot drive, so its
+				// listing and manifest paths do not line up with this one.
+				log.Printf("runner: Flash Drive item %s changed scope since restore point #%d — taking full capture", item.ItemName, btResult.ParentRP.ID)
+			} else if itemCapturedInParentRP(btResult.ParentRP, item.ItemName) {
 				backupItem.Settings["changed_since"] = btResult.ParentRP.CreatedAt.Format(time.RFC3339)
+				r.setSQLiteReference(backupItem.Settings, item.ItemType, btResult.ParentRP)
 				// Classic (non-dedup) differentials/incrementals load the parent's
 				// effective listing (folder: item-relative paths; container:
 				// per-volume paths keyed by mount source) so the engine can detect
@@ -1559,6 +1740,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			}
 		}
 
+		// SQLite Online Backup (#791) is decided from the item's own settings,
+		// before stop_all marks every container no_stop for the engine.
+		forwardSQLiteSetting(backupItem.Settings, item.ItemType, settings)
+
 		// Plugin items take exclusions the same way, but no path: the handler
 		// derives the config directory from the plugin name, and the "path"
 		// key is a test-only seam (issue #351).
@@ -1592,7 +1777,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			"run_id":      runID,
 			"item_name":   item.ItemName,
 			"item_type":   item.ItemType,
-			"items_total": len(items),
+			"items_total": itemsToBackUp,
 			"items_done":  itemsDone,
 		})
 
@@ -1613,7 +1798,13 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				"item_name": item.ItemName,
 				"item_type": item.ItemType,
 			})
-			tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(ctx, runID, backupItem, dest)
+			stageCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)
+			tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(stageCtx, runID, backupItem, dest)
+			vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, stageErr)
+			if vmNote != "" {
+				vmShutdownNotes = append(vmShutdownNotes, vmNote)
+				vmShutdownAborts++
+			}
 			if stageErr != nil {
 				if ctx.Err() != nil {
 					log.Printf("runner: job %d item %s cancelled during staging: %v", jobID, item.ItemName, stageErr)
@@ -1622,14 +1813,16 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemsProcessed++
 				itemsFailed++
 				failedNames = append(failedNames, item.ItemName)
-				itemResults = append(itemResults, map[string]any{
+				failedEntry := map[string]any{
 					"name":     item.ItemName,
 					"type":     item.ItemType,
 					"item_id":  item.ItemID,
 					"settings": item.Settings,
 					"status":   "failed",
 					"error":    stageErr.Error(),
-				})
+				}
+				maps.Copy(failedEntry, vmMeta)
+				itemResults = append(itemResults, failedEntry)
 				log.Printf("runner: stage item %s failed: %v", item.ItemName, stageErr)
 				r.broadcast(map[string]any{
 					"type":        "item_backup_failed",
@@ -1637,12 +1830,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					"run_id":      runID,
 					"item_name":   item.ItemName,
 					"item_type":   item.ItemType,
-					"items_total": len(items),
+					"items_total": itemsToBackUp,
 					"items_done":  itemsDone,
 					"error":       stageErr.Error(),
 				})
 				r.runLog(runID, runLogLevelError,
-					fmt.Sprintf("Staging failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, stageErr, itemsProcessed, len(items)),
+					fmt.Sprintf("Staging failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, stageErr, itemsProcessed, itemsToBackUp),
 					map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": stageErr.Error()})
 			} else {
 				stagedItems = append(stagedItems, stagedItemEntry{
@@ -1652,6 +1845,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					tmpDir:     tmpDir,
 					cleanup:    cleanup,
 					result:     stageResult,
+					vmMeta:     vmMeta,
 				})
 				r.broadcast(map[string]any{
 					"type":        "item_staged",
@@ -1659,7 +1853,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					"run_id":      runID,
 					"item_name":   item.ItemName,
 					"item_type":   item.ItemType,
-					"items_total": len(items),
+					"items_total": itemsToBackUp,
 				})
 				r.runLog(runID, runLogLevelInfo,
 					fmt.Sprintf("Staged %s (%s) locally (deferred upload mode)", item.ItemName, item.ItemType),
@@ -1670,7 +1864,13 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			continue
 		}
 
-		result, checksums, backupErr := r.backupItem(ctx, runID, backupItem, dest, itemPath, job.VerifyBackup, encryptPassphrase, job.Compression, job.EffectiveUploadConcurrency(), btResult.ParentRP)
+		backupCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)
+		result, checksums, backupErr := r.backupItem(backupCtx, runID, backupItem, dest, itemPath, job.VerifyBackup, encryptPassphrase, job.Compression, job.EffectiveUploadConcurrency(), btResult.ParentRP)
+		vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, backupErr)
+		if vmNote != "" {
+			vmShutdownNotes = append(vmShutdownNotes, vmNote)
+			vmShutdownAborts++
+		}
 		if backupErr != nil {
 			// If the context was cancelled, stop processing remaining items.
 			if ctx.Err() != nil {
@@ -1680,14 +1880,16 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			itemsProcessed++
 			itemsFailed++
 			failedNames = append(failedNames, item.ItemName)
-			itemResults = append(itemResults, map[string]any{
+			failedEntry := map[string]any{
 				"name":     item.ItemName,
 				"type":     item.ItemType,
 				"item_id":  item.ItemID,
 				"settings": item.Settings,
 				"status":   "failed",
 				"error":    backupErr.Error(),
-			})
+			}
+			maps.Copy(failedEntry, vmMeta)
+			itemResults = append(itemResults, failedEntry)
 			log.Printf("runner: backup item %s failed: %v", item.ItemName, backupErr)
 
 			r.broadcast(map[string]any{
@@ -1696,12 +1898,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				"run_id":      runID,
 				"item_name":   item.ItemName,
 				"item_type":   item.ItemType,
-				"items_total": len(items),
+				"items_total": itemsToBackUp,
 				"items_done":  itemsDone,
 				"error":       backupErr.Error(),
 			})
 			r.runLog(runID, runLogLevelError,
-				fmt.Sprintf("Failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, backupErr, itemsProcessed, len(items)),
+				fmt.Sprintf("Failed: %s (%s): %v, item=%d/%d", item.ItemName, item.ItemType, backupErr, itemsProcessed, itemsToBackUp),
 				map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": backupErr.Error()})
 		} else {
 			itemsDone++
@@ -1732,6 +1934,11 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					skippedFilesMessage(item.ItemName, item.ItemType, skipped),
 					map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "skipped_files": skipped})
 			}
+			if r.noteDatabaseDump(runID, jobID, item.ItemName, resEntry, result) {
+				itemsWithDumpFailures++
+			}
+			r.noteSnapshotResume(runID, item.ItemName, resEntry, result)
+			markVaultRestarted(vaultRestarted, item.ItemName, result)
 			// For ZFS items, capture the snapshot the engine created so future
 			// incremental/differential backups can reference it as their -i
 			// parent (issue #180).
@@ -1750,6 +1957,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					resEntry["vm_backup_type"] = bt
 				}
 			}
+			maps.Copy(resEntry, vmMeta)
 			itemResults = append(itemResults, resEntry)
 
 			// Store checksums per item for restore-point metadata.
@@ -1774,7 +1982,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				"run_id":      runID,
 				"item_name":   item.ItemName,
 				"item_type":   item.ItemType,
-				"items_total": len(items),
+				"items_total": itemsToBackUp,
 				"items_done":  itemsDone,
 				"size_bytes":  itemSize,
 				"verified":    job.VerifyBackup,
@@ -1787,12 +1995,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemElapsed := time.Since(itemStart)
 				r.runLog(runID, runLogLevelInfo,
 					fmt.Sprintf("Backed up %s (%s), size=%s, duration=%s, item=%d/%d",
-						item.ItemName, item.ItemType, format.Bytes(float64(itemSize)), format.Duration(itemElapsed), itemsProcessed, len(items)),
+						item.ItemName, item.ItemType, format.Bytes(float64(itemSize)), format.Duration(itemElapsed), itemsProcessed, itemsToBackUp),
 					map[string]any{
 						"item_name":        item.ItemName,
 						"item_type":        item.ItemType,
 						"size_bytes":       itemSize,
-						"items_total":      len(items),
+						"items_total":      itemsToBackUp,
 						"items_done":       itemsDone,
 						"duration_seconds": int(itemElapsed.Seconds()),
 						"duration_ms":      itemElapsed.Milliseconds(),
@@ -1801,10 +2009,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 
 			// After successful backup of a container item (per-item mode), verify health.
 			// In per-item mode the engine handler restarts each container after backup.
-			if item.ItemType == "container" && job.ContainerMode != "stop_all" {
+			// A Container Group member is checked when its group restarts.
+			if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
+				healthChecks := r.healthGroup(runID)
+				healthChecks.Add(1)
 				go func(itemID, itemName string) {
+					defer healthChecks.Done()
 					defer guardPanic("container health check")
-					result, err := engine.VerifyContainerHealth(itemID, itemName, 60*time.Second)
+					result, err := r.verifyContainerHealth(itemID, itemName, 60*time.Second)
 					if err != nil {
 						log.Printf("runner: health check error for %s: %v", itemName, err)
 						return
@@ -1846,8 +2058,21 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		r.updateRunProgress(itemsDone, itemsFailed, "")
 	}
 
+	// Restart and release the Container Group the loop ended in (also after
+	// a cancelled loop).
+	groups.finishActive(ctx)
+	// Every archive is done (or the run was cancelled): the shared stop_all
+	// snapshots go now, before the restart, health checks and uploads.
+	stopAll.release()
+
 	// stop_all mode: restart all containers that were stopped before the loop.
-	if len(stoppedContainerIDs) > 0 {
+	var restartFailures map[string]error
+	if restartPending {
+		restartPending = false
+		stoppedContainerIDs := make([]string, len(stoppedContainers))
+		for i, c := range stoppedContainers {
+			stoppedContainerIDs[i] = c.ID
+		}
 		r.broadcast(map[string]any{
 			"type":   "containers_restarting_all",
 			"job_id": jobID,
@@ -1855,11 +2080,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		})
 		r.runLog(runID, runLogLevelInfo,
 			fmt.Sprintf("Restarting %d container(s)", len(stoppedContainerIDs)), nil)
-		if errs := engine.StartContainers(stoppedContainerIDs); len(errs) > 0 {
-			for _, e := range errs {
-				log.Printf("runner: stop_all restart error for job %d: %v", jobID, e)
-			}
-		}
+		restartFailures = r.restartStoppedContainers(ctx, runID, stoppedContainers, containerPlan)
+		stopAll.markRestarted(stoppedContainers, restartFailures)
 
 		// Verify container health after restarts (informational — does not affect status).
 		r.broadcast(map[string]any{
@@ -1888,7 +2110,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			if n, ok := nameByID[id]; ok {
 				name = n
 			}
-			result, err := engine.VerifyContainerHealth(id, name, 60*time.Second)
+			result, err := r.verifyContainerHealth(id, name, 60*time.Second)
 			if err != nil {
 				log.Printf("runner: health check error for %s: %v", name, err)
 				continue
@@ -1970,14 +2192,16 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemsProcessed++
 				itemsFailed++
 				failedNames = append(failedNames, s.dbItem.ItemName)
-				itemResults = append(itemResults, map[string]any{
+				failedEntry := map[string]any{
 					"name":     s.dbItem.ItemName,
 					"type":     s.dbItem.ItemType,
 					"item_id":  s.dbItem.ItemID,
 					"settings": s.dbItem.Settings,
 					"status":   "failed",
 					"error":    uploadErr.Error(),
-				})
+				}
+				maps.Copy(failedEntry, s.vmMeta)
+				itemResults = append(itemResults, failedEntry)
 				log.Printf("runner: upload item %s failed: %v", s.dbItem.ItemName, uploadErr)
 				r.broadcast(map[string]any{
 					"type":        "item_backup_failed",
@@ -1985,12 +2209,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					"run_id":      runID,
 					"item_name":   s.dbItem.ItemName,
 					"item_type":   s.dbItem.ItemType,
-					"items_total": len(items),
+					"items_total": itemsToBackUp,
 					"items_done":  itemsDone,
 					"error":       uploadErr.Error(),
 				})
 				r.runLog(runID, runLogLevelError,
-					fmt.Sprintf("Upload failed: %s (%s): %v, item=%d/%d", s.dbItem.ItemName, s.dbItem.ItemType, uploadErr, itemsProcessed, len(items)),
+					fmt.Sprintf("Upload failed: %s (%s): %v, item=%d/%d", s.dbItem.ItemName, s.dbItem.ItemType, uploadErr, itemsProcessed, itemsToBackUp),
 					map[string]any{"item_name": s.dbItem.ItemName, "item_type": s.dbItem.ItemType, "error": uploadErr.Error()})
 			} else {
 				itemsDone++
@@ -2021,6 +2245,11 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 						skippedFilesMessage(s.dbItem.ItemName, s.dbItem.ItemType, skipped),
 						map[string]any{"item_name": s.dbItem.ItemName, "item_type": s.dbItem.ItemType, "skipped_files": skipped})
 				}
+				if r.noteDatabaseDump(runID, jobID, s.dbItem.ItemName, resEntry, s.result) {
+					itemsWithDumpFailures++
+				}
+				r.noteSnapshotResume(runID, s.dbItem.ItemName, resEntry, s.result)
+				markVaultRestarted(vaultRestarted, s.dbItem.ItemName, s.result)
 				if s.dbItem.ItemType == "zfs" {
 					captureZFSResult(s.engineItem.Settings, s.result, s.dbItem.ItemName, zfsSnapshots, resEntry)
 				}
@@ -2033,6 +2262,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 						resEntry["vm_backup_type"] = bt
 					}
 				}
+				maps.Copy(resEntry, s.vmMeta)
 				itemResults = append(itemResults, resEntry)
 				if len(checksums) > 0 {
 					itemChecksums[s.dbItem.ItemName] = checksums
@@ -2050,7 +2280,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					"run_id":      runID,
 					"item_name":   s.dbItem.ItemName,
 					"item_type":   s.dbItem.ItemType,
-					"items_total": len(items),
+					"items_total": itemsToBackUp,
 					"items_done":  itemsDone,
 					"size_bytes":  itemSize,
 					"verified":    job.VerifyBackup,
@@ -2072,11 +2302,45 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
-	status := "completed"
+	// A container stop_all could not restart fails its item (#798): the
+	// never-start-stopped invariant has a twin — never report green while a
+	// container Vault stopped is still down.
+	if restartFailures == nil {
+		restartFailures = map[string]error{}
+	}
+	if groups != nil {
+		maps.Copy(restartFailures, groups.restartFailures)
+		annotateBatchResults(itemResults, groups.outcomes)
+	}
+	if stopAll != nil {
+		maps.Copy(restartFailures, stopAll.restartFailures)
+		annotateBatchResults(itemResults, stopAll.outcomes)
+	}
+	if groups != nil {
+		markBatchRestarted(vaultRestarted, groups.outcomes, restartFailures)
+	}
+	if stopAll != nil {
+		markBatchRestarted(vaultRestarted, stopAll.outcomes, restartFailures)
+	}
+	for _, name := range applyRestartFailures(itemResults, restartFailures) {
+		itemsDone--
+		itemsFailed++
+		failedNames = append(failedNames, name)
+	}
+	var unreported []string
+	itemResults, unreported = addUnreportedRestartFailures(itemResults, restartFailures)
+	for _, name := range unreported {
+		itemsFailed++
+		failedNames = append(failedNames, name)
+		r.runLog(runID, runLogLevelError,
+			fmt.Sprintf("Failed: %s (container): left stopped: %v", name, restartFailures[name]),
+			map[string]any{"item_name": name, "item_type": "container", "error": restartFailures[name].Error()})
+	}
+
+	var status string
 	// userCancelled tells us whether the cancellation came from the API
 	// (operator action) vs. ctx timeout / stall-detector goroutine.
 	// Operator cancels MUST NOT trigger retry; stall/timeout SHOULD.
-	userCancelled := false
 	if ctx.Err() != nil {
 		status = "cancelled"
 		r.statusMu.RLock()
@@ -2093,16 +2357,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			log.Printf("runner: job %d cancelled by stall watchdog (no progress for %v) after %v", jobID, stallCancelTimeout, time.Since(jobStart).Truncate(time.Second))
 			run.Log = fmt.Sprintf("Job cancelled: no data transferred for %v (stall watchdog)", stallCancelTimeout)
 		}
-	} else if itemsFailed > 0 && itemsDone == 0 {
-		status = "failed"
-	} else if itemsFailed > 0 {
-		status = "partial"
-	} else if itemsWithSkips > 0 {
-		// Every item succeeded, but at least one could not read every file it
-		// was asked to archive. Reporting that as a clean "completed" would
-		// hide the gap, so it reuses the existing partial status and its
-		// JobPartial notification (issue #393).
-		status = "partial"
+	} else {
+		// Skipped unreadable files (issue #393) and failed Database Dumps
+		// (#790) make an otherwise clean run partial: reporting "completed"
+		// would hide the gap, so both reuse the partial status and its
+		// JobPartial notification.
+		status = backupRunStatus(itemsDone, itemsFailed, itemsWithSkips, itemsWithDumpFailures)
 	}
 
 	// Safety net (#138): items were configured and survived stale detection, yet
@@ -2110,15 +2370,20 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// legitimate "completed" outcome here — it means every item was silently
 	// skipped (e.g. an unforeseen handler edge case). Report a failure rather
 	// than a misleading success with nothing backed up.
-	zeroItemsProcessed := status == "completed" && itemsDone == 0 && itemsFailed == 0 && run.ItemsTotal > 0
+	// A run whose remaining items are all Coordinate stop/start only (#800)
+	// has nothing to back up and is no more a success.
+	zeroItemsProcessed := status == "completed" && itemsDone == 0 && itemsFailed == 0 && len(items) > 0
 	if zeroItemsProcessed {
 		status = "failed"
 	}
 
 	run.Status = status
-	if zeroItemsProcessed {
+	switch {
+	case zeroItemsProcessed && run.ItemsTotal == 0:
+		run.Log = fmt.Sprintf("No items were backed up: all %d remaining container(s) are Coordinate stop/start only.", len(items))
+	case zeroItemsProcessed:
 		run.Log = fmt.Sprintf("No items were backed up despite %d item(s) being configured.", run.ItemsTotal)
-	} else {
+	default:
 		run.Log = structuredDetails(itemResults)
 	}
 	run.ItemsDone = itemsDone
@@ -2129,9 +2394,13 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	//   - "cancelled" UNLESS the operator pressed Cancel (stall/timeout
 	//     paths set Cancelling=false and benefit from a retry).
 	// "completed" / "partial" / user-cancel → no retry.
+	// A run that failed only because cold VM shutdowns were aborted is not
+	// retried (#836).
 	switch status {
 	case "failed":
-		r.scheduleRetryIfDue(&run, job, dest, opts)
+		if !r.skipRetryForShutdownAborts(runID, itemsFailed, vmShutdownAborts) {
+			r.scheduleRetryIfDue(&run, job, dest, opts)
+		}
 	case "cancelled":
 		if !userCancelled {
 			r.scheduleRetryIfDue(&run, job, dest, opts)
@@ -2173,6 +2442,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
+	restorePointRecorded := false
 	if itemsDone > 0 {
 		rpMeta := map[string]any{
 			"items":        itemsDone,
@@ -2200,6 +2470,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 		if len(itemTypes) > 0 {
 			rpMeta["item_types"] = itemTypes
+		}
+		if fi := flashItemsMeta(flashRuns, itemTypes); len(fi) > 0 {
+			rpMeta[flash.MetadataKey] = fi
 		}
 		if job.VerifyBackup && len(itemChecksums) > 0 {
 			rpMeta["checksums"] = itemChecksums
@@ -2252,6 +2525,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			}
 		}
 		rpID, err := r.db.CreateRestorePoint(rp)
+		restorePointRecorded = err == nil
 		if err != nil {
 			log.Printf("runner: failed to create restore point for run %d: %v", runID, err)
 		} else if rp.ManifestID != nil {
@@ -2312,6 +2586,20 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		r.runFinalizationStep("retention", jobID, runID, finalizeRetentionTimeout, func(stepCtx context.Context) {
 			r.enforceRetention(stepCtx, localDest, jobID, keepCount, keepDays)
 		})
+	}
+
+	// Post-backup container auto-update (#801): only once the backups are
+	// recorded in a Restore Point, and before the post-script. Its outcomes
+	// are warnings and never change the run's status.
+	if restorePointRecorded && ctx.Err() == nil && !zeroItemsProcessed && hasContainerItems(items) {
+		r.waitForHealthChecks(runID)
+		if r.autoUpdateContainers(ctx, autoUpdatePhase{runID: runID, jobID: jobID, job: job, plan: containerPlan,
+			results: itemResults, restarted: vaultRestarted, resolvedIDs: resolvedIDs}) {
+			run.Log = structuredDetails(itemResults)
+			if err := r.db.UpdateJobRun(run); err != nil {
+				log.Printf("runner: recording auto-update outcomes for run %d: %v", runID, err)
+			}
+		}
 	}
 
 	// Execute post-script if configured. runScript already enforces
@@ -2389,15 +2677,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	}
 	r.runLog(runID, level, msg, summaryData)
 
-	// Send Unraid + Discord notifications. notify.Send is now bounded (30s
-	// exec timeout). Belt-and-braces: wrap the whole sendNotification call in
-	// runFinalizationStep so any other delay (Discord HTTP, DB lookup) is also
-	// bounded. Captures all needed locals in stable copies.
+	// Dispatch to Notification Channels. Delivery runs in the background, so
+	// only the channel lookup happens here; runFinalizationStep still bounds
+	// it. Captures all needed locals in stable copies.
 	localJob := job
 	notificationStatus := status
 	if status == "cancelled" && !userCancelled {
-		// A watchdog stop counts as a Discord backup failure while the run
-		// itself keeps its cancelled status.
+		// A watchdog stop is a backup.failure event while the run itself
+		// keeps its cancelled status.
 		notificationStatus = "stalled"
 	}
 	localDone := itemsDone
@@ -2405,10 +2692,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	localSize := totalSize
 	localDuration := runElapsed
 	localFailedNames := failedNames
-	// notify.Send is already bounded internally (30s exec timeout), so the
-	// step context is unused here.
+	localNotes := vmShutdownNotes
+	// Dispatch does not block on delivery, so the step context is unused.
 	r.runFinalizationStep("notify", jobID, runID, finalizeNotifyTimeout, func(context.Context) {
-		r.sendNotification(localJob, notificationStatus, localDone, localFailed, localSize, localDuration, localFailedNames)
+		r.sendNotification(localJob, notificationStatus, localDone, localFailed, localSize, localDuration, localFailedNames, localNotes...)
 	})
 }
 
@@ -2533,7 +2820,7 @@ func newHandler(itemType string) (engine.Handler, error) {
 	case "container":
 		return engine.NewContainerHandler()
 	case "vm":
-		return engine.NewVMHandler()
+		return newVMHandler()
 	case "folder":
 		return engine.NewFolderHandler()
 	case "plugin":
@@ -2557,6 +2844,9 @@ func (r *Runner) openDedupRepoContext(ctx context.Context, adapter storage.Adapt
 	}
 	if _, err := adapter.Stat("_vault/repo.json"); err == nil {
 		return r.openExistingDedupRepoContext(ctx, adapter, dest)
+	}
+	if destinationReadOnly(ctx) {
+		return nil, errDrillRepositoryMissing
 	}
 	return dedup.InitRepo(r.db, adapter, dest.ID, r.serverKey)
 }
@@ -3031,7 +3321,7 @@ func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
 	// for a long sync would stall every backup.
 	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
 	if !claimed {
-		log.Printf("gc: refusing to run on dest %d (%q) during an import or replication sync", dest.ID, dest.Name)
+		log.Printf("gc: refusing to run on dest %d (%q) while an import, replication sync or Restore Drill reads it", dest.ID, dest.Name)
 		r.Broadcast(map[string]any{
 			"type":        "dedup_gc_complete",
 			"gc_run_id":   runID,
@@ -3259,6 +3549,9 @@ func itemManifestIDs(metadata string) ([]dedup.ID, error) {
 func (r *Runner) backupItem(ctx context.Context, runID int64, item engine.BackupItem, dest db.StorageDestination, storagePath string, verify bool, passphrase string, compression string, concurrency int, parentRP *db.RestorePoint) (*engine.BackupResult, map[string]string, error) {
 	if dest.DedupEnabled {
 		handler, err := newHandler(item.Type)
+		if item.Type == "container" {
+			handler, err = r.newContainerBackupHandler()
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -3372,7 +3665,13 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 
 	engine.ReportDetail(ctx, item.Name, engine.ProgressDetail{Phase: engine.PhaseProcessing})
 	store := r.beginPhase(runID, item.Name, "dedup store")
-	manifestID, err := handler.BackupChunked(ctx, item, repo, parent, progress)
+	// BackupChunked returns only an ID, so a container's Database Dump outcome
+	// travels back through the context (#790).
+	dumpCtx, attachDumpReport := captureDatabaseDumpReport(ctx)
+	dumpCtx, attachSnapshotReport := captureSnapshotResumeReport(dumpCtx)
+	dumpCtx, cleanupDumpStaging := r.withChunkedDumpStaging(dumpCtx, item, dest)
+	defer cleanupDumpStaging()
+	manifestID, err := handler.BackupChunked(dumpCtx, item, repo, parent, progress)
 	if err == nil {
 		if flushErr := repo.Flush(); flushErr != nil {
 			err = fmt.Errorf("repo flush: %w", flushErr)
@@ -3460,6 +3759,8 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 	if verified {
 		result.Meta[metaDedupVerified] = true
 	}
+	attachDumpReport(result)
+	attachSnapshotReport(result)
 	return result, nil, nil
 }
 
@@ -3579,9 +3880,9 @@ func (r *Runner) stageItemLocally(ctx context.Context, runID int64, item engine.
 	var handler engine.Handler
 	switch item.Type {
 	case "container":
-		handler, err = engine.NewContainerHandler()
+		handler, err = r.newContainerBackupHandler()
 	case "vm":
-		handler, err = engine.NewVMHandler()
+		handler, err = newVMHandler()
 	case "folder":
 		handler, err = engine.NewFolderHandler()
 	case "plugin":
@@ -4098,6 +4399,9 @@ type RestoreTarget struct {
 	// AllowUnpinnedImage accepts the image's current tag when a chunked backup's
 	// digest is missing or cannot be obtained.
 	AllowUnpinnedImage bool
+	// KeepArrayAutostart leaves config/disk.cfg as backed up when a Flash
+	// Drive Backup is extracted. By default startArray="yes" becomes "no".
+	KeepArrayAutostart bool
 }
 
 // startStallWatchdog launches a goroutine that cancels ctx when no progress
@@ -4491,6 +4795,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		tally := &engine.RestoreTally{}
 		diagBefore := runDiag.Snapshot()
 		itemCtx := engine.WithRestoreTrust(engine.WithRestoreTally(ctx, tally), engine.RestoreTrust{AllowHostPrivileges: t.AllowHostPrivileges, AllowUnpinnedImage: t.AllowUnpinnedImage})
+		itemCtx = withFlashKeepAutostart(itemCtx, t.KeepArrayAutostart)
 		var vmReadiness *engine.VMReadinessResult
 		if t.Type == "vm" {
 			vmReadiness = &engine.VMReadinessResult{}
@@ -4511,7 +4816,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 				operatorDiagnostic = approvedRestoreOperatorDiagnostic(restoreErr)
 				restoreErr = errors.New(requestReason)
 			}
-			r.sendRestoreNotification(t.Name, t.Type, restoreErr)
+			r.sendRestoreNotification(restorePoint.JobID, t.Name, t.Type, restoreErr)
 		}
 		elapsed := time.Since(start)
 		itemDiag := diagDelta(diagBefore, runDiag.Snapshot())
@@ -4869,7 +5174,7 @@ func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.Re
 	// Notify exactly once per item restore, after the whole chain (if any)
 	// has been replayed — not once per chain step.
 	err := r.restoreItemChain(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
-	r.sendRestoreNotification(itemName, itemType, err)
+	r.sendRestoreNotification(restorePoint.JobID, itemName, itemType, err)
 	return err
 }
 
@@ -4880,6 +5185,24 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 	if isUnrepairedAppdataRestorePoint(restorePoint) {
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
+	flashOpts, isFlash, err := r.FlashRestorePoint(restorePoint, itemName, itemType)
+	if err != nil {
+		return err
+	}
+	if isFlash {
+		return r.restoreFlashItem(ctx, flashOpts, destination, filePaths, reporter.RunID, func(dest string) error {
+			return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, dest, passphrase, filePaths, cleanDestination, reporter)
+		})
+	}
+	if err := r.checkBootDriveRoot(restorePoint, itemName, itemType, destination); err != nil {
+		return err
+	}
+	return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+}
+
+// restoreItemChainTo is restoreItemChain once the Flash Drive boundary has
+// settled the destination.
+func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
 	trust := engine.RestoreTrustFrom(ctx)
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
@@ -5491,11 +5814,7 @@ func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.Stora
 	if !ok {
 		return nil
 	}
-	paths := make([]string, 0, len(listing.Files))
-	for _, f := range listing.Files {
-		paths = append(paths, f.Path)
-	}
-	return paths
+	return engine.ListingPaths(listing)
 }
 
 // closeChainReader pairs a decoded reader with its underlying storage reader
@@ -5624,11 +5943,7 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 		if err != nil {
 			return nil, nil
 		}
-		paths := make([]string, 0, len(idx.Files))
-		for _, f := range idx.Files {
-			paths = append(paths, f.Path)
-		}
-		out[v.Source] = paths
+		out[v.Source] = engine.ListingPaths(idx)
 		if v.ResolvedSource != "" {
 			resolved[v.Source] = v.ResolvedSource
 		}
@@ -5695,6 +6010,26 @@ func guardPanic(label string) {
 	}
 }
 
+// createRestoreStage makes the directory a restore downloads archives into:
+// inside the restore's scratch directory when it has one (a Restore Drill
+// keeps everything in its own staging, #793), otherwise in the staging
+// cascade.
+func (r *Runner) createRestoreStage(ctx context.Context) (string, func(), error) {
+	if scratch := engine.RestoreScratch(ctx); scratch != "" {
+		dir, err := os.MkdirTemp(scratch, "restore-*")
+		if err != nil {
+			return "", nil, err
+		}
+		return dir, func() {
+			if err := os.RemoveAll(dir); err != nil {
+				log.Printf("runner: removing restore scratch %s: %v", dir, err)
+			}
+		}, nil
+	}
+	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
+	return tempdir.CreateRestoreDir(tempdir.StorageConfig{}, stageOverride)
+}
+
 func usesMergedRestoreChain(itemType string) bool {
 	switch itemType {
 	case "container", "vm":
@@ -5705,8 +6040,7 @@ func usesMergedRestoreChain(itemType string) bool {
 }
 
 func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
-	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
-	tmpDir, cleanup, err := tempdir.CreateRestoreDir(tempdir.StorageConfig{}, stageOverride)
+	tmpDir, cleanup, err := r.createRestoreStage(ctx)
 	if err != nil {
 		return fmt.Errorf("creating temp dir: %w", err)
 	}
@@ -5834,7 +6168,13 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 	}
 
 	mergedDir := filepath.Join(tmpDir, "merged")
-	if err := engine.MergeContainerChainStaging(ctx, stepDirs, mergedDir); err != nil {
+	// A Restore Drill restores a few files: merge only those, so a large
+	// container chain is not unpacked whole into the drill's staging.
+	var selection []string
+	if engine.IsIsolatedDrill(ctx) {
+		selection = engine.RestoreSelection(ctx)
+	}
+	if err := engine.MergeContainerChainStagingSelected(ctx, stepDirs, mergedDir, selection); err != nil {
 		return "", nil, fmt.Errorf("merging container chain: %w", err)
 	}
 	// The step directories stay in place for the caller's prune; they live
@@ -5860,8 +6200,7 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 		return r.restoreSinglePointChunked(ctx, restorePoint, manifestID, itemName, itemType, destination, filePaths, cleanDestination, reporter)
 	}
 
-	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
-	tmpDir, cleanup, err := tempdir.CreateRestoreDir(tempdir.StorageConfig{}, stageOverride)
+	tmpDir, cleanup, err := r.createRestoreStage(ctx)
 	if err != nil {
 		return fmt.Errorf("creating temp dir: %w", err)
 	}
@@ -6022,6 +6361,11 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	}
 	// Replace-don't-merge (issue #321).
 	item.Settings[engine.SettingCleanDestination] = cleanDestination
+	// The engine re-applies the boot-drive boundary to a Flash Drive item;
+	// it knows one from the preset, as a classic restore's settings carry.
+	if _, isFlash, _ := r.FlashRestorePoint(rp, itemName, itemType); isFlash {
+		item.Settings["preset"] = flash.Preset
+	}
 
 	admit := newBroadcastThrottle()
 	progress := func(name string, pct int, msg string) {
@@ -6357,7 +6701,7 @@ func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, i
 	case "container":
 		handler, err = engine.NewContainerHandler()
 	case "vm":
-		handler, err = engine.NewVMHandler()
+		handler, err = newVMHandler()
 	case "folder":
 		handler, err = engine.NewFolderHandler()
 	case "plugin":
@@ -6510,196 +6854,77 @@ func (r *Runner) logActivity(level, category, message, details string) {
 	})
 }
 
-// sendNotification dispatches backup outcomes independently to Unraid and Discord.
-// A per-job mute applies to both destinations.
-func (r *Runner) sendNotification(job db.Job, status string, done, failed int, sizeBytes int64, duration time.Duration, failedNames []string) {
-	if job.NotifyOn == "never" {
+// Notifier delivers notifications without blocking the caller.
+// *notify.Dispatcher implements it.
+type Notifier interface {
+	Dispatch(msg notify.Message, route notify.Route)
+}
+
+// DeadMansSwitch receives per-Job Backup Run lifecycle check-ins without
+// blocking the caller. *dms.Service implements it.
+type DeadMansSwitch interface {
+	JobStarted(jobID int64)
+	JobFinished(o dms.JobOutcome)
+}
+
+// SetDeadMansSwitch installs the per-Job Dead Man's Switch. Call it during
+// daemon start-up, before any run starts.
+func (r *Runner) SetDeadMansSwitch(d DeadMansSwitch) { r.deadMansSwitch = d }
+
+// reportDeadMansSwitch passes a settled Backup Run to the per-Job Dead
+// Man's Switch, which decides what (if anything) to send.
+func (r *Runner) reportDeadMansSwitch(job db.Job, run db.JobRun, opts runOptions, userCancelled bool) {
+	if r.deadMansSwitch == nil {
 		return
 	}
-
-	unraidEnabled, unraidErr := r.db.GetSetting("notifications_enabled", docsmeta.DefaultFor("notifications_enabled"))
-	webhookURL, webhookErr := r.db.GetSetting("discord_webhook_url", docsmeta.DefaultFor("discord_webhook_url"))
-	discordPref, discordErr := r.db.GetSetting("discord_notify_on", docsmeta.DefaultFor("discord_notify_on"))
-	unraid, discord := backupNotificationRecipients(job.NotifyOn, status, discordPref,
-		unraidErr == nil && unraidEnabled == "true",
-		webhookErr == nil && discordErr == nil && webhookURL != "")
-	if unraid {
-		send := r.sendBackupUnraid
-		if send == nil {
-			send = sendUnraidBackupOutcome
-		}
-		if err := send(job.Name, status, done, failed, sizeBytes); err != nil {
-			log.Printf("runner: notification error: %v", err)
-		}
-	}
-
-	if discord {
-		embed := r.buildDiscordEmbed(job.Name, status, done, failed, sizeBytes, duration, failedNames)
-		opts := r.discordOptions(status)
-		send := r.sendBackupDiscord
-		if send == nil {
-			send = sendDiscordBackupOutcome
-		}
-		send(webhookURL, embed, opts)
-	}
-}
-
-func backupNotificationRecipients(jobPref, status, discordPref string, unraidEnabled, discordConfigured bool) (unraid, discord bool) {
-	failed := status == "failed" || status == "partial"
-	unraid = unraidEnabled && (failed || (status == "completed" && jobPref == "always"))
-	discordFailure := failed || status == "stalled"
-	discord = discordConfigured && (discordPref == "always" || (discordPref == "failure" && discordFailure))
-	return unraid, discord
-}
-
-func sendUnraidBackupOutcome(jobName, status string, done, failed int, sizeBytes int64) error {
-	switch status {
-	case "completed":
-		return notify.JobSuccess(jobName, done, sizeBytes)
-	case "failed":
-		return notify.JobFailed(jobName, fmt.Sprintf("all %d items failed", done+failed))
-	case "partial":
-		return notify.JobPartial(jobName, done, failed)
-	default:
-		return nil
-	}
-}
-
-func sendDiscordBackupOutcome(webhookURL string, embed notify.DiscordEmbed, opts notify.DiscordOptions) {
-	go func() {
-		if err := notify.SendDiscord(webhookURL, embed, opts); err != nil {
-			log.Printf("runner: discord notification error: %v", err)
-		}
-	}()
-}
-
-// discordOptions reads the Discord personalization settings (bot name/avatar and
-// optional role mention) for a webhook notification. The role mention is only
-// attached when a role ID is configured and the outcome matches the
-// discord_mention_on preference, so a healthy backup doesn't ping anyone.
-func (r *Runner) discordOptions(status string) notify.DiscordOptions {
-	username, _ := r.db.GetSetting("discord_bot_username", docsmeta.DefaultFor("discord_bot_username"))
-	avatarURL, _ := r.db.GetSetting("discord_bot_avatar_url", docsmeta.DefaultFor("discord_bot_avatar_url"))
-	opts := notify.DiscordOptions{Username: username, AvatarURL: avatarURL}
-
-	roleID, _ := r.db.GetSetting("discord_mention_role_id", docsmeta.DefaultFor("discord_mention_role_id"))
-	mentionOn, _ := r.db.GetSetting("discord_mention_on", docsmeta.DefaultFor("discord_mention_on"))
-	if roleID != "" && shouldMentionDiscord(mentionOn, status) {
-		opts.MentionRoleID = roleID
-	}
-	return opts
-}
-
-// shouldMentionDiscord decides whether to attach the role mention for a given
-// outcome: "always" pings on every send, "failure" pings on failed/partial
-// runs only, and anything else (including "never") never pings.
-func shouldMentionDiscord(mentionOn, status string) bool {
-	switch mentionOn {
-	case "always":
-		return true
-	case "failure":
-		return status != "completed"
-	default:
-		return false
-	}
-}
-
-func (r *Runner) buildDiscordEmbed(jobName, status string, done, failed int, sizeBytes int64, duration time.Duration, failedNames []string) notify.DiscordEmbed {
-	var title string
-	var color int
-	switch status {
-	case "completed":
-		title = "✅ Backup Completed"
-		color = notify.ColorSuccess
-	case "partial":
-		title = "⚠️ Backup Partially Completed"
-		color = notify.ColorWarning
-	default:
-		title = "❌ Backup Failed"
-		color = notify.ColorDanger
-	}
-
-	fields := []notify.DiscordField{
-		{Name: "Duration", Value: discordDuration(duration), Inline: true},
-		{Name: "Size", Value: format.Bytes(float64(sizeBytes)), Inline: true},
-	}
-	if speed, ok := format.Throughput(sizeBytes, duration); ok {
-		fields = append(fields, notify.DiscordField{Name: "Speed", Value: speed, Inline: true})
-	}
-	fields = append(fields, notify.DiscordField{
-		Name:   "Items",
-		Value:  fmt.Sprintf("%d/%d succeeded", done, done+failed),
-		Inline: true,
+	r.deadMansSwitch.JobFinished(dms.JobOutcome{
+		JobID: job.ID, JobName: job.Name, Status: run.Status, Manual: opts.manual,
+		ItemsTotal: run.ItemsTotal, ItemsDone: run.ItemsDone, ItemsFailed: run.ItemsFailed,
+		RetryPending: run.RetryNextAt != nil, RetryAttempt: run.RetryAttempt, UserCancelled: userCancelled,
 	})
-	if len(failedNames) > 0 {
-		names := strings.Join(failedNames, ", ")
-		if len(names) > 200 {
-			names = names[:200] + "..."
-		}
-		fields = append(fields, notify.DiscordField{Name: "Failed Items", Value: names})
-	}
-
-	return notify.DiscordEmbed{
-		Title:       title,
-		Description: jobName,
-		Color:       color,
-		Fields:      fields,
-	}
 }
 
-// discordDuration renders a run's duration for notifications: "<1s" for
-// sub-second work (#455), otherwise fmtDuration's "Xm Ys" style.
-func discordDuration(d time.Duration) string {
-	if d >= 0 && d < time.Second {
-		return "<1s"
-	}
-	return fmtDuration(int(d.Round(time.Second).Seconds()))
-}
+// SetNotifier installs the Notification Channel dispatcher. Call it during
+// daemon start-up, before any run starts.
+func (r *Runner) SetNotifier(n Notifier) { r.notifier = n }
 
-func fmtDuration(seconds int) string {
-	if seconds < 60 {
-		return fmt.Sprintf("%ds", seconds)
-	}
-	if seconds < 3600 {
-		return fmt.Sprintf("%dm %ds", seconds/60, seconds%60)
-	}
-	return fmt.Sprintf("%dh %dm", seconds/3600, (seconds%3600)/60)
-}
-
-// sendRestoreNotification sends an Unraid notification for restore outcomes.
-func (r *Runner) sendRestoreNotification(itemName, itemType string, err error) {
-	globalEnabled, _ := r.db.GetSetting("notifications_enabled", docsmeta.DefaultFor("notifications_enabled"))
-	if globalEnabled != "true" {
+// sendNotification dispatches a Backup Run outcome to the Job's matching
+// Notification Channels. The Job's Notify On policy and each channel's event
+// subscriptions both have to allow it.
+//
+// notes are per-item explanations for the message, such as an aborted cold
+// VM shutdown (#836).
+func (r *Runner) sendNotification(job db.Job, status string, done, failed int, sizeBytes int64, duration time.Duration, failedNames []string, notes ...string) {
+	if r.notifier == nil {
 		return
 	}
+	msg, ok := notify.BackupMessage(notify.BackupOutcome{
+		JobName: job.Name, Status: status, Done: done, Failed: failed,
+		SizeBytes: sizeBytes, Duration: duration, FailedNames: failedNames, Notes: notes,
+	})
+	if !ok {
+		return
+	}
+	r.notifier.Dispatch(msg, notify.Route{JobID: job.ID, NotifyOn: job.NotifyOn})
+}
 
+// sendRestoreNotification records a restore outcome in the Activity Log and
+// dispatches it to the Job's matching Notification Channels.
+func (r *Runner) sendRestoreNotification(jobID int64, itemName, itemType string, err error) {
 	if err != nil {
 		r.logActivity("error", "restore", fmt.Sprintf("Restore failed: %s", itemName),
 			structuredDetails(map[string]any{
 				"item_name": itemName, "item_type": itemType,
 				"error": err.Error(),
 			}))
-		if notifyErr := notify.Send(
-			"Vault",
-			fmt.Sprintf("Restore of '%s' failed", itemName),
-			err.Error(),
-			notify.ImportanceAlert,
-		); notifyErr != nil {
-			log.Printf("runner: restore notification error: %v", notifyErr)
-		}
 	} else {
 		r.logActivity("info", "restore", fmt.Sprintf("Restore completed: %s", itemName),
 			structuredDetails(map[string]any{
 				"item_name": itemName, "item_type": itemType,
 			}))
-		if notifyErr := notify.Send(
-			"Vault",
-			fmt.Sprintf("Restore of '%s' completed", itemName),
-			"Item was restored successfully",
-			notify.ImportanceNormal,
-		); notifyErr != nil {
-			log.Printf("runner: restore notification error: %v", notifyErr)
-		}
+	}
+	if r.notifier != nil {
+		r.notifier.Dispatch(notify.RestoreMessage(itemName, itemType, err), notify.Route{JobID: jobID})
 	}
 }
 

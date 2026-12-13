@@ -36,6 +36,8 @@ vi.mock('../lib/api.js', () => ({
     getGlobalSettings: vi.fn(),
     previewSchedule: vi.fn(),
     listScripts: vi.fn(),
+    getAppdataPath: vi.fn(async () => ({ path: '/mnt/user/appdata', default: '/mnt/user/appdata', snapshot_filesystem: 'zfs' })),
+    getFlashPreset: vi.fn(async () => ({ logs_pattern: 'logs', safety_exclusions: [{ pattern: 'prev', reason: 'Previous Unraid OS image' }] })),
   },
 }))
 
@@ -236,5 +238,284 @@ describe('Jobs page — Imported History visibility & read-only Destination filt
     const [, savedPayload] = api.updateJob.mock.calls[0]
     expect(savedPayload.items).toHaveLength(1)
     expect(JSON.parse(savedPayload.items[0].settings)).toMatchObject({ group: 'media', appdata_only: true })
+  })
+
+  it('saves Container Options and per-container overrides (#798)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, container_order: 'custom', respect_autostart_delays: false, default_stop_timeout_seconds: 0, items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const custom = await screen.findByRole('radio', { name: /Job item order/i })
+    expect(custom.checked).toBe(true)
+    await fireEvent.click(screen.getByRole('radio', { name: /Unraid Docker tab/i }))
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Respect Unraid autostart delays/i }))
+    await fireEvent.change(screen.getByLabelText(/Default stop timeout/i), { target: { value: '30' } })
+    await fireEvent.change(screen.getByLabelText(/Stop timeout.*for plex/i), { target: { value: '120' } })
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Keep plex running/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload).toMatchObject({ container_order: 'unraid', respect_autostart_delays: true, default_stop_timeout_seconds: 30 })
+    expect(JSON.parse(payload.items[0].settings)).toMatchObject({ stop_timeout_seconds: 120, no_stop: true })
+  })
+
+  it('suggests the Job\'s Container Groups and saves membership and skip_backup (#800)', async () => {
+    const items = [
+      { id: 1, item_type: 'container', item_name: 'db', item_id: 'cid-db', settings: JSON.stringify({ group: 'stack' }), sort_order: 0 },
+      { id: 2, item_type: 'container', item_name: 'vpn', item_id: 'cid-vpn', settings: '{}', sort_order: 1 },
+    ]
+    const job = { ...standardJob, items }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const vpnGroup = /** @type {HTMLInputElement} */ (await screen.findByRole('combobox', { name: /Container Group for vpn/i }))
+    const list = /** @type {HTMLDataListElement} */ (document.getElementById(vpnGroup.getAttribute('list') ?? ''))
+    expect([...list.options].map((o) => o.value)).toEqual(['stack'])
+    await fireEvent.change(vpnGroup, { target: { value: 'stack' } })
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Coordinate stop\/start only for vpn/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    const byName = Object.fromEntries(payload.items.map((/** @type {any} */ i) => [i.item_name, JSON.parse(i.settings)]))
+    expect(byName.vpn).toMatchObject({ group: 'stack', skip_backup: true })
+    expect(byName.db).toMatchObject({ group: 'stack' })
+  })
+
+  it('saves a SQLite Online Backup opt-out for a container kept running (#791)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{"no_stop":true}', sort_order: 0 }
+    const job = { ...standardJob, items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const sqlite = await screen.findByRole('checkbox', { name: /SQLite Online Backup for plex/i })
+    expect(sqlite.checked).toBe(true)
+    await fireEvent.click(sqlite)
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(JSON.parse(payload.items[0].settings)).toMatchObject({ no_stop: true, sqlite_online_backup: false })
+  })
+
+  it('saves Snapshot-and-Resume and its per-container override (#799)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, snapshot_resume: false, items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const toggle = await screen.findByRole('checkbox', { name: 'Snapshot-and-Resume' })
+    expect(toggle.checked).toBe(false)
+    expect(await screen.findByTestId('snapshot-resume-hint')).toBeTruthy()
+    await fireEvent.click(toggle)
+    await fireEvent.change(screen.getByLabelText(/Snapshot-and-Resume for plex/i), { target: { value: 'off' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload.snapshot_resume).toBe(true)
+    expect(JSON.parse(payload.items[0].settings)).toMatchObject({ snapshot_resume: 'off' })
+  })
+
+  it('saves auto-update and its per-container override (#801)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, auto_update_containers: false, items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const toggle = await screen.findByRole('checkbox', { name: 'Auto-update containers after backup' })
+    expect(toggle.checked).toBe(false)
+    await fireEvent.click(toggle)
+    await fireEvent.change(screen.getByLabelText(/Auto-update for plex/i), { target: { value: 'off' } })
+    await fireEvent.change(screen.getByLabelText(/Keep running for/i), { target: { value: '120' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload.auto_update_containers).toBe(true)
+    expect(payload.auto_update_observe_seconds).toBe(120)
+    expect(JSON.parse(payload.items[0].settings)).toMatchObject({ auto_update: 'off' })
+  })
+})
+
+describe('Jobs page — Flash Drive Backup (#796)', () => {
+  const flashItem = { id: 5, item_type: 'folder', item_name: 'Flash Drive', item_id: '', settings: '{"path":"/boot","preset":"flash"}', sort_order: 0 }
+  const flashJob = { ...standardJob, id: 201, name: 'Flash nightly', encryption: 'none', items: [flashItem] }
+  const dedupDest = { ...writableDest, id: 11, name: 'Dedup', dedup_enabled: true }
+
+  it('warns on the Job card when the Flash Drive goes to an unencrypted Destination', async () => {
+    api.listJobs.mockResolvedValue([flashJob])
+    api.listStorage.mockResolvedValue([writableDest])
+    render(Jobs)
+    expect(await screen.findByText('Flash Drive Backup not encrypted')).toBeTruthy()
+  })
+
+  it('does not warn for a Deduplicated Destination or an age-encrypted Job', async () => {
+    api.listJobs.mockResolvedValue([
+      { ...flashJob, storage_dest_id: 11 },
+      { ...flashJob, id: 202, name: 'Flash age', encryption: 'age' },
+    ])
+    api.listStorage.mockResolvedValue([writableDest, dedupDest])
+    render(Jobs)
+    await screen.findByText('Flash age')
+    expect(screen.queryByText('Flash Drive Backup not encrypted')).toBeNull()
+  })
+
+  it('edits the scope in the Job Editor and keeps the legacy item a folder with the flash preset', async () => {
+    api.listJobs.mockResolvedValue([flashJob])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job: flashJob, items: [flashItem] })
+    api.updateJob.mockResolvedValue(flashJob)
+    render(Jobs)
+
+    await fireEvent.click(await screen.findByRole('button', { name: /Edit job: Flash nightly/i }))
+    await screen.findByLabelText(/Job Name/i)
+    expect(screen.getAllByText(/Flash Drive Backup without encryption/).length).toBeGreaterThan(0)
+
+    await fireEvent.click(await screen.findByRole('radio', { name: /Configuration only/ }))
+    expect(await screen.findByRole('list', { name: 'Always excluded for safety' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, saved] = api.updateJob.mock.calls[0]
+    expect(saved.items[0].item_type).toBe('folder')
+    expect(JSON.parse(saved.items[0].settings)).toMatchObject({ path: '/boot', preset: 'flash', flash_scope: 'config' })
+  })
+
+  it('shows cold VM shutdown options only in cold mode and saves them (#836)', async () => {
+    const item = { id: 1, item_type: 'vm', item_name: 'win11', item_id: 'win11', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, name: 'VM Nightly', vm_mode: 'snapshot', vm_shutdown_timeout_seconds: 300, vm_shutdown_failure_policy: 'force', items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('VM Nightly')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: VM Nightly/i }))
+    await screen.findByRole('button', { name: /Save Changes/i })
+    expect(screen.queryByLabelText(/Graceful shutdown timeout/i)).toBeNull()
+
+    await fireEvent.click(screen.getByRole('radio', { name: /Cold/i }))
+    const timeout = await screen.findByLabelText(/Graceful shutdown timeout/i)
+    expect(timeout.value).toBe('300')
+    expect(screen.getByRole('radio', { name: /Force power-off and continue/i }).checked).toBe(true)
+    await fireEvent.change(timeout, { target: { value: '900' } })
+    await fireEvent.click(screen.getByRole('radio', { name: /Abort backup and notify/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload).toMatchObject({ vm_mode: 'cold', vm_shutdown_timeout_seconds: 900, vm_shutdown_failure_policy: 'abort' })
+  })
+
+  it('schedules Restore Drills with the weekly preset and keeps manual only by default (#795)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'postgres', item_id: 'postgres', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, name: 'Databases', drill_schedule: '', items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Databases')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Databases/i }))
+    await screen.findByRole('button', { name: /Save Changes/i })
+    const toggle = screen.getByRole('checkbox', { name: 'Run Restore Drills on a schedule' })
+    expect(toggle.checked).toBe(false)
+    await fireEvent.click(toggle)
+    expect(screen.getByRole('button', { name: 'Use weekly preset (Sunday 05:00)' }).getAttribute('aria-pressed')).toBe('true')
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload.drill_schedule).toBe('0 5 * * 0')
+  })
+
+  it('loads a saved drill schedule and clears it to manual only (#795)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'postgres', item_id: 'postgres', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, name: 'Databases', drill_schedule: '0 3 * * 1', items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Databases')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Databases/i }))
+    await screen.findByRole('button', { name: /Save Changes/i })
+    const toggle = screen.getByRole('checkbox', { name: 'Run Restore Drills on a schedule' })
+    expect(toggle.checked).toBe(true)
+    await fireEvent.click(toggle)
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    expect(api.updateJob.mock.calls[0][1].drill_schedule).toBe('')
+  })
+})
+
+describe('Jobs page — MongoDB and Redis/Valkey Database Dumps (#792)', () => {
+  it('offers the Database Dump for MongoDB and Valkey containers and saves the opt-in', async () => {
+    const items = [
+      { id: 1, item_type: 'container', item_name: 'unifi-db', item_id: 'cid-mongo', settings: '{"database_kind":"mongodb"}', sort_order: 0 },
+      { id: 2, item_type: 'container', item_name: 'cache', item_id: 'cid-valkey', settings: '{"database_kind":"valkey","database_dump":true}', sort_order: 1 },
+      { id: 3, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 2 },
+    ]
+    const job = { ...standardJob, items }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const mongo = await screen.findByRole('checkbox', { name: 'Also save a MongoDB Database Dump for unifi-db' })
+    const valkey = screen.getByRole('checkbox', { name: 'Also save a Valkey Database Dump for cache' })
+    expect(mongo.checked).toBe(false)
+    expect(valkey.checked).toBe(true)
+    expect(screen.queryByRole('checkbox', { name: /Database Dump for plex/ })).toBeNull()
+
+    await fireEvent.click(mongo)
+    await fireEvent.click(valkey)
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    const byName = Object.fromEntries(payload.items.map((i) => [i.item_name, JSON.parse(i.settings)]))
+    expect(byName['unifi-db']).toMatchObject({ database_kind: 'mongodb', database_dump: true })
+    expect(byName.cache.database_dump).toBeUndefined()
   })
 })

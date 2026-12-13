@@ -35,6 +35,59 @@ Vault still refuses a snapshot with an incorrect signature. Use **Recover Vault*
 
 ---
 
+## Flash Drive Backups
+
+The copy of Vault's database on the flash drive is the **USB Database Shadow**
+(Settings → Database Location). It holds Vault's own state only. To protect the
+rest of the flash drive, such as array assignments, the licence key and plugin
+settings, add the **Flash Drive** to a backup job. Disaster Recovery shows a
+hint while the flash drive is in no backup job.
+
+A Flash Drive item backs up the whole drive (`/boot`, the default) or the
+configuration only (`/boot/config`). Every Flash Drive Backup leaves out
+earlier Unraid OS images (`prev/`, `previous/`), desktop trash and index
+folders, earlier flash backup ZIPs, `*.tmp` files, and Vault's live and shadow
+database files. It keeps `vault.cfg`, `vault.key` and `snapshot-auth.enrolled`.
+The `logs/` folder is left out unless the item includes it. The Job Editor
+shows this list as **Always excluded for safety**.
+
+`/boot/config` holds server secrets. Vault warns, without blocking, when a
+Flash Drive Backup goes to a Destination without encryption. Turn on age
+encryption or use a Deduplicated Destination, unless the Destination is
+already encrypted or kept offline.
+
+### Restoring a Flash Drive Backup
+
+Vault never writes a Flash Drive Backup back onto the running boot drive.
+Pick the Flash Drive in **Restore** and choose one of two safe paths:
+
+- **Download Bootable ZIP** (or **Download Config ZIP** for a
+  configuration-only backup). Write a whole-drive ZIP to a new flash drive with
+  the Unraid USB Flash Creator's local ZIP option. Copy a config ZIP's
+  `config/` folder onto a freshly prepared drive.
+- **Extract to Staging / Custom Path**. Restore everything, or only the files
+  you pick, to a folder under `/mnt` or `/tmp`, then copy what you need. Pick
+  one file to download it on its own.
+
+By default Vault sets `startArray="no"` in `config/disk.cfg` in the download
+or extracted copy, so the array waits for you after the first boot. Your
+Restore Point is not changed.
+
+Work through the **Guided Flash Restore Checklist** before you start the
+array:
+
+1. `config/super.dat` records the parity and data slot of each drive when the
+   backup ran. If a drive has been replaced, added or moved since, open the
+   **Main** tab and check every slot before starting the array.
+2. Leave the `startArray="no"` safeguard on unless every drive is unchanged.
+3. The licence key is tied to the flash drive's GUID. On a replacement drive,
+   transfer it with **Tools → Registration → Replace key**.
+
+`vault recover extract` also refuses to write to the boot drive, checks each
+item's folder under `--to`, and refuses `/proc`, `/sys` and `/dev`.
+
+---
+
 ## Recovering with the wizard
 
 Open **Disaster Recovery**. Click **Recover Vault**. On first run, you can select **Recover from a backup** instead.
@@ -93,11 +146,25 @@ The wizard shows the restored jobs and storage destinations. Open **Restore** to
 
 ## Prepare before disaster strikes
 
+Export a **Disaster Recovery Kit** from **Disaster Recovery** → **Export Disaster Recovery Kit** and keep it off the server. The ZIP holds a printable `recovery-guide.html`, a `recovery-manifest.json`, a `README.txt` and `vault recover` templates for each Destination: server facts, non-secret Destination details, your Jobs and Backup Items with their latest Restore Points, and step-by-step recovery instructions. It never holds storage passwords, S3 keys, API keys or your Backup Passphrase, so keep those in a password manager. From the Unraid web UI (not over an API key) you can tick **Include vault.key** to add the Server Key and a `SECURITY-WARNING.txt`; that kit then counts as your saved copy of `vault.key`, so keep it encrypted or offline. Export a new kit after you add or change Destinations or Jobs.
+
 - Keep the backup password outside the server. The password is necessary to decrypt encrypted backups.
 - Keep a copy of `vault.key` outside the server. To download the key, open **Settings** → **Security** → **Server key**. For a deduplicated destination, use the original key if the destination has no recovery copy. Vault also encrypts storage passwords and replication API keys with this key. See [Stored credentials and vault.key](#stored-credentials-and-vaultkey).
 - On at least one storage destination, enable **Include in DB backup**. Vault then writes your settings to that destination after a successful backup.
 - Keep at least one storage destination outside the server. The backups stay available if the server fails.
 - Keep the storage connection settings in a safe place. Use these settings to connect to storage during recovery.
+
+### Setup Readiness Checklist
+
+While you set Vault up, the Dashboard shows a **Setup Readiness Checklist**. Each step ticks itself off when Vault sees it done:
+
+1. **First clean Backup Run**: a Job finished a successful Backup Run and kept its Restore Point.
+2. **Offsite copy configured**: a Restore Point is on a Destination that counts as offsite, or you confirmed your backups are copied offsite another way.
+3. **Alerts configured**: a Notification Channel you added, or a Dead Man's Switch, is enabled. The built-in Unraid channel does not count, because every install has it.
+4. **Recovery key protected**: a copy of `vault.key` is recorded, or a Backup Passphrase protects your deduplicated backups.
+5. **Disaster Recovery Kit exported**: exporting the kit with **Include vault.key** ticked completes steps 4 and 5 together.
+
+Once every step is complete, or you choose **Hide checklist**, the Dashboard stops showing it. It stays hidden if a step later stops being true: the **No offsite copy** warning, the `vault.key` caution and Anomalies report those problems instead. You can view the checklist at any time from **Disaster Recovery** → **Setup Readiness Checklist** → **View checklist**. If you hid it before finishing, **Show on the Dashboard again** brings it back.
 
 ### Restoring vault.key
 
@@ -114,17 +181,18 @@ The CLI tools take a key from anywhere with `--key`, for example
 
 ### Stored credentials and vault.key
 
-Storage passwords, S3 keys and replication API keys are encrypted in the
-database with `vault.key`. Hosts, paths and usernames stay readable. The same
+Storage passwords, S3 keys, replication API keys and Notification Channel
+secrets (such as a Discord webhook URL) are encrypted in the database with
+`vault.key`. Hosts, paths and usernames stay readable. The same
 server keeps working as before, including after restoring an older database,
 which is sealed as soon as it is restored.
 
-If you restore the database on a server with a different `vault.key`, **Storage** shows **Credentials locked**. Backups and replication syncs fail if the applicable credentials are locked.
+If you restore the database on a server with a different `vault.key`, **Storage** and **Settings → Notifications** show **Credentials locked**. Backups and replication syncs fail if the applicable credentials are locked, and Vault skips a locked Notification Channel until its secret is entered again.
 
 Use one of these procedures to unlock the credentials:
 
 - Restore the original `vault.key` with the [key restore procedure](#restoring-vaultkey).
-- Enter the credentials again for each storage destination or replication target.
+- Enter the credentials again for each storage destination, replication target or Notification Channel.
 
 You can still change other settings on a locked destination, such as its name
 or path, and the sealed credentials are kept.
@@ -145,6 +213,46 @@ If you have a copy of the key or do not need the backups, you can delete `/boot/
 If the destination has a recovery copy of the key, anyone with its password and access to the destination can read the backups. Use a strong backup password.
 
 ---
+
+## Prove your database backups restore
+
+A backup you have never restored is a hope, not a plan. A **Restore Drill** restores the databases in a backup to temporary storage on this server and checks that they open cleanly, without touching your apps.
+
+The **Restore Drills** card on the Disaster Recovery page lists every Backup Item with a Database Dump, such as a folder or container with SQLite Online Backup turned on, or a PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey container with a Database Dump. For each one it shows:
+
+- the latest result in words (**Passed**, **Failed**, **Partly passed**, **Incomplete**, **Skipped**, **Skipped: image missing**, **Cancelled** or **Not drilled yet**);
+- **Proven restorable as of** the time of the newest backup whose drill fully passed, and how long ago that drill ran. When the latest drill did not pass, this reads **Last proven restorable as of** and says the proof is from an older drill;
+- **Show details**, with the databases checked and any problem found.
+
+Select **Run Drill Now** to drill the Job's newest backup. To drill an older backup, open **Restore**, choose the items, and use the shield button beside a Restore Point. Restore Points show **Drilled** only when the whole drill passed, **Drill Failed** when an item failed, and **Partly drilled** when some items passed and others could not be fully checked.
+
+What a drill does, and what it never does:
+
+- It reads the list of files your backup recorded and restores only the databases on it, into a private folder that Vault creates in your staging directory (**Settings → Temporary Work Area**) or on a cache pool, never in RAM and never over your appdata, shares, VMs or flash drive. Drills do not stage on the flash drive or under `/mnt/user` or `/mnt/user0`; if your staging directory is there, Settings warns you and drills use a cache pool instead. If there is nowhere suitable, the item is skipped and the drill says why.
+- It checks each SQLite database read-only with `PRAGMA integrity_check` (`quick_check` for databases over 1 GiB, at most 5 minutes each). An item passes only when every database the backup recorded was restored and passed. An item with more than 128 databases is checked up to that limit and shown as **Incomplete**, never as passed.
+- For PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey it restores only the Database Dump, then replays it into a throwaway container started from the same image your container used, and checks that the database answers and lists its databases (or keys). The container has no network, no published ports, no extra privileges, only the drill's own folder mounted and a password made up for that drill. It is removed with its volumes when the check ends, and Vault removes any left by a crash when it starts and once a day. Your own database container and its data are never touched.
+- Drills never download images. If the image your backup recorded has been removed, the drill uses the local image with the same tag and says so in **Show details**, because it may be a newer version. If there is no such image, the item shows **Skipped: image missing** as a warning; pull the image again to drill it.
+- Each throwaway container gets 1 GiB of memory and no swap, 1 CPU, 256 processes and 10 minutes per database. If a large database runs out of memory, the drill fails and says so; raise the limits under **Settings → Restore Drill Containers** (256 to 8192 MiB, 2 to 60 minutes).
+- It reads from your backup storage and never writes to it, never starts, stops or recreates your own containers or VMs, and never connects to the network.
+- It removes its folder when it ends, including after a failure, a cancel or a daemon restart.
+- Only one drill runs at a time. A drill stops after 2 hours, skips an item whose databases (and, for backups without deduplication, the archives it downloads) come to more than 100 GiB, and stops an item when the staging disk would fall below 2 GiB free or its free space cannot be read.
+
+A drill that finds a problem means that backup would not restore cleanly. Run a new backup, then drill again. Drill history is kept for 90 days, and the latest passed and failed result for each item is always kept.
+
+### Scheduled drills and alerts
+
+To drill a Job automatically, open the Job in the Job Editor, expand **Advanced options → Scheduled Restore Drills**, and turn on **Run Restore Drills on a schedule**. **Use weekly preset (Sunday 05:00)** sets the weekly schedule in one click, or pick any schedule. Leave it off for manual drills only.
+
+- A scheduled drill tests the Job's newest Restore Point. It starts within 10 minutes of its time, so Jobs on the same schedule do not all start together, and it waits for any drill already running.
+- While a Backup Run or Restore Run uses the same Destination, the drill waits and the Activity Log says so. Vault checks again every 10 minutes; after 6 hours it skips this time and tries again at the next scheduled time. **Run Drill Now** never waits.
+- A schedule missed while Vault was stopped is not caught up when it starts again.
+- A read-only replica never runs drills.
+
+Each Notification Channel can send **Restore Drill failed** (`drill.failure`) and **Restore Drill passed** (`drill.success`). New channels get failure alerts and not success alerts; when you upgrade, every channel that sends **Backup failed or stalled** also sends **Restore Drill failed**. A Job's channel selection applies. Drills never check in with a Dead Man's Switch.
+
+A Database Dump that fails a drill, including one that ran out of memory, also raises a critical **Anomaly** for that item. The next drill in which that item fully passes resolves it, and so does removing the item from the Job or deleting the Job. A channel that sends **Restore Drill failed** does not also send that Anomaly. A cancelled drill sends no alert and raises no Anomaly. Alerts say only why each item failed, such as "ran out of memory" or "could not read from the Destination"; the full error is on the Restore Drills card. A drill skipped because a container image is no longer on the server is a warning on the card and in the Activity Log, never an Anomaly.
+
+The Dashboard shows how many Database Dumps passed or failed their latest drill. On a server with Database Dumps that a Restore Drill can test (SQLite, PostgreSQL, MySQL/MariaDB, MongoDB and Redis/Valkey), the Setup Readiness Checklist adds a sixth step, **First Restore Drill verified**, which completes on the first drill that passes. If you finished the checklist before this step existed, it opens on the Dashboard again until that first drill passes, unless you hid it.
 
 ## Recovering without the web UI (CLI fallback)
 

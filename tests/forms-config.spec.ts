@@ -227,8 +227,13 @@ test.describe('field errors (#688)', () => {
     await expect(dialog.getByRole('searchbox', { name: 'Search containers' })).toBeVisible();
     await dialog.getByRole('button', { name: /plex/i }).first().click();
     await dialog.getByRole('button', { name: 'Switch to full form' }).click();
-    await dialog.locator('summary', { hasText: 'Container Mounts' }).click();
+    await dialog.locator('summary', { hasText: 'Container Settings, Mounts & Exclusions' }).click();
     await expect(dialog.getByRole('textbox', { name: 'Additional path exclusions for plex' })).toBeVisible();
+    // Per-container settings name the container they belong to.
+    await expect(dialog.getByRole('spinbutton', { name: 'Stop timeout (seconds) for plex' })).toBeVisible();
+    await expect(dialog.getByRole('combobox', { name: 'Container Group for plex' })).toBeVisible();
+    await expect(dialog.getByRole('combobox', { name: 'Snapshot-and-Resume for plex' })).toBeVisible();
+    await expect(dialog.getByRole('combobox', { name: 'Auto-update for plex' })).toBeVisible();
   });
 
   test('a job can be renamed from the keyboard', async ({ page }) => {
@@ -314,7 +319,7 @@ test.describe('full job form (#712)', () => {
     for (const section of ['What', 'Where & when', 'How', 'Advanced', 'Name & review']) {
       await expect(dialog.getByRole('navigation', { name: 'Jump to section' }).getByRole('button', { name: section, exact: true })).toBeVisible();
     }
-    for (const summary of ['Retention Policy', 'Long-Term Retention (LTR)', 'Scheduled verification', 'Scripts', 'Notifications', 'Backup Verification', 'Override retry policy', 'Upload concurrency', 'Adaptive Backup', 'Container Mounts']) {
+    for (const summary of ['Retention Policy', 'Long-Term Retention (LTR)', 'Scheduled verification', 'Scripts', 'Notifications', 'Backup Verification', 'Override retry policy', 'Upload concurrency', 'Adaptive Backup', 'Scheduled Restore Drills', 'Container Settings, Mounts & Exclusions']) {
       await expect(dialog.locator('summary', { hasText: summary })).toHaveCount(1);
     }
     await expect(dialog.locator('summary', { hasText: 'Long-Term Retention (LTR)' })).toContainText('Configured');

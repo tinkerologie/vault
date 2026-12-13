@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { setupVaultMockApi } from './mocks/vault-api';
+import { MASKED_SECRET, mockUnraidChannel, setupVaultMockApi } from './mocks/vault-api';
 
 test.describe('Settings Configuration & Management', () => {
   test.beforeEach(async ({ page }) => {
@@ -53,58 +53,89 @@ test.describe('Settings Configuration & Management', () => {
     await expect(page.locator('html')).toHaveClass(/dark/);
   });
 
-  test('configures and tests Discord notification webhook', async ({ page }) => {
+  test('adds, tests and saves a Discord Notification Channel', async ({ page }) => {
     await page.goto('/#/settings');
 
-    // Go to Notifications tab
+    // Go to Notifications tab: Discord is a Notification Channel now (#783).
     await page.getByRole('tab', { name: 'Notifications', exact: true }).click();
-    await expect(page.getByText('Discord Notifications')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Notification Channels' })).toBeVisible();
+    await expect(page.getByTestId('channel-1')).toContainText('Unraid');
 
-    // Enter Webhook URL
-    const discordInput = page.locator('#discord-url');
-    await expect(discordInput).toBeVisible();
-    await discordInput.fill('https://discord.com/api/webhooks/123456/abcdef');
+    await page.getByRole('combobox', { name: 'Provider for the new channel' }).selectOption('discord');
+    await page.getByRole('button', { name: 'Add Channel' }).click();
+    const editor = page.getByRole('dialog', { name: 'Add Discord Channel' });
+    const save = editor.getByRole('button', { name: 'Save Channel' });
+    await expect(save).toBeDisabled();
+    await editor.getByLabel('Name', { exact: true }).fill('Ops alerts');
+    const webhook = 'https://discord.com/api/webhooks/123456/abcdef';
+    await editor.getByLabel('Webhook URL (required)', { exact: true }).fill(webhook);
+    await editor.getByLabel('Bot Username', { exact: true }).fill('Vault bot');
 
-    // Click test button next to webhook input
-    const testBtn = discordInput.locator('..').getByRole('button', { name: 'Test' });
-    await expect(testBtn).toBeEnabled();
-    await testBtn.click();
+    // Send Test sends the form as it stands, before saving.
+    const draftTest = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/api/v1/notifications/channels/test'));
+    await editor.getByRole('button', { name: 'Send Test' }).click();
+    expect((await draftTest).postDataJSON()).toMatchObject({ type: 'discord', config: { webhook_url: webhook, bot_username: 'Vault bot' } });
+    await expect(editor.getByRole('status')).toHaveText('Test notification sent.');
 
-    // Verify toast confirms test notification dispatched
-    await expect(page.getByText(/Test notification sent to Discord!/i)).toBeVisible();
+    const created = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/api/v1/notifications/channels'));
+    await save.click();
+    expect((await created).postDataJSON()).toMatchObject({ name: 'Ops alerts', type: 'discord', enabled: true, config: { webhook_url: webhook } });
+    await expect(editor).toHaveCount(0);
+    await expect(page.getByRole('status').filter({ hasText: 'Ops alerts saved' })).toBeVisible();
+
+    // The saved channel tests from its row; the stored webhook is never shown again.
+    const row = page.getByRole('listitem').filter({ hasText: 'Ops alerts' });
+    await expect(row).toContainText('Discord');
+    const savedTest = page.waitForRequest((r) => r.method() === 'POST' && /\/notifications\/channels\/\d+\/test$/.test(r.url()));
+    await row.getByRole('button', { name: 'Send a test to Ops alerts' }).click();
+    await savedTest;
+    await expect(page.getByText('Test notification sent to Ops alerts')).toBeVisible();
+    await row.getByRole('button', { name: 'Edit Ops alerts' }).click();
+    await expect(page.getByRole('dialog', { name: 'Edit Ops alerts' }).getByLabel('Webhook URL (required)', { exact: true })).toHaveValue(MASKED_SECRET);
   });
 
-  test('enables a migrated Discord webhook with Unraid notifications off (#656)', async ({ page }) => {
+  test('turns on backup alerts for a migrated Discord channel without touching Unraid (#656)', async ({ page }) => {
+    // An upgrade that had Unraid backup alerts off and Discord muted keeps
+    // both muted: Unraid and Discord keep only the alerts that still reached them.
     const webhook = 'https://discord.com/api/webhooks/123456/fixture-token';
-    const settings = { notifications_enabled: 'false', discord_notify_on: 'never', discord_webhook_url: webhook };
-    await page.route('**/api/v1/settings', route => {
-      if (route.request().method() === 'PUT') Object.assign(settings, route.request().postDataJSON());
-      return route.fulfill({ json: settings });
+    await setupVaultMockApi(page, {
+      notificationChannels: [
+        mockUnraidChannel({ events: ['backup.items_missing', 'anomaly'] }),
+        { ...mockUnraidChannel(), id: 2, name: 'Discord', type: 'discord', builtin: false, events: ['anomaly'], config: { webhook_url: webhook, mention_on: 'never' } },
+      ],
     });
+    const channelWrites: string[] = [];
+    page.on('request', (r) => { if (r.method() === 'PUT' && r.url().includes('/notifications/channels/')) channelWrites.push(r.url()); });
 
-    await page.goto('/#/settings');
-    const notificationsTab = page.getByRole('tab', { name: 'Notifications', exact: true });
-    await notificationsTab.click();
-    const unraid = page.getByRole('switch', { name: 'Toggle notifications' });
-    const discord = page.getByRole('combobox', { name: 'Notify On', exact: true });
-    await expect(unraid).toHaveAttribute('aria-checked', 'false');
-    await expect(discord).toHaveValue('never');
-    await expect(page.getByLabel('Webhook URL', { exact: true })).toHaveValue(webhook);
-    await expect(page.getByText(/Upgrades preserve existing mutes/)).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Test', exact: true })).toBeEnabled();
+    await page.goto('/#/settings/notifications');
+    await expect(page.getByRole('switch', { name: 'Enable Unraid' })).toBeChecked();
+    await expect(page.getByRole('switch', { name: 'Enable Discord' })).toBeChecked();
+    await page.getByRole('button', { name: 'Edit Discord' }).click();
+    const editor = page.getByRole('dialog', { name: 'Edit Discord' });
+    await expect(editor.getByLabel('Webhook URL (required)', { exact: true })).toHaveValue(MASKED_SECRET);
+    const backupFailed = editor.getByRole('checkbox', { name: 'Backup failed' });
+    await expect(backupFailed).not.toBeChecked();
+    await expect(editor.getByRole('checkbox', { name: 'Anomaly detected' })).toBeChecked();
+    await backupFailed.check();
+    await editor.getByRole('checkbox', { name: 'Backup succeeded' }).check();
 
-    const save = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/api/v1/settings'));
-    await discord.selectOption('always');
-    await page.getByRole('button', { name: 'Save Discord Settings', exact: true }).click();
+    const save = page.waitForRequest((r) => r.method() === 'PUT' && r.url().endsWith('/api/v1/notifications/channels/2'));
+    await editor.getByRole('button', { name: 'Save Channel' }).click();
     const saved = (await save).postDataJSON();
-    expect(saved).toMatchObject({ discord_notify_on: 'always', discord_webhook_url: webhook });
-    expect(saved).not.toHaveProperty('notifications_enabled');
-    await expect(page.getByText('Discord settings saved')).toBeVisible();
+    expect(saved.events).toEqual(expect.arrayContaining(['anomaly', 'backup.failure', 'backup.success']));
+    // The masked marker keeps the stored webhook.
+    expect(saved.config.webhook_url).toBe(MASKED_SECRET);
+    await expect(page.getByText('Discord saved')).toBeVisible();
+    expect(channelWrites).toEqual([expect.stringMatching(/\/notifications\/channels\/2$/)]);
 
     await page.reload();
-    await notificationsTab.click();
-    await expect(unraid).toHaveAttribute('aria-checked', 'false');
-    await expect(discord).toHaveValue('always');
+    await page.getByRole('button', { name: 'Edit Discord' }).click();
+    await expect(page.getByRole('dialog', { name: 'Edit Discord' }).getByRole('checkbox', { name: 'Backup failed' })).toBeChecked();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Edit Unraid' }).click();
+    const unraid = page.getByRole('dialog', { name: 'Edit Unraid' });
+    await expect(unraid.getByRole('checkbox', { name: 'Backup failed' })).not.toBeChecked();
+    await expect(unraid.getByRole('checkbox', { name: 'Backup items missing' })).toBeChecked();
   });
 
   test('triggers diagnostics bundle export download', async ({ page }) => {

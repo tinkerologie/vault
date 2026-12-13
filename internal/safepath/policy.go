@@ -215,12 +215,20 @@ func checkPolicy(p, what, hint string, allowed func(string) bool) (string, error
 		return "", fmt.Errorf("%s %q must not contain traversal components", what, p)
 	}
 	cleaned := filepath.Clean(trimmed)
+	outside := fmt.Errorf("%s %q is outside the approved locations; %s", what, cleaned, hint)
+	// The path as written is judged before the filesystem is touched, so a
+	// refused location gets the same reason whatever the caller may read.
+	if !allowed(canonicalAlias(cleaned)) {
+		return "", outside
+	}
+	// Any resolution failure other than "does not exist" (permission denied,
+	// a loop) fails closed: the resolved form cannot be checked.
 	resolved, err := resolveExistingPrefix(cleaned)
 	if err != nil {
 		return "", fmt.Errorf("%s %q cannot be resolved: %w", what, cleaned, err)
 	}
-	if !allowed(canonicalAlias(cleaned)) || !allowed(canonicalAlias(resolved)) {
-		return "", fmt.Errorf("%s %q is outside the approved locations; %s", what, cleaned, hint)
+	if !allowed(canonicalAlias(resolved)) {
+		return "", outside
 	}
 	return cleaned, nil
 }

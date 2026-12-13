@@ -560,12 +560,23 @@ func TestResolveInfoOverrideWins(t *testing.T) {
 }
 
 func TestResolveInfoNoCascade(t *testing.T) {
+	// Stand in for a host whose discovery found a real pool (an Unraid
+	// server's /mnt/cache): an empty override must still hide it.
+	cachePathsMu.Lock()
+	origVal, origDone := cachePathsVal, cachePathsDone
+	cachePathsVal, cachePathsDone = []string{t.TempDir()}, true
+	cachePathsMu.Unlock()
+	t.Cleanup(func() {
+		cachePathsMu.Lock()
+		cachePathsVal, cachePathsDone = origVal, origDone
+		cachePathsMu.Unlock()
+	})
 	cleanup := SetCachePathsForTest(nil)
 	defer cleanup()
 	info := ResolveInfo(nil, "")
 	// System temp is always available — should win.
-	if info.Source != "system" {
-		t.Errorf("expected system fallback, got %+v", info)
+	if info.Source != "system" || len(info.Cascade) != 1 {
+		t.Errorf("expected system fallback only, got %+v", info)
 	}
 }
 

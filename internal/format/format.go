@@ -1,5 +1,6 @@
 // Package format holds the project's single rendering contract for values
-// that reach an operator — byte counts, durations, and transfer rates.
+// that reach an operator — byte counts, durations, transfer rates, and
+// byte-capped text.
 //
 // It exists because the same number was being rendered three different ways:
 // notifications divided by 1024 twice and printed "%.1f MB" (so a 2 TB backup

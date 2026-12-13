@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/tempdir"
 	"github.com/tinkerologie/vault/internal/unraid"
@@ -35,10 +37,13 @@ func (h *FolderHandler) ListItems() ([]BackupItem, error) {
 	items := []BackupItem{}
 
 	// Flash Drive preset — always listed if /boot exists.
-	if info, err := os.Stat("/boot"); err == nil && info.IsDir() {
+	if info, err := os.Stat(flashBootRoot); err == nil && info.IsDir() {
+		// New Flash Drive items start with the whole drive and logs/ left out.
 		settings := map[string]any{
-			"path":   "/boot",
-			"preset": "flash",
+			"path":                   flash.Root,
+			"preset":                 flash.Preset,
+			flash.SettingScope:       flash.ScopeFull,
+			flash.SettingIncludeLogs: false,
 		}
 		// When the Recycle Bin plugin is installed it keeps deleted files in a
 		// per-share ".Recycle.Bin" folder (on flash, /boot/.Recycle.Bin). Offer
@@ -62,6 +67,7 @@ func (h *FolderHandler) ListItems() ([]BackupItem, error) {
 // modified after that time are included (for incremental/differential backups).
 func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir string, progress ProgressFunc) (*BackupResult, error) {
 	result := &BackupResult{ItemName: item.Name}
+	item, flashOpts, isFlash := flashAwareItem(item)
 
 	srcPath, _ := item.Settings["path"].(string)
 	if srcPath == "" {
@@ -146,6 +152,28 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	// NEW files with stale mtimes in differential/incremental runs (issue #320).
 	prevPaths := prevListingSet(item.Settings)
 
+	// SQLite Online Backup (#791): opt-in for folder items. The snapshots
+	// stage in destDir, which the exclusions above already keep out of the
+	// archive when it lies inside the source.
+	var sq *sqliteItemSnapshots
+	if !isFlash && SQLiteOnlineBackupEnabled("folder", item.Settings) {
+		if readOnlyFilesystem(srcPath) {
+			log.Printf("engine: %s: %s is read-only; SQLite Online Backup skipped", item.Name, srcPath)
+		} else {
+			sq = newSQLiteItemSnapshots(item.Name, destDir)
+			var releaseSQLite func()
+			var ref time.Time
+			if !changedSince.IsZero() {
+				ref = sqliteReference(item.Settings)
+			}
+			ctx, releaseSQLite = sq.prepareVolume(ctx, sqliteVolume{
+				Root: srcPath, Label: originalPath, Exclusions: exclusions,
+				ChangedSince: ref, Parent: parentInListing(prevPaths),
+			})
+			defer releaseSQLite()
+		}
+	}
+
 	// Files the archiver could not read intact are reported rather than
 	// aborting the run — a single bad block used to fail every flash backup
 	// until the offending file was deleted (issue #393).
@@ -185,7 +213,7 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	// Authoritative point-in-time listing (full effective file set after
 	// exclusions) — lets chain restore prune files deleted or newly excluded
 	// since the base full backup (issue #231). Best-effort like the index.
-	if err := WriteEffectiveListing(srcPath, archivePath, exclusions, skippedFiles); err != nil {
+	if err := writeEffectiveListing(srcPath, archivePath, exclusions, listingSkips(ctx, skippedFiles), listingSnapshots(ctx)); err != nil {
 		_ = err
 	} else {
 		result.Files = append(result.Files, backupFileInfo(archivePath+ListingSuffix))
@@ -197,15 +225,57 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	progress(item.Name, 90, "writing folder metadata")
 
 	metaPath := filepath.Join(destDir, "folder_meta.json")
-	metaJSON := fmt.Sprintf(`{"path":%q,"name":%q}`, originalPath, item.Name)
-	if err := os.WriteFile(metaPath, []byte(metaJSON), 0600); err != nil {
+	meta := map[string]any{"path": originalPath, "name": item.Name}
+	if isFlash {
+		// Recorded so the restore and ZIP export paths can recognise a Flash
+		// Drive Backup, and its scope, from the archive alone.
+		meta["preset"] = flash.Preset
+		meta[flash.SettingScope] = flashOpts.Scope
+		meta[flash.SettingIncludeLogs] = flashOpts.IncludeLogs
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("encoding folder metadata: %w", err)
+	}
+	if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
 		return nil, fmt.Errorf("writing folder metadata: %w", err)
 	}
 	result.Files = append(result.Files, backupFileInfo(metaPath))
 
+	// Folder items carry no Database Dump metadata file: the report alone
+	// drives the Partial Backup and the size history.
+	if rep, ok := sq.report(); ok {
+		ReportDatabaseDump(ctx, result, rep)
+	}
+
 	progress(item.Name, 100, "backup complete")
 	result.Success = true
 	return result, nil
+}
+
+// flashBootRoot is the boot drive the Flash Drive scopes resolve under. A
+// variable so fixture tests can point it at a temporary tree.
+var flashBootRoot = flash.Root
+
+// flashAwareItem routes a Flash Drive item (a folder item with the flash
+// preset) through the Flash Drive rules: its source becomes the scope's root,
+// whatever path it was saved with, and the safety exclusion floor (plus logs/
+// unless opted in) is added to the user's exclusions. Any other item is
+// returned unchanged, so custom folder items that point at /boot keep their
+// own behaviour. The caller's settings map is not modified.
+func flashAwareItem(item BackupItem) (BackupItem, flash.Options, bool) {
+	if !flash.IsPresetSettings(item.Settings) {
+		return item, flash.Options{}, false
+	}
+	opts := flash.OptionsFrom(item.Settings)
+	settings := make(map[string]any, len(item.Settings)+2)
+	for k, v := range item.Settings {
+		settings[k] = v
+	}
+	settings["path"] = opts.SourcePath(flashBootRoot)
+	settings["exclude_paths"] = append(slices.Clone(extractExcludePaths(item.Settings)), opts.Exclusions()...)
+	item.Settings = settings
+	return item, opts, true
 }
 
 // Restore extracts the backup archive to its original path or an override destination.
@@ -241,6 +311,12 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 	if destPath == "" {
 		return fmt.Errorf("cannot determine restore path: no path in settings or metadata")
 	}
+	if err := flash.CheckBootRootTarget(destPath); err != nil {
+		return err
+	}
+	if err := refuseFlashBootRestore(item, sourceDir, destPath); err != nil {
+		return err
+	}
 
 	var err error
 	target, reviewed := ctx.Value(reviewedFolderTargetKey{}).(ReviewedFolderTarget)
@@ -254,6 +330,13 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 		if err != nil {
 			return err
 		}
+	}
+
+	if err := refuseFlashBootRestore(item, sourceDir, destPath); err != nil {
+		return err
+	}
+	if err := flash.CheckBootRootTarget(destPath); err != nil {
+		return err
 	}
 
 	progress(item.Name, 30, "restoring to "+destPath)
@@ -310,7 +393,45 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 // bits so Restore can recreate them with the same mode. Empty files produce
 // a manifest entry with zero chunks (not an error).
 func (h *FolderHandler) BackupChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
-	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, safepath.CheckFolderLocation)
+	item, _, isFlash := flashAwareItem(item)
+	if p, _ := item.Settings["path"].(string); p != "" {
+		if _, err := safepath.CheckFolderLocation(p); err != nil {
+			return dedup.ID{}, fmt.Errorf("refusing to back up: %w", err)
+		}
+	}
+	// SQLite Online Backup (#791), opt-in for folder items, runs only once
+	// the path is authorised. The snapshots stage where the runner points
+	// Database Dumps; a RAM-backed staging directory is capped.
+	var sq *sqliteItemSnapshots
+	if p, _ := item.Settings["path"].(string); p != "" && !isFlash && SQLiteOnlineBackupEnabled("folder", item.Settings) {
+		root := filepath.Clean(p)
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolved
+		}
+		if readOnlyFilesystem(root) {
+			log.Printf("engine: %s: %s is read-only; SQLite Online Backup skipped", item.Name, root)
+		} else {
+			stage, _ := ctx.Value(dumpStageDirKey{}).(string)
+			sq = newSQLiteItemSnapshots(item.Name, stage)
+			var ref time.Time
+			if _, has := parseChangedSince(item.Settings); has && parent != nil {
+				ref = sqliteReference(item.Settings)
+			}
+			var release func()
+			ctx, release = sq.prepareVolume(ctx, sqliteVolume{
+				Root: root, Label: filepath.Clean(p), Exclusions: extractExcludePaths(item.Settings),
+				ChangedSince: ref, Parent: parentInManifest(parent),
+			})
+			defer release()
+		}
+	}
+	id, err := h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, safepath.CheckFolderLocation)
+	if err == nil {
+		if rep, ok := sq.report(); ok {
+			ReportDatabaseDump(ctx, nil, rep)
+		}
+	}
+	return id, err
 }
 
 // checkContainerMountSource authorizes a container mount source before
@@ -322,7 +443,21 @@ var checkContainerMountSource = safepath.CheckContainerMountSource
 // source is authorized as a container mount source, which also admits a
 // named volume's data directory under /var/lib/docker (issue #746). It is
 // unexported so a folder item, which users configure, can never reach it.
-func (h *FolderHandler) backupMountChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+//
+// readPath, when it differs from the item's path, is where the mount is
+// actually read: a Snapshot-and-Resume snapshot of it (#799). The policy
+// is checked on the mount's own path; readPath is a Vault-created snapshot
+// of that path and never comes from settings.
+func (h *FolderHandler) backupMountChunked(ctx context.Context, item BackupItem, readPath string, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+	if p, _ := item.Settings["path"].(string); readPath != "" && readPath != p {
+		if _, err := checkContainerMountSource(p); err != nil {
+			return dedup.ID{}, fmt.Errorf("refusing to back up: %w", err)
+		}
+		settings := maps.Clone(item.Settings)
+		settings["path"] = readPath
+		item.Settings = settings
+		return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, func(string) (string, error) { return readPath, nil })
+	}
 	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, checkContainerMountSource)
 }
 
@@ -397,6 +532,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 	})
 
 	m := dedup.Manifest{Version: dedup.ManifestVersion, Item: item.Name, Files: map[string]dedup.ManifestEntry{}}
+	sqlite := sqliteVolumeSetFrom(ctx)
 	var totalBytes int64
 	var skipped int
 	if progress != nil {
@@ -427,7 +563,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		// directory is pruned entirely (SkipDir) so its subtree is never
 		// walked — common backup tools behave the same way (an absolute dir
 		// pattern "is not saved and not traversed").
-		if shouldExcludePath(rel, exclusions) {
+		if shouldExcludePath(rel, exclusions) || sqlite.omitted(p) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -461,8 +597,17 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		// filter with a nil parent would silently drop every file whose mtime
 		// predates the reference — the literal "new items missing" data loss
 		// class from issue #320.
-		if parent != nil && hasChangedSince && !info.ModTime().After(changedSince) {
-			if pe, ok := parent.Files[rel]; ok {
+		// A database replaced by a fresh SQLite snapshot (#791) is chunked
+		// from the snapshot, never carried forward or read raw.
+		// A parent entry that is itself a snapshot is carried forward only
+		// while this run keeps that snapshot; otherwise the database is
+		// stored afresh, so it never pairs with a newer raw -wal.
+		if hasChangedSince {
+			sqlite.recheckCarried(p, info.ModTime(), changedSince)
+		}
+		sub, snapshotted := sqlite.substitute(p)
+		if parent != nil && hasChangedSince && !snapshotted && !info.ModTime().After(changedSince) {
+			if pe, ok := parent.Files[rel]; ok && (!pe.SQLiteSnapshot || sqlite.carriedSnapshot(p)) {
 				m.Files[rel] = pe
 				counter.addBytes(info.Size())
 				counter.addFile()
@@ -475,9 +620,20 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 			// (issue #320).
 		}
 		warnIfSparse(rel, info)
-		f, err := root.Open(rel)
-		if err != nil {
-			log.Printf("engine: chunked: skipping unopenable file %s: %v", rel, err)
+		var f *os.File
+		var openErr error
+		if snapshotted {
+			f, openErr = os.Open(sub.staged) // #nosec G304 -- a Vault-staged snapshot
+			entry.Size = sub.size
+			entry.SQLiteSnapshot = true
+		} else {
+			f, openErr = root.Open(rel)
+		}
+		if openErr != nil && snapshotted {
+			return fmt.Errorf("folder: opening SQLite snapshot of %s: %w", rel, openErr)
+		}
+		if openErr != nil {
+			log.Printf("engine: chunked: skipping unopenable file %s: %v", rel, openErr)
 			skipped++
 			return nil
 		}
@@ -496,7 +652,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		}
 		entry.Chunks = ids
 		m.Files[rel] = entry
-		totalBytes += info.Size()
+		totalBytes += entry.Size
 		counter.addFile()
 		if progress != nil {
 			progress(item.Name, -1, fmt.Sprintf("chunked %s", rel))
@@ -555,9 +711,17 @@ func (h *FolderHandler) restoreChunkedTree(ctx context.Context, item BackupItem,
 		return err
 	}
 	destPath = normalizedDestPath
+	// Refuse what the item and target alone settle before fetching the
+	// manifest; its files are checked once it is here.
+	if err := refuseBootDriveChunked(item, dedup.Manifest{}, destPath); err != nil {
+		return err
+	}
 
 	m, err := repo.GetManifest(manifestID)
 	if err != nil {
+		return err
+	}
+	if err := refuseBootDriveChunked(item, m, destPath); err != nil {
 		return err
 	}
 
@@ -656,6 +820,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 	ctx, counter := ensureItemProgress(ctx, item.Name, PhaseProcessing, func() (int64, int64) {
 		return int64(len(files)), restoreBytes
 	})
+	sqliteGuard := newSQLiteRestoreGuard()
 	for _, fp := range files {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -683,6 +848,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 			return fmt.Errorf("restore %s: %w", fp, err)
 		}
 		var written int64
+		hw := sqliteGuard.writer(out)
 		for _, cid := range e.Chunks {
 			if err := ctx.Err(); err != nil {
 				_ = out.Close()
@@ -697,7 +863,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 				_ = out.Close()
 				return err
 			}
-			if _, err := out.Write(body); err != nil {
+			if _, err := hw.Write(body); err != nil {
 				_ = out.Close()
 				return err
 			}
@@ -707,6 +873,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		if err := out.Close(); err != nil {
 			return err
 		}
+		sqliteGuard.note(fp, hw)
 		RestoreTallyFrom(ctx).Add(written)
 		counter.addFile()
 		// O_CREATE only applies the mode when it creates the file, so a
@@ -717,6 +884,11 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		if progress != nil {
 			progress(item.Name, -1, fmt.Sprintf("restored %s", fp))
 		}
+	}
+	// Before any directory goes back to its recorded (possibly read-only)
+	// mode, drop sidecars that would be replayed over a restored database.
+	if err := sqliteGuard.clear(cleanDest); err != nil {
+		return err
 	}
 	// Deepest first, so a parent is only finalised once its children are done.
 	for _, d := range slices.Backward(dirMetas) {
@@ -801,4 +973,40 @@ func extractExcludePaths(settings map[string]any) []string {
 		return out
 	}
 	return nil
+}
+
+// refuseBootDriveChunked applies the boot-drive boundary to a deduplicated
+// restore into destPath: no folder over /boot, /boot/config or a folder that
+// contains them, and no Flash Drive Backup onto the boot drive at all. A
+// deduplicated point records no source path, so an older Flash Drive Backup
+// whose Job item has lost the preset is known by its files.
+func refuseBootDriveChunked(item BackupItem, m dedup.Manifest, destPath string) error {
+	if err := refuseFlashBootRestore(item, "", destPath); err != nil {
+		return err
+	}
+	if err := flash.CheckBootRootTarget(destPath); err != nil {
+		return err
+	}
+	if _, bootTree := flash.LooksLikeBootTree(func(p string) bool { _, ok := m.Files[p]; return ok }); bootTree {
+		return flash.CheckRestoreTarget(destPath)
+	}
+	return nil
+}
+
+// refuseFlashBootRestore is the engine's own copy of the boot-drive boundary
+// the runner enforces: a Flash Drive item (flash preset in its settings, or a
+// folder_meta.json in sourceDir whose preset or recorded source path says so)
+// is never extracted onto the live boot drive, whichever caller reached the
+// engine.
+func refuseFlashBootRestore(item BackupItem, sourceDir, destPath string) error {
+	isFlash := flash.IsPresetSettings(item.Settings)
+	if !isFlash && sourceDir != "" {
+		if data, err := os.ReadFile(filepath.Join(sourceDir, "folder_meta.json")); err == nil { // #nosec G304 -- sourceDir is private staging plus a fixed name
+			_, isFlash = flash.FromFolderMeta(data)
+		}
+	}
+	if !isFlash {
+		return nil
+	}
+	return flash.CheckRestoreTarget(destPath)
 }

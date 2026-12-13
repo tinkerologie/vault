@@ -11,8 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-
-	"github.com/tinkerologie/vault/internal/format"
 )
 
 type Importance string
@@ -99,16 +97,47 @@ func (s unraidSender) send(event, subject, description string, importance Import
 	return nil
 }
 
-func JobSuccess(jobName string, itemsDone int, sizeBytes int64) error {
-	desc := fmt.Sprintf("Backed up %d items (%s)", itemsDone, format.Bytes(float64(sizeBytes)))
-	return Send("Vault", fmt.Sprintf("Backup job '%s' completed", jobName), desc, ImportanceNormal)
+type unraidProvider struct{}
+
+func init() { mustRegisterProvider(unraidProvider{}) }
+
+func (unraidProvider) Type() string                { return "unraid" }
+func (unraidProvider) Label() string               { return "Unraid" }
+func (unraidProvider) DestinationFields() []string { return []string{} }
+
+// Validate accepts any config: the Unraid channel has no settings.
+func (unraidProvider) Validate(Config) error { return nil }
+
+// Send raises a native Unraid notification. On hosts without the notify
+// helper it logs and succeeds, as Send always has.
+func (unraidProvider) Send(_ context.Context, env Env, _ Config, m Message) error {
+	send := env.Unraid
+	if send == nil {
+		send = Send
+	}
+	return send("Vault", m.Subject, unraidDescription(m), importanceFor(m.Severity))
 }
 
-func JobFailed(jobName string, errMsg string) error {
-	return Send("Vault", fmt.Sprintf("Backup job '%s' failed", jobName), errMsg, ImportanceAlert)
+// unraidDescription is the message body plus its Notes field (such as why a
+// cold VM backup was aborted): the native alert shows only a subject and a
+// description, and the other fields are routine run figures.
+func unraidDescription(m Message) string {
+	description := m.Body
+	for _, f := range m.Fields {
+		if f.Name == FieldNotes && strings.TrimSpace(f.Value) != "" {
+			description = strings.TrimSpace(description + "\nNotes: " + f.Value)
+		}
+	}
+	return description
 }
 
-func JobPartial(jobName string, done, failed int) error {
-	desc := fmt.Sprintf("%d items succeeded, %d failed", done, failed)
-	return Send("Vault", fmt.Sprintf("Backup job '%s' partially completed", jobName), desc, ImportanceWarning)
+func importanceFor(s Severity) Importance {
+	switch s {
+	case SeverityCritical:
+		return ImportanceAlert
+	case SeverityWarning:
+		return ImportanceWarning
+	default:
+		return ImportanceNormal
+	}
 }

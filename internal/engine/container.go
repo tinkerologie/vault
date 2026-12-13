@@ -6,13 +6,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -25,8 +25,10 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/tinkerologie/vault/internal/bufpool"
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/snapresume"
 )
 
 // maxExtractSize is the maximum size for a single file extracted from a tar
@@ -575,7 +577,15 @@ func isGlobPattern(pattern string) bool {
 // matching; patterns with glob characters use filepath.Match against both
 // the full relative path and the base filename.
 func shouldExcludePath(relPath string, exclusions []string) bool {
-	if len(exclusions) == 0 || relPath == "" || relPath == "." {
+	if relPath == "" || relPath == "." {
+		return false
+	}
+	// A Snapshot-and-Resume btrfs snapshot lives inside the share it
+	// captures; it is never archived (ADR 0017).
+	if snapresume.IsVaultSnapshotName(filepath.Base(relPath)) {
+		return true
+	}
+	if len(exclusions) == 0 {
 		return false
 	}
 
@@ -698,6 +708,9 @@ func mapExclusionsToVolume(exclusions []string, mountDestination string) []strin
 // docker_client.go.
 type ContainerHandler struct {
 	cli dockerClient
+	// snapshots plans Snapshot-and-Resume snapshots; nil means
+	// snapresume.Default. Tests substitute a fake.
+	snapshots appdataSnapshotter
 }
 
 // NewContainerHandler creates a new ContainerHandler with a Docker client
@@ -720,6 +733,12 @@ func (h *ContainerHandler) ListItems() ([]BackupItem, error) {
 
 	items := make([]BackupItem, 0, len(listResult.Items))
 	for _, c := range listResult.Items {
+		// A throwaway Restore Drill container is never a Backup Item: no
+		// listing, inventory or auto-include Job may adopt, stop or back it
+		// up (#794).
+		if IsDrillContainer(c.Names, c.Labels) {
+			continue
+		}
 		name := ShortID(c.ID)
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")
@@ -1186,7 +1205,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	warnNetworkDependency(inspect, item.Name)
 
 	configPath := filepath.Join(destDir, "config.json")
-	configData, err := json.MarshalIndent(inspect, "", "  ")
+	configData, err := json.MarshalIndent(savedInspect(inspect, item.Settings), "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshalling config: %w", err)
 	}
@@ -1197,7 +1216,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 
 	// Step 2: Stop container if running (unless no_stop setting).
 	wasRunning := inspect.State.Running
-	noStop, _ := item.Settings["no_stop"].(bool)
+	noStop := db.KeepRunning(item.Settings)
 	changedSince, hasChangedSince := parseChangedSince(item.Settings)
 
 	// Previous backup's per-volume effective listings (mount source host path ->
@@ -1219,48 +1238,18 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	appdataPath := extractAppdataPath(item.Settings)
 	effectivePrefixes := effectiveAppdataPrefixes(appdataPath)
 
-	// Step 2a: logical database dump, BEFORE the container is stopped.
-	//
-	// A dump talks to the live server, so it has to happen while the container
-	// is still up. It is written in addition to the volume archives — a dump
-	// that turns out to be misconfigured must not cost the file-level backup
-	// that would otherwise have been taken, which is also why a running server
-	// is required rather than started for the purpose.
-	if databaseDumpEnabled(item.Settings) {
-		// State.Running is true for a container caught mid-restart, and exec
-		// against one fails with "is restarting, wait until the container is
-		// running" — seen on a live PostgreSQL container in a crash loop. Check
-		// the status string so a flapping container is skipped with a clear
-		// reason instead of failing the whole backup.
-		if !wasRunning || inspect.State.Restarting {
-			// The user explicitly asked for a dump, so omitting it silently
-			// would hand back a backup missing what they asked for. Note that
-			// the runner's stop_all mode stops every container before the
-			// handler runs, which lands here — hence naming it.
-			return nil, fmt.Errorf("database dump requested for %s but the container is %s; "+
-				"a dump needs the server running — use the one-by-one container mode, or start the container",
-				item.Name, containerStateDescription(string(inspect.State.Status), inspect.State.Restarting))
-		} else if dumpFile, err := h.dumpDatabase(ctx, containerID, item.Name,
-			inspect.Config.Image, inspect.Config.Env, destDir, item.Compression, progress); err != nil {
-			return nil, err
-		} else if dumpFile != nil {
-			result.Files = append(result.Files, *dumpFile)
-			// A dump is taken fresh on every run, so an item that dumps a
-			// database always captured new content.
-			wroteChangedContent = true
-		}
-	}
-
 	// Differential runs: when no backupable volume changed since the parent
 	// restore point, skip the stop/restart cycle entirely. The in-loop
 	// per-volume pathChangedSince checks skip every volume anyway, so
 	// stopping would be pure downtime with no consistency benefit. The image
-	// save and template copy inside runWithRestart do NOT gate this decision
+	// save and template copy after the stop do NOT gate this decision
 	// — docker save is daemon-side and the template is a file copy; both are
 	// safe on a running container.
 	needsStop := wasRunning && !noStop
 	var volChanges map[string]bool
-	if needsStop && hasChangedSince {
+	// A container that copies data out while running (Database Dump) is
+	// never skipped as unchanged: see liveCopyBeforeStop.
+	if needsStop && hasChangedSince && !liveCopyBeforeStop(item.Settings) {
 		// Accepted race: if a file changes between this pre-check and the
 		// archiving loop, that volume is backed up live instead of
 		// stopped. This matches pre-#253 behaviour but it's ultimately
@@ -1282,10 +1271,43 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		}
 	}
 
+	// Step 2a: logical database dump, BEFORE the container is stopped.
+	//
+	// A dump talks to the live server, so it has to happen while the container
+	// is still up. It is written in addition to the volume archives — a dump
+	// that turns out to be misconfigured must not cost the file-level backup
+	// that would otherwise have been taken, which is also why a running server
+	// is required rather than started for the purpose.
+	//
+	// Fail-soft (#790): a dump that cannot be captured is recorded in the
+	// item's DatabaseDumpReport and the volume files are archived regardless;
+	// the runner then classifies the Backup Run as a Partial Backup. Failing
+	// to write the dump into the Restore Point still fails the item.
+	var dumpCaptured bool
+	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
+		files, rep, err := h.classicDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), destDir, item.Compression)
+		if err != nil {
+			return nil, err
+		}
+		if rep != nil {
+			ReportDatabaseDump(ctx, result, *rep)
+			dumpCaptured = rep.Captured
+		}
+		if len(files) > 0 {
+			result.Files = append(result.Files, files...)
+			// A dump is taken fresh on every run, so an item that dumps a
+			// database always captured new content.
+			wroteChangedContent = true
+		}
+	}
+
 	// needsStop is final here. A dump is only worth reloading over the restored
 	// volume when that volume was read from a still-running server and so may be
 	// torn — see DatabaseReplayMarker.
-	if databaseDumpEnabled(item.Settings) && wasRunning && !needsStop {
+	volumeSources := func() []string {
+		return snapshotSources(inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes)
+	}
+	if dumpCaptured && wasRunning && !needsStop && !sharedViewCovers(ctx, needsStop, volumeSources) {
 		if err := writeDatabaseReplayMarker(destDir); err != nil {
 			return nil, fmt.Errorf("recording database replay marker for %s: %w", item.Name, err)
 		}
@@ -1294,14 +1316,19 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		result.Files = append(result.Files, backupFileInfo(filepath.Join(destDir, DatabaseReplayMarker)))
 	}
 
-	if needsStop {
-		progress(item.Name, 20, "stopping container")
-		if _, err := h.cli.ContainerStop(ctx, containerID, client.ContainerStopOptions{}); err != nil {
-			return nil, fmt.Errorf("stopping container %s: %w", item.Name, err)
-		}
+	// Stop, then (Snapshot-and-Resume) snapshot and start again at once;
+	// otherwise the container stays stopped until its volumes are archived.
+	q, err := h.beginQuiesce(ctx, item, containerID, needsStop, volumeSources, progress)
+	if err != nil {
+		return nil, err
 	}
+	defer q.cleanup()
 
-	if err := runWithRestart(needsStop, item.Name, progress, func() error {
+	// SQLite Online Backup (#791): on by default for live (no_stop)
+	// containers. Snapshots stage in destDir, the run's staging directory.
+	sq := containerSQLite(item, destDir)
+
+	runErr := func() error {
 		// Step 3: Save image.
 		includeImage := true
 		if hasChangedSince {
@@ -1453,6 +1480,12 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				manifest = append(manifest, entry)
 				continue
 			}
+			// Read from the Snapshot-and-Resume snapshot when one was taken;
+			// the manifest keeps the original host paths.
+			readSource, rpErr := q.readPath(resolvedSource)
+			if rpErr != nil {
+				return rpErr
+			}
 			reuseListing := reuseParentVolumeListing(mount.Source, resolvedSource, prevResolvedBySource)
 			if hasChangedSince && !reuseListing {
 				log.Printf("engine: volume %s resolves to %s, which is not what the parent backup recorded — capturing it in full",
@@ -1464,13 +1497,41 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			// new files in the first place.
 			filterVolume := hasChangedSince && reuseListing
 
+			// The volume's SQLite databases, once snapshotted (#791).
+			// Released once the archive and its listing are written.
+			var volCtx context.Context
+			var releaseSQLite func()
+			prepareSQLite := func() {
+				if volCtx != nil {
+					return
+				}
+				var volCS time.Time
+				if filterVolume {
+					volCS = sqliteReference(item.Settings)
+				}
+				volCtx, releaseSQLite = sq.prepareMount(ctx, item.Name, mount, readSource, mapExclusionsToVolume(exclusions, mount.Destination), volCS, parentInListing(prevBySource[mount.Source]), q.readsSnapshot())
+			}
+
 			if filterVolume {
 				changed, cached := volChanges[mount.Source]
 				if !cached {
 					var err error
-					changed, err = pathChangedSinceWithPrev(ctx, resolvedSource, changedSince, prevBySource[mount.Source])
+					changed, err = pathChangedSinceWithPrev(ctx, readSource, changedSince, prevBySource[mount.Source])
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mount.Source, err)
+					}
+				}
+				// A database written while the parent run was still going
+				// is older than changed_since but newer than its earlier
+				// sqlite_changed_since, so the SQLite check runs before the
+				// volume is skipped as unchanged.
+				if !changed && sq != nil {
+					if info, lErr := os.Lstat(readSource); lErr == nil && info.IsDir() {
+						prepareSQLite()
+						changed = sqliteVolumeSetFrom(volCtx).snapshotted()
+						if !changed {
+							releaseSQLite()
+						}
 					}
 				}
 				if !changed {
@@ -1482,7 +1543,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			}
 
 			// Detect file-based bind mounts (e.g. Tailscale hook files).
-			srcInfo, err := os.Lstat(resolvedSource)
+			srcInfo, err := os.Lstat(readSource)
 			if err != nil {
 				return fmt.Errorf("stat volume %s: %w", mount.Source, err)
 			}
@@ -1490,7 +1551,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			// Auto-downgrade compression for media-heavy volumes (single-file
 			// bind mounts are auto-handled too — the helper inspects whatever
 			// path it's given). Saves CPU on Immich/Jellyfin/etc. appdata.
-			effectiveCompression := MaybeDowngradeCompression(resolvedSource, item.Compression)
+			effectiveCompression := MaybeDowngradeCompression(readSource, item.Compression)
 			archiveName := volumeArchiveBase(mount.Source) + archiveExt(effectiveCompression)
 			volDest := filepath.Join(destDir, archiveName)
 
@@ -1499,21 +1560,24 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				entry.RootUID, entry.RootGID = fileOwner(srcInfo)
 				volExclusions := mapExclusionsToVolume(exclusions, mount.Destination)
 
+				// Replace the volume's SQLite databases with verified
+				// snapshots (#791).
+				prepareSQLite()
+
 				// Files the archiver could not read intact are reported
 				// rather than aborting the run (issue #393). The paths are
 				// qualified by mount source, because a bare relative path is
 				// ambiguous across a container's several volumes.
 				var volSkipped []string
+				var archiveErr error
 				if filterVolume {
-					var archiveErr error
-					if volSkipped, archiveErr = tarDirectoryFilteredReporting(ctx, resolvedSource, volDest, changedSince, volExclusions, effectiveCompression, prevBySource[mount.Source]); archiveErr != nil {
-						return fmt.Errorf("archiving volume %s: %w", mount.Source, archiveErr)
-					}
+					volSkipped, archiveErr = tarDirectoryFilteredReporting(volCtx, readSource, volDest, changedSince, volExclusions, effectiveCompression, prevBySource[mount.Source])
 				} else {
-					var archiveErr error
-					if volSkipped, archiveErr = tarDirectoryReporting(ctx, resolvedSource, volDest, volExclusions, effectiveCompression); archiveErr != nil {
-						return fmt.Errorf("archiving volume %s: %w", mount.Source, archiveErr)
-					}
+					volSkipped, archiveErr = tarDirectoryReporting(volCtx, readSource, volDest, volExclusions, effectiveCompression)
+				}
+				if archiveErr != nil {
+					releaseSQLite()
+					return fmt.Errorf("archiving volume %s: %w", mount.Source, archiveErr)
 				}
 				rawVolSkipped := append([]string(nil), volSkipped...)
 				for i := range volSkipped {
@@ -1529,11 +1593,12 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// file set after exclusions) — lets the NEXT differential detect
 				// NEW files with stale mtimes (issue #320). Best-effort, mirroring
 				// folder.go's WriteEffectiveListing usage.
-				if err := WriteEffectiveListing(resolvedSource, volDest, volExclusions, rawVolSkipped); err != nil {
+				if err := writeEffectiveListing(readSource, volDest, volExclusions, listingSkips(volCtx, rawVolSkipped), listingSnapshots(volCtx)); err != nil {
 					log.Printf("engine: warning: failed to write volume listing for %s: %v", mount.Source, err)
 				} else {
 					result.Files = append(result.Files, backupFileInfo(volDest+ListingSuffix))
 				}
+				releaseSQLite()
 			} else {
 				// Auto-skip non-regular inodes (sockets, named pipes, devices,
 				// irregular). archive/tar refuses to write headers for these
@@ -1555,7 +1620,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// already handled at the volume level above via
 				// shouldExcludeMount (issue #70).
 
-				if err := tarFile(ctx, resolvedSource, volDest, effectiveCompression); err != nil {
+				if err := tarFile(ctx, readSource, volDest, effectiveCompression); err != nil {
 					return fmt.Errorf("archiving volume file %s: %w", mount.Source, err)
 				}
 				entry.IsFile = true
@@ -1612,12 +1677,13 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		}
 
 		return nil
-	}, func() error {
-		restartCtx, cancel := restartCleanupCtx(ctx)
-		defer cancel()
-		_, err := h.cli.ContainerStart(restartCtx, containerID, client.ContainerStartOptions{})
-		return err
-	}); err != nil {
+	}()
+	if err := q.finish(runErr); err != nil {
+		return nil, err
+	}
+	ReportSnapshotResume(ctx, result, q.report)
+
+	if err := finishClassicSQLite(ctx, sq, result, destDir); err != nil {
 		return nil, err
 	}
 
@@ -1634,40 +1700,6 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	}
 	result.Success = true
 	return result, nil
-}
-
-// restartCleanupCtx returns a bounded context for the post-backup container
-// restart that is detached from cancellation of the backup context. Without
-// this, a cancelled backup (operator Cancel or the stall watchdog) would also
-// fail the restart — the Moby client ties ContainerStart to its request
-// context — leaving a previously-running container stopped. The timeout keeps
-// cleanup from hanging on an unresponsive daemon. See issue #251.
-func restartCleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-}
-
-// runWithRestart ensures a previously running container is started again even
-// if later backup steps fail after the stop operation has already succeeded.
-func runWithRestart(shouldRestart bool, itemName string, progress ProgressFunc, run func() error, restart func() error) error {
-	runErr := run()
-	if !shouldRestart {
-		return runErr
-	}
-
-	if progress != nil {
-		progress(itemName, 92, "restarting container")
-	}
-	restartErr := restart()
-	if restartErr == nil {
-		return runErr
-	}
-
-	wrappedRestartErr := fmt.Errorf("restarting container: %w", restartErr)
-	if runErr != nil {
-		return errors.Join(runErr, wrappedRestartErr)
-	}
-
-	return wrappedRestartErr
 }
 
 // anyVolumeChangedSince reports whether at least one backupable, restorable,
@@ -1806,9 +1838,10 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 
 	// The image archive is located first so a backup without one still fails
 	// with that error, but nothing reaches Docker until the config is approved:
-	// loading an image can retarget shared tags.
+	// loading an image can retarget shared tags. An isolated drill never loads
+	// the image, so its selective chain merge leaves it out.
 	imagePath, err := findArchive(sourceDir, "image.tar")
-	if err != nil {
+	if err != nil && !IsIsolatedDrill(ctx) {
 		return fmt.Errorf("locating image archive: %w", err)
 	}
 
@@ -1827,6 +1860,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	if err := json.Unmarshal(configData, &inspect); err != nil {
 		return fmt.Errorf("parsing config: %w", err)
 	}
+	inspect.restored = newRestoredMounts()
 	if err := enforceRestorePrivileges(ctx, item, inspect); err != nil {
 		return err
 	}
@@ -2023,6 +2057,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 			if err := untarFile(ctx, volArchive, targetPath); err != nil {
 				return fmt.Errorf("restoring volume file %s: %w", targetPath, err)
 			}
+			inspect.restored.add(mount.Destination)
 		} else {
 			if err := mkdirRestored(targetPath, 0750); err != nil {
 				return fmt.Errorf("creating volume dir %s: %w", targetPath, err)
@@ -2037,6 +2072,9 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 				return fmt.Errorf("restoring volume %s: %w", targetPath, err)
 			}
 			applyVolumeRootMeta(targetPath, savedEntry.RootMode, savedEntry.RootUID, savedEntry.RootGID)
+			if len(volIncludes) == 0 {
+				inspect.restored.add(mount.Destination)
+			}
 		}
 	}
 
@@ -2045,7 +2083,10 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	// Skipped during non-destructive isolated drills so production containers
 	// and live Unraid templates are never stopped, removed, or reconfigured.
 	if isolatedDrill {
-		if dumpPath := findDatabaseDump(sourceDir); dumpPath != "" {
+		// A Restore Drill's selective extraction (#793) never preserves the
+		// dump: the drill fetches it on its own, into its own staging and
+		// within its size budget (#794).
+		if dumpPath := findDatabaseDump(sourceDir); dumpPath != "" && RestoreSelection(ctx) == nil {
 			saved, err := preserveDatabaseDump(ctx, dumpPath, restoreDest, inspect)
 			if err != nil {
 				return fmt.Errorf("preserving database dump for isolated drill: %w", err)
@@ -2134,6 +2175,27 @@ type restoreInspect struct {
 	// pinnedImage is the backup-time digest the tag was pointed at, or "". It is
 	// decided during the restore and never read from the backup.
 	pinnedImage string
+	// restored lists the mounts this restore wrote whole; nil when unknown.
+	// Shared by copies of the inspect, so the volume restore can fill it.
+	restored *restoredMounts
+}
+
+// restoredMounts is the set of container mount destinations a restore wrote
+// whole. A mount excluded at backup, outside the selected files or only
+// partly selected is not in it, so nothing else is written there (#792).
+type restoredMounts struct{ dests map[string]bool }
+
+func newRestoredMounts() *restoredMounts { return &restoredMounts{dests: map[string]bool{}} }
+
+func (r *restoredMounts) add(dest string) {
+	if r != nil {
+		r.dests[path.Clean(dest)] = true
+	}
+}
+
+// has reports whether dest was written whole; false when r is nil.
+func (r *restoredMounts) has(dest string) bool {
+	return r != nil && r.dests[path.Clean(dest)]
 }
 
 // mountInfo carries the mount fields needed to route a chunked volume
@@ -2422,8 +2484,10 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// running (reload) and the leave-in-place paths can act on it, and so it
 	// is preserved somewhere durable before the staging dir is cleaned up.
 	var pendingDump string
+	var replay dumpReplay
 	if sourceDir != "" {
 		pendingDump = findDatabaseDump(sourceDir)
+		replay = restoreDumpReplay(sourceDir, pendingDump, inspect)
 	}
 	// Reason the dump ends up preserved rather than replayed, for the
 	// operator-facing log in Step 8. Defaults to the running-but-volume-newer
@@ -2431,6 +2495,26 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	dumpReason := "the restored volume is the newer, consistent copy"
 	if !inspect.State.Running {
 		dumpReason = "the container was not running"
+	}
+	// A file-picker restore writes only the selected paths. Replaying the
+	// dump would rewrite the whole database, including data the operator
+	// chose not to restore, so the dump is preserved for manual replay.
+	replayAllowed := databaseReplayRequested(sourceDir) && !partialFileRestore(item)
+	if partialFileRestore(item) {
+		dumpReason = "only selected files were restored"
+	}
+
+	// Redis/Valkey load dump.rdb at start-up, so their snapshot is placed
+	// into the restored data directory before the container starts — and
+	// only when no AOF files would make the server ignore it (#792).
+	if pendingDump != "" && replayAllowed && replay.beforeStart() {
+		progress(item.Name, 88, "placing database snapshot")
+		if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, restoredHostMounts(mounts, inspect, restoreDest), inspect.restored.has); placed {
+			recordContainerCheck(ctx, ContainerDatabaseReplayed)
+			pendingDump = ""
+		} else {
+			dumpReason = reason
+		}
 	}
 
 	if inspect.State.Running {
@@ -2453,15 +2537,15 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 		// Failing to become ready is different: nothing has been replayed, the
 		// volume restore stands on its own, so that is a warning and the dump
 		// is preserved below rather than lost.
-		if pendingDump != "" && databaseReplayRequested(sourceDir) {
+		if pendingDump != "" && replayAllowed && !replay.beforeStart() {
 			progress(item.Name, 95, "reloading database dump")
-			if err := h.waitForDatabaseReady(ctx, created.ID, inspect.Config.Image, inspect.Config.Env); err != nil {
+			if err := h.waitForDumpReplay(ctx, created.ID, replay); err != nil {
 				log.Printf("engine: %s: WARNING database did not become ready, dump not reloaded (the file-level restore stands): %v", item.Name, err)
 				dumpReason = "the database did not become ready"
 				recordContainerCheck(ctx, ContainerDatabaseNotReady)
 			} else {
 				recordContainerCheck(ctx, ContainerDatabaseReady)
-				if err := h.restoreDatabase(ctx, created.ID, item.Name, inspect.Config.Image, inspect.Config.Env, pendingDump); err != nil {
+				if err := h.replayDatabaseDump(ctx, created.ID, item.Name, replay, pendingDump); err != nil {
 					// Fatal, per the invariant above. The reload has already
 					// begun executing the dump's DROP/replace statements against
 					// the volume-restored server, so the file-level result is no
@@ -2571,10 +2655,12 @@ func restoreDumpName(containerName, dumpBase string) string {
 // findDatabaseDump locates the dump file a backup may carry, whatever
 // compression it was written with.
 func findDatabaseDump(sourceDir string) string {
-	for _, ext := range []string{"", ".gz", ".zst"} {
-		candidate := filepath.Join(sourceDir, DatabaseDumpFile+ext)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate
+	for _, artifact := range databaseDumpArtifacts {
+		for _, ext := range []string{"", ".gz", ".zst"} {
+			candidate := filepath.Join(sourceDir, artifact+ext)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate
+			}
 		}
 	}
 	return ""
@@ -2701,7 +2787,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	}
 
 	// 1. Inspect JSON — used by RestoreChunked to recreate the container.
-	inspectBody, err := json.Marshal(inspect)
+	inspectBody, err := json.Marshal(savedInspect(inspect, item.Settings))
 	if err != nil {
 		return dedup.ID{}, fmt.Errorf("marshal inspect: %w", err)
 	}
@@ -2775,48 +2861,13 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	// chunked path saves no image.tar (restore pulls the image), so only
 	// volume changes gate the stop.
 	wasRunning := inspect.State.Running
-	noStop, _ := item.Settings["no_stop"].(bool)
-
-	// Logical database dump BEFORE the stop, for the same reason as the classic
-	// path: the dump talks to the live server. Chunked into the repo rather
-	// than compressed to a file, so successive dumps deduplicate against each
-	// other instead of each one landing as an entirely new blob.
-	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
-		if !wasRunning || inspect.State.Restarting {
-			return dedup.ID{}, fmt.Errorf("database dump requested for %s but the container is %s; "+
-				"a dump needs the server running — use the one-by-one container mode, or start the container",
-				item.Name, containerStateDescription(string(inspect.State.Status), inspect.State.Restarting))
-		} else {
-			dumpPath, cleanupDump, dErr := h.dumpDatabaseToTemp(ctx, containerID, item.Name, inspect.Config.Image, inspect.Config.Env)
-			if dErr != nil {
-				return dedup.ID{}, dErr
-			}
-			if dumpPath != "" {
-				defer cleanupDump()
-				entry, cErr := chunkFileIntoRepo(repo, dumpPath)
-				if cErr != nil {
-					return dedup.ID{}, fmt.Errorf("chunking database dump for %s: %w", item.Name, cErr)
-				}
-				m.Files[ContainerDBDumpKey] = entry
-			}
-		}
-	}
-
-	// The Unraid template, as a one-chunk entry. Captured unconditionally
-	// rather than only when it changed, unlike the classic differential: a
-	// dedup manifest has to stand on its own for a single-point restore, and
-	// the chunk store makes an unchanged template free to repeat (issue #379).
-	if entry, tErr := chunkFileIntoRepo(repo, containerTemplatePath(item.Name)); tErr == nil {
-		m.Files[containerTemplateKey] = entry
-	} else if !os.IsNotExist(tErr) {
-		// Best-effort, like the classic path: a container installed outside
-		// Community Apps simply has no template.
-		log.Printf("engine: chunked: could not capture the Unraid template for %s: %v", item.Name, tErr)
-	}
+	noStop := db.KeepRunning(item.Settings)
 
 	needsStop := wasRunning && !noStop
 	var volChanges map[string]bool
-	if needsStop && hasChangedSince {
+	// A container that copies data out while running (Database Dump) is
+	// never skipped as unchanged: see liveCopyBeforeStop.
+	if needsStop && hasChangedSince && !liveCopyBeforeStop(item.Settings) {
 		// Accepted race: if a file changes between this pre-check and the
 		// archiving loop, that volume is backed up live instead of stopped.
 		//
@@ -2843,18 +2894,48 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		}
 	}
 
+	// Logical database dump BEFORE the stop, for the same reason as the classic
+	// path: the dump talks to the live server. Chunked into the repo rather
+	// than compressed to a file, so successive dumps deduplicate against each
+	// other instead of each one landing as an entirely new blob.
+	// Fail-soft like the classic path: a dump that cannot be captured is
+	// reported, but a repository write error fails the item.
+	var execDumpReport *DatabaseDumpReport
+	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
+		rep, err := h.chunkedDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), repo, &m)
+		if err != nil {
+			return dedup.ID{}, err
+		}
+		if rep != nil {
+			ReportDatabaseDump(ctx, nil, *rep)
+			execDumpReport = rep
+		}
+	}
+
+	// The Unraid template, as a one-chunk entry. Captured unconditionally
+	// rather than only when it changed, unlike the classic differential: a
+	// dedup manifest has to stand on its own for a single-point restore, and
+	// the chunk store makes an unchanged template free to repeat (issue #379).
+	if entry, tErr := chunkFileIntoRepo(repo, containerTemplatePath(item.Name)); tErr == nil {
+		m.Files[containerTemplateKey] = entry
+	} else if !os.IsNotExist(tErr) {
+		// Best-effort, like the classic path: a container installed outside
+		// Community Apps simply has no template.
+		log.Printf("engine: chunked: could not capture the Unraid template for %s: %v", item.Name, tErr)
+	}
+
 	// needsStop is final here — see the matching comment on the classic path.
-	if _, hasDump := m.Files[ContainerDBDumpKey]; hasDump && wasRunning && !needsStop {
+	volumeSources := func() []string {
+		return snapshotSources(inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes)
+	}
+	if _, hasDump := m.Files[ContainerDBDumpKey]; hasDump && wasRunning && !needsStop && !sharedViewCovers(ctx, needsStop, volumeSources) {
 		m.Files[ContainerDBReplayKey] = dedup.ManifestEntry{}
 	}
-	if needsStop {
-		if progress != nil {
-			progress(item.Name, 20, "stopping container")
-		}
-		if _, err := h.cli.ContainerStop(ctx, containerID, client.ContainerStopOptions{}); err != nil {
-			return dedup.ID{}, fmt.Errorf("stopping container %s: %w", item.Name, err)
-		}
+	q, err := h.beginQuiesce(ctx, item, containerID, needsStop, volumeSources, progress)
+	if err != nil {
+		return dedup.ID{}, err
 	}
+	defer q.cleanup()
 	if progress != nil {
 		progress(item.Name, 60, "backing up volumes")
 		// One counter for every volume, under the container's name (#456).
@@ -2863,7 +2944,19 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		ctx, _ = ensureItemProgress(ctx, item.Name, PhaseProcessing, nil)
 	}
 
-	err = runWithRestart(needsStop, item.Name, progress, func() error {
+	// SQLite Online Backup (#791), staged where the runner points Database
+	// Dumps. Each volume's snapshots are released once it is chunked; the
+	// deferred release covers an early return.
+	stageRoot, _ := ctx.Value(dumpStageDirKey{}).(string)
+	sq := containerSQLite(item, stageRoot)
+	var sqliteReleases []func()
+	defer func() {
+		for _, release := range sqliteReleases {
+			release()
+		}
+	}()
+
+	runErr := func() error {
 		for _, mnt := range inspect.Mounts {
 			if !backupableMount(string(mnt.Type)) {
 				continue
@@ -2922,11 +3015,17 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				m.Files[key] = dedup.ManifestEntry{Size: volumeSkippedSize}
 				continue
 			}
+			// Read from the Snapshot-and-Resume snapshot when one was taken;
+			// mnt.Source stays the manifest key.
+			readSource, rpErr := q.readPath(resolvedSource)
+			if rpErr != nil {
+				return rpErr
+			}
 
 			// Classify the inode, the same way the classic path does with
 			// os.Lstat — the chunked path assumed every mount was a directory
 			// and handed it to FolderHandler regardless (issue #380).
-			srcInfo, statErr := os.Lstat(resolvedSource)
+			srcInfo, statErr := os.Lstat(readSource)
 			if statErr != nil {
 				return fmt.Errorf("stat volume %s: %w", mnt.Source, statErr)
 			}
@@ -2946,7 +3045,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				// restore can tell apart from a volume pointer. Chunked on
 				// every run rather than carried forward: one file is cheap,
 				// and the chunk store collapses an unchanged one to nothing.
-				entry, fErr := chunkFileIntoRepo(repo, resolvedSource)
+				entry, fErr := chunkFileIntoRepo(repo, readSource)
 				if fErr != nil {
 					return fmt.Errorf("chunking volume file %s: %w", mnt.Source, fErr)
 				}
@@ -2971,11 +3070,27 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				}
 			}
 
+			// Replace the volume's SQLite databases with verified snapshots
+			// (#791). Only a run that carries files forward from the parent
+			// skips databases that did not change.
+			var volCS time.Time
+			if hasChangedSince && volParent != nil {
+				volCS = sqliteReference(item.Settings)
+			}
+			// buildChunkedManifest walks readSource with its links resolved,
+			// so the snapshots are keyed the same way.
+			sqliteRoot := readSource
+			if real, rErr := filepath.EvalSymlinks(readSource); rErr == nil {
+				sqliteRoot = real
+			}
+			volCtx, releaseSQLite := sq.prepareMount(ctx, item.Name, mnt, sqliteRoot, mapExclusionsToVolume(exclusions, mnt.Destination), volCS, parentInManifest(volParent), q.readsSnapshot())
+			sqliteReleases = append(sqliteReleases, releaseSQLite)
+
 			if hasChangedSince {
 				changed, cached := volChanges[mnt.Source]
 				if !cached {
 					var err error
-					changed, err = pathChangedSince(ctx, resolvedSource, changedSince)
+					changed, err = pathChangedSince(ctx, readSource, changedSince)
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
 					}
@@ -2999,7 +3114,8 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 							"exclude_paths": mapExclusionsToVolume(exclusions, mnt.Destination),
 						},
 					}
-					volManifestID, vErr := fh.backupMountChunked(ctx, volItem, repo, nil, progress)
+					volManifestID, vErr := fh.backupMountChunked(volCtx, volItem, readSource, repo, nil, progress)
+					releaseSQLite()
 					if vErr != nil {
 						return fmt.Errorf("backup unchanged volume %s: %w", mnt.Destination, vErr)
 					}
@@ -3022,20 +3138,20 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 			if volParent != nil {
 				volItem.Settings["changed_since"] = item.Settings["changed_since"]
 			}
-			volManifestID, vErr := fh.backupMountChunked(ctx, volItem, repo, volParent, progress)
+			volManifestID, vErr := fh.backupMountChunked(volCtx, volItem, readSource, repo, volParent, progress)
+			releaseSQLite()
 			if vErr != nil {
 				return fmt.Errorf("backup volume %s: %w", mnt.Destination, vErr)
 			}
 			m.Files[key] = volumePointerEntry(mnt.Source, volManifestID)
 		}
 		return nil
-	}, func() error {
-		restartCtx, cancel := restartCleanupCtx(ctx)
-		defer cancel()
-		_, err := h.cli.ContainerStart(restartCtx, containerID, client.ContainerStartOptions{})
-		return err
-	})
-	if err != nil {
+	}()
+	if err := q.finish(runErr); err != nil {
+		return dedup.ID{}, err
+	}
+	ReportSnapshotResume(ctx, nil, q.report)
+	if err := finishChunkedSQLite(ctx, sq, execDumpReport, repo, &m); err != nil {
 		return dedup.ID{}, err
 	}
 
@@ -3107,6 +3223,7 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	if err := json.Unmarshal(inspectBody, &inspect); err != nil {
 		return fmt.Errorf("parse inspect: %w", err)
 	}
+	inspect.restored = newRestoredMounts()
 
 	if err := enforceRestorePrivileges(ctx, item, inspect); err != nil {
 		return err
@@ -3195,8 +3312,16 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 		return err
 	}
 
+	if isolatedDrill && RestoreSelection(ctx) != nil {
+		// A Restore Drill's selective extraction: the drill fetches the dump
+		// on its own (#794), so nothing else is materialised.
+		if progress != nil {
+			progress(item.Name, 100, "isolated drill restore complete")
+		}
+		return nil
+	}
 	if isolatedDrill {
-		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(repo, m)
+		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(RestoreScratch(ctx), repo, m)
 		if err != nil {
 			return fmt.Errorf("extracting database dump for isolated drill: %w", err)
 		}
@@ -3227,7 +3352,7 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 	//    not silently ignore a dump the backup went to the trouble of taking,
 	//    and the Unraid template, so the Docker page's Edit form matches the
 	//    container that was just recreated (issue #379).
-	sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(repo, m)
+	sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(RestoreScratch(ctx), repo, m)
 	if err != nil {
 		return err
 	}
@@ -3348,6 +3473,9 @@ func restoreChunkedVolumes(ctx context.Context, m dedup.Manifest, repo Container
 		}
 		rootUID, rootGID := v.Owner()
 		applyVolumeRootMeta(src, v.Mode, rootUID, rootGID)
+		if len(volIncludes) == 0 {
+			inspect.restored.add(dest)
+		}
 	}
 
 	// Single-file bind mounts, whose chunks hang off the manifest directly
@@ -3394,6 +3522,7 @@ func restoreChunkedVolumes(ctx context.Context, m dedup.Manifest, repo Container
 		if err := restoreChunkedVolumeFile(ctx, repo, v, target); err != nil {
 			return fmt.Errorf("restore volume file %s: %w", dest, err)
 		}
+		inspect.restored.add(dest)
 		fileCounter := itemProgressFrom(ctx)
 		fileCounter.addBytes(v.Size)
 		fileCounter.addFile()
@@ -3451,6 +3580,8 @@ func restoreChunkedVolumeFile(ctx context.Context, repo ContainerRestoreReposito
 	if err != nil {
 		return err
 	}
+	sqliteGuard := newSQLiteRestoreGuard()
+	hw := sqliteGuard.writer(out)
 	for _, id := range entry.Chunks {
 		if err := ctx.Err(); err != nil {
 			_ = out.Close()
@@ -3465,12 +3596,18 @@ func restoreChunkedVolumeFile(ctx context.Context, repo ContainerRestoreReposito
 			_ = out.Close()
 			return err
 		}
-		if _, wErr := out.Write(chunk); wErr != nil {
+		if _, wErr := hw.Write(chunk); wErr != nil {
 			_ = out.Close()
 			return wErr
 		}
 	}
 	if err := out.Close(); err != nil {
+		return err
+	}
+	// A database bind-mounted as a single file never brings its sidecars;
+	// any beside the host file are stale (#791).
+	sqliteGuard.note(filepath.Base(path), hw)
+	if err := sqliteGuard.clear(filepath.Dir(path)); err != nil {
 		return err
 	}
 	// O_CREATE only applies the mode when it creates the file, so a restore
@@ -3487,7 +3624,7 @@ func restoreChunkedVolumeFile(ctx context.Context, repo ContainerRestoreReposito
 // template — into one temporary directory shaped like a classic backup's
 // source directory, so the shared restore path finds them with no
 // special-casing. Returns an empty path when the manifest carries neither.
-func writeChunkedRestoreSidecars(repo ContainerRestoreRepository, m dedup.Manifest) (string, func(), error) {
+func writeChunkedRestoreSidecars(parent string, repo ContainerRestoreRepository, m dedup.Manifest) (string, func(), error) {
 	dumpEntry, hasDump := m.Files[ContainerDBDumpKey]
 	hasDump = hasDump && len(dumpEntry.Chunks) > 0
 	templateEntry, hasTemplate := m.Files[containerTemplateKey]
@@ -3496,7 +3633,9 @@ func writeChunkedRestoreSidecars(repo ContainerRestoreRepository, m dedup.Manife
 		return "", nil, nil
 	}
 
-	dir, err := os.MkdirTemp("", "vault-chunked-restore-*")
+	// parent is the restore's scratch directory (WithRestoreScratch); ""
+	// means the system temp directory.
+	dir, err := os.MkdirTemp(parent, "vault-chunked-restore-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("creating restore sidecar directory: %w", err)
 	}
@@ -3512,10 +3651,25 @@ func writeChunkedRestoreSidecars(repo ContainerRestoreRepository, m dedup.Manife
 			}
 		}
 		// Stored uncompressed by the chunked backup, so it is written back
-		// under the bare name; findDatabaseDump accepts either form.
-		if err := writeChunkedEntryToFile(repo, dumpEntry, filepath.Join(dir, DatabaseDumpFile)); err != nil {
+		// under the bare name; findDatabaseDump accepts either form. The
+		// name follows the engine recorded in the metadata (#792); a
+		// manifest without metadata predates the binary engines.
+		artifact := DatabaseDumpFile
+		if meta, ok, err := DatabaseDumpMetaFromManifest(repo, m); err == nil && ok {
+			artifact = DatabaseDumpArtifact(meta.Kind)
+		}
+		if err := writeChunkedEntryToFile(repo, dumpEntry, filepath.Join(dir, artifact)); err != nil {
 			cleanup()
 			return "", nil, fmt.Errorf("writing database dump: %w", err)
+		}
+		// The companion metadata travels with the dump, so a chunked restore
+		// directory reads exactly like a classic one (#790). Absent on
+		// manifests written before the metadata existed.
+		if metaEntry, ok := m.Files[ContainerDBDumpMetaKey]; ok && len(metaEntry.Chunks) > 0 {
+			if err := writeChunkedEntryToFile(repo, metaEntry, filepath.Join(dir, DatabaseDumpMetaFile)); err != nil {
+				cleanup()
+				return "", nil, fmt.Errorf("writing database dump metadata: %w", err)
+			}
 		}
 	}
 
@@ -3915,8 +4069,9 @@ func tarDirectoryReporting(ctx context.Context, srcDir, destPath string, exclusi
 			return nil
 		}
 
-		// Check exclusions before processing the entry.
-		if shouldExcludePath(rel, exclusions) {
+		// Check exclusions before processing the entry. The sidecars of a
+		// database archived as a SQLite snapshot are left out too (#791).
+		if shouldExcludePath(rel, exclusions) || sqliteVolumeSetFrom(ctx).omitted(path) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -3972,7 +4127,7 @@ func tarDirectoryReporting(ctx context.Context, srcDir, destPath string, exclusi
 		header.Size = currentInfo.Size()
 		warnIfSparse(rel, currentInfo)
 
-		fileSkipped, writeErr := writeRegularFileToTar(ctx, root, tw, rel, header)
+		fileSkipped, writeErr := writeArchivedFile(ctx, root, tw, path, rel, header)
 		if writeErr != nil {
 			return writeErr
 		}
@@ -4047,8 +4202,9 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 			return nil
 		}
 
-		// Check exclusions before processing the entry.
-		if shouldExcludePath(rel, exclusions) {
+		// Check exclusions before processing the entry. The sidecars of a
+		// database archived as a SQLite snapshot are left out too (#791).
+		if shouldExcludePath(rel, exclusions) || sqliteVolumeSetFrom(ctx).omitted(path) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -4089,7 +4245,17 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		// whose mtime predates changedSince is unchanged — unless it is absent
 		// from the previous backup's listing, in which case it is a NEW file
 		// with a stale timestamp and must be archived (issue #320).
-		if !info.IsDir() && !info.ModTime().After(changedSince) {
+		// A database replaced by a fresh SQLite snapshot is always archived:
+		// its new content may live only in the -wal, which is left out. So
+		// is one the parent holds as a snapshot that this run does not keep,
+		// so the chain never pairs that snapshot with a newer raw -wal (#791).
+		sqliteSet := sqliteVolumeSetFrom(ctx)
+		if !info.IsDir() {
+			sqliteSet.recheckCarried(path, info.ModTime(), changedSince)
+		}
+		_, snapshotted := sqliteSet.substitute(path)
+		mustArchive := snapshotted || (prevSnapshotted(prevPaths, rel) && !sqliteSet.carriedSnapshot(path))
+		if !info.IsDir() && !mustArchive && !info.ModTime().After(changedSince) {
 			if prevPaths == nil {
 				return nil
 			}
@@ -4117,7 +4283,7 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		}
 		header.Size = currentInfo.Size()
 
-		fileSkipped, writeErr := writeRegularFileToTar(ctx, root, tw, rel, header)
+		fileSkipped, writeErr := writeArchivedFile(ctx, root, tw, path, rel, header)
 		if writeErr != nil {
 			return writeErr
 		}
@@ -4128,14 +4294,6 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		return nil
 	})
 	return skipped, err
-}
-
-// untarDirectory extracts a tar archive from srcPath into destDir. The archive
-// may be plain, gzip-compressed, or zstd-compressed — the compression layer
-// is auto-detected from the leading magic bytes so legacy and new archives
-// both restore correctly.
-func untarDirectory(ctx context.Context, srcPath, destDir string) error {
-	return untarDirectoryFiltered(ctx, srcPath, destDir, nil)
 }
 
 // dirRestoreMeta records a directory target path and the metadata its archive
@@ -4183,6 +4341,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 	defer func() { _ = closeDecompress() }()
 
 	var dirs []dirRestoreMeta
+	sqliteGuard := newSQLiteRestoreGuard()
 	tr := tar.NewReader(dr)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -4249,7 +4408,8 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err != nil {
 				return err
 			}
-			n, err := contextCopy(ctx, f, io.LimitReader(tr, header.Size))
+			hw := sqliteGuard.writer(f)
+			n, err := contextCopy(ctx, hw, io.LimitReader(tr, header.Size))
 			if err != nil {
 				_ = f.Close()
 				return fmt.Errorf("writing file %s: %w", target, err)
@@ -4264,6 +4424,9 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			}
 			if err := f.Close(); err != nil {
 				return fmt.Errorf("closing file %s: %w", target, err)
+			}
+			if rel, relErr := filepath.Rel(cleanDest, target); relErr == nil {
+				sqliteGuard.note(rel, hw)
 			}
 			RestoreTallyFrom(ctx).Add(n)
 			itemProgressFrom(ctx).addFile()
@@ -4330,6 +4493,11 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 		default:
 			continue
 		}
+	}
+	// Drop sidecars that would be replayed over a restored database (#791),
+	// while every directory is still writable.
+	if err := sqliteGuard.clear(cleanDest); err != nil {
+		return err
 	}
 	// Deepest first: a parent's mode is only safe to restore once nothing
 	// more will be written beneath it.

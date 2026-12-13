@@ -46,6 +46,10 @@ func keyByRemoteAddr(r *http.Request) (string, error) {
 // submitted passphrase with bcrypt (issue #564).
 const setEncryptionRatePerMinute = 10
 
+// channelTestRatePerMinute limits Notification Channel test sends, which
+// make outbound requests to operator-chosen endpoints.
+const channelTestRatePerMinute = 10
+
 const (
 	recoveryCatalogRoute  = "/recovery/catalog"
 	restorePointsRoute    = "/recovery/restore-points"
@@ -128,6 +132,9 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// Settings handler is shared between public and authenticated routes.
 		settingsH := handlers.NewSettingsHandler(s.db, s.config.ServerKey)
 		s.settingsHandler = settingsH
+		// One budget for every route that hands out vault.key (#451, #784), so
+		// alternating between them gives no extra copies.
+		serverKeyLimit := httprate.LimitBy(5, time.Minute, keyByRemoteAddr)
 		settingsH.SetScheduleReloadHook(func() error {
 			if s.schedReload != nil {
 				return s.schedReload()
@@ -144,6 +151,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		r.Get("/ws", s.hub.HandleWS)
 
 		healthH := handlers.NewHealthHandler(s.db)
+		healthH.SetReadOnly(s.config.ReadOnly)
 		r.Get("/health/summary", healthH.Summary)
 
 		// Release / About card endpoints. Always accessible (also in replica mode):
@@ -232,6 +240,14 @@ func (s *Server) setupRoutes() *chi.Mux {
 
 		mountH := handlers.NewMountHandler(s.mountMgr, s.db)
 		s.mountHandler = mountH
+		drillH := handlers.NewDrillHandler(s.db, s.drills)
+
+		// Dead Man's Switch (#788): Global under /dead-mans-switch, per-Job
+		// under /jobs/{id}. Test Pings reach operator-chosen monitors through
+		// the outbound SSRF policy and are rate limited like channel tests.
+		dmsH := handlers.NewDeadMansSwitchHandler(s.db, s.config.Version)
+		s.deadMansSwitchHandler = dmsH
+		dmsTestLimit := httprate.LimitBy(channelTestRatePerMinute, time.Minute, keyByRemoteAddr)
 
 		r.Route("/jobs", func(r chi.Router) {
 			if s.config.ReadOnly {
@@ -258,6 +274,13 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/{id}/restore-points/{rpid}/verify", jobH.VerifyRestorePoint)
 			r.Get("/{id}/restore-points/{rpid}/verify-runs", jobH.ListRestorePointVerifyRuns)
 			r.Get("/{id}/verify-runs/{vrid}", jobH.GetVerifyRun)
+			// Restore Drills (#793). Replicas refuse the POSTs (ReadOnlyGuard);
+			// Assistant Keys are refused by default (assistantRouteGuard).
+			r.Post("/{id}/drills", drillH.StartJobDrill)
+			r.Post("/{id}/restore-points/{rpid}/drills", drillH.StartRestorePointDrill)
+			r.Get("/{id}/drills", drillH.ListJobDrills)
+			r.Get("/{id}/drills/{drid}", drillH.GetJobDrill)
+			r.Post("/{id}/drills/{drid}/cancel", drillH.CancelJobDrill)
 			r.Post("/{id}/run", jobH.RunNow)
 			r.Post("/{id}/cancel", jobH.Cancel)
 			r.Post("/{id}/restore", jobH.Restore)
@@ -266,6 +289,23 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/{id}/stale-items", jobH.GetStaleItems)
 			r.Post("/{id}/stale-items/remove", jobH.RemoveStaleItems)
 			r.Delete("/{id}/items/{itemId}", jobH.DeleteJobItem)
+			// Per-Job Dead Man's Switch (#788).
+			r.Get("/{id}/dead-mans-switch", dmsH.GetJob)
+			r.Put("/{id}/dead-mans-switch", dmsH.UpdateJob)
+			r.Delete("/{id}/dead-mans-switch", dmsH.DeleteJob)
+			r.With(dmsTestLimit).Post("/{id}/dead-mans-switch/test", dmsH.TestJob)
+		})
+
+		// Flash Drive Backup downloads (#797). They restore into private
+		// staging, so a replica refuses them like any restore.
+		flashH := handlers.NewFlashExportHandler(s.db, s.runner)
+		r.Route("/restore-points/{id}", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(ReadOnlyGuard)
+			}
+			long := r.With(ExtendWriteDeadline(handlers.FlashExportWriteTimeout))
+			long.Post("/flash-zip", flashH.FlashZIP)
+			long.Post("/flash-file", flashH.FlashFile)
 		})
 
 		r.Route("/mounts", func(r chi.Router) {
@@ -336,17 +376,44 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.With(LocalOnly).Get("/encryption/passphrase", settingsH.GetEncryptionPassphrase)
 			// Recovery copy of vault.key (#451): as sensitive as the API key,
 			// so it gets the same rate limit.
-			r.With(LocalOnly, httprate.LimitBy(5, time.Minute, keyByRemoteAddr)).Get("/server-key", settingsH.GetServerKey)
+			r.With(LocalOnly, serverKeyLimit).Get("/server-key", settingsH.GetServerKey)
 			r.With(LocalOnly, httprate.LimitBy(5, time.Minute, keyByRemoteAddr)).Post("/server-key/acknowledge", settingsH.AcknowledgeServerKey)
 			r.Get("/staging", settingsH.GetStagingInfo)
 			r.Put("/staging", settingsH.SetStagingOverride)
 			r.Get("/appdata", settingsH.GetAppdataPath)
 			r.Put("/appdata", settingsH.SetAppdataPath)
-			r.Post("/discord/test", settingsH.TestDiscordWebhook)
 			r.Get("/database", settingsH.GetDatabaseInfo)
 			r.Put("/database", settingsH.SetSnapshotPath)
 			r.Get("/diagnostics", settingsH.GetDiagnostics)
 			r.Get("/runtime", settingsH.GetRuntime)
+		})
+
+		// Notification Channels (ADR 0015). Test sends reach operator-chosen
+		// endpoints through the outbound SSRF policy, and are rate limited.
+		notifyH := handlers.NewNotificationHandler(s.db)
+		s.notificationHandler = notifyH
+		r.Route("/notifications", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(ReadOnlyGuard)
+			}
+			testLimit := httprate.LimitBy(channelTestRatePerMinute, time.Minute, keyByRemoteAddr)
+			r.Get("/events", notifyH.Events)
+			r.Get("/channels", notifyH.List)
+			r.Post("/channels", notifyH.Create)
+			r.With(testLimit).Post("/channels/test", notifyH.TestDraft)
+			r.Get("/channels/{id}", notifyH.Get)
+			r.Put("/channels/{id}", notifyH.Update)
+			r.Delete("/channels/{id}", notifyH.Delete)
+			r.With(testLimit).Post("/channels/{id}/test", notifyH.TestSaved)
+		})
+
+		r.Route("/dead-mans-switch", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(ReadOnlyGuard)
+			}
+			r.Get("/", dmsH.GetGlobal)
+			r.Put("/", dmsH.UpdateGlobal)
+			r.With(dmsTestLimit).Post("/test", dmsH.TestGlobal)
 		})
 
 		// API key management sits outside /settings so a replica can use it: a
@@ -386,6 +453,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 
 		presetsH := handlers.NewPresetsHandler()
 		r.Get("/presets/exclusions", presetsH.GetExclusions)
+		r.Get("/presets/flash", presetsH.GetFlash)
 
 		replH := handlers.NewReplicationHandler(s.db, s.Syncer, s.config.ServerKey, func() error {
 			if s.schedReload != nil {
@@ -425,6 +493,11 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// while restore-db is swapping the database file out from under it.
 		recoveryH.SetMaintenanceLock(storageH.MaintenanceLock())
 		r.Get("/recovery/plan", recoveryH.GetPlan)
+		r.Get("/recovery/drills", drillH.RecoveryDrills)
+		// Disaster Recovery Kit (#784): vault.key only from the host, within
+		// the Server Key budget. Replicas don't record exports.
+		kitH := handlers.NewRecoveryKitHandler(s.db, s.config.Version, s.config.ServerKey)
+		r.With(guardReplica(s.config.ReadOnly), serverKeyGuard(LocalOnly, serverKeyLimit)).Post("/recovery/kit", kitH.Export)
 		r.Get("/recovery/path-audit", recoveryH.PathAudit)
 		if s.config.ReadOnly {
 			r.With(ReadOnlyGuard).Post("/recovery/path-remap", recoveryH.PathRemap)

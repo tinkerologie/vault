@@ -69,9 +69,62 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
     if (data && data.conflicts) err.conflicts = data.conflicts
     if (data && data.unmet_gates) err.unmet_gates = data.unmet_gates
     if (data && data.validation) err.validation = data.validation
+    // A failed Dead Man's Switch Test Ping still reports what the monitor said.
+    if (data && 'latency_ms' in data) err.ping = { status_code: data.status_code, latency_ms: data.latency_ms }
     throw err
   }
   return data
+}
+
+// A Flash Drive download restores the whole boot drive into staging before
+// the first byte, then streams it. Layer order: daemon 30 min
+// (handlers.FlashExportWriteTimeout) < Unraid proxy 1830 s
+// (VAULT_HTTP_TIMEOUT_DOWNLOAD) < browser 1860 s.
+export const FLASH_DOWNLOAD_TIMEOUT_MS = 1860000
+
+/** The file name from a Content-Disposition header, or a fallback. */
+function dispositionFilename(header, fallback = 'download') {
+  if (!header) return fallback
+  const star = /filename\*\s*=\s*(?:utf-8|UTF-8)''([^;]+)/.exec(header)
+  if (star) {
+    try { return decodeURIComponent(star[1].trim()) } catch { /* fall through */ }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/.exec(header)
+  return plain ? plain[1].trim() : fallback
+}
+
+/**
+ * POST a download request and return { blob, filename }. Non-2xx responses
+ * throw an Error with the server's message and the HTTP `status`.
+ */
+async function downloadPost(path, body) {
+  const { url, options } = buildApiRequest('POST', path, { body })
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), FLASH_DOWNLOAD_TIMEOUT_MS)
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal })
+    if (!res.ok) {
+      noteUnauthorized(res)
+      const text = await res.text().catch(() => '')
+      let data = null
+      if (text) {
+        try { data = JSON.parse(text) } catch { /* non-JSON body */ }
+      }
+      const err = new Error(res.status === 401
+        ? 'Not authorized — your session or API key may have expired.'
+        : (data && data.error) || `HTTP ${res.status}`)
+      err.status = res.status
+      if (data && data.code) err.code = data.code
+      throw err
+    }
+    const blob = await res.blob()
+    return { blob, filename: dispositionFilename(res.headers.get('Content-Disposition')) }
+  } catch (err) {
+    if (err.name === 'AbortError') throw new Error('Download timed out', { cause: err })
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 const discovery = (path) => _isReplica
@@ -256,6 +309,15 @@ export const api = {
   listFolders: () => discovery('/folders'),
   listPlugins: () => discovery('/plugins'),
   listZFSDatasets: () => discovery('/zfs'),
+  // Flash Drive Backup scopes and the safety exclusions the engine always
+  // applies, for the Job Editor's read-only chips (#796).
+  getFlashPreset: () => request('GET', '/presets/flash'),
+  // Flash Drive downloads (#797): the Unraid USB Creator compatible ZIP
+  // ({ item?, disable_autostart?, passphrase?, paths? }) and one file
+  // ({ item?, path, disable_autostart?, passphrase? }). Both resolve to
+  // { blob, filename }.
+  downloadFlashZip: (rpId, body = {}) => downloadPost(`/restore-points/${rpId}/flash-zip`, body),
+  downloadFlashFile: (rpId, body) => downloadPost(`/restore-points/${rpId}/flash-file`, body),
 
   // Settings
   getSettings: () => request('GET', '/settings'),
@@ -306,8 +368,24 @@ export const api = {
   getAppdataPath: () => request('GET', '/settings/appdata'),
   setAppdataPath: (path) => request('PUT', '/settings/appdata', { path }),
 
-  // Discord
-  testDiscordWebhook: (webhookUrl) => request('POST', '/settings/discord/test', { webhook_url: webhookUrl }),
+  // Notification Channels (ADR 0015). A test send may wait on a slow
+  // endpoint, so it gets the long timeout.
+  getNotificationEvents: () => request('GET', '/notifications/events'),
+  listNotificationChannels: () => request('GET', '/notifications/channels'),
+  getNotificationChannel: (id) => request('GET', `/notifications/channels/${id}`),
+  createNotificationChannel: (data) => request('POST', '/notifications/channels', data),
+  updateNotificationChannel: (id, data) => request('PUT', `/notifications/channels/${id}`, data),
+  deleteNotificationChannel: (id) => request('DELETE', `/notifications/channels/${id}`),
+  testNotificationChannel: (id) => request('POST', `/notifications/channels/${id}/test`, null, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+  testNotificationDraft: (draft) => request('POST', '/notifications/channels/test', draft, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+  // Dead Man's Switch (#788). Test Pings may retry once, so they get the long timeout.
+  getDeadMansSwitch: () => request('GET', '/dead-mans-switch'),
+  updateDeadMansSwitch: (data) => request('PUT', '/dead-mans-switch', data),
+  testDeadMansSwitch: (draft = null) => request('POST', '/dead-mans-switch/test', draft, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+  getJobDeadMansSwitch: (jobId) => request('GET', `/jobs/${jobId}/dead-mans-switch`),
+  updateJobDeadMansSwitch: (jobId, data) => request('PUT', `/jobs/${jobId}/dead-mans-switch`, data),
+  deleteJobDeadMansSwitch: (jobId) => request('DELETE', `/jobs/${jobId}/dead-mans-switch`),
+  testJobDeadMansSwitch: (jobId, draft = null) => request('POST', `/jobs/${jobId}/dead-mans-switch/test`, draft, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
 
   // Server key (vault.key) as the raw file, for an off-server copy (#451).
   downloadServerKey: async () => {
@@ -321,6 +399,21 @@ export const api = {
       throw err
     }
     return res.blob()
+  },
+  // Disaster Recovery Kit ZIP (#784). vault.key goes in only when asked for,
+  // and the daemon allows that only from its own host.
+  exportRecoveryKit: async (includeServerKey = false) => {
+    const { url, options } = buildApiRequest('POST', '/recovery/kit', { body: { include_server_key: includeServerKey === true } })
+    const res = await fetch(url, options)
+    noteUnauthorized(res)
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      const err = new Error(data.error || `HTTP ${res.status}`)
+      err.status = res.status
+      throw err
+    }
+    const match = /filename="(vault-dr-kit-[A-Za-z0-9._-]+\.zip)"/.exec(res.headers.get('content-disposition') || '')
+    return { blob: await res.blob(), filename: match ? match[1] : 'vault-dr-kit.zip' }
   },
   // After a recovery, re-seal dedup destinations with this server's key using
   // the backup passphrase (#451). An empty passphrase only reports status.
@@ -360,6 +453,15 @@ export const api = {
 
   // Recovery
   getRecoveryPlan: () => request('GET', '/recovery/plan'),
+  // Restore Drills (#793): restore Database Dumps into Vault-owned staging
+  // and check them. Starting resolves to the running drill; 409 means another
+  // drill is running.
+  getRecoveryDrills: () => request('GET', '/recovery/drills'),
+  startJobDrill: (jobId) => request('POST', `/jobs/${jobId}/drills`, {}),
+  startRestorePointDrill: (jobId, rpId) => request('POST', `/jobs/${jobId}/restore-points/${rpId}/drills`, {}),
+  listJobDrills: (jobId, limit = 50) => request('GET', `/jobs/${jobId}/drills?limit=${limit}`),
+  getJobDrill: (jobId, drillId) => request('GET', `/jobs/${jobId}/drills/${drillId}`),
+  cancelJobDrill: (jobId, drillId) => request('POST', `/jobs/${jobId}/drills/${drillId}/cancel`, {}),
   // Disaster recovery: audit configured storage/job-item paths against this
   // server's filesystem, then remap the ones that no longer exist.
   pathAudit: () => request('GET', '/recovery/path-audit'),

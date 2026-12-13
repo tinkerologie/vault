@@ -207,6 +207,41 @@ describe('labels and error hints (#694, #711)', () => {
     expect(within(details).getByText(raw)).toBeTruthy()
   })
 
+  it('badges Snapshot-and-Resume per container item (#799)', async () => {
+    const log = JSON.stringify([
+      { name: 'plex', type: 'container', status: 'ok', snapshot_mode: 'zfs', container_downtime_ms: 3100 },
+      { name: 'sonarr', type: 'container', status: 'ok', snapshot_mode: 'fallback', snapshot_fallback_reason: '/mnt/user/tv spans 2 disks or pools' },
+      { name: 'db', type: 'container', status: 'failed', error: 'checksum mismatch in chunk 42', snapshot_mode: 'disabled' },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+    render(History)
+    const zfs = await screen.findByText('ZFS Snapshot')
+    expect(zfs.getAttribute('title')).toMatch(/down for 3.1s/)
+    expect(screen.getByText('Fallback').getAttribute('title')).toMatch(/spans 2 disks or pools/)
+    expect(screen.queryByText('btrfs Snapshot')).toBeNull()
+  })
+
+  it('names the Container Group of a container item (#800)', async () => {
+    const log = JSON.stringify([{ name: 'immich', type: 'container', status: 'ok', container_group: 'photos', snapshot_mode: 'zfs' }])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+    render(History)
+    const chip = await screen.findByText('Group: photos')
+    expect(chip.getAttribute('title')).toMatch(/Stopped and started together with its Container Group "photos"/)
+  })
+
+  it('badges post-backup auto-update outcomes (#801)', async () => {
+    const log = JSON.stringify([
+      { name: 'plex', type: 'container', status: 'ok', auto_update: { status: 'updated', old_digest: 'sha256:aaaaaaaaaaaa', new_digest: 'sha256:bbbbbbbbbbbb' } },
+      { name: 'sonarr', type: 'container', status: 'ok', auto_update: { status: 'rolled_back', error: 'health check failed' } },
+      { name: 'radarr', type: 'container', status: 'ok', auto_update: { status: 'up_to_date' } },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+    render(History)
+    expect((await screen.findByText('Updated')).closest('[data-auto-update]').getAttribute('title')).toMatch(/sha256:aaaaaaaaaaaa → sha256:bbbbbbbbbbbb/)
+    expect(screen.getByText('Rolled back').closest('[data-auto-update]').getAttribute('title')).toMatch(/health check failed/)
+    expect(screen.queryByText('Update failed')).toBeNull()
+  })
+
   it('shows an unknown error as raw text', async () => {
     api.getHistory.mockResolvedValue([{ ...failed, log: JSON.stringify([{ name: 'db', type: 'container', status: 'failed', error: 'checksum mismatch in chunk 42' }]) }])
     render(History)

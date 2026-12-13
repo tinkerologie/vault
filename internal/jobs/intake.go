@@ -11,6 +11,7 @@ import (
 	"log"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
@@ -68,12 +69,32 @@ func (i *Intake) SetConfigChangeHook(fn ConfigChangeHook) { i.onChange = fn }
 
 // Create validates and commits a new Job and its items, then runs the effects.
 func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, error) {
+	// New Jobs follow the Unraid Docker-tab order unless the caller chose
+	// otherwise; the runner falls back to custom where userprefs.cfg is
+	// absent (#798).
+	if job.ContainerOrder == "" {
+		job.ContainerOrder = db.ContainerOrderUnraid
+	}
+	if job.RespectAutostartDelays == nil {
+		delays := job.ContainerOrder == db.ContainerOrderUnraid
+		job.RespectAutostartDelays = &delays
+	}
+	// Cold VM backups keep the pre-#836 behaviour unless the caller chose.
+	if job.VMShutdownTimeoutSeconds == 0 {
+		job.VMShutdownTimeoutSeconds = db.DefaultVMShutdownTimeoutSeconds
+	}
+	if job.VMShutdownFailurePolicy == "" {
+		job.VMShutdownFailurePolicy = db.VMShutdownPolicyForce
+	}
+	if job.AutoUpdateObserveSeconds == 0 {
+		job.AutoUpdateObserveSeconds = db.DefaultAutoUpdateObserveSeconds
+	}
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
 	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, checkMutation(job, items))
 	if err != nil {
-		return db.Job{}, nil, err
+		return db.Job{}, nil, channelSelectionError(err)
 	}
 	i.applyEffects()
 	return saved, savedItems, nil
@@ -93,7 +114,7 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 			if job.Enabled {
 				return db.Job{}, nil, invalid("enabled", "legacy history jobs cannot be enabled")
 			}
-			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" {
+			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" || job.DrillSchedule != "" {
 				return db.Job{}, nil, invalid("schedule", "legacy history jobs cannot have backup or verify schedules")
 			}
 		} else if current.IsProductionLocked() && job.Enabled {
@@ -104,16 +125,53 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		job.JobKind = current.JobKind
 		job.MigrationSessionID = current.MigrationSessionID
 		job.ScheduleLocked = current.ScheduleLocked
+		// A caller that predates #798 omits these; keep the saved values.
+		if job.ContainerOrder == "" {
+			job.ContainerOrder = current.ContainerOrder
+		}
+		if job.RespectAutostartDelays == nil {
+			job.RespectAutostartDelays = current.RespectAutostartDelays
+		}
+		if job.DefaultStopTimeoutSeconds == nil {
+			job.DefaultStopTimeoutSeconds = current.DefaultStopTimeoutSeconds
+		}
+		// A caller that predates #799 omits snapshot_resume.
+		if job.SnapshotResume == nil {
+			job.SnapshotResume = current.SnapshotResume
+		}
+		// A caller that predates #801 omits auto_update_containers.
+		if job.AutoUpdateContainers == nil {
+			job.AutoUpdateContainers = current.AutoUpdateContainers
+		}
+		if job.AutoUpdateObserveSeconds == 0 {
+			job.AutoUpdateObserveSeconds = current.AutoUpdateObserveSeconds
+		}
+		// Likewise a caller that predates #836.
+		if job.VMShutdownTimeoutSeconds == 0 {
+			job.VMShutdownTimeoutSeconds = current.VMShutdownTimeoutSeconds
+		}
+		if job.VMShutdownFailurePolicy == "" {
+			job.VMShutdownFailurePolicy = current.VMShutdownFailurePolicy
+		}
 	}
 	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
 	if errors.Is(err, db.ErrNotFound) {
 		return db.Job{}, nil, ErrJobNotFound
 	}
 	if err != nil {
-		return db.Job{}, nil, err
+		return db.Job{}, nil, channelSelectionError(err)
 	}
 	i.applyEffects()
 	return saved, savedItems, nil
+}
+
+// channelSelectionError reports a Notification Channel selection naming a
+// missing channel as a validation error.
+func channelSelectionError(err error) error {
+	if errors.Is(err, db.ErrUnknownNotificationChannel) || errors.Is(err, db.ErrTooManyNotificationChannels) {
+		return invalidCause("notification_channel_ids", err, "%s", err.Error())
+	}
+	return err
 }
 
 // DeleteOptions controls how far a Delete goes.
@@ -222,6 +280,12 @@ func (i *Intake) checkRequest(job *db.Job, items []db.JobItem) error {
 	if err := normalize(job); err != nil {
 		return err
 	}
+	if err := validateContainerItemSettings(items); err != nil {
+		return err
+	}
+	if err := validateSQLiteItemSettings(items); err != nil {
+		return err
+	}
 	return i.checkFolderPaths(items)
 }
 
@@ -233,7 +297,7 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 			if job.Enabled {
 				return invalid("enabled", "legacy history jobs cannot be enabled")
 			}
-			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" {
+			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" || job.DrillSchedule != "" {
 				return invalid("schedule", "legacy history jobs cannot have backup or verify schedules")
 			}
 			if destID != current.StorageDestID {
@@ -278,6 +342,9 @@ func (i *Intake) checkFolderPaths(items []db.JobItem) error {
 		}
 		if item.ItemType != "folder" {
 			continue
+		}
+		if err := checkFlashSettings(item); err != nil {
+			return err
 		}
 		path, err := folderSourcePath(item)
 		if err != nil {
@@ -335,4 +402,17 @@ func (i *Intake) applyEffects() {
 			"entity": "job",
 		})
 	}
+}
+
+// checkFlashSettings validates the scope settings of a Flash Drive item. Other
+// folder items are left alone; malformed JSON is reported by the path check.
+func checkFlashSettings(item db.JobItem) error {
+	var settings map[string]any
+	if json.Unmarshal([]byte(item.Settings), &settings) != nil || !flash.IsItem(item.ItemType, settings) {
+		return nil
+	}
+	if err := flash.ValidateSettings(settings); err != nil {
+		return invalidCause("items", err, "Flash Drive item: %s", err.Error())
+	}
+	return nil
 }

@@ -40,7 +40,7 @@ It sends progress updates over WebSocket.
 - Password-based encryption with age.
 - Content-defined deduplication with a repository for each destination. Use `vault dedup gc` and `vault dedup repair` for maintenance.
 - SHA-256 verification after a backup and on-demand verification of restore points.
-- Discord notifications for backup success or failure.
+- Notification Channels for backup, restore and Anomaly alerts: the built-in Unraid channel, Discord, ntfy, Pushover, Gotify, Slack, Telegram and a signed Generic Webhook, chosen per Job.
 
 **Scheduling**
 

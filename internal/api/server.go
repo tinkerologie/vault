@@ -18,6 +18,7 @@ import (
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/engine"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	mcpserver "github.com/tinkerologie/vault/internal/mcp"
@@ -53,6 +54,7 @@ type Server struct {
 	db                   *db.DB
 	hub                  *ws.Hub
 	runner               *runner.Runner
+	drills               *drill.Service
 	syncer               *replication.Syncer
 	router               *chi.Mux
 	config               ServerConfig
@@ -71,15 +73,18 @@ type Server struct {
 	jobHandler      *handlers.JobHandler
 	// jobIntake is the Job Intake module shared by the REST and MCP
 	// adapters; held here so late-bound hooks reach it too.
-	jobIntake          *jobintake.Intake
-	storageHandler     *handlers.StorageHandler
-	replicationHandler *handlers.ReplicationHandler
-	anomalyHandler     *handlers.AnomalyHandler
-	recoveryHandler    *handlers.RecoveryHandler
-	mountHandler       *handlers.MountHandler
-	mountMgr           *mount.Manager
-	migrationService   *migration.Service
-	migrationHandler   *handlers.MigrationHandler
+	jobIntake           *jobintake.Intake
+	storageHandler      *handlers.StorageHandler
+	replicationHandler  *handlers.ReplicationHandler
+	anomalyHandler      *handlers.AnomalyHandler
+	recoveryHandler     *handlers.RecoveryHandler
+	mountHandler        *handlers.MountHandler
+	mountMgr            *mount.Manager
+	migrationService    *migration.Service
+	migrationHandler    *handlers.MigrationHandler
+	notificationHandler *handlers.NotificationHandler
+	// deadMansSwitchHandler serves the Dead Man's Switch settings (#788).
+	deadMansSwitchHandler *handlers.DeadMansSwitchHandler
 
 	// configChangeHook is called after any handler mutates persistent
 	// configuration. It flushes the DB to USB flash.
@@ -120,6 +125,11 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 		config: cfg,
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
+	// Restore Drills (#793, ADR 0016): SQLite on the host, and the Docker
+	// kinds (#794), which connect to Docker only when a drill needs it.
+	s.drills = drill.NewService(database, s.runner, drill.Limits{},
+		drill.AllKinds(openDumpDriller, database)...)
+	s.drills.SetContainerReaper(reapDrillContainers)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
 	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)
 	migOpts = append(migOpts,
@@ -205,8 +215,22 @@ func (s *Server) SetConfigChangeHook(fn handlers.ConfigChangeHook) {
 	if s.migrationHandler != nil {
 		s.migrationHandler.SetConfigChangeHook(fn)
 	}
+	if s.notificationHandler != nil {
+		s.notificationHandler.SetConfigChangeHook(fn)
+	}
+	if s.deadMansSwitchHandler != nil {
+		s.deadMansSwitchHandler.SetConfigChangeHook(fn)
+	}
 	if s.syncer != nil {
 		s.syncer.SetConfigChangeHook(fn)
+	}
+}
+
+// SetDeadMansSwitchReconfigure installs the callback that wakes the Global
+// Dead Man's Switch loop after its settings change (#788).
+func (s *Server) SetDeadMansSwitchReconfigure(fn func()) {
+	if s.deadMansSwitchHandler != nil {
+		s.deadMansSwitchHandler.SetReconfigure(fn)
 	}
 }
 
@@ -235,6 +259,12 @@ func (s *Server) Hub() *ws.Hub {
 // Runner returns the backup runner for external use (e.g., scheduler).
 func (s *Server) Runner() *runner.Runner {
 	return s.runner
+}
+
+// Drills returns the Restore Drill service, for daemon start-up recovery and
+// the drill scheduler.
+func (s *Server) Drills() *drill.Service {
+	return s.drills
 }
 
 // MountManager returns the mount lifecycle manager.

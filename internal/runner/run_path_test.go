@@ -76,19 +76,34 @@ func TestUniqueRunPath(t *testing.T) {
 	}
 	// An ambiguous error (e.g. permission error rather than NotExist) on candidate
 	// must fall back to the run ID instead of assuming the candidate is free.
+	// Root reads a mode-0 directory anyway, so the case cannot be built there.
+	t.Run("unreadable candidate", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		uniqueRunPathUnreadable(t, base)
+	})
+}
+
+func uniqueRunPathUnreadable(t *testing.T, base string) {
+	t.Helper()
 	unreadableParent := t.TempDir()
 	unreadableDir := filepath.Join(unreadableParent, "unreadable")
 	if err := os.MkdirAll(unreadableDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	candPath := filepath.Join(unreadableDir, "nightly", "2026-09-15_143000")
-	if err := os.MkdirAll(candPath, 0o000); err == nil {
-		t.Cleanup(func() { _ = os.Chmod(candPath, 0o755) })
-		unreadableCfg, _ := json.Marshal(map[string]string{"path": unreadableDir})
-		unreadableDest := db.StorageDestination{Name: "unreadable", Type: "local", Config: string(unreadableCfg)}
-		if got := uniqueRunPath(unreadableDest, base, 45); got != base+"-r45" {
-			t.Errorf("got %q, want fallback %q on ambiguous error", got, base+"-r45")
-		}
+	if err := os.MkdirAll(candPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(candPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(candPath, 0o755) })
+	unreadableCfg, _ := json.Marshal(map[string]string{"path": unreadableDir})
+	unreadableDest := db.StorageDestination{Name: "unreadable", Type: "local", Config: string(unreadableCfg)}
+	if got := uniqueRunPath(unreadableDest, base, 45); got != base+"-r45" {
+		t.Errorf("got %q, want fallback %q on ambiguous error", got, base+"-r45")
 	}
 }
 

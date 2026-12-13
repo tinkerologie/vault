@@ -562,6 +562,20 @@ type updateJobInput struct {
 	VMMode          string `json:"vm_mode,omitempty"`
 	NotifyOn        string `json:"notify_on,omitempty"`
 	VerifyBackup    *bool  `json:"verify_backup,omitempty"`
+	// Container orchestration (#798).
+	ContainerOrder            string `json:"container_order,omitempty" jsonschema:"unraid (Docker-tab order) or custom (item order)"`
+	RespectAutostartDelays    *bool  `json:"respect_autostart_delays,omitempty" jsonschema:"apply Unraid post-start waits when restarting stopped containers"`
+	DefaultStopTimeoutSeconds *int   `json:"default_stop_timeout_seconds,omitempty" jsonschema:"graceful stop timeout 1-600 s, or 0 for the Docker default"`
+	// Snapshot-and-Resume (#799).
+	SnapshotResume *bool `json:"snapshot_resume,omitempty" jsonschema:"stop each container only long enough for a read-only ZFS or btrfs snapshot, then archive from the snapshot"`
+	// Post-backup auto-update (#801).
+	AutoUpdateContainers *bool `json:"auto_update_containers,omitempty" jsonschema:"after a successful backup, pull each container's image tag and recreate it on a newer image, rolling back if it fails its health check"`
+	// Cold VM graceful shutdown (#836).
+	AutoUpdateObserveSeconds *int   `json:"auto_update_observe_seconds,omitempty" jsonschema:"auto-update: seconds a container without a HEALTHCHECK must keep running on its new image, 30-300 (default 30)"`
+	VMShutdownTimeoutSeconds *int   `json:"vm_shutdown_timeout_seconds,omitempty" jsonschema:"cold VM backups: seconds to wait for a graceful guest shutdown, 30-3600 (default 300)"`
+	VMShutdownFailurePolicy  string `json:"vm_shutdown_failure_policy,omitempty" jsonschema:"cold VM backups when the guest does not shut down in time: force (power off and continue) or abort (fail the item and notify)"`
+	// Scheduled Restore Drills (#795).
+	DrillSchedule *string `json:"drill_schedule,omitempty" jsonschema:"cron expression for scheduled Restore Drills of the latest Restore Point, or an empty string for manual drills only"`
 }
 
 func (s *MCPServer) addUpdateJobTool() {
@@ -614,6 +628,41 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.VerifyBackup != nil {
 			job.VerifyBackup = *input.VerifyBackup
+		}
+		if input.ContainerOrder != "" {
+			job.ContainerOrder = input.ContainerOrder
+		}
+		if input.RespectAutostartDelays != nil {
+			job.RespectAutostartDelays = input.RespectAutostartDelays
+		}
+		if input.DefaultStopTimeoutSeconds != nil {
+			job.DefaultStopTimeoutSeconds = input.DefaultStopTimeoutSeconds
+		}
+		if input.SnapshotResume != nil {
+			job.SnapshotResume = input.SnapshotResume
+		}
+		if input.AutoUpdateContainers != nil {
+			job.AutoUpdateContainers = input.AutoUpdateContainers
+		}
+		if input.AutoUpdateObserveSeconds != nil {
+			job.AutoUpdateObserveSeconds = *input.AutoUpdateObserveSeconds
+			if job.AutoUpdateObserveSeconds == 0 {
+				job.AutoUpdateObserveSeconds = -1
+			}
+		}
+		if input.VMShutdownTimeoutSeconds != nil {
+			// 0 would mean "keep" to Job Intake; send it as an out-of-range
+			// value so the caller gets the validation error.
+			job.VMShutdownTimeoutSeconds = *input.VMShutdownTimeoutSeconds
+			if job.VMShutdownTimeoutSeconds == 0 {
+				job.VMShutdownTimeoutSeconds = -1
+			}
+		}
+		if input.VMShutdownFailurePolicy != "" {
+			job.VMShutdownFailurePolicy = input.VMShutdownFailurePolicy
+		}
+		if input.DrillSchedule != nil {
+			job.DrillSchedule = *input.DrillSchedule
 		}
 		// The merge above is this tool's own concern — it is how an
 		// optional-field MCP schema turns into a whole Job. The write itself
@@ -671,9 +720,10 @@ func validateStorageConfig(storageType, configJSON string) error {
 }
 
 type createStorageInput struct {
-	Name   string `json:"name"`
-	Type   string `json:"type"`
-	Config string `json:"config"`
+	Name            string `json:"name"`
+	Type            string `json:"type"`
+	Config          string `json:"config"`
+	CountsAsOffsite *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit for the backend default (local no, remote yes)"`
 }
 
 // addCreateStorageTool registers create_storage. The config is validated by
@@ -684,9 +734,10 @@ func (s *MCPServer) addCreateStorageTool() {
 		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp. Config is a JSON string with the backend-specific configuration.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input createStorageInput) (*mcp.CallToolResult, any, error) {
 		dest := db.StorageDestination{
-			Name:   input.Name,
-			Type:   input.Type,
-			Config: input.Config,
+			Name:            input.Name,
+			Type:            input.Type,
+			Config:          input.Config,
+			CountsAsOffsite: input.CountsAsOffsite,
 		}
 		// Validate like the REST API does, so an unsafe local root (#514)
 		// or a broken config is never persisted.
@@ -703,10 +754,11 @@ func (s *MCPServer) addCreateStorageTool() {
 }
 
 type updateStorageInput struct {
-	ID     int64  `json:"id"`
-	Name   string `json:"name,omitempty"`
-	Type   string `json:"type,omitempty"`
-	Config string `json:"config,omitempty"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name,omitempty"`
+	Type            string `json:"type,omitempty"`
+	Config          string `json:"config,omitempty"`
+	CountsAsOffsite *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit to keep the current setting"`
 }
 
 // addUpdateStorageTool registers update_storage. A changed type or config is
@@ -722,6 +774,9 @@ func (s *MCPServer) addUpdateStorageTool() {
 		}
 		if input.Name != "" {
 			dest.Name = input.Name
+		}
+		if input.CountsAsOffsite != nil {
+			dest.CountsAsOffsite = input.CountsAsOffsite
 		}
 		storedType := dest.Type
 		if input.Type != "" {
@@ -909,11 +964,13 @@ func (s *MCPServer) addGetHealthSummaryTool() {
 		Name: "get_health_summary",
 		Description: "Get an aggregated health summary including health score, protection rate, and recent backup statistics. " +
 			"Items are classified as protected (a recent enough restore point), out of date (the newest restore point is older " +
-			"than the job's schedule allows), or pending (in a job, not yet backed up), the same way the Vault Dashboard counts them",
+			"than the job's schedule allows), or pending (in a job, not yet backed up), the same way the Vault Dashboard counts them. " +
+			"setup_checklist lists the Setup Readiness Checklist steps (stable id, complete) and whether the Dashboard keeps it collapsed. " +
+			"drills_passing and drills_failing count Database Dump items by their latest Restore Drill; last_drill_at is when the latest drill finished",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ getHealthSummaryInput) (*mcp.CallToolResult, any, error) {
 		// One computation with GET /health/summary, so assistants and the
 		// Dashboard never disagree about what is protected (#708).
-		result, err := health.BuildSummary(ctx, s.db, time.Now())
+		result, err := health.BuildSummary(ctx, s.db, time.Now(), health.WithReadOnly(s.config.ReadOnly))
 		if err != nil {
 			return nil, nil, fmt.Errorf("building health summary: %w", err)
 		}

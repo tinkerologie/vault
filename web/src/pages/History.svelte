@@ -12,6 +12,8 @@
   import { getProgress, handleProgressMessage, restoreFromStatus } from '../lib/progress.svelte.js'
   import Skeleton from '../components/Skeleton.svelte'
   import RestoreRequestList from '../components/RestoreRequestList.svelte'
+  import SnapshotResumeBadge from '../components/SnapshotResumeBadge.svelte'
+  import AutoUpdateBadge from '../components/AutoUpdateBadge.svelte'
   import VmReadinessResult from '../components/VmReadinessResult.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import SizeChart from '../components/SizeChart.svelte'
@@ -1072,6 +1074,16 @@
                               {/if}
                               {#if item.verified}
                                 <span class="text-xs px-1.5 py-0.5 rounded bg-success/15 text-success shrink-0">verified</span>
+                              {/if}
+                              {#if item.type === 'container' && item.container_group}
+                                <span
+                                  class="text-xs px-1.5 py-0.5 rounded bg-surface-4 text-text-muted shrink-0 truncate max-w-40"
+                                  title={`Stopped and started together with its Container Group "${item.container_group}"`}
+                                >Group: {item.container_group}</span>
+                              {/if}
+                              {#if item.type === 'container'}
+                                <SnapshotResumeBadge {item} />
+                                <AutoUpdateBadge {item} />
                               {/if}
                               {#if item.error && !errorHint(item.error)}
                                 <span class="text-xs text-danger ml-auto min-w-0 break-words">{item.error}</span>

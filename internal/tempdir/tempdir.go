@@ -61,10 +61,14 @@ func cachePaths() []string {
 	return cachePathsVal
 }
 
-// SetCachePathsForTest overrides the cache paths used by this package.
-// Returns a cleanup function that restores the original behaviour.
-// This is intended for use in tests only.
+// SetCachePathsForTest overrides the cache paths used by this package; nil
+// means no cache paths, never the host's discovered pools, so tests stay
+// hermetic on an Unraid server. Returns a cleanup function that restores the
+// original behaviour. This is intended for use in tests only.
 func SetCachePathsForTest(paths []string) func() {
+	if paths == nil {
+		paths = []string{}
+	}
 	cachePathsMu.Lock()
 	cachePathsTest = paths
 	cachePathsMu.Unlock()
@@ -193,6 +197,9 @@ type StagingInfo struct {
 	DiskFreeBytes  uint64        `json:"disk_free_bytes"`
 	DiskTotalBytes uint64        `json:"disk_total_bytes"`
 	Cascade        []CascadeItem `json:"cascade"`
+	// DrillStagingWarning says why Restore Drills will not use the override
+	// (#793): it is on the flash drive or a user share. Backups still may.
+	DrillStagingWarning string `json:"drill_staging_warning,omitempty"`
 }
 
 // CascadeItem represents one level of the staging cascade.
@@ -206,13 +213,42 @@ type CascadeItem struct {
 // It returns the path and a cleanup function that removes the temp dir and
 // prunes its empty parent .vault-stage directory.
 func CreateBackupDir(dest StorageConfig, override string) (string, func(), error) {
-	return createDir(dest, "backup-*", override, nil)
+	return createDir(dest, "backup-*", override, nil, true)
 }
 
 // CreateRestoreDir creates a temporary staging directory for a restore operation.
 // Same cascade strategy as CreateBackupDir.
 func CreateRestoreDir(dest StorageConfig, override string) (string, func(), error) {
-	return createDir(dest, "restore-*", override, nil)
+	return createDir(dest, "restore-*", override, nil, true)
+}
+
+// drillPrefix names Restore Drill staging directories inside .vault-stage.
+const drillPrefix = "drill-"
+
+// ErrNoDrillStaging reports that no staging location other than the system
+// temp directory is usable. Restore Drills never stage there: on Unraid it is
+// RAM, and a drill extracts whole Backup Items.
+var ErrNoDrillStaging = errors.New("no staging location for a Restore Drill: set a staging directory under /mnt in Settings → Temporary Work Area, or add a cache pool")
+
+// ReapDrillDirs removes leftover Restore Drill staging directories from the
+// override and every cache pool's .vault-stage. Call it only when no drill is
+// running: at daemon start and before a drill creates its staging.
+func ReapDrillDirs(override string) int {
+	bases := cachePaths()
+	if override != "" {
+		bases = append([]string{override}, bases...)
+	}
+	seen := map[string]bool{}
+	removed := 0
+	for _, base := range bases {
+		stageBase := filepath.Join(base, StageDirName)
+		if seen[stageBase] {
+			continue
+		}
+		seen[stageBase] = true
+		removed += cleanStageDirMatching(stageBase, func(name string) bool { return strings.HasPrefix(name, drillPrefix) })
+	}
+	return removed
 }
 
 // PreviewRestoreStaging reports where the classic restore cascade would stage
@@ -255,7 +291,7 @@ func stagingProbePath(base string) string {
 // CreateRestoreDirOutside uses the restore cascade without writing staging
 // data beneath the reviewed target, where replacement could delete it.
 func CreateRestoreDirOutside(override string, targets ...string) (string, func(), error) {
-	return createDir(StorageConfig{}, "restore-*", override, targets)
+	return createDir(StorageConfig{}, "restore-*", override, targets, true)
 }
 
 func allowedStagingBase(base, child string, avoid []string) bool {
@@ -280,7 +316,7 @@ func allowedStagingBase(base, child string, avoid []string) bool {
 }
 
 // createDir implements the cascade strategy for both backup and restore dirs.
-func createDir(dest StorageConfig, pattern, override string, avoid []string) (string, func(), error) {
+func createDir(dest StorageConfig, pattern, override string, avoid []string, systemTemp bool) (string, func(), error) {
 	// Try override first.
 	if override != "" && allowedStagingBase(override, StageDirName, avoid) {
 		if info, err := os.Stat(override); err == nil && info.IsDir() {
@@ -343,6 +379,9 @@ func createDir(dest StorageConfig, pattern, override string, avoid []string) (st
 	}
 
 	// System temp dir fallback.
+	if !systemTemp {
+		return "", nil, ErrNoDrillStaging
+	}
 	if !allowedStagingBase(os.TempDir(), "", avoid) {
 		return "", nil, errors.New("no restore staging location outside the reviewed target")
 	}
@@ -489,13 +528,20 @@ func CleanupStale(destinations []StorageConfig) {
 // /etc removed at the next daemon start. The handle is opened once and compared
 // with the Lstat result, then used for all deletion.
 func cleanStageDir(stageBase string) {
+	cleanStageDirMatching(stageBase, nil)
+}
+
+// cleanStageDirMatching is cleanStageDir limited to the entries match accepts
+// (every entry when match is nil). It returns how many it removed.
+func cleanStageDirMatching(stageBase string, match func(name string) bool) int {
+	removed := 0
 	info, err := os.Lstat(stageBase)
 	if err != nil {
-		return // directory doesn't exist or unreadable — nothing to clean
+		return 0 // directory doesn't exist or unreadable — nothing to clean
 	}
 	if !info.IsDir() {
 		log.Printf("tempdir: not cleaning %s: it is not a real directory", stageBase)
-		return
+		return 0
 	}
 	// A share writer can swap an ancestor of stageBase for a symlink before the
 	// daemon starts, and resolving follows it. So the resolved directory must sit
@@ -511,39 +557,44 @@ func cleanStageDir(stageBase string) {
 	}
 	if err != nil {
 		log.Printf("tempdir: not cleaning %s: %v", stageBase, err)
-		return
+		return removed
 	}
 	root, err := safepath.OpenPinnedDir(resolved)
 	if err != nil {
 		log.Printf("tempdir: not cleaning %s: %v", stageBase, err)
-		return
+		return removed
 	}
 	defer root.Close()
 	opened, err := root.Stat(".")
 	if err != nil || !os.SameFile(info, opened) {
 		log.Printf("tempdir: not cleaning %s: it changed while being opened", stageBase)
-		return
+		return removed
 	}
 	dir, err := root.Open(".")
 	if err != nil {
-		return
+		return removed
 	}
 	entries, err := dir.ReadDir(-1)
 	_ = dir.Close()
 	if err != nil {
-		return
+		return removed
 	}
 
 	for _, entry := range entries {
+		if match != nil && !match(entry.Name()) {
+			continue
+		}
 		p := filepath.Join(stageBase, entry.Name())
 		if err := root.RemoveAll(entry.Name()); err != nil {
 			log.Printf("tempdir: warning: failed to clean stale dir %s: %v", p, err)
 		} else {
+			removed++
 			log.Printf("tempdir: cleaned stale staging dir %s", p)
 		}
 	}
 
 	pruneEmpty(stageBase)
+	return removed
 }
 
 // cleanLegacyDirs removes leftover .vault-tmp directories from the old naming
@@ -562,7 +613,7 @@ func cleanLegacyDirs(seen map[string]bool) {
 // ResolveInfo returns information about which staging directory would be used,
 // without actually creating any directories.
 func ResolveInfo(destinations []StorageConfig, override string) StagingInfo {
-	info := StagingInfo{Override: override}
+	info := StagingInfo{Override: override, DrillStagingWarning: DrillStagingProblem(override)}
 
 	// Separate StageBeside destinations from normal local destinations.
 	var besideDests []string

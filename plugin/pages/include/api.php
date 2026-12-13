@@ -262,12 +262,18 @@ const VAULT_HTTP_TIMEOUT_DEFAULT = 10;
 const VAULT_HTTP_TIMEOUT_CONTENTS = 125;
 const VAULT_HTTP_TIMEOUT_MIGRATION = 605;
 const VAULT_HTTP_CONNECT_TIMEOUT = 5;
+// Flash Drive downloads restore the whole boot drive into staging before the
+// first byte, then stream it: daemon 30 min
+// (handlers.FlashExportWriteTimeout) < proxy 1830 s < browser.
+const VAULT_HTTP_TIMEOUT_DOWNLOAD = 1830;
 // cURL error code for an expired CURLOPT_TIMEOUT.
 const VAULT_CURLE_OPERATION_TIMEDOUT = 28;
 
 // Reports whether a request is one of the long-running routes above: GET
 // restore-point contents, POST dedup key rewrap, POST restore-request approval/review,
-// or POST storage health-check. The query string is ignored and the path must match exactly.
+// POST storage health-check, or POST alert tests (Notification Channel and Dead
+// Man's Switch, which may wait on a slow endpoint and retry). The query string is
+// ignored and the path must match exactly.
 function vault_is_long_request($method, $path) {
     $route = parse_url((string) $path, PHP_URL_PATH);
     if (!is_string($route)) {
@@ -277,7 +283,9 @@ function vault_is_long_request($method, $path) {
     return ($method === 'GET' && preg_match('#^/api/v1/jobs/[^/]+/restore-points/[^/]+/contents$#', $route) === 1)
         || ($method === 'POST' && $route === '/api/v1/storage/dedup-keys/rewrap')
         || ($method === 'POST' && preg_match('#^/api/v1/restore-requests/[a-f0-9]{32}/(approve|review)$#', $route) === 1)
-        || ($method === 'POST' && preg_match('#^/api/v1/storage/[1-9][0-9]*/health-check$#', $route) === 1);
+        || ($method === 'POST' && preg_match('#^/api/v1/storage/[1-9][0-9]*/health-check$#', $route) === 1)
+        || ($method === 'POST' && preg_match('#^/api/v1/notifications/channels/([1-9][0-9]*/)?test$#', $route) === 1)
+        || ($method === 'POST' && preg_match('#^/api/v1/(jobs/[1-9][0-9]*/)?dead-mans-switch/test$#', $route) === 1);
 }
 
 // Reports whether a request is a long-running guided migration operation whose
@@ -295,6 +303,75 @@ function vault_is_long_migration_request($method, $path) {
         || ($method === 'POST' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/schedules/[^/]+/validate$#', $route) === 1)
         || ($method === 'GET' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/artifacts/[1-9][0-9]*/contents$#', $route) === 1)
         || ($method === 'POST' && preg_match('#^/api/v1/migrations/appdata/sessions/[1-9][0-9]*/artifacts/[1-9][0-9]*/(restore|inplace-plan|inplace-restore)$#', $route) === 1);
+}
+
+// Reports whether a request is a Flash Drive download, which the proxy streams
+// to the browser instead of buffering (a boot drive ZIP can exceed 1 GB).
+function vault_is_stream_download($method, $path) {
+    $route = parse_url((string) $path, PHP_URL_PATH);
+    if (!is_string($route)) {
+        return false;
+    }
+    return strtoupper((string) $method) === 'POST'
+        && preg_match('#^/api/v1/restore-points/[1-9][0-9]*/flash-(zip|file)$#', $route) === 1;
+}
+
+// Streams one daemon response straight to the client: the status and the
+// download headers are sent with the first byte, then the body is relayed in
+// chunks without holding it in memory. Returns false, having sent nothing,
+// when the daemon could not be reached or answered no body at all.
+function vault_stream_request($method, $path, $payload = null, $extraHeaders = []) {
+    $ch = curl_init(vault_target_url($path));
+    $headers = array_merge([vault_proxy_header()], $extraHeaders);
+    $responseHeaders = [];
+    $started = false;
+    $start = static function($ch) use (&$responseHeaders, &$started) {
+        if ($started) {
+            return;
+        }
+        $started = true;
+        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        http_response_code($status > 0 ? $status : 502);
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Type: ' . ($responseHeaders['content-type'] ?? 'application/json'));
+        foreach (['content-disposition', 'cache-control', 'content-length'] as $name) {
+            if (!empty($responseHeaders[$name])) {
+                header(ucwords($name, '-') . ': ' . $responseHeaders[$name]);
+            }
+        }
+    };
+    curl_setopt($ch, CURLOPT_CUSTOMREQUEST, strtoupper($method));
+    curl_setopt($ch, CURLOPT_TIMEOUT, VAULT_HTTP_TIMEOUT_DOWNLOAD);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, VAULT_HTTP_CONNECT_TIMEOUT);
+    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+    curl_setopt($ch, CURLOPT_PROXY, '');
+    curl_setopt($ch, CURLOPT_HEADERFUNCTION, static function($curl, $headerLine) use (&$responseHeaders) {
+        $parts = explode(':', $headerLine, 2);
+        if (count($parts) === 2) {
+            $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+        }
+        return strlen($headerLine);
+    });
+    curl_setopt($ch, CURLOPT_WRITEFUNCTION, static function($curl, $chunk) use ($start) {
+        $start($curl);
+        echo $chunk;
+        flush();
+        return strlen($chunk);
+    });
+    if ($payload !== null && $payload !== '') {
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
+        $headers[] = 'Content-Type: application/json';
+    }
+    curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+    while (ob_get_level() > 0) {
+        ob_end_flush();
+    }
+    $ok = curl_exec($ch) !== false;
+    if ($ok) {
+        $start($ch);
+    }
+    unset($ch);
+    return $started;
 }
 
 // Returns the cURL CURLOPT_TIMEOUT (seconds) for a daemon request.

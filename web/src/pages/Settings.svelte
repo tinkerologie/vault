@@ -15,6 +15,7 @@
   import PathBrowser from '../components/PathBrowser.svelte'
   import Tooltip from '../components/Tooltip.svelte'
   import RetryDelaysEditor from '../components/RetryDelaysEditor.svelte'
+  import RestoreDrillLimits from '../components/RestoreDrillLimits.svelte'
   import ChangelogModal from '../components/ChangelogModal.svelte'
   import { setAnomalyEnabled, setReplicationEnabled } from '../lib/settings.svelte.js'
   import PasswordInput from '../components/PasswordInput.svelte'
@@ -22,6 +23,8 @@
   import { snapshot, guardUnload } from '../lib/unsaved.js'
   import { ICONS, ITEM_TYPE_ICONS } from '../lib/icons.js'
   import Switch from '../components/Switch.svelte'
+  import NotificationChannels from '../components/notifications/NotificationChannels.svelte'
+  import GlobalDeadMansSwitch from '../components/deadMansSwitch/GlobalDeadMansSwitch.svelte'
 
   let loading = $state(true)
   let health = $state(null)
@@ -103,15 +106,6 @@
   let appdataDefault = $state('/mnt/user/appdata')
   let appdataSaving = $state(false)
 
-  // Discord state
-  let discordWebhookUrl = $state('')
-  let discordNotifyOn = $state('always')
-  let discordBotUsername = $state('')
-  let discordBotAvatarUrl = $state('')
-  let discordMentionRoleId = $state('')
-  let discordMentionOn = $state('never')
-  let discordSaving = $state(false)
-  let discordTesting = $state(false)
 
   // Diagnostics state
   let diagnosticsDownloading = $state(false)
@@ -247,12 +241,6 @@
       } else {
         appdataPath = s?.appdata_path || '/mnt/user/appdata'
       }
-      discordWebhookUrl = s?.discord_webhook_url || ''
-      discordNotifyOn = s?.discord_notify_on || 'always'
-      discordBotUsername = s?.discord_bot_username || ''
-      discordBotAvatarUrl = s?.discord_bot_avatar_url || ''
-      discordMentionRoleId = s?.discord_mention_role_id || ''
-      discordMentionOn = s?.discord_mention_on || 'never'
       databaseInfo = dbInfo
       snapshotPathInput = dbInfo?.snapshot_path_override || ''
       historyRetention = String(s.history_retention_days ?? '365')
@@ -304,21 +292,6 @@
     }
   })
 
-  async function toggleNotifications() {
-    if (readOnly) return
-    const isEnabled = settings.notifications_enabled !== 'false'
-    const newVal = isEnabled ? 'false' : 'true'
-    saving = true
-    try {
-      settings = await api.updateSettings({ notifications_enabled: newVal })
-      showToast(newVal === 'true' ? 'Notifications enabled' : 'Notifications disabled', 'success')
-    } catch (e) {
-      showToast(e.message, 'error')
-    } finally {
-      saving = false
-    }
-  }
-
   async function toggleBackupTarget(key) {
     if (readOnly) return
     const isEnabled = settings[key] !== 'false'
@@ -349,42 +322,19 @@
     }
   }
 
-  async function saveDiscordSettings() {
+  // External offsite copy acknowledgement (#785): silences the No Offsite
+  // Copy warning when backups leave the server another way. Reversible.
+  async function toggleOffsiteAcknowledged() {
     if (readOnly) return
-    discordSaving = true
-    const sent = sending('discord')
+    const newVal = offsiteAcknowledged ? 'false' : 'true'
+    saving = true
     try {
-      settings = await api.updateSettings({
-        discord_webhook_url: discordWebhookUrl,
-        discord_notify_on: discordNotifyOn,
-        discord_bot_username: discordBotUsername,
-        discord_bot_avatar_url: discordBotAvatarUrl,
-        discord_mention_role_id: discordMentionRoleId,
-        discord_mention_on: discordMentionOn,
-      })
-      settleSave('discord', sent)
-      showToast('Discord settings saved', 'success')
+      settings = await api.updateSettings({ offsite_copy_acknowledged: newVal })
+      showToast(newVal === 'true' ? 'No Offsite Copy warning turned off' : 'No Offsite Copy warning turned on', 'success')
     } catch (e) {
       showToast(e.message, 'error')
     } finally {
-      discordSaving = false
-    }
-  }
-
-  async function testDiscord() {
-    if (readOnly) return
-    if (!discordWebhookUrl) {
-      showToast('Enter a webhook URL first', 'error')
-      return
-    }
-    discordTesting = true
-    try {
-      await api.testDiscordWebhook(discordWebhookUrl)
-      showToast('Test notification sent to Discord!', 'success')
-    } catch (e) {
-      showToast('Discord test failed: ' + e.message, 'error')
-    } finally {
-      discordTesting = false
+      saving = false
     }
   }
 
@@ -475,13 +425,13 @@
         usbBackupWarning = ''
         showToast(
           updated?.usb_backup_enabled !== false
-            ? 'USB flash backup enabled'
-            : 'USB flash backup disabled',
+            ? 'USB Database Shadow enabled'
+            : 'USB Database Shadow disabled',
           'success',
         )
       }
     } catch (e) {
-      usbBackupError = e?.message || 'Failed to update USB flash backup setting'
+      usbBackupError = e?.message || 'Failed to update USB Database Shadow setting'
       showToast(usbBackupError, 'error')
     } finally {
       usbBackupSaving = false
@@ -969,8 +919,8 @@
     }
   }
 
-  let notificationsOn = $derived(settings.notifications_enabled !== 'false')
   let backupRuleOn = $derived(settings.backup_rule_enabled !== 'false')
+  let offsiteAcknowledged = $derived(settings.offsite_copy_acknowledged === 'true')
   let containerBackupOn = $derived(settings.container_backup_enabled !== 'false')
   let vmBackupOn = $derived(settings.vm_backup_enabled !== 'false')
   let folderBackupOn = $derived(settings.folder_backup_enabled !== 'false')
@@ -987,6 +937,10 @@
   // first (#687, #719). Switching Settings tabs keeps the edits, so it never
   // asks. Switches and selects that save as soon as they change aren't here.
   const text = (v) => String(v ?? '')
+  /** @type {any} */
+  let deadMansDraft = $state(null)
+  /** @type {any} */
+  let deadMansSaved = $state(null)
   const sections = {
     // RetryDelaysEditor fills an empty value with one 15-minute row when it
     // first shows, which isn't an edit.
@@ -1000,10 +954,9 @@
     history: { label: 'History Retention', value: () => [text(historyRetention)] },
     database: { label: 'Database', value: () => [text(snapshotPathInput)] },
     memory: { label: 'Memory', value: () => [text(memoryLimitMb)] },
-    discord: {
-      label: 'Discord',
-      value: () => [discordWebhookUrl, discordNotifyOn, discordBotUsername, discordBotAvatarUrl, discordMentionRoleId, discordMentionOn],
-    },
+    // GlobalDeadMansSwitch edits this draft; it lives here so switching tabs
+    // keeps it, and is null until the switch has loaded.
+    deadMans: { label: 'Dead Man’s Switch', value: () => [deadMansDraft] },
     // Passphrase fields start empty and are cleared once saved or cancelled.
     encryption: {
       label: 'Encryption',
@@ -1045,7 +998,7 @@
     general: ['appdata', 'staging', 'history'],
     engine: ['retry', 'throttle', 'exclusions', 'dedup', 'anomaly'],
     security: ['encryption'],
-    notifications: ['discord'],
+    notifications: ['deadMans'],
     system: ['memory', 'database'],
   }
   function tabHasDirty(tabId) {
@@ -1373,6 +1326,19 @@
               onchange={() => toggleBackupRule()}
               disabled={saving || readOnly}
               label="Toggle 3-2-1 Backup Rule panel"
+            />
+          </div>
+          <div class="px-5 py-4 flex items-center justify-between gap-4">
+            <div>
+              <p class="text-sm font-medium text-text">Backups are copied offsite outside Vault</p>
+              <p class="text-xs text-text-muted mt-0.5">Turn on if your backups are copied offsite another way, or pulled by another Vault. The No Offsite Copy warning then stays off on the Dashboard and Disaster Recovery.</p>
+            </div>
+            <Switch
+              size="md"
+              checked={offsiteAcknowledged}
+              onchange={() => toggleOffsiteAcknowledged()}
+              disabled={saving || readOnly}
+              label="Toggle external offsite copy acknowledgement"
             />
           </div>
         </div>
@@ -1730,167 +1696,9 @@
 
       <!-- === NOTIFICATIONS TAB === -->
       {#if activeTab === 'notifications'}
-      <!-- Notifications -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
-        <div class="px-5 py-4 border-b border-border">
-          <h2 class="text-base font-semibold text-text">Notifications</h2>
-        </div>
-        <div class="divide-y divide-border">
-          <div class="px-5 py-4 flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium text-text">Unraid Notifications</p>
-              <p class="text-xs text-text-muted mt-0.5">Send alerts to the Unraid notification system when backups fail, partially complete, or succeed (based on each job's "Notify On" setting).</p>
-            </div>
-            <Switch
-              size="md"
-              checked={notificationsOn}
-              onchange={() => toggleNotifications()}
-              disabled={saving || readOnly}
-              label="Toggle notifications"
-            />
-          </div>
-          <div class="px-5 py-3">
-            <p class="text-xs text-text-dim">
-              Discord backup alerts have their own Notify On control. A job set to Never mutes its backup alerts on both channels.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      <!-- Discord Notifications -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
-        <div class="px-5 py-4 border-b border-border">
-          <h2 class="text-base font-semibold text-text">Discord Notifications</h2>
-          <p class="text-xs text-text-muted mt-0.5">Get backup status alerts sent to a Discord channel via webhook.</p>
-        </div>
-        <div class="divide-y divide-border">
-          <div class="px-5 py-4">
-            <label for="discord-url" class="block text-sm font-medium text-text mb-1.5">Webhook URL</label>
-            <div class="flex gap-2">
-              <input
-                id="discord-url"
-                type="url"
-                bind:value={discordWebhookUrl}
-                disabled={readOnly}
-                placeholder="https://discord.com/api/webhooks/..."
-                class="flex-1 text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted max-lg:min-h-11"
-              />
-              <button
-                onclick={testDiscord}
-                disabled={discordTesting || !discordWebhookUrl || readOnly}
-                class="px-3 py-2 text-sm font-medium text-text-muted bg-surface-3 border border-border rounded-lg hover:bg-surface-4 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shrink-0"
-              >
-                {#if discordTesting}
-                  <InlineSpinner />
-                {:else}
-                  <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" /></svg>
-                {/if}
-                Test
-              </button>
-            </div>
-          </div>
-          <div class="px-5 py-4">
-            <div class="block text-sm font-medium text-text mb-1.5">
-              <label for="discord-notify">Notify On</label>
-              <Tooltip label="Notify On" text="Choose which backup outcomes this webhook receives. Failures only includes partial backups and backups stopped by the stall watchdog. A job set to Never stays muted." />
-            </div>
-            <select
-              id="discord-notify"
-              bind:value={discordNotifyOn}
-              disabled={readOnly}
-              class="text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text max-lg:min-h-11"
-            >
-              <option value="always">All backups (success & failure)</option>
-              <option value="failure">Failures only</option>
-              <option value="never">Disabled</option>
-            </select>
-            {#if !notificationsOn && discordNotifyOn === 'never' && discordWebhookUrl}
-              <p class="mt-2 text-xs text-text-dim">
-                Upgrades preserve existing mutes by keeping the webhook and setting Discord to Disabled. Choose another Notify On setting and save to enable Discord backup alerts.
-              </p>
-            {/if}
-          </div>
-          <div class="px-5 py-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <div class="block text-sm font-medium text-text mb-1.5">
-                <label for="discord-bot-username">Bot Username</label>
-                <Tooltip label="Bot Username" text="Overrides the name the webhook posts under. Leave blank to use the webhook's configured name." />
-              </div>
-              <input
-                id="discord-bot-username"
-                type="text"
-                bind:value={discordBotUsername}
-                disabled={readOnly}
-                placeholder="Vault"
-                class="w-full text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted max-lg:min-h-11"
-              />
-            </div>
-            <div>
-              <div class="block text-sm font-medium text-text mb-1.5">
-                <label for="discord-bot-avatar">Bot Avatar URL</label>
-                <Tooltip label="Bot Avatar URL" text="Overrides the avatar the webhook posts with. Must be a direct image URL. Leave blank to use the webhook's configured avatar." />
-              </div>
-              <input
-                id="discord-bot-avatar"
-                type="url"
-                bind:value={discordBotAvatarUrl}
-                disabled={readOnly}
-                placeholder="https://example.com/avatar.png"
-                class="w-full text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted max-lg:min-h-11"
-              />
-            </div>
-          </div>
-          <div class="px-5 py-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <div class="block text-sm font-medium text-text mb-1.5">
-                <label for="discord-mention-role">Mention Role ID</label>
-                <Tooltip label="Mention Role ID" text="A Discord role ID to ping on alerts (enable Developer Mode, then Server Settings → Roles → Copy ID). Only this role is pinged — @everyone is never used." />
-              </div>
-              <input
-                id="discord-mention-role"
-                type="text"
-                inputmode="numeric"
-                bind:value={discordMentionRoleId}
-                disabled={readOnly}
-                placeholder="123456789012345678"
-                class="w-full text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted max-lg:min-h-11"
-              />
-            </div>
-            <div>
-              <div class="block text-sm font-medium text-text mb-1.5">
-                <label for="discord-mention-on">Mention On</label>
-                <Tooltip label="Mention On" text="When to ping the role above. Failures only pings on failed or partial backups; All backups pings on every alert this webhook sends." />
-              </div>
-              <select
-                id="discord-mention-on"
-                bind:value={discordMentionOn}
-                disabled={readOnly}
-                class="w-full text-sm px-3 py-2 bg-surface-3 border border-border rounded-lg text-text max-lg:min-h-11"
-              >
-                <option value="never">Never</option>
-                <option value="failure">Failures only</option>
-                <option value="always">All backups</option>
-              </select>
-            </div>
-          </div>
-          {#if !readOnly}
-          <div class="px-5 py-3 flex flex-wrap items-center justify-end gap-3">
-            {@render unsavedNote(dirty.discord, 'discord')}
-            <button
-              onclick={saveDiscordSettings}
-              disabled={discordSaving}
-              aria-describedby={dirty.discord ? 'unsaved-discord' : undefined}
-              class="px-4 py-2 text-sm font-semibold text-on-vault bg-vault rounded-lg hover:bg-vault-dark transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-            >
-              {#if discordSaving}
-                <InlineSpinner />
-              {/if}
-              Save Discord Settings
-            </button>
-          </div>
-          {/if}
-        </div>
-      </div>
+      <NotificationChannels {readOnly} ontoast={showToast} />
+      <GlobalDeadMansSwitch {readOnly} ontoast={showToast} bind:draft={deadMansDraft} bind:saved={deadMansSaved}
+        dirty={dirty.deadMans} onadopt={() => markSaved('deadMans')} />
 
       {/if}
 
@@ -2241,6 +2049,12 @@
               {/if}
             </div>
             {@render unsavedNote(dirty.staging, 'staging', 'mt-2')}
+            {#if stagingInfo.drill_staging_warning}
+              <p class="mt-2 flex items-start gap-1.5 text-xs text-warning" role="status" data-drill-staging-warning>
+                <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+                <span>{stagingInfo.drill_staging_warning}. Backups can still use this location.</span>
+              </p>
+            {/if}
             {#if stagingInfo.override && !readOnly}
               <button onclick={resetStagingOverride} disabled={stagingSaving} class="mt-2 text-xs text-vault-text hover:underline">
                 Reset to automatic
@@ -2252,6 +2066,18 @@
         </div>
       </div>
       {/if}
+
+      <!-- Restore Drill container limits (#794) -->
+      <div id="set-restore-drills" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+        <div class="px-5 py-4 border-b border-border">
+          <h2 class="text-base font-semibold text-text">Restore Drill Containers</h2>
+          <p class="text-xs text-text-muted mt-0.5">Limits for the throwaway database containers Restore Drills start. They never use your live containers.</p>
+        </div>
+        <div class="p-5">
+          <RestoreDrillLimits memoryMiB={settings?.drill_container_memory_mib ?? '1024'} timeoutMinutes={settings?.drill_container_timeout_minutes ?? '10'}
+            {readOnly} onsaved={(next) => { if (next) settings = next }} />
+        </div>
+      </div>
 
       <!-- History Retention -->
       <div id="set-history" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
@@ -2521,14 +2347,14 @@
         <div class="px-5 py-4 border-t border-border flex items-start justify-between gap-4">
           <div class="space-y-1">
             <div class="flex items-center gap-1.5">
-              <span class="text-sm font-medium text-text">USB flash backup</span>
-              <Tooltip label="USB flash backup" text="Keeps a shadow copy (vault.db.backup) on the boot flash drive for pool-loss recovery. Your mounted pool Configuration Snapshot and any remote Database Backups are stored separately." />
+              <span class="text-sm font-medium text-text">USB Database Shadow</span>
+              <Tooltip label="USB Database Shadow" text="Keeps a shadow copy of Vault's own database (vault.db.backup) on the boot flash drive for pool-loss recovery. It is not a Flash Drive Backup: to back up the flash drive itself, add the Flash Drive to a backup job. Your mounted pool Configuration Snapshot and any remote Database Backups are stored separately." />
             </div>
             <p class="text-xs text-text-muted">
               Keep a shadow copy on the boot flash drive. Disabling removes the boot-device recovery copy (<code class="font-mono">vault.db.backup</code>), while your mounted pool Configuration Snapshot and any remote Database Backups remain separate.
             </p>
             {#if usbBackupSaving}
-              <p class="text-xs text-text-muted flex items-center gap-1.5"><InlineSpinner /> Updating USB flash backup…</p>
+              <p class="text-xs text-text-muted flex items-center gap-1.5"><InlineSpinner /> Updating USB Database Shadow…</p>
             {/if}
             {#if usbBackupWarning}
               <p class="text-xs text-hue-amber" role="status">{usbBackupWarning}</p>
@@ -2542,7 +2368,7 @@
             checked={usbBackupEnabled}
             onchange={toggleUSBBackup}
             disabled={usbBackupSaving || snapshotPathSaving || readOnly}
-            label="Toggle USB flash backup"
+            label="Toggle USB Database Shadow"
           />
         </div>
         <div class="px-5 py-4 border-t border-border">

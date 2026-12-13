@@ -95,14 +95,19 @@ test.describe('shared components (#698, #710)', () => {
   test('each page has the same icon in the sidebar and the command palette', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/#/');
-    const sidebar = await page.locator('aside nav a').evaluateAll((links) =>
-      Object.fromEntries(links.map((a) => [a.textContent!.trim(), a.querySelector('path')?.getAttribute('d')])));
+    const links = page.locator('aside nav a');
+    await expect(links.filter({ hasText: 'Dashboard' })).toBeVisible();
     await page.keyboard.press('Control+k');
     const options = page.getByRole('option', { name: /^Go to / });
     await expect(options.first()).toBeVisible();
-    const palette = await options.evaluateAll((opts) =>
-      Object.fromEntries(opts.map((o) => [o.textContent!.replace(/↵/g, '').trim().replace(/^Go to /, ''), o.querySelector('path')?.getAttribute('d')])));
-    expect(Object.keys(palette).length).toBeGreaterThan(5);
-    for (const [label, d] of Object.entries(palette)) expect(d, label).toBe(sidebar[label]);
+    // Both lists can still gain pages as settings load, so compare until they agree.
+    await expect(async () => {
+      const sidebar = await links.evaluateAll((all) =>
+        Object.fromEntries(all.map((a) => [a.textContent!.trim(), a.querySelector('path')?.getAttribute('d')])));
+      const palette = await options.evaluateAll((opts) =>
+        Object.fromEntries(opts.map((o) => [o.textContent!.replace(/↵/g, '').trim().replace(/^Go to /, ''), o.querySelector('path')?.getAttribute('d')])));
+      expect(Object.keys(palette).length).toBeGreaterThan(5);
+      for (const [label, d] of Object.entries(palette)) expect(d, label).toBe(sidebar[label]);
+    }).toPass();
   });
 });

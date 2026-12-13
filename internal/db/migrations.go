@@ -2,7 +2,13 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"slices"
+	"strings"
+	"unicode/utf8"
 )
 
 const schema = `
@@ -520,6 +526,153 @@ var alterMigrations = []string{
 	"ALTER TABLE storage_destinations ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
 	"ALTER TABLE storage_destinations ADD COLUMN migration_source TEXT NOT NULL DEFAULT ''",
 	"CREATE UNIQUE INDEX IF NOT EXISTS idx_restore_points_legacy_set_unique ON restore_points(legacy_set_id) WHERE legacy_set_id > 0",
+	// No Offsite Copy warning (#785). NULL keeps the backend default
+	// (local = not offsite; s3/sftp/webdav/smb/nfs = offsite), so existing
+	// destinations keep their behaviour until the operator overrides it.
+	"ALTER TABLE storage_destinations ADD COLUMN counts_as_offsite INTEGER DEFAULT NULL",
+	// Unraid Docker-tab container order, post-start autostart delays and a
+	// Job-level default stop timeout (#798). Existing Jobs keep sort_order
+	// ("custom"), no delays and the daemon stop timeout; new Jobs get
+	// "unraid" from Job Intake.
+	"ALTER TABLE jobs ADD COLUMN container_order TEXT NOT NULL DEFAULT 'custom'",
+	"ALTER TABLE jobs ADD COLUMN respect_autostart_delays INTEGER NOT NULL DEFAULT 0",
+	"ALTER TABLE jobs ADD COLUMN default_stop_timeout_seconds INTEGER NOT NULL DEFAULT 0",
+	// Database Dump size history per (job_id, item_name) for the
+	// db_dump_size_drop Anomaly (#790). run_id deliberately has no foreign key:
+	// history must outlive Backup Run log retention. Bounded per item by
+	// RecordDBDumpSample.
+	"CREATE TABLE IF NOT EXISTS db_dump_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, run_id INTEGER NOT NULL, item_name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', uncompressed_bytes INTEGER NOT NULL, recorded_at DATETIME NOT NULL, UNIQUE(run_id, item_name))",
+	"CREATE INDEX IF NOT EXISTS idx_db_dump_samples_job_item ON db_dump_samples(job_id, item_name, run_id DESC)",
+	// Each new sample bounds its item's history: a different database kind
+	// under the same item name is a different database, so older samples of
+	// another kind are dropped, and at most 30 samples are kept.
+	"CREATE TRIGGER IF NOT EXISTS db_dump_samples_bound AFTER INSERT ON db_dump_samples BEGIN " +
+		"DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND kind <> NEW.kind; " +
+		"DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND id NOT IN (" +
+		"SELECT id FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name ORDER BY run_id DESC LIMIT 30); END",
+	// Notification Channels (#783 / ADR 0015). events is a JSON array of
+	// canonical event keys, so later milestones add events without a schema
+	// change. config holds provider settings with secrets sealed at rest.
+	`CREATE TABLE IF NOT EXISTS notification_channels (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		type TEXT NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		builtin INTEGER NOT NULL DEFAULT 0,
+		events TEXT NOT NULL DEFAULT '[]',
+		min_anomaly_severity TEXT NOT NULL DEFAULT '',
+		config TEXT NOT NULL DEFAULT '{}',
+		last_sent_at DATETIME,
+		last_error TEXT NOT NULL DEFAULT '',
+		last_error_at DATETIME,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	"CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_channels_name ON notification_channels(name COLLATE NOCASE)",
+	"CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_channels_unraid ON notification_channels(type) WHERE type = 'unraid'",
+	`CREATE TABLE IF NOT EXISTS job_notification_channels (
+		job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+		channel_id INTEGER NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+		PRIMARY KEY (job_id, channel_id))`,
+	"CREATE INDEX IF NOT EXISTS idx_job_notification_channels_channel ON job_notification_channels(channel_id)",
+	// Snapshot-and-Resume (#799, ADR 0017): opt-in per Job, off for existing
+	// and new Jobs alike.
+	"ALTER TABLE jobs ADD COLUMN snapshot_resume INTEGER NOT NULL DEFAULT 0",
+	// Cold VM graceful shutdown timeout and failure policy (#836). Existing
+	// Jobs keep the built-in 5-minute wait and the forced power-off.
+	"ALTER TABLE jobs ADD COLUMN vm_shutdown_timeout_seconds INTEGER NOT NULL DEFAULT 300",
+	"ALTER TABLE jobs ADD COLUMN vm_shutdown_failure_policy TEXT NOT NULL DEFAULT 'force'",
+	// Dead Man's Switch check-ins (#788). job_id 0 is the Global switch; any
+	// other value is that Job's switch. config holds push_url, sealed at
+	// rest. The trigger removes a Job's switch with the Job.
+	`CREATE TABLE IF NOT EXISTS dead_mans_switches (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id INTEGER NOT NULL DEFAULT 0 UNIQUE,
+		enabled INTEGER NOT NULL DEFAULT 0,
+		mode TEXT NOT NULL DEFAULT 'healthchecks',
+		config TEXT NOT NULL DEFAULT '{}',
+		interval TEXT NOT NULL DEFAULT '15m',
+		treat_partial_unhealthy INTEGER NOT NULL DEFAULT 0,
+		withhold_unhealthy INTEGER NOT NULL DEFAULT 0,
+		partial_healthy INTEGER NOT NULL DEFAULT 0,
+		last_ping_at DATETIME,
+		last_status TEXT NOT NULL DEFAULT '',
+		last_error TEXT NOT NULL DEFAULT '',
+		last_error_at DATETIME,
+		last_warned_at DATETIME,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	`CREATE TRIGGER IF NOT EXISTS dead_mans_switches_job_deleted AFTER DELETE ON jobs
+		BEGIN DELETE FROM dead_mans_switches WHERE job_id = OLD.id; END`,
+	// Restore Drills (#793, ADR 0016), mirroring verify_runs. A drill outlives
+	// its Restore Point (ON DELETE SET NULL, with the point's timestamp kept),
+	// so "Proven restorable as of" survives backup retention; history is
+	// pruned by PruneRestoreDrillHistory instead.
+	`CREATE TABLE IF NOT EXISTS restore_drill_runs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+		restore_point_id INTEGER REFERENCES restore_points(id) ON DELETE SET NULL,
+		restore_point_created_at DATETIME,
+		trigger TEXT NOT NULL DEFAULT 'manual',
+		status TEXT NOT NULL DEFAULT 'running',
+		started_at DATETIME NOT NULL,
+		completed_at DATETIME,
+		duration_ms INTEGER NOT NULL DEFAULT 0,
+		summary TEXT NOT NULL DEFAULT '',
+		items_total INTEGER NOT NULL DEFAULT 0,
+		items_passed INTEGER NOT NULL DEFAULT 0,
+		items_failed INTEGER NOT NULL DEFAULT 0,
+		items_skipped INTEGER NOT NULL DEFAULT 0)`,
+	"CREATE INDEX IF NOT EXISTS idx_restore_drill_runs_job ON restore_drill_runs(job_id, id DESC)",
+	"CREATE INDEX IF NOT EXISTS idx_restore_drill_runs_point ON restore_drill_runs(restore_point_id)",
+	`CREATE TABLE IF NOT EXISTS restore_drill_items (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		drill_run_id INTEGER NOT NULL REFERENCES restore_drill_runs(id) ON DELETE CASCADE,
+		item_name TEXT NOT NULL,
+		db_engine TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL,
+		image_ref TEXT NOT NULL DEFAULT '',
+		used_tag_fallback INTEGER NOT NULL DEFAULT 0,
+		oom_killed INTEGER NOT NULL DEFAULT 0,
+		duration_ms INTEGER NOT NULL DEFAULT 0,
+		probe_detail TEXT NOT NULL DEFAULT '',
+		error_summary TEXT NOT NULL DEFAULT '')`,
+	"CREATE INDEX IF NOT EXISTS idx_restore_drill_items_run ON restore_drill_items(drill_run_id)",
+	"CREATE INDEX IF NOT EXISTS idx_restore_drill_items_item ON restore_drill_items(item_name, status)",
+	// Post-backup container auto-update (#801): opt-in per Job, off for
+	// existing and new Jobs alike.
+	"ALTER TABLE jobs ADD COLUMN auto_update_containers INTEGER NOT NULL DEFAULT 0",
+	// Auto-update hardening (#801 review): the health observation window,
+	// the crash-safe update journal and what Vault remembers per container.
+	"ALTER TABLE jobs ADD COLUMN auto_update_observe_seconds INTEGER NOT NULL DEFAULT 30",
+	`CREATE TABLE IF NOT EXISTS container_update_journal (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id INTEGER NOT NULL DEFAULT 0,
+		run_id INTEGER NOT NULL DEFAULT 0,
+		container_name TEXT NOT NULL,
+		original_id TEXT NOT NULL,
+		rollback_name TEXT NOT NULL DEFAULT '',
+		new_id TEXT NOT NULL DEFAULT '',
+		image_ref TEXT NOT NULL DEFAULT '',
+		old_image_id TEXT NOT NULL DEFAULT '',
+		new_image_id TEXT NOT NULL DEFAULT '',
+		old_digest TEXT NOT NULL DEFAULT '',
+		new_digest TEXT NOT NULL DEFAULT '',
+		hold INTEGER NOT NULL DEFAULT 0,
+		phase TEXT NOT NULL,
+		repair_attempts INTEGER NOT NULL DEFAULT 0,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	`CREATE TABLE IF NOT EXISTS container_update_state (
+		container_name TEXT PRIMARY KEY,
+		failed_digest TEXT NOT NULL DEFAULT '',
+		failed_error TEXT NOT NULL DEFAULT '',
+		failed_at DATETIME,
+		private_warned_at DATETIME,
+		retained_image_id TEXT NOT NULL DEFAULT '',
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	// Scheduled Restore Drills (#795): a cron expression per Job, empty
+	// (manual only) for existing and new Jobs.
+	"ALTER TABLE jobs ADD COLUMN drill_schedule TEXT NOT NULL DEFAULT ''",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
@@ -563,6 +716,278 @@ func migrateDiscordBackupMute(database *sql.DB) error {
 		return fmt.Errorf("preserving Discord backup mute: %w", err)
 	}
 	return tx.Commit()
+}
+
+// NotificationChannelsMigrationKey records completion of the one-time #783
+// move from the Discord and Unraid settings to Notification Channels.
+const NotificationChannelsMigrationKey = "notification_channels_migrated"
+
+// m1NotificationEvents are the canonical events of Milestone 1, in display
+// order. The migration writes them as data, so later registry additions do
+// not change what an upgraded channel subscribes to.
+var m1NotificationEvents = []string{"backup.success", "backup.partial", "backup.failure", "restore.success", "restore.failure", "anomaly"}
+
+// unraidNotificationEvents adds missing-item alerts, which always went to
+// Unraid whatever its toggle said and never went to Discord.
+var unraidNotificationEvents = []string{"backup.success", "backup.partial", "backup.failure", "backup.items_missing", "restore.success", "restore.failure", "anomaly"}
+
+// migrateNotificationChannels seeds the built-in Unraid channel and turns a
+// configured Discord webhook into a "Discord" channel, once. The marker and
+// rows commit together so a failure is retried on the next open. The legacy
+// webhook setting is cleared in the same transaction: the channel holds the
+// only copy and SealSecretsAtRest seals it, so no plaintext copy lingers and
+// the old key can never cause a second delivery.
+func migrateNotificationChannels(database *sql.DB) error {
+	tx, err := database.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	marker, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')
+		ON CONFLICT(key) DO NOTHING`, NotificationChannelsMigrationKey)
+	if err != nil {
+		return fmt.Errorf("recording migration: %w", err)
+	}
+	if inserted, err := marker.RowsAffected(); err != nil {
+		return fmt.Errorf("checking migration marker: %w", err)
+	} else if inserted == 0 {
+		return nil
+	}
+
+	setting := func(key, def string) (string, error) {
+		var v string
+		err := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+		if errors.Is(err, sql.ErrNoRows) {
+			return def, nil
+		}
+		return v, err
+	}
+	// The runner sent Unraid alerts only when the value was exactly "true";
+	// a missing setting defaulted to "true".
+	unraid, err := setting("notifications_enabled", "true")
+	if err != nil {
+		return fmt.Errorf("reading Unraid setting: %w", err)
+	}
+	// The toggle muted Unraid backup and restore alerts only: Anomalies and
+	// missing-item alerts still reached Unraid, so a muted install keeps
+	// just those.
+	unraidEvents := unraidNotificationEvents
+	if unraid != "true" {
+		unraidEvents = []string{"backup.items_missing", "anomaly"}
+	}
+	if _, err := tx.Exec(`INSERT INTO notification_channels (name, type, enabled, builtin, events, config)
+		VALUES ('Unraid', 'unraid', 1, 1, ?, '{}') ON CONFLICT DO NOTHING`, eventsJSON(unraidEvents)); err != nil {
+		return fmt.Errorf("seeding Unraid channel: %w", err)
+	}
+
+	webhook, err := setting("discord_webhook_url", "")
+	if err != nil {
+		return fmt.Errorf("reading Discord webhook: %w", err)
+	}
+	if strings.TrimSpace(webhook) != "" {
+		cfg := map[string]string{"webhook_url": strings.TrimSpace(webhook)}
+		var dropped []string
+		for field, key := range map[string]string{
+			"bot_username":    "discord_bot_username",
+			"bot_avatar_url":  "discord_bot_avatar_url",
+			"mention_role_id": "discord_mention_role_id",
+			"mention_on":      "discord_mention_on",
+		} {
+			v, err := setting(key, "")
+			if err != nil {
+				return fmt.Errorf("reading %s: %w", key, err)
+			}
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			if fixed, ok := legacyDiscordOption(field, v); ok {
+				cfg[field] = fixed
+			} else {
+				dropped = append(dropped, field)
+			}
+		}
+		notifyOn, err := setting("discord_notify_on", "always")
+		if err != nil {
+			return fmt.Errorf("reading Discord preference: %w", err)
+		}
+		events := m1NotificationEvents
+		switch notifyOn {
+		case "failure":
+			events = []string{"backup.partial", "backup.failure", "restore.failure", "anomaly"}
+		case "never":
+			// "never" muted backup alerts only; Anomalies still reached Discord.
+			events = []string{"anomaly"}
+		}
+		rawCfg, _ := json.Marshal(cfg)
+		if _, err := tx.Exec(`INSERT INTO notification_channels (name, type, enabled, events, config)
+			VALUES ('Discord', 'discord', 1, ?, ?)`, eventsJSON(events), string(rawCfg)); err != nil {
+			return fmt.Errorf("migrating Discord channel: %w", err)
+		}
+		if _, err := tx.Exec(`UPDATE settings SET value = '' WHERE key = 'discord_webhook_url'`); err != nil {
+			return fmt.Errorf("retiring Discord webhook setting: %w", err)
+		}
+		if len(dropped) > 0 {
+			slices.Sort(dropped)
+			if err := migrationWarning(tx, "Discord channel: invalid legacy settings dropped",
+				"Vault moved the Discord webhook into the Discord Notification Channel but could not use these settings, so they were left out: "+
+					strings.Join(dropped, ", ")+". Set them again under Settings → Notifications."); err != nil {
+				return err
+			}
+		}
+		if slices.Contains(events, "backup.success") {
+			var muted int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE TRIM(LOWER(substr(COALESCE(notify_on, '') || ',', 1,
+				instr(COALESCE(notify_on, '') || ',', ',') - 1))) <> 'always'`).Scan(&muted); err != nil {
+				return fmt.Errorf("checking Notify On: %w", err)
+			}
+			if muted > 0 {
+				if err := migrationWarning(tx, "Discord now follows each Job's Notify On: success alerts stop for some Jobs",
+					fmt.Sprintf("%d Job(s) have Notify On set to Failures only or Never, so the Discord channel no longer receives their backup success alerts. "+
+						"Set a Job's Notify On to All backups to keep them.", muted)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// VMForcedPoweroffEvent is the Notification Channel event for a cold VM
+// backup that powered a guest off (#836). The notify registry owns the key;
+// it is repeated here because the db package cannot import notify.
+const VMForcedPoweroffEvent = "vm.forced_poweroff"
+
+// VMForcedPoweroffEventMigrationKey records the one-time #836 subscription.
+const VMForcedPoweroffEventMigrationKey = "vm_forced_poweroff_event_migrated"
+
+// migrateVMForcedPoweroffEvent subscribes every channel that receives
+// backup.failure to vm.forced_poweroff, once. It runs after
+// migrateNotificationChannels so seeded and migrated channels are included.
+// The marker keeps a later unsubscribe from being undone. A row whose events
+// cannot be read is left as it is.
+func migrateVMForcedPoweroffEvent(database *sql.DB) error {
+	return subscribeFailureChannelsOnce(database, VMForcedPoweroffEvent, VMForcedPoweroffEventMigrationKey)
+}
+
+// ContainerUpdateFailedEvent is the Notification Channel event for a
+// post-backup auto-update that left a container not running (#801).
+const ContainerUpdateFailedEvent = "container.update_failed"
+
+// ContainerUpdateFailedEventMigrationKey records the one-time #801
+// subscription.
+const ContainerUpdateFailedEventMigrationKey = "container_update_failed_event_migrated"
+
+// migrateContainerUpdateFailedEvent subscribes every channel that receives
+// backup.failure to container.update_failed, once, like vm.forced_poweroff.
+func migrateContainerUpdateFailedEvent(database *sql.DB) error {
+	return subscribeFailureChannelsOnce(database, ContainerUpdateFailedEvent, ContainerUpdateFailedEventMigrationKey)
+}
+
+// DrillFailureEvent is the Notification Channel event for a Restore Drill
+// with a failed Database Dump (#795). The notify registry owns the key; it is
+// repeated here because the db package cannot import notify.
+const DrillFailureEvent = "drill.failure"
+
+// DrillFailureEventMigrationKey records the one-time #795 subscription.
+const DrillFailureEventMigrationKey = "drill_failure_event_migrated"
+
+// migrateDrillFailureEvent subscribes every channel that receives
+// backup.failure to drill.failure, once, like vm.forced_poweroff; that also
+// covers a fresh install's built-in Unraid channel. drill.success is opt-in
+// and never added.
+func migrateDrillFailureEvent(database *sql.DB) error {
+	return subscribeFailureChannelsOnce(database, DrillFailureEvent, DrillFailureEventMigrationKey)
+}
+
+// subscribeFailureChannelsOnce subscribes every channel that receives
+// backup.failure to event, once (the marker keeps a later unsubscribe from
+// being undone). A row whose events cannot be read is left as it is.
+func subscribeFailureChannelsOnce(database *sql.DB, event, markerKey string) error {
+	tx, err := database.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	marker, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')
+		ON CONFLICT(key) DO NOTHING`, markerKey)
+	if err != nil {
+		return fmt.Errorf("recording migration: %w", err)
+	}
+	if inserted, err := marker.RowsAffected(); err != nil {
+		return fmt.Errorf("checking migration marker: %w", err)
+	} else if inserted == 0 {
+		return nil
+	}
+
+	rows, err := tx.Query(`SELECT id, events FROM notification_channels`)
+	if err != nil {
+		return fmt.Errorf("reading notification channels: %w", err)
+	}
+	updates := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("reading notification channel: %w", err)
+		}
+		var events []string
+		if json.Unmarshal([]byte(raw), &events) != nil {
+			continue
+		}
+		if slices.Contains(events, "backup.failure") && !slices.Contains(events, event) {
+			updates[id] = eventsJSON(append(events, event))
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("reading notification channels: %w", err)
+	}
+	for id, events := range updates {
+		if _, err := tx.Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, events, id); err != nil {
+			return fmt.Errorf("subscribing channel %d to %s: %w", id, event, err)
+		}
+	}
+	return tx.Commit()
+}
+
+// legacyDiscordOption repairs a legacy Discord option the old settings page
+// never validated. It reports false for a value the channel cannot use, so
+// one bad cosmetic setting cannot stop every alert after the upgrade.
+func legacyDiscordOption(field, raw string) (string, bool) {
+	v := strings.TrimSpace(raw)
+	switch field {
+	case "bot_username":
+		return v, utf8.RuneCountInString(v) <= 80
+	case "bot_avatar_url":
+		u, err := url.Parse(v)
+		return v, err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(v) <= 2048
+	case "mention_role_id":
+		// Accept a pasted role mention, <@&123>, as well as the bare ID.
+		v = strings.TrimSuffix(strings.TrimPrefix(v, "<@&"), ">")
+		if v == "" || len(v) > 20 {
+			return "", false
+		}
+		for _, r := range v {
+			if r < '0' || r > '9' {
+				return "", false
+			}
+		}
+		return v, true
+	case "mention_on":
+		v = strings.ToLower(v)
+		return v, v == "never" || v == "failure" || v == "always"
+	}
+	return v, true
+}
+
+// migrationWarning writes an Activity Log warning inside a migration.
+func migrationWarning(tx *sql.Tx, message, details string) error {
+	if _, err := tx.Exec(`INSERT INTO activity_log (level, category, message, details) VALUES ('warn', 'system', ?, ?)`, message, details); err != nil {
+		return fmt.Errorf("recording upgrade notice: %w", err)
+	}
+	return nil
 }
 
 // dataMigrations are idempotent row rewrites, applied after alterMigrations.
@@ -633,4 +1058,7 @@ var dataMigrations = []string{
 	// exempt from write-probe health checks, so pre-existing failure state
 	// would otherwise remain stuck forever. Idempotent on re-open.
 	"UPDATE storage_destinations SET last_health_check_at = NULL, last_health_check_status = '', last_health_check_error = '', consecutive_failures = 0, breaker_state = 'closed', breaker_opened_at = NULL WHERE (read_only = 1 OR TRIM(COALESCE(migration_source, '')) != '') AND (last_health_check_at IS NOT NULL OR COALESCE(last_health_check_status, '') != '' OR COALESCE(last_health_check_error, '') != '' OR COALESCE(consecutive_failures, 0) != 0 OR COALESCE(breaker_state, 'closed') != 'closed' OR breaker_opened_at IS NOT NULL)",
+	// Drop Database Dump size history of Job Items that no longer exist
+	// (#790), so a re-added item starts a fresh baseline. Idempotent.
+	pruneOrphanDBDumpSamplesSQL,
 }

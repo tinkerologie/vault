@@ -98,8 +98,15 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 	if err != nil {
 		return ContainerRestoreReview{}, err
 	}
-	hasDump := len(steps) == 1 && (files[DatabaseDumpFile] || files[DatabaseDumpFile+".gz"] || files[DatabaseDumpFile+".zst"])
-	replay := hasDump && files[DatabaseReplayMarker]
+	// A chain restores the newest step's Database Dump and replay marker
+	// only (MergeContainerChainStaging carries them together).
+	hasDump, marker := false, false
+	for _, name := range steps[len(steps)-1].Files {
+		name = filepath.Base(name)
+		hasDump = hasDump || isDatabaseDumpFile(name)
+		marker = marker || name == DatabaseReplayMarker
+	}
+	replay := hasDump && marker
 	result, err := h.reviewContainerRestore(ctx, item, config, template, nil, destination, clean, hasDump, replay,
 		func(mount mountInfo, i int) (string, error) {
 			entry, found := findVolumeManifestEntry(manifest, mount.Source, i)
@@ -202,7 +209,7 @@ func (h *ContainerHandler) reviewContainerRestore(ctx context.Context, item Back
 	result := ContainerRestoreReview{
 		InspectDigest: sha256.Sum256(config), TemplateDigest: sha256.Sum256(template),
 		Effects: ContainerRestoreEffects{Name: name, Image: inspect.Config.Image, ImageID: inspect.ImageID, Start: inspect.State.Running,
-			Template: template != nil, DatabaseDump: hasDump, DatabaseReplay: replay && inspect.State.Running,
+			Template: template != nil, DatabaseDump: hasDump, DatabaseReplay: replay && inspect.State.Running && !partialFileRestore(item),
 			Volumes: []ContainerVolumeEffect{}},
 	}
 	if digests != nil {

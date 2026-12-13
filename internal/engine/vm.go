@@ -19,6 +19,7 @@ import (
 
 	libvirt "github.com/digitalocean/go-libvirt"
 	"github.com/digitalocean/go-libvirt/socket/dialers"
+	"github.com/tinkerologie/vault/internal/ctxutil"
 )
 
 // libvirtClient lists exactly the go-libvirt RPCs the VM engine issues. The
@@ -402,7 +403,7 @@ func (h *VMHandler) Backup(ctx context.Context, item BackupItem, destDir string,
 	var artifacts []vmBackupArtifact
 	checkpointName := ""
 	if len(copyDisks) > 0 {
-		backupDom, restoreDomainState, err := h.prepareDomainForBackup(ctx, item.Name, dom, stateValue, backupMode, progress)
+		backupDom, restoreDomainState, err := h.prepareDomainForBackup(ctx, item.Name, dom, stateValue, backupMode, ColdShutdownPolicyFromSettings(item.Settings), progress)
 		if err != nil {
 			return nil, err
 		}
@@ -949,38 +950,10 @@ func (h *VMHandler) stopStartedRestoreDomain(ctx context.Context, dom libvirt.Do
 }
 
 func (h *VMHandler) waitForLibvirtDomainShutOff(ctx context.Context, dom libvirt.Domain, name string, timeout time.Duration) (libvirt.DomainState, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		// Cancellation outranks the deadline. Both can be true on the final
-		// poll, and returning the timeout there would let the caller escalate
-		// a backup the operator just cancelled into a forced power-off.
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
+	return waitForShutOff(ctx, func() (libvirt.DomainState, error) {
 		state, _, err := h.conn.DomainGetState(dom, 0)
-		if err != nil {
-			return 0, fmt.Errorf("waiting for domain %s to shut off: %w", name, err)
-		}
-		stateValue := libvirt.DomainState(state)
-		if libvirtDomainIsShutOff(stateValue) {
-			return stateValue, nil
-		}
-		if time.Now().After(deadline) {
-			// Re-check: cancellation may have arrived during DomainGetState,
-			// and it would otherwise not be observed until the next iteration
-			// — which never comes once the deadline has passed. Reporting a
-			// timeout here would let the caller escalate to a forced stop.
-			if err := ctx.Err(); err != nil {
-				return stateValue, err
-			}
-			return stateValue, fmt.Errorf("waiting for domain %s to shut off: timed out with state %s: %w",
-				name, domainStateString(stateValue), errShutdownTimeout)
-		}
-
-		if err := sleepCtx(ctx, vmShutdownPollInterval); err != nil {
-			return stateValue, err
-		}
-	}
+		return libvirt.DomainState(state), err
+	}, name, timeout)
 }
 
 func (h *VMHandler) waitForLibvirtDomainRunning(ctx context.Context, dom libvirt.Domain, name string, timeout time.Duration) (libvirt.DomainState, error) {
@@ -999,7 +972,7 @@ func (h *VMHandler) waitForLibvirtDomainRunning(ctx context.Context, dom libvirt
 			return stateValue, fmt.Errorf("waiting for domain %s to reach running state: timed out with state %s", name, domainStateString(stateValue))
 		}
 
-		if err := sleepCtx(ctx, vmShutdownPollInterval); err != nil {
+		if err := ctxutil.Sleep(ctx, vmShutdownPollInterval); err != nil {
 			return stateValue, err
 		}
 	}
@@ -1155,20 +1128,6 @@ func (h *VMHandler) reconnectIfAborted() (bool, error) {
 	return true, nil
 }
 
-// sleepCtx waits for d or until ctx is cancelled, returning ctx.Err() on
-// cancellation. Replaces bare time.Sleep in the VM poll loops so a cancelled
-// run is observed within one poll interval (issue #171).
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
 func (h *VMHandler) libvirtUndefineDomain(dom libvirt.Domain) error {
 	attempts := []libvirt.DomainUndefineFlagsValues{
 		libvirt.DomainUndefineManagedSave | libvirt.DomainUndefineSnapshotsMetadata | libvirt.DomainUndefineCheckpointsMetadata | libvirt.DomainUndefineNvram,
@@ -1200,28 +1159,6 @@ func (h *VMHandler) libvirtUndefineDomain(dom libvirt.Domain) error {
 func isLibvirtNoDomainError(err error) bool {
 	var libvirtErr libvirt.Error
 	return errors.As(err, &libvirtErr) && libvirtErr.Code == uint32(libvirt.ErrNoDomain)
-}
-
-// domainStateString converts a libvirt domain state to a human-readable string.
-func domainStateString(state libvirt.DomainState) string {
-	switch state {
-	case libvirt.DomainRunning:
-		return "running"
-	case libvirt.DomainBlocked:
-		return "blocked"
-	case libvirt.DomainPaused:
-		return "paused"
-	case libvirt.DomainShutdown:
-		return "shutdown"
-	case libvirt.DomainShutoff:
-		return "shutoff"
-	case libvirt.DomainCrashed:
-		return "crashed"
-	case libvirt.DomainPmsuspended:
-		return "pmsuspended"
-	default:
-		return "unknown"
-	}
 }
 
 // destroyDomainWithRetry tears down a domain, retrying while the qemu process
@@ -1264,11 +1201,34 @@ func (h *VMHandler) destroyDomainWithRetry(ctx context.Context, dom libvirt.Doma
 			return fmt.Errorf("destroying domain %s: giving up after %s: %w", name, vmShutdownTimeout, err)
 		}
 		log.Printf("engine/vm: destroying domain %s: %v — retrying", name, err)
-		if serr := sleepCtx(ctx, vmShutdownPollInterval); serr != nil {
+		if serr := ctxutil.Sleep(ctx, vmShutdownPollInterval); serr != nil {
 			return fmt.Errorf("destroying domain %s: %w", name, serr)
 		}
 	}
 }
+
+// libvirtColdDomain adapts a libvirt domain to coldShutdownDomain.
+type libvirtColdDomain struct {
+	h    *VMHandler
+	dom  libvirt.Domain
+	name string
+}
+
+func (d libvirtColdDomain) Shutdown() error {
+	return d.h.conn.DomainShutdownFlags(d.dom, libvirt.DomainShutdownDefault)
+}
+
+func (d libvirtColdDomain) State() (libvirt.DomainState, error) {
+	state, _, err := d.h.conn.DomainGetState(d.dom, 0)
+	return libvirt.DomainState(state), err
+}
+
+func (d libvirtColdDomain) Destroy(ctx context.Context) error {
+	return d.h.destroyDomainWithRetry(ctx, d.dom, d.name)
+}
+
+func (d libvirtColdDomain) Resume() error { return d.h.conn.DomainResume(d.dom) }
+func (d libvirtColdDomain) Create() error { return d.h.conn.DomainCreate(d.dom) }
 
 // prepareDomainForBackup normalizes the domain into a libvirt state that can
 // run DomainBackupBegin while preserving the caller-visible power state as
@@ -1279,7 +1239,7 @@ func (h *VMHandler) destroyDomainWithRetry(ctx context.Context, dom libvirt.Doma
 // we start a temporary paused boot session, run the backup job against that
 // paused VM, then tear the session back down. Guests that were already paused
 // can use their existing paused state directly without another reboot cycle.
-func (h *VMHandler) prepareDomainForBackup(ctx context.Context, name string, dom libvirt.Domain, state libvirt.DomainState, backupMode string, progress ProgressFunc) (libvirt.Domain, func() error, error) {
+func (h *VMHandler) prepareDomainForBackup(ctx context.Context, name string, dom libvirt.Domain, state libvirt.DomainState, backupMode string, shutdown ColdShutdownPolicy, progress ProgressFunc) (libvirt.Domain, func() error, error) {
 	if libvirtDomainIsShutOff(state) {
 		progress(name, 20, "starting domain paused for backup")
 		backupDom, err := h.conn.DomainCreateWithFlags(dom, uint32(libvirt.DomainStartPaused))
@@ -1305,29 +1265,8 @@ func (h *VMHandler) prepareDomainForBackup(ctx context.Context, name string, dom
 		return dom, func() error { return nil }, nil
 	}
 
-	progress(name, 20, "shutting down domain for cold backup")
-	shutdownErr := h.conn.DomainShutdownFlags(dom, libvirt.DomainShutdownDefault)
-	var waitErr error
-	if shutdownErr == nil {
-		state, waitErr = h.waitForLibvirtDomainShutOff(ctx, dom, name, vmShutdownTimeout)
-	}
-	force, fatal := escalateToForceStop(ctx.Err(), shutdownErr, waitErr, libvirtDomainIsShutOff(state))
-	if fatal != nil {
-		return libvirt.Domain{}, nil, fatal
-	}
-
-	if force {
-		progress(name, 22, "forcing domain stop for cold backup")
-		if err := h.destroyDomainWithRetry(ctx, dom, name); err != nil {
-			if shutdownErr != nil {
-				return libvirt.Domain{}, nil, fmt.Errorf("stopping domain for cold backup: shutdown failed: %v; destroy failed: %w", shutdownErr, err)
-			}
-			return libvirt.Domain{}, nil, fmt.Errorf("forcing domain stop for cold backup: %w", err)
-		}
-
-		if _, err := h.waitForLibvirtDomainShutOff(ctx, dom, name, 30*time.Second); err != nil {
-			return libvirt.Domain{}, nil, err
-		}
+	if err := coldStopDomain(ctx, libvirtColdDomain{h: h, dom: dom, name: name}, name, shutdown, progress); err != nil {
+		return libvirt.Domain{}, nil, err
 	}
 
 	progress(name, 24, "starting paused backup session")
@@ -1474,7 +1413,7 @@ func (h *VMHandler) waitForBackupCompletion(ctx context.Context, dom libvirt.Dom
 			return fmt.Errorf("waiting for backup completion: no progress for %s", idleTimeout)
 		}
 
-		_ = sleepCtx(ctx, vmShutdownPollInterval) // cancellation handled at loop top
+		_ = ctxutil.Sleep(ctx, vmShutdownPollInterval) // cancellation handled at loop top
 	}
 }
 
@@ -1574,7 +1513,7 @@ func (h *VMHandler) waitForDomainBlockJobReady(ctx context.Context, name string,
 			return fmt.Errorf("waiting for stale block job on %s: timed out after %s", target, timeout)
 		}
 
-		if err := sleepCtx(ctx, vmShutdownPollInterval); err != nil {
+		if err := ctxutil.Sleep(ctx, vmShutdownPollInterval); err != nil {
 			return err
 		}
 	}
@@ -1599,7 +1538,7 @@ func (h *VMHandler) pivotDomainBlockJob(ctx context.Context, name string, dom li
 			return fmt.Errorf("waiting for pivoted block job on %s to disappear: timed out after %s", target, vmShutdownTimeout)
 		}
 
-		if err := sleepCtx(ctx, vmShutdownPollInterval); err != nil {
+		if err := ctxutil.Sleep(ctx, vmShutdownPollInterval); err != nil {
 			return err
 		}
 	}

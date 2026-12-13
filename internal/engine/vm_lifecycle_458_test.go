@@ -573,18 +573,6 @@ func TestLookupDomainFresh458(t *testing.T) {
 	}
 }
 
-func TestSleepCtx458(t *testing.T) {
-	t.Parallel()
-	if err := sleepCtx(context.Background(), time.Millisecond); err != nil {
-		t.Fatalf("sleepCtx = %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := sleepCtx(ctx, time.Hour); !errors.Is(err, context.Canceled) {
-		t.Fatalf("sleepCtx cancelled = %v", err)
-	}
-}
-
 func TestLibvirtUndefineDomain458(t *testing.T) {
 	t.Parallel()
 

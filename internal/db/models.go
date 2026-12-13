@@ -16,26 +16,30 @@ const (
 )
 
 type Job struct {
-	ID                int64  `json:"id"`
-	Name              string `json:"name"`
-	Description       string `json:"description"`
-	Enabled           bool   `json:"enabled"`
-	Schedule          string `json:"schedule"`
-	BackupTypeChain   string `json:"backup_type_chain"`
-	RetentionCount    int    `json:"retention_count"`
-	RetentionDays     int    `json:"retention_days"`
-	Compression       string `json:"compression"`
-	CompressionLevel  string `json:"compression_level"`
-	Encryption        string `json:"encryption"`
-	ContainerMode     string `json:"container_mode"`
-	VMMode            string `json:"vm_mode"`
-	PreScript         string `json:"pre_script"`
-	PostScript        string `json:"post_script"`
-	NotifyOn          string `json:"notify_on"`
-	VerifyBackup      bool   `json:"verify_backup"`
-	StorageDestID     int64  `json:"storage_dest_id"`
-	SourceID          int64  `json:"source_id"`
-	DeferRemoteUpload bool   `json:"defer_remote_upload"`
+	ID               int64  `json:"id"`
+	Name             string `json:"name"`
+	Description      string `json:"description"`
+	Enabled          bool   `json:"enabled"`
+	Schedule         string `json:"schedule"`
+	BackupTypeChain  string `json:"backup_type_chain"`
+	RetentionCount   int    `json:"retention_count"`
+	RetentionDays    int    `json:"retention_days"`
+	Compression      string `json:"compression"`
+	CompressionLevel string `json:"compression_level"`
+	Encryption       string `json:"encryption"`
+	ContainerMode    string `json:"container_mode"`
+	VMMode           string `json:"vm_mode"`
+	PreScript        string `json:"pre_script"`
+	PostScript       string `json:"post_script"`
+	NotifyOn         string `json:"notify_on"`
+	// NotificationChannelIDs is the Job's explicit Notification Channel
+	// selection (ADR 0015). Empty means every enabled channel. On write, nil
+	// keeps the saved selection and a non-nil slice replaces it.
+	NotificationChannelIDs *[]int64 `json:"notification_channel_ids,omitempty"`
+	VerifyBackup           bool     `json:"verify_backup"`
+	StorageDestID          int64    `json:"storage_dest_id"`
+	SourceID               int64    `json:"source_id"`
+	DeferRemoteUpload      bool     `json:"defer_remote_upload"`
 	// Long-Term Retention (LTR) buckets. Each defaults to 0 (disabled).
 	// If any of the five is > 0 the runner uses LTR classification and
 	// ignores RetentionCount / RetentionDays.
@@ -49,6 +53,9 @@ type Job struct {
 	// "quick" or "deep".
 	VerifySchedule string `json:"verify_schedule"`
 	VerifyMode     string `json:"verify_mode"`
+	// DrillSchedule is a cron expression for scheduled Restore Drills of the
+	// Job's latest Restore Point (#795, ADR 0016); empty means manual only.
+	DrillSchedule string `json:"drill_schedule"`
 	// FullBackupSchedule is a second cron expression that forces a FULL
 	// backup on its own cadence, so an incremental or differential job can
 	// keep its chain short without a duplicate job existing purely to run
@@ -76,12 +83,131 @@ type Job struct {
 	// AutoIncludeContainers automatically discovers and adds newly created Docker
 	// containers to this job on each backup run (issue #324).
 	AutoIncludeContainers bool `json:"auto_include_containers"`
+	// ContainerOrder picks how container items are ordered (#798):
+	// ContainerOrderUnraid follows the Unraid Docker-tab order, falling back
+	// to ContainerOrderCustom (sort_order) at run time when userprefs.cfg is
+	// absent. Existing Jobs are custom; new Jobs default to unraid.
+	ContainerOrder string `json:"container_order"`
+	// RespectAutostartDelays applies Unraid's post-start wait from
+	// unraid-autostart when Vault restarts containers it stopped (#798).
+	// nil on input means "use the default for ContainerOrder"; rows read from
+	// the database always carry a value.
+	RespectAutostartDelays *bool `json:"respect_autostart_delays"`
+	// DefaultStopTimeoutSeconds is the graceful stop timeout for container
+	// items without their own stop_timeout_seconds (#798). 0 means Docker's
+	// (or the container's) own default; otherwise 1-600. nil on input keeps
+	// the saved value on update (0 on create); rows read from the database
+	// always carry a value.
+	DefaultStopTimeoutSeconds *int `json:"default_stop_timeout_seconds"`
+	// SnapshotResume opts the Job's container items into Snapshot-and-Resume
+	// (#799, ADR 0017): stop, take a read-only ZFS/btrfs snapshot, start
+	// again at once and archive from the snapshot. Items may override it
+	// with settings.snapshot_resume ("inherit", "on", "off"). nil on input
+	// means off on create and keeps the saved value on update.
+	SnapshotResume *bool `json:"snapshot_resume"`
+	// AutoUpdateContainers opts the Job's container items into the
+	// post-backup auto-update (#801): after a successful backup Vault pulls
+	// each container's image tag and, when a newer image arrives, recreates
+	// the container on it, rolling back on failure. Items may override it with
+	// settings.auto_update ("inherit", "on", "off"). nil on input means off on
+	// create and keeps the saved value on update.
+	AutoUpdateContainers *bool `json:"auto_update_containers"`
+	// AutoUpdateObserveSeconds is how long a container without a Docker
+	// HEALTHCHECK must keep running, without a restart, after an
+	// auto-update before Vault keeps the new image (#801), 30-300. 0 on
+	// input means the default on create and keeps the saved value on update.
+	AutoUpdateObserveSeconds int `json:"auto_update_observe_seconds"`
+	// VMShutdownTimeoutSeconds is how long a cold VM backup waits for a
+	// graceful guest shutdown (#836), 30-3600. 0 on input means the default
+	// on create and keeps the saved value on update; rows read from the
+	// database always carry a value.
+	VMShutdownTimeoutSeconds int `json:"vm_shutdown_timeout_seconds"`
+	// VMShutdownFailurePolicy is what a cold VM backup does when the guest
+	// does not shut down in time: "force" powers it off and continues,
+	// "abort" fails the item without powering it off. Empty on input means
+	// "force" on create and keeps the saved value on update.
+	VMShutdownFailurePolicy string `json:"vm_shutdown_failure_policy"`
 	// Guided AppData Backup migration fields (ADR 0011 / #758).
 	JobKind            string    `json:"job_kind"`
 	MigrationSessionID int64     `json:"migration_session_id"`
 	ScheduleLocked     bool      `json:"schedule_locked"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// Container order sources for Job.ContainerOrder (#798).
+const (
+	ContainerOrderUnraid = "unraid"
+	ContainerOrderCustom = "custom"
+)
+
+// Cold VM graceful shutdown settings (#836).
+const (
+	// DefaultVMShutdownTimeoutSeconds is the cold VM graceful shutdown wait
+	// before #836 made it configurable, and still the default.
+	DefaultVMShutdownTimeoutSeconds = 300
+	// VMShutdownPolicyForce powers a VM off when its graceful shutdown
+	// fails (the default); VMShutdownPolicyAbort fails the item instead.
+	VMShutdownPolicyForce = "force"
+	VMShutdownPolicyAbort = "abort"
+)
+
+// AutostartDelaysEnabled reports whether Unraid post-start waits apply.
+func (j Job) AutostartDelaysEnabled() bool {
+	return j.RespectAutostartDelays != nil && *j.RespectAutostartDelays
+}
+
+// SnapshotResumeEnabled reports the Job-level Snapshot-and-Resume toggle.
+func (j Job) SnapshotResumeEnabled() bool {
+	return j.SnapshotResume != nil && *j.SnapshotResume
+}
+
+// AutoUpdateContainersEnabled reports the Job-level auto-update toggle.
+func (j Job) AutoUpdateContainersEnabled() bool {
+	return j.AutoUpdateContainers != nil && *j.AutoUpdateContainers
+}
+
+// Post-backup auto-update health observation bounds (#801).
+const (
+	DefaultAutoUpdateObserveSeconds = 30
+	MinAutoUpdateObserveSeconds     = 30
+	MaxAutoUpdateObserveSeconds     = 300
+)
+
+// EffectiveAutoUpdateObserve returns the auto-update observation window in
+// seconds, the default when unset and clamped to its bounds.
+func (j Job) EffectiveAutoUpdateObserve() int {
+	if j.AutoUpdateObserveSeconds <= 0 {
+		return DefaultAutoUpdateObserveSeconds
+	}
+	return min(max(j.AutoUpdateObserveSeconds, MinAutoUpdateObserveSeconds), MaxAutoUpdateObserveSeconds)
+}
+
+// EffectiveVMShutdownTimeout returns the cold VM graceful shutdown wait in
+// seconds, the default when unset.
+func (j Job) EffectiveVMShutdownTimeout() int {
+	if j.VMShutdownTimeoutSeconds <= 0 {
+		return DefaultVMShutdownTimeoutSeconds
+	}
+	return j.VMShutdownTimeoutSeconds
+}
+
+// EffectiveVMShutdownPolicy returns the cold VM shutdown failure policy,
+// force unless the Job says abort.
+func (j Job) EffectiveVMShutdownPolicy() string {
+	if j.VMShutdownFailurePolicy == VMShutdownPolicyAbort {
+		return VMShutdownPolicyAbort
+	}
+	return VMShutdownPolicyForce
+}
+
+// DefaultStopTimeout returns the Job-level stop timeout in seconds, 0 when
+// unset (Docker's default).
+func (j Job) DefaultStopTimeout() int {
+	if j.DefaultStopTimeoutSeconds == nil {
+		return 0
+	}
+	return *j.DefaultStopTimeoutSeconds
 }
 
 // IsLegacyHistory reports whether this job holds imported legacy migration
@@ -243,10 +369,33 @@ type StorageDestination struct {
 	StageBesideDestination bool `json:"stage_beside_destination"`
 	// ReadOnly and MigrationSource mark read-only legacy storage destinations
 	// created during guided migration (ADR 0011 / #758).
-	ReadOnly        bool      `json:"read_only"`
-	MigrationSource string    `json:"migration_source,omitempty"`
+	ReadOnly        bool   `json:"read_only"`
+	MigrationSource string `json:"migration_source,omitempty"`
+	// CountsAsOffsite overrides whether Restore Points here count as an
+	// offsite copy (#785). nil uses the backend default; see IsOffsite.
+	CountsAsOffsite *bool     `json:"counts_as_offsite"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// offsiteBackendTypes are the backends that default to an offsite copy: they
+// write to another machine. A local path is on this server unless the
+// operator says otherwise (an Unassigned Devices drive taken off-site).
+var offsiteBackendTypes = map[string]bool{
+	"s3":     true,
+	"sftp":   true,
+	"webdav": true,
+	"smb":    true,
+	"nfs":    true,
+}
+
+// IsOffsite reports whether Restore Points on this destination count as an
+// offsite copy: the explicit override when set, else the backend default.
+func (d StorageDestination) IsOffsite() bool {
+	if d.CountsAsOffsite != nil {
+		return *d.CountsAsOffsite
+	}
+	return offsiteBackendTypes[d.Type]
 }
 
 // IsReadOnlyLegacy reports whether this storage destination is a read-only

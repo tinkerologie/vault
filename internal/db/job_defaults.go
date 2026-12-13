@@ -25,5 +25,8 @@ func DefaultJob() Job {
 		ContainerMode:   "one_by_one",
 		NotifyOn:        "failure",
 		VerifyBackup:    true,
+		// Cold VM backups wait 5 minutes, then force a power-off (#836).
+		VMShutdownTimeoutSeconds: DefaultVMShutdownTimeoutSeconds,
+		VMShutdownFailurePolicy:  VMShutdownPolicyForce,
 	}
 }

@@ -29,28 +29,7 @@ func TestContainerBackupChunkedErrors458(t *testing.T) {
 		t.Errorf("inspect err = %v", err)
 	}
 
-	tests := []struct {
-		name       string
-		running    bool
-		restarting bool
-		script     execScript
-		wantErr    string
-	}{
-		{name: "dump on a stopped container", wantErr: "a dump needs the server running"},
-		{name: "dump fails", running: true, script: execScript{createErr: errFake458}, wantErr: "creating exec"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			f := backupFake458(dbContainer458(tt.running, tt.restarting))
-			installExec(f, tt.script)
-			item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "dbid", "database_dump": true}}
-			_, err := (&ContainerHandler{cli: f}).BackupChunked(t.Context(), item, newChunkTestRepo(t), nil, nil)
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("err = %v, want %q", err, tt.wantErr)
-			}
-		})
-	}
+	// Dump failures fail soft (#790); see TestChunkedBackupDumpFailureFailsSoft.
 }
 
 // A chunked backup of a live database container (no_stop) carries the dump

@@ -24,16 +24,21 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
+	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/docsmeta"
+	"github.com/tinkerologie/vault/internal/drillops"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/logbuf"
 	"github.com/tinkerologie/vault/internal/logx"
 	"github.com/tinkerologie/vault/internal/memlimit"
+	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/operatorproof"
+	"github.com/tinkerologie/vault/internal/outbound"
 	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/scheduler"
+	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/tempdir"
 	"github.com/tinkerologie/vault/internal/unraid"
@@ -495,9 +500,27 @@ var daemonCmd = &cobra.Command{
 				configs[i] = tempdir.StorageConfig{Type: d.Type, Config: d.Config, StageBeside: d.StageBesideDestination}
 			}
 			tempdir.CleanupStale(configs)
+			// Dumps staged outside a .vault-stage directory (the /tmp last
+			// resort) are not covered by CleanupStale (#790).
+			engine.CleanupStaleDatabaseDumps(os.TempDir())
 		} else {
 			log.Printf("Warning: failed to list storage destinations for cleanup: %v", err)
 		}
+
+		// Snapshot-and-Resume leftovers of a crash (#799, ADR 0017): only
+		// Vault's own @vault_appdata_* / .vault_snap_* snapshots and its
+		// temporary snapshot mounts. In the background so a slow zfs or
+		// btrfs command never delays startup; Backup Runs reap again
+		// before taking snapshots.
+		go func() {
+			rep := snapresume.Default.ReapOrphans(context.Background())
+			if len(rep.Removed) > 0 {
+				log.Printf("Removed %d leftover Snapshot-and-Resume snapshot(s): %v", len(rep.Removed), rep.Removed)
+			}
+			for _, err := range rep.Errors {
+				log.Printf("Warning: Snapshot-and-Resume orphan reaper: %v", err)
+			}
+		}()
 
 		// Load or generate the server key for sealing secrets at rest.
 		// Stored alongside the database file.
@@ -579,6 +602,11 @@ var daemonCmd = &cobra.Command{
 		} else {
 			log.Printf("Warning: ZFS support disabled: %v", zfsErr)
 		}
+
+		// Restore Drills left running by a previous daemon are recorded as
+		// cancelled and their staging removed (on every staging location,
+		// NVMe pools included) before any drill can start (#793, ADR 0016).
+		srv.Drills().Startup(cmd.Context())
 
 		// Register the snapshot manager with the runner so it can save
 		// snapshots after each backup/restore operation.
@@ -666,12 +694,20 @@ var daemonCmd = &cobra.Command{
 		// Daily storage destination health check (Feature F).
 		sched.SetHealthChecker(func() {
 			srv.Runner().RunHealthChecks()
+			// The same daily tick removes Restore Drill containers and
+			// staging a crash left behind, when no drill runs (#794).
+			srv.Drills().Maintain(context.Background())
 		})
 
 		// Per-job scheduled verification (Feature A).
 		sched.SetVerifyRunner(func(jobID int64, mode string) {
 			srv.Runner().RunScheduledVerify(jobID, mode)
 		})
+
+		// Per-Job scheduled Restore Drills (#795): jittered, deferred while
+		// the Destination is busy, one at a time through the drill service.
+		drillSchedule := drillops.NewSchedule(database, srv.Drills(), drillops.Options{})
+		sched.SetDrillRunner(drillSchedule.Trigger)
 
 		// Per-job scheduled FULL backup for incremental/differential
 		// chains (issue #322).
@@ -696,11 +732,29 @@ var daemonCmd = &cobra.Command{
 		// setting (default "true") so operators can disable it via Settings.
 		// buildAnomalyEvaluator is a testable helper that constructs the
 		// evaluator and registers the four built-in detectors.
-		anomalyEvaluator := buildAnomalyEvaluator(database, srv)
+		// One Notification Channel dispatcher serves Backup Runs, Restore
+		// Runs and Anomalies (ADR 0015). It holds no goroutines while idle.
+		notifyDispatcher := notify.NewDispatcher(database, notify.Env{})
+		srv.Runner().SetNotifier(notifyDispatcher)
+		// Dead Man's Switch (#788): per-Job check-ins follow the runner; the
+		// Global check-in loop runs as a daemon worker below.
+		deadMansSwitch := dms.NewService(database, version, outbound.Options{})
+		srv.Runner().SetDeadMansSwitch(deadMansSwitch)
+		srv.SetDeadMansSwitchReconfigure(deadMansSwitch.Reconfigure)
+		anomalyEvaluator := buildAnomalyEvaluator(database, srv, notifyDispatcher)
 		if anomalyEvaluator != nil {
 			srv.Runner().SetEvaluator(anomalyEvaluator)
 			srv.SetAnomalyEvaluator(anomalyEvaluator)
 		}
+		// Restore Drill alerts (#795): drill.failure / drill.success and
+		// restore_drill_failed Anomalies. Independent of the Dead Man's Switch.
+		srv.Drills().AddObserver(drillops.Alerts(database, notifyDispatcher, anomalyEvaluator))
+
+		// Repair containers an interrupted post-backup auto-update left
+		// renamed aside or stopped (#801), before the scheduler can start a
+		// Backup Run. Bounded; a repair Docker cannot do yet is retried
+		// before the next Backup Run with containers.
+		srv.Runner().ReconcileContainerUpdates(cmd.Context())
 
 		// Heartbeat for external monitoring. Writes to a RAM-backed dir in
 		// hybrid mode so it doesn't wear flash. Cancelled by the signal ctx
@@ -721,6 +775,9 @@ var daemonCmd = &cobra.Command{
 			throttle:             srv.Runner().RunAutoThrottleLoop,
 			snapshots:            snapshotMgr,
 			evaluator:            anomalyEvaluator,
+			notifications:        notifyDispatcher,
+			deadMansSwitch:       deadMansSwitch,
+			drillSchedule:        drillSchedule,
 			heartbeatPath:        filepath.Join(hbDir, "heartbeat"),
 			discovery:            mdns,
 			addr:                 addr,
@@ -1110,7 +1167,7 @@ func cleanupMigratedUSBArtifacts(dbPath string) {
 //
 // The helper is extracted from RunE so the gating logic is unit-testable
 // without spinning up the full daemon (see daemon_test.go).
-func buildAnomalyEvaluator(database *db.DB, srv *api.Server) *anomaly.Evaluator {
+func buildAnomalyEvaluator(database *db.DB, srv *api.Server, dispatcher anomaly.Dispatcher) *anomaly.Evaluator {
 	enabled, _ := database.GetSetting("anomaly_detection_enabled", docsmeta.DefaultFor("anomaly_detection_enabled"))
 	if enabled != "true" {
 		return nil
@@ -1121,22 +1178,19 @@ func buildAnomalyEvaluator(database *db.DB, srv *api.Server) *anomaly.Evaluator 
 	reg.Register(anomaly.NewDurationDriftDetector())
 	reg.Register(anomaly.NewReliabilityDetector(database))
 	reg.Register(anomaly.NewCapacityTrajectoryDetector(database))
+	reg.Register(anomaly.NewDBDumpSizeDropDetector(database))
 
 	ev := anomaly.NewEvaluator(database, srv.Hub(), reg, anomaly.RealClock{})
 
-	// Wire the notifier so anomaly raise/escalation events are dispatched to
-	// Unraid + Discord. The webhook URL closure reads the DB at send time so
-	// settings changes take effect without restarting the daemon.
-	notifier := anomaly.NewRealNotifier(func() string {
-		url, _ := database.GetSetting("discord_webhook_url", docsmeta.DefaultFor("discord_webhook_url"))
-		return url
-	})
-	ev.SetNotifier(notifier)
+	// Anomaly raise/escalation events go to every matching Notification
+	// Channel. Channels are read at send time, so edits apply immediately.
+	ev.SetNotifier(anomaly.NewRealNotifier(dispatcher))
 
 	return ev
 }
 
-// runAnomalyTrendTicker fires EvaluateTrendDetectors and pruneOldAnomalies every
+// runAnomalyTrendTicker fires EvaluateTrendDetectors, ReconcileRestoreDrills
+// (#795) and pruneOldAnomalies every
 // 5 minutes until ctx is cancelled. The ticker is stopped cleanly on cancellation.
 //
 // Pruning is piggybacked onto the trend tick (no separate maintenance ticker
@@ -1150,6 +1204,7 @@ func runAnomalyTrendTicker(ctx context.Context, ev *anomaly.Evaluator) {
 			return
 		case <-ticker.C:
 			ev.EvaluateTrendDetectors()
+			ev.ReconcileRestoreDrills()
 			ev.PruneOldAnomalies()
 		}
 	}

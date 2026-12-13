@@ -14,8 +14,11 @@ async function openSettings(page: Page) {
   await expect(page.getByRole('spinbutton', { name: 'Max retries' })).toBeVisible();
 }
 
-// An unsaved Retry Policy edit on Engine and a Discord edit on Notifications.
-async function editRetryAndDiscord(page: Page) {
+const deadMans = (page: Page) => page.getByRole('region', { name: 'Global Dead Man’s Switch' });
+
+// An unsaved Retry Policy edit on Engine and a Dead Man's Switch edit on
+// Notifications (Discord moved into Notification Channels, #783).
+async function editRetryAndDeadMans(page: Page) {
   const retry = page.locator('#set-retry');
   await expect(page.getByText('Unsaved changes')).toHaveCount(0);
   await retry.getByRole('spinbutton', { name: 'Max retries' }).fill('7');
@@ -23,8 +26,9 @@ async function editRetryAndDiscord(page: Page) {
   // Moving between Settings tabs keeps the edit, so it doesn't ask.
   await page.getByRole('tab', { name: 'Notifications', exact: true }).click();
   await expect(discard(page)).toHaveCount(0);
-  await page.getByLabel('Bot Username').fill('Vault bot');
-  await expect(page.getByText('Unsaved changes')).toBeVisible();
+  await deadMans(page).getByRole('combobox', { name: 'Check-in interval' }).selectOption('1h');
+  await expect(deadMans(page).getByText('Unsaved changes')).toBeVisible();
+  await expect(page.getByRole('tab', { name: /^Notifications/ }).getByLabel('Unsaved changes')).toBeVisible();
   await expect(page).toHaveURL(/#\/settings\/notifications$/);
 }
 
@@ -32,7 +36,7 @@ async function editRetryAndDiscord(page: Page) {
 // are switched with the arrow keys, which replace the history entry, so the
 // history around us is left as it was.
 async function keepEditing(page: Page, url = /#\/settings\/notifications$/) {
-  await expect(discard(page)).toContainText('Retry Policy, Discord');
+  await expect(discard(page)).toContainText('Retry Policy, Dead Man’s Switch');
   await discard(page).getByRole('button', { name: 'Keep editing' }).click();
   await expect(discard(page)).toHaveCount(0);
   await expect(page).toHaveURL(url);
@@ -41,7 +45,7 @@ async function keepEditing(page: Page, url = /#\/settings\/notifications$/) {
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
-  await expect(page.getByLabel('Bot Username')).toHaveValue('Vault bot');
+  await expect(deadMans(page).getByRole('combobox', { name: 'Check-in interval' })).toHaveValue('1h');
   await page.keyboard.press('Home');
   await page.keyboard.press('ArrowRight');
   await expect(page.getByRole('spinbutton', { name: 'Max retries' })).toHaveValue('7');
@@ -55,7 +59,7 @@ test.describe('Settings unsaved changes (#719)', () => {
 
   test('Back asks first, Keep editing stays without a new history entry, Discard leaves', async ({ page }) => {
     await openSettings(page);
-    await editRetryAndDiscord(page);
+    await editRetryAndDeadMans(page);
     const length = await page.evaluate(() => history.length);
 
     // Back to the previous Settings tab stays on the page: no question.
@@ -89,7 +93,7 @@ test.describe('Settings unsaved changes (#719)', () => {
     await page.keyboard.press('ArrowRight');
     await page.keyboard.press('ArrowRight');
     await expect(page).toHaveURL(/#\/settings\/notifications$/);
-    await page.getByLabel('Bot Username').fill('Vault bot');
+    await deadMans(page).getByRole('combobox', { name: 'Check-in interval' }).selectOption('1h');
 
     await page.goForward();
     await expect(discard(page)).toBeVisible();
@@ -101,7 +105,7 @@ test.describe('Settings unsaved changes (#719)', () => {
 
   test('command palette navigation asks first', async ({ page }) => {
     await openSettings(page);
-    await editRetryAndDiscord(page);
+    await editRetryAndDeadMans(page);
     await page.keyboard.press('Control+k');
     await page.getByRole('combobox', { name: 'Search commands' }).fill('logs');
     await page.getByRole('group', { name: 'Pages' }).getByRole('option', { name: /^Go to Logs/ }).click();
@@ -117,7 +121,7 @@ test.describe('Settings unsaved changes (#719)', () => {
 
   test('a sidebar link asks first', async ({ page }) => {
     await openSettings(page);
-    await editRetryAndDiscord(page);
+    await editRetryAndDeadMans(page);
     await page.getByRole('navigation').getByRole('link', { name: 'History' }).first().click();
     await expect(discard(page)).toBeVisible();
     await keepEditing(page);
@@ -128,8 +132,9 @@ test.describe('Settings unsaved changes (#719)', () => {
 
   test('no prompt after saving both sections', async ({ page }) => {
     await openSettings(page);
-    await editRetryAndDiscord(page);
-    await page.getByRole('button', { name: 'Save Discord Settings' }).click();
+    await editRetryAndDeadMans(page);
+    await deadMans(page).getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(deadMans(page).getByText('Unsaved changes')).toHaveCount(0);
     await page.getByRole('tab', { name: /^Engine/ }).click();
     await page.getByRole('button', { name: 'Save Retry Policy' }).click();
     await expect(page.getByText('Unsaved changes')).toHaveCount(0);
@@ -149,7 +154,7 @@ test.describe('Settings unsaved changes (#719)', () => {
     await page.goto('/#/jobs');
     await page.getByRole('button', { name: 'Edit job: Docker & Appdata' }).click();
     const editor = page.getByRole('dialog', { name: 'Edit Job' });
-    await editor.getByText('Container Mounts & Exclusions', { exact: true }).click();
+    await editor.getByText('Container Settings, Mounts & Exclusions', { exact: true }).click();
     await editor.getByRole('link', { name: 'Appdata Path' }).click();
     await expect(page).toHaveURL(/#\/settings\/general$/);
     const retention = page.getByRole('combobox', { name: 'History Retention' });

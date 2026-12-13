@@ -6,8 +6,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/scheduler"
 )
 
@@ -36,9 +39,13 @@ var jobEnums = map[string][]string{
 	// This list said "all_at_once", so saving a job in Batch mode was rejected
 	// (issue #261).
 	"container_mode": {"one_by_one", "stop_all"},
-	"vm_mode":        {"snapshot", "cold"},
-	"verify_mode":    {"quick", "deep"},
-	"notify_on":      {"always", "failure", "never"},
+	// #798: "unraid" follows the Docker-tab order, "custom" the item order.
+	"container_order": {db.ContainerOrderUnraid, db.ContainerOrderCustom},
+	"vm_mode":         {"snapshot", "cold"},
+	"verify_mode":     {"quick", "deep"},
+	"notify_on":       {"always", "failure", "never"},
+	// #836: what a cold VM backup does when the guest does not shut down.
+	"vm_shutdown_failure_policy": {db.VMShutdownPolicyForce, db.VMShutdownPolicyAbort},
 }
 
 // validateEnum reports whether value is allowed for field. An empty value is
@@ -90,6 +97,10 @@ func normalize(job *db.Job) error {
 	if err := scheduler.ValidateSchedule(job.VerifySchedule); err != nil {
 		return invalidCause("verify_schedule", err, "invalid verify schedule: %s", err.Error())
 	}
+	job.DrillSchedule = strings.TrimSpace(job.DrillSchedule)
+	if err := scheduler.ValidateSchedule(job.DrillSchedule); err != nil {
+		return invalidCause("drill_schedule", err, "invalid drill schedule: %s", err.Error())
+	}
 	job.FullBackupSchedule = strings.TrimSpace(job.FullBackupSchedule)
 	// A "full" chain has nothing to schedule a full *alongside* — every run is
 	// already a full — so the field is dropped rather than silently doubling
@@ -100,13 +111,15 @@ func normalize(job *db.Job) error {
 		return invalidCause("full_backup_schedule", err, "invalid full backup schedule: %s", err.Error())
 	}
 	for field, value := range map[string]string{
-		"backup_type_chain": job.BackupTypeChain,
-		"compression":       job.Compression,
-		"encryption":        job.Encryption,
-		"container_mode":    job.ContainerMode,
-		"vm_mode":           job.VMMode,
-		"verify_mode":       job.VerifyMode,
-		"notify_on":         job.NotifyOn,
+		"backup_type_chain":          job.BackupTypeChain,
+		"compression":                job.Compression,
+		"encryption":                 job.Encryption,
+		"container_mode":             job.ContainerMode,
+		"container_order":            job.ContainerOrder,
+		"vm_mode":                    job.VMMode,
+		"verify_mode":                job.VerifyMode,
+		"notify_on":                  job.NotifyOn,
+		"vm_shutdown_failure_policy": job.VMShutdownFailurePolicy,
 	} {
 		if err := validateEnum(field, value); err != nil {
 			return err
@@ -134,7 +147,165 @@ func normalize(job *db.Job) error {
 		job.MaxParallelUploads = 0
 	}
 
+	if err := validateStopTimeout("default_stop_timeout_seconds", job.DefaultStopTimeout()); err != nil {
+		return err
+	}
+
+	// 0 means the default (create) or the saved value (update).
+	if t := job.AutoUpdateObserveSeconds; t != 0 && (t < db.MinAutoUpdateObserveSeconds || t > db.MaxAutoUpdateObserveSeconds) {
+		return invalid("auto_update_observe_seconds", "auto_update_observe_seconds must be between %d and %d seconds",
+			db.MinAutoUpdateObserveSeconds, db.MaxAutoUpdateObserveSeconds)
+	}
+	if t := job.VMShutdownTimeoutSeconds; t != 0 && (t < MinVMShutdownTimeoutSeconds || t > MaxVMShutdownTimeoutSeconds) {
+		return invalid("vm_shutdown_timeout_seconds", "vm_shutdown_timeout_seconds must be between %d and %d seconds",
+			MinVMShutdownTimeoutSeconds, MaxVMShutdownTimeoutSeconds)
+	}
+
 	job.CompressionLevel = normalizeCompressionLevel(job.Compression, job.CompressionLevel)
+	return nil
+}
+
+// Bounds of a cold VM graceful shutdown timeout (#836).
+const (
+	MinVMShutdownTimeoutSeconds = 30
+	MaxVMShutdownTimeoutSeconds = 3600
+)
+
+// MaxStopTimeoutSeconds bounds a graceful container stop timeout (#798); the
+// engine owns the cap.
+const MaxStopTimeoutSeconds = engine.MaxStopTimeoutSeconds
+
+// validateStopTimeout accepts 0 (use the next fallback) or 1 to
+// MaxStopTimeoutSeconds seconds.
+func validateStopTimeout(field string, seconds int) error {
+	if seconds < 0 || seconds > MaxStopTimeoutSeconds {
+		return invalid(field, "%s must be between 1 and %d seconds, or 0 for the default", field, MaxStopTimeoutSeconds)
+	}
+	return nil
+}
+
+// validateContainerItemSettings checks the per-container orchestration
+// overrides (#798). Settings that do not parse are left to the existing
+// item handling, which treats them as empty.
+func validateContainerItemSettings(items []db.JobItem) error {
+	if err := validateContainerItemFields(items); err != nil {
+		return err
+	}
+	return validateGroupsBackSomethingUp(items)
+}
+
+// validateGroupsBackSomethingUp rejects a Container Group whose containers
+// are all Coordinate stop/start only (#800): such a group would stop and
+// start its containers on every run without backing anything up.
+func validateGroupsBackSomethingUp(items []db.JobItem) error {
+	backed := map[string]bool{}
+	var groups []string
+	for _, item := range items {
+		g := item.ContainerGroup()
+		if g == "" {
+			continue
+		}
+		if _, seen := backed[g]; !seen {
+			groups = append(groups, g)
+		}
+		backed[g] = backed[g] || !item.IsCoordinateOnly()
+	}
+	for _, g := range groups {
+		if !backed[g] {
+			return invalid("skip_backup", "Container Group %q has no container that is backed up: clear Coordinate stop/start only on at least one of its containers", g)
+		}
+	}
+	return nil
+}
+
+func validateContainerItemFields(items []db.JobItem) error {
+	for _, item := range items {
+		if item.ItemType != "container" {
+			continue
+		}
+		settings, err := item.ParsedSettings()
+		if err != nil {
+			continue
+		}
+		if v, ok := settings["no_stop"]; ok && v != nil {
+			if _, isBool := v.(bool); !isBool {
+				return invalid("no_stop", "no_stop for %s must be true or false", item.ItemName)
+			}
+		}
+		if err := validateContainerGroup(item.ItemName, settings); err != nil {
+			return err
+		}
+		if v, ok := settings["snapshot_resume"]; ok && v != nil {
+			if s, isStr := v.(string); !isStr || (s != "inherit" && s != "on" && s != "off") {
+				return invalid("snapshot_resume", "snapshot_resume for %s must be inherit, on or off", item.ItemName)
+			}
+		}
+		if v, ok := settings["auto_update"]; ok && v != nil {
+			if s, isStr := v.(string); !isStr || (s != "inherit" && s != "on" && s != "off") {
+				return invalid("auto_update", "auto_update for %s must be inherit, on or off", item.ItemName)
+			}
+		}
+		v, ok := settings["stop_timeout_seconds"]
+		if !ok || v == nil {
+			continue
+		}
+		n, isNum := v.(float64)
+		if !isNum || n != float64(int(n)) {
+			return invalid("stop_timeout_seconds", "stop_timeout_seconds for %s must be a whole number of seconds", item.ItemName)
+		}
+		if err := validateStopTimeout("stop_timeout_seconds", int(n)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateContainerGroup checks Container Group membership (#800): group is
+// a name of at most db.MaxContainerGroupNameRunes runes without control
+// characters, and skip_backup (Coordinate stop/start only) is a boolean that
+// may be true only for a grouped container.
+func validateContainerGroup(name string, settings map[string]any) error {
+	if v, ok := settings["group"]; ok && v != nil {
+		g, isStr := v.(string)
+		if !isStr {
+			return invalid("group", "group for %s must be a name", name)
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(g)) > db.MaxContainerGroupNameRunes {
+			return invalid("group", "group for %s must be at most %d characters", name, db.MaxContainerGroupNameRunes)
+		}
+		if strings.IndexFunc(g, unicode.IsControl) >= 0 {
+			return invalid("group", "group for %s must not contain control characters", name)
+		}
+	}
+	if v, ok := settings["skip_backup"]; ok && v != nil {
+		skip, isBool := v.(bool)
+		if !isBool {
+			return invalid("skip_backup", "skip_backup for %s must be true or false", name)
+		}
+		if skip && db.ContainerGroupName(settings) == "" {
+			return invalid("skip_backup", "skip_backup for %s needs a Container Group: a container that is not backed up is only stopped and started with its group", name)
+		}
+	}
+	return nil
+}
+
+// validateSQLiteItemSettings checks the per-item SQLite Online Backup switch
+// (#791): when present it must be a boolean, on container and folder items.
+func validateSQLiteItemSettings(items []db.JobItem) error {
+	for _, item := range items {
+		if item.ItemType != "container" && item.ItemType != "folder" {
+			continue
+		}
+		settings, err := item.ParsedSettings()
+		if err != nil {
+			continue
+		}
+		if v, ok := settings["sqlite_online_backup"]; ok && v != nil {
+			if _, isBool := v.(bool); !isBool {
+				return invalid("sqlite_online_backup", "sqlite_online_backup for %s must be true or false", item.ItemName)
+			}
+		}
+	}
 	return nil
 }
 

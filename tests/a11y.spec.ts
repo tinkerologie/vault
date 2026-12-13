@@ -142,9 +142,9 @@ test.describe('screen reader polish (#608)', () => {
   });
 
   /** Every "More info" trigger is named after what it explains, and no other name contains it. */
-  async function expectTooltipNamesClean(scope: Locator, label: string) {
+  async function expectTooltipNamesClean(scope: Locator, label: string, { some = true } = {}) {
     const lines = (await scope.ariaSnapshot()).split('\n').filter((l) => l.includes('More info'));
-    expect(lines.length, `${label}: has tooltip triggers`).toBeGreaterThan(0);
+    if (some) expect(lines.length, `${label}: has tooltip triggers`).toBeGreaterThan(0);
     expect(lines.filter((l) => !/^\s*- '?button "More info: [^"]+"/.test(l)), `${label}: names that carry a tooltip trigger, or bare "More info"`).toEqual([]);
   }
 
@@ -153,10 +153,28 @@ test.describe('screen reader polish (#608)', () => {
   test('tooltip triggers stay out of field, heading and disclosure names', async ({ page }) => {
     await page.goto('/#/settings');
     // Reference has no tooltips in this fixture.
-    for (const tab of ['General', 'Engine', 'Notifications', 'Security']) {
+    for (const tab of ['General', 'Engine', 'Security']) {
       await page.getByRole('tab', { name: tab, exact: true }).click();
       await expectTooltipNamesClean(page.getByRole('tabpanel', { name: tab }), `Settings ${tab}`);
     }
+    // Notifications explains its fields in visible help text rather than
+    // tooltips (#783): no trigger leaks into a name, and each help line is
+    // its field's accessible description.
+    await page.getByRole('tab', { name: 'Notifications', exact: true }).click();
+    const notifications = page.getByRole('tabpanel', { name: 'Notifications' });
+    await expect(notifications.getByTestId('channel-1')).toBeVisible();
+    await expectTooltipNamesClean(notifications, 'Settings Notifications', { some: false });
+    await expect(notifications.getByRole('combobox', { name: 'Check-in interval' })).toBeVisible();
+    await expect(notifications.getByRole('checkbox', { name: 'Treat Partial Backups as unhealthy' })).toHaveAccessibleDescription(/only overdue Jobs/);
+    await page.getByRole('combobox', { name: 'Provider for the new channel' }).selectOption('discord');
+    await page.getByRole('button', { name: 'Add Channel' }).click();
+    const channel = page.getByRole('dialog', { name: 'Add Discord Channel' });
+    await expectTooltipNamesClean(channel, 'Add Discord Channel', { some: false });
+    await expect(channel.getByLabel('Bot Username', { exact: true })).toHaveAccessibleDescription(/webhook’s own name/);
+    await expect(channel.getByLabel('Mention Role ID', { exact: true })).toHaveAccessibleDescription(/@everyone is never used/);
+    await audit(page, 'Add Discord Channel');
+    await channel.getByRole('button', { name: 'Cancel' }).click();
+    await expect(channel).toHaveCount(0);
 
     await page.getByRole('tab', { name: 'Engine', exact: true }).click();
     const panel = page.getByRole('tabpanel', { name: 'Engine' });

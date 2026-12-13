@@ -924,7 +924,7 @@ func TestSetDatabaseSettings_ErrorBranchesAndHelpers(t *testing.T) {
 	rollbackCfgFile(dirCfg, []byte("x=1\n"), true)
 
 	// usbBackupWarningFromFlush default skip message without custom reason.
-	if got := usbBackupWarningFromFlush(db.FlushResult{ShadowOutcome: db.USBShadowSkipped}, true); got != "USB flash backup enabled, but immediate shadow copy was skipped" {
+	if got := usbBackupWarningFromFlush(db.FlushResult{ShadowOutcome: db.USBShadowSkipped}, true); got != "USB Database Shadow enabled, but immediate shadow copy was skipped" {
 		t.Errorf("usbBackupWarningFromFlush empty reason = %q", got)
 	}
 

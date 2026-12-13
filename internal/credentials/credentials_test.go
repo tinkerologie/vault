@@ -1,6 +1,7 @@
 package credentials
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -335,5 +336,17 @@ func TestSecretNamesIgnoreCase(t *testing.T) {
 	got := Preserve(`{"password":"`+RedactionMarker+`"}`, `{"Password":"hunter2"}`)
 	if !strings.Contains(got, "hunter2") {
 		t.Fatalf("stored secret not found under another spelling: %s", got)
+	}
+}
+
+func TestMaskedKeysListsEveryMaskedKeySorted(t *testing.T) {
+	keys := MaskedKeys()
+	if len(keys) != len(maskedKeys) || !slices.IsSorted(keys) {
+		t.Fatalf("MaskedKeys = %v", keys)
+	}
+	for _, k := range keys {
+		if !IsMaskedKey(k) {
+			t.Errorf("%q is not masked", k)
+		}
 	}
 }

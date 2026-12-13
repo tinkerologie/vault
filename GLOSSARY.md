@@ -20,6 +20,26 @@ _Avoid_: job item when referring to resolved execution
 A named set of container Job Items within a Job that stop, back up, and start together as a coordinated unit.
 _Avoid_: stack, batch when referring to a subset of a Job's containers
 
+**Container Order**:
+The order a Job stops and restarts its containers: the Unraid Docker-tab order, or the Job's own item order. Containers stop in the reverse of their start order.
+_Avoid_: priority, boot order when referring to a Job's container sequence
+
+**Coordinate stop/start only**:
+A grouped container that Vault stops and starts with its Container Group but does not back up (`skip_backup`).
+_Avoid_: stop-only, skip when referring to a group member left out of the backup
+
+**Auto-update (post-backup)**:
+Opt-in replacement of a container with one on a newer image of the same tag, done after the container's complete backup in the same Backup Run and rolled back to the previous image if the new container fails its health check. A rollback restores the image, not the appdata; the run's Restore Point restores the data.
+_Avoid_: upgrade, Watchtower when referring to Vault's own update
+
+**Autostart Delay**:
+The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
+_Avoid_: start delay, sleep
+
+**Cold VM Shutdown Policy**:
+A Job's **Graceful shutdown timeout** (30–3600 seconds, default 300) and **If graceful shutdown fails** choice for cold VM backups: **Force power-off** powers a VM that did not shut down in time off and continues, with a warning and a `vm.forced_poweroff` notification; **Abort** fails that VM's item without powering it off or backing anything up, and starts it again if it finishes shutting down while Vault keeps watching. Cancelling a run never forces a power-off.
+_Avoid_: kill VM, hard stop timeout
+
 **Destination**:
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location
@@ -46,9 +66,37 @@ _Avoid_: success, complete backup
 A consistent, engine-specific export or snapshot of a workload database captured during a Backup Run alongside or in place of raw files.
 _Avoid_: database backup, raw file copy
 
+**Database Dump Metadata**:
+The companion record (`database.meta.json`, or `__dbdump_meta__` on a Deduplicated Destination) stored beside each Database Dump, naming its kind, uncompressed size, validation result and whether it holds an oplog.
+_Avoid_: dump manifest, dump header
+
+**SQLite Online Backup**:
+The Database Dump of SQLite databases inside a container's volumes or a folder item: a host-side copy taken with SQLite's online backup, verified with `integrity_check` or `quick_check`, and archived in place of the live database file and its `-wal`, `-shm` and `-journal` files.
+_Avoid_: SQLite dump, raw SQLite copy
+
+**Pre-Stop Dump Hook**:
+The container engine step that captures a running container's Database Dump before the container is stopped, callable on its own by pipelines that stop containers themselves.
+_Avoid_: pre-script, dump step
+
 **Flash Drive Backup**:
 A Backup Run output capturing the Unraid boot device (also called Boot Device in newer Unraid releases) — either the full bootable filesystem or server configuration only — with volatile system and Vault shadow files excluded.
 _Avoid_: USB Database Shadow, Configuration Snapshot, Database Backup
+
+**Flash Drive Scope**:
+The part of the boot device a Flash Drive Backup captures: the whole drive (`full`, `/boot`) or the server configuration only (`config`, `/boot/config`).
+_Avoid_: flash mode, backup type
+
+**Guided Flash Restore Checklist**:
+The steps the Restore wizard shows before a restored or rebuilt flash drive starts the array: check stale `config/super.dat` disk assignments on the Main tab, keep the Array Start Safeguard on, and transfer the licence key with Tools → Registration → Replace key.
+_Avoid_: flash restore wizard, recovery checklist
+
+**Array Start Safeguard**:
+Setting `startArray="no"` in `config/disk.cfg` in a downloaded or extracted Flash Drive Backup, so the array waits for the operator after the first boot; the Restore Point itself is never changed.
+_Avoid_: autostart lock, disable autostart
+
+**USB Database Shadow**:
+A copy of Vault's own database kept on the boot device for recovery when the pool is lost; it holds Vault's state only, never the rest of the flash drive.
+_Avoid_: USB flash backup, Flash Drive Backup
 
 **Restore Point**:
 A recorded recovery point for backed-up data, including points from partial backups, imports and replication.
@@ -108,6 +156,18 @@ _Avoid_: restore test, application health check
 An automated, isolated recovery test that extracts backed-up data into a temporary environment and validates that it can be restored and loaded cleanly without touching production workloads.
 _Avoid_: verification, restore run, production restore
 
+**Drill Container**:
+The throwaway, network-less container a Restore Drill starts from a backup's recorded image to replay a PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey Database Dump. It is labelled `vault.restore_drill=true` and always removed.
+_Avoid_: test container, sandbox, restored container
+
+**Drill Schedule**:
+A Job's optional cron schedule for Restore Drills of its latest Restore Point. Empty means manual drills only. A scheduled drill is jittered, waits while a Backup Run or Restore Run uses the same Destination, and never runs on a read-only replica.
+_Avoid_: verify schedule, drill cron
+
+**Proven Restorable**:
+A Backup Item every database of which, as the backup recorded them, passed a Restore Drill. It is stated as of the Restore Point the drill tested, not the time of the drill.
+_Avoid_: verified, healthy
+
 **Protected Item**:
 A discovered item with recorded backup data in a retained Restore Point.
 _Avoid_: configured item
@@ -120,6 +180,18 @@ _Avoid_: protected item
 A discovered item with no record of protection. The recovery summary includes Pending Items. The Dashboard uses this label only for items outside the protected and pending groups.
 _Avoid_: assuming every view reports the same count
 
+**Offsite Copy**:
+A retained Restore Point on a Destination that counts as offsite, so it would survive losing this server. Local paths default to on site and network backends to offsite; the operator can override either per Destination.
+_Avoid_: remote copy, replication
+
+**No Offsite Copy warning**:
+An installation-wide warning raised when retained Restore Points exist but none is an Offsite Copy, unless the operator has acknowledged an external offsite copy or the instance is a read-only replica.
+_Avoid_: 3-2-1 rule, per-run alert
+
+**Setup Readiness Checklist**:
+A guided list of steps towards a trustworthy setup (first clean Backup Run, Offsite Copy, alerts, protected Server Key, exported Disaster Recovery Kit) that Vault ticks off from recorded state. It collapses for good once every step has been complete or the operator hides it; later regressions are reported by the dedicated warnings.
+_Avoid_: onboarding wizard, Recovery Readiness (the Disaster Recovery protection score)
+
 **Anomaly**:
 A recorded condition requiring attention in backup operations or protection coverage.
 _Avoid_: repair, failed run
@@ -128,9 +200,25 @@ _Avoid_: repair, failed run
 A configured outbound alerting destination that receives Vault operational events such as backup, restore, anomaly, or drill notifications.
 _Avoid_: webhook when referring to all channel types, alert rule
 
+**Generic Webhook**:
+A Notification Channel provider that POSTs a versioned JSON envelope (`schema_version: 1`) for each Notification Event to an operator-chosen URL, optionally with an Authorization header and an `X-Vault-Signature-256` HMAC signature.
+_Avoid_: webhook when referring to Discord or Slack webhooks
+
+**Notification Event**:
+A registered kind of alert, such as `backup.failure`, `restore.success` or `anomaly`, that a Notification Channel subscribes to. Backup events also need the Job's Notify On to allow them.
+_Avoid_: notification type, trigger
+
 **Dead Man's Switch**:
-An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running.
+An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running. The **Global** switch checks in on a fixed interval with the installation's backup health; a **per-Job** switch checks in after each Backup Run of one Job. Modes: Healthchecks.io, Uptime Kuma and Generic URL.
 _Avoid_: pull health check, notification channel
+
+**Check-in**:
+One ping a Dead Man's Switch sends to its monitor: healthy, fail, or (Healthchecks.io, per-Job) start. An unhealthy check-in is withheld instead when the operator asks, or always in Generic URL mode, so the monitor alerts when its grace period runs out.
+_Avoid_: heartbeat when referring to one ping, notification
+
+**Test Ping**:
+A healthy check-in sent on demand from Settings or the Job Editor to prove a Dead Man's Switch reaches its monitor. It reports the HTTP status and latency and does not change the switch's Last ping status.
+_Avoid_: test notification
 
 ## Replication and recovery
 

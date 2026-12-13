@@ -321,6 +321,22 @@ func openWithWriterDSN(path, dsn string, openReaderFn func(string) (*sql.DB, err
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate Discord backup mute: %w", err)
 	}
+	if err := migrateNotificationChannels(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate notification channels: %w", err)
+	}
+	if err := migrateVMForcedPoweroffEvent(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate %s subscriptions: %w", VMForcedPoweroffEvent, err)
+	}
+	if err := migrateContainerUpdateFailedEvent(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate %s subscriptions: %w", ContainerUpdateFailedEvent, err)
+	}
+	if err := migrateDrillFailureEvent(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate %s subscriptions: %w", DrillFailureEvent, err)
+	}
 
 	readerDB := sqlDB
 	if !isMemoryDB(path) && strings.EqualFold(mode, "wal") {

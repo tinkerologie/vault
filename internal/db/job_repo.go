@@ -32,6 +32,15 @@ func normalizeJobKind(kind string) string {
 	return kind
 }
 
+// normalizeContainerOrder stores anything but "unraid" as "custom", so a
+// caller that omits the field keeps the pre-#798 sort_order behaviour.
+func normalizeContainerOrder(order string) string {
+	if order == ContainerOrderUnraid {
+		return ContainerOrderUnraid
+	}
+	return ContainerOrderCustom
+}
+
 func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 	res, err := q.ExecContext(ctx,
 		`INSERT INTO jobs (name, description, enabled, schedule, backup_type_chain,
@@ -41,8 +50,11 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		verify_schedule, verify_mode, full_backup_schedule,
 		retry_max_override, retry_delays_override, anomaly_sensitivity,
 		max_parallel_uploads, adaptive_enabled, auto_include_containers,
-		job_kind, migration_session_id, schedule_locked)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job_kind, migration_session_id, schedule_locked,
+		container_order, respect_autostart_delays, default_stop_timeout_seconds, snapshot_resume,
+		vm_shutdown_timeout_seconds, vm_shutdown_failure_policy, auto_update_containers, auto_update_observe_seconds,
+		drill_schedule)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
 		job.VMMode, job.PreScript, job.PostScript, job.NotifyOn, job.VerifyBackup, nullableID(job.StorageDestID),
@@ -52,6 +64,11 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		job.RetryMaxOverride, job.RetryDelaysOverride, job.AnomalySensitivity,
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
+		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
+		job.SnapshotResumeEnabled(),
+		job.EffectiveVMShutdownTimeout(), job.EffectiveVMShutdownPolicy(), job.AutoUpdateContainersEnabled(),
+		job.EffectiveAutoUpdateObserve(),
+		job.DrillSchedule,
 	)
 	if err != nil {
 		return 0, err
@@ -83,11 +100,24 @@ const selectJob = `SELECT id, name, description, enabled, schedule, backup_type_
 		COALESCE(job_kind, 'standard'),
 		COALESCE(migration_session_id, 0),
 		COALESCE(schedule_locked, 0),
+		COALESCE(container_order, 'custom'),
+		COALESCE(respect_autostart_delays, 0),
+		COALESCE(default_stop_timeout_seconds, 0),
+		COALESCE(snapshot_resume, 0),
+		COALESCE(vm_shutdown_timeout_seconds, 300),
+		COALESCE(vm_shutdown_failure_policy, 'force'),
+		COALESCE(auto_update_containers, 0),
+		COALESCE(auto_update_observe_seconds, 30),
+		COALESCE(drill_schedule, ''),
 		created_at, updated_at
 		FROM jobs`
 
 func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 	var job Job
+	var respectDelays bool
+	var stopTimeout int
+	var snapshotResume bool
+	var autoUpdate bool
 	err := row.Scan(&job.ID, &job.Name, &job.Description, &job.Enabled, &job.Schedule,
 		&job.BackupTypeChain, &job.RetentionCount, &job.RetentionDays, &job.Compression, &job.CompressionLevel,
 		&job.Encryption, &job.ContainerMode, &job.VMMode, &job.PreScript, &job.PostScript, &job.NotifyOn,
@@ -98,7 +128,15 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 		&job.AnomalySensitivity,
 		&job.MaxParallelUploads, &job.AdaptiveEnabled, &job.AutoIncludeContainers,
 		&job.JobKind, &job.MigrationSessionID, &job.ScheduleLocked,
+		&job.ContainerOrder, &respectDelays, &stopTimeout, &snapshotResume,
+		&job.VMShutdownTimeoutSeconds, &job.VMShutdownFailurePolicy, &autoUpdate,
+		&job.AutoUpdateObserveSeconds,
+		&job.DrillSchedule,
 		&job.CreatedAt, &job.UpdatedAt)
+	job.RespectAutostartDelays = &respectDelays
+	job.DefaultStopTimeoutSeconds = &stopTimeout
+	job.SnapshotResume = &snapshotResume
+	job.AutoUpdateContainers = &autoUpdate
 	if err == sql.ErrNoRows {
 		return job, ErrNotFound
 	}
@@ -106,7 +144,16 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 }
 
 func getJob(ctx context.Context, q jobSQL, id int64) (Job, error) {
-	return scanJob(q.QueryRowContext(ctx, selectJob+" WHERE id = ?", id))
+	job, err := scanJob(q.QueryRowContext(ctx, selectJob+" WHERE id = ?", id))
+	if err != nil {
+		return job, err
+	}
+	ids, err := jobChannelIDs(ctx, q, id)
+	if err != nil {
+		return job, err
+	}
+	job.NotificationChannelIDs = &ids
+	return job, nil
 }
 
 func (d *DB) ListJobs() ([]Job, error) {
@@ -127,7 +174,22 @@ func (d *DB) ListJobsContext(ctx context.Context) ([]Job, error) {
 		}
 		jobs = append(jobs, job)
 	}
-	return jobs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	channels, err := d.allJobChannelIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range jobs {
+		ids := channels[jobs[i].ID]
+		if ids == nil {
+			ids = []int64{}
+		}
+		jobs[i].NotificationChannelIDs = &ids
+	}
+	return jobs, nil
 }
 
 func (d *DB) UpdateJob(job Job) error {
@@ -167,6 +229,10 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		anomaly_sensitivity=?,
 		max_parallel_uploads=?, adaptive_enabled=?, auto_include_containers=?,
 		job_kind=?, migration_session_id=?, schedule_locked=?,
+		container_order=?, respect_autostart_delays=?, default_stop_timeout_seconds=?, snapshot_resume=?,
+		vm_shutdown_timeout_seconds=?, vm_shutdown_failure_policy=?, auto_update_containers=?,
+		auto_update_observe_seconds=?,
+		drill_schedule=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
@@ -178,6 +244,11 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		job.AnomalySensitivity,
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
+		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
+		job.SnapshotResumeEnabled(),
+		job.EffectiveVMShutdownTimeout(), job.EffectiveVMShutdownPolicy(), job.AutoUpdateContainersEnabled(),
+		job.EffectiveAutoUpdateObserve(),
+		job.DrillSchedule,
 		job.ID,
 	)
 }
@@ -375,8 +446,10 @@ func deleteJobItems(ctx context.Context, q jobSQL, jobID int64) error {
 // stale-item remediation endpoint; does not touch restore points (those
 // reference the job, not the item, so existing backups stay restorable).
 func (d *DB) DeleteJobItem(id int64) error {
-	_, err := d.Exec("DELETE FROM job_items WHERE id = ?", id)
-	return err
+	if _, err := d.Exec("DELETE FROM job_items WHERE id = ?", id); err != nil {
+		return err
+	}
+	return pruneOrphanDBDumpSamples(context.Background(), d)
 }
 
 // DeleteJobItemsByIDs removes several job items by primary key in one
@@ -393,8 +466,10 @@ func (d *DB) DeleteJobItemsByIDs(ids []int64) error {
 	}
 	// aikido-ignore-next-line AIK_go_G202 -- placeholders are constant "?" tokens; the id values are bound via args and are never interpolated into the SQL string.
 	q := "DELETE FROM job_items WHERE id IN (" + strings.Join(placeholders, ",") + ")"
-	_, err := d.Exec(q, args...)
-	return err
+	if _, err := d.Exec(q, args...); err != nil {
+		return err
+	}
+	return pruneOrphanDBDumpSamples(context.Background(), d)
 }
 
 // MarkJobItemsMissing stamps missing_since=ts on the given items (only those

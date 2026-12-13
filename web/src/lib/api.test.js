@@ -498,3 +498,115 @@ describe('assistant keys', () => {
     expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ name: record.name })
   })
 })
+
+describe('disaster recovery kit', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('posts the opt-in and returns the ZIP with the server-chosen name', async () => {
+    const fetch = vi.fn(async () => new Response(new Uint8Array([0x50, 0x4b, 3, 4]), {
+      status: 200,
+      headers: { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="vault-dr-kit-Tower-2026-12-13.zip"' },
+    }))
+    vi.stubGlobal('fetch', fetch)
+    const kit = await api.exportRecoveryKit(true)
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/recovery/kit')
+    expect(fetch.mock.calls[0][1].method).toBe('POST')
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ include_server_key: true })
+    expect(kit.filename).toBe('vault-dr-kit-Tower-2026-12-13.zip')
+    expect(kit.blob.size).toBe(4)
+  })
+
+  it('never asks for vault.key unless told to, and falls back to a safe name', async () => {
+    const fetch = vi.fn(async () => new Response(new Uint8Array(1), { status: 200, headers: { 'content-disposition': 'attachment; filename="../../evil"' } }))
+    vi.stubGlobal('fetch', fetch)
+    const kit = await api.exportRecoveryKit()
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ include_server_key: false })
+    expect(kit.filename).toBe('vault-dr-kit.zip')
+  })
+
+  it('surfaces the daemon error and status', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"only available from the Vault host"}', { status: 403 })))
+    const err = await api.exportRecoveryKit(true).catch(e => e)
+    expect(err.message).toBe('only available from the Vault host')
+    expect(err.status).toBe(403)
+  })
+})
+
+describe('flash preset', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('requests the Flash Drive safety rules', async () => {
+    const fetch = vi.fn(async () => Response.json({ safety_exclusions: [] }))
+    vi.stubGlobal('fetch', fetch)
+
+    await api.getFlashPreset()
+
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/presets/flash')
+  })
+})
+
+describe('flash downloads', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('posts the ZIP and single-file requests and returns the file and its name', async () => {
+    const fetch = vi.fn(async () => new Response(new Blob(['zip']), {
+      headers: { 'Content-Disposition': 'attachment; filename=tower-boot-backup-20261213-0905.zip' },
+    }))
+    vi.stubGlobal('fetch', fetch)
+
+    const zip = await api.downloadFlashZip(7, { item: 'Flash Drive', disable_autostart: true })
+    const file = await api.downloadFlashFile(7, { path: 'config/disk.cfg', disable_autostart: false })
+
+    expect(fetch.mock.calls.map(([path, request]) => [path, request.method])).toEqual([
+      ['/api/v1/restore-points/7/flash-zip', 'POST'],
+      ['/api/v1/restore-points/7/flash-file', 'POST'],
+    ])
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ item: 'Flash Drive', disable_autostart: true })
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ path: 'config/disk.cfg', disable_autostart: false })
+    expect(zip.filename).toBe('tower-boot-backup-20261213-0905.zip')
+    expect(await zip.blob.text()).toBe('zip')
+    expect(file.filename).toBe('tower-boot-backup-20261213-0905.zip')
+  })
+
+  it('reads RFC 5987 file names and falls back when none is sent', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('x', {
+      headers: { 'Content-Disposition': "attachment; filename*=utf-8''my%20file.cfg" },
+    })))
+    expect((await api.downloadFlashFile(1, { path: 'a' })).filename).toBe('my file.cfg')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('x')))
+    expect((await api.downloadFlashFile(1, { path: 'a' })).filename).toBe('download')
+  })
+
+  it('surfaces the server error message', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'a backup is running', code: 'busy' }, { status: 409 })))
+    await expect(api.downloadFlashZip(1, {})).rejects.toMatchObject({ message: 'a backup is running', status: 409 })
+  })
+})
+
+describe('restore drills (#793)', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('pins every Restore Drill request', async () => {
+    const fetch = vi.fn(async () => Response.json({}))
+    vi.stubGlobal('fetch', fetch)
+
+    await api.getRecoveryDrills()
+    await api.startJobDrill(3)
+    await api.startRestorePointDrill(3, 17)
+    await api.listJobDrills(3)
+    await api.listJobDrills(3, 5)
+    await api.getJobDrill(3, 9)
+    await api.cancelJobDrill(3, 9)
+
+    expect(fetch.mock.calls.map(([path, req]) => `${req.method} ${path}`)).toEqual([
+      'GET /api/v1/recovery/drills',
+      'POST /api/v1/jobs/3/drills',
+      'POST /api/v1/jobs/3/restore-points/17/drills',
+      'GET /api/v1/jobs/3/drills?limit=50',
+      'GET /api/v1/jobs/3/drills?limit=5',
+      'GET /api/v1/jobs/3/drills/9',
+      'POST /api/v1/jobs/3/drills/9/cancel',
+    ])
+  })
+})

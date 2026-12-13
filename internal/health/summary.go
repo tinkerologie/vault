@@ -28,11 +28,30 @@ func isBackupRun(run db.JobRun) bool {
 	return run.RunType == "" || run.RunType == "backup"
 }
 
+// SummaryOptions carries instance facts that the database does not hold.
+type SummaryOptions struct {
+	// ReadOnly is true on a read-only replica (#785).
+	ReadOnly bool
+}
+
+// SummaryOption sets one of the SummaryOptions.
+type SummaryOption func(*SummaryOptions)
+
+// WithReadOnly marks the summary as built for a read-only replica, which
+// never raises installation-wide warnings such as no_offsite_copy.
+func WithReadOnly(readOnly bool) SummaryOption {
+	return func(o *SummaryOptions) { o.ReadOnly = readOnly }
+}
+
 // BuildSummary aggregates the health score, protection classification
 // and recent backup outcomes. The REST summary and the MCP get_health_summary
 // tool both serve it, so the Dashboard, assistants and Home Assistant agree
 // on what is protected (#708).
-func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[string]any, error) {
+func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...SummaryOption) (map[string]any, error) {
+	var options SummaryOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	jobs, err := database.ListJobsContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing jobs: %w", err)
@@ -42,6 +61,8 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[stri
 	var outstandingFailed, outstandingPartial, outstandingSkipped, outstandingCancelled int
 	var lastSuccessTime *time.Time
 	staleJobs := []staleJob{}
+	// Setup Readiness Checklist step 1 (#789), from what the loop already reads.
+	firstCleanBackup := false
 
 	// Counts are per distinct item (type:name), not per job-item pair: the same
 	// container or VM is often covered by several jobs, and one key must never be
@@ -81,6 +102,10 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[stri
 		}
 		if lastSuccess != nil && (lastSuccessTime == nil || lastSuccess.After(*lastSuccessTime)) {
 			lastSuccessTime = lastSuccess
+		}
+		// A replicated Job's backups were made by its source server.
+		if lastSuccess != nil && job.SourceID == 0 && hasOwnRestorePoint(rps) {
+			firstCleanBackup = true
 		}
 		newestBackup := lastSuccess
 		for i := range rps {
@@ -166,6 +191,40 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[stri
 	}
 	healthScore := (upToDatePct*40 + outstandingSuccessRate*60 + 50) / 100
 
+	// An offsite evaluation that can't be read is logged and left quiet: a
+	// false warning would teach operators to ignore it.
+	offsite, offsiteErr := EvaluateOffsite(ctx, database, options.ReadOnly)
+	if offsiteErr != nil {
+		log.Printf("health summary: evaluating offsite copy: %v", offsiteErr)
+		offsite.NoOffsiteCopy = false
+	}
+
+	// Dead Man's Switch status (#788): quiet when unconfigured or healthy, a
+	// delivery error raises the flag. #789 reads AnyEnabled for its checklist.
+	deadMansSwitch, dmsErr := database.DeadMansSwitchOverview(ctx)
+	if dmsErr != nil {
+		log.Printf("health summary: reading dead man's switch status: %v", dmsErr)
+	}
+
+	keyAtRisk := serverKeyAtRisk(database, jobs)
+
+	// Setup Readiness Checklist (#789): built from the values above plus a
+	// few settings reads and one channel count.
+	addedChannels, chErr := database.CountEnabledAddedNotificationChannels(ctx)
+	if chErr != nil {
+		log.Printf("health summary: counting notification channels: %v", chErr)
+	}
+	drills := summarizeDrills(ctx, database)
+	checklist := buildChecklist(database, checklistFacts{
+		firstCleanBackup:     firstCleanBackup,
+		offsiteCopy:          offsiteErr == nil && offsite.Met(),
+		alertsConfigured:     addedChannels > 0 || deadMansSwitch.AnyEnabled(),
+		recoveryKeyProtected: !keyAtRisk,
+		drKitExported:        drKitExported(database),
+		databaseDumps:        drills.items > 0,
+		drillPassed:          drills.anyPassed,
+	}, options.ReadOnly, now)
+
 	result := map[string]any{
 		"health_score":          healthScore,
 		"total_items":           totalItems,
@@ -177,7 +236,7 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[stri
 		"out_of_date_items":     len(outOfDateKeys),
 		"up_to_date_items":      upToDateItems,
 		"item_last_backup_at":   classes.newestBackups(),
-		"server_key_at_risk":    serverKeyAtRisk(database, jobs),
+		"server_key_at_risk":    keyAtRisk,
 		"protection_pct":        protectionPct,
 		"success_rate":          successRate,
 		"recent_success":        recentSuccess,
@@ -191,6 +250,29 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time) (map[stri
 		"outstanding_cancelled": outstandingCancelled,
 		"last_success_at":       lastSuccessTime,
 		"stale_jobs":            staleJobs,
+		"no_offsite_copy":       offsite.NoOffsiteCopy,
+		"offsite_copy":          offsite,
+		// Dead Man's Switch (#788).
+		"dead_mans_switch":                deadMansSwitch,
+		"dead_mans_switch_delivery_error": deadMansSwitch.DeliveryErrors > 0,
+		// Setup Readiness Checklist (#789), step 6 from #795.
+		"setup_checklist": checklist,
+		// Restore Drills (#795): DB-backed Backup Items whose latest drill
+		// passed or failed, and when the latest drill finished.
+		"drills_passing": drills.passing,
+		"drills_failing": drills.failing,
+		"last_drill_at":  drills.lastAt,
 	}
 	return result, nil
+}
+
+// hasOwnRestorePoint reports whether a Job keeps a Restore Point it made
+// itself, not one imported from AppData Backup (ADR 0011).
+func hasOwnRestorePoint(rps []db.RestorePoint) bool {
+	for _, rp := range rps {
+		if rp.LegacySource == "" && rp.LegacySetID == 0 {
+			return true
+		}
+	}
+	return false
 }

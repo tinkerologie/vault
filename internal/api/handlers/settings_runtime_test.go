@@ -193,3 +193,43 @@ func TestRuntimeDatabaseErrors(t *testing.T) {
 		t.Fatalf("status = %d, want 500", w.Code)
 	}
 }
+
+// The Restore Drill container limits are bounded (#794).
+func TestUpdate_DrillContainerLimits(t *testing.T) {
+	t.Parallel()
+	h := newTestSettingsHandler(t)
+	put := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body)))
+		return w
+	}
+	for _, body := range []string{
+		`{"drill_container_memory_mib":"255"}`, `{"drill_container_memory_mib":"8193"}`, `{"drill_container_memory_mib":"1g"}`,
+		`{"drill_container_timeout_minutes":"1"}`, `{"drill_container_timeout_minutes":"61"}`, `{"drill_container_timeout_minutes":""}`,
+	} {
+		if w := put(body); w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status %d, want 400", body, w.Code)
+		}
+	}
+	if w := put(`{"drill_container_memory_mib":" 2048 ","drill_container_timeout_minutes":"30"}`); w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if v, _ := h.db.GetSetting("drill_container_memory_mib", ""); v != "2048" {
+		t.Fatalf("stored memory = %q", v)
+	}
+	if v, _ := h.db.GetSetting("drill_container_timeout_minutes", ""); v != "30" {
+		t.Fatalf("stored timeout = %q", v)
+	}
+
+	// Defaults are listed before anything is stored.
+	g := newTestSettingsHandler(t)
+	w := httptest.NewRecorder()
+	g.List(w, httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil))
+	var resp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["drill_container_memory_mib"] != "1024" || resp["drill_container_timeout_minutes"] != "10" {
+		t.Fatalf("defaults = %q, %q", resp["drill_container_memory_mib"], resp["drill_container_timeout_minutes"])
+	}
+}

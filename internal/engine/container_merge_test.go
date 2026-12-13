@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -430,4 +432,114 @@ func assertMergedVolumeHas(t *testing.T, outDir string, want ...string) {
 			t.Errorf("merged volume missing %s: %v", name, err)
 		}
 	}
+}
+
+// A Restore Drill merges only the selected paths of a classic container
+// chain: unselected files are never unpacked, and a volume the selection
+// names nothing in is skipped (#793 R2-2).
+func TestMergeContainerChainStagingSelected(t *testing.T) {
+	t.Parallel()
+	step := func(files map[string]map[string]string) string {
+		dir := t.TempDir()
+		var vols []volumeManifestEntry
+		i := 0
+		for dest, contents := range files {
+			src := filepath.Join(dir, "src", strings.TrimPrefix(dest, "/"))
+			for name, body := range contents {
+				p := filepath.Join(src, name)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			archive := fmt.Sprintf("volume_%d.tar", i)
+			if err := tarDirectory(context.Background(), src, filepath.Join(dir, archive), nil, CompressionNone); err != nil {
+				t.Fatal(err)
+			}
+			vols = append(vols, volumeManifestEntry{Index: i, Source: "/mnt/cache/appdata" + dest, Destination: dest, BackedUp: true, Archive: archive})
+			i++
+		}
+		data, _ := json.Marshal(vols)
+		if err := os.WriteFile(filepath.Join(dir, "volumes.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	full := step(map[string]map[string]string{"/config": {"app.db": "v1", "big.bin": "lots", "sub/x.db-wal": "w"}})
+	inc := step(map[string]map[string]string{"/config": {"app.db": "v2", "big.bin": "more"}})
+	out := t.TempDir()
+	if err := MergeContainerChainStagingSelected(context.Background(), []string{full, inc}, out,
+		[]string{"/config/app.db", "/config/sub/x.db-wal"}); err != nil {
+		t.Fatal(err)
+	}
+	merged := filepath.Join(out, volumeArchiveBase("/mnt/cache/appdata/config"))
+	extract := t.TempDir()
+	if err := untarDirectory(context.Background(), merged, extract); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(extract, "app.db")); err != nil || string(b) != "v2" {
+		t.Fatalf("app.db = %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(extract, "sub", "x.db-wal")); err != nil {
+		t.Fatalf("selected sidecar missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(extract, "big.bin")); !os.IsNotExist(err) {
+		t.Fatalf("an unselected file was merged: %v", err)
+	}
+
+	// A selection naming nothing in the volume skips it.
+	out2 := t.TempDir()
+	if err := MergeContainerChainStagingSelected(context.Background(), []string{full, inc}, out2, []string{"/data/other.db"}); err != nil {
+		t.Fatal(err)
+	}
+	extract2 := t.TempDir()
+	if err := untarDirectory(context.Background(), filepath.Join(out2, volumeArchiveBase("/mnt/cache/appdata/config")), extract2); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(extract2); len(entries) != 0 {
+		t.Fatalf("an unselected volume was merged: %v", entries)
+	}
+}
+
+// A classic chain carries the newest step's Database Dump, its metadata and
+// its replay marker together, and never an older step's (Greptile #854
+// round 2).
+func TestMergeContainerChainStagingCarriesTheNewestDatabaseDump(t *testing.T) {
+	write := func(t *testing.T, dir string, files map[string]string) {
+		t.Helper()
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Run("newest step's dump, metadata and marker", func(t *testing.T) {
+		full, diff, out := t.TempDir(), t.TempDir(), t.TempDir()
+		write(t, full, map[string]string{"image.tar": "img", MongoDumpFile: "old", DatabaseDumpMetaFile: "old-meta"})
+		write(t, diff, map[string]string{MongoDumpFile + ".zst": "new", DatabaseDumpMetaFile: "new-meta", DatabaseReplayMarker: ""})
+		if err := MergeContainerChainStaging(t.Context(), []string{full, diff}, out); err != nil {
+			t.Fatal(err)
+		}
+		assertMergedFile(t, out, MongoDumpFile+".zst", "new")
+		assertMergedFile(t, out, DatabaseDumpMetaFile, "new-meta")
+		assertMergedFile(t, out, DatabaseReplayMarker, "")
+		if _, err := os.Stat(filepath.Join(out, MongoDumpFile)); !os.IsNotExist(err) {
+			t.Fatalf("an older step's dump was staged beside the newest: %v", err)
+		}
+	})
+	t.Run("an older step's dump is not paired with newer volumes", func(t *testing.T) {
+		full, diff, out := t.TempDir(), t.TempDir(), t.TempDir()
+		write(t, full, map[string]string{"image.tar": "img", RedisDumpFile: "old", DatabaseDumpMetaFile: "old-meta", DatabaseReplayMarker: ""})
+		write(t, diff, map[string]string{"config.json": "{}"})
+		if err := MergeContainerChainStaging(t.Context(), []string{full, diff}, out); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{RedisDumpFile, DatabaseDumpMetaFile, DatabaseReplayMarker} {
+			if _, err := os.Stat(filepath.Join(out, name)); !os.IsNotExist(err) {
+				t.Fatalf("%s from an older step was staged: %v", name, err)
+			}
+		}
+	})
 }
