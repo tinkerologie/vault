@@ -132,7 +132,7 @@ func TestCheckRestoreTargetRefusesUnresolvableTargets(t *testing.T) {
 	if err := os.Symlink(loop, loop); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckRestoreTarget(loop + "/x"); !errors.Is(err, ErrBootOverwrite) {
+	if err := CheckRestoreTarget(loop + "/x"); !errors.Is(err, ErrBootOverwrite) || !errors.Is(err, ErrUnresolvedTarget) {
 		t.Fatalf("symlink loop = %v, want ErrBootOverwrite (fail closed)", err)
 	}
 }

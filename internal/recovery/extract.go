@@ -98,7 +98,9 @@ func (s *Session) Extract(ctx context.Context, p Point, opts ExtractOptions) (Re
 	// Recovery never writes onto a live boot drive. The DR tool cannot tell a
 	// Flash Drive Backup from other items (it has no Job database), so the
 	// rule covers every item: a recovered copy belongs in a staging folder.
-	if err := flash.CheckRestoreTarget(dest); err != nil {
+	// An unresolvable location (a file in the path, a symlink loop) cannot
+	// be created either; MkdirAll below reports the real cause.
+	if err := flash.CheckRestoreTarget(dest); err != nil && !errors.Is(err, flash.ErrUnresolvedTarget) {
 		return Report{}, fmt.Errorf("--to %s: %w", dest, err)
 	}
 	if err := os.MkdirAll(dest, 0o750); err != nil {

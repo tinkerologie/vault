@@ -21,6 +21,12 @@ import (
 // point refuses it and offers the ZIP export or a staging folder instead.
 var ErrBootOverwrite = errors.New("a Flash Drive Backup cannot be restored onto the live boot drive (/boot); download the bootable ZIP or extract to a staging folder under /mnt or /tmp instead")
 
+// ErrUnresolvedTarget marks a refusal because the restore location's
+// existing ancestors could not be resolved (a symlink loop, a file in the
+// path, no permission). It always comes wrapped with ErrBootOverwrite: the
+// check fails closed.
+var ErrUnresolvedTarget = errors.New("cannot resolve restore location")
+
 // bootRoot is Root, and a fixture directory in tests.
 var bootRoot = Root
 
@@ -49,7 +55,7 @@ func CheckRestoreTarget(target string) error {
 	}
 	resolved, err := safepath.ResolveExistingPrefix(cleaned)
 	if err != nil {
-		return fmt.Errorf("%w: restore location %q cannot be resolved: %v", ErrBootOverwrite, cleaned, err)
+		return fmt.Errorf("%w: %w %q: %v", ErrBootOverwrite, ErrUnresolvedTarget, cleaned, err)
 	}
 	resolvedBoot := boot
 	if rb, err := safepath.ResolveExistingPrefix(boot); err == nil {
