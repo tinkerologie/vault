@@ -199,8 +199,8 @@ func sealLegacyPassphrase(tx *sql.Tx, key []byte) (int, error) {
 	return 1, nil
 }
 
-// CountLockedCredentials returns how many storage and replication rows hold
-// secrets this server's vault.key cannot open.
+// CountLockedCredentials returns how many storage, replication and
+// Notification Channel rows hold secrets this server's vault.key cannot open.
 func (d *DB) CountLockedCredentials() (int, error) {
 	dests, err := d.ListStorageDestinations()
 	if err != nil {
@@ -218,6 +218,15 @@ func (d *DB) CountLockedCredentials() (int, error) {
 	}
 	for _, src := range sources {
 		if credentials.IsLocked(src.Config) {
+			n++
+		}
+	}
+	channels, err := d.ListNotificationChannels()
+	if err != nil {
+		return 0, err
+	}
+	for _, ch := range channels {
+		if credentials.IsLocked(ch.Config) {
 			n++
 		}
 	}
