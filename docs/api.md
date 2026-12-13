@@ -73,6 +73,8 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `item_last_backup_at`: the newest Restore Point time per `type:name` key.
 - `no_offsite_copy`: `true` when retained Restore Points exist, none is on a Destination that counts as offsite, the instance is not a read-only replica, and `offsite_copy_acknowledged` is not `true` (#785). A fresh install with no Restore Points never warns. Imported History and replicated Jobs are not counted.
 - `offsite_copy`: the evaluation behind `no_offsite_copy`: `retained_restore_points`, `offsite_restore_points`, `acknowledged`, `read_only` and `no_offsite_copy`.
+- `dead_mans_switch`: `global_enabled`, `global_status`, `enabled_jobs` and `delivery_errors` for the Global and per-Job Dead Man's Switches (#788).
+- `dead_mans_switch_delivery_error`: `true` when an enabled Dead Man's Switch's last check-in could not be delivered. Quiet when no switch is configured or every switch is healthy.
 - `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key, exporting a Disaster Recovery Kit with `vault.key`, or `POST /settings/server-key/acknowledge` records a copy for the current key.
 
 ## Jobs
@@ -453,6 +455,38 @@ An `email` channel (Email (SMTP), #787) takes these `config` settings:
 - `to`: up to 10 comma-separated addresses. Required.
 
 Changing `host`, `port` or `tls_mode` while sending the password marker returns `400`: a blank port follows the mode, so a mode change can move the password to another port. `none` is allowed only to private LAN addresses and adds the `plaintext_lan` warning. Settings containing line breaks or other control characters are refused. Mail is sent as `text/plain` and `text/html`. A delivery stops after 15 seconds, when its request is cancelled, or once the server has sent 64 KiB, and its error text is capped at 512 bytes.
+
+## Dead Man's Switch
+
+A Dead Man's Switch checks in with an external push monitor (Healthchecks.io, Uptime Kuma or any GET URL), so the monitor alerts when Vault goes quiet or reports a problem (#788). Assistant Keys cannot reach these routes, and replicas serve them read-only. The Global switch's loop never runs on a replica.
+
+| Method | Endpoint                           | Description                                                                                  |
+| ------ | ---------------------------------- | -------------------------------------------------------------------------------------------- |
+| GET    | `/dead-mans-switch`                | Get the Global switch (defaults when never saved)                                            |
+| PUT    | `/dead-mans-switch`                | Update the Global switch; the loop picks up the change at once                               |
+| POST   | `/dead-mans-switch/test`           | Send a Test Ping through the saved switch or an optional draft (rate limited, 10 per minute) |
+| GET    | `/jobs/{id}/dead-mans-switch`      | Get a Job's switch; `configured: false` with defaults when it has none                       |
+| PUT    | `/jobs/{id}/dead-mans-switch`      | Create or update a Job's switch                                                              |
+| DELETE | `/jobs/{id}/dead-mans-switch`      | Remove a Job's switch; `404` when it has none                                                |
+| POST   | `/jobs/{id}/dead-mans-switch/test` | Send a Test Ping through the Job's switch or an optional draft (rate limited, 10 per minute) |
+
+A switch has `job_id` (`0` for Global), `configured`, `enabled`, `mode` (`healthchecks`, `uptime_kuma` or `generic`) and `push_url` (at most 2048 characters, no fragment). The Global switch adds `interval` (`5m`, `15m` (default), `30m`, `1h`, `6h` or `24h`), `treat_partial_unhealthy` and `withhold_unhealthy`; a Job's switch adds `partial_healthy`. Sending a field that belongs to the other scope returns `400`. Responses add `credentials_locked`, `plaintext_http`, `last_ping_at`, `last_status` (`""`, `ok`, `unhealthy` or `delivery_error`), `last_error`, `last_error_at` and the allowed `modes` (and `intervals` for Global). Unknown fields and bodies over 8 KB are refused. Enabling a switch requires a push URL.
+
+`push_url` is sealed at rest and every read returns `"••••••••"`. Send the marker back to keep the stored URL; a marker with no stored URL returns `400`. A push URL follows the same address rules as Notification Channels: no loopback, link-local, metadata or Tailscale service addresses, and plain HTTP only to a private LAN address. Errors and logs never include the URL or its token.
+
+Each mode speaks its monitor's own protocol:
+
+- `healthchecks`: `POST` with a plain-text summary of at most 10 KB; `/start` is appended when a Job's Backup Run starts and `/fail` when unhealthy. A `200` answer of `OK (not found)` or `OK (rate limited)` (any `OK (…)` answer) counts as a delivery error.
+- `uptime_kuma`: `GET` with `status=up` or `status=down` and `msg` (at most 250 characters) set in the query; other query keys and the path are left as entered.
+- `generic`: `GET` the URL exactly as entered, only when healthy. Unhealthy check-ins are always withheld.
+
+Every request times out after 10 seconds and is retried once after 3 seconds on a timeout, a network error or a `5xx`, never on a `4xx`. Check-ins never delay a Backup Run. Error text that Vault stores or returns is cut to 256 printable bytes, and a monitor's own reply text is never echoed.
+
+The Global switch checks in about 30 seconds after the daemon starts, then every `interval`. It reports unhealthy when an enabled, scheduled, local Job is overdue (a Job that has never succeeded is overdue a day after its first scheduled run), its newest decisive run failed without acknowledgement and with no retry pending, a Destination one of those Jobs uses has an open breaker or a failed health check, or an unacknowledged critical Anomaly is open. Disabled, manual-only, Imported History and replicated Jobs, warning Anomalies and `server_key_at_risk` never count; Partial Backups count only with `treat_partial_unhealthy`. With `withhold_unhealthy`, Vault skips an unhealthy check-in instead of sending an explicit fail. If the switch's settings cannot be read, Vault records a `delivery_error` and tries again after 1 minute, doubling up to the interval.
+
+A Job's switch reports healthy after a successful scheduled or manual Backup Run, and fail after a Partial Backup (healthy with `partial_healthy`), a failure once retries are used up, a stall-cancelled run with no retry pending, or a retry that is skipped with none left. A skipped first attempt and an operator's cancel send nothing; after `/start`, Healthchecks.io then alerts when its grace time runs out.
+
+A Test Ping always sends the healthy signal and returns `200` with `ok`, `sent`, `status_code` and `latency_ms`, or `502` with the same fields and `error`. It does not change `last_status`. A switch whose URL this server's `vault.key` cannot open returns `409` (Credentials Locked). A failed check-in records `delivery_error` and writes one Activity Log warning per switch per hour.
 
 ## Discovery
 
