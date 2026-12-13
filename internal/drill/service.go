@@ -390,6 +390,10 @@ func (s *Service) execute(ctx context.Context, run db.RestoreDrillRun, req Reque
 	var items []db.RestoreDrillItem
 	finishCtx := context.WithoutCancel(ctx)
 	defer func() {
+		// The drill stays admitted with the Runner until its reporting is
+		// done: a shutdown drains the Runner before it closes the database
+		// and the notifier, and manual drills are joined nowhere else.
+		defer done()
 		panicked := recover()
 		status, counts := Rollup(items, ctx.Err() != nil)
 		summary := summarize(status, counts, ctx)
@@ -404,7 +408,6 @@ func (s *Service) execute(ctx context.Context, run db.RestoreDrillRun, req Reque
 		s.active = nil
 		observers := append([]Observer(nil), s.observers...)
 		s.mu.Unlock()
-		done()
 		<-s.sem
 		s.prune(finishCtx)
 		s.report(finishCtx, run, status, summary, counts, observers)

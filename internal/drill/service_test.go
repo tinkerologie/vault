@@ -1006,3 +1006,24 @@ func TestDrillListsAndExtractsUnderOneDestinationHold(t *testing.T) {
 		t.Fatalf("cancelled hold = %+v", res)
 	}
 }
+
+// The drill stays admitted with the Runner until its history pruning,
+// Activity Log entry and observers (alerts, Anomalies) are done, so a
+// daemon shutdown that drains the Runner does not close their dependencies
+// under them.
+func TestDrillStaysAdmittedUntilItsReportIsDone(t *testing.T) {
+	f := newFixture(t)
+	var finishedAtReport int32 = -1
+	f.svc.AddObserver(func(db.RestoreDrillRun) { finishedAtReport = f.host.finished.Load() })
+	f.host.fill = fillDB(5)
+	run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 1 << 20}))
+	if run.Status != db.DrillStatusPassed {
+		t.Fatalf("run = %+v", run)
+	}
+	if finishedAtReport != 0 {
+		t.Fatalf("admission released before the observers ran (finished=%d)", finishedAtReport)
+	}
+	if got := f.host.finished.Load(); got != 1 {
+		t.Fatalf("admission released %d times, want once", got)
+	}
+}
