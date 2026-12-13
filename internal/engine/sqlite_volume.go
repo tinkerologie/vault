@@ -288,6 +288,9 @@ type sqliteItemSnapshots struct {
 	failures  []string
 	warnings  []string
 	attempted int
+	// sets are the item's volume sets; what is still carried in them when
+	// the item reports stands in the Restore Point as the parent's snapshot.
+	sets []*sqliteVolumeSet
 
 	// Discovery and budget accounting across the item's volumes.
 	found      int
@@ -342,6 +345,7 @@ func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolum
 	}
 
 	set := newSQLiteVolumeSet(vol.Root)
+	s.sets = append(s.sets, set)
 	if inside(vol.Root, s.stageRoot) {
 		set.omitDirs = append(set.omitDirs, filepath.Clean(s.stageRoot))
 	}
@@ -676,19 +680,38 @@ func inside(root, target string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// carried returns how many databases the Restore Point holds as the parent's
+// snapshot (unchanged, not snapshotted again) and their size, estimated from
+// the live files (main file and -wal), which did not change since.
+func (s *sqliteItemSnapshots) carried() (n int, bytes int64) {
+	for _, set := range s.sets {
+		for _, c := range set.carried {
+			n++
+			bytes += sqliteFootprint(c)
+		}
+	}
+	return n, bytes
+}
+
 // report returns the item's Database Dump report, or false when SQLite Online
-// Backup found nothing to do.
+// Backup found nothing to do. It covers the effective set the Restore Point
+// holds: the snapshots taken now and those carried from the parent.
 func (s *sqliteItemSnapshots) report() (DatabaseDumpReport, bool) {
-	if s == nil || (s.attempted == 0 && len(s.failures) == 0 && len(s.warnings) == 0) {
+	if s == nil {
 		return DatabaseDumpReport{}, false
 	}
+	carried, carriedBytes := s.carried()
+	if s.attempted == 0 && carried == 0 && len(s.failures) == 0 && len(s.warnings) == 0 {
+		return DatabaseDumpReport{}, false
+	}
+	held := len(s.records)+carried > 0
 	rep := DatabaseDumpReport{
 		ItemName: s.itemName,
-		Captured: len(s.records) > 0,
+		Captured: held,
 		Meta: DatabaseDumpMeta{
 			Kind:              DatabaseSQLite,
-			UncompressedBytes: s.bytes,
-			Validated:         len(s.records) > 0 && len(s.failures) == 0,
+			UncompressedBytes: s.bytes + carriedBytes,
+			Validated:         held && len(s.failures) == 0,
 		},
 		Warnings: append([]string(nil), s.warnings...),
 	}
