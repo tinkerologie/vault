@@ -32,6 +32,9 @@ func RenderAppSettings() string {
 	b.WriteString("If you do not specify a setting, Vault uses the default value.\n")
 
 	for _, g := range appGroupOrder {
+		if len(settingsForGroup(g)) == 0 {
+			continue
+		}
 		b.WriteString("\n## ")
 		b.WriteString(string(g))
 		b.WriteString("\n\n")
@@ -44,8 +47,12 @@ func RenderAppSettings() string {
 func RenderNotifications() string {
 	var b strings.Builder
 	b.WriteString("# Notifications\n\n")
-	b.WriteString("Use these settings to control how Vault sends notifications.\n\n")
-	writeSettingsTable(&b, settingsForGroup(GroupNotifications))
+	b.WriteString("Vault sends alerts through Notification Channels. Manage them in Settings, ")
+	b.WriteString("Notification Channels, or with the `/api/v1/notifications/channels` API.\n")
+	if settings := settingsForGroup(GroupNotifications); len(settings) > 0 {
+		b.WriteString("\n")
+		writeSettingsTable(&b, settings)
+	}
 	return b.String()
 }
 

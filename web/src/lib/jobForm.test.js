@@ -29,6 +29,11 @@ describe('configuredSections', () => {
     expect(Object.entries(got).filter(([, v]) => !v)).toEqual([])
   })
 
+  it('marks notifications when the job picks its own channels (#783)', () => {
+    expect(configuredSections({ ...defaults, notification_channel_ids: [] }).notifications).toBe(false)
+    expect(configuredSections({ ...defaults, notification_channel_ids: [3] }).notifications).toBe(true)
+  })
+
   it('marks container settings configured for a per-container stop override (#798)', () => {
     expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{"no_stop":true}' }] }).containers).toBe(true)
     expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: { stop_timeout_seconds: 90 } }] }).containers).toBe(true)

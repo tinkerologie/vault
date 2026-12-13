@@ -57,3 +57,17 @@ func TestRenderLocalUsesDescriptionWhenCatalogEntryIsMissing(t *testing.T) {
 		t.Errorf("RenderLocal missing the fallback row: %s", out)
 	}
 }
+
+// The Notifications page points at Notification Channels and lists no
+// retired settings (#783).
+func TestRenderNotificationsPointsAtChannels(t *testing.T) {
+	out := RenderNotifications()
+	if !strings.Contains(out, "Notification Channels") || !strings.Contains(out, "/api/v1/notifications/channels") {
+		t.Errorf("RenderNotifications should point at Notification Channels:\n%s", out)
+	}
+	for _, retired := range []string{"discord_webhook_url", "notifications_enabled"} {
+		if strings.Contains(out, retired) {
+			t.Errorf("RenderNotifications lists retired setting %s", retired)
+		}
+	}
+}

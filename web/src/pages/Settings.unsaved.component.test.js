@@ -23,6 +23,8 @@ vi.mock('../lib/api.js', () => ({
     setAppdataPath: vi.fn(async (path) => ({ path: path || '/mnt/user/appdata' })),
     getRuntime: vi.fn(async () => null),
     listAssistantKeys: vi.fn(async () => []),
+    listNotificationChannels: vi.fn(async () => []),
+    getNotificationEvents: vi.fn(async () => ({ events: [], providers: [] })),
   },
 }))
 
@@ -56,10 +58,10 @@ describe('Settings unsaved changes', () => {
     // Switching Settings tabs keeps the edit, so it doesn't ask.
     await navigate('/settings/notifications')
     expect(screen.queryByRole('dialog', { name: 'Discard changes?' })).toBeNull()
-    await fireEvent.input(await screen.findByLabelText('Bot Username'), { target: { value: 'Vault bot' } })
+    expect(await screen.findByRole('heading', { name: 'Notification Channels' })).toBeTruthy()
     const again = navigate('/logs')
     const dialog2 = await screen.findByRole('dialog', { name: 'Discard changes?' })
-    expect(dialog2.textContent).toContain('Retry Policy, Discord')
+    expect(dialog2.textContent).toContain('Retry Policy')
     await fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
     await again
     expect(getRoute()).toBe('/logs')
@@ -85,25 +87,6 @@ describe('Settings unsaved changes', () => {
       }))
       return () => release()
     }
-
-    it('keeps Discord unsaved when the user types while it saves', async () => {
-      await openSettings()
-      await navigate('/settings/notifications')
-      const username = /** @type {HTMLInputElement} */ (await screen.findByLabelText('Bot Username'))
-      await fireEvent.input(username, { target: { value: 'A' } })
-      const release = holdNextSave()
-      await fireEvent.click(screen.getByRole('button', { name: 'Save Discord Settings' }))
-      await fireEvent.input(username, { target: { value: 'B' } })
-      release()
-      await waitFor(() => expect(screen.getByRole('button', { name: 'Save Discord Settings' }).hasAttribute('disabled')).toBe(false))
-      expect(api.updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ discord_bot_username: 'A' }))
-      expect(username.value).toBe('B')
-      expect(screen.getByText('Unsaved changes')).toBeTruthy()
-
-      // Typing back what was sent is clean again.
-      await fireEvent.input(username, { target: { value: 'A' } })
-      await waitFor(() => expect(screen.queryByText('Unsaved changes')).toBeNull())
-    })
 
     it('keeps History Retention unsaved when changed while it saves', async () => {
       await openSettings()

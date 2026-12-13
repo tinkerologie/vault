@@ -543,7 +543,6 @@ func TestSettingsList_ReturnsDefaults(t *testing.T) {
 
 	// Defaults must be present even for a fresh DB.
 	for _, k := range []string{
-		"notifications_enabled",
 		"container_backup_enabled",
 		"vm_backup_enabled",
 		"folder_backup_enabled",
@@ -599,7 +598,7 @@ func TestSettingsUpdate_ResponseExcludesEscrowConfirmations(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"notifications_enabled":"true"}`)))
+	h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"my_custom_key":"true"}`)))
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), db.DedupEscrowConfirmedPrefix) {
 		t.Fatalf("status %d, body %s", w.Code, w.Body.String())
 	}
@@ -609,7 +608,7 @@ func TestSettingsUpdate_HappyPath(t *testing.T) {
 	t.Parallel()
 	h := newTestSettingsHandler(t)
 
-	body := `{"notifications_enabled":"false","my_custom_key":"hello"}`
+	body := `{"log_level":"warn","my_custom_key":"hello"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	h.Update(w, req)
@@ -619,9 +618,9 @@ func TestSettingsUpdate_HappyPath(t *testing.T) {
 	}
 
 	// Verify persisted.
-	val, _ := h.db.GetSetting("notifications_enabled", "")
-	if val != "false" {
-		t.Errorf("notifications_enabled = %q, want false", val)
+	val, _ := h.db.GetSetting("log_level", "")
+	if val != "warn" {
+		t.Errorf("log_level = %q, want warn", val)
 	}
 	val2, _ := h.db.GetSetting("my_custom_key", "")
 	if val2 != "hello" {
@@ -1156,47 +1155,6 @@ func TestRevokeAPIKey_DisablesAuth(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// TestDiscordWebhook
-// ---------------------------------------------------------------------------
-
-type discordTestTransport func(*http.Request) (*http.Response, error)
-
-func (f discordTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
-}
-
-func TestTestDiscordWebhook_SendsConnectionTestWhileMuted(t *testing.T) {
-	h := newTestSettingsHandler(t)
-	for key, value := range map[string]string{
-		"notifications_enabled": "false",
-		"discord_notify_on":     "never",
-	} {
-		if err := h.db.SetSetting(key, value); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	original := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = original })
-	requests := 0
-	http.DefaultTransport = discordTestTransport(func(r *http.Request) (*http.Response, error) {
-		requests++
-		if r.Method != http.MethodPost || r.URL.Host != "discord.com" {
-			t.Error("connection test did not post to Discord")
-		}
-		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
-	})
-
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings/discord/test",
-		strings.NewReader(`{"webhook_url":"https://discord.com/api/webhooks/123/fixture-token"}`))
-	w := httptest.NewRecorder()
-	h.TestDiscordWebhook(w, req)
-	if w.Code != http.StatusOK || requests != 1 {
-		t.Errorf("connection test got HTTP %d and sent %d requests, want HTTP 200 and one request", w.Code, requests)
-	}
-}
-
 func TestDiscordBackupMuteMigrationMarkerIsPrivate(t *testing.T) {
 	h := newTestSettingsHandler(t)
 	w := httptest.NewRecorder()
@@ -1209,83 +1167,6 @@ func TestDiscordBackupMuteMigrationMarkerIsPrivate(t *testing.T) {
 	h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", body))
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("settings update returned HTTP %d, want 400 for a protected marker", w.Code)
-	}
-}
-
-func TestTestDiscordWebhook_MissingURL(t *testing.T) {
-	t.Parallel()
-	h := newTestSettingsHandler(t)
-
-	body := `{"webhook_url":""}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings/discord/test", strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.TestDiscordWebhook(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestTestDiscordWebhook_InvalidJSON(t *testing.T) {
-	t.Parallel()
-	h := newTestSettingsHandler(t)
-
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings/discord/test",
-		strings.NewReader("not-json"))
-	w := httptest.NewRecorder()
-	h.TestDiscordWebhook(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestTestDiscordWebhook_InvalidScheme(t *testing.T) {
-	t.Parallel()
-	h := newTestSettingsHandler(t)
-
-	body := `{"webhook_url":"ftp://discord.com/api/webhooks/123/abc"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings/discord/test",
-		strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.TestDiscordWebhook(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestTestDiscordWebhook_BadWebhookFormat(t *testing.T) {
-	t.Parallel()
-	h := newTestSettingsHandler(t)
-
-	// A valid https URL that is not a Discord webhook format — SendDiscord
-	// will return an error which the handler converts to 502.
-	body := `{"webhook_url":"https://not-discord.example.com/api/webhooks/123/abc"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings/discord/test",
-		strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.TestDiscordWebhook(w, req)
-
-	// normalizeDiscordWebhookURL rejects non-discord hosts; expect 502 BadGateway.
-	if w.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502; body: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestTestDiscordWebhook_InvalidWebhookPath(t *testing.T) {
-	t.Parallel()
-	h := newTestSettingsHandler(t)
-
-	// A Discord URL with an invalid path (no /api/webhooks/<id>/<token>).
-	body := `{"webhook_url":"https://discord.com/not/a/webhook"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings/discord/test",
-		strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.TestDiscordWebhook(w, req)
-
-	if w.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502; body: %s", w.Code, w.Body.String())
 	}
 }
 
@@ -1514,5 +1395,27 @@ func TestSettingsUpdate_RefusesHostKeyPins(t *testing.T) {
 		strings.NewReader(`{"`+db.SFTPHostKeyPinPrefix+`nas:22":"SHA256:forged"}`)))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d", w.Code)
+	}
+}
+
+// Settings retired by Notification Channels (#783) are hidden and read-only.
+func TestRetiredNotificationSettings(t *testing.T) {
+	h := newTestSettingsHandler(t)
+	if err := h.db.SetSetting("discord_bot_username", "old"); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	h.List(w, httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil))
+	for _, key := range []string{"discord_bot_username", "notifications_enabled", db.NotificationChannelsMigrationKey} {
+		if strings.Contains(w.Body.String(), key) {
+			t.Errorf("settings list exposes %s", key)
+		}
+	}
+	for _, key := range []string{"discord_webhook_url", "notifications_enabled", db.NotificationChannelsMigrationKey} {
+		w = httptest.NewRecorder()
+		h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"`+key+`":"x"}`)))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("writing %s returned HTTP %d, want 400", key, w.Code)
+		}
 	}
 }
