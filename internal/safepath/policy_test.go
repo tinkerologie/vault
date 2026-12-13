@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -423,5 +424,31 @@ func TestIsProtectedSystemPath(t *testing.T) {
 		if refused := err != nil; refused != IsProtectedSystemPath(p) {
 			t.Errorf("%q: CheckFolderLocation refused=%v, IsProtectedSystemPath=%v", p, refused, IsProtectedSystemPath(p))
 		}
+	}
+}
+
+// A path refused as written gets that reason before the filesystem is read,
+// so the answer does not depend on the caller's privileges. A permitted path
+// that cannot be resolved, such as one beneath an unreadable directory, still
+// fails closed.
+func TestCheckPolicyRefusesAsWrittenBeforeResolving(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory the test user cannot search")
+	}
+	locked := filepath.Join(t.TempDir(), "locked")
+	if err := os.Mkdir(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	target := filepath.Join(locked, ".ssh")
+
+	_, err := checkPolicy(target, "target", "hint", func(string) bool { return false })
+	if err == nil || !strings.Contains(err.Error(), "outside the approved locations") {
+		t.Errorf("refused as written: %v", err)
+	}
+	_, err = checkPolicy(target, "target", "hint", func(string) bool { return true })
+	if !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), "cannot be resolved") {
+		t.Errorf("unresolvable permitted path: %v", err)
 	}
 }

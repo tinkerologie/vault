@@ -853,7 +853,8 @@ func placeFixture792(t *testing.T) (dataDir, staged string) {
 
 // A tampered backup cannot steer the snapshot outside the restore's own
 // in-place locations: a bind (or named volume) sourced from /root/.ssh with
-// --dbfilename authorized_keys is refused before anything is written.
+// --dbfilename authorized_keys is refused before anything is written. The
+// refusal comes from the path as written, so it holds without reading /root.
 func TestPlaceDumpBeforeStartRefusesTamperedBackup(t *testing.T) {
 	t.Parallel()
 
