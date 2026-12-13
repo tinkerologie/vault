@@ -29,6 +29,12 @@ describe('configuredSections', () => {
     expect(Object.entries(got).filter(([, v]) => !v)).toEqual([])
   })
 
+  it('marks container and folder settings configured for a SQLite Online Backup override (#791)', () => {
+    expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{"sqlite_online_backup":false}' }] }).containers).toBe(true)
+    expect(configuredSections({ ...defaults, items: [{ item_type: 'folder', settings: { sqlite_online_backup: true } }] }).folders).toBe(true)
+    expect(configuredSections({ ...defaults, items: [{ item_type: 'folder', settings: {} }] }).folders).toBe(false)
+  })
+
   it('marks container settings configured for a per-container stop override (#798)', () => {
     expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{"no_stop":true}' }] }).containers).toBe(true)
     expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: { stop_timeout_seconds: 90 } }] }).containers).toBe(true)
