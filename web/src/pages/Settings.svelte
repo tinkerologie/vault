@@ -15,7 +15,6 @@
   import PathBrowser from '../components/PathBrowser.svelte'
   import Tooltip from '../components/Tooltip.svelte'
   import RetryDelaysEditor from '../components/RetryDelaysEditor.svelte'
-  import RestoreDrillLimits from '../components/RestoreDrillLimits.svelte'
   import ChangelogModal from '../components/ChangelogModal.svelte'
   import { setAnomalyEnabled, setReplicationEnabled } from '../lib/settings.svelte.js'
   import PasswordInput from '../components/PasswordInput.svelte'
@@ -2067,16 +2066,13 @@
       </div>
       {/if}
 
-      <!-- Restore Drill container limits (#794) -->
-      <div id="set-restore-drills" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
-        <div class="px-5 py-4 border-b border-border">
-          <h2 class="text-base font-semibold text-text">Restore Drill Containers</h2>
-          <p class="text-xs text-text-muted mt-0.5">Limits for the throwaway database containers Restore Drills start. They never use your live containers.</p>
+      <!-- Restore Drills moved to the Disaster Recovery page (#855). -->
+      <div id="set-restore-drills" class="bg-surface-2 border border-border rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center gap-3">
+        <div class="flex-1 min-w-0">
+          <h2 class="text-base font-semibold text-text">Restore Drills</h2>
+          <p class="text-xs text-text-muted mt-0.5">The Restore Drills switch and the limits of the throwaway database containers are on the Disaster Recovery page, next to the drills.</p>
         </div>
-        <div class="p-5">
-          <RestoreDrillLimits memoryMiB={settings?.drill_container_memory_mib ?? '1024'} timeoutMinutes={settings?.drill_container_timeout_minutes ?? '10'}
-            {readOnly} onsaved={(next) => { if (next) settings = next }} />
-        </div>
+        <a href="#/recovery/drill-settings" class="action-link shrink-0 text-sm text-vault-text hover:underline font-medium">Open Drill settings</a>
       </div>
 
       <!-- History Retention -->

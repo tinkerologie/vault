@@ -26,6 +26,7 @@
   import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
   import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
   import DrillScheduleOptions from '../components/DrillScheduleOptions.svelte'
+  import DrillImageInput from '../components/DrillImageInput.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
   import SQLiteBackupToggle from '../components/SQLiteBackupToggle.svelte'
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
@@ -2614,6 +2615,15 @@
                       checked={getDatabaseDump(cItem)}
                       onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
                     />
+                    {#if getDatabaseDump(cItem)}
+                      <!-- Custom Restore Drill image (#855). -->
+                      <DrillImageInput
+                        name={cItem.item_name}
+                        kind={getDatabaseKind(cItem)}
+                        value={parseItemSettings(cItem).drill_image || ''}
+                        onchange={(image) => updateContainerOverrides(cItem.item_name, { drill_image: image })}
+                      />
+                    {/if}
                   {/if}
 
                   <!-- Mount point toggles -->

@@ -462,6 +462,8 @@ export const api = {
   listJobDrills: (jobId, limit = 50) => request('GET', `/jobs/${jobId}/drills?limit=${limit}`),
   getJobDrill: (jobId, drillId) => request('GET', `/jobs/${jobId}/drills/${drillId}`),
   cancelJobDrill: (jobId, drillId) => request('POST', `/jobs/${jobId}/drills/${drillId}/cancel`, {}),
+  // A Job's drill schedule alone, from the Disaster Recovery page (#855).
+  updateJobDrillSchedule: (jobId, schedule) => request('PUT', `/jobs/${jobId}/drill-schedule`, { drill_schedule: schedule }),
   // Disaster recovery: audit configured storage/job-item paths against this
   // server's filesystem, then remap the ones that no longer exist.
   pathAudit: () => request('GET', '/recovery/path-audit'),

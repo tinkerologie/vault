@@ -70,12 +70,14 @@ export function latestDrillByPoint(runs) {
 export function containerNotes(outcome) {
   const out = []
   if (!outcome) return out
-  if (outcome.image_ref) out.push({ text: `Image: ${outcome.image_ref}`, warn: false })
+  if (outcome.image_ref) {
+    out.push({ text: outcome.custom_image ? `Drill image chosen for this item: ${outcome.image_ref}` : `Image: ${outcome.image_ref}`, warn: false })
+  }
   if (outcome.used_tag_fallback) {
     out.push({ text: 'The image the backup recorded is no longer on this server, so the local image with the same tag was used. It may be a newer version.', warn: true })
   }
   if (outcome.oom_killed) {
-    out.push({ text: 'The drill container ran out of memory. Raise the Restore Drill memory limit in Settings if this database needs more.', warn: true })
+    out.push({ text: 'The drill container ran out of memory. Raise the memory limit in Drill settings on the Disaster Recovery page if this database needs more.', warn: true })
   }
   return out
 }
