@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 	"github.com/tinkerologie/vault/internal/db"
 )
@@ -38,6 +39,31 @@ func detachedStopCtx(ctx context.Context, timeout *int) (context.Context, contex
 	return context.WithTimeout(context.WithoutCancel(ctx), time.Duration(seconds)*time.Second+stopGrace)
 }
 
+// withOwnStopTimeout makes the stop timeout Docker will use explicit, so
+// detachedStopCtx bounds the call by it: with no Vault timeout Docker uses
+// the container's own StopTimeout (own), which may be far above its 10 s
+// default. An unlimited (negative) or oversized own timeout is capped at
+// MaxStopTimeoutSeconds, so the stop always ends and Vault knows when.
+func withOwnStopTimeout(opts client.ContainerStopOptions, own *int) client.ContainerStopOptions {
+	if opts.Timeout != nil || own == nil {
+		return opts
+	}
+	t := *own
+	if t < 0 || t > MaxStopTimeoutSeconds {
+		t = MaxStopTimeoutSeconds
+	}
+	opts.Timeout = &t
+	return opts
+}
+
+// ownStopTimeout returns a container's own StopTimeout, or nil.
+func ownStopTimeout(c *container.Config) *int {
+	if c == nil {
+		return nil
+	}
+	return c.StopTimeout
+}
+
 // stoppedDespiteError reports whether a container whose stop call failed is
 // nevertheless no longer running, checked on a detached, bounded context.
 func (h *ContainerHandler) stoppedDespiteError(ctx context.Context, id string) bool {
@@ -53,6 +79,11 @@ func (h *ContainerHandler) stoppedDespiteError(ctx context.Context, id string) b
 // error is returned, so a failed stop never leaves it down.
 func (h *ContainerHandler) stopForBackup(ctx context.Context, id, name string, settings map[string]any) error {
 	opts := containerStopOptions(settings)
+	if opts.Timeout == nil {
+		if res, err := h.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{}); err == nil {
+			opts = withOwnStopTimeout(opts, ownStopTimeout(res.Container.Config))
+		}
+	}
 	stopCtx, cancel := detachedStopCtx(ctx, opts.Timeout)
 	defer cancel()
 	_, err := h.cli.ContainerStop(stopCtx, id, opts)
@@ -132,7 +163,7 @@ func (h *ContainerHandler) StopContainersInOrder(ctx context.Context, targets []
 		if inspect.Container.State == nil || !inspect.Container.State.Running {
 			continue
 		}
-		opts := client.ContainerStopOptions{Timeout: StopTimeoutOption(t.TimeoutSeconds)}
+		opts := withOwnStopTimeout(client.ContainerStopOptions{Timeout: StopTimeoutOption(t.TimeoutSeconds)}, ownStopTimeout(inspect.Container.Config))
 		stopCtx, cancel := detachedStopCtx(ctx, opts.Timeout)
 		_, err = h.cli.ContainerStop(stopCtx, t.ID, opts)
 		cancel()

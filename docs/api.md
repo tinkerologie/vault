@@ -105,7 +105,7 @@ Container orchestration fields on the job payload (#798):
 
 - `container_order`: `unraid` (Unraid Docker-tab order, falling back to the item order at run time when `userprefs.cfg` is absent) or `custom` (item `sort_order`). `POST` defaults it to `unraid`; a `PUT` that omits it keeps the saved value. Jobs created before this field are `custom`.
 - `respect_autostart_delays`: apply Unraid's post-start waits from `unraid-autostart` (capped at 300 s) when restarting stopped containers. `POST` defaults it to `true` for `unraid` and `false` for `custom`; a `PUT` that omits it keeps the saved value.
-- `default_stop_timeout_seconds`: graceful stop timeout for container items, `1`–`600`, or `0` for Docker's default. A `PUT` that omits it keeps the saved value.
+- `default_stop_timeout_seconds`: graceful stop timeout for container items, `1`–`600`, or `0` for the container's own stop timeout (Docker's 10 s default when it has none; an unlimited or longer own timeout is capped at 600 s). A `PUT` that omits it keeps the saved value.
 - Per container item `settings`: `no_stop` (boolean, honoured in both `one_by_one` and `stop_all`) and `stop_timeout_seconds` (`1`–`600`; `0` or absent uses the job default). Out-of-range values are rejected with `400`.
 - Per container and folder item `settings`: `sqlite_online_backup` (boolean, #791). Absent means the default: on for a container kept running (`no_stop`), off for stopped containers and folder items. A value that is not a boolean is rejected with `400`.
 

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	containertypes "github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -31,6 +32,10 @@ type batchDocker struct {
 	// cancel the Backup Run mid-stop and to observe the stop's own context.
 	onStop func(ctx context.Context)
 	closed bool
+	// own is a container's own StopTimeout (Config.StopTimeout).
+	own map[string]*int
+	// deadlines records how long each stop call was allowed to take.
+	deadlines []time.Duration
 }
 
 func (b *batchDocker) Close() error { b.closed = true; return nil }
@@ -41,12 +46,16 @@ func (b *batchDocker) ContainerInspect(_ context.Context, id string, _ client.Co
 	}
 	return client.ContainerInspectResult{Container: containertypes.InspectResponse{
 		ID: id, State: &containertypes.State{Running: b.running[id]},
+		Config: &containertypes.Config{StopTimeout: b.own[id]},
 	}}, nil
 }
 
 func (b *batchDocker) ContainerStop(ctx context.Context, id string, o client.ContainerStopOptions) (client.ContainerStopResult, error) {
 	b.stops = append(b.stops, id)
 	b.timeouts = append(b.timeouts, o.Timeout)
+	if dl, ok := ctx.Deadline(); ok {
+		b.deadlines = append(b.deadlines, time.Until(dl))
+	}
 	if b.onStop != nil {
 		b.onStop(ctx)
 	}
@@ -249,5 +258,35 @@ func TestMaxStopTimeoutMatchesWebConstant(t *testing.T) {
 	}
 	if got := string(m[1]); got != strconv.Itoa(MaxStopTimeoutSeconds) {
 		t.Fatalf("web MAX_STOP_TIMEOUT_SECONDS = %s, engine.MaxStopTimeoutSeconds = %d", got, MaxStopTimeoutSeconds)
+	}
+}
+
+// With no Vault timeout Docker waits for the container's own StopTimeout, so
+// the stop call must be allowed that long; an unlimited or oversized own
+// timeout is capped explicitly, so the stop always ends.
+func TestStopsFollowTheContainersOwnStopTimeout(t *testing.T) {
+	own120, unlimited := 120, -1
+	for name, stop := range map[string]func(h *ContainerHandler) error{
+		"batch": func(h *ContainerHandler) error {
+			res := h.StopContainersInOrder(context.Background(), []ContainerStopTarget{{ID: "slow", Name: "slow"}, {ID: "forever", Name: "forever"}})
+			return errors.Join(res.Failed["slow"], res.Failed["forever"])
+		},
+		"one_by_one": func(h *ContainerHandler) error {
+			return errors.Join(h.stopForBackup(context.Background(), "slow", "slow", nil), h.stopForBackup(context.Background(), "forever", "forever", nil))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &batchDocker{mockDockerClient: &mockDockerClient{}, running: map[string]bool{"slow": true, "forever": true},
+				own: map[string]*int{"slow": &own120, "forever": &unlimited}}
+			if err := stop(&ContainerHandler{cli: m}); err != nil {
+				t.Fatal(err)
+			}
+			if len(m.deadlines) != 2 || m.deadlines[0] < 120*time.Second || m.deadlines[1] < MaxStopTimeoutSeconds*time.Second {
+				t.Fatalf("stop bounds = %v, want at least 120s and %ds", m.deadlines, MaxStopTimeoutSeconds)
+			}
+			if m.timeouts[1] == nil || *m.timeouts[1] != MaxStopTimeoutSeconds {
+				t.Fatalf("unlimited own timeout sent as %v, want the %ds cap", m.timeouts[1], MaxStopTimeoutSeconds)
+			}
+		})
 	}
 }

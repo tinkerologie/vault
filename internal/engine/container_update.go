@@ -494,7 +494,7 @@ func (p *PendingContainerUpdate) Stop(ctx, abort context.Context) error {
 	if err := p.journal(JournalStopping); err != nil {
 		return fmt.Errorf("not stopping %s: recording the update: %w", p.target.Name, err)
 	}
-	opts := client.ContainerStopOptions{Timeout: StopTimeoutOption(p.target.StopTimeoutSeconds)}
+	opts := withOwnStopTimeout(client.ContainerStopOptions{Timeout: StopTimeoutOption(p.target.StopTimeoutSeconds)}, ownStopTimeout(p.inspect.Config))
 	sctx, cancel := detachedStopCtx(ctx, opts.Timeout)
 	defer cancel()
 	stopped := context.AfterFunc(abort, cancel)
