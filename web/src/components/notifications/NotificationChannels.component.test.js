@@ -49,8 +49,9 @@ describe('NotificationChannels', () => {
     expect(ops.textContent).toContain('HTTP 404')
     expect(ops.textContent).toContain('1 Job')
     expect(within(screen.getByTestId('channel-1')).queryByRole('button', { name: 'Delete Unraid' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Add Discord' })).toBeTruthy()
-    expect(screen.queryByRole('button', { name: 'Add Unraid' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Add Channel' })).toBeTruthy()
+    const options = within(screen.getByRole('combobox', { name: 'Provider for the new channel' })).getAllByRole('option').map((o) => o.textContent)
+    expect(options).toEqual(['Discord'])
   })
 
   it('marks a Credentials Locked channel and blocks its test', async () => {
@@ -94,7 +95,7 @@ describe('NotificationChannels', () => {
     vi.mocked(api.testNotificationDraft).mockResolvedValue({ message: 'ok' })
     vi.mocked(api.createNotificationChannel).mockImplementation(async (body) => ({ ...discord, ...body, id: 3, config: { webhook_url: MARKER } }))
     await renderList()
-    await fireEvent.click(screen.getByRole('button', { name: 'Add Discord' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Add Channel' }))
     const dialog = await screen.findByRole('dialog', { name: 'Add Discord Channel' })
     const save = within(dialog).getByRole('button', { name: 'Save Channel' })
     expect(save.hasAttribute('disabled')).toBe(true)
@@ -128,7 +129,7 @@ describe('NotificationChannels', () => {
 
   it('hides every change control on a read-only replica', async () => {
     await renderList({ readOnly: true })
-    expect(screen.queryByRole('button', { name: 'Add Discord' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Add Channel' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Edit Ops' })).toBeNull()
     expect(screen.getByRole('switch', { name: 'Enable Ops' }).hasAttribute('disabled')).toBe(true)
   })

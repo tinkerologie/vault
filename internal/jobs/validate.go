@@ -41,6 +41,8 @@ var jobEnums = map[string][]string{
 	"vm_mode":         {"snapshot", "cold"},
 	"verify_mode":     {"quick", "deep"},
 	"notify_on":       {"always", "failure", "never"},
+	// #836: what a cold VM backup does when the guest does not shut down.
+	"vm_shutdown_failure_policy": {db.VMShutdownPolicyForce, db.VMShutdownPolicyAbort},
 }
 
 // validateEnum reports whether value is allowed for field. An empty value is
@@ -102,14 +104,15 @@ func normalize(job *db.Job) error {
 		return invalidCause("full_backup_schedule", err, "invalid full backup schedule: %s", err.Error())
 	}
 	for field, value := range map[string]string{
-		"backup_type_chain": job.BackupTypeChain,
-		"compression":       job.Compression,
-		"encryption":        job.Encryption,
-		"container_mode":    job.ContainerMode,
-		"container_order":   job.ContainerOrder,
-		"vm_mode":           job.VMMode,
-		"verify_mode":       job.VerifyMode,
-		"notify_on":         job.NotifyOn,
+		"backup_type_chain":          job.BackupTypeChain,
+		"compression":                job.Compression,
+		"encryption":                 job.Encryption,
+		"container_mode":             job.ContainerMode,
+		"container_order":            job.ContainerOrder,
+		"vm_mode":                    job.VMMode,
+		"verify_mode":                job.VerifyMode,
+		"notify_on":                  job.NotifyOn,
+		"vm_shutdown_failure_policy": job.VMShutdownFailurePolicy,
 	} {
 		if err := validateEnum(field, value); err != nil {
 			return err
@@ -141,9 +144,21 @@ func normalize(job *db.Job) error {
 		return err
 	}
 
+	// 0 means the default (create) or the saved value (update).
+	if t := job.VMShutdownTimeoutSeconds; t != 0 && (t < MinVMShutdownTimeoutSeconds || t > MaxVMShutdownTimeoutSeconds) {
+		return invalid("vm_shutdown_timeout_seconds", "vm_shutdown_timeout_seconds must be between %d and %d seconds",
+			MinVMShutdownTimeoutSeconds, MaxVMShutdownTimeoutSeconds)
+	}
+
 	job.CompressionLevel = normalizeCompressionLevel(job.Compression, job.CompressionLevel)
 	return nil
 }
+
+// Bounds of a cold VM graceful shutdown timeout (#836).
+const (
+	MinVMShutdownTimeoutSeconds = 30
+	MaxVMShutdownTimeoutSeconds = 3600
+)
 
 // MaxStopTimeoutSeconds bounds a graceful container stop timeout (#798).
 const MaxStopTimeoutSeconds = 600

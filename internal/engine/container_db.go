@@ -109,7 +109,7 @@ func DetectDatabaseByImage(image string) DatabaseKind {
 	case strings.Contains(lower, "mysql"):
 		return DatabaseMySQL
 	}
-	return DatabaseNone
+	return detectExecDumpDatabase(image)
 }
 
 // DetectDatabase identifies the database server a container runs, from its
@@ -145,7 +145,9 @@ func DetectDatabase(image string, env []string) DatabaseKind {
 	case strings.Contains(lower, "mysql") && envHas("MYSQL_"):
 		return DatabaseMySQL
 	}
-	return DatabaseNone
+	// MongoDB and Redis/Valkey run without credentials, so the image name
+	// alone identifies them (#792).
+	return detectExecDumpDatabase(image)
 }
 
 // databaseCredentials extracts connection details from the container's

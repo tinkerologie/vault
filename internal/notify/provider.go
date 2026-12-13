@@ -153,6 +153,12 @@ func SafeError(err error, config string) error {
 	return outbound.Redact(outbound.Sanitize(err), credentials.SecretValues(config)...)
 }
 
+// Warner is implemented by providers whose warnings their destination
+// fields cannot show, such as an SMTP host sent to without TLS.
+type Warner interface {
+	Warnings(cfg Config) []string
+}
+
 // Warnings returns operator-facing warnings for a config, such as an
 // unencrypted http:// destination on the LAN.
 func Warnings(typ string, cfg Config) []string {
@@ -160,8 +166,18 @@ func Warnings(typ string, cfg Config) []string {
 	if !ok {
 		return nil
 	}
+	if w, ok := p.(Warner); ok {
+		return w.Warnings(cfg)
+	}
 	var out []string
-	for _, f := range p.DestinationFields() {
+	fields := p.DestinationFields()
+	// A masked URL (a Generic Webhook's webhook_url) is a destination too.
+	for k := range cfg {
+		if credentials.IsMaskedKey(k) && strings.HasSuffix(strings.ToLower(k), "_url") {
+			fields = append(fields, k)
+		}
+	}
+	for _, f := range fields {
 		if outbound.IsPlaintext(cfg.String(f)) {
 			out = append(out, "plaintext_lan")
 			break

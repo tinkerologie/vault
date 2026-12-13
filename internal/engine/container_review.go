@@ -98,7 +98,10 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 	if err != nil {
 		return ContainerRestoreReview{}, err
 	}
-	hasDump := len(steps) == 1 && (files[DatabaseDumpFile] || files[DatabaseDumpFile+".gz"] || files[DatabaseDumpFile+".zst"])
+	hasDump := false
+	for name := range files {
+		hasDump = hasDump || (len(steps) == 1 && isDatabaseDumpFile(name))
+	}
 	replay := hasDump && files[DatabaseReplayMarker]
 	result, err := h.reviewContainerRestore(ctx, item, config, template, nil, destination, clean, hasDump, replay,
 		func(mount mountInfo, i int) (string, error) {

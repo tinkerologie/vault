@@ -577,6 +577,10 @@ var alterMigrations = []string{
 	// Snapshot-and-Resume (#799, ADR 0017): opt-in per Job, off for existing
 	// and new Jobs alike.
 	"ALTER TABLE jobs ADD COLUMN snapshot_resume INTEGER NOT NULL DEFAULT 0",
+	// Cold VM graceful shutdown timeout and failure policy (#836). Existing
+	// Jobs keep the built-in 5-minute wait and the forced power-off.
+	"ALTER TABLE jobs ADD COLUMN vm_shutdown_timeout_seconds INTEGER NOT NULL DEFAULT 300",
+	"ALTER TABLE jobs ADD COLUMN vm_shutdown_failure_policy TEXT NOT NULL DEFAULT 'force'",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
@@ -752,6 +756,68 @@ func migrateNotificationChannels(database *sql.DB) error {
 					return err
 				}
 			}
+		}
+	}
+	return tx.Commit()
+}
+
+// VMForcedPoweroffEvent is the Notification Channel event for a cold VM
+// backup that powered a guest off (#836). The notify registry owns the key;
+// it is repeated here because the db package cannot import notify.
+const VMForcedPoweroffEvent = "vm.forced_poweroff"
+
+// VMForcedPoweroffEventMigrationKey records the one-time #836 subscription.
+const VMForcedPoweroffEventMigrationKey = "vm_forced_poweroff_event_migrated"
+
+// migrateVMForcedPoweroffEvent subscribes every channel that receives
+// backup.failure to vm.forced_poweroff, once. It runs after
+// migrateNotificationChannels so seeded and migrated channels are included.
+// The marker keeps a later unsubscribe from being undone. A row whose events
+// cannot be read is left as it is.
+func migrateVMForcedPoweroffEvent(database *sql.DB) error {
+	tx, err := database.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	marker, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')
+		ON CONFLICT(key) DO NOTHING`, VMForcedPoweroffEventMigrationKey)
+	if err != nil {
+		return fmt.Errorf("recording migration: %w", err)
+	}
+	if inserted, err := marker.RowsAffected(); err != nil {
+		return fmt.Errorf("checking migration marker: %w", err)
+	} else if inserted == 0 {
+		return nil
+	}
+
+	rows, err := tx.Query(`SELECT id, events FROM notification_channels`)
+	if err != nil {
+		return fmt.Errorf("reading notification channels: %w", err)
+	}
+	updates := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("reading notification channel: %w", err)
+		}
+		var events []string
+		if json.Unmarshal([]byte(raw), &events) != nil {
+			continue
+		}
+		if slices.Contains(events, "backup.failure") && !slices.Contains(events, VMForcedPoweroffEvent) {
+			updates[id] = eventsJSON(append(events, VMForcedPoweroffEvent))
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("reading notification channels: %w", err)
+	}
+	for id, events := range updates {
+		if _, err := tx.Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, events, id); err != nil {
+			return fmt.Errorf("subscribing channel %d to %s: %w", id, VMForcedPoweroffEvent, err)
 		}
 	}
 	return tx.Commit()
