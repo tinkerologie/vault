@@ -14,6 +14,7 @@
   import Welcome from '../components/Welcome.svelte'
   import ComplianceBadge from '../components/ComplianceBadge.svelte'
   import StatusBanner from '../components/StatusBanner.svelte'
+  import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
   import ActivityTimeline from '../components/ActivityTimeline.svelte'
   import PullToRefresh from '../components/PullToRefresh.svelte'
   import LoadError from '../components/LoadError.svelte'
@@ -212,6 +213,11 @@
       if (compactRaf) window.cancelAnimationFrame(compactRaf)
     }
   })
+
+  // After the No Offsite Copy acknowledgement changes (#785).
+  async function refreshHealthSummary() {
+    healthSummary = await api.getHealthSummary().catch(() => healthSummary)
+  }
 
   async function loadDashboard() {
     try {
@@ -1704,6 +1710,11 @@
   {/if}
 
   <StatusBanner status={backupStatus} />
+  {#if !isReplicaMode() && healthSummary?.no_offsite_copy}
+    <div role="region" aria-label="No offsite copy" class="bg-warning/10 border border-warning/30 rounded-xl px-4 py-3 mb-4">
+      <OffsiteCopyWarning summary={healthSummary} onchange={refreshHealthSummary} />
+    </div>
+  {/if}
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-progress-announcer>{progressAnnouncementText}</p>
 
   {#if !isReplicaMode() && appdataMigrationDetected && !appdataMigrationDismissed}

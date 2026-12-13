@@ -14,9 +14,9 @@ func (d *DB) CreateStorageDestination(dest StorageDestination) (int64, error) {
 		return 0, err
 	}
 	res, err := d.Exec(
-		`INSERT INTO storage_destinations (name, type, config, dedup_enabled, anomaly_sensitivity, stage_beside_destination, read_only, migration_source)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		dest.Name, dest.Type, config, dest.DedupEnabled, dest.AnomalySensitivity, dest.StageBesideDestination, dest.ReadOnly, dest.MigrationSource,
+		`INSERT INTO storage_destinations (name, type, config, dedup_enabled, anomaly_sensitivity, stage_beside_destination, read_only, migration_source, counts_as_offsite)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		dest.Name, dest.Type, config, dest.DedupEnabled, dest.AnomalySensitivity, dest.StageBesideDestination, dest.ReadOnly, dest.MigrationSource, dest.CountsAsOffsite,
 	)
 	if err != nil {
 		return 0, err
@@ -49,6 +49,7 @@ func (d *DB) getStorageDestination(ctx context.Context, q jobSQL, id int64) (Sto
 		COALESCE(stage_beside_destination, 0),
 		COALESCE(read_only, 0),
 		COALESCE(migration_source, ''),
+		counts_as_offsite,
 		created_at, updated_at
 		FROM storage_destinations WHERE id = ?`, id,
 	).Scan(&dest.ID, &dest.Name, &dest.Type, &dest.Config, &dest.DedupEnabled,
@@ -61,6 +62,7 @@ func (d *DB) getStorageDestination(ctx context.Context, q jobSQL, id int64) (Sto
 		&dest.StageBesideDestination,
 		&dest.ReadOnly,
 		&dest.MigrationSource,
+		&dest.CountsAsOffsite,
 		&dest.CreatedAt, &dest.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return dest, ErrNotFound
@@ -86,6 +88,7 @@ func (d *DB) GetStorageDestinationByName(ctx context.Context, name string) (Stor
 		COALESCE(stage_beside_destination, 0),
 		COALESCE(read_only, 0),
 		COALESCE(migration_source, ''),
+		counts_as_offsite,
 		created_at, updated_at
 		FROM storage_destinations WHERE name = ?`, name,
 	).Scan(&dest.ID, &dest.Name, &dest.Type, &dest.Config, &dest.DedupEnabled,
@@ -98,6 +101,7 @@ func (d *DB) GetStorageDestinationByName(ctx context.Context, name string) (Stor
 		&dest.StageBesideDestination,
 		&dest.ReadOnly,
 		&dest.MigrationSource,
+		&dest.CountsAsOffsite,
 		&dest.CreatedAt, &dest.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return dest, ErrNotFound
@@ -120,6 +124,7 @@ func (d *DB) ListStorageDestinations() ([]StorageDestination, error) {
 		COALESCE(stage_beside_destination, 0),
 		COALESCE(read_only, 0),
 		COALESCE(migration_source, ''),
+		counts_as_offsite,
 		created_at, updated_at
 		FROM storage_destinations ORDER BY name`)
 	if err != nil {
@@ -139,6 +144,7 @@ func (d *DB) ListStorageDestinations() ([]StorageDestination, error) {
 			&dest.StageBesideDestination,
 			&dest.ReadOnly,
 			&dest.MigrationSource,
+			&dest.CountsAsOffsite,
 			&dest.CreatedAt, &dest.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -281,10 +287,10 @@ func (d *DB) UpdateStorageDestination(dest StorageDestination) error {
 	_, err = d.Exec(
 		`UPDATE storage_destinations
 		 SET name=?, type=?, config=?, dedup_enabled=?, backup_database_enabled=?,
-		     anomaly_sensitivity=?, stage_beside_destination=?, read_only=?, migration_source=?, updated_at=CURRENT_TIMESTAMP
+		     anomaly_sensitivity=?, stage_beside_destination=?, read_only=?, migration_source=?, counts_as_offsite=?, updated_at=CURRENT_TIMESTAMP
 		 WHERE id=?`,
 		dest.Name, dest.Type, config, dest.DedupEnabled, dest.BackupDatabaseEnabled,
-		dest.AnomalySensitivity, dest.StageBesideDestination, dest.ReadOnly, dest.MigrationSource, dest.ID,
+		dest.AnomalySensitivity, dest.StageBesideDestination, dest.ReadOnly, dest.MigrationSource, dest.CountsAsOffsite, dest.ID,
 	)
 	return err
 }

@@ -147,6 +147,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		r.Get("/ws", s.hub.HandleWS)
 
 		healthH := handlers.NewHealthHandler(s.db)
+		healthH.SetReadOnly(s.config.ReadOnly)
 		r.Get("/health/summary", healthH.Summary)
 
 		// Release / About card endpoints. Always accessible (also in replica mode):

@@ -586,6 +586,17 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The external offsite copy acknowledgement (#785) is a plain boolean,
+	// stored canonically so every reader agrees.
+	if v, ok := incoming[health.OffsiteAcknowledgedSetting]; ok {
+		ack, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			respondError(w, http.StatusBadRequest, health.OffsiteAcknowledgedSetting+" must be true or false")
+			return
+		}
+		incoming[health.OffsiteAcknowledgedSetting] = strconv.FormatBool(ack)
+	}
+
 	var memLimitMB int64
 	if v, ok := incoming["memory_limit_mb"]; ok {
 		n, err := memlimit.ParseMB(v)
