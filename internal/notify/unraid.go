@@ -115,7 +115,20 @@ func (unraidProvider) Send(_ context.Context, env Env, _ Config, m Message) erro
 	if send == nil {
 		send = Send
 	}
-	return send("Vault", m.Subject, m.Body, importanceFor(m.Severity))
+	return send("Vault", m.Subject, unraidDescription(m), importanceFor(m.Severity))
+}
+
+// unraidDescription is the message body plus its Notes field (such as why a
+// cold VM backup was aborted): the native alert shows only a subject and a
+// description, and the other fields are routine run figures.
+func unraidDescription(m Message) string {
+	description := m.Body
+	for _, f := range m.Fields {
+		if f.Name == FieldNotes && strings.TrimSpace(f.Value) != "" {
+			description = strings.TrimSpace(description + "\nNotes: " + f.Value)
+		}
+	}
+	return description
 }
 
 func importanceFor(s Severity) Importance {

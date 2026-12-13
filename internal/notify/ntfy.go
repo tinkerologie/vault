@@ -109,7 +109,7 @@ func (ntfyProvider) Send(ctx context.Context, env Env, cfg Config, m Message) er
 	}
 	resp, err := postJSON(ctx, outbound.NewEndpoint(env.Outbound), target, header, body)
 	if err != nil {
-		return fmt.Errorf("ntfy: %w%s", err, reasonFrom(resp, "error"))
+		return fmt.Errorf("ntfy: %w%s", err, reasonFrom(resp, cfg, "error"))
 	}
 	return nil
 }

@@ -125,13 +125,13 @@ func (pushoverProvider) Send(ctx context.Context, env Env, cfg Config, m Message
 	resp, err := post(ctx, outbound.NewSaaS(pushoverHostsAllowed, env.Outbound), pushoverAPI, nil,
 		"application/x-www-form-urlencoded", []byte(form.Encode()))
 	if err != nil {
-		return fmt.Errorf("pushover: %w%s", err, reasonFrom(resp, "errors"))
+		return fmt.Errorf("pushover: %w%s", err, reasonFrom(resp, cfg, "errors"))
 	}
 	var status struct {
 		Status int `json:"status"`
 	}
 	if json.Unmarshal(resp.Body, &status) != nil || status.Status != 1 {
-		return fmt.Errorf("pushover: message was not accepted%s", reasonFrom(resp, "errors"))
+		return fmt.Errorf("pushover: message was not accepted%s", reasonFrom(resp, cfg, "errors"))
 	}
 	return nil
 }

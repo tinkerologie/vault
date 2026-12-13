@@ -502,3 +502,44 @@ func TestMergeContainerChainStagingSelected(t *testing.T) {
 		t.Fatalf("an unselected volume was merged: %v", entries)
 	}
 }
+
+// A classic chain carries the newest step's Database Dump, its metadata and
+// its replay marker together, and never an older step's (Greptile #854
+// round 2).
+func TestMergeContainerChainStagingCarriesTheNewestDatabaseDump(t *testing.T) {
+	write := func(t *testing.T, dir string, files map[string]string) {
+		t.Helper()
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Run("newest step's dump, metadata and marker", func(t *testing.T) {
+		full, diff, out := t.TempDir(), t.TempDir(), t.TempDir()
+		write(t, full, map[string]string{"image.tar": "img", MongoDumpFile: "old", DatabaseDumpMetaFile: "old-meta"})
+		write(t, diff, map[string]string{MongoDumpFile + ".zst": "new", DatabaseDumpMetaFile: "new-meta", DatabaseReplayMarker: ""})
+		if err := MergeContainerChainStaging(t.Context(), []string{full, diff}, out); err != nil {
+			t.Fatal(err)
+		}
+		assertMergedFile(t, out, MongoDumpFile+".zst", "new")
+		assertMergedFile(t, out, DatabaseDumpMetaFile, "new-meta")
+		assertMergedFile(t, out, DatabaseReplayMarker, "")
+		if _, err := os.Stat(filepath.Join(out, MongoDumpFile)); !os.IsNotExist(err) {
+			t.Fatalf("an older step's dump was staged beside the newest: %v", err)
+		}
+	})
+	t.Run("an older step's dump is not paired with newer volumes", func(t *testing.T) {
+		full, diff, out := t.TempDir(), t.TempDir(), t.TempDir()
+		write(t, full, map[string]string{"image.tar": "img", RedisDumpFile: "old", DatabaseDumpMetaFile: "old-meta", DatabaseReplayMarker: ""})
+		write(t, diff, map[string]string{"config.json": "{}"})
+		if err := MergeContainerChainStaging(t.Context(), []string{full, diff}, out); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{RedisDumpFile, DatabaseDumpMetaFile, DatabaseReplayMarker} {
+			if _, err := os.Stat(filepath.Join(out, name)); !os.IsNotExist(err) {
+				t.Fatalf("%s from an older step was staged: %v", name, err)
+			}
+		}
+	})
+}

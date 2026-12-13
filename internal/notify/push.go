@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/outbound"
 )
 
@@ -160,8 +161,10 @@ func post(ctx context.Context, client *outbound.Client, target string, header ht
 }
 
 // reasonFrom picks a provider's own error text out of a JSON error body,
-// trying each key in turn, and returns it as " (reason)" or "".
-func reasonFrom(resp *outbound.Response, keys ...string) string {
+// trying each key in turn, and returns it as " (reason)" or "". The text is
+// redacted of cfg's secrets before it is shortened, so a cut never leaves a
+// secret's prefix that exact redaction could no longer match.
+func reasonFrom(resp *outbound.Response, cfg Config, keys ...string) string {
 	if resp == nil || len(resp.Body) == 0 {
 		return ""
 	}
@@ -172,14 +175,16 @@ func reasonFrom(resp *outbound.Response, keys ...string) string {
 	for _, k := range keys {
 		switch v := body[k].(type) {
 		case string:
-			if s := cleanReason(v); s != "" {
+			if s := cleanReason(redactText(v, cfg)); s != "" {
 				return " (" + s + ")"
 			}
 		case []any:
 			parts := make([]string, 0, len(v))
 			for _, item := range v {
-				if s, ok := item.(string); ok && cleanReason(s) != "" {
-					parts = append(parts, cleanReason(s))
+				if s, ok := item.(string); ok {
+					if s = cleanReason(redactText(s, cfg)); s != "" {
+						parts = append(parts, s)
+					}
 				}
 			}
 			if len(parts) > 0 {
@@ -190,7 +195,18 @@ func reasonFrom(resp *outbound.Response, keys ...string) string {
 	return ""
 }
 
-// cleanReason keeps a provider's error text short and on one line.
+// redactText replaces every secret value of cfg in s, as SafeError does for
+// a whole error.
+func redactText(s string, cfg Config) string {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return ""
+	}
+	return outbound.Redact(errors.New(s), credentials.SecretValues(string(raw))...).Error()
+}
+
+// cleanReason keeps a provider's error text short and on one line. Redact
+// the text first (redactText): shortening can cut a secret.
 func cleanReason(s string) string {
 	s = strings.Join(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }), " ")
 	return truncate(s, 160)

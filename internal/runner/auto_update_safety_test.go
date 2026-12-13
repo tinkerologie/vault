@@ -270,18 +270,23 @@ func TestAutoUpdateHeldMemberLeftDownIsReported(t *testing.T) {
 	}
 }
 
-// A member that cannot be inspected is left out of the hold with a warning.
+// A member whose state cannot be checked abandons the group's update: it
+// might be running, and the group must stop together (Greptile #854 round 2).
 func TestAutoUpdateGroupHoldInspectFailure(t *testing.T) {
-	f := newUpdateFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", true, [][2]string{
-		{"app", `{"group":"stack","auto_update":"off"}`}, {"db", `{"group":"stack"}`},
+	f := newUpdateFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n2=\"web\"\n", "", true, [][2]string{
+		{"app", `{"group":"stack","auto_update":"off"}`}, {"db", `{"group":"stack"}`}, {"web", `{"group":"stack","auto_update":"off"}`},
 	})
-	f.upd.holdErr["app"] = errors.New("no such container")
+	f.upd.holdErr["web"] = errors.New("daemon busy")
 	run := f.run(t)
-	if !strings.Contains(f.logText(t, run.ID), "cannot check app in Container Group") {
+	if !strings.Contains(f.logText(t, run.ID), "cannot check web in Container Group") {
 		t.Fatalf("log:\n%s", f.logText(t, run.ID))
 	}
-	if got := f.ev.only("upd-stop:", "replace:"); got != "upd-stop:db replace:db" {
-		t.Fatalf("sequence = %s", got)
+	if got := f.ev.only("upd-stop:", "replace:"); got != "" {
+		t.Fatalf("the group was updated while a member's state was unknown: %s", got)
+	}
+	au := autoUpdateOf(t, f.results(t, run)["db"])
+	if au["status"] != "skipped" || !strings.Contains(au["reason"].(string), "could not be checked") {
+		t.Fatalf("db = %v", au)
 	}
 }
 

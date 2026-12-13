@@ -98,11 +98,15 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 	if err != nil {
 		return ContainerRestoreReview{}, err
 	}
-	hasDump := false
-	for name := range files {
-		hasDump = hasDump || (len(steps) == 1 && isDatabaseDumpFile(name))
+	// A chain restores the newest step's Database Dump and replay marker
+	// only (MergeContainerChainStaging carries them together).
+	hasDump, marker := false, false
+	for _, name := range steps[len(steps)-1].Files {
+		name = filepath.Base(name)
+		hasDump = hasDump || isDatabaseDumpFile(name)
+		marker = marker || name == DatabaseReplayMarker
 	}
-	replay := hasDump && files[DatabaseReplayMarker]
+	replay := hasDump && marker
 	result, err := h.reviewContainerRestore(ctx, item, config, template, nil, destination, clean, hasDump, replay,
 		func(mount mountInfo, i int) (string, error) {
 			entry, found := findVolumeManifestEntry(manifest, mount.Source, i)

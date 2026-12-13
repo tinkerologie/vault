@@ -2,9 +2,11 @@ package engine
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	containertypes "github.com/moby/moby/api/types/container"
 	mounttypes "github.com/moby/moby/api/types/mount"
@@ -255,5 +257,58 @@ func TestFinishSQLiteMetadataWriteFailureFailsTheItem(t *testing.T) {
 	m := &dedup.Manifest{Files: map[string]dedup.ManifestEntry{}}
 	if err := finishChunkedSQLite(context.Background(), nil, nil, repo, m); err != nil {
 		t.Fatalf("nothing to finish: %v", err)
+	}
+}
+
+// A database written while the parent Backup Run was still going, then left
+// idle, is older than changed_since but newer than sqlite_changed_since. The
+// classic path must not skip its volume as unchanged before the SQLite check
+// sees it (Greptile #854 round 2).
+func TestClassicIncrementalKeepsADatabaseWrittenDuringTheParentRun(t *testing.T) {
+	fx := newSQLiteFixture(t)
+	now := time.Now()
+	old, written := now.Add(-2*time.Hour), now.Add(-time.Hour)
+	parentStarted, parentFinished := now.Add(-90*time.Minute), now.Add(-30*time.Minute)
+	prev := []string{}
+	if err := filepath.Walk(fx.root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if rel, rErr := filepath.Rel(fx.root, p); rErr == nil && rel != "." {
+			prev = append(prev, filepath.ToSlash(rel))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range prev {
+		ts := old
+		if strings.HasPrefix(rel, "config/app.db") {
+			ts = written
+		}
+		if err := os.Chtimes(filepath.Join(fx.root, rel), ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(fx.root, old, old); err != nil {
+		t.Fatal(err)
+	}
+	f := backupFake458(appContainer791(fx.root, true))
+	dest := t.TempDir()
+	item := liveItem791(map[string]any{
+		"changed_since":             parentFinished.UTC().Format(time.RFC3339),
+		SettingSQLiteChangedSince:   parentStarted.UTC().Format(time.RFC3339),
+		"prev_volume_listing_paths": map[string][]string{fx.root: prev},
+	})
+	if _, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, dest, noopProgress); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dest, volumeArchiveBase(fx.root))
+	if _, err := os.Stat(archive); err != nil {
+		t.Fatalf("the volume was skipped as unchanged, so the database written during the parent run was lost: %v", err)
+	}
+	entries := readArchive(t, archive)
+	if sum, rows := bankFromBytes(t, entries["config/app.db"]); sum != 1000 || rows != 25 {
+		t.Fatalf("snapshot sum=%d rows=%d", sum, rows)
 	}
 }

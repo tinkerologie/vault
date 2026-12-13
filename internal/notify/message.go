@@ -59,6 +59,10 @@ type BackupOutcome struct {
 	Notes []string
 }
 
+// FieldNotes names the Backup Run message field that carries per-item
+// notes, such as why a cold VM backup was aborted.
+const FieldNotes = "Notes"
+
 // BackupMessage renders a Backup Run outcome. ok is false for statuses that
 // never notify.
 func BackupMessage(o BackupOutcome) (Message, bool) {
@@ -95,7 +99,7 @@ func BackupMessage(o BackupOutcome) (Message, bool) {
 		m.Fields = append(m.Fields, Field{Name: "Failed Items", Value: truncate(strings.Join(o.FailedNames, ", "), 200)})
 	}
 	if len(o.Notes) > 0 {
-		m.Fields = append(m.Fields, Field{Name: "Notes", Value: truncate(strings.Join(o.Notes, "\n"), 1000)})
+		m.Fields = append(m.Fields, Field{Name: FieldNotes, Value: truncate(strings.Join(o.Notes, "\n"), 1000)})
 	}
 	return m, true
 }

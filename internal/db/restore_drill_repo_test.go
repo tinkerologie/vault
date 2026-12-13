@@ -445,3 +445,41 @@ func TestPruneKeepsAnItemsDrillRowsTogether(t *testing.T) {
 		t.Fatalf("an all-skipped old drill was kept: %v", err)
 	}
 }
+
+// An item's latest result is its drill's worst row: a failed SQLite check
+// outranks a server drill skipped for a missing image, whatever order the
+// rows were written in (Greptile #854 round 2).
+func TestDrillItemStatusesLatestIsTheWorstRow(t *testing.T) {
+	d := openDrillDB(t)
+	jobID, rpID, _ := seedDrillJob(t, d, "apps")
+	now := time.Now()
+	for _, tc := range []struct {
+		item string
+		rows [][2]string
+	}{
+		{"failed-then-skipped", [][2]string{{"sqlite", DrillItemFailed}, {"postgres", DrillItemSkippedImageMissing}}},
+		{"skipped-then-failed", [][2]string{{"postgres", DrillItemSkippedImageMissing}, {"sqlite", DrillItemFailed}}},
+		{"incomplete-over-skipped", [][2]string{{"sqlite", DrillItemIncomplete}, {"postgres", DrillItemSkipped}}},
+	} {
+		drillRows(t, d, jobID, &rpID, now.Add(-time.Hour), tc.item, tc.rows...)
+	}
+	got, err := d.ListDrillItemStatuses(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range got {
+		want := map[string]string{"failed-then-skipped": DrillItemFailed, "skipped-then-failed": DrillItemFailed, "incomplete-over-skipped": DrillItemIncomplete}[s.ItemName]
+		if s.Latest == nil || s.Latest.Status != want || s.Latest.DBEngine != "sqlite" {
+			t.Errorf("%s latest = %+v, want %s from sqlite", s.ItemName, s.Latest, want)
+		}
+	}
+}
+
+func TestDrillItemSeverityOrder(t *testing.T) {
+	order := []string{DrillItemPassed, DrillItemCancelled, DrillItemSkipped, DrillItemSkippedImageMissing, DrillItemIncomplete, DrillItemFailed}
+	for i := 1; i < len(order); i++ {
+		if drillItemSeverity(order[i]) <= drillItemSeverity(order[i-1]) {
+			t.Fatalf("%s must outrank %s", order[i], order[i-1])
+		}
+	}
+}

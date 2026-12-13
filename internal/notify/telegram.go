@@ -147,13 +147,13 @@ func (telegramProvider) Send(ctx context.Context, env Env, cfg Config, m Message
 	target := "https://api.telegram.org/bot" + token + "/sendMessage"
 	resp, err := postJSON(ctx, outbound.NewSaaS(telegramHostsAllowed, env.Outbound), target, nil, body)
 	if err != nil {
-		return fmt.Errorf("telegram: %w%s", err, reasonFrom(resp, "description"))
+		return fmt.Errorf("telegram: %w%s", err, reasonFrom(resp, cfg, "description"))
 	}
 	var result struct {
 		OK bool `json:"ok"`
 	}
 	if json.Unmarshal(resp.Body, &result) != nil || !result.OK {
-		return fmt.Errorf("telegram: message was not accepted%s", reasonFrom(resp, "description"))
+		return fmt.Errorf("telegram: message was not accepted%s", reasonFrom(resp, cfg, "description"))
 	}
 	return nil
 }

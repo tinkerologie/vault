@@ -1497,6 +1497,21 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			// new files in the first place.
 			filterVolume := hasChangedSince && reuseListing
 
+			// The volume's SQLite databases, once snapshotted (#791).
+			// Released once the archive and its listing are written.
+			var volCtx context.Context
+			var releaseSQLite func()
+			prepareSQLite := func() {
+				if volCtx != nil {
+					return
+				}
+				var volCS time.Time
+				if filterVolume {
+					volCS = sqliteReference(item.Settings)
+				}
+				volCtx, releaseSQLite = sq.prepareMount(ctx, item.Name, mount, readSource, mapExclusionsToVolume(exclusions, mount.Destination), volCS, parentInListing(prevBySource[mount.Source]), q.readsSnapshot())
+			}
+
 			if filterVolume {
 				changed, cached := volChanges[mount.Source]
 				if !cached {
@@ -1504,6 +1519,19 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					changed, err = pathChangedSinceWithPrev(ctx, readSource, changedSince, prevBySource[mount.Source])
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mount.Source, err)
+					}
+				}
+				// A database written while the parent run was still going
+				// is older than changed_since but newer than its earlier
+				// sqlite_changed_since, so the SQLite check runs before the
+				// volume is skipped as unchanged.
+				if !changed && sq != nil {
+					if info, lErr := os.Lstat(readSource); lErr == nil && info.IsDir() {
+						prepareSQLite()
+						changed = sqliteVolumeSetFrom(volCtx).snapshotted()
+						if !changed {
+							releaseSQLite()
+						}
 					}
 				}
 				if !changed {
@@ -1533,13 +1561,8 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				volExclusions := mapExclusionsToVolume(exclusions, mount.Destination)
 
 				// Replace the volume's SQLite databases with verified
-				// snapshots (#791). Released once the archive and its
-				// listing are written.
-				var volCS time.Time
-				if filterVolume {
-					volCS = sqliteReference(item.Settings)
-				}
-				volCtx, releaseSQLite := sq.prepareMount(ctx, item.Name, mount, readSource, volExclusions, volCS, parentInListing(prevBySource[mount.Source]), q.readsSnapshot())
+				// snapshots (#791).
+				prepareSQLite()
 
 				// Files the archiver could not read intact are reported
 				// rather than aborting the run (issue #393). The paths are

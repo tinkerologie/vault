@@ -60,3 +60,26 @@ func TestBackupMessageCarriesNotes(t *testing.T) {
 		t.Fatalf("a run without notes gained fields: %+v", m.Fields)
 	}
 }
+
+// The native Unraid alert has only a subject and a description, so the
+// run's Notes, such as a cold VM abort reason, go in the description
+// (Greptile #854 round 2).
+func TestUnraidAlertCarriesTheRunsNotes(t *testing.T) {
+	m, _ := BackupMessage(BackupOutcome{JobName: "VMs", Status: "failed", Failed: 1, FailedNames: []string{"win11"},
+		Notes: []string{"VM win11 did not shut down within 5m0s; failure policy is abort"}})
+	var description string
+	env := Env{Unraid: func(_, _, d string, _ Importance) error { description = d; return nil }}
+	if err := (unraidProvider{}).Send(t.Context(), env, nil, m); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(description, m.Body) || !strings.Contains(description, "Notes: VM win11 did not shut down within 5m0s; failure policy is abort") {
+		t.Fatalf("description = %q", description)
+	}
+	plain, _ := BackupMessage(BackupOutcome{JobName: "x", Status: "completed", Done: 1})
+	if err := (unraidProvider{}).Send(t.Context(), env, nil, plain); err != nil {
+		t.Fatal(err)
+	}
+	if description != plain.Body {
+		t.Fatalf("a run without notes changed its description: %q", description)
+	}
+}

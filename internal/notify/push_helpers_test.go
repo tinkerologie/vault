@@ -105,7 +105,7 @@ func TestProviderReasonsIgnoreUnusableBodies(t *testing.T) {
 		t.Fatalf("fallback key err = %v", err)
 	}
 	// Slack with no response at all (transport failure) has no reason.
-	if slackReason(nil) != "" || reasonFrom(nil, "x") != "" {
+	if slackReason(nil) != "" || reasonFrom(nil, nil, "x") != "" {
 		t.Fatal("nil response produced a reason")
 	}
 }

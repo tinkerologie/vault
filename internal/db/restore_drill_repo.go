@@ -383,7 +383,7 @@ func (d *DB) ListDrillItemStatuses(ctx context.Context) ([]DrillItemStatus, erro
 			runsOf[k] = append(runsOf[k], r)
 		}
 		if o.Status != DrillItemPassed {
-			if r.allPassed {
+			if r.allPassed || drillItemSeverity(o.Status) > drillItemSeverity(r.worst.Status) {
 				r.worst = o
 			}
 			r.allPassed = false
@@ -409,6 +409,25 @@ func (d *DB) ListDrillItemStatuses(ctx context.Context) ([]DrillItemStatus, erro
 		out = append(out, *byKey[k])
 	}
 	return out, nil
+}
+
+// drillItemSeverity ranks item statuses so an item's latest result is its
+// drill's worst row: a failure outranks an incomplete check, which outranks
+// a skip.
+func drillItemSeverity(status string) int {
+	switch status {
+	case DrillItemFailed:
+		return 5
+	case DrillItemIncomplete:
+		return 4
+	case DrillItemSkippedImageMissing:
+		return 3
+	case DrillItemSkipped:
+		return 2
+	case DrillItemCancelled:
+		return 1
+	}
+	return 0
 }
 
 // CleanupStaleRestoreDrillRuns marks drills left running by a previous daemon
