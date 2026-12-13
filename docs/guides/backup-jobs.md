@@ -178,6 +178,21 @@ To create a manual job, leave the schedule empty. To start the job, click **Run 
 
 Select the backup type. Use _Advanced options_ to change compression, retention, verification, or scripts.
 
+#### Cold VM shutdown
+
+When a Job backs up VMs in **Cold Backup** mode, Vault asks each running VM to shut down and waits. _Advanced options → Cold VM Shutdown_ sets:
+
+| Setting                        | What it does                                                                                                                                                                                                                                                                                |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Graceful shutdown timeout**  | How long Vault waits for the VM to shut down by itself: 30 to 3600 seconds, 300 (5 minutes) by default.                                                                                                                                                                                     |
+| **If graceful shutdown fails** | **Force power-off and continue** (default) powers the VM off, backs it up and starts it again. **Abort backup and notify** leaves the VM as it is, backs nothing up for it and fails its item, so the Backup Run is a Partial Backup or a failure and the failure notification says why. |
+
+A forced power-off is never silent: the run log gets a warning, the item's run record notes it, and Notification Channels subscribed to **VM forced off during backup** (`vm.forced_poweroff`) get a warning naming the VM, even when the backup succeeds and whatever the Job's Notify On says. Channels that receive backup failures are subscribed to it on upgrade. A VM that shuts down in time produces no warning.
+
+With **Abort**, Vault returns the VM to running only where that is safe: it resumes a VM that paused and starts one that finished shutting down just after the deadline, but leaves a running or still-shutting-down VM alone. If that fails, the run log and the failure notification say so.
+
+Cancelling a run never forces a VM off, whichever you choose. Jobs created before this setting keep 300 seconds and **Force power-off**, which is how cold backups always behaved.
+
 #### Backup Types
 
 | Type             | What it backs up                          | Restore speed                                               | Storage use                   |

@@ -92,6 +92,11 @@ Container orchestration fields on the job payload (#798):
 - `default_stop_timeout_seconds`: graceful stop timeout for container items, `1`–`600`, or `0` for Docker's default. A `PUT` that omits it keeps the saved value.
 - Per container item `settings`: `no_stop` (boolean, honoured in both `one_by_one` and `stop_all`) and `stop_timeout_seconds` (`1`–`600`; `0` or absent uses the job default). Out-of-range values are rejected with `400`.
 
+Cold VM backup fields on the job payload (#836). They apply only when `vm_mode` is `cold`:
+
+- `vm_shutdown_timeout_seconds`: how long Vault waits for each running VM to shut down gracefully, `30`–`3600`. `POST` defaults it to `300`; a `PUT` that omits it (or sends `0`) keeps the saved value. Jobs created before this field have `300`.
+- `vm_shutdown_failure_policy`: `force` (default; power the VM off, continue, write a run-log warning, record `vm_forced_poweroff` in the item's run result and send the `vm.forced_poweroff` notification even when the backup succeeds) or `abort` (do not power the VM off or back it up; the item fails with the VM, timeout, policy and final domain state, its run result records `vm_shutdown_aborted`, and the Backup Run's failure or partial notification includes the reason). With `abort`, Vault resumes a VM that paused, restarts one that finished shutting down just after the deadline, and leaves a running or still-shutting-down VM alone; a failed attempt is logged and named in the notification. A `PUT` that omits it keeps the saved value. Out-of-range values are rejected with `400`. Cancelling a run never forces a power-off.
+
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
 | Method | Endpoint                                           | Description                                                                                                                                                     |
@@ -322,7 +327,7 @@ The built-in Unraid channel cannot be created, renamed or deleted (`409`). A cha
 
 Operator endpoints must not resolve to loopback, link-local, multicast, cloud metadata or Tailscale service addresses, or to an IPv6 form carrying one of those. Private LAN hosts are allowed, including this server's own LAN address and its Docker containers, so a receiver such as ntfy or Gotify can run on the same server. Plain HTTP is allowed only to private LAN addresses (RFC 1918, IPv6 ULA, `100.64.0.0/10`).
 
-Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
+Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. The warning event `vm.forced_poweroff` (a cold VM backup powered a guest off) and `backup.items_missing` are not gated by `notify_on` but follow the Job's channel selection. New channels subscribe to every event; on upgrade, every channel subscribed to `backup.failure` is subscribed to `vm.forced_poweroff` once. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
 
 ## Discovery
 
