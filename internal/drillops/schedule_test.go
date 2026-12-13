@@ -222,8 +222,11 @@ func TestScheduledDrillCoalescesPerJob(t *testing.T) {
 	drills := &fakeDrills{block: make(chan struct{})}
 	s, _ := newTestSchedule(t, d, drills, Options{})
 	s.Trigger(job.ID)
-	for len(drills.requests()) == 0 {
-		time.Sleep(5 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); len(drills.requests()) == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			close(drills.block)
+			t.Fatal("the first scheduled drill never started")
+		}
 	}
 	s.Trigger(job.ID)
 	close(drills.block)

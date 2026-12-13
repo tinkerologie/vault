@@ -62,6 +62,12 @@ var (
 	// After that the rest is copied in one step, so a busy database still
 	// finishes; its writers then wait for that one pass.
 	sqliteRollbackMaxRestarts = 2
+	// sqlitePauseBetweenSteps waits sqliteRollbackStepPause between two
+	// steps of a rollback-journal copy; no lock on the source is held while
+	// it runs. A variable so tests can commit a writer at that point.
+	sqlitePauseBetweenSteps = func(ctx context.Context) error {
+		return sqliteSleep(ctx, sqliteRollbackStepPause)
+	}
 )
 
 // sqliteMaxIntegrityProblems bounds the problems a check reports: the first
@@ -351,7 +357,7 @@ func stepSQLiteBackup(ctx context.Context, bk sqliteBackupStepper, opts sqliteSn
 					}
 				}
 				remaining = now
-				if err := sqliteSleep(ctx, sqliteRollbackStepPause); err != nil {
+				if err := sqlitePauseBetweenSteps(ctx); err != nil {
 					return waited, err
 				}
 			}
