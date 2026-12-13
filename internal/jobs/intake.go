@@ -132,6 +132,10 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		if job.DefaultStopTimeoutSeconds == nil {
 			job.DefaultStopTimeoutSeconds = current.DefaultStopTimeoutSeconds
 		}
+		// A caller that predates #799 omits snapshot_resume.
+		if job.SnapshotResume == nil {
+			job.SnapshotResume = current.SnapshotResume
+		}
 		// Likewise a caller that predates #836.
 		if job.VMShutdownTimeoutSeconds == 0 {
 			job.VMShutdownTimeoutSeconds = current.VMShutdownTimeoutSeconds

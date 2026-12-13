@@ -36,6 +36,7 @@ vi.mock('../lib/api.js', () => ({
     getGlobalSettings: vi.fn(),
     previewSchedule: vi.fn(),
     listScripts: vi.fn(),
+    getAppdataPath: vi.fn(async () => ({ path: '/mnt/user/appdata', default: '/mnt/user/appdata', snapshot_filesystem: 'zfs' })),
     getFlashPreset: vi.fn(async () => ({ logs_pattern: 'logs', safety_exclusions: [{ pattern: 'prev', reason: 'Previous Unraid OS image' }] })),
   },
 }))
@@ -264,6 +265,31 @@ describe('Jobs page — Imported History visibility & read-only Destination filt
     const [, payload] = api.updateJob.mock.calls[0]
     expect(payload).toMatchObject({ container_order: 'unraid', respect_autostart_delays: true, default_stop_timeout_seconds: 30 })
     expect(JSON.parse(payload.items[0].settings)).toMatchObject({ stop_timeout_seconds: 120, no_stop: true })
+  })
+
+  it('saves Snapshot-and-Resume and its per-container override (#799)', async () => {
+    const item = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
+    const job = { ...standardJob, snapshot_resume: false, items: [item] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items: [item] })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const toggle = await screen.findByRole('checkbox', { name: 'Snapshot-and-Resume' })
+    expect(toggle.checked).toBe(false)
+    expect(await screen.findByTestId('snapshot-resume-hint')).toBeTruthy()
+    await fireEvent.click(toggle)
+    await fireEvent.change(screen.getByLabelText(/Snapshot-and-Resume for plex/i), { target: { value: 'off' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload.snapshot_resume).toBe(true)
+    expect(JSON.parse(payload.items[0].settings)).toMatchObject({ snapshot_resume: 'off' })
   })
 })
 

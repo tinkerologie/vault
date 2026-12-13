@@ -566,6 +566,8 @@ type updateJobInput struct {
 	ContainerOrder            string `json:"container_order,omitempty" jsonschema:"unraid (Docker-tab order) or custom (item order)"`
 	RespectAutostartDelays    *bool  `json:"respect_autostart_delays,omitempty" jsonschema:"apply Unraid post-start waits when restarting stopped containers"`
 	DefaultStopTimeoutSeconds *int   `json:"default_stop_timeout_seconds,omitempty" jsonschema:"graceful stop timeout 1-600 s, or 0 for the Docker default"`
+	// Snapshot-and-Resume (#799).
+	SnapshotResume *bool `json:"snapshot_resume,omitempty" jsonschema:"stop each container only long enough for a read-only ZFS or btrfs snapshot, then archive from the snapshot"`
 	// Cold VM graceful shutdown (#836).
 	VMShutdownTimeoutSeconds *int   `json:"vm_shutdown_timeout_seconds,omitempty" jsonschema:"cold VM backups: seconds to wait for a graceful guest shutdown, 30-3600 (default 300)"`
 	VMShutdownFailurePolicy  string `json:"vm_shutdown_failure_policy,omitempty" jsonschema:"cold VM backups when the guest does not shut down in time: force (power off and continue) or abort (fail the item and notify)"`
@@ -630,6 +632,9 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.DefaultStopTimeoutSeconds != nil {
 			job.DefaultStopTimeoutSeconds = input.DefaultStopTimeoutSeconds
+		}
+		if input.SnapshotResume != nil {
+			job.SnapshotResume = input.SnapshotResume
 		}
 		if input.VMShutdownTimeoutSeconds != nil {
 			// 0 would mean "keep" to Job Intake; send it as an out-of-range

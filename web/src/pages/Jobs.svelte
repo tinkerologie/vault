@@ -25,6 +25,7 @@
   import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
   import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
+  import SnapshotResumeOption from '../components/SnapshotResumeOption.svelte'
   import ScriptBrowser from '../components/ScriptBrowser.svelte'
   import TypePicker from '../components/TypePicker.svelte'
   import Tooltip from '../components/Tooltip.svelte'
@@ -435,6 +436,8 @@
       container_order: 'unraid',
       respect_autostart_delays: true,
       default_stop_timeout_seconds: 0,
+      // Snapshot-and-Resume is opt-in (#799).
+      snapshot_resume: false,
       // Cold VM backups (#836): wait 5 minutes, then force a power-off.
       vm_shutdown_timeout_seconds: 300,
       vm_shutdown_failure_policy: 'force',
@@ -842,6 +845,7 @@
         container_order: data.job.container_order || 'custom',
         respect_autostart_delays: data.job.respect_autostart_delays ?? false,
         default_stop_timeout_seconds: data.job.default_stop_timeout_seconds || 0,
+        snapshot_resume: data.job.snapshot_resume ?? false,
         vm_shutdown_timeout_seconds: data.job.vm_shutdown_timeout_seconds || 300,
         vm_shutdown_failure_policy: data.job.vm_shutdown_failure_policy || 'force',
         encryption: data.job.encryption || 'none',
@@ -993,6 +997,7 @@
         container_order: fullJob.container_order || 'custom',
         respect_autostart_delays: fullJob.respect_autostart_delays ?? false,
         default_stop_timeout_seconds: fullJob.default_stop_timeout_seconds || 0,
+        snapshot_resume: fullJob.snapshot_resume ?? false,
         vm_shutdown_timeout_seconds: fullJob.vm_shutdown_timeout_seconds || 300,
         vm_shutdown_failure_policy: fullJob.vm_shutdown_failure_policy || 'force',
         retry_max_override: fullJob.retry_max_override == null ? '' : String(fullJob.retry_max_override),
@@ -1210,6 +1215,18 @@
   }
 
   let hasContainers = $derived(form.items.some(i => i.item_type === 'container'))
+
+  // Snapshot-and-Resume hint (#799): ask once, when a Job first has
+  // containers, whether the appdata share is on a ZFS or btrfs pool.
+  let snapshotFilesystem = $state('')
+  let snapshotFsAsked = false
+  $effect(() => {
+    if (!hasContainers || snapshotFsAsked) return
+    snapshotFsAsked = true
+    api.getAppdataPath()
+      .then((r) => { snapshotFilesystem = r?.snapshot_filesystem || '' })
+      .catch(() => {})
+  })
   let hasVMs = $derived(form.items.some(i => i.item_type === 'vm'))
   let hasFolders = $derived(form.items.some(i => i.item_type === 'folder' && parseItemSettings(i).preset !== 'flash'))
   let hasFlash = $derived(form.items.some(i => i.item_type === 'folder' && parseItemSettings(i).preset === 'flash'))
@@ -1905,6 +1922,11 @@
             bind:containerOrder={form.container_order}
             bind:respectAutostartDelays={form.respect_autostart_delays}
             bind:defaultStopTimeout={form.default_stop_timeout_seconds}
+          />
+          <SnapshotResumeOption
+            bind:enabled={form.snapshot_resume}
+            {snapshotFilesystem}
+            containerMode={form.container_mode}
           />
         {/if}
 

@@ -180,6 +180,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"Job.ContainerOrder":            "Container start and stop order: unraid follows the Docker tab order, custom uses the Job item order.",
 	"Job.RespectAutostartDelays":    "Wait the Unraid autostart delay after restarting each container (0-300 seconds).",
 	"Job.DefaultStopTimeoutSeconds": "Default graceful stop timeout for this Job's containers in seconds (1-600). Unset uses the Docker default.",
+	"Job.SnapshotResume":            "Snapshot-and-Resume: stop each container only long enough to take a read-only ZFS or btrfs snapshot of its appdata, then archive from the snapshot.",
 	"Job.VMShutdownTimeoutSeconds":  "Cold VM backups: seconds to wait for a graceful guest shutdown (30-3600, default 300).",
 	"Job.VMShutdownFailurePolicy":   "Cold VM backups when the guest does not shut down in time: force powers it off and continues (default), abort fails the item and notifies.",
 	"Job.VerifySchedule":            "Cron expression for scheduled verification. An empty value disables scheduled verification.",

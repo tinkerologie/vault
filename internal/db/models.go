@@ -96,6 +96,12 @@ type Job struct {
 	// the saved value on update (0 on create); rows read from the database
 	// always carry a value.
 	DefaultStopTimeoutSeconds *int `json:"default_stop_timeout_seconds"`
+	// SnapshotResume opts the Job's container items into Snapshot-and-Resume
+	// (#799, ADR 0017): stop, take a read-only ZFS/btrfs snapshot, start
+	// again at once and archive from the snapshot. Items may override it
+	// with settings.snapshot_resume ("inherit", "on", "off"). nil on input
+	// means off on create and keeps the saved value on update.
+	SnapshotResume *bool `json:"snapshot_resume"`
 	// VMShutdownTimeoutSeconds is how long a cold VM backup waits for a
 	// graceful guest shutdown (#836), 30-3600. 0 on input means the default
 	// on create and keeps the saved value on update; rows read from the
@@ -134,6 +140,11 @@ const (
 // AutostartDelaysEnabled reports whether Unraid post-start waits apply.
 func (j Job) AutostartDelaysEnabled() bool {
 	return j.RespectAutostartDelays != nil && *j.RespectAutostartDelays
+}
+
+// SnapshotResumeEnabled reports the Job-level Snapshot-and-Resume toggle.
+func (j Job) SnapshotResumeEnabled() bool {
+	return j.SnapshotResume != nil && *j.SnapshotResume
 }
 
 // EffectiveVMShutdownTimeout returns the cold VM graceful shutdown wait in

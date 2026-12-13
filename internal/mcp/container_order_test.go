@@ -45,4 +45,13 @@ func TestMCPContainerOrderFields(t *testing.T) {
 	if r := callToolRaw(t, session, ctx, "update_job", map[string]any{"id": jobID, "default_stop_timeout_seconds": 601}); !r.IsError {
 		t.Fatal("update_job accepted a stop timeout above 600 s")
 	}
+
+	callTool(t, session, ctx, "update_job", map[string]any{"id": jobID, "snapshot_resume": true})
+	if job, _ = database.GetJob(jobID); !job.SnapshotResumeEnabled() {
+		t.Fatal("update_job did not turn Snapshot-and-Resume on")
+	}
+	callTool(t, session, ctx, "update_job", map[string]any{"id": jobID, "name": "renamed again"})
+	if job, _ = database.GetJob(jobID); !job.SnapshotResumeEnabled() {
+		t.Fatal("omitting snapshot_resume switched it off")
+	}
 }

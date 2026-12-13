@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -377,7 +378,21 @@ var checkContainerMountSource = safepath.CheckContainerMountSource
 // source is authorized as a container mount source, which also admits a
 // named volume's data directory under /var/lib/docker (issue #746). It is
 // unexported so a folder item, which users configure, can never reach it.
-func (h *FolderHandler) backupMountChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+//
+// readPath, when it differs from the item's path, is where the mount is
+// actually read: a Snapshot-and-Resume snapshot of it (#799). The policy
+// is checked on the mount's own path; readPath is a Vault-created snapshot
+// of that path and never comes from settings.
+func (h *FolderHandler) backupMountChunked(ctx context.Context, item BackupItem, readPath string, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
+	if p, _ := item.Settings["path"].(string); readPath != "" && readPath != p {
+		if _, err := checkContainerMountSource(p); err != nil {
+			return dedup.ID{}, fmt.Errorf("refusing to back up: %w", err)
+		}
+		settings := maps.Clone(item.Settings)
+		settings["path"] = readPath
+		item.Settings = settings
+		return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, func(string) (string, error) { return readPath, nil })
+	}
 	return h.backupChunkedWithPolicy(ctx, item, repo, parent, progress, checkContainerMountSource)
 }
 

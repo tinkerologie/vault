@@ -574,6 +574,9 @@ var alterMigrations = []string{
 		channel_id INTEGER NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
 		PRIMARY KEY (job_id, channel_id))`,
 	"CREATE INDEX IF NOT EXISTS idx_job_notification_channels_channel ON job_notification_channels(channel_id)",
+	// Snapshot-and-Resume (#799, ADR 0017): opt-in per Job, off for existing
+	// and new Jobs alike.
+	"ALTER TABLE jobs ADD COLUMN snapshot_resume INTEGER NOT NULL DEFAULT 0",
 	// Cold VM graceful shutdown timeout and failure policy (#836). Existing
 	// Jobs keep the built-in 5-minute wait and the forced power-off.
 	"ALTER TABLE jobs ADD COLUMN vm_shutdown_timeout_seconds INTEGER NOT NULL DEFAULT 300",

@@ -188,6 +188,11 @@ func validateContainerItemSettings(items []db.JobItem) error {
 				return invalid("no_stop", "no_stop for %s must be true or false", item.ItemName)
 			}
 		}
+		if v, ok := settings["snapshot_resume"]; ok && v != nil {
+			if s, isStr := v.(string); !isStr || (s != "inherit" && s != "on" && s != "off") {
+				return invalid("snapshot_resume", "snapshot_resume for %s must be inherit, on or off", item.ItemName)
+			}
+		}
 		v, ok := settings["stop_timeout_seconds"]
 		if !ok || v == nil {
 			continue
