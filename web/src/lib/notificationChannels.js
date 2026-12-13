@@ -6,10 +6,17 @@
 export const REDACTION_MARKER = '••••••••'
 
 /**
- * @typedef {{ key: string, label: string, kind?: 'secret' | 'url' | 'text' | 'select',
+ * @typedef {{ key: string, label: string, kind?: 'secret' | 'url' | 'text' | 'select' | 'number',
  *   required?: boolean, placeholder?: string, help?: string, inputmode?: string,
- *   options?: { value: string, label: string }[] }} ProviderField
+ *   options?: { value: string, label: string }[], min?: number, max?: number,
+ *   lanUrl?: boolean, showIf?: { key: string, equals: string } }} ProviderField
+ *
+ * `lanUrl` marks an operator-chosen address that may use plain http:// on the
+ * LAN (the form warns); `showIf` shows a field only while another setting
+ * has a given value.
  */
+
+const AUTO = { value: '', label: 'Automatic (from the alert’s severity)' }
 
 /** @type {Record<string, ProviderField[]>} */
 export const PROVIDER_FIELDS = {
@@ -32,6 +39,137 @@ export const PROVIDER_FIELDS = {
       ],
     },
   ],
+  ntfy: [
+    {
+      key: 'server_url', label: 'Server URL', kind: 'url', lanUrl: true, placeholder: 'https://ntfy.sh',
+      help: 'Leave blank for ntfy.sh. A self-hosted server on your LAN may use http://.',
+    },
+    {
+      key: 'topic', label: 'Topic', required: true, placeholder: 'vault-alerts',
+      help: 'Letters, digits, - and _. On ntfy.sh anyone who knows the topic can read it, so choose one that is hard to guess.',
+    },
+    { key: 'token', label: 'Access Token', kind: 'secret', placeholder: 'tk_…', help: 'For protected topics. Use a token or a username and password, not both. Stored encrypted.' },
+    { key: 'username', label: 'Username' },
+    { key: 'password', label: 'Password', kind: 'secret', help: 'Stored encrypted.' },
+    {
+      key: 'priority', label: 'Priority', kind: 'select',
+      help: 'Automatic sends failures at 4 (high), warnings at 3 and successes at 2 (low).',
+      options: [AUTO, { value: '1', label: '1 – Min' }, { value: '2', label: '2 – Low' }, { value: '3', label: '3 – Default' }, { value: '4', label: '4 – High' }, { value: '5', label: '5 – Urgent' }],
+    },
+  ],
+  pushover: [
+    { key: 'token', label: 'Application Token', kind: 'secret', required: true, help: 'From your Pushover application’s page. Stored encrypted.' },
+    { key: 'user_key', label: 'User Key', kind: 'secret', required: true, help: 'Your user or group key from the Pushover dashboard. Stored encrypted.' },
+    { key: 'device', label: 'Devices', placeholder: 'iphone,ipad', help: 'Leave blank for all of your devices, or list device names separated by commas.' },
+    { key: 'sound', label: 'Sound', placeholder: 'pushover', help: 'A Pushover sound name. Leave blank for your default.' },
+    {
+      key: 'priority', label: 'Priority', kind: 'select',
+      help: 'Automatic sends failures as High, warnings as Normal and successes as Low. Emergency repeats until acknowledged.',
+      options: [AUTO, { value: '-2', label: 'Lowest (no notification)' }, { value: '-1', label: 'Low (quiet)' }, { value: '0', label: 'Normal' }, { value: '1', label: 'High (bypasses quiet hours)' }, { value: '2', label: 'Emergency (repeats until acknowledged)' }],
+    },
+    { key: 'retry', label: 'Retry (seconds)', kind: 'number', min: 30, max: 10800, placeholder: '60', showIf: { key: 'priority', equals: '2' }, help: 'How often an emergency alert repeats. At least 30 seconds; blank uses 60.' },
+    { key: 'expire', label: 'Expire (seconds)', kind: 'number', min: 1, max: 10800, placeholder: '3600', showIf: { key: 'priority', equals: '2' }, help: 'How long it keeps repeating. At most 10800 (3 hours); blank uses 3600.' },
+  ],
+  gotify: [
+    { key: 'server_url', label: 'Server URL', kind: 'url', lanUrl: true, required: true, placeholder: 'https://gotify.example.com', help: 'A server on your LAN may use http://.' },
+    { key: 'token', label: 'Application Token', kind: 'secret', required: true, help: 'Sent in the X-Gotify-Key header, never in the URL. Stored encrypted.' },
+    { key: 'priority', label: 'Priority', kind: 'number', min: 0, max: 10, placeholder: 'Automatic', help: '0–10. Blank sends failures at 8, warnings at 5, tests at 4 and successes at 2.' },
+  ],
+  slack: [
+    {
+      key: 'webhook_url', label: 'Webhook URL', kind: 'secret', required: true,
+      placeholder: 'https://hooks.slack.com/services/…',
+      help: 'Create an incoming webhook in your Slack app (Features → Incoming Webhooks). Stored encrypted.',
+    },
+  ],
+  telegram: [
+    { key: 'token', label: 'Bot Token', kind: 'secret', required: true, placeholder: '123456:ABC…', help: 'From @BotFather. Stored encrypted.' },
+    { key: 'chat_id', label: 'Chat ID', required: true, placeholder: '-1001234567890', help: 'A numeric chat ID, or @channelname for a public channel. Add the bot to the chat first.' },
+    { key: 'message_thread_id', label: 'Topic ID', kind: 'number', min: 1, placeholder: 'Optional', help: 'For a forum group: the topic to post in. Leave blank for the main chat.' },
+  ],
+  webhook: [
+    {
+      key: 'webhook_url', label: 'URL', kind: 'secret', required: true, lanUrl: true,
+      placeholder: 'https://automation.example.com/webhook/…',
+      help: 'Vault POSTs a JSON event here. A receiver on your LAN may use http://. Stored encrypted, because URLs often contain a token.',
+    },
+    { key: 'auth_header', label: 'Authorization Header', kind: 'secret', placeholder: 'Bearer …', help: 'Optional. Sent as the Authorization header. Stored encrypted.' },
+    {
+      key: 'secret', label: 'Signing Secret', kind: 'secret',
+      help: 'Optional, at least 16 characters. Vault adds X-Vault-Signature-256: sha256=<HMAC-SHA256 of the body>. Stored encrypted.',
+    },
+  ],
+}
+
+/** Cross-field rules a provider's form checks before sending. */
+const PROVIDER_CHECKS = {
+  /** @param {Record<string, any>} c */
+  ntfy: (c) => {
+    if (filled(c.token) && (filled(c.username) || filled(c.password))) return { key: 'token', message: 'Use an access token or a username and password, not both.' }
+    if (filled(c.username) !== filled(c.password)) return { key: filled(c.username) ? 'password' : 'username', message: 'Enter both a username and a password, or neither.' }
+    return null
+  },
+  /** @param {Record<string, any>} c */
+  webhook: (c) => {
+    const s = String(c.secret ?? '')
+    if (filled(s) && s !== REDACTION_MARKER && s.trim().length < 16) return { key: 'secret', message: 'Signing Secret must be at least 16 characters.' }
+    return null
+  },
+}
+
+/** @param {unknown} v */
+function filled(v) {
+  return String(v ?? '').trim() !== ''
+}
+
+/**
+ * The provider fields shown for a form's current settings.
+ * @param {{ type: string, config: Record<string, any> }} form
+ */
+export function visibleFields(form) {
+  return (PROVIDER_FIELDS[form.type] || []).filter((f) => !f.showIf || String(form.config?.[f.showIf.key] ?? '') === f.showIf.equals)
+}
+
+/**
+ * The first setting the server would refuse, as { key, message }, or null.
+ * The server validates again; this lets the form say so before sending.
+ * @param {{ type: string, config: Record<string, any> }} form
+ */
+export function formProblem(form) {
+  for (const f of visibleFields(form)) {
+    const raw = String(form.config?.[f.key] ?? '').trim()
+    if (raw === '' || raw === REDACTION_MARKER) continue
+    if (f.kind === 'number') {
+      const n = Number(raw)
+      const lo = f.min ?? -Infinity
+      const hi = f.max ?? Infinity
+      if (!Number.isInteger(n) || n < lo || n > hi) {
+        const range = f.max == null ? `${f.min} or more` : `from ${f.min} to ${f.max}`
+        return { key: f.key, message: `${f.label} must be a whole number ${range}.` }
+      }
+    }
+    if ((f.kind === 'url' || f.lanUrl) && !/^https?:\/\/[^/\s]/i.test(raw)) {
+      return { key: f.key, message: `${f.label} must start with http:// or https://.` }
+    }
+  }
+  return PROVIDER_CHECKS[form.type]?.(form.config || {}) || null
+}
+
+/**
+ * Destination fields that use plain http://, for the unencrypted-LAN
+ * warning. A masked URL can't be read, so the saved channel's own warning
+ * stands in for it until the URL is retyped.
+ * @param {{ type: string, config: Record<string, any>, warnings?: string[] }} form
+ */
+export function plaintextFields(form) {
+  return visibleFields(form)
+    .filter((f) => f.lanUrl)
+    .filter((f) => {
+      const v = String(form.config?.[f.key] ?? '').trim()
+      if (v === REDACTION_MARKER) return (form.warnings || []).includes('plaintext_lan')
+      return /^http:\/\//i.test(v)
+    })
+    .map((f) => f.key)
 }
 
 /** Severity floor choices for Anomaly alerts on one channel. */
@@ -69,6 +207,7 @@ export function editableChannel(ch) {
   return {
     id: ch.id, name: ch.name, type: ch.type, enabled: ch.enabled, builtin: ch.builtin,
     events: [...(ch.events || [])], min_anomaly_severity: ch.min_anomaly_severity || '', config,
+    warnings: [...(ch.warnings || [])],
   }
 }
 
@@ -80,9 +219,13 @@ export function editableChannel(ch) {
 export function channelPayload(form) {
   /** @type {Record<string, string>} */
   const config = {}
+  const shown = new Set(visibleFields(form).map((f) => f.key))
+  const known = new Set((PROVIDER_FIELDS[form.type] || []).map((f) => f.key))
   for (const [k, v] of Object.entries(form.config || {})) {
     const s = String(v ?? '').trim()
-    if (s !== '') config[k] = s
+    // Settings hidden by another choice (Pushover retry without Emergency)
+    // are left out, so the server never sees a stale value.
+    if (s !== '' && (shown.has(k) || !known.has(k))) config[k] = s
   }
   /** @type {Record<string, any>} */
   const body = {
@@ -99,7 +242,7 @@ export function channelPayload(form) {
  */
 export function missingField(form) {
   if (!form.builtin && !form.name.trim()) return 'Name'
-  for (const f of PROVIDER_FIELDS[form.type] || []) {
+  for (const f of visibleFields(form)) {
     if (f.required && !String(form.config?.[f.key] ?? '').trim()) return f.label
   }
   return ''
