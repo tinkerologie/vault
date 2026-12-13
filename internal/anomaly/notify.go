@@ -46,6 +46,11 @@ func (r *realNotifier) SendAnomaly(a Anomaly, scopeName string, isUpdate bool) {
 	if a.ScopeKind == ScopeJob {
 		route.JobID = a.ScopeID
 	}
+	if a.Detector == RestoreDrillFailedName {
+		// The drill alerts sent drill.failure for this failure to the same
+		// Job's channels; send the Anomaly only to channels without it.
+		route.SupersededBy = notify.EventDrillFailure
+	}
 	// Dispatch returns before delivery. The caller (maybeNotify) stamps
 	// notified_at right after, so dedup holds even if a channel is slow,
 	// fails, or is abandoned at daemon shutdown.

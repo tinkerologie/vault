@@ -239,6 +239,21 @@ What a drill does, and what it never does:
 
 A drill that finds a problem means that backup would not restore cleanly. Run a new backup, then drill again. Drill history is kept for 90 days, and the latest passed and failed result for each item is always kept.
 
+### Scheduled drills and alerts
+
+To drill a Job automatically, open the Job in the Job Editor, expand **Advanced options → Scheduled Restore Drills**, and turn on **Run Restore Drills on a schedule**. **Use weekly preset (Sunday 05:00)** sets the weekly schedule in one click, or pick any schedule. Leave it off for manual drills only.
+
+- A scheduled drill tests the Job's newest Restore Point. It starts within 10 minutes of its time, so Jobs on the same schedule do not all start together, and it waits for any drill already running.
+- While a Backup Run or Restore Run uses the same Destination, the drill waits and the Activity Log says so. Vault checks again every 10 minutes; after 6 hours it skips this time and tries again at the next scheduled time. **Run Drill Now** never waits.
+- A schedule missed while Vault was stopped is not caught up when it starts again.
+- A read-only replica never runs drills.
+
+Each Notification Channel can send **Restore Drill failed** (`drill.failure`) and **Restore Drill passed** (`drill.success`). New channels get failure alerts and not success alerts; when you upgrade, every channel that sends **Backup failed or stalled** also sends **Restore Drill failed**. A Job's channel selection applies. Drills never check in with a Dead Man's Switch.
+
+A Database Dump that fails a drill, including one that ran out of memory, also raises a critical **Anomaly** for that item. The next drill in which that item fully passes resolves it, and so does removing the item from the Job or deleting the Job. A channel that sends **Restore Drill failed** does not also send that Anomaly. A cancelled drill sends no alert and raises no Anomaly. Alerts say only why each item failed, such as "ran out of memory" or "could not read from the Destination"; the full error is on the Restore Drills card. A drill skipped because a container image is no longer on the server is a warning on the card and in the Activity Log, never an Anomaly.
+
+The Dashboard shows how many Database Dumps passed or failed their latest drill. On a server with Database Dumps, the Setup Readiness Checklist adds a sixth step, **First Restore Drill verified**, which completes on the first drill that passes. If you finished the checklist before this step existed, it opens on the Dashboard again until that first drill passes, unless you hid it.
+
 ## Recovering without the web UI (CLI fallback)
 
 If you cannot reach the web UI, use the API from a device that can connect to Vault.

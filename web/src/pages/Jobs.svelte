@@ -25,6 +25,7 @@
   import BackupModeSelector from '../components/BackupModeSelector.svelte'
   import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
   import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
+  import DrillScheduleOptions from '../components/DrillScheduleOptions.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
   import SQLiteBackupToggle from '../components/SQLiteBackupToggle.svelte'
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
@@ -422,6 +423,7 @@
       keep_monthly: 0,
       keep_yearly: 0,
       verify_schedule: '',
+      drill_schedule: '',
       full_backup_schedule: '',
       verify_mode: 'quick',
       compression: 'zstd',
@@ -847,6 +849,7 @@
         keep_monthly: data.job.keep_monthly || 0,
         keep_yearly: data.job.keep_yearly || 0,
         verify_schedule: data.job.verify_schedule || '',
+        drill_schedule: data.job.drill_schedule || '',
         full_backup_schedule: data.job.full_backup_schedule || '',
         verify_mode: data.job.verify_mode || 'quick',
         compression: data.job.compression || 'zstd',
@@ -1008,6 +1011,7 @@
         keep_monthly: fullJob.keep_monthly || 0,
         keep_yearly: fullJob.keep_yearly || 0,
         verify_schedule: fullJob.verify_schedule || '',
+        drill_schedule: fullJob.drill_schedule || '',
         full_backup_schedule: fullJob.full_backup_schedule || '',
         verify_mode: fullJob.verify_mode || 'quick',
         pre_script: fullJob.pre_script || '',
@@ -2159,6 +2163,21 @@
                   </select>
                 </div>
               {/if}
+            </div>
+          </details>
+        </div>
+
+        <!-- Advanced: Scheduled Restore Drills (#795) -->
+        <div class="relative">
+          {@render summaryTip("Scheduled Restore Drills", "Proves your Database Dumps actually restore and load, not only that the files are intact. Each drill restores the latest Restore Point's dumps into throwaway staging, checks them, and removes the staging. Empty means manual drills only; the weekly preset runs on Sundays at 05:00.")}
+          <details class="group">
+            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+              Scheduled Restore Drills
+              {#if configured.drillSchedule}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
+            </summary>
+            <div class="mt-3 pl-6">
+              <DrillScheduleOptions bind:value={form.drill_schedule} />
             </div>
           </details>
         </div>

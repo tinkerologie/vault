@@ -124,6 +124,27 @@ describe('Dashboard Setup Readiness Checklist (#789)', () => {
     await vi.waitFor(() => expect(heading()).toBeNull())
   })
 
+  it('reopens a completed checklist for step 6 and shows the drill counts (#795)', async () => {
+    const summary = withChecklist(IDS, { completed_at: '2026-12-01T10:00:00Z', collapsed: false })
+    summary.setup_checklist.steps.push({ id: 'first_restore_drill', title: 'First Restore Drill verified', description: 'd', href: '/recovery/drills', action: 'Run a Restore Drill', complete: false })
+    summary.setup_checklist.total_steps = 6
+    summary.setup_checklist.all_complete = false
+    Object.assign(summary, { drills_passing: 1, drills_failing: 1, last_drill_at: '2026-12-01T05:00:00Z' })
+    api.getHealthSummary.mockResolvedValue(summary)
+    render(Dashboard)
+    expect(await screen.findByRole('heading', { name: 'Setup Readiness Checklist' })).toBeTruthy()
+    expect(screen.getByText('5 of 6 complete')).toBeTruthy()
+    expect(screen.getByRole('link', { name: /Run a Restore Drill/ }).getAttribute('href')).toBe('#/recovery/drills')
+    expect(screen.getByRole('region', { name: 'Restore Drills' }).textContent).toMatch(/1 Database Dump failing its latest Restore Drill/)
+  })
+
+  it('shows no drill counts on an installation without drills (#795)', async () => {
+    api.getHealthSummary.mockResolvedValue({ ...withChecklist(IDS, { collapsed: true }), drills_passing: 0, drills_failing: 0, last_drill_at: null })
+    render(Dashboard)
+    await loaded()
+    expect(screen.queryByRole('region', { name: 'Restore Drills' })).toBeNull()
+  })
+
   it('stays hidden when the summary has no checklist', async () => {
     api.getHealthSummary.mockResolvedValue({ ...withChecklist([]), setup_checklist: undefined })
     render(Dashboard)

@@ -114,7 +114,7 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 			if job.Enabled {
 				return db.Job{}, nil, invalid("enabled", "legacy history jobs cannot be enabled")
 			}
-			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" {
+			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" || job.DrillSchedule != "" {
 				return db.Job{}, nil, invalid("schedule", "legacy history jobs cannot have backup or verify schedules")
 			}
 		} else if current.IsProductionLocked() && job.Enabled {
@@ -297,7 +297,7 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 			if job.Enabled {
 				return invalid("enabled", "legacy history jobs cannot be enabled")
 			}
-			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" {
+			if job.Schedule != "" || job.VerifySchedule != "" || job.FullBackupSchedule != "" || job.DrillSchedule != "" {
 				return invalid("schedule", "legacy history jobs cannot have backup or verify schedules")
 			}
 			if destID != current.StorageDestID {

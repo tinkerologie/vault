@@ -203,15 +203,16 @@ export const SEVERITY_OPTIONS = [
 ]
 
 /**
- * A blank form for a new channel of the given type, subscribed to every event.
+ * A blank form for a new channel of the given type, subscribed to every event
+ * except the opt-in ones (drill.success).
  * @param {string} type
- * @param {{ key: string }[]} events
+ * @param {{ key: string, opt_in?: boolean }[]} events
  */
 export function blankChannel(type, events) {
   /** @type {Record<string, string>} */
   const config = {}
   for (const f of PROVIDER_FIELDS[type] || []) config[f.key] = f.kind === 'select' ? f.options?.[0]?.value ?? '' : ''
-  return { id: null, name: '', type, enabled: true, builtin: false, events: events.map((e) => e.key), min_anomaly_severity: '', config }
+  return { id: null, name: '', type, enabled: true, builtin: false, events: events.filter((e) => !e.opt_in).map((e) => e.key), min_anomaly_severity: '', config }
 }
 
 /**

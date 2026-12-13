@@ -214,12 +214,15 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 	if chErr != nil {
 		log.Printf("health summary: counting notification channels: %v", chErr)
 	}
+	drills := summarizeDrills(ctx, database)
 	checklist := buildChecklist(database, checklistFacts{
 		firstCleanBackup:     firstCleanBackup,
 		offsiteCopy:          offsiteErr == nil && offsite.Met(),
 		alertsConfigured:     addedChannels > 0 || deadMansSwitch.AnyEnabled(),
 		recoveryKeyProtected: !keyAtRisk,
 		drKitExported:        drKitExported(database),
+		databaseDumps:        drills.items > 0,
+		drillPassed:          drills.anyPassed,
 	}, options.ReadOnly, now)
 
 	result := map[string]any{
@@ -252,8 +255,13 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		// Dead Man's Switch (#788).
 		"dead_mans_switch":                deadMansSwitch,
 		"dead_mans_switch_delivery_error": deadMansSwitch.DeliveryErrors > 0,
-		// Setup Readiness Checklist (#789).
+		// Setup Readiness Checklist (#789), step 6 from #795.
 		"setup_checklist": checklist,
+		// Restore Drills (#795): DB-backed Backup Items whose latest drill
+		// passed or failed, and when the latest drill finished.
+		"drills_passing": drills.passing,
+		"drills_failing": drills.failing,
+		"last_drill_at":  drills.lastAt,
 	}
 	return result, nil
 }

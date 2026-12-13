@@ -160,6 +160,10 @@ _Avoid_: verification, restore run, production restore
 The throwaway, network-less container a Restore Drill starts from a backup's recorded image to replay a PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey Database Dump. It is labelled `vault.restore_drill=true` and always removed.
 _Avoid_: test container, sandbox, restored container
 
+**Drill Schedule**:
+A Job's optional cron schedule for Restore Drills of its latest Restore Point. Empty means manual drills only. A scheduled drill is jittered, waits while a Backup Run or Restore Run uses the same Destination, and never runs on a read-only replica.
+_Avoid_: verify schedule, drill cron
+
 **Proven Restorable**:
 A Backup Item every database of which, as the backup recorded them, passed a Restore Drill. It is stated as of the Restore Point the drill tested, not the time of the drill.
 _Avoid_: verified, healthy

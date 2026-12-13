@@ -13,11 +13,12 @@ import (
 
 const fixtureWebhook = "https://discord.com/api/webhooks/123456789/test-fixture-token"
 
-// Channels with backup.failure also get vm.forced_poweroff on upgrade (#836).
-var allM1Events = []string{"backup.success", "backup.partial", "backup.failure", "restore.success", "restore.failure", "anomaly", "vm.forced_poweroff", "container.update_failed"}
+// Channels with backup.failure also get vm.forced_poweroff (#836),
+// container.update_failed (#801) and drill.failure (#795) on upgrade.
+var allM1Events = []string{"backup.success", "backup.partial", "backup.failure", "restore.success", "restore.failure", "anomaly", "vm.forced_poweroff", "container.update_failed", "drill.failure"}
 
 // Missing-item alerts always went to Unraid, whatever its toggle said.
-var unraidAllEvents = []string{"backup.success", "backup.partial", "backup.failure", "backup.items_missing", "restore.success", "restore.failure", "anomaly", "vm.forced_poweroff", "container.update_failed"}
+var unraidAllEvents = []string{"backup.success", "backup.partial", "backup.failure", "backup.items_missing", "restore.success", "restore.failure", "anomaly", "vm.forced_poweroff", "container.update_failed", "drill.failure"}
 
 // legacyDB writes a pre-upgrade database holding only the given settings.
 func legacyDB(t *testing.T, settings map[string]string) string {
@@ -190,7 +191,7 @@ func TestUpgradeMigratesDiscordIntoChannel(t *testing.T) {
 	}{
 		{"always", allM1Events},
 		{"", allM1Events},
-		{"failure", []string{"backup.partial", "backup.failure", "restore.failure", "anomaly", "vm.forced_poweroff", "container.update_failed"}},
+		{"failure", []string{"backup.partial", "backup.failure", "restore.failure", "anomaly", "vm.forced_poweroff", "container.update_failed", "drill.failure"}},
 		// Legacy "never" muted backup alerts but anomalies still reached Discord.
 		{"never", []string{"anomaly"}},
 	} {

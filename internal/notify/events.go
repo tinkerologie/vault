@@ -32,6 +32,11 @@ const (
 	// that left a container not running. Failure-level, not gated by
 	// Notify On; it follows the Job's channel selection.
 	EventContainerUpdateFailed Event = "container.update_failed"
+	// EventDrillFailure reports a Restore Drill (#795) that failed, or was
+	// partial with a failed Database Dump. Channels get it by default.
+	EventDrillFailure Event = "drill.failure"
+	// EventDrillSuccess reports a Restore Drill that passed. It is opt-in.
+	EventDrillSuccess Event = "drill.success"
 )
 
 // EventSpec describes one registered event for the API and UI.
@@ -46,6 +51,8 @@ type EventSpec struct {
 	// Failure marks events that report something going wrong. Discord's
 	// "mention on failure" and severity mapping use it.
 	Failure bool `json:"-"`
+	// OffByDefault marks events a new channel is not subscribed to by default.
+	OffByDefault bool `json:"opt_in,omitempty"`
 }
 
 var eventKey = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`)
@@ -66,6 +73,8 @@ func init() {
 		{Key: EventAnomaly, Label: "Anomaly raised", Group: "Anomaly", Failure: true},
 		{Key: EventVMForcedPoweroff, Label: "VM forced off during backup", Group: "Backup Run", Failure: true},
 		{Key: EventContainerUpdateFailed, Label: "Container auto-update needs attention", Group: "Backup Run", Failure: true},
+		{Key: EventDrillFailure, Label: "Restore Drill failed", Group: "Restore Drill", Failure: true},
+		{Key: EventDrillSuccess, Label: "Restore Drill passed", Group: "Restore Drill", OffByDefault: true},
 	} {
 		if err := RegisterEvent(spec); err != nil {
 			panic(err)
@@ -112,8 +121,19 @@ func LookupEvent(key Event) (EventSpec, bool) {
 	return EventSpec{}, false
 }
 
-// EventKeys returns every registered key, the default subscription of a new
-// channel.
+// DefaultEventKeys returns the registered keys a new channel subscribes to:
+// every event except the opt-in ones.
+func DefaultEventKeys() []string {
+	var keys []string
+	for _, s := range Events() {
+		if !s.OffByDefault {
+			keys = append(keys, string(s.Key))
+		}
+	}
+	return keys
+}
+
+// EventKeys returns every registered key.
 func EventKeys() []string {
 	specs := Events()
 	keys := make([]string, len(specs))

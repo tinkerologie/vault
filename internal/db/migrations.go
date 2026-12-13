@@ -670,6 +670,9 @@ var alterMigrations = []string{
 		private_warned_at DATETIME,
 		retained_image_id TEXT NOT NULL DEFAULT '',
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	// Scheduled Restore Drills (#795): a cron expression per Job, empty
+	// (manual only) for existing and new Jobs.
+	"ALTER TABLE jobs ADD COLUMN drill_schedule TEXT NOT NULL DEFAULT ''",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

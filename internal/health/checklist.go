@@ -61,15 +61,26 @@ type checklistFacts struct {
 	alertsConfigured     bool
 	recoveryKeyProtected bool
 	drKitExported        bool
+	// databaseDumps is true when any Backup Item records a Database Dump;
+	// only then does the Restore Drill step apply (#795).
+	databaseDumps bool
+	drillPassed   bool
 }
 
 type checklistStepDef struct {
 	step ChecklistStep
 	met  func(checklistFacts) bool
+	// applies, when set, leaves the step out unless it returns true.
+	applies func(checklistFacts) bool
+	// reopens marks a step added after a site may already have completed
+	// the checklist: while it applies and is unmet, a recorded completion no
+	// longer collapses the checklist (#795).
+	reopens bool
 }
 
-// checklistSteps is the ordered step list. Milestone 2 appends the Restore
-// Drill step (#795); IDs must never be reused or renumbered.
+// checklistSteps is the ordered step list. Milestone 2 appended the Restore
+// Drill step (#795), shown only on installations with Database Dumps; IDs
+// must never be reused or renumbered.
 var checklistSteps = []checklistStepDef{
 	{ChecklistStep{
 		ID:          "first_clean_backup",
@@ -77,35 +88,42 @@ var checklistSteps = []checklistStepDef{
 		Description: "A Job has finished a successful Backup Run and kept its Restore Point.",
 		Href:        "/jobs",
 		Action:      "Go to Jobs",
-	}, func(f checklistFacts) bool { return f.firstCleanBackup }},
+	}, func(f checklistFacts) bool { return f.firstCleanBackup }, nil, false},
 	{ChecklistStep{
 		ID:          "offsite_copy",
 		Title:       "Offsite copy configured",
 		Description: "A Restore Point is kept on an offsite Destination, or you have confirmed that backups are copied offsite another way.",
 		Href:        "/storage",
 		Action:      "Go to Storage",
-	}, func(f checklistFacts) bool { return f.offsiteCopy }},
+	}, func(f checklistFacts) bool { return f.offsiteCopy }, nil, false},
 	{ChecklistStep{
 		ID:          "alerts",
 		Title:       "Alerts configured",
 		Description: "A Notification Channel you added, or a Dead Man's Switch, is enabled, so a failure reaches you away from the Unraid web UI.",
 		Href:        "/settings/notifications",
 		Action:      "Set up alerts",
-	}, func(f checklistFacts) bool { return f.alertsConfigured }},
+	}, func(f checklistFacts) bool { return f.alertsConfigured }, nil, false},
 	{ChecklistStep{
 		ID:          "recovery_key",
 		Title:       "Recovery key protected",
 		Description: "A copy of vault.key is kept off this server, or a Backup Passphrase protects your deduplicated backups.",
 		Href:        "/settings/security",
 		Action:      "Protect the key",
-	}, func(f checklistFacts) bool { return f.recoveryKeyProtected }},
+	}, func(f checklistFacts) bool { return f.recoveryKeyProtected }, nil, false},
 	{ChecklistStep{
 		ID:          "dr_kit",
 		Title:       "Disaster Recovery Kit exported",
 		Description: "You have exported a Disaster Recovery Kit. Including vault.key in the export also protects the recovery key.",
 		Href:        "/recovery/dr-kit",
 		Action:      "Export the kit",
-	}, func(f checklistFacts) bool { return f.drKitExported }},
+	}, func(f checklistFacts) bool { return f.drKitExported }, nil, false},
+	{ChecklistStep{
+		ID:          "first_restore_drill",
+		Title:       "First Restore Drill verified",
+		Description: "A Restore Drill has restored a Database Dump into throwaway staging and proved it loads. Shown when a Backup Item has a Database Dump.",
+		Href:        "/recovery/drills",
+		Action:      "Run a Restore Drill",
+	}, func(f checklistFacts) bool { return f.drillPassed }, func(f checklistFacts) bool { return f.databaseDumps }, true},
 }
 
 // buildChecklist judges every step and applies the persisted state. When all
@@ -113,15 +131,22 @@ var checklistSteps = []checklistStepDef{
 // a read-only replica, which never writes. Read errors keep a step or flag at
 // its safe default: shown and incomplete.
 func buildChecklist(database *db.DB, facts checklistFacts, readOnly bool, now time.Time) SetupChecklist {
-	cl := SetupChecklist{Steps: make([]ChecklistStep, 0, len(checklistSteps)), TotalSteps: len(checklistSteps)}
+	cl := SetupChecklist{Steps: make([]ChecklistStep, 0, len(checklistSteps))}
+	reopened := false
 	for _, def := range checklistSteps {
+		if def.applies != nil && !def.applies(facts) {
+			continue
+		}
 		step := def.step
 		step.Complete = def.met(facts)
 		if step.Complete {
 			cl.CompletedSteps++
+		} else if def.reopens {
+			reopened = true
 		}
 		cl.Steps = append(cl.Steps, step)
 	}
+	cl.TotalSteps = len(cl.Steps)
 	cl.AllComplete = cl.CompletedSteps == cl.TotalSteps
 
 	if raw, err := database.GetSetting(SetupChecklistCompletedSetting, ""); err != nil {
@@ -145,7 +170,9 @@ func buildChecklist(database *db.DB, facts checklistFacts, readOnly bool, now ti
 		cl.Dismissed = dismissed
 	}
 
-	cl.Collapsed = cl.AllComplete || cl.CompletedAt != nil || cl.Dismissed
+	// A recorded completion keeps the checklist collapsed through
+	// regressions, except while a step added since is still unmet.
+	cl.Collapsed = cl.AllComplete || (cl.CompletedAt != nil && !reopened) || cl.Dismissed
 	return cl
 }
 

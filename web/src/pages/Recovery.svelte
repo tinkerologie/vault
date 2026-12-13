@@ -66,7 +66,8 @@
 
   // '#/recovery/setup-checklist' opens the Setup Readiness Checklist and
   // '#/recovery/dr-kit' (its kit step) goes to the Disaster Recovery Kit (#789).
-  const RECOVERY_ANCHORS = new Set(['setup-checklist', 'dr-kit'])
+  // '#/recovery/drills' (step 6) goes to the Restore Drills card (#795).
+  const RECOVERY_ANCHORS = new Set(['setup-checklist', 'dr-kit', 'drills'])
   const anchor = RECOVERY_ANCHORS.has(getSubpath()) ? getSubpath() : ''
 
   onMount(async () => {
@@ -267,7 +268,7 @@
     {/if}
 
     <!-- Restore Drills (#793): proof each database backup restores. -->
-    <RestoreDrillsCard readOnly={isReplicaMode()} />
+    <div id="drills" class="scroll-mt-4"><RestoreDrillsCard readOnly={isReplicaMode()} /></div>
 
     <!-- Recovery Steps -->
     <div class="space-y-4">
