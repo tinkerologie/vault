@@ -394,3 +394,78 @@ func TestEmailAuthMechanisms(t *testing.T) {
 		t.Fatal("mail was sent although the server could not authenticate")
 	}
 }
+
+func TestEmailHugeReplyIsBoundedAndTruncated(t *testing.T) {
+	f := smtptest.New(t)
+	f.HugeGreeting = true
+	err := Deliver(context.Background(), Env{Outbound: f.Options()}, "email", emailConfig(t, nil), TestMessage())
+	if !errors.Is(err, ErrSMTPReplyTooLarge) {
+		t.Fatalf("err = %v, want ErrSMTPReplyTooLarge", err)
+	}
+	if n := len(err.Error()); n > maxEmailErrorBytes+64 {
+		t.Fatalf("error text is %d bytes, want it short", n)
+	}
+}
+
+func TestEmailErrorTextIsTruncated(t *testing.T) {
+	long := errors.New(strings.Repeat("x", 10_000))
+	got := truncateError(long)
+	if len(got.Error()) > maxEmailErrorBytes {
+		t.Fatalf("truncated error is %d bytes", len(got.Error()))
+	}
+	if !errors.Is(got, long) {
+		t.Fatal("truncation lost the error chain")
+	}
+	short := errors.New("short")
+	if truncateError(short) != short || truncateError(nil) != nil {
+		t.Fatal("short errors must pass through unchanged")
+	}
+}
+
+func TestEmailStopsPromptlyWhenCancelled(t *testing.T) {
+	f := smtptest.New(t)
+	f.Silent = true
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	err := Deliver(ctx, Env{Outbound: f.Options()}, "email", emailConfig(t, nil), TestMessage())
+	if err == nil {
+		t.Fatal("expected the cancelled delivery to fail")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("cancelled delivery kept running for %v", elapsed)
+	}
+}
+
+func TestEmailCertificateVerification(t *testing.T) {
+	cases := []struct {
+		name      string
+		mode      map[string]any
+		untrusted bool
+	}{
+		{"STARTTLS untrusted CA", nil, true},
+		{"STARTTLS wrong host name", nil, false},
+		{"SMTPS untrusted CA", map[string]any{"tls_mode": "smtps", "port": "465"}, true},
+		{"SMTPS wrong host name", map[string]any{"tls_mode": "smtps", "port": "465"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := smtptest.New(t)
+			f.UntrustedCert, f.WrongNameCert = tc.untrusted, !tc.untrusted
+			// net.Pipe has no buffer, so the client's alert and the server's
+			// flight can block each other; the deadline ends that, as TCP would.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := Deliver(ctx, Env{Outbound: f.Options()}, "email", emailConfig(t, tc.mode), TestMessage())
+			if err == nil || !strings.Contains(err.Error(), "certificate") {
+				t.Fatalf("err = %v, want a certificate verification failure", err)
+			}
+			if strings.Contains(err.Error(), testSMTPPassword) {
+				t.Fatalf("error leaks the password: %v", err)
+			}
+			if s := f.Last(); s.AuthPass != "" || s.Data != "" {
+				t.Fatalf("credentials or mail sent after a failed verification: %+v", s)
+			}
+		})
+	}
+}

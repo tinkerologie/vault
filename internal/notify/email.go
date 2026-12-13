@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	gomail "github.com/wneessen/go-mail"
 
@@ -34,6 +35,19 @@ const maxEmailField = 2048
 
 // maxEmailSubject caps the subject in runes.
 const maxEmailSubject = 200
+
+// maxSMTPReadBytes is the most one delivery reads from the server: the TLS
+// handshake (a certificate chain is a few KB) plus a handful of short
+// replies. Like the 4 KB HTTP response cap (ADR 0015), it stops a hostile or
+// broken server from feeding the daemon an endless reply.
+const maxSMTPReadBytes = 64 << 10
+
+// maxEmailErrorBytes caps the error text a delivery returns, which is stored
+// as the channel's last_error, logged and shown by the test endpoint.
+const maxEmailErrorBytes = 512
+
+// ErrSMTPReplyTooLarge reports a server that sent more than a delivery reads.
+var ErrSMTPReplyTooLarge = errors.New("mail server sent more data than Vault reads from it")
 
 // TLS modes for the tls_mode setting.
 const (
@@ -235,11 +249,17 @@ func (emailProvider) Validate(cfg Config) error {
 	return nil
 }
 
+// Send delivers m. Its error is redacted and truncated here, before
+// truncation could cut a secret short of what SafeError would match.
 func (emailProvider) Send(ctx context.Context, env Env, cfg Config, m Message) error {
 	s, err := parseEmail(cfg)
 	if err != nil {
 		return err
 	}
+	return truncateError(outbound.Redact(sendEmail(ctx, env, s, m), s.password))
+}
+
+func sendEmail(ctx context.Context, env Env, s emailSettings, m Message) error {
 	ctx, cancel := context.WithTimeout(ctx, SMTPTimeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -258,18 +278,29 @@ func (emailProvider) Send(ctx context.Context, env Env, cfg Config, m Message) e
 	// the none mode may connect unencrypted, and only to private LAN hosts:
 	// STARTTLS is mandatory, so nothing but the greeting precedes encryption.
 	dial := outbound.NewEndpoint(opts).DialContext(s.mode == emailTLSNone)
-	dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := dial(ctx, network, address)
+	var stops []func() bool
+	defer func() {
+		for _, stop := range stops {
+			stop()
+		}
+	}()
+	dialFn := func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		raw, err := dial(dialCtx, network, address)
 		if err != nil {
 			return nil, err
 		}
-		// go-mail resets deadlines per command; clamp them to the delivery's.
-		conn = &deadlineConn{Conn: conn, limit: deadline}
+		// go-mail uses its context only to dial; after that it relies on
+		// deadlines. Closing the connection when the delivery's context ends
+		// makes shutdown and abandoned tests stop at once.
+		stops = append(stops, context.AfterFunc(ctx, func() { _ = raw.Close() }))
+		// go-mail resets deadlines per command; clamp them to the delivery's,
+		// and bound what the server can make Vault read.
+		var conn net.Conn = &deadlineConn{Conn: raw, limit: deadline, budget: maxSMTPReadBytes}
 		if s.mode != emailTLSImplicit {
 			return conn, nil
 		}
 		tc := tls.Client(conn, tlsConfig)
-		if err := tc.HandshakeContext(ctx); err != nil {
+		if err := tc.HandshakeContext(dialCtx); err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("TLS handshake: %w", err)
 		}
@@ -324,11 +355,51 @@ func (emailProvider) Send(ctx context.Context, env Env, cfg Config, m Message) e
 	return nil
 }
 
-// deadlineConn keeps every deadline go-mail sets within the delivery's.
+// deadlineConn keeps every deadline go-mail sets within the delivery's and
+// stops reading once budget bytes have arrived (0 means no budget).
 type deadlineConn struct {
 	net.Conn
-	limit time.Time
+	limit  time.Time
+	budget int64
+	read   int64
 }
+
+func (c *deadlineConn) Read(p []byte) (int, error) {
+	if c.budget > 0 {
+		left := c.budget - c.read
+		if left <= 0 {
+			return 0, ErrSMTPReplyTooLarge
+		}
+		if int64(len(p)) > left {
+			p = p[:left]
+		}
+	}
+	n, err := c.Conn.Read(p)
+	c.read += int64(n)
+	return n, err
+}
+
+// truncateError caps an error's text at maxEmailErrorBytes, on a character
+// boundary, keeping the error chain for errors.Is.
+func truncateError(err error) error {
+	if err == nil || len(err.Error()) <= maxEmailErrorBytes {
+		return err
+	}
+	msg := err.Error()
+	cut := maxEmailErrorBytes - len("…")
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return &truncatedError{msg: msg[:cut] + "…", err: err}
+}
+
+type truncatedError struct {
+	msg string
+	err error
+}
+
+func (e *truncatedError) Error() string { return e.msg }
+func (e *truncatedError) Unwrap() error { return e.err }
 
 func (c *deadlineConn) clamp(t time.Time) time.Time {
 	if !c.limit.IsZero() && (t.IsZero() || t.After(c.limit)) {
