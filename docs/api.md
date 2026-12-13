@@ -399,7 +399,7 @@ An `email` channel (Email (SMTP), #787) takes these `config` settings:
 - `from`: one address, such as `Vault <vault@example.com>`. Required.
 - `to`: up to 10 comma-separated addresses. Required.
 
-Changing `host` or `port` while sending the password marker returns `400`. `none` is allowed only to private LAN addresses and adds the `plaintext_lan` warning. Settings containing line breaks or other control characters are refused. Mail is sent as `text/plain` and `text/html`, and a delivery stops after 15 seconds.
+Changing `host`, `port` or `tls_mode` while sending the password marker returns `400`: a blank port follows the mode, so a mode change can move the password to another port. `none` is allowed only to private LAN addresses and adds the `plaintext_lan` warning. Settings containing line breaks or other control characters are refused. Mail is sent as `text/plain` and `text/html`. A delivery stops after 15 seconds, when its request is cancelled, or once the server has sent 64 KiB, and its error text is capped at 512 bytes.
 
 ## Discovery
 
