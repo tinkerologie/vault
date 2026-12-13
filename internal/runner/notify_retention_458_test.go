@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,82 +30,6 @@ func TestCaptureZFSResultB458(t *testing.T) {
 	}
 	if _, ok := res["zfs_dataset"]; ok {
 		t.Fatal("no dataset setting should leave zfs_dataset unset")
-	}
-}
-
-func TestShouldMentionDiscordB458(t *testing.T) {
-	cases := []struct {
-		on, status string
-		want       bool
-	}{
-		{"always", "completed", true},
-		{"failure", "completed", false},
-		{"failure", "failed", true},
-		{"never", "failed", false},
-		{"", "partial", false},
-	}
-	for _, c := range cases {
-		if got := shouldMentionDiscord(c.on, c.status); got != c.want {
-			t.Errorf("shouldMentionDiscord(%q,%q) = %v, want %v", c.on, c.status, got, c.want)
-		}
-	}
-}
-
-func TestDiscordOptionsB458(t *testing.T) {
-	r, d, _ := setupTestRunner(t)
-	_ = d.SetSetting("discord_bot_username", "VaultBot")
-	_ = d.SetSetting("discord_bot_avatar_url", "https://example.invalid/a.png")
-	_ = d.SetSetting("discord_mention_role_id", "123456789")
-	_ = d.SetSetting("discord_mention_on", "failure")
-
-	if o := r.discordOptions("failed"); o.Username != "VaultBot" || o.AvatarURL == "" || o.MentionRoleID != "123456789" {
-		t.Fatalf("failed status options: %+v", o)
-	}
-	if o := r.discordOptions("completed"); o.MentionRoleID != "" {
-		t.Fatalf("completed status should not mention: %+v", o)
-	}
-}
-
-func TestSendNotificationBranchesB458(t *testing.T) {
-	r, d, _ := setupTestRunner(t)
-	job := db.Job{Name: "notify-job", NotifyOn: "always"}
-
-	// Turning off Unraid leaves both channels silent without a webhook.
-	_ = d.SetSetting("notifications_enabled", "false")
-	r.sendNotification(job, "failed", 0, 1, 0, 1, []string{"a"})
-
-	_ = d.SetSetting("notifications_enabled", "true")
-	// An http:// webhook is rejected by the Discord client before any
-	// request is made, so no network traffic happens.
-	_ = d.SetSetting("discord_webhook_url", "http://not-discord.invalid/hook")
-	_ = d.SetSetting("discord_notify_on", "always")
-	for _, status := range []string{"completed", "failed", "partial", "cancelled"} {
-		r.sendNotification(job, status, 1, 1, 1024, 65, []string{"b"})
-	}
-
-	// Discord on failure only, and job preference never.
-	_ = d.SetSetting("discord_notify_on", "failure")
-	r.sendNotification(db.Job{Name: "n2"}, "completed", 1, 0, 1, 1, nil)
-	r.sendNotification(db.Job{Name: "n3", NotifyOn: "never"}, "failed", 0, 1, 1, 1, nil)
-}
-
-func TestSendRestoreNotificationB458(t *testing.T) {
-	r, d, _ := setupTestRunner(t)
-	_ = d.SetSetting("notifications_enabled", "true")
-	r.sendRestoreNotification("item-ok", "folder", nil)
-	r.sendRestoreNotification("item-bad", "folder", errors.New("boom"))
-
-	entries, err := d.ListActivityLogs(50, "restore", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ok, bad bool
-	for _, e := range entries {
-		ok = ok || strings.Contains(e.Message, "Restore completed: item-ok")
-		bad = bad || strings.Contains(e.Message, "Restore failed: item-bad")
-	}
-	if !ok || !bad {
-		t.Fatalf("missing restore activity entries: %+v", entries)
 	}
 }
 

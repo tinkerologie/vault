@@ -71,15 +71,16 @@ type Server struct {
 	jobHandler      *handlers.JobHandler
 	// jobIntake is the Job Intake module shared by the REST and MCP
 	// adapters; held here so late-bound hooks reach it too.
-	jobIntake          *jobintake.Intake
-	storageHandler     *handlers.StorageHandler
-	replicationHandler *handlers.ReplicationHandler
-	anomalyHandler     *handlers.AnomalyHandler
-	recoveryHandler    *handlers.RecoveryHandler
-	mountHandler       *handlers.MountHandler
-	mountMgr           *mount.Manager
-	migrationService   *migration.Service
-	migrationHandler   *handlers.MigrationHandler
+	jobIntake           *jobintake.Intake
+	storageHandler      *handlers.StorageHandler
+	replicationHandler  *handlers.ReplicationHandler
+	anomalyHandler      *handlers.AnomalyHandler
+	recoveryHandler     *handlers.RecoveryHandler
+	mountHandler        *handlers.MountHandler
+	mountMgr            *mount.Manager
+	migrationService    *migration.Service
+	migrationHandler    *handlers.MigrationHandler
+	notificationHandler *handlers.NotificationHandler
 
 	// configChangeHook is called after any handler mutates persistent
 	// configuration. It flushes the DB to USB flash.
@@ -204,6 +205,9 @@ func (s *Server) SetConfigChangeHook(fn handlers.ConfigChangeHook) {
 	}
 	if s.migrationHandler != nil {
 		s.migrationHandler.SetConfigChangeHook(fn)
+	}
+	if s.notificationHandler != nil {
+		s.notificationHandler.SetConfigChangeHook(fn)
 	}
 	if s.syncer != nil {
 		s.syncer.SetConfigChangeHook(fn)

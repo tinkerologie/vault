@@ -2,15 +2,19 @@ package notify
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/outbound"
 )
 
-// Discord embed color constants (decimal).
+// Discord embed colours (decimal RGB).
 const (
 	ColorSuccess = 5763719  // #57F287 green
 	ColorWarning = 16776960 // #FFFF00 yellow
@@ -18,11 +22,10 @@ const (
 	ColorInfo    = 5793266  // #5865F2 blurple
 )
 
-const defaultDiscordAPIBaseURL = "https://discord.com"
+// discordHosts are the canonical hosts Discord issues webhook URLs on.
+var discordHosts = []string{"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
 
-var discordAPIBaseURL = defaultDiscordAPIBaseURL
-
-// DiscordField is one inline field in an embed.
+// DiscordField is one field in an embed.
 type DiscordField struct {
 	Name   string `json:"name"`
 	Value  string `json:"value"`
@@ -44,7 +47,7 @@ type DiscordFooter struct {
 	Text string `json:"text"`
 }
 
-// DiscordPayload is the top-level JSON sent to a Discord webhook.
+// DiscordPayload is the JSON body of a webhook execution.
 type DiscordPayload struct {
 	Username        string                  `json:"username,omitempty"`
 	AvatarURL       string                  `json:"avatar_url,omitempty"`
@@ -53,146 +56,208 @@ type DiscordPayload struct {
 	AllowedMentions *DiscordAllowedMentions `json:"allowed_mentions,omitempty"`
 }
 
-// DiscordAllowedMentions controls which mentions in a message are permitted to
-// notify. Discord applies it to the message content (and message components) —
-// the only place Vault ever emits a mention; mentions inside embeds never
-// notify regardless. Vault sends an empty (but non-nil) Parse array on every
-// message to disable all automatic mass pings (@everyone/@here and blanket role
-// pings), and whitelists only the IDs explicitly listed in Roles/Users, so a
-// stray mention can never ping an entire server.
+// DiscordAllowedMentions controls which mentions in the message content may
+// notify. Vault always sends an empty Parse list so @everyone, @here and
+// blanket role pings never fire, and whitelists only the configured role.
 type DiscordAllowedMentions struct {
 	Parse []string `json:"parse"`
 	Roles []string `json:"roles,omitempty"`
-	Users []string `json:"users,omitempty"`
 }
 
-// DiscordOptions personalizes a webhook message. The zero value reproduces the
-// original plain behaviour (default bot name/avatar, no mention).
-type DiscordOptions struct {
-	// Username overrides the webhook's default bot name when non-empty.
-	Username string
-	// AvatarURL overrides the webhook's default avatar when non-empty.
-	AvatarURL string
-	// MentionRoleID, when a valid Discord snowflake, prepends a role mention
-	// (<@&id>) to the message content and is the only role permitted to ping.
-	MentionRoleID string
-}
+type discordProvider struct{}
 
-func normalizeDiscordWebhookURL(webhookURL string) (string, error) {
-	trimmed := strings.TrimSpace(webhookURL)
-	if trimmed == "" {
-		return "", nil
-	}
+func init() { mustRegisterProvider(discordProvider{}) }
 
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("parse webhook url: %w", err)
-	}
-	if parsed.Scheme != "https" {
-		return "", fmt.Errorf("webhook url must use https")
-	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("webhook url must not include credentials, query strings, or fragments")
-	}
+func (discordProvider) Type() string  { return "discord" }
+func (discordProvider) Label() string { return "Discord" }
 
-	if discordAPIBaseURL == defaultDiscordAPIBaseURL {
-		host := strings.ToLower(parsed.Hostname())
-		switch host {
-		case "discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com":
-		default:
-			return "", fmt.Errorf("webhook url must point to a Discord host")
+// The webhook URL is itself the secret and Discord's hosts are fixed, so no
+// other field can redirect it.
+func (discordProvider) DestinationFields() []string { return []string{} }
+
+func (discordProvider) Validate(cfg Config) error {
+	if !cfg.Sealed("webhook_url") {
+		raw := cfg.String("webhook_url")
+		if raw == "" {
+			return errors.New("webhook_url is required")
+		}
+		if _, err := normalizeDiscordWebhookURL(raw); err != nil {
+			return err
 		}
 	}
-
-	segments := strings.Split(strings.Trim(parsed.EscapedPath(), "/"), "/")
-	var webhookID, webhookToken string
-	switch {
-	case len(segments) == 4 && segments[0] == "api" && segments[1] == "webhooks":
-		webhookID, webhookToken = segments[2], segments[3]
-	case len(segments) == 5 && segments[0] == "api" && strings.HasPrefix(segments[1], "v") && segments[2] == "webhooks":
-		webhookID, webhookToken = segments[3], segments[4]
+	if len([]rune(cfg.String("bot_username"))) > 80 {
+		return errors.New("bot_username must be at most 80 characters")
+	}
+	if avatar := cfg.String("bot_avatar_url"); avatar != "" && !validAvatarURL(avatar) {
+		return errors.New("bot_avatar_url must be an http(s) URL")
+	}
+	if role := cfg.String("mention_role_id"); role != "" && sanitizeSnowflake(role) == "" {
+		return errors.New("mention_role_id must be a Discord role ID (digits only)")
+	}
+	switch cfg.String("mention_on") {
+	case "", "never", "failure", "always":
 	default:
-		return "", fmt.Errorf("webhook url must match Discord webhook format")
-	}
-	if webhookID == "" || webhookToken == "" {
-		return "", fmt.Errorf("webhook url must include a webhook id and token")
-	}
-
-	base, err := url.Parse(discordAPIBaseURL)
-	if err != nil {
-		return "", fmt.Errorf("parse discord api base url: %w", err)
-	}
-	base.Path = "/api/webhooks/" + url.PathEscape(webhookID) + "/" + url.PathEscape(webhookToken)
-	base.RawPath = ""
-	base.RawQuery = ""
-	base.Fragment = ""
-	return base.String(), nil
-}
-
-// SendDiscord posts a rich embed to a Discord webhook URL.
-// It uses a 10-second timeout and returns any error for the caller to log.
-// Empty URL is a no-op. An optional DiscordOptions personalizes the bot
-// name/avatar and attaches a role mention; the zero value (or omitting it)
-// preserves the original plain behaviour.
-func SendDiscord(webhookURL string, embed DiscordEmbed, opts ...DiscordOptions) error {
-	if webhookURL == "" {
-		return nil
-	}
-
-	normalizedWebhookURL, err := normalizeDiscordWebhookURL(webhookURL)
-	if err != nil {
-		return fmt.Errorf("normalize discord webhook: %w", err)
-	}
-
-	if embed.Timestamp == "" {
-		embed.Timestamp = time.Now().UTC().Format(time.RFC3339)
-	}
-	if embed.Footer == nil {
-		embed.Footer = &DiscordFooter{Text: "Vault Backup Manager"}
-	}
-
-	payload := DiscordPayload{Embeds: []DiscordEmbed{embed}}
-	// Always lock down mention parsing so an automatic @everyone/@here or role
-	// mention can never fire from any message we send; only an explicitly
-	// configured role is whitelisted below. Emitting this unconditionally (even
-	// when no mention is requested) keeps the guarantee independent of what ends
-	// up in the content.
-	allowed := &DiscordAllowedMentions{Parse: []string{}}
-	if len(opts) > 0 {
-		opt := opts[0]
-		payload.Username = strings.TrimSpace(opt.Username)
-		payload.AvatarURL = strings.TrimSpace(opt.AvatarURL)
-		if roleID := sanitizeSnowflake(opt.MentionRoleID); roleID != "" {
-			payload.Content = "<@&" + roleID + ">"
-			allowed.Roles = []string{roleID}
-		}
-	}
-	payload.AllowedMentions = allowed
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("marshal discord payload: %w", err)
-	}
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	// aikido-ignore-next-line AIK_go_G107 -- webhook URL is admin-configured and normalized to discord.com / discordapp.com via normalizeDiscordWebhookURL above; not user-controlled at request time.
-	resp, err := client.Post(normalizedWebhookURL, "application/json", bytes.NewReader(body)) // #nosec G107
-	if err != nil {
-		return fmt.Errorf("discord webhook: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("discord webhook returned %d", resp.StatusCode)
+		return errors.New("mention_on must be never, failure or always")
 	}
 	return nil
 }
 
-// sanitizeSnowflake returns the trimmed input only when it is a plausible
-// Discord snowflake (a non-empty run of digits); otherwise "". This guards the
-// mention/allowed_mentions fields against arbitrary text injection.
+func validAvatarURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(s) <= 2048
+}
+
+// avatarOrEmpty drops an avatar Discord would reject, so it can't fail a send.
+func avatarOrEmpty(s string) string {
+	if validAvatarURL(s) {
+		return s
+	}
+	return ""
+}
+
+// normalizeDiscordWebhookURL accepts a Discord webhook URL in any of its
+// published shapes and returns the canonical https://discord.com form.
+func normalizeDiscordWebhookURL(webhookURL string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(webhookURL))
+	if err != nil {
+		return "", errors.New("webhook_url is not a valid URL")
+	}
+	if parsed.Scheme != "https" {
+		return "", errors.New("webhook_url must use https")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", errors.New("webhook_url must not include credentials, query strings, or fragments")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	allowed := false
+	for _, h := range discordHosts {
+		allowed = allowed || host == h
+	}
+	if !allowed || (parsed.Port() != "" && parsed.Port() != "443") {
+		return "", errors.New("webhook_url must point to a Discord host")
+	}
+	segments := strings.Split(strings.Trim(parsed.EscapedPath(), "/"), "/")
+	var id, token string
+	switch {
+	case len(segments) == 4 && segments[0] == "api" && segments[1] == "webhooks":
+		id, token = segments[2], segments[3]
+	case len(segments) == 5 && segments[0] == "api" && strings.HasPrefix(segments[1], "v") && segments[2] == "webhooks":
+		id, token = segments[3], segments[4]
+	default:
+		return "", errors.New("webhook_url must match the Discord webhook format")
+	}
+	if id == "" || token == "" {
+		return "", errors.New("webhook_url must include a webhook ID and token")
+	}
+	return "https://discord.com/api/webhooks/" + url.PathEscape(id) + "/" + url.PathEscape(token), nil
+}
+
+func discordColor(m Message) int {
+	switch m.Severity {
+	case SeveritySuccess:
+		return ColorSuccess
+	case SeverityWarning:
+		return ColorWarning
+	case SeverityCritical:
+		return ColorDanger
+	default:
+		return ColorInfo
+	}
+}
+
+func discordPayload(cfg Config, m Message) DiscordPayload {
+	embed := DiscordEmbed{
+		Title:       truncate(m.Title, 256),
+		Description: truncate(m.Source, 4096),
+		Color:       discordColor(m),
+		Footer:      &DiscordFooter{Text: "Vault Backup Manager"},
+	}
+	if embed.Description == "" && m.Event == "" {
+		embed.Description = m.Body
+	}
+	if !m.Time.IsZero() {
+		embed.Timestamp = m.Time.UTC().Format(time.RFC3339)
+	} else {
+		embed.Timestamp = time.Now().UTC().Format(time.RFC3339)
+	}
+	for _, f := range m.Fields {
+		embed.Fields = append(embed.Fields, DiscordField{
+			Name:   truncate(f.Name, 256),
+			Value:  truncate(f.Value, 1024),
+			Inline: len(f.Value) <= 40,
+		})
+	}
+	payload := DiscordPayload{
+		Username:        truncate(cfg.String("bot_username"), 80),
+		AvatarURL:       avatarOrEmpty(cfg.String("bot_avatar_url")),
+		Embeds:          []DiscordEmbed{embed},
+		AllowedMentions: &DiscordAllowedMentions{Parse: []string{}},
+	}
+	if role := sanitizeSnowflake(cfg.String("mention_role_id")); role != "" && shouldMention(cfg.String("mention_on"), m) {
+		payload.Content = "<@&" + role + ">"
+		payload.AllowedMentions.Roles = []string{role}
+	}
+	return payload
+}
+
+// shouldMention applies mention_on: "always" pings on every message,
+// "failure" only for warnings and failures; anything else never pings. A
+// channel test never pings.
+func shouldMention(mentionOn string, m Message) bool {
+	if m.Event == "" {
+		return false
+	}
+	switch mentionOn {
+	case "always":
+		return true
+	case "failure":
+		return m.Severity == SeverityWarning || m.Severity == SeverityCritical
+	default:
+		return false
+	}
+}
+
+func (discordProvider) Send(ctx context.Context, env Env, cfg Config, m Message) error {
+	target, err := normalizeDiscordWebhookURL(cfg.String("webhook_url"))
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(discordPayload(cfg, m))
+	if err != nil {
+		return fmt.Errorf("encode Discord message: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return errors.New("build Discord request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := outbound.NewSaaS(discordHosts, env.Outbound).Do(req)
+	if err != nil {
+		return fmt.Errorf("discord: %w%s", err, discordReason(resp))
+	}
+	return nil
+}
+
+// discordReason extracts Discord's own error message, such as "Unknown
+// Webhook", from an error response.
+func discordReason(resp *outbound.Response) string {
+	if resp == nil {
+		return ""
+	}
+	var body struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(resp.Body, &body) != nil || body.Message == "" {
+		return ""
+	}
+	return " (" + truncate(body.Message, 120) + ")"
+}
+
+// sanitizeSnowflake returns s only when it is a plausible Discord snowflake
+// (digits only); otherwise "". It keeps arbitrary text out of mentions.
 func sanitizeSnowflake(s string) string {
 	s = strings.TrimSpace(s)
-	if s == "" {
+	if s == "" || len(s) > 20 {
 		return ""
 	}
 	for _, r := range s {

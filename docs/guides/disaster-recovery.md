@@ -169,17 +169,18 @@ The CLI tools take a key from anywhere with `--key`, for example
 
 ### Stored credentials and vault.key
 
-Storage passwords, S3 keys and replication API keys are encrypted in the
-database with `vault.key`. Hosts, paths and usernames stay readable. The same
+Storage passwords, S3 keys, replication API keys and Notification Channel
+secrets (such as a Discord webhook URL) are encrypted in the database with
+`vault.key`. Hosts, paths and usernames stay readable. The same
 server keeps working as before, including after restoring an older database,
 which is sealed as soon as it is restored.
 
-If you restore the database on a server with a different `vault.key`, **Storage** shows **Credentials locked**. Backups and replication syncs fail if the applicable credentials are locked.
+If you restore the database on a server with a different `vault.key`, **Storage** and **Settings → Notifications** show **Credentials locked**. Backups and replication syncs fail if the applicable credentials are locked, and Vault skips a locked Notification Channel until its secret is entered again.
 
 Use one of these procedures to unlock the credentials:
 
 - Restore the original `vault.key` with the [key restore procedure](#restoring-vaultkey).
-- Enter the credentials again for each storage destination or replication target.
+- Enter the credentials again for each storage destination, replication target or Notification Channel.
 
 You can still change other settings on a locked destination, such as its name
 or path, and the sealed credentials are kept.
