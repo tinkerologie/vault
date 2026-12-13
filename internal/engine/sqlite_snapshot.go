@@ -84,17 +84,17 @@ func IsSQLiteDatabaseFile(path string) bool {
 }
 
 // sqliteURI renders path as a SQLite file: URI, escaping the characters a URI
-// would otherwise treat as delimiters (?, #, %, spaces).
-func sqliteURI(path, query string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", fmt.Errorf("resolving %s: %w", path, err)
+// would otherwise treat as delimiters (?, #, %, spaces). Callers pass absolute
+// paths; a relative one is resolved against the working directory.
+func sqliteURI(path, query string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
 	}
-	slash := filepath.ToSlash(abs)
+	slash := filepath.ToSlash(path)
 	if !strings.HasPrefix(slash, "/") {
 		slash = "/" + slash
 	}
-	return (&url.URL{Scheme: "file", Path: slash, RawQuery: query}).String(), nil
+	return (&url.URL{Scheme: "file", Path: slash, RawQuery: query}).String()
 }
 
 // CheckSQLiteIntegrity verifies a database file read-only: PRAGMA
@@ -117,11 +117,7 @@ func CheckSQLiteIntegrity(ctx context.Context, path string) (SQLiteCheck, error)
 	ctx, cancel := context.WithTimeout(ctx, sqliteCheckTimeout)
 	defer cancel()
 
-	uri, err := sqliteURI(path, "mode=ro")
-	if err != nil {
-		return check, err
-	}
-	db, err := sql.Open("sqlite", uri)
+	db, err := sql.Open("sqlite", sqliteURI(path, "mode=ro"))
 	if err != nil {
 		return check, fmt.Errorf("opening SQLite database: %w", err)
 	}
@@ -149,14 +145,12 @@ func CheckSQLiteIntegrity(ctx context.Context, path string) (SQLiteCheck, error)
 	if err := rows.Err(); err != nil {
 		return failedSQLiteCheck(ctx, check, err)
 	}
-	if len(findings) == 1 && findings[0] == "ok" {
-		check.OK = true
-		return check, nil
+	// SQLite answers a single "ok" row for an intact database, and one row
+	// per problem otherwise.
+	check.OK = len(findings) == 1 && findings[0] == "ok"
+	if !check.OK {
+		check.Problems = findings
 	}
-	if len(findings) == 0 {
-		findings = []string{check.Mode + " returned no result"}
-	}
-	check.Problems = findings
 	return check, nil
 }
 
@@ -217,15 +211,8 @@ func snapshotSQLite(ctx context.Context, src, dst string) (n int64, err error) {
 		}
 	}()
 
-	srcURI, err := sqliteURI(src, "mode=ro")
-	if err != nil {
-		return 0, err
-	}
-	dstURI, err := sqliteURI(dst, "mode=rw")
-	if err != nil {
-		return 0, err
-	}
-	db, err := sql.Open("sqlite", srcURI)
+	dstURI := sqliteURI(dst, "mode=rw")
+	db, err := sql.Open("sqlite", sqliteURI(src, "mode=ro"))
 	if err != nil {
 		return 0, fmt.Errorf("opening SQLite database: %w", err)
 	}

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/dedup"
 )
 
 // sqliteFixture is a folder holding a live WAL database (writer still open,
@@ -445,4 +447,164 @@ func keys(m map[string][]byte) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func TestSQLiteChangedSinceAndKnownHelpers(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.db")
+	newBankDB(t, p)
+	old := time.Now().Add(-time.Hour)
+	_ = os.Chtimes(p, old, old)
+	_ = os.Chtimes(p+"-wal", old, old)
+	info, _ := os.Lstat(p)
+	ref := time.Now().Add(-30 * time.Minute)
+	parent := &dedup.Manifest{Files: map[string]dedup.ManifestEntry{"a.db": {}}}
+	if sqliteChangedSince(p, info, "a.db", sqliteVolume{ChangedSince: ref, Known: knownInManifest(parent)}) {
+		t.Error("an old database the parent holds is unchanged")
+	}
+	if !sqliteChangedSince(p, info, "a.db", sqliteVolume{ChangedSince: ref, Known: knownInManifest(&dedup.Manifest{Files: map[string]dedup.ManifestEntry{}})}) {
+		t.Error("a database the parent lacks must be snapshotted")
+	}
+	if !sqliteChangedSince(p, info, "a.db", sqliteVolume{}) {
+		t.Error("a full backup snapshots every database")
+	}
+	if knownInManifest(nil) != nil || knownIn(nil) != nil {
+		t.Error("no parent means no Known func")
+	}
+	if ctx := context.Background(); withSQLiteVolumeSet(ctx, nil) != ctx {
+		t.Error("a nil set must leave ctx alone")
+	}
+	var nilSet *sqliteVolumeSet
+	if nilSet.omittedRels() != nil {
+		t.Error("nil set has no omissions")
+	}
+}
+
+func TestPrepareVolumeStagingFailureFailsSoft(t *testing.T) {
+	fx := newSQLiteFixture(t)
+	sq := newSQLiteItemSnapshots("app", filepath.Join(t.TempDir(), "missing", "deeper"))
+	ctx, release := sq.prepareVolume(context.Background(), sqliteVolume{Root: fx.root, Label: "/config"})
+	release()
+	if _, ok := sqliteVolumeSetFrom(ctx).substitute(filepath.Join(fx.root, "config", "app.db")); ok {
+		t.Fatal("nothing can be substituted without staging")
+	}
+	if rep, _ := sq.report(); !rep.Failed() || !strings.Contains(rep.Failure, "staging") {
+		t.Fatalf("report = %+v", rep)
+	}
+	var nilSQ *sqliteItemSnapshots
+	if c, rel := nilSQ.prepareVolume(context.Background(), sqliteVolume{}); c == nil || rel == nil {
+		t.Fatal("a nil receiver is a no-op")
+	}
+	if _, ok := nilSQ.report(); ok {
+		t.Fatal("a nil receiver reports nothing")
+	}
+}
+
+func TestPrepareVolumeStopsOnCancellation(t *testing.T) {
+	fx := newSQLiteFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sq := newSQLiteItemSnapshots("app", t.TempDir())
+	_, release := sq.prepareVolume(ctx, sqliteVolume{Root: fx.root, Label: "/config"})
+	release()
+	if rep, ok := sq.report(); ok {
+		t.Fatalf("a cancelled run snapshots nothing: %+v", rep)
+	}
+}
+
+func TestPrepareVolumeWarnsWhenTooManyDatabases(t *testing.T) {
+	fx := newSQLiteFixture(t)
+	sq := newSQLiteItemSnapshots("app", t.TempDir())
+	sq.attempted = sqliteMaxDatabasesPerItem
+	_, release := sq.prepareVolume(context.Background(), sqliteVolume{Root: fx.root, Label: "/config"})
+	release()
+	rep, ok := sq.report()
+	if !ok || len(rep.Warnings) != 1 || !strings.Contains(rep.Warnings[0], "raw files") {
+		t.Fatalf("report = %+v", rep)
+	}
+}
+
+func TestSnapshotAndVerifyRefusesAMovedCandidate(t *testing.T) {
+	fx := newSQLiteFixture(t)
+	cands, _ := discoverSQLiteDatabases(context.Background(), sqliteVolume{Root: fx.root}, "", 10)
+	c := cands[0]
+	other, _ := os.Lstat(filepath.Join(fx.root, "settings.json"))
+	c.info = other
+	if _, _, err := snapshotAndVerify(context.Background(), c, filepath.Join(t.TempDir(), "s.db")); err == nil {
+		t.Fatal("a candidate that is no longer the discovered file must be refused")
+	}
+	c = cands[0]
+	if _, _, err := snapshotAndVerify(context.Background(), c, filepath.Join(t.TempDir(), "missing", "s.db")); err == nil {
+		t.Fatal("an unwritable snapshot destination must fail")
+	}
+}
+
+func TestCheckSQLiteIntegrityCancelled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	newBankDB(t, path)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := CheckSQLiteIntegrity(ctx, path); err == nil {
+		t.Fatal("a cancelled check must return an error")
+	}
+}
+
+// A dedup differential that carries files forward from the parent does not
+// snapshot a database that did not change, and keeps its sidecars out.
+func TestLiveContainerChunkedDifferentialCarriesUnchangedDatabase(t *testing.T) {
+	fx := newSQLiteFixture(t)
+	if _, err := fx.writer.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	f := backupFake458(appContainer791(fx.root, true))
+	repo := newChunkTestRepo(t)
+	ctx := WithDatabaseDumpStageDir(context.Background(), t.TempDir())
+	h := &ContainerHandler{cli: f}
+	firstID, err := h.BackupChunked(ctx, liveItem791(nil), repo, nil, noopProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := repo.GetManifest(firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	for _, p := range []string{"config/app.db", "config/app.db-wal", "config/app.db-shm", "settings.json", "notes.db", "config"} {
+		_ = os.Chtimes(filepath.Join(fx.root, p), old, old)
+	}
+	var reports []DatabaseDumpReport
+	ctx = WithDatabaseDumpReporter(ctx, func(r DatabaseDumpReport) { reports = append(reports, r) })
+	item := liveItem791(map[string]any{"changed_since": time.Now().Add(-30 * time.Minute).Format(time.RFC3339)})
+	secondID, err := h.BackupChunked(ctx, item, repo, &parent, noopProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 0 {
+		t.Fatalf("an unchanged database needs no snapshot: %+v", reports)
+	}
+	m, _ := repo.GetManifest(secondID)
+	sub, err := repo.GetManifest(m.Files[containerVolPrefix+"/config"].Chunks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := sub.Files["config/app.db-wal"]; ok {
+		t.Fatal("the sidecars of a carried-forward snapshot stay out")
+	}
+	if sum, rows := bankFromBytes(t, manifestFileBytes(t, repo, sub.Files["config/app.db"])); sum != 1000 || rows != 25 {
+		t.Fatalf("carried snapshot sum=%d rows=%d", sum, rows)
+	}
+}
+
+func TestFolderChunkedBackupRefusesAnUnauthorisedPath(t *testing.T) {
+	repo := newChunkTestRepo(t)
+	ctx := WithDatabaseDumpStageDir(context.Background(), t.TempDir())
+	if _, err := (&FolderHandler{}).BackupChunked(ctx, folderItem("/etc", nil), repo, nil, nil); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("err = %v, want a refusal before any SQLite work", err)
+	}
 }

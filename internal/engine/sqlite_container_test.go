@@ -239,3 +239,21 @@ func manifestFileBytes(t *testing.T, repo *dedup.Repo, e dedup.ManifestEntry) []
 	}
 	return out
 }
+
+func TestFinishSQLiteMetadataWriteFailureFailsTheItem(t *testing.T) {
+	captured := func() *sqliteItemSnapshots {
+		sq := newSQLiteItemSnapshots("app", "")
+		sq.attempted, sq.bytes = 1, 4096
+		sq.records = []SQLiteSnapshotRecord{{Volume: "/config", Path: "app.db", Bytes: 4096, Check: SQLiteIntegrityCheck}}
+		return sq
+	}
+	res := &BackupResult{}
+	if err := finishClassicSQLite(context.Background(), captured(), res, filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("a metadata write failure must fail the item")
+	}
+	repo := newChunkTestRepo(t)
+	m := &dedup.Manifest{Files: map[string]dedup.ManifestEntry{}}
+	if err := finishChunkedSQLite(context.Background(), nil, nil, repo, m); err != nil {
+		t.Fatalf("nothing to finish: %v", err)
+	}
+}

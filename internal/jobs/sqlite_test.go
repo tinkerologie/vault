@@ -26,3 +26,13 @@ func TestSQLiteOnlineBackupValidation(t *testing.T) {
 		t.Fatalf("valid values rejected: %v", err)
 	}
 }
+
+func TestSQLiteOnlineBackupValidationSkipsOtherItems(t *testing.T) {
+	err := validateSQLiteItemSettings([]db.JobItem{
+		{ItemType: "vm", ItemName: "v", Settings: `{"sqlite_online_backup":"yes"}`},
+		{ItemType: "folder", ItemName: "f", Settings: `{bad json`},
+	})
+	if err != nil {
+		t.Fatalf("other item types and unparsable settings are not this check's concern: %v", err)
+	}
+}
