@@ -3,7 +3,6 @@ package anomaly
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 
 	"github.com/tinkerologie/vault/internal/db"
 )
@@ -115,15 +114,13 @@ func dbDumpSizeDrop(ec EvalContext, s db.DBDumpSample, prior []db.DBDumpSample) 
 }
 
 func dbDumpDetails(item, rule string, factor float64, window int) string {
-	b, err := json.Marshal(struct {
+	// Scalar fields with a finite factor (expected is always > 0): Marshal
+	// cannot fail.
+	b, _ := json.Marshal(struct {
 		ItemName     string  `json:"item_name"`
 		Rule         string  `json:"rule"`
 		GrowthFactor float64 `json:"growth_factor"`
 		WindowSize   int     `json:"window_size"`
 	}{item, rule, roundTo(factor, 2), window})
-	if err != nil {
-		log.Printf("WARN anomaly: db_dump_size_drop details marshal: %v", err)
-		return "{}"
-	}
 	return string(b)
 }

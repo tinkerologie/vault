@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -371,4 +372,126 @@ func TestPreStopDumpSkipsNonDatabase(t *testing.T) {
 	}
 	var nilDump *LiveDatabaseDump
 	nilDump.Cleanup() // must be safe
+}
+
+type fakeMetaRepo790 struct {
+	body []byte
+	err  error
+}
+
+func (f fakeMetaRepo790) Get(dedup.ID) ([]byte, error)                { return f.body, f.err }
+func (f fakeMetaRepo790) GetManifest(dedup.ID) (dedup.Manifest, error) { return dedup.Manifest{}, nil }
+
+func TestDatabaseDumpMetaFromManifestErrors(t *testing.T) {
+	t.Parallel()
+
+	one := map[string]dedup.ManifestEntry{ContainerDBDumpMetaKey: {Size: 10, Chunks: []dedup.ID{{1}}}}
+	if _, _, err := DatabaseDumpMetaFromManifest(fakeMetaRepo790{err: errFake458}, dedup.Manifest{Files: one}); err == nil {
+		t.Error("chunk read error swallowed")
+	}
+	if _, _, err := DatabaseDumpMetaFromManifest(fakeMetaRepo790{body: []byte("nope")}, dedup.Manifest{Files: one}); err == nil {
+		t.Error("malformed chunk accepted")
+	}
+	big := map[string]dedup.ManifestEntry{ContainerDBDumpMetaKey: {Size: maxDatabaseDumpMetaBytes + 1, Chunks: []dedup.ID{{1}}}}
+	if _, _, err := DatabaseDumpMetaFromManifest(fakeMetaRepo790{}, dedup.Manifest{Files: big}); err == nil {
+		t.Error("oversized entry accepted")
+	}
+}
+
+func TestWriteDatabaseDumpMetaErrors(t *testing.T) {
+	t.Parallel()
+
+	if err := WriteDatabaseDumpMeta(t.TempDir(), DatabaseDumpMeta{}); err == nil {
+		t.Error("metadata without a kind accepted")
+	}
+	if err := WriteDatabaseDumpMeta(filepath.Join(t.TempDir(), "missing"), DatabaseDumpMeta{Kind: DatabaseMySQL}); err == nil {
+		t.Error("write into a missing directory succeeded")
+	}
+	// A directory in the way of the metadata file is an open error, not "absent".
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, DatabaseDumpMetaFile), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := ReadDatabaseDumpMeta(dir); ok || err == nil {
+		t.Errorf("read of a directory: ok=%v err=%v", ok, err)
+	}
+}
+
+func capturedDump790(t *testing.T, path string) *LiveDatabaseDump {
+	t.Helper()
+	return &LiveDatabaseDump{
+		Artifact: DatabaseDumpFile, Path: path,
+		Report: DatabaseDumpReport{ItemName: "db", Captured: true, Meta: DatabaseDumpMeta{Kind: DatabasePostgres, UncompressedBytes: 3, Validated: true}},
+	}
+}
+
+// Storing a captured dump can still fail (staged file gone, destination not
+// writable); that too is a soft, reported failure.
+func TestCapturedDumpStorageFailuresFailSoft(t *testing.T) {
+	t.Parallel()
+
+	h := &ContainerHandler{cli: &fakeDocker458{}}
+	req := LiveDumpRequest{ItemName: "db", Running: true}
+
+	t.Run("staged dump missing (classic)", func(t *testing.T) {
+		t.Parallel()
+		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, filepath.Join(t.TempDir(), "gone"))})
+		files, rep := h.classicDatabaseDump(ctx, req, t.TempDir(), "")
+		if len(files) != 0 || rep == nil || rep.Captured || !strings.Contains(rep.Failure, "opening staged database dump") {
+			t.Errorf("files=%v rep=%+v", files, rep)
+		}
+	})
+	t.Run("destination missing (classic)", func(t *testing.T) {
+		t.Parallel()
+		staged := filepath.Join(t.TempDir(), "dump")
+		writeFile458(t, staged, "abc")
+		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, staged)})
+		_, rep := h.classicDatabaseDump(ctx, req, filepath.Join(t.TempDir(), "missing"), CompressionGzip)
+		if rep == nil || !strings.Contains(rep.Failure, "creating database dump file") {
+			t.Errorf("rep=%+v", rep)
+		}
+	})
+	t.Run("metadata not writable (classic)", func(t *testing.T) {
+		t.Parallel()
+		staged := filepath.Join(t.TempDir(), "dump")
+		writeFile458(t, staged, "abc")
+		dest := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dest, DatabaseDumpMetaFile), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, staged)})
+		files, rep := h.classicDatabaseDump(ctx, req, dest, "")
+		if len(files) != 0 || rep == nil || !strings.Contains(rep.Failure, "writing database dump metadata") {
+			t.Errorf("files=%v rep=%+v", files, rep)
+		}
+		if _, err := os.Stat(filepath.Join(dest, DatabaseDumpFile)); !os.IsNotExist(err) {
+			t.Error("dump left behind without its metadata")
+		}
+	})
+	t.Run("staged dump missing (chunked)", func(t *testing.T) {
+		t.Parallel()
+		repo := newChunkTestRepo(t)
+		m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{}}
+		ctx := WithPreStopDatabaseDumps(t.Context(), map[string]*LiveDatabaseDump{"db": capturedDump790(t, filepath.Join(t.TempDir(), "gone"))})
+		rep := h.chunkedDatabaseDump(ctx, req, repo, &m)
+		if rep == nil || rep.Captured || !strings.Contains(rep.Failure, "chunking database dump") || len(m.Files) != 0 {
+			t.Errorf("rep=%+v files=%v", rep, m.Files)
+		}
+	})
+	t.Run("staging directory missing (hook)", func(t *testing.T) {
+		t.Parallel()
+		d := h.PreStopDatabaseDump(t.Context(), LiveDumpRequest{
+			ItemName: "db", Image: "postgres", Env: pgEnv458, Running: true, StageDir: filepath.Join(t.TempDir(), "missing"),
+		})
+		if d == nil || d.Report.Captured || !strings.Contains(d.Report.Failure, "creating database dump temp file") {
+			t.Errorf("dump = %+v", d)
+		}
+	})
+	t.Run("non-database container with database_dump (chunked)", func(t *testing.T) {
+		t.Parallel()
+		m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{}}
+		if rep := h.chunkedDatabaseDump(t.Context(), LiveDumpRequest{ItemName: "web", Image: "nginx", Running: true}, newChunkTestRepo(t), &m); rep != nil {
+			t.Errorf("rep = %+v", rep)
+		}
+	})
 }

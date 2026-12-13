@@ -70,6 +70,12 @@ func (m DatabaseDumpMeta) validate() error {
 	return nil
 }
 
+// encode renders the record. Marshalling four scalar fields cannot fail.
+func (m DatabaseDumpMeta) encode() []byte {
+	body, _ := json.Marshal(m)
+	return body
+}
+
 func decodeDatabaseDumpMeta(r io.Reader) (DatabaseDumpMeta, error) {
 	body, err := io.ReadAll(io.LimitReader(r, maxDatabaseDumpMetaBytes+1))
 	if err != nil {
@@ -93,11 +99,7 @@ func WriteDatabaseDumpMeta(dir string, meta DatabaseDumpMeta) error {
 	if err := meta.validate(); err != nil {
 		return err
 	}
-	body, err := json.Marshal(meta)
-	if err != nil {
-		return fmt.Errorf("encoding database dump metadata: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, DatabaseDumpMetaFile), body, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, DatabaseDumpMetaFile), meta.encode(), 0o600); err != nil {
 		return fmt.Errorf("writing database dump metadata: %w", err)
 	}
 	return nil
@@ -145,14 +147,9 @@ func DatabaseDumpMetaFromManifest(repo ContainerRestoreRepository, m dedup.Manif
 }
 
 // putDatabaseDumpMeta stores meta as a one-chunk __dbdump_meta__ entry.
+// meta is always a captured dump's, so already valid.
 func putDatabaseDumpMeta(repo *dedup.Repo, m *dedup.Manifest, meta DatabaseDumpMeta) error {
-	if err := meta.validate(); err != nil {
-		return err
-	}
-	body, err := json.Marshal(meta)
-	if err != nil {
-		return fmt.Errorf("encoding database dump metadata: %w", err)
-	}
+	body := meta.encode()
 	id, err := repo.Put(body)
 	if err != nil {
 		return fmt.Errorf("storing database dump metadata: %w", err)

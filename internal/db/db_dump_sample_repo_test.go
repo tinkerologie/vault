@@ -140,3 +140,18 @@ func TestDBDumpSamplesMigrationOnUpgradedDB(t *testing.T) {
 		t.Errorf("existing job = %q, %v", name, err)
 	}
 }
+
+// A closed database surfaces errors rather than empty history.
+func TestDBDumpSamplesClosedDB(t *testing.T) {
+	d := setupTestDB(t)
+	job := seedDumpJob790(t, d, "closed")
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordDBDumpSample(DBDumpSample{JobID: job, RunID: 1, ItemName: "db", UncompressedBytes: 1}); err == nil {
+		t.Error("record on a closed database succeeded")
+	}
+	if _, err := d.ListDBDumpSamplesForRun(1); err == nil {
+		t.Error("list on a closed database succeeded")
+	}
+}

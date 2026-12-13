@@ -1331,9 +1331,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// Items whose Database Dump failed while their volume files were
 		// still archived (#790) — also enough to make the run partial.
 		itemsWithDumpFailures int
-		itemResults    []map[string]any
-		itemChecksums  = make(map[string]map[string]string)
-		vmCheckpoints  = make(map[string]string)
+		itemResults           []map[string]any
+		itemChecksums         = make(map[string]map[string]string)
+		vmCheckpoints         = make(map[string]string)
 		// zfsSnapshots records the ZFS snapshot created per item so the next
 		// incremental/differential run can resolve its -i parent from the
 		// restore point instead of guessing (issue #180).
@@ -2081,7 +2081,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
-	status := "completed"
+	var status string
 	// userCancelled tells us whether the cancellation came from the API
 	// (operator action) vs. ctx timeout / stall-detector goroutine.
 	// Operator cancels MUST NOT trigger retry; stall/timeout SHOULD.

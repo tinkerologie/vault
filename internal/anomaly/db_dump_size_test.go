@@ -179,3 +179,15 @@ func TestDBDumpSizeDropNoSamples(t *testing.T) {
 		t.Errorf("anomalies = %+v", out)
 	}
 }
+
+// A history read failure is returned, so the evaluator logs it.
+func TestDBDumpSizeDropClosedDB(t *testing.T) {
+	f := newDumpFixture790(t)
+	if err := f.d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	run := db.JobRun{ID: f.runID, JobID: f.job.ID}
+	if _, err := NewDBDumpSizeDropDetector(f.d).Evaluate(EvalContext{Job: &f.job, JobRun: &run}); err == nil {
+		t.Error("closed database read succeeded")
+	}
+}
