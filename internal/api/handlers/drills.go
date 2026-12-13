@@ -178,6 +178,7 @@ func (h *DrillHandler) RecoveryDrills(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
+	items = drill.DrillableItems(items)
 	var active *db.RestoreDrillRun
 	if run, ok := h.drills.Active(); ok {
 		active = &run

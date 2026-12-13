@@ -194,6 +194,15 @@ func TestDrillHandlerJobDrillLifecycle(t *testing.T) {
 	if card.Active != nil || len(card.Items) != 1 || card.Items[0].LastPassed == nil || card.Items[0].LastPassed.RestorePointCreatedAt == nil {
 		t.Fatalf("card = %+v", card)
 	}
+	// A Database Dump kind with no drill kind is not listed: no drill
+	// could ever prove it.
+	if err := e.db.RecordDBDumpSample(db.DBDumpSample{JobID: e.jobID, RunID: rp.JobRunID, ItemName: "influx", Kind: "influxdb", UncompressedBytes: 4096}); err != nil {
+		t.Fatal(err)
+	}
+	card.Items = nil
+	if w := e.call(e.h.RecoveryDrills, "GET", "/"); json.Unmarshal(w.Body.Bytes(), &card) != nil || len(card.Items) != 1 || card.Items[0].ItemName != "plex" {
+		t.Fatalf("card with an undrillable dump = %s", w.Body)
+	}
 
 	// A finished drill cannot be cancelled.
 	if w := e.call(e.h.CancelJobDrill, "POST", "/", "id", job, "drid", drillID); w.Code != http.StatusConflict {

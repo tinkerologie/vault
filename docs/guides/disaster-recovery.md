@@ -252,7 +252,7 @@ Each Notification Channel can send **Restore Drill failed** (`drill.failure`) an
 
 A Database Dump that fails a drill, including one that ran out of memory, also raises a critical **Anomaly** for that item. The next drill in which that item fully passes resolves it, and so does removing the item from the Job or deleting the Job. A channel that sends **Restore Drill failed** does not also send that Anomaly. A cancelled drill sends no alert and raises no Anomaly. Alerts say only why each item failed, such as "ran out of memory" or "could not read from the Destination"; the full error is on the Restore Drills card. A drill skipped because a container image is no longer on the server is a warning on the card and in the Activity Log, never an Anomaly.
 
-The Dashboard shows how many Database Dumps passed or failed their latest drill. On a server with Database Dumps, the Setup Readiness Checklist adds a sixth step, **First Restore Drill verified**, which completes on the first drill that passes. If you finished the checklist before this step existed, it opens on the Dashboard again until that first drill passes, unless you hid it.
+The Dashboard shows how many Database Dumps passed or failed their latest drill. On a server with Database Dumps that a Restore Drill can test (SQLite, PostgreSQL, MySQL/MariaDB, MongoDB and Redis/Valkey), the Setup Readiness Checklist adds a sixth step, **First Restore Drill verified**, which completes on the first drill that passes. If you finished the checklist before this step existed, it opens on the Dashboard again until that first drill passes, unless you hid it.
 
 ## Recovering without the web UI (CLI fallback)
 

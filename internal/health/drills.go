@@ -6,12 +6,13 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/drill"
 )
 
 // drillFacts are the Restore Drill figures of the health summary (#795).
 type drillFacts struct {
-	// items counts DB-backed Backup Items: those with a recorded Database
-	// Dump or drill history.
+	// items counts DB-backed Backup Items a drill can test: those whose
+	// recorded Database Dump kind has a drill kind, or with drill history.
 	items int
 	// passing and failing count items by their latest drill: passed in
 	// full, or with a failed Database Dump. Skipped, incomplete or cancelled
@@ -31,6 +32,8 @@ func summarizeDrills(ctx context.Context, database *db.DB) drillFacts {
 		log.Printf("health summary: reading Restore Drill statuses: %v", err)
 		return drillFacts{}
 	}
+	// A dump kind without a drill could never pass one (#795).
+	statuses = drill.DrillableItems(statuses)
 	f := drillFacts{items: len(statuses)}
 	for _, s := range statuses {
 		if s.LastPassed != nil {

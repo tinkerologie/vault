@@ -128,7 +128,7 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	// Restore Drills (#793, ADR 0016): SQLite on the host, and the Docker
 	// kinds (#794), which connect to Docker only when a drill needs it.
 	s.drills = drill.NewService(database, s.runner, drill.Limits{},
-		append(drill.DefaultKinds(), drill.ContainerKinds(openDumpDriller, database)...)...)
+		drill.AllKinds(openDumpDriller, database)...)
 	s.drills.SetContainerReaper(reapDrillContainers)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
 	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)

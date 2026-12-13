@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/drill"
 )
 
 // dbBackedJob creates a Job with one DB-backed item: an item whose backup
@@ -173,5 +174,33 @@ func TestDrillSummaryToleratesUnreadableHistory(t *testing.T) {
 	sum := summaryOf(t, d)
 	if sum["drills_passing"] != 0 || sum["drills_failing"] != 0 || hasStep(sum["setup_checklist"].(SetupChecklist), "first_restore_drill") {
 		t.Fatalf("summary = %v", sum)
+	}
+}
+
+// A Database Dump kind with no drill kind (an engine a later milestone adds
+// before its drill) never shows step 6, never reopens a completed checklist
+// and is counted in no drill figure: no drill could ever pass it.
+func TestDumpKindWithoutDrillIsLeftOut(t *testing.T) {
+	d := openOffsiteDB(t)
+	completeEverything(t, d)
+	jobID := dbBackedJob(t, d, "dbs", "influx")
+	if _, err := d.Exec(`UPDATE db_dump_samples SET kind = 'influxdb' WHERE job_id = ?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if cl := checklistOf(t, d); !cl.AllComplete || hasStep(cl, "first_restore_drill") || cl.TotalSteps != 5 {
+		t.Fatalf("undrillable dump changed the checklist: %+v", cl)
+	}
+	sum := summaryOf(t, d)
+	if sum["drills_passing"] != 0 || sum["drills_failing"] != 0 {
+		t.Fatalf("drill figures = %v %v", sum["drills_passing"], sum["drills_failing"])
+	}
+	// Every kind this build drills still opens step 6.
+	for _, kind := range drill.Engines() {
+		if _, err := d.Exec(`UPDATE db_dump_samples SET kind = ? WHERE job_id = ?`, kind, jobID); err != nil {
+			t.Fatal(err)
+		}
+		if cl := checklistOf(t, d); !hasStep(cl, "first_restore_drill") {
+			t.Fatalf("%s dump did not show step 6: %+v", kind, cl)
+		}
 	}
 }
