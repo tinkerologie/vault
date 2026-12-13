@@ -568,6 +568,8 @@ type updateJobInput struct {
 	DefaultStopTimeoutSeconds *int   `json:"default_stop_timeout_seconds,omitempty" jsonschema:"graceful stop timeout 1-600 s, or 0 for the Docker default"`
 	// Snapshot-and-Resume (#799).
 	SnapshotResume *bool `json:"snapshot_resume,omitempty" jsonschema:"stop each container only long enough for a read-only ZFS or btrfs snapshot, then archive from the snapshot"`
+	// Post-backup auto-update (#801).
+	AutoUpdateContainers *bool `json:"auto_update_containers,omitempty" jsonschema:"after a successful backup, pull each container's image tag and recreate it on a newer image, rolling back if it fails its health check"`
 	// Cold VM graceful shutdown (#836).
 	VMShutdownTimeoutSeconds *int   `json:"vm_shutdown_timeout_seconds,omitempty" jsonschema:"cold VM backups: seconds to wait for a graceful guest shutdown, 30-3600 (default 300)"`
 	VMShutdownFailurePolicy  string `json:"vm_shutdown_failure_policy,omitempty" jsonschema:"cold VM backups when the guest does not shut down in time: force (power off and continue) or abort (fail the item and notify)"`
@@ -635,6 +637,9 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.SnapshotResume != nil {
 			job.SnapshotResume = input.SnapshotResume
+		}
+		if input.AutoUpdateContainers != nil {
+			job.AutoUpdateContainers = input.AutoUpdateContainers
 		}
 		if input.VMShutdownTimeoutSeconds != nil {
 			// 0 would mean "keep" to Job Intake; send it as an out-of-range

@@ -229,6 +229,11 @@ func validateContainerItemFields(items []db.JobItem) error {
 				return invalid("snapshot_resume", "snapshot_resume for %s must be inherit, on or off", item.ItemName)
 			}
 		}
+		if v, ok := settings["auto_update"]; ok && v != nil {
+			if s, isStr := v.(string); !isStr || (s != "inherit" && s != "on" && s != "off") {
+				return invalid("auto_update", "auto_update for %s must be inherit, on or off", item.ItemName)
+			}
+		}
 		v, ok := settings["stop_timeout_seconds"]
 		if !ok || v == nil {
 			continue

@@ -136,6 +136,10 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		if job.SnapshotResume == nil {
 			job.SnapshotResume = current.SnapshotResume
 		}
+		// A caller that predates #801 omits auto_update_containers.
+		if job.AutoUpdateContainers == nil {
+			job.AutoUpdateContainers = current.AutoUpdateContainers
+		}
 		// Likewise a caller that predates #836.
 		if job.VMShutdownTimeoutSeconds == 0 {
 			job.VMShutdownTimeoutSeconds = current.VMShutdownTimeoutSeconds

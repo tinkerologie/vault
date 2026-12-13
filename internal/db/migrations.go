@@ -603,6 +603,9 @@ var alterMigrations = []string{
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TRIGGER IF NOT EXISTS dead_mans_switches_job_deleted AFTER DELETE ON jobs
 		BEGIN DELETE FROM dead_mans_switches WHERE job_id = OLD.id; END`,
+	// Post-backup container auto-update (#801): opt-in per Job, off for
+	// existing and new Jobs alike.
+	"ALTER TABLE jobs ADD COLUMN auto_update_containers INTEGER NOT NULL DEFAULT 0",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
