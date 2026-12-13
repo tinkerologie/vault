@@ -19,6 +19,7 @@ const (
 	slackMaxSectionText = 3000
 	slackMaxFields      = 10
 	slackMaxFieldText   = 2000
+	slackMaxBlocks      = 50
 )
 
 var (
@@ -134,10 +135,22 @@ func slackPayload(m Message) slackMessage {
 			Text: &slackTextObject{Type: "plain_text", Text: truncate(summary, slackMaxSectionText), Emoji: true},
 		})
 	}
+	// Field sections share the 50-block limit with the header, the summary
+	// and the context footer; fields that don't fit are counted instead.
+	capacity := (slackMaxBlocks - len(out.Blocks) - 1) * slackMaxFields
+	src := m.Fields
+	more := 0
+	if len(src) > capacity {
+		more = len(src) - (capacity - 1)
+		src = src[:capacity-1]
+	}
 	var fields []slackTextObject
-	for _, f := range m.Fields {
+	for _, f := range src {
 		text := truncateEscaped("*"+slackEscape(f.Name)+"*\n"+slackEscape(f.Value), slackMaxFieldText)
 		fields = append(fields, slackTextObject{Type: "mrkdwn", Text: text})
+	}
+	if more > 0 {
+		fields = append(fields, slackTextObject{Type: "mrkdwn", Text: fmt.Sprintf("…and %d more fields", more)})
 	}
 	for len(fields) > 0 {
 		n := min(len(fields), slackMaxFields)

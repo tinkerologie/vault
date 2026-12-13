@@ -3,6 +3,7 @@ package notify
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -166,5 +167,39 @@ func TestTruncateEscapedNeverSplitsAnEntity(t *testing.T) {
 	}
 	if got := truncateEscaped("a&lt;bcdef", 7); got != "a&lt;b…" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestSlackCapsMessagesAtFiftyBlocks(t *testing.T) {
+	f := newFakeProvider(t, slackHosts, http.StatusOK, "ok", "text/html")
+	m := TestMessage()
+	m.Fields = nil
+	for i := range 600 {
+		m.Fields = append(m.Fields, Field{Name: "Item", Value: strconv.Itoa(i)})
+	}
+	if err := deliver(t, f.env, "slack", `{"webhook_url":"`+slackHook+`"}`, m); err != nil {
+		t.Fatal(err)
+	}
+	b := decodeSlack(t, f.last(t))
+	if len(b.Blocks) > 50 {
+		t.Fatalf("%d blocks, Slack allows 50", len(b.Blocks))
+	}
+	if b.Blocks[0].Type != "header" || b.Blocks[len(b.Blocks)-1].Type != "context" {
+		t.Fatalf("header or footer dropped: first %s, last %s", b.Blocks[0].Type, b.Blocks[len(b.Blocks)-1].Type)
+	}
+	shown := 0
+	var last slackText
+	for _, blk := range b.Blocks {
+		if len(blk.Fields) > 10 {
+			t.Fatalf("section has %d fields", len(blk.Fields))
+		}
+		shown += len(blk.Fields)
+		if len(blk.Fields) > 0 {
+			last = blk.Fields[len(blk.Fields)-1]
+		}
+	}
+	// The last visible field says how many were left out.
+	if want := "…and " + strconv.Itoa(600-shown+1) + " more fields"; last.Text != want {
+		t.Fatalf("last field = %q, want %q (shown %d)", last.Text, want, shown)
 	}
 }
