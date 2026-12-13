@@ -11,6 +11,7 @@ import (
 	"log"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
@@ -302,6 +303,9 @@ func (i *Intake) checkFolderPaths(items []db.JobItem) error {
 		if item.ItemType != "folder" {
 			continue
 		}
+		if err := checkFlashSettings(item); err != nil {
+			return err
+		}
 		path, err := folderSourcePath(item)
 		if err != nil {
 			return invalid("items", "folder item settings must be valid JSON")
@@ -358,4 +362,17 @@ func (i *Intake) applyEffects() {
 			"entity": "job",
 		})
 	}
+}
+
+// checkFlashSettings validates the scope settings of a Flash Drive item. Other
+// folder items are left alone; malformed JSON is reported by the path check.
+func checkFlashSettings(item db.JobItem) error {
+	var settings map[string]any
+	if json.Unmarshal([]byte(item.Settings), &settings) != nil || !flash.IsItem(item.ItemType, settings) {
+		return nil
+	}
+	if err := flash.ValidateSettings(settings); err != nil {
+		return invalidCause("items", err, "Flash Drive item: %s", err.Error())
+	}
+	return nil
 }

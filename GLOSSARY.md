@@ -58,6 +58,14 @@ _Avoid_: database backup, raw file copy
 A Backup Run output capturing the Unraid boot device (also called Boot Device in newer Unraid releases) — either the full bootable filesystem or server configuration only — with volatile system and Vault shadow files excluded.
 _Avoid_: USB Database Shadow, Configuration Snapshot, Database Backup
 
+**Flash Drive Scope**:
+The part of the boot device a Flash Drive Backup captures: the whole drive (`full`, `/boot`) or the server configuration only (`config`, `/boot/config`).
+_Avoid_: flash mode, backup type
+
+**USB Database Shadow**:
+A copy of Vault's own database kept on the boot device for recovery when the pool is lost; it holds Vault's state only, never the rest of the flash drive.
+_Avoid_: USB flash backup, Flash Drive Backup
+
 **Restore Point**:
 A recorded recovery point for backed-up data, including points from partial backups, imports and replication.
 _Avoid_: successful run, snapshot when referring to all backup types
