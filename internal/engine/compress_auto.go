@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tinkerologie/vault/internal/snapresume"
 )
 
 // precompressedExtensions lists file types whose payload is already
@@ -65,6 +67,10 @@ func MaybeDowngradeCompression(srcDir, requested string) string {
 			return nil // skip inaccessible entries
 		}
 		if info.IsDir() {
+			// A leftover Snapshot-and-Resume btrfs snapshot is not data.
+			if p != srcDir && snapresume.IsVaultSnapshotName(info.Name()) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !info.Mode().IsRegular() {

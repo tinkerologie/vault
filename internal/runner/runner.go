@@ -40,6 +40,7 @@ import (
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/tempdir"
 	"github.com/tinkerologie/vault/internal/unraid"
@@ -209,6 +210,8 @@ type Runner struct {
 	// containerBackupHandler replaces the engine container handler on the
 	// classic backup path so tests can drive a container backup to success.
 	containerBackupHandler func() (engine.Handler, error)
+	// snapshotReaper replaces the Snapshot-and-Resume orphan reaper (#799).
+	snapshotReaper func(context.Context) snapresume.ReapReport
 
 	// notifier fans Backup Run and Restore Run outcomes out to Notification
 	// Channels (ADR 0015). Nil sends nothing.
@@ -1401,6 +1404,18 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
+	// Snapshot-and-Resume (#799): clear leftovers of an earlier crash before
+	// this run takes snapshots of its own. stop_all keeps every container
+	// stopped for the whole batch, so it takes no per-container snapshots.
+	if anySnapshotResume(job, items) {
+		if job.ContainerMode == "stop_all" {
+			r.runLog(runID, runLogLevelInfo,
+				"Snapshot-and-Resume is not used in Stop all containers mode: the batch keeps containers stopped while they are archived", nil)
+		} else {
+			r.reapSnapshots(ctx, runID)
+		}
+	}
+
 	// stop_all mode: Database Dumps need a running server, so the pre-stop
 	// live-dump hook runs immediately before the ordered stop and the
 	// container backups consume its results (#790).
@@ -1518,6 +1533,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			backupItem.Settings["container_mode"] = job.ContainerMode
 			if t := effectiveStopTimeout(job, settings); t > 0 {
 				backupItem.Settings["stop_timeout_seconds"] = t
+			}
+			if effectiveSnapshotResume(job, settings) {
+				backupItem.Settings["snapshot_resume"] = true
 			}
 			if job.ContainerMode == "stop_all" {
 				backupItem.Settings["no_stop"] = true
@@ -1795,6 +1813,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			if r.noteDatabaseDump(runID, jobID, item.ItemName, resEntry, result) {
 				itemsWithDumpFailures++
 			}
+			r.noteSnapshotResume(runID, item.ItemName, resEntry, result)
 			// For ZFS items, capture the snapshot the engine created so future
 			// incremental/differential backups can reference it as their -i
 			// parent (issue #180).
@@ -2089,6 +2108,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				if r.noteDatabaseDump(runID, jobID, s.dbItem.ItemName, resEntry, s.result) {
 					itemsWithDumpFailures++
 				}
+				r.noteSnapshotResume(runID, s.dbItem.ItemName, resEntry, s.result)
 				if s.dbItem.ItemType == "zfs" {
 					captureZFSResult(s.engineItem.Settings, s.result, s.dbItem.ItemName, zfsSnapshots, resEntry)
 				}
@@ -3452,6 +3472,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 	// BackupChunked returns only an ID, so a container's Database Dump outcome
 	// travels back through the context (#790).
 	dumpCtx, attachDumpReport := captureDatabaseDumpReport(ctx)
+	dumpCtx, attachSnapshotReport := captureSnapshotResumeReport(dumpCtx)
 	dumpCtx, cleanupDumpStaging := r.withChunkedDumpStaging(dumpCtx, item, dest)
 	defer cleanupDumpStaging()
 	manifestID, err := handler.BackupChunked(dumpCtx, item, repo, parent, progress)
@@ -3543,6 +3564,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 		result.Meta[metaDedupVerified] = true
 	}
 	attachDumpReport(result)
+	attachSnapshotReport(result)
 	return result, nil, nil
 }
 

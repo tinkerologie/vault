@@ -51,8 +51,8 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		retry_max_override, retry_delays_override, anomaly_sensitivity,
 		max_parallel_uploads, adaptive_enabled, auto_include_containers,
 		job_kind, migration_session_id, schedule_locked,
-		container_order, respect_autostart_delays, default_stop_timeout_seconds)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		container_order, respect_autostart_delays, default_stop_timeout_seconds, snapshot_resume)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
 		job.VMMode, job.PreScript, job.PostScript, job.NotifyOn, job.VerifyBackup, nullableID(job.StorageDestID),
@@ -63,6 +63,7 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
 		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
+		job.SnapshotResumeEnabled(),
 	)
 	if err != nil {
 		return 0, err
@@ -97,6 +98,7 @@ const selectJob = `SELECT id, name, description, enabled, schedule, backup_type_
 		COALESCE(container_order, 'custom'),
 		COALESCE(respect_autostart_delays, 0),
 		COALESCE(default_stop_timeout_seconds, 0),
+		COALESCE(snapshot_resume, 0),
 		created_at, updated_at
 		FROM jobs`
 
@@ -104,6 +106,7 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 	var job Job
 	var respectDelays bool
 	var stopTimeout int
+	var snapshotResume bool
 	err := row.Scan(&job.ID, &job.Name, &job.Description, &job.Enabled, &job.Schedule,
 		&job.BackupTypeChain, &job.RetentionCount, &job.RetentionDays, &job.Compression, &job.CompressionLevel,
 		&job.Encryption, &job.ContainerMode, &job.VMMode, &job.PreScript, &job.PostScript, &job.NotifyOn,
@@ -114,10 +117,11 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 		&job.AnomalySensitivity,
 		&job.MaxParallelUploads, &job.AdaptiveEnabled, &job.AutoIncludeContainers,
 		&job.JobKind, &job.MigrationSessionID, &job.ScheduleLocked,
-		&job.ContainerOrder, &respectDelays, &stopTimeout,
+		&job.ContainerOrder, &respectDelays, &stopTimeout, &snapshotResume,
 		&job.CreatedAt, &job.UpdatedAt)
 	job.RespectAutostartDelays = &respectDelays
 	job.DefaultStopTimeoutSeconds = &stopTimeout
+	job.SnapshotResume = &snapshotResume
 	if err == sql.ErrNoRows {
 		return job, ErrNotFound
 	}
@@ -210,7 +214,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		anomaly_sensitivity=?,
 		max_parallel_uploads=?, adaptive_enabled=?, auto_include_containers=?,
 		job_kind=?, migration_session_id=?, schedule_locked=?,
-		container_order=?, respect_autostart_delays=?, default_stop_timeout_seconds=?,
+		container_order=?, respect_autostart_delays=?, default_stop_timeout_seconds=?, snapshot_resume=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
@@ -223,6 +227,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
 		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
+		job.SnapshotResumeEnabled(),
 		job.ID,
 	)
 }
