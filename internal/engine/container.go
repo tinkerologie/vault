@@ -1299,6 +1299,10 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		}
 	}
 
+	// SQLite Online Backup (#791): on by default for live (no_stop)
+	// containers. Snapshots stage in destDir, the run's staging directory.
+	sq := containerSQLite(item, destDir)
+
 	if err := runWithRestart(needsStop, item.Name, progress, func() error {
 		// Step 3: Save image.
 		includeImage := true
@@ -1497,21 +1501,29 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				entry.RootUID, entry.RootGID = fileOwner(srcInfo)
 				volExclusions := mapExclusionsToVolume(exclusions, mount.Destination)
 
+				// Replace the volume's SQLite databases with verified
+				// snapshots (#791). Released once the archive and its
+				// listing are written.
+				var volCS time.Time
+				if filterVolume {
+					volCS = changedSince
+				}
+				volCtx, releaseSQLite := sq.prepareMount(ctx, item.Name, mount, resolvedSource, volExclusions, volCS, knownIn(prevBySource[mount.Source]))
+
 				// Files the archiver could not read intact are reported
 				// rather than aborting the run (issue #393). The paths are
 				// qualified by mount source, because a bare relative path is
 				// ambiguous across a container's several volumes.
 				var volSkipped []string
+				var archiveErr error
 				if filterVolume {
-					var archiveErr error
-					if volSkipped, archiveErr = tarDirectoryFilteredReporting(ctx, resolvedSource, volDest, changedSince, volExclusions, effectiveCompression, prevBySource[mount.Source]); archiveErr != nil {
-						return fmt.Errorf("archiving volume %s: %w", mount.Source, archiveErr)
-					}
+					volSkipped, archiveErr = tarDirectoryFilteredReporting(volCtx, resolvedSource, volDest, changedSince, volExclusions, effectiveCompression, prevBySource[mount.Source])
 				} else {
-					var archiveErr error
-					if volSkipped, archiveErr = tarDirectoryReporting(ctx, resolvedSource, volDest, volExclusions, effectiveCompression); archiveErr != nil {
-						return fmt.Errorf("archiving volume %s: %w", mount.Source, archiveErr)
-					}
+					volSkipped, archiveErr = tarDirectoryReporting(volCtx, resolvedSource, volDest, volExclusions, effectiveCompression)
+				}
+				if archiveErr != nil {
+					releaseSQLite()
+					return fmt.Errorf("archiving volume %s: %w", mount.Source, archiveErr)
 				}
 				rawVolSkipped := append([]string(nil), volSkipped...)
 				for i := range volSkipped {
@@ -1527,11 +1539,12 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// file set after exclusions) — lets the NEXT differential detect
 				// NEW files with stale mtimes (issue #320). Best-effort, mirroring
 				// folder.go's WriteEffectiveListing usage.
-				if err := WriteEffectiveListing(resolvedSource, volDest, volExclusions, rawVolSkipped); err != nil {
+				if err := WriteEffectiveListing(resolvedSource, volDest, volExclusions, listingSkips(volCtx, rawVolSkipped)); err != nil {
 					log.Printf("engine: warning: failed to write volume listing for %s: %v", mount.Source, err)
 				} else {
 					result.Files = append(result.Files, backupFileInfo(volDest+ListingSuffix))
 				}
+				releaseSQLite()
 			} else {
 				// Auto-skip non-regular inodes (sockets, named pipes, devices,
 				// irregular). archive/tar refuses to write headers for these
@@ -1616,6 +1629,10 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		_, err := h.cli.ContainerStart(restartCtx, containerID, client.ContainerStartOptions{})
 		return err
 	}); err != nil {
+		return nil, err
+	}
+
+	if err := finishClassicSQLite(ctx, sq, result, destDir); err != nil {
 		return nil, err
 	}
 
@@ -2781,6 +2798,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	// other instead of each one landing as an entirely new blob.
 	// Fail-soft like the classic path: a dump that cannot be captured is
 	// reported, but a repository write error fails the item.
+	var execDumpReport *DatabaseDumpReport
 	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
 		rep, err := h.chunkedDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), repo, &m)
 		if err != nil {
@@ -2788,6 +2806,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		}
 		if rep != nil {
 			ReportDatabaseDump(ctx, nil, *rep)
+			execDumpReport = rep
 		}
 	}
 
@@ -2851,6 +2870,18 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		// live bytes and files without a percentage.
 		ctx, _ = ensureItemProgress(ctx, item.Name, PhaseProcessing, nil)
 	}
+
+	// SQLite Online Backup (#791), staged where the runner points Database
+	// Dumps. Each volume's snapshots are released once it is chunked; the
+	// deferred release covers an early return.
+	stageRoot, _ := ctx.Value(dumpStageDirKey{}).(string)
+	sq := containerSQLite(item, stageRoot)
+	var sqliteReleases []func()
+	defer func() {
+		for _, release := range sqliteReleases {
+			release()
+		}
+	}()
 
 	err = runWithRestart(needsStop, item.Name, progress, func() error {
 		for _, mnt := range inspect.Mounts {
@@ -2960,6 +2991,20 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				}
 			}
 
+			// Replace the volume's SQLite databases with verified snapshots
+			// (#791). Only a run that carries files forward from the parent
+			// skips databases that did not change.
+			var volCS time.Time
+			if hasChangedSince && volParent != nil {
+				volCS = changedSince
+			}
+			var volKnown func(string) bool
+			if volParent != nil {
+				volKnown = knownInManifest(volParent)
+			}
+			volCtx, releaseSQLite := sq.prepareMount(ctx, item.Name, mnt, resolvedSource, mapExclusionsToVolume(exclusions, mnt.Destination), volCS, volKnown)
+			sqliteReleases = append(sqliteReleases, releaseSQLite)
+
 			if hasChangedSince {
 				changed, cached := volChanges[mnt.Source]
 				if !cached {
@@ -2988,7 +3033,8 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 							"exclude_paths": mapExclusionsToVolume(exclusions, mnt.Destination),
 						},
 					}
-					volManifestID, vErr := fh.backupMountChunked(ctx, volItem, repo, nil, progress)
+					volManifestID, vErr := fh.backupMountChunked(volCtx, volItem, repo, nil, progress)
+					releaseSQLite()
 					if vErr != nil {
 						return fmt.Errorf("backup unchanged volume %s: %w", mnt.Destination, vErr)
 					}
@@ -3011,7 +3057,8 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 			if volParent != nil {
 				volItem.Settings["changed_since"] = item.Settings["changed_since"]
 			}
-			volManifestID, vErr := fh.backupMountChunked(ctx, volItem, repo, volParent, progress)
+			volManifestID, vErr := fh.backupMountChunked(volCtx, volItem, repo, volParent, progress)
+			releaseSQLite()
 			if vErr != nil {
 				return fmt.Errorf("backup volume %s: %w", mnt.Destination, vErr)
 			}
@@ -3025,6 +3072,9 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		return err
 	})
 	if err != nil {
+		return dedup.ID{}, err
+	}
+	if err := finishChunkedSQLite(ctx, sq, execDumpReport, repo, &m); err != nil {
 		return dedup.ID{}, err
 	}
 
