@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -16,12 +17,12 @@ import (
 // MongoDB Database Dumps (#792).
 //
 // mongodump --archive streams one archive to stdout. Credentials never reach
-// argv: they go into an ephemeral --config YAML file inside the container,
-// which mongodump/mongorestore read for their sensitive options (password and
-// uri). The file's single line is sent on the exec's stdin and written by a
-// shell builtin, so it is not on any command line either; the wrapper removes
-// it when the tool exits, and Vault removes it again with a separate exec
-// that runs even when the dump was cancelled or failed.
+// argv and are never written to a file: the tools read their sensitive
+// options (password and uri) from --config, and Vault points --config at
+// /dev/fd/3, a pipe the wrapper fills with a shell builtin from the first
+// line of the exec's stdin. Database tools older than 100.3.0 have no
+// --config; for an authenticated server the dump then fails soft with a
+// message saying so, because those tools take a password only on argv.
 
 // MongoConnection is how Vault reaches a mongod from inside its own
 // container. Password is a secret: never log it or put it on argv.
@@ -80,7 +81,8 @@ func MongoConnectionFor(env, args []string) MongoConnection {
 // configLine renders the --config YAML as one line (a flow mapping), so the
 // wrapper can read it with a single `read`. The username, host and port go
 // in the uri so that argv names no account; the password is a separate key,
-// as the tools require.
+// as the tools require. The username is escaped by the URI userinfo rules,
+// so "@", ":" and "/" in it survive.
 func (c MongoConnection) configLine() (string, error) {
 	if strings.ContainsFunc(c.Password, isControlRune) || strings.ContainsFunc(c.User, isControlRune) {
 		return "", errors.New("the MongoDB credentials contain a control character and cannot be passed safely")
@@ -94,8 +96,8 @@ func (c MongoConnection) configLine() (string, error) {
 	// The server is reached directly: a replica set's advertised member
 	// names may not resolve from inside the container.
 	q.Set("directConnection", "true")
-	uri := fmt.Sprintf("mongodb://%s@localhost:%d/?%s", url.PathEscape(c.User), port, q.Encode())
-	return "{uri: " + yamlSingleQuoted(uri) + ", password: " + yamlSingleQuoted(c.Password) + "}\n", nil
+	uri := url.URL{Scheme: "mongodb", User: url.User(c.User), Host: "localhost:" + strconv.Itoa(port), Path: "/", RawQuery: q.Encode()}
+	return "{uri: " + yamlSingleQuoted(uri.String()) + ", password: " + yamlSingleQuoted(c.Password) + "}\n", nil
 }
 
 func isControlRune(r rune) bool { return r < 0x20 || r == 0x7f }
@@ -106,26 +108,21 @@ func yamlSingleQuoted(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-// mongoToolScript runs a database tool ("$@") with an ephemeral --config
-// file at $1, filled from the first line of stdin. With $1 empty the tool
-// runs without one. Not exec'd, so the shell survives to remove the file;
-// noclobber refuses to write through anything already at the path.
-const mongoToolScript = `f="$1"; shift
-if [ -z "$f" ]; then "$@"; exit $?; fi
-umask 077
-trap 'rm -f "$f"' EXIT
-trap 'rm -f "$f"; exit 129' HUP
-trap 'rm -f "$f"; exit 130' INT
-trap 'rm -f "$f"; exit 141' PIPE
-trap 'rm -f "$f"; exit 143' TERM
-IFS= read -r line || { echo "vault: no tool configuration on stdin" >&2; exit 2; }
-set -C
-printf '%s\n' "$line" > "$f" || exit 2
-set +C
+// mongoToolAuth is the wrapper's first argument when the tool needs the
+// configuration line; an empty first argument runs the tool without one.
+const mongoToolAuth = "auth"
+
+// mongoToolScript runs a database tool ("$@"). With $1 set it reads the
+// first line of stdin and hands it to the tool as --config=/dev/fd/3 through
+// a pipe: the line is written by the printf builtin, so it is on no command
+// line and in no file. The rest of stdin (an archive to restore) stays on
+// the tool's stdin via fd 4.
+const mongoToolScript = `mode="$1"; shift
+if [ -z "$mode" ]; then exec "$@"; fi
 line=
-"$@" --config="$f"; rc=$?
-rm -f "$f"
-exit $rc`
+IFS= read -r line || { echo "vault: no tool configuration on stdin" >&2; exit 2; }
+if [ ! -e /dev/fd/0 ]; then echo "vault: /dev/fd is not available in the container, so the credentials cannot be passed without a file" >&2; exit 2; fi
+{ printf '%s\n' "$line" | { exec 3<&0 0<&4 4<&-; exec "$@" --config=/dev/fd/3; }; } 4<&0`
 
 // mongoShellScript runs mongosh, or the legacy mongo shell on images that
 // predate it.
@@ -189,9 +186,9 @@ func (h *ContainerHandler) MongoReplicaSet(ctx context.Context, containerID stri
 	return name, nil
 }
 
-// runMongoTool runs a MongoDB database tool with c's credentials in an
-// ephemeral --config file. stdout receives the tool's output; extraStdin,
-// when non-nil, follows the configuration line on the tool's stdin.
+// runMongoTool runs a MongoDB database tool with c's credentials passed on a
+// --config pipe. stdout receives the tool's output; extraStdin, when
+// non-nil, follows the configuration line on the tool's stdin.
 func (h *ContainerHandler) runMongoTool(ctx context.Context, containerID string, c MongoConnection, tool []string, extraStdin io.Reader, stdout io.Writer) error {
 	if !c.Authenticated() {
 		cmd := append([]string{"sh", "-c", mongoToolScript, "sh", ""}, tool...)
@@ -204,14 +201,26 @@ func (h *ContainerHandler) runMongoTool(ctx context.Context, containerID string,
 	if err != nil {
 		return err
 	}
-	path := ephemeralContainerPath("vault-mongo-", ".yaml")
-	defer h.removeContainerFile(ctx, containerID, path)
 	var stdin io.Reader = strings.NewReader(line)
 	if extraStdin != nil {
 		stdin = io.MultiReader(stdin, extraStdin)
 	}
-	cmd := append([]string{"sh", "-c", mongoToolScript, "sh", path}, tool...)
-	return h.execInContainer(ctx, containerID, cmd, nil, stdin, stdout)
+	cmd := append([]string{"sh", "-c", mongoToolScript, "sh", mongoToolAuth}, tool...)
+	if err := h.execInContainer(ctx, containerID, cmd, nil, stdin, stdout); err != nil {
+		if legacyMongoTools(err) {
+			return fmt.Errorf("the MongoDB database tools in this container are older than 100.3.0 and cannot read credentials from --config; "+
+				"Vault never puts a password on the command line, so update the image to one that ships database tools 100.3.0 or later (%w)", err)
+		}
+		return err
+	}
+	return nil
+}
+
+// legacyMongoTools reports whether err is a database tool refusing --config,
+// which tools before 100.3.0 do not know.
+func legacyMongoTools(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown option") && strings.Contains(msg, "config")
 }
 
 // dumpMongo captures a mongodump archive into target.
@@ -309,7 +318,10 @@ func (h *ContainerHandler) ReplayMongoArchive(ctx context.Context, containerID s
 
 // Mongo archive format (mongo-tools common/archive): the magic number, then
 // blocks of one header BSON document, zero or more body documents and a
-// 0xFFFFFFFF terminator. The first block is the prelude.
+// 0xFFFFFFFF terminator. The first block is the prelude: the archive header
+// and one metadata document per namespace. Every later block belongs to one
+// namespace ({db, collection, EOF}); a namespace is complete once a block
+// whose header has EOF:true (and no body) closes it.
 const (
 	mongoArchiveMagic   uint32 = 0x8199e26d
 	mongoArchiveTerm    uint32 = 0xffffffff
@@ -318,11 +330,14 @@ const (
 	mongoArchiveMinSize        = 4 + mongoMinBSONSize + 4
 )
 
-// MongoArchiveValidator checks a mongodump archive's framing as it streams,
-// the way mongorestore's parser reads it: the magic number, every document a
+// MongoArchiveValidator checks a mongodump archive as it streams, the way
+// mongorestore's parser reads it: the magic number, every document a
 // length-prefixed BSON document of a legal size ending in a null byte, every
 // block opened by a header document and closed by a terminator, and the
-// stream ending on a block boundary. A truncated or interleaved archive fails.
+// stream ending on a block boundary. It also accounts for namespaces: every
+// collection the prelude lists (views have no data and are exempt) and every
+// namespace that has data must reach its EOF block, so an archive cut
+// between blocks fails too.
 type MongoArchiveValidator struct {
 	w io.Writer
 
@@ -333,12 +348,19 @@ type MongoArchiveValidator struct {
 	lastByte  byte
 	inBlock   bool // a header has been read and the terminator not yet
 	blocks    int
+	bodyDocs  int    // body documents in the current block
+	doc       []byte // the document being kept for parsing
+	keep      bool   // whether the current document is kept
+	eofBlock  bool   // the current block's header has EOF:true
+	expected  map[string]string
+	open      map[string]bool
+	closed    map[string]bool
 	err       error
 }
 
 // NewMongoArchiveValidator returns a validator that passes every byte on to w.
 func NewMongoArchiveValidator(w io.Writer) *MongoArchiveValidator {
-	return &MongoArchiveValidator{w: w}
+	return &MongoArchiveValidator{w: w, expected: map[string]string{}, open: map[string]bool{}, closed: map[string]bool{}}
 }
 
 func (v *MongoArchiveValidator) Write(p []byte) (int, error) {
@@ -351,12 +373,15 @@ func (v *MongoArchiveValidator) scan(p []byte) {
 	for len(p) > 0 && v.err == nil {
 		if v.remaining > 0 {
 			take := min(int64(len(p)), v.remaining)
+			if v.keep {
+				v.doc = append(v.doc, p[:take]...)
+			}
 			v.lastByte = p[take-1]
 			v.remaining -= take
 			v.n += take
 			p = p[take:]
-			if v.remaining == 0 && v.lastByte != 0 {
-				v.err = fmt.Errorf("BSON document ending at byte %d does not end with a null byte", v.n)
+			if v.remaining == 0 {
+				v.endDocument()
 			}
 			continue
 		}
@@ -386,9 +411,62 @@ func (v *MongoArchiveValidator) scan(p []byte) {
 				v.err = fmt.Errorf("%d at byte %d is neither a BSON document length nor a terminator", word, v.n-4)
 				continue
 			}
-			v.inBlock = true
+			if v.inBlock {
+				v.bodyDocs++
+			} else {
+				v.inBlock, v.bodyDocs, v.eofBlock = true, 0, false
+			}
+			// Headers, and the prelude's metadata documents, are parsed;
+			// collection data only streams through.
+			v.keep = v.bodyDocs == 0 || v.blocks == 0
+			v.doc = append(v.doc[:0], v.head[:]...)
 			v.remaining = int64(word) - 4
 		}
+	}
+}
+
+// endDocument checks a complete document and, for a kept one, accounts for
+// the namespace it names.
+func (v *MongoArchiveValidator) endDocument() {
+	if v.lastByte != 0 {
+		v.err = fmt.Errorf("BSON document ending at byte %d does not end with a null byte", v.n)
+		return
+	}
+	if v.blocks > 0 && v.eofBlock {
+		v.err = fmt.Errorf("namespace end-of-file block has a body document at byte %d", v.n)
+		return
+	}
+	if !v.keep {
+		return
+	}
+	v.keep = false
+	if v.blocks == 0 && v.bodyDocs == 0 {
+		return // the archive header
+	}
+	fields, err := bsonHeaderFields(v.doc)
+	if err != nil {
+		v.err = fmt.Errorf("unreadable archive header at byte %d: %w", v.n, err)
+		return
+	}
+	ns := fields.db + "." + fields.collection
+	switch {
+	case v.blocks == 0:
+		// Prelude metadata. A view has no data block; a time-series
+		// collection's data may be stored under its buckets namespace.
+		switch fields.kind {
+		case "view":
+		case "timeseries":
+			v.expected[ns] = fields.db + ".system.buckets." + fields.collection
+		default:
+			v.expected[ns] = ns
+		}
+	case v.closed[ns]:
+		v.err = fmt.Errorf("namespace %q continues after its end-of-file block", ns)
+	case fields.eof:
+		v.eofBlock = true
+		v.closed[ns] = true
+	default:
+		v.open[ns] = true
 	}
 }
 
@@ -408,6 +486,16 @@ func (v *MongoArchiveValidator) Finish() error {
 	case v.inBlock || v.remaining > 0 || v.headLen > 0:
 		return fmt.Errorf("not a valid mongodump archive: truncated after %d bytes", v.n)
 	}
+	for ns := range v.open {
+		if !v.closed[ns] {
+			return fmt.Errorf("not a valid mongodump archive: truncated, namespace %q never reached its end-of-file block", ns)
+		}
+	}
+	for ns, alt := range v.expected {
+		if !v.closed[ns] && !v.closed[alt] {
+			return fmt.Errorf("not a valid mongodump archive: truncated, namespace %q never reached its end-of-file block", ns)
+		}
+	}
 	return nil
 }
 
@@ -419,4 +507,87 @@ func ValidateMongoArchive(r io.Reader) (int64, error) {
 		return v.n, err
 	}
 	return v.n, v.Finish()
+}
+
+// archiveHeader is what the validator reads from an archive header or
+// prelude metadata document.
+type archiveHeader struct {
+	db, collection, kind string
+	eof                  bool
+}
+
+// bsonHeaderFields reads the db, collection, type and EOF fields of a BSON
+// document, skipping every other field. It understands the element types a
+// mongodump header or metadata document holds.
+func bsonHeaderFields(doc []byte) (archiveHeader, error) {
+	var h archiveHeader
+	if len(doc) < mongoMinBSONSize || int(binary.LittleEndian.Uint32(doc)) != len(doc) {
+		return h, errors.New("bad document length")
+	}
+	b := doc[4 : len(doc)-1]
+	for len(b) > 0 {
+		typ := b[0]
+		nameEnd := bytes.IndexByte(b[1:], 0)
+		if nameEnd < 0 {
+			return h, errors.New("unterminated field name")
+		}
+		name := string(b[1 : 1+nameEnd])
+		b = b[2+nameEnd:]
+		size, err := bsonValueSize(typ, b)
+		if err != nil {
+			return h, fmt.Errorf("field %q: %w", name, err)
+		}
+		val := b[:size]
+		b = b[size:]
+		switch {
+		case typ == 0x02 && (name == "db" || name == "collection" || name == "type"):
+			s := string(val[4 : len(val)-1])
+			switch name {
+			case "db":
+				h.db = s
+			case "collection":
+				h.collection = s
+			default:
+				h.kind = s
+			}
+		case typ == 0x08 && name == "EOF":
+			h.eof = val[0] == 1
+		}
+	}
+	return h, nil
+}
+
+// bsonFixedSizes are the encoded sizes of the fixed-width BSON types.
+var bsonFixedSizes = map[byte]int{0x01: 8, 0x07: 12, 0x08: 1, 0x09: 8, 0x0a: 0, 0x10: 4, 0x11: 8, 0x12: 8, 0x13: 16, 0x7f: 0, 0xff: 0}
+
+// bsonValueSize returns the encoded size of a BSON value of type typ at the
+// start of b.
+func bsonValueSize(typ byte, b []byte) (int, error) {
+	size, ok := bsonFixedSizes[typ]
+	if !ok {
+		if len(b) < 4 {
+			return 0, errors.New("truncated value")
+		}
+		n := int(binary.LittleEndian.Uint32(b))
+		switch typ {
+		case 0x02, 0x0d, 0x0e: // string, JavaScript, symbol: int32 length + bytes
+			size = 4 + n
+		case 0x03, 0x04: // document, array: the length includes itself
+			size = n
+		case 0x05: // binary: int32 length + subtype + bytes
+			size = 5 + n
+		default:
+			return 0, fmt.Errorf("unsupported BSON type 0x%02x", typ)
+		}
+		if size < 5 {
+			return 0, errors.New("bad value length")
+		}
+	}
+	if size > len(b) {
+		return 0, errors.New("truncated value")
+	}
+	if typ == 0x02 && b[size-1] != 0 {
+		return 0, errors.New("bad string")
+	}
+	return size, nil
 }

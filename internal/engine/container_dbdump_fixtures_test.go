@@ -67,21 +67,59 @@ var archiveTerminator = []byte{0xff, 0xff, 0xff, 0xff}
 // mongoArchiveFixture builds a complete mongodump archive of one collection
 // holding docs documents.
 func mongoArchiveFixture(docs int) []byte {
+	b, _ := mongoArchiveBuild([]archiveNS{{db: "unifi", coll: "device", docs: docs}})
+	return b
+}
+
+// archiveNS is one namespace of a built archive: kind is the prelude type
+// ("" for a collection, "view", "timeseries"), dataColl the collection its
+// data blocks name (coll when empty), docs its document count, and
+// segments how many data blocks the documents are split into.
+type archiveNS struct {
+	db, coll, kind, dataColl string
+	docs, segments           int
+}
+
+// mongoArchiveBuild builds a mongodump archive the way mongodump's
+// multiplexer writes it, returning the bytes and the offset just past every
+// block terminator.
+func mongoArchiveBuild(nss []archiveNS) ([]byte, []int) {
 	var b bytes.Buffer
-	b.Write(binary.LittleEndian.AppendUint32(nil, mongoArchiveMagic))
-	// Prelude: header, collection metadata, terminator.
-	b.Write(bsonDoc("concurrent_collections", int32(4), "version", "0.1", "server_version", "7.0.14", "tool_version", "100.10.0"))
-	b.Write(bsonDoc("db", "unifi", "collection", "device", "metadata", `{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"}]}`, "size", int32(docs*40), "type", ""))
-	b.Write(archiveTerminator)
-	// One namespace segment, then the namespace EOF block.
-	b.Write(bsonDoc("db", "unifi", "collection", "device", "EOF", false, "CRC", int64(0)))
-	for i := range docs {
-		b.Write(bsonDoc("_id", int32(i), "name", fmt.Sprintf("ap-%d", i)))
+	var ends []int
+	term := func() {
+		b.Write(archiveTerminator)
+		ends = append(ends, b.Len())
 	}
-	b.Write(archiveTerminator)
-	b.Write(bsonDoc("db", "unifi", "collection", "device", "EOF", true, "CRC", int64(0x1234)))
-	b.Write(archiveTerminator)
-	return b.Bytes()
+	b.Write(binary.LittleEndian.AppendUint32(nil, mongoArchiveMagic))
+	// Prelude: header, one metadata document per namespace, terminator.
+	b.Write(bsonDoc("concurrent_collections", int32(4), "version", "0.1", "server_version", "7.0.14", "tool_version", "100.10.0"))
+	for _, ns := range nss {
+		b.Write(bsonDoc("db", ns.db, "collection", ns.coll, "metadata", `{"indexes":[{"v":{"$numberInt":"2"},"key":{"_id":{"$numberInt":"1"}},"name":"_id_"}]}`, "size", int32(ns.docs*40), "type", ns.kind))
+	}
+	term()
+	for _, ns := range nss {
+		if ns.kind == "view" {
+			continue
+		}
+		coll := ns.coll
+		if ns.dataColl != "" {
+			coll = ns.dataColl
+		}
+		segments := max(ns.segments, 1)
+		for s := range segments {
+			if ns.docs == 0 {
+				break
+			}
+			b.Write(bsonDoc("db", ns.db, "collection", coll, "EOF", false, "CRC", int64(0)))
+			for i := s; i < ns.docs; i += segments {
+				b.Write(bsonDoc("_id", int32(i), "name", fmt.Sprintf("ap-%d", i)))
+			}
+			term()
+		}
+		b.Write(bsonDoc("db", ns.db, "collection", coll, "EOF", true, "CRC", int64(0x1234)))
+		term()
+	}
+	return b.Bytes(), ends
 }
 
 // mongodumpStderr is what mongodump logs while it writes an archive.
@@ -89,8 +127,16 @@ const mongodumpStderr = "2026-12-13T10:00:00.000+0000\twriting unifi.device to a
 	"2026-12-13T10:00:00.010+0000\tdone dumping unifi.device (3 documents)\n"
 
 // rdbFixture builds an RDB snapshot with the given 9-byte header: aux fields
-// as Redis 7.2 writes them, one string key, the EOF opcode and a checksum.
+// as Redis 7.2 writes them, one string key, the EOF opcode and its CRC-64.
 func rdbFixture(header string) []byte {
+	b := rdbFixtureNoChecksum(header)
+	sum := rdbCRC64(0, b[:len(b)-8])
+	return binary.LittleEndian.AppendUint64(b[:len(b)-8], sum)
+}
+
+// rdbFixtureNoChecksum is rdbFixture as saved with rdbchecksum no: the
+// checksum bytes are zero.
+func rdbFixtureNoChecksum(header string) []byte {
 	var b bytes.Buffer
 	b.WriteString(header)
 	b.Write([]byte{0xfa, 0x09})
@@ -103,7 +149,7 @@ func rdbFixture(header string) []byte {
 	b.WriteByte(0x05)
 	b.WriteString("value")
 	b.WriteByte(0xff)
-	b.Write([]byte{0x9c, 0x2e, 0x8a, 0x41, 0x03, 0x7d, 0x51, 0x0c})
+	b.Write(make([]byte, 8))
 	return b.Bytes()
 }
 
@@ -175,12 +221,13 @@ func (r *routedExec) find(needles ...string) []routedCall {
 	return out
 }
 
-// removals returns the `rm -f -- <path>` cleanup execs for paths containing
-// pathPart.
-func (r *routedExec) removals(pathPart string) []routedCall {
+// fileWrites returns the execs that remove files or name a /tmp path: a
+// MongoDB dump or restore passes its credentials on a pipe and must need
+// neither.
+func (r *routedExec) fileWrites() []routedCall {
 	var out []routedCall
 	for _, c := range r.snapshot() {
-		if len(c.opts.Cmd) == 4 && c.opts.Cmd[0] == "rm" && strings.Contains(c.opts.Cmd[3], pathPart) {
+		if c.opts.Cmd[0] == "rm" || strings.Contains(c.joined(), "/tmp/") {
 			out = append(out, c)
 		}
 	}

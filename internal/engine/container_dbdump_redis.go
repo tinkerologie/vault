@@ -2,18 +2,26 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	mounttypes "github.com/moby/moby/api/types/mount"
+
+	"github.com/tinkerologie/vault/internal/safepath"
 )
 
 // Redis/Valkey Database Dumps (#792).
@@ -37,12 +45,92 @@ type RedisConnection struct {
 }
 
 // RedisDataLayout is where the server keeps its persistence files inside the
-// container.
+// container, and whether it has AOF persistence enabled.
 type RedisDataLayout struct {
 	Dir            string
 	DBFilename     string
 	AppendFilename string
 	AppendDirname  string
+	// AppendOnly is true when the server runs with appendonly yes: it then
+	// rebuilds its data from the AOF at start-up and ignores the RDB file.
+	AppendOnly bool
+}
+
+// redisLayoutKeys are the server settings that decide where persistence
+// files live, as config-file directives and --flags.
+var redisLayoutKeys = []string{"dir", "dbfilename", "appendfilename", "appenddirname", "appendonly"}
+
+// set applies one setting. A relative dir is kept as given; it resolves
+// against the server's working directory.
+func (l *RedisDataLayout) set(key, value string) {
+	switch strings.ToLower(key) {
+	case "dir":
+		if value != "" {
+			l.Dir = value
+		}
+	case "dbfilename":
+		if value != "" {
+			l.DBFilename = value
+		}
+	case "appendfilename":
+		if value != "" {
+			l.AppendFilename = value
+		}
+	case "appenddirname":
+		if value != "" {
+			l.AppendDirname = value
+		}
+	case "appendonly":
+		l.AppendOnly = strings.EqualFold(value, "yes")
+	}
+}
+
+// bitnamiImage reports whether a container runs a Bitnami-packaged image:
+// its environment names the Bitnami app, or its repository sits under a
+// bitnami* namespace (bitnami, bitnamilegacy, bitnamisecure, or a mirror
+// path such as registry.example/mirror/bitnami/redis).
+func bitnamiImage(image string, env []string) bool {
+	if envValue(env, "BITNAMI_APP_NAME") != "" {
+		return true
+	}
+	parts := strings.Split(imageRepository(image), "/")
+	for _, ns := range parts[:len(parts)-1] {
+		if strings.HasPrefix(ns, "bitnami") {
+			return true
+		}
+	}
+	return false
+}
+
+// redisDefaultLayout is the image's own persistence layout before any
+// config file or flag: /data for the official images; for Bitnami,
+// /bitnami/<app>/data with AOF on unless *_AOF_ENABLED is "no"; and an
+// explicit REDIS_DATA_DIR / VALKEY_DATA_DIR wins.
+func redisDefaultLayout(kind DatabaseKind, image string, env []string) RedisDataLayout {
+	l := RedisDataLayout{Dir: "/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}
+	if bitnamiImage(image, env) {
+		app, prefix := "redis", "REDIS"
+		if kind == DatabaseValkey {
+			app, prefix = "valkey", "VALKEY"
+		}
+		l.Dir = "/bitnami/" + app + "/data"
+		l.AppendOnly = !strings.EqualFold(envValue(env, prefix+"_AOF_ENABLED"), "no")
+	}
+	if d := envValue(env, "REDIS_DATA_DIR", "VALKEY_DATA_DIR"); path.IsAbs(d) {
+		l.Dir = path.Clean(d)
+	}
+	return l
+}
+
+// applyRedisFlags applies the persistence flags from the container's command
+// and flag-carrying environment variables; flags override the config file.
+func applyRedisFlags(l *RedisDataLayout, env, args []string) {
+	tokens := redisFlagTokens(env, args)
+	for _, key := range redisLayoutKeys {
+		if v, ok := flagValue(tokens, "--"+key); ok {
+			l.set(key, v)
+		}
+	}
 }
 
 // redisFlagTokens collects the server flags from Entrypoint+Cmd and the
@@ -82,29 +170,16 @@ func RedisConnectionFor(kind DatabaseKind, env, args []string) RedisConnection {
 }
 
 // RedisDataLayoutFor returns the server's persistence layout from its
-// command flags, falling back to the image's documented data directory.
+// command flags, falling back to the image's documented data directory. A
+// relative --dir is ignored: it depends on the working directory.
 func RedisDataLayoutFor(kind DatabaseKind, image string, env, args []string) RedisDataLayout {
-	l := RedisDataLayout{Dir: "/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}
-	if strings.HasPrefix(imageRepository(image), "bitnami/") {
-		if kind == DatabaseValkey {
-			l.Dir = "/bitnami/valkey/data"
-		} else {
-			l.Dir = "/bitnami/redis/data"
-		}
+	l := redisDefaultLayout(kind, image, env)
+	def := l.Dir
+	applyRedisFlags(&l, env, args)
+	if !path.IsAbs(l.Dir) {
+		l.Dir = def
 	}
-	tokens := redisFlagTokens(env, args)
-	if v, ok := flagValue(tokens, "--dir"); ok && path.IsAbs(v) {
-		l.Dir = path.Clean(v)
-	}
-	if v, ok := flagValue(tokens, "--dbfilename"); ok && v != "" {
-		l.DBFilename = v
-	}
-	if v, ok := flagValue(tokens, "--appendfilename"); ok && v != "" {
-		l.AppendFilename = v
-	}
-	if v, ok := flagValue(tokens, "--appenddirname"); ok && v != "" {
-		l.AppendDirname = v
-	}
+	l.Dir = path.Clean(l.Dir)
 	return l
 }
 
@@ -207,22 +282,59 @@ func (h *ContainerHandler) redisInfo(ctx context.Context, containerID string, c 
 }
 
 // redisBGSave asks for a background save and waits until a save that
-// started after the request has completed successfully.
+// started after the request has completed successfully. A save already in
+// progress (BGSAVE refuses a second one) is waited out and the request
+// repeated, so the snapshot is never older than the request.
 func (h *ContainerHandler) redisBGSave(ctx context.Context, containerID string, c RedisConnection) error {
-	before, err := h.redisInfo(ctx, containerID, c)
-	if err != nil {
-		return err
-	}
-	// SCHEDULE queues the save behind a running AOF rewrite or save
-	// instead of refusing it.
-	reply, err := h.redisReply(ctx, containerID, c, "BGSAVE", "SCHEDULE")
-	if err != nil {
-		return err
-	}
-	if !strings.Contains(reply, "Background saving") {
-		return fmt.Errorf("BGSAVE: unexpected reply %q", firstLine(reply))
-	}
 	deadline := time.Now().Add(redisBGSaveTimeout)
+	var before redisPersistence
+	for {
+		var err error
+		if before, err = h.redisInfo(ctx, containerID, c); err != nil {
+			return err
+		}
+		// SCHEDULE queues the save behind a running AOF rewrite instead of
+		// refusing it; a running RDB save is still refused.
+		reply, err := h.redisReply(ctx, containerID, c, "BGSAVE", "SCHEDULE")
+		if err != nil && strings.Contains(err.Error(), "already in progress") {
+			if err := h.redisWaitSave(ctx, containerID, c, deadline, func(p redisPersistence) bool { return !p.InProgress }); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(reply, "Background saving") {
+			return fmt.Errorf("BGSAVE: unexpected reply %q", firstLine(reply))
+		}
+		break
+	}
+	var failure error
+	err := h.redisWaitSave(ctx, containerID, c, deadline, func(now redisPersistence) bool {
+		advanced := now.LastSave > before.LastSave
+		if before.Saves >= 0 && now.Saves >= 0 {
+			advanced = now.Saves > before.Saves
+		}
+		switch {
+		case now.InProgress:
+			return false
+		case advanced && now.Status != "ok":
+			failure = fmt.Errorf("BGSAVE finished with status %q", now.Status)
+		case !advanced && now.Status == "err" && before.Status != "err":
+			failure = errors.New("BGSAVE failed (rdb_last_bgsave_status:err)")
+		}
+		return failure != nil || advanced
+	})
+	if err != nil {
+		return err
+	}
+	return failure
+}
+
+// redisWaitSave polls INFO persistence until done reports true, the context
+// ends or the deadline passes.
+func (h *ContainerHandler) redisWaitSave(ctx context.Context, containerID string, c RedisConnection, deadline time.Time, done func(redisPersistence) bool) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -233,18 +345,8 @@ func (h *ContainerHandler) redisBGSave(ctx context.Context, containerID string, 
 		if err != nil {
 			return err
 		}
-		advanced := now.LastSave > before.LastSave
-		if before.Saves >= 0 && now.Saves >= 0 {
-			advanced = now.Saves > before.Saves
-		}
-		if !now.InProgress && advanced {
-			if now.Status != "ok" {
-				return fmt.Errorf("BGSAVE finished with status %q", now.Status)
-			}
+		if done(now) {
 			return nil
-		}
-		if !now.InProgress && now.Status == "err" && before.Status != "err" {
-			return errors.New("BGSAVE failed (rdb_last_bgsave_status:err)")
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("BGSAVE did not finish within %s", redisBGSaveTimeout)
@@ -294,76 +396,120 @@ func (h *ContainerHandler) dumpRedis(ctx context.Context, req LiveDumpRequest, k
 	log.Printf("engine: %s: taking a %s RDB snapshot %s", req.ItemName, kind, authNote)
 
 	cmd, env := c.command("--rdb", "-")
-	syncErr := h.runValidatedExec(ctx, req.ContainerID, cmd, env, nil, target, newRDBValidator)
-	if syncErr == nil {
-		return outcome, nil
-	}
-	target.reset()
-	var dest destinationError
-	if errors.As(syncErr, &dest) || ctx.Err() != nil {
-		return outcome, syncErr
-	}
-	log.Printf("engine: %s: %s --rdb failed (%v); falling back to BGSAVE", req.ItemName, c.CLI, syncErr)
+	v, syncErr := h.runValidatedExec(ctx, req.ContainerID, cmd, env, nil, target, newRDBValidator)
+	if syncErr != nil {
+		target.reset()
+		var dest destinationError
+		if errors.As(syncErr, &dest) || ctx.Err() != nil {
+			return outcome, syncErr
+		}
+		log.Printf("engine: %s: %s --rdb failed (%v); falling back to BGSAVE", req.ItemName, c.CLI, syncErr)
 
-	if err := h.redisBGSave(ctx, req.ContainerID, c); err != nil {
-		return outcome, fmt.Errorf("--rdb failed (%w); the BGSAVE fallback failed too: %w", syncErr, err)
+		if err := h.redisBGSave(ctx, req.ContainerID, c); err != nil {
+			return outcome, fmt.Errorf("--rdb failed (%w); the BGSAVE fallback failed too: %w", syncErr, err)
+		}
+		snapshot, err := h.redisSnapshotPath(ctx, req, kind, c)
+		if err != nil {
+			return outcome, fmt.Errorf("--rdb failed (%w); the BGSAVE fallback failed too: %w", syncErr, err)
+		}
+		if v, err = h.runValidatedExec(ctx, req.ContainerID, []string{"cat", "--", snapshot}, nil, nil, target, newRDBValidator); err != nil {
+			return outcome, fmt.Errorf("--rdb failed (%w); reading the BGSAVE snapshot %s failed: %w", syncErr, snapshot, err)
+		}
+		outcome.Warnings = append(outcome.Warnings,
+			fmt.Sprintf("%s --rdb was refused (%v), so the snapshot was taken with BGSAVE instead", c.CLI, syncErr))
 	}
-	snapshot, err := h.redisSnapshotPath(ctx, req, kind, c)
-	if err != nil {
-		return outcome, fmt.Errorf("--rdb failed (%w); the BGSAVE fallback failed too: %w", syncErr, err)
+	if rv, ok := v.(*RDBValidator); ok && !rv.ChecksumVerified() {
+		outcome.Unverified = true
+		outcome.Warnings = append(outcome.Warnings,
+			"the server saves RDB files without a checksum (rdbchecksum no), so the snapshot's structure was checked but its integrity could not be verified")
 	}
-	if err := h.runValidatedExec(ctx, req.ContainerID, []string{"cat", "--", snapshot}, nil, nil, target, newRDBValidator); err != nil {
-		return outcome, fmt.Errorf("--rdb failed (%w); reading the BGSAVE snapshot %s failed: %w", syncErr, snapshot, err)
-	}
-	outcome.Warnings = append(outcome.Warnings,
-		fmt.Sprintf("%s --rdb was refused (%v), so the snapshot was taken with BGSAVE instead", c.CLI, syncErr))
 	return outcome, nil
 }
 
 // RDB framing: a 9-byte header ("REDIS" + 4 version digits, or "VALKEY" + 3
 // digits from Valkey 9), and from RDB version 5 an EOF opcode followed by an
-// 8-byte checksum at the very end.
+// 8-byte little-endian CRC-64 (Jones polynomial, as Redis computes it) of
+// every byte before it, or zero when the server runs with rdbchecksum no.
 const (
-	rdbHeaderLen = 9
-	rdbOpEOF     = 0xff
-	rdbTrailer   = 9
+	rdbHeaderLen      = 9
+	rdbOpEOF          = 0xff
+	rdbChecksumLen    = 8
+	rdbMinVersion     = 5
+	rdbJonesReflected = 0x95ac9329ac4bc9b5
 )
 
+var rdbCRCTable = crc64.MakeTable(rdbJonesReflected)
+
+// rdbCRC64 continues Redis's CRC-64 over p: reflected Jones polynomial, zero
+// initial value, no final inversion (Go's crc64 inverts, so the table is
+// used directly).
+func rdbCRC64(crc uint64, p []byte) uint64 {
+	for _, b := range p {
+		crc = rdbCRCTable[byte(crc)^b] ^ (crc >> 8)
+	}
+	return crc
+}
+
 // RDBValidator checks an RDB stream as it passes through: the header magic
-// and version, at least the 9 header bytes, and (version 5 and later) the EOF
-// opcode in front of the checksum, which a truncated stream lacks.
+// and a version of at least 5, the EOF opcode in front of the checksum, and
+// the CRC-64 checksum itself when the server wrote one. A truncated or
+// corrupted stream fails; RDB versions before 5 (Redis before 2.6) carry no
+// checksum and are refused.
 type RDBValidator struct {
 	w      io.Writer
 	n      int64
 	header []byte
-	tail   [rdbTrailer]byte
+	crc    uint64
+	// tail holds the last bytes seen; all but the final rdbChecksumLen
+	// have been folded into crc.
+	tail     []byte
+	last     byte // the last byte folded into crc
+	verified bool
 }
 
 // NewRDBValidator returns a validator that passes every byte on to w.
-func NewRDBValidator(w io.Writer) *RDBValidator { return &RDBValidator{w: w} }
+func NewRDBValidator(w io.Writer) *RDBValidator {
+	return &RDBValidator{w: w, tail: make([]byte, 0, 2*rdbChecksumLen)}
+}
 
 func newRDBValidator(w io.Writer) dumpValidator { return NewRDBValidator(w) }
 
 func (v *RDBValidator) Write(p []byte) (int, error) {
 	n, err := v.w.Write(p)
 	b := p[:n]
+	v.n += int64(n)
 	if need := rdbHeaderLen - len(v.header); need > 0 {
 		v.header = append(v.header, b[:min(need, len(b))]...)
 	}
-	// Keep the last rdbTrailer bytes seen.
-	if len(b) >= rdbTrailer {
-		copy(v.tail[:], b[len(b)-rdbTrailer:])
-	} else {
-		copy(v.tail[:], v.tail[len(b):])
-		copy(v.tail[rdbTrailer-len(b):], b)
+	// Fold everything except the newest rdbChecksumLen bytes into the CRC.
+	if len(b) >= rdbChecksumLen {
+		v.fold(v.tail)
+		v.fold(b[:len(b)-rdbChecksumLen])
+		v.tail = append(v.tail[:0], b[len(b)-rdbChecksumLen:]...)
+		return n, err
 	}
-	v.n += int64(n)
+	v.tail = append(v.tail, b...)
+	if extra := len(v.tail) - rdbChecksumLen; extra > 0 {
+		v.fold(v.tail[:extra])
+		v.tail = append(v.tail[:0], v.tail[extra:]...)
+	}
 	return n, err
+}
+
+func (v *RDBValidator) fold(p []byte) {
+	if len(p) > 0 {
+		v.crc = rdbCRC64(v.crc, p)
+		v.last = p[len(p)-1]
+	}
 }
 
 func (v *RDBValidator) finish() error { return v.Finish() }
 
-// Finish reports whether the bytes written form a plausible complete RDB.
+// ChecksumVerified reports whether Finish verified a checksum; false for a
+// snapshot saved without one.
+func (v *RDBValidator) ChecksumVerified() bool { return v.verified }
+
+// Finish reports whether the bytes written form a complete, intact RDB.
 func (v *RDBValidator) Finish() error {
 	if v.n == 0 {
 		return errors.New("the dump was empty")
@@ -375,9 +521,20 @@ func (v *RDBValidator) Finish() error {
 	if err != nil {
 		return err
 	}
-	if version >= 5 && (v.n < rdbHeaderLen+rdbTrailer || v.tail[0] != rdbOpEOF) {
+	if version < rdbMinVersion {
+		return fmt.Errorf("RDB version %d predates checksums (Redis 2.6) and cannot be verified", version)
+	}
+	if v.n < rdbHeaderLen+1+rdbChecksumLen || v.last != rdbOpEOF {
 		return fmt.Errorf("RDB snapshot is truncated: no end-of-file marker after %d bytes", v.n)
 	}
+	sum := binary.LittleEndian.Uint64(v.tail)
+	if sum == 0 {
+		return nil // saved with rdbchecksum no
+	}
+	if sum != v.crc {
+		return fmt.Errorf("RDB snapshot is corrupt or truncated: checksum %016x does not match %016x", sum, v.crc)
+	}
+	v.verified = true
 	return nil
 }
 
@@ -418,44 +575,67 @@ type RedisPlacement struct {
 	Reason string
 }
 
+// validRedisFileName reports whether name is a plain file name: no path, no
+// control characters, not "." or "..".
+func validRedisFileName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`) && !strings.ContainsFunc(name, isControlRune)
+}
+
 // PlaceRedisRDB writes the RDB snapshot read from rdb into dataDir as
 // layout.DBFilename, for a server that has not started yet to load.
 //
-// It refuses — Placed false with a Reason, not an error — when AOF files
-// exist in dataDir: a server with AOF enabled rebuilds its dataset from the
-// AOF and ignores dump.rdb, and overwriting AOF state is never safe. The
+// dataDir is resolved and pinned: every file operation goes through an
+// os.Root opened on the resolved directory without following symlinks, so a
+// link swapped into the path cannot redirect the write. It refuses — Placed
+// false with a Reason, not an error — when the file name is not a plain
+// name, when AOF is enabled or AOF files exist (the server would rebuild its
+// data from them and ignore dump.rdb, and overwriting AOF state is never
+// safe), or when something other than a regular file holds the name. The
 // snapshot is validated while it is written to a private temporary file and
 // renamed into place only when complete, keeping the existing file's owner
 // and mode (or the directory's owner and 0644 when there is none).
 func PlaceRedisRDB(dataDir string, layout RedisDataLayout, rdb io.Reader) (RedisPlacement, error) {
+	name := layout.DBFilename
+	if !validRedisFileName(name) {
+		return RedisPlacement{Reason: fmt.Sprintf("the RDB file name %q is not a plain file name", name)}, nil
+	}
+	if layout.AppendOnly {
+		return RedisPlacement{Reason: fmt.Sprintf("AOF persistence is enabled (appendonly yes); the server rebuilds its data from the AOF and would ignore %s", name)}, nil
+	}
 	if !restorePathSafe(dataDir) {
 		return RedisPlacement{}, fmt.Errorf("unsafe Redis data directory %q", dataDir)
 	}
-	dirInfo, err := os.Lstat(dataDir)
+	resolved, err := filepath.EvalSymlinks(dataDir)
 	if err != nil {
 		return RedisPlacement{}, fmt.Errorf("reading the Redis data directory: %w", err)
 	}
-	if !dirInfo.IsDir() {
-		return RedisPlacement{Reason: fmt.Sprintf("the Redis data directory %s is not a plain directory", dataDir)}, nil
+	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
+		return RedisPlacement{Reason: fmt.Sprintf("the Redis data directory %s is not a directory", dataDir)}, nil
 	}
-	name := layout.DBFilename
-	if name == "" || name != filepath.Base(name) || name == "." || name == ".." {
-		return RedisPlacement{Reason: fmt.Sprintf("the RDB file name %q is not a plain file name", name)}, nil
+	root, err := safepath.OpenPinnedDir(resolved)
+	if err != nil {
+		return RedisPlacement{}, fmt.Errorf("opening the Redis data directory: %w", err)
 	}
+	defer root.Close()
+
 	for _, aof := range []string{layout.AppendFilename, layout.AppendDirname, "appendonly.aof", "appendonlydir"} {
-		if aof == "" || aof != filepath.Base(aof) {
+		if !validRedisFileName(aof) {
 			continue
 		}
-		if _, err := os.Lstat(filepath.Join(dataDir, aof)); err == nil {
+		if _, err := root.Lstat(aof); err == nil {
 			return RedisPlacement{Reason: fmt.Sprintf(
 				"AOF persistence files (%s) are present in %s; the server rebuilds its data from them and would ignore %s, "+
 					"and Vault never overwrites AOF state", aof, dataDir, name)}, nil
 		}
 	}
-	dest := filepath.Join(dataDir, name)
+	dirInfo, err := root.Stat(".")
+	if err != nil {
+		return RedisPlacement{}, fmt.Errorf("reading the Redis data directory: %w", err)
+	}
+	dest := filepath.Join(resolved, name)
 	uid, gid := fileOwner(dirInfo)
 	mode := os.FileMode(0o644)
-	if existing, err := os.Lstat(dest); err == nil {
+	if existing, err := root.Lstat(name); err == nil {
 		if !existing.Mode().IsRegular() {
 			return RedisPlacement{Reason: fmt.Sprintf("%s exists and is not a regular file", dest)}, nil
 		}
@@ -463,12 +643,14 @@ func PlaceRedisRDB(dataDir string, layout RedisDataLayout, rdb io.Reader) (Redis
 		mode = existing.Mode().Perm()
 	}
 
-	tmp, err := os.CreateTemp(dataDir, ".vault-restore-*.rdb")
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tmpName := ".vault-restore-" + hex.EncodeToString(rnd[:]) + ".rdb"
+	tmp, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return RedisPlacement{}, fmt.Errorf("staging the RDB snapshot: %w", err)
 	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
+	defer func() { _ = root.Remove(tmpName) }()
 	v := NewRDBValidator(tmp)
 	if _, err := io.Copy(v, rdb); err != nil {
 		_ = tmp.Close()
@@ -485,28 +667,31 @@ func PlaceRedisRDB(dataDir string, layout RedisDataLayout, rdb io.Reader) (Redis
 	if err := tmp.Close(); err != nil {
 		return RedisPlacement{}, fmt.Errorf("writing the RDB snapshot: %w", err)
 	}
-	if err := os.Chmod(tmpName, mode); err != nil {
+	if err := root.Chmod(tmpName, mode); err != nil {
 		return RedisPlacement{}, fmt.Errorf("setting the RDB snapshot's mode: %w", err)
 	}
 	if uid >= 0 && gid >= 0 {
-		_ = os.Lchown(tmpName, uid, gid) // best-effort: needs root, which the daemon has
+		_ = root.Lchown(tmpName, uid, gid) // best-effort: needs root, which the daemon has
 	}
-	if err := os.Rename(tmpName, dest); err != nil {
+	if err := root.Rename(tmpName, name); err != nil {
 		return RedisPlacement{}, fmt.Errorf("placing the RDB snapshot: %w", err)
 	}
 	return RedisPlacement{Placed: true, Path: dest}, nil
 }
 
+// hostMount is a host source backing a container path.
+type hostMount struct{ Source, Target string }
+
 // containerHostPath maps a path inside the restored container to the host
-// path backing it, from the container's (already rewritten) binds and
-// structured mounts and its named volumes. ok is false when no mount covers
-// the path.
-func containerHostPath(containerPath string, binds []string, mounts []hostMount) (string, bool) {
+// path backing it and the mount source that provides it, from the
+// container's (already rewritten) binds and the restore's own mount targets.
+// ok is false when no mount covers the path.
+func containerHostPath(containerPath string, binds []string, mounts []hostMount) (hostPath, source string, ok bool) {
 	cp := path.Clean(containerPath)
-	best, bestLen := "", -1
+	bestLen := -1
 	consider := func(src, dst string) {
-		// A named volume in Binds ("appvol:/data") has no host path; its
-		// mount entry supplies one.
+		// A named volume in Binds ("appvol:/data") has no host path; the
+		// restore's mount list supplies one.
 		if !filepath.IsAbs(src) || dst == "" {
 			return
 		}
@@ -516,7 +701,7 @@ func containerHostPath(containerPath string, binds []string, mounts []hostMount)
 			return
 		}
 		if len(dst) > bestLen {
-			best, bestLen = filepath.Join(src, filepath.FromSlash(rel)), len(dst)
+			hostPath, source, bestLen = filepath.Join(src, filepath.FromSlash(rel)), filepath.Clean(src), len(dst)
 		}
 	}
 	for _, b := range binds {
@@ -528,42 +713,192 @@ func containerHostPath(containerPath string, binds []string, mounts []hostMount)
 	for _, m := range mounts {
 		consider(m.Source, m.Target)
 	}
-	return best, bestLen >= 0
+	return hostPath, source, bestLen >= 0
 }
 
-// hostMount is a host source backing a container path.
-type hostMount struct{ Source, Target string }
+// restoredHostPath maps containerPath to the host path a restored mount
+// gives it, under the same rules an in-place volume restore follows: the
+// mount source and the path must both be in-place restore locations
+// (safepath.CheckVolumeTarget, checked as written and resolved), and the
+// path, symlinks resolved, must stay inside the resolved mount source. It
+// returns the resolved host path, or a reason when any rule fails.
+func restoredHostPath(containerPath string, binds []string, mounts []hostMount) (string, string) {
+	hostPath, source, ok := containerHostPath(containerPath, binds, mounts)
+	if !ok {
+		return "", fmt.Sprintf("no restored mount holds %s", containerPath)
+	}
+	for _, p := range []string{source, hostPath} {
+		if _, err := safepath.CheckVolumeTarget(p); err != nil {
+			return "", fmt.Sprintf("Vault does not write there during a restore (%v)", err)
+		}
+	}
+	resolvedSource, err := evalExistingPrefix(source)
+	if err != nil {
+		return "", fmt.Sprintf("resolving %s failed: %v", source, err)
+	}
+	resolved, err := evalExistingPrefix(hostPath)
+	if err != nil {
+		return "", fmt.Sprintf("resolving %s failed: %v", hostPath, err)
+	}
+	if !pathWithin(resolvedSource, resolved) {
+		return "", fmt.Sprintf("%s leads outside its mount %s through a symlink", hostPath, source)
+	}
+	return resolved, ""
+}
+
+// redisConfigMaxBytes bounds the server config file Vault reads.
+const redisConfigMaxBytes = 1 << 20
+
+// redisConfigFiles returns the config file the server is started with: the
+// first argument after redis-server/valkey-server when it is not a flag, or
+// a leading *.conf argument (the official images' entrypoints prepend the
+// server for one). For a Bitnami image with no explicit file it returns,
+// as optional, the files Bitnami reads from its mounted-etc directory when
+// one is mounted: a full config, else an overrides file.
+func redisConfigFiles(kind DatabaseKind, image string, env, args []string) (files []string, optional bool) {
+	tokens := argTokens(args)
+	for i, tok := range tokens {
+		if base := path.Base(tok); base == "redis-server" || base == "valkey-server" {
+			if i+1 < len(tokens) && !strings.HasPrefix(tokens[i+1], "-") {
+				return []string{tokens[i+1]}, false
+			}
+			return nil, false
+		}
+	}
+	if len(tokens) > 0 && strings.HasSuffix(tokens[0], ".conf") {
+		return []string{tokens[0]}, false
+	}
+	if bitnamiImage(image, env) {
+		app := "redis"
+		if kind == DatabaseValkey {
+			app = "valkey"
+		}
+		dir := "/opt/bitnami/" + app + "/mounted-etc/"
+		return []string{dir + app + ".conf", dir + "overrides.conf"}, true
+	}
+	return nil, false
+}
+
+// applyRedisConfig applies the persistence directives of a redis.conf. An
+// include directive is refused: the included file could change them.
+func applyRedisConfig(l *RedisDataLayout, conf string) error {
+	for line := range strings.Lines(conf) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		key := strings.ToLower(fields[0])
+		if key == "include" {
+			return errors.New("it includes other config files")
+		}
+		if len(fields) < 2 || !slices.Contains(redisLayoutKeys, key) {
+			continue
+		}
+		l.set(key, strings.Trim(strings.Join(fields[1:], " "), `"'`))
+	}
+	return nil
+}
+
+// readRestoredFile reads a small file inside the restored container through
+// the same mount rules as placement. absent is true, with a reason, when no
+// restored mount holds the path or the file does not exist.
+func readRestoredFile(containerPath string, binds []string, mounts []hostMount) (data []byte, reason string, absent bool) {
+	if _, _, ok := containerHostPath(containerPath, binds, mounts); !ok {
+		return nil, "no restored mount holds " + containerPath, true
+	}
+	hostPath, reason := restoredHostPath(containerPath, binds, mounts)
+	if reason != "" {
+		return nil, reason, false
+	}
+	root, err := safepath.OpenPinnedDir(filepath.Dir(hostPath))
+	if err != nil {
+		return nil, fmt.Sprintf("opening %s failed: %v", filepath.Dir(hostPath), err), errors.Is(err, fs.ErrNotExist)
+	}
+	defer root.Close()
+	name := filepath.Base(hostPath)
+	info, err := root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > redisConfigMaxBytes {
+		return nil, fmt.Sprintf("%s is not a readable regular file", hostPath), errors.Is(err, fs.ErrNotExist)
+	}
+	b, err := root.ReadFile(name)
+	if err != nil {
+		return nil, fmt.Sprintf("reading %s failed: %v", hostPath, err), false
+	}
+	return b, "", false
+}
+
+// redisPlacementLayout works out the restored server's persistence layout
+// for placing a snapshot: the image defaults, then the config file the
+// server is started with (read from the restored mounts), then its flags,
+// with a relative dir resolved against the working directory. A reason is
+// returned when the layout cannot be known with confidence — the config file
+// is not on a restored mount or cannot be read — so the snapshot is
+// preserved instead of placed where the server may ignore it.
+func redisPlacementLayout(r dumpReplay, binds []string, mounts []hostMount) (RedisDataLayout, string) {
+	l := redisDefaultLayout(r.Kind, r.Image, r.Env)
+	files, optional := redisConfigFiles(r.Kind, r.Image, r.Env, r.Args)
+	for _, file := range files {
+		conf, reason, absent := readRestoredFile(file, binds, mounts)
+		if absent && optional {
+			continue
+		}
+		if reason != "" {
+			return l, fmt.Sprintf("the server reads its configuration from %s, which Vault cannot read (%s), so it cannot tell whether AOF is enabled", file, reason)
+		}
+		if err := applyRedisConfig(&l, string(conf)); err != nil {
+			return l, fmt.Sprintf("the server's configuration %s cannot be checked for AOF settings: %v", file, err)
+		}
+		break
+	}
+	applyRedisFlags(&l, r.Env, r.Args)
+	if !path.IsAbs(l.Dir) {
+		if !path.IsAbs(r.WorkingDir) {
+			return l, fmt.Sprintf("the data directory %q is relative and the container has no working directory", l.Dir)
+		}
+		l.Dir = path.Join(r.WorkingDir, l.Dir)
+	}
+	l.Dir = path.Clean(l.Dir)
+	return l, ""
+}
 
 // placeDumpBeforeStart places a Redis/Valkey snapshot into the restored data
 // directory before the container starts. placed reports success; otherwise
 // reason says why the dump is preserved beside appdata instead.
 func placeDumpBeforeStart(ctx context.Context, itemName string, r dumpReplay, dumpPath string, binds []string, mounts []hostMount) (placed bool, reason string) {
-	layout := RedisDataLayoutFor(r.Kind, r.Image, r.Env, r.Args)
-	hostDir, ok := containerHostPath(layout.Dir, binds, mounts)
-	if !ok {
-		reason = fmt.Sprintf("no restored mount holds the %s data directory %s", r.Kind, layout.Dir)
-		log.Printf("engine: %s: WARNING %s snapshot not placed: %s", itemName, r.Kind, reason)
-		return false, reason
+	notPlaced := func(why string) (bool, string) {
+		log.Printf("engine: %s: WARNING %s snapshot not placed: %s", itemName, r.Kind, why)
+		return false, why
+	}
+	layout, why := redisPlacementLayout(r, binds, mounts)
+	if why != "" {
+		return notPlaced(why)
+	}
+	if layout.AppendOnly {
+		return notPlaced("AOF persistence is enabled (appendonly yes); the server rebuilds its data from the AOF and would ignore the snapshot")
+	}
+	if !validRedisFileName(layout.DBFilename) {
+		return notPlaced(fmt.Sprintf("the RDB file name %q is not a plain file name", layout.DBFilename))
+	}
+	hostDir, why := restoredHostPath(layout.Dir, binds, mounts)
+	if why != "" {
+		return notPlaced(fmt.Sprintf("the %s data directory %s: %s", r.Kind, layout.Dir, why))
 	}
 	f, err := os.Open(dumpPath) // #nosec G304 -- path derived from the restore staging directory
 	if err != nil {
-		return false, fmt.Sprintf("opening the dump failed: %v", err)
+		return notPlaced(fmt.Sprintf("opening the dump failed: %v", err))
 	}
 	defer f.Close()
 	reader, closeReader, err := detectingReader(f)
 	if err != nil {
-		return false, fmt.Sprintf("decompressing the dump failed: %v", err)
+		return notPlaced(fmt.Sprintf("decompressing the dump failed: %v", err))
 	}
 	defer func() { _ = closeReader() }()
 	res, err := PlaceRedisRDB(hostDir, layout, ctxReader{ctx: ctx, r: reader})
 	if err != nil {
-		reason = fmt.Sprintf("placing the snapshot failed: %v", err)
-		log.Printf("engine: %s: WARNING %s snapshot not placed: %s", itemName, r.Kind, reason)
-		return false, reason
+		return notPlaced(fmt.Sprintf("placing the snapshot failed: %v", err))
 	}
 	if !res.Placed {
-		log.Printf("engine: %s: WARNING %s snapshot not placed as %s: %s", itemName, r.Kind, layout.DBFilename, res.Reason)
-		return false, res.Reason
+		return notPlaced(res.Reason)
 	}
 	log.Printf("engine: %s: %s snapshot placed at %s for the server to load at start-up", itemName, r.Kind, res.Path)
 	return true, ""
@@ -582,9 +917,12 @@ func (c ctxReader) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-// structuredHostMounts lists the host sources backing the restored
-// container's structured mounts and named volumes.
-func structuredHostMounts(mounts []mounttypes.Mount, inspect restoreInspect) []hostMount {
+// restoredHostMounts lists the host paths the restore itself wrote or set up
+// for the recreated container: its structured bind mounts and, for each
+// named volume, the target the volume restore wrote (volumeRestoreTarget) —
+// never a path taken from the backup without that mapping. Placement still
+// applies restoredHostPath's rules to each.
+func restoredHostMounts(mounts []mounttypes.Mount, inspect restoreInspect, restoreDest string) []hostMount {
 	out := make([]hostMount, 0, len(mounts)+len(inspect.Mounts))
 	for _, m := range mounts {
 		if m.Type == mounttypes.TypeBind {
@@ -592,9 +930,14 @@ func structuredHostMounts(mounts []mounttypes.Mount, inspect restoreInspect) []h
 		}
 	}
 	for _, m := range inspect.Mounts {
-		if m.Type == string(mounttypes.TypeVolume) {
-			out = append(out, hostMount{Source: m.Source, Target: m.Destination})
+		if m.Type != string(mounttypes.TypeVolume) {
+			continue
 		}
+		target, err := volumeRestoreTarget(restoreDest, m.Type, m.Name, m.Source)
+		if err != nil {
+			continue
+		}
+		out = append(out, hostMount{Source: target, Target: m.Destination})
 	}
 	return out
 }

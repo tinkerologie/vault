@@ -2,8 +2,6 @@ package engine
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Exec-dump engines (#792): MongoDB and Redis/Valkey.
@@ -221,8 +218,11 @@ func (t *dumpTarget) bytes() int64 {
 
 // execDumpOutcome is what an engine reports about a dump it captured.
 type execDumpOutcome struct {
-	Oplog    bool
-	Warnings []string
+	Oplog bool
+	// Unverified is set when the artefact's structure was checked but its
+	// integrity could not be (an RDB saved without a checksum).
+	Unverified bool
+	Warnings   []string
 }
 
 // captureExecDump runs the exec-dump engine for kind. It mirrors the tail of
@@ -275,7 +275,7 @@ func (h *ContainerHandler) captureExecDump(ctx context.Context, req LiveDumpRequ
 	dump.Report.Captured = true
 	dump.Report.Warnings = append(dump.Report.Warnings, outcome.Warnings...)
 	dump.Report.Meta.UncompressedBytes = n
-	dump.Report.Meta.Validated = true
+	dump.Report.Meta.Validated = !outcome.Unverified
 	dump.Report.Meta.Oplog = outcome.Oplog
 	return dump, nil
 }
@@ -289,16 +289,16 @@ type dumpValidator interface {
 // runValidatedExec opens a fresh target output and streams cmd's stdout into
 // it through v. A non-zero exit or an artefact v rejects is an error; the
 // caller resets the target.
-func (h *ContainerHandler) runValidatedExec(ctx context.Context, containerID string, cmd, env []string, stdin io.Reader, target *dumpTarget, newValidator func(io.Writer) dumpValidator) error {
+func (h *ContainerHandler) runValidatedExec(ctx context.Context, containerID string, cmd, env []string, stdin io.Reader, target *dumpTarget, newValidator func(io.Writer) dumpValidator) (dumpValidator, error) {
 	w, err := target.begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	v := newValidator(w)
 	if err := h.execInContainer(ctx, containerID, cmd, env, stdin, v); err != nil {
-		return err
+		return v, err
 	}
-	return v.finish()
+	return v, v.finish()
 }
 
 // execOutput runs cmd and returns its stdout, bounded to limit bytes, for the
@@ -312,29 +312,6 @@ func (h *ContainerHandler) execOutput(ctx context.Context, containerID string, c
 // execProbeLimit bounds a probe's or status command's captured output.
 const execProbeLimit = 64 << 10
 
-// ephemeralCleanupTimeout bounds the follow-up exec that removes an ephemeral
-// credentials file. It runs on a context detached from the run's, so a
-// cancelled or failed dump still removes the file.
-const ephemeralCleanupTimeout = 30 * time.Second
-
-// removeContainerFile deletes path inside the container, best-effort, even
-// when ctx is already cancelled.
-func (h *ContainerHandler) removeContainerFile(ctx context.Context, containerID, path string) {
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ephemeralCleanupTimeout)
-	defer cancel()
-	if err := h.execInContainer(cctx, containerID, []string{"rm", "-f", "--", path}, nil, nil, io.Discard); err != nil {
-		log.Printf("engine: removing ephemeral file %s in container %s: %v", path, ShortID(containerID), err)
-	}
-}
-
-// ephemeralContainerPath returns an unguessable path for a short-lived file
-// inside a container's /tmp.
-func ephemeralContainerPath(prefix, ext string) string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return "/tmp/." + prefix + hex.EncodeToString(b[:]) + ext
-}
-
 // dumpReplay is what a restore knows about the dump a Restore Point carries
 // and the container it will be replayed into.
 type dumpReplay struct {
@@ -343,6 +320,9 @@ type dumpReplay struct {
 	Image string
 	Env   []string
 	Args  []string
+	// WorkingDir is the container's working directory, against which a
+	// relative Redis/Valkey "dir" resolves.
+	WorkingDir string
 }
 
 // beforeStart reports whether the dump is loaded by placing it before the
@@ -357,9 +337,10 @@ func (r dumpReplay) beforeStart() bool {
 // artefact name, else from the container image (legacy SQL dumps).
 func restoreDumpReplay(sourceDir, dumpPath string, inspect restoreInspect) dumpReplay {
 	r := dumpReplay{
-		Image: inspect.Config.Image,
-		Env:   inspect.Config.Env,
-		Args:  containerArgs(inspect.Config.Entrypoint, inspect.Config.Cmd),
+		Image:      inspect.Config.Image,
+		Env:        inspect.Config.Env,
+		Args:       containerArgs(inspect.Config.Entrypoint, inspect.Config.Cmd),
+		WorkingDir: inspect.Config.WorkingDir,
 	}
 	if dumpPath == "" {
 		return r

@@ -2438,7 +2438,7 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// only when no AOF files would make the server ignore it (#792).
 	if pendingDump != "" && databaseReplayRequested(sourceDir) && replay.beforeStart() {
 		progress(item.Name, 88, "placing database snapshot")
-		if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, structuredHostMounts(mounts, inspect)); placed {
+		if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, restoredHostMounts(mounts, inspect, restoreDest)); placed {
 			recordContainerCheck(ctx, ContainerDatabaseReplayed)
 			pendingDump = ""
 		} else {

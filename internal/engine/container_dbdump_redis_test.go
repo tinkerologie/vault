@@ -3,6 +3,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -340,11 +342,23 @@ func TestRedisConnectionAndLayout(t *testing.T) {
 		want  RedisDataLayout
 	}{
 		{image: "redis:7", kind: DatabaseRedis, want: RedisDataLayout{Dir: "/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
-		{image: "bitnami/redis:7", kind: DatabaseRedis, want: RedisDataLayout{Dir: "/bitnami/redis/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
-		{image: "bitnami/valkey:8", kind: DatabaseValkey, env: []string{"VALKEY_EXTRA_FLAGS=--dbfilename snap.rdb"},
+		{image: "bitnami/redis:7", kind: DatabaseRedis, want: RedisDataLayout{Dir: "/bitnami/redis/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir", AppendOnly: true}},
+		{image: "bitnami/valkey:8", kind: DatabaseValkey, env: []string{"VALKEY_EXTRA_FLAGS=--dbfilename snap.rdb", "VALKEY_AOF_ENABLED=no"},
 			want: RedisDataLayout{Dir: "/bitnami/valkey/data", DBFilename: "snap.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
-		{image: "redis:7", kind: DatabaseRedis, args: []string{"redis-server", "--dir", "/var/lib/redis/", "--appendfilename", "a.aof", "--appenddirname", "aofs"},
-			want: RedisDataLayout{Dir: "/var/lib/redis", DBFilename: "dump.rdb", AppendFilename: "a.aof", AppendDirname: "aofs"}},
+		{image: "docker.io/bitnamilegacy/redis:7.2", kind: DatabaseRedis, env: []string{"REDIS_AOF_ENABLED=no"},
+			want: RedisDataLayout{Dir: "/bitnami/redis/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
+		{image: "registry.example.com/mirror/bitnami/redis:7", kind: DatabaseRedis, env: []string{"REDIS_AOF_ENABLED=no"},
+			want: RedisDataLayout{Dir: "/bitnami/redis/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
+		{image: "mycorp/cache:1", kind: DatabaseValkey, env: []string{"BITNAMI_APP_NAME=valkey", "VALKEY_AOF_ENABLED=no"},
+			want: RedisDataLayout{Dir: "/bitnami/valkey/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
+		{image: "bitnamisecure/redis:latest", kind: DatabaseRedis, env: []string{"REDIS_DATA_DIR=/srv/redis/", "REDIS_AOF_ENABLED=no"},
+			want: RedisDataLayout{Dir: "/srv/redis", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
+		{image: "redis:7", kind: DatabaseRedis, args: []string{"redis-server", "--dir", "/var/lib/redis/", "--appendfilename", "a.aof", "--appenddirname", "aofs", "--appendonly", "yes"},
+			want: RedisDataLayout{Dir: "/var/lib/redis", DBFilename: "dump.rdb", AppendFilename: "a.aof", AppendDirname: "aofs", AppendOnly: true}},
+		{image: "redis:7", kind: DatabaseRedis, args: []string{"redis-server --appendonly yes --appendonly no"},
+			want: RedisDataLayout{Dir: "/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
+		{image: "redis-bitnami-lookalike/redis:7", kind: DatabaseRedis,
+			want: RedisDataLayout{Dir: "/data", DBFilename: "dump.rdb", AppendFilename: "appendonly.aof", AppendDirname: "appendonlydir"}},
 	}
 	if got := RedisDataLayoutFor(DatabaseRedis, "redis:7", nil, []string{"--dir", "relative"}); got.Dir != "/data" {
 		t.Errorf("relative --dir must be ignored, got %q", got.Dir)
@@ -359,37 +373,55 @@ func TestRedisConnectionAndLayout(t *testing.T) {
 func TestValidateRDB(t *testing.T) {
 	t.Parallel()
 
+	// Redis's CRC-64 check value (src/crc64.c).
+	if got := rdbCRC64(0, []byte("123456789")); got != 0xe9c6d914c4b8d9ca {
+		t.Fatalf("crc64(123456789) = %016x", got)
+	}
 	for _, header := range []string{"REDIS0009", "REDIS0011", "REDIS0012", "VALKEY080"} {
 		good := rdbFixture(header)
 		if n, err := ValidateRDB(bytes.NewReader(good)); err != nil || n != int64(len(good)) {
 			t.Errorf("%s: %d, %v", header, n, err)
 		}
 	}
-	// An RDB before version 5 has no checksum trailer.
-	if _, err := ValidateRDB(strings.NewReader("REDIS0003\xfe\x00\xff")); err != nil {
-		t.Errorf("RDB v3: %v", err)
-	}
+	good := rdbFixture("REDIS0011")
+	flipped := append([]byte{}, good...)
+	flipped[15] ^= 0x01
+	// A stream cut so that the byte 9 from its end happens to be 0xFF
+	// passed the old end-marker check; the checksum catches it.
+	cut := append(rdbFixture("REDIS0011")[:20], 0xff, 1, 2, 3, 4, 5, 6, 7, 8)
 	bad := map[string]string{
-		"empty":        "",
-		"short":        "REDIS001",
-		"bad magic":    "MYSQL0011xxxxxxxxxxxxxxxx",
-		"bad version":  "REDISabcd\xff12345678",
-		"no eof":       "REDIS0011\xfa\x09redis-ver\x057.2.4\x00\x00",
-		"header only":  "REDIS0011",
-		"zero version": "REDIS0000\xff12345678",
+		"empty":                 "",
+		"short":                 "REDIS001",
+		"bad magic":             "MYSQL0011xxxxxxxxxxxxxxxx",
+		"bad version":           "REDISabcd\xff12345678",
+		"no eof":                "REDIS0011\xfa\x09redis-ver\x057.2.4\x00\x00",
+		"header only":           "REDIS0011",
+		"zero version":          "REDIS0000\xff12345678",
+		"pre-checksum version":  "REDIS0003\xfe\x00\xff",
+		"flipped byte":          string(flipped),
+		"truncated at a 0xff":   string(cut),
+		"truncated before tail": string(good[:len(good)-3]),
 	}
 	for name, b := range bad {
 		if _, err := ValidateRDB(strings.NewReader(b)); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
-	// Byte-at-a-time writes keep the trailer.
-	v := NewRDBValidator(&bytes.Buffer{})
-	for _, c := range rdbFixture("REDIS0011") {
-		_, _ = v.Write([]byte{c})
+	// Writes of every chunk size keep the running checksum and the tail.
+	for chunk := 1; chunk <= len(good); chunk++ {
+		v := NewRDBValidator(&bytes.Buffer{})
+		for i := 0; i < len(good); i += chunk {
+			_, _ = v.Write(good[i:min(i+chunk, len(good))])
+		}
+		if err := v.Finish(); err != nil || !v.ChecksumVerified() {
+			t.Fatalf("chunk %d: %v, verified %t", chunk, err, v.ChecksumVerified())
+		}
 	}
-	if err := v.Finish(); err != nil {
-		t.Errorf("byte-wise: %v", err)
+	// A snapshot saved with rdbchecksum no is accepted but not verified.
+	v := NewRDBValidator(io.Discard)
+	_, _ = v.Write(rdbFixtureNoChecksum("REDIS0011"))
+	if err := v.Finish(); err != nil || v.ChecksumVerified() {
+		t.Errorf("no checksum: %v, verified %t", err, v.ChecksumVerified())
 	}
 }
 
@@ -411,7 +443,7 @@ func TestPlaceRedisRDB(t *testing.T) {
 			t.Fatal(err)
 		}
 		res, err := PlaceRedisRDB(dir, layout, bytes.NewReader(rdb))
-		if err != nil || !res.Placed || res.Path != existing {
+		if resolved, _ := filepath.EvalSymlinks(existing); err != nil || !res.Placed || res.Path != resolved {
 			t.Fatalf("res = %+v, %v", res, err)
 		}
 		if got := readFile458(t, existing); got != string(rdb) {
@@ -487,6 +519,16 @@ func TestPlaceRedisRDB(t *testing.T) {
 		if _, err := PlaceRedisRDB(filepath.Join(dir, "missing"), layout, bytes.NewReader(rdb)); err == nil {
 			t.Error("missing directory accepted")
 		}
+		aof := layout
+		aof.AppendOnly = true
+		if res, err := PlaceRedisRDB(t.TempDir(), aof, bytes.NewReader(rdb)); err != nil || res.Placed || !strings.Contains(res.Reason, "appendonly yes") {
+			t.Errorf("AOF enabled: %+v, %v", res, err)
+		}
+		oddAOF := layout
+		oddAOF.AppendFilename, oddAOF.AppendDirname = "sub/a.aof", ""
+		if res, err := PlaceRedisRDB(t.TempDir(), oddAOF, bytes.NewReader(rdb)); err != nil || !res.Placed {
+			t.Errorf("AOF names with a path are not looked up: %+v, %v", res, err)
+		}
 		file := filepath.Join(t.TempDir(), "f")
 		writeFile458(t, file, "x")
 		if res, err := PlaceRedisRDB(file, layout, bytes.NewReader(rdb)); err != nil || res.Placed {
@@ -521,11 +563,14 @@ func TestContainerHostPath(t *testing.T) {
 		"/named":              "/mnt/cache/x/named",
 	}
 	for in, want := range tests {
-		if got, ok := containerHostPath(in, binds, mounts); !ok || got != want {
+		if got, _, ok := containerHostPath(in, binds, mounts); !ok || got != want {
 			t.Errorf("%s -> %q, %v; want %q", in, got, ok, want)
 		}
 	}
-	if _, ok := containerHostPath("/data", nil, nil); ok {
+	if _, src, _ := containerHostPath("/data/sub", binds, mounts); src != "/mnt/user/appdata/redis" {
+		t.Errorf("mount source = %q", src)
+	}
+	if _, _, ok := containerHostPath("/data", nil, nil); ok {
 		t.Error("no mounts must not resolve")
 	}
 }
@@ -670,8 +715,8 @@ func TestRestoreReplaysMongoArchive(t *testing.T) {
 	if _, rest, _ := strings.Cut(restores[0].stdin(), "\n"); rest != string(archive) {
 		t.Error("archive not streamed after the config line")
 	}
-	if len(rec.removals(restores[0].opts.Cmd[4])) != 1 {
-		t.Error("config file not removed")
+	if restores[0].opts.Cmd[4] != mongoToolAuth || len(rec.fileWrites()) != 0 {
+		t.Errorf("mongorestore argv = %q", restores[0].opts.Cmd)
 	}
 	assertNoSecretOnArgv(t, rec, "s3cr3t")
 }
@@ -716,7 +761,11 @@ func TestPlaceDumpBeforeStartReasons(t *testing.T) {
 	writeFile458(t, broken, "REDIS0011-not-really")
 	r := dumpReplay{Kind: DatabaseRedis, Image: "redis:7"}
 	var ins restoreInspect
-	mounts := structuredHostMounts([]mounttypes.Mount{{Type: mounttypes.TypeBind, Source: dataDir, Target: "/data"}, {Type: mounttypes.TypeTmpfs, Target: "/tmp"}}, ins)
+	// A named volume whose name cannot be a path component is dropped.
+	if err := json.Unmarshal([]byte(`{"Mounts":[{"Type":"volume","Name":"../evil","Source":"/root","Destination":"/x"}]}`), &ins); err != nil {
+		t.Fatal(err)
+	}
+	mounts := restoredHostMounts([]mounttypes.Mount{{Type: mounttypes.TypeBind, Source: dataDir, Target: "/data"}, {Type: mounttypes.TypeTmpfs, Target: "/tmp"}}, ins, "/mnt/user/restore")
 	if len(mounts) != 1 {
 		t.Fatalf("mounts = %+v", mounts)
 	}
@@ -789,5 +838,278 @@ func TestDatabaseDumpArtifactNames(t *testing.T) {
 	writeFile458(t, filepath.Join(dir, "database.rdb.gz"), "x")
 	if got := findDatabaseDump(dir); filepath.Base(got) != "database.rdb.gz" {
 		t.Errorf("findDatabaseDump = %q", got)
+	}
+}
+
+// placeFixture792 stages a snapshot and returns placement inputs for a
+// server whose /data is bind-mounted from a fresh temporary directory.
+func placeFixture792(t *testing.T) (dataDir, staged string) {
+	t.Helper()
+	dataDir = t.TempDir()
+	staged = filepath.Join(t.TempDir(), RedisDumpFile)
+	writeFile458(t, staged, string(rdbFixture("REDIS0011")))
+	return dataDir, staged
+}
+
+// A tampered backup cannot steer the snapshot outside the restore's own
+// in-place locations: a bind (or named volume) sourced from /root/.ssh with
+// --dbfilename authorized_keys is refused before anything is written.
+func TestPlaceDumpBeforeStartRefusesTamperedBackup(t *testing.T) {
+	t.Parallel()
+
+	_, staged := placeFixture792(t)
+	r := dumpReplay{Kind: DatabaseRedis, Image: "redis:7", Args: []string{"redis-server", "--dbfilename", "authorized_keys"}}
+
+	placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{"/root/.ssh:/data"}, nil)
+	if placed || !strings.Contains(reason, "/root/.ssh") || !strings.Contains(reason, "outside the approved locations") {
+		t.Errorf("bind: %t %q", placed, reason)
+	}
+
+	var ins restoreInspect
+	if err := json.Unmarshal([]byte(`{"Mounts":[{"Type":"volume","Name":"keys","Source":"/root/.ssh","Destination":"/data"}]}`), &ins); err != nil {
+		t.Fatal(err)
+	}
+	placed, reason = placeDumpBeforeStart(t.Context(), "r", r, staged, nil, restoredHostMounts(nil, ins, ""))
+	if placed || !strings.Contains(reason, "outside the approved locations") {
+		t.Errorf("named volume: %t %q", placed, reason)
+	}
+
+	// A path the data directory reaches through the mount may not be one
+	// either: /mnt itself is not an in-place target.
+	placed, reason = placeDumpBeforeStart(t.Context(), "r", r, staged, []string{"/mnt:/data"}, nil)
+	if placed || !strings.Contains(reason, "outside the approved locations") {
+		t.Errorf("mount at /mnt: %t %q", placed, reason)
+	}
+
+	// File names are checked too: a dbfilename with a path is refused.
+	dataDir, _ := placeFixture792(t)
+	r.Args = []string{"redis-server", "--dbfilename", "../../etc/cron.d/x"}
+	if placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{dataDir + ":/data"}, nil); placed || !strings.Contains(reason, "not a plain file name") {
+		t.Errorf("path in dbfilename: %t %q", placed, reason)
+	}
+}
+
+// A symlink planted in the restored data tree cannot carry the snapshot
+// outside its mount: a symlinked intermediate directory, or a symlinked data
+// directory, is refused and the target is untouched.
+func TestPlaceDumpBeforeStartRefusesPlantedSymlink(t *testing.T) {
+	t.Parallel()
+
+	for _, dir := range []string{"/data/link/sub", "/data/link"} {
+		dataDir, staged := placeFixture792(t)
+		outside := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(outside, "sub"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(dataDir, "link")); err != nil {
+			t.Fatal(err)
+		}
+		r := dumpReplay{Kind: DatabaseRedis, Image: "redis:7", Args: []string{"redis-server", "--dir", dir}}
+		placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, []string{dataDir + ":/data"}, nil)
+		if placed || !strings.Contains(reason, "through a symlink") {
+			t.Errorf("%s: %t %q", dir, placed, reason)
+		}
+		for _, p := range []string{filepath.Join(outside, "dump.rdb"), filepath.Join(outside, "sub", "dump.rdb")} {
+			if _, err := os.Lstat(p); !os.IsNotExist(err) {
+				t.Errorf("%s: snapshot written through the symlink to %s", dir, p)
+			}
+		}
+	}
+}
+
+// The server's mounted redis.conf decides AOF and the data layout; flags
+// override it; and when the config cannot be read, or includes other files,
+// the snapshot is preserved rather than placed.
+func TestPlaceDumpBeforeStartHonoursRedisConf(t *testing.T) {
+	t.Parallel()
+
+	const confPath = "/usr/local/etc/redis/redis.conf"
+	tests := []struct {
+		name       string
+		conf       string // "" for no config mount
+		args       []string
+		workDir    string
+		env        []string
+		image      string
+		mkdir      string
+		wantPlaced string // path under dataDir; "" when refused
+		wantReason string
+		// bitnamiConf files are mounted at /opt/bitnami/redis/mounted-etc.
+		bitnamiConf map[string]string
+	}{
+		{name: "appendonly yes", conf: "# comment\n\nappendonly\nappendonly yes\n", args: []string{"redis-server", confPath}, wantReason: "AOF persistence is enabled"},
+		{name: "layout from config", conf: "dir /data/db\ndbfilename \"snap.rdb\"\nappendonly no\n", args: []string{"redis-server", confPath}, mkdir: "db", wantPlaced: "db/snap.rdb"},
+		{name: "flags override config", conf: "appendonly yes\n", args: []string{"redis-server", confPath, "--appendonly", "no"}, wantPlaced: "dump.rdb"},
+		{name: "leading .conf argument", conf: "APPENDONLY YES\n", args: []string{confPath}, wantReason: "AOF persistence is enabled"},
+		{name: "relative dir with working dir", conf: "dir ./\n", args: []string{"redis-server", confPath}, workDir: "/data", wantPlaced: "dump.rdb"},
+		{name: "relative dir without working dir", conf: "dir ./\n", args: []string{"redis-server", confPath}, wantReason: "relative"},
+		{name: "include", conf: "include /etc/redis/extra.conf\n", args: []string{"redis-server", confPath}, wantReason: "includes other config files"},
+		{name: "config not on a restored mount", args: []string{"redis-server", "/etc/redis/redis.conf"}, wantReason: "cannot read"},
+		{name: "bitnami default AOF", image: "bitnami/redis:7.4", wantReason: "AOF persistence is enabled"},
+		{name: "bitnami AOF disabled", image: "bitnami/redis:7.4", env: []string{"REDIS_AOF_ENABLED=no"}, mkdir: "data", wantPlaced: "data/dump.rdb"},
+		{name: "bitnami mounted overrides enable AOF", image: "bitnami/redis:7.4", env: []string{"REDIS_AOF_ENABLED=no"}, mkdir: "data",
+			bitnamiConf: map[string]string{"overrides.conf": "appendonly yes\n"}, wantReason: "AOF persistence is enabled"},
+		{name: "bitnami full config wins over overrides", image: "bitnami/redis:7.4", mkdir: "data",
+			bitnamiConf: map[string]string{"redis.conf": "appendonly no\ndir /bitnami/redis/data\n", "overrides.conf": "appendonly yes\n"}, wantPlaced: "data/dump.rdb"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dataDir, staged := placeFixture792(t)
+			if tt.mkdir != "" {
+				if err := os.MkdirAll(filepath.Join(dataDir, tt.mkdir), 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			image := tt.image
+			if image == "" {
+				image = "redis:7"
+			}
+			target := "/data"
+			if strings.HasPrefix(image, "bitnami/") {
+				target = "/bitnami/redis"
+			}
+			binds := []string{dataDir + ":" + target}
+			if tt.conf != "" {
+				confDir := t.TempDir()
+				writeFile458(t, filepath.Join(confDir, "redis.conf"), tt.conf)
+				binds = append(binds, confDir+":/usr/local/etc/redis:ro")
+			}
+			if tt.bitnamiConf != nil {
+				confDir := t.TempDir()
+				for name, body := range tt.bitnamiConf {
+					writeFile458(t, filepath.Join(confDir, name), body)
+				}
+				binds = append(binds, confDir+":/opt/bitnami/redis/mounted-etc")
+			}
+			r := dumpReplay{Kind: DatabaseRedis, Image: image, Env: tt.env, Args: tt.args, WorkingDir: tt.workDir}
+			placed, reason := placeDumpBeforeStart(t.Context(), "r", r, staged, binds, nil)
+			if tt.wantPlaced != "" {
+				if !placed || readFile458(t, filepath.Join(dataDir, tt.wantPlaced)) != string(rdbFixture("REDIS0011")) {
+					t.Fatalf("placed %t %q, want %s", placed, reason, tt.wantPlaced)
+				}
+				return
+			}
+			if placed || !strings.Contains(reason, tt.wantReason) {
+				t.Fatalf("placed %t %q, want reason %q", placed, reason, tt.wantReason)
+			}
+			if _, err := os.Stat(filepath.Join(dataDir, "dump.rdb")); !os.IsNotExist(err) {
+				t.Error("snapshot placed although refused")
+			}
+		})
+	}
+}
+
+// Bitnami Valkey's optional mounted config is named after the app.
+func TestRedisConfigFileBitnamiValkey(t *testing.T) {
+	t.Parallel()
+
+	if f, optional := redisConfigFiles(DatabaseValkey, "bitnami/valkey:8", nil, nil); len(f) != 2 || f[0] != "/opt/bitnami/valkey/mounted-etc/valkey.conf" || f[1] != "/opt/bitnami/valkey/mounted-etc/overrides.conf" || !optional {
+		t.Errorf("config = %q, %t", f, optional)
+	}
+	if f, _ := redisConfigFiles(DatabaseRedis, "redis:7", nil, []string{"redis-server", "--port", "6380"}); f != nil {
+		t.Errorf("flags only = %q", f)
+	}
+}
+
+// readRestoredFile refuses anything but a small regular file.
+func TestReadRestoredFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("#", redisConfigMaxBytes+1)
+	writeFile458(t, filepath.Join(dir, "big.conf"), big)
+	binds := []string{dir + ":/etc/redis"}
+	for p, wantAbsent := range map[string]bool{"/etc/redis/sub": false, "/etc/redis/big.conf": false, "/etc/redis/missing.conf": true} {
+		if _, reason, absent := readRestoredFile(p, binds, nil); !strings.Contains(reason, "not a readable regular file") || absent != wantAbsent {
+			t.Errorf("%s: %q absent %t", p, reason, absent)
+		}
+	}
+	if _, _, absent := readRestoredFile("/elsewhere/x.conf", binds, nil); !absent {
+		t.Error("unmounted path not absent")
+	}
+	if _, reason, absent := readRestoredFile("/etc/redis/no/such/dir/x.conf", binds, nil); !absent || reason == "" {
+		t.Errorf("missing directory: %q absent %t", reason, absent)
+	}
+}
+
+// A BGSAVE refused because another save is running waits for that save to
+// finish, then asks again, so the snapshot is never older than the request.
+func TestRedisBGSaveWaitsForRunningSave(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	bgsaves, saves, running := 0, 5, true
+	f := &fakeDocker458{}
+	route := func(o client.ExecCreateOptions) execScript {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case cmdHas(o, "INFO"):
+			if running {
+				running = false // the other save finishes after this poll
+				return execOut(redisInfoPersistence(1, 100, "ok", saves))
+			}
+			return execOut(redisInfoPersistence(0, 100, "ok", saves))
+		case cmdHas(o, "BGSAVE"):
+			bgsaves++
+			if bgsaves == 1 {
+				saves++ // the running save completes
+				return execOut("ERR Background save already in progress\n")
+			}
+			saves++ // ours completes by the next poll
+			return execOut("Background saving started\n")
+		}
+		return execFail(1, "")
+	}
+	installRoutedExec(f, route)
+	if err := (&ContainerHandler{cli: f}).redisBGSave(t.Context(), "c", RedisConnection{CLI: "redis-cli"}); err != nil {
+		t.Fatal(err)
+	}
+	if bgsaves != 2 {
+		t.Errorf("BGSAVE sent %d times, want 2", bgsaves)
+	}
+
+	// Cancelled while waiting for the running save.
+	f2 := &fakeDocker458{}
+	ctx, cancel := context.WithCancel(t.Context())
+	installRoutedExec(f2, func(o client.ExecCreateOptions) execScript {
+		switch {
+		case cmdHas(o, "INFO"):
+			return execOut(redisInfoPersistence(1, 100, "ok", 1))
+		case cmdHas(o, "BGSAVE"):
+			cancel()
+			return execOut("ERR Background save already in progress\n")
+		}
+		return execFail(1, "")
+	})
+	if err := (&ContainerHandler{cli: f2}).redisBGSave(ctx, "c", RedisConnection{CLI: "redis-cli"}); err == nil {
+		t.Error("cancelled wait succeeded")
+	}
+}
+
+// A snapshot saved without a checksum is kept, but recorded as not
+// validated, with a warning.
+func TestRedisDumpWithoutChecksumIsUnverified(t *testing.T) {
+	t.Parallel()
+
+	rdb := rdbFixtureNoChecksum("REDIS0011")
+	f := backupFake458(redisContainer792(t, "redis:7", nil, nil))
+	installRoutedExec(f, func(o client.ExecCreateOptions) execScript {
+		if cmdHas(o, "--rdb") {
+			return execOut(string(rdb), redisRDBStderr)
+		}
+		return execFail(127, "unexpected")
+	})
+	res, err := (&ContainerHandler{cli: f}).Backup(t.Context(), dumpItem792("redis"), t.TempDir(), noopProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := dumpReport790(t, res)
+	if !rep.Captured || rep.Meta.Validated || len(rep.Warnings) != 1 || !strings.Contains(rep.Warnings[0], "rdbchecksum no") {
+		t.Fatalf("report = %+v", rep)
 	}
 }

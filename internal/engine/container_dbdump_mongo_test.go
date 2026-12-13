@@ -2,9 +2,11 @@ package engine
 
 import (
 	"bytes"
-	"context"
+	"encoding/binary"
 	"io"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,9 +51,9 @@ func dumpItem792(name string) BackupItem {
 }
 
 // A replica-set member is dumped with --oplog; credentials reach mongodump
-// only through the ephemeral --config file written from stdin, which is
-// removed afterwards; the classic Restore Point holds database.archive and
-// its metadata records the oplog.
+// only through --config on a pipe filled from stdin, with no file written
+// and nothing to remove; the classic Restore Point holds database.archive
+// and its metadata records the oplog.
 func TestMongoReplicaSetDumpUsesOplogAndConfigFile(t *testing.T) {
 	t.Parallel()
 
@@ -88,9 +90,8 @@ func TestMongoReplicaSetDumpUsesOplogAndConfigFile(t *testing.T) {
 		t.Fatalf("mongodump execs = %d", len(dumps))
 	}
 	argv := dumps[0].opts.Cmd
-	cfg := argv[4]
-	if !strings.HasPrefix(cfg, "/tmp/.vault-mongo-") || !strings.HasSuffix(cfg, ".yaml") {
-		t.Fatalf("config path = %q", cfg)
+	if argv[4] != mongoToolAuth || !strings.Contains(argv[2], "--config=/dev/fd/3") {
+		t.Fatalf("argv = %q", argv)
 	}
 	if got := strings.Join(argv[5:], " "); got != "mongodump --archive --oplog" {
 		t.Errorf("tool argv = %q", got)
@@ -104,9 +105,8 @@ func TestMongoReplicaSetDumpUsesOplogAndConfigFile(t *testing.T) {
 	if len(dumps[0].opts.Env) != 0 {
 		t.Errorf("mongodump exec env = %v, want none", dumps[0].opts.Env)
 	}
-	rms := rec.removals(cfg)
-	if len(rms) != 1 {
-		t.Errorf("config file removals = %d, want 1", len(rms))
+	if w := rec.fileWrites(); len(w) != 0 {
+		t.Errorf("execs touching files: %q", w[0].joined())
 	}
 	probes := rec.find("vault-topology")
 	if len(probes) != 1 || !strings.Contains(probes[0].joined(), "--port 27018") || probes[0].stdin() != "" || len(probes[0].opts.Env) != 0 {
@@ -157,8 +157,8 @@ func TestMongoStandaloneUnauthenticatedDump(t *testing.T) {
 	if dump.opts.AttachStdin {
 		t.Error("an unauthenticated dump needs no stdin")
 	}
-	if len(rec.removals("")) != 0 {
-		t.Error("no config file, so nothing to remove")
+	if len(rec.fileWrites()) != 0 {
+		t.Error("an unauthenticated dump touches no file")
 	}
 }
 
@@ -247,8 +247,9 @@ func TestMongoDumpScopingAndProbeFailure(t *testing.T) {
 	}
 }
 
-// Every mongodump failure fails soft and still removes the config file.
-func TestMongoDumpFailuresFailSoftAndRemoveConfig(t *testing.T) {
+// Every mongodump failure fails soft, and none leaves a credentials file to
+// clean up. Database tools too old for --config get a clear message.
+func TestMongoDumpFailuresFailSoft(t *testing.T) {
 	t.Parallel()
 
 	good := mongoArchiveFixture(2)
@@ -257,10 +258,11 @@ func TestMongoDumpFailuresFailSoftAndRemoveConfig(t *testing.T) {
 		dump        execScript
 		env         []string
 		wantFailure string
-		wantRemoval bool
 	}{
 		{name: "authentication failed", dump: execFail(1, "Failed: can't create session: failed to connect to mongodb://localhost:27017/: connection() error occurred during connection handshake: auth error: sasl conversation error: unable to authenticate using mechanism \"SCRAM-SHA-256\": (AuthenticationFailed) Authentication failed.\n"),
-			env: []string{"MONGO_INITDB_ROOT_USERNAME=u", "MONGO_INITDB_ROOT_PASSWORD=wrong"}, wantFailure: "Authentication failed", wantRemoval: true},
+			env: []string{"MONGO_INITDB_ROOT_USERNAME=u", "MONGO_INITDB_ROOT_PASSWORD=wrong"}, wantFailure: "Authentication failed"},
+		{name: "tools older than 100.3.0", dump: execFail(2, "error parsing command line options: unknown option \"config\"\n"),
+			env: []string{"MONGO_INITDB_ROOT_USERNAME=u", "MONGO_INITDB_ROOT_PASSWORD=pw"}, wantFailure: "older than 100.3.0"},
 		{name: "empty output", dump: execOut(""), wantFailure: "the dump was empty"},
 		{name: "not an archive", dump: execOut("this is not an archive at all"), wantFailure: "missing the mongodump archive magic number"},
 		{name: "truncated archive", dump: execOut(string(good[:len(good)-7])), wantFailure: "truncated"},
@@ -293,49 +295,80 @@ func TestMongoDumpFailuresFailSoftAndRemoveConfig(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(dest, MongoDumpFile+".zst")); !os.IsNotExist(err) {
 				t.Error("a failed dump must leave no partial artefact")
 			}
-			if got := len(rec.removals("/tmp/.vault-mongo-")); (got == 1) != tt.wantRemoval {
-				t.Errorf("config removals = %d, want removal %t", got, tt.wantRemoval)
+			if w := rec.fileWrites(); len(w) != 0 {
+				t.Errorf("execs touching files: %q", w[0].joined())
 			}
 		})
 	}
 }
 
-// A cancelled dump still removes the config file: the removal exec runs on
-// a context detached from the cancelled one.
-func TestMongoConfigRemovedOnCancel(t *testing.T) {
+// The wrapper hands the configuration line to the tool on /dev/fd/3 and the
+// rest of stdin on the tool's stdin, writing no file. Run with the local sh
+// against a stand-in tool that records what it read.
+func TestMongoToolScriptPipesConfig(t *testing.T) {
 	t.Parallel()
 
-	f := backupFake458(mongoContainer792(t, "mongo:7", []string{"MONGO_INITDB_ROOT_USERNAME=u", "MONGO_INITDB_ROOT_PASSWORD=pw"}, nil))
-	ctx, cancel := context.WithCancel(t.Context())
-	var removalCtxErr error
-	removed := false
-	installRoutedExec(f, func(o client.ExecCreateOptions) execScript {
-		switch {
-		case cmdHas(o, "mongodump"):
-			cancel()
-			return execFail(130, "killed")
-		case o.Cmd[0] == "rm":
-			removed = true
-			return execOut("")
-		}
-		return execOut("vault-topology:standalone\n")
-	})
-	inner := f.execCreate
-	f.execCreate = func(c context.Context, id string, o client.ExecCreateOptions) (client.ExecCreateResult, error) {
-		if o.Cmd[0] == "rm" {
-			removalCtxErr = c.Err()
-		}
-		return inner(c, id, o)
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
 	}
-	h := &ContainerHandler{cli: f}
-	dump := h.PreStopDatabaseDump(ctx, LiveDumpRequest{ContainerID: "mongoid", ItemName: "mongo", Image: "mongo:7",
-		Env: []string{"MONGO_INITDB_ROOT_USERNAME=u", "MONGO_INITDB_ROOT_PASSWORD=pw"}, Running: true, StageDir: t.TempDir()})
-	defer dump.Cleanup()
-	if dump.Report.Captured || dump.Report.Failure == "" {
-		t.Fatalf("report = %+v", dump.Report)
+	dir := t.TempDir()
+	cfgOut, stdinOut := filepath.Join(dir, "cfg"), filepath.Join(dir, "stdin")
+	// The stand-in tool: its last argument is --config=<path>.
+	tool := []string{"sh", "-c", `for a; do c="$a"; done; cat "${c#--config=}" > "$1"; cat > "$2"`, "tool", cfgOut, stdinOut}
+	line := `{uri: 'mongodb://u@localhost:27017/?authSource=admin', password: 'p w'}`
+	archive := "\x6d\xe2\x99\x81 archive bytes\nsecond line"
+	run := func(mode string, stdin string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), sh, append([]string{"-c", mongoToolScript, "sh", mode}, tool...)...) // #nosec G204 -- fixed test script
+		cmd.Dir = dir
+		cmd.Stdin = strings.NewReader(stdin)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("script: %v: %s", err, out)
+		}
 	}
-	if !removed || removalCtxErr != nil {
-		t.Fatalf("removed = %t, removal ctx err = %v", removed, removalCtxErr)
+	run(mongoToolAuth, line+"\n"+archive)
+	if got := readFile458(t, cfgOut); got != line+"\n" {
+		t.Errorf("config read = %q", got)
+	}
+	if got := readFile458(t, stdinOut); got != archive {
+		t.Errorf("stdin read = %q", got)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 2 {
+		t.Errorf("files left: %v", entries)
+	}
+
+	// Without credentials the tool runs as given and gets stdin untouched.
+	tool[2] = `cat > "$2"; echo none > "$1"`
+	run("", archive)
+	if got := readFile458(t, stdinOut); got != archive {
+		t.Errorf("unauthenticated stdin = %q", got)
+	}
+	// No configuration line at all is an error.
+	cmd := exec.CommandContext(t.Context(), sh, "-c", mongoToolScript, "sh", mongoToolAuth, "true") // #nosec G204 -- fixed test script
+	cmd.Stdin = strings.NewReader("")
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "no tool configuration") {
+		t.Errorf("empty stdin: %v %s", err, out)
+	}
+}
+
+// The username is escaped by the URI userinfo rules, so "@", ":" and "/"
+// cannot change the host or the authentication source.
+func TestMongoConfigLineEscapesUser(t *testing.T) {
+	t.Parallel()
+
+	line, err := MongoConnection{User: "a@b:c/d%", Password: "p", AuthDB: "admin", Port: 27018}.configLine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{uri: 'mongodb://a%40b%3Ac%2Fd%25@localhost:27018/?authSource=admin&directConnection=true', password: 'p'}` + "\n"
+	if line != want {
+		t.Fatalf("line = %q, want %q", line, want)
+	}
+	u, err := url.Parse(strings.TrimSuffix(strings.TrimPrefix(line, "{uri: '"), "', password: 'p'}\n"))
+	if err != nil || u.User.Username() != "a@b:c/d%" || u.Host != "localhost:27018" {
+		t.Errorf("parsed back: %v %+v", err, u)
 	}
 }
 
@@ -415,8 +448,8 @@ func TestReplayMongoArchive(t *testing.T) {
 		if !strings.Contains(line, "password: 'pw'") || rest != string(archive) {
 			t.Errorf("stdin = config %q + %d archive bytes", line, len(rest))
 		}
-		if len(rec.removals(call.opts.Cmd[4])) != 1 {
-			t.Error("config file not removed after replay")
+		if call.opts.Cmd[4] != mongoToolAuth || len(rec.fileWrites()) != 0 {
+			t.Errorf("replay argv = %q", call.opts.Cmd)
 		}
 		assertNoSecretOnArgv(t, rec, "pw")
 	}
@@ -486,4 +519,101 @@ func TestValidateMongoArchive(t *testing.T) {
 
 func bsonLen792(b []byte) int {
 	return int(uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24)
+}
+
+// Every namespace must reach its end-of-file block: an archive cut at any
+// block boundary short of the end is rejected, views (which have no data)
+// are exempt, and a time-series collection may close under its buckets
+// namespace.
+func TestMongoArchiveNamespaceAccounting(t *testing.T) {
+	t.Parallel()
+
+	full, ends := mongoArchiveBuild([]archiveNS{
+		{db: "app", coll: "users", docs: 4, segments: 2},
+		{db: "app", coll: "empty"},
+		{db: "app", coll: "active_users", kind: "view"},
+		{db: "app", coll: "metrics", kind: "timeseries", dataColl: "system.buckets.metrics", docs: 2},
+		{db: "admin", coll: "system.users", docs: 1},
+	})
+	if _, err := ValidateMongoArchive(bytes.NewReader(full)); err != nil {
+		t.Fatalf("complete archive: %v", err)
+	}
+	if ends[len(ends)-1] != len(full) {
+		t.Fatal("fixture does not end on a terminator")
+	}
+	for _, end := range ends[:len(ends)-1] {
+		if _, err := ValidateMongoArchive(bytes.NewReader(full[:end])); err == nil || !strings.Contains(err.Error(), "never reached its end-of-file block") {
+			t.Errorf("cut after %d of %d bytes: %v", end, len(full), err)
+		}
+	}
+
+	// A prelude-only archive of an empty server is complete.
+	if empty, _ := mongoArchiveBuild(nil); func() error { _, err := ValidateMongoArchive(bytes.NewReader(empty)); return err }() != nil {
+		t.Error("archive of an empty server rejected")
+	}
+
+	header := func(db, coll string, eof bool) []byte {
+		return bsonDoc("db", db, "collection", coll, "EOF", eof, "CRC", int64(0))
+	}
+	doc := bsonDoc("_id", int32(1))
+	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	prelude, _ := mongoArchiveBuild(nil)
+	bad := map[string]struct {
+		b    []byte
+		want string
+	}{
+		"body after an EOF header": {cat(prelude, header("a", "c", true), doc, archiveTerminator), "has a body document"},
+		"data after EOF":           {cat(prelude, header("a", "c", true), archiveTerminator, header("a", "c", false), doc, archiveTerminator), "continues after its end-of-file block"},
+		"unparseable header":       {cat(prelude, []byte{9, 0, 0, 0, 0x02, 'd', 'b', 0, 0}, archiveTerminator), "unreadable archive header"},
+	}
+	for name, tc := range bad {
+		if _, err := ValidateMongoArchive(bytes.NewReader(tc.b)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// bsonHeaderFields skips every BSON type a header can hold and refuses
+// malformed values rather than looping or reading past the document.
+func TestBSONHeaderFields(t *testing.T) {
+	t.Parallel()
+
+	elem := func(typ byte, name string, val []byte) []byte {
+		return append(append([]byte{typ}, append([]byte(name), 0)...), val...)
+	}
+	doc := func(elems ...[]byte) []byte {
+		body := append(bytes.Join(elems, nil), 0)
+		return append(binary.LittleEndian.AppendUint32(nil, uint32(len(body)+4)), body...) // #nosec G115 -- tiny test docs
+	}
+	str := func(s string) []byte {
+		return append(append(binary.LittleEndian.AppendUint32(nil, uint32(len(s)+1)), s...), 0) // #nosec G115 -- tiny test strings
+	}
+	sub := doc(elem(0x10, "x", []byte{1, 0, 0, 0}))
+	good := doc(
+		elem(0x01, "d", make([]byte, 8)), elem(0x07, "oid", make([]byte, 12)), elem(0x09, "t", make([]byte, 8)),
+		elem(0x0a, "n", nil), elem(0x11, "ts", make([]byte, 8)), elem(0x13, "dec", make([]byte, 16)),
+		elem(0x7f, "max", nil), elem(0xff, "min", nil), elem(0x03, "sub", sub), elem(0x04, "arr", sub),
+		elem(0x05, "bin", append(binary.LittleEndian.AppendUint32(nil, 2), 0, 'a', 'b')), elem(0x0e, "sym", str("s")),
+		elem(0x02, "db", str("app")), elem(0x02, "collection", str("users")), elem(0x02, "type", str("timeseries")),
+		elem(0x08, "EOF", []byte{1}),
+	)
+	h, err := bsonHeaderFields(good)
+	if err != nil || h != (archiveHeader{db: "app", collection: "users", kind: "timeseries", eof: true}) {
+		t.Fatalf("fields = %+v, %v", h, err)
+	}
+	bad := map[string][]byte{
+		"length mismatch":     append(doc(elem(0x0a, "n", nil)), 0),
+		"unterminated name":   append(binary.LittleEndian.AppendUint32(nil, 8), 0x0a, 'n', 'n', 0),
+		"unsupported type":    doc(elem(0x06, "undef", []byte{1, 0, 0, 0})),
+		"truncated length":    doc(elem(0x02, "s", []byte{1, 0})),
+		"zero-length subdoc":  doc(elem(0x03, "sub", []byte{0, 0, 0, 0})),
+		"value past the end":  doc(elem(0x02, "s", str("abc")[:6])),
+		"string without null": doc(elem(0x02, "s", []byte{2, 0, 0, 0, 'a', 'b'})),
+		"truncated fixed":     doc(elem(0x12, "i", []byte{1, 2})),
+	}
+	for name, b := range bad {
+		if _, err := bsonHeaderFields(b); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
 }
