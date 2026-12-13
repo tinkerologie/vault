@@ -1,5 +1,6 @@
 <script>
   import JobChannelPicker from '../components/notifications/JobChannelPicker.svelte'
+  import JobDeadMansSwitch from '../components/deadMansSwitch/JobDeadMansSwitch.svelte'
   import { createStepFocus } from '../lib/dialog.js'
   import { onMount, tick, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
@@ -1252,6 +1253,12 @@
   let hasZFS = $derived(form.items.some(i => i.item_type === 'zfs'))
   let selectedVMItems = $derived(form.items.filter(i => i.item_type === 'vm'))
   let selectedContainerItems = $derived(form.items.filter(i => i.item_type === 'container'))
+  // Container Group names already used in this Job, offered as suggestions (#800).
+  let jobContainerGroups = $derived(
+    [...new Set(selectedContainerItems.map((i) => parseItemSettings(i).group).filter((g) => typeof g === 'string' && g.trim()).map((g) => g.trim()))].sort((a, b) =>
+      a.localeCompare(b),
+    ),
+  )
   let selectedFolderItems = $derived(form.items.filter(i => i.item_type === 'folder'))
   let vmRestoreVerifyErrors = $derived(selectedVMItems.map(getVMRestoreVerifyError).filter(Boolean))
 
@@ -2215,6 +2222,13 @@
           </details>
         </div>
 
+        <!-- Advanced: Dead Man's Switch (#788) -->
+        <div class="relative">
+          {#key editing?.id}
+            <JobDeadMansSwitch jobId={editing?.id ?? null} />
+          {/key}
+        </div>
+
         <!-- Advanced: Verification -->
         <div class="relative">
           {@render summaryTip("Backup Verification", "Right after each backup, re-reads the archive and checksums it to confirm nothing was corrupted in transit. Adds time but catches problems while you can still re-run. Recommended: on for important jobs.")}
@@ -2549,6 +2563,7 @@
                   <ContainerItemOverrides
                     name={cItem.item_name}
                     settings={parseItemSettings(cItem)}
+                    groups={jobContainerGroups}
                     onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
                   />
 

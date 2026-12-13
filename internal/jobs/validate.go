@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/scheduler"
@@ -175,6 +177,37 @@ func validateStopTimeout(field string, seconds int) error {
 // overrides (#798). Settings that do not parse are left to the existing
 // item handling, which treats them as empty.
 func validateContainerItemSettings(items []db.JobItem) error {
+	if err := validateContainerItemFields(items); err != nil {
+		return err
+	}
+	return validateGroupsBackSomethingUp(items)
+}
+
+// validateGroupsBackSomethingUp rejects a Container Group whose containers
+// are all Coordinate stop/start only (#800): such a group would stop and
+// start its containers on every run without backing anything up.
+func validateGroupsBackSomethingUp(items []db.JobItem) error {
+	backed := map[string]bool{}
+	var groups []string
+	for _, item := range items {
+		g := item.ContainerGroup()
+		if g == "" {
+			continue
+		}
+		if _, seen := backed[g]; !seen {
+			groups = append(groups, g)
+		}
+		backed[g] = backed[g] || !item.IsCoordinateOnly()
+	}
+	for _, g := range groups {
+		if !backed[g] {
+			return invalid("skip_backup", "Container Group %q has no container that is backed up: clear Coordinate stop/start only on at least one of its containers", g)
+		}
+	}
+	return nil
+}
+
+func validateContainerItemFields(items []db.JobItem) error {
 	for _, item := range items {
 		if item.ItemType != "container" {
 			continue
@@ -187,6 +220,9 @@ func validateContainerItemSettings(items []db.JobItem) error {
 			if _, isBool := v.(bool); !isBool {
 				return invalid("no_stop", "no_stop for %s must be true or false", item.ItemName)
 			}
+		}
+		if err := validateContainerGroup(item.ItemName, settings); err != nil {
+			return err
 		}
 		if v, ok := settings["snapshot_resume"]; ok && v != nil {
 			if s, isStr := v.(string); !isStr || (s != "inherit" && s != "on" && s != "off") {
@@ -203,6 +239,35 @@ func validateContainerItemSettings(items []db.JobItem) error {
 		}
 		if err := validateStopTimeout("stop_timeout_seconds", int(n)); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// validateContainerGroup checks Container Group membership (#800): group is
+// a name of at most db.MaxContainerGroupNameRunes runes without control
+// characters, and skip_backup (Coordinate stop/start only) is a boolean that
+// may be true only for a grouped container.
+func validateContainerGroup(name string, settings map[string]any) error {
+	if v, ok := settings["group"]; ok && v != nil {
+		g, isStr := v.(string)
+		if !isStr {
+			return invalid("group", "group for %s must be a name", name)
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(g)) > db.MaxContainerGroupNameRunes {
+			return invalid("group", "group for %s must be at most %d characters", name, db.MaxContainerGroupNameRunes)
+		}
+		if strings.IndexFunc(g, unicode.IsControl) >= 0 {
+			return invalid("group", "group for %s must not contain control characters", name)
+		}
+	}
+	if v, ok := settings["skip_backup"]; ok && v != nil {
+		skip, isBool := v.(bool)
+		if !isBool {
+			return invalid("skip_backup", "skip_backup for %s must be true or false", name)
+		}
+		if skip && db.ContainerGroupName(settings) == "" {
+			return invalid("skip_backup", "skip_backup for %s needs a Container Group: a container that is not backed up is only stopped and started with its group", name)
 		}
 	}
 	return nil

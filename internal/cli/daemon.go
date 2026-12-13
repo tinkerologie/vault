@@ -24,6 +24,7 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
+	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/logbuf"
@@ -31,6 +32,7 @@ import (
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/operatorproof"
+	"github.com/tinkerologie/vault/internal/outbound"
 	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -725,6 +727,11 @@ var daemonCmd = &cobra.Command{
 		// Runs and Anomalies (ADR 0015). It holds no goroutines while idle.
 		notifyDispatcher := notify.NewDispatcher(database, notify.Env{})
 		srv.Runner().SetNotifier(notifyDispatcher)
+		// Dead Man's Switch (#788): per-Job check-ins follow the runner; the
+		// Global check-in loop runs as a daemon worker below.
+		deadMansSwitch := dms.NewService(database, version, outbound.Options{})
+		srv.Runner().SetDeadMansSwitch(deadMansSwitch)
+		srv.SetDeadMansSwitchReconfigure(deadMansSwitch.Reconfigure)
 		anomalyEvaluator := buildAnomalyEvaluator(database, srv, notifyDispatcher)
 		if anomalyEvaluator != nil {
 			srv.Runner().SetEvaluator(anomalyEvaluator)
@@ -751,6 +758,7 @@ var daemonCmd = &cobra.Command{
 			snapshots:            snapshotMgr,
 			evaluator:            anomalyEvaluator,
 			notifications:        notifyDispatcher,
+			deadMansSwitch:       deadMansSwitch,
 			heartbeatPath:        filepath.Join(hbDir, "heartbeat"),
 			discovery:            mdns,
 			addr:                 addr,

@@ -328,3 +328,41 @@ func closeContainerCtl(ctl containerController) {
 		log.Printf("runner: closing Docker client: %v", err)
 	}
 }
+
+// containerItemSettings is the engine settings of a container item that
+// come from the Job and the item itself: stop timeout, Snapshot-and-Resume,
+// Keep running, mounts and exclusions, and the Database Dump. Batch
+// orchestration (#800) builds its read-only probes from the same settings,
+// so a probe sees exactly the volumes the backup will read.
+func containerItemSettings(job db.Job, settings map[string]any, globalExcludes []string, appdataPath string, labelExclusions bool) map[string]any {
+	out := map[string]any{"container_mode": job.ContainerMode}
+	if t := effectiveStopTimeout(job, settings); t > 0 {
+		out["stop_timeout_seconds"] = t
+	}
+	if effectiveSnapshotResume(job, settings) {
+		out["snapshot_resume"] = true
+	}
+	if noStop, ok := settings["no_stop"].(bool); ok && noStop {
+		out["no_stop"] = true
+	}
+	// Merge here rather than in the engine: this is the only layer with
+	// both the settings table and the per-item blob, and every engine
+	// consumer already reads exclude_paths, so they all pick the global
+	// list up without change.
+	if merged := mergeExclusions(settings["exclude_paths"], globalExcludes); len(merged) > 0 {
+		out["exclude_paths"] = merged
+	}
+	for _, k := range []string{"excluded_mounts", "included_mounts", "appdata_only"} {
+		if v, ok := settings[k]; ok {
+			out[k] = v
+		}
+	}
+	out["appdata_path"] = appdataPath
+	out["label_exclusions_enabled"] = labelExclusions
+	// Opt-in per item: a dump runs commands inside a live container and
+	// costs extra space, so it is never assumed.
+	if dd, ok := settings["database_dump"]; ok {
+		out["database_dump"] = dd
+	}
+	return out
+}

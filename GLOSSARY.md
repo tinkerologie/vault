@@ -24,6 +24,10 @@ _Avoid_: stack, batch when referring to a subset of a Job's containers
 The order a Job stops and restarts its containers: the Unraid Docker-tab order, or the Job's own item order. Containers stop in the reverse of their start order.
 _Avoid_: priority, boot order when referring to a Job's container sequence
 
+**Coordinate stop/start only**:
+A grouped container that Vault stops and starts with its Container Group but does not back up (`skip_backup`).
+_Avoid_: stop-only, skip when referring to a group member left out of the backup
+
 **Autostart Delay**:
 The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
 _Avoid_: start delay, sleep
@@ -172,6 +176,10 @@ _Avoid_: remote copy, replication
 An installation-wide warning raised when retained Restore Points exist but none is an Offsite Copy, unless the operator has acknowledged an external offsite copy or the instance is a read-only replica.
 _Avoid_: 3-2-1 rule, per-run alert
 
+**Setup Readiness Checklist**:
+A guided list of steps towards a trustworthy setup (first clean Backup Run, Offsite Copy, alerts, protected Server Key, exported Disaster Recovery Kit) that Vault ticks off from recorded state. It collapses for good once every step has been complete or the operator hides it; later regressions are reported by the dedicated warnings.
+_Avoid_: onboarding wizard, Recovery Readiness (the Disaster Recovery protection score)
+
 **Anomaly**:
 A recorded condition requiring attention in backup operations or protection coverage.
 _Avoid_: repair, failed run
@@ -189,8 +197,16 @@ A registered kind of alert, such as `backup.failure`, `restore.success` or `anom
 _Avoid_: notification type, trigger
 
 **Dead Man's Switch**:
-An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running.
+An external push heartbeat monitor that Vault pings on a schedule or after a Backup Run so silence or an explicit failure signal alerts the operator when Vault itself stops running. The **Global** switch checks in on a fixed interval with the installation's backup health; a **per-Job** switch checks in after each Backup Run of one Job. Modes: Healthchecks.io, Uptime Kuma and Generic URL.
 _Avoid_: pull health check, notification channel
+
+**Check-in**:
+One ping a Dead Man's Switch sends to its monitor: healthy, fail, or (Healthchecks.io, per-Job) start. An unhealthy check-in is withheld instead when the operator asks, or always in Generic URL mode, so the monitor alerts when its grace period runs out.
+_Avoid_: heartbeat when referring to one ping, notification
+
+**Test Ping**:
+A healthy check-in sent on demand from Settings or the Job Editor to prove a Dead Man's Switch reaches its monitor. It reports the HTTP status and latency and does not change the switch's Last ping status.
+_Avoid_: test notification
 
 ## Replication and recovery
 

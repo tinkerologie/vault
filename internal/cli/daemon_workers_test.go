@@ -201,3 +201,61 @@ func TestDaemonWorkersDrainNotificationsBeforeFinalSnapshot(t *testing.T) {
 		}
 	})
 }
+
+// fakeDeadMansSwitch records that its loop ran and stopped, and the drain.
+type fakeDeadMansSwitch struct {
+	running  chan struct{}
+	stopped  chan struct{}
+	drained  chan time.Duration
+	snapshot string
+	sawSnap  bool
+}
+
+func (f *fakeDeadMansSwitch) Run(ctx context.Context) {
+	close(f.running)
+	<-ctx.Done()
+	close(f.stopped)
+}
+
+func (f *fakeDeadMansSwitch) Shutdown(ctx context.Context) error {
+	deadline, _ := ctx.Deadline()
+	_, err := os.Stat(f.snapshot)
+	f.sawSnap = err == nil
+	f.drained <- time.Until(deadline)
+	return nil
+}
+
+// The Global check-in loop runs with the daemon and stops on shutdown; the
+// per-Job check-ins drain, bounded, before the final snapshot.
+func TestDaemonWorkersRunAndStopDeadMansSwitch(t *testing.T) {
+	d := openTestDB(t)
+	path := filepath.Join(t.TempDir(), "final.db")
+	sw := &fakeDeadMansSwitch{running: make(chan struct{}), stopped: make(chan struct{}), drained: make(chan time.Duration, 1), snapshot: path}
+	ctx, cancel := context.WithCancel(t.Context())
+	workers := daemonWorkers{
+		scheduler:      scheduler.New(d, func(int64) {}),
+		snapshots:      db.NewSnapshotManager(d, path, path),
+		deadMansSwitch: sw,
+	}
+	shutdown := workers.start(ctx)
+	select {
+	case <-sw.running:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dead man's switch loop did not start")
+	}
+	cancel()
+	shutdown.WaitForDispatch()
+	shutdown.Join()
+	select {
+	case <-sw.stopped:
+	default:
+		t.Fatal("Join returned before the loop stopped")
+	}
+	budget := <-sw.drained
+	if budget <= 0 || budget > notificationDrainTimeout {
+		t.Fatalf("drain budget = %v", budget)
+	}
+	if sw.sawSnap {
+		t.Fatal("final snapshot written before the per-Job check-ins drained")
+	}
+}

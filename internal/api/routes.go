@@ -242,6 +242,13 @@ func (s *Server) setupRoutes() *chi.Mux {
 		s.mountHandler = mountH
 		drillH := handlers.NewDrillHandler(s.db, s.drills)
 
+		// Dead Man's Switch (#788): Global under /dead-mans-switch, per-Job
+		// under /jobs/{id}. Test Pings reach operator-chosen monitors through
+		// the outbound SSRF policy and are rate limited like channel tests.
+		dmsH := handlers.NewDeadMansSwitchHandler(s.db, s.config.Version)
+		s.deadMansSwitchHandler = dmsH
+		dmsTestLimit := httprate.LimitBy(channelTestRatePerMinute, time.Minute, keyByRemoteAddr)
+
 		r.Route("/jobs", func(r chi.Router) {
 			if s.config.ReadOnly {
 				r.Use(ReadOnlyGuard)
@@ -282,6 +289,11 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/{id}/stale-items", jobH.GetStaleItems)
 			r.Post("/{id}/stale-items/remove", jobH.RemoveStaleItems)
 			r.Delete("/{id}/items/{itemId}", jobH.DeleteJobItem)
+			// Per-Job Dead Man's Switch (#788).
+			r.Get("/{id}/dead-mans-switch", dmsH.GetJob)
+			r.Put("/{id}/dead-mans-switch", dmsH.UpdateJob)
+			r.Delete("/{id}/dead-mans-switch", dmsH.DeleteJob)
+			r.With(dmsTestLimit).Post("/{id}/dead-mans-switch/test", dmsH.TestJob)
 		})
 
 		// Flash Drive Backup downloads (#797). They restore into private
@@ -393,6 +405,15 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Put("/channels/{id}", notifyH.Update)
 			r.Delete("/channels/{id}", notifyH.Delete)
 			r.With(testLimit).Post("/channels/{id}/test", notifyH.TestSaved)
+		})
+
+		r.Route("/dead-mans-switch", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(ReadOnlyGuard)
+			}
+			r.Get("/", dmsH.GetGlobal)
+			r.Put("/", dmsH.UpdateGlobal)
+			r.With(dmsTestLimit).Post("/test", dmsH.TestGlobal)
 		})
 
 		// API key management sits outside /settings so a replica can use it: a

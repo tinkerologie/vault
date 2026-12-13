@@ -581,6 +581,28 @@ var alterMigrations = []string{
 	// Jobs keep the built-in 5-minute wait and the forced power-off.
 	"ALTER TABLE jobs ADD COLUMN vm_shutdown_timeout_seconds INTEGER NOT NULL DEFAULT 300",
 	"ALTER TABLE jobs ADD COLUMN vm_shutdown_failure_policy TEXT NOT NULL DEFAULT 'force'",
+	// Dead Man's Switch check-ins (#788). job_id 0 is the Global switch; any
+	// other value is that Job's switch. config holds push_url, sealed at
+	// rest. The trigger removes a Job's switch with the Job.
+	`CREATE TABLE IF NOT EXISTS dead_mans_switches (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id INTEGER NOT NULL DEFAULT 0 UNIQUE,
+		enabled INTEGER NOT NULL DEFAULT 0,
+		mode TEXT NOT NULL DEFAULT 'healthchecks',
+		config TEXT NOT NULL DEFAULT '{}',
+		interval TEXT NOT NULL DEFAULT '15m',
+		treat_partial_unhealthy INTEGER NOT NULL DEFAULT 0,
+		withhold_unhealthy INTEGER NOT NULL DEFAULT 0,
+		partial_healthy INTEGER NOT NULL DEFAULT 0,
+		last_ping_at DATETIME,
+		last_status TEXT NOT NULL DEFAULT '',
+		last_error TEXT NOT NULL DEFAULT '',
+		last_error_at DATETIME,
+		last_warned_at DATETIME,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	`CREATE TRIGGER IF NOT EXISTS dead_mans_switches_job_deleted AFTER DELETE ON jobs
+		BEGIN DELETE FROM dead_mans_switches WHERE job_id = OLD.id; END`,
 	// Restore Drills (#793, ADR 0016), mirroring verify_runs. A drill outlives
 	// its Restore Point (ON DELETE SET NULL, with the point's timestamp kept),
 	// so "Proven restorable as of" survives backup retention; history is

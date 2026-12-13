@@ -26,6 +26,12 @@ type daemonWorkers struct {
 	notifications interface {
 		Shutdown(context.Context) error
 	}
+	// deadMansSwitch runs the Global check-in loop and drains per-Job
+	// check-ins at shutdown (#788). Nil on replicas.
+	deadMansSwitch interface {
+		Run(context.Context)
+		Shutdown(context.Context) error
+	}
 	heartbeatPath string
 	discovery     bool
 	addr          string
@@ -75,6 +81,11 @@ func (w daemonWorkers) start(ctx context.Context) api.WorkerShutdown {
 	if w.snapshots != nil {
 		loops.Go(func() { runPeriodicSnapshots(ctx, w.snapshots) })
 	}
+	if w.deadMansSwitch != nil {
+		// One goroutine on a timer: StartupDelay, then the configured
+		// interval (5m to 24h). Stops with ctx.
+		loops.Go(func() { w.deadMansSwitch.Run(ctx) })
+	}
 	joinDiscovery := startDiscovery(ctx, w.discovery, w.addr, w.tls)
 	return api.WorkerShutdown{
 		WaitForDispatch: func() { <-schedulerDone },
@@ -91,6 +102,13 @@ func (w daemonWorkers) start(ctx context.Context) api.WorkerShutdown {
 				drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), notificationDrainTimeout)
 				if err := w.notifications.Shutdown(drainCtx); err != nil {
 					log.Printf("Warning: notification deliveries still running at shutdown were abandoned: %v", err)
+				}
+				cancel()
+			}
+			if w.deadMansSwitch != nil {
+				drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), notificationDrainTimeout)
+				if err := w.deadMansSwitch.Shutdown(drainCtx); err != nil {
+					log.Printf("Warning: Dead Man's Switch check-ins still running at shutdown were abandoned: %v", err)
 				}
 				cancel()
 			}

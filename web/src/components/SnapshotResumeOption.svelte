@@ -33,7 +33,9 @@
     {/if}
     {#if enabled && containerMode === 'stop_all'}
       <p class="text-xs text-text-muted mt-1" role="note">
-        Not used with Stop all containers: the batch keeps every container stopped while it is backed up.
+        With Stop all containers, Vault stops the batch, takes one snapshot per dataset or subvolume for every container
+        that qualifies, and starts those again at once in start order, up to the first container that cannot be
+        snapshotted; the rest stay stopped until they are backed up. A Container Group starts early only as a whole.
       </p>
     {/if}
   </div>

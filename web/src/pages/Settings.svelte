@@ -23,6 +23,7 @@
   import { ICONS, ITEM_TYPE_ICONS } from '../lib/icons.js'
   import Switch from '../components/Switch.svelte'
   import NotificationChannels from '../components/notifications/NotificationChannels.svelte'
+  import GlobalDeadMansSwitch from '../components/deadMansSwitch/GlobalDeadMansSwitch.svelte'
 
   let loading = $state(true)
   let health = $state(null)
@@ -1688,6 +1689,7 @@
       <!-- === NOTIFICATIONS TAB === -->
       {#if activeTab === 'notifications'}
       <NotificationChannels {readOnly} ontoast={showToast} />
+      <GlobalDeadMansSwitch {readOnly} ontoast={showToast} />
 
       {/if}
 

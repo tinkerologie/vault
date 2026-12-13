@@ -1779,6 +1779,7 @@ func translateContainerItems(
 
 	selected := orderedSelectedContainers(sc, liveList)
 	items := make([]db.JobItem, 0, len(selected))
+	var renamedGroups []string
 	var staleNames []string
 	sortIdx := 0
 
@@ -1805,8 +1806,13 @@ func translateContainerItems(
 			itemSettings["no_stop"] = true
 		}
 
-		if grp := strings.TrimSpace(ov.Group); grp != "" {
+		// Container Group names must pass Job validation (#800), or the
+		// converted Job could not be saved again from the Job editor.
+		if grp, changed := db.NormalizeContainerGroupName(ov.Group); grp != "" {
 			itemSettings["group"] = grp
+			if changed {
+				renamedGroups = append(renamedGroups, name)
+			}
 		}
 
 		itemID := ""
@@ -1844,6 +1850,15 @@ func translateContainerItems(
 		sortIdx++
 	}
 
+	if len(renamedGroups) > 0 {
+		reviews = append(reviews, db.MigrationReview{
+			ReviewKey: "container_group_names",
+			Category:  "container_groups",
+			Title:     "Container Group names were shortened or cleaned",
+			Description: fmt.Sprintf("Vault Container Group names are at most %d characters without control characters. The group names of %s were adjusted; review them in the Job editor.",
+				db.MaxContainerGroupNameRunes, strings.Join(renamedGroups, ", ")),
+		})
+	}
 	return items, staleNames, reviews
 }
 

@@ -28,8 +28,9 @@ const FormatVersion = 1
 const ServerKeyPath = "/boot/config/plugins/vault/vault.key"
 
 // ExportedAtSetting records when a kit was last exported, as RFC 3339 UTC.
-// The Setup Readiness Checklist reads it (#789).
-const ExportedAtSetting = "dr_kit_exported_at"
+// The key lives in package db so the health summary's Setup Readiness
+// Checklist can read it without importing this package (#789).
+const ExportedAtSetting = db.DRKitExportedAtSetting
 
 // Kit is the content of recovery-manifest.json; the HTML guide and README are
 // rendered from the same value.

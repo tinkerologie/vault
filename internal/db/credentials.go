@@ -34,6 +34,7 @@ var sealedTables = []struct{ list, update string }{
 	{`SELECT id, COALESCE(config, '{}') FROM storage_destinations`, `UPDATE storage_destinations SET config = ? WHERE id = ?`},
 	{`SELECT id, COALESCE(config, '{}') FROM replication_sources`, `UPDATE replication_sources SET config = ? WHERE id = ?`},
 	{`SELECT id, COALESCE(config, '{}') FROM notification_channels`, `UPDATE notification_channels SET config = ? WHERE id = ?`},
+	{`SELECT id, COALESCE(config, '{}') FROM dead_mans_switches`, `UPDATE dead_mans_switches SET config = ? WHERE id = ?`},
 }
 
 // SetCredentialKey gives the repository the vault.key used to seal and open
@@ -199,8 +200,8 @@ func sealLegacyPassphrase(tx *sql.Tx, key []byte) (int, error) {
 	return 1, nil
 }
 
-// CountLockedCredentials returns how many storage, replication and
-// Notification Channel rows hold secrets this server's vault.key cannot open.
+// CountLockedCredentials returns how many storage, replication, Notification
+// Channel and Dead Man's Switch rows hold secrets this server's vault.key cannot open.
 func (d *DB) CountLockedCredentials() (int, error) {
 	dests, err := d.ListStorageDestinations()
 	if err != nil {
@@ -227,6 +228,27 @@ func (d *DB) CountLockedCredentials() (int, error) {
 	}
 	for _, ch := range channels {
 		if credentials.IsLocked(ch.Config) {
+			n++
+		}
+	}
+	var switches []string
+	rows, err := d.Query(`SELECT config FROM dead_mans_switches`)
+	if err != nil {
+		return 0, fmt.Errorf("list dead man's switches: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var config string
+		if err := rows.Scan(&config); err != nil {
+			return 0, err
+		}
+		switches = append(switches, config)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for _, config := range switches {
+		if credentials.IsLocked(d.openConfig(config)) {
 			n++
 		}
 	}

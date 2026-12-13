@@ -113,7 +113,7 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `list_jobs`       | List all backup jobs                                                                                                                                                                                                                                      |
 | `get_job`         | Get a job and its items                                                                                                                                                                                                                                   |
-| `create_job`      | Create a new backup job                                                                                                                                                                                                                                   |
+| `create_job`      | Create a new backup job. Container item `settings` accept `group` and `skip_backup` (Container Groups)                                                                                                                                                    |
 | `update_job`      | Update an existing job. Accepts `container_order`, `respect_autostart_delays`, `default_stop_timeout_seconds`, `snapshot_resume`, `vm_shutdown_timeout_seconds` (30–3600) and `vm_shutdown_failure_policy` (`force` or `abort`) among its optional fields |
 | `delete_job`      | Delete a job                                                                                                                                                                                                                                              |
 | `run_job`         | Start a backup immediately                                                                                                                                                                                                                                |
@@ -142,13 +142,13 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 
 ### Status
 
-| Tool                 | Description                                                                     |
-| -------------------- | ------------------------------------------------------------------------------- |
-| `get_health`         | Basic health check                                                              |
-| `get_health_summary` | Dashboard health metrics, including `no_offsite_copy` and `offsite_copy`        |
-| `get_runner_status`  | Current backup/restore state, with phase, byte and file counters, rate, and ETA |
-| `get_activity_log`   | Recent activity log                                                             |
-| `get_run_logs`       | Per-run streaming log entries                                                   |
+| Tool                 | Description                                                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `get_health`         | Basic health check                                                                                                             |
+| `get_health_summary` | Dashboard health metrics, including `no_offsite_copy`, `offsite_copy`, `dead_mans_switch_delivery_error` and `setup_checklist` |
+| `get_runner_status`  | Current backup/restore state, with phase, byte and file counters, rate, and ETA                                                |
+| `get_activity_log`   | Recent activity log                                                                                                            |
+| `get_run_logs`       | Per-run streaming log entries                                                                                                  |
 
 ### Restore
 
