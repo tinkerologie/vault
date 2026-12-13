@@ -35,6 +35,17 @@ func TestContainerUpdateJournalRoundTrip(t *testing.T) {
 	if r := rows[0]; r.Phase != "starting" || r.NewID != "new" || r.OriginalID != "orig" || r.RunID != 2 || !r.Hold {
 		t.Fatalf("row = %+v", r)
 	}
+	if age := time.Since(rows[0].UpdatedAt); age < -time.Minute || age > time.Minute {
+		t.Fatalf("updated_at = %v", rows[0].UpdatedAt)
+	}
+	for want := 1; want <= 2; want++ {
+		if n, err := d.NoteContainerUpdateRepairFailure(id); err != nil || n != want {
+			t.Fatalf("attempt %d = %d, %v", want, n, err)
+		}
+	}
+	if rows, _ := d.ListContainerUpdateJournal(); rows[0].RepairAttempts != 2 {
+		t.Fatalf("attempts = %d", rows[0].RepairAttempts)
+	}
 	if err := d.DeleteContainerUpdateJournal(id); err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +89,9 @@ func TestContainerUpdateRepoErrorsOnAClosedDatabase(t *testing.T) {
 	}
 	if err := d.DeleteContainerUpdateJournal(1); err == nil {
 		t.Error("delete on a closed database")
+	}
+	if _, err := d.NoteContainerUpdateRepairFailure(1); err == nil {
+		t.Error("count on a closed database")
 	}
 	if _, err := d.ListContainerUpdateJournal(); err == nil {
 		t.Error("list on a closed database")

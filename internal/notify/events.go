@@ -65,7 +65,7 @@ func init() {
 		{Key: EventRestoreFailure, Label: "Restore failed", Group: "Restore Run", Failure: true},
 		{Key: EventAnomaly, Label: "Anomaly raised", Group: "Anomaly", Failure: true},
 		{Key: EventVMForcedPoweroff, Label: "VM forced off during backup", Group: "Backup Run", Failure: true},
-		{Key: EventContainerUpdateFailed, Label: "Container auto-update left a container stopped", Group: "Backup Run", Failure: true},
+		{Key: EventContainerUpdateFailed, Label: "Container auto-update needs attention", Group: "Backup Run", Failure: true},
 	} {
 		if err := RegisterEvent(spec); err != nil {
 			panic(err)

@@ -73,7 +73,7 @@ func TestAutoUpdateContainerLeftDownIsReported(t *testing.T) {
 	f.r.SetNotifier(n)
 	f.upd.replaced["app"] = engine.ContainerUpdateOutcome{Status: engine.UpdateFailed, ContainerDown: true,
 		Error: "starting the original again failed: port in use"}
-	f.upd.reconciled["app"] = engine.ReconcileResult{Down: true, Err: errors.New("starting app: port in use")}
+	f.upd.reconciled["app"] = engine.ReconcileResult{Down: true, Attention: "app was left stopped: port in use"}
 	run := f.run(t)
 	if run.Status != "completed" {
 		t.Fatalf("status = %s", run.Status)
@@ -131,7 +131,7 @@ func TestReconcileContainerUpdatesAtStart(t *testing.T) {
 		}
 	}
 	f.upd.reconciled["busy"] = engine.ReconcileResult{Err: errors.New("daemon busy")}
-	f.upd.reconciled["lost"] = engine.ReconcileResult{Down: true, Err: errors.New("the original lost no longer exists")}
+	f.upd.reconciled["lost"] = engine.ReconcileResult{Down: true, Attention: "the original lost no longer exists; Vault changed nothing"}
 	f.upd.reconciled["quiet"] = engine.ReconcileResult{}
 
 	f.r.ReconcileContainerUpdates(context.Background())

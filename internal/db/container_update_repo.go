@@ -27,6 +27,10 @@ type ContainerUpdateJournal struct {
 	// was replaced.
 	Hold  bool
 	Phase string
+	// RepairAttempts counts repairs Docker refused (R2-3).
+	RepairAttempts int
+	// UpdatedAt is when the row last changed (UTC).
+	UpdatedAt time.Time
 }
 
 // SaveContainerUpdateJournal inserts the row (ID 0) or updates it, and
@@ -63,10 +67,22 @@ func (d *DB) DeleteContainerUpdateJournal(id int64) error {
 	return nil
 }
 
+// NoteContainerUpdateRepairFailure counts a repair Docker refused and
+// returns the attempts so far.
+func (d *DB) NoteContainerUpdateRepairFailure(id int64) (int, error) {
+	var n int
+	err := d.writer().QueryRow(`UPDATE container_update_journal SET repair_attempts = repair_attempts + 1
+		WHERE id = ? RETURNING repair_attempts`, id).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("counting the repair of update journal %d: %w", id, err)
+	}
+	return n, nil
+}
+
 // ListContainerUpdateJournal returns the open updates, oldest first.
 func (d *DB) ListContainerUpdateJournal() ([]ContainerUpdateJournal, error) {
 	rows, err := d.Query(`SELECT id, job_id, run_id, container_name, original_id, rollback_name, new_id,
-		image_ref, old_image_id, new_image_id, old_digest, new_digest, hold, phase
+		image_ref, old_image_id, new_image_id, old_digest, new_digest, hold, phase, repair_attempts, updated_at
 		FROM container_update_journal ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("reading the update journal: %w", err)
@@ -75,10 +91,13 @@ func (d *DB) ListContainerUpdateJournal() ([]ContainerUpdateJournal, error) {
 	var out []ContainerUpdateJournal
 	for rows.Next() {
 		var j ContainerUpdateJournal
+		var updated sql.NullTime
 		if err := rows.Scan(&j.ID, &j.JobID, &j.RunID, &j.ContainerName, &j.OriginalID, &j.RollbackName, &j.NewID,
-			&j.ImageRef, &j.OldImageID, &j.NewImageID, &j.OldDigest, &j.NewDigest, &j.Hold, &j.Phase); err != nil {
+			&j.ImageRef, &j.OldImageID, &j.NewImageID, &j.OldDigest, &j.NewDigest, &j.Hold, &j.Phase,
+			&j.RepairAttempts, &updated); err != nil {
 			return nil, fmt.Errorf("reading the update journal: %w", err)
 		}
+		j.UpdatedAt = updated.Time.UTC()
 		out = append(out, j)
 	}
 	return out, rows.Err()

@@ -263,3 +263,22 @@ func localManifestDigest(ref string, repoDigests []string) string {
 	}
 	return ""
 }
+
+// repoDigestsFor returns every digest in repoDigests for ref's repository.
+// An image re-pushed with a new index digest but the same content keeps
+// both, and either may be what the registry names now (R2-4).
+func repoDigestsFor(ref string, repoDigests []string) []string {
+	named, err := reference.ParseNormalizedNamed(ref)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, rd := range repoDigests {
+		if d, err := reference.ParseNormalizedNamed(rd); err == nil && d.Name() == named.Name() {
+			if c, ok := d.(reference.Canonical); ok {
+				out = append(out, c.Digest().String())
+			}
+		}
+	}
+	return out
+}

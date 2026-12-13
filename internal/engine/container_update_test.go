@@ -101,7 +101,7 @@ func runUpdate801(t *testing.T, h *ContainerHandler) ContainerUpdateOutcome {
 	if p == nil {
 		return out
 	}
-	if err := p.Stop(ctx); err != nil {
+	if err := p.Stop(ctx, context.Background()); err != nil {
 		return p.Failed(err)
 	}
 	return p.Replace(ctx)
@@ -360,7 +360,7 @@ func TestContainerUpdateRemovesThePreviouslyRetainedImage(t *testing.T) {
 		if p == nil {
 			t.Fatalf("outcome = %+v", out)
 		}
-		if err := p.Stop(context.Background()); err != nil {
+		if err := p.Stop(context.Background(), context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		out = p.Replace(context.Background())
@@ -384,7 +384,7 @@ func TestContainerUpdateCancelBeforeTheStopAbandons(t *testing.T) {
 		t.Fatalf("outcome = %+v", out)
 	}
 	cancel()
-	if err := p.Stop(ctx); err == nil || !strings.Contains(err.Error(), "cancelled") {
+	if err := p.Stop(ctx, context.Background()); err == nil || !strings.Contains(err.Error(), "cancelled") {
 		t.Fatalf("Stop after cancel = %v", err)
 	}
 	if out := p.Abandon(ctx, "cancelled"); out.Status != UpdateSkipped || out.ContainerDown {
@@ -405,7 +405,7 @@ func TestContainerUpdateIgnoresRunCancellationAfterTheStop(t *testing.T) {
 	if p == nil {
 		t.Fatalf("outcome = %+v", out)
 	}
-	if err := p.Stop(ctx); err != nil {
+	if err := p.Stop(ctx, context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
@@ -422,7 +422,7 @@ func TestContainerUpdateIgnoresRunCancellationAfterTheStop(t *testing.T) {
 func TestContainerUpdateAbandonRestartsTheOriginal(t *testing.T) {
 	d := appDaemon801(t)
 	p, _ := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), updateTarget801())
-	if err := p.Stop(context.Background()); err != nil {
+	if err := p.Stop(context.Background(), context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	out := p.Abandon(context.Background(), "the group did not stop")

@@ -31,6 +31,7 @@ type fakeUpdater struct {
 	holdErr    map[string]error
 	notRunning map[string]bool
 	reconciled map[string]engine.ReconcileResult
+	seen       []engine.UpdateJournalEntry
 	targets    map[string]engine.ContainerUpdateTarget
 	// onReplace runs when a replacement starts (to observe ordering).
 	onReplace func(name string)
@@ -74,6 +75,9 @@ func (u *fakeUpdater) Hold(_ context.Context, t engine.ContainerUpdateTarget) (p
 
 func (u *fakeUpdater) Reconcile(_ context.Context, e engine.UpdateJournalEntry) engine.ReconcileResult {
 	u.ev.add("reconcile:" + e.Name)
+	u.mu.Lock()
+	u.seen = append(u.seen, e)
+	u.mu.Unlock()
 	if res, ok := u.reconciled[e.Name]; ok {
 		return res
 	}
@@ -95,8 +99,11 @@ func (p *fakePending) journal(phase string) error {
 	return p.t.Journal(engine.UpdateJournalEntry{Phase: phase, Name: p.t.Name, OriginalID: p.t.ID, Hold: p.hold})
 }
 
-func (p *fakePending) Stop(ctx context.Context) error {
+func (p *fakePending) Stop(ctx, abort context.Context) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := abort.Err(); err != nil {
 		return err
 	}
 	if err := p.journal(engine.JournalStopping); err != nil {

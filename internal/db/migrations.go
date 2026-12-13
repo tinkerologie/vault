@@ -624,6 +624,7 @@ var alterMigrations = []string{
 		new_digest TEXT NOT NULL DEFAULT '',
 		hold INTEGER NOT NULL DEFAULT 0,
 		phase TEXT NOT NULL,
+		repair_attempts INTEGER NOT NULL DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS container_update_state (

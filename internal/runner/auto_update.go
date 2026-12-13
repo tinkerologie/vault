@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -46,7 +47,7 @@ type containerUpdater interface {
 // pendingContainerUpdate is a container whose tag names a newer image, or a
 // group member held down while another is replaced.
 type pendingContainerUpdate interface {
-	Stop(ctx context.Context) error
+	Stop(ctx, abort context.Context) error
 	Replace(abort context.Context) engine.ContainerUpdateOutcome
 	Abandon(ctx context.Context, reason string) engine.ContainerUpdateOutcome
 	Failed(err error) engine.ContainerUpdateOutcome
@@ -277,7 +278,11 @@ func (a *autoUpdateRun) unit(ctx context.Context, u containerUnit) {
 		target.FailedDigest, target.RetainedImageID = state.FailedDigest, state.RetainedImageID
 		p, out := a.updater.Prepare(ctx, target)
 		if p == nil {
-			a.record(m.ItemName, a.r.notePrepared(m.ItemName, state, out))
+			out = a.r.notePrepared(m.ItemName, state, out)
+			if out.LeftRenamed && a.r.hasOpenRepair(m.ItemName) {
+				out.Reason = fmt.Sprintf("an interrupted update left it renamed; Vault has not finished repairing it and tries again before each Backup Run (%s)", out.Reason)
+			}
+			a.record(m.ItemName, out)
 			continue
 		}
 		pending = append(pending, updateCandidate{item: m, pending: p, journal: row})
@@ -367,7 +372,7 @@ func (a *autoUpdateRun) update(ctx context.Context, group string, cands []update
 		c := cands[i]
 		reason := a.stopping(ctx)
 		if reason == "" {
-			if err := c.pending.Stop(ctx); err != nil {
+			if err := c.pending.Stop(ctx, a.abort); err != nil {
 				finish(c, c.pending.Failed(err))
 				stopFailed = fmt.Sprintf("%s could not be stopped", c.item.ItemName)
 			}
@@ -453,8 +458,10 @@ func (a *autoUpdateRun) repairOpen(ctx context.Context) {
 		if id == 0 {
 			continue
 		}
-		res := a.updater.Reconcile(context.WithoutCancel(ctx), entry)
-		a.r.settleRepair(a.in.job.Name, a.in.jobID, a.in.runID, id, entry, res, false)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconcileTimeout)
+		res := a.updater.Reconcile(rctx, entry)
+		cancel()
+		a.r.settleRepair(a.in.job.Name, a.in.jobID, a.in.runID, db.ContainerUpdateJournal{ID: id}, entry, res, false)
 	}
 }
 
@@ -555,8 +562,50 @@ func (r *Runner) journalInto(jobID, runID int64, row *journalRow) func(engine.Up
 			return err
 		}
 		row.id, row.entry = id, e
+		// The row must survive a power loss before Vault stops anything,
+		// and a verified update must not look unverified after one: in
+		// hybrid mode the working database is in RAM, so save it to disk
+		// now (R2-2). Updates are rare, so these writes are few.
+		if e.Phase == engine.JournalStopping || e.Phase == engine.JournalVerified {
+			if err := r.persistJournal(); err != nil {
+				if e.Phase == engine.JournalStopping {
+					return fmt.Errorf("saving the update journal to disk: %w", err)
+				}
+				log.Printf("runner: auto-update: saving the journal of %s to disk: %v", e.Name, err)
+			}
+		}
 		return nil
 	}
+}
+
+// journalPersistTimeout bounds one write-through of the journal.
+const journalPersistTimeout = 30 * time.Second
+
+// persistJournal saves the working database to disk in hybrid mode (a
+// no-op otherwise: the database is on disk already).
+func (r *Runner) persistJournal() error {
+	sm := r.snapshotManager.Load()
+	if sm == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), journalPersistTimeout)
+	defer cancel()
+	return sm.SaveSnapshotContext(ctx)
+}
+
+// hasOpenRepair reports whether a journal row for name is waiting for a
+// repair.
+func (r *Runner) hasOpenRepair(name string) bool {
+	rows, err := r.db.ListContainerUpdateJournal()
+	if err != nil {
+		return false
+	}
+	for _, row := range rows {
+		if row.ContainerName == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runner) closeJournal(row *journalRow) {
@@ -566,10 +615,30 @@ func (r *Runner) closeJournal(row *journalRow) {
 	if id == 0 {
 		return
 	}
+	r.deleteJournal(id)
+}
+
+// deleteJournal closes a journal row and saves that to disk in hybrid mode,
+// so a stale row cannot come back after a power loss.
+func (r *Runner) deleteJournal(id int64) {
 	if err := r.db.DeleteContainerUpdateJournal(id); err != nil {
 		log.Printf("runner: auto-update: %v", err)
+		return
+	}
+	if err := r.persistJournal(); err != nil {
+		log.Printf("runner: auto-update: saving the journal to disk: %v", err)
 	}
 }
+
+// staleJournalAge is how old a journal row may be before its repair stops
+// starting containers: the operator may have stopped them on purpose since
+// (R2-5). Names are still put back.
+const staleJournalAge = 6 * time.Hour
+
+// maxRepairAttempts bounds the repairs Docker refuses before Vault stops
+// and asks the operator (R2-3). Attempts where Docker did not answer at all
+// do not count.
+const maxRepairAttempts = 5
 
 // reconcileTimeout bounds the repair of interrupted updates at daemon start
 // and before a Backup Run.
@@ -607,43 +676,78 @@ func (r *Runner) reconcileContainerUpdates(ctx context.Context, runID int64) {
 	for _, row := range rows {
 		entry := engine.UpdateJournalEntry{Phase: row.Phase, Name: row.ContainerName, OriginalID: row.OriginalID,
 			RollbackName: row.RollbackName, NewID: row.NewID, ImageRef: row.ImageRef, OldImageID: row.OldImageID,
-			NewImageID: row.NewImageID, OldDigest: row.OldDigest, NewDigest: row.NewDigest, Hold: row.Hold}
+			NewImageID: row.NewImageID, OldDigest: row.OldDigest, NewDigest: row.NewDigest, Hold: row.Hold,
+			LeaveStopped: !row.UpdatedAt.IsZero() && autoUpdateNow().Sub(row.UpdatedAt) > staleJournalAge}
 		res := updater.Reconcile(rctx, entry)
 		jobName := ""
 		if job, err := r.db.GetJob(row.JobID); err == nil {
 			jobName = job.Name
 		}
-		r.settleRepair(jobName, row.JobID, runID, row.ID, entry, res, true)
+		r.settleRepair(jobName, row.JobID, runID, row, entry, res, true)
 	}
 }
 
 // settleRepair logs a repair and closes its row unless it should be tried
-// again. A container that is still down is reported once and its row closed:
-// Vault cannot bring it back by itself.
-func (r *Runner) settleRepair(jobName string, jobID, runID, rowID int64, e engine.UpdateJournalEntry, res engine.ReconcileResult, interrupted bool) {
+// again. A repair Docker could not do is kept for the next try, at most
+// maxRepairAttempts times when Docker answered; then, or when the repair
+// stopped short (Attention), the operator is told and the row closed:
+// Vault cannot finish it by itself.
+func (r *Runner) settleRepair(jobName string, jobID, runID int64, row db.ContainerUpdateJournal, e engine.UpdateJournalEntry, res engine.ReconcileResult, interrupted bool) {
 	what := "a failed auto-update"
 	if interrupted {
 		what = "an interrupted auto-update"
 	}
+	jobID = cmp.Or(jobID, row.JobID)
 	details := map[string]any{"job_id": jobID, "container": e.Name, "phase": e.Phase, "actions": res.Actions}
+	if res.Err != nil {
+		attempts := 0
+		if !res.Unreachable {
+			n, err := r.db.NoteContainerUpdateRepairFailure(row.ID)
+			if err != nil {
+				log.Printf("runner: auto-update: %v", err)
+			}
+			attempts = n
+		}
+		if attempts < maxRepairAttempts {
+			msg := fmt.Sprintf("Could not finish repairing %s of %s yet: %v; Vault tries again before the next Backup Run", what, e.Name, res.Err)
+			log.Printf("runner: %s", msg)
+			r.runLog(runID, runLogLevelWarn, msg, map[string]any{"item_name": e.Name})
+			r.logActivity("warn", "backup", msg, terminalDetails(details))
+			return
+		}
+		res.Attention = fmt.Sprintf("Docker refused the repair %d times (last: %v); Vault has stopped trying", attempts, res.Err)
+		if e.RollbackName != "" && !e.Hold {
+			res.Attention += fmt.Sprintf(". If %s exists, rename it back to %s and start it", e.RollbackName, e.Name)
+		}
+	}
 	switch {
+	case res.Attention != "":
+		r.reportRepairAttention(jobName, jobID, runID, e.Name, fmt.Sprintf("repairing %s: %s", what, res.Attention), res.Actions)
 	case res.Down:
-		detail := fmt.Sprintf("repairing %s: %v", what, res.Err)
-		r.reportContainerDownFor(jobName, jobID, runID, e.Name, detail)
-	case res.Err != nil:
-		msg := fmt.Sprintf("Could not finish repairing %s of %s yet: %v; Vault tries again before the next Backup Run", what, e.Name, res.Err)
-		log.Printf("runner: %s", msg)
-		r.runLog(runID, runLogLevelWarn, msg, map[string]any{"item_name": e.Name})
-		r.logActivity("warn", "backup", msg, terminalDetails(details))
-		return
+		r.reportContainerDownFor(jobName, jobID, runID, e.Name, fmt.Sprintf("repairing %s", what))
 	case len(res.Actions) > 0:
 		msg := fmt.Sprintf("Repaired %s of %s: %s", what, e.Name, strings.Join(res.Actions, "; "))
 		log.Printf("runner: %s", msg)
 		r.runLog(runID, runLogLevelInfo, msg, map[string]any{"item_name": e.Name})
 		r.logActivity("info", "backup", msg, terminalDetails(details))
 	}
-	if err := r.db.DeleteContainerUpdateJournal(rowID); err != nil {
-		log.Printf("runner: auto-update: %v", err)
+	r.deleteJournal(row.ID)
+}
+
+// reportRepairAttention raises a repair Vault stopped short of: a run-log
+// error, an Activity Log error and container.update_failed on the Job's
+// Notification Channels.
+func (r *Runner) reportRepairAttention(jobName string, jobID, runID int64, name, detail string, actions []string) {
+	msg := fmt.Sprintf("Auto-update repair of %s NEEDS ATTENTION: %s", name, detail)
+	if len(actions) > 0 {
+		msg += " (done: " + strings.Join(actions, "; ") + ")"
+	}
+	log.Printf("runner: %s", msg)
+	r.runLog(runID, runLogLevelError, msg, map[string]any{"item_name": name, "error": detail})
+	details, _ := json.Marshal(map[string]any{"job_id": jobID, "run_id": runID, "container": name, "error": detail, "actions": actions})
+	r.logActivity("error", "backup", msg, string(details))
+	if r.notifier != nil {
+		r.notifier.Dispatch(notify.ContainerUpdateAttentionMessage(jobName, name, detail), notify.Route{JobID: jobID})
 	}
 }
 

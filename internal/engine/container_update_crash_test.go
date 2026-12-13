@@ -43,7 +43,7 @@ func runUntilCrash(t *testing.T, d *updateDaemon801, phase string) (UpdateJourna
 		if p == nil {
 			t.Fatalf("outcome = %+v", out)
 		}
-		if err := p.Stop(context.Background()); err != nil {
+		if err := p.Stop(context.Background(), context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		p.Replace(context.Background())
@@ -116,7 +116,7 @@ func TestContainerUpdateRecoversAHeldGroupMember(t *testing.T) {
 	if err != nil || p == nil {
 		t.Fatalf("Hold = %v, %v", p, err)
 	}
-	if err := p.Stop(context.Background()); err != nil {
+	if err := p.Stop(context.Background(), context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if !entry.Hold || entry.Phase != JournalStopping || d.byName("app").inspect.State.Running {
@@ -143,7 +143,7 @@ func TestContainerUpdateHoldOfAStoppedContainerIsNothing(t *testing.T) {
 func TestContainerUpdateHeldMemberStartsAgain(t *testing.T) {
 	d := appDaemon801(t)
 	p, _ := (&ContainerHandler{cli: d}).NewUpdater(d).Hold(context.Background(), updateTarget801())
-	if err := p.Stop(context.Background()); err != nil {
+	if err := p.Stop(context.Background(), context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if out := p.Replace(context.Background()); out.ContainerDown || !d.byName("app").inspect.State.Running {
@@ -156,12 +156,12 @@ func TestReconcileReportsALostContainer(t *testing.T) {
 	delete(d.containers, appID801)
 	res := (&ContainerHandler{cli: d}).ReconcileContainerUpdate(context.Background(),
 		UpdateJournalEntry{Phase: JournalRenaming, Name: "app", OriginalID: appID801})
-	if !res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "no longer exists") {
+	if !res.Down || res.Err != nil || !strings.Contains(res.Attention, "no longer exists") {
 		t.Fatalf("reconcile = %+v", res)
 	}
 	res = (&ContainerHandler{cli: d}).ReconcileContainerUpdate(context.Background(),
 		UpdateJournalEntry{Phase: JournalVerified, Name: "app", OriginalID: appID801})
-	if !res.Down || res.Err == nil {
+	if !res.Down || res.Err != nil || res.Attention == "" {
 		t.Fatalf("verified reconcile = %+v", res)
 	}
 	if res := (&ContainerHandler{cli: &mockDockerClient{}}).ReconcileContainerUpdate(context.Background(), UpdateJournalEntry{}); res.Err == nil {
@@ -186,7 +186,7 @@ func TestContainerUpdateNeedsItsJournalBeforeTheStop(t *testing.T) {
 	target := updateTarget801()
 	target.Journal = func(UpdateJournalEntry) error { return errors.New("disk full") }
 	p, _ := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), target)
-	if err := p.Stop(context.Background()); err == nil || !strings.Contains(err.Error(), "disk full") {
+	if err := p.Stop(context.Background(), context.Background()); err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Fatalf("Stop = %v", err)
 	}
 	if !d.byName("app").inspect.State.Running {
@@ -209,7 +209,7 @@ func TestContainerUpdateJournalsEveryStepInOrder(t *testing.T) {
 		return nil
 	}
 	p, _ := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), target)
-	_ = p.Stop(context.Background())
+	_ = p.Stop(context.Background(), context.Background())
 	if out := p.Replace(context.Background()); out.Status != UpdateUpdated {
 		t.Fatalf("outcome = %+v", out)
 	}
@@ -232,7 +232,7 @@ func TestContainerUpdateRollsBackWhenTheDaemonStops(t *testing.T) {
 		}
 	}
 	p, _ := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), updateTarget801())
-	_ = p.Stop(context.Background())
+	_ = p.Stop(context.Background(), context.Background())
 	start := time.Now()
 	out := p.Replace(abort)
 	assertRolledBack801(t, d, out, "shutting down")
@@ -242,7 +242,7 @@ func TestContainerUpdateRollsBackWhenTheDaemonStops(t *testing.T) {
 	// Already shutting down before the start: the new container never runs.
 	d = appDaemon801(t)
 	p, _ = (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), updateTarget801())
-	_ = p.Stop(context.Background())
+	_ = p.Stop(context.Background(), context.Background())
 	assertRolledBack801(t, d, p.Replace(abort), "shutting down")
 }
 
@@ -340,7 +340,8 @@ func TestReconcileReportsWhatDockerRefuses(t *testing.T) {
 		d.byName("app").inspect.State.Running = false
 		d.startErr = func(*fakeContainer801) error { return busy }
 		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
-		if !res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "starting the updated app") {
+		// A start Docker refuses is retried later (R2-3).
+		if res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "starting the updated app") {
 			t.Fatalf("reconcile = %+v", res)
 		}
 	})
@@ -349,14 +350,19 @@ func TestReconcileReportsWhatDockerRefuses(t *testing.T) {
 		entry, _ := runUntilCrash(t, d, JournalStarting)
 		d.removeErr = func(string) error { return busy }
 		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
-		if !res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "removing the unverified new app") {
+		if res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "removing the unverified new app") {
 			t.Fatalf("reconcile = %+v", res)
 		}
 	})
 	t.Run("the name cannot be inspected", func(t *testing.T) {
 		d := appDaemon801(t)
 		entry, _ := runUntilCrash(t, d, JournalStarting)
-		d.inspectErr = func(string) error { return busy }
+		d.inspectErr = func(ref string) error {
+			if ref == "app" {
+				return busy
+			}
+			return nil
+		}
 		res := h(d).ReconcileContainerUpdate(context.Background(), entry)
 		if res.Down || res.Err == nil || !strings.Contains(res.Err.Error(), "inspecting app") {
 			t.Fatalf("reconcile = %+v", res)

@@ -54,6 +54,7 @@ type updateDaemon801 struct {
 	beforeCreate  func() // runs with the lock held, before the tag is resolved
 	regErr        error  // the registry's answer to a HEAD
 	inspectErr    func(ref string) error
+	stopHook      func(ctx context.Context, opts client.ContainerStopOptions) error // runs unlocked, before the stop
 	removeErr     func(ref string) error
 }
 
@@ -172,7 +173,12 @@ func (d *updateDaemon801) ContainerList(_ context.Context, opts client.Container
 	return out, nil
 }
 
-func (d *updateDaemon801) ContainerStop(_ context.Context, ref string, _ client.ContainerStopOptions) (client.ContainerStopResult, error) {
+func (d *updateDaemon801) ContainerStop(ctx context.Context, ref string, opts client.ContainerStopOptions) (client.ContainerStopResult, error) {
+	if d.stopHook != nil {
+		if err := d.stopHook(ctx, opts); err != nil {
+			return client.ContainerStopResult{}, err
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.call("stop %s", ref)

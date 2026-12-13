@@ -251,3 +251,16 @@ func ContainerUpdateFailedMessage(jobName, container, detail string) Message {
 		Time:   time.Now().UTC(),
 	}
 }
+
+// ContainerUpdateAttentionMessage reports the repair of an interrupted
+// post-backup auto-update (#801) that Vault stopped short of: it left a
+// container it does not own alone, found the original gone, left a stale
+// update's container stopped, or Docker refused the repair too often.
+func ContainerUpdateAttentionMessage(jobName, container, detail string) Message {
+	m := ContainerUpdateFailedMessage(jobName, container, detail)
+	m.Title = "⚠️ Container Update Needs Attention"
+	m.Subject = fmt.Sprintf("Vault stopped repairing the auto-update of %q", container)
+	m.Body = fmt.Sprintf("Vault did not finish repairing an interrupted auto-update of %s: %s. "+
+		"Check %s in the Unraid Docker tab; the Backup Run's Restore Point holds its data from before the update.", container, detail, container)
+	return m
+}
