@@ -195,6 +195,12 @@ func (s *sqliteVolumeSet) snapshotRels() map[string]struct{} {
 	return out
 }
 
+// snapshotted reports whether this run snapshotted any database in the
+// volume.
+func (s *sqliteVolumeSet) snapshotted() bool {
+	return s != nil && len(s.subs) > 0
+}
+
 // substitute returns the snapshot standing in for path, if any.
 func (s *sqliteVolumeSet) substitute(path string) (sqliteSubstitute, bool) {
 	if s == nil {
