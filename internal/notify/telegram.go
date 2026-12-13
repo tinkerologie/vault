@@ -50,14 +50,29 @@ func (telegramProvider) Validate(cfg Config) error {
 	if !cfg.Sealed("token") && !telegramTokenRe.MatchString(cfg.String("token")) {
 		return errors.New("token is required: the bot token from @BotFather (123456:ABC…)")
 	}
-	chat := cfg.String("chat_id")
-	if !telegramChatID.MatchString(chat) && !telegramUsername.MatchString(chat) {
+	if _, ok := telegramChat(cfg.String("chat_id")); !ok {
 		return errors.New("chat_id is required: a numeric chat ID (such as -1001234567890) or a channel @username")
 	}
 	if n, ok, err := cfg.Int("message_thread_id"); ok && (err != nil || n < 1) {
 		return errors.New("message_thread_id must be a positive whole number (the forum topic ID)")
 	}
 	return nil
+}
+
+// telegramChat returns the chat to send to: a signed 64-bit chat ID as a
+// number, or a public channel's @username as a string.
+func telegramChat(chat string) (any, bool) {
+	if telegramUsername.MatchString(chat) {
+		return chat, true
+	}
+	if !telegramChatID.MatchString(chat) {
+		return nil, false
+	}
+	id, err := strconv.ParseInt(chat, 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	return id, true
 }
 
 // telegramEscape escapes text for parse_mode HTML: every <, > and & outside
@@ -119,18 +134,11 @@ func (telegramProvider) Send(ctx context.Context, env Env, cfg Config, m Message
 		ParseMode:          "HTML",
 		LinkPreviewOptions: telegramLinkPreview{IsDisabled: true},
 	}
-	switch chat := cfg.String("chat_id"); {
-	case telegramChatID.MatchString(chat):
-		id, err := strconv.ParseInt(chat, 10, 64)
-		if err != nil {
-			return errors.New("telegram: chat_id is out of range")
-		}
-		body.ChatID = id
-	case telegramUsername.MatchString(chat):
-		body.ChatID = chat
-	default:
+	chat, ok := telegramChat(cfg.String("chat_id"))
+	if !ok {
 		return errors.New("telegram: chat_id is not set")
 	}
+	body.ChatID = chat
 	if n, ok, err := cfg.Int("message_thread_id"); ok && err == nil && n > 0 {
 		body.MessageThreadID = int64(n)
 	}

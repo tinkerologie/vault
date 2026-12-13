@@ -144,6 +144,7 @@ func TestTelegramValidate(t *testing.T) {
 		{"token": telegramToken, "chat_id": "123456", "message_thread_id": "4"},
 		{"token": telegramToken, "chat_id": "@vault_alerts"},
 		{"token": sealedValue, "chat_id": "1"},
+		{"token": telegramToken, "chat_id": "-9223372036854775808"},
 	} {
 		if err := p.Validate(c); err != nil {
 			t.Errorf("Validate(%v) = %v", c, err)
@@ -159,6 +160,8 @@ func TestTelegramValidate(t *testing.T) {
 		"thread zero":   {"token": telegramToken, "chat_id": "1", "message_thread_id": "0"},
 		"thread text":   {"token": telegramToken, "chat_id": "1", "message_thread_id": "general"},
 		"thread number": {"token": telegramToken, "chat_id": "1", "message_thread_id": 1.5},
+		"chat overflow": {"token": telegramToken, "chat_id": "99999999999999999999"},
+		"chat min-1":    {"token": telegramToken, "chat_id": "-9223372036854775809"},
 	} {
 		if err := p.Validate(c); err == nil {
 			t.Errorf("%s: accepted %v", name, c)
