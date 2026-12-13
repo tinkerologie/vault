@@ -448,6 +448,9 @@ func TestHostPrefixes(t *testing.T) {
 		{"br-3f2a", []net.Addr{ipnet("172.18.0.1/16"), ipnet("fd00:d0c::1/64")}, []string{"172.18.0.0/16", "fd00:d0c::/64"}},
 		{"br0", []net.Addr{ipnet("192.168.1.2/24")}, []string{"192.168.1.2/32"}},
 		{"lo", []net.Addr{&net.IPAddr{IP: net.IPv4(127, 0, 0, 1)}}, nil},
+		// An IPv4 bridge address reported in 16-byte form with a 16-byte mask.
+		{"br-16byte", []net.Addr{&net.IPNet{IP: net.ParseIP("172.19.0.1"), Mask: net.CIDRMask(112, 128)}}, []string{"172.19.0.0/16"}},
+		{"eth1", []net.Addr{&net.IPNet{IP: net.IP{1, 2, 3}, Mask: net.CIDRMask(24, 32)}}, nil},
 	} {
 		var got []string
 		for _, p := range outbound.HostPrefixes(tc.name, tc.addrs) {

@@ -132,6 +132,7 @@ type fakeNotifications struct {
 	release  chan struct{}
 	snapshot string
 	sawSnap  bool
+	err      error
 }
 
 func (f *fakeNotifications) Shutdown(ctx context.Context) error {
@@ -140,7 +141,28 @@ func (f *fakeNotifications) Shutdown(ctx context.Context) error {
 	f.sawSnap = err == nil
 	f.called <- time.Until(deadline)
 	<-f.release
-	return nil
+	return f.err
+}
+
+// A drain that runs out of time is logged and the final snapshot still runs.
+func TestDaemonWorkersSnapshotAfterAbandonedNotifications(t *testing.T) {
+	d := openTestDB(t)
+	path := filepath.Join(t.TempDir(), "final.db")
+	n := &fakeNotifications{called: make(chan time.Duration, 1), release: make(chan struct{}), snapshot: path, err: context.DeadlineExceeded}
+	close(n.release)
+	ctx, cancel := context.WithCancel(t.Context())
+	workers := daemonWorkers{
+		scheduler:     scheduler.New(d, func(int64) {}),
+		snapshots:     db.NewSnapshotManager(d, path, path),
+		notifications: n,
+	}
+	shutdown := workers.start(ctx)
+	cancel()
+	shutdown.WaitForDispatch()
+	shutdown.Join()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("final snapshot missing after an abandoned drain: %v", err)
+	}
 }
 
 // Notification deliveries still in flight are drained, within a bounded
