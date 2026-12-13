@@ -24,6 +24,9 @@ type dockerClient interface {
 	ContainerStop(ctx context.Context, container string, options client.ContainerStopOptions) (client.ContainerStopResult, error)
 	ContainerRemove(ctx context.Context, container string, options client.ContainerRemoveOptions) (client.ContainerRemoveResult, error)
 	ContainerStats(ctx context.Context, container string, options client.ContainerStatsOptions) (client.ContainerStatsResult, error)
+	// ContainerLogs: Restore Drills (#794) read the tail of a throwaway
+	// database container's log when it fails.
+	ContainerLogs(ctx context.Context, container string, options client.ContainerLogsOptions) (client.ContainerLogsResult, error)
 
 	// Exec: used by the database-dump path to run pg_dumpall/mysqldump inside
 	// a running container and stream the dump out.

@@ -322,4 +322,23 @@ func TestContainerRestore_IsolatedDrillPreservesDatabaseDumpClassicAndChunked(t 
 	if string(gotChunkedDump) != chunkedDumpContent {
 		t.Fatalf("chunked dump mismatch: got %q, want %q", string(gotChunkedDump), chunkedDumpContent)
 	}
+
+	// 3. A Restore Drill's selective extraction never preserves the dump:
+	// the drill fetches it into its own staging (#794).
+	selCtx := WithRestoreSelection(ctx, []string{"/var/lib/postgresql/data/pg.conf"})
+	selClassic := filepath.Join(tmp, "classic-selective")
+	classicItem.Settings = map[string]any{"restore_destination": selClassic}
+	if err := h.Restore(selCtx, classicItem, sourceDir, func(string, int, string) {}); err != nil {
+		t.Fatalf("selective classic drill: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(selClassic, "postgres-"+DatabaseDumpFile)); !os.IsNotExist(err) {
+		t.Fatalf("selective classic drill preserved the dump: %v", err)
+	}
+	selChunked := filepath.Join(tmp, "chunked-selective")
+	if err := h.RestorePreparedChunked(WithRestoreSelection(ctx, []string{"/config/my.cnf"}), chunkedItem, repo, topID, selChunked, func(string, int, string) {}); err != nil {
+		t.Fatalf("selective chunked drill: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(selChunked, "mariadb-"+DatabaseDumpFile)); !os.IsNotExist(err) {
+		t.Fatalf("selective chunked drill preserved the dump: %v", err)
+	}
 }

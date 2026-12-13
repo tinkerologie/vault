@@ -2046,7 +2046,10 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	// Skipped during non-destructive isolated drills so production containers
 	// and live Unraid templates are never stopped, removed, or reconfigured.
 	if isolatedDrill {
-		if dumpPath := findDatabaseDump(sourceDir); dumpPath != "" {
+		// A Restore Drill's selective extraction (#793) never preserves the
+		// dump: the drill fetches it on its own, into its own staging and
+		// within its size budget (#794).
+		if dumpPath := findDatabaseDump(sourceDir); dumpPath != "" && RestoreSelection(ctx) == nil {
 			saved, err := preserveDatabaseDump(ctx, dumpPath, restoreDest, inspect)
 			if err != nil {
 				return fmt.Errorf("preserving database dump for isolated drill: %w", err)
@@ -3243,6 +3246,14 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 		return err
 	}
 
+	if isolatedDrill && RestoreSelection(ctx) != nil {
+		// A Restore Drill's selective extraction: the drill fetches the dump
+		// on its own (#794), so nothing else is materialised.
+		if progress != nil {
+			progress(item.Name, 100, "isolated drill restore complete")
+		}
+		return nil
+	}
 	if isolatedDrill {
 		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(RestoreScratch(ctx), repo, m)
 		if err != nil {
