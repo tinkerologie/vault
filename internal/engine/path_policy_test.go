@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/flash"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -242,13 +245,20 @@ func TestFolderRestoreDestinationPolicy(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "folder_meta.json"), []byte(`{"path":"/boot/config"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Restore(t.Context(), BackupItem{Name: "f", Settings: map[string]any{}}, source, noopProgress); err == nil || !strings.Contains(err.Error(), "approved locations") {
+	// (#797: it is now refused before the policy, as the boot drive's
+	// config folder, which no folder restore may write over.)
+	if err := h.Restore(t.Context(), BackupItem{Name: "f", Settings: map[string]any{}}, source, noopProgress); err == nil ||
+		(!strings.Contains(err.Error(), "approved locations") && !errors.Is(err, flash.ErrBootDriveRoot)) {
 		t.Fatalf("metadata path err = %v", err)
 	}
-	// A local job's own path gets the folder policy, which does allow /boot.
-	err := h.Restore(t.Context(), BackupItem{Name: "f", Settings: map[string]any{"path": "/boot"}}, source, noopProgress)
+	// A local job's own path gets the folder policy, which allows deeper
+	// boot-drive folders; /boot itself is refused for every folder (#797).
+	err := h.Restore(t.Context(), BackupItem{Name: "f", Settings: map[string]any{"path": "/boot/config/plugins/demo"}}, t.TempDir(), noopProgress)
 	if err == nil || !strings.Contains(err.Error(), "archive not found") {
-		t.Fatalf("job flash path err = %v, want it to reach the archive lookup", err)
+		t.Fatalf("job plugin path err = %v, want it to reach the archive lookup", err)
+	}
+	if err := h.Restore(t.Context(), BackupItem{Name: "f", Settings: map[string]any{"path": "/boot"}}, t.TempDir(), noopProgress); !errors.Is(err, flash.ErrBootDriveRoot) {
+		t.Fatalf("job /boot path err = %v, want ErrBootDriveRoot", err)
 	}
 	if err := h.Restore(t.Context(), BackupItem{Name: "f", Settings: map[string]any{"path": "/etc/ssh"}}, source, noopProgress); err == nil {
 		t.Fatal("job path in a system tree allowed")

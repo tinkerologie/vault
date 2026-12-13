@@ -19,7 +19,9 @@ import (
 	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
+	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -94,6 +96,17 @@ func (s *Session) Extract(ctx context.Context, p Point, opts ExtractOptions) (Re
 	if err != nil {
 		return Report{}, fmt.Errorf("resolve destination: %w", err)
 	}
+	// Recovery never writes onto a live boot drive. The DR tool cannot tell a
+	// Flash Drive Backup from other items (it has no Job database), so the
+	// rule covers every item: a recovered copy belongs in a staging folder.
+	// An unresolvable location (a file in the path, a symlink loop) cannot
+	// be created either; MkdirAll below reports the real cause.
+	if err := refuseSystemFolder(dest); err != nil {
+		return Report{}, fmt.Errorf("--to %s: %w", dest, err)
+	}
+	if err := checkBootDrive(dest); err != nil {
+		return Report{}, fmt.Errorf("--to %s: %w", dest, err)
+	}
 	if err := os.MkdirAll(dest, 0o750); err != nil {
 		return Report{}, fmt.Errorf("create destination %s: %w", dest, err)
 	}
@@ -121,6 +134,11 @@ func (s *Session) Extract(ctx context.Context, p Point, opts ExtractOptions) (Re
 		}
 		if err == nil {
 			ir.Dir = filepath.Join(dest, local)
+			// --to / with an item named "boot" would otherwise write into
+			// /boot itself: each item's folder gets the same check.
+			err = checkBootDrive(ir.Dir)
+		}
+		if err == nil {
 			err = s.extractItem(ctx, p, item, ir.Dir, safe, opts, &ir)
 		}
 		if err != nil {
@@ -819,4 +837,36 @@ func underAnyTree(display string, trees map[string]treeArchive) bool {
 		}
 	}
 	return false
+}
+
+// checkBootDrive applies flash.CheckRestoreTarget to a recovery folder. An
+// unresolvable location (a file in the path, a symlink loop) cannot be
+// created either; the write reports the real cause.
+func checkBootDrive(dir string) error {
+	if err := flash.CheckRestoreTarget(dir); err != nil && !errors.Is(err, flash.ErrUnresolvedTarget) {
+		return err
+	}
+	return nil
+}
+
+// systemFolders are kernel pseudo-filesystems. /proc also holds magic links
+// (/proc/<pid>/root) into other mount namespaces, which no path check can
+// follow, so recovery never writes under any of them.
+var systemFolders = []string{"/proc", "/sys", "/dev"}
+
+// refuseSystemFolder refuses a destination in a kernel pseudo-filesystem, as
+// written, cleaned or with its links resolved.
+func refuseSystemFolder(dest string) error {
+	readings := []string{filepath.Clean(dest)}
+	if resolved, err := safepath.ResolveExistingPrefix(dest); err == nil {
+		readings = append(readings, resolved)
+	}
+	for _, p := range readings {
+		for _, sys := range systemFolders {
+			if p == sys || strings.HasPrefix(p, sys+"/") {
+				return fmt.Errorf("%s is a system folder (%s); recover into a folder under /mnt or /tmp", p, sys)
+			}
+		}
+	}
+	return nil
 }
