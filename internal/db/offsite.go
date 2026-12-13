@@ -1,0 +1,41 @@
+package db
+
+import (
+	"context"
+	"fmt"
+)
+
+// CountRetainedRestorePointsByDestination returns, per storage destination,
+// how many retained Restore Points this server's own Jobs hold there (#785).
+// Imported history (ADR 0011) and replicated Jobs, which hold another
+// server's backups, are left out: neither is this server's current backup.
+// A Restore Point lives on its Job's destination.
+func (d *DB) CountRetainedRestorePointsByDestination(ctx context.Context) (map[int64]int, error) {
+	rows, err := d.QueryContext(ctx, `
+		SELECT j.storage_dest_id, COUNT(*)
+		FROM restore_points rp
+		JOIN jobs j ON j.id = rp.job_id
+		WHERE j.storage_dest_id IS NOT NULL
+		  AND COALESCE(j.job_kind, 'standard') <> ?
+		  AND COALESCE(j.source_id, 0) = 0
+		  AND COALESCE(rp.legacy_source, '') = ''
+		  AND COALESCE(rp.legacy_set_id, 0) = 0
+		GROUP BY j.storage_dest_id`, JobKindLegacyHistory)
+	if err != nil {
+		return nil, fmt.Errorf("counting restore points by destination: %w", err)
+	}
+	defer rows.Close()
+	counts := map[int64]int{}
+	for rows.Next() {
+		var destID int64
+		var n int
+		if err := rows.Scan(&destID, &n); err != nil {
+			return nil, fmt.Errorf("scanning restore point count: %w", err)
+		}
+		counts[destID] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading restore point counts: %w", err)
+	}
+	return counts, nil
+}
