@@ -278,7 +278,7 @@ func (h *DrillHandler) UpdateJobDrillSchedule(w http.ResponseWriter, r *http.Req
 	}
 	if h.reloadSchedule != nil {
 		if err := h.reloadSchedule(); err != nil {
-			log.Printf("drills: scheduler reload after the drill schedule of job %d changed: %v", jobID, err)
+			log.Printf("drills: scheduler reload after the drill schedule of job %d changed: %v", jobID, err) // #nosec G706 -- jobID is a parsed integer; err comes from the scheduler
 		}
 	}
 	if h.configChanged != nil {

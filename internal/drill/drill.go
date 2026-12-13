@@ -270,7 +270,7 @@ var (
 	ErrLegacyRestorePoint = errors.New("imported AppData Backup history cannot be drilled")
 	// ErrDisabled: Restore Drills are turned off (restore_drills_enabled,
 	// #855). Schedules are kept and resume when they are turned on.
-	ErrDisabled = errors.New("Restore Drills are turned off; turn them on in Disaster Recovery, Drill settings")
+	ErrDisabled = errors.New("the Restore Drills switch is off, so Restore Drills are turned off; turn them on in Disaster Recovery, Drill settings")
 	// ErrWrongJob: the Restore Point belongs to another Job.
 	ErrWrongJob = errors.New("the Restore Point does not belong to this Job")
 )
