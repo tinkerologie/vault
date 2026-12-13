@@ -638,6 +638,9 @@ var alterMigrations = []string{
 		error_summary TEXT NOT NULL DEFAULT '')`,
 	"CREATE INDEX IF NOT EXISTS idx_restore_drill_items_run ON restore_drill_items(drill_run_id)",
 	"CREATE INDEX IF NOT EXISTS idx_restore_drill_items_item ON restore_drill_items(item_name, status)",
+	// Scheduled Restore Drills (#795): a cron expression per Job, empty
+	// (manual only) for existing and new Jobs.
+	"ALTER TABLE jobs ADD COLUMN drill_schedule TEXT NOT NULL DEFAULT ''",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

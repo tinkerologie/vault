@@ -1,0 +1,129 @@
+package notify
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
+)
+
+func TestDrillEventsAreRegistered(t *testing.T) {
+	failure, ok := LookupEvent(EventDrillFailure)
+	if !ok || !failure.Failure || failure.BackupOutcome || failure.OptIn || failure.Group != "Restore Drill" || failure.Label == "" {
+		t.Fatalf("drill.failure = %+v, %v", failure, ok)
+	}
+	success, ok := LookupEvent(EventDrillSuccess)
+	if !ok || success.Failure || success.BackupOutcome || !success.OptIn || success.Group != "Restore Drill" {
+		t.Fatalf("drill.success = %+v, %v", success, ok)
+	}
+	// The db upgrade writes the same key as data.
+	if string(EventDrillFailure) != db.DrillFailureEvent {
+		t.Fatalf("event key %q differs from the db migration's %q", EventDrillFailure, db.DrillFailureEvent)
+	}
+}
+
+// A new channel subscribes to every event except the opt-in ones.
+func TestDefaultEventKeysLeaveOutOptInEvents(t *testing.T) {
+	keys := DefaultEventKeys()
+	if !slices.Contains(keys, string(EventDrillFailure)) || !slices.Contains(keys, string(EventBackupFailure)) {
+		t.Fatalf("defaults = %v", keys)
+	}
+	if slices.Contains(keys, string(EventDrillSuccess)) {
+		t.Fatalf("opt-in drill.success is a default: %v", keys)
+	}
+	if !slices.Contains(EventKeys(), string(EventDrillSuccess)) {
+		t.Fatal("drill.success missing from the full registry")
+	}
+}
+
+func TestDrillMessage(t *testing.T) {
+	rp := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		outcome   DrillOutcome
+		wantEvent Event
+		wantOK    bool
+	}{
+		{"failed", DrillOutcome{Status: db.DrillStatusFailed, Failed: []string{"postgres: replay failed"}}, EventDrillFailure, true},
+		{"partial with a failed item", DrillOutcome{Status: db.DrillStatusPartial, Failed: []string{"x"}}, EventDrillFailure, true},
+		{"partial with only skipped items", DrillOutcome{Status: db.DrillStatusPartial}, "", false},
+		{"passed", DrillOutcome{Status: db.DrillStatusPassed}, EventDrillSuccess, true},
+		{"skipped", DrillOutcome{Status: db.DrillStatusSkipped}, "", false},
+		{"cancelled", DrillOutcome{Status: db.DrillStatusCancelled, Failed: []string{"x"}}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.outcome.JobName, tc.outcome.RestorePointAt, tc.outcome.Summary = "Databases", &rp, "1 of 2 passed, 1 failed"
+			m, ok := DrillMessage(tc.outcome)
+			if ok != tc.wantOK || m.Event != tc.wantEvent {
+				t.Fatalf("message = %+v, %v", m, ok)
+			}
+			if !ok {
+				return
+			}
+			if m.Source != "Databases" || !strings.Contains(m.Subject, `"Databases"`) {
+				t.Fatalf("subject = %q", m.Subject)
+			}
+			fields := map[string]string{}
+			for _, f := range m.Fields {
+				fields[f.Name] = f.Value
+			}
+			if fields["Restore Point"] != "2026-12-06 03:00 UTC" || fields["Result"] != "1 of 2 passed, 1 failed" {
+				t.Fatalf("fields = %v", fields)
+			}
+			if tc.wantEvent == EventDrillFailure {
+				if m.Severity != SeverityCritical || !strings.Contains(fields["Failed"], tc.outcome.Failed[0]) {
+					t.Fatalf("failure message = %+v", m)
+				}
+			} else if m.Severity != SeveritySuccess {
+				t.Fatalf("success severity = %q", m.Severity)
+			}
+		})
+	}
+}
+
+// The Failed field is bounded however many items fail.
+func TestDrillMessageBoundsFailedItems(t *testing.T) {
+	var failed []string
+	for range 50 {
+		failed = append(failed, strings.Repeat("x", 200))
+	}
+	m, _ := DrillMessage(DrillOutcome{JobName: "j", Status: db.DrillStatusFailed, Failed: failed})
+	for _, f := range m.Fields {
+		if f.Name == "Failed" && len([]rune(f.Value)) > 1001 {
+			t.Fatalf("Failed field is %d runes", len([]rune(f.Value)))
+		}
+	}
+}
+
+// Drill events follow the Job's channel selection and ignore Notify On.
+func TestDrillEventsFollowTheJobsChannels(t *testing.T) {
+	store := &fakeStore{
+		channels: []db.NotificationChannel{
+			channel(1, "ops", EventDrillFailure), channel(2, "chat", EventDrillFailure, EventDrillSuccess), channel(3, "backups", EventBackupFailure),
+		},
+		allow: map[int64][]int64{7: {2}},
+	}
+	failure, _ := DrillMessage(DrillOutcome{JobName: "j", Status: db.DrillStatusFailed, Failed: []string{"x"}})
+	success, _ := DrillMessage(DrillOutcome{JobName: "j", Status: db.DrillStatusPassed})
+	for _, tc := range []struct {
+		name  string
+		msg   Message
+		route Route
+		want  []string
+	}{
+		{"failure to every subscribed channel", failure, Route{JobID: 8, NotifyOn: "never"}, []string{"chat", "ops"}},
+		{"failure follows the job selection", failure, Route{JobID: 7}, []string{"chat"}},
+		{"success only where opted in", success, Route{JobID: 8}, []string{"chat"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestDispatcher(t, store)
+			d.Dispatch(tc.msg, tc.route)
+			d.Wait()
+			if got := testRecorder.names(); !slices.Equal(got, tc.want) {
+				t.Fatalf("delivered to %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

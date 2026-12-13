@@ -52,8 +52,8 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		max_parallel_uploads, adaptive_enabled, auto_include_containers,
 		job_kind, migration_session_id, schedule_locked,
 		container_order, respect_autostart_delays, default_stop_timeout_seconds, snapshot_resume,
-		vm_shutdown_timeout_seconds, vm_shutdown_failure_policy)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		vm_shutdown_timeout_seconds, vm_shutdown_failure_policy, drill_schedule)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
 		job.VMMode, job.PreScript, job.PostScript, job.NotifyOn, job.VerifyBackup, nullableID(job.StorageDestID),
@@ -65,7 +65,7 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
 		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
 		job.SnapshotResumeEnabled(),
-		job.EffectiveVMShutdownTimeout(), job.EffectiveVMShutdownPolicy(),
+		job.EffectiveVMShutdownTimeout(), job.EffectiveVMShutdownPolicy(), job.DrillSchedule,
 	)
 	if err != nil {
 		return 0, err
@@ -103,6 +103,7 @@ const selectJob = `SELECT id, name, description, enabled, schedule, backup_type_
 		COALESCE(snapshot_resume, 0),
 		COALESCE(vm_shutdown_timeout_seconds, 300),
 		COALESCE(vm_shutdown_failure_policy, 'force'),
+		COALESCE(drill_schedule, ''),
 		created_at, updated_at
 		FROM jobs`
 
@@ -123,6 +124,7 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 		&job.JobKind, &job.MigrationSessionID, &job.ScheduleLocked,
 		&job.ContainerOrder, &respectDelays, &stopTimeout, &snapshotResume,
 		&job.VMShutdownTimeoutSeconds, &job.VMShutdownFailurePolicy,
+		&job.DrillSchedule,
 		&job.CreatedAt, &job.UpdatedAt)
 	job.RespectAutostartDelays = &respectDelays
 	job.DefaultStopTimeoutSeconds = &stopTimeout
@@ -220,7 +222,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		max_parallel_uploads=?, adaptive_enabled=?, auto_include_containers=?,
 		job_kind=?, migration_session_id=?, schedule_locked=?,
 		container_order=?, respect_autostart_delays=?, default_stop_timeout_seconds=?, snapshot_resume=?,
-		vm_shutdown_timeout_seconds=?, vm_shutdown_failure_policy=?,
+		vm_shutdown_timeout_seconds=?, vm_shutdown_failure_policy=?, drill_schedule=?,
 		updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
@@ -234,7 +236,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
 		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
 		job.SnapshotResumeEnabled(),
-		job.EffectiveVMShutdownTimeout(), job.EffectiveVMShutdownPolicy(),
+		job.EffectiveVMShutdownTimeout(), job.EffectiveVMShutdownPolicy(), job.DrillSchedule,
 		job.ID,
 	)
 }
