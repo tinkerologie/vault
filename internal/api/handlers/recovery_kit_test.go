@@ -130,16 +130,16 @@ type brokenClient struct{ *httptest.ResponseRecorder }
 
 func (brokenClient) Write([]byte) (int, error) { return 0, errors.New("connection reset") }
 
-func TestRecoveryKitHandlerDoesNotRecordUndeliveredKit(t *testing.T) {
+func TestRecoveryKitHandlerDoesNotRecordUnsentKit(t *testing.T) {
 	key := bytes.Repeat([]byte{2}, crypto.ServerKeySize)
 	h := newKitHandler(t, key)
 	req := newReq(http.MethodPost, "/api/v1/recovery/kit", []byte(`{"include_server_key":true}`))
 	h.Export(brokenClient{httptest.NewRecorder()}, req.WithContext(WithServerKeyRelease(req.Context())))
 	if v, _ := h.db.GetSetting(drkit.ExportedAtSetting, ""); v != "" {
-		t.Error("an undelivered kit was recorded as exported")
+		t.Error("a kit the daemon could not send was recorded as exported")
 	}
 	if v, _ := h.db.GetSetting("server_key_saved_at", ""); v != "" {
-		t.Error("an undelivered vault.key was recorded as copied")
+		t.Error("a vault.key the daemon could not send was recorded as copied")
 	}
 }
 

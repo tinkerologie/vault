@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -161,5 +162,119 @@ func TestWriteRejectsUnencodableTemplate(t *testing.T) {
 	kit := Kit{Destinations: []Destination{{Name: "x", RecoverTemplate: map[string]any{"bad": func() {}}, TemplateFile: "t.json"}}}
 	if err := Write(&bytes.Buffer{}, kit, nil); err == nil {
 		t.Error("Write accepted a manifest it cannot encode")
+	}
+}
+
+// Review #784-1: Vault stores the S3 endpoint as typed, and the adapter adds
+// https:// to a bare host. The kit must keep such endpoints, or the recover
+// template silently talks to AWS instead of B2 or MinIO.
+func TestS3EndpointWithoutSchemeIsKept(t *testing.T) {
+	for in, want := range map[string]string{
+		"s3.us-west-002.backblazeb2.com":      "https://s3.us-west-002.backblazeb2.com",
+		"192.168.1.10:9000":                   "https://192.168.1.10:9000",
+		"http://minio.lan:9000/":              "http://minio.lan:9000/",
+		"https://s3.example.com/path?token=x": "https://s3.example.com/path",
+	} {
+		cfg, _ := json.Marshal(map[string]any{"bucket": "b", "endpoint": in})
+		d := describeDestination(db.StorageDestination{ID: 4, Type: "s3", Config: string(cfg)}, false)
+		if d.Details["endpoint"] != want || d.RecoverTemplate["endpoint"] != want {
+			t.Errorf("endpoint %q: details %v, template %v, want %q", in, d.Details["endpoint"], d.RecoverTemplate["endpoint"], want)
+		}
+	}
+	d := describeDestination(db.StorageDestination{Type: "s3", Config: `{"endpoint":"ftp://x"}`}, false)
+	if _, ok := d.Details["endpoint"]; ok {
+		t.Errorf("an endpoint the adapter refuses was exported: %v", d.Details["endpoint"])
+	}
+}
+
+// Review #784-2: a URL with a login in it is sealed whole at rest. When the
+// config is locked (vault.key missing or different) the kit cannot show it,
+// so the template asks for it instead of dropping it.
+func TestLockedURLsBecomePlaceholders(t *testing.T) {
+	d := openTestDB(t)
+	d.SetCredentialKey(bytes.Repeat([]byte{0x44}, 32))
+	login := sentinel("sealed-url-login")
+	if _, err := d.CreateStorageDestination(db.StorageDestination{Name: "Dav", Type: "webdav",
+		Config: `{"url":"https://vault:` + login + `@dav.example.com/remote.php/dav","base_path":"b"}`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateStorageDestination(db.StorageDestination{Name: "Minio", Type: "s3",
+		Config: `{"bucket":"b","endpoint":"https://k:` + login + `@minio.lan:9000"}`}); err != nil {
+		t.Fatal(err)
+	}
+	other := bytes.Repeat([]byte{0x45}, 32)
+	d.SetCredentialKey(other) // a different vault.key: the configs read as locked
+	kit, err := Collect(context.Background(), d, testOptions(other))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]string{"Dav": "url", "Minio": "endpoint"}
+	for _, dest := range kit.Destinations {
+		field := fields[dest.Name]
+		if dest.RecoverTemplate[field] != SecretPlaceholder {
+			t.Errorf("%s template %s = %v, want %s", dest.Name, field, dest.RecoverTemplate[field], SecretPlaceholder)
+		}
+		if !slices.Contains(dest.SecretsNeeded, field) {
+			t.Errorf("%s secrets_needed = %v, want %s listed", dest.Name, dest.SecretsNeeded, field)
+		}
+		if _, ok := dest.Details[field]; ok {
+			t.Errorf("%s details show the sealed %s", dest.Name, field)
+		}
+	}
+	var buf bytes.Buffer
+	if err := Write(&buf, kit, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range readZip(t, buf.Bytes()) {
+		if bytes.Contains(body, []byte(login)) || bytes.Contains(body, []byte("vault-sealed:")) {
+			t.Errorf("%s leaks the sealed URL", name)
+		}
+	}
+}
+
+// With the key loaded the login is stripped from the URL. Like the WebDAV
+// adapter, the kit keeps the user name and asks for the password.
+func TestURLLoginBecomesUsernameAndPasswordPlaceholder(t *testing.T) {
+	d := openTestDB(t)
+	key := bytes.Repeat([]byte{0x46}, 32)
+	d.SetCredentialKey(key)
+	login := sentinel("open-url-login")
+	if _, err := d.CreateStorageDestination(db.StorageDestination{Name: "Dav", Type: "webdav",
+		Config: `{"url":"https://vault:` + login + `@dav.example.com/remote.php/dav"}`}); err != nil {
+		t.Fatal(err)
+	}
+	kit, err := Collect(context.Background(), d, testOptions(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := kit.Destinations[0]
+	if dest.Details["url"] != "https://dav.example.com/remote.php/dav" || dest.Details["username"] != "vault" {
+		t.Errorf("details = %v", dest.Details)
+	}
+	if dest.RecoverTemplate["password"] != SecretPlaceholder || !slices.Contains(dest.SecretsNeeded, "password") {
+		t.Errorf("template = %v, secrets = %v; want the URL's password asked for", dest.RecoverTemplate, dest.SecretsNeeded)
+	}
+	var buf bytes.Buffer
+	if err := Write(&buf, kit, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range readZip(t, buf.Bytes()) {
+		if bytes.Contains(body, []byte(login)) {
+			t.Errorf("%s leaks the URL password", name)
+		}
+	}
+}
+
+// Review #784-4: Vault cannot rotate the Server Key, so the warning must not
+// suggest it can be undone; it tells the operator what to rotate instead.
+func TestSecurityWarningGivesWorkableAdvice(t *testing.T) {
+	text := securityWarning(Kit{Server: Server{Hostname: "Tower", ServerKeyFingerprint: "abcd"}})
+	if strings.Contains(text, "set a Backup Passphrase") {
+		t.Errorf("warning still offers a passphrase as the fix:\n%s", text)
+	}
+	for _, want := range []string{"storage passwords", "API key", "webhook", "cannot be changed"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("warning lacks %q:\n%s", want, text)
+		}
 	}
 }

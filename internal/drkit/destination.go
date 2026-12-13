@@ -8,10 +8,14 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // SecretPlaceholder stands in for every secret in a recover template.
 const SecretPlaceholder = "<ENTER_SECRET>"
+
+// sealedPrefix marks a value sealed with vault.key (see internal/credentials).
+const sealedPrefix = "vault-sealed:"
 
 // Destination holds a Destination's non-secret connection details and how to
 // read it with `vault recover`.
@@ -67,21 +71,52 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 		Name: d.Name, Type: typ, Deduplicated: d.DedupEnabled, DatabaseBackup: d.BackupDatabaseEnabled,
 		Details: map[string]any{}, SecretsNeeded: []string{},
 	}
+	// A URL with a login in it is sealed whole at rest. Opened, its login is
+	// stripped below; still sealed (the config is locked), it is asked for.
+	var lockedURLs []string
+	var urlLogin *url.Userinfo
 	for _, field := range publicFields[typ] {
 		v, ok := lookup(cfg, field)
 		if !ok {
 			continue
 		}
+		if s, isStr := v.(string); isStr && urlFields[field] {
+			if strings.HasPrefix(s, sealedPrefix) {
+				lockedURLs = append(lockedURLs, field)
+				continue
+			}
+			if typ == "s3" && field == "endpoint" {
+				normalized, err := storage.NormalizeS3Endpoint(s)
+				if err != nil {
+					continue
+				}
+				v = normalized
+				s = normalized
+			}
+			if u, err := url.Parse(s); err == nil && u.User != nil {
+				urlLogin = u.User
+			}
+		}
 		if clean, keep := publicValue(field, v); keep {
 			out.Details[field] = clean
 		}
 	}
+	// The WebDAV adapter takes the user name and password from the URL when
+	// the fields are empty; the kit keeps the name and asks for the password.
+	urlPassword := false
+	if typ == "webdav" && urlLogin != nil {
+		if _, set := out.Details["username"]; !set && urlLogin.Username() != "" {
+			out.Details["username"] = urlLogin.Username()
+		}
+		_, urlPassword = urlLogin.Password()
+	}
 	for _, field := range secretFields[typ] {
 		v, _ := lookup(cfg, field)
-		if s, _ := v.(string); s != "" || alwaysSecret[typ+"/"+field] {
+		if s, _ := v.(string); s != "" || alwaysSecret[typ+"/"+field] || (field == "password" && urlPassword) {
 			out.SecretsNeeded = append(out.SecretsNeeded, field)
 		}
 	}
+	out.SecretsNeeded = append(out.SecretsNeeded, lockedURLs...)
 	if typ == "sftp" && len(out.SecretsNeeded) == 0 {
 		out.SecretsNeeded = append(out.SecretsNeeded, "password")
 	}
@@ -152,7 +187,7 @@ func publicValue(field string, v any) (any, bool) {
 		}
 		return nil, false
 	case string:
-		if strings.HasPrefix(val, "vault-sealed:") {
+		if strings.HasPrefix(val, sealedPrefix) {
 			return nil, false
 		}
 		switch {

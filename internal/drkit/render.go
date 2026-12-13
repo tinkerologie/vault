@@ -125,8 +125,16 @@ func securityWarning(kit Kit) string {
 		"- Do not keep the only copy on the Unraid server it protects.",
 		"- Do not email it or store it unencrypted in shared cloud folders.",
 		"- To restore, copy vault.key to " + ServerKeyPath + " before starting Vault.",
-		"- If you think this file was exposed, set a Backup Passphrase in Vault and",
-		"  treat the key as compromised.",
+		"",
+		"If you think this file was exposed:",
+		"- vault.key cannot be changed in Vault, so treat everything it sealed as",
+		"  exposed, including copies of the Vault database on your Destinations.",
+		"- Change the storage passwords and S3 access keys of your Destinations at",
+		"  the storage provider, then enter the new ones in Vault.",
+		"- Rotate the Vault API key, and the API keys of replication sources and",
+		"  any notification webhook (for example Discord) Vault uses.",
+		"- Restrict who can reach your Destinations: backups already written there",
+		"  stay readable with this key.",
 		"",
 	}, "\n")
 }

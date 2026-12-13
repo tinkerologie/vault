@@ -138,13 +138,15 @@ func (h *RecoveryKitHandler) Export(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.Itoa(zipped.Len()))
 	w.WriteHeader(http.StatusOK)
 	if n, err := w.Write(zipped.Bytes()); err != nil || n != zipped.Len() {
-		// A kit that never reached the client doesn't count as exported.
+		// A kit the daemon could not send doesn't count as exported. A nil
+		// error means the bytes were handed to the connection (or the Unraid
+		// proxy), not that the browser saved the file.
 		return
 	}
 	h.recordExport(now, includeKey != nil)
 }
 
-// recordExport notes the export for the Setup Readiness Checklist (#789) and,
+// recordExport, called once the daemon has sent the ZIP, notes the export for the Setup Readiness Checklist (#789) and,
 // when vault.key went with it, the off-server copy that clears
 // server_key_at_risk (#714). The response is already sent, so failures are
 // logged.
