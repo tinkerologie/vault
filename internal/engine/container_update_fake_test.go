@@ -51,6 +51,7 @@ type updateDaemon801 struct {
 	connected     map[string]*network.EndpointSettings
 	removedImages []string
 	pullCtxErr    error
+	beforeCreate  func() // runs with the lock held, before the tag is resolved
 }
 
 type fakeContainer801 struct {
@@ -212,6 +213,9 @@ func (d *updateDaemon801) ContainerCreate(_ context.Context, opts client.Contain
 	d.lastCreate = opts
 	if d.createErr != nil {
 		return client.ContainerCreateResult{}, d.createErr
+	}
+	if d.beforeCreate != nil {
+		d.beforeCreate()
 	}
 	if d.find(opts.Name) != nil {
 		return client.ContainerCreateResult{}, fmt.Errorf("conflict: name %s in use: %w", opts.Name, cerrdefs.ErrConflict)

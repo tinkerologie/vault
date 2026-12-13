@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	dockerspec "github.com/moby/docker-image-spec/specs-go/v1"
 	containertypes "github.com/moby/moby/api/types/container"
+	imagetypes "github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/network"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -457,5 +459,68 @@ func TestUpdateCreateConfigHostAndContainerNetwork(t *testing.T) {
 	}
 	if d.lastCreate.Config.Hostname != "" || len(d.lastCreate.NetworkingConfig.EndpointsConfig) != 0 {
 		t.Fatalf("create = %+v / %+v", d.lastCreate.Config, d.lastCreate.NetworkingConfig)
+	}
+}
+
+// Ports and a healthcheck from the image are left to the new image; ports
+// the owner exposed or published stay (#801).
+func TestContainerUpdateKeepsOnlyTheOwnersPortsAndHealthcheck(t *testing.T) {
+	d := appDaemon801(t)
+	hc := &dockerspec.HealthcheckConfig{Test: []string{"CMD", "true"}, Interval: time.Minute}
+	for _, img := range []*imagetypes.InspectResponse{d.images[oldImageID], d.registry[appRef801]} {
+		img.Config.ExposedPorts = map[string]struct{}{"80/tcp": {}}
+		img.Config.Healthcheck = hc
+	}
+	c := d.find(appID801)
+	c.inspect.Config.ExposedPorts = network.PortSet{network.MustParsePort("80/tcp"): {}, network.MustParsePort("9000/tcp"): {}}
+	c.inspect.Config.Healthcheck = &containertypes.HealthConfig{Test: []string{"CMD", "true"}, Interval: time.Minute}
+	c.inspect.HostConfig.PortBindings = network.PortMap{network.MustParsePort("443/tcp"): {{HostPort: "8443"}}}
+
+	if out := runUpdate801(t, &ContainerHandler{cli: d}); out.Status != UpdateUpdated {
+		t.Fatalf("outcome = %+v", out)
+	}
+	got := d.lastCreate.Config
+	want := network.PortSet{network.MustParsePort("9000/tcp"): {}, network.MustParsePort("443/tcp"): {}}
+	if len(got.ExposedPorts) != len(want) {
+		t.Fatalf("exposed ports = %v, want %v", got.ExposedPorts, want)
+	}
+	for p := range want {
+		if _, ok := got.ExposedPorts[p]; !ok {
+			t.Fatalf("exposed ports = %v, missing %v", got.ExposedPorts, p)
+		}
+	}
+	if got.Healthcheck != nil {
+		t.Fatalf("image healthcheck copied: %+v", got.Healthcheck)
+	}
+}
+
+// If the original cannot be started again after a failed update, the
+// outcome is a failure that says so; the original is back under its name.
+func TestContainerUpdateRollbackStartFailureIsReported(t *testing.T) {
+	d := appDaemon801(t)
+	d.createErr = errors.New("bad config")
+	d.startErr = func(c *fakeContainer801) error {
+		if c.inspect.ID == appID801 {
+			return errors.New("port already allocated")
+		}
+		return nil
+	}
+	out := runUpdate801(t, &ContainerHandler{cli: d})
+	if out.Status != UpdateFailed || !strings.Contains(out.Error, "starting the original again failed") || !strings.Contains(out.Error, "port already allocated") {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if app := d.byName("app"); app == nil || app.inspect.ID != appID801 {
+		t.Fatal("original not renamed back")
+	}
+}
+
+// A tag that moves between the pull and the create is caught before the
+// new container starts, and the original is restored.
+func TestContainerUpdateRollsBackWhenTheTagMoves(t *testing.T) {
+	d := appDaemon801(t)
+	d.beforeCreate = func() { d.tags[appRef801] = oldImageID }
+	out := runUpdate801(t, &ContainerHandler{cli: d})
+	if out.Status != UpdateRolledBack || !strings.Contains(out.Error, "moved to another image") {
+		t.Fatalf("outcome = %+v", out)
 	}
 }

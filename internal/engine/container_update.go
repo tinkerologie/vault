@@ -261,9 +261,6 @@ func shortDigest(sha string) string {
 	return shortSHA(sha)
 }
 
-// Outcome returns the outcome recorded so far (digests and image IDs).
-func (p *PendingContainerUpdate) Outcome() ContainerUpdateOutcome { return p.outcome }
-
 // Failed returns the pending update's outcome as failed with err; nothing
 // was changed.
 func (p *PendingContainerUpdate) Failed(err error) ContainerUpdateOutcome {
