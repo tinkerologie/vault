@@ -240,6 +240,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 
 		mountH := handlers.NewMountHandler(s.mountMgr, s.db)
 		s.mountHandler = mountH
+		drillH := handlers.NewDrillHandler(s.db, s.drills)
 
 		r.Route("/jobs", func(r chi.Router) {
 			if s.config.ReadOnly {
@@ -266,6 +267,13 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/{id}/restore-points/{rpid}/verify", jobH.VerifyRestorePoint)
 			r.Get("/{id}/restore-points/{rpid}/verify-runs", jobH.ListRestorePointVerifyRuns)
 			r.Get("/{id}/verify-runs/{vrid}", jobH.GetVerifyRun)
+			// Restore Drills (#793). Replicas refuse the POSTs (ReadOnlyGuard);
+			// Assistant Keys are refused by default (assistantRouteGuard).
+			r.Post("/{id}/drills", drillH.StartJobDrill)
+			r.Post("/{id}/restore-points/{rpid}/drills", drillH.StartRestorePointDrill)
+			r.Get("/{id}/drills", drillH.ListJobDrills)
+			r.Get("/{id}/drills/{drid}", drillH.GetJobDrill)
+			r.Post("/{id}/drills/{drid}/cancel", drillH.CancelJobDrill)
 			r.Post("/{id}/run", jobH.RunNow)
 			r.Post("/{id}/cancel", jobH.Cancel)
 			r.Post("/{id}/restore", jobH.Restore)
@@ -464,6 +472,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// while restore-db is swapping the database file out from under it.
 		recoveryH.SetMaintenanceLock(storageH.MaintenanceLock())
 		r.Get("/recovery/plan", recoveryH.GetPlan)
+		r.Get("/recovery/drills", drillH.RecoveryDrills)
 		// Disaster Recovery Kit (#784): vault.key only from the host, within
 		// the Server Key budget. Replicas don't record exports.
 		kitH := handlers.NewRecoveryKitHandler(s.db, s.config.Version, s.config.ServerKey)

@@ -18,6 +18,7 @@ import (
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/engine"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	mcpserver "github.com/tinkerologie/vault/internal/mcp"
@@ -53,6 +54,7 @@ type Server struct {
 	db                   *db.DB
 	hub                  *ws.Hub
 	runner               *runner.Runner
+	drills               *drill.Service
 	syncer               *replication.Syncer
 	router               *chi.Mux
 	config               ServerConfig
@@ -121,6 +123,8 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 		config: cfg,
 	}
 	s.runner = runner.New(database, s.hub, cfg.ServerKey, cfg.vmRestoreHost)
+	// Restore Drills (#793, ADR 0016). #794 adds its drill kinds here.
+	s.drills = drill.NewService(database, s.runner, drill.Limits{}, drill.DefaultKinds()...)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
 	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)
 	migOpts = append(migOpts,
@@ -239,6 +243,12 @@ func (s *Server) Hub() *ws.Hub {
 // Runner returns the backup runner for external use (e.g., scheduler).
 func (s *Server) Runner() *runner.Runner {
 	return s.runner
+}
+
+// Drills returns the Restore Drill service, for daemon start-up recovery and
+// the drill scheduler.
+func (s *Server) Drills() *drill.Service {
+	return s.drills
 }
 
 // MountManager returns the mount lifecycle manager.
