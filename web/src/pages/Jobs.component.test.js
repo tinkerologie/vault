@@ -518,4 +518,66 @@ describe('Jobs page — MongoDB and Redis/Valkey Database Dumps (#792)', () => {
     expect(byName['unifi-db']).toMatchObject({ database_kind: 'mongodb', database_dump: true })
     expect(byName.cache.database_dump).toBeUndefined()
   })
+
+  it('saves a custom Restore Drill image for a dumped container (#855)', async () => {
+    const items = [
+      { id: 1, item_type: 'container', item_name: 'pg', item_id: 'cid-pg', settings: '{"database_kind":"postgres","database_dump":true}', sort_order: 0 },
+      { id: 2, item_type: 'container', item_name: 'cache', item_id: 'cid-valkey', settings: '{"database_kind":"valkey","database_dump":true,"drill_image":"valkey/valkey:8"}', sort_order: 1 },
+      { id: 3, item_type: 'container', item_name: 'unifi-db', item_id: 'cid-mongo', settings: '{"database_kind":"mongodb"}', sort_order: 2 },
+    ]
+    const job = { ...standardJob, items }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const pg = await screen.findByLabelText('Restore Drill image for pg (optional)')
+    const cache = screen.getByLabelText('Restore Drill image for cache (optional)')
+    expect(cache.value).toBe('valkey/valkey:8')
+    // Only a container with a Database Dump has one.
+    expect(screen.queryByLabelText(/Restore Drill image for unifi-db/)).toBeNull()
+
+    await fireEvent.change(pg, { target: { value: 'postgres:17' } })
+    await fireEvent.change(cache, { target: { value: '' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    const byName = Object.fromEntries(payload.items.map((i) => [i.item_name, JSON.parse(i.settings)]))
+    expect(byName.pg.drill_image).toBe('postgres:17')
+    expect(byName.cache.drill_image).toBeUndefined()
+  })
+
+  it('blocks saving while a Restore Drill image is invalid (#855)', async () => {
+    const items = [
+      { id: 1, item_type: 'container', item_name: 'pg', item_id: 'cid-pg', settings: '{"database_kind":"postgres","database_dump":true,"drill_image":"postgres:16"}', sort_order: 0 },
+    ]
+    const job = { ...standardJob, items }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items })
+    api.updateJob.mockResolvedValue(job)
+
+    render(Jobs)
+    await waitFor(() => expect(screen.getByText('Nightly Docker')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /Edit job: Nightly Docker/i }))
+
+    const pg = await screen.findByLabelText('Restore Drill image for pg (optional)')
+    await fireEvent.input(pg, { target: { value: 'bad image' } })
+    await fireEvent.change(pg, { target: { value: 'bad image' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+    await waitFor(() => expect(screen.getByText(/Fix the Restore Drill image for pg/)).toBeTruthy())
+    expect(api.updateJob).not.toHaveBeenCalled()
+
+    await fireEvent.input(pg, { target: { value: 'postgres:17' } })
+    await fireEvent.change(pg, { target: { value: 'postgres:17' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(JSON.parse(payload.items[0].settings).drill_image).toBe('postgres:17')
+  })
 })

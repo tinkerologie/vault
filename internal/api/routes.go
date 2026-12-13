@@ -241,6 +241,14 @@ func (s *Server) setupRoutes() *chi.Mux {
 		mountH := handlers.NewMountHandler(s.mountMgr, s.db)
 		s.mountHandler = mountH
 		drillH := handlers.NewDrillHandler(s.db, s.drills)
+		drillH.SetScheduleReload(reloadScheduler)
+		// Late-bound: the daemon sets its flush hook after routes are built,
+		// and SetConfigChangeHook does not reach this handler (#855).
+		drillH.SetConfigChangeHook(func() {
+			if s.configChangeHook != nil {
+				s.configChangeHook()
+			}
+		})
 
 		// Dead Man's Switch (#788): Global under /dead-mans-switch, per-Job
 		// under /jobs/{id}. Test Pings reach operator-chosen monitors through
@@ -281,6 +289,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/{id}/drills", drillH.ListJobDrills)
 			r.Get("/{id}/drills/{drid}", drillH.GetJobDrill)
 			r.Post("/{id}/drills/{drid}/cancel", drillH.CancelJobDrill)
+			r.Put("/{id}/drill-schedule", drillH.UpdateJobDrillSchedule)
 			r.Post("/{id}/run", jobH.RunNow)
 			r.Post("/{id}/cancel", jobH.Cancel)
 			r.Post("/{id}/restore", jobH.Restore)

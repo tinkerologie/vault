@@ -26,7 +26,12 @@ describe('containerNotes', () => {
     expect(notes.map((n) => n.warn)).toEqual([false, true, true])
     expect(notes[0].text).toBe('Image: postgres:16 (image 111111111111)')
     expect(notes[1].text).toMatch(/local image with the same tag/)
-    expect(notes[2].text).toMatch(/ran out of memory/)
+    expect(notes[2].text).toMatch(/ran out of memory.+Drill settings/)
+  })
+
+  it('names the drill image chosen for the item (#855)', () => {
+    const notes = containerNotes({ image_ref: 'postgres:17 (image 222222222222)', custom_image: true })
+    expect(notes).toEqual([{ text: 'Drill image chosen for this item: postgres:17 (image 222222222222)', warn: false }])
   })
 })
 

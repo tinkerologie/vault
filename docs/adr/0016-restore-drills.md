@@ -55,3 +55,10 @@ A backup that has never been restored is unproven. A **Restore Drill** restores 
 - Read-only replicas and Assistant Keys cannot start drills; replicas can read drill history.
 - A Docker drill needs the backed-up image still on the server. After an image is pruned the drill is skipped with a warning, not failed. A tag fallback may prove the dump against a newer engine version than the backup ran.
 - A database bigger than the memory limit allows fails with an out-of-memory note until the limit is raised.
+
+## Amendment: Disaster Recovery page, switch and custom drill image (#855)
+
+- _Page._ The Disaster Recovery page has Overview, Restore Drills and Drill settings sections. Restore Drills groups items by Job, with **Run Drill Now** per Job and per item and the Job's `drill_schedule` edited in place through `PUT /jobs/{id}/drill-schedule`, which sets that field alone. Drill settings hold the container limits, moved from Settings → General, which keeps a link.
+- _Switch._ `restore_drills_enabled` (default on) is read by `drill.Enabled`. Off, `Service.Start` and `Service.Run` refuse with `ErrDisabled` before anything is recorded, `drillops.Schedule` skips a due drill quietly, and the health summary reports no drill facts, so step 6 is hidden. Schedules are never deleted; turning drills on resumes them. A setting that cannot be read leaves drills on, since a drill only reads backups.
+- _Custom drill image._ A container item's `drill_image` replaces the recorded image for that item. `Service.Candidates` reads it from the Job item; the engine inspects it without pulling, requires its name or a local tag to be an image of the dump's database family (the same check as the tag fallback), and then runs the identical isolated container. A missing or mismatched image is `skipped_image_missing` with its own message. `restore_drill_items.custom_image` records its use, shown with the image on the page.
+- _Not done here._ Drilling into a designated existing container is left for a follow-up. It needs data replacement inside a live container, network detach and reattach, and restoring the run state, and must be verified on a live host before it ships.

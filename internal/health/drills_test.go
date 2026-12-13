@@ -204,3 +204,27 @@ func TestDumpKindWithoutDrillIsLeftOut(t *testing.T) {
 		}
 	}
 }
+
+// With Restore Drills turned off (#855) the summary stops counting them and
+// step 6 is hidden; turning them on brings both back.
+func TestDrillSummaryWhenDrillsAreOff(t *testing.T) {
+	d := openOffsiteDB(t)
+	jobID := dbBackedJob(t, d, "dbs", "plex")
+	recordDrill(t, d, jobID, checklistNow.Add(-time.Hour), map[string]string{"plex": db.DrillItemFailed})
+	if err := d.SetSetting(drill.SettingEnabled, "false"); err != nil {
+		t.Fatal(err)
+	}
+	sum := summaryOf(t, d)
+	if sum["drills_passing"] != 0 || sum["drills_failing"] != 0 || sum["last_drill_at"] != (*time.Time)(nil) {
+		t.Fatalf("drill fields = %v %v %v", sum["drills_passing"], sum["drills_failing"], sum["last_drill_at"])
+	}
+	if cl := sum["setup_checklist"].(SetupChecklist); hasStep(cl, "first_restore_drill") {
+		t.Fatalf("step 6 shown with drills off: %+v", cl)
+	}
+	if err := d.SetSetting(drill.SettingEnabled, "true"); err != nil {
+		t.Fatal(err)
+	}
+	if sum := summaryOf(t, d); sum["drills_failing"] != 1 || !hasStep(sum["setup_checklist"].(SetupChecklist), "first_restore_drill") {
+		t.Fatalf("drills back on: %v", sum["drills_failing"])
+	}
+}

@@ -66,6 +66,7 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
       : (data && data.error) || `HTTP ${res.status}`
     const err = new Error(msg)
     err.status = res.status
+    if (data && data.code) err.code = data.code
     if (data && data.conflicts) err.conflicts = data.conflicts
     if (data && data.unmet_gates) err.unmet_gates = data.unmet_gates
     if (data && data.validation) err.validation = data.validation
@@ -462,6 +463,8 @@ export const api = {
   listJobDrills: (jobId, limit = 50) => request('GET', `/jobs/${jobId}/drills?limit=${limit}`),
   getJobDrill: (jobId, drillId) => request('GET', `/jobs/${jobId}/drills/${drillId}`),
   cancelJobDrill: (jobId, drillId) => request('POST', `/jobs/${jobId}/drills/${drillId}/cancel`, {}),
+  // A Job's drill schedule alone, from the Disaster Recovery page (#855).
+  updateJobDrillSchedule: (jobId, schedule) => request('PUT', `/jobs/${jobId}/drill-schedule`, { drill_schedule: schedule }),
   // Disaster recovery: audit configured storage/job-item paths against this
   // server's filesystem, then remap the ones that no longer exist.
   pathAudit: () => request('GET', '/recovery/path-audit'),

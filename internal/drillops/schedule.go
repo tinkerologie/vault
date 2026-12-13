@@ -140,6 +140,12 @@ func (s *Schedule) run(ctx context.Context, jobID int64) {
 	if s.wait(ctx, s.jitter(s.opts.MaxJitter)) != nil {
 		return
 	}
+	// Turned off (#855): the schedule is kept and does nothing until
+	// Restore Drills are turned on again.
+	if !drill.Enabled(s.db) {
+		log.Printf("drill schedule: job %d: Restore Drills are turned off; skipping this one", jobID)
+		return
+	}
 	job, ok := s.currentJob(jobID)
 	if !ok {
 		return
@@ -154,7 +160,7 @@ func (s *Schedule) run(ctx context.Context, jobID int64) {
 	}
 	_, err = s.drills.Run(ctx, drill.Request{JobID: job.ID, RestorePoint: rp, Trigger: db.DrillTriggerScheduled})
 	switch {
-	case err == nil, ctx.Err() != nil:
+	case err == nil, ctx.Err() != nil, errors.Is(err, drill.ErrDisabled):
 	case errors.Is(err, drill.ErrNoDatabaseDumps):
 		s.activity("info", job, "skipped: the latest Restore Point has no Database Dumps")
 	case errors.Is(err, drill.ErrLegacyRestorePoint):

@@ -1,5 +1,8 @@
 <script>
   import { api } from '../lib/api.js'
+  import { onBeforeLeave } from '../lib/router.svelte.js'
+  import { guardUnload } from '../lib/unsaved.js'
+  import ConfirmDialog from './ConfirmDialog.svelte'
   import InlineSpinner from './InlineSpinner.svelte'
 
   // Limits for the throwaway database containers Restore Drills start
@@ -35,6 +38,24 @@
   let timeoutValue = $derived(whole(timeout, TIMEOUT))
   let dirty = $derived(String(memory) !== String(memoryMiB) || String(timeout) !== String(timeoutMinutes))
   let valid = $derived(memoryValue !== null && timeoutValue !== null)
+
+  // Unsaved limits ask before the page is left or the tab closes (#855), as
+  // the Settings sections do.
+  let answerLeave = $state(null)
+  function confirmLeave() {
+    if (readOnly || !dirty) return true
+    return new Promise((resolve) => {
+      answerLeave = (ok) => {
+        answerLeave = null
+        resolve(ok)
+      }
+    })
+  }
+  $effect(() => {
+    const stopUnload = guardUnload(() => !readOnly && dirty)
+    const stopLeave = onBeforeLeave(confirmLeave)
+    return () => { stopUnload(); stopLeave() }
+  })
 
   async function save() {
     if (!valid) return
@@ -75,7 +96,7 @@
     </label>
     {#if !readOnly}
       <button type="button" onclick={save} disabled={saving || !dirty || !valid}
-        class="px-3 py-2 bg-vault text-on-vault text-sm rounded-lg hover:bg-vault-dark disabled:opacity-50 transition-colors flex items-center gap-2">
+        class="px-3 py-2 max-lg:min-h-11 bg-vault text-on-vault text-sm rounded-lg hover:bg-vault-dark disabled:opacity-50 transition-colors flex items-center gap-2">
         {#if saving}<InlineSpinner />{/if}
         Save
       </button>
@@ -86,3 +107,13 @@
   {#if error}<p class="text-xs text-danger" role="alert">{error}</p>{/if}
   {#if saved}<p class="text-xs text-success" role="status">{saved}</p>{/if}
 </div>
+
+<ConfirmDialog
+  show={answerLeave !== null}
+  title="Discard changes?"
+  message="Unsaved Restore Drill limits will be lost."
+  confirmLabel="Discard"
+  cancelLabel="Keep editing"
+  onconfirm={() => answerLeave?.(true)}
+  oncancel={() => answerLeave?.(false)}
+/>

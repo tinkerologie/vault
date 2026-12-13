@@ -73,4 +73,12 @@ describe('Settings Temporary Work Area and Restore Drills', () => {
     await screen.findByText('/mnt/cache/stage/.vault-stage')
     await waitFor(() => expect(document.querySelector('[data-drill-staging-warning]')).toBeNull())
   })
+
+  it('links to Drill settings on the Disaster Recovery page instead of holding the limits (#855)', async () => {
+    await navigate('/settings/general')
+    render(Settings)
+    const link = await screen.findByRole('link', { name: 'Open Drill settings' })
+    expect(link.getAttribute('href')).toBe('#/recovery/drill-settings')
+    expect(screen.queryByLabelText('Memory per container (MiB)')).toBeNull()
+  })
 })

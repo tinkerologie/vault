@@ -132,6 +132,11 @@ type DumpDrillRequest struct {
 	// Oplog replays a MongoDB archive's oplog (--oplogReplay).
 	Oplog  bool
 	Limits DumpDrillLimits
+	// CustomImage is the drill image the operator chose for the Backup Item
+	// (#855), used instead of the recorded one. It must already be on this
+	// server and be an image of the dump's engine; it runs with the same
+	// isolation as any drill container.
+	CustomImage string
 }
 
 // DumpDrillResult is the outcome of one drill.
@@ -140,9 +145,11 @@ type DumpDrillResult struct {
 	// ImageRef names the local image the throwaway container ran.
 	ImageRef        string
 	UsedTagFallback bool
-	OOMKilled       bool
-	ProbeDetail     string
-	Error           string
+	// CustomImage: the drill ran, or tried, the operator's drill image.
+	CustomImage bool
+	OOMKilled   bool
+	ProbeDetail string
+	Error       string
 }
 
 // errDrillImageMissing: no local copy of the recorded image exists.
@@ -448,6 +455,57 @@ func (h *ContainerHandler) resolveDrillImage(ctx context.Context, kind DatabaseK
 	return "", "", false, errDrillImageMissing
 }
 
+// maxDrillImageRef bounds a custom drill image reference (#855).
+const maxDrillImageRef = 255
+
+// ValidateDrillImageRef checks the shape of a custom drill image reference
+// (#855): a name[:tag][@digest] or an image ID, at most 255 characters of
+// the characters Docker allows in one. Whether it exists and matches the
+// dump's engine is checked when the drill runs.
+func ValidateDrillImageRef(ref string) error {
+	if ref == "" || len(ref) > maxDrillImageRef {
+		return fmt.Errorf("a drill image must be an image name or ID of at most %d characters", maxDrillImageRef)
+	}
+	for i, r := range ref {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			strings.ContainsRune("._-/:@", r)
+		if !ok || (i == 0 && !unicode.IsLetter(r) && !unicode.IsDigit(r)) {
+			return fmt.Errorf("a drill image must be an image name such as postgres:16, or an image ID")
+		}
+	}
+	return nil
+}
+
+// resolveCustomDrillImage finds the operator's drill image on this server,
+// never pulling it, and checks it is an image of the dump's engine by its
+// name or one of its local tags.
+func (h *ContainerHandler) resolveCustomDrillImage(ctx context.Context, kind DatabaseKind, ref string) (id, display string, imageKind DatabaseKind, err error) {
+	res, err := h.cli.ImageInspect(ctx, ref)
+	if cerrdefs.IsNotFound(err) {
+		return "", "", "", errDrillImageMissing
+	}
+	if err != nil {
+		return "", "", "", fmt.Errorf("checking for image %s: %w", ref, err)
+	}
+	if res.ID == "" {
+		return "", "", "", errDrillImageMissing
+	}
+	// The image's own engine, which may be the dump's sibling (Valkey for
+	// Redis, MariaDB for MySQL); the dump's own engine wins when both match.
+	for _, r := range append([]string{ref}, res.RepoTags...) {
+		if !drillImageMatchesKind(kind, r) {
+			continue
+		}
+		if got := DetectDatabaseByImage(r); imageKind == "" || got == kind {
+			imageKind = got
+		}
+	}
+	if imageKind == "" {
+		return "", "", "", errDrillImageMismatch
+	}
+	return res.ID, describeDrillImage(ref, res.ID), imageKind, nil
+}
+
 func isDigestReference(ref string) bool { return strings.Contains(ref, "@sha256:") }
 
 // describeDrillImage renders the image a drill ran: its tag and short ID.
@@ -647,6 +705,27 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 		}
 		return finish(DumpDrillSkipped, "Docker is not available to run the drill: "+err.Error())
 	}
+	if req.CustomImage != "" {
+		res.CustomImage = true
+		imageID, ref, imageKind, err := h.resolveCustomDrillImage(ctx, req.Kind, req.CustomImage)
+		switch {
+		case errors.Is(err, errDrillImageMismatch):
+			res.ImageRef = req.CustomImage
+			return finish(DumpDrillImageMissing, fmt.Sprintf("The drill image %s chosen for this item does not look like a %s image, so it was not used; choose an image of the dump's database", req.CustomImage, eng.label))
+		case errors.Is(err, errDrillImageMissing):
+			res.ImageRef = req.CustomImage
+			return finish(DumpDrillImageMissing, fmt.Sprintf("The drill image %s chosen for this item is not on this server, and a Restore Drill never downloads one; pull it, then drill again", req.CustomImage))
+		case err != nil:
+			return dockerDown(err)
+		}
+		res.ImageRef = ref
+		// Run the selected image's own server: a Redis image has no
+		// valkey-server, and the reverse (#855).
+		if own, ok := drillEngines[imageKind]; ok {
+			eng = own
+		}
+		return h.drillWithImage(ctx, req, eng, limits, imageID, req.CustomImage, &res, &secrets, finish)
+	}
 	imageID, ref, tagFallback, err := h.resolveDrillImage(ctx, req.Kind, req.Image)
 	switch {
 	case errors.Is(err, errDrillImageMismatch):
@@ -659,6 +738,21 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 		return dockerDown(err)
 	}
 	res.ImageRef, res.UsedTagFallback = ref, tagFallback
+	return h.drillWithImage(ctx, req, eng, limits, imageID, req.Image.Ref, &res, &secrets, finish)
+}
+
+// drillWithImage runs the drill in a throwaway container created from the
+// local image imageID, isolated as the comment at the top of this file says.
+// imageRef names the image, for the engine's data layout. res and secrets
+// are the ones finish reports with.
+func (h *ContainerHandler) drillWithImage(ctx context.Context, req DumpDrillRequest, eng drillEngine, limits DumpDrillLimits,
+	imageID, imageRef string, res *DumpDrillResult, secrets *drillSecrets, finish func(status, msg string) DumpDrillResult) DumpDrillResult {
+	dockerDown := func(err error) DumpDrillResult {
+		if ctx.Err() != nil {
+			return finish(DumpDrillFailed, "Looking up the image timed out: "+err.Error())
+		}
+		return finish(DumpDrillSkipped, "Docker is not available to run the drill: "+err.Error())
+	}
 	inspected, err := h.cli.ImageInspect(ctx, imageID)
 	if err != nil {
 		return dockerDown(err)
@@ -685,7 +779,7 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 	// watches it, never in the container's writable layer (docker.img).
 	var extra []string
 	if eng.placeDump {
-		secrets.DataDir = RedisDataLayoutFor(req.Kind, req.Image.Ref, nil, nil).Dir
+		secrets.DataDir = RedisDataLayoutFor(req.Kind, imageRef, nil, nil).Dir
 	} else {
 		secrets.DataDir = drillDataDir(req.Kind, imageEnv)
 	}
@@ -706,7 +800,7 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 
 	cfg := &container.Config{
 		Image:    imageID,
-		Env:      eng.env(secrets),
+		Env:      eng.env(*secrets),
 		Hostname: "vault-drill",
 		// vault.exclude keeps the container out of every Job, even one that
 		// adds new containers automatically, besides IsDrillContainer.
@@ -742,12 +836,12 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 	if _, err := h.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
 		return fail("Starting the throwaway "+eng.label+" server failed", err)
 	}
-	if err := h.waitDrillReady(ctx, id, eng, secrets); err != nil {
+	if err := h.waitDrillReady(ctx, id, eng, *secrets); err != nil {
 		return fail("The "+eng.label+" server did not start", err)
 	}
 	var details []string
 	if eng.check != nil {
-		d, err := eng.check(ctx, h, id, secrets)
+		d, err := eng.check(ctx, h, id, *secrets)
 		if err != nil {
 			return fail("Checking the snapshot failed", err)
 		}
@@ -758,14 +852,14 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 		if err != nil {
 			return finish(DumpDrillFailed, "Opening the restored dump failed: "+err.Error())
 		}
-		err = eng.replay(ctx, h, id, secrets, f, req.Oplog)
+		err = eng.replay(ctx, h, id, *secrets, f, req.Oplog)
 		_ = f.Close()
 		if err != nil {
 			return fail("Replaying the dump failed", err)
 		}
 		details = append(details, "dump replayed")
 	}
-	d, err := eng.probe(ctx, h, id, secrets)
+	d, err := eng.probe(ctx, h, id, *secrets)
 	if err != nil {
 		return fail("The smoke probe failed", err)
 	}
@@ -775,7 +869,7 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 	}
 	res.ProbeDetail = redactDrillSecret(eng.label+": "+strings.Join(details, "; "), secrets.Password)
 	res.Status = DumpDrillPassed
-	return res
+	return *res
 }
 
 func displayRef(img DrillImage) string {

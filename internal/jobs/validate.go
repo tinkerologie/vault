@@ -289,6 +289,37 @@ func validateContainerGroup(name string, settings map[string]any) error {
 	return nil
 }
 
+// validateDrillImageSettings checks a container item's custom drill image
+// (#855): when set, an image reference such as postgres:16. Only a container
+// item has one. Surrounding spaces are not part of the reference, so a value
+// with them is refused rather than silently changed in the stored blob.
+func validateDrillImageSettings(items []db.JobItem) error {
+	for _, item := range items {
+		settings, err := item.ParsedSettings()
+		if err != nil {
+			continue
+		}
+		v, ok := settings["drill_image"]
+		if !ok || v == nil {
+			continue
+		}
+		ref, isStr := v.(string)
+		if !isStr {
+			return invalid("drill_image", "drill_image for %s must be an image name", item.ItemName)
+		}
+		if ref == "" {
+			continue
+		}
+		if item.ItemType != "container" {
+			return invalid("drill_image", "drill_image for %s: only a container item has a drill image", item.ItemName)
+		}
+		if err := engine.ValidateDrillImageRef(ref); err != nil {
+			return invalid("drill_image", "drill_image for %s: %s", item.ItemName, err.Error())
+		}
+	}
+	return nil
+}
+
 // validateSQLiteItemSettings checks the per-item SQLite Online Backup switch
 // (#791): when present it must be a boolean, on container and folder items.
 func validateSQLiteItemSettings(items []db.JobItem) error {

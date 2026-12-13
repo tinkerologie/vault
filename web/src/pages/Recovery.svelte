@@ -13,6 +13,7 @@
   import SetupChecklist from '../components/SetupChecklist.svelte'
   import { getSubpath } from '../lib/router.svelte.js'
   import RestoreDrillsCard from '../components/RestoreDrillsCard.svelte'
+  import RestoreDrillSettings from '../components/RestoreDrillSettings.svelte'
   import { ICONS } from '../lib/icons.js'
 
   let loading = $state(true)
@@ -67,16 +68,37 @@
   // '#/recovery/setup-checklist' opens the Setup Readiness Checklist and
   // '#/recovery/dr-kit' (its kit step) goes to the Disaster Recovery Kit (#789).
   // '#/recovery/drills' (step 6) goes to the Restore Drills card (#795).
-  const RECOVERY_ANCHORS = new Set(['setup-checklist', 'dr-kit', 'drills'])
+  // '#/recovery/overview' and '#/recovery/drill-settings' are the page's
+  // other sections (#855).
+  const RECOVERY_ANCHORS = new Set(['setup-checklist', 'dr-kit', 'drills', 'overview', 'drill-settings'])
   const anchor = RECOVERY_ANCHORS.has(getSubpath()) ? getSubpath() : ''
+  let loaded = $state(false)
+
+  async function scrollTo(id) {
+    await tick()
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    document.getElementById(id)?.scrollIntoView?.({ block: 'start', behavior: reduce ? 'auto' : 'smooth' })
+  }
 
   onMount(async () => {
     await load()
-    if (!anchor) return
-    await tick()
-    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    document.getElementById(anchor)?.scrollIntoView?.({ block: 'start', behavior: reduce ? 'auto' : 'smooth' })
+    loaded = true
   })
+
+  // The section links change the sub-route without remounting the page.
+  $effect(() => {
+    const sub = getSubpath()
+    if (loaded && RECOVERY_ANCHORS.has(sub)) scrollTo(sub)
+  })
+
+  // The Restore Drills switch changes what the card offers and whether the
+  // checklist has step 6, so both are read again.
+  let drillsVersion = $state(0)
+  async function afterDrillSettings(next) {
+    if (next) settings = { ...settings, ...next }
+    drillsVersion++
+    await refreshSummary()
+  }
 
   const enabled = $derived({
     containers: settings.container_backup_enabled !== 'false',
@@ -155,10 +177,18 @@
 </script>
 
 <div>
-  <div class="mb-8">
+  <div class="mb-6">
     <h1 class="text-2xl font-bold text-text">Disaster Recovery</h1>
     <p class="text-sm text-text-muted mt-1">Your disaster recovery plan – what to do if your server dies.</p>
   </div>
+
+  <nav aria-label="On this page" class="mb-6 flex flex-wrap gap-x-4 gap-y-1 text-sm">
+    <a href="#/recovery/overview" class="text-vault-text hover:underline">Overview</a>
+    <a href="#/recovery/drills" class="text-vault-text hover:underline">Restore Drills</a>
+    <a href="#/recovery/drill-settings" class="text-vault-text hover:underline">Drill settings</a>
+  </nav>
+
+  <div id="overview" class="scroll-mt-4"></div>
 
   <div class="bg-surface-2 border border-border rounded-xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center gap-3">
     <div class="flex-1">
@@ -267,8 +297,16 @@
       <div class="mb-6"><OffsiteCopyWarning {summary} showAcknowledged onchange={refreshSummary} /></div>
     {/if}
 
-    <!-- Restore Drills (#793): proof each database backup restores. -->
-    <div id="drills" class="scroll-mt-4"><RestoreDrillsCard readOnly={isReplicaMode()} /></div>
+    <!-- Restore Drills (#793): proof each database backup restores, with
+         each Job's schedule (#855). -->
+    <div id="drills" class="scroll-mt-4">
+      {#key drillsVersion}<RestoreDrillsCard readOnly={isReplicaMode()} />{/key}
+    </div>
+
+    <!-- Drill settings (#855): the switch and the container limits. -->
+    <div id="drill-settings" class="scroll-mt-4">
+      <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} />
+    </div>
 
     <!-- Recovery Steps -->
     <div class="space-y-4">

@@ -197,6 +197,19 @@ func (d *DB) UpdateJob(job Job) error {
 	return err
 }
 
+// UpdateJobDrillSchedule sets only a Job's drill_schedule (#855), for the
+// Disaster Recovery page. The caller validates the expression.
+func (d *DB) UpdateJobDrillSchedule(ctx context.Context, jobID int64, schedule string) error {
+	res, err := d.ExecContext(ctx, `UPDATE jobs SET drill_schedule = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, schedule, jobID)
+	if err != nil {
+		return fmt.Errorf("update drill schedule of job %d: %w", jobID, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // UnlockJobSchedule clears schedule_locked on a migrated Production Job and
 // optionally enables its schedule without bumping updated_at (so validated
 // fresh Backup Runs remain fresh after unlock).

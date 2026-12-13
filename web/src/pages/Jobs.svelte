@@ -26,6 +26,7 @@
   import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
   import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
   import DrillScheduleOptions from '../components/DrillScheduleOptions.svelte'
+  import DrillImageInput from '../components/DrillImageInput.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
   import SQLiteBackupToggle from '../components/SQLiteBackupToggle.svelte'
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
@@ -253,6 +254,7 @@
   const wizardHistory = createDialogHistory()
 
   function markClean() {
+    invalidDrillImages.clear()
     baseline = null
     tick().then(() => { baseline = snapshot(form) })
   }
@@ -639,6 +641,19 @@
 
   // Per-container orchestration overrides (#798). A null value removes the
   // key so the Job default applies.
+  // Containers whose Restore Drill image field holds text that is not an
+  // image name (#855). The field keeps the stored image until it is fixed, so
+  // saving is refused rather than silently keeping the old one.
+  const invalidDrillImages = new SvelteSet()
+  function setDrillImageValidity(itemName, valid) {
+    if (valid) invalidDrillImages.delete(itemName)
+    else invalidDrillImages.add(itemName)
+  }
+  let drillImageError = $derived.by(() => {
+    const bad = form.items.find((i) => i.item_type === 'container' && invalidDrillImages.has(i.item_name) && parseItemSettings(i).database_dump)
+    return bad ? `Fix the Restore Drill image for ${bad.item_name}: use an image name such as postgres:16, or an image ID` : ''
+  })
+
   function updateContainerOverrides(itemName, patch) {
     form = {
       ...form,
@@ -1156,6 +1171,7 @@
     if (form.items.length === 0) return 'Select at least one item to back up'
     if (form.storage_dest_id === 0) return 'Select a storage destination'
     if (vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
+    if (drillImageError) return drillImageError
     if (!form.name.trim()) return 'Enter a job name to continue'
     return ''
   })
@@ -1168,7 +1184,8 @@
     form.items.length > 0 &&
     form.storage_dest_id > 0 &&
     form.name.trim().length > 0 &&
-    vmRestoreVerifyErrors.length === 0
+    vmRestoreVerifyErrors.length === 0 &&
+    !drillImageError
   )
   let navBlocked = $derived(!expressMode && step < totalSteps ? !canNext : !canSaveExpress)
 
@@ -2614,6 +2631,16 @@
                       checked={getDatabaseDump(cItem)}
                       onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
                     />
+                    {#if getDatabaseDump(cItem)}
+                      <!-- Custom Restore Drill image (#855). -->
+                      <DrillImageInput
+                        name={cItem.item_name}
+                        kind={getDatabaseKind(cItem)}
+                        value={parseItemSettings(cItem).drill_image || ''}
+                        onchange={(image) => updateContainerOverrides(cItem.item_name, { drill_image: image })}
+                        onvalidity={(valid) => setDrillImageValidity(cItem.item_name, valid)}
+                      />
+                    {/if}
                   {/if}
 
                   <!-- Mount point toggles -->

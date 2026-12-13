@@ -75,6 +75,7 @@ var AppSettings = []SettingDoc{
 	{"breaker_close_successes", "int", "2", "Number of consecutive successful operations necessary to close the circuit breaker.", GroupBackup},
 	{"dedup_compaction_min_dead_ratio", "float", "0.5", "Minimum fraction of unreferenced bytes in a pack for Vault to compact it.", GroupBackup},
 	{"global_exclude_paths", "json", "[]", "Paths to exclude from all folder and container backups (JSON array). Vault adds these paths to the exclusions for each item.", GroupBackup},
+	{"restore_drills_enabled", "bool", "true", "If false, no Restore Drill runs, manual or scheduled, and the Disaster Recovery page and Setup Readiness Checklist hide them. Job drill schedules are kept and resume when you set it to true again.", GroupBackup},
 	{"drill_container_memory_mib", "int", "1024", "Memory limit in MiB for each throwaway database container a Restore Drill starts. Swap is off. Permitted values are 256 to 8192.", GroupBackup},
 	{"drill_container_timeout_minutes", "int", "10", "Time limit in minutes for a Restore Drill of one PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey Database Dump in its throwaway container. Permitted values are 2 to 60.", GroupBackup},
 	{"label_exclusions_enabled", "bool", "true", "If true, Vault uses the comma-separated paths in a container's vault.exclude label as backup exclusions for that container.", GroupBackup},

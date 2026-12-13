@@ -40,6 +40,9 @@ type Candidate struct {
 	// Captured is false when the backup's dump failed (a Partial Backup):
 	// the raw files were archived, and the drill still tests them.
 	Captured bool `json:"captured"`
+	// DrillImage is the custom drill image the Job item names (#855), used
+	// instead of the recorded image; empty for the recorded one.
+	DrillImage string `json:"drill_image,omitempty"`
 }
 
 // Listing is what the backup recorded for one Backup Item: its files at the
@@ -123,7 +126,9 @@ type Result struct {
 	Status          string
 	ImageRef        string
 	UsedTagFallback bool
-	OOMKilled       bool
+	// CustomImage: the kind ran, or tried, the item's custom drill image.
+	CustomImage bool
+	OOMKilled   bool
 	// ProbeDetail says what was tested, for the operator ("2 SQLite
 	// databases passed: ..."). It must name paths relative to Workspace.Dir.
 	ProbeDetail string
@@ -263,6 +268,9 @@ var (
 	ErrNoDatabaseDumps = errors.New("this Restore Point has no Database Dumps to drill")
 	// ErrLegacyRestorePoint: imported history cannot be drilled (ADR 0013).
 	ErrLegacyRestorePoint = errors.New("imported AppData Backup history cannot be drilled")
+	// ErrDisabled: Restore Drills are turned off (restore_drills_enabled,
+	// #855). Schedules are kept and resume when they are turned on.
+	ErrDisabled = errors.New("the Restore Drills switch is off, so Restore Drills are turned off; turn them on in Disaster Recovery, Drill settings")
 	// ErrWrongJob: the Restore Point belongs to another Job.
 	ErrWrongJob = errors.New("the Restore Point does not belong to this Job")
 )

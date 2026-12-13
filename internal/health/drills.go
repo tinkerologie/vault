@@ -27,6 +27,10 @@ type drillFacts struct {
 // shows. An unreadable history is logged and reported as no drills, which
 // leaves step 6 out rather than showing a false state.
 func summarizeDrills(ctx context.Context, database *db.DB) drillFacts {
+	// Turned off (#855): nothing is counted and step 6 is hidden.
+	if !drill.Enabled(database) {
+		return drillFacts{}
+	}
 	statuses, err := database.ListDrillItemStatuses(ctx)
 	if err != nil {
 		log.Printf("health summary: reading Restore Drill statuses: %v", err)

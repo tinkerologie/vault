@@ -598,6 +598,7 @@ describe('restore drills (#793)', () => {
     await api.listJobDrills(3, 5)
     await api.getJobDrill(3, 9)
     await api.cancelJobDrill(3, 9)
+    await api.updateJobDrillSchedule(3, '0 5 * * 0')
 
     expect(fetch.mock.calls.map(([path, req]) => `${req.method} ${path}`)).toEqual([
       'GET /api/v1/recovery/drills',
@@ -607,6 +608,13 @@ describe('restore drills (#793)', () => {
       'GET /api/v1/jobs/3/drills?limit=5',
       'GET /api/v1/jobs/3/drills/9',
       'POST /api/v1/jobs/3/drills/9/cancel',
+      'PUT /api/v1/jobs/3/drill-schedule',
     ])
+    expect(JSON.parse(fetch.mock.calls.at(-1)[1].body)).toEqual({ drill_schedule: '0 5 * * 0' })
+  })
+
+  it('keeps the code of a refused start, so turned off is not read as busy (#855)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Restore Drills are turned off', code: 'restore_drills_disabled' }, { status: 409 })))
+    await expect(api.startJobDrill(3)).rejects.toMatchObject({ status: 409, code: 'restore_drills_disabled', message: 'Restore Drills are turned off' })
   })
 })

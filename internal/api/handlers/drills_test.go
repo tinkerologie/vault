@@ -254,7 +254,7 @@ func TestDrillHandlerRestorePointDrillAndRefusals(t *testing.T) {
 		t.Fatalf("start = %d %s", w.Code, w.Body)
 	}
 	run := decodeRun(t, w)
-	if w := e.call(e.h.StartRestorePointDrill, "POST", "/", "id", job, "rpid", id(rp.ID)); w.Code != http.StatusConflict {
+	if w := e.call(e.h.StartRestorePointDrill, "POST", "/", "id", job, "rpid", id(rp.ID)); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"restore_drill_running"`) {
 		t.Fatalf("second drill = %d %s", w.Code, w.Body)
 	}
 	cw := e.call(e.h.RecoveryDrills, "GET", "/")

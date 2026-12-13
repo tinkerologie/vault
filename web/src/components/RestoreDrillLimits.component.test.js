@@ -6,6 +6,13 @@ import { api } from '../lib/api.js'
 vi.mock('../lib/api.js', () => ({
   api: { updateSettings: vi.fn() },
 }))
+const leave = vi.hoisted(() => ({ guard: null }))
+vi.mock('../lib/router.svelte.js', () => ({
+  onBeforeLeave: (fn) => {
+    leave.guard = fn
+    return () => { if (leave.guard === fn) leave.guard = null }
+  },
+}))
 
 beforeEach(() => vi.clearAllMocks())
 
@@ -60,5 +67,26 @@ describe('RestoreDrillLimits', () => {
     render(RestoreDrillLimits, { readOnly: true })
     expect(memory().disabled).toBe(true)
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull()
+  })
+
+  it('asks before leaving the page with unsaved limits (#855)', async () => {
+    render(RestoreDrillLimits, { memoryMiB: '1024', timeoutMinutes: '10' })
+    expect(await leave.guard()).toBe(true)
+    await fireEvent.input(memory(), { target: { value: '2048' } })
+    let answer = leave.guard()
+    await fireEvent.click(await screen.findByRole('button', { name: 'Keep editing' }))
+    expect(await answer).toBe(false)
+    answer = leave.guard()
+    await fireEvent.click(await screen.findByRole('button', { name: 'Discard' }))
+    expect(await answer).toBe(true)
+    const e = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(e)
+    expect(e.defaultPrevented).toBe(true)
+  })
+
+  it('keeps its fields touch-sized on phones', () => {
+    render(RestoreDrillLimits, {})
+    expect(memory().className).toMatch(/max-lg:min-h-11/)
+    expect(timeout().className).toMatch(/max-lg:min-h-11/)
   })
 })

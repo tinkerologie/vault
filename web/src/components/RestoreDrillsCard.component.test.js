@@ -13,6 +13,7 @@ vi.mock('../lib/api.js', () => ({
     getRecoveryDrills: vi.fn(),
     startJobDrill: vi.fn(),
     cancelJobDrill: vi.fn(),
+    updateJobDrillSchedule: vi.fn(),
   },
 }))
 
@@ -98,10 +99,20 @@ describe('RestoreDrillsCard', () => {
     expect(api.getRecoveryDrills).toHaveBeenCalledTimes(2)
   })
 
+  it('says drills were turned off, not busy, and hides the actions (#855)', async () => {
+    render(RestoreDrillsCard)
+    const btn = await waitFor(() => screen.getByRole('button', { name: 'Run Drill Now for plex in Apps' }))
+    const msg = 'the Restore Drills switch is off, so Restore Drills are turned off; turn them on in Disaster Recovery, Drill settings'
+    api.startJobDrill.mockRejectedValueOnce(Object.assign(new Error(msg), { status: 409, code: 'restore_drills_disabled' }))
+    await fireEvent.click(btn)
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(`Could not start the Restore Drill for Apps: ${msg}`))
+    expect(screen.queryByRole('button', { name: /Run Drill Now/ })).toBeNull()
+  })
+
   it('explains a busy server and other start failures', async () => {
     render(RestoreDrillsCard)
     const btn = await waitFor(() => screen.getByRole('button', { name: 'Run Drill Now for plex in Apps' }))
-    api.startJobDrill.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 409 }))
+    api.startJobDrill.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 409, code: 'restore_drill_running' }))
     await fireEvent.click(btn)
     await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/Another Restore Drill is running/))
     api.startJobDrill.mockRejectedValueOnce(new Error('No Database Dumps'))
@@ -118,6 +129,15 @@ describe('RestoreDrillsCard', () => {
     api.cancelJobDrill.mockRejectedValueOnce(new Error('gone'))
     await fireEvent.click(btn)
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('Could not cancel the Restore Drill: gone'))
+  })
+
+  it('still offers Cancel for a running drill after Restore Drills are turned off', async () => {
+    api.getRecoveryDrills.mockResolvedValue({ ...CARD, enabled: false, active: { id: 7, job_id: 1 } })
+    render(RestoreDrillsCard)
+    const btn = await waitFor(() => screen.getByRole('button', { name: 'Cancel drill' }))
+    expect(screen.queryByRole('button', { name: 'Run Drill Now' })).toBeNull()
+    await fireEvent.click(btn)
+    expect(api.cancelJobDrill).toHaveBeenCalledWith(1, 7)
   })
 
   it('offers no actions on a read-only replica', async () => {
@@ -168,5 +188,84 @@ describe('RestoreDrillsCard', () => {
     expect(within(my).getByText('Image: mysql:8 (image 222222222222)')).toBeTruthy()
     expect(within(my).getByText(/local image with the same tag/)).toBeTruthy()
     expect(within(my).getByText(/ran out of memory/)).toBeTruthy()
+  })
+
+  describe('Jobs, schedules and the switch (#855)', () => {
+    const WITH_JOBS = {
+      ...CARD,
+      enabled: true,
+      jobs: [
+        { job_id: 1, job_name: 'Apps', enabled: true, drill_schedule: '0 5 * * 0' },
+        { job_id: 2, job_name: 'Media', enabled: true, drill_schedule: '' },
+      ],
+    }
+
+    function job(name) {
+      return screen.getByRole('heading', { name }).closest('[data-drill-job]')
+    }
+
+    it('groups items by Job with each schedule and a Run Drill Now per Job', async () => {
+      api.getRecoveryDrills.mockResolvedValue(WITH_JOBS)
+      api.startJobDrill.mockResolvedValue({ id: 8, job_id: 1, status: 'running' })
+      render(RestoreDrillsCard)
+      const apps = await waitFor(() => job('Apps'))
+      expect(within(apps).getByText(/^Scheduled: Weekly on Sun at/)).toBeTruthy()
+      expect(within(apps).getByText('plex')).toBeTruthy()
+      expect(within(apps).queryByText('jellyfin')).toBeNull()
+      expect(within(job('Media')).getByText('Manual drills only')).toBeTruthy()
+      await fireEvent.click(within(apps).getByRole('button', { name: 'Run Drill Now for Job Apps' }))
+      expect(api.startJobDrill).toHaveBeenCalledWith(1)
+    })
+
+    it('edits a Job drill schedule in place', async () => {
+      api.getRecoveryDrills.mockResolvedValue(WITH_JOBS)
+      api.updateJobDrillSchedule.mockResolvedValue({ job_id: 2, job_name: 'Media', drill_schedule: '0 5 * * 0' })
+      render(RestoreDrillsCard)
+      const media = await waitFor(() => job('Media'))
+      await fireEvent.click(within(media).getByRole('button', { name: 'Edit drill schedule for Media' }))
+      await fireEvent.click(within(media).getByLabelText('Run Restore Drills on a schedule'))
+      await fireEvent.click(within(media).getByRole('button', { name: 'Save schedule' }))
+      expect(api.updateJobDrillSchedule).toHaveBeenCalledWith(2, '0 5 * * 0')
+      await waitFor(() => expect(within(job('Media')).getByText(/^Scheduled: Weekly on Sun at/)).toBeTruthy())
+      expect(within(job('Media')).queryByRole('button', { name: 'Save schedule' })).toBeNull()
+    })
+
+    it('reports a schedule that could not be saved and cancels an edit', async () => {
+      api.getRecoveryDrills.mockResolvedValue(WITH_JOBS)
+      api.updateJobDrillSchedule.mockRejectedValue(new Error('invalid drill schedule'))
+      render(RestoreDrillsCard)
+      const apps = await waitFor(() => job('Apps'))
+      await fireEvent.click(within(apps).getByRole('button', { name: 'Edit drill schedule for Apps' }))
+      await fireEvent.click(within(apps).getByRole('button', { name: 'Save schedule' }))
+      await waitFor(() => expect(within(apps).getByRole('alert').textContent).toBe('Could not save the drill schedule of Apps: invalid drill schedule'))
+      await fireEvent.click(within(apps).getByRole('button', { name: 'Cancel' }))
+      expect(within(apps).queryByRole('button', { name: 'Save schedule' })).toBeNull()
+    })
+
+    it('hides every drill action while Restore Drills are off', async () => {
+      api.getRecoveryDrills.mockResolvedValue({ ...WITH_JOBS, enabled: false })
+      render(RestoreDrillsCard)
+      await waitFor(() => row('plex'))
+      expect(screen.getByText(/Restore Drills are turned off/)).toBeTruthy()
+      expect(screen.getByRole('link', { name: 'Turn them on in Drill settings' }).getAttribute('href')).toBe('#/recovery/drill-settings')
+      expect(screen.queryByRole('button', { name: /Run Drill Now|Edit drill schedule/ })).toBeNull()
+      expect(screen.getByText(/^Schedule kept: Weekly on Sun at/)).toBeTruthy()
+    })
+
+    it('links an empty list to the Jobs where dumps are turned on', async () => {
+      api.getRecoveryDrills.mockResolvedValue({ active: null, items: [], jobs: [], enabled: true })
+      render(RestoreDrillsCard)
+      const link = await waitFor(() => screen.getByRole('link', { name: 'Turn on a Database Dump in a Job' }))
+      expect(link.getAttribute('href')).toBe('#/jobs')
+    })
+
+    it('names the drill image chosen for the item', async () => {
+      const custom = { ...passed, db_engine: 'postgres', probe_detail: 'PostgreSQL: ok', image_ref: 'postgres:17 (image 333333333333)', custom_image: true }
+      api.getRecoveryDrills.mockResolvedValue({ active: null, enabled: true, jobs: [], items: [{ job_id: 3, job_name: 'DBs', item_name: 'pg', dump_kind: 'postgres', latest: custom, last_passed: custom }] })
+      render(RestoreDrillsCard)
+      const pg = await waitFor(() => row('pg'))
+      await fireEvent.click(within(pg).getByRole('button', { name: 'Show details' }))
+      expect(within(pg).getByText('Drill image chosen for this item: postgres:17 (image 333333333333)')).toBeTruthy()
+    })
   })
 })
