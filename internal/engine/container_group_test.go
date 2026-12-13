@@ -162,3 +162,20 @@ func TestProbeContainer(t *testing.T) {
 		t.Fatalf("missing container: %v", err)
 	}
 }
+
+func TestLiveCopyBeforeStopExported(t *testing.T) {
+	for _, c := range []struct {
+		settings map[string]any
+		want     bool
+	}{
+		{map[string]any{}, false},
+		{map[string]any{"database_dump": true}, true},
+		{map[string]any{SettingSQLiteOnlineBackup: true}, true},
+		{map[string]any{"no_stop": true}, true}, // #791 default for a Keep running container
+		{map[string]any{"no_stop": true, SettingSQLiteOnlineBackup: false}, false},
+	} {
+		if got := LiveCopyBeforeStop(c.settings); got != c.want {
+			t.Errorf("%v: got %v", c.settings, got)
+		}
+	}
+}
