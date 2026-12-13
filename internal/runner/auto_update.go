@@ -562,13 +562,16 @@ func (r *Runner) journalInto(jobID, runID int64, row *journalRow) func(engine.Up
 			return err
 		}
 		row.id, row.entry = id, e
-		// The row must survive a power loss before Vault stops anything,
-		// and a verified update must not look unverified after one: in
-		// hybrid mode the working database is in RAM, so save it to disk
-		// now (R2-2). Updates are rare, so these writes are few.
-		if e.Phase == engine.JournalStopping || e.Phase == engine.JournalVerified {
+		// The row must survive a power loss before Vault stops anything or
+		// creates the replacement (a repair removes only a replacement its
+		// row says may exist), and a verified update must not look
+		// unverified after one: in hybrid mode the working database is in
+		// RAM, so save it to disk now (R2-2). Updates are rare, so these
+		// writes are few.
+		required := e.Phase == engine.JournalStopping || e.Phase == engine.JournalCreating
+		if required || e.Phase == engine.JournalVerified {
 			if err := r.persistJournal(); err != nil {
-				if e.Phase == engine.JournalStopping {
+				if required {
 					return fmt.Errorf("saving the update journal to disk: %w", err)
 				}
 				log.Printf("runner: auto-update: saving the journal of %s to disk: %v", e.Name, err)

@@ -393,3 +393,32 @@ func TestReconcileReportsWhatDockerRefuses(t *testing.T) {
 		}
 	})
 }
+
+// A journal that cannot record the create step stops the update before
+// the replacement exists: the original is put back under its name and
+// started, and the failure is not blamed on the new image.
+func TestContainerUpdateNeedsItsJournalBeforeTheCreate(t *testing.T) {
+	d := appDaemon801(t)
+	target := updateTarget801()
+	target.Journal = func(e UpdateJournalEntry) error {
+		if e.Phase == JournalCreating {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	p, _ := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(context.Background(), target)
+	if err := p.Stop(context.Background(), context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	out := p.Replace(context.Background())
+	if out.Status != UpdateFailed || out.ContainerDown || !strings.Contains(out.Error, "disk full") {
+		t.Fatalf("outcome = %+v", out)
+	}
+	app := d.byName("app")
+	if app == nil || app.inspect.ID != appID801 || !app.inspect.State.Running {
+		t.Fatalf("app = %+v, want the original running", app)
+	}
+	if len(d.containers) != 1 {
+		t.Fatalf("containers = %d, want only the original", len(d.containers))
+	}
+}
