@@ -86,6 +86,13 @@ describe('HTTP push provider forms (#786)', () => {
     p.config.retry = ' 45 '
     expect(formProblem(p)).toBeNull()
 
+    // The Email port (#787) gets the same check.
+    const e = blankChannel('email', events)
+    e.config.port = '58x'
+    expect(formProblem(e)).toEqual({ key: 'port', message: 'Port must be a whole number from 1 to 65535.' })
+    e.config.port = '2525'
+    expect(formProblem(e)).toBeNull()
+
     const g = blankChannel('gotify', events)
     Object.assign(g.config, { server_url: 'gotify.lan', token: 'x' })
     expect(formProblem(g)).toEqual({ key: 'server_url', message: 'Server URL must start with http:// or https://.' })

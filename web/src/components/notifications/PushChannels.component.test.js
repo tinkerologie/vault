@@ -22,9 +22,9 @@ const unraid = { id: 1, name: 'Unraid', type: 'unraid', enabled: true, builtin: 
 const hook = { ...unraid, id: 4, name: 'n8n', type: 'webhook', builtin: false, config: { webhook_url: MARKER, auth_header: MARKER }, warnings: ['plaintext_lan'] }
 const catalog = {
   events: [{ key: 'backup.failure', label: 'Backup failed', group: 'Backups' }],
-  providers: ['discord', 'gotify', 'ntfy', 'pushover', 'slack', 'telegram', 'unraid', 'webhook'].map((type) => ({
+  providers: ['discord', 'email', 'gotify', 'ntfy', 'pushover', 'slack', 'telegram', 'unraid', 'webhook'].map((type) => ({
     type,
-    label: { ntfy: 'ntfy', pushover: 'Pushover', gotify: 'Gotify', slack: 'Slack', telegram: 'Telegram', webhook: 'Generic Webhook', discord: 'Discord', unraid: 'Unraid' }[type],
+    label: { ntfy: 'ntfy', pushover: 'Pushover', gotify: 'Gotify', slack: 'Slack', telegram: 'Telegram', webhook: 'Generic Webhook', discord: 'Discord', email: 'Email (SMTP)', unraid: 'Unraid' }[type],
   })),
 }
 
@@ -50,11 +50,11 @@ async function openNew(label) {
 const input = (dialog, label) => within(dialog).getByLabelText(new RegExp('^' + label), { selector: 'input, select' })
 
 describe('push provider forms', () => {
-  it('offers every configurable provider, sorted, and never Unraid', async () => {
+  it('offers every configurable provider, Email included, sorted, and never Unraid', async () => {
     render(NotificationChannels, { ontoast: () => {} })
     await screen.findByTestId('channel-4')
     const options = within(screen.getByRole('combobox', { name: 'Provider for the new channel' })).getAllByRole('option').map((o) => o.textContent)
-    expect(options).toEqual(['Discord', 'Generic Webhook', 'Gotify', 'ntfy', 'Pushover', 'Slack', 'Telegram'])
+    expect(options).toEqual(['Discord', 'Email (SMTP)', 'Generic Webhook', 'Gotify', 'ntfy', 'Pushover', 'Slack', 'Telegram'])
   })
 
   it('ntfy: warns about plain http on the LAN and refuses a token with a login', async () => {

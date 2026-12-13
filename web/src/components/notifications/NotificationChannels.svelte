@@ -174,7 +174,11 @@
                 <span class="text-xs px-2.5 py-1 rounded-full bg-danger/10 text-danger font-medium whitespace-nowrap" title="This server’s vault.key can’t open the stored secret. Edit the channel and enter it again, or restore the original vault.key.">Credentials Locked</span>
               {/if}
               {#if ch.warnings?.includes('plaintext_lan')}
-                <span class="text-xs px-2 py-0.5 rounded-full bg-warning/10 text-warning" title="This channel sends over plain HTTP on your local network.">Plain HTTP</span>
+                {#if ch.type === 'email'}
+                  <span class="text-xs px-2 py-0.5 rounded-full bg-warning/10 text-warning" title="This channel sends mail unencrypted on your local network.">Unencrypted SMTP</span>
+                {:else}
+                  <span class="text-xs px-2 py-0.5 rounded-full bg-warning/10 text-warning" title="This channel sends over plain HTTP on your local network.">Plain HTTP</span>
+                {/if}
               {/if}
               {#if ch.job_count > 0}
                 <span class="text-xs text-text-dim">{ch.job_count} Job{ch.job_count === 1 ? '' : 's'}</span>

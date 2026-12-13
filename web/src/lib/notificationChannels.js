@@ -9,13 +9,14 @@ export const REDACTION_MARKER = '••••••••'
  * @typedef {{ key: string, label: string, kind?: 'secret' | 'url' | 'text' | 'select' | 'number',
  *   required?: boolean, placeholder?: string, help?: string, inputmode?: string,
  *   options?: { value: string, label: string }[], min?: number, max?: number,
- *   lanUrl?: boolean, showIf?: { key: string, equals: string } }} ProviderField
+ *   lanUrl?: boolean, showIf?: { key: string, equals: string },
+ *   warn?: { value: string, text: string } }} ProviderField
  *
  * Number fields are text inputs with a numeric keypad, so text that isn't a
  * number reaches the form's check instead of being read as blank.
  * `lanUrl` marks an operator-chosen address that may use plain http:// on the
  * LAN (the form warns); `showIf` shows a field only while another setting
- * has a given value.
+ * has a given value; `warn` shows a note while a field holds a given value.
  */
 
 const AUTO = { value: '', label: 'Automatic (from the alert’s severity)' }
@@ -100,6 +101,23 @@ export const PROVIDER_FIELDS = {
       key: 'secret', label: 'Signing Secret', kind: 'secret',
       help: 'Optional, at least 16 characters. Vault adds X-Vault-Signature-256: sha256=<HMAC-SHA256 of the body>. Stored encrypted.',
     },
+  ],
+  email: [
+    { key: 'host', label: 'SMTP Server', required: true, placeholder: 'smtp.example.com', help: 'A host name or IP address, without smtp:// or a port.' },
+    {
+      key: 'tls_mode', label: 'Encryption', kind: 'select',
+      options: [
+        { value: 'starttls', label: 'STARTTLS (recommended)' },
+        { value: 'smtps', label: 'SMTPS (TLS from the start)' },
+        { value: 'none', label: 'None (local network relay only)' },
+      ],
+      warn: { value: 'none', text: 'Mail is sent unencrypted. Vault allows this only to a relay on your private network, and never with a password.' },
+    },
+    { key: 'port', label: 'Port', kind: 'number', min: 1, max: 65535, placeholder: '587', help: 'Leave blank for the standard port: 587 for STARTTLS, 465 for SMTPS, 25 for None.' },
+    { key: 'username', label: 'Username', placeholder: 'vault@example.com', help: 'Leave blank if the server doesn’t need a login.' },
+    { key: 'password', label: 'Password', kind: 'secret', help: 'An app password if your provider offers one. Stored encrypted.' },
+    { key: 'from', label: 'From', required: true, placeholder: 'Vault <vault@example.com>' },
+    { key: 'to', label: 'To', required: true, placeholder: 'you@example.com, partner@example.com', help: 'Up to 10 addresses, separated by commas.' },
   ],
 }
 

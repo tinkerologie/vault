@@ -88,7 +88,8 @@
 
     {#each fields as f (f.key)}
       {@const invalid = problem?.key === f.key}
-      {@const describedBy = [f.help && `${uid}-${f.key}-help`, invalid && `${uid}-${f.key}-error`, plaintext.includes(f.key) && `${uid}-${f.key}-plain`].filter(Boolean).join(' ') || undefined}
+      {@const warned = !!f.warn && draft.config[f.key] === f.warn.value}
+      {@const describedBy = [f.help && `${uid}-${f.key}-help`, invalid && `${uid}-${f.key}-error`, plaintext.includes(f.key) && `${uid}-${f.key}-plain`, warned && `${uid}-${f.key}-warn`].filter(Boolean).join(' ') || undefined}
       <div>
         <label for="{uid}-{f.key}" class="block text-sm font-medium text-text mb-1.5">{f.label}{#if f.required}<span class="text-text-muted"> (required)</span>{/if}</label>
         {#if f.kind === 'secret'}
@@ -129,6 +130,9 @@
           <p id="{uid}-{f.key}-plain" class="mt-1 text-xs text-warning">
             <span class="font-semibold">Plain HTTP:</span> alerts and any credentials for this channel cross your network unencrypted. Vault allows this only to private LAN addresses; use https:// where you can.
           </p>
+        {/if}
+        {#if warned}
+          <p id="{uid}-{f.key}-warn" role="note" class="mt-1.5 text-xs text-warning"><span class="font-semibold">Warning:</span> {f.warn.text}</p>
         {/if}
       </div>
     {/each}

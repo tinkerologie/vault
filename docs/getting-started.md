@@ -117,7 +117,7 @@ For an incremental or differential restore point, Vault shows the full backup th
 | Configure a storage destination                    | [Storage Destinations](guides/storage-destinations.md)                                   |
 | Change retention, encryption, or deduplication     | [Backup Jobs](guides/backup-jobs.md)                                                     |
 | Set a backup password                              | **Settings** → **Security** → **Encryption**                                             |
-| Add a Notification Channel (Discord, ntfy, …)      | **Settings** → **Notifications**                                                         |
+| Add a Notification Channel (Discord, Email, ntfy, …) | **Settings** → **Notifications**                                                         |
 | Replicate backups to a second Vault server         | **Replication**                                                                          |
 | Verify a restore point                             | **Restore** → restore point → **Verify**                                                 |
 | Repair deduplicated storage                        | `vault dedup repair --dest <id>`                                                         |
