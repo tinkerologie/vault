@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -264,7 +263,7 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				log.Printf("jobs: listing restore points for job %d: %v", job.ID, err)
 			} else {
-				entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), points))
+				entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), jobItems, points))
 			}
 		}
 		result = append(result, entry)
@@ -281,12 +280,17 @@ type historicalItem struct {
 	RestorePoints int    `json:"restore_points"`
 }
 
-// resolvedItemTypes returns each point's recorded and resolved item types
-// (#835). If the evidence can't be read, it falls back to the recorded types
-// alone: an older untyped item then stays hidden, as before, rather than the
-// job's whole history disappearing.
-func (h *JobHandler) resolvedItemTypes(ctx context.Context, points []db.RestorePoint) map[int64]map[string]string {
-	resolved, err := h.db.ResolveItemTypesContext(ctx, points)
+// resolvedItemTypes returns each point's recorded item types, plus resolved
+// types for the untyped items no longer in the job (#835); history leaves the
+// job's own items to the job. If the evidence can't be read, it falls back to
+// the recorded types alone: an older untyped item then stays hidden, as
+// before, rather than the job's whole history disappearing.
+func (h *JobHandler) resolvedItemTypes(ctx context.Context, jobItems []db.JobItem, points []db.RestorePoint) map[int64]map[string]string {
+	inJob := make(map[string]bool, len(jobItems))
+	for _, item := range jobItems {
+		inJob[item.ItemName] = true
+	}
+	resolved, err := h.db.ResolveItemTypesContext(ctx, points, func(name string) bool { return !inJob[name] })
 	if err == nil {
 		return resolved
 	}
@@ -762,28 +766,27 @@ func (h *JobHandler) itemType(ctx context.Context, jobID int64, rp db.RestorePoi
 			return it.ItemType
 		}
 	}
-	return h.resolvedPointItemTypes(ctx, rp)()[itemName]
+	// Only an item this point holds can have evidence worth reading.
+	if members, known := rp.BackedUpItems(); !known {
+		return ""
+	} else if _, member := members[itemName]; !member {
+		return ""
+	}
+	return h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]
 }
 
-// resolvedPointItemTypes returns a function that resolves the item types of
-// rp from evidence (see db.ResolvePointItemTypesContext) on first use. If the
-// evidence can't be read it returns no types, so an untyped item stays
+// resolvedPointItemTypes returns a function that resolves the types of the
+// given names in rp from evidence (see db.ResolvePointItemTypesContext). If
+// the evidence can't be read it returns no types, so an untyped item stays
 // unresolved and is refused rather than restored with a guessed type.
-func (h *JobHandler) resolvedPointItemTypes(ctx context.Context, rp db.RestorePoint) func() map[string]string {
-	var (
-		once  sync.Once
-		types map[string]string
-	)
-	return func() map[string]string {
-		once.Do(func() {
-			resolved, err := h.db.ResolvePointItemTypesContext(ctx, rp)
-			if err != nil {
-				log.Printf("api: restore point %d: resolving item types: %v", rp.ID, err) // #nosec G706 -- rp.ID is an int64 from the DB; err is from the internal DB layer
-				return
-			}
-			types = resolved
-		})
-		return types
+func (h *JobHandler) resolvedPointItemTypes(ctx context.Context, rp db.RestorePoint) func(names []string) map[string]string {
+	return func(names []string) map[string]string {
+		resolved, err := h.db.ResolvePointItemTypesContext(ctx, rp, names)
+		if err != nil {
+			log.Printf("api: restore point %d: resolving item types: %v", rp.ID, err) // #nosec G706 -- rp.ID is an int64 from the DB; err is from the internal DB layer
+			return nil
+		}
+		return resolved
 	}
 }
 
@@ -1681,18 +1684,28 @@ type restoreTarget struct {
 // neither knows takes the type resolved from evidence, when resolve is given
 // and finds one (#835). Membership of the point is still checked by
 // validateRestorePointTargets.
-func resolveNamedRestoreTargets(jobItems []db.JobItem, point db.RestorePoint, names []string, resolve func() map[string]string) ([]restoreTarget, error) {
+func resolveNamedRestoreTargets(jobItems []db.JobItem, point db.RestorePoint, names []string, resolve func(names []string) map[string]string) ([]restoreTarget, error) {
 	types := make(map[string]string, len(jobItems))
 	for _, item := range jobItems {
 		types[item.ItemName] = item.ItemType
 	}
 	recorded := point.RecordedItemTypes()
+	var unknown []string
+	for _, name := range names {
+		if _, inJob := types[name]; !inJob && recorded[name] == "" {
+			unknown = append(unknown, name)
+		}
+	}
+	var inferred map[string]string
+	if len(unknown) > 0 && resolve != nil {
+		inferred = resolve(unknown)
+	}
 	targets := make([]restoreTarget, 0, len(names))
 	for _, name := range names {
 		itemType, ok := types[name]
 		pointType := recorded[name]
-		if !ok && pointType == "" && resolve != nil {
-			pointType = resolve()[name]
+		if !ok && pointType == "" {
+			pointType = inferred[name]
 		}
 		if !ok {
 			itemType, ok = pointType, pointType != ""

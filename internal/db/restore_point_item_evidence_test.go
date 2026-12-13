@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -37,7 +38,7 @@ func TestResolveItemTypes_RunLogEvidence(t *testing.T) {
 	logItem(t, d, runID, "Plex", "container") // repeated lines are one piece of evidence
 
 	points := []RestorePoint{{ID: 1, JobRunID: runID, Metadata: untypedPointMetadata}}
-	got, err := d.ResolveItemTypesContext(context.Background(), points)
+	got, err := d.ResolveItemTypesContext(context.Background(), points, nil)
 	if err != nil {
 		t.Fatalf("ResolveItemTypesContext: %v", err)
 	}
@@ -53,18 +54,20 @@ func TestResolveItemTypes_OtherPointEvidenceAndConflicts(t *testing.T) {
 	logItem(t, d, runID, "Jellyfin", "folder")
 
 	points := []RestorePoint{
-		// No run: evidence comes only from the other points.
+		// No run of its own: evidence comes from the other points and runs.
 		{ID: 1, Metadata: untypedPointMetadata},
 		// Its run logged Jellyfin as a folder, another point records a container.
 		{ID: 2, JobRunID: runID, Metadata: untypedPointMetadata},
 		{ID: 3, Metadata: `{"item_sizes":{"Plex":1,"Jellyfin":2},"item_types":{"Plex":"container","Jellyfin":"container"}}`},
 	}
-	got, err := d.ResolveItemTypesContext(context.Background(), points)
+	got, err := d.ResolveItemTypesContext(context.Background(), points, nil)
 	if err != nil {
 		t.Fatalf("ResolveItemTypesContext: %v", err)
 	}
+	// Jellyfin's evidence disagrees across the job (point 3 recorded a
+	// container, point 2's run logged a folder), so no point resolves it.
 	want := map[int64]map[string]string{
-		1: {"Plex": "container", "Jellyfin": "container"},
+		1: {"Plex": "container"},
 		2: {"Plex": "container"},
 		3: {"Plex": "container", "Jellyfin": "container"},
 	}
@@ -82,7 +85,7 @@ func TestResolveItemTypes_RecordedPointsNeedNoQuery(t *testing.T) {
 	// A closed database proves the run log is not read when every member
 	// already has a recorded type.
 	_ = d.Close()
-	got, err := d.ResolveItemTypesContext(context.Background(), points)
+	got, err := d.ResolveItemTypesContext(context.Background(), points, nil)
 	if err != nil {
 		t.Fatalf("ResolveItemTypesContext: %v", err)
 	}
@@ -110,15 +113,16 @@ func TestResolveItemTypes_BatchesRunQueries(t *testing.T) {
 	last := points[len(points)-1]
 	logItem(t, d, last.JobRunID, "Plex", "container")
 
-	got, err := d.ResolveItemTypesContext(context.Background(), points)
+	got, err := d.ResolveItemTypesContext(context.Background(), points, nil)
 	if err != nil {
 		t.Fatalf("ResolveItemTypesContext: %v", err)
 	}
-	if got[last.ID]["Plex"] != "container" {
-		t.Fatalf("last point = %v, want Plex as a container", got[last.ID])
-	}
-	if kind, ok := got[points[0].ID]["Plex"]; ok {
-		t.Fatalf("first point resolved Plex as %q without evidence", kind)
+	// Only the run in the second batch logged Plex; pooled, that evidence
+	// types Plex in every untyped point.
+	for _, p := range []RestorePoint{points[0], last} {
+		if got[p.ID]["Plex"] != "container" {
+			t.Fatalf("point %d = %v, want Plex as a container", p.ID, got[p.ID])
+		}
 	}
 }
 
@@ -146,7 +150,7 @@ func TestResolvePointItemTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRestorePoint: %v", err)
 	}
-	got, err := d.ResolvePointItemTypesContext(context.Background(), point)
+	got, err := d.ResolvePointItemTypesContext(context.Background(), point, []string{"Plex", "Jellyfin"})
 	if err != nil {
 		t.Fatalf("ResolvePointItemTypesContext: %v", err)
 	}
@@ -158,7 +162,7 @@ func TestResolvePointItemTypes(t *testing.T) {
 	// A point the job's list doesn't return is still resolved, with the
 	// job's retained points as evidence.
 	unlisted := RestorePoint{ID: 9999, JobID: jobID, Metadata: `{"item_sizes":{"Jellyfin":5}}`}
-	got, err = d.ResolvePointItemTypesContext(context.Background(), unlisted)
+	got, err = d.ResolvePointItemTypesContext(context.Background(), unlisted, []string{"Jellyfin"})
 	if err != nil {
 		t.Fatalf("ResolvePointItemTypesContext: %v", err)
 	}
@@ -171,10 +175,55 @@ func TestResolveItemTypes_ReportsDatabaseErrors(t *testing.T) {
 	d := openRunLogTestDB(t)
 	_ = d.Close()
 	points := []RestorePoint{{ID: 1, JobID: 1, JobRunID: 1, Metadata: untypedPointMetadata}}
-	if _, err := d.ResolveItemTypesContext(context.Background(), points); err == nil {
+	if _, err := d.ResolveItemTypesContext(context.Background(), points, nil); err == nil {
 		t.Fatal("ResolveItemTypesContext on a closed database: want an error")
 	}
-	if _, err := d.ResolvePointItemTypesContext(context.Background(), points[0]); err == nil {
+	if _, err := d.ResolvePointItemTypesContext(context.Background(), points[0], []string{"Plex"}); err == nil {
 		t.Fatal("ResolvePointItemTypesContext on a closed database: want an error")
+	}
+}
+
+// Names the caller doesn't ask about, such as items still in the job, are
+// neither resolved nor looked up: a closed database proves no query runs.
+func TestResolveItemTypes_OnlyRequestedNamesReadTheRunLog(t *testing.T) {
+	d := openRunLogTestDB(t)
+	_ = d.Close()
+	point := RestorePoint{ID: 1, JobID: 1, JobRunID: 1, Metadata: `{"item_sizes":{"Plex":1,"Jellyfin":2},"item_types":{"Jellyfin":"container"}}`}
+
+	got, err := d.ResolveItemTypesContext(context.Background(), []RestorePoint{point}, func(name string) bool { return name != "Plex" })
+	if err != nil {
+		t.Fatalf("ResolveItemTypesContext: %v", err)
+	}
+	if want := map[int64]map[string]string{1: {"Jellyfin": "container"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("resolved = %v, want %v", got, want)
+	}
+	// Recorded, absent and unknown names need no evidence either.
+	types, err := d.ResolvePointItemTypesContext(context.Background(), point, []string{"Jellyfin", "Sonarr"})
+	if err != nil {
+		t.Fatalf("ResolvePointItemTypesContext: %v", err)
+	}
+	if want := map[string]string{"Jellyfin": "container"}; !reflect.DeepEqual(types, want) {
+		t.Fatalf("point types = %v, want %v", types, want)
+	}
+}
+
+// Many untyped names are read in batches below SQLite's parameter limit.
+func TestResolveItemTypes_BatchesNames(t *testing.T) {
+	d := openRunLogTestDB(t)
+	runID := seedRun(t, d, "many-names")
+	sizes := map[string]int{}
+	for i := range runLogEvidenceBatch + 2 {
+		sizes[fmt.Sprintf("item-%03d", i)] = 1
+	}
+	meta, _ := json.Marshal(map[string]any{"item_sizes": sizes})
+	last := fmt.Sprintf("item-%03d", runLogEvidenceBatch+1)
+	logItem(t, d, runID, last, "folder")
+
+	got, err := d.ResolveItemTypesContext(context.Background(), []RestorePoint{{ID: 1, JobRunID: runID, Metadata: string(meta)}}, nil)
+	if err != nil {
+		t.Fatalf("ResolveItemTypesContext: %v", err)
+	}
+	if want := map[int64]map[string]string{1: {last: "folder"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("resolved = %v, want %v", got, want)
 	}
 }

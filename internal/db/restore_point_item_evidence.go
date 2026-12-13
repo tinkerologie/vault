@@ -17,8 +17,8 @@ var inferableItemTypes = map[string]bool{
 	"zfs":       true,
 }
 
-// runLogEvidenceBatch bounds the run IDs in one evidence query, well below
-// SQLite's host-parameter limit.
+// runLogEvidenceBatch bounds the run IDs, and separately the item names, in
+// one evidence query, well below SQLite's host-parameter limit.
 const runLogEvidenceBatch = 500
 
 // ResolveItemTypesContext returns, for each of points (keyed by Restore Point
@@ -26,34 +26,46 @@ const runLogEvidenceBatch = 500
 // plus a type for each member that point holds without one (#835).
 //
 // Older deduplicated points list their members in item_manifests/item_sizes
-// but record no type. Such a member gets a type only from reliable evidence:
-// the type another of points records for the same name, and the type the
-// backup run that produced the point logged for that item. All the evidence
-// must agree on one known type; conflicting or missing evidence leaves the
-// member out, so a type is never guessed. points should be every retained
-// point of one job, because each is evidence for the others.
-func (d *DB) ResolveItemTypesContext(ctx context.Context, points []RestorePoint) (map[int64]map[string]string, error) {
+// but record no type. Such a member gets a type only from reliable evidence,
+// pooled across points: the types any of points records for the name, and
+// the types the backup runs that produced the untyped points logged for it.
+// All of that evidence must agree on one known type, so a name reused for a
+// different kind of item is left out of every point rather than resolved
+// differently per point; missing evidence leaves it out too. A type is never
+// guessed. points should be every retained point of one job, because each is
+// evidence for the others.
+//
+// resolvable limits which untyped names are resolved, such as the names no
+// longer in the job; nil resolves every untyped member. When nothing is left
+// to resolve the run logs are not read.
+func (d *DB) ResolveItemTypesContext(ctx context.Context, points []RestorePoint, resolvable func(name string) bool) (map[int64]map[string]string, error) {
 	resolved := make(map[int64]map[string]string, len(points))
-	recordedByName := map[string]map[string]bool{}
+	evidence := map[string]map[string]bool{}
+	addEvidence := func(name, kind string) {
+		if evidence[name] == nil {
+			evidence[name] = map[string]bool{}
+		}
+		evidence[name][kind] = true
+	}
 	untyped := map[int64][]string{}
+	untypedNames := map[string]bool{}
 	var runIDs []int64
 	for _, point := range points {
 		recorded := point.RecordedItemTypes()
 		resolved[point.ID] = recorded
 		for name, kind := range recorded {
-			if recordedByName[name] == nil {
-				recordedByName[name] = map[string]bool{}
-			}
-			recordedByName[name][kind] = true
+			addEvidence(name, kind)
 		}
 		members, known := point.BackedUpItems()
 		if !known {
 			continue
 		}
 		for name := range members {
-			if _, typed := recorded[name]; !typed {
-				untyped[point.ID] = append(untyped[point.ID], name)
+			if _, typed := recorded[name]; typed || (resolvable != nil && !resolvable(name)) {
+				continue
 			}
+			untyped[point.ID] = append(untyped[point.ID], name)
+			untypedNames[name] = true
 		}
 		if len(untyped[point.ID]) > 0 && point.JobRunID > 0 {
 			runIDs = append(runIDs, point.JobRunID)
@@ -63,23 +75,19 @@ func (d *DB) ResolveItemTypesContext(ctx context.Context, points []RestorePoint)
 		return resolved, nil
 	}
 
-	logged, err := d.runLoggedItemTypes(ctx, runIDs)
-	if err != nil {
+	names := make([]string, 0, len(untypedNames))
+	for name := range untypedNames {
+		names = append(names, name)
+	}
+	if err := d.runLoggedItemTypes(ctx, runIDs, names, addEvidence); err != nil {
 		return nil, err
 	}
 	for _, point := range points {
 		for _, name := range untyped[point.ID] {
-			evidence := map[string]bool{}
-			for kind := range recordedByName[name] {
-				evidence[kind] = true
-			}
-			for kind := range logged[point.JobRunID][name] {
-				evidence[kind] = true
-			}
-			if len(evidence) != 1 {
+			if len(evidence[name]) != 1 {
 				continue
 			}
-			for kind := range evidence {
+			for kind := range evidence[name] {
 				if inferableItemTypes[kind] {
 					resolved[point.ID][name] = kind
 				}
@@ -89,10 +97,26 @@ func (d *DB) ResolveItemTypesContext(ctx context.Context, points []RestorePoint)
 	return resolved, nil
 }
 
-// ResolvePointItemTypesContext returns the recorded and resolved item types of
-// one Restore Point, using every retained point of its job as evidence (see
-// ResolveItemTypesContext).
-func (d *DB) ResolvePointItemTypesContext(ctx context.Context, point RestorePoint) (map[string]string, error) {
+// ResolvePointItemTypesContext returns the recorded item types of one Restore
+// Point, plus a resolved type for each of names it holds without one, using
+// every retained point of its job as evidence (see ResolveItemTypesContext).
+func (d *DB) ResolvePointItemTypesContext(ctx context.Context, point RestorePoint, names []string) (map[string]string, error) {
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		wanted[name] = true
+	}
+	recorded := point.RecordedItemTypes()
+	members, known := point.BackedUpItems()
+	pending := false
+	for name := range wanted {
+		if _, member := members[name]; known && member && recorded[name] == "" {
+			pending = true
+			break
+		}
+	}
+	if !pending {
+		return recorded, nil
+	}
 	points, err := d.ListRestorePointsContext(ctx, point.JobID)
 	if err != nil {
 		return nil, fmt.Errorf("listing restore points for job %d: %w", point.JobID, err)
@@ -107,62 +131,63 @@ func (d *DB) ResolvePointItemTypesContext(ctx context.Context, point RestorePoin
 	if !included {
 		points = append(points, point)
 	}
-	resolved, err := d.ResolveItemTypesContext(ctx, points)
+	resolved, err := d.ResolveItemTypesContext(ctx, points, func(name string) bool { return wanted[name] })
 	if err != nil {
 		return nil, err
 	}
 	return resolved[point.ID], nil
 }
 
-// runLoggedItemTypes returns, per run, the item types its structured run log
-// entries recorded for each item name. The runner logs item_name and
+// runLoggedItemTypes reports to add each item type the structured run logs
+// of runIDs recorded for one of names. The runner logs item_name and
 // item_type together for every item it backs up.
-func (d *DB) runLoggedItemTypes(ctx context.Context, runIDs []int64) (map[int64]map[string]map[string]bool, error) {
-	out := map[int64]map[string]map[string]bool{}
-	for start := 0; start < len(runIDs); start += runLogEvidenceBatch {
-		batch := runIDs[start:min(start+runLogEvidenceBatch, len(runIDs))]
-		args := make([]any, len(batch))
-		for i, id := range batch {
-			args[i] = id
-		}
-		// #nosec G202 -- only "?" placeholders are concatenated; values are bound.
-		query := `SELECT run_id, name, kind FROM (
-				SELECT run_id,
-					json_extract(data, '$.item_name') AS name,
-					json_extract(data, '$.item_type') AS kind
-				FROM run_log_entries
-				WHERE run_id IN (?` + strings.Repeat(",?", len(batch)-1) + `)
-					AND json_valid(data)
-					AND json_type(data, '$.item_name') = 'text'
-					AND json_type(data, '$.item_type') = 'text'
-			) GROUP BY run_id, name, kind`
-		rows, err := d.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, fmt.Errorf("reading logged item types: %w", err)
-		}
-		for rows.Next() {
-			var runID int64
-			var name, kind string
-			if err := rows.Scan(&runID, &name, &kind); err != nil {
-				_ = rows.Close()
-				return nil, fmt.Errorf("scanning logged item type: %w", err)
+func (d *DB) runLoggedItemTypes(ctx context.Context, runIDs []int64, names []string, add func(name, kind string)) error {
+	for runStart := 0; runStart < len(runIDs); runStart += runLogEvidenceBatch {
+		runs := runIDs[runStart:min(runStart+runLogEvidenceBatch, len(runIDs))]
+		for nameStart := 0; nameStart < len(names); nameStart += runLogEvidenceBatch {
+			batch := names[nameStart:min(nameStart+runLogEvidenceBatch, len(names))]
+			if err := d.runLoggedItemTypesBatch(ctx, runs, batch, add); err != nil {
+				return err
 			}
-			if name == "" || kind == "" {
-				continue
-			}
-			if out[runID] == nil {
-				out[runID] = map[string]map[string]bool{}
-			}
-			if out[runID][name] == nil {
-				out[runID][name] = map[string]bool{}
-			}
-			out[runID][name][kind] = true
-		}
-		err = rows.Err()
-		_ = rows.Close()
-		if err != nil {
-			return nil, fmt.Errorf("reading logged item types: %w", err)
 		}
 	}
-	return out, nil
+	return nil
+}
+
+func (d *DB) runLoggedItemTypesBatch(ctx context.Context, runIDs []int64, names []string, add func(name, kind string)) error {
+	args := make([]any, 0, len(runIDs)+len(names))
+	for _, id := range runIDs {
+		args = append(args, id)
+	}
+	for _, name := range names {
+		args = append(args, name)
+	}
+	// #nosec G202 -- only "?" placeholders are concatenated; values are bound.
+	query := `SELECT DISTINCT name, kind FROM (
+			SELECT json_extract(data, '$.item_name') AS name,
+				json_extract(data, '$.item_type') AS kind
+			FROM run_log_entries
+			WHERE run_id IN (?` + strings.Repeat(",?", len(runIDs)-1) + `)
+				AND json_valid(data)
+				AND json_type(data, '$.item_name') = 'text'
+				AND json_type(data, '$.item_type') = 'text'
+		) WHERE name IN (?` + strings.Repeat(",?", len(names)-1) + `)`
+	rows, err := d.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("reading logged item types: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, kind string
+		if err := rows.Scan(&name, &kind); err != nil {
+			return fmt.Errorf("scanning logged item type: %w", err)
+		}
+		if kind != "" {
+			add(name, kind)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading logged item types: %w", err)
+	}
+	return nil
 }

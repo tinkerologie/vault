@@ -226,7 +226,47 @@ func TestRestoreAndPreflight_UntypedRemovedItemUsesResolvedType(t *testing.T) {
 	if w := postJSON(t, h.Restore, restorePath, map[string]any{"restore_point_id": rpID, "items": []string{"Plex"}}, "id", idStr); w.Code != http.StatusAccepted {
 		t.Fatalf("restore: status = %d; body: %s", w.Code, w.Body.String())
 	}
+	// Drain waits for the admitted Restore Run to finish.
+	if err := h.runner.Drain(t.Context()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
 	h.runner.WaitForBackgroundWork()
+	if got := restoredItemTypes(t, d, jobID)["Plex"]; got != "container" {
+		t.Fatalf("restore run restored Plex as %q, want container", got)
+	}
+}
+
+// restoredItemTypes reads the item types the job's Restore Run handed to the
+// engine, from the "Restoring <name> (<type>)" lines it logs per item.
+func restoredItemTypes(t *testing.T, d *db.DB, jobID int64) map[string]string {
+	t.Helper()
+	runs, err := d.ListJobRuns(context.Background(), 50)
+	if err != nil {
+		t.Fatalf("ListJobRuns: %v", err)
+	}
+	types := map[string]string{}
+	for _, run := range runs {
+		if run.JobID != jobID || run.RunType != "restore" {
+			continue
+		}
+		entries, err := d.ListRunLogEntries(context.Background(), run.ID, 0, 1000)
+		if err != nil {
+			t.Fatalf("ListRunLogEntries: %v", err)
+		}
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Message, "Restoring ") {
+				continue
+			}
+			var data struct {
+				ItemName string `json:"item_name"`
+				ItemType string `json:"item_type"`
+			}
+			if json.Unmarshal([]byte(e.Data), &data) == nil && data.ItemName != "" {
+				types[data.ItemName] = data.ItemType
+			}
+		}
+	}
+	return types
 }
 
 // When the evidence can't be read, history falls back to recorded types and a
@@ -239,15 +279,57 @@ func TestResolvedItemTypes_UnreadableEvidenceFailsClosed(t *testing.T) {
 		{ID: 1, JobID: 1, JobRunID: 1, Metadata: legacyDedupPointMetadata},
 		{ID: 2, JobID: 1, Metadata: `{"item_sizes":{"Plex":1},"item_types":{"Plex":"container"}}`},
 	}
-	got := h.resolvedItemTypes(context.Background(), points)
+	got := h.resolvedItemTypes(context.Background(), nil, points)
 	if len(got[1]) != 0 || got[2]["Plex"] != "container" {
 		t.Fatalf("resolved = %v, want recorded types only", got)
 	}
 	resolve := h.resolvedPointItemTypes(context.Background(), points[0])
-	if types := resolve(); types != nil {
+	if types := resolve([]string{"Plex"}); types != nil {
 		t.Fatalf("point types = %v, want none", types)
 	}
 	if _, err := resolveNamedRestoreTargets(nil, points[0], []string{"Plex"}, resolve); err == nil {
 		t.Fatal("untyped item restored without evidence")
+	}
+}
+
+// A name whose untyped points' runs logged different types was reused for a
+// different item: it is left out of history and refused from every point,
+// rather than each point resolving its own type under one listed entry.
+func TestHistoryAndPreflight_NameLoggedWithDifferentTypesIsExcluded(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	jobID := seedJob(t, d)
+	folderPoint := seedPointWithRunLog(t, d, jobID, `{"item_manifests":{"App":"aa"},"item_sizes":{"App":1}}`, map[string]string{"App": "folder"})
+	containerPoint := seedPointWithRunLog(t, d, jobID, `{"item_manifests":{"App":"bb"},"item_sizes":{"App":2}}`, map[string]string{"App": "container"})
+
+	if got := listHistoricalItems(t, h); len(got) != 0 {
+		t.Fatalf("historical items = %+v, want none", got)
+	}
+	idStr := strconv.FormatInt(jobID, 10)
+	for _, rpID := range []int64{folderPoint, containerPoint} {
+		rpStr := strconv.FormatInt(rpID, 10)
+		w := postJSON(t, h.RestorePointPreflight, "/api/v1/jobs/"+idStr+"/restore-points/"+rpStr+"/preflight",
+			map[string]any{"items": []string{"App"}}, "id", idStr, "rpid", rpStr)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("preflight from point %d: status = %d; body: %s", rpID, w.Code, w.Body.String())
+		}
+	}
+}
+
+// Contents browsing only looks for evidence about an item the point holds.
+func TestItemType_UnheldItemNeedsNoEvidence(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	jobID := seedJob(t, d)
+	rpID := seedPointWithRunLog(t, d, jobID, legacyDedupPointMetadata, map[string]string{"Sonarr": "container"})
+	rp, err := d.GetRestorePoint(rpID)
+	if err != nil {
+		t.Fatalf("GetRestorePoint: %v", err)
+	}
+	if got := h.itemType(context.Background(), jobID, rp, "Sonarr"); got != "" {
+		t.Fatalf("item outside the point = %q, want none", got)
+	}
+	if got := h.itemType(context.Background(), jobID, db.RestorePoint{ID: rpID, JobID: jobID, JobRunID: rp.JobRunID}, "Sonarr"); got != "" {
+		t.Fatalf("point with unknown membership = %q, want none", got)
 	}
 }
