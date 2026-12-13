@@ -41,6 +41,13 @@ type ManifestEntry struct {
 	// ownership alone, the latter must set it.
 	UID *int `json:"uid,omitempty"`
 	GID *int `json:"gid,omitempty"`
+
+	// SQLiteSnapshot marks a file stored as a verified SQLite Online Backup
+	// snapshot (#791) rather than the live file. A later run carries such an
+	// entry forward only while the database is unchanged; otherwise the
+	// file is stored afresh, so a snapshot is never paired with a newer
+	// raw -wal.
+	SQLiteSnapshot bool `json:"sqlite_snapshot,omitempty"`
 }
 
 // Owner returns the recorded numeric owner, or (-1, -1) when the manifest

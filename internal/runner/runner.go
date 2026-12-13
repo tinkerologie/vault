@@ -1580,6 +1580,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				log.Printf("runner: Flash Drive item %s changed scope since restore point #%d — taking full capture", item.ItemName, btResult.ParentRP.ID)
 			} else if itemCapturedInParentRP(btResult.ParentRP, item.ItemName) {
 				backupItem.Settings["changed_since"] = btResult.ParentRP.CreatedAt.Format(time.RFC3339)
+				r.setSQLiteReference(backupItem.Settings, item.ItemType, btResult.ParentRP)
 				// Classic (non-dedup) differentials/incrementals load the parent's
 				// effective listing (folder: item-relative paths; container:
 				// per-volume paths keyed by mount source) so the engine can detect
@@ -5578,11 +5579,7 @@ func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.Stora
 	if !ok {
 		return nil
 	}
-	paths := make([]string, 0, len(listing.Files))
-	for _, f := range listing.Files {
-		paths = append(paths, f.Path)
-	}
-	return paths
+	return engine.ListingPaths(listing)
 }
 
 // closeChainReader pairs a decoded reader with its underlying storage reader
@@ -5711,11 +5708,7 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 		if err != nil {
 			return nil, nil
 		}
-		paths := make([]string, 0, len(idx.Files))
-		for _, f := range idx.Files {
-			paths = append(paths, f.Path)
-		}
-		out[v.Source] = paths
+		out[v.Source] = engine.ListingPaths(idx)
 		if v.ResolvedSource != "" {
 			resolved[v.Source] = v.ResolvedSource
 		}

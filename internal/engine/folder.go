@@ -161,9 +161,13 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 		} else {
 			sq = newSQLiteItemSnapshots(item.Name, destDir)
 			var releaseSQLite func()
+			var ref time.Time
+			if !changedSince.IsZero() {
+				ref = sqliteReference(item.Settings)
+			}
 			ctx, releaseSQLite = sq.prepareVolume(ctx, sqliteVolume{
 				Root: srcPath, Label: originalPath, Exclusions: exclusions,
-				ChangedSince: changedSince, Known: knownIn(prevPaths),
+				ChangedSince: ref, Parent: parentInListing(prevPaths),
 			})
 			defer releaseSQLite()
 		}
@@ -208,7 +212,7 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	// Authoritative point-in-time listing (full effective file set after
 	// exclusions) — lets chain restore prune files deleted or newly excluded
 	// since the base full backup (issue #231). Best-effort like the index.
-	if err := WriteEffectiveListing(srcPath, archivePath, exclusions, listingSkips(ctx, skippedFiles)); err != nil {
+	if err := writeEffectiveListing(srcPath, archivePath, exclusions, listingSkips(ctx, skippedFiles), listingSnapshots(ctx)); err != nil {
 		_ = err
 	} else {
 		result.Files = append(result.Files, backupFileInfo(archivePath+ListingSuffix))
@@ -383,7 +387,7 @@ func (h *FolderHandler) BackupChunked(ctx context.Context, item BackupItem, repo
 	}
 	// SQLite Online Backup (#791), opt-in for folder items, runs only once
 	// the path is authorised. The snapshots stage where the runner points
-	// Database Dumps (never RAM-backed /tmp).
+	// Database Dumps; a RAM-backed staging directory is capped.
 	var sq *sqliteItemSnapshots
 	if p, _ := item.Settings["path"].(string); p != "" && !isFlash && SQLiteOnlineBackupEnabled("folder", item.Settings) {
 		root := filepath.Clean(p)
@@ -395,14 +399,14 @@ func (h *FolderHandler) BackupChunked(ctx context.Context, item BackupItem, repo
 		} else {
 			stage, _ := ctx.Value(dumpStageDirKey{}).(string)
 			sq = newSQLiteItemSnapshots(item.Name, stage)
-			cs, _ := parseChangedSince(item.Settings)
-			if parent == nil {
-				cs = time.Time{}
+			var ref time.Time
+			if _, has := parseChangedSince(item.Settings); has && parent != nil {
+				ref = sqliteReference(item.Settings)
 			}
 			var release func()
 			ctx, release = sq.prepareVolume(ctx, sqliteVolume{
 				Root: root, Label: filepath.Clean(p), Exclusions: extractExcludePaths(item.Settings),
-				ChangedSince: cs, Known: knownInManifest(parent),
+				ChangedSince: ref, Parent: parentInManifest(parent),
 			})
 			defer release()
 		}
@@ -567,9 +571,12 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		// class from issue #320.
 		// A database replaced by a fresh SQLite snapshot (#791) is chunked
 		// from the snapshot, never carried forward or read raw.
+		// A parent entry that is itself a snapshot is carried forward only
+		// while this run keeps that snapshot; otherwise the database is
+		// stored afresh, so it never pairs with a newer raw -wal.
 		sub, snapshotted := sqlite.substitute(p)
 		if parent != nil && hasChangedSince && !snapshotted && !info.ModTime().After(changedSince) {
-			if pe, ok := parent.Files[rel]; ok {
+			if pe, ok := parent.Files[rel]; ok && (!pe.SQLiteSnapshot || sqlite.carriedSnapshot(p)) {
 				m.Files[rel] = pe
 				counter.addBytes(info.Size())
 				counter.addFile()
@@ -587,6 +594,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		if snapshotted {
 			f, openErr = os.Open(sub.staged) // #nosec G304 -- a Vault-staged snapshot
 			entry.Size = sub.size
+			entry.SQLiteSnapshot = true
 		} else {
 			f, openErr = root.Open(rel)
 		}
@@ -773,6 +781,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 	ctx, counter := ensureItemProgress(ctx, item.Name, PhaseProcessing, func() (int64, int64) {
 		return int64(len(files)), restoreBytes
 	})
+	sqliteGuard := newSQLiteRestoreGuard()
 	for _, fp := range files {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -800,6 +809,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 			return fmt.Errorf("restore %s: %w", fp, err)
 		}
 		var written int64
+		hw := sqliteGuard.writer(out)
 		for _, cid := range e.Chunks {
 			if err := ctx.Err(); err != nil {
 				_ = out.Close()
@@ -814,7 +824,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 				_ = out.Close()
 				return err
 			}
-			if _, err := out.Write(body); err != nil {
+			if _, err := hw.Write(body); err != nil {
 				_ = out.Close()
 				return err
 			}
@@ -824,6 +834,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		if err := out.Close(); err != nil {
 			return err
 		}
+		sqliteGuard.note(fp, hw)
 		RestoreTallyFrom(ctx).Add(written)
 		counter.addFile()
 		// O_CREATE only applies the mode when it creates the file, so a
@@ -834,6 +845,11 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		if progress != nil {
 			progress(item.Name, -1, fmt.Sprintf("restored %s", fp))
 		}
+	}
+	// Before any directory goes back to its recorded (possibly read-only)
+	// mode, drop sidecars that would be replayed over a restored database.
+	if err := sqliteGuard.clear(cleanDest); err != nil {
+		return err
 	}
 	// Deepest first, so a parent is only finalised once its children are done.
 	for _, d := range slices.Backward(dirMetas) {

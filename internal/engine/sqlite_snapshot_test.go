@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -112,10 +113,11 @@ func TestSnapshotSQLiteCapturesCommittedWALPages(t *testing.T) {
 	}
 
 	dst := filepath.Join(t.TempDir(), "snap.db")
-	n, err := snapshotSQLite(context.Background(), src, dst)
+	st, err := snapshotSQLite(context.Background(), src, dst, sqliteSnapshotOpts{WAL: true})
 	if err != nil {
 		t.Fatalf("snapshotSQLite: %v", err)
 	}
+	n := st.Bytes
 	info, _ := os.Stat(dst)
 	if n != info.Size() || n == 0 {
 		t.Fatalf("snapshot size = %d, file is %d bytes", n, info.Size())
@@ -167,7 +169,7 @@ func TestSnapshotSQLiteUnderActiveWriter(t *testing.T) {
 	var lastRows int
 	for i := 0; i < 5; i++ {
 		dst := filepath.Join(snaps, fmt.Sprintf("snap-%d.db", i))
-		if _, err := snapshotSQLite(context.Background(), src, dst); err != nil {
+		if _, err := snapshotSQLite(context.Background(), src, dst, sqliteSnapshotOpts{WAL: true}); err != nil {
 			t.Fatalf("snapshot %d under an active writer: %v", i, err)
 		}
 		check, err := CheckSQLiteIntegrity(context.Background(), dst)
@@ -218,7 +220,7 @@ func TestSnapshotSQLiteLeavesAStoppedDatabaseUntouched(t *testing.T) {
 	mainHash, walHash := fileHash(t, src), fileHash(t, src+"-wal")
 
 	dst := filepath.Join(t.TempDir(), "snap.db")
-	if _, err := snapshotSQLite(context.Background(), src, dst); err != nil {
+	if _, err := snapshotSQLite(context.Background(), src, dst, sqliteSnapshotOpts{WAL: true}); err != nil {
 		t.Fatalf("snapshotSQLite: %v", err)
 	}
 	if sum, rows := readBank(t, dst); sum != 1000 || rows != 20 {
@@ -240,7 +242,7 @@ func TestSnapshotSQLiteRefusesAnExistingDestination(t *testing.T) {
 	if err := os.WriteFile(dst, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := snapshotSQLite(context.Background(), src, dst); err == nil {
+	if _, err := snapshotSQLite(context.Background(), src, dst, sqliteSnapshotOpts{WAL: true}); err == nil {
 		t.Fatal("snapshot overwrote an existing file")
 	}
 	if b, _ := os.ReadFile(dst); string(b) != "keep" { // #nosec G304 -- test fixture
@@ -251,7 +253,7 @@ func TestSnapshotSQLiteRefusesAnExistingDestination(t *testing.T) {
 func TestSnapshotSQLiteMissingSourceFailsAndCleansUp(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "snap.db")
-	if _, err := snapshotSQLite(context.Background(), filepath.Join(dir, "missing.db"), dst); err == nil {
+	if _, err := snapshotSQLite(context.Background(), filepath.Join(dir, "missing.db"), dst, sqliteSnapshotOpts{WAL: true}); err == nil {
 		t.Fatal("expected an error for a missing source")
 	}
 	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
@@ -269,7 +271,7 @@ func TestSnapshotSQLiteHonoursCancellation(t *testing.T) {
 	newBankDB(t, src)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := snapshotSQLite(ctx, src, filepath.Join(dir, "snap.db")); !errors.Is(err, context.Canceled) {
+	if _, err := snapshotSQLite(ctx, src, filepath.Join(dir, "snap.db"), sqliteSnapshotOpts{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
@@ -414,7 +416,7 @@ func TestSnapshotSQLiteRetriesALockedDatabase(t *testing.T) {
 	time.AfterFunc(200*time.Millisecond, release)
 
 	dst := filepath.Join(dir, "snap.db")
-	if _, err := snapshotSQLite(context.Background(), src, dst); err != nil {
+	if _, err := snapshotSQLite(context.Background(), src, dst, sqliteSnapshotOpts{}); err != nil {
 		t.Fatalf("snapshot did not wait out the lock: %v", err)
 	}
 	if check, err := CheckSQLiteIntegrity(context.Background(), dst); err != nil || !check.OK {
@@ -426,14 +428,17 @@ func TestSnapshotSQLiteGivesUpOnAPersistentLock(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "locked.db")
 	holdExclusiveLock(t, src)
-	oldBudget, oldBackoff := sqliteBusyBudget, sqliteBusyBackoff
-	sqliteBusyBudget, sqliteBusyBackoff = 100*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { sqliteBusyBudget, sqliteBusyBackoff = oldBudget, oldBackoff })
+	oldBackoff := sqliteBusyBackoff
+	sqliteBusyBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { sqliteBusyBackoff = oldBackoff })
 
 	dst := filepath.Join(dir, "snap.db")
-	_, err := snapshotSQLite(context.Background(), src, dst)
+	st, err := snapshotSQLite(context.Background(), src, dst, sqliteSnapshotOpts{BusyBudget: 100 * time.Millisecond})
 	if err == nil || !isSQLiteBusy(err) {
 		t.Fatalf("err = %v, want a busy error after the budget", err)
+	}
+	if st.BusyWait <= 0 || st.BusyWait > 100*time.Millisecond {
+		t.Fatalf("busy wait = %s, want within the 100ms budget", st.BusyWait)
 	}
 	if _, statErr := os.Stat(dst); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatal("a failed snapshot left its file behind")
@@ -446,25 +451,132 @@ func TestSnapshotSQLiteCancelledWhileLocked(t *testing.T) {
 	holdExclusiveLock(t, src)
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
-	if _, err := snapshotSQLite(ctx, src, filepath.Join(dir, "snap.db")); !errors.Is(err, context.Canceled) {
+	if _, err := snapshotSQLite(ctx, src, filepath.Join(dir, "snap.db"), sqliteSnapshotOpts{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
 
+// fakeStepper replays scripted backup steps.
+type fakeStepper struct {
+	steps     []int32
+	results   []bool
+	remaining []int
+	err       error
+}
+
+func (f *fakeStepper) Step(n int32) (bool, error) {
+	f.steps = append(f.steps, n)
+	if f.err != nil {
+		return false, f.err
+	}
+	i := len(f.steps) - 1
+	if i >= len(f.results) {
+		return false, nil
+	}
+	return f.results[i], nil
+}
+
+func (f *fakeStepper) Remaining() int {
+	i := len(f.steps) - 1
+	if i < len(f.remaining) {
+		return f.remaining[i]
+	}
+	return 0
+}
+
 func TestStepSQLiteBackupRepeatsUntilDone(t *testing.T) {
-	calls := 0
-	err := stepSQLiteBackup(context.Background(), func(n int32) (bool, error) {
-		calls++
+	f := &fakeStepper{results: []bool{true, true, false}}
+	if _, err := stepSQLiteBackup(context.Background(), f, sqliteSnapshotOpts{WAL: true}); err != nil || len(f.steps) != 3 {
+		t.Fatalf("err=%v steps=%v", err, f.steps)
+	}
+	for _, n := range f.steps {
 		if n != -1 {
-			t.Fatalf("step(%d), want step(-1)", n)
+			t.Fatalf("a WAL copy steps with -1, got %v", f.steps)
 		}
-		return calls < 3, nil
-	})
-	if err != nil || calls != 3 {
-		t.Fatalf("err=%v calls=%d", err, calls)
 	}
 	wantErr := errors.New("disk I/O error")
-	if err := stepSQLiteBackup(context.Background(), func(int32) (bool, error) { return false, wantErr }); !errors.Is(err, wantErr) {
+	if _, err := stepSQLiteBackup(context.Background(), &fakeStepper{err: wantErr}, sqliteSnapshotOpts{WAL: true}); !errors.Is(err, wantErr) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A rollback-journal copy goes in bounded steps, so the source's SHARED lock
+// is released between them; a copy that keeps restarting finishes in one.
+func TestStepSQLiteBackupStepsARollbackJournalSource(t *testing.T) {
+	oldPause := sqliteRollbackStepPause
+	sqliteRollbackStepPause = time.Millisecond
+	t.Cleanup(func() { sqliteRollbackStepPause = oldPause })
+
+	f := &fakeStepper{results: []bool{true, true, false}, remaining: []int{20, 10, 0}}
+	if _, err := stepSQLiteBackup(context.Background(), f, sqliteSnapshotOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.steps, []int32{sqliteRollbackStepPages, sqliteRollbackStepPages, sqliteRollbackStepPages}) {
+		t.Fatalf("steps = %v", f.steps)
+	}
+	// Remaining grows twice: the writer changed the source each time.
+	f = &fakeStepper{results: []bool{true, true, true, true, false}, remaining: []int{10, 20, 15, 25, 0}}
+	if _, err := stepSQLiteBackup(context.Background(), f, sqliteSnapshotOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	want := []int32{sqliteRollbackStepPages, sqliteRollbackStepPages, sqliteRollbackStepPages, sqliteRollbackStepPages, -1}
+	if !slices.Equal(f.steps, want) {
+		t.Fatalf("steps = %v, want %v", f.steps, want)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := stepSQLiteBackup(ctx, &fakeStepper{results: []bool{true}}, sqliteSnapshotOpts{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled between steps", err)
+	}
+}
+
+// A real rollback-journal database: a writer commits while the snapshot is
+// being taken instead of waiting for the whole copy, and the snapshot is
+// still one consistent state.
+func TestSnapshotSQLiteLetsRollbackWritersIn(t *testing.T) {
+	oldPages, oldPause := sqliteRollbackStepPages, sqliteRollbackStepPause
+	sqliteRollbackStepPages, sqliteRollbackStepPause = 4, 20*time.Millisecond
+	t.Cleanup(func() { sqliteRollbackStepPages, sqliteRollbackStepPause = oldPages, oldPause })
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "grafana.db")
+	db, err := sql.Open("sqlite", src+"?_pragma=journal_mode(DELETE)&_pragma=busy_timeout(2000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	mustExec(t, db, `CREATE TABLE accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)`)
+	mustExec(t, db, `CREATE TABLE ledger(id INTEGER PRIMARY KEY, note TEXT NOT NULL)`)
+	mustExec(t, db, `INSERT INTO accounts(id, balance) VALUES (1, 1000), (2, 0)`)
+	for i := 0; i < 200; i++ {
+		mustExec(t, db, `INSERT INTO ledger(note) VALUES (?)`, fmt.Sprintf("%0200d", i))
+	}
+	head, ok := readSQLiteHeader(src)
+	if !ok || sqliteWALMode(head) {
+		t.Fatal("fixture must be a rollback-journal database")
+	}
+
+	done := make(chan struct{})
+	var commits atomic.Int32
+	go func() {
+		defer close(done)
+		time.Sleep(30 * time.Millisecond)
+		if transfer(db, 1, "during") == nil {
+			commits.Add(1)
+		}
+	}()
+	dst := filepath.Join(dir, "snap.db")
+	start := time.Now()
+	if _, err := snapshotSQLite(context.Background(), src, dst, sqliteSnapshotOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	copyTime := time.Since(start)
+	<-done
+	if commits.Load() != 1 {
+		t.Fatal("the writer could not commit during the copy")
+	}
+	if sum, _ := readBank(t, dst); sum != 1000 {
+		t.Fatalf("snapshot sum = %d after %s, want a consistent 1000", sum, copyTime)
 	}
 }

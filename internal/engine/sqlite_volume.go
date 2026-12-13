@@ -3,7 +3,10 @@ package engine
 import (
 	"archive/tar"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -19,9 +22,46 @@ import (
 // (Keep running, no_stop) container, off for everything else.
 const SettingSQLiteOnlineBackup = "sqlite_online_backup"
 
+// SettingSQLiteChangedSince is the reference time (RFC 3339) a differential
+// or incremental compares databases against: when the parent run started,
+// so a database written while that run was still going counts as changed.
+// The runner sets it; without it every database is snapshotted.
+const SettingSQLiteChangedSince = "sqlite_changed_since"
+
+// sqliteReference returns the SettingSQLiteChangedSince time, or zero.
+func sqliteReference(settings map[string]any) time.Time {
+	raw, _ := settings[SettingSQLiteChangedSince].(string)
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
 // sqliteMaxDatabasesPerItem bounds how many databases one item snapshots;
 // any beyond it are archived as raw files with a warning.
 const sqliteMaxDatabasesPerItem = 128
+
+var (
+	// sqliteMaxCandidatesPerItem bounds how many candidate files (a SQLite
+	// extension, or a -wal beside them) discovery opens to read a header,
+	// across all of an item's volumes. Discovery stops there, with a warning.
+	sqliteMaxCandidatesPerItem = 1024
+	// sqliteItemTimeBudget bounds the wall time one item spends on SQLite
+	// Online Backup. Databases not snapshotted in time are archived raw and
+	// recorded as failures.
+	sqliteItemTimeBudget = 30 * time.Minute
+	// sqliteItemBusyBudget bounds the total time one item waits for locked
+	// databases, so an app holding its databases exclusively costs one
+	// budget, not one per database.
+	sqliteItemBusyBudget = 60 * time.Second
+	// sqliteRAMStageCap is the most snapshot data one volume may stage at a
+	// time when the only staging space is RAM-backed (tmpfs/ramfs).
+	sqliteRAMStageCap int64 = 256 << 20
+	// stagingOnRAM reports a RAM-backed staging directory. A variable so
+	// tests can stand in for tmpfs.
+	stagingOnRAM = ramBackedFilesystem
+)
 
 // sqliteExtensions are the file name extensions discovery treats as SQLite
 // candidates; any file with an adjacent -wal is one too.
@@ -82,6 +122,50 @@ type sqliteVolumeSet struct {
 	subs     map[string]sqliteSubstitute
 	omit     map[string]struct{}
 	omitDirs []string
+	// carried holds the databases that did not change since a parent that
+	// holds a clean snapshot of them: the parent's copy stands.
+	carried map[string]struct{}
+}
+
+func newSQLiteVolumeSet(root string) *sqliteVolumeSet {
+	return &sqliteVolumeSet{
+		root:    root,
+		subs:    map[string]sqliteSubstitute{},
+		omit:    map[string]struct{}{},
+		carried: map[string]struct{}{},
+	}
+}
+
+// carriedSnapshot reports whether path is a database whose parent snapshot
+// this run keeps.
+func (s *sqliteVolumeSet) carriedSnapshot(path string) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.carried[path]
+	return ok
+}
+
+// snapshotRels lists, relative to the volume root, the databases this
+// backup holds as verified snapshots: those it snapshotted and those it
+// carries from its parent. The effective listing marks them.
+func (s *sqliteVolumeSet) snapshotRels() map[string]struct{} {
+	if s == nil || len(s.subs)+len(s.carried) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(s.subs)+len(s.carried))
+	add := func(p string) {
+		if rel, err := filepath.Rel(s.root, p); err == nil {
+			out[filepath.ToSlash(rel)] = struct{}{}
+		}
+	}
+	for p := range s.subs {
+		add(p)
+	}
+	for p := range s.carried {
+		add(p)
+	}
+	return out
 }
 
 // substitute returns the snapshot standing in for path, if any.
@@ -155,9 +239,11 @@ type sqliteVolume struct {
 	// ChangedSince is the differential/incremental reference time; zero
 	// for a full backup.
 	ChangedSince time.Time
-	// Known reports whether a relative path was in the parent backup. Nil
-	// means every path was.
-	Known func(rel string) bool
+	// Parent reports how the parent backup held a relative path: held is
+	// false when it did not hold it, snapshot is true when it held a
+	// verified SQLite snapshot there. Nil means there is no parent to
+	// compare with, so every database is snapshotted.
+	Parent func(rel string) (held, snapshot bool)
 }
 
 // sqliteItemSnapshots runs SQLite Online Backup for every volume of one item
@@ -171,6 +257,12 @@ type sqliteItemSnapshots struct {
 	failures  []string
 	warnings  []string
 	attempted int
+
+	// Discovery and budget accounting across the item's volumes.
+	found      int
+	sniffed    int
+	started    time.Time
+	busyWaited time.Duration
 }
 
 func newSQLiteItemSnapshots(itemName, stageRoot string) *sqliteItemSnapshots {
@@ -181,22 +273,32 @@ func newSQLiteItemSnapshots(itemName, stageRoot string) *sqliteItemSnapshots {
 type sqliteCandidate struct {
 	abs, rel string
 	info     os.FileInfo
+	wal      bool
 	changed  bool
 }
 
 // prepareVolume discovers the volume's databases, snapshots and verifies
 // each, and returns ctx carrying the set the archive walk applies, plus a
 // release that removes the staged snapshots once the walk is done. A
-// database that cannot be snapshotted or fails its check is archived as its
-// raw files and recorded as a failure (fail-soft Partial Backup).
+// database that cannot be snapshotted, fails its check, or is left over when
+// the item's time or lock-wait budget runs out is archived as its raw files
+// and recorded as a failure (fail-soft Partial Backup).
 func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolume) (context.Context, func()) {
 	noop := func() {}
 	if s == nil {
 		return ctx, noop
 	}
-	cands, truncated := discoverSQLiteDatabases(ctx, vol, s.stageRoot, sqliteMaxDatabasesPerItem-s.attempted)
+	if s.started.IsZero() {
+		s.started = time.Now()
+	}
+	cands, sniffed, truncated := discoverSQLiteDatabases(ctx, vol, s.stageRoot,
+		sqliteMaxDatabasesPerItem-s.found, sqliteMaxCandidatesPerItem-s.sniffed)
+	s.sniffed += sniffed
+	s.found += len(cands)
 	if truncated {
-		s.warnings = append(s.warnings, fmt.Sprintf("more than %d SQLite databases under %s; the rest were backed up as raw files", sqliteMaxDatabasesPerItem, vol.Label))
+		s.warnings = append(s.warnings, fmt.Sprintf(
+			"SQLite discovery under %s stopped at %d databases or %d candidate files for this item; any further databases were backed up as raw files",
+			vol.Label, sqliteMaxDatabasesPerItem, sqliteMaxCandidatesPerItem))
 	}
 	if len(cands) == 0 {
 		return ctx, noop
@@ -208,7 +310,7 @@ func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolum
 			vol.Label, vol.Root))
 	}
 
-	set := &sqliteVolumeSet{root: vol.Root, subs: map[string]sqliteSubstitute{}, omit: map[string]struct{}{}}
+	set := newSQLiteVolumeSet(vol.Root)
 	if inside(vol.Root, s.stageRoot) {
 		set.omitDirs = append(set.omitDirs, filepath.Clean(s.stageRoot))
 	}
@@ -218,10 +320,11 @@ func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolum
 			changed = append(changed, c)
 			continue
 		}
-		// Unchanged since the parent backup, which already holds its
-		// snapshot: nothing to copy, and its sidecars stay out of the
+		// Unchanged since a parent that provably holds a clean snapshot of
+		// it: the parent's copy stands, and its sidecars stay out of the
 		// chain as they did then.
 		omitSidecars(set, c.abs)
+		set.carried[c.abs] = struct{}{}
 	}
 	if len(changed) == 0 {
 		return withSQLiteVolumeSet(ctx, set), noop
@@ -232,6 +335,7 @@ func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolum
 		}
 		return withSQLiteVolumeSet(ctx, set), noop
 	}
+	onRAM := stagingOnRAM(s.stageRoot)
 	stage, err := os.MkdirTemp(s.stageRoot, StagedDumpPrefix+"sqlite-*")
 	if err != nil {
 		for _, c := range changed {
@@ -240,18 +344,31 @@ func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolum
 		return withSQLiteVolumeSet(ctx, set), noop
 	}
 	release := func() { _ = os.RemoveAll(stage) }
+	var staged int64
 	for i, c := range changed {
 		if ctx.Err() != nil {
 			break
 		}
+		if err := s.budgetSpent(); err != nil {
+			s.fail(vol, c, err)
+			continue
+		}
+		if onRAM {
+			if need := sqliteFootprint(c); staged+need > sqliteRAMStageCap {
+				s.fail(vol, c, fmt.Errorf("the only staging space is RAM-backed and the snapshot (about %s) would take more than the %s allowed there; set a disk staging directory",
+					humanizeBytes(float64(need)), humanizeBytes(float64(sqliteRAMStageCap))))
+				continue
+			}
+		}
 		s.attempted++
 		dst := filepath.Join(stage, fmt.Sprintf("%04d.db", i))
-		sub, check, err := snapshotAndVerify(ctx, c, dst)
+		sub, check, err := s.snapshotAndVerify(ctx, vol, c, dst)
 		if err != nil {
 			_ = os.Remove(dst)
 			s.fail(vol, c, err)
 			continue
 		}
+		staged += sub.size
 		set.subs[c.abs] = sub
 		omitSidecars(set, c.abs)
 		s.bytes += sub.size
@@ -259,6 +376,26 @@ func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolum
 		log.Printf("engine: %s: SQLite Online Backup of %s/%s verified with %s (%d bytes)", s.itemName, vol.Label, c.rel, check.Mode, sub.size)
 	}
 	return withSQLiteVolumeSet(ctx, set), release
+}
+
+// budgetSpent returns why the item may not start another snapshot, or nil.
+func (s *sqliteItemSnapshots) budgetSpent() error {
+	if time.Since(s.started) >= sqliteItemTimeBudget {
+		return fmt.Errorf("skipped: the item's SQLite Online Backup time budget (%s) is spent", sqliteItemTimeBudget)
+	}
+	if s.busyWaited >= sqliteItemBusyBudget {
+		return fmt.Errorf("skipped: the item already waited %s for locked databases", sqliteItemBusyBudget)
+	}
+	return nil
+}
+
+// sqliteFootprint estimates a snapshot's size: the main file plus its -wal.
+func sqliteFootprint(c sqliteCandidate) int64 {
+	n := c.info.Size()
+	if wal, err := os.Lstat(c.abs + "-wal"); err == nil && wal.Mode().IsRegular() {
+		n += wal.Size()
+	}
+	return n
 }
 
 func (s *sqliteItemSnapshots) fail(vol sqliteVolume, c sqliteCandidate, err error) {
@@ -273,110 +410,148 @@ func omitSidecars(set *sqliteVolumeSet, abs string) {
 	}
 }
 
-// snapshotAndVerify snapshots one database into dst and checks the copy. The
-// source must still be the same regular file afterwards: a database swapped
-// for a link or another file mid-copy is refused, so the snapshot can only
-// ever be of the file inside the volume.
-func snapshotAndVerify(ctx context.Context, c sqliteCandidate, dst string) (sqliteSubstitute, SQLiteCheck, error) {
-	before, err := os.Lstat(c.abs)
-	if err != nil || !before.Mode().IsRegular() || !os.SameFile(before, c.info) {
-		return sqliteSubstitute{}, SQLiteCheck{}, fmt.Errorf("the database changed before it could be copied")
-	}
-	n, err := snapshotSQLite(ctx, c.abs, dst)
+// snapshotAndVerify snapshots one database into dst and checks the copy.
+// The copy reads only the file discovery found: the path is resolved beneath
+// the volume root without links before and after, and SQLite's own open is
+// confirmed (sqliteOpenGuard). The item's remaining lock-wait and time
+// budgets bound the copy and the check.
+func (s *sqliteItemSnapshots) snapshotAndVerify(ctx context.Context, vol sqliteVolume, c sqliteCandidate, dst string) (sqliteSubstitute, SQLiteCheck, error) {
+	guard, err := newSQLiteOpenGuard(vol.Root, c.rel, c.info)
 	if err != nil {
 		return sqliteSubstitute{}, SQLiteCheck{}, err
 	}
-	after, err := os.Lstat(c.abs)
-	if err != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) {
-		return sqliteSubstitute{}, SQLiteCheck{}, fmt.Errorf("the database was replaced while it was being copied")
+	opts := sqliteSnapshotOpts{WAL: c.wal, Guard: guard}
+	if left := sqliteItemBusyBudget - s.busyWaited; left < opts.busyBudget() {
+		opts.BusyBudget = left
 	}
-	check, err := CheckSQLiteIntegrity(ctx, dst)
+	budgetCtx, cancel := context.WithDeadline(ctx, s.started.Add(sqliteItemTimeBudget))
+	defer cancel()
+	outOfTime := func(err error) error {
+		if ctx.Err() == nil && errors.Is(budgetCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("the item's SQLite Online Backup time budget (%s) ran out: %w", sqliteItemTimeBudget, err)
+		}
+		return err
+	}
+	stats, err := snapshotSQLite(budgetCtx, c.abs, dst, opts)
+	s.busyWaited += stats.BusyWait
 	if err != nil {
-		return sqliteSubstitute{}, check, fmt.Errorf("verifying the snapshot: %w", err)
+		return sqliteSubstitute{}, SQLiteCheck{}, outOfTime(err)
+	}
+	check, err := CheckSQLiteIntegrity(budgetCtx, dst)
+	if err != nil {
+		return sqliteSubstitute{}, check, outOfTime(fmt.Errorf("verifying the snapshot: %w", err))
 	}
 	if !check.OK {
 		return sqliteSubstitute{}, check, fmt.Errorf("%s failed: %s", check.Mode, strings.Join(check.Problems, "; "))
 	}
-	return sqliteSubstitute{staged: dst, size: n}, check, nil
+	return sqliteSubstitute{staged: dst, size: stats.Bytes}, check, nil
 }
 
-// discoverSQLiteDatabases walks a volume for SQLite databases: files with a
-// SQLite extension or an adjacent -wal, confirmed by the 16-byte header. It
-// honours the volume's exclusions, never follows links, never enters Vault's
-// staging directory and stops at limit (truncated is then true).
-func discoverSQLiteDatabases(ctx context.Context, vol sqliteVolume, stageRoot string, limit int) (cands []sqliteCandidate, truncated bool) {
-	type file struct {
-		rel  string
-		info os.FileInfo
+// discoverSQLiteDatabases walks a volume once for SQLite databases. Only
+// candidates are looked at closely: files with a SQLite extension, and the
+// file beside a -wal; each is confirmed by its header. Nothing else is
+// stat'ed or kept, so memory grows with the candidates, not the volume. The
+// walk honours the volume's exclusions as it goes, never follows links,
+// never enters Vault's staging directory, and stops (truncated) once it has
+// read maxSniff candidates or found maxDBs databases.
+func discoverSQLiteDatabases(ctx context.Context, vol sqliteVolume, stageRoot string, maxDBs, maxSniff int) (cands []sqliteCandidate, sniffed int, truncated bool) {
+	stage := ""
+	if stageRoot != "" {
+		stage = filepath.Clean(stageRoot)
 	}
-	files := map[string]file{}
-	var named, walTargets []string
-	_ = filepath.Walk(vol.Root, func(p string, info os.FileInfo, err error) error {
+	seen := map[string]struct{}{}
+	consider := func(p string) {
+		if _, dup := seen[p]; dup {
+			return
+		}
+		rel, err := filepath.Rel(vol.Root, p)
+		if err != nil || shouldExcludePath(rel, vol.Exclusions) {
+			return
+		}
+		if sniffed >= maxSniff || len(cands) >= maxDBs {
+			truncated = true
+			return
+		}
+		seen[p] = struct{}{}
+		sniffed++
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() {
+			return
+		}
+		head, ok := readSQLiteHeader(p)
+		if !ok {
+			return
+		}
+		slashRel := filepath.ToSlash(rel)
+		cands = append(cands, sqliteCandidate{
+			abs: p, rel: slashRel, info: info, wal: sqliteWALMode(head),
+			changed: sqliteChangedSince(p, info, slashRel, vol),
+		})
+	}
+	_ = filepath.WalkDir(vol.Root, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
 			return nil
 		}
+		if truncated {
+			return fs.SkipAll
+		}
 		rel, relErr := filepath.Rel(vol.Root, p)
 		if relErr != nil || rel == "." {
 			return nil
 		}
-		if info.IsDir() {
-			if shouldExcludePath(rel, vol.Exclusions) || (stageRoot != "" && p == filepath.Clean(stageRoot)) {
+		if d.IsDir() {
+			if shouldExcludePath(rel, vol.Exclusions) || p == stage {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !info.Mode().IsRegular() || shouldExcludePath(rel, vol.Exclusions) {
+		if !d.Type().IsRegular() || shouldExcludePath(rel, vol.Exclusions) {
 			return nil
 		}
-		files[p] = file{rel: rel, info: info}
-		if hasSQLiteExtension(p) {
-			named = append(named, p)
-		}
-		if strings.HasSuffix(p, "-wal") {
-			walTargets = append(walTargets, strings.TrimSuffix(p, "-wal"))
+		switch {
+		case hasSQLiteExtension(p):
+			consider(p)
+		case strings.HasSuffix(p, "-wal"):
+			consider(strings.TrimSuffix(p, "-wal"))
 		}
 		return nil
 	})
-	seen := map[string]struct{}{}
-	var paths []string
-	for _, p := range append(named, walTargets...) {
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		if _, ok := files[p]; !ok {
-			continue
-		}
-		seen[p] = struct{}{}
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-	for _, p := range paths {
-		if ctx.Err() != nil {
-			break
-		}
-		if !IsSQLiteDatabaseFile(p) {
-			continue
-		}
-		if len(cands) >= limit {
-			return cands, true
-		}
-		f := files[p]
-		cands = append(cands, sqliteCandidate{
-			abs: p, rel: filepath.ToSlash(f.rel), info: f.info,
-			changed: sqliteChangedSince(p, f.info, filepath.ToSlash(f.rel), vol),
-		})
-	}
-	return cands, false
+	sort.Slice(cands, func(i, j int) bool { return cands[i].rel < cands[j].rel })
+	return cands, sniffed, truncated
 }
 
-// sqliteChangedSince reports whether a database needs a fresh snapshot in a
-// differential or incremental run: its main file or -wal changed after the
-// reference time, or the parent backup does not hold it.
+// readSQLiteHeader returns the first 20 bytes of a SQLite database file, or
+// false when path is not one.
+func readSQLiteHeader(path string) ([]byte, bool) {
+	f, err := os.Open(path) // #nosec G304 -- callers pass paths inside an authorised backup source or staging directory
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	head := make([]byte, 20)
+	n, err := io.ReadFull(f, head)
+	if n < len(sqliteHeader) || (err != nil && !errors.Is(err, io.ErrUnexpectedEOF)) {
+		return nil, false
+	}
+	if string(head[:len(sqliteHeader)]) != string(sqliteHeader) {
+		return nil, false
+	}
+	return head[:n], true
+}
+
+// sqliteChangedSince reports whether a database needs a fresh snapshot. It
+// is unchanged only when all of these hold: the run has a reference time
+// and a parent, neither the main file nor its -wal was written after the
+// reference, and the parent holds a clean snapshot of it — marked as one,
+// with no -wal or -journal beside it. A parent that held the raw files
+// (taken before #791, by a raw fallback, or with the feature off) gets a
+// fresh snapshot, because its copy may depend on a -wal this run would
+// otherwise leave out.
 func sqliteChangedSince(abs string, info os.FileInfo, rel string, vol sqliteVolume) bool {
-	if vol.ChangedSince.IsZero() {
+	if vol.ChangedSince.IsZero() || vol.Parent == nil {
 		return true
 	}
 	if info.ModTime().After(vol.ChangedSince) {
@@ -385,7 +560,15 @@ func sqliteChangedSince(abs string, info os.FileInfo, rel string, vol sqliteVolu
 	if wal, err := os.Lstat(abs + "-wal"); err == nil && wal.ModTime().After(vol.ChangedSince) {
 		return true
 	}
-	return vol.Known != nil && !vol.Known(rel)
+	if held, snapshot := vol.Parent(rel); !held || !snapshot {
+		return true
+	}
+	for _, sidecar := range []string{"-wal", "-journal"} {
+		if held, _ := vol.Parent(rel + sidecar); held {
+			return true
+		}
+	}
+	return false
 }
 
 func hasSQLiteExtension(p string) bool {
@@ -475,26 +658,35 @@ func writeArchivedFile(ctx context.Context, root *os.Root, tw *tar.Writer, path,
 	return writeTarEntry(ctx, tw, rel, header, f)
 }
 
-// knownIn adapts a previous listing set to sqliteVolume.Known.
-func knownIn(prev map[string]struct{}) func(string) bool {
+// parentInListing adapts a parent's effective-listing path set (as
+// ListingPaths builds it) to sqliteVolume.Parent.
+func parentInListing(prev map[string]struct{}) func(string) (bool, bool) {
 	if prev == nil {
 		return nil
 	}
-	return func(rel string) bool {
-		_, ok := prev[rel]
-		return ok
+	return func(rel string) (bool, bool) {
+		_, held := prev[rel]
+		_, snapshot := prev[sqliteSnapshotListingMark+rel]
+		return held, held && snapshot
 	}
 }
 
-// knownInManifest adapts a parent dedup manifest to sqliteVolume.Known.
-func knownInManifest(parent *dedup.Manifest) func(string) bool {
+// parentInManifest adapts a parent dedup manifest to sqliteVolume.Parent.
+func parentInManifest(parent *dedup.Manifest) func(string) (bool, bool) {
 	if parent == nil {
 		return nil
 	}
-	return func(rel string) bool {
-		_, ok := parent.Files[rel]
-		return ok
+	return func(rel string) (bool, bool) {
+		e, held := parent.Files[filepath.FromSlash(rel)]
+		return held, held && e.SQLiteSnapshot
 	}
+}
+
+// prevSnapshotted reports whether a parent listing set marks rel as a
+// database the parent archived as a SQLite snapshot.
+func prevSnapshotted(prev map[string]struct{}, rel string) bool {
+	_, ok := prev[sqliteSnapshotListingMark+rel]
+	return ok
 }
 
 // listingSkips adds the sidecars a SQLite snapshot left out of the archive
@@ -505,4 +697,10 @@ func listingSkips(ctx context.Context, skipped []string) []string {
 		return skipped
 	}
 	return append(append(make([]string, 0, len(skipped)+len(omitted)), skipped...), omitted...)
+}
+
+// listingSnapshots returns the databases the effective listing marks as
+// SQLite snapshots, relative to the volume root.
+func listingSnapshots(ctx context.Context) map[string]struct{} {
+	return sqliteVolumeSetFrom(ctx).snapshotRels()
 }

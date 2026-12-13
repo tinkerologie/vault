@@ -1,12 +1,10 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -43,12 +41,27 @@ var (
 	sqliteQuickCheckThreshold int64 = 1 << 30
 	// sqliteCheckTimeout bounds one database's check.
 	sqliteCheckTimeout = 5 * time.Minute
-	// sqliteBusyBudget bounds how long a snapshot retries a database another
-	// process has locked (a rollback-journal writer mid-commit).
+	// sqliteBusyBudget bounds how long a snapshot of a WAL database retries
+	// a source another process has locked.
 	sqliteBusyBudget = 30 * time.Second
+	// sqliteRollbackBusyBudget is the shorter retry bound for a
+	// rollback-journal database, whose writers the copy itself can stall.
+	sqliteRollbackBusyBudget = 5 * time.Second
 	// sqliteBusyBackoff is the first wait between busy retries; it doubles up
 	// to one second.
 	sqliteBusyBackoff = 50 * time.Millisecond
+	// sqliteRollbackStepPages is how many pages one backup step copies from a
+	// rollback-journal database. Each step holds the source's SHARED lock
+	// only while it runs, so writers get in between steps.
+	sqliteRollbackStepPages int32 = 256
+	// sqliteRollbackStepPause is the gap between two steps of a
+	// rollback-journal copy, long enough for a waiting writer to commit.
+	sqliteRollbackStepPause = 5 * time.Millisecond
+	// sqliteRollbackMaxRestarts is how many times a stepped rollback-journal
+	// copy may start over because a writer changed the source between steps.
+	// After that the rest is copied in one step, so a busy database still
+	// finishes; its writers then wait for that one pass.
+	sqliteRollbackMaxRestarts = 2
 )
 
 // sqliteMaxIntegrityProblems bounds the problems a check reports: the first
@@ -71,16 +84,8 @@ type SQLiteCheck struct {
 // IsSQLiteDatabaseFile reports whether path is a regular file that starts
 // with the 16-byte SQLite 3 header.
 func IsSQLiteDatabaseFile(path string) bool {
-	f, err := os.Open(path) // #nosec G304 -- callers pass paths inside an authorised backup source or staging directory
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	head := make([]byte, len(sqliteHeader))
-	if _, err := io.ReadFull(f, head); err != nil {
-		return false
-	}
-	return bytes.Equal(head, sqliteHeader)
+	_, ok := readSQLiteHeader(path)
+	return ok
 }
 
 // sqliteURI renders path as a SQLite file: URI, escaping the characters a URI
@@ -181,27 +186,64 @@ func isSQLiteBusy(err error) bool {
 	return false
 }
 
+// sqliteSnapshotOpts tunes one snapshotSQLite call.
+type sqliteSnapshotOpts struct {
+	// WAL is true for a source in WAL mode. Its copy runs as one Step(-1)
+	// in a single read transaction, which never blocks its writers. A
+	// rollback-journal source is copied in short steps instead.
+	WAL bool
+	// BusyBudget bounds the time spent waiting for a source another process
+	// has locked. Zero means the default for the journal mode.
+	BusyBudget time.Duration
+	// Guard, when set, confirms after the copy that SQLite read the very
+	// file discovery found, not one a swapped directory redirected it to.
+	Guard *sqliteOpenGuard
+}
+
+// sqliteSnapshotStats reports what a snapshot cost.
+type sqliteSnapshotStats struct {
+	// Bytes is the snapshot's size.
+	Bytes int64
+	// BusyWait is the time spent waiting for a locked source.
+	BusyWait time.Duration
+}
+
+// busyBudget returns the lock-wait bound for the options' journal mode.
+func (o sqliteSnapshotOpts) busyBudget() time.Duration {
+	if o.BusyBudget > 0 {
+		return o.BusyBudget
+	}
+	if o.WAL {
+		return sqliteBusyBudget
+	}
+	return sqliteRollbackBusyBudget
+}
+
 // snapshotSQLite copies the database at src into a new file dst with the
-// SQLite Online Backup API, and returns the snapshot's size.
+// SQLite Online Backup API.
 //
 // The source is opened read-only (mode=ro), so Vault never checkpoints,
-// rewrites or deletes a database or -wal file it backs up. The whole copy is
-// one Step(-1): it runs inside a single read transaction, so the snapshot is
-// one consistent point in time that includes every committed WAL frame, and a
-// concurrent writer is never blocked in WAL mode. A source that another
-// process has locked (SQLITE_BUSY/SQLITE_LOCKED) is retried with backoff for
-// at most sqliteBusyBudget. dst must not exist; it is removed on failure.
+// rewrites or deletes a database or -wal file it backs up. A WAL source is
+// copied in one Step(-1): a single read transaction, so the snapshot is one
+// consistent point in time that includes every committed WAL frame, and its
+// writers are never blocked. A rollback-journal source holds a SHARED lock
+// for as long as a step runs, so it is copied sqliteRollbackStepPages at a
+// time with a pause between steps; SQLite restarts the copy when the source
+// changes between steps, which keeps the result consistent. A source another
+// process has locked (SQLITE_BUSY/SQLITE_LOCKED) is retried with backoff
+// within opts' busy budget. dst must not exist; it is removed on failure.
 //
-// Cancellation is checked before the copy and between retries; a Step in
-// progress runs to completion because SQLite cannot interrupt a backup step.
-func snapshotSQLite(ctx context.Context, src, dst string) (n int64, err error) {
+// Cancellation is checked before the copy, between steps and between
+// retries; a step in progress runs to completion because SQLite cannot
+// interrupt a backup step.
+func snapshotSQLite(ctx context.Context, src, dst string, opts sqliteSnapshotOpts) (stats sqliteSnapshotStats, err error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return stats, err
 	}
 	// Reserve the destination without following an existing file or link.
 	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- a Vault staging directory
 	if err != nil {
-		return 0, fmt.Errorf("creating SQLite snapshot file: %w", err)
+		return stats, fmt.Errorf("creating SQLite snapshot file: %w", err)
 	}
 	_ = f.Close()
 	defer func() {
@@ -211,16 +253,19 @@ func snapshotSQLite(ctx context.Context, src, dst string) (n int64, err error) {
 		}
 	}()
 
+	release := opts.Guard.begin()
+	defer release()
+
 	dstURI := sqliteURI(dst, "mode=rw")
 	db, err := sql.Open("sqlite", sqliteURI(src, "mode=ro"))
 	if err != nil {
-		return 0, fmt.Errorf("opening SQLite database: %w", err)
+		return stats, fmt.Errorf("opening SQLite database: %w", err)
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("opening SQLite database: %w", err)
+		return stats, fmt.Errorf("opening SQLite database: %w", err)
 	}
 	defer conn.Close()
 
@@ -241,46 +286,101 @@ func snapshotSQLite(ctx context.Context, src, dst string) (n int64, err error) {
 				err = fmt.Errorf("finishing SQLite online backup: %w", finishErr)
 			}
 		}()
-		return stepSQLiteBackup(ctx, bk.Step)
+		stats.BusyWait, err = stepSQLiteBackup(ctx, bk, opts)
+		return err
 	})
 	if err != nil {
-		return 0, err
+		return stats, err
+	}
+	// The source connection is still open, so the files SQLite read from
+	// are still held and can be identified; closing it tells them apart
+	// from anything else the process has open.
+	obs, err := opts.Guard.observe(ctx, conn)
+	if err != nil {
+		return stats, err
+	}
+	_ = conn.Close()
+	_ = db.Close()
+	if err := opts.Guard.confirm(obs); err != nil {
+		return stats, err
 	}
 	info, err := os.Stat(dst)
 	if err != nil {
-		return 0, fmt.Errorf("reading SQLite snapshot size: %w", err)
+		return stats, fmt.Errorf("reading SQLite snapshot size: %w", err)
 	}
-	return info.Size(), nil
+	stats.Bytes = info.Size()
+	return stats, nil
 }
 
-// stepSQLiteBackup runs Step(-1) until the backup is done, retrying a busy
-// source within sqliteBusyBudget.
-func stepSQLiteBackup(ctx context.Context, step func(int32) (bool, error)) error {
-	deadline := time.Now().Add(sqliteBusyBudget)
+// sqliteBackupStepper is the part of *sqlite.Backup a copy drives.
+type sqliteBackupStepper interface {
+	Step(n int32) (bool, error)
+	Remaining() int
+}
+
+// stepSQLiteBackup runs backup steps until the copy is done, retrying a busy
+// source within opts' busy budget, and returns the time spent waiting. A
+// stepped rollback-journal copy that keeps starting over (Remaining grows)
+// finishes in one step after sqliteRollbackMaxRestarts restarts.
+func stepSQLiteBackup(ctx context.Context, bk sqliteBackupStepper, opts sqliteSnapshotOpts) (time.Duration, error) {
+	pages := int32(-1)
+	if !opts.WAL {
+		pages = sqliteRollbackStepPages
+	}
+	budget := opts.busyBudget()
+	var waited time.Duration
 	wait := sqliteBusyBackoff
+	restarts, remaining := 0, -1
 	for {
-		more, err := step(-1)
+		more, err := bk.Step(pages)
 		switch {
 		case err == nil && !more:
-			return nil
+			return waited, nil
 		case err == nil:
-			// Step(-1) copies every remaining page; "more" only follows a
-			// source that changed under a restarted backup. Go again.
+			// More pages to copy (a rollback-journal step), or a WAL copy
+			// restarted by a change. Let writers in, then go on.
+			if pages > 0 {
+				now := bk.Remaining()
+				if remaining >= 0 && now > remaining {
+					if restarts++; restarts >= sqliteRollbackMaxRestarts {
+						pages = -1
+					}
+				}
+				remaining = now
+				if err := sqliteSleep(ctx, sqliteRollbackStepPause); err != nil {
+					return waited, err
+				}
+			}
 			continue
 		case !isSQLiteBusy(err):
-			return fmt.Errorf("copying SQLite database: %w", err)
-		case time.Now().Add(wait).After(deadline):
-			return fmt.Errorf("copying SQLite database: still locked by another process after %s: %w", sqliteBusyBudget, err)
+			return waited, fmt.Errorf("copying SQLite database: %w", err)
+		case waited+wait > budget:
+			return waited, fmt.Errorf("copying SQLite database: still locked by another process after %s: %w", budget, err)
 		}
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return ctx.Err()
-		case <-t.C:
+		if err := sqliteSleep(ctx, wait); err != nil {
+			return waited, err
 		}
+		waited += wait
 		if wait *= 2; wait > time.Second {
 			wait = time.Second
 		}
 	}
+}
+
+// sqliteSleep waits for d or until ctx is done.
+func sqliteSleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// sqliteWALMode reports whether a database file's header marks it as a WAL
+// database (file format read/write version 2).
+func sqliteWALMode(head []byte) bool {
+	return len(head) >= 20 && head[18] == 2 && head[19] == 2
 }

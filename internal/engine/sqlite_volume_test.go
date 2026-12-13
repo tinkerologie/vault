@@ -215,10 +215,15 @@ func TestFolderDifferentialSnapshotsOnlyChangedDatabases(t *testing.T) {
 	// The live database's main file is old too: only its -wal changed.
 	_ = os.Chtimes(filepath.Join(fx.root, "config", "app.db"), old, old)
 	ref := time.Now().Add(-24 * time.Hour)
-	prev := []string{"config/app.db", "idle.db", "settings.json", "notes.db"}
+	// The parent holds both databases as clean snapshots.
+	prev := []string{"config/app.db", "idle.db", "settings.json", "notes.db",
+		sqliteSnapshotListingMark + "config/app.db", sqliteSnapshotListingMark + "idle.db"}
 
 	dest := t.TempDir()
-	item := folderItem(fx.root, map[string]any{"changed_since": ref.Format(time.RFC3339), "prev_listing_paths": prev})
+	item := folderItem(fx.root, map[string]any{
+		"changed_since": ref.Format(time.RFC3339), "prev_listing_paths": prev,
+		SettingSQLiteChangedSince: ref.Format(time.RFC3339),
+	})
 	res, err := (&FolderHandler{}).Backup(context.Background(), item, dest, func(string, int, string) {})
 	if err != nil {
 		t.Fatal(err)
@@ -236,6 +241,33 @@ func TestFolderDifferentialSnapshotsOnlyChangedDatabases(t *testing.T) {
 	if rep, _ := DatabaseDumpReportFrom(res); !rep.Captured || rep.Failed() {
 		t.Fatalf("report = %+v", rep)
 	}
+	// The listing marks both: one snapshotted now, one carried.
+	idx := readListing(t, filepath.Join(dest, "data.tar"))
+	if !idx["config/app.db"].SQLiteSnapshot || !idx["idle.db"].SQLiteSnapshot || idx["settings.json"].SQLiteSnapshot {
+		t.Fatalf("listing marks = %+v", idx)
+	}
+	if _, ok := idx["config/app.db-wal"]; ok {
+		t.Fatal("the listing must not claim a -wal the archive left out")
+	}
+}
+
+// readListing reads an archive's effective-listing sidecar, keyed by path.
+func readListing(t *testing.T, archive string) map[string]TarIndexEntry {
+	t.Helper()
+	f, err := os.Open(archive + ListingSuffix) // #nosec G304 -- test fixture
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	idx, err := ReadTarIndex(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]TarIndexEntry{}
+	for _, e := range idx.Files {
+		out[e.Path] = e
+	}
+	return out
 }
 
 func TestFolderChunkedBackupSubstitutesSnapshot(t *testing.T) {
@@ -332,7 +364,7 @@ func TestDiscoverSQLiteDatabases(t *testing.T) {
 	_ = os.WriteFile(mk("fake.db"), []byte("SQLite format 2 definitely not"), 0o600)
 	_ = os.Symlink(mk("a/app.db"), mk("link.db"))
 
-	cands, truncated := discoverSQLiteDatabases(context.Background(), sqliteVolume{Root: root, Exclusions: []string{"cache"}}, "", 100)
+	cands, sniffed, truncated := discoverSQLiteDatabases(context.Background(), sqliteVolume{Root: root, Exclusions: []string{"cache"}}, "", 100, 100)
 	var got []string
 	for _, c := range cands {
 		got = append(got, c.rel)
@@ -342,9 +374,19 @@ func TestDiscoverSQLiteDatabases(t *testing.T) {
 	if truncated || !slices.Equal(got, want) {
 		t.Fatalf("discovered %v (truncated %v), want %v", got, truncated, want)
 	}
-	cands, truncated = discoverSQLiteDatabases(context.Background(), sqliteVolume{Root: root}, "", 2)
+	// Only candidates are opened: the four databases with a SQLite name,
+	// fake.db, and noext (through its -wal). plain, link.db, a/app.db's own
+	// -wal (already a candidate) and the excluded cache are not.
+	if sniffed != 6 {
+		t.Fatalf("sniffed %d candidates, want 6", sniffed)
+	}
+	cands, _, truncated = discoverSQLiteDatabases(context.Background(), sqliteVolume{Root: root}, "", 2, 100)
 	if !truncated || len(cands) != 2 {
-		t.Fatalf("limit: %d candidates, truncated %v", len(cands), truncated)
+		t.Fatalf("database limit: %d candidates, truncated %v", len(cands), truncated)
+	}
+	cands, sniffed, truncated = discoverSQLiteDatabases(context.Background(), sqliteVolume{Root: root}, "", 100, 3)
+	if !truncated || sniffed != 3 || len(cands) > 3 {
+		t.Fatalf("candidate limit: sniffed %d, %d databases, truncated %v", sniffed, len(cands), truncated)
 	}
 }
 
@@ -386,7 +428,7 @@ func TestPrepareVolumeOmitsStagingInsideTheVolume(t *testing.T) {
 func TestPrepareVolumeRefusesADatabaseReplacedByALink(t *testing.T) {
 	fx := newSQLiteFixture(t)
 	vol := sqliteVolume{Root: fx.root, Label: "/config"}
-	cands, _ := discoverSQLiteDatabases(context.Background(), vol, "", 10)
+	cands, _, _ := discoverSQLiteDatabases(context.Background(), vol, "", 10, 10)
 	if len(cands) != 1 {
 		t.Fatalf("candidates = %+v", cands)
 	}
@@ -398,7 +440,9 @@ func TestPrepareVolumeRefusesADatabaseReplacedByALink(t *testing.T) {
 	if err := os.Symlink(other, cands[0].abs); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := snapshotAndVerify(context.Background(), cands[0], filepath.Join(t.TempDir(), "s.db")); err == nil {
+	sq := newSQLiteItemSnapshots("app", t.TempDir())
+	sq.started = time.Now()
+	if _, _, err := sq.snapshotAndVerify(context.Background(), vol, cands[0], filepath.Join(t.TempDir(), "s.db")); err == nil {
 		t.Fatal("a database swapped for a link must not be copied")
 	}
 }
@@ -449,7 +493,7 @@ func keys(m map[string][]byte) []string {
 	return out
 }
 
-func TestSQLiteChangedSinceAndKnownHelpers(t *testing.T) {
+func TestSQLiteChangedSinceAndParentHelpers(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "a.db")
 	newBankDB(t, p)
@@ -458,25 +502,55 @@ func TestSQLiteChangedSinceAndKnownHelpers(t *testing.T) {
 	_ = os.Chtimes(p+"-wal", old, old)
 	info, _ := os.Lstat(p)
 	ref := time.Now().Add(-30 * time.Minute)
-	parent := &dedup.Manifest{Files: map[string]dedup.ManifestEntry{"a.db": {}}}
-	if sqliteChangedSince(p, info, "a.db", sqliteVolume{ChangedSince: ref, Known: knownInManifest(parent)}) {
-		t.Error("an old database the parent holds is unchanged")
+	changed := func(parent func(string) (bool, bool)) bool {
+		return sqliteChangedSince(p, info, "a.db", sqliteVolume{ChangedSince: ref, Parent: parent})
 	}
-	if !sqliteChangedSince(p, info, "a.db", sqliteVolume{ChangedSince: ref, Known: knownInManifest(&dedup.Manifest{Files: map[string]dedup.ManifestEntry{}})}) {
+	snapParent := &dedup.Manifest{Files: map[string]dedup.ManifestEntry{"a.db": {SQLiteSnapshot: true}}}
+	if changed(parentInManifest(snapParent)) {
+		t.Error("an old database the parent holds as a clean snapshot is unchanged")
+	}
+	rawParent := &dedup.Manifest{Files: map[string]dedup.ManifestEntry{"a.db": {}}}
+	if !changed(parentInManifest(rawParent)) {
+		t.Error("a parent that holds the raw file needs a fresh snapshot")
+	}
+	walParent := &dedup.Manifest{Files: map[string]dedup.ManifestEntry{"a.db": {SQLiteSnapshot: true}, "a.db-wal": {}}}
+	if !changed(parentInManifest(walParent)) {
+		t.Error("a parent that holds a -wal beside the database needs a fresh snapshot")
+	}
+	journalParent := map[string]struct{}{"a.db": {}, sqliteSnapshotListingMark + "a.db": {}, "a.db-journal": {}}
+	if !changed(parentInListing(journalParent)) {
+		t.Error("a parent that holds a -journal beside the database needs a fresh snapshot")
+	}
+	if changed(parentInListing(map[string]struct{}{"a.db": {}, sqliteSnapshotListingMark + "a.db": {}})) {
+		t.Error("a listing that marks a clean snapshot keeps it")
+	}
+	if !changed(parentInListing(map[string]struct{}{"a.db": {}})) {
+		t.Error("an unmarked listing entry is a raw copy")
+	}
+	if !changed(parentInManifest(&dedup.Manifest{Files: map[string]dedup.ManifestEntry{}})) {
 		t.Error("a database the parent lacks must be snapshotted")
 	}
-	if !sqliteChangedSince(p, info, "a.db", sqliteVolume{}) {
+	if !changed(nil) {
+		t.Error("no parent means every database is snapshotted")
+	}
+	if !sqliteChangedSince(p, info, "a.db", sqliteVolume{Parent: parentInManifest(snapParent)}) {
 		t.Error("a full backup snapshots every database")
 	}
-	if knownInManifest(nil) != nil || knownIn(nil) != nil {
-		t.Error("no parent means no Known func")
+	if parentInManifest(nil) != nil || parentInListing(nil) != nil {
+		t.Error("no parent means no Parent func")
 	}
 	if ctx := context.Background(); withSQLiteVolumeSet(ctx, nil) != ctx {
 		t.Error("a nil set must leave ctx alone")
 	}
 	var nilSet *sqliteVolumeSet
-	if nilSet.omittedRels() != nil {
-		t.Error("nil set has no omissions")
+	if nilSet.omittedRels() != nil || nilSet.snapshotRels() != nil || nilSet.carriedSnapshot(p) {
+		t.Error("nil set has no omissions, snapshots or carried databases")
+	}
+	if got := sqliteReference(map[string]any{SettingSQLiteChangedSince: ref.UTC().Format(time.RFC3339)}); !got.Equal(ref.UTC().Truncate(time.Second)) {
+		t.Errorf("sqliteReference = %v", got)
+	}
+	if !sqliteReference(map[string]any{SettingSQLiteChangedSince: "soon"}).IsZero() || !sqliteReference(nil).IsZero() {
+		t.Error("an unset or bad reference is zero")
 	}
 }
 
@@ -515,7 +589,7 @@ func TestPrepareVolumeStopsOnCancellation(t *testing.T) {
 func TestPrepareVolumeWarnsWhenTooManyDatabases(t *testing.T) {
 	fx := newSQLiteFixture(t)
 	sq := newSQLiteItemSnapshots("app", t.TempDir())
-	sq.attempted = sqliteMaxDatabasesPerItem
+	sq.found = sqliteMaxDatabasesPerItem
 	_, release := sq.prepareVolume(context.Background(), sqliteVolume{Root: fx.root, Label: "/config"})
 	release()
 	rep, ok := sq.report()
@@ -526,15 +600,18 @@ func TestPrepareVolumeWarnsWhenTooManyDatabases(t *testing.T) {
 
 func TestSnapshotAndVerifyRefusesAMovedCandidate(t *testing.T) {
 	fx := newSQLiteFixture(t)
-	cands, _ := discoverSQLiteDatabases(context.Background(), sqliteVolume{Root: fx.root}, "", 10)
+	vol := sqliteVolume{Root: fx.root}
+	cands, _, _ := discoverSQLiteDatabases(context.Background(), vol, "", 10, 10)
 	c := cands[0]
 	other, _ := os.Lstat(filepath.Join(fx.root, "settings.json"))
 	c.info = other
-	if _, _, err := snapshotAndVerify(context.Background(), c, filepath.Join(t.TempDir(), "s.db")); err == nil {
+	sq := newSQLiteItemSnapshots("app", t.TempDir())
+	sq.started = time.Now()
+	if _, _, err := sq.snapshotAndVerify(context.Background(), vol, c, filepath.Join(t.TempDir(), "s.db")); err == nil {
 		t.Fatal("a candidate that is no longer the discovered file must be refused")
 	}
 	c = cands[0]
-	if _, _, err := snapshotAndVerify(context.Background(), c, filepath.Join(t.TempDir(), "missing", "s.db")); err == nil {
+	if _, _, err := sq.snapshotAndVerify(context.Background(), vol, c, filepath.Join(t.TempDir(), "missing", "s.db")); err == nil {
 		t.Fatal("an unwritable snapshot destination must fail")
 	}
 }
@@ -553,9 +630,6 @@ func TestCheckSQLiteIntegrityCancelled(t *testing.T) {
 // snapshot a database that did not change, and keeps its sidecars out.
 func TestLiveContainerChunkedDifferentialCarriesUnchangedDatabase(t *testing.T) {
 	fx := newSQLiteFixture(t)
-	if _, err := fx.writer.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		t.Fatal(err)
-	}
 	f := backupFake458(appContainer791(fx.root, true))
 	repo := newChunkTestRepo(t)
 	ctx := WithDatabaseDumpStageDir(context.Background(), t.TempDir())
@@ -577,7 +651,8 @@ func TestLiveContainerChunkedDifferentialCarriesUnchangedDatabase(t *testing.T) 
 	}
 	var reports []DatabaseDumpReport
 	ctx = WithDatabaseDumpReporter(ctx, func(r DatabaseDumpReport) { reports = append(reports, r) })
-	item := liveItem791(map[string]any{"changed_since": time.Now().Add(-30 * time.Minute).Format(time.RFC3339)})
+	ref := time.Now().Add(-30 * time.Minute).Format(time.RFC3339)
+	item := liveItem791(map[string]any{"changed_since": ref, SettingSQLiteChangedSince: ref})
 	secondID, err := h.BackupChunked(ctx, item, repo, &parent, noopProgress)
 	if err != nil {
 		t.Fatal(err)
@@ -596,7 +671,11 @@ func TestLiveContainerChunkedDifferentialCarriesUnchangedDatabase(t *testing.T) 
 	if _, ok := sub.Files["config/app.db-wal"]; ok {
 		t.Fatal("the sidecars of a carried-forward snapshot stay out")
 	}
-	if sum, rows := bankFromBytes(t, manifestFileBytes(t, repo, sub.Files["config/app.db"])); sum != 1000 || rows != 25 {
+	carried := sub.Files["config/app.db"]
+	if !carried.SQLiteSnapshot {
+		t.Fatal("the carried entry must keep its snapshot mark")
+	}
+	if sum, rows := bankFromBytes(t, manifestFileBytes(t, repo, carried)); sum != 1000 || rows != 25 {
 		t.Fatalf("carried snapshot sum=%d rows=%d", sum, rows)
 	}
 }
