@@ -2405,8 +2405,10 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// running (reload) and the leave-in-place paths can act on it, and so it
 	// is preserved somewhere durable before the staging dir is cleaned up.
 	var pendingDump string
+	var replay dumpReplay
 	if sourceDir != "" {
 		pendingDump = findDatabaseDump(sourceDir)
+		replay = restoreDumpReplay(sourceDir, pendingDump, inspect)
 	}
 	// Reason the dump ends up preserved rather than replayed, for the
 	// operator-facing log in Step 8. Defaults to the running-but-volume-newer
@@ -2414,6 +2416,19 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	dumpReason := "the restored volume is the newer, consistent copy"
 	if !inspect.State.Running {
 		dumpReason = "the container was not running"
+	}
+
+	// Redis/Valkey load dump.rdb at start-up, so their snapshot is placed
+	// into the restored data directory before the container starts — and
+	// only when no AOF files would make the server ignore it (#792).
+	if pendingDump != "" && databaseReplayRequested(sourceDir) && replay.beforeStart() {
+		progress(item.Name, 88, "placing database snapshot")
+		if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, restoredHostMounts(mounts, inspect, restoreDest)); placed {
+			recordContainerCheck(ctx, ContainerDatabaseReplayed)
+			pendingDump = ""
+		} else {
+			dumpReason = reason
+		}
 	}
 
 	if inspect.State.Running {
@@ -2436,15 +2451,15 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 		// Failing to become ready is different: nothing has been replayed, the
 		// volume restore stands on its own, so that is a warning and the dump
 		// is preserved below rather than lost.
-		if pendingDump != "" && databaseReplayRequested(sourceDir) {
+		if pendingDump != "" && databaseReplayRequested(sourceDir) && !replay.beforeStart() {
 			progress(item.Name, 95, "reloading database dump")
-			if err := h.waitForDatabaseReady(ctx, created.ID, inspect.Config.Image, inspect.Config.Env); err != nil {
+			if err := h.waitForDumpReplay(ctx, created.ID, replay); err != nil {
 				log.Printf("engine: %s: WARNING database did not become ready, dump not reloaded (the file-level restore stands): %v", item.Name, err)
 				dumpReason = "the database did not become ready"
 				recordContainerCheck(ctx, ContainerDatabaseNotReady)
 			} else {
 				recordContainerCheck(ctx, ContainerDatabaseReady)
-				if err := h.restoreDatabase(ctx, created.ID, item.Name, inspect.Config.Image, inspect.Config.Env, pendingDump); err != nil {
+				if err := h.replayDatabaseDump(ctx, created.ID, item.Name, replay, pendingDump); err != nil {
 					// Fatal, per the invariant above. The reload has already
 					// begun executing the dump's DROP/replace statements against
 					// the volume-restored server, so the file-level result is no
@@ -2554,10 +2569,12 @@ func restoreDumpName(containerName, dumpBase string) string {
 // findDatabaseDump locates the dump file a backup may carry, whatever
 // compression it was written with.
 func findDatabaseDump(sourceDir string) string {
-	for _, ext := range []string{"", ".gz", ".zst"} {
-		candidate := filepath.Join(sourceDir, DatabaseDumpFile+ext)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate
+	for _, artifact := range databaseDumpArtifacts {
+		for _, ext := range []string{"", ".gz", ".zst"} {
+			candidate := filepath.Join(sourceDir, artifact+ext)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate
+			}
 		}
 	}
 	return ""
@@ -3489,8 +3506,14 @@ func writeChunkedRestoreSidecars(repo ContainerRestoreRepository, m dedup.Manife
 			}
 		}
 		// Stored uncompressed by the chunked backup, so it is written back
-		// under the bare name; findDatabaseDump accepts either form.
-		if err := writeChunkedEntryToFile(repo, dumpEntry, filepath.Join(dir, DatabaseDumpFile)); err != nil {
+		// under the bare name; findDatabaseDump accepts either form. The
+		// name follows the engine recorded in the metadata (#792); a
+		// manifest without metadata predates the binary engines.
+		artifact := DatabaseDumpFile
+		if meta, ok, err := DatabaseDumpMetaFromManifest(repo, m); err == nil && ok {
+			artifact = DatabaseDumpArtifact(meta.Kind)
+		}
+		if err := writeChunkedEntryToFile(repo, dumpEntry, filepath.Join(dir, artifact)); err != nil {
 			cleanup()
 			return "", nil, fmt.Errorf("writing database dump: %w", err)
 		}

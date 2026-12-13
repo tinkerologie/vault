@@ -24,6 +24,7 @@
   import BackupModeSelector from '../components/BackupModeSelector.svelte'
   import ContainerOrderOptions from '../components/ContainerOrderOptions.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
+  import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
   import SnapshotResumeOption from '../components/SnapshotResumeOption.svelte'
   import ScriptBrowser from '../components/ScriptBrowser.svelte'
   import TypePicker from '../components/TypePicker.svelte'
@@ -2508,26 +2509,15 @@
                     onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
                   />
 
-                  <!-- Database dump (issue #259). Offered only for containers
+                  <!-- Database Dump (issues #259, #792). Offered only for containers
                        discovery recognised as a database server. -->
                   {#if isDatabaseContainer(cItem)}
-                    <label class="flex items-start gap-2.5 py-1 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={getDatabaseDump(cItem)}
-                        onchange={(e) => updateDatabaseDump(cItem.item_type, cItem.item_name, e.currentTarget.checked)}
-                        class="mt-0.5 w-4 h-4 rounded border-border bg-surface-3 text-vault-text focus:ring-2 focus:ring-vault/50"
-                      />
-                      <span class="text-xs">
-                        <span class="font-medium text-text">Also save a {getDatabaseKind(cItem)} dump</span>
-                        <span class="block text-text-dim mt-0.5">
-                          Exports the databases with the server running, alongside the files below. Copying a database's
-                          files while it is writing can capture a torn state; a dump is always consistent and can be
-                          reloaded into a different version. (For file-based databases like SQLite, back up their directory
-                          mount below instead.) Uses the credentials already in the container.
-                        </span>
-                      </span>
-                    </label>
+                    <DatabaseDumpToggle
+                      name={cItem.item_name}
+                      kind={getDatabaseKind(cItem)}
+                      checked={getDatabaseDump(cItem)}
+                      onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
+                    />
                   {/if}
 
                   <!-- Mount point toggles -->
