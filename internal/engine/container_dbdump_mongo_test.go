@@ -471,11 +471,11 @@ func TestValidateMongoArchive(t *testing.T) {
 	noNull[4+bsonLen792(good[4:])-1] = 0x01
 	headerless := append(append([]byte{}, good[:4]...), archiveTerminator...)
 	bad := map[string][]byte{
-		"empty":                {},
-		"magic only":           good[:4],
+		"empty":                 {},
+		"magic only":            good[:4],
 		"document without null": noNull,
-		"terminator first":     headerless,
-		"cut mid-document":     good[:20],
+		"terminator first":      headerless,
+		"cut mid-document":      good[:20],
 	}
 	for name, b := range bad {
 		if _, err := ValidateMongoArchive(bytes.NewReader(b)); err == nil {

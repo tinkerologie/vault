@@ -505,7 +505,9 @@ func containerHostPath(containerPath string, binds []string, mounts []hostMount)
 	cp := path.Clean(containerPath)
 	best, bestLen := "", -1
 	consider := func(src, dst string) {
-		if src == "" || dst == "" {
+		// A named volume in Binds ("appvol:/data") has no host path; its
+		// mount entry supplies one.
+		if !filepath.IsAbs(src) || dst == "" {
 			return
 		}
 		dst = path.Clean(dst)
