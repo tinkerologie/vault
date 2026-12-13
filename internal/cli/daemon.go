@@ -496,6 +496,9 @@ var daemonCmd = &cobra.Command{
 				configs[i] = tempdir.StorageConfig{Type: d.Type, Config: d.Config, StageBeside: d.StageBesideDestination}
 			}
 			tempdir.CleanupStale(configs)
+			// Dumps staged outside a .vault-stage directory (the /tmp last
+			// resort) are not covered by CleanupStale (#790).
+			engine.CleanupStaleDatabaseDumps(os.TempDir())
 		} else {
 			log.Printf("Warning: failed to list storage destinations for cleanup: %v", err)
 		}
@@ -1126,6 +1129,7 @@ func buildAnomalyEvaluator(database *db.DB, srv *api.Server, dispatcher anomaly.
 	reg.Register(anomaly.NewDurationDriftDetector())
 	reg.Register(anomaly.NewReliabilityDetector(database))
 	reg.Register(anomaly.NewCapacityTrajectoryDetector(database))
+	reg.Register(anomaly.NewDBDumpSizeDropDetector(database))
 
 	ev := anomaly.NewEvaluator(database, srv.Hub(), reg, anomaly.RealClock{})
 

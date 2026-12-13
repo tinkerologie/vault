@@ -146,6 +146,13 @@ not deduplicated, so `/boot/config` secrets are stored unencrypted.
 }
 ```
 
+Older Restore Points may record which items they hold but not their types.
+For those items, `historical_items` takes the type that the job's other
+Restore Points record, or that the job's backup runs logged, for the same
+name. An item whose type can't be established, or whose evidence disagrees
+anywhere in the job, is left out.
+Preflight, write targets, contents and restore resolve such an item the same way.
+
 Preflight accepts optional `items`, `passphrase` and `destination` fields.
 Pass Backup Item names in `items`. Omitting it or passing an empty array
 uses the whole Restore Point size. A malformed request body returns HTTP 400.

@@ -49,7 +49,7 @@ func TestDumpDatabase458(t *testing.T) {
 			if tt.missingDir {
 				dest = filepath.Join(dest, "missing")
 			}
-			bf, err := h.dumpDatabase(t.Context(), "cid", "db", tt.image, tt.env, dest, tt.compression, noopProgress)
+			bf, err := classicDumpForTest(h, t.Context(), tt.image, tt.env, dest, tt.compression)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tt.wantErr)
@@ -77,6 +77,37 @@ func TestDumpDatabase458(t *testing.T) {
 			}
 		})
 	}
+}
+
+// classicDumpForTest runs the classic dump path for a running container and
+// returns the dump file it registered, or the reported failure as an error.
+func classicDumpForTest(h *ContainerHandler, ctx context.Context, image string, env []string, dest, compression string) (*BackupFile, error) {
+	files, rep, err := h.classicDatabaseDump(ctx, LiveDumpRequest{
+		ContainerID: "cid", ItemName: "db", Image: image, Env: env, Running: true, Progress: noopProgress,
+	}, dest, compression)
+	if err != nil {
+		return nil, err
+	}
+	if rep == nil {
+		return nil, nil
+	}
+	if rep.Failed() {
+		return nil, errors.New(rep.Failure)
+	}
+	return &files[0], nil
+}
+
+// stagedDumpForTest runs the pre-stop hook and returns the staged path and
+// cleanup, or the reported failure as an error.
+func stagedDumpForTest(h *ContainerHandler, ctx context.Context, image string, env []string) (string, func(), error) {
+	d := h.PreStopDatabaseDump(ctx, LiveDumpRequest{ContainerID: "cid", ItemName: "db", Image: image, Env: env, Running: true})
+	if d == nil {
+		return "", nil, nil
+	}
+	if d.Report.Failed() {
+		return "", nil, errors.New(d.Report.Failure)
+	}
+	return d.Path, d.Cleanup, nil
 }
 
 func gzipBytes458(t *testing.T, s string) []byte {
@@ -172,7 +203,7 @@ func TestDumpDatabaseToTemp458(t *testing.T) {
 			f := &fakeDocker458{}
 			installExec(f, tt.script)
 			h := &ContainerHandler{cli: f}
-			path, cleanup, err := h.dumpDatabaseToTemp(t.Context(), "cid", "db", tt.image, tt.env)
+			path, cleanup, err := stagedDumpForTest(h, t.Context(), tt.image, tt.env)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tt.wantErr)
@@ -313,7 +344,7 @@ func TestDumpDatabaseToTempNoTempDir458(t *testing.T) {
 	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 	f := &fakeDocker458{}
 	rec := installExec(f, execScript{output: muxFrame(1, "x")})
-	_, _, err := (&ContainerHandler{cli: f}).dumpDatabaseToTemp(t.Context(), "cid", "db", "postgres", pgEnv458)
+	_, _, err := stagedDumpForTest(&ContainerHandler{cli: f}, t.Context(), "postgres", pgEnv458)
 	if err == nil || !strings.Contains(err.Error(), "creating database dump temp file") {
 		t.Fatalf("err = %v", err)
 	}

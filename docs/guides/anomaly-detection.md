@@ -8,7 +8,7 @@ Anomaly detection is on by default. Vault examines the data after each backup.
 
 ## What it detects
 
-Vault runs four detectors:
+Vault runs five detectors:
 
 | Detector                | Watches                               | Example signal                                                                           |
 | ----------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -16,6 +16,9 @@ Vault runs four detectors:
 | **Duration drift**      | How long a run takes vs. normal       | A run that took far longer than the job's typical time                                   |
 | **Reliability**         | Run outcomes over time                | A streak of consecutive failures, or a verify check that flipped from passing to failing |
 | **Capacity trajectory** | Free space on each destination        | A destination projected to run out of space soon                                         |
+| **Database Dump size**  | Each container's Database Dump size   | A dump under half its usual size, or a dump of 64 KiB or more that falls below 1 KiB     |
+
+The **Database Dump size** detector (`db_dump_size_drop`) judges each container item against its own history. After 10 earlier dumps, it raises a critical anomaly when a dump is under half the median of the last 10. Without that history, it still raises one at once when the previous dump was at least 64 KiB and the new one is under 1 KiB. A failed dump is not a size sample: it makes the run a Partial Backup instead.
 
 Vault uses the median, median absolute deviation, and Iglewicz–Hoaglin modified z-score for size and duration. One unusual run has little effect on the baseline. Vault also uses fixed rules. For example, a value more than five times the median can cause an anomaly.
 

@@ -199,7 +199,7 @@ func TestBuildAnomalyEvaluator_DefaultEnabled(t *testing.T) {
 }
 
 // TestBuildAnomalyEvaluator_DetectorCounts verifies that the registry built by
-// buildAnomalyEvaluator contains exactly the 4 expected detectors in the right
+// buildAnomalyEvaluator contains exactly the 5 expected detectors in the right
 // kinds by using the exported Registry type directly (avoids reaching into
 // Evaluator internals).
 func TestBuildAnomalyEvaluator_DetectorCounts(t *testing.T) {
@@ -212,20 +212,22 @@ func TestBuildAnomalyEvaluator_DetectorCounts(t *testing.T) {
 	reg.Register(anomaly.NewDurationDriftDetector())
 	reg.Register(anomaly.NewReliabilityDetector(nil)) // nil db: tests kind/name only
 	reg.Register(anomaly.NewCapacityTrajectoryDetector(nil))
+	reg.Register(anomaly.NewDBDumpSizeDropDetector(nil))
 
 	perRun := reg.PerRun()
 	trend := reg.Trend()
 
-	// SizeDrift + DurationDrift + Reliability = 3 per-run; CapacityTrajectory = 1 trend.
-	if got := len(perRun); got != 3 {
-		t.Errorf("PerRun() count = %d, want 3", got)
+	// SizeDrift + DurationDrift + Reliability + DBDumpSizeDrop = 4 per-run;
+	// CapacityTrajectory = 1 trend.
+	if got := len(perRun); got != 4 {
+		t.Errorf("PerRun() count = %d, want 4", got)
 	}
 	if got := len(trend); got != 1 {
 		t.Errorf("Trend() count = %d, want 1", got)
 	}
 	total := len(perRun) + len(trend)
-	if total != 4 {
-		t.Errorf("total detector count = %d, want 4", total)
+	if total != 5 {
+		t.Errorf("total detector count = %d, want 5", total)
 	}
 }
 

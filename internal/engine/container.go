@@ -1226,25 +1226,23 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// that turns out to be misconfigured must not cost the file-level backup
 	// that would otherwise have been taken, which is also why a running server
 	// is required rather than started for the purpose.
-	if databaseDumpEnabled(item.Settings) {
-		// State.Running is true for a container caught mid-restart, and exec
-		// against one fails with "is restarting, wait until the container is
-		// running" — seen on a live PostgreSQL container in a crash loop. Check
-		// the status string so a flapping container is skipped with a clear
-		// reason instead of failing the whole backup.
-		if !wasRunning || inspect.State.Restarting {
-			// The user explicitly asked for a dump, so omitting it silently
-			// would hand back a backup missing what they asked for. Note that
-			// the runner's stop_all mode stops every container before the
-			// handler runs, which lands here — hence naming it.
-			return nil, fmt.Errorf("database dump requested for %s but the container is %s; "+
-				"a dump needs the server running — use the one-by-one container mode, or start the container",
-				item.Name, containerStateDescription(string(inspect.State.Status), inspect.State.Restarting))
-		} else if dumpFile, err := h.dumpDatabase(ctx, containerID, item.Name,
-			inspect.Config.Image, inspect.Config.Env, destDir, item.Compression, progress); err != nil {
+	//
+	// Fail-soft (#790): a dump that cannot be captured is recorded in the
+	// item's DatabaseDumpReport and the volume files are archived regardless;
+	// the runner then classifies the Backup Run as a Partial Backup. Failing
+	// to write the dump into the Restore Point still fails the item.
+	var dumpCaptured bool
+	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
+		files, rep, err := h.classicDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), destDir, item.Compression)
+		if err != nil {
 			return nil, err
-		} else if dumpFile != nil {
-			result.Files = append(result.Files, *dumpFile)
+		}
+		if rep != nil {
+			ReportDatabaseDump(ctx, result, *rep)
+			dumpCaptured = rep.Captured
+		}
+		if len(files) > 0 {
+			result.Files = append(result.Files, files...)
 			// A dump is taken fresh on every run, so an item that dumps a
 			// database always captured new content.
 			wroteChangedContent = true
@@ -1285,7 +1283,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// needsStop is final here. A dump is only worth reloading over the restored
 	// volume when that volume was read from a still-running server and so may be
 	// torn — see DatabaseReplayMarker.
-	if databaseDumpEnabled(item.Settings) && wasRunning && !needsStop {
+	if dumpCaptured && wasRunning && !needsStop {
 		if err := writeDatabaseReplayMarker(destDir); err != nil {
 			return nil, fmt.Errorf("recording database replay marker for %s: %w", item.Name, err)
 		}
@@ -2781,24 +2779,15 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	// path: the dump talks to the live server. Chunked into the repo rather
 	// than compressed to a file, so successive dumps deduplicate against each
 	// other instead of each one landing as an entirely new blob.
+	// Fail-soft like the classic path: a dump that cannot be captured is
+	// reported, but a repository write error fails the item.
 	if databaseDumpEnabled(item.Settings) && inspect.Config != nil {
-		if !wasRunning || inspect.State.Restarting {
-			return dedup.ID{}, fmt.Errorf("database dump requested for %s but the container is %s; "+
-				"a dump needs the server running — use the one-by-one container mode, or start the container",
-				item.Name, containerStateDescription(string(inspect.State.Status), inspect.State.Restarting))
-		} else {
-			dumpPath, cleanupDump, dErr := h.dumpDatabaseToTemp(ctx, containerID, item.Name, inspect.Config.Image, inspect.Config.Env)
-			if dErr != nil {
-				return dedup.ID{}, dErr
-			}
-			if dumpPath != "" {
-				defer cleanupDump()
-				entry, cErr := chunkFileIntoRepo(repo, dumpPath)
-				if cErr != nil {
-					return dedup.ID{}, fmt.Errorf("chunking database dump for %s: %w", item.Name, cErr)
-				}
-				m.Files[ContainerDBDumpKey] = entry
-			}
+		rep, err := h.chunkedDatabaseDump(ctx, liveDumpRequest(containerID, item.Name, inspect, progress), repo, &m)
+		if err != nil {
+			return dedup.ID{}, err
+		}
+		if rep != nil {
+			ReportDatabaseDump(ctx, nil, *rep)
 		}
 	}
 
@@ -3516,6 +3505,15 @@ func writeChunkedRestoreSidecars(repo ContainerRestoreRepository, m dedup.Manife
 		if err := writeChunkedEntryToFile(repo, dumpEntry, filepath.Join(dir, DatabaseDumpFile)); err != nil {
 			cleanup()
 			return "", nil, fmt.Errorf("writing database dump: %w", err)
+		}
+		// The companion metadata travels with the dump, so a chunked restore
+		// directory reads exactly like a classic one (#790). Absent on
+		// manifests written before the metadata existed.
+		if metaEntry, ok := m.Files[ContainerDBDumpMetaKey]; ok && len(metaEntry.Chunks) > 0 {
+			if err := writeChunkedEntryToFile(repo, metaEntry, filepath.Join(dir, DatabaseDumpMetaFile)); err != nil {
+				cleanup()
+				return "", nil, fmt.Errorf("writing database dump metadata: %w", err)
+			}
 		}
 	}
 
