@@ -39,8 +39,15 @@
       config: { path: '' },
       dedup_enabled: false,
       stage_beside_destination: false,
+      offsite: 'auto',
     }
   }
+
+  // "Counts as offsite copy" (#785): auto follows the backend (local no,
+  // remote yes); yes or no is an explicit override for the No Offsite Copy check.
+  const REMOTE_TYPES = new Set(['s3', 'sftp', 'webdav', 'smb', 'nfs'])
+  const offsiteChoice = (v) => (v === true ? 'yes' : v === false ? 'no' : 'auto')
+  const offsiteValue = (choice) => (choice === 'yes' ? true : choice === 'no' ? false : null)
 
   function initForm(dest) {
     if (!dest) return defaultForm()
@@ -70,6 +77,7 @@
       // the card is still the primary control.
       backup_database_enabled: !!dest.backup_database_enabled,
       stage_beside_destination: !!dest.stage_beside_destination,
+      offsite: offsiteChoice(dest.counts_as_offsite),
     }
   }
 
@@ -141,6 +149,7 @@
         // destinations default to false.
         backup_database_enabled: !!form.backup_database_enabled,
         stage_beside_destination: form.type === 'local' ? !!form.stage_beside_destination : false,
+        counts_as_offsite: offsiteValue(form.offsite),
       }
       let result
       if (init) {
@@ -633,6 +642,20 @@
     </div>
     <input id="bandwidth_limit_mbps" type="number" bind:value={form.config.bandwidth_limit_mbps} min="0" placeholder="0 (unlimited)"
       class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" />
+  </div>
+
+  <!-- Universal: offsite classification for the No Offsite Copy warning (#785). -->
+  <div>
+    <div class="block text-sm font-medium text-text-muted mb-1.5">
+      <label for="{uid}-offsite">Counts as offsite copy</label>
+      <Tooltip label="Counts as offsite copy" text="Backups on an offsite destination survive losing this server. Automatic treats local paths as on this server and network storage as offsite. Choose No for a NAS in the same building, or Yes for a removable drive you take off-site." />
+    </div>
+    <select id="{uid}-offsite" bind:value={form.offsite}
+      class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
+      <option value="auto">Automatic: {REMOTE_TYPES.has(form.type) ? 'yes' : 'no'} for {form.type === 'local' ? 'a local path' : 'network storage'}</option>
+      <option value="yes">Yes, it's offsite</option>
+      <option value="no">No, it's on site</option>
+    </select>
   </div>
 
   <!-- Universal: deduplication. Top-level column on storage_destinations.

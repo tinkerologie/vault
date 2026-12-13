@@ -71,6 +71,8 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `out_of_date_items` and `out_of_date_keys`: items whose newest Restore Point is older than the schedule allows. Replica jobs are never out of date.
 - `pending_items`: items in a job that have no Restore Point yet.
 - `item_last_backup_at`: the newest Restore Point time per `type:name` key.
+- `no_offsite_copy`: `true` when retained Restore Points exist, none is on a Destination that counts as offsite, the instance is not a read-only replica, and `offsite_copy_acknowledged` is not `true` (#785). A fresh install with no Restore Points never warns. Imported History and replicated Jobs are not counted.
+- `offsite_copy`: the evaluation behind `no_offsite_copy`: `retained_restore_points`, `offsite_restore_points`, `acknowledged`, `read_only` and `no_offsite_copy`.
 - `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key or `POST /settings/server-key/acknowledge` records a copy for the current key.
 
 ## Jobs
@@ -206,7 +208,7 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 | GET    | `/storage`                     | List storage destinations (credentials redacted in the response)                                                                                                                                                                                  |
 | POST   | `/storage`                     | Add a storage destination. Vault validates the configuration and removes secrets from the response                                                                                                                                                |
 | GET    | `/storage/{id}`                | Get storage destination (redacted)                                                                                                                                                                                                                |
-| PUT    | `/storage/{id}`                | Update specified fields. Vault rejects changes to `type` and `dedup_enabled`                                                                                                                                                                      |
+| PUT    | `/storage/{id}`                | Update specified fields. Vault rejects changes to `type` and `dedup_enabled`. `counts_as_offsite` takes `true`, `false` or `null` (null restores the backend default)                                                                             |
 | DELETE | `/storage/{id}`                | Delete a destination. Set `?force=true` to permit deletion with dependent jobs. Set `?deleteFiles=true` to also delete backup files                                                                                                               |
 | POST   | `/storage/{id}/test`           | Test storage connection (stateless connectivity probe; returns `{"success": bool, "error"?: string}`)                                                                                                                                             |
 | POST   | `/storage/{id}/health-check`   | Run and persist the storage health probe (`{"status": "ok"\|"failed", "error": string}`, 120s write deadline; broadcasts `storage_health` over WS). Also cleared automatically when a `completed` or `partial` Backup Run writes `items_done > 0` |
@@ -224,6 +226,8 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 | GET    | `/storage/{id}/jobs`           | Returns `{ jobs: [{id, name}], job_count: N }` — dependent-job list                                                                                                                                                                               |
 | GET    | `/storage/{id}/list`           | List files under a storage path                                                                                                                                                                                                                   |
 | GET    | `/storage/{id}/files`          | Download a file from storage                                                                                                                                                                                                                      |
+
+Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for the backend default) and `offsite`, the effective classification: local paths are not offsite by default, and `s3`, `sftp`, `webdav`, `smb` and `nfs` are. `POST /storage` accepts `counts_as_offsite` too. The [health summary](#core) counts only Restore Points on offsite Destinations towards an offsite copy (#785).
 
 ## Settings
 
@@ -255,6 +259,8 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant_key` value. The response sets `Cache-Control: no-store`. A duplicate name returns `409`. A database restore in progress also returns `409` to a create or revoke request. Revoke returns `204` and closes that key's MCP sessions.
 
 `GET /settings/database` returns `usb_backup_enabled`, which defaults to `true`. `PUT /settings/database` updates `snapshot_path`, `usb_backup_enabled` (Hybrid mode only), or both. Vault persists `usb_backup_enabled` in SQLite and `vault.cfg` (`USB_BACKUP_ENABLED`). At startup, `vault.cfg` takes precedence so restoring an older snapshot cannot re-enable a disabled shadow. Disabling `usb_backup_enabled` stops USB shadow writes and removes owned `vault.db.backup` artifacts from `/boot`. When disabled, startup fallback cannot recover from `/boot/config/plugins/vault/vault.db.backup` if the pool copy is unavailable. Before writing the USB shadow, Vault checks that `vfat`/`msdos` files stay below `4 GiB - 1`. Vault also requires `artifactSize + 64 MiB` free space on `/boot`, or skips the shadow write and keeps any prior copy. After non-fresh Hybrid restoration persists the pool snapshot and enabled USB shadow, Vault removes retired `vault.db.migrated` artifacts from `/boot`.
+
+`PUT /settings` accepts `offsite_copy_acknowledged` (`true` or `false`, stored as `"true"` or `"false"`; other values return `400`). `true` records that backups are copied offsite outside Vault, or pulled by another Vault, and stops the `no_offsite_copy` warning. `false` turns the warning back on (#785).
 
 ## Discovery
 

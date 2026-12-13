@@ -221,6 +221,8 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		DedupEnabled           *bool   `json:"dedup_enabled"`
 		BackupDatabaseEnabled  *bool   `json:"backup_database_enabled"`
 		StageBesideDestination *bool   `json:"stage_beside_destination"`
+		// Raw so null (clear the override) differs from an omitted field.
+		CountsAsOffsite json.RawMessage `json:"counts_as_offsite"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
@@ -274,6 +276,14 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existing.StageBesideDestination = *patch.StageBesideDestination
+	}
+	if patch.CountsAsOffsite != nil {
+		override, ok := parseOffsiteOverride(patch.CountsAsOffsite)
+		if !ok {
+			respondError(w, http.StatusBadRequest, "counts_as_offsite must be true, false or null")
+			return
+		}
+		existing.CountsAsOffsite = override
 	}
 	if err := h.db.UpdateStorageDestination(existing); err != nil {
 		respondWriteError(w, err, "storage destination")
@@ -1397,6 +1407,19 @@ func redactConfig(configJSON string) string {
 // this helper returns a map[string]any rather than mutating the struct
 // in place — JSON-marshalling a map is the cleanest way to omit the
 // flat fields in favour of the nested object.
+// parseOffsiteOverride reads a counts_as_offsite patch value: true or false
+// set the override, null clears it so the backend default applies (#785).
+func parseOffsiteOverride(raw json.RawMessage) (*bool, bool) {
+	if strings.TrimSpace(string(raw)) == "null" {
+		return nil, true
+	}
+	var v bool
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, false
+	}
+	return &v, true
+}
+
 func storageResponseWithCapacity(d db.StorageDestination) map[string]any {
 	out := map[string]any{
 		"id":                       d.ID,
@@ -1406,6 +1429,8 @@ func storageResponseWithCapacity(d db.StorageDestination) map[string]any {
 		"credentials_locked":       credentials.IsLocked(d.Config),
 		"dedup_enabled":            d.DedupEnabled,
 		"stage_beside_destination": d.StageBesideDestination,
+		"counts_as_offsite":        d.CountsAsOffsite,
+		"offsite":                  d.IsOffsite(),
 		"read_only":                d.ReadOnly,
 		"migration_source":         d.MigrationSource,
 		"last_health_check_at":     d.LastHealthCheckAt,
