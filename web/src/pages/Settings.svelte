@@ -320,6 +320,22 @@
     }
   }
 
+  // External offsite copy acknowledgement (#785): silences the No Offsite
+  // Copy warning when backups leave the server another way. Reversible.
+  async function toggleOffsiteAcknowledged() {
+    if (readOnly) return
+    const newVal = offsiteAcknowledged ? 'false' : 'true'
+    saving = true
+    try {
+      settings = await api.updateSettings({ offsite_copy_acknowledged: newVal })
+      showToast(newVal === 'true' ? 'No Offsite Copy warning turned off' : 'No Offsite Copy warning turned on', 'success')
+    } catch (e) {
+      showToast(e.message, 'error')
+    } finally {
+      saving = false
+    }
+  }
+
   async function saveStagingOverride() {
     if (readOnly) return
     stagingSaving = true
@@ -407,13 +423,13 @@
         usbBackupWarning = ''
         showToast(
           updated?.usb_backup_enabled !== false
-            ? 'USB flash backup enabled'
-            : 'USB flash backup disabled',
+            ? 'USB Database Shadow enabled'
+            : 'USB Database Shadow disabled',
           'success',
         )
       }
     } catch (e) {
-      usbBackupError = e?.message || 'Failed to update USB flash backup setting'
+      usbBackupError = e?.message || 'Failed to update USB Database Shadow setting'
       showToast(usbBackupError, 'error')
     } finally {
       usbBackupSaving = false
@@ -902,6 +918,7 @@
   }
 
   let backupRuleOn = $derived(settings.backup_rule_enabled !== 'false')
+  let offsiteAcknowledged = $derived(settings.offsite_copy_acknowledged === 'true')
   let containerBackupOn = $derived(settings.container_backup_enabled !== 'false')
   let vmBackupOn = $derived(settings.vm_backup_enabled !== 'false')
   let folderBackupOn = $derived(settings.folder_backup_enabled !== 'false')
@@ -1300,6 +1317,19 @@
               onchange={() => toggleBackupRule()}
               disabled={saving || readOnly}
               label="Toggle 3-2-1 Backup Rule panel"
+            />
+          </div>
+          <div class="px-5 py-4 flex items-center justify-between gap-4">
+            <div>
+              <p class="text-sm font-medium text-text">Backups are copied offsite outside Vault</p>
+              <p class="text-xs text-text-muted mt-0.5">Turn on if your backups are copied offsite another way, or pulled by another Vault. The No Offsite Copy warning then stays off on the Dashboard and Disaster Recovery.</p>
+            </div>
+            <Switch
+              size="md"
+              checked={offsiteAcknowledged}
+              onchange={() => toggleOffsiteAcknowledged()}
+              disabled={saving || readOnly}
+              label="Toggle external offsite copy acknowledgement"
             />
           </div>
         </div>
@@ -2288,14 +2318,14 @@
         <div class="px-5 py-4 border-t border-border flex items-start justify-between gap-4">
           <div class="space-y-1">
             <div class="flex items-center gap-1.5">
-              <span class="text-sm font-medium text-text">USB flash backup</span>
-              <Tooltip label="USB flash backup" text="Keeps a shadow copy (vault.db.backup) on the boot flash drive for pool-loss recovery. Your mounted pool Configuration Snapshot and any remote Database Backups are stored separately." />
+              <span class="text-sm font-medium text-text">USB Database Shadow</span>
+              <Tooltip label="USB Database Shadow" text="Keeps a shadow copy of Vault's own database (vault.db.backup) on the boot flash drive for pool-loss recovery. It is not a Flash Drive Backup: to back up the flash drive itself, add the Flash Drive to a backup job. Your mounted pool Configuration Snapshot and any remote Database Backups are stored separately." />
             </div>
             <p class="text-xs text-text-muted">
               Keep a shadow copy on the boot flash drive. Disabling removes the boot-device recovery copy (<code class="font-mono">vault.db.backup</code>), while your mounted pool Configuration Snapshot and any remote Database Backups remain separate.
             </p>
             {#if usbBackupSaving}
-              <p class="text-xs text-text-muted flex items-center gap-1.5"><InlineSpinner /> Updating USB flash backup…</p>
+              <p class="text-xs text-text-muted flex items-center gap-1.5"><InlineSpinner /> Updating USB Database Shadow…</p>
             {/if}
             {#if usbBackupWarning}
               <p class="text-xs text-hue-amber" role="status">{usbBackupWarning}</p>
@@ -2309,7 +2339,7 @@
             checked={usbBackupEnabled}
             onchange={toggleUSBBackup}
             disabled={usbBackupSaving || snapshotPathSaving || readOnly}
-            label="Toggle USB flash backup"
+            label="Toggle USB Database Shadow"
           />
         </div>
         <div class="px-5 py-4 border-t border-border">

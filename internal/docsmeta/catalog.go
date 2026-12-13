@@ -56,6 +56,7 @@ var AppSettings = []SettingDoc{
 	{"replication_enabled", "string", "", "Set to true to enable replication scheduling. Set to false to disable it. If the value is empty, Vault enables scheduling when a replication source exists.", GroupGeneral},
 	{"fuse_mount_base_dir", "string", "", "Directory for read-only FUSE backup mounts. An empty value uses /mnt/addons/vault-fuse. If /mnt/addons does not exist, Vault uses a temporary directory.", GroupGeneral},
 	{"fuse_mount_idle_minutes", "int", "30", "Time in minutes before Vault unmounts an inactive FUSE backup mount.", GroupGeneral},
+	{"offsite_copy_acknowledged", "bool", "false", "If true, you confirm that backups are copied offsite outside Vault, or pulled by another Vault. Vault then does not show the No Offsite Copy warning. Set to false to show the warning again.", GroupGeneral},
 	{"memory_limit_mb", "int", "0", "Soft memory limit for the daemon, in MiB. Set to 0 to disable the limit. Other permitted values are 512 to 1048576. Set the limit to a value more than the memory necessary for the backup. Each S3 upload stream can use five times its part size. If memory use is more than the limit, the Go garbage collector runs more frequently. The GOMEMLIMIT environment variable overrides this setting.", GroupGeneral},
 
 	// Backup engine
@@ -205,6 +206,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"StorageDestination.BreakerOpenedAt":        "Timestamp when the circuit breaker last opened.",
 	"StorageDestination.BackupDatabaseEnabled":  "If true, Vault sends a database backup here after jobs that use other destinations. Vault always sends a database backup to the destination for the job.",
 	"StorageDestination.StageBesideDestination": "If true, classic backups put temporary archives next to this local destination.",
+	"StorageDestination.CountsAsOffsite":        "Whether Restore Points on this destination count as an offsite copy. Null uses the default for the backend: local is not offsite; s3, sftp, webdav, smb, and nfs are offsite.",
 	"StorageDestination.CapacityTotalBytes":     "Total capacity of the destination in bytes, if probed.",
 	"StorageDestination.CapacityUsedBytes":      "Used capacity of the destination in bytes, if probed.",
 	"StorageDestination.CapacityFreeBytes":      "Free capacity of the destination in bytes, if probed.",

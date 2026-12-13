@@ -109,27 +109,27 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 
 ### Jobs
 
-| Tool              | Description                |
-| ----------------- | -------------------------- |
-| `list_jobs`       | List all backup jobs       |
-| `get_job`         | Get a job and its items    |
-| `create_job`      | Create a new backup job    |
-| `update_job`      | Update an existing job     |
-| `delete_job`      | Delete a job               |
-| `run_job`         | Start a backup immediately |
-| `get_job_history` | Job run history            |
+| Tool              | Description                                                                                                                                |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `list_jobs`       | List all backup jobs                                                                                                                       |
+| `get_job`         | Get a job and its items                                                                                                                    |
+| `create_job`      | Create a new backup job                                                                                                                    |
+| `update_job`      | Update an existing job. Accepts `container_order`, `respect_autostart_delays` and `default_stop_timeout_seconds` among its optional fields |
+| `delete_job`      | Delete a job                                                                                                                               |
+| `run_job`         | Start a backup immediately                                                                                                                 |
+| `get_job_history` | Job run history                                                                                                                            |
 
 ### Storage
 
-| Tool                 | Description                  |
-| -------------------- | ---------------------------- |
-| `list_storage`       | List storage destinations    |
-| `get_storage`        | Get a storage destination    |
-| `create_storage`     | Create a storage destination |
-| `update_storage`     | Update a storage destination |
-| `delete_storage`     | Delete a storage destination |
-| `test_storage`       | Test a storage connection    |
-| `list_storage_files` | List files in storage        |
+| Tool                 | Description                                                                              |
+| -------------------- | ---------------------------------------------------------------------------------------- |
+| `list_storage`       | List storage destinations                                                                |
+| `get_storage`        | Get a storage destination                                                                |
+| `create_storage`     | Create a storage destination. Optional `counts_as_offsite` overrides the offsite default |
+| `update_storage`     | Update a storage destination. Optional `counts_as_offsite` sets the offsite override     |
+| `delete_storage`     | Delete a storage destination                                                             |
+| `test_storage`       | Test a storage connection                                                                |
+| `list_storage_files` | List files in storage                                                                    |
 
 ### Discovery
 
@@ -145,7 +145,7 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 | Tool                 | Description                                                                     |
 | -------------------- | ------------------------------------------------------------------------------- |
 | `get_health`         | Basic health check                                                              |
-| `get_health_summary` | Dashboard health metrics                                                        |
+| `get_health_summary` | Dashboard health metrics, including `no_offsite_copy` and `offsite_copy`        |
 | `get_runner_status`  | Current backup/restore state, with phase, byte and file counters, rate, and ETA |
 | `get_activity_log`   | Recent activity log                                                             |
 | `get_run_logs`       | Per-run streaming log entries                                                   |

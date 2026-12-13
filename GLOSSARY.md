@@ -20,6 +20,14 @@ _Avoid_: job item when referring to resolved execution
 A named set of container Job Items within a Job that stop, back up, and start together as a coordinated unit.
 _Avoid_: stack, batch when referring to a subset of a Job's containers
 
+**Container Order**:
+The order a Job stops and restarts its containers: the Unraid Docker-tab order, or the Job's own item order. Containers stop in the reverse of their start order.
+_Avoid_: priority, boot order when referring to a Job's container sequence
+
+**Autostart Delay**:
+The wait Unraid applies after starting a container before starting the next, set per container on the Docker tab; Vault applies it when it restarts containers it stopped.
+_Avoid_: start delay, sleep
+
 **Destination**:
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location
@@ -49,6 +57,14 @@ _Avoid_: database backup, raw file copy
 **Flash Drive Backup**:
 A Backup Run output capturing the Unraid boot device (also called Boot Device in newer Unraid releases) — either the full bootable filesystem or server configuration only — with volatile system and Vault shadow files excluded.
 _Avoid_: USB Database Shadow, Configuration Snapshot, Database Backup
+
+**Flash Drive Scope**:
+The part of the boot device a Flash Drive Backup captures: the whole drive (`full`, `/boot`) or the server configuration only (`config`, `/boot/config`).
+_Avoid_: flash mode, backup type
+
+**USB Database Shadow**:
+A copy of Vault's own database kept on the boot device for recovery when the pool is lost; it holds Vault's state only, never the rest of the flash drive.
+_Avoid_: USB flash backup, Flash Drive Backup
 
 **Restore Point**:
 A recorded recovery point for backed-up data, including points from partial backups, imports and replication.
@@ -119,6 +135,14 @@ _Avoid_: protected item
 **Unprotected Item**:
 A discovered item with no record of protection. The recovery summary includes Pending Items. The Dashboard uses this label only for items outside the protected and pending groups.
 _Avoid_: assuming every view reports the same count
+
+**Offsite Copy**:
+A retained Restore Point on a Destination that counts as offsite, so it would survive losing this server. Local paths default to on site and network backends to offsite; the operator can override either per Destination.
+_Avoid_: remote copy, replication
+
+**No Offsite Copy warning**:
+An installation-wide warning raised when retained Restore Points exist but none is an Offsite Copy, unless the operator has acknowledged an external offsite copy or the instance is a read-only replica.
+_Avoid_: 3-2-1 rule, per-run alert
 
 **Anomaly**:
 A recorded condition requiring attention in backup operations or protection coverage.

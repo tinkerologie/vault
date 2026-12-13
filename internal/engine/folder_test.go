@@ -645,6 +645,11 @@ func TestFolderBackup_ProgressMilestones(t *testing.T) {
 		t.Fatal(err)
 	}
 	dest := t.TempDir()
+	// The flash preset backs up the boot drive whatever path is saved, so
+	// point the boot drive at the fixture.
+	prevRoot := flashBootRoot
+	flashBootRoot = src
+	t.Cleanup(func() { flashBootRoot = prevRoot })
 
 	var msgs []string
 	progress := func(_ string, _ int, msg string) { msgs = append(msgs, msg) }

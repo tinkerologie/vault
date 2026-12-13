@@ -256,6 +256,9 @@ export const api = {
   listFolders: () => discovery('/folders'),
   listPlugins: () => discovery('/plugins'),
   listZFSDatasets: () => discovery('/zfs'),
+  // Flash Drive Backup scopes and the safety exclusions the engine always
+  // applies, for the Job Editor's read-only chips (#796).
+  getFlashPreset: () => request('GET', '/presets/flash'),
 
   // Settings
   getSettings: () => request('GET', '/settings'),
@@ -329,6 +332,21 @@ export const api = {
       throw err
     }
     return res.blob()
+  },
+  // Disaster Recovery Kit ZIP (#784). vault.key goes in only when asked for,
+  // and the daemon allows that only from its own host.
+  exportRecoveryKit: async (includeServerKey = false) => {
+    const { url, options } = buildApiRequest('POST', '/recovery/kit', { body: { include_server_key: includeServerKey === true } })
+    const res = await fetch(url, options)
+    noteUnauthorized(res)
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      const err = new Error(data.error || `HTTP ${res.status}`)
+      err.status = res.status
+      throw err
+    }
+    const match = /filename="(vault-dr-kit-[A-Za-z0-9._-]+\.zip)"/.exec(res.headers.get('content-disposition') || '')
+    return { blob: await res.blob(), filename: match ? match[1] : 'vault-dr-kit.zip' }
   },
   // After a recovery, re-seal dedup destinations with this server's key using
   // the backup passphrase (#451). An empty passphrase only reports status.

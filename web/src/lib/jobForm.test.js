@@ -34,6 +34,11 @@ describe('configuredSections', () => {
     expect(configuredSections({ ...defaults, notification_channel_ids: [3] }).notifications).toBe(true)
   })
 
+  it('marks container settings configured for a per-container stop override (#798)', () => {
+    expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{"no_stop":true}' }] }).containers).toBe(true)
+    expect(configuredSections({ ...defaults, items: [{ item_type: 'container', settings: { stop_timeout_seconds: 90 } }] }).containers).toBe(true)
+  })
+
   it('tolerates malformed item settings', () => {
     const got = configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{bad' }, { item_type: 'vm' }] })
     expect(got.containers).toBe(false)

@@ -41,7 +41,13 @@ export function configuredSections(form) {
     autoInclude: !!form.auto_include_containers,
     vmVerify: settingsOf('vm').some((s) => s.restore_verify_mode && s.restore_verify_mode !== 'running'),
     containers: settingsOf('container').some(
-      (s) => nonEmpty(s.exclude_paths) || nonEmpty(s.excluded_mounts) || nonEmpty(s.included_mounts) || s.database_dump === true,
+      (s) =>
+        nonEmpty(s.exclude_paths) ||
+        nonEmpty(s.excluded_mounts) ||
+        nonEmpty(s.included_mounts) ||
+        s.database_dump === true ||
+        s.no_stop === true ||
+        Number(s.stop_timeout_seconds) > 0,
     ),
     folders: settingsOf('folder').some((s) => nonEmpty(s.exclude_paths)),
   }

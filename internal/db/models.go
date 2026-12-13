@@ -80,12 +80,48 @@ type Job struct {
 	// AutoIncludeContainers automatically discovers and adds newly created Docker
 	// containers to this job on each backup run (issue #324).
 	AutoIncludeContainers bool `json:"auto_include_containers"`
+	// ContainerOrder picks how container items are ordered (#798):
+	// ContainerOrderUnraid follows the Unraid Docker-tab order, falling back
+	// to ContainerOrderCustom (sort_order) at run time when userprefs.cfg is
+	// absent. Existing Jobs are custom; new Jobs default to unraid.
+	ContainerOrder string `json:"container_order"`
+	// RespectAutostartDelays applies Unraid's post-start wait from
+	// unraid-autostart when Vault restarts containers it stopped (#798).
+	// nil on input means "use the default for ContainerOrder"; rows read from
+	// the database always carry a value.
+	RespectAutostartDelays *bool `json:"respect_autostart_delays"`
+	// DefaultStopTimeoutSeconds is the graceful stop timeout for container
+	// items without their own stop_timeout_seconds (#798). 0 means Docker's
+	// (or the container's) own default; otherwise 1-600. nil on input keeps
+	// the saved value on update (0 on create); rows read from the database
+	// always carry a value.
+	DefaultStopTimeoutSeconds *int `json:"default_stop_timeout_seconds"`
 	// Guided AppData Backup migration fields (ADR 0011 / #758).
 	JobKind            string    `json:"job_kind"`
 	MigrationSessionID int64     `json:"migration_session_id"`
 	ScheduleLocked     bool      `json:"schedule_locked"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// Container order sources for Job.ContainerOrder (#798).
+const (
+	ContainerOrderUnraid = "unraid"
+	ContainerOrderCustom = "custom"
+)
+
+// AutostartDelaysEnabled reports whether Unraid post-start waits apply.
+func (j Job) AutostartDelaysEnabled() bool {
+	return j.RespectAutostartDelays != nil && *j.RespectAutostartDelays
+}
+
+// DefaultStopTimeout returns the Job-level stop timeout in seconds, 0 when
+// unset (Docker's default).
+func (j Job) DefaultStopTimeout() int {
+	if j.DefaultStopTimeoutSeconds == nil {
+		return 0
+	}
+	return *j.DefaultStopTimeoutSeconds
 }
 
 // IsLegacyHistory reports whether this job holds imported legacy migration
@@ -247,10 +283,33 @@ type StorageDestination struct {
 	StageBesideDestination bool `json:"stage_beside_destination"`
 	// ReadOnly and MigrationSource mark read-only legacy storage destinations
 	// created during guided migration (ADR 0011 / #758).
-	ReadOnly        bool      `json:"read_only"`
-	MigrationSource string    `json:"migration_source,omitempty"`
+	ReadOnly        bool   `json:"read_only"`
+	MigrationSource string `json:"migration_source,omitempty"`
+	// CountsAsOffsite overrides whether Restore Points here count as an
+	// offsite copy (#785). nil uses the backend default; see IsOffsite.
+	CountsAsOffsite *bool     `json:"counts_as_offsite"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// offsiteBackendTypes are the backends that default to an offsite copy: they
+// write to another machine. A local path is on this server unless the
+// operator says otherwise (an Unassigned Devices drive taken off-site).
+var offsiteBackendTypes = map[string]bool{
+	"s3":     true,
+	"sftp":   true,
+	"webdav": true,
+	"smb":    true,
+	"nfs":    true,
+}
+
+// IsOffsite reports whether Restore Points on this destination count as an
+// offsite copy: the explicit override when set, else the backend default.
+func (d StorageDestination) IsOffsite() bool {
+	if d.CountsAsOffsite != nil {
+		return *d.CountsAsOffsite
+	}
+	return offsiteBackendTypes[d.Type]
 }
 
 // IsReadOnlyLegacy reports whether this storage destination is a read-only
