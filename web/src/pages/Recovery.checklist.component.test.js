@@ -99,6 +99,14 @@ describe('Disaster Recovery Setup Readiness Checklist (#789)', () => {
     expect(document.querySelectorAll('[data-step]')).toHaveLength(0)
   })
 
+  it('scrolls to the Restore Drills card from step 6 (#795)', async () => {
+    api.getHealthSummary.mockResolvedValue(summary([]))
+    nav.subpath = 'drills'
+    render(Recovery)
+    await waitFor(() => expect(Element.prototype.scrollIntoView).toHaveBeenCalled())
+    expect(Element.prototype.scrollIntoView.mock.contexts[0].id).toBe('drills')
+  })
+
   it('ignores an unknown sub-route', async () => {
     api.getHealthSummary.mockResolvedValue(summary([]))
     nav.subpath = 'elsewhere'
