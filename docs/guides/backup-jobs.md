@@ -148,25 +148,29 @@ Vault names its snapshots `vault_appdata_<date>_<time>_<n>` on ZFS and `.vault_s
 
 #### Auto-update containers after backup
 
-**Auto-update containers after backup** (off by default) keeps containers on their latest image without a separate updater. Once every container in the Job is backed up, its Restore Point is recorded and before the post-script runs, Vault pulls each container's image tag (at most 2 minutes per container). When the pull brings a different image, Vault:
+**Auto-update containers after backup** (off by default) keeps containers on their latest image without a separate updater. Once every container in the Job is backed up, its Restore Point is recorded and before the post-script runs, Vault asks each container's registry for the digest its image tag names now. This is a manifest `HEAD` request: Docker Hub does not count it as a pull. Vault pulls (at most 2 minutes per container) only when that digest differs from the local image. When the new image arrives, Vault:
 
-1. Stops the container and renames it aside (`<name>-vault-rollback`); nothing is deleted yet.
+1. Records the update in its database, then stops the container and renames it aside (`<name>-vault-rollback-<container ID>`); nothing is deleted yet.
 2. Creates a new container with the same name and settings on the new image: mappings, networks and fixed IP addresses, MAC address, environment, labels, restart policy and anonymous volumes. Settings that came from the old image itself (such as its default environment) are taken from the new image instead.
-3. Starts it and checks it: a Docker HEALTHCHECK must pass, or a container without one must keep running for 15 seconds without restarting (at most 2 minutes).
-4. If that works, removes the old container and, if nothing else uses it, the old image. If create, start or the check fails, removes the new container, renames the original back and starts it on its previous image, with a warning in the run log.
+3. Starts it and checks it. A container with a Docker HEALTHCHECK must become healthy within its start period plus its retries (at most 10 minutes). A container without one must keep running for **Keep running for** seconds (30 by default, up to 300) without restarting or exiting.
+4. If that works, removes the old container. If create, start or the check fails, removes the new container, renames the original back and starts it on its previous image, with a warning in the run log.
+
+**A rollback restores the previous image, not the appdata.** If the new version changed its data (a database migration, for example) before it failed, restore the container from that run's Restore Point. Vault keeps the previous image until the container's next successful update, so the Restore Point can be restored without the registry. Vault does not try a rolled-back image again; it waits until the tag names a different one.
 
 Vault then updates Unraid's update status (`/var/lib/docker/unraid-update-status.json`), so the Docker tab shows the container as up to date, or as having an update available after a rollback.
 
-Vault only updates a container that it stopped and started again in this run and whose backup succeeded, so there is always a fresh backup to go back to. It skips, with the reason in the run log:
+Vault only updates a container that it stopped and started again in this run and whose backup fully succeeded: no skipped files and no failed Database Dump. That way there is always a complete backup to go back to. It skips, with the reason in the run log:
 
 - containers pinned to a digest (`image@sha256:…`) or created from an image ID, and images that were never pulled from a registry or have lost their tag;
 - containers managed by Docker Compose (`com.docker.compose.project` label), containers removed when they stop (`--rm`), and containers whose network other containers share (`--network container:…`);
 - containers set to **Keep running**, **Coordinate stop/start only**, that were not running, or that a differential run left running because nothing had changed;
-- any container when the registry cannot be reached or refuses the pull (offline, rate limits, private registries: Vault pulls without registry credentials).
+- any container when the registry cannot be reached. After a rate limit (`429`), Vault stops asking that registry for the rest of the run. Vault uses no registry credentials: an image that needs them is reported as a warning once a day, and as information in between.
 
-Containers of one Container Group that need an update stop together in reverse start order and are recreated in start order with the autostart delays. If one of them cannot be stopped, none of the group is updated. Once a container's update has begun, Vault finishes it even when the run is cancelled.
+When a member of a Container Group has a new image, the whole group stops in reverse start order and starts in start order with the autostart delays; only the members with a new image are recreated. If one member cannot be stopped, none is updated. If one member rolls back, the rest of the group keeps its current image in that run.
 
-An update, rollback or failed update never changes the backup result: it is a warning. The Backup Run item details show **Updated** (with the old and new digests), **Rolled back** or **Update failed**. Each container can override the Job setting under **Container Settings, Mounts & Exclusions** with **Use the Job setting**, **On** or **Off**.
+Cancelling the run before a container is stopped abandons its update. Once it is stopped, Vault finishes the update or rolls it back. When Vault shuts down mid-update, it cuts the health check short, rolls back and starts the original within a few seconds. If Vault stops before it can (a crash or power loss), it repairs the container when it starts again, before any scheduled backup: it puts the original back under its name and starts it, removes an unverified new container, and starts Container Group members it had stopped.
+
+An update, rollback or failed update never changes the backup result: it is a warning. If an update leaves a container not running, the run log and Activity Log show an error and Notification Channels subscribed to **Container auto-update left a container stopped** (`container.update_failed`) are notified. The Backup Run item details show **Updated** (with the old and new digests), **Rolled back**, **Update failed** or **Update failed: stopped**. Each container can override the Job setting under **Container Settings, Mounts & Exclusions** with **Use the Job setting**, **On** or **Off**.
 
 #### Auto-include new containers
 

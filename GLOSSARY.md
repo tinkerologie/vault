@@ -29,7 +29,7 @@ A grouped container that Vault stops and starts with its Container Group but doe
 _Avoid_: stop-only, skip when referring to a group member left out of the backup
 
 **Auto-update (post-backup)**:
-Opt-in replacement of a container with one on a newer image of the same tag, done after the container's backup in the same Backup Run and rolled back to the previous image if the new container fails its health check.
+Opt-in replacement of a container with one on a newer image of the same tag, done after the container's complete backup in the same Backup Run and rolled back to the previous image if the new container fails its health check. A rollback restores the image, not the appdata; the run's Restore Point restores the data.
 _Avoid_: upgrade, Watchtower when referring to Vault's own update
 
 **Autostart Delay**:

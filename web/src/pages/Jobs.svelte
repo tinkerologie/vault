@@ -444,6 +444,7 @@
       snapshot_resume: false,
       // Post-backup container auto-update is opt-in (#801).
       auto_update_containers: false,
+      auto_update_observe_seconds: 30,
       // Cold VM backups (#836): wait 5 minutes, then force a power-off.
       vm_shutdown_timeout_seconds: 300,
       vm_shutdown_failure_policy: 'force',
@@ -868,6 +869,7 @@
         default_stop_timeout_seconds: data.job.default_stop_timeout_seconds || 0,
         snapshot_resume: data.job.snapshot_resume ?? false,
         auto_update_containers: data.job.auto_update_containers ?? false,
+        auto_update_observe_seconds: data.job.auto_update_observe_seconds || 30,
         vm_shutdown_timeout_seconds: data.job.vm_shutdown_timeout_seconds || 300,
         vm_shutdown_failure_policy: data.job.vm_shutdown_failure_policy || 'force',
         encryption: data.job.encryption || 'none',
@@ -1021,6 +1023,7 @@
         default_stop_timeout_seconds: fullJob.default_stop_timeout_seconds || 0,
         snapshot_resume: fullJob.snapshot_resume ?? false,
         auto_update_containers: fullJob.auto_update_containers ?? false,
+        auto_update_observe_seconds: fullJob.auto_update_observe_seconds || 30,
         vm_shutdown_timeout_seconds: fullJob.vm_shutdown_timeout_seconds || 300,
         vm_shutdown_failure_policy: fullJob.vm_shutdown_failure_policy || 'force',
         retry_max_override: fullJob.retry_max_override == null ? '' : String(fullJob.retry_max_override),
@@ -1957,7 +1960,10 @@
             {snapshotFilesystem}
             containerMode={form.container_mode}
           />
-          <AutoUpdateOption bind:enabled={form.auto_update_containers} />
+          <AutoUpdateOption
+            bind:enabled={form.auto_update_containers}
+            bind:observeSeconds={form.auto_update_observe_seconds}
+          />
         {/if}
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">

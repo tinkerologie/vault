@@ -6,14 +6,22 @@
    *
    * Props:
    * - item: a Backup Run item result with auto_update { status, reason,
-   *   error, old_digest, new_digest }
+   *   error, old_digest, new_digest, container_down }
    */
   let { item } = $props()
 
   let update = $derived(item?.auto_update && typeof item.auto_update === 'object' ? item.auto_update : null)
   let status = $derived(update?.status || '')
   let label = $derived(
-    status === 'updated' ? 'Updated' : status === 'rolled_back' ? 'Rolled back' : status === 'failed' ? 'Update failed' : '',
+    status === 'updated'
+      ? 'Updated'
+      : status === 'rolled_back'
+        ? 'Rolled back'
+        : status === 'failed'
+          ? update?.container_down
+            ? 'Update failed: stopped'
+            : 'Update failed'
+          : '',
   )
   let detail = $derived.by(() => {
     if (status === 'updated') {
@@ -21,9 +29,10 @@
       return `Updated to a newer image after the backup${digests}.`
     }
     if (status === 'rolled_back') {
-      return `The new image failed (${update.error || 'no reason recorded'}); the container runs its previous image again.`
+      return `The new image failed (${update.error || 'no reason recorded'}); the container runs its previous image again. The appdata is not rolled back: if the new version changed it, restore this run's Restore Point.`
     }
-    return `The update did not complete: ${update?.error || 'no reason recorded'}.`
+    const down = update?.container_down ? ' The container is not running: start it from the Docker tab.' : ''
+    return `The update did not complete: ${update?.error || 'no reason recorded'}.${down}`
   })
 </script>
 
