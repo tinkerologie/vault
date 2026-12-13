@@ -642,3 +642,67 @@ func TestDrillDatabaseDumpUnknownKind(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 }
+
+// Each engine's checks and probes fail the drill, with what they saw, when
+// the server answers wrongly (#794).
+func TestDrillDatabaseDumpProbeFailures(t *testing.T) {
+	old := drillPoll
+	drillPoll = 5 * time.Millisecond
+	t.Cleanup(func() { drillPoll = old })
+	type override struct {
+		match  string
+		stdout string
+		exit   int
+	}
+	cases := []struct {
+		name string
+		kind DatabaseKind
+		ref  string
+		o    override
+		want string
+	}{
+		{"pg count fails", DatabasePostgres, "postgres:16", override{"SELECT count(*)", "", 1}, "counting databases"},
+		{"pg count garbage", DatabasePostgres, "postgres:16", override{"SELECT count(*)", "abc\n", 0}, "unexpected reply"},
+		{"mysql show fails", DatabaseMySQL, "mysql:8.4", override{"SHOW DATABASES", "", 1}, "SHOW DATABASES"},
+		{"mysql show empty", DatabaseMySQL, "mysql:8.4", override{"SHOW DATABASES", "\n", 0}, "returned nothing"},
+		{"mongo list fails", DatabaseMongoDB, "mongo:7", override{"listDatabases", "", 1}, "listDatabases"},
+		{"mongo list garbage", DatabaseMongoDB, "mongo:7", override{"listDatabases", "hello\n", 0}, "unexpected reply"},
+		{"redis check fails", DatabaseRedis, "redis:7.2", override{"check-rdb", "", 1}, "redis-check-rdb"},
+		{"redis dbsize garbage", DatabaseRedis, "redis:7.2", override{"DBSIZE", "x\n", 0}, "unexpected reply"},
+		{"redis never ready", DatabaseRedis, "redis:7.2", override{"PING", "LOADING\n", 0}, "did not"},
+		{"mongo never ready", DatabaseMongoDB, "mongo:7", override{"vault-ready", "starting\n", 0}, "did not"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDrillDocker(t)
+			id := "sha256:" + strings.Repeat("3", 64)
+			d.addImage(id, []string{tc.ref}, []string{"/data"}, "")
+			d.exec = func(cmd, env []string) (string, string, int) {
+				if strings.Contains(strings.Join(cmd, " "), tc.o.match) {
+					return tc.o.stdout, "", tc.o.exit
+				}
+				return healthyExec(cmd, env)
+			}
+			h := &ContainerHandler{cli: d}
+			req := drillRequest(t, tc.kind, "dump-bytes")
+			req.Image = DrillImage{Ref: tc.ref, ID: id}
+			req.Limits = DumpDrillLimits{Timeout: 300 * time.Millisecond}
+			res := h.DrillDatabaseDump(context.Background(), req)
+			if res.Status != DumpDrillFailed || !strings.Contains(res.Error, tc.want) {
+				t.Fatalf("result = %+v, want failed with %q", res, tc.want)
+			}
+			if len(d.removedIDs) != 1 {
+				t.Fatalf("removes = %v", d.removedIDs)
+			}
+		})
+	}
+}
+
+func TestDescribeDrillImageWithoutRef(t *testing.T) {
+	if got := describeDrillImage("", "sha256:"+strings.Repeat("a", 64)); got != "sha256:aaaaaaaaaaaa" {
+		t.Fatalf("got %q", got)
+	}
+	if got := describeDrillImage("redis:7", "sha256:abc"); got != "redis:7 (image abc)" {
+		t.Fatalf("got %q", got)
+	}
+}

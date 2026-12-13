@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/crypto"
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -242,3 +243,25 @@ func TestDrillDumpDedup(t *testing.T) {
 }
 
 func meta2Bytes(a, b []byte) int64 { return int64(len(a) + len(b)) }
+
+func TestDrillDumpLookups(t *testing.T) {
+	f := newListingFixture(t)
+	ctx := context.Background()
+	if _, err := f.r.ExtractDumpForDrill(ctx, db.RestorePoint{JobID: 999999}, "x", t.TempDir()); err == nil {
+		t.Error("a missing job extracted")
+	}
+	// A classic point with no directory for the item holds no dump.
+	if _, err := f.r.ExtractDumpForDrill(ctx, f.point("none", "full", 0, ""), "x", t.TempDir()); !errors.Is(err, errDrillDumpMissing) {
+		t.Errorf("missing item directory: %v", err)
+	}
+	// A deduplicated point on a Destination with no repository: the drill
+	// never creates one.
+	id := fmt.Sprintf("%x", make([]byte, 32))
+	rp := f.point("d1", "full", 0, `{"item_manifests":{"db":"`+id+`"}}`)
+	if _, err := f.r.ExtractDumpForDrill(ctx, rp, "db", t.TempDir()); err == nil {
+		t.Error("a deduplicated point without a repository extracted")
+	}
+	if entries, _ := os.ReadDir(f.root); len(entries) != 0 {
+		t.Fatalf("the drill wrote to the Destination: %v", entries)
+	}
+}

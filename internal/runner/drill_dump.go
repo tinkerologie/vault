@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path"
 	"sort"
 	"strings"
@@ -129,6 +130,10 @@ func (r *Runner) openDedupDrillDump(ctx context.Context, adapter storage.Adapter
 
 func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoint, itemName string) (drillDumpSource, error) {
 	entries, err := adapter.List(path.Join(rp.StoragePath, itemName))
+	if errors.Is(err, fs.ErrNotExist) {
+		// No directory for the item: it holds no dump either.
+		return drillDumpSource{}, errDrillDumpMissing
+	}
 	if err != nil {
 		return drillDumpSource{}, fmt.Errorf("listing the item's files: %w", err)
 	}

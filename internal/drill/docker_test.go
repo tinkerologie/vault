@@ -329,3 +329,27 @@ func TestContainerReaperRunsAtStartupAndMaintenanceOnly(t *testing.T) {
 	g := newFixture(t)
 	g.svc.Startup(context.Background())
 }
+
+func TestContainerKindDrillGuards(t *testing.T) {
+	k := ContainerKinds(func() (DumpDriller, error) { t.Fatal("Docker opened"); return nil, nil }, nil)[0].(ContainerKind)
+	ctx := context.Background()
+	if r := k.Drill(ctx, Workspace{}, Plan{Problem: "nothing"}); r.Status != db.DrillItemFailed || r.Error != "nothing" {
+		t.Errorf("problem = %+v", r)
+	}
+	if r := k.Drill(ctx, Workspace{}, Plan{Dump: true}); r.Status != db.DrillItemFailed || !strings.Contains(r.Error, "not restored") {
+		t.Errorf("no dump = %+v", r)
+	}
+	missing := Workspace{DumpPath: filepath.Join(t.TempDir(), "gone.sql"), Dump: &DumpRecord{Kind: "postgres"}}
+	if r := k.Drill(ctx, missing, Plan{Dump: true}); r.Status != db.DrillItemFailed || !strings.Contains(r.Error, "damaged") {
+		t.Errorf("missing file = %+v", r)
+	}
+	p := filepath.Join(t.TempDir(), "database.sql")
+	if err := os.WriteFile(p, []byte("SELECT 1;"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if r := k.Drill(cancelled, Workspace{DumpPath: p, Dump: &DumpRecord{Kind: "postgres"}}, Plan{Dump: true}); r.Status != db.DrillItemCancelled {
+		t.Errorf("cancelled = %+v", r)
+	}
+}
