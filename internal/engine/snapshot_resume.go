@@ -19,6 +19,25 @@ import (
 // rather than read the running container's live volumes.
 const SettingSnapshotViewRequired = "snapshot_view_required"
 
+// SettingRunningBeforeStop is the item setting a batch (a Container Group or
+// stop_all, #800) sets on a container it stopped before the container's own
+// backup: the backup then saves the container as running, so a restore
+// starts it again as it was before the batch took it down.
+const SettingRunningBeforeStop = "running_before_stop"
+
+// savedInspect returns the inspect to save in a backup: a container the
+// batch stopped (SettingRunningBeforeStop) is recorded as running. The
+// live inspect is not changed.
+func savedInspect(inspect container.InspectResponse, settings map[string]any) container.InspectResponse {
+	if before, _ := settings[SettingRunningBeforeStop].(bool); !before || inspect.State == nil || inspect.State.Running {
+		return inspect
+	}
+	state := *inspect.State
+	state.Running = true
+	inspect.State = &state
+	return inspect
+}
+
 // MetaSnapshotResume is the BackupResult.Meta key holding a container's
 // SnapshotResumeReport (#799).
 const MetaSnapshotResume = "snapshot_resume"

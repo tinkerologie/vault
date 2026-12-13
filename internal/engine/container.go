@@ -1205,7 +1205,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	warnNetworkDependency(inspect, item.Name)
 
 	configPath := filepath.Join(destDir, "config.json")
-	configData, err := json.MarshalIndent(inspect, "", "  ")
+	configData, err := json.MarshalIndent(savedInspect(inspect, item.Settings), "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshalling config: %w", err)
 	}
@@ -2756,7 +2756,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	}
 
 	// 1. Inspect JSON — used by RestoreChunked to recreate the container.
-	inspectBody, err := json.Marshal(inspect)
+	inspectBody, err := json.Marshal(savedInspect(inspect, item.Settings))
 	if err != nil {
 		return dedup.ID{}, fmt.Errorf("marshal inspect: %w", err)
 	}

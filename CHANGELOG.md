@@ -51,6 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 
 - Offer containers and other items that have left their job in the Restore wizard when their only Restore Points are older deduplicated backups that recorded no item type. Vault now takes the type from another Restore Point of the job or from the backup run that made the point, and leaves the item out when that evidence is missing or disagrees (#835).
+- Restore containers that a **Stop all containers** Job (or a Container Group) stopped before backing them up as running again. Their backups saved the stopped state, so a restore left them off; Vault now records that they were running before it stopped them (#800).
 
 ### Security
 
