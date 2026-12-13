@@ -26,7 +26,7 @@
     {
       value: 'abort',
       label: 'Abort backup and notify',
-      description: 'Vault does not power the VM off and backs nothing up for it. The item fails and the failure notification says why.',
+      description: 'Vault does not power the VM off and backs nothing up for it. If the VM finishes shutting down soon after, Vault starts it again. The item fails, the failure notification says why, and Vault does not retry the run for this alone.',
     },
   ]
 
