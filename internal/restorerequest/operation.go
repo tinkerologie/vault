@@ -241,20 +241,24 @@ func captureSource(ctx context.Context, database *db.DB, op *Operation) (string,
 func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 	target := op.Input.Destination
 	original := target == ""
-	if original {
-		items, err := database.GetJobItemsContext(ctx, op.Input.JobID)
-		if err != nil {
-			return fmt.Errorf("loading Job items: %w", err)
-		}
-		for _, item := range items {
-			if item.ItemType == "folder" && item.ItemName == op.Item.ItemName {
+	items, err := database.GetJobItemsContext(ctx, op.Input.JobID)
+	if err != nil {
+		return fmt.Errorf("loading Job items: %w", err)
+	}
+	inJob := false
+	for _, item := range items {
+		if item.ItemType == "folder" && item.ItemName == op.Item.ItemName {
+			inJob = true
+			if original {
 				settings, err := item.ParsedSettings()
 				if err == nil {
 					target, _ = settings["path"].(string)
 				}
-				break
 			}
+			break
 		}
+	}
+	if original {
 		op.ConfiguredPath = target
 	} else {
 		op.TargetChoice = "alternate"
@@ -277,6 +281,21 @@ func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 			flashRoot = target
 			target = flashOpts.ExtractionDir(target)
 		}
+	}
+	if !isFlash && !original && !inJob && flash.CheckRestoreTarget(target) != nil {
+		// A folder no longer in the Job may be an older Flash Drive Backup
+		// whose item was renamed or removed; Vault cannot tell from the
+		// Restore Point alone, so it keeps it off the boot drive.
+		return Invalid("this folder is no longer in the Job, so Vault cannot confirm it is not a Flash Drive Backup; choose a staging folder under /mnt or /tmp")
+	}
+	if !isFlash && target != "" && flash.CheckBootRootTarget(target) != nil {
+		// No folder goes over the boot drive, its config folder or a folder
+		// that holds them. This also covers an older Flash Drive Backup
+		// whose Job item has since lost the preset.
+		if !original {
+			return Invalid("a restore cannot write over the boot drive (/boot), its config folder or a folder that contains them; choose a staging folder under /mnt or /tmp")
+		}
+		op.Reasons = append(op.Reasons, "boot_drive_target")
 	}
 	if target == "" {
 		op.Reasons = append(op.Reasons, "original_target_unknown")

@@ -4981,6 +4981,9 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 			return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, dest, passphrase, filePaths, cleanDestination, reporter)
 		})
 	}
+	if err := r.checkBootDriveRoot(restorePoint, itemName, itemType, destination); err != nil {
+		return err
+	}
 	return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 }
 
@@ -6129,6 +6132,11 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	}
 	// Replace-don't-merge (issue #321).
 	item.Settings[engine.SettingCleanDestination] = cleanDestination
+	// The engine re-applies the boot-drive boundary to a Flash Drive item;
+	// it knows one from the preset, as a classic restore's settings carry.
+	if _, isFlash, _ := r.FlashRestorePoint(rp, itemName, itemType); isFlash {
+		item.Settings["preset"] = flash.Preset
+	}
 
 	admit := newBroadcastThrottle()
 	progress := func(name string, pct int, msg string) {

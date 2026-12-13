@@ -37,6 +37,7 @@ const (
 // flashBootOverwriteCode is the stable error code of a refused restore onto
 // the live boot drive.
 const flashBootOverwriteCode = "flash_boot_overwrite"
+const bootDriveTargetCode = "boot_drive_target"
 
 // FlashExportHandler serves the Flash Drive Backup downloads: the Unraid USB
 // Creator compatible ZIP and single files.
@@ -293,13 +294,18 @@ func setDownloadHeaders(w http.ResponseWriter, contentType, name string) {
 }
 
 // respondFlashRestoreError answers a restore the boot-drive boundary refused
-// with 409 and a stable code, and anything else as an internal error.
+// with 409 and a stable code (flash_boot_overwrite for a Flash Drive Backup,
+// boot_drive_target for any folder over /boot or /boot/config), and anything
+// else as an internal error.
 func respondFlashRestoreError(w http.ResponseWriter, err error) {
-	if errors.Is(err, flash.ErrBootOverwrite) {
+	switch {
+	case errors.Is(err, flash.ErrBootOverwrite):
 		respondJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": flashBootOverwriteCode})
-		return
+	case errors.Is(err, flash.ErrBootDriveRoot):
+		respondJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": bootDriveTargetCode})
+	default:
+		respondInternalError(w, err)
 	}
-	respondInternalError(w, err)
 }
 
 // holdsAFile reports whether the staged tree has at least one regular file,

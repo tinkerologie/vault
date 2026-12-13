@@ -174,6 +174,11 @@ func TestRecoverCommandErrors(t *testing.T) {
 				args []string
 				want string
 			}{"boot drive alias", []string{"extract", "--path", root, "--point", "Docs/latest", "--to", "/mnt/../boot/"}, "live boot drive"},
+			struct {
+				name string
+				args []string
+				want string
+			}{"proc magic link", []string{"extract", "--path", root, "--point", "Docs/latest", "--to", "/proc/1/root/flash/config"}, "system folder"},
 		)
 	}
 	for _, tc := range cases {

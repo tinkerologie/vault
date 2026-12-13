@@ -108,3 +108,84 @@ func TestMCPRestoreItemRefusesFlashDriveBootOverwrite(t *testing.T) {
 		t.Fatalf("MCP boot-drive alias was not refused: %s", body)
 	}
 }
+
+// TestRestoreRequestKeepsOlderFlashPointsOffTheBootDrive is review finding 1
+// at the Assistant Key entry points (REST and MCP restore_item): a point whose
+// Job item was renamed, removed or replaced by a plain folder at /boot.
+func TestRestoreRequestKeepsOlderFlashPointsOffTheBootDrive(t *testing.T) {
+	plugin := "/boot/config/plugins/vault-797-review"
+	scenarios := []struct {
+		name   string
+		change string // SQL on the fixture's only Job item
+		reason string // expected ineligibility reason for the original location
+	}{
+		{"replaced by a plain folder at /boot", `UPDATE job_items SET settings = '{"path":"/boot"}'`, "flash_boot_overwrite"},
+		{"renamed", `UPDATE job_items SET item_name = 'Boot stick'`, "original_target_unknown"},
+		{"deleted", `DELETE FROM job_items`, "original_target_unknown"},
+	}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			d := testDB(t)
+			srv := NewServer(d, ServerConfig{})
+			t.Cleanup(srv.mcp.Close)
+			key := issueAssistantKey(t, srv, "Flash review assistant")
+			grantRestoreRequests(t, srv, key.ID, true)
+			job, point, _, _ := requestFolderFixture(t, d)
+			if _, err := d.Exec(sc.change); err != nil {
+				t.Fatal(err)
+			}
+
+			original := submitFolderRequest(t, srv, key.Key, job, point, "")
+			if original.Eligible || !slices.Contains(original.Reasons, sc.reason) {
+				t.Errorf("REST original location: eligible=%v reasons=%v, want %s", original.Eligible, original.Reasons, sc.reason)
+			}
+			body := fmt.Sprintf(`{"job_id":%d,"restore_point_id":%d,"item_name":"archive","write_mode":"merge","destination":%q}`, job, point, plugin)
+			if w := callRestoreRequest(srv, http.MethodPost, restoreRequestsPath, remotePeer, key.Key, body); w.Code != http.StatusBadRequest {
+				t.Errorf("REST plugin folder on the boot drive = %d %s, want 400", w.Code, w.Body)
+			}
+
+			client := legacyMCPClient(t, srv, loopbackPeer, key.Key)
+			_, toolError, out := legacyMCPRestore(t, client, fmt.Sprintf(`{"job_id":%d,"restore_point_id":%d,"item_type":"folder","item_name":"archive","clean_destination":false,"destination":%q}`, job, point, plugin))
+			if !toolError {
+				t.Errorf("MCP plugin folder on the boot drive was accepted: %s", out)
+			}
+		})
+	}
+}
+
+// TestRestoreRequestRefusesAPlainFolderOverTheBootDriveRoot: any folder, not
+// only a Flash Drive Backup, is kept off /boot and /boot/config.
+func TestRestoreRequestRefusesAPlainFolderOverTheBootDriveRoot(t *testing.T) {
+	d := testDB(t)
+	srv := NewServer(d, ServerConfig{})
+	key := issueAssistantKey(t, srv, "Plain folder assistant")
+	grantRestoreRequests(t, srv, key.ID, true)
+	job, point, _, _ := requestFolderFixture(t, d)
+	for _, dest := range []string{"/boot", "/boot/config", "/boot/config/"} {
+		body := fmt.Sprintf(`{"job_id":%d,"restore_point_id":%d,"item_name":"archive","write_mode":"merge","destination":%q}`, job, point, dest)
+		if w := callRestoreRequest(srv, http.MethodPost, restoreRequestsPath, remotePeer, key.Key, body); w.Code != http.StatusBadRequest {
+			t.Errorf("plain folder to %q = %d %s, want 400", dest, w.Code, w.Body)
+		}
+	}
+	if _, err := d.Exec(`UPDATE job_items SET settings = '{"path":"/boot/config"}'`); err != nil {
+		t.Fatal(err)
+	}
+	// A plain folder item at /boot/config counts as the boot drive's config.
+	original := submitFolderRequest(t, srv, key.Key, job, point, "")
+	if original.Eligible || !slices.Contains(original.Reasons, "flash_boot_overwrite") {
+		t.Errorf("plain /boot/config item in place: eligible=%v reasons=%v", original.Eligible, original.Reasons)
+	}
+	// A folder item whose path holds the boot drive (here /) is refused too.
+	d = testDB(t)
+	srv = NewServer(d, ServerConfig{})
+	key = issueAssistantKey(t, srv, "Root folder assistant")
+	grantRestoreRequests(t, srv, key.ID, true)
+	job, point, _, _ = requestFolderFixture(t, d)
+	if _, err := d.Exec(`UPDATE job_items SET settings = '{"path":"/"}'`); err != nil {
+		t.Fatal(err)
+	}
+	root := submitFolderRequest(t, srv, key.Key, job, point, "")
+	if root.Eligible || !slices.Contains(root.Reasons, "boot_drive_target") {
+		t.Errorf("folder item at / in place: eligible=%v reasons=%v", root.Eligible, root.Reasons)
+	}
+}

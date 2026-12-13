@@ -180,12 +180,21 @@ func TestNonFlashFolderIsNotGuarded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "plugin-custom", Settings: `{"path":"/boot/config/plugins/demo"}`}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := database.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "boot-custom", Settings: `{"path":"/boot"}`}); err != nil {
 		t.Fatal(err)
 	}
 	rp := db.RestorePoint{JobID: jobID}
-	if err := r.CheckFlashRestoreTarget(rp, "boot-custom", "folder", ""); err != nil {
-		t.Errorf("custom /boot folder = %v, want nil (only Flash Drive items are guarded)", err)
+	// A custom folder deeper on the boot drive restores in place as before.
+	if err := r.CheckFlashRestoreTarget(rp, "plugin-custom", "folder", ""); err != nil {
+		t.Errorf("custom plugin folder = %v, want nil", err)
+	}
+	// A custom folder of the whole boot drive is treated as one (review
+	// finding 1: it may have replaced a Flash Drive item).
+	if err := r.CheckFlashRestoreTarget(rp, "boot-custom", "folder", ""); !errors.Is(err, flash.ErrBootOverwrite) {
+		t.Errorf("custom /boot folder = %v, want ErrBootOverwrite", err)
 	}
 	if err := r.CheckFlashRestoreTarget(rp, "anything", "container", ""); err != nil {
 		t.Errorf("container = %v, want nil", err)
@@ -213,11 +222,15 @@ func TestApprovedFlashRestoreRechecksTheBootDrive(t *testing.T) {
 			t.Errorf("%s: err = %v, want refused=%v", c.name, err, c.want)
 		}
 	}
-	// A plain folder plan with no flash marker passes untouched.
+	// A plain folder plan with no flash marker passes untouched, except over
+	// the boot drive's root or config folder.
 	plain := plan
 	plain.Item.ItemName = "other"
-	if err := f.r.checkApprovedFlashTarget(plain, FolderRestoreWork{Target: engineTarget("/boot", true)}); err != nil {
+	if err := f.r.checkApprovedFlashTarget(plain, FolderRestoreWork{Target: engineTarget("/boot/config/plugins/demo", true)}); err != nil {
 		t.Errorf("non-flash plan = %v", err)
+	}
+	if err := f.r.checkApprovedFlashTarget(plain, FolderRestoreWork{Target: engineTarget("/boot", true)}); !errors.Is(err, flash.ErrBootDriveRoot) {
+		t.Errorf("non-flash plan over /boot = %v, want ErrBootDriveRoot", err)
 	}
 }
 

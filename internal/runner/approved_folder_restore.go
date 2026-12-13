@@ -33,6 +33,15 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 	if err := r.checkApprovedFlashTarget(plan, work); err != nil {
 		return err
 	}
+	var flashRoot *os.Root
+	if work.Flash {
+		pinned, err := flash.PinRestoreRoot(work.FlashRoot)
+		if err != nil {
+			return err
+		}
+		flashRoot = pinned
+		defer flashRoot.Close()
+	}
 	stageOverride, _ := r.db.GetSetting("staging_dir_override", docsmeta.DefaultFor("staging_dir_override"))
 	stage, cleanup, err := tempdir.CreateRestoreDirOutside(stageOverride, work.Target.Resolved)
 	if err != nil {
@@ -116,10 +125,12 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 		}
 		pruneStagedFolder(plan.Point.ID, work.Target.Resolved, steps, writes)
 	}
-	if work.Flash {
-		if _, err := flash.DisableArrayAutostartIn(work.FlashRoot); err != nil {
+	if flashRoot != nil {
+		res, err := flash.DisableArrayAutostartInRoot(flashRoot)
+		if err != nil {
 			return fmt.Errorf("applying the startArray safeguard: %w", err)
 		}
+		r.logArrayStartSafeguard(reporter.RunID, res)
 	}
 	approved.checks = append(approved.checks, FolderRestoreCompleted)
 	return nil
@@ -134,7 +145,7 @@ func (r *Runner) checkApprovedFlashTarget(plan ApprovedRestorePlan, work FolderR
 		return err
 	}
 	if !isFlash && !work.Flash {
-		return nil
+		return flash.CheckBootRootTarget(work.Target.Resolved)
 	}
 	if !work.Flash || work.Target.Original {
 		return errFlashInPlace

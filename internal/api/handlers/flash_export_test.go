@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -354,4 +356,95 @@ func mustJob(t *testing.T, d *db.DB, id int64) db.Job {
 		t.Fatal(err)
 	}
 	return job
+}
+
+// TestRestoreHandlerKeepsOlderFlashPointsOffTheBootDrive is review finding 1
+// at POST /jobs/{id}/restore: a legacy point (folder_meta.json records /boot,
+// no preset) whose Job item was renamed, removed or replaced by a plain
+// folder at /boot.
+func TestRestoreHandlerKeepsOlderFlashPointsOffTheBootDrive(t *testing.T) {
+	plugin := "/boot/config/plugins/vault-797-review"
+	for _, sc := range []struct{ name, change string }{
+		{"replaced by a plain folder at /boot", `UPDATE job_items SET settings = '{"path":"/boot"}'`},
+		{"renamed", `UPDATE job_items SET item_name = 'Boot stick'`},
+		{"deleted", `DELETE FROM job_items`},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			f := newFlashHandlerFixture(t, flashBoot, "")
+			dest, err := f.db.GetStorageDestination(mustJob(t, f.db, f.jobID).StorageDestID)
+			var cfg struct{ Path string }
+			if err != nil || json.Unmarshal([]byte(dest.Config), &cfg) != nil {
+				t.Fatalf("destination: %v", err)
+			}
+			_ = filepath.WalkDir(cfg.Path, func(p string, d fs.DirEntry, err error) error {
+				if err == nil && d.Name() == "folder_meta.json" {
+					return os.WriteFile(p, []byte(`{"path":"/boot","name":"Flash Drive"}`), 0o600)
+				}
+				return nil
+			})
+			if _, err := f.db.Exec(sc.change); err != nil {
+				t.Fatal(err)
+			}
+			restore := func(destination string) *httptest.ResponseRecorder {
+				body := fmt.Sprintf(`{"restore_point_id":%d,"items":["Flash Drive"],"destination":%q}`, f.point.ID, destination)
+				req := withURLParam(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)), "id", fmt.Sprint(f.jobID))
+				w := httptest.NewRecorder()
+				f.jobs.Restore(w, req)
+				return w
+			}
+			for _, destination := range []string{"", plugin} {
+				w := restore(destination)
+				switch w.Code {
+				case http.StatusConflict, http.StatusBadRequest:
+					continue // refused up front
+				case http.StatusAccepted, http.StatusOK:
+					// Accepted for a background run: the run must refuse.
+					if run := waitRestoreRun(t, f.db, f.jobID); run.Status != "failed" || !strings.Contains(run.Log, "boot drive") {
+						t.Errorf("destination %q: restore run = %s %q, want it refused for the boot drive", destination, run.Status, run.Log)
+					}
+				default:
+					t.Errorf("destination %q = %d %s", destination, w.Code, w.Body)
+				}
+			}
+			if sc.name == "replaced by a plain folder at /boot" {
+				if w := restore(""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), flashBootOverwriteCode) {
+					t.Errorf("in place = %d %s, want 409 %s", w.Code, w.Body, flashBootOverwriteCode)
+				}
+			}
+		})
+	}
+}
+
+func TestRestoreHandlerRefusesAPlainFolderOverTheBootDriveRoot(t *testing.T) {
+	f := newFlashHandlerFixture(t, flashBoot, "")
+	if err := f.db.UpdateJobItemSettings(f.itemID, `{"path":"/"}`); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"restore_point_id":%d,"items":["Flash Drive"]}`, f.point.ID)
+	req := withURLParam(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)), "id", fmt.Sprint(f.jobID))
+	w := httptest.NewRecorder()
+	f.jobs.Restore(w, req)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), bootDriveTargetCode) {
+		t.Errorf("plain folder at / in place = %d %s, want 409 %s", w.Code, w.Body, bootDriveTargetCode)
+	}
+}
+
+// waitRestoreRun waits for the Job's latest restore run to finish.
+func waitRestoreRun(t *testing.T, d *db.DB, jobID int64) db.JobRun {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, err := d.GetJobRuns(jobID, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, run := range runs {
+			if run.RunType == "restore" && run.Status != "running" {
+				return run
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("restore run did not finish")
+	return db.JobRun{}
 }
