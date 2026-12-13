@@ -58,6 +58,10 @@ _Avoid_: database backup, raw file copy
 The companion record (`database.meta.json`, or `__dbdump_meta__` on a Deduplicated Destination) stored beside each Database Dump, naming its kind, uncompressed size, validation result and whether it holds an oplog.
 _Avoid_: dump manifest, dump header
 
+**SQLite Online Backup**:
+The Database Dump of SQLite databases inside a container's volumes or a folder item: a host-side copy taken with SQLite's online backup, verified with `integrity_check` or `quick_check`, and archived in place of the live database file and its `-wal`, `-shm` and `-journal` files.
+_Avoid_: SQLite dump, raw SQLite copy
+
 **Pre-Stop Dump Hook**:
 The container engine step that captures a running container's Database Dump before the container is stopped, callable on its own by pipelines that stop containers themselves.
 _Avoid_: pre-script, dump step
