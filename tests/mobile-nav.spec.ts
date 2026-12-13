@@ -469,7 +469,8 @@ test.describe('target sizes at 375 px on touch (#530)', () => {
     return total;
   }
 
-  for (const tab of SETTINGS_TABS.slice(0, 3)) {
+  // Notifications has no tooltips: its fields carry visible help (#783).
+  for (const tab of ['General', 'Engine', 'Security']) {
     test(`measured info buttons: Settings ${tab}`, async ({ page }) => {
       await setupVaultMockApi(page);
       await waitForPage(page, '#/settings', 'Settings');

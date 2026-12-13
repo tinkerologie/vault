@@ -301,6 +301,31 @@ export interface VaultMockOptions {
   historyRuns?: Record<string, unknown>[];
   /** Anomalies served by GET /anomalies; defaults to one open size spike. */
   anomalies?: Record<string, unknown>[];
+  /** Notification Channels to start from; defaults to the built-in Unraid channel only. */
+  notificationChannels?: Record<string, unknown>[];
+}
+
+/** The masked-secret marker the API returns in place of a stored secret. */
+export const MASKED_SECRET = '••••••••';
+
+/** The Notification Channel event catalog, as GET /notifications/events serves it. */
+export const NOTIFICATION_EVENTS = [
+  { key: 'backup.success', label: 'Backup succeeded', group: 'Backups' },
+  { key: 'backup.partial', label: 'Backup partly failed', group: 'Backups' },
+  { key: 'backup.failure', label: 'Backup failed', group: 'Backups' },
+  { key: 'backup.items_missing', label: 'Backup items missing', group: 'Backups' },
+  { key: 'restore.failure', label: 'Restore failed', group: 'Restores' },
+  { key: 'anomaly', label: 'Anomaly detected', group: 'Anomalies' },
+];
+
+/** The built-in Unraid channel as a fresh install has it. */
+export function mockUnraidChannel(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 1, name: 'Unraid', type: 'unraid', enabled: true, builtin: true,
+    events: ['backup.partial', 'backup.failure', 'restore.failure', 'anomaly'],
+    min_anomaly_severity: '', config: {}, credentials_locked: false, warnings: [], job_count: 0,
+    last_sent_at: null, last_error: '', last_error_at: null, ...overrides,
+  };
 }
 
 export async function setupVaultMockApi(page: Page, options: VaultMockOptions = {}) {
@@ -379,6 +404,25 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       detected_at: '2026-10-05T02:00:00Z',
     },
   ];
+
+  // Notification Channels and the Global Dead Man's Switch (#783, #788).
+  // Secret config values are masked on the way out; the masked marker on the
+  // way in keeps the stored value, as the API does.
+  const channelSecrets = ['webhook_url', 'token', 'password', 'user_key', 'auth_header', 'secret'];
+  let notificationChannels: Record<string, any>[] = (options.notificationChannels ?? [mockUnraidChannel()]).map((c) => ({ ...c }));
+  let nextChannelId = Math.max(1, ...notificationChannels.map((c) => Number(c.id))) + 1;
+  const maskChannel = (c: Record<string, any>) => ({
+    ...c,
+    config: Object.fromEntries(Object.entries(c.config ?? {}).map(([k, v]) => [k, channelSecrets.includes(k) && v ? MASKED_SECRET : v])),
+  });
+  const mergeChannelConfig = (stored: Record<string, any>, incoming: Record<string, any> = {}) =>
+    Object.fromEntries(Object.entries(incoming).map(([k, v]) => [k, v === MASKED_SECRET ? stored[k] : v]));
+  let deadMansSwitch: Record<string, any> = {
+    job_id: 0, configured: false, enabled: false, mode: 'healthchecks', push_url: '', interval: '15m',
+    treat_partial_unhealthy: false, withhold_unhealthy: false, partial_healthy: false, credentials_locked: false,
+    plaintext_http: false, last_ping_at: null, last_status: '', last_error: '', last_error_at: null,
+    modes: ['healthchecks', 'uptime_kuma', 'generic'], intervals: ['5m', '15m', '30m', '1h', '6h', '24h'],
+  };
 
   let settingsState: Record<string, string> = {
     retention_days: '30',
@@ -1426,6 +1470,54 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({ sessions: [] }),
       });
+    }
+
+    if (path === '/api/v1/notifications/events' && method === 'GET') {
+      return route.fulfill({
+        json: {
+          events: NOTIFICATION_EVENTS,
+          providers: [{ type: 'discord', label: 'Discord' }, { type: 'email', label: 'Email' }, { type: 'ntfy', label: 'ntfy' }, { type: 'unraid', label: 'Unraid' }],
+        },
+      });
+    }
+    if (path === '/api/v1/notifications/channels/test' && method === 'POST') {
+      return route.fulfill({ json: { message: 'Test notification sent' } });
+    }
+    if (path === '/api/v1/notifications/channels') {
+      if (method === 'POST') {
+        const body = request.postDataJSON();
+        const created = { ...mockUnraidChannel(), ...body, id: nextChannelId++, builtin: false };
+        notificationChannels.push(created);
+        return route.fulfill({ status: 201, json: maskChannel(created) });
+      }
+      return route.fulfill({ json: notificationChannels.map(maskChannel) });
+    }
+    const channelMatch = path.match(/^\/api\/v1\/notifications\/channels\/(\d+)(\/test)?$/);
+    if (channelMatch) {
+      const channel = notificationChannels.find((c) => c.id === Number(channelMatch[1]));
+      if (!channel) return route.fulfill({ status: 404, json: { error: 'notification channel not found' } });
+      if (channelMatch[2] && method === 'POST') return route.fulfill({ json: { message: 'Test notification sent' } });
+      if (method === 'PUT') {
+        const body = request.postDataJSON();
+        Object.assign(channel, body, body.config ? { config: mergeChannelConfig(channel.config, body.config) } : {});
+        return route.fulfill({ json: maskChannel(channel) });
+      }
+      if (method === 'DELETE') {
+        notificationChannels = notificationChannels.filter((c) => c !== channel);
+        return route.fulfill({ json: { jobs_reverted: 0 } });
+      }
+      return route.fulfill({ json: { ...maskChannel(channel), jobs: [] } });
+    }
+    if (path === '/api/v1/dead-mans-switch') {
+      if (method === 'PUT') {
+        const body = request.postDataJSON();
+        const pushUrl = body.push_url === MASKED_SECRET ? deadMansSwitch.push_url : body.push_url;
+        deadMansSwitch = { ...deadMansSwitch, ...body, push_url: pushUrl, configured: true };
+      }
+      return route.fulfill({ json: { ...deadMansSwitch, push_url: deadMansSwitch.push_url ? MASKED_SECRET : '' } });
+    }
+    if (path === '/api/v1/dead-mans-switch/test' && method === 'POST') {
+      return route.fulfill({ json: { status_code: 200, latency_ms: 42 } });
     }
 
     return route.fulfill({
