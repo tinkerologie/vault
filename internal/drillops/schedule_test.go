@@ -321,3 +321,60 @@ func TestDefaultJitterIsBounded(t *testing.T) {
 		t.Fatal("cancelled sleep reported success")
 	}
 }
+
+// A Job moved to another Destination while deferring is checked against the
+// new one; a Job whose schedule is cleared while deferring stops waiting.
+func TestScheduledDrillRereadsTheJobWhileDeferring(t *testing.T) {
+	d := openDB(t)
+	job, _ := scheduledJob(t, d, "dbs", true)
+	busyDest := job.StorageDestID
+	freeDest, err := d.CreateStorageDestination(db.StorageDestination{Name: "free", Type: "local", Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The running backup belongs to another Job on the old Destination.
+	other, err := d.CreateJob(db.Job{Name: "other", Enabled: true, BackupTypeChain: "full", StorageDestID: busyDest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateJobRun(db.JobRun{JobID: other, Status: "running", RunType: "backup"}); err != nil {
+		t.Fatal(err)
+	}
+	drills := &fakeDrills{}
+	s, waits := newTestSchedule(t, d, drills, Options{DeferRetry: 10 * time.Minute, MaxDefer: time.Hour})
+	waits.hook = func(n int) {
+		if n == 2 { // first deferral wait: move the Job
+			moved, _ := d.GetJob(job.ID)
+			moved.StorageDestID = freeDest
+			if err := d.UpdateJob(moved); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	s.Trigger(job.ID)
+	s.Wait()
+	if len(drills.requests()) != 1 {
+		t.Fatalf("drill did not run once the Job moved to a free Destination: waits %v", waits.all())
+	}
+
+	waits.hook = func(n int) {
+		if n == 4 { // jitter of the second trigger, then a deferral wait
+			cleared, _ := d.GetJob(job.ID)
+			cleared.StorageDestID = busyDest
+			cleared.DrillSchedule = ""
+			if err := d.UpdateJob(cleared); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	moved, _ := d.GetJob(job.ID)
+	moved.StorageDestID = busyDest
+	if err := d.UpdateJob(moved); err != nil {
+		t.Fatal(err)
+	}
+	s.Trigger(job.ID)
+	s.Wait()
+	if len(drills.requests()) != 1 {
+		t.Fatal("drilled after the schedule was cleared")
+	}
+}

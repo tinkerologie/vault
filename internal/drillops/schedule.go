@@ -200,9 +200,13 @@ func (s *Schedule) waitForDestination(ctx context.Context, job db.Job) bool {
 			return false
 		}
 		deferred += s.opts.DeferRetry
-		if job, ok := s.currentJob(job.ID); !ok || job.StorageDestID == 0 {
+		// Re-read the Job: it may have been disabled, unscheduled or moved
+		// to another Destination while waiting.
+		current, ok := s.currentJob(job.ID)
+		if !ok || current.StorageDestID == 0 {
 			return false
 		}
+		job = current
 	}
 }
 
