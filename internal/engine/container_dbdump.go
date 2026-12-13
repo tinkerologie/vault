@@ -222,9 +222,12 @@ type LiveDumpRequest struct {
 	ItemName    string
 	Image       string
 	Env         []string
-	Running     bool
-	Restarting  bool
-	Status      string
+	// Args is the container's Entrypoint followed by its Cmd; the
+	// MongoDB and Redis/Valkey engines read server flags from it (#792).
+	Args       []string
+	Running    bool
+	Restarting bool
+	Status     string
 	// StageDir is where the uncompressed dump is staged until a backup path
 	// compresses or chunks it. Empty means the directory set with
 	// WithDatabaseDumpStageDir, and only then the system temp directory —
@@ -446,7 +449,7 @@ func (h *ContainerHandler) captureDatabaseDump(ctx context.Context, req LiveDump
 		return nil, nil
 	}
 	dump := &LiveDatabaseDump{
-		Artifact: DatabaseDumpFile,
+		Artifact: DatabaseDumpArtifact(kind),
 		Report:   DatabaseDumpReport{ItemName: req.ItemName, Meta: DatabaseDumpMeta{Kind: kind}},
 	}
 	fail := func(err error) (*LiveDatabaseDump, error) {
@@ -465,6 +468,9 @@ func (h *ContainerHandler) captureDatabaseDump(ctx context.Context, req LiveDump
 		return fail(fmt.Errorf("database dump requested for %s but the container is %s; "+
 			"a dump needs the server running — use the one-by-one container mode, or start the container",
 			req.ItemName, containerStateDescription(req.Status, req.Restarting)))
+	}
+	if isExecDumpKind(kind) {
+		return h.captureExecDump(ctx, req, kind, dump, sink) // MongoDB, Redis/Valkey (#792)
 	}
 	creds := databaseCredentials(kind, req.Env)
 	if err := validateDumpCredentials(kind, creds); err != nil {
@@ -629,6 +635,7 @@ func liveDumpRequest(containerID, itemName string, inspect container.InspectResp
 	req := LiveDumpRequest{ContainerID: containerID, ItemName: itemName, Progress: progress}
 	if inspect.Config != nil {
 		req.Image, req.Env = inspect.Config.Image, inspect.Config.Env
+		req.Args = containerArgs(inspect.Config.Entrypoint, inspect.Config.Cmd)
 	}
 	if inspect.State != nil {
 		req.Running, req.Restarting, req.Status = inspect.State.Running, inspect.State.Restarting, string(inspect.State.Status)

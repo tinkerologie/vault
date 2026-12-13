@@ -100,6 +100,11 @@ Snapshot-and-Resume (#799):
 - Per container item `settings.snapshot_resume`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. `no_stop` wins over it.
 - Each container entry in a Backup Run's per-item `log` can carry `snapshot_mode` (`zfs`, `btrfs`, `fallback` or `disabled`), `snapshot_fallback_reason` (only with `fallback`) and `container_downtime_ms`. A fallback is informational and does not make the run partial.
 
+Cold VM backup fields on the job payload (#836). They apply only when `vm_mode` is `cold`:
+
+- `vm_shutdown_timeout_seconds`: how long Vault waits for each running VM to shut down gracefully, `30`–`3600`. `POST` defaults it to `300`; a `PUT` that omits it (or sends `0`) keeps the saved value. Jobs created before this field have `300`.
+- `vm_shutdown_failure_policy`: `force` (default; power the VM off, continue, write a run-log warning, record `vm_forced_poweroff` in the item's run result and send the `vm.forced_poweroff` notification even when the backup succeeds) or `abort` (do not power the VM off or back it up; the item fails with the VM, timeout, policy and final domain state, its run result records `vm_shutdown_aborted`, and the Backup Run's failure or partial notification includes the reason). With `abort`, Vault sends no further shutdown and no power-off. It keeps watching for the same timeout again (at most 5 minutes) and starts the VM if it reaches shut off, since the shutdown request cannot be withdrawn; `vm_shutdown_aborted` holds `timeout_seconds`, `final_state`, `restarted` and any `restore_error`. A VM found paused is left paused. A failed run whose only failed items are aborted shutdowns is not retried automatically. A `PUT` that omits it keeps the saved value. Out-of-range values are rejected with `400`. Cancelling a run never forces a power-off.
+
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
 | Method | Endpoint                                           | Description                                                                                                                                                     |
@@ -391,13 +396,58 @@ Notification Channels are where Vault sends backup, restore and Anomaly alerts (
 
 A channel has `id`, `name` (1–64 characters, unique ignoring case), `type`, `enabled`, `builtin`, `events` (event keys), `min_anomaly_severity` (`""`, `info`, `warning` or `critical`; empty defers to the global and per-Job Anomaly settings), and `config`, the provider settings. Responses add `credentials_locked`, `warnings` (`plaintext_lan` when the channel sends over plain HTTP on the LAN), `job_count`, `last_sent_at`, `last_error` and `last_error_at`.
 
-Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the like) are sealed at rest and every read returns them as `"••••••••"`. Send the marker back to keep the stored value. Changing a destination while sending a marker is refused with `400`: re-enter the secrets so they cannot be sent somewhere new. A destination is a provider's server URL, or a masked URL such as `webhook_url` retyped to another scheme, host or port. A sealed value or a marker with no stored value is refused. The draft test accepts an optional `id`, applying the same rules against that saved channel.
+Secrets in `config` (`webhook_url`, `user_key`, `auth_header`, `secret` and the like) are sealed at rest and every read returns them as `"••••••••"`. Send the marker back to keep the stored value. Changing a destination while sending a marker is refused with `400`: re-enter the secrets so they cannot be sent somewhere new. A destination is a provider's server URL, or a masked URL such as `webhook_url`; either counts as changed when its scheme, host, port, path or query differs (host case, a default port and a trailing slash don't count). A sealed value or a marker with no stored value is refused. The draft test accepts an optional `id`, applying the same rules against that saved channel.
 
 The built-in Unraid channel cannot be created, renamed or deleted (`409`). A channel's `type` cannot change. A duplicate name returns `409`. A test to a channel whose secrets this server's `vault.key` cannot open returns `409` (Credentials Locked); a failed delivery returns `502` with the provider's error, secrets removed. Create, update and the draft test validate every setting; a saved channel's own test and real alerts send with invalid optional settings left out.
 
 Operator endpoints must not resolve to loopback, link-local, multicast, cloud metadata or Tailscale service addresses, or to an IPv6 form carrying one of those. Private LAN hosts are allowed, including this server's own LAN address and its Docker containers, so a receiver such as ntfy or Gotify can run on the same server. Plain HTTP is allowed only to private LAN addresses (RFC 1918, IPv6 ULA, `100.64.0.0/10`).
 
-Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
+### Provider settings
+
+`config` holds these settings. Secrets are marked _(secret)_. Numbers may be sent as JSON numbers or strings.
+
+| `type`     | Settings                                                                                                                                                                                                                                                           |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `discord`  | `webhook_url` _(secret)_, `bot_username`, `bot_avatar_url`, `mention_role_id`, `mention_on` (`never`, `failure`, `always`)                                                                                                                                         |
+| `ntfy`     | `server_url` (default `https://ntfy.sh`), `topic` (1–64 of `A–Z a–z 0–9 - _`), either `token` _(secret)_ or `username` and `password` _(secret)_, `priority` (1–5; default: failures 4, warnings and info 3, successes 2)                                          |
+| `pushover` | `token` _(secret, application token)_, `user_key` _(secret)_, `device` (comma-separated names), `sound`, `priority` (-2–2; default: failures 1, successes -1, otherwise 0), and for priority 2 `retry` (≥ 30 s, default 60) and `expire` (≤ 10800 s, default 3600) |
+| `gotify`   | `server_url`, `token` _(secret, application token; sent only as `X-Gotify-Key`)_, `priority` (0–10; default: failures 8, warnings 5, info 4, successes 2)                                                                                                          |
+| `slack`    | `webhook_url` _(secret, `https://hooks.slack.com/services/…`)_                                                                                                                                                                                                     |
+| `telegram` | `token` _(secret, bot token)_, `chat_id` (numeric ID or `@channel`), `message_thread_id` (forum topic, optional)                                                                                                                                                   |
+| `webhook`  | `webhook_url` _(secret)_, `auth_header` _(secret, sent as `Authorization`)_, `secret` _(secret, 16–512 characters)_                                                                                                                                                |
+
+Discord, Slack, Pushover and Telegram reach only their fixed HTTPS hosts. ntfy, Gotify and the Generic Webhook use the operator endpoint rules above.
+
+The Generic Webhook POSTs `application/json` with an `X-Vault-Event` header and this body:
+
+```json
+{
+  "schema_version": 1,
+  "event": "backup.failure",
+  "severity": "critical",
+  "title": "❌ Backup Failed",
+  "summary": "Backup job 'Nightly' failed",
+  "details": "all 3 items failed",
+  "timestamp": "2026-12-13T01:02:03Z",
+  "job": "Nightly",
+  "fields": [{ "name": "Duration", "value": "5m 3s" }]
+}
+```
+
+`event` is a registered event key, or `test` for a channel test. `severity` is `success`, `info`, `warning` or `critical`. `job` is set for Backup Run events and `null` otherwise. New fields may be added without changing `schema_version`. With a `secret`, the request carries `X-Vault-Signature-256: sha256=<hex>`, the HMAC-SHA256 of the raw body keyed with the secret; compare it in constant time before trusting the body. A receiver's response body is never shown, only its HTTP status.
+
+Backup events are also gated by each Job's `notify_on`: a channel receives a backup alert only when both the Job and the channel want it. The warning event `vm.forced_poweroff` (a cold VM backup powered a guest off) and `backup.items_missing` are not gated by `notify_on` but follow the Job's channel selection. New channels subscribe to every event; on upgrade, every channel subscribed to `backup.failure` is subscribed to `vm.forced_poweroff` once. Retired settings (`notifications_enabled` and the `discord_*` keys) are migrated once on upgrade and refused by `PUT /settings`.
+
+An `email` channel (Email (SMTP), #787) takes these `config` settings:
+
+- `host`: a host name or IP address, without a scheme or port. Required.
+- `port`: optional. It defaults to `587` for STARTTLS, `465` for SMTPS and `25` for `none`.
+- `tls_mode`: `starttls` (the default; the server must offer STARTTLS), `smtps` (TLS from the first byte) or `none`.
+- `username` and `password`: optional, but each needs the other. The `password` is sealed and masked. `none` refuses a password.
+- `from`: one address, such as `Vault <vault@example.com>`. Required.
+- `to`: up to 10 comma-separated addresses. Required.
+
+Changing `host`, `port` or `tls_mode` while sending the password marker returns `400`: a blank port follows the mode, so a mode change can move the password to another port. `none` is allowed only to private LAN addresses and adds the `plaintext_lan` warning. Settings containing line breaks or other control characters are refused. Mail is sent as `text/plain` and `text/html`. A delivery stops after 15 seconds, when its request is cancelled, or once the server has sent 64 KiB, and its error text is capped at 512 bytes.
 
 ## Dead Man's Switch
 

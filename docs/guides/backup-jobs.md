@@ -37,11 +37,16 @@ The job editor lists the bind mounts and named volumes for each container.
 - **Shared data paths.** Vault excludes paths such as `/mnt/user/media`, `/mnt/user/downloads`, `/mnt/user/isos`, `/mnt/user/domains`, `/mnt/user/backups`, and `/mnt/remotes` by default. This prevents large backups of shared data.
 - **Include a shared data path.** Select its mount in the job editor if the path contains application data (for example, an SQLite database). The mount shows `included (override)`.
 - **System and hardware paths.** Vault always excludes `/dev`, `/proc`, `/sys`, `/run`, root `/mnt`, and direct `/mnt/diskN` paths. You cannot include these paths.
-- **Databases.** For PostgreSQL, MySQL, or MariaDB, you can include a logical dump (`database.sql`). For a file-based database such as SQLite, include the directory mount.
+- **Databases.** For PostgreSQL, MySQL, or MariaDB, you can include a logical dump (`database.sql`). For MongoDB the dump is a `mongodump` archive (`database.archive`); for Redis or Valkey it is an RDB snapshot (`database.rdb`). For a file-based database such as SQLite, include the directory mount.
 
 #### Container database dumps
 
 For containers that run PostgreSQL, MySQL, or MariaDB, Vault can make a logical SQL dump. Vault stores `database.sql` with the backup, outside the volume archive. If the job uses compression, the file has a `.gz` or `.zst` suffix.
+
+For MongoDB, Redis, and Valkey containers, Vault recognises the server by its image name (for example `mongo`, `bitnami/mongodb`, `redis`, `bitnami/redis`, `redis/redis-stack`, `valkey/valkey`). The containers need no credentials in their environment: Vault uses them when they are present and connects without them otherwise.
+
+- **MongoDB.** Vault first asks the server whether it is part of a replica set. On a replica set the archive includes the oplog (`--oplog`), so it is a point-in-time copy; a standalone server is dumped without it. Vault reads the root account from `MONGO_INITDB_ROOT_USERNAME`/`MONGO_INITDB_ROOT_PASSWORD` or the Bitnami `MONGODB_ROOT_*` variables. With only the Bitnami application user (`MONGODB_USERNAME`, `MONGODB_PASSWORD`, `MONGODB_DATABASE`), Vault dumps that one database and records a warning. The password reaches `mongodump` through `--config` on a pipe (`/dev/fd/3`), so it is never on a command line and never written to a file. This needs MongoDB Database Tools 100.3.0 or later in the container, which current `mongo` and `bitnami/mongodb` images ship. With older tools an authenticated dump is skipped with a message saying so, because those tools only accept a password on the command line. Vault checks the exit status and the archive's structure, including that every collection reached its end marker.
+- **Redis and Valkey.** Vault streams a fresh snapshot with `redis-cli --rdb -` (or `valkey-cli`). The password comes from `--requirepass` in the container's command, `REDIS_ARGS`, or `REDIS_PASSWORD`/`VALKEY_PASSWORD`, and is passed in the `REDISCLI_AUTH` environment variable, never on the command line. If the server refuses the replication command (`SYNC`), Vault runs `BGSAVE`, waits for it to finish, and reads the saved file instead, with a warning in the run log. If a save is already running, Vault waits for it and then asks again. Vault checks the exit status, the snapshot's `REDIS` (or Valkey 9 `VALKEY`) header, its end-of-file marker, and its CRC-64 checksum. A server configured with `rdbchecksum no` writes no checksum; Vault keeps that snapshot but records it as not validated, with a warning.
 
 Vault writes a small `database.meta.json` file beside each dump. It records the database kind, the dump size before compression, and whether the dump passed Vault's checks. On a deduplicated destination the same record is stored with the dump. Restore Points made before this file existed still restore normally.
 
@@ -50,6 +55,8 @@ Vault takes the dump while the container is still running, before it stops the c
 Vault also tracks the size of each container's dump over time. A dump that shrinks suddenly raises a `db_dump_size_drop` anomaly. See [Anomaly Detection](anomaly-detection.md).
 
 Vault reloads the dump automatically if the backup identifies the dump as the authoritative copy. The dump is the consistent copy if Vault backed up the volumes while the database ran. Vault waits until the restored database is ready. Then it reloads the dump.
+
+MongoDB dumps are reloaded with `mongorestore --archive --drop`, adding `--oplogReplay` when the archive holds the oplog. Redis and Valkey load their data when they start, so Vault puts the snapshot in the restored data directory as `dump.rdb` before it starts the container. Vault works out the data directory and file name from the image (Bitnami images use `/bitnami/redis/data` or `/bitnami/valkey/data`), a configuration file the container's command names (such as `redis-server /usr/local/etc/redis/redis.conf`) or Bitnami's mounted `redis.conf`/`overrides.conf`, when a restored mount provides it, and the command's flags. It places the snapshot only when AOF is off and the data directory has no AOF files (`appendonly.aof` or `appendonlydir`): a server with AOF enabled rebuilds its data from those files and ignores `dump.rdb`. Bitnami images enable AOF unless `REDIS_AOF_ENABLED` (or `VALKEY_AOF_ENABLED`) is `no`. Vault writes only into a mount the restore itself wrote, in a location an in-place volume restore may use (under `/mnt`, a Docker named volume, or a temporary directory), and never follows a symlink out of that mount. When any of this does not hold, or the configuration file cannot be read, Vault leaves the data directory alone and keeps the snapshot as a separate file, with a warning in the log.
 
 Vault keeps the dump as a separate file in these conditions:
 
@@ -62,7 +69,7 @@ Vault moves the dump from temporary storage to a permanent location. The restore
 - With a custom destination, Vault uses `<destination>/<container>-database.sql` (with the compression suffix if applicable).
 - Without a custom destination, Vault puts the file next to the first restored volume (for example, `/mnt/user/appdata/<container>-database.sql`).
 
-Vault starts the file name with the container name to prevent conflicts in a shared directory. You can import the dump manually (for example, `mysql < database.sql` or `psql -f database.sql`). This procedure applies to classic and deduplicated backups.
+Vault starts the file name with the container name to prevent conflicts in a shared directory. You can import the dump manually (for example, `mysql < database.sql`, `psql -f database.sql`, or `mongorestore --archive=<container>-database.archive`; a Redis snapshot is copied in as `dump.rdb` while the server is stopped). This procedure applies to classic and deduplicated backups.
 
 #### Excluding container sub-paths
 
@@ -187,6 +194,23 @@ To create a manual job, leave the schedule empty. To start the job, click **Run 
 ### Step 3 — How
 
 Select the backup type. Use _Advanced options_ to change compression, retention, verification, or scripts.
+
+#### Cold VM shutdown
+
+When a Job backs up VMs in **Cold Backup** mode, Vault asks each running VM to shut down and waits. _Advanced options → Cold VM Shutdown_ sets:
+
+| Setting                        | What it does                                                                                                                                                                                                                                                                             |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Graceful shutdown timeout**  | How long Vault waits for the VM to shut down by itself: 30 to 3600 seconds, 300 (5 minutes) by default.                                                                                                                                                                                  |
+| **If graceful shutdown fails** | **Force power-off and continue** (default) powers the VM off, backs it up and starts it again. **Abort backup and notify** leaves the VM as it is, backs nothing up for it and fails its item, so the Backup Run is a Partial Backup or a failure and the failure notification says why. |
+
+A forced power-off is never silent: the run log gets a warning, the item's run record notes it, and Notification Channels subscribed to **VM forced off during backup** (`vm.forced_poweroff`) get a warning naming the VM, even when the backup succeeds and whatever the Job's Notify On says. Channels that receive backup failures are subscribed to it on upgrade. A VM that shuts down in time produces no warning.
+
+With **Abort**, Vault sends nothing more to the VM: no second shutdown request and no power-off. The shutdown request it already sent cannot be withdrawn, so the guest may still finish shutting down. Vault keeps watching for as long as the graceful shutdown timeout again (at most 5 minutes) and starts the VM again if it shuts down in that time. A VM that is still running when Vault stops watching may still shut down later; the failure notification says so, and you then start it from the **VMs** tab. Vault never pauses a VM, so it leaves a VM it finds paused (by you, or by the hypervisor after a disk error) paused. If starting the VM again fails, the run log and the failure notification say so.
+
+A Backup Run whose only failures are aborted VM shutdowns is not retried automatically: the abort is the outcome you chose, and a retry would send the guest another shutdown request. Runs with any other failed item are retried as usual.
+
+Cancelling a run never forces a VM off, whichever you choose. Jobs created before this setting keep 300 seconds and **Force power-off**, which is how cold backups always behaved.
 
 #### Backup Types
 
