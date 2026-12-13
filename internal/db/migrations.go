@@ -520,6 +520,10 @@ var alterMigrations = []string{
 	"ALTER TABLE storage_destinations ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
 	"ALTER TABLE storage_destinations ADD COLUMN migration_source TEXT NOT NULL DEFAULT ''",
 	"CREATE UNIQUE INDEX IF NOT EXISTS idx_restore_points_legacy_set_unique ON restore_points(legacy_set_id) WHERE legacy_set_id > 0",
+	// No Offsite Copy warning (#785). NULL keeps the backend default
+	// (local = not offsite; s3/sftp/webdav/smb/nfs = offsite), so existing
+	// destinations keep their behaviour until the operator overrides it.
+	"ALTER TABLE storage_destinations ADD COLUMN counts_as_offsite INTEGER DEFAULT NULL",
 	// Unraid Docker-tab container order, post-start autostart delays and a
 	// Job-level default stop timeout (#798). Existing Jobs keep sort_order
 	// ("custom"), no delays and the daemon stop timeout; new Jobs get

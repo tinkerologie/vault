@@ -349,6 +349,22 @@
     }
   }
 
+  // External offsite copy acknowledgement (#785): silences the No Offsite
+  // Copy warning when backups leave the server another way. Reversible.
+  async function toggleOffsiteAcknowledged() {
+    if (readOnly) return
+    const newVal = offsiteAcknowledged ? 'false' : 'true'
+    saving = true
+    try {
+      settings = await api.updateSettings({ offsite_copy_acknowledged: newVal })
+      showToast(newVal === 'true' ? 'No Offsite Copy warning turned off' : 'No Offsite Copy warning turned on', 'success')
+    } catch (e) {
+      showToast(e.message, 'error')
+    } finally {
+      saving = false
+    }
+  }
+
   async function saveDiscordSettings() {
     if (readOnly) return
     discordSaving = true
@@ -971,6 +987,7 @@
 
   let notificationsOn = $derived(settings.notifications_enabled !== 'false')
   let backupRuleOn = $derived(settings.backup_rule_enabled !== 'false')
+  let offsiteAcknowledged = $derived(settings.offsite_copy_acknowledged === 'true')
   let containerBackupOn = $derived(settings.container_backup_enabled !== 'false')
   let vmBackupOn = $derived(settings.vm_backup_enabled !== 'false')
   let folderBackupOn = $derived(settings.folder_backup_enabled !== 'false')
@@ -1373,6 +1390,19 @@
               onchange={() => toggleBackupRule()}
               disabled={saving || readOnly}
               label="Toggle 3-2-1 Backup Rule panel"
+            />
+          </div>
+          <div class="px-5 py-4 flex items-center justify-between gap-4">
+            <div>
+              <p class="text-sm font-medium text-text">Backups are copied offsite outside Vault</p>
+              <p class="text-xs text-text-muted mt-0.5">Turn on if your backups are copied offsite another way, or pulled by another Vault. The No Offsite Copy warning then stays off on the Dashboard and Disaster Recovery.</p>
+            </div>
+            <Switch
+              size="md"
+              checked={offsiteAcknowledged}
+              onchange={() => toggleOffsiteAcknowledged()}
+              disabled={saving || readOnly}
+              label="Toggle external offsite copy acknowledgement"
             />
           </div>
         </div>

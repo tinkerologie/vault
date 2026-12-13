@@ -128,6 +128,14 @@ _Avoid_: protected item
 A discovered item with no record of protection. The recovery summary includes Pending Items. The Dashboard uses this label only for items outside the protected and pending groups.
 _Avoid_: assuming every view reports the same count
 
+**Offsite Copy**:
+A retained Restore Point on a Destination that counts as offsite, so it would survive losing this server. Local paths default to on site and network backends to offsite; the operator can override either per Destination.
+_Avoid_: remote copy, replication
+
+**No Offsite Copy warning**:
+An installation-wide warning raised when retained Restore Points exist but none is an Offsite Copy, unless the operator has acknowledged an external offsite copy or the instance is a read-only replica.
+_Avoid_: 3-2-1 rule, per-run alert
+
 **Anomaly**:
 A recorded condition requiring attention in backup operations or protection coverage.
 _Avoid_: repair, failed run
