@@ -47,8 +47,8 @@ type EventSpec struct {
 	// Failure marks events that report something going wrong. Discord's
 	// "mention on failure" and severity mapping use it.
 	Failure bool `json:"-"`
-	// OptIn marks events a new channel is not subscribed to by default.
-	OptIn bool `json:"opt_in,omitempty"`
+	// OffByDefault marks events a new channel is not subscribed to by default.
+	OffByDefault bool `json:"opt_in,omitempty"`
 }
 
 var eventKey = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`)
@@ -69,7 +69,7 @@ func init() {
 		{Key: EventAnomaly, Label: "Anomaly raised", Group: "Anomaly", Failure: true},
 		{Key: EventVMForcedPoweroff, Label: "VM forced off during backup", Group: "Backup Run", Failure: true},
 		{Key: EventDrillFailure, Label: "Restore Drill failed", Group: "Restore Drill", Failure: true},
-		{Key: EventDrillSuccess, Label: "Restore Drill passed", Group: "Restore Drill", OptIn: true},
+		{Key: EventDrillSuccess, Label: "Restore Drill passed", Group: "Restore Drill", OffByDefault: true},
 	} {
 		if err := RegisterEvent(spec); err != nil {
 			panic(err)
@@ -121,7 +121,7 @@ func LookupEvent(key Event) (EventSpec, bool) {
 func DefaultEventKeys() []string {
 	var keys []string
 	for _, s := range Events() {
-		if !s.OptIn {
+		if !s.OffByDefault {
 			keys = append(keys, string(s.Key))
 		}
 	}

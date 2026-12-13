@@ -11,11 +11,11 @@ import (
 
 func TestDrillEventsAreRegistered(t *testing.T) {
 	failure, ok := LookupEvent(EventDrillFailure)
-	if !ok || !failure.Failure || failure.BackupOutcome || failure.OptIn || failure.Group != "Restore Drill" || failure.Label == "" {
+	if !ok || !failure.Failure || failure.BackupOutcome || failure.OffByDefault || failure.Group != "Restore Drill" || failure.Label == "" {
 		t.Fatalf("drill.failure = %+v, %v", failure, ok)
 	}
 	success, ok := LookupEvent(EventDrillSuccess)
-	if !ok || success.Failure || success.BackupOutcome || !success.OptIn || success.Group != "Restore Drill" {
+	if !ok || success.Failure || success.BackupOutcome || !success.OffByDefault || success.Group != "Restore Drill" {
 		t.Fatalf("drill.success = %+v, %v", success, ok)
 	}
 	// The db upgrade writes the same key as data.
@@ -25,7 +25,7 @@ func TestDrillEventsAreRegistered(t *testing.T) {
 }
 
 // A new channel subscribes to every event except the opt-in ones.
-func TestDefaultEventKeysLeaveOutOptInEvents(t *testing.T) {
+func TestDefaultEventKeysLeaveOutOffByDefaultEvents(t *testing.T) {
 	keys := DefaultEventKeys()
 	if !slices.Contains(keys, string(EventDrillFailure)) || !slices.Contains(keys, string(EventBackupFailure)) {
 		t.Fatalf("defaults = %v", keys)
