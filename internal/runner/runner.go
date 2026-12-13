@@ -187,6 +187,9 @@ type Runner struct {
 	onAdmitted func()
 	// untrackedRestoreFn stands in for restoreItem in tests; nil in production.
 	untrackedRestoreFn func(ctx context.Context, rp db.RestorePoint, itemName, itemType, destination, passphrase string, opts ...RestoreItemOptions) error
+	// drillRestoreFn stands in for restoreItemChain in ExtractForDrill tests;
+	// nil in production.
+	drillRestoreFn func(ctx context.Context, rp db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error
 
 	// evaluator is an optional anomaly evaluator. When non-nil, EnqueueRun is
 	// called (non-blocking) after every run completes so the anomaly engine can
@@ -2689,6 +2692,9 @@ func (r *Runner) openDedupRepoContext(ctx context.Context, adapter storage.Adapt
 	}
 	if _, err := adapter.Stat("_vault/repo.json"); err == nil {
 		return r.openExistingDedupRepoContext(ctx, adapter, dest)
+	}
+	if destinationReadOnly(ctx) {
+		return nil, errDrillRepositoryMissing
 	}
 	return dedup.InitRepo(r.db, adapter, dest.ID, r.serverKey)
 }
