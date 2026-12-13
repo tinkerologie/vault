@@ -34,7 +34,7 @@ func (linuxSystem) FSMagic(p string) (int64, error) {
 	if err := unix.Statfs(p, &st); err != nil {
 		return 0, &os.PathError{Op: "statfs", Path: p, Err: err}
 	}
-	return int64(st.Type), nil // #nosec G115 -- f_type is a magic number, not a size
+	return st.Type, nil
 }
 
 func (linuxSystem) Getxattr(p, name string) ([]byte, error) {

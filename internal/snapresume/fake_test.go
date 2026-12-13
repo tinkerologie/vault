@@ -260,3 +260,10 @@ func newTestManager(sys System) *Manager {
 	m.now = fixedClock
 	return m
 }
+
+// activeCount reports how many snapshots the registry still protects.
+func (m *Manager) activeCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.active)
+}

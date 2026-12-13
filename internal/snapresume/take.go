@@ -252,9 +252,3 @@ func (m *Manager) isActive(id string) bool {
 	defer m.mu.Unlock()
 	return m.active[id] > 0
 }
-
-func (m *Manager) activeCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.active)
-}
