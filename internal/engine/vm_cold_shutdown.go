@@ -8,6 +8,7 @@ import (
 	"time"
 
 	libvirt "github.com/digitalocean/go-libvirt"
+	"github.com/tinkerologie/vault/internal/ctxutil"
 )
 
 // Cold VM shutdown policy (#836). A cold backup asks the guest to shut down
@@ -260,7 +261,7 @@ func abortColdShutdown(d coldShutdownDomain, name string, timeout time.Duration,
 		if !time.Now().Before(deadline) {
 			break
 		}
-		_ = sleepCtx(context.Background(), vmShutdownPollInterval)
+		_ = ctxutil.Sleep(context.Background(), vmShutdownPollInterval)
 	}
 	log.Printf("engine/vm: WARN %v", abortErr)
 	return abortErr
@@ -293,23 +294,9 @@ func waitForShutOff(ctx context.Context, state func() (libvirt.DomainState, erro
 			return stateValue, fmt.Errorf("waiting for domain %s to shut off: timed out with state %s: %w",
 				name, domainStateString(stateValue), errShutdownTimeout)
 		}
-		if err := sleepCtx(ctx, vmShutdownPollInterval); err != nil {
+		if err := ctxutil.Sleep(ctx, vmShutdownPollInterval); err != nil {
 			return stateValue, err
 		}
-	}
-}
-
-// sleepCtx waits for d or until ctx is cancelled, returning ctx.Err() on
-// cancellation. Replaces bare time.Sleep in the VM poll loops so a cancelled
-// run is observed within one poll interval (issue #171).
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
 	}
 }
 

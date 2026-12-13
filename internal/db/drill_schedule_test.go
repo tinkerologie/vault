@@ -2,10 +2,8 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -103,38 +101,6 @@ func TestUpgradeSubscribesFailureChannelsToDrillFailure(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("Unraid events = %v", unraid.Events)
-	}
-}
-
-func TestDrillFailureMigrationSkipsUnreadableRowsAndReportsErrors(t *testing.T) {
-	d := setupTestDB(t)
-	if _, err := d.writer().Exec(`INSERT INTO notification_channels (name, type, events) VALUES ('Broken', 'discord', 'not json')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.writer().Exec(`DELETE FROM settings WHERE key = ?`, DrillFailureEventMigrationKey); err != nil {
-		t.Fatal(err)
-	}
-	if err := migrateDrillFailureEvent(d.writer()); err != nil {
-		t.Fatalf("unreadable row: %v", err)
-	}
-
-	raw, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "bare.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	if err := migrateDrillFailureEvent(raw); err == nil || !strings.Contains(err.Error(), "recording migration") {
-		t.Fatalf("no settings table: %v", err)
-	}
-	if _, err := raw.Exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')`); err != nil {
-		t.Fatal(err)
-	}
-	if err := migrateDrillFailureEvent(raw); err == nil || !strings.Contains(err.Error(), "reading notification channels") {
-		t.Fatalf("no channels table: %v", err)
-	}
-	_ = raw.Close()
-	if err := migrateDrillFailureEvent(raw); err == nil {
-		t.Fatal("closed database accepted")
 	}
 }
 

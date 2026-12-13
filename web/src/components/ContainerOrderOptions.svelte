@@ -10,6 +10,7 @@
   import Switch from './Switch.svelte'
   import Tooltip from './Tooltip.svelte'
   import { cardClass } from '../lib/selectable.js'
+  import { MAX_STOP_TIMEOUT_SECONDS } from '../lib/jobForm.js'
 
   let {
     containerOrder = $bindable('unraid'),
@@ -36,7 +37,7 @@
   /** @param {Event & { currentTarget: HTMLInputElement }} e */
   function setTimeoutValue(e) {
     const n = Number.parseInt(e.currentTarget.value, 10)
-    defaultStopTimeout = Number.isFinite(n) ? Math.min(Math.max(n, 0), 600) : 0
+    defaultStopTimeout = Number.isFinite(n) ? Math.min(Math.max(n, 0), MAX_STOP_TIMEOUT_SECONDS) : 0
     e.currentTarget.value = String(defaultStopTimeout)
   }
 </script>
@@ -92,7 +93,7 @@
       type="number"
       inputmode="numeric"
       min="0"
-      max="600"
+      max={MAX_STOP_TIMEOUT_SECONDS}
       step="1"
       value={defaultStopTimeout}
       onchange={setTimeoutValue}

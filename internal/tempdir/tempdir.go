@@ -61,10 +61,14 @@ func cachePaths() []string {
 	return cachePathsVal
 }
 
-// SetCachePathsForTest overrides the cache paths used by this package.
-// Returns a cleanup function that restores the original behaviour.
-// This is intended for use in tests only.
+// SetCachePathsForTest overrides the cache paths used by this package; nil
+// means no cache paths, never the host's discovered pools, so tests stay
+// hermetic on an Unraid server. Returns a cleanup function that restores the
+// original behaviour. This is intended for use in tests only.
 func SetCachePathsForTest(paths []string) func() {
+	if paths == nil {
+		paths = []string{}
+	}
 	cachePathsMu.Lock()
 	cachePathsTest = paths
 	cachePathsMu.Unlock()

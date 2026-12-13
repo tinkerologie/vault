@@ -140,7 +140,7 @@ func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []
 		if dump, _ := settings["database_dump"].(bool); !dump {
 			continue
 		}
-		if noStop, _ := settings["no_stop"].(bool); noStop {
+		if db.KeepRunning(settings) {
 			continue
 		}
 		// Coordinate stop/start only (#800): never archived, so no dump.

@@ -13,6 +13,12 @@ function itemSettings(item) {
 
 const nonEmpty = (v) => Array.isArray(v) && v.length > 0
 
+/**
+ * The longest graceful container stop timeout, in seconds (#798). It must
+ * equal internal/engine.MaxStopTimeoutSeconds; a Go test checks this line.
+ */
+export const MAX_STOP_TIMEOUT_SECONDS = 600
+
 /** The one-click weekly Restore Drill preset: Sundays at 05:00 (#795). */
 export const WEEKLY_DRILL_SCHEDULE = '0 5 * * 0'
 

@@ -171,7 +171,7 @@ type batchMember struct {
 
 func (m batchMember) name() string         { return m.item.ItemName }
 func (m batchMember) coordinateOnly() bool { return db.CoordinateOnly(m.settings) }
-func (m batchMember) keepRunning() bool    { b, _ := m.settings["no_stop"].(bool); return b }
+func (m batchMember) keepRunning() bool    { return db.KeepRunning(m.settings) }
 
 // stoppable: a member a batch stops. One that could not be inspected is
 // still stopped (the stop inspects it again and a failure aborts the

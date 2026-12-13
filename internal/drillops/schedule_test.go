@@ -84,7 +84,7 @@ type recordingWaits struct {
 	hook  func(n int)
 }
 
-func (r *recordingWaits) wait(ctx context.Context, d time.Duration) bool {
+func (r *recordingWaits) wait(ctx context.Context, d time.Duration) error {
 	r.mu.Lock()
 	r.waits = append(r.waits, d)
 	n := len(r.waits)
@@ -93,7 +93,7 @@ func (r *recordingWaits) wait(ctx context.Context, d time.Duration) bool {
 	if hook != nil {
 		hook(n)
 	}
-	return ctx.Err() == nil
+	return ctx.Err()
 }
 
 func (r *recordingWaits) all() []time.Duration {
@@ -222,8 +222,11 @@ func TestScheduledDrillCoalescesPerJob(t *testing.T) {
 	drills := &fakeDrills{block: make(chan struct{})}
 	s, _ := newTestSchedule(t, d, drills, Options{})
 	s.Trigger(job.ID)
-	for len(drills.requests()) == 0 {
-		time.Sleep(5 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); len(drills.requests()) == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			close(drills.block)
+			t.Fatal("the first scheduled drill never started")
+		}
 	}
 	s.Trigger(job.ID)
 	close(drills.block)
@@ -311,14 +314,6 @@ func TestDefaultJitterIsBounded(t *testing.T) {
 	}
 	if randomJitter(0) != 0 {
 		t.Fatal("zero bound gave a jitter")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	if !sleepContext(ctx, time.Millisecond) {
-		t.Fatal("sleep reported cancellation")
-	}
-	cancel()
-	if sleepContext(ctx, time.Hour) {
-		t.Fatal("cancelled sleep reported success")
 	}
 }
 

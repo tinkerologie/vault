@@ -24,6 +24,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/tinkerologie/vault/internal/bufpool"
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/snapresume"
@@ -1214,7 +1215,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 
 	// Step 2: Stop container if running (unless no_stop setting).
 	wasRunning := inspect.State.Running
-	noStop, _ := item.Settings["no_stop"].(bool)
+	noStop := db.KeepRunning(item.Settings)
 	changedSince, hasChangedSince := parseChangedSince(item.Settings)
 
 	// Previous backup's per-volume effective listings (mount source host path ->
@@ -2802,7 +2803,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	// chunked path saves no image.tar (restore pulls the image), so only
 	// volume changes gate the stop.
 	wasRunning := inspect.State.Running
-	noStop, _ := item.Settings["no_stop"].(bool)
+	noStop := db.KeepRunning(item.Settings)
 
 	needsStop := wasRunning && !noStop
 	var volChanges map[string]bool

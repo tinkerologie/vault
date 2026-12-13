@@ -2,75 +2,9 @@ package db
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
 	"fmt"
-	"slices"
 	"time"
 )
-
-// DrillFailureEvent is the Notification Channel event for a Restore Drill
-// with a failed Database Dump (#795). The notify registry owns the key; it is
-// repeated here because the db package cannot import notify.
-const DrillFailureEvent = "drill.failure"
-
-// DrillFailureEventMigrationKey records the one-time #795 subscription.
-const DrillFailureEventMigrationKey = "drill_failure_event_migrated"
-
-// migrateDrillFailureEvent subscribes every channel that receives
-// backup.failure to drill.failure, once. It runs after
-// migrateNotificationChannels so seeded and migrated channels are included,
-// which also covers a fresh install's built-in Unraid channel. The marker
-// keeps a later unsubscribe from being undone. A row whose events cannot be
-// read is left as it is. drill.success is opt-in and never added.
-func migrateDrillFailureEvent(database *sql.DB) error {
-	tx, err := database.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	marker, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, '1')
-		ON CONFLICT(key) DO NOTHING`, DrillFailureEventMigrationKey)
-	if err != nil {
-		return fmt.Errorf("recording migration: %w", err)
-	}
-	if inserted, err := marker.RowsAffected(); err != nil {
-		return fmt.Errorf("checking migration marker: %w", err)
-	} else if inserted == 0 {
-		return nil
-	}
-
-	rows, err := tx.Query(`SELECT id, events FROM notification_channels`)
-	if err != nil {
-		return fmt.Errorf("reading notification channels: %w", err)
-	}
-	updates := map[int64]string{}
-	for rows.Next() {
-		var id int64
-		var raw string
-		if err := rows.Scan(&id, &raw); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("reading notification channel: %w", err)
-		}
-		var events []string
-		if json.Unmarshal([]byte(raw), &events) != nil {
-			continue
-		}
-		if slices.Contains(events, "backup.failure") && !slices.Contains(events, DrillFailureEvent) {
-			updates[id] = eventsJSON(append(events, DrillFailureEvent))
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("reading notification channels: %w", err)
-	}
-	for id, events := range updates {
-		if _, err := tx.Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, events, id); err != nil {
-			return fmt.Errorf("subscribing channel %d to %s: %w", id, DrillFailureEvent, err)
-		}
-	}
-	return tx.Commit()
-}
 
 // CountActiveRunsOnDestination returns how many Backup Runs and Restore Runs
 // are running for Jobs that target the Destination. A scheduled Restore Drill

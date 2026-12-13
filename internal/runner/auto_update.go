@@ -321,7 +321,7 @@ func (a *autoUpdateRun) holdGroup(ctx context.Context, u containerUnit, pending 
 			continue
 		}
 		settings, _ := m.ParsedSettings()
-		if keep, _ := settings["no_stop"].(bool); keep {
+		if db.KeepRunning(settings) {
 			continue
 		}
 		row := &journalRow{}
@@ -479,7 +479,7 @@ func (in autoUpdatePhase) skipReason(m db.JobItem, settings map[string]any, res 
 	if dump, _ := res["database_dump"].(map[string]any); dump != nil && dump["error"] != nil && dump["error"] != "" {
 		return "its Database Dump failed, so this run's Restore Point does not hold a clean copy of its data"
 	}
-	if keep, _ := settings["no_stop"].(bool); keep {
+	if db.KeepRunning(settings) {
 		return "Keep running is on, so Vault never stops it"
 	}
 	if !in.restarted[m.ItemName] {

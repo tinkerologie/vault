@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/ctxutil"
 )
 
 // UserPrefsPath is where Unraid's Docker Manager stores the Docker-tab
@@ -162,20 +164,9 @@ func SleepPostStart(ctx context.Context, seconds int, sleep SleepFunc) error {
 	}
 	d := time.Duration(min(seconds, MaxAutostartWaitSeconds)) * time.Second
 	if sleep == nil {
-		sleep = contextSleep
+		sleep = ctxutil.Sleep
 	}
 	return sleep(ctx, d)
-}
-
-func contextSleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
 
 // scanBounded calls fn for each trimmed, non-comment line of r, failing when

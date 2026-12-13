@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	gomail "github.com/wneessen/go-mail"
 
+	"github.com/tinkerologie/vault/internal/format"
 	"github.com/tinkerologie/vault/internal/outbound"
 )
 
@@ -387,12 +387,7 @@ func truncateError(err error) error {
 	if err == nil || len(err.Error()) <= maxEmailErrorBytes {
 		return err
 	}
-	msg := err.Error()
-	cut := maxEmailErrorBytes - len("…")
-	for cut > 0 && !utf8.RuneStart(msg[cut]) {
-		cut--
-	}
-	return &truncatedError{msg: msg[:cut] + "…", err: err}
+	return &truncatedError{msg: format.Truncate(err.Error(), maxEmailErrorBytes, "…"), err: err}
 }
 
 type truncatedError struct {

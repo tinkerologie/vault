@@ -412,11 +412,27 @@ func TestRunIdlesWhileDisabledAndWakesOnReconfigure(t *testing.T) {
 	f.svc.now = time.Now
 	f.svc.startupDelay = 10 * time.Millisecond
 	f.svc.interval = func(string) time.Duration { return time.Hour }
+	// Signal each read of the Global switch: once the first read finds it
+	// disabled, the loop has no timer and can only wait for a reconfigure.
+	loaded := make(chan struct{}, 1)
+	read := f.svc.loadGlobal
+	f.svc.loadGlobal = func() (db.DeadMansSwitch, error) {
+		g, err := read()
+		select {
+		case loaded <- struct{}{}:
+		default:
+		}
+		return g, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
 	go func() { f.svc.Run(ctx); close(done) }()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-loaded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run never read the Global switch")
+	}
 	if len(f.fake.got()) != 0 {
 		t.Fatal("disabled switch checked in")
 	}

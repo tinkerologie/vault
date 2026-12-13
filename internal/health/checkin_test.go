@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
 )
 
@@ -375,5 +376,20 @@ func TestCheckInNeverSucceededJobBecomesOverdue(t *testing.T) {
 	slices.Sort(p.StaleJobs)
 	if !slices.Equal(p.StaleJobs, []string{"Always skipped", "Never ran"}) {
 		t.Fatalf("stale = %v", p.StaleJobs)
+	}
+}
+
+// A failed Restore Drill raises a critical restore_drill_failed Anomaly, but
+// the Global Dead Man's Switch reports backup posture, not drill posture: a
+// failed drill must never make the check-in report down (#795).
+func TestCheckInIgnoresRestoreDrillFailedAnomalies(t *testing.T) {
+	f := newCheckInFixture(t)
+	if _, err := f.d.InsertOpenAnomaly(db.Anomaly{Fingerprint: anomaly.RestoreDrillFailedFingerprint(1, "pg"),
+		Detector: anomaly.RestoreDrillFailedName, Severity: "critical", ScopeKind: "job", ScopeID: 1,
+		Metric: "restore_drill", Summary: "x", Details: "{}", State: "open", FirstSeenAt: checkInNow, LastSeenAt: checkInNow}); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{TreatPartialUnhealthy: true}); !p.Healthy() || p.CriticalAnomalies != 0 {
+		t.Fatalf("failed drill counted against the check-in: %+v", p)
 	}
 }

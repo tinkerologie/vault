@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 
+	"github.com/tinkerologie/vault/internal/format"
 	"github.com/tinkerologie/vault/internal/outbound"
 )
 
@@ -102,7 +103,7 @@ func (ntfyProvider) Send(ctx context.Context, env Env, cfg Config, m Message) er
 	body := ntfyMessage{
 		Topic:    topic,
 		Title:    truncate(m.Title, 250),
-		Message:  truncateBytes(plainBody(m), ntfyMaxMessageBytes),
+		Message:  format.Truncate(plainBody(m), ntfyMaxMessageBytes, "…"),
 		Priority: ntfyPriority(cfg, m),
 		Tags:     []string{"vault"},
 	}

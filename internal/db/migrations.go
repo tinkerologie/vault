@@ -884,6 +884,22 @@ func migrateContainerUpdateFailedEvent(database *sql.DB) error {
 	return subscribeFailureChannelsOnce(database, ContainerUpdateFailedEvent, ContainerUpdateFailedEventMigrationKey)
 }
 
+// DrillFailureEvent is the Notification Channel event for a Restore Drill
+// with a failed Database Dump (#795). The notify registry owns the key; it is
+// repeated here because the db package cannot import notify.
+const DrillFailureEvent = "drill.failure"
+
+// DrillFailureEventMigrationKey records the one-time #795 subscription.
+const DrillFailureEventMigrationKey = "drill_failure_event_migrated"
+
+// migrateDrillFailureEvent subscribes every channel that receives
+// backup.failure to drill.failure, once, like vm.forced_poweroff; that also
+// covers a fresh install's built-in Unraid channel. drill.success is opt-in
+// and never added.
+func migrateDrillFailureEvent(database *sql.DB) error {
+	return subscribeFailureChannelsOnce(database, DrillFailureEvent, DrillFailureEventMigrationKey)
+}
+
 // subscribeFailureChannelsOnce subscribes every channel that receives
 // backup.failure to event, once (the marker keeps a later unsubscribe from
 // being undone). A row whose events cannot be read is left as it is.

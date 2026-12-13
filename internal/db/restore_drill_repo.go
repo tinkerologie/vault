@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/format"
 )
 
 // Restore Drill run statuses (#793, ADR 0016). A run is "running" until the
@@ -91,18 +93,6 @@ type RestoreDrillCounts struct {
 	Total, Passed, Failed, Skipped int
 }
 
-func truncateText(s string, limit int) string {
-	if len(s) <= limit {
-		return s
-	}
-	// Cut on a rune boundary so the stored text stays valid UTF-8.
-	cut := limit
-	for cut > 0 && (s[cut]&0xC0) == 0x80 {
-		cut--
-	}
-	return s[:cut]
-}
-
 // CreateRestoreDrillRun inserts a running drill and returns its ID.
 func (d *DB) CreateRestoreDrillRun(ctx context.Context, run RestoreDrillRun) (int64, error) {
 	if run.JobID <= 0 {
@@ -139,8 +129,8 @@ func (d *DB) AddRestoreDrillItem(ctx context.Context, item RestoreDrillItem) (in
 		`INSERT INTO restore_drill_items (drill_run_id, item_name, db_engine, status, image_ref, used_tag_fallback,
 		 oom_killed, duration_ms, probe_detail, error_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		item.DrillRunID, item.ItemName, item.DBEngine, item.Status, item.ImageRef, item.UsedTagFallback,
-		item.OOMKilled, item.DurationMS, truncateText(item.ProbeDetail, maxDrillDetailBytes),
-		truncateText(item.ErrorSummary, maxDrillDetailBytes))
+		item.OOMKilled, item.DurationMS, format.Truncate(item.ProbeDetail, maxDrillDetailBytes, ""),
+		format.Truncate(item.ErrorSummary, maxDrillDetailBytes, ""))
 	if err != nil {
 		return 0, fmt.Errorf("add restore drill item %q to run %d: %w", item.ItemName, item.DrillRunID, err)
 	}
@@ -157,7 +147,7 @@ func (d *DB) FinishRestoreDrillRun(ctx context.Context, id int64, status, summar
 	_, err := d.ExecContext(ctx,
 		`UPDATE restore_drill_runs SET status=?, summary=?, items_total=?, items_passed=?, items_failed=?, items_skipped=?,
 		 completed_at=?, duration_ms=? WHERE id=? AND status=?`,
-		status, truncateText(summary, maxDrillSummaryBytes), counts.Total, counts.Passed, counts.Failed, counts.Skipped,
+		status, format.Truncate(summary, maxDrillSummaryBytes, ""), counts.Total, counts.Passed, counts.Failed, counts.Skipped,
 		completed.UTC(), duration.Milliseconds(), id, DrillStatusRunning)
 	if err != nil {
 		return fmt.Errorf("finish restore drill run %d: %w", id, err)

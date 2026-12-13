@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/tinkerologie/vault/internal/ctxutil"
 	"github.com/tinkerologie/vault/internal/outbound"
 )
 
@@ -94,18 +95,7 @@ type Client struct {
 // tests inject a resolver and dialer through outboundtest.
 func NewClient(opts outbound.Options) *Client {
 	opts.Timeout = outbound.DefaultTimeout
-	return &Client{http: outbound.NewEndpoint(opts), sleep: sleepContext}
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
+	return &Client{http: outbound.NewEndpoint(opts), sleep: ctxutil.Sleep}
 }
 
 // ErrMonitorRejected reports a 2xx answer that says the ping was ignored,

@@ -544,9 +544,9 @@ func TestStepSQLiteBackupStepsARollbackJournalSource(t *testing.T) {
 // being taken instead of waiting for the whole copy, and the snapshot is
 // still one consistent state.
 func TestSnapshotSQLiteLetsRollbackWritersIn(t *testing.T) {
-	oldPages, oldPause := sqliteRollbackStepPages, sqliteRollbackStepPause
-	sqliteRollbackStepPages, sqliteRollbackStepPause = 4, 20*time.Millisecond
-	t.Cleanup(func() { sqliteRollbackStepPages, sqliteRollbackStepPause = oldPages, oldPause })
+	oldPages, oldPause := sqliteRollbackStepPages, sqlitePauseBetweenSteps
+	t.Cleanup(func() { sqliteRollbackStepPages, sqlitePauseBetweenSteps = oldPages, oldPause })
+	sqliteRollbackStepPages = 4
 
 	dir := t.TempDir()
 	src := filepath.Join(dir, "grafana.db")
@@ -567,26 +567,26 @@ func TestSnapshotSQLiteLetsRollbackWritersIn(t *testing.T) {
 		t.Fatal("fixture must be a rollback-journal database")
 	}
 
-	done := make(chan struct{})
-	var commits atomic.Int32
-	go func() {
-		defer close(done)
-		time.Sleep(30 * time.Millisecond)
-		if transfer(db, 1, "during") == nil {
-			commits.Add(1)
+	// The writer commits in the first pause between two steps, while the
+	// copy is part-way through; the copy holds no lock then.
+	var commits, pauses int
+	var writeErr error
+	sqlitePauseBetweenSteps = func(ctx context.Context) error {
+		if pauses++; pauses == 1 {
+			if writeErr = transfer(db, 1, "during"); writeErr == nil {
+				commits++
+			}
 		}
-	}()
+		return ctx.Err()
+	}
 	dst := filepath.Join(dir, "snap.db")
-	start := time.Now()
 	if _, err := snapshotSQLite(context.Background(), src, dst, sqliteSnapshotOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	copyTime := time.Since(start)
-	<-done
-	if commits.Load() != 1 {
-		t.Fatal("the writer could not commit during the copy")
+	if commits != 1 {
+		t.Fatalf("the writer could not commit during the copy (pauses %d): %v", pauses, writeErr)
 	}
 	if sum, _ := readBank(t, dst); sum != 1000 {
-		t.Fatalf("snapshot sum = %d after %s, want a consistent 1000", sum, copyTime)
+		t.Fatalf("snapshot sum = %d, want a consistent 1000", sum)
 	}
 }

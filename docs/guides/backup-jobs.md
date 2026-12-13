@@ -366,7 +366,7 @@ Notifications cannot tell you that Vault itself has stopped. A **Dead Man's Swit
 3. Pick the **Check-in interval** (15 minutes by default) and set the monitor's period to match, with some grace.
 4. Select **Send Test Ping**. Vault shows the HTTP status and how long the monitor took to answer.
 
-The Global switch checks in about 30 seconds after Vault starts, then on every interval. It reports unhealthy when a scheduled Job is overdue, an unacknowledged failed run has no retry left, a Destination a Job uses is failing, or a critical Anomaly is unacknowledged. Disabled and manual-only Jobs, Imported History and warning Anomalies never count. Two options change the policy:
+The Global switch checks in about 30 seconds after Vault starts, then on every interval. It reports unhealthy when a scheduled Job is overdue, an unacknowledged failed run has no retry left, a Destination a Job uses is failing, or a critical Anomaly is unacknowledged. Disabled and manual-only Jobs, Imported History, warning Anomalies and failed Restore Drills (`restore_drill_failed` Anomalies) never count; Restore Drill alerts report those. Two options change the policy:
 
 - **Treat Partial Backups as unhealthy**: count a Job whose newest run was a Partial Backup.
 - **Withhold ping instead of sending explicit fail**: when backups are unhealthy, Vault skips the check-in instead of reporting a failure, so the monitor alerts when its grace period runs out rather than at once. Generic URL mode always works this way.

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/scheduler"
 )
 
@@ -170,10 +171,12 @@ const (
 	MaxVMShutdownTimeoutSeconds = 3600
 )
 
-// MaxStopTimeoutSeconds bounds a graceful container stop timeout (#798).
-const MaxStopTimeoutSeconds = 600
+// MaxStopTimeoutSeconds bounds a graceful container stop timeout (#798); the
+// engine owns the cap.
+const MaxStopTimeoutSeconds = engine.MaxStopTimeoutSeconds
 
-// validateStopTimeout accepts 0 (use the next fallback) or 1-600 seconds.
+// validateStopTimeout accepts 0 (use the next fallback) or 1 to
+// MaxStopTimeoutSeconds seconds.
 func validateStopTimeout(field string, seconds int) error {
 	if seconds < 0 || seconds > MaxStopTimeoutSeconds {
 		return invalid(field, "%s must be between 1 and %d seconds, or 0 for the default", field, MaxStopTimeoutSeconds)

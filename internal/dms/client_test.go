@@ -292,17 +292,6 @@ func parseQuery(t *testing.T, raw string) map[string]string {
 	return out
 }
 
-func TestSleepContext(t *testing.T) {
-	if err := sleepContext(context.Background(), time.Millisecond); err != nil {
-		t.Fatalf("elapsed sleep = %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := sleepContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled sleep = %v", err)
-	}
-}
-
 func TestCapBytesKeepsValidUTF8(t *testing.T) {
 	// "é" is two bytes; cutting through it must drop the whole rune.
 	if got := capBytes("aé", 2); got != "a" {

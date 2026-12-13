@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/crypto"
@@ -62,6 +63,17 @@ var maskedKeys = map[string]bool{
 // sealedKeys are encrypted at rest. The S3 access key is sealed but stays
 // visible in the edit form, which needs it to show who the destination logs in as.
 func isSealedKey(k string) bool { return IsMaskedKey(k) || strings.EqualFold(k, "access_key") }
+
+// MaskedKeys returns the masked config field names, sorted, so other
+// redaction paths (diagnostics) can check they cover each one.
+func MaskedKeys() []string {
+	keys := make([]string, 0, len(maskedKeys))
+	for k := range maskedKeys {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
 
 // IsMaskedKey reports whether a config field is hidden from read responses. Case
 // is ignored because the adapters decode JSON field names without regard to it.
