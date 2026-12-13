@@ -673,6 +673,9 @@ var alterMigrations = []string{
 	// Scheduled Restore Drills (#795): a cron expression per Job, empty
 	// (manual only) for existing and new Jobs.
 	"ALTER TABLE jobs ADD COLUMN drill_schedule TEXT NOT NULL DEFAULT ''",
+	// Custom drill image (#855): whether a drill ran the operator's drill
+	// image for the item. Existing rows ran the recorded image.
+	"ALTER TABLE restore_drill_items ADD COLUMN custom_image INTEGER NOT NULL DEFAULT 0",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

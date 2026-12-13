@@ -82,10 +82,13 @@ type RestoreDrillItem struct {
 	Status          string `json:"status"`
 	ImageRef        string `json:"image_ref"`
 	UsedTagFallback bool   `json:"used_tag_fallback"`
-	OOMKilled       bool   `json:"oom_killed"`
-	DurationMS      int64  `json:"duration_ms"`
-	ProbeDetail     string `json:"probe_detail"`
-	ErrorSummary    string `json:"error_summary"`
+	// CustomImage: the drill ran the operator's drill image for the item
+	// (#855) instead of the one the backup recorded.
+	CustomImage  bool   `json:"custom_image"`
+	OOMKilled    bool   `json:"oom_killed"`
+	DurationMS   int64  `json:"duration_ms"`
+	ProbeDetail  string `json:"probe_detail"`
+	ErrorSummary string `json:"error_summary"`
 }
 
 // RestoreDrillCounts are a finished run's rolled-up item counts.
@@ -127,8 +130,8 @@ func (d *DB) AddRestoreDrillItem(ctx context.Context, item RestoreDrillItem) (in
 	}
 	res, err := d.ExecContext(ctx,
 		`INSERT INTO restore_drill_items (drill_run_id, item_name, db_engine, status, image_ref, used_tag_fallback,
-		 oom_killed, duration_ms, probe_detail, error_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		item.DrillRunID, item.ItemName, item.DBEngine, item.Status, item.ImageRef, item.UsedTagFallback,
+		 custom_image, oom_killed, duration_ms, probe_detail, error_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.DrillRunID, item.ItemName, item.DBEngine, item.Status, item.ImageRef, item.UsedTagFallback, item.CustomImage,
 		item.OOMKilled, item.DurationMS, format.Truncate(item.ProbeDetail, maxDrillDetailBytes, ""),
 		format.Truncate(item.ErrorSummary, maxDrillDetailBytes, ""))
 	if err != nil {
@@ -194,7 +197,7 @@ func (d *DB) GetRestoreDrillRun(ctx context.Context, id int64) (RestoreDrillRun,
 		return run, fmt.Errorf("get restore drill run %d: %w", id, err)
 	}
 	rows, err := d.QueryContext(ctx,
-		`SELECT id, drill_run_id, item_name, db_engine, status, image_ref, used_tag_fallback, oom_killed,
+		`SELECT id, drill_run_id, item_name, db_engine, status, image_ref, used_tag_fallback, custom_image, oom_killed,
 		 duration_ms, probe_detail, error_summary FROM restore_drill_items WHERE drill_run_id = ? ORDER BY id`, id)
 	if err != nil {
 		return run, fmt.Errorf("list restore drill items of run %d: %w", id, err)
@@ -203,7 +206,7 @@ func (d *DB) GetRestoreDrillRun(ctx context.Context, id int64) (RestoreDrillRun,
 	for rows.Next() {
 		var it RestoreDrillItem
 		if err := rows.Scan(&it.ID, &it.DrillRunID, &it.ItemName, &it.DBEngine, &it.Status, &it.ImageRef,
-			&it.UsedTagFallback, &it.OOMKilled, &it.DurationMS, &it.ProbeDetail, &it.ErrorSummary); err != nil {
+			&it.UsedTagFallback, &it.CustomImage, &it.OOMKilled, &it.DurationMS, &it.ProbeDetail, &it.ErrorSummary); err != nil {
 			return run, fmt.Errorf("scan restore drill item: %w", err)
 		}
 		run.Items = append(run.Items, it)
@@ -265,6 +268,8 @@ type DrillItemOutcome struct {
 	ImageRef        string `json:"image_ref,omitempty"`
 	UsedTagFallback bool   `json:"used_tag_fallback,omitempty"`
 	OOMKilled       bool   `json:"oom_killed,omitempty"`
+	// CustomImage: the image was the operator's drill image (#855).
+	CustomImage bool `json:"custom_image,omitempty"`
 }
 
 // DrillItemEngineStatus is the latest outcome of one drill kind on the item,
@@ -323,7 +328,7 @@ func (d *DB) ListDrillItemStatuses(ctx context.Context) ([]DrillItemStatus, erro
 	// Finished outcomes, newest first, so the first seen per item is latest.
 	rows, err = d.QueryContext(ctx,
 		`SELECT r.job_id, j.name, i.item_name, i.db_engine, i.status, i.probe_detail, i.error_summary,
-		        i.image_ref, i.used_tag_fallback, i.oom_killed, r.id, r.restore_point_id, r.restore_point_created_at, r.completed_at, r.started_at
+		        i.image_ref, i.used_tag_fallback, i.oom_killed, i.custom_image, r.id, r.restore_point_id, r.restore_point_created_at, r.completed_at, r.started_at
 		 FROM restore_drill_items i
 		 JOIN restore_drill_runs r ON r.id = i.drill_run_id
 		 JOIN jobs j ON j.id = r.job_id
@@ -352,7 +357,7 @@ func (d *DB) ListDrillItemStatuses(ctx context.Context) ([]DrillItemStatus, erro
 			completed     sql.NullTime
 		)
 		if err := rows.Scan(&jobID, &jobName, &item, &o.DBEngine, &o.Status, &o.ProbeDetail, &o.ErrorSummary,
-			&o.ImageRef, &o.UsedTagFallback, &o.OOMKilled, &o.DrillRunID, &rpID, &rpCreated, &completed, &o.DrilledAt); err != nil {
+			&o.ImageRef, &o.UsedTagFallback, &o.OOMKilled, &o.CustomImage, &o.DrillRunID, &rpID, &rpCreated, &completed, &o.DrilledAt); err != nil {
 			return nil, fmt.Errorf("scan restore drill outcome: %w", err)
 		}
 		if completed.Valid {

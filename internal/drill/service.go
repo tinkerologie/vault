@@ -261,7 +261,46 @@ func (s *Service) Candidates(ctx context.Context, rp db.RestorePoint) ([]Candida
 	if err != nil {
 		return nil, fmt.Errorf("reading the Backup Run of Restore Point %d: %w", rp.ID, err)
 	}
-	return CandidatesFromRunLog(runLog, rp), nil
+	candidates := CandidatesFromRunLog(runLog, rp)
+	images := s.drillImages(ctx, rp.JobID)
+	for i, c := range candidates {
+		if c.Type == "container" {
+			candidates[i].DrillImage = images[c.Name]
+		}
+	}
+	return candidates, nil
+}
+
+// SettingDrillImage is the Job item setting that names a container's custom
+// drill image (#855).
+const SettingDrillImage = "drill_image"
+
+// drillImages returns the custom drill images the Job's container items
+// name, by item name. A setting that is not a valid image reference is
+// ignored: Job validation refuses one, so it can only come from an older
+// row.
+func (s *Service) drillImages(ctx context.Context, jobID int64) map[string]string {
+	items, err := s.db.GetJobItemsContext(ctx, jobID)
+	if err != nil {
+		log.Printf("drill: reading the items of job %d: %v", jobID, err)
+		return nil
+	}
+	out := map[string]string{}
+	for _, it := range items {
+		if it.ItemType != "container" {
+			continue
+		}
+		settings, err := it.ParsedSettings()
+		if err != nil {
+			continue
+		}
+		ref, _ := settings[SettingDrillImage].(string)
+		if ref == "" || engine.ValidateDrillImageRef(ref) != nil {
+			continue
+		}
+		out[it.ItemName] = ref
+	}
+	return out
 }
 
 // Start begins a drill in the background and returns its running record. It
@@ -316,6 +355,9 @@ func (s *Service) prepare(ctx context.Context, req Request) ([]Candidate, error)
 	}
 	if !knownTrigger(req.Trigger) {
 		return nil, fmt.Errorf("unknown Restore Drill trigger %q", req.Trigger)
+	}
+	if s.db != nil && !Enabled(s.db) {
+		return nil, ErrDisabled
 	}
 	if req.RestorePoint.JobID != req.JobID {
 		return nil, ErrWrongJob
@@ -707,13 +749,13 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 		// A guard stop overrides what the kind made of its cancelled ctx.
 		switch cause := context.Cause(itemCtx); {
 		case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
-			res = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback}
+			res = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage}
 		case errors.Is(cause, errStagingMoved):
-			res = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted", ImageRef: res.ImageRef}
+			res = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted", ImageRef: res.ImageRef, CustomImage: res.CustomImage}
 		}
 		out = append(out, db.RestoreDrillItem{
 			ItemName: c.Name, DBEngine: p.kind.Engine(), Status: res.Status, ImageRef: res.ImageRef,
-			UsedTagFallback: res.UsedTagFallback, OOMKilled: res.OOMKilled,
+			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, OOMKilled: res.OOMKilled,
 			ProbeDetail: sanitize(res.ProbeDetail, stage), ErrorSummary: sanitize(res.Error, stage),
 			DurationMS: elapsedMS(s.now().Sub(start)),
 		})

@@ -286,6 +286,9 @@ func (i *Intake) checkRequest(job *db.Job, items []db.JobItem) error {
 	if err := validateSQLiteItemSettings(items); err != nil {
 		return err
 	}
+	if err := validateDrillImageSettings(items); err != nil {
+		return err
+	}
 	return i.checkFolderPaths(items)
 }
 

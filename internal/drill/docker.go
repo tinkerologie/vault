@@ -93,6 +93,25 @@ func ParseContainerTimeoutMinutes(v string) (int, error) {
 	return n, nil
 }
 
+// SettingEnabled turns Restore Drills on and off (#855). Off, no drill runs,
+// manual or scheduled; Job drill schedules are kept.
+const SettingEnabled = "restore_drills_enabled"
+
+// Enabled reports whether Restore Drills are on: they are unless
+// restore_drills_enabled holds a false value. A setting that cannot be read
+// leaves them on: a drill only reads backups.
+func Enabled(settings SettingsReader) bool {
+	if settings == nil {
+		return true
+	}
+	v, err := settings.GetSetting(SettingEnabled, docsmeta.DefaultFor(SettingEnabled))
+	if err != nil {
+		return true
+	}
+	on, err := strconv.ParseBool(strings.TrimSpace(v))
+	return err != nil || on
+}
+
 // SettingsReader reads one setting with a default.
 type SettingsReader interface {
 	GetSetting(key, def string) (string, error)
@@ -199,9 +218,10 @@ func (k ContainerKind) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 	res := d.DrillDatabaseDump(ctx, engine.DumpDrillRequest{
 		Kind: k.kind, DumpPath: ws.DumpPath, ServerDir: ws.ServerDir,
 		Image: ws.Dump.Image, Oplog: ws.Dump.Oplog, Limits: ContainerLimits(k.settings),
+		CustomImage: ws.Item.DrillImage,
 	})
 	return Result{
-		Status: res.Status, ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback,
+		Status: res.Status, ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage,
 		OOMKilled: res.OOMKilled, ProbeDetail: res.ProbeDetail, Error: res.Error,
 	}
 }

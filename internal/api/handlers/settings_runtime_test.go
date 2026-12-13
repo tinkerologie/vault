@@ -233,3 +233,29 @@ func TestUpdate_DrillContainerLimits(t *testing.T) {
 		t.Fatalf("defaults = %q, %q", resp["drill_container_memory_mib"], resp["drill_container_timeout_minutes"])
 	}
 }
+
+// restore_drills_enabled (#855) is a canonical boolean, on by default.
+func TestUpdate_RestoreDrillsEnabled(t *testing.T) {
+	t.Parallel()
+	h := newTestSettingsHandler(t)
+	w := httptest.NewRecorder()
+	h.List(w, httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil))
+	var resp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil || resp["restore_drills_enabled"] != "true" {
+		t.Fatalf("default = %q, %v", resp["restore_drills_enabled"], err)
+	}
+	put := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(body)))
+		return w
+	}
+	if w := put(`{"restore_drills_enabled":"maybe"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("maybe: status %d", w.Code)
+	}
+	if w := put(`{"restore_drills_enabled":" 0 "}`); w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if v, _ := h.db.GetSetting("restore_drills_enabled", ""); v != "false" {
+		t.Fatalf("stored = %q", v)
+	}
+}

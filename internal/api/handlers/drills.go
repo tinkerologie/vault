@@ -2,13 +2,17 @@ package handlers
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/runner"
+	"github.com/tinkerologie/vault/internal/scheduler"
 )
 
 // DrillHandler serves manual Restore Drills and their history (#793,
@@ -16,7 +20,19 @@ import (
 type DrillHandler struct {
 	db     *db.DB
 	drills *drill.Service
+	// reloadSchedule re-reads Job schedules after a drill schedule changes;
+	// configChanged marks persistent configuration changed (#855).
+	reloadSchedule func() error
+	configChanged  ConfigChangeHook
 }
+
+// SetScheduleReload sets what reloads the scheduler after a drill schedule
+// changes.
+func (h *DrillHandler) SetScheduleReload(fn func() error) { h.reloadSchedule = fn }
+
+// SetConfigChangeHook sets what is told that persistent configuration
+// changed.
+func (h *DrillHandler) SetConfigChangeHook(fn ConfigChangeHook) { h.configChanged = fn }
 
 // NewDrillHandler returns a handler over the shared drill service.
 func NewDrillHandler(database *db.DB, drills *drill.Service) *DrillHandler {
@@ -79,7 +95,7 @@ func (h *DrillHandler) start(w http.ResponseWriter, r *http.Request, jobID int64
 	switch {
 	case err == nil:
 		respondJSON(w, http.StatusAccepted, run)
-	case errors.Is(err, drill.ErrBusy):
+	case errors.Is(err, drill.ErrBusy), errors.Is(err, drill.ErrDisabled):
 		respondError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, drill.ErrNoDatabaseDumps), errors.Is(err, drill.ErrLegacyRestorePoint):
 		respondError(w, http.StatusUnprocessableEntity, err.Error())
@@ -183,7 +199,92 @@ func (h *DrillHandler) RecoveryDrills(w http.ResponseWriter, r *http.Request) {
 	if run, ok := h.drills.Active(); ok {
 		active = &run
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"active": active, "items": items})
+	jobs, err := h.drillJobs(items)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"enabled": drill.Enabled(h.db), "active": active, "items": items, "jobs": jobs,
+	})
+}
+
+// RecoveryDrillJob is a Job that owns DB-backed Backup Items, with its drill
+// schedule, for the Disaster Recovery page (#855).
+type RecoveryDrillJob struct {
+	JobID         int64  `json:"job_id"`
+	JobName       string `json:"job_name"`
+	Enabled       bool   `json:"enabled"`
+	DrillSchedule string `json:"drill_schedule"`
+}
+
+// drillJobs returns the Jobs of items, in the items' order, once each.
+func (h *DrillHandler) drillJobs(items []db.DrillItemStatus) ([]RecoveryDrillJob, error) {
+	out := []RecoveryDrillJob{}
+	seen := map[int64]bool{}
+	for _, it := range items {
+		if seen[it.JobID] {
+			continue
+		}
+		seen[it.JobID] = true
+		job, err := h.db.GetJob(it.JobID)
+		if errors.Is(err, db.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, RecoveryDrillJob{JobID: job.ID, JobName: job.Name, Enabled: job.Enabled, DrillSchedule: job.DrillSchedule})
+	}
+	return out, nil
+}
+
+// maxDrillScheduleBody bounds a drill schedule update.
+const maxDrillScheduleBody = 4 << 10
+
+// UpdateJobDrillSchedule sets only a Job's drill schedule, from the
+// Disaster Recovery page (#855). An empty schedule means manual drills only.
+//
+//	PUT /api/v1/jobs/{id}/drill-schedule  {"drill_schedule": "0 5 * * 0"}
+func (h *DrillHandler) UpdateJobDrillSchedule(w http.ResponseWriter, r *http.Request) {
+	jobID, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	var body struct {
+		DrillSchedule *string `json:"drill_schedule"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxDrillScheduleBody)).Decode(&body); err != nil || body.DrillSchedule == nil {
+		respondError(w, http.StatusBadRequest, "drill_schedule must be a cron expression, or empty for manual drills only")
+		return
+	}
+	schedule := strings.TrimSpace(*body.DrillSchedule)
+	if err := scheduler.ValidateSchedule(schedule); err != nil {
+		respondError(w, http.StatusBadRequest, "invalid drill schedule: "+err.Error())
+		return
+	}
+	job, err := h.db.GetJob(jobID)
+	if err != nil {
+		respondLookupError(w, err, "job not found")
+		return
+	}
+	if job.IsLegacyHistory() {
+		respondError(w, http.StatusUnprocessableEntity, drill.ErrLegacyRestorePoint.Error())
+		return
+	}
+	if err := h.db.UpdateJobDrillSchedule(r.Context(), jobID, schedule); err != nil {
+		respondLookupError(w, err, "job not found")
+		return
+	}
+	if h.reloadSchedule != nil {
+		if err := h.reloadSchedule(); err != nil {
+			log.Printf("drills: scheduler reload after the drill schedule of job %d changed: %v", jobID, err)
+		}
+	}
+	if h.configChanged != nil {
+		h.configChanged()
+	}
+	respondJSON(w, http.StatusOK, RecoveryDrillJob{JobID: job.ID, JobName: job.Name, Enabled: job.Enabled, DrillSchedule: schedule})
 }
 
 // respondLookupError answers a failed lookup: 404 for a missing row.

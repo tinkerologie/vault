@@ -510,6 +510,8 @@ func (h *SettingsHandler) List(w http.ResponseWriter, r *http.Request) {
 		// Restore Drill throwaway container limits (#794).
 		drill.SettingContainerMemoryMiB:     docsmeta.DefaultFor(drill.SettingContainerMemoryMiB),
 		drill.SettingContainerTimeoutMinute: docsmeta.DefaultFor(drill.SettingContainerTimeoutMinute),
+		// Restore Drills on or off (#855).
+		drill.SettingEnabled: docsmeta.DefaultFor(drill.SettingEnabled),
 	}
 	for k, v := range defaults {
 		if _, ok := settings[k]; !ok {
@@ -616,9 +618,10 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The external offsite copy acknowledgement (#785) and the Setup
-	// Readiness Checklist's "Hide checklist" choice (#789) are plain
-	// booleans, stored canonically so every reader agrees.
-	for _, key := range []string{health.OffsiteAcknowledgedSetting, health.SetupChecklistDismissedSetting} {
+	// Readiness Checklist's "Hide checklist" choice (#789) and the Restore
+	// Drills switch (#855) are plain booleans, stored canonically so every
+	// reader agrees.
+	for _, key := range []string{health.OffsiteAcknowledgedSetting, health.SetupChecklistDismissedSetting, drill.SettingEnabled} {
 		v, ok := incoming[key]
 		if !ok {
 			continue

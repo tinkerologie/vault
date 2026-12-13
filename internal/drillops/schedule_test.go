@@ -373,3 +373,46 @@ func TestScheduledDrillRereadsTheJobWhileDeferring(t *testing.T) {
 		t.Fatal("drilled after the schedule was cleared")
 	}
 }
+
+// With Restore Drills turned off (#855) a due drill does nothing and writes
+// no Activity Log entry; the Job keeps its schedule, and the next due drill
+// after they are turned on runs.
+func TestScheduledDrillPausedWhileDrillsAreOff(t *testing.T) {
+	d := openDB(t)
+	job, _ := scheduledJob(t, d, "dbs", true)
+	if err := d.SetSetting(drill.SettingEnabled, "false"); err != nil {
+		t.Fatal(err)
+	}
+	drills := &fakeDrills{}
+	s, _ := newTestSchedule(t, d, drills, Options{})
+	s.Trigger(job.ID)
+	s.Wait()
+	if len(drills.requests()) != 0 || len(activity(t, d)) != 0 {
+		t.Fatalf("requests = %+v activity = %+v", drills.requests(), activity(t, d))
+	}
+	if j, _ := d.GetJob(job.ID); j.DrillSchedule != "0 5 * * 0" {
+		t.Fatalf("schedule = %q", j.DrillSchedule)
+	}
+	if err := d.SetSetting(drill.SettingEnabled, "true"); err != nil {
+		t.Fatal(err)
+	}
+	s.Trigger(job.ID)
+	s.Wait()
+	if len(drills.requests()) != 1 {
+		t.Fatalf("requests after turning on = %+v", drills.requests())
+	}
+}
+
+// A drill turned off between the check and the start is not logged as a
+// failure to start.
+func TestScheduledDrillDisabledAtStartIsQuiet(t *testing.T) {
+	d := openDB(t)
+	job, _ := scheduledJob(t, d, "dbs", true)
+	drills := &fakeDrills{err: drill.ErrDisabled}
+	s, _ := newTestSchedule(t, d, drills, Options{})
+	s.Trigger(job.ID)
+	s.Wait()
+	if hasActivity(t, d, "warn", "could not start") {
+		t.Fatalf("activity = %+v", activity(t, d))
+	}
+}
