@@ -10,7 +10,7 @@
   import { matchesJobId, outcomeFromCompletion, outcomeFromRun, shouldClearOnSnapshot, waitForRestoreOutcome } from '../lib/restore-sync.js'
   import { getPointCoverage, assignItemsToChosenPoints } from '../lib/restore-plan.js'
   import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint } from '../lib/restore-wizard-state.js'
-  import { formatDate, formatBytes, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType } from '../lib/utils.js'
+  import { formatDate, formatBytes, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
   import { createFileTreeModel } from '../lib/file-tree-model.js'
   import PathBrowser from './PathBrowser.svelte'
   import ItemProgress from './ItemProgress.svelte'
@@ -25,6 +25,8 @@
   import InlineSpinner from './InlineSpinner.svelte'
   import { ICONS, ITEM_TYPE_ICONS } from '../lib/icons.js'
   import ItemIcon from './ItemIcon.svelte'
+  import FlashRestorePanel from './FlashRestorePanel.svelte'
+  import { flashScopeOfPoint } from '../lib/flash.js'
 
   let { jobs = [], onrestore = () => {}, initialJobId = null, initialType = null, initialName = null, onmount = null } = $props()
 
@@ -69,6 +71,8 @@
     allowUnpinnedImage: false,
     acknowledgeContainerRemap: false,
     passphrase: '',
+    // Flash Drive Backups (#797): startArray="no" in the extracted disk.cfg.
+    disableAutostart: true,
     preflightResult: null,
     preflightRequestId: 0,
     preflightSig: '',
@@ -1011,6 +1015,25 @@
     return total || rp.size_bytes
   }
 
+  // Flash Drive Backups never go back onto the running boot drive (#797), so
+  // a unit holding one must restore to a custom destination.
+  function unitFlashItems(unit) {
+    return (unit?.items || []).filter(isFlashItem)
+  }
+
+  function unitMustChooseDestination(unit) {
+    return unitNeedsDestination(unit) || unitFlashItems(unit).length > 0
+  }
+
+  // The one file picked in a Flash Drive item's file list, for a single-file
+  // download, or null.
+  function flashSelectedFile(unit, item) {
+    const entry = picker.get(itemKey(item))
+    if (!pickerMatchesPoint(entry, unit.point) || entry.selectedCount !== 1) return null
+    const paths = entry.model.selectedPaths()
+    return paths.length === 1 ? paths[0] : null
+  }
+
   function unitHasPartialSelection(unit) {
     return unit.items.some(item => {
       const entry = picker.get(itemKey(item))
@@ -1046,7 +1069,7 @@
     if (hasContainer && s.showDestOverride && !s.acknowledgeContainerRemap) return true
     if (unit.point?.encryption === 'age' && !s.passphrase) return true
     // A removed folder or ZFS item has no recorded original location (#669).
-    if (unitNeedsDestination(unit) && !(s.showDestOverride && s.restoreDestination.trim())) return true
+    if (unitMustChooseDestination(unit) && !(s.showDestOverride && s.restoreDestination.trim())) return true
     return false
   }
 
@@ -1159,6 +1182,7 @@
       }
       if (s.allowHostPrivileges) payload.allow_host_privileges = true
       if (s.allowUnpinnedImage) payload.allow_unpinned_image = true
+      if (unitFlashItems(unit).length > 0) payload.disable_autostart = s.disableAutostart
 
       const filePaths = {}
       for (const item of unit.items) {
@@ -1814,7 +1838,8 @@
     {#each restoreUnits as unit (unit.jobId)}
       {@const s = getUnitSettings(unit.jobId)}
       {@const hasContainer = unit.items.some(item => item.type === 'container')}
-      {@const needsDest = unitNeedsDestination(unit)}
+      {@const needsDest = unitMustChooseDestination(unit)}
+      {@const flashItems = unitFlashItems(unit)}
       {@const hasPartial = unitHasPartialSelection(unit)}
       {@const unitEmpty = unitHasEmptySelection(unit)}
       {@const unitPendingList = unitHasPendingFileList(unit)}
@@ -1894,6 +1919,18 @@
           </div>
         </div>
 
+        {#each flashItems as item (itemKey(item))}
+          <FlashRestorePanel
+            pointId={unit.point.id}
+            itemName={item.name}
+            scope={flashScopeOfPoint(unit.point, item.name)}
+            passphrase={s.passphrase}
+            disableAutostart={s.disableAutostart}
+            onautostartchange={(next) => updateUnitSetting(unit.jobId, { disableAutostart: next })}
+            selectedFile={flashSelectedFile(unit, item)}
+          />
+        {/each}
+
         <!-- Destination options -->
         <div>
           <p class="text-sm font-medium text-text-muted mb-2">Restore destination</p>
@@ -1910,7 +1947,12 @@
               Custom destination
             </label>
           </div>
-          {#if needsDest}
+          {#if flashItems.length > 0}
+            <p id="rw_dest_note_{unit.jobId}" class="text-xs text-warning mt-2" data-flash-destination>
+              {flashItems.map(i => i.name).join(', ')} cannot be restored to its original location, the running boot drive. Choose a staging or
+              custom destination under /mnt or /tmp, or download the ZIP above.
+            </p>
+          {:else if needsDest}
             <p id="rw_dest_note_{unit.jobId}" class="text-xs text-warning mt-2" data-needs-destination>
               {unit.items.filter(i => (i.type === 'folder' || i.type === 'zfs') && (i.historicalJobIds || []).includes(unit.jobId)).map(i => i.name).join(', ')}
               is no longer in {unit.jobName}, so its original location isn't recorded. Choose a custom destination.

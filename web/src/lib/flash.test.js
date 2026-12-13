@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { flashOptions, flashUnencrypted, isFlashItem, withFlashOptions } from './flash.js'
+import { flashOptions, flashScopeOfPoint, flashUnencrypted, isFlashItem, withFlashOptions } from './flash.js'
 
 const flash = { item_type: 'folder', item_name: 'Flash Drive', settings: '{"path":"/boot","preset":"flash"}' }
 const custom = { item_type: 'folder', item_name: 'boot', settings: '{"path":"/boot"}' }
@@ -47,5 +47,16 @@ describe('flashUnencrypted', () => {
     expect(flashUnencrypted({ encryption: 'none', items: [flash] }, undefined)).toBe(false)
     expect(flashUnencrypted({ encryption: 'none', items: [custom] }, plain)).toBe(false)
     expect(flashUnencrypted({ encryption: 'none' }, plain)).toBe(false)
+  })
+})
+
+describe('flashScopeOfPoint', () => {
+  it('reads the recorded scope and treats older points as whole-drive', () => {
+    const scoped = { metadata: JSON.stringify({ flash_items: { 'Flash Drive': { flash_scope: 'config' } } }) }
+    expect(flashScopeOfPoint(scoped, 'Flash Drive')).toBe('config')
+    expect(flashScopeOfPoint({ metadata: { flash_items: { 'Flash Drive': { flash_scope: 'full' } } } }, 'Flash Drive')).toBe('full')
+    expect(flashScopeOfPoint(scoped, 'Other')).toBe('full')
+    expect(flashScopeOfPoint({ metadata: '{not json' }, 'Flash Drive')).toBe('full')
+    expect(flashScopeOfPoint(null, 'Flash Drive')).toBe('full')
   })
 })
