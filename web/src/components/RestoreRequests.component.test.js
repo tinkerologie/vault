@@ -123,6 +123,20 @@ it('shows evidence gaps, write effects and the retained terminal reason', async 
   expect(screen.getByText('The 24-hour review window elapsed.')).toBeTruthy()
 })
 
+it('explains a refused Flash Drive boot-drive restore and the startArray safeguard', async () => {
+  api.getRestoreRequest.mockResolvedValue({
+    ...request,
+    status: 'ineligible',
+    warnings: ['flash_start_array_disabled'],
+    eligible_for_approval: false,
+    ineligibility_reasons: ['flash_boot_overwrite'],
+  })
+  render(RestoreRequestReview, { requestId: 'flash' })
+  await screen.findByText('Ineligible for approval')
+  expect(screen.getByText(/cannot be restored onto the running boot drive/)).toBeTruthy()
+  expect(screen.getByText(/sets startArray="no" in config\/disk.cfg/)).toBeTruthy()
+})
+
 it.each([
   [403, 'Operator access required to review this Restore Request.'],
   [404, 'Restore Request not found.'],
