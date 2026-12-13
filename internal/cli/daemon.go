@@ -729,6 +729,7 @@ var daemonCmd = &cobra.Command{
 			throttle:             srv.Runner().RunAutoThrottleLoop,
 			snapshots:            snapshotMgr,
 			evaluator:            anomalyEvaluator,
+			notifications:        notifyDispatcher,
 			heartbeatPath:        filepath.Join(hbDir, "heartbeat"),
 			discovery:            mdns,
 			addr:                 addr,

@@ -273,3 +273,89 @@ func TestSeverityAtLeast(t *testing.T) {
 		}
 	}
 }
+
+// stuckProvider blocks until released or its context ends, for shutdown tests.
+type stuckProvider struct{ release chan struct{} }
+
+var stuck = stuckProvider{release: make(chan struct{})}
+
+func init() { mustRegisterProvider(stuck) }
+
+func (stuckProvider) Type() string                { return "testonly-stuck" }
+func (stuckProvider) Label() string               { return "stuck" }
+func (stuckProvider) DestinationFields() []string { return []string{} }
+func (stuckProvider) Validate(Config) error       { return nil }
+func (p stuckProvider) Send(ctx context.Context, _ Env, _ Config, _ Message) error {
+	select {
+	case <-p.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func stuckChannel(id int64) db.NotificationChannel {
+	return db.NotificationChannel{ID: id, Name: "stuck", Type: "testonly-stuck", Enabled: true, Events: []string{string(EventAnomaly)}, Config: `{}`}
+}
+
+// Shutdown waits for deliveries already started, then refuses new ones.
+func TestDispatcherShutdownDrainsInFlightDeliveries(t *testing.T) {
+	store := &fakeStore{channels: []db.NotificationChannel{channel(1, "a", EventAnomaly)}}
+	d, _ := newTestDispatcher(t, store)
+	block := make(chan struct{})
+	testRecorder.mu.Lock()
+	testRecorder.block = block
+	testRecorder.mu.Unlock()
+	d.Dispatch(Message{Event: EventAnomaly}, Route{})
+	done := make(chan error, 1)
+	go func() { done <- d.Shutdown(context.Background()) }()
+	select {
+	case <-done:
+		t.Fatal("Shutdown returned while a delivery was in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(block)
+	if err := <-done; err != nil {
+		t.Fatalf("Shutdown = %v", err)
+	}
+	store.mu.Lock()
+	_, recorded := store.delivered[1]
+	store.mu.Unlock()
+	if !recorded {
+		t.Fatal("the drained delivery was not recorded")
+	}
+	d.Dispatch(Message{Event: EventAnomaly}, Route{})
+	if got := testRecorder.names(); len(got) != 1 {
+		t.Fatalf("a dispatch after Shutdown was sent: %v", got)
+	}
+}
+
+// Shutdown gives up at its deadline, cancels what is left and records nothing
+// further, so a stuck endpoint can't hold the daemon or write to a closed DB.
+func TestDispatcherShutdownIsBounded(t *testing.T) {
+	store := &fakeStore{channels: []db.NotificationChannel{stuckChannel(9)}}
+	d, _ := newTestDispatcher(t, store)
+	d.Dispatch(Message{Event: EventAnomaly}, Route{})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := d.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v, want DeadlineExceeded", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("Shutdown overran its deadline")
+	}
+	d.Wait()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if _, ok := store.delivered[9]; ok {
+		t.Fatal("a cancelled delivery was recorded after Shutdown")
+	}
+}
+
+func TestNilDispatcherShutdown(t *testing.T) {
+	var d *Dispatcher
+	if err := d.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
