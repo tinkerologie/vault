@@ -102,6 +102,18 @@ type Job struct {
 	// with settings.snapshot_resume ("inherit", "on", "off"). nil on input
 	// means off on create and keeps the saved value on update.
 	SnapshotResume *bool `json:"snapshot_resume"`
+	// AutoUpdateContainers opts the Job's container items into the
+	// post-backup auto-update (#801): after a successful backup Vault pulls
+	// each container's image tag and, when a newer image arrives, recreates
+	// the container on it, rolling back on failure. Items may override it with
+	// settings.auto_update ("inherit", "on", "off"). nil on input means off on
+	// create and keeps the saved value on update.
+	AutoUpdateContainers *bool `json:"auto_update_containers"`
+	// AutoUpdateObserveSeconds is how long a container without a Docker
+	// HEALTHCHECK must keep running, without a restart, after an
+	// auto-update before Vault keeps the new image (#801), 30-300. 0 on
+	// input means the default on create and keeps the saved value on update.
+	AutoUpdateObserveSeconds int `json:"auto_update_observe_seconds"`
 	// VMShutdownTimeoutSeconds is how long a cold VM backup waits for a
 	// graceful guest shutdown (#836), 30-3600. 0 on input means the default
 	// on create and keeps the saved value on update; rows read from the
@@ -145,6 +157,27 @@ func (j Job) AutostartDelaysEnabled() bool {
 // SnapshotResumeEnabled reports the Job-level Snapshot-and-Resume toggle.
 func (j Job) SnapshotResumeEnabled() bool {
 	return j.SnapshotResume != nil && *j.SnapshotResume
+}
+
+// AutoUpdateContainersEnabled reports the Job-level auto-update toggle.
+func (j Job) AutoUpdateContainersEnabled() bool {
+	return j.AutoUpdateContainers != nil && *j.AutoUpdateContainers
+}
+
+// Post-backup auto-update health observation bounds (#801).
+const (
+	DefaultAutoUpdateObserveSeconds = 30
+	MinAutoUpdateObserveSeconds     = 30
+	MaxAutoUpdateObserveSeconds     = 300
+)
+
+// EffectiveAutoUpdateObserve returns the auto-update observation window in
+// seconds, the default when unset and clamped to its bounds.
+func (j Job) EffectiveAutoUpdateObserve() int {
+	if j.AutoUpdateObserveSeconds <= 0 {
+		return DefaultAutoUpdateObserveSeconds
+	}
+	return min(max(j.AutoUpdateObserveSeconds, MinAutoUpdateObserveSeconds), MaxAutoUpdateObserveSeconds)
 }
 
 // EffectiveVMShutdownTimeout returns the cold VM graceful shutdown wait in

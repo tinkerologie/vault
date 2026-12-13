@@ -144,7 +144,31 @@ func seedUnraidUpdateStatus(imageTag, sha string) {
 	if imageTag == "" || sha == "" {
 		return
 	}
-	writeUnraidLocalDigest(imageTag, sha)
+	writeUnraidLocalDigest(imageTag, sha, nil)
+}
+
+// recordUnraidUpdateStatus writes both digests for imageTag after a
+// post-backup auto-update (#801). After a successful update local and remote
+// are the digest just pulled, which is what Unraid's own
+// DockerClient::setUpdateStatus records after its update (status "true").
+// After a rollback local is the digest the container still runs and remote
+// the one pulled, so the Docker tab offers the update again (status "false").
+// Like every Vault write it only touches an existing cache file.
+func recordUnraidUpdateStatus(imageTag, local, remote string) {
+	if imageTag == "" || local == "" {
+		return
+	}
+	writeUnraidLocalDigest(imageTag, local, &remote)
+}
+
+// lastRepoDigestSHA returns the sha256 digest of the last RepoDigests entry,
+// the one Unraid's DockerClient::inspectLocalVersion reads
+// (array_key_last), or "" when there is none.
+func lastRepoDigestSHA(repoDigests []string) string {
+	if len(repoDigests) == 0 {
+		return ""
+	}
+	return extractSHA(repoDigests[len(repoDigests)-1])
 }
 
 // forgetUnraidLocalDigest clears the recorded local digest for imageTag when
@@ -155,7 +179,7 @@ func forgetUnraidLocalDigest(imageTag string) {
 	if imageTag == "" {
 		return
 	}
-	writeUnraidLocalDigest(imageTag, "")
+	writeUnraidLocalDigest(imageTag, "", nil)
 }
 
 // seedRestoredImageStatus records in Unraid's update-status cache the digest
@@ -207,7 +231,8 @@ func seedRestoredImageStatus(ctx context.Context, cli dockerClient, image, conta
 
 // writeUnraidLocalDigest sets the local digest for imageTag, or clears it when
 // sha is empty, and re-derives the status. Clearing never creates an entry.
-func writeUnraidLocalDigest(imageTag, sha string) {
+// A non-nil remote replaces the recorded remote digest as well.
+func writeUnraidLocalDigest(imageTag, sha string, remote *string) {
 	// Restores can finish side by side (an untracked MCP restore alongside a
 	// tracked one), so the read-modify-write of the shared file is serialised.
 	unraidUpdateStatusMu.Lock()
@@ -243,16 +268,23 @@ func writeUnraidLocalDigest(imageTag, sha string) {
 	} else {
 		entry["local"] = sha
 	}
-	if _, hasRemote := entry["remote"]; !hasRemote {
+	switch {
+	case remote != nil && *remote != "":
+		entry["remote"] = *remote
+	case remote != nil:
 		entry["remote"] = nil
+	default:
+		if _, hasRemote := entry["remote"]; !hasRemote {
+			entry["remote"] = nil
+		}
 	}
 	// Re-derive status from local/remote so the UI badge updates immediately
 	// when both are present, matching Unraid's own reloadUpdateStatus() logic.
-	remote, _ := entry["remote"].(string)
+	recorded, _ := entry["remote"].(string)
 	switch {
-	case remote == "" || sha == "":
+	case recorded == "" || sha == "":
 		entry["status"] = "undef"
-	case remote == sha:
+	case recorded == sha:
 		entry["status"] = "true"
 	default:
 		entry["status"] = "false"

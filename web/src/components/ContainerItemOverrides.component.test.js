@@ -102,3 +102,29 @@ describe('ContainerItemOverrides Container Groups (#800)', () => {
     expect(onchange).toHaveBeenLastCalledWith({ skip_backup: true })
   })
 })
+
+// Post-backup auto-update override (#801).
+describe('ContainerItemOverrides auto-update', () => {
+  it('reports the override and clears it on inherit', async () => {
+    const onchange = vi.fn()
+    render(ContainerItemOverrides, { name: 'plex', settings: { auto_update: 'off' }, onchange })
+    const select = screen.getByLabelText(/Auto-update for plex/i)
+    expect(select.value).toBe('off')
+    await fireEvent.change(select, { target: { value: 'on' } })
+    expect(onchange).toHaveBeenLastCalledWith({ auto_update: 'on' })
+    await fireEvent.change(select, { target: { value: 'inherit' } })
+    expect(onchange).toHaveBeenLastCalledWith({ auto_update: null })
+  })
+
+  it('is unavailable for a container Vault never stops or backs up', () => {
+    render(ContainerItemOverrides, { name: 'plex', settings: { no_stop: true }, onchange: vi.fn() })
+    const select = screen.getByLabelText(/Auto-update for plex/i)
+    expect(select.disabled).toBe(true)
+    expect(document.getElementById(select.getAttribute('aria-describedby')).textContent).toMatch(/never stopped/)
+  })
+
+  it('is unavailable for Coordinate stop/start only', () => {
+    render(ContainerItemOverrides, { name: 'vpn', settings: { group: 'stack', skip_backup: true }, onchange: vi.fn() })
+    expect(screen.getByLabelText(/Auto-update for vpn/i).disabled).toBe(true)
+  })
+})

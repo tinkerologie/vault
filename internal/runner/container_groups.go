@@ -735,7 +735,10 @@ func addUnreportedRestartFailures(results []map[string]any, failures map[string]
 // checkRestartedHealth verifies, in the background, containers a batch
 // restarted: informational only, like the per-item check in one_by_one.
 func (r *Runner) checkRestartedHealth(jobID, runID int64, ids, names []string) {
+	healthChecks := r.healthGroup(runID)
+	healthChecks.Add(1)
 	go func() {
+		defer healthChecks.Done()
 		defer guardPanic("container health check")
 		for i, id := range ids {
 			res, err := r.verifyContainerHealth(id, names[i], 60*time.Second)
