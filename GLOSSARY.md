@@ -46,6 +46,14 @@ _Avoid_: success, complete backup
 A consistent, engine-specific export or snapshot of a workload database captured during a Backup Run alongside or in place of raw files.
 _Avoid_: database backup, raw file copy
 
+**Database Dump Metadata**:
+The companion record (`database.meta.json`, or `__dbdump_meta__` on a Deduplicated Destination) stored beside each Database Dump, naming its kind, uncompressed size, validation result and whether it holds an oplog.
+_Avoid_: dump manifest, dump header
+
+**Pre-Stop Dump Hook**:
+The container engine step that captures a running container's Database Dump before the container is stopped, callable on its own by pipelines that stop containers themselves.
+_Avoid_: pre-script, dump step
+
 **Flash Drive Backup**:
 A Backup Run output capturing the Unraid boot device (also called Boot Device in newer Unraid releases) — either the full bootable filesystem or server configuration only — with volatile system and Vault shadow files excluded.
 _Avoid_: USB Database Shadow, Configuration Snapshot, Database Backup

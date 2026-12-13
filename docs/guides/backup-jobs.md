@@ -43,6 +43,12 @@ The job editor lists the bind mounts and named volumes for each container.
 
 For containers that run PostgreSQL, MySQL, or MariaDB, Vault can make a logical SQL dump. Vault stores `database.sql` with the backup, outside the volume archive. If the job uses compression, the file has a `.gz` or `.zst` suffix.
 
+Vault writes a small `database.meta.json` file beside each dump. It records the database kind, the dump size before compression, and whether the dump passed Vault's checks. On a deduplicated destination the same record is stored with the dump. Restore Points made before this file existed still restore normally.
+
+Vault takes the dump while the container is still running, before it stops the container. If the dump fails, Vault still backs up the container's volume files. The run log names the failure and the Backup Run ends as a **Partial Backup**, never as a clean success. Common causes are a container that is stopped or restarting when the backup starts, missing database credentials in the container's environment, or a dump that produced no output.
+
+Vault also tracks the size of each container's dump over time. A dump that shrinks suddenly raises a `db_dump_size_drop` anomaly. See [Anomaly Detection](anomaly-detection.md).
+
 Vault reloads the dump automatically if the backup identifies the dump as the authoritative copy. The dump is the consistent copy if Vault backed up the volumes while the database ran. Vault waits until the restored database is ready. Then it reloads the dump.
 
 Vault keeps the dump as a separate file in these conditions:
