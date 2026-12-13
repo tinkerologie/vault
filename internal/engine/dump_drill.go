@@ -17,13 +17,13 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	mounttypes "github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
+	"github.com/tinkerologie/vault/internal/format"
 )
 
 // Docker Restore Drills (#794, ADR 0016).
@@ -914,15 +914,7 @@ func summarizeDrillError(msg string) string {
 		}
 		return r
 	}, strings.Join(kept, " "))
-	out := strings.Join(strings.Fields(joined), " ")
-	if len(out) <= maxDrillErrorBytes {
-		return out
-	}
-	cut := maxDrillErrorBytes - len("…")
-	for cut > 0 && !utf8.RuneStart(out[cut]) {
-		cut--
-	}
-	return out[:cut] + "…"
+	return format.Truncate(strings.Join(strings.Fields(joined), " "), maxDrillErrorBytes, "…")
 }
 
 // removeDrillContainer force-removes a drill container and its anonymous

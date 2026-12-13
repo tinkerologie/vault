@@ -19,6 +19,7 @@ import (
 
 	libvirt "github.com/digitalocean/go-libvirt"
 	"github.com/digitalocean/go-libvirt/socket/dialers"
+	"github.com/tinkerologie/vault/internal/ctxutil"
 )
 
 // libvirtClient lists exactly the go-libvirt RPCs the VM engine issues. The
@@ -971,7 +972,7 @@ func (h *VMHandler) waitForLibvirtDomainRunning(ctx context.Context, dom libvirt
 			return stateValue, fmt.Errorf("waiting for domain %s to reach running state: timed out with state %s", name, domainStateString(stateValue))
 		}
 
-		if err := sleepCtx(ctx, vmShutdownPollInterval); err != nil {
+		if err := ctxutil.Sleep(ctx, vmShutdownPollInterval); err != nil {
 			return stateValue, err
 		}
 	}
@@ -1200,7 +1201,7 @@ func (h *VMHandler) destroyDomainWithRetry(ctx context.Context, dom libvirt.Doma
 			return fmt.Errorf("destroying domain %s: giving up after %s: %w", name, vmShutdownTimeout, err)
 		}
 		log.Printf("engine/vm: destroying domain %s: %v — retrying", name, err)
-		if serr := sleepCtx(ctx, vmShutdownPollInterval); serr != nil {
+		if serr := ctxutil.Sleep(ctx, vmShutdownPollInterval); serr != nil {
 			return fmt.Errorf("destroying domain %s: %w", name, serr)
 		}
 	}
@@ -1412,7 +1413,7 @@ func (h *VMHandler) waitForBackupCompletion(ctx context.Context, dom libvirt.Dom
 			return fmt.Errorf("waiting for backup completion: no progress for %s", idleTimeout)
 		}
 
-		_ = sleepCtx(ctx, vmShutdownPollInterval) // cancellation handled at loop top
+		_ = ctxutil.Sleep(ctx, vmShutdownPollInterval) // cancellation handled at loop top
 	}
 }
 
@@ -1512,7 +1513,7 @@ func (h *VMHandler) waitForDomainBlockJobReady(ctx context.Context, name string,
 			return fmt.Errorf("waiting for stale block job on %s: timed out after %s", target, timeout)
 		}
 
-		if err := sleepCtx(ctx, vmShutdownPollInterval); err != nil {
+		if err := ctxutil.Sleep(ctx, vmShutdownPollInterval); err != nil {
 			return err
 		}
 	}
@@ -1537,7 +1538,7 @@ func (h *VMHandler) pivotDomainBlockJob(ctx context.Context, name string, dom li
 			return fmt.Errorf("waiting for pivoted block job on %s to disappear: timed out after %s", target, vmShutdownTimeout)
 		}
 
-		if err := sleepCtx(ctx, vmShutdownPollInterval); err != nil {
+		if err := ctxutil.Sleep(ctx, vmShutdownPollInterval); err != nil {
 			return err
 		}
 	}

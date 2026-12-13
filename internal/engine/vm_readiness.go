@@ -11,6 +11,7 @@ import (
 	"time"
 
 	libvirt "github.com/digitalocean/go-libvirt"
+	"github.com/tinkerologie/vault/internal/ctxutil"
 )
 
 func (h *VMHandler) verifyRestoredVMReady(ctx context.Context, dom libvirt.Domain, name string, config vmRestoreVerifyConfig, progress ProgressFunc) error {
@@ -67,7 +68,7 @@ func (h *VMHandler) waitForVMGuestAgent(ctx context.Context, dom libvirt.Domain,
 		}
 
 		lastErr = err
-		if serr := sleepCtx(ctx, vmShutdownPollInterval); serr != nil {
+		if serr := ctxutil.Sleep(ctx, vmShutdownPollInterval); serr != nil {
 			return serr
 		}
 	}
@@ -139,7 +140,7 @@ func waitForTCPEndpoint(ctx context.Context, endpoint string, timeout time.Durat
 			return lastErr
 		}
 
-		if serr := sleepCtx(ctx, vmShutdownPollInterval); serr != nil {
+		if serr := ctxutil.Sleep(ctx, vmShutdownPollInterval); serr != nil {
 			return serr
 		}
 	}

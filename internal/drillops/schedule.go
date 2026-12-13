@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/ctxutil"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/drill"
 )
@@ -73,7 +74,7 @@ type Schedule struct {
 
 	// Seams for tests.
 	jitter func(max time.Duration) time.Duration
-	wait   func(ctx context.Context, d time.Duration) bool
+	wait   func(ctx context.Context, d time.Duration) error
 
 	base   context.Context
 	cancel context.CancelFunc
@@ -91,7 +92,7 @@ func NewSchedule(database *db.DB, drills Runner, opts Options) *Schedule {
 		drills:  drills,
 		opts:    opts.withDefaults(),
 		jitter:  randomJitter,
-		wait:    sleepContext,
+		wait:    ctxutil.Sleep,
 		base:    base,
 		cancel:  cancel,
 		pending: map[int64]bool{},
@@ -136,7 +137,7 @@ func (s *Schedule) Run(ctx context.Context) {
 func (s *Schedule) Wait() { s.wg.Wait() }
 
 func (s *Schedule) run(ctx context.Context, jobID int64) {
-	if !s.wait(ctx, s.jitter(s.opts.MaxJitter)) {
+	if s.wait(ctx, s.jitter(s.opts.MaxJitter)) != nil {
 		return
 	}
 	job, ok := s.currentJob(jobID)
@@ -196,7 +197,7 @@ func (s *Schedule) waitForDestination(ctx context.Context, job db.Job) bool {
 		if deferred == 0 {
 			s.activity("info", job, fmt.Sprintf("deferred: a Backup Run or Restore Run is using the same Destination; Vault checks again every %s", s.opts.DeferRetry))
 		}
-		if !s.wait(ctx, s.opts.DeferRetry) {
+		if s.wait(ctx, s.opts.DeferRetry) != nil {
 			return false
 		}
 		deferred += s.opts.DeferRetry
@@ -223,16 +224,4 @@ func randomJitter(maxJitter time.Duration) time.Duration {
 	}
 	// #nosec G404 -- spreading start times, not a secret.
 	return rand.N(maxJitter)
-}
-
-// sleepContext waits d, reporting false if ctx ended first.
-func sleepContext(ctx context.Context, d time.Duration) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
 }

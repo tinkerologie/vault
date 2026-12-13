@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/ctxutil"
 	"modernc.org/sqlite"
 )
 
@@ -66,7 +67,7 @@ var (
 	// steps of a rollback-journal copy; no lock on the source is held while
 	// it runs. A variable so tests can commit a writer at that point.
 	sqlitePauseBetweenSteps = func(ctx context.Context) error {
-		return sqliteSleep(ctx, sqliteRollbackStepPause)
+		return ctxutil.Sleep(ctx, sqliteRollbackStepPause)
 	}
 )
 
@@ -367,25 +368,13 @@ func stepSQLiteBackup(ctx context.Context, bk sqliteBackupStepper, opts sqliteSn
 		case waited+wait > budget:
 			return waited, fmt.Errorf("copying SQLite database: still locked by another process after %s: %w", budget, err)
 		}
-		if err := sqliteSleep(ctx, wait); err != nil {
+		if err := ctxutil.Sleep(ctx, wait); err != nil {
 			return waited, err
 		}
 		waited += wait
 		if wait *= 2; wait > time.Second {
 			wait = time.Second
 		}
-	}
-}
-
-// sqliteSleep waits for d or until ctx is done.
-func sqliteSleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
 	}
 }
 

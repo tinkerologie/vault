@@ -171,7 +171,7 @@ func TestScheduledDrillAlertsEndToEnd(t *testing.T) {
 	svc.AddObserver(Alerts(d, dispatcher, evaluator))
 
 	schedule := NewSchedule(d, svc, Options{})
-	schedule.wait = func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil }
+	schedule.wait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	fp := anomaly.RestoreDrillFailedFingerprint(job.ID, "postgres")
 
 	// The error text names a remote path; it stays inside Vault.
