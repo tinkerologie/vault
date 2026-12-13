@@ -13,6 +13,12 @@ import (
 	"github.com/tinkerologie/vault/internal/snapresume"
 )
 
+// SettingSnapshotViewRequired is the item setting a batch orchestrator
+// (#800) sets on a container it restarted right after a shared snapshot:
+// the backup must archive from the snapshot view on its context and fails
+// rather than read the running container's live volumes.
+const SettingSnapshotViewRequired = "snapshot_view_required"
+
 // MetaSnapshotResume is the BackupResult.Meta key holding a container's
 // SnapshotResumeReport (#799).
 const MetaSnapshotResume = "snapshot_resume"
@@ -177,6 +183,11 @@ func (h *ContainerHandler) beginQuiesce(ctx context.Context, item BackupItem, co
 		q.view = v
 		q.report.Mode = string(v.Filesystem())
 	}
+	if required, _ := item.Settings[SettingSnapshotViewRequired].(bool); required && q.view == nil && len(sources()) > 0 {
+		// The orchestrator restarted this container after a shared
+		// snapshot; without that snapshot only the live tree is left.
+		return nil, fmt.Errorf("the shared snapshot does not cover every volume of %s; refusing to read it live from the running container", item.Name)
+	}
 	if !needsStop {
 		return q, nil
 	}
@@ -317,6 +328,15 @@ func (q *quiesce) finish(runErr error) error {
 func (q *quiesce) cleanup() {
 	q.restart()
 	q.release()
+}
+
+// sharedViewCovers reports whether this backup will archive from a shared
+// snapshot view (see beginQuiesce). Volumes read from a snapshot of the
+// stopped container are not torn, so such a backup writes no Database Dump
+// replay marker even though the container is running again.
+func sharedViewCovers(ctx context.Context, needsStop bool, sources func() []string) bool {
+	v := snapshotViewFrom(ctx)
+	return v != nil && !needsStop && viewCovers(v, sources())
 }
 
 func viewCovers(v SnapshotView, sources []string) bool {

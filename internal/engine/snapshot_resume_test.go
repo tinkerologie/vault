@@ -36,6 +36,15 @@ type orderedDocker struct {
 	*mockDockerClient
 	ev       *snapEvents
 	startErr error
+	// inspectErrFor makes inspecting this ID fail (a stale stored ID).
+	inspectErrFor string
+}
+
+func (d *orderedDocker) ContainerInspect(ctx context.Context, id string, o client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	if d.inspectErrFor != "" && id == d.inspectErrFor {
+		return client.ContainerInspectResult{}, errors.New("no such container")
+	}
+	return d.mockDockerClient.ContainerInspect(ctx, id, o)
 }
 
 func (d *orderedDocker) ContainerStop(ctx context.Context, id string, o client.ContainerStopOptions) (client.ContainerStopResult, error) {

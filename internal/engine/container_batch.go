@@ -169,3 +169,60 @@ func (h *ContainerHandler) StartContainer(ctx context.Context, id string) error 
 	}
 	return nil
 }
+
+// ContainerProbe is what a batch orchestrator (Container Groups and
+// stop_all, #800) needs to know about a container before stopping anything.
+type ContainerProbe struct {
+	// ID is the container's current ID (resolved by name when the stored
+	// one is stale).
+	ID string
+	// Running reports whether the container is up.
+	Running bool
+	// Sources lists the resolved source of every volume its backup would
+	// read, with the archive's own filters: the input to a shared snapshot
+	// plan.
+	Sources []string
+	// Changed reports whether any of those volumes holds a file modified
+	// after the item's changed_since. Always true for a full backup.
+	Changed bool
+}
+
+// ProbeContainer inspects a container item read-only. The change check
+// compares modification times only (no parent listing); the container's own
+// backup still runs its complete check, so a false "unchanged" can only cost
+// group atomicity, never a live read of a changed volume.
+func (h *ContainerHandler) ProbeContainer(ctx context.Context, item BackupItem) (ContainerProbe, error) {
+	id, _ := item.Settings["id"].(string)
+	if id == "" {
+		id = item.Name
+	}
+	res, err := h.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		res, err = h.cli.ContainerInspect(ctx, item.Name, client.ContainerInspectOptions{})
+		if err != nil {
+			return ContainerProbe{}, fmt.Errorf("inspecting container %s: %w", item.Name, err)
+		}
+	}
+	inspect := res.Container
+	exclusions := containerExclusionsWithLabels(item.Settings, containerLabels(inspect))
+	includedMounts := extractIncludedMounts(item.Settings)
+	appdataOnly := extractAppdataOnly(item.Settings)
+	prefixes := effectiveAppdataPrefixes(extractAppdataPath(item.Settings))
+	p := ContainerProbe{
+		ID:      inspect.ID,
+		Running: inspect.State != nil && inspect.State.Running,
+		Sources: snapshotSources(inspect.Mounts, exclusions, includedMounts, appdataOnly, prefixes),
+		Changed: true,
+	}
+	if p.ID == "" {
+		p.ID = id
+	}
+	if since, ok := parseChangedSince(item.Settings); ok {
+		_, changed, err := anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, prefixes, since, nil, nil)
+		if err != nil {
+			return ContainerProbe{}, fmt.Errorf("checking %s for changes: %w", item.Name, err)
+		}
+		p.Changed = changed
+	}
+	return p, nil
+}
