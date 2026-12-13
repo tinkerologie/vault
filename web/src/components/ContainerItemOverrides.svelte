@@ -1,6 +1,7 @@
 <script>
   /**
-   * ContainerItemOverrides – per-container orchestration settings (#798).
+   * ContainerItemOverrides – per-container orchestration settings (#798) and
+   * the Snapshot-and-Resume override (#799).
    *
    * Props:
    * - name: container name, used in accessible labels
@@ -12,6 +13,7 @@
   const uid = $props.id()
 
   let noStop = $derived(settings?.no_stop === true)
+  let snapshot = $derived(['on', 'off'].includes(settings?.snapshot_resume) ? settings.snapshot_resume : 'inherit')
   let timeout = $derived(Number(settings?.stop_timeout_seconds) > 0 ? Number(settings.stop_timeout_seconds) : '')
 
   /** @param {Event & { currentTarget: HTMLInputElement }} e */
@@ -54,5 +56,25 @@
       disabled={noStop}
       class="w-32 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60"
     />
+  </div>
+  <div class="sm:col-span-2">
+    <label for="{uid}-snapshot" class="block text-xs font-medium text-text-muted mb-1">
+      Snapshot-and-Resume<span class="sr-only">{` for ${name}`}</span>
+    </label>
+    <select
+      id="{uid}-snapshot"
+      value={snapshot}
+      onchange={(e) => onchange({ snapshot_resume: e.currentTarget.value === 'inherit' ? null : e.currentTarget.value })}
+      disabled={noStop}
+      aria-describedby={noStop ? `${uid}-snapshot-help` : undefined}
+      class="w-48 px-3 py-1.5 bg-surface-3 border border-border rounded-lg text-sm text-text disabled:opacity-60"
+    >
+      <option value="inherit">Use the Job setting</option>
+      <option value="on">On</option>
+      <option value="off">Off</option>
+    </select>
+    {#if noStop}
+      <p id="{uid}-snapshot-help" class="text-xs text-text-dim mt-1">A container kept running is never stopped or snapshotted.</p>
+    {/if}
   </div>
 </div>
