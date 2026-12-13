@@ -242,7 +242,13 @@ func (s *Server) setupRoutes() *chi.Mux {
 		s.mountHandler = mountH
 		drillH := handlers.NewDrillHandler(s.db, s.drills)
 		drillH.SetScheduleReload(reloadScheduler)
-		drillH.SetConfigChangeHook(s.configChangeHook)
+		// Late-bound: the daemon sets its flush hook after routes are built,
+		// and SetConfigChangeHook does not reach this handler (#855).
+		drillH.SetConfigChangeHook(func() {
+			if s.configChangeHook != nil {
+				s.configChangeHook()
+			}
+		})
 
 		// Dead Man's Switch (#788): Global under /dead-mans-switch, per-Job
 		// under /jobs/{id}. Test Pings reach operator-chosen monitors through
