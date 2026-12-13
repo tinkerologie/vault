@@ -2,6 +2,7 @@ package credentials
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -63,7 +64,7 @@ func TestMergeConfigEdit(t *testing.T) {
 			incoming: `{"server_url":"https://ntfy.example","topic":"changed","token":"` + RedactionMarker + `"}`,
 			wantErr:  ErrSecretRetarget},
 		{name: "no destination fields keeps marker", fields: []string{},
-			incoming: `{"server_url":"https://x.example","topic":"changed","token":"` + RedactionMarker + `"}`,
+			incoming: `{"server_url":"https://ntfy.example","topic":"changed","token":"` + RedactionMarker + `"}`,
 			want:     `"token":"tk"`},
 		{name: "spelling variants count", fields: []string{"server_url"},
 			incoming: `{"server_url":"https://ntfy.example","SERVER_URL":"https://evil.example","token":"` + RedactionMarker + `"}`,
@@ -97,4 +98,56 @@ func TestSecretValues(t *testing.T) {
 	if SecretValues("not json") != nil {
 		t.Fatal("SecretValues on malformed input should be nil")
 	}
+}
+
+// A provider with a secret URL and a second secret, like a generic webhook
+// with an auth header (#786): retyping the URL to another server must not
+// carry the kept header or signing key along, whatever the provider declares.
+func TestMergeConfigEditRefusesRetargetThroughMaskedURL(t *testing.T) {
+	t.Parallel()
+	stored := `{"webhook_url":"https://hooks.good.example/x","auth_header":"Bearer s3cret","secret":"hmac"}`
+	for _, fields := range [][]string{nil, {}, {"webhook_url"}} {
+		for _, tc := range []struct {
+			name     string
+			incoming string
+			want     string
+			wantErr  bool
+		}{
+			{name: "new server, header kept",
+				incoming: `{"webhook_url":"https://evil.example/collect","auth_header":"` + RedactionMarker + `","secret":"` + RedactionMarker + `"}`,
+				wantErr:  true},
+			{name: "new server, signing key kept",
+				incoming: `{"webhook_url":"https://evil.example/collect","auth_header":"Bearer typed","secret":"` + RedactionMarker + `"}`,
+				wantErr:  true},
+			{name: "same server, new path",
+				incoming: `{"webhook_url":"https://HOOKS.good.example:443/y","auth_header":"` + RedactionMarker + `","secret":"` + RedactionMarker + `"}`,
+				want:     `"auth_header":"Bearer s3cret"`},
+			{name: "new server, every secret retyped",
+				incoming: `{"webhook_url":"https://evil.example/collect","auth_header":"Bearer typed","secret":"new"}`,
+				want:     `"auth_header":"Bearer typed"`},
+			{name: "URL kept, header kept",
+				incoming: `{"webhook_url":"` + RedactionMarker + `","auth_header":"` + RedactionMarker + `","secret":"` + RedactionMarker + `"}`,
+				want:     `"webhook_url":"https://hooks.good.example/x"`},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", fieldsLabel(fields), tc.name), func(t *testing.T) {
+				got, err := MergeConfigEdit(false, fields, tc.incoming, stored)
+				if tc.wantErr {
+					if !errors.Is(err, ErrSecretRetarget) {
+						t.Fatalf("err = %v, merged = %s; want ErrSecretRetarget", err, got)
+					}
+					return
+				}
+				if err != nil || !strings.Contains(got, tc.want) {
+					t.Fatalf("merged = %s, err = %v; want %s", got, err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func fieldsLabel(f []string) string {
+	if f == nil {
+		return "strict"
+	}
+	return fmt.Sprintf("%v", f)
 }

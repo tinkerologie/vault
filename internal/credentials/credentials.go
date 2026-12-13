@@ -461,8 +461,10 @@ func MergeStorageEdit(storedType, newType, incoming, existing string) (string, e
 // MergeConfigEdit is MergeStorageEdit for configs whose owner declares the
 // fields that decide where its secrets go, such as Notification Channel
 // providers. A nil destFields applies the strict rule (any visible change
-// counts); an empty slice means the secret cannot be sent anywhere else, as
-// for a fixed SaaS service or a webhook URL that is itself the secret.
+// counts); an empty slice declares no visible destination field, as for a
+// fixed SaaS host. Whatever is declared, a masked field holding a URL (such
+// as webhook_url) that is retyped to another origin is always a destination
+// change while any other secret keeps its marker.
 func MergeConfigEdit(typeChanged bool, destFields []string, incoming, existing string) (string, error) {
 	return mergeEdit(typeChanged, func(in, ex map[string]any) bool {
 		return fieldsChanged("", destFields, destFields != nil, in, ex)
@@ -497,10 +499,33 @@ func mergeEdit(typeChanged bool, destChanged func(in, ex map[string]any) bool, i
 			reusesSecret = true
 		}
 	}
-	if reusesSecret && (typeChanged || destChanged(in, ex)) {
+	if reusesSecret && (typeChanged || destChanged(in, ex) || maskedURLMoved(in, ex)) {
 		return "", ErrSecretRetarget
 	}
 	return Preserve(incoming, existing), nil
+}
+
+// maskedURLMoved reports whether a retyped masked field holds a URL on a
+// different origin from its stored value. Such a field is a secret and a
+// destination at once (a webhook URL), so visible destination checks miss it.
+// A stored value that can't be read (still sealed) counts as moved.
+func maskedURLMoved(in, ex map[string]any) bool {
+	for k, v := range in {
+		s, ok := v.(string)
+		if !ok || s == RedactionMarker || !IsMaskedKey(k) || !looksLikeURL(s) {
+			continue
+		}
+		old, _ := foldGet(ex, k).(string)
+		if old == "" || isSealed(old) || originOf(s) != originOf(old) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeURL(s string) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	return err == nil && u.Scheme != "" && u.Host != ""
 }
 
 // LockedForValidation returns a config that can be checked by building an

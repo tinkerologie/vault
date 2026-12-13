@@ -60,10 +60,12 @@ type Provider interface {
 	// Validate checks a config before it is saved or tested. Fields that are
 	// still sealed (Credentials Locked) must be accepted as they are.
 	Validate(cfg Config) error
-	// DestinationFields names the config fields that decide where the
-	// channel's secrets are sent. Changing one requires re-entering the
-	// secrets (credentials.MergeConfigEdit). Return an empty slice when the
-	// secret is the destination itself or the service host is fixed.
+	// DestinationFields names the visible config fields that decide where
+	// the channel's secrets are sent, such as a server URL. Changing one
+	// requires re-entering the secrets (credentials.MergeConfigEdit). Masked
+	// URL fields (webhook_url) are always checked by origin, so they need not
+	// be listed. Return an empty slice only when no visible field moves the
+	// secrets, as for a fixed SaaS host.
 	DestinationFields() []string
 	// Send delivers msg. It must respect ctx, use the outbound transport for
 	// network access, and return errors that carry no secrets or URLs.
