@@ -603,6 +603,41 @@ var alterMigrations = []string{
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TRIGGER IF NOT EXISTS dead_mans_switches_job_deleted AFTER DELETE ON jobs
 		BEGIN DELETE FROM dead_mans_switches WHERE job_id = OLD.id; END`,
+	// Restore Drills (#793, ADR 0016), mirroring verify_runs. A drill outlives
+	// its Restore Point (ON DELETE SET NULL, with the point's timestamp kept),
+	// so "Proven restorable as of" survives backup retention; history is
+	// pruned by PruneRestoreDrillHistory instead.
+	`CREATE TABLE IF NOT EXISTS restore_drill_runs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+		restore_point_id INTEGER REFERENCES restore_points(id) ON DELETE SET NULL,
+		restore_point_created_at DATETIME,
+		trigger TEXT NOT NULL DEFAULT 'manual',
+		status TEXT NOT NULL DEFAULT 'running',
+		started_at DATETIME NOT NULL,
+		completed_at DATETIME,
+		duration_ms INTEGER NOT NULL DEFAULT 0,
+		summary TEXT NOT NULL DEFAULT '',
+		items_total INTEGER NOT NULL DEFAULT 0,
+		items_passed INTEGER NOT NULL DEFAULT 0,
+		items_failed INTEGER NOT NULL DEFAULT 0,
+		items_skipped INTEGER NOT NULL DEFAULT 0)`,
+	"CREATE INDEX IF NOT EXISTS idx_restore_drill_runs_job ON restore_drill_runs(job_id, id DESC)",
+	"CREATE INDEX IF NOT EXISTS idx_restore_drill_runs_point ON restore_drill_runs(restore_point_id)",
+	`CREATE TABLE IF NOT EXISTS restore_drill_items (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		drill_run_id INTEGER NOT NULL REFERENCES restore_drill_runs(id) ON DELETE CASCADE,
+		item_name TEXT NOT NULL,
+		db_engine TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL,
+		image_ref TEXT NOT NULL DEFAULT '',
+		used_tag_fallback INTEGER NOT NULL DEFAULT 0,
+		oom_killed INTEGER NOT NULL DEFAULT 0,
+		duration_ms INTEGER NOT NULL DEFAULT 0,
+		probe_detail TEXT NOT NULL DEFAULT '',
+		error_summary TEXT NOT NULL DEFAULT '')`,
+	"CREATE INDEX IF NOT EXISTS idx_restore_drill_items_run ON restore_drill_items(drill_run_id)",
+	"CREATE INDEX IF NOT EXISTS idx_restore_drill_items_item ON restore_drill_items(item_name, status)",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

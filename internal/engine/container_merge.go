@@ -22,6 +22,17 @@ import (
 // differential/incremental archive (issue #320). stepDirs MUST be ordered
 // oldest first.
 func MergeContainerChainStaging(ctx context.Context, stepDirs []string, outDir string) error {
+	return MergeContainerChainStagingSelected(ctx, stepDirs, outDir, nil)
+}
+
+// MergeContainerChainStagingSelected is MergeContainerChainStaging that
+// overlays only the selected container-internal paths (as a selective
+// restore names them) from each step's volume archives, and skips a volume
+// the selection names nothing in. A Restore Drill restores a few databases
+// from a large container chain this way without unpacking every volume of
+// every step (#793). An archive whose mount the step's volumes.json does not
+// describe is overlaid whole. A nil selection merges everything.
+func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, outDir string, selection []string) error {
 	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return fmt.Errorf("creating merge dir: %w", err)
 	}
@@ -58,9 +69,14 @@ func MergeContainerChainStaging(ctx context.Context, stepDirs []string, outDir s
 	// full held — the issue #320 data-loss class, reintroduced across an
 	// upgrade. Each step's volumes.json maps its archive names to mount
 	// sources, which is the identity both naming schemes share.
-	perStep := make([]map[string]string, len(stepDirs)) // canonical base -> archive base in that step
+	perStep := make([]map[string]string, len(stepDirs))   // canonical base -> archive base in that step
+	stepDests := make([]map[string]string, len(stepDirs)) // archive base -> mount destination
+	stepAllDests := make([][]string, len(stepDirs))
 	canonical := map[string]struct{}{}
 	for i, dir := range stepDirs {
+		if selection != nil {
+			stepDests[i], stepAllDests[i] = stepVolumeDestinations(dir)
+		}
 		byCanonical, err := canonicalVolumeArchives(dir)
 		if err != nil {
 			return err
@@ -93,7 +109,15 @@ func MergeContainerChainStaging(ctx context.Context, stepDirs []string, outDir s
 			if err != nil {
 				continue
 			}
-			if err := untarDirectory(ctx, archive, work); err != nil {
+			var include []string
+			if dest, known := stepDests[i][stepBase]; known {
+				rels, selected := containerVolumeIncludes(selection, dest, stepAllDests[i])
+				if !selected {
+					continue
+				}
+				include = rels
+			}
+			if err := untarDirectoryFiltered(ctx, archive, work, include); err != nil {
 				return fmt.Errorf("extracting %s from %s: %w", stepBase, dir, err)
 			}
 		}
@@ -107,6 +131,32 @@ func MergeContainerChainStaging(ctx context.Context, stepDirs []string, outDir s
 		}
 	}
 	return nil
+}
+
+// stepVolumeDestinations maps each backed-up volume archive of a chain step
+// to its container mount destination, from the step's volumes.json, and
+// lists every destination. A step without a readable manifest maps nothing.
+func stepVolumeDestinations(stepDir string) (map[string]string, []string) {
+	out := map[string]string{}
+	data, err := os.ReadFile(filepath.Join(stepDir, "volumes.json")) // #nosec G304 — stepDir is a vault-controlled staging directory
+	if err != nil {
+		return out, nil
+	}
+	var manifest []volumeManifestEntry
+	if json.Unmarshal(data, &manifest) != nil {
+		return out, nil
+	}
+	var all []string
+	for _, me := range manifest {
+		if me.Destination == "" {
+			continue
+		}
+		all = append(all, me.Destination)
+		if me.Archive != "" {
+			out[TarBaseName(me.Archive)] = me.Destination
+		}
+	}
+	return out, all
 }
 
 // canonicalVolumeArchives maps each volume archive present in a chain step to

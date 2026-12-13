@@ -149,3 +149,25 @@ func TryExclusiveDestination(scope any, destID int64) (release func(), ok bool) 
 	}
 	return l.Unlock, true
 }
+
+// destinationPoll is how often HoldDestinationContext retries while deletion
+// holds destID.
+const destinationPoll = 100 * time.Millisecond
+
+// HoldDestinationContext is HoldDestination that gives up when ctx ends,
+// returning ctx's error. A Restore Drill uses it so Cancel, its time limit
+// and daemon shutdown are honoured while garbage collection or a deletion
+// holds the Destination (#793).
+func HoldDestinationContext(ctx context.Context, scope any, destID int64) (release func(), err error) {
+	l := destLock(scope, destID)
+	t := time.NewTicker(destinationPoll)
+	defer t.Stop()
+	for !l.TryRLock() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	return l.RUnlock, nil
+}

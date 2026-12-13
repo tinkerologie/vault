@@ -1,0 +1,184 @@
+<script>
+  import { onMount } from 'svelte'
+  import { SvelteSet } from 'svelte/reactivity'
+  import { api } from '../lib/api.js'
+  import { onWsMessage } from '../lib/ws.svelte.js'
+  import { drillStatus, provenText } from '../lib/drills.js'
+  import { formatDate, relTime } from '../lib/utils.js'
+  import InlineSpinner from './InlineSpinner.svelte'
+  import LoadError from './LoadError.svelte'
+
+  // Restore Drills card on the Disaster Recovery page (#793): each Backup Item
+  // with a Database Dump, its latest drill and the latest one that proves it
+  // restorable. It reloads on restore_drill_* events; it never polls.
+  /** @type {{ readOnly?: boolean }} */
+  let { readOnly = false } = $props()
+
+  const uid = $props.id()
+  let loading = $state(true)
+  let loadError = $state('')
+  let items = $state([])
+  let active = $state(null)
+  let startingJob = $state(null)
+  let cancelling = $state(false)
+  let actionError = $state('')
+  let notice = $state('')
+  let expanded = new SvelteSet()
+
+  async function load() {
+    try {
+      const res = await api.getRecoveryDrills()
+      items = res?.items || []
+      active = res?.active || null
+      loadError = ''
+    } catch (e) {
+      loadError = e?.message || 'Could not load Restore Drills'
+    } finally {
+      loading = false
+    }
+  }
+
+  onMount(() => {
+    load()
+    return onWsMessage((msg) => {
+      if (msg?.type === 'restore_drill_started' || msg?.type === 'restore_drill_completed') load()
+    })
+  })
+
+  function key(it) {
+    return `${it.job_id}:${it.item_name}`
+  }
+
+  function toggle(it) {
+    const k = key(it)
+    if (expanded.has(k)) expanded.delete(k)
+    else expanded.add(k)
+  }
+
+  async function runNow(it) {
+    startingJob = it.job_id
+    actionError = ''
+    notice = ''
+    try {
+      active = await api.startJobDrill(it.job_id)
+      notice = `Restore Drill started for ${it.job_name}.`
+    } catch (e) {
+      actionError = e?.status === 409
+        ? 'Another Restore Drill is running. Try again when it finishes.'
+        : `Could not start the Restore Drill for ${it.job_name}: ${e?.message || 'request failed'}`
+    } finally {
+      startingJob = null
+    }
+  }
+
+  async function cancel() {
+    if (!active) return
+    cancelling = true
+    actionError = ''
+    try {
+      await api.cancelJobDrill(active.job_id, active.id)
+    } catch (e) {
+      actionError = `Could not cancel the Restore Drill: ${e?.message || 'request failed'}`
+    } finally {
+      cancelling = false
+    }
+  }
+
+  // Jobs with more than one item share one Run Drill Now: a drill tests every
+  // Database Dump in the Job's latest Restore Point.
+  const runningJob = $derived(active?.job_id ?? null)
+</script>
+
+<section class="bg-surface-2 border border-border rounded-xl p-5 mb-8" aria-labelledby="{uid}-title" data-restore-drills>
+  <div class="flex items-start justify-between gap-3 flex-wrap">
+    <div class="min-w-0">
+      <h2 id="{uid}-title" class="text-base font-semibold text-text">Restore Drills</h2>
+      <p class="text-xs text-text-muted mt-0.5">
+        A Restore Drill restores a backup's databases to temporary storage on this server and checks they open, without touching your apps.
+      </p>
+    </div>
+    {#if active}
+      <div class="flex items-center gap-2 text-xs text-info" role="status">
+        <InlineSpinner size="sm" />
+        <span>Restore Drill running</span>
+        {#if !readOnly}
+          <button type="button" class="btn btn-secondary text-xs" onclick={cancel} disabled={cancelling}>
+            {cancelling ? 'Cancelling…' : 'Cancel drill'}
+          </button>
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  {#if actionError}
+    <p class="text-xs text-danger mt-3" role="alert">{actionError}</p>
+  {:else if notice}
+    <p class="text-xs text-text-muted mt-3" role="status">{notice}</p>
+  {/if}
+
+  {#if loading}
+    <div class="mt-4"><InlineSpinner size="sm" /></div>
+  {:else if loadError}
+    <div class="mt-4"><LoadError compact title="Couldn't load Restore Drills" message={loadError} onretry={load} /></div>
+  {:else if items.length === 0}
+    <p class="text-sm text-text-muted mt-4">
+      No Backup Item has a Database Dump yet. Turn on SQLite Online Backup for a folder or container in a Job, and its databases can be drilled after the next backup.
+    </p>
+  {:else}
+    <ul class="mt-4 divide-y divide-border">
+      {#each items as it (key(it))}
+        {@const latest = it.latest}
+        {@const st = drillStatus(latest?.status)}
+        {@const proven = provenText(it.last_passed, latest)}
+        {@const open = expanded.has(key(it))}
+        {@const hasDetail = Boolean(latest?.probe_detail || latest?.error_summary)}
+        <li class="py-3" data-drill-item={key(it)}>
+          <div class="flex items-start gap-3 flex-wrap">
+            <svg aria-hidden="true" class="w-5 h-5 shrink-0 mt-0.5 {st.tone}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={st.icon}/></svg>
+            <div class="min-w-0 flex-1">
+              <p class="text-sm text-text">
+                <span class="font-medium">{it.item_name}</span>
+                <span class="text-text-muted">· {it.job_name}</span>
+                {#if it.dump_kind}<span class="text-xs text-text-dim uppercase ml-1">{it.dump_kind}</span>{/if}
+              </p>
+              <p class="text-xs mt-0.5">
+                <span class="font-medium {st.tone}">{st.label}</span>
+                {#if latest}
+                  <span class="text-text-dim" title={formatDate(latest.drilled_at)}> · last drilled {relTime(latest.drilled_at)}</span>
+                {/if}
+              </p>
+              {#if proven}
+                <p class="text-xs text-text-muted mt-0.5" data-proven>{proven}</p>
+              {:else if latest}
+                <p class="text-xs text-text-muted mt-0.5">Not yet proven restorable: no Restore Drill of this item has passed.</p>
+              {/if}
+              {#if hasDetail}
+                <button type="button" class="text-xs text-vault-text hover:underline mt-1" aria-expanded={open} aria-controls="{uid}-detail-{key(it)}" onclick={() => toggle(it)}>
+                  {open ? 'Hide details' : 'Show details'}
+                </button>
+                {#if open}
+                  <div id="{uid}-detail-{key(it)}" class="mt-1.5 text-xs space-y-1 bg-surface-3 rounded-lg p-2.5">
+                    {#if latest.probe_detail}<p class="text-text-muted break-words">{latest.probe_detail}</p>{/if}
+                    {#if latest.error_summary}<p class="text-danger break-words"><span class="font-medium">Problem:</span> {latest.error_summary}</p>{/if}
+                  </div>
+                {/if}
+              {/if}
+            </div>
+            {#if !readOnly}
+              <button
+                type="button"
+                class="btn btn-secondary text-xs shrink-0"
+                onclick={() => runNow(it)}
+                disabled={active != null || startingJob != null}
+                aria-label="Run Drill Now for {it.item_name} in {it.job_name}"
+              >
+                {#if startingJob === it.job_id || runningJob === it.job_id}<InlineSpinner size="sm" />{/if}
+                Run Drill Now
+              </button>
+            {/if}
+          </div>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</section>
