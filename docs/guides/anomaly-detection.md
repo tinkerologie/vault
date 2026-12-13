@@ -90,7 +90,7 @@ Changes take effect on the next evaluation — no daemon restart needed.
 | **Dashboard**       | An **Anomalies** card listing open issues (or "All clear")                       |
 | **Jobs / History**  | A coloured severity badge on affected job and run rows                           |
 | **/anomalies page** | The full list with filters (state, severity, scope, time) and bulk actions       |
-| **Notifications**   | Unraid + Discord alerts for critical anomalies (configurable)                    |
+| **Notifications**   | Alerts on every Notification Channel subscribed to Anomalies (configurable)      |
 | **MCP**             | `list_anomalies` / `get_anomaly` / `acknowledge_anomaly` tools for AI assistants |
 
 Each anomaly message describes the difference between the result and the expected result.

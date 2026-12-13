@@ -27,7 +27,8 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | Replication | `internal/replication/` | Pull-mode replication client + syncer                                                            |
 | Scheduler   | `internal/scheduler/`   | Cron-based scheduling                                                                            |
 | WebSocket   | `internal/ws/`          | Real-time event hub for backup progress and config changes                                       |
-| Notify      | `internal/notify/`      | Unraid notifications + Discord webhooks                                                          |
+| Notify      | `internal/notify/`      | Event registry, channel providers (Unraid, Discord) and the concurrent dispatcher               |
+| Outbound    | `internal/outbound/`    | Two-tier SSRF-safe HTTP transport: fixed SaaS hosts, or operator endpoints with LAN rules        |
 | Diagnostics | `internal/diagnostics/` | Redacted ZIP bundle (system info, schema, runs, scheduler, daemon log)                           |
 | Logbuf      | `internal/logbuf/`      | In-memory ring buffer that captures every `log.*` line for diagnostics                           |
 
@@ -122,7 +123,8 @@ Do not delete `.vault` or `.vault-stage` while Vault is running. Pool discovery 
 │   ├── fsstat/            # Portable filesystem capacity (statfs / GetDiskFreeSpaceEx)
 │   ├── logbuf/            # In-memory ring buffer for daemon-log capture
 │   ├── mcp/               # MCP tools over streamable HTTP
-│   ├── notify/            # Unraid notifications + Discord webhook
+│   ├── notify/            # Notification events, providers, dispatcher
+│   ├── outbound/          # Two-tier SSRF-safe HTTP transport
 │   ├── recovery/          # Server-less, read-only backup recovery (vault recover)
 │   ├── replication/       # Pull-mode client + syncer
 │   ├── runner/            # Job orchestration, compression, retention, verify
