@@ -632,7 +632,9 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 		Image:    imageID,
 		Env:      eng.env(secrets),
 		Hostname: "vault-drill",
-		Labels:   map[string]string{DrillLabel: "true", drillLabelKind: string(req.Kind)},
+		// vault.exclude keeps the container out of every Job, even one that
+		// adds new containers automatically, besides IsDrillContainer.
+		Labels: map[string]string{DrillLabel: "true", drillLabelKind: string(req.Kind), VaultExcludeLabel: "true"},
 	}
 	if eng.cmd != nil {
 		cfg.Cmd = eng.cmd(secrets.DataDir)
@@ -794,10 +796,30 @@ func (h *ContainerHandler) removeDrillContainer(ctx context.Context, id string) 
 	}
 }
 
-// ReapDrillContainers removes every container labelled vault.restore_drill
-// =true, with its anonymous volumes: throwaway Restore Drill containers a
-// crashed or killed daemon left behind. No other container is touched. Call
-// it only while no drill runs.
+// IsDrillContainer reports whether a container is a throwaway Restore Drill
+// container Vault started: labelled vault.restore_drill=true with a drill
+// kind Vault knows, and named vault-drill-<kind>-. A container that only
+// copied the label is not one.
+func IsDrillContainer(names []string, labels map[string]string) bool {
+	if labels[DrillLabel] != "true" {
+		return false
+	}
+	kind := DatabaseKind(labels[drillLabelKind])
+	if _, ok := drillEngines[kind]; !ok {
+		return false
+	}
+	for _, n := range names {
+		if strings.HasPrefix(strings.TrimPrefix(n, "/"), DrillContainerPrefix+string(kind)+"-") {
+			return true
+		}
+	}
+	return false
+}
+
+// ReapDrillContainers removes every throwaway Restore Drill container
+// (IsDrillContainer), with its anonymous volumes: ones a crashed or killed
+// daemon left behind. No other container is touched. Call it only while no
+// drill runs.
 func (h *ContainerHandler) ReapDrillContainers(ctx context.Context) (int, error) {
 	list, err := h.cli.ContainerList(ctx, client.ContainerListOptions{
 		All: true, Filters: client.Filters{}.Add("label", DrillLabel+"=true"),
@@ -808,9 +830,9 @@ func (h *ContainerHandler) ReapDrillContainers(ctx context.Context) (int, error)
 	removed := 0
 	var errs []error
 	for _, c := range list.Items {
-		// The daemon filtered by label; check again, so nothing without the
-		// label is ever removed.
-		if c.Labels[DrillLabel] != "true" {
+		// The daemon filtered by label; check the label, kind and name
+		// again, so nothing Vault did not start is ever removed.
+		if !IsDrillContainer(c.Names, c.Labels) {
 			continue
 		}
 		rctx, cancel := context.WithTimeout(ctx, drillRemoveTimeout)

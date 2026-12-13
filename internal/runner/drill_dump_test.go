@@ -89,6 +89,21 @@ func TestDrillDumpClassic(t *testing.T) {
 		t.Fatalf("oversized dump: %v", err)
 	}
 
+	// A dump cut short at a statement boundary replays cleanly, so it must
+	// fail on its recorded size, plain or compressed (#794 review).
+	full := []byte("CREATE TABLE a (id int);\nCREATE TABLE b (id int);\n")
+	fullMeta, _ := json.Marshal(engine.DatabaseDumpMeta{Kind: engine.DatabasePostgres, UncompressedBytes: int64(len(full))})
+	short := full[:len("CREATE TABLE a (id int);\n")]
+	f.raw("t1", "pg", "database.sql", short)
+	f.raw("t1", "pg", engine.DatabaseDumpMetaFile, fullMeta)
+	f.raw("t2", "pg", "database.sql.gz", gz(t, short))
+	f.raw("t2", "pg", engine.DatabaseDumpMetaFile, fullMeta)
+	for _, dir := range []string{"t1", "t2"} {
+		if _, err := f.r.ExtractDumpForDrill(ctx, f.point(dir, "full", 0, ""), "pg", t.TempDir()); err == nil || !strings.Contains(err.Error(), "short of") {
+			t.Errorf("%s: truncated dump extracted: %v", dir, err)
+		}
+	}
+
 	// No dump: no record, and extraction refuses.
 	f.raw("c3", "app", "config.json", drillInspect)
 	rp3 := f.point("c3", "full", 0, "")
@@ -127,7 +142,7 @@ func TestDrillDumpClassic(t *testing.T) {
 		t.Fatal("damaged metadata listed")
 	}
 
-	if entries, _ := os.ReadDir(f.root); len(entries) != 6 {
+	if entries, _ := os.ReadDir(f.root); len(entries) != 8 {
 		t.Fatalf("the drill wrote to the Destination: %v", entries)
 	}
 }

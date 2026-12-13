@@ -76,22 +76,25 @@ func TestWriteDrillDumpEdges(t *testing.T) {
 	_, _ = zw.Write([]byte("SELECT 1;"))
 	_ = zw.Close()
 	dir := t.TempDir()
-	p, err := WriteDrillDump(ctx, bytes.NewReader(buf.Bytes()), DatabaseMySQL, dir, 0)
+	p, err := WriteDrillDump(ctx, bytes.NewReader(buf.Bytes()), DatabaseMySQL, dir, 9)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(p); string(got) != "SELECT 1;" || filepath.Base(p) != DatabaseDumpFile {
 		t.Fatalf("got %q at %s", got, p)
 	}
-	if _, err := WriteDrillDump(ctx, bytes.NewReader([]byte("x")), DatabaseMySQL, dir, 0); err == nil {
+	if _, err := WriteDrillDump(ctx, bytes.NewReader([]byte("x")), DatabaseMySQL, dir, 1); err == nil {
 		t.Error("overwrote an existing dump file")
 	}
-	if _, err := WriteDrillDump(ctx, bytes.NewReader([]byte{0x1f, 0x8b, 0, 0}), DatabaseMySQL, t.TempDir(), 0); err == nil {
+	if _, err := WriteDrillDump(ctx, bytes.NewReader([]byte("x")), DatabaseMySQL, t.TempDir(), 0); err == nil || !strings.Contains(err.Error(), "no size") {
+		t.Errorf("no recorded size: %v", err)
+	}
+	if _, err := WriteDrillDump(ctx, bytes.NewReader([]byte{0x1f, 0x8b, 0, 0}), DatabaseMySQL, t.TempDir(), 4); err == nil {
 		t.Error("accepted a damaged gzip header")
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := WriteDrillDump(cancelled, bytes.NewReader(bytes.Repeat([]byte("y"), 1<<20)), DatabaseMySQL, t.TempDir(), 0); err == nil {
+	if _, err := WriteDrillDump(cancelled, bytes.NewReader(bytes.Repeat([]byte("y"), 1<<20)), DatabaseMySQL, t.TempDir(), 1<<20); err == nil {
 		t.Error("cancelled write succeeded")
 	}
 }

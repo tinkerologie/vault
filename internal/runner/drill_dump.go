@@ -25,10 +25,6 @@ import (
 // errDrillDumpMissing: the point holds no dump artefact for the item.
 var errDrillDumpMissing = errors.New("the Restore Point holds no Database Dump for this item")
 
-// drillDumpSlack is the extra a classic dump may decompress to beyond its
-// recorded size before the drill refuses it.
-const drillDumpSlack = 1 << 20
-
 // drillDumpRecord returns what rp recorded about a container item's dump, or
 // nil when it holds none.
 func (r *Runner) drillDumpRecord(ctx context.Context, rp db.RestorePoint, itemName string) (*drill.DumpRecord, error) {
@@ -198,7 +194,7 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 				return "", fmt.Errorf("reading the Database Dump: %w", err)
 			}
 			defer rc.Close()
-			return engine.WriteDrillDump(ctx, io.Reader(rc), info.Meta.Kind, dir, info.Meta.UncompressedBytes+drillDumpSlack)
+			return engine.WriteDrillDump(ctx, io.Reader(rc), info.Meta.Kind, dir, info.Meta.UncompressedBytes)
 		},
 		close: func() { storage.CloseAdapter(adapter) },
 	}, nil

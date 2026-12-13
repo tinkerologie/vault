@@ -731,6 +731,12 @@ func (h *ContainerHandler) ListItems() ([]BackupItem, error) {
 
 	items := make([]BackupItem, 0, len(listResult.Items))
 	for _, c := range listResult.Items {
+		// A throwaway Restore Drill container is never a Backup Item: no
+		// listing, inventory or auto-include Job may adopt, stop or back it
+		// up (#794).
+		if IsDrillContainer(c.Names, c.Labels) {
+			continue
+		}
 		name := ShortID(c.ID)
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")

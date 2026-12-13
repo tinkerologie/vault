@@ -41,6 +41,7 @@ type drillDocker struct {
 	started    []string
 	state      container.State
 	list       []container.Summary
+	reaping    bool
 	logs       string
 	execs      []execCall
 	// exec decides each command's output, stderr and exit code.
@@ -142,8 +143,9 @@ func (d *drillDocker) ContainerRemove(_ context.Context, id string, o client.Con
 }
 
 func (d *drillDocker) ContainerList(_ context.Context, o client.ContainerListOptions) (client.ContainerListResult, error) {
-	if !o.All || !o.Filters["label"][DrillLabel+"=true"] {
-		d.t.Errorf("reaper list options = %+v; want all containers filtered by the drill label", o)
+	// The reaper filters by the drill label; ListItems lists everything.
+	if !o.All || (d.reaping && !o.Filters["label"][DrillLabel+"=true"]) {
+		d.t.Errorf("list options = %+v; want all containers (filtered by the drill label when reaping)", o)
 	}
 	return client.ContainerListResult{Items: d.list}, nil
 }
@@ -623,13 +625,21 @@ func TestDrillMountsOwnership(t *testing.T) {
 
 func TestReapDrillContainersRemovesOnlyLabelled(t *testing.T) {
 	d := newDrillDocker(t)
+	drill := map[string]string{DrillLabel: "true", drillLabelKind: "postgres"}
 	d.list = []container.Summary{
-		{ID: "a1", Labels: map[string]string{DrillLabel: "true"}},
+		{ID: "a1", Names: []string{"/vault-drill-postgres-0123456789ab"}, Labels: drill},
 		// A daemon that ignored the filter must still not cost the user a
 		// container.
-		{ID: "prod", Labels: map[string]string{"net.unraid.docker.managed": "dockerman"}},
-		{ID: "b2", Labels: map[string]string{DrillLabel: "false"}},
+		{ID: "prod", Names: []string{"/nextcloud"}, Labels: map[string]string{"net.unraid.docker.managed": "dockerman"}},
+		{ID: "b2", Names: []string{"/vault-drill-postgres-1"}, Labels: map[string]string{DrillLabel: "false", drillLabelKind: "postgres"}},
+		// A user's container that copied the label, or a restored drill
+		// container under another name, is not Vault's to remove.
+		{ID: "copied", Names: []string{"/my-postgres"}, Labels: drill},
+		{ID: "nokind", Names: []string{"/vault-drill-postgres-2"}, Labels: map[string]string{DrillLabel: "true"}},
+		{ID: "oddkind", Names: []string{"/vault-drill-sqlite-3"}, Labels: map[string]string{DrillLabel: "true", drillLabelKind: "sqlite"}},
+		{ID: "wrongkind", Names: []string{"/vault-drill-redis-4"}, Labels: drill},
 	}
+	d.reaping = true
 	n, err := (&ContainerHandler{cli: d}).ReapDrillContainers(context.Background())
 	if err != nil || n != 1 || !slices.Equal(d.removedIDs, []string{"a1"}) || !d.removed[0].RemoveVolumes || !d.removed[0].Force {
 		t.Fatalf("reaped %d %v %v %+v", n, err, d.removedIDs, d.removed)
@@ -704,5 +714,29 @@ func TestDescribeDrillImageWithoutRef(t *testing.T) {
 	}
 	if got := describeDrillImage("redis:7", "sha256:abc"); got != "redis:7 (image abc)" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// A throwaway drill container never appears as a Backup Item, so no
+// listing, inventory or auto-include Job can adopt it (#794 review).
+func TestListItemsHidesDrillContainers(t *testing.T) {
+	d := newDrillDocker(t)
+	d.list = []container.Summary{
+		{ID: "u1", Names: []string{"/nextcloud-db"}, Image: "postgres:16", State: "running"},
+		{ID: "dr", Names: []string{"/vault-drill-postgres-0123456789ab"}, Image: "sha256:x", State: "running",
+			Labels: map[string]string{DrillLabel: "true", drillLabelKind: "postgres", VaultExcludeLabel: "true"}},
+		// Only Vault's own drill containers are hidden.
+		{ID: "u2", Names: []string{"/copycat"}, Image: "redis:7", Labels: map[string]string{DrillLabel: "true", drillLabelKind: "redis"}},
+	}
+	items, err := (&ContainerHandler{cli: d}).ListItems()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, it := range items {
+		names = append(names, it.Name)
+	}
+	if !slices.Equal(names, []string{"nextcloud-db", "copycat"}) {
+		t.Fatalf("listed %v", names)
 	}
 }

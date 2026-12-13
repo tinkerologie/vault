@@ -132,9 +132,13 @@ func ClassicDrillDumpFile(name string) bool {
 }
 
 // WriteDrillDump decompresses a classic dump artefact read from r into a new
-// file in dir and returns its path. More than limit bytes (the recorded
-// uncompressed size plus margin; 0 for none) is refused.
-func WriteDrillDump(ctx context.Context, r io.Reader, kind DatabaseKind, dir string, limit int64) (string, error) {
+// file in dir and returns its path. The result must be exactly want bytes,
+// the uncompressed size database.meta.json recorded: a dump cut short at a
+// statement boundary would otherwise replay cleanly and pass.
+func WriteDrillDump(ctx context.Context, r io.Reader, kind DatabaseKind, dir string, want int64) (string, error) {
+	if want <= 0 {
+		return "", errors.New("the Database Dump's metadata records no size, so a short dump could not be told apart")
+	}
 	plain, closeReader, err := detectingReader(r)
 	if err != nil {
 		return "", fmt.Errorf("decompressing the Database Dump: %w", err)
@@ -145,19 +149,18 @@ func WriteDrillDump(ctx context.Context, r io.Reader, kind DatabaseKind, dir str
 	if err != nil {
 		return "", fmt.Errorf("creating the drill's dump file: %w", err)
 	}
-	src := plain
-	if limit > 0 {
-		src = io.LimitReader(plain, limit+1)
-	}
-	n, err := contextCopy(ctx, f, src)
+	n, err := contextCopy(ctx, f, io.LimitReader(plain, want+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return "", fmt.Errorf("writing the drill's dump file: %w", err)
 	}
-	if limit > 0 && n > limit {
-		return "", fmt.Errorf("the Database Dump is larger than its metadata records")
+	switch {
+	case n > want:
+		return "", fmt.Errorf("the Database Dump is larger than the %d bytes its metadata records", want)
+	case n < want:
+		return "", fmt.Errorf("the Database Dump is %d bytes, %d short of the %d its metadata records", n, want-n, want)
 	}
 	return p, nil
 }
