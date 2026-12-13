@@ -26,6 +26,7 @@ import (
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/docsmeta"
+	"github.com/tinkerologie/vault/internal/drillops"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/logbuf"
 	"github.com/tinkerologie/vault/internal/logx"
@@ -700,6 +701,11 @@ var daemonCmd = &cobra.Command{
 			srv.Runner().RunScheduledVerify(jobID, mode)
 		})
 
+		// Per-Job scheduled Restore Drills (#795): jittered, deferred while
+		// the Destination is busy, one at a time through the drill service.
+		drillSchedule := drillops.NewSchedule(database, srv.Drills(), drillops.Options{})
+		sched.SetDrillRunner(drillSchedule.Trigger)
+
 		// Per-job scheduled FULL backup for incremental/differential
 		// chains (issue #322).
 		sched.SetFullBackupRunner(func(jobID int64) {
@@ -737,6 +743,9 @@ var daemonCmd = &cobra.Command{
 			srv.Runner().SetEvaluator(anomalyEvaluator)
 			srv.SetAnomalyEvaluator(anomalyEvaluator)
 		}
+		// Restore Drill alerts (#795): drill.failure / drill.success and
+		// restore_drill_failed Anomalies. Independent of the Dead Man's Switch.
+		srv.Drills().AddObserver(drillops.Alerts(database, notifyDispatcher, anomalyEvaluator))
 
 		// Heartbeat for external monitoring. Writes to a RAM-backed dir in
 		// hybrid mode so it doesn't wear flash. Cancelled by the signal ctx
@@ -759,6 +768,7 @@ var daemonCmd = &cobra.Command{
 			evaluator:            anomalyEvaluator,
 			notifications:        notifyDispatcher,
 			deadMansSwitch:       deadMansSwitch,
+			drillSchedule:        drillSchedule,
 			heartbeatPath:        filepath.Join(hbDir, "heartbeat"),
 			discovery:            mdns,
 			addr:                 addr,
