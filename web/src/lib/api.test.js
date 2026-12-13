@@ -512,3 +512,41 @@ describe('flash preset', () => {
     expect(fetch.mock.calls[0][0]).toBe('/api/v1/presets/flash')
   })
 })
+
+describe('flash downloads', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('posts the ZIP and single-file requests and returns the file and its name', async () => {
+    const fetch = vi.fn(async () => new Response(new Blob(['zip']), {
+      headers: { 'Content-Disposition': 'attachment; filename=tower-boot-backup-20261213-0905.zip' },
+    }))
+    vi.stubGlobal('fetch', fetch)
+
+    const zip = await api.downloadFlashZip(7, { item: 'Flash Drive', disable_autostart: true })
+    const file = await api.downloadFlashFile(7, { path: 'config/disk.cfg', disable_autostart: false })
+
+    expect(fetch.mock.calls.map(([path, request]) => [path, request.method])).toEqual([
+      ['/api/v1/restore-points/7/flash-zip', 'POST'],
+      ['/api/v1/restore-points/7/flash-file', 'POST'],
+    ])
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ item: 'Flash Drive', disable_autostart: true })
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ path: 'config/disk.cfg', disable_autostart: false })
+    expect(zip.filename).toBe('tower-boot-backup-20261213-0905.zip')
+    expect(await zip.blob.text()).toBe('zip')
+    expect(file.filename).toBe('tower-boot-backup-20261213-0905.zip')
+  })
+
+  it('reads RFC 5987 file names and falls back when none is sent', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('x', {
+      headers: { 'Content-Disposition': "attachment; filename*=utf-8''my%20file.cfg" },
+    })))
+    expect((await api.downloadFlashFile(1, { path: 'a' })).filename).toBe('my file.cfg')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('x')))
+    expect((await api.downloadFlashFile(1, { path: 'a' })).filename).toBe('download')
+  })
+
+  it('surfaces the server error message', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'a backup is running', code: 'busy' }, { status: 409 })))
+    await expect(api.downloadFlashZip(1, {})).rejects.toMatchObject({ message: 'a backup is running', status: 409 })
+  })
+})
