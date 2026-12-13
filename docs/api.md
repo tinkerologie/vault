@@ -107,6 +107,8 @@ The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `d
 | POST   | `/jobs/{id}/run`                                   | Start a backup immediately                                                                                                                                      |
 | POST   | `/jobs/{id}/cancel`                                | Cancel a running backup or manual restore, or remove a queued operation                                                                                         |
 | POST   | `/jobs/{id}/restore`                               | Start a restore. Set `destination` to an absolute path or, for a ZFS item, a dataset name                                                                       |
+| POST   | `/restore-points/{id}/flash-zip`                   | Download a Flash Drive Backup as a USB Flash Creator compatible ZIP                                                                                             |
+| POST   | `/restore-points/{id}/flash-file`                  | Download one file from a Flash Drive Backup                                                                                                                     |
 | GET    | `/jobs/{id}/next-run`                              | Next scheduled run for one job                                                                                                                                  |
 
 A Flash Drive item stays a `folder` item whose `settings` carry
@@ -118,6 +120,50 @@ non-boolean `include_logs`, with HTTP 400. Every Flash Drive Backup also
 excludes the list from `GET /presets/flash`, whatever the item's own
 `exclude_paths` say. A custom folder item that points at `/boot` without the
 preset gets none of these rules.
+
+#### Restoring a Flash Drive Backup
+
+Vault never restores a Flash Drive Backup onto the running boot drive. The
+Restore API, pre-flight, the restore engine, Restore Requests and
+`vault recover extract` refuse `/boot` and any destination that resolves to
+it: a symlink, a `..` alias such as `/mnt/../boot`, a trailing slash or a
+bind mount of the boot device. This covers Restore Points made before
+`flash_scope` existed, which Vault recognises from the Job's `"preset":
+"flash"` item. `POST /jobs/{id}/restore` answers such a request with HTTP
+409 and `{"code": "flash_boot_overwrite"}`, and pre-flight adds a failing
+`boot_drive` check ("Live boot drive protected"). Restore to a staging
+folder under `/mnt` or `/tmp` instead. A configuration-only backup extracts
+under `<destination>/config`, keeping the flash drive's layout.
+
+`POST /jobs/{id}/restore` accepts `disable_autostart` (default `true`). While
+it is on, Vault sets `startArray="no"` in `config/disk.cfg` in the extracted
+copy after a Flash Drive restore, so the array does not start on its own with
+stale assignments. A missing `disk.cfg` is left alone, a selective restore that
+does not write it changes nothing, and the Restore Point is never changed.
+
+The two download endpoints restore the item into a private staging folder,
+then stream it. Both accept a JSON body:
+
+| Field               | Description                                                                                            |
+| ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `item`              | Flash Drive item name. Optional when the Restore Point holds exactly one                               |
+| `disable_autostart` | Set `startArray="no"` in `config/disk.cfg` in the download (default `true`)                            |
+| `passphrase`        | Backup Passphrase, when the backup is age encrypted                                                    |
+| `paths`             | `flash-zip` only: relative paths to include instead of the whole item                                  |
+| `path`              | `flash-file` only, required: one file's path relative to the boot drive, for example `config/disk.cfg` |
+
+`flash-zip` returns `application/zip`. A whole-drive backup holds entries
+relative to the boot drive and is named
+`<hostname>-boot-backup-<YYYYMMDD-HHMM>.zip`. A configuration-only backup holds
+`config/...` entries and is named `<hostname>-flash-config-<YYYYMMDD-HHMM>.zip`.
+The time is the Restore Point's, in the server's time zone. `flash-file`
+returns the file as `application/octet-stream`. Errors: `400` for a bad body,
+a non-Flash item or several Flash Drive items without `item`; `404` for an
+unknown Restore Point, no Flash Drive item or a missing file; `409` while
+another backup or restore holds the Runner; `424` when the deduplicated
+Destination's key does not match; `503` while the daemon is shutting down. A
+read-only replica refuses both with `403`, and Assistant Keys cannot call them.
+The Unraid proxy streams these downloads with a 30-minute limit.
 
 `POST /jobs`, `GET /jobs/{id}` and `PUT /jobs/{id}` add an `advisories`
 array when there is something to point out. Advisories never block a save
@@ -473,6 +519,12 @@ An exact repeat of a pending submission returns `200` with `reused: true`, the e
 During classic Backup Chain replay, Vault can remove earlier writes that the final listing excludes when it can read the listing and the earlier steps' indexes.
 
 Vault retains requests after withdrawal or expiry. The review window is 24 hours from creation. At the exact expiry time, a pending request becomes expired even if withdrawal arrives first. Repeated withdrawal returns the recorded state. If flash persistence failed, the warning stays visible until Vault confirms the withdrawal is saved. A repeated withdrawal can retry the flash write at most once per minute. List defaults to `status=pending`. Use `status=withdrawn,expired,invalidated,completed,failed,interrupted,cancelled` to see terminal requests, and pass `next_before` from the result as `before` for the next page. The default `limit` is 50, with a maximum of 200.
+
+A Flash Drive Backup cannot be restored to its original location. Vault
+marks such a request ineligible with reason `flash_boot_overwrite`, and
+returns `400` for a `destination` on the boot drive. A request to a staging
+folder carries the warning `flash_start_array_disabled`: Vault always sets
+`startArray="no"` in the extracted `config/disk.cfg`.
 
 Vault returns `400` for invalid inputs or an item known to be absent, `403` for insufficient permission, and `404` for unknown or non-owned requests. A database maintenance conflict returns `409`. A committed change with a failed hybrid flash flush includes `persistence_warning`. Assistant responses omit resolved paths, raw point metadata, credentials, and internal source identifiers. The operator review includes the resolved target path. Enter any required Backup Passphrase in Vault. Use the manual Restore wizard for selected-file restores and explicit container overrides.
 
