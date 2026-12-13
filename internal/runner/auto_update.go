@@ -649,7 +649,10 @@ const reconcileTimeout = 2 * time.Minute
 // its name and starts it, removes an unverified replacement, starts Container
 // Group members Vault held down, and finishes a verified update. It runs at
 // daemon start, before the scheduler, and before each Backup Run with
-// containers. A repair Docker cannot do now is tried again next time.
+// containers, bounded by reconcileTimeout in all. It only touches containers
+// the update created; a repair Docker cannot do now is tried again next
+// time (at most maxRepairAttempts refusals), and a row older than
+// staleJournalAge starts nothing.
 func (r *Runner) ReconcileContainerUpdates(ctx context.Context) {
 	r.reconcileContainerUpdates(ctx, 0)
 }
