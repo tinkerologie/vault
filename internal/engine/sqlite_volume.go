@@ -124,7 +124,10 @@ type sqliteVolumeSet struct {
 	omitDirs []string
 	// carried holds the databases that did not change since a parent that
 	// holds a clean snapshot of them: the parent's copy stands.
-	carried map[string]struct{}
+	carried map[string]sqliteCandidate
+	// late snapshots a carried database the archive walk finds written
+	// since discovery; it reports whether the snapshot is now in subs.
+	late func(c sqliteCandidate) bool
 }
 
 func newSQLiteVolumeSet(root string) *sqliteVolumeSet {
@@ -132,7 +135,31 @@ func newSQLiteVolumeSet(root string) *sqliteVolumeSet {
 		root:    root,
 		subs:    map[string]sqliteSubstitute{},
 		omit:    map[string]struct{}{},
-		carried: map[string]struct{}{},
+		carried: map[string]sqliteCandidate{},
+	}
+}
+
+// recheckCarried is called by an archive walk for every file it reaches,
+// with the file's current modification time and the walk's reference time.
+// A carried database written since discovery (its mtime is now after the
+// reference, so the walk would read it raw) is no longer carried: it is
+// snapshotted now, or, when that fails, archived raw with its sidecars and
+// recorded as a failure. Either way it is not marked as a carried snapshot.
+// The walk calls this on a database before its sidecars, which sort after it.
+func (s *sqliteVolumeSet) recheckCarried(path string, mtime, ref time.Time) {
+	if s == nil || !mtime.After(ref) {
+		return
+	}
+	c, ok := s.carried[path]
+	if !ok {
+		return
+	}
+	delete(s.carried, path)
+	if s.late != nil && s.late(c) {
+		return
+	}
+	for _, suffix := range sqliteSidecarSuffixes {
+		delete(s.omit, path+suffix)
 	}
 }
 
@@ -324,58 +351,90 @@ func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolum
 		// it: the parent's copy stands, and its sidecars stay out of the
 		// chain as they did then.
 		omitSidecars(set, c.abs)
-		set.carried[c.abs] = struct{}{}
+		set.carried[c.abs] = c
 	}
-	if len(changed) == 0 {
-		return withSQLiteVolumeSet(ctx, set), noop
-	}
-	if s.stageRoot == "" {
-		for _, c := range changed {
-			s.fail(vol, c, fmt.Errorf("no staging directory is available for the snapshot"))
-		}
-		return withSQLiteVolumeSet(ctx, set), noop
-	}
-	onRAM := stagingOnRAM(s.stageRoot)
-	stage, err := os.MkdirTemp(s.stageRoot, StagedDumpPrefix+"sqlite-*")
-	if err != nil {
-		for _, c := range changed {
-			s.fail(vol, c, fmt.Errorf("creating snapshot staging directory: %w", err))
-		}
-		return withSQLiteVolumeSet(ctx, set), noop
-	}
-	release := func() { _ = os.RemoveAll(stage) }
-	var staged int64
-	for i, c := range changed {
+	st := &sqliteVolumeStage{}
+	for _, c := range changed {
 		if ctx.Err() != nil {
 			break
 		}
-		if err := s.budgetSpent(); err != nil {
-			s.fail(vol, c, err)
-			continue
-		}
-		if onRAM {
-			if need := sqliteFootprint(c); staged+need > sqliteRAMStageCap {
-				s.fail(vol, c, fmt.Errorf("the only staging space is RAM-backed and the snapshot (about %s) would take more than the %s allowed there; set a disk staging directory",
-					humanizeBytes(float64(need)), humanizeBytes(float64(sqliteRAMStageCap))))
-				continue
-			}
-		}
-		s.attempted++
-		dst := filepath.Join(stage, fmt.Sprintf("%04d.db", i))
-		sub, check, err := s.snapshotAndVerify(ctx, vol, c, dst)
-		if err != nil {
-			_ = os.Remove(dst)
-			s.fail(vol, c, err)
-			continue
-		}
-		staged += sub.size
-		set.subs[c.abs] = sub
-		omitSidecars(set, c.abs)
-		s.bytes += sub.size
-		s.records = append(s.records, SQLiteSnapshotRecord{Volume: vol.Label, Path: c.rel, Bytes: sub.size, Check: check.Mode})
-		log.Printf("engine: %s: SQLite Online Backup of %s/%s verified with %s (%d bytes)", s.itemName, vol.Label, c.rel, check.Mode, sub.size)
+		s.snapshotOne(ctx, vol, set, st, c, "")
 	}
-	return withSQLiteVolumeSet(ctx, set), release
+	// A carried database the walk finds written since discovery is
+	// snapshotted then, with the same staging and budgets.
+	set.late = func(c sqliteCandidate) bool {
+		info, err := os.Lstat(c.abs)
+		if err != nil || !info.Mode().IsRegular() {
+			s.fail(vol, c, fmt.Errorf("changed after discovery and is no longer a regular file"))
+			return false
+		}
+		c.info = info
+		return s.snapshotOne(ctx, vol, set, st, c, "changed after discovery: ")
+	}
+	return withSQLiteVolumeSet(ctx, set), st.release
+}
+
+// sqliteVolumeStage is one volume's snapshot staging directory, made on
+// first use, and the bytes staged in it.
+type sqliteVolumeStage struct {
+	dir    string
+	onRAM  bool
+	n      int
+	staged int64
+}
+
+func (st *sqliteVolumeStage) release() {
+	if st.dir != "" {
+		_ = os.RemoveAll(st.dir)
+	}
+}
+
+// snapshotOne snapshots and verifies one database into the volume's staging
+// and records the result in set; a database that cannot be snapshotted is
+// recorded as a failure (why, if set, prefixes the reason) and left to be
+// archived raw.
+func (s *sqliteItemSnapshots) snapshotOne(ctx context.Context, vol sqliteVolume, set *sqliteVolumeSet, st *sqliteVolumeStage, c sqliteCandidate, why string) bool {
+	fail := func(err error) bool {
+		if why != "" {
+			err = fmt.Errorf("%s%w", why, err)
+		}
+		s.fail(vol, c, err)
+		return false
+	}
+	if err := s.budgetSpent(); err != nil {
+		return fail(err)
+	}
+	if s.stageRoot == "" {
+		return fail(fmt.Errorf("no staging directory is available for the snapshot"))
+	}
+	if st.dir == "" {
+		dir, err := os.MkdirTemp(s.stageRoot, StagedDumpPrefix+"sqlite-*")
+		if err != nil {
+			return fail(fmt.Errorf("creating snapshot staging directory: %w", err))
+		}
+		st.dir, st.onRAM = dir, stagingOnRAM(s.stageRoot)
+	}
+	if st.onRAM {
+		if need := sqliteFootprint(c); st.staged+need > sqliteRAMStageCap {
+			return fail(fmt.Errorf("the only staging space is RAM-backed and the snapshot (about %s) would take more than the %s allowed there; set a disk staging directory",
+				humanizeBytes(float64(need)), humanizeBytes(float64(sqliteRAMStageCap))))
+		}
+	}
+	s.attempted++
+	dst := filepath.Join(st.dir, fmt.Sprintf("%04d.db", st.n))
+	st.n++
+	sub, check, err := s.snapshotAndVerify(ctx, vol, c, dst)
+	if err != nil {
+		_ = os.Remove(dst)
+		return fail(err)
+	}
+	st.staged += sub.size
+	set.subs[c.abs] = sub
+	omitSidecars(set, c.abs)
+	s.bytes += sub.size
+	s.records = append(s.records, SQLiteSnapshotRecord{Volume: vol.Label, Path: c.rel, Bytes: sub.size, Check: check.Mode})
+	log.Printf("engine: %s: SQLite Online Backup of %s/%s verified with %s (%d bytes)", s.itemName, vol.Label, c.rel, check.Mode, sub.size)
+	return true
 }
 
 // budgetSpent returns why the item may not start another snapshot, or nil.

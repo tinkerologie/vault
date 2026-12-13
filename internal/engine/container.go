@@ -4142,6 +4142,9 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		// is one the parent holds as a snapshot that this run does not keep,
 		// so the chain never pairs that snapshot with a newer raw -wal (#791).
 		sqliteSet := sqliteVolumeSetFrom(ctx)
+		if !info.IsDir() {
+			sqliteSet.recheckCarried(path, info.ModTime(), changedSince)
+		}
 		_, snapshotted := sqliteSet.substitute(path)
 		mustArchive := snapshotted || (prevSnapshotted(prevPaths, rel) && !sqliteSet.carriedSnapshot(path))
 		if !info.IsDir() && !mustArchive && !info.ModTime().After(changedSince) {

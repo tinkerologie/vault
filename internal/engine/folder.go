@@ -602,6 +602,9 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		// A parent entry that is itself a snapshot is carried forward only
 		// while this run keeps that snapshot; otherwise the database is
 		// stored afresh, so it never pairs with a newer raw -wal.
+		if hasChangedSince {
+			sqlite.recheckCarried(p, info.ModTime(), changedSince)
+		}
 		sub, snapshotted := sqlite.substitute(p)
 		if parent != nil && hasChangedSince && !snapshotted && !info.ModTime().After(changedSince) {
 			if pe, ok := parent.Files[rel]; ok && (!pe.SQLiteSnapshot || sqlite.carriedSnapshot(p)) {
