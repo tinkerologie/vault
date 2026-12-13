@@ -62,7 +62,7 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		job.RetryMaxOverride, job.RetryDelaysOverride, job.AnomalySensitivity,
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
-		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeoutSeconds,
+		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
 	)
 	if err != nil {
 		return 0, err
@@ -103,6 +103,7 @@ const selectJob = `SELECT id, name, description, enabled, schedule, backup_type_
 func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 	var job Job
 	var respectDelays bool
+	var stopTimeout int
 	err := row.Scan(&job.ID, &job.Name, &job.Description, &job.Enabled, &job.Schedule,
 		&job.BackupTypeChain, &job.RetentionCount, &job.RetentionDays, &job.Compression, &job.CompressionLevel,
 		&job.Encryption, &job.ContainerMode, &job.VMMode, &job.PreScript, &job.PostScript, &job.NotifyOn,
@@ -113,9 +114,10 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 		&job.AnomalySensitivity,
 		&job.MaxParallelUploads, &job.AdaptiveEnabled, &job.AutoIncludeContainers,
 		&job.JobKind, &job.MigrationSessionID, &job.ScheduleLocked,
-		&job.ContainerOrder, &respectDelays, &job.DefaultStopTimeoutSeconds,
+		&job.ContainerOrder, &respectDelays, &stopTimeout,
 		&job.CreatedAt, &job.UpdatedAt)
 	job.RespectAutostartDelays = &respectDelays
+	job.DefaultStopTimeoutSeconds = &stopTimeout
 	if err == sql.ErrNoRows {
 		return job, ErrNotFound
 	}
@@ -196,7 +198,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		job.AnomalySensitivity,
 		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
-		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeoutSeconds,
+		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
 		job.ID,
 	)
 }

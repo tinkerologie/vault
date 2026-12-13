@@ -32,13 +32,13 @@ func TestMCPContainerOrderFields(t *testing.T) {
 		"id": jobID, "container_order": "custom", "respect_autostart_delays": false, "default_stop_timeout_seconds": 90,
 	})
 	job, _ = database.GetJob(jobID)
-	if job.ContainerOrder != db.ContainerOrderCustom || job.AutostartDelaysEnabled() || job.DefaultStopTimeoutSeconds != 90 {
+	if job.ContainerOrder != db.ContainerOrderCustom || job.AutostartDelaysEnabled() || job.DefaultStopTimeout() != 90 {
 		t.Fatalf("update_job: %+v", job)
 	}
 
 	callTool(t, session, ctx, "update_job", map[string]any{"id": jobID, "name": "renamed"})
 	job, _ = database.GetJob(jobID)
-	if job.ContainerOrder != db.ContainerOrderCustom || job.DefaultStopTimeoutSeconds != 90 {
+	if job.ContainerOrder != db.ContainerOrderCustom || job.DefaultStopTimeout() != 90 {
 		t.Fatalf("omitted fields changed: %+v", job)
 	}
 

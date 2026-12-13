@@ -2,13 +2,14 @@ package unraid
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -123,23 +124,29 @@ func LoadAutostart(path string) (map[string]int, error) {
 // Docker-tab index, then names absent from prefs alphabetically. Reverse the
 // result for the stop order. The input slice is not modified.
 func SortByDockerOrder(names []string, prefs map[string]int) []string {
-	out := append([]string(nil), names...)
-	sort.SliceStable(out, func(i, j int) bool {
-		pi, iok := prefs[out[i]]
-		pj, jok := prefs[out[j]]
-		switch {
-		case iok && jok:
-			if pi != pj {
-				return pi < pj
-			}
-			return out[i] < out[j]
-		case iok != jok:
-			return iok
-		default:
-			return out[i] < out[j]
-		}
-	})
+	out := slices.Clone(names)
+	slices.SortStableFunc(out, func(a, b string) int { return CompareDockerOrder(a, b, prefs) })
 	return out
+}
+
+// CompareDockerOrder orders two container names for Unraid's start order:
+// listed names by ascending Docker-tab index, listed before unlisted, and
+// otherwise by name. Equal names compare equal, so a stable sort keeps their
+// relative order.
+func CompareDockerOrder(a, b string, prefs map[string]int) int {
+	pa, aok := prefs[a]
+	pb, bok := prefs[b]
+	switch {
+	case aok && bok && pa != pb:
+		return cmp.Compare(pa, pb)
+	case aok != bok:
+		if aok {
+			return -1
+		}
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
 }
 
 // SleepFunc waits for d or until ctx is done, returning ctx.Err() when cut

@@ -137,7 +137,7 @@ func normalize(job *db.Job) error {
 		job.MaxParallelUploads = 0
 	}
 
-	if err := validateStopTimeout("default_stop_timeout_seconds", job.DefaultStopTimeoutSeconds); err != nil {
+	if err := validateStopTimeout("default_stop_timeout_seconds", job.DefaultStopTimeout()); err != nil {
 		return err
 	}
 

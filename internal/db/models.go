@@ -88,8 +88,10 @@ type Job struct {
 	RespectAutostartDelays *bool `json:"respect_autostart_delays"`
 	// DefaultStopTimeoutSeconds is the graceful stop timeout for container
 	// items without their own stop_timeout_seconds (#798). 0 means Docker's
-	// (or the container's) own default; otherwise 1-600.
-	DefaultStopTimeoutSeconds int `json:"default_stop_timeout_seconds"`
+	// (or the container's) own default; otherwise 1-600. nil on input keeps
+	// the saved value on update (0 on create); rows read from the database
+	// always carry a value.
+	DefaultStopTimeoutSeconds *int `json:"default_stop_timeout_seconds"`
 	// Guided AppData Backup migration fields (ADR 0011 / #758).
 	JobKind            string    `json:"job_kind"`
 	MigrationSessionID int64     `json:"migration_session_id"`
@@ -107,6 +109,15 @@ const (
 // AutostartDelaysEnabled reports whether Unraid post-start waits apply.
 func (j Job) AutostartDelaysEnabled() bool {
 	return j.RespectAutostartDelays != nil && *j.RespectAutostartDelays
+}
+
+// DefaultStopTimeout returns the Job-level stop timeout in seconds, 0 when
+// unset (Docker's default).
+func (j Job) DefaultStopTimeout() int {
+	if j.DefaultStopTimeoutSeconds == nil {
+		return 0
+	}
+	return *j.DefaultStopTimeoutSeconds
 }
 
 // IsLegacyHistory reports whether this job holds imported legacy migration

@@ -205,6 +205,9 @@ type Runner struct {
 	dockerAutostartPath string
 	sleep               unraid.SleepFunc
 	containerHealth     func(id, name string, timeout time.Duration) (*engine.HealthCheckResult, error)
+	// containerBackupHandler replaces the engine container handler on the
+	// classic backup path so tests can drive a container backup to success.
+	containerBackupHandler func() (engine.Handler, error)
 
 	// Backup notification senders can be replaced per runner in tests.
 	sendBackupUnraid  func(jobName, status string, done, failed int, sizeBytes int64) error
@@ -1403,8 +1406,20 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// fails to stop is failed, never silently backed up live.
 	var stoppedContainers []engine.ContainerStopTarget
 	stopFailures := map[string]error{}
+	restartPending := false
 	if job.ContainerMode == "stop_all" {
 		stoppedContainers, stopFailures = r.stopAllContainers(ctx, runID, job, containerPlan, resolvedIDs)
+		if len(stoppedContainers) > 0 {
+			restartPending = true
+			// Never leave a container Vault stopped down: if the run panics
+			// or returns before the normal restart below, restart here. The
+			// starts themselves ignore cancellation.
+			defer func() {
+				if restartPending {
+					r.restartStoppedContainers(ctx, runID, stoppedContainers, containerPlan)
+				}
+			}()
+		}
 	}
 
 	// Deferred remote upload mode (#77): stage every item locally first, restart
@@ -1869,7 +1884,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 
 	// stop_all mode: restart all containers that were stopped before the loop.
 	var restartFailures map[string]error
-	if len(stoppedContainers) > 0 {
+	if restartPending {
+		restartPending = false
 		stoppedContainerIDs := make([]string, len(stoppedContainers))
 		for i, c := range stoppedContainers {
 			stoppedContainerIDs[i] = c.ID
@@ -3610,7 +3626,7 @@ func (r *Runner) stageItemLocally(ctx context.Context, runID int64, item engine.
 	var handler engine.Handler
 	switch item.Type {
 	case "container":
-		handler, err = engine.NewContainerHandler()
+		handler, err = r.newContainerBackupHandler()
 	case "vm":
 		handler, err = engine.NewVMHandler()
 	case "folder":

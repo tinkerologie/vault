@@ -626,7 +626,7 @@ func (s *MCPServer) addUpdateJobTool() {
 			job.RespectAutostartDelays = input.RespectAutostartDelays
 		}
 		if input.DefaultStopTimeoutSeconds != nil {
-			job.DefaultStopTimeoutSeconds = *input.DefaultStopTimeoutSeconds
+			job.DefaultStopTimeoutSeconds = input.DefaultStopTimeoutSeconds
 		}
 		// The merge above is this tool's own concern — it is how an
 		// optional-field MCP schema turns into a whole Job. The write itself

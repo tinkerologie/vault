@@ -49,6 +49,8 @@ func names(items []db.JobItem) string {
 
 func boolp(b bool) *bool { return &b }
 
+func intp(n int) *int { return &n }
+
 func TestResolveContainerOrderUnraid(t *testing.T) {
 	r, _ := newTestRunner(t)
 	r.dockerUserPrefsPath, r.dockerAutostartPath = writeDockerFiles(t,
@@ -115,7 +117,7 @@ func TestResolveContainerOrderCustomWithoutDelays(t *testing.T) {
 }
 
 func TestEffectiveStopTimeout(t *testing.T) {
-	job := db.Job{DefaultStopTimeoutSeconds: 45}
+	job := db.Job{DefaultStopTimeoutSeconds: intp(45)}
 	if got := effectiveStopTimeout(job, map[string]any{"stop_timeout_seconds": float64(120)}); got != 120 {
 		t.Errorf("per-container override = %d", got)
 	}
@@ -139,6 +141,14 @@ type fakeContainers struct {
 	stops     []string
 	timeouts  []int
 	starts    []string
+	closed    int
+}
+
+func (f *fakeContainers) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed++
+	return nil
 }
 
 func (f *fakeContainers) StopContainersInOrder(ctx context.Context, ts []engine.ContainerStopTarget) engine.BatchStopResult {
@@ -263,7 +273,7 @@ func TestRunJobStopAllFollowsUnraidOrder(t *testing.T) {
 	}
 	jobID, err := d.CreateJob(db.Job{Name: "order-" + nextUniqueRunner(t), StorageDestID: destID, BackupTypeChain: "full",
 		Enabled: true, Compression: "none", Encryption: "none", ContainerMode: "stop_all",
-		ContainerOrder: db.ContainerOrderUnraid, RespectAutostartDelays: boolp(true), DefaultStopTimeoutSeconds: 20})
+		ContainerOrder: db.ContainerOrderUnraid, RespectAutostartDelays: boolp(true), DefaultStopTimeoutSeconds: intp(20)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,5 +396,209 @@ func TestDockerFileDefaults(t *testing.T) {
 	r := &Runner{}
 	if r.userPrefsPath() != "/boot/config/plugins/dockerMan/userprefs.cfg" || r.autostartPath() != "/var/lib/docker/unraid-autostart" {
 		t.Fatalf("defaults = %q %q", r.userPrefsPath(), r.autostartPath())
+	}
+}
+
+// fakeContainerBackup stands in for the engine container handler so a
+// runner test can drive a container backup to success (or a panic).
+type fakeContainerBackup struct {
+	mu      sync.Mutex
+	backed  []string
+	panicOn string
+}
+
+func (f *fakeContainerBackup) Backup(_ context.Context, item engine.BackupItem, dest string, _ engine.ProgressFunc) (*engine.BackupResult, error) {
+	if item.Name == f.panicOn {
+		panic("archive exploded")
+	}
+	f.mu.Lock()
+	f.backed = append(f.backed, item.Name)
+	f.mu.Unlock()
+	p := filepath.Join(dest, "config.json")
+	if err := os.WriteFile(p, []byte(`{"name":"`+item.Name+`"}`), 0o600); err != nil {
+		return nil, err
+	}
+	return &engine.BackupResult{ItemName: item.Name, Success: true, Files: []engine.BackupFile{{Name: "config.json", Size: 16}}}, nil
+}
+
+func (f *fakeContainerBackup) Restore(context.Context, engine.BackupItem, string, engine.ProgressFunc) error {
+	return errors.New("not used")
+}
+
+func (f *fakeContainerBackup) ListItems() ([]engine.BackupItem, error) { return nil, nil }
+
+type stopAllFixture struct {
+	r       *Runner
+	d       *db.DB
+	jobID   int64
+	docker  *fakeContainers
+	backups *fakeContainerBackup
+}
+
+// newStopAllFixture builds a stop_all Job over db, vpn and app (Docker-tab
+// order db, vpn, app) with Docker and the container engine both faked.
+func newStopAllFixture(t *testing.T, itemSettings map[string]string) stopAllFixture {
+	t.Helper()
+	r, d := newTestRunner(t)
+	r.dockerUserPrefsPath, r.dockerAutostartPath = writeDockerFiles(t, "0=\"db\"\n1=\"vpn\"\n2=\"app\"\n", "")
+	docker := &fakeContainers{running: map[string]bool{"id-db": true, "id-vpn": true, "id-app": true}}
+	backups := &fakeContainerBackup{}
+	r.containerControl = func() (containerController, error) { return docker, nil }
+	r.containerBackupHandler = func() (engine.Handler, error) { return backups, nil }
+	r.containerHealth = func(id, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
+		return &engine.HealthCheckResult{ContainerName: name, Status: "running"}, nil
+	}
+	r.containerLister = func() ([]engine.BackupItem, error) {
+		return []engine.BackupItem{{Name: "app"}, {Name: "db"}, {Name: "vpn"}}, nil
+	}
+	cfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "s-" + nextUniqueRunner(t), Type: "local", Config: string(cfg)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "sa-" + nextUniqueRunner(t), StorageDestID: destID, BackupTypeChain: "full",
+		Enabled: true, Compression: "none", Encryption: "none", ContainerMode: "stop_all", ContainerOrder: db.ContainerOrderUnraid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, n := range []string{"app", "vpn", "db"} {
+		it := ctr(n, i, itemSettings[n])
+		it.JobID = jobID
+		if _, err := d.AddJobItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return stopAllFixture{r: r, d: d, jobID: jobID, docker: docker, backups: backups}
+}
+
+func (f stopAllFixture) run(t *testing.T) db.JobRun {
+	t.Helper()
+	f.r.RunJob(f.jobID)
+	runs, _ := f.d.GetJobRuns(f.jobID, 1)
+	if len(runs) != 1 {
+		t.Fatalf("runs = %v", runs)
+	}
+	return runs[0]
+}
+
+func (f stopAllFixture) logText(t *testing.T, runID int64) string {
+	t.Helper()
+	entries, _ := f.d.ListRunLogEntries(context.Background(), runID, 0, 500)
+	var b strings.Builder
+	for _, e := range entries {
+		b.WriteString(e.Message + "\n")
+	}
+	return b.String()
+}
+
+// A container that fails to stop is failed and never backed up live; the
+// others are backed up while stopped; the run is a Partial Backup.
+func TestStopAllStopFailureFailsOnlyThatItem(t *testing.T) {
+	f := newStopAllFixture(t, nil)
+	f.docker.stopFail = map[string]bool{"vpn": true}
+	run := f.run(t)
+	if got := strings.Join(f.backups.backed, ","); got != "db,app" {
+		t.Errorf("backed up = %s, want db,app (vpn must not be archived live)", got)
+	}
+	if run.Status != "partial" || run.ItemsDone != 2 || run.ItemsFailed != 1 {
+		t.Errorf("run = %s done=%d failed=%d, want partial 2/1", run.Status, run.ItemsDone, run.ItemsFailed)
+	}
+	if !strings.Contains(f.logText(t, run.ID), "Failed: vpn (container): stop refused") {
+		t.Errorf("run log must carry the stop error:\n%s", f.logText(t, run.ID))
+	}
+	if got := strings.Join(f.docker.starts, ","); got != "id-db,id-app" {
+		t.Errorf("starts = %s", got)
+	}
+}
+
+// A container Vault stopped but could not restart turns its ok item into a
+// failed one, moving it from done to failed.
+func TestStopAllRestartFailureFailsTheItem(t *testing.T) {
+	f := newStopAllFixture(t, nil)
+	f.docker.startFail = map[string]bool{"id-app": true}
+	run := f.run(t)
+	if run.Status != "partial" || run.ItemsDone != 2 || run.ItemsFailed != 1 {
+		t.Errorf("run = %s done=%d failed=%d, want partial 2/1", run.Status, run.ItemsDone, run.ItemsFailed)
+	}
+	if !strings.Contains(f.logText(t, run.ID), "Restart failed: app") {
+		t.Errorf("run log:\n%s", f.logText(t, run.ID))
+	}
+	if f.docker.closed != 2 {
+		t.Errorf("Docker clients closed = %d, want 2 (stop and restart)", f.docker.closed)
+	}
+}
+
+// Keep running (no_stop) is honoured in stop_all: the container is neither
+// stopped nor restarted, and is backed up live.
+func TestStopAllHonoursNoStop(t *testing.T) {
+	f := newStopAllFixture(t, map[string]string{"vpn": `{"no_stop":true}`})
+	run := f.run(t)
+	if got := strings.Join(f.docker.stops, ","); got != "app,db" {
+		t.Errorf("stops = %s, want app,db", got)
+	}
+	if got := strings.Join(f.docker.starts, ","); got != "id-db,id-app" {
+		t.Errorf("starts = %s", got)
+	}
+	if run.Status != "completed" || strings.Join(f.backups.backed, ",") != "db,vpn,app" {
+		t.Errorf("run=%s backed=%v", run.Status, f.backups.backed)
+	}
+}
+
+// A panic while archiving must still restart every container stop_all took
+// down: the restart is a deferred, cancellation-immune step.
+func TestStopAllPanicStillRestartsContainers(t *testing.T) {
+	f := newStopAllFixture(t, nil)
+	f.backups.panicOn = "vpn"
+	run := f.run(t)
+	if run.Status != "failed" {
+		t.Errorf("status = %s, want failed", run.Status)
+	}
+	if got := strings.Join(f.docker.starts, ","); got != "id-db,id-vpn,id-app" {
+		t.Errorf("starts after panic = %s, want every stopped container in start order", got)
+	}
+}
+
+func TestResolveContainerOrderKeepsDuplicateNames(t *testing.T) {
+	r, _ := newTestRunner(t)
+	r.dockerUserPrefsPath, r.dockerAutostartPath = writeDockerFiles(t, "0=\"db\"\n1=\"app\"\n", "")
+	a1, a2 := ctr("app", 0, ""), ctr("app", 2, "")
+	a1.ItemID, a2.ItemID = "old", "new"
+	plan := r.resolveContainerOrder(db.Job{ContainerOrder: db.ContainerOrderUnraid}, []db.JobItem{a1, ctr("db", 1, ""), a2})
+	var ids []string
+	for _, it := range plan.Start {
+		ids = append(ids, it.ItemID)
+	}
+	if strings.Join(ids, ",") != "id-db,old,new" {
+		t.Fatalf("start = %v, want each item once: id-db,old,new", ids)
+	}
+}
+
+func TestResolveContainerOrderReportsUnreadableAutostart(t *testing.T) {
+	r, _ := newTestRunner(t)
+	r.dockerUserPrefsPath, _ = writeDockerFiles(t, "0=\"a\"\n", "")
+	long := filepath.Join(t.TempDir(), "unraid-autostart")
+	if err := os.WriteFile(long, []byte(strings.Repeat("x", 70*1024)+" 5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.dockerAutostartPath = long
+	plan := r.resolveContainerOrder(db.Job{ContainerOrder: db.ContainerOrderUnraid, RespectAutostartDelays: boolp(true)}, []db.JobItem{ctr("a", 0, "")})
+	if plan.Waits != nil || !strings.Contains(plan.AutostartReason, "could not be read") {
+		t.Fatalf("waits=%v reason=%q", plan.Waits, plan.AutostartReason)
+	}
+}
+
+func TestLogContainerOrderWarnsWhenAutostartDelaysAreSkipped(t *testing.T) {
+	r, d := newTestRunner(t)
+	jobID, _ := d.CreateJob(db.Job{Name: "log-" + nextUniqueRunner(t), BackupTypeChain: "full"})
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.logContainerOrder(runID, containerOrderPlan{Source: db.ContainerOrderUnraid, Start: []db.JobItem{ctr("a", 0, "")},
+		AutostartReason: "the Unraid autostart list could not be read: boom"})
+	entries, _ := d.ListRunLogEntries(context.Background(), runID, 0, 10)
+	if len(entries) != 1 || entries[0].Level != runLogLevelWarn ||
+		!strings.Contains(entries[0].Message, "autostart delays skipped") || !strings.Contains(entries[0].Message, "boom") {
+		t.Fatalf("entries = %+v", entries)
 	}
 }

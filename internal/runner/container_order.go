@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"slices"
 	"strings"
@@ -24,6 +25,8 @@ import (
 type containerController interface {
 	StopContainersInOrder(ctx context.Context, targets []engine.ContainerStopTarget) engine.BatchStopResult
 	StartContainer(ctx context.Context, id string) error
+	// Close releases the Docker client.
+	Close() error
 }
 
 // containerOrderPlan is the resolved container order for one Backup Run.
@@ -37,8 +40,12 @@ type containerOrderPlan struct {
 	// Start lists the Job's container items in start order.
 	Start []db.JobItem
 	// Waits maps a container name to its Unraid post-start wait in seconds
-	// (already capped). Nil when the Job does not respect autostart delays.
+	// (already capped). Nil when the Job does not respect autostart delays
+	// or the autostart list could not be read.
 	Waits map[string]int
+	// AutostartReason is set when the Job respects autostart delays but the
+	// autostart list could not be read, so no waits apply this run.
+	AutostartReason string
 }
 
 // StopOrder returns the container items in stop order: the reverse of the
@@ -93,22 +100,21 @@ func (r *Runner) resolveContainerOrder(job db.Job, items []db.JobItem) container
 			plan.FallbackReason = "no Unraid Docker-tab order found (userprefs.cfg is absent)"
 		default:
 			plan.Source = db.ContainerOrderUnraid
-			byName := make(map[string]db.JobItem, len(containers))
-			namesInJob := make([]string, 0, len(containers))
-			for _, c := range containers {
-				byName[c.ItemName] = c
-				namesInJob = append(namesInJob, c.ItemName)
-			}
-			ordered := make([]db.JobItem, 0, len(containers))
-			for _, n := range unraid.SortByDockerOrder(namesInJob, prefs) {
-				ordered = append(ordered, byName[n])
-			}
+			// Sort the items themselves (not names) so two items sharing a
+			// name both survive, in sort_order, at that name's position.
+			ordered := slices.Clone(containers)
+			slices.SortStableFunc(ordered, func(a, b db.JobItem) int {
+				return unraid.CompareDockerOrder(a.ItemName, b.ItemName, prefs)
+			})
 			plan.Start = ordered
 		}
 	}
 
 	if job.AutostartDelaysEnabled() {
-		if waits, err := unraid.LoadAutostart(r.autostartPath()); err == nil {
+		waits, err := unraid.LoadAutostart(r.autostartPath())
+		if err != nil {
+			plan.AutostartReason = "the Unraid autostart list could not be read: " + err.Error()
+		} else {
 			plan.Waits = waits
 		}
 	}
@@ -141,6 +147,10 @@ func (r *Runner) logContainerOrder(runID int64, plan containerOrderPlan) {
 		msg += " (Unraid order requested; " + plan.FallbackReason + ")"
 		level = runLogLevelWarn
 	}
+	if plan.AutostartReason != "" {
+		msg += "; autostart delays skipped (" + plan.AutostartReason + ")"
+		level = runLogLevelWarn
+	}
 	r.runLog(runID, level, msg, map[string]any{
 		"container_order":          plan.Source,
 		"container_order_fallback": plan.FallbackReason,
@@ -157,7 +167,7 @@ func effectiveStopTimeout(job db.Job, settings map[string]any) int {
 		seconds = int(v)
 	}
 	if seconds == 0 {
-		seconds = job.DefaultStopTimeoutSeconds
+		seconds = job.DefaultStopTimeout()
 	}
 	return min(max(seconds, 0), engine.MaxStopTimeoutSeconds)
 }
@@ -168,6 +178,13 @@ func (r *Runner) verifyContainerHealth(id, name string, timeout time.Duration) (
 		return r.containerHealth(id, name, timeout)
 	}
 	return engine.VerifyContainerHealth(id, name, timeout)
+}
+
+func (r *Runner) newContainerBackupHandler() (engine.Handler, error) {
+	if r.containerBackupHandler != nil {
+		return r.containerBackupHandler()
+	}
+	return engine.NewContainerHandler()
 }
 
 func (r *Runner) containerCtl() (containerController, error) {
@@ -234,7 +251,9 @@ func applyRestartFailures(results []map[string]any, failures map[string]error) [
 // stopAllContainers stops every container item of a stop_all Backup Run in
 // stop order (reverse start order), each with its effective stop timeout. It
 // returns the containers it stopped, in stop order, and the per-name stop
-// failures. A Docker connection failure fails every container item.
+// failures. A container whose stop failed but which went down anyway is in
+// both. Items with no_stop are skipped. A Docker connection failure fails
+// every container item.
 func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job, plan containerOrderPlan, resolvedIDs map[string]string) ([]engine.ContainerStopTarget, map[string]error) {
 	failures := map[string]error{}
 	stopOrder := plan.StopOrder()
@@ -244,6 +263,11 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 	targets := make([]engine.ContainerStopTarget, 0, len(stopOrder))
 	for _, item := range stopOrder {
 		settings, _ := item.ParsedSettings()
+		// Keep running is authoritative in every mode: the container is
+		// backed up live and is neither stopped nor restarted.
+		if noStop, _ := settings["no_stop"].(bool); noStop {
+			continue
+		}
 		id := item.ItemID
 		if resolved, ok := resolvedIDs[item.ItemName]; ok {
 			id = resolved
@@ -251,6 +275,9 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 		targets = append(targets, engine.ContainerStopTarget{
 			ID: id, Name: item.ItemName, TimeoutSeconds: effectiveStopTimeout(job, settings),
 		})
+	}
+	if len(targets) == 0 {
+		return nil, failures
 	}
 	r.broadcast(map[string]any{
 		"type":   "containers_stopping_all",
@@ -266,6 +293,7 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 		}
 		return nil, failures
 	}
+	defer closeContainerCtl(ctl)
 	res := ctl.StopContainersInOrder(ctx, targets)
 	maps.Copy(failures, res.Failed)
 	return res.Stopped, failures
@@ -286,10 +314,17 @@ func (r *Runner) restartStoppedContainers(ctx context.Context, runID int64, stop
 		r.runLog(runID, runLogLevelError, fmt.Sprintf("Could not restart %d container(s): %v", len(startOrder), err), nil)
 		return failures
 	}
+	defer closeContainerCtl(ctl)
 	failures := r.startContainersInOrder(ctx, runID, ctl, startOrder, plan)
 	for name, e := range failures {
 		r.runLog(runID, runLogLevelError, fmt.Sprintf("Restart failed: %s: %v", name, e),
 			map[string]any{"item_name": name, "error": e.Error()})
 	}
 	return failures
+}
+
+func closeContainerCtl(ctl containerController) {
+	if err := ctl.Close(); err != nil {
+		log.Printf("runner: closing Docker client: %v", err)
+	}
 }

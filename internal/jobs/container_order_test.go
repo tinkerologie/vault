@@ -9,6 +9,8 @@ import (
 
 func boolPtr(b bool) *bool { return &b }
 
+func intPtr(n int) *int { return &n }
+
 func TestCreateDefaultsContainerOrderToUnraidWithDelays(t *testing.T) {
 	i, _, _ := newIntake(t)
 	job, _, err := i.Create(validJob(), nil)
@@ -54,19 +56,19 @@ func TestCreateKeepsExplicitDelayChoice(t *testing.T) {
 func TestUpdateOmittingFieldsPreservesThem(t *testing.T) {
 	i, d, _ := newIntake(t)
 	j := validJob()
-	j.DefaultStopTimeoutSeconds = 30
+	j.DefaultStopTimeoutSeconds = intPtr(30)
 	created, _, err := i.Create(j, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The update omits all three #798 fields.
 	upd := validJob()
-	upd.DefaultStopTimeoutSeconds = 30
 	if _, _, err := i.Update(created.ID, upd, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := d.GetJob(created.ID)
-	if got.ContainerOrder != db.ContainerOrderUnraid || !got.AutostartDelaysEnabled() {
-		t.Errorf("update without fields changed them: order=%q delays=%v", got.ContainerOrder, got.AutostartDelaysEnabled())
+	if got.ContainerOrder != db.ContainerOrderUnraid || !got.AutostartDelaysEnabled() || got.DefaultStopTimeout() != 30 {
+		t.Errorf("update without fields changed them: order=%q delays=%v timeout=%d", got.ContainerOrder, got.AutostartDelaysEnabled(), got.DefaultStopTimeout())
 	}
 
 	upd.ContainerOrder = db.ContainerOrderCustom
@@ -88,8 +90,8 @@ func TestContainerOrderValidation(t *testing.T) {
 		field string
 	}{
 		{"bad order", func(j *db.Job) { j.ContainerOrder = "random" }, nil, "container_order"},
-		{"negative default timeout", func(j *db.Job) { j.DefaultStopTimeoutSeconds = -1 }, nil, "default_stop_timeout_seconds"},
-		{"default timeout too high", func(j *db.Job) { j.DefaultStopTimeoutSeconds = 601 }, nil, "default_stop_timeout_seconds"},
+		{"negative default timeout", func(j *db.Job) { j.DefaultStopTimeoutSeconds = intPtr(-1) }, nil, "default_stop_timeout_seconds"},
+		{"default timeout too high", func(j *db.Job) { j.DefaultStopTimeoutSeconds = intPtr(601) }, nil, "default_stop_timeout_seconds"},
 		{"item timeout too high", nil, []db.JobItem{{ItemType: "container", ItemName: "c", Settings: `{"stop_timeout_seconds":601}`}}, "stop_timeout_seconds"},
 		{"item timeout negative", nil, []db.JobItem{{ItemType: "container", ItemName: "c", Settings: `{"stop_timeout_seconds":-3}`}}, "stop_timeout_seconds"},
 		{"item timeout fractional", nil, []db.JobItem{{ItemType: "container", ItemName: "c", Settings: `{"stop_timeout_seconds":1.5}`}}, "stop_timeout_seconds"},
@@ -118,7 +120,7 @@ func TestContainerOrderValidation(t *testing.T) {
 func TestContainerOrderValidationAccepts(t *testing.T) {
 	i, _, _ := newIntake(t)
 	j := validJob()
-	j.DefaultStopTimeoutSeconds = 600
+	j.DefaultStopTimeoutSeconds = intPtr(600)
 	items := []db.JobItem{
 		{ItemType: "container", ItemName: "a", Settings: `{"stop_timeout_seconds":1,"no_stop":false}`},
 		{ItemType: "container", ItemName: "b", Settings: `{"stop_timeout_seconds":0}`},

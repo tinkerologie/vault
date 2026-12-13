@@ -1296,8 +1296,8 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 
 	if needsStop {
 		progress(item.Name, 20, "stopping container")
-		if _, err := h.cli.ContainerStop(ctx, containerID, containerStopOptions(item.Settings)); err != nil {
-			return nil, fmt.Errorf("stopping container %s: %w", item.Name, err)
+		if err := h.stopForBackup(ctx, containerID, item.Name, item.Settings); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2851,8 +2851,8 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		if progress != nil {
 			progress(item.Name, 20, "stopping container")
 		}
-		if _, err := h.cli.ContainerStop(ctx, containerID, containerStopOptions(item.Settings)); err != nil {
-			return dedup.ID{}, fmt.Errorf("stopping container %s: %w", item.Name, err)
+		if err := h.stopForBackup(ctx, containerID, item.Name, item.Settings); err != nil {
+			return dedup.ID{}, err
 		}
 	}
 	if progress != nil {

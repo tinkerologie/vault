@@ -121,6 +121,9 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		if job.RespectAutostartDelays == nil {
 			job.RespectAutostartDelays = current.RespectAutostartDelays
 		}
+		if job.DefaultStopTimeoutSeconds == nil {
+			job.DefaultStopTimeoutSeconds = current.DefaultStopTimeoutSeconds
+		}
 	}
 	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
 	if errors.Is(err, db.ErrNotFound) {

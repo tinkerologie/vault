@@ -44,8 +44,8 @@ func TestContainerOrderColumnsUpgrade(t *testing.T) {
 		if j.RespectAutostartDelays == nil || *j.RespectAutostartDelays {
 			t.Errorf("pass %d: respect_autostart_delays = %v, want false", pass, j.RespectAutostartDelays)
 		}
-		if j.DefaultStopTimeoutSeconds != 0 {
-			t.Errorf("pass %d: default_stop_timeout_seconds = %d, want 0", pass, j.DefaultStopTimeoutSeconds)
+		if j.DefaultStopTimeout() != 0 {
+			t.Errorf("pass %d: default_stop_timeout_seconds = %d, want 0", pass, j.DefaultStopTimeout())
 		}
 		_ = d2.Close()
 	}
@@ -60,8 +60,9 @@ func TestContainerOrderFieldsRoundTrip(t *testing.T) {
 	}
 	defer d.Close()
 	yes := true
+	timeout := 45
 	id, err := d.CreateJob(Job{Name: "a", BackupTypeChain: "full", ContainerOrder: ContainerOrderUnraid,
-		RespectAutostartDelays: &yes, DefaultStopTimeoutSeconds: 45})
+		RespectAutostartDelays: &yes, DefaultStopTimeoutSeconds: &timeout})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,17 +70,18 @@ func TestContainerOrderFieldsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if j.ContainerOrder != ContainerOrderUnraid || !j.AutostartDelaysEnabled() || j.DefaultStopTimeoutSeconds != 45 {
+	if j.ContainerOrder != ContainerOrderUnraid || !j.AutostartDelaysEnabled() || j.DefaultStopTimeout() != 45 {
 		t.Fatalf("got %+v", j)
 	}
 	j.ContainerOrder = ""
 	j.RespectAutostartDelays = nil
-	j.DefaultStopTimeoutSeconds = 0
+	zero := 0
+	j.DefaultStopTimeoutSeconds = &zero
 	if err := d.UpdateJob(j); err != nil {
 		t.Fatal(err)
 	}
 	j, _ = d.GetJob(id)
-	if j.ContainerOrder != ContainerOrderCustom || j.AutostartDelaysEnabled() || j.DefaultStopTimeoutSeconds != 0 {
-		t.Fatalf("after update got order=%q delays=%v timeout=%d", j.ContainerOrder, j.AutostartDelaysEnabled(), j.DefaultStopTimeoutSeconds)
+	if j.ContainerOrder != ContainerOrderCustom || j.AutostartDelaysEnabled() || j.DefaultStopTimeout() != 0 {
+		t.Fatalf("after update got order=%q delays=%v timeout=%d", j.ContainerOrder, j.AutostartDelaysEnabled(), j.DefaultStopTimeout())
 	}
 }

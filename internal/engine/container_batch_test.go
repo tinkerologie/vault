@@ -21,7 +21,16 @@ type batchDocker struct {
 	stops     []string
 	timeouts  []*int
 	starts    []string
+	// stopsAnyway makes a failing stop still take the container down, as
+	// when the daemon finishes a stop whose HTTP call was cancelled.
+	stopsAnyway bool
+	// onStop runs inside ContainerStop before it returns; tests use it to
+	// cancel the Backup Run mid-stop and to observe the stop's own context.
+	onStop  func(ctx context.Context)
+	closed  bool
 }
+
+func (b *batchDocker) Close() error { b.closed = true; return nil }
 
 func (b *batchDocker) ContainerInspect(_ context.Context, id string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
 	if id == "ghost" {
@@ -32,10 +41,20 @@ func (b *batchDocker) ContainerInspect(_ context.Context, id string, _ client.Co
 	}}, nil
 }
 
-func (b *batchDocker) ContainerStop(_ context.Context, id string, o client.ContainerStopOptions) (client.ContainerStopResult, error) {
+func (b *batchDocker) ContainerStop(ctx context.Context, id string, o client.ContainerStopOptions) (client.ContainerStopResult, error) {
 	b.stops = append(b.stops, id)
 	b.timeouts = append(b.timeouts, o.Timeout)
+	if b.onStop != nil {
+		b.onStop(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		b.running[id] = false // the daemon finishes the stop regardless
+		return client.ContainerStopResult{}, err
+	}
 	if b.stopFail[id] {
+		if b.stopsAnyway {
+			b.running[id] = false
+		}
 		return client.ContainerStopResult{}, errors.New("stop refused")
 	}
 	b.running[id] = false
@@ -136,3 +155,80 @@ func idsOf(ts []ContainerStopTarget) string {
 }
 
 func join(s []string) string { return strings.Join(s, ",") }
+
+// A stop that errors after Docker already took the container down (daemon
+// timeout, cancelled request) must still count as stopped so it is restarted.
+func TestStopContainersInOrderRestartsContainersAStopErrorTookDown(t *testing.T) {
+	m := &batchDocker{mockDockerClient: &mockDockerClient{},
+		running: map[string]bool{"db": true, "app": true}, stopFail: map[string]bool{"db": true}, stopsAnyway: true}
+	h := &ContainerHandler{cli: m}
+	res := h.StopContainersInOrder(context.Background(), []ContainerStopTarget{{ID: "db", Name: "db"}, {ID: "app", Name: "app"}})
+	if got := idsOf(res.Stopped); got != "db,app" {
+		t.Fatalf("stopped = %s, want db,app", got)
+	}
+	if res.Failed["db"] == nil {
+		t.Fatal("the stop error must still be reported")
+	}
+}
+
+// An operator cancel during a slow graceful stop must not abort that stop
+// half way; the next container is not stopped.
+func TestStopContainersInOrderStopIsDetachedFromCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := &batchDocker{mockDockerClient: &mockDockerClient{}, running: map[string]bool{"db": true, "app": true}}
+	m.onStop = func(context.Context) { cancel() }
+	h := &ContainerHandler{cli: m}
+	res := h.StopContainersInOrder(ctx, []ContainerStopTarget{{ID: "db", Name: "db"}, {ID: "app", Name: "app"}})
+	if got := idsOf(res.Stopped); got != "db" || len(res.Failed) != 0 {
+		t.Fatalf("stopped=%s failed=%v; want db stopped cleanly and app untouched", got, res.Failed)
+	}
+	if join(m.stops) != "db" {
+		t.Fatalf("stops = %v", m.stops)
+	}
+}
+
+func TestStopForBackupRestartsAContainerAFailedStopTookDown(t *testing.T) {
+	m := &batchDocker{mockDockerClient: &mockDockerClient{},
+		running: map[string]bool{"db": true}, stopFail: map[string]bool{"db": true}, stopsAnyway: true}
+	h := &ContainerHandler{cli: m}
+	err := h.stopForBackup(context.Background(), "db", "db", map[string]any{"stop_timeout_seconds": 30})
+	if err == nil || !strings.Contains(err.Error(), "stopping container db") {
+		t.Fatalf("err = %v", err)
+	}
+	if join(m.starts) != "db" || !m.running["db"] {
+		t.Fatalf("container left down: starts=%v", m.starts)
+	}
+}
+
+func TestStopForBackupLeavesARunningContainerAlone(t *testing.T) {
+	m := &batchDocker{mockDockerClient: &mockDockerClient{}, running: map[string]bool{"db": true}, stopFail: map[string]bool{"db": true}}
+	h := &ContainerHandler{cli: m}
+	if err := h.stopForBackup(context.Background(), "db", "db", nil); err == nil {
+		t.Fatal("want stop error")
+	}
+	if len(m.starts) != 0 {
+		t.Fatalf("a container still running must not be started again: %v", m.starts)
+	}
+}
+
+func TestStopForBackupIsDetachedFromCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := &batchDocker{mockDockerClient: &mockDockerClient{}, running: map[string]bool{"db": true}}
+	m.onStop = func(context.Context) { cancel() }
+	h := &ContainerHandler{cli: m}
+	if err := h.stopForBackup(ctx, "db", "db", nil); err != nil {
+		t.Fatalf("a cancel mid-stop must let the stop finish: %v", err)
+	}
+}
+
+func TestContainerHandlerCloseClosesClient(t *testing.T) {
+	m := &batchDocker{mockDockerClient: &mockDockerClient{}}
+	if err := (&ContainerHandler{cli: m}).Close(); err != nil || !m.closed {
+		t.Fatalf("Close: err=%v closed=%v", err, m.closed)
+	}
+	if err := (&ContainerHandler{cli: &mockDockerClient{}}).Close(); err != nil {
+		t.Fatalf("a client without Close must be a no-op: %v", err)
+	}
+}
