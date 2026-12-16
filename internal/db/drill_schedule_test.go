@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/notifyevents"
 )
 
 // A fresh database stores drill_schedule through create and update; an
@@ -61,8 +63,10 @@ func TestUpgradeSubscribesFailureChannelsToDrillFailure(t *testing.T) {
 	path := legacyDB(t, map[string]string{"discord_webhook_url": fixtureWebhook, "discord_notify_on": "failure"})
 	d := openAt(t, path)
 	byType := channelsByType(t, d)
+	drillFailure := string(notifyevents.DrillFailure)
+	drillSuccess := string(notifyevents.DrillSuccess)
 	for _, ch := range []NotificationChannel{byType["unraid"][0], byType["discord"][0]} {
-		if !slices.Contains(ch.Events, DrillFailureEvent) || slices.Contains(ch.Events, "drill.success") {
+		if !slices.Contains(ch.Events, drillFailure) || slices.Contains(ch.Events, drillSuccess) {
 			t.Fatalf("%s events = %v", ch.Type, ch.Events)
 		}
 	}
@@ -71,14 +75,14 @@ func TestUpgradeSubscribesFailureChannelsToDrillFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	discord := byType["discord"][0]
-	discord.Events = slices.DeleteFunc(discord.Events, func(e string) bool { return e == DrillFailureEvent })
+	discord.Events = slices.DeleteFunc(discord.Events, func(e string) bool { return e == drillFailure })
 	if _, err := d.writer().Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, eventsJSON(discord.Events), discord.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateDrillFailureEvent(d.writer()); err != nil {
+	if err := subscribeFailureChannelsOnce(d.writer(), notifyevents.DrillFailure, DrillFailureEventMigrationKey); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := d.GetNotificationChannel(discord.ID); slices.Contains(got.Events, DrillFailureEvent) {
+	if got, _ := d.GetNotificationChannel(discord.ID); slices.Contains(got.Events, drillFailure) {
 		t.Fatalf("unsubscribed channel was re-subscribed: %v", got.Events)
 	}
 	// Marker removed: the quiet channel still has no backup.failure, and a
@@ -86,16 +90,16 @@ func TestUpgradeSubscribesFailureChannelsToDrillFailure(t *testing.T) {
 	if _, err := d.writer().Exec(`DELETE FROM settings WHERE key = ?`, DrillFailureEventMigrationKey); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateDrillFailureEvent(d.writer()); err != nil {
+	if err := subscribeFailureChannelsOnce(d.writer(), notifyevents.DrillFailure, DrillFailureEventMigrationKey); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := d.GetNotificationChannel(quiet.ID); slices.Contains(got.Events, DrillFailureEvent) {
+	if got, _ := d.GetNotificationChannel(quiet.ID); slices.Contains(got.Events, drillFailure) {
 		t.Fatalf("quiet channel = %v", got.Events)
 	}
 	unraid, _ := d.GetNotificationChannel(byType["unraid"][0].ID)
 	n := 0
 	for _, e := range unraid.Events {
-		if e == DrillFailureEvent {
+		if e == drillFailure {
 			n++
 		}
 	}

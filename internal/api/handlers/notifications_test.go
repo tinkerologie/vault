@@ -274,8 +274,32 @@ func TestChannelDeleteRevertsJobs(t *testing.T) {
 func TestNotificationEventsCatalog(t *testing.T) {
 	f := newChannelFixture(t)
 	w, out := f.do(http.MethodGet, "/events", "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"key":"backup.failure"`) || !strings.Contains(w.Body.String(), `"type":"discord"`) {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"type":"discord"`) {
 		t.Fatalf("events = %d %v", w.Code, out)
+	}
+	var payload struct {
+		Events []map[string]any `json:"events"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal /events: %v", err)
+	}
+	want := []map[string]any{
+		{"key": "backup.success", "label": "Backup succeeded", "group": "Backup Run"},
+		{"key": "backup.partial", "label": "Partial Backup", "group": "Backup Run"},
+		{"key": "backup.failure", "label": "Backup failed or stalled", "group": "Backup Run"},
+		{"key": "backup.items_missing", "label": "Items missing", "group": "Backup Run"},
+		{"key": "restore.success", "label": "Restore succeeded", "group": "Restore Run"},
+		{"key": "restore.failure", "label": "Restore failed", "group": "Restore Run"},
+		{"key": "anomaly", "label": "Anomaly raised", "group": "Anomaly"},
+		{"key": "vm.forced_poweroff", "label": "VM forced off during backup", "group": "Backup Run"},
+		{"key": "container.update_failed", "label": "Container auto-update needs attention", "group": "Backup Run"},
+		{"key": "drill.failure", "label": "Restore Drill failed", "group": "Restore Drill"},
+		{"key": "drill.success", "label": "Restore Drill passed", "group": "Restore Drill", "opt_in": true},
+	}
+	wantJSON, _ := json.Marshal(want)
+	gotJSON, _ := json.Marshal(payload.Events)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("/events events =\n  %s\nwant\n  %s", gotJSON, wantJSON)
 	}
 }
 
