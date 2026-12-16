@@ -113,26 +113,26 @@ Snapshot-and-Resume (#799):
 
 - `snapshot_resume` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value. It applies to `one_by_one` container backups, Container Groups and `stop_all` batches; in `stop_all` and in a group, one snapshot per dataset or subvolume is shared by every container that qualifies.
 - Per container item `settings.snapshot_resume`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. `no_stop` wins over it.
-- Each container entry in a Backup Run's per-item `log` can carry `snapshot_mode` (`zfs`, `btrfs`, `fallback` or `disabled`), `snapshot_fallback_reason` (only with `fallback`) and `container_downtime_ms`. A fallback is informational and does not make the run partial.
+- Each container entry in a Backup Run's per-item `log` can carry `snapshot_mode` (`zfs`, `btrfs`, `fallback` or `disabled`), `snapshot_fallback_reason` (only with `fallback`) and `container_downtime_ms`. A fallback is informational and does not make the run partial. See [Per-item run results](#per-item-run-results).
 
 Container Groups (#800):
 
 - Per container item `settings.group`: a string, trimmed, at most 64 characters, no control characters. Container items with the same group stop, back up and start together. A non-string value returns `400`.
 - Per container item `settings.skip_backup`: boolean, **Coordinate stop/start only**. `true` needs a non-empty `group` (otherwise `400`), and each group needs at least one container without it (otherwise `400`): the container is stopped and started with its group but not backed up, and it does not count in the run's `items_total`. A run whose remaining containers are all Coordinate stop/start only fails (nothing was backed up).
-- Each container entry in a Backup Run's per-item `log` can carry `container_group`. A Coordinate stop/start only container that Vault could not restart adds a `failed` entry; one that failed to stop is a run-log warning.
+- Each container entry in a Backup Run's per-item `log` can carry `container_group`. A Coordinate stop/start only container that Vault could not restart adds a `failed` entry; one that failed to stop is a run-log warning. See [Per-item run results](#per-item-run-results).
 
 Post-backup container auto-update (#801):
 
 - `auto_update_containers` on the job payload: boolean, default `false`. A `PUT` that omits it keeps the saved value.
 - Per container item `settings.auto_update`: `"inherit"` (or absent), `"on"` or `"off"`. Any other value is rejected with `400`. Keep running (`no_stop`) and Coordinate stop/start only (`skip_backup`) containers are never updated.
 - `auto_update_observe_seconds` on the job payload: integer, `30`–`300`, default `30`. How long a container without a Docker HEALTHCHECK must keep running on its new image, with no restart, before the update is kept. `0` or omitted on a `PUT` keeps the saved value; out-of-range values are rejected with `400`.
-- Each container entry in a Backup Run's per-item `log` can carry `auto_update`: an object with `status` (`updated`, `up_to_date`, `skipped`, `rolled_back` or `failed`), `reason` (skips), `error` (rollbacks and failures), `old_digest` and `new_digest` (short `sha256:` digests), `retained_image` (short ID of the previous image, kept until the container's next successful update) and `container_down` (`true` when the container was left not running). An update outcome never changes the item's `status` or the run's status.
+- Each container entry in a Backup Run's per-item `log` can carry `auto_update` (status, digests, rollback/failure reason and `container_down`). An update outcome never changes the item's `status` or the run's status. See [Per-item run results](#per-item-run-results).
 - A container left not running by an update, a rollback or the repair of an interrupted update, or a repair Vault stops short of (another container holds the name, the original is gone, the update is more than 6 hours old, or Docker refused it 5 times), raises the failure event `container.update_failed` and an Activity Log error. The replacement container carries the label `net.tinkerologie.vault.update-of=<replaced container ID>`. Like `vm.forced_poweroff`, it is not gated by `notify_on` but follows the Job's channel selection; on upgrade, every channel subscribed to `backup.failure` is subscribed to it once.
 
 Cold VM backup fields on the job payload (#836). They apply only when `vm_mode` is `cold`:
 
 - `vm_shutdown_timeout_seconds`: how long Vault waits for each running VM to shut down gracefully, `30`–`3600`. `POST` defaults it to `300`; a `PUT` that omits it (or sends `0`) keeps the saved value. Jobs created before this field have `300`.
-- `vm_shutdown_failure_policy`: `force` (default; power the VM off, continue, write a run-log warning, record `vm_forced_poweroff` in the item's run result and send the `vm.forced_poweroff` notification even when the backup succeeds) or `abort` (do not power the VM off or back it up; the item fails with the VM, timeout, policy and final domain state, its run result records `vm_shutdown_aborted`, and the Backup Run's failure or partial notification includes the reason). With `abort`, Vault sends no further shutdown and no power-off. It keeps watching for the same timeout again (at most 5 minutes) and starts the VM if it reaches shut off, since the shutdown request cannot be withdrawn; `vm_shutdown_aborted` holds `timeout_seconds`, `final_state`, `restarted` and any `restore_error`. A VM found paused is left paused. A failed run whose only failed items are aborted shutdowns is not retried automatically. A `PUT` that omits it keeps the saved value. Out-of-range values are rejected with `400`. Cancelling a run never forces a power-off.
+- `vm_shutdown_failure_policy`: `force` (default; power the VM off, continue, write a run-log warning, record `vm_forced_poweroff` in the item's run result and send the `vm.forced_poweroff` notification even when the backup succeeds) or `abort` (do not power the VM off or back it up; the item fails with the VM, timeout, policy and final domain state, its run result records `vm_shutdown_aborted`, and the Backup Run's failure or partial notification includes the reason). With `abort`, Vault sends no further shutdown and no power-off. It keeps watching for the same timeout again (at most 5 minutes) and starts the VM if it reaches shut off, since the shutdown request cannot be withdrawn; `vm_shutdown_aborted` holds `timeout_seconds`, `final_state`, `restarted` and any `restore_error` (see [Per-item run results](#per-item-run-results)). A VM found paused is left paused. A failed run whose only failed items are aborted shutdowns is not retried automatically. A `PUT` that omits it keeps the saved value. Out-of-range values are rejected with `400`. Cancelling a run never forces a power-off.
 
 The job payload's `backup_type_chain` field accepts `full`, `incremental`, or `differential`. Incremental and differential jobs automatically run as a **full** backup on their first run (when the job has no previous restore point to attach to); later runs capture only changes.
 
@@ -565,6 +565,133 @@ Use `GET /history?limit_per_job=N` for all jobs, or `GET /jobs/{id}/history` for
 
 To acknowledge runs, send `{"ids":[12,34],"reason":"Reviewed"}`. Supply 1 to 1,000 positive run IDs and an optional reason of up to 500 characters. Vault acknowledges failed, error, cancelled, skipped, and partial runs. The response is `{"acknowledged":2,"skipped":0}`. Counts are based on unique IDs. Missing, ineligible, and previously acknowledged runs count as skipped. Invalid JSON returns `400`, invalid field values return `422`, and replicas return `403`.
 
+### Per-item run results
+
+A Job Run's `log` field (returned by `GET /jobs/{id}/history`, `GET /history`, `GET /runs/{runId}`, and MCP `get_job_history`) stores the per-item outcomes as a JSON-encoded array of objects. Runs that terminate before processing items (such as a missing encryption passphrase, a failed pre-script, an adaptive skip, zero backup items processed, or an internal panic) store a plain-text message in `log` instead; a run cancelled before any item finishes stores `"null"`. Consumers should parse `log` as JSON and fall back to plain text when it is not a JSON array.
+
+#### Backup Run item fields
+
+| Field                      | Type             | When present                                                                                                                      | Description                                                                                                                                                                             |
+| -------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                     | string           | Always                                                                                                                            | Backup Item name (container, VM, folder/flash path, plugin, or ZFS dataset).                                                                                                            |
+| `type`                     | string           | Always                                                                                                                            | Item type (`container`, `vm`, `folder`, `flash`, `plugin`, or `zfs`).                                                                                                                   |
+| `item_id`                  | string           | Normal Backup Items (omitted on synthetic restart-failure entries for Coordinate stop/start only containers)                      | Saved item identifier from the Job Item.                                                                                                                                                |
+| `settings`                 | string           | Normal Backup Items (omitted on synthetic restart-failure entries)                                                                | JSON-encoded per-item settings string from the Job Item.                                                                                                                                |
+| `status`                   | string           | Always                                                                                                                            | `"ok"` when the item's backup succeeded (even when `skipped_files` or `database_dump.error` is set), or `"failed"` when stopping, staging, backing up, uploading, or restarting failed. |
+| `size_bytes`               | integer          | When the item was backed up (`status: "ok"`, retained if a later restart failure flips `status` to `"failed"`)                    | Total archived bytes across the item's files.                                                                                                                                           |
+| `error`                    | string           | When `status` is `"failed"`                                                                                                       | Failure message. Joined with any post-backup container restart error when both occur.                                                                                                   |
+| `verified`                 | boolean          | When `status` is `"ok"` and the Job has `verify_backup` enabled                                                                   | `true` when post-upload verification passed. Informational only.                                                                                                                        |
+| `unchanged`                | boolean          | When `status` is `"ok"` and the engine captured no changed content since the chain parent                                         | `true` when nothing changed. Item `status` remains `"ok"`; informational only.                                                                                                          |
+| `skipped_files`            | array of strings | When `status` is `"ok"` and the engine could not archive one or more unreadable files                                             | Paths skipped by the engine. Item `status` remains `"ok"`, but a non-empty list makes the Backup Run `partial`.                                                                         |
+| `database_dump`            | object           | When the item requested a Database Dump or ran SQLite Online Backup                                                               | Database Dump outcome object (fields below). A non-empty `database_dump.error` makes the Backup Run `partial` while item `status` remains `"ok"`.                                       |
+| `snapshot_mode`            | string           | Container items evaluated by Snapshot-and-Resume or managed by a Container Group / `stop_all` batch                               | `"zfs"`, `"btrfs"`, `"fallback"`, or `"disabled"`. Informational only; `"fallback"` never makes a run `partial`.                                                                        |
+| `snapshot_fallback_reason` | string           | Container items when `snapshot_mode` is `"fallback"` and a reason was recorded                                                    | Why Snapshot-and-Resume fell back to stop-and-archive. Informational only.                                                                                                              |
+| `container_downtime_ms`    | integer          | Container items when stop-to-start downtime was measured                                                                          | Milliseconds the container was stopped during the backup. Informational only.                                                                                                           |
+| `container_group`          | string           | Container items belonging to a Container Group                                                                                    | Name of the Container Group that stopped and started the container together. Informational only.                                                                                        |
+| `auto_update`              | object           | Container items evaluated by post-backup container auto-update                                                                    | Auto-update outcome object (fields below). Informational only; never changes item `status` or Backup Run `status`.                                                                      |
+| `zfs_dataset`              | string           | ZFS items when `status` is `"ok"` and `settings.dataset` is set                                                                   | ZFS dataset name backed up. Informational only.                                                                                                                                         |
+| `zfs_snapshot`             | string           | ZFS items when `status` is `"ok"` and the engine created a snapshot                                                               | Snapshot name recorded as the parent for subsequent incremental or differential runs. Informational only.                                                                               |
+| `zfs_backup_type`          | string           | ZFS items when `status` is `"ok"` and the engine reported it                                                                      | Actual ZFS backup type performed (`"full"`, `"incremental"`, or `"differential"`). Informational only.                                                                                  |
+| `vm_checkpoint`            | string           | VM items when `status` is `"ok"` and libvirt created a checkpoint                                                                 | Libvirt checkpoint name recorded for subsequent incremental or differential runs. Informational only.                                                                                   |
+| `vm_backup_type`           | string           | VM items when `status` is `"ok"` and the engine reported it                                                                       | Actual VM backup type performed (`"full"`, `"incremental"`, or `"differential"`). Informational only.                                                                                   |
+| `vm_forced_poweroff`       | object           | Cold VM items when graceful shutdown timed out with `vm_shutdown_failure_policy: "force"` (on both `"ok"` and `"failed"` entries) | Object with `timeout_seconds` (integer) and `reason` (string). Emits a `vm.forced_poweroff` notification; does not by itself make the run `partial`.                                    |
+| `vm_shutdown_aborted`      | object           | Cold VM items when graceful shutdown timed out with `vm_shutdown_failure_policy: "abort"` (item `status` is `"failed"`)           | Object with `timeout_seconds` (integer), `final_state` (string), `restarted` (boolean), and optional `restore_error` (string).                                                          |
+
+**`database_dump` object fields:**
+
+| Field                | Type             | When present     | Description                                                                                                                    |
+| -------------------- | ---------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `captured`           | boolean          | Always           | `true` when a validated dump (and its metadata) is stored in the Restore Point.                                                |
+| `kind`               | string           | Always           | Engine kind: `"postgres"`, `"mysql"`, `"mariadb"`, `"mongodb"`, `"redis"`, `"valkey"`, `"sqlite"`, or `""` if undetermined.    |
+| `uncompressed_bytes` | integer          | Always           | Uncompressed dump size in bytes as produced by the engine (summed across databases for SQLite Online Backup).                  |
+| `validated`          | boolean          | Always           | `true` when the dump passed engine validation checks with no failures.                                                         |
+| `oplog`              | boolean          | Always           | `true` when a MongoDB dump captured the oplog (`--oplog`); `false` for all other engines.                                      |
+| `error`              | string           | When dump failed | Sanitised failure reason. Presence makes the Backup Run `partial` while item `status` remains `"ok"`.                          |
+| `warnings`           | array of strings | When non-empty   | Informational warnings (for example SQLite databases stored on `/mnt/user`). Does not by itself make the Backup Run `partial`. |
+
+**`auto_update` object fields:**
+
+| Field            | Type    | When present                        | Description                                                                         |
+| ---------------- | ------- | ----------------------------------- | ----------------------------------------------------------------------------------- |
+| `status`         | string  | Always                              | One of `"updated"`, `"up_to_date"`, `"skipped"`, `"rolled_back"`, or `"failed"`.    |
+| `reason`         | string  | On skips (when recorded)            | Why the container was skipped.                                                      |
+| `error`          | string  | On rollbacks and failures           | Why the update failed or rolled back.                                               |
+| `old_digest`     | string  | When digests were resolved          | Short `sha256:` digest of the previous image.                                       |
+| `new_digest`     | string  | When digests were resolved          | Short `sha256:` digest of the candidate or new image.                               |
+| `retained_image` | string  | When the previous image is retained | Short ID of the previous image kept until the container's next successful update.   |
+| `container_down` | boolean | Only when `true`                    | `true` when the container was left not running after an update or rollback failure. |
+
+#### Restore Run item fields
+
+Restore Runs store a JSON array in `log` with `name` (string), `type` (string), `status` (`"ok"`, `"failed"`, `"cancelled"`, or `"not_attempted"` for items not started after an operator stops the restore), `duration` (string, omitted on `not_attempted`), `size_bytes` (integer, on `"ok"` when size is known), `error` (string, on `"failed"`), `readiness_checks` (array of strings, on approved Restore Requests), and `vm_readiness` (object on VM restores with `startup`, `running`, `cleanup_stop`, `application_health`, and optional `guest_check`, `guest_outcome`, `tcp_port`).
+
+#### Mapping per-item results to Backup Run status
+
+For a Backup Run that was not cancelled, Vault classifies the run's `status` from the per-item results:
+
+- **`completed`**: Every attempted item has `status: "ok"`, no item has `skipped_files`, and no item has `database_dump.error`.
+- **`partial`**: At least one item succeeded (`items_done > 0`), and at least one of the following holds:
+  - one or more items have `status: "failed"` (including a stop failure, backup/upload failure, cold VM shutdown abort, or a container Vault could not restart — including a Coordinate stop/start only container left stopped),
+  - one or more `"ok"` items have a non-empty `skipped_files` array, or
+  - one or more `"ok"` items have a non-empty `database_dump.error`.
+- **`failed`**: One or more items failed and zero items succeeded (`items_done == 0`), or zero items were processed even though items were configured (for example every remaining container was Coordinate stop/start only).
+- **`cancelled`**: The run was stopped by operator cancellation or the no-progress stall watchdog.
+
+All other fields — including `verified`, `unchanged`, `database_dump.warnings` (without `database_dump.error`), `snapshot_mode` / `snapshot_fallback_reason` (fallback), `container_downtime_ms`, `container_group`, `auto_update` (even `rolled_back` or `failed`), `zfs_*`, `vm_checkpoint`, `vm_backup_type`, and `vm_forced_poweroff` — are informational on the run record and never by themselves make a Backup Run `partial` or `failed`.
+
+#### Example Backup Run `log` array
+
+```json
+[
+  {
+    "name": "immich-postgres",
+    "type": "container",
+    "item_id": "immich-postgres",
+    "settings": "{\"database_dump\":true,\"group\":\"immich\"}",
+    "status": "ok",
+    "size_bytes": 52428800,
+    "verified": true,
+    "container_group": "immich",
+    "snapshot_mode": "zfs",
+    "container_downtime_ms": 1850,
+    "database_dump": {
+      "captured": false,
+      "kind": "postgres",
+      "uncompressed_bytes": 0,
+      "validated": false,
+      "oplog": false,
+      "error": "pg_dump: connection refused"
+    }
+  },
+  {
+    "name": "flash",
+    "type": "flash",
+    "item_id": "flash",
+    "settings": "{\"flash_scope\":\"full\"}",
+    "status": "ok",
+    "size_bytes": 314572800,
+    "skipped_files": ["/boot/config/corrupt.bin"]
+  },
+  {
+    "name": "plex",
+    "type": "container",
+    "item_id": "plex",
+    "settings": "{}",
+    "status": "ok",
+    "size_bytes": 10485760,
+    "snapshot_mode": "fallback",
+    "snapshot_fallback_reason": "/mnt/user/appdata/plex spans 2 disks or pools",
+    "container_downtime_ms": 14200,
+    "auto_update": {
+      "status": "updated",
+      "old_digest": "sha256:aaaaaaaaaaaa",
+      "new_digest": "sha256:bbbbbbbbbbbb",
+      "retained_image": "111111111111"
+    }
+  }
+]
+```
+
 Vault masks secrets in storage responses. Send the masked value to keep the stored secret on update. If you change a connection field in this list, enter the secret again.
 
 | Storage type | Connection fields                                               |
@@ -762,7 +889,7 @@ Set `item_type` to `vm` and `write_mode` to `replace`. A request covers one VM a
 
 The operator's `vm` review shows disk targets, NVRAM, existing-domain actions, and the saved start policy. Assistant responses omit this projection. Vault requires the recorded disk and firmware artifacts and refuses a path used by another domain. For encrypted configuration, an operator enters the Backup Passphrase to see the effects and enters it again when approving.
 
-A tracked VM run can include `vm_readiness` in the request result, the per-item run log, and the terminal item event. It reports `startup`, `running` and `cleanup_stop`, with `guest_check` and `guest_outcome` for a configured QEMU guest agent or TCP check. Outcomes are `passed`, `failed` or `not_attempted`. A TCP result includes the port. Application health is `unchecked`.
+A tracked VM run can include `vm_readiness` in the request result, the per-item run log (see [Per-item run results](#per-item-run-results)), and the terminal item event. It reports `startup`, `running` and `cleanup_stop`, with `guest_check` and `guest_outcome` for a configured QEMU guest agent or TCP check. Outcomes are `passed`, `failed` or `not_attempted`. A TCP result includes the port. Application health is `unchecked`.
 
 ## MCP (Model Context Protocol)
 

@@ -512,6 +512,27 @@
     try { return JSON.parse(str) } catch { return null }
   }
 
+  const DATABASE_DUMP_KINDS = {
+    postgres: 'PostgreSQL',
+    mysql: 'MySQL',
+    mariadb: 'MariaDB',
+    mongodb: 'MongoDB',
+    redis: 'Redis',
+    valkey: 'Valkey',
+    sqlite: 'SQLite',
+  }
+
+  function databaseDumpLabel(dump) {
+    const kind = typeof dump?.kind === 'string' && dump.kind ? (DATABASE_DUMP_KINDS[dump.kind.toLowerCase()] || dump.kind) : ''
+    const size = typeof dump?.uncompressed_bytes === 'number' && Number.isFinite(dump.uncompressed_bytes) ? formatBytes(dump.uncompressed_bytes) : ''
+    const details = [kind, size].filter(Boolean).join(' · ')
+    return details ? `Database Dump: ${details}` : 'Database Dump captured'
+  }
+
+  function databaseDumpWarnings(dump) {
+    return Array.isArray(dump?.warnings) ? dump.warnings.filter((w) => typeof w === 'string' && w.length > 0) : []
+  }
+
   // The noun for a run's item counter. run.log already carries a per-item
   // `type`, so a run touching one item type reads "3/3 containers" instead of
   // the ambiguous "3/3 items" (issue #334). Mixed-type runs keep "items".
@@ -1057,7 +1078,9 @@
                         <p class="text-xs font-medium text-text-muted uppercase tracking-wider mb-2">Per-Item Results</p>
                         <div class="space-y-1.5">
                           {#each items as item, i (i)}
-                            <div class="flex items-center gap-2 text-sm">
+                            {@const dump = item.database_dump && typeof item.database_dump === 'object' ? item.database_dump : null}
+                            {@const dumpWarnings = databaseDumpWarnings(dump)}
+                            <div class="flex flex-wrap items-center gap-2 text-sm">
                               {#if item.status === 'ok' && item.unchanged}
                                 <svg aria-hidden="true" class="w-4 h-4 text-text-dim shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.minus}/></svg>
                               {:else if item.status === 'ok'}
@@ -1085,10 +1108,40 @@
                                 <SnapshotResumeBadge {item} />
                                 <AutoUpdateBadge {item} />
                               {/if}
+                              {#if dump?.error}
+                                <span
+                                  class="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded bg-warning/15 text-warning shrink-0"
+                                  data-database-dump="failed"
+                                >
+                                  <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+                                  Database Dump failed
+                                </span>
+                              {:else if dump?.captured}
+                                <span
+                                  class="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded bg-success/15 text-success shrink-0 tabular-nums"
+                                  data-database-dump="captured"
+                                >
+                                  <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.check}/></svg>
+                                  {databaseDumpLabel(dump)}
+                                </span>
+                              {/if}
                               {#if item.error && !errorHint(item.error)}
                                 <span class="text-xs text-danger ml-auto min-w-0 break-words">{item.error}</span>
                               {/if}
                             </div>
+                            {#if dump?.error}
+                              <p class="ml-6 text-xs text-warning break-words" data-database-dump-error>{dump.error}</p>
+                            {/if}
+                            {#if dumpWarnings.length > 0}
+                              <ul class="ml-6 text-xs text-text-muted space-y-0.5" data-database-dump-warnings>
+                                {#each dumpWarnings as warning, wi (wi)}
+                                  <li class="flex items-start gap-1.5 break-words">
+                                    <svg aria-hidden="true" class="w-3.5 h-3.5 mt-0.5 shrink-0 text-warning" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+                                    <span>{warning}</span>
+                                  </li>
+                                {/each}
+                              </ul>
+                            {/if}
                             {#if item.error && errorHint(item.error)}
                               {@const hint = errorHint(item.error)}
                               <!-- A known cause in plain words with a next step; the raw
