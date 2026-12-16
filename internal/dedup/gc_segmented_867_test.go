@@ -1,6 +1,7 @@
 package dedup
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,11 +52,19 @@ func requireSegmentedEnvelope(t *testing.T, r *Repo, mID ID) SegmentedManifest {
 }
 
 // Regression test for #867 (compaction path): when manifest segments share a
-// pack with live chunks, GC compaction must mark every segment reachable so
-// they are copied into compacted packs instead of evicted.
+// mixed pack with both live and unreferenced dead chunks, GC compaction must
+// mark every segment reachable and copy them into the replacement pack.
 func TestGCSegmentedManifestPreservedAcrossCompaction(t *testing.T) {
 	r, _, cleanup := newTestRepo(t)
 	defer cleanup()
+
+	// Seed an unreferenced dead chunk in the same pack as the live manifest
+	// and its segments so dead_bytes/size_bytes exceeds CompactMinDeadRatio
+	// even after the fix, guaranteeing compactMixedPacks actually repacks the
+	// pack holding the manifest segments.
+	if _, err := r.Put(bytes.Repeat([]byte("unreferenced-dead-chunk-867!"), 40*1024)); err != nil {
+		t.Fatal(err)
+	}
 
 	dataID, err := r.Put([]byte("live-payload-867-compact"))
 	if err != nil {
@@ -76,6 +85,12 @@ func TestGCSegmentedManifestPreservedAcrossCompaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first RunGC: %v", err)
 	}
+	if len(res1.Errors) != 0 {
+		t.Fatalf("first RunGC errors = %v, want none", res1.Errors)
+	}
+	if res1.CompactedPacks == 0 {
+		t.Fatalf("CompactedPacks = 0, want > 0 (mixed pack holding segments must be compacted)")
+	}
 	wantReachable := int64(2 + len(env.Segments)) // root + dataID + all segments
 	if res1.Reachable != wantReachable {
 		t.Fatalf("Reachable = %d, want %d (root + data + %d segments)", res1.Reachable, wantReachable, len(env.Segments))
@@ -89,9 +104,13 @@ func TestGCSegmentedManifestPreservedAcrossCompaction(t *testing.T) {
 		t.Fatalf("reassembled file count = %d, want %d", len(got.Files), len(m.Files))
 	}
 
-	// Second consecutive GC must also succeed.
-	if _, err := RunGC(r, []ID{mID}, GCOptions{CompactMinDeadRatio: 0.01}); err != nil {
+	// Second consecutive GC must also succeed with no errors.
+	res2, err := RunGC(r, []ID{mID}, GCOptions{CompactMinDeadRatio: 0.01})
+	if err != nil {
 		t.Fatalf("second RunGC: %v", err)
+	}
+	if len(res2.Errors) != 0 {
+		t.Fatalf("second RunGC errors = %v, want none", res2.Errors)
 	}
 }
 
