@@ -95,19 +95,59 @@ func seedSecrets(t *testing.T, d *db.DB) []string {
 			t.Fatal(err)
 		}
 	}
-	// Notification Channel secrets (#783): a webhook URL that is itself the
-	// secret, plus the header and signing key a generic webhook carries.
-	if _, err := d.CreateNotificationChannel(db.NotificationChannel{Name: "Ops Discord", Type: "discord", Enabled: true,
-		Events: []string{"backup.failure"}, Config: mustJSON(map[string]any{
-			"webhook_url": "https://discord.com/api/webhooks/2/" + s("channel-webhook-token"), "bot_username": "Vault",
-		})}); err != nil {
-		t.Fatal(err)
+	// Notification Channel secrets (#783, #847): seed every provider's secrets
+	// and secret-equivalent fields (including ntfy topic, webhook URLs, auth
+	// headers, HMAC secrets, tokens, user keys, SMTP password, and URL userinfo/query).
+	channels := []db.NotificationChannel{
+		{Name: "Ops Discord", Type: "discord", Enabled: true, Events: []string{"backup.failure"}, Config: mustJSON(map[string]any{
+			"webhook_url":    "https://discord.com/api/webhooks/2/" + s("channel-webhook-token"),
+			"bot_username":   "Vault",
+			"bot_avatar_url": "https://" + s("discord-avatar-user") + ":" + s("discord-avatar-pass") + "@cdn.example.com/avatar.png?sig=" + s("discord-avatar-query"),
+			"mention_on":     "failure", "mention_role_id": "123456789012345678",
+			"unclassified": s("discord-unclassified"),
+		})},
+		{Name: "SMTP Alerts", Type: "email", Enabled: true, Events: []string{"backup.failure", "anomaly"}, MinAnomalySeverity: "critical", Config: mustJSON(map[string]any{
+			"host": "smtp.example.com", "port": 587, "tls_mode": "starttls", "username": "vault-mailer",
+			"from": "vault@example.com", "to": "ops@example.com", "password": s("email-password"),
+		})},
+		{Name: "Gotify Alerts", Type: "gotify", Enabled: true, Events: []string{"backup.failure"}, Config: mustJSON(map[string]any{
+			"server_url": "https://" + s("gotify-url-user") + ":" + s("gotify-url-pass") + "@gotify.example.com/app?k=" + s("gotify-url-query"),
+			"priority":   7, "token": s("gotify-token"),
+		})},
+		{Name: "ntfy Token", Type: "ntfy", Enabled: true, Events: []string{"backup.failure"}, Config: mustJSON(map[string]any{
+			"server_url": "https://" + s("ntfy-url-user") + ":" + s("ntfy-url-pass") + "@ntfy.example.com/custom?auth=" + s("ntfy-url-query"),
+			"priority":   4, "topic": s("ntfy-token-topic"), "token": s("ntfy-token"),
+		})},
+		{Name: "ntfy Basic", Type: "ntfy", Enabled: true, Events: []string{"anomaly"}, Config: mustJSON(map[string]any{
+			"server_url": "https://ntfy.sh", "username": "ntfy-user", "priority": 3,
+			"topic": s("ntfy-basic-topic"), "password": s("ntfy-password"),
+		})},
+		{Name: "Pushover Ops", Type: "pushover", Enabled: true, Events: []string{"backup.failure"}, Config: mustJSON(map[string]any{
+			"device": "iphone", "sound": "pushover", "priority": 1, "retry": 60, "expire": 3600,
+			"token": s("pushover-token"), "user_key": s("pushover-user-key"),
+		})},
+		{Name: "Slack Ops", Type: "slack", Enabled: false, Events: []string{"anomaly"}, Config: mustJSON(map[string]any{
+			"webhook_url": "https://hooks.slack.com/services/T000/" + s("slack-webhook-b") + "/" + s("slack-webhook-token"),
+		})},
+		{Name: "Telegram Ops", Type: "telegram", Enabled: true, Events: []string{"drill.failure"}, Config: mustJSON(map[string]any{
+			"chat_id": "-1001234567890", "message_thread_id": 42, "token": "123456:" + s("telegram-bot-token"),
+		})},
+		{Name: "LAN hook", Type: "webhook", Enabled: true, Events: []string{"anomaly"}, Config: mustJSON(map[string]any{
+			"webhook_url": "http://hooks.lan/" + s("channel-hook-path") + "?key=" + s("channel-hook-query"),
+			"auth_header": "Bearer " + s("channel-auth-header"),
+			"secret":      s("channel-hmac-secret"), "user_key": s("channel-user-key"),
+		})},
 	}
-	if _, err := d.CreateNotificationChannel(db.NotificationChannel{Name: "LAN hook", Type: "webhook", Enabled: true,
-		Events: []string{"anomaly"}, Config: mustJSON(map[string]any{
-			"webhook_url": "http://hooks.lan/" + s("channel-hook-path"), "auth_header": "Bearer " + s("channel-auth-header"),
-			"secret": s("channel-hmac-secret"), "user_key": s("channel-user-key"),
-		})}); err != nil {
+	for _, ch := range channels {
+		if _, err := d.CreateNotificationChannel(ch); err != nil {
+			t.Fatalf("create channel %s: %v", ch.Name, err)
+		}
+	}
+	if _, err := d.SaveDeadMansSwitch(db.DeadMansSwitch{
+		Enabled: true, Mode: "healthchecks", Interval: "30m",
+		TreatPartialUnhealthy: true, WithholdUnhealthy: true,
+		Config: mustJSON(map[string]any{"push_url": "https://hc-ping.com/" + s("dms-global-push-token") + "?k=" + s("dms-global-query")}),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.CreateReplicationSource(db.ReplicationSource{
@@ -123,6 +163,12 @@ func seedSecrets(t *testing.T, d *db.DB) []string {
 		Description: s("job-description"),
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SaveDeadMansSwitch(db.DeadMansSwitch{
+		JobID: jobID, Enabled: true, Mode: "uptime_kuma", PartialHealthy: true,
+		Config: mustJSON(map[string]any{"push_url": "https://kuma.lan/api/push/" + s("dms-job-push-token") + "?status=up"}),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "container", ItemName: "plex", Settings: `{"env":"` + s("item-settings") + `"}`}); err != nil {
@@ -380,8 +426,11 @@ func TestEmptyInstallStillExports(t *testing.T) {
 	if m.Server.ServerKeyFingerprint != "" || m.Server.BackupPassphraseConfigured {
 		t.Errorf("server = %+v", m.Server)
 	}
-	if m.Destinations == nil || m.Jobs == nil {
+	if m.Destinations == nil || m.Jobs == nil || m.NotificationChannels == nil || m.DeadMansSwitch.Jobs == nil {
 		t.Error("empty lists must encode as [] for consumers, not null")
+	}
+	if m.DeadMansSwitch.Global != nil {
+		t.Errorf("unconfigured global DMS should be nil, got %+v", m.DeadMansSwitch.Global)
 	}
 }
 

@@ -153,7 +153,7 @@ func TestWriteFillsDefaultsForAZeroKit(t *testing.T) {
 	if err := json.Unmarshal(readZip(t, buf.Bytes())[ManifestFile], &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Destinations == nil || m.Jobs == nil || len(m.Steps) == 0 {
+	if m.Destinations == nil || m.Jobs == nil || m.NotificationChannels == nil || m.DeadMansSwitch.Jobs == nil || len(m.Steps) == 0 {
 		t.Errorf("manifest = %+v", m)
 	}
 }
