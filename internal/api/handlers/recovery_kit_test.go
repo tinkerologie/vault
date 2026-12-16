@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/crypto"
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/drkit"
 )
 
@@ -177,5 +178,111 @@ func TestRecoveryKitHandlerLogsRecordingFailures(t *testing.T) {
 	}
 	if bytes.Contains(logs.Bytes(), key) {
 		t.Error("the server key reached the log")
+	}
+}
+
+func TestRecoveryKitRecordsExportTimeFingerprintAndStatus(t *testing.T) {
+	keyA := bytes.Repeat([]byte{0x11}, crypto.ServerKeySize)
+	keyB := bytes.Repeat([]byte{0x22}, crypto.ServerKeySize)
+	h := newKitHandler(t, keyA)
+
+	// Never exported.
+	st, err := ReadRecoveryKitStatus(h.db)
+	if err != nil {
+		t.Fatalf("ReadRecoveryKitStatus (never): %v", err)
+	}
+	if st.Status != RecoveryKitStatusNever || st.ExportedAt != nil || st.MatchesCurrentServerKey != nil {
+		t.Fatalf("never = %+v", st)
+	}
+
+	// Export with keyA records the export-time fingerprint.
+	w := httptest.NewRecorder()
+	h.Export(w, newReq(http.MethodPost, "/api/v1/recovery/kit", []byte(`{}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("export status = %d: %s", w.Code, w.Body)
+	}
+	fpA := crypto.ServerKeyFingerprint(keyA)
+	if got, _ := h.db.GetSetting(DRKitExportedFingerprintSetting, ""); got != fpA {
+		t.Fatalf("exported fingerprint = %q, want %q", got, fpA)
+	}
+
+	st, err = ReadRecoveryKitStatus(h.db)
+	if err != nil {
+		t.Fatalf("ReadRecoveryKitStatus (current): %v", err)
+	}
+	if st.Status != RecoveryKitStatusCurrent || st.ExportedAt == nil || *st.ExportedAt != "2026-12-13T08:00:00Z" ||
+		st.MatchesCurrentServerKey == nil || !*st.MatchesCurrentServerKey {
+		t.Fatalf("current = %+v", st)
+	}
+
+	// Simulate daemon restart with a different Server Key (keyB): daemon writes
+	// server_key_fingerprint, but dr_kit_exported_fingerprint stays fpA.
+	fpB := crypto.ServerKeyFingerprint(keyB)
+	if err := h.db.SetSetting(db.ServerKeyFingerprintSetting, fpB); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRecoveryKitStatus(h.db)
+	if err != nil {
+		t.Fatalf("ReadRecoveryKitStatus (stale): %v", err)
+	}
+	if st.Status != RecoveryKitStatusStale || st.ExportedAt == nil || *st.ExportedAt != "2026-12-13T08:00:00Z" ||
+		st.MatchesCurrentServerKey == nil || *st.MatchesCurrentServerKey {
+		t.Fatalf("stale = %+v", st)
+	}
+
+	// Another daemon restart with keyB still reports stale.
+	if err := h.db.SetSetting(db.ServerKeyFingerprintSetting, fpB); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRecoveryKitStatus(h.db)
+	if err != nil || st.Status != RecoveryKitStatusStale {
+		t.Fatalf("after second restart = %+v, err=%v; want stale", st, err)
+	}
+
+	// Keyless export clears the previous export-time fingerprint -> unknown.
+	h.serverKey = nil
+	w = httptest.NewRecorder()
+	h.Export(w, newReq(http.MethodPost, "/api/v1/recovery/kit", []byte(`{}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("keyless export status = %d", w.Code)
+	}
+	if got, _ := h.db.GetSetting(DRKitExportedFingerprintSetting, ""); got != "" {
+		t.Fatalf("exported fingerprint after keyless export = %q, want empty", got)
+	}
+	st, err = ReadRecoveryKitStatus(h.db)
+	if err != nil || st.Status != RecoveryKitStatusUnknown || st.MatchesCurrentServerKey != nil {
+		t.Fatalf("after keyless export = %+v, err=%v; want unknown", st, err)
+	}
+
+	// Invalid timestamp in dr_kit_exported_at is treated as never exported.
+	if err := h.db.SetSetting(drkit.ExportedAtSetting, "not-a-timestamp"); err != nil {
+		t.Fatal(err)
+	}
+	st, err = ReadRecoveryKitStatus(h.db)
+	if err != nil || st.Status != RecoveryKitStatusNever || st.ExportedAt != nil {
+		t.Fatalf("malformed exported_at = %+v, err=%v; want never", st, err)
+	}
+
+	// Protected setting cannot be overwritten via PUT /api/v1/settings.
+	if !protectedSettingKeys[DRKitExportedFingerprintSetting] {
+		t.Errorf("%s is not in protectedSettingKeys", DRKitExportedFingerprintSetting)
+	}
+
+	// Closed DB propagates error cleanly.
+	_ = h.db.Close()
+	if _, err := ReadRecoveryKitStatus(h.db); err == nil {
+		t.Fatal("expected error reading recovery kit status from closed DB")
+	}
+
+	// Keyless export logs clearing failure when DB closes right after response.
+	h2 := newKitHandler(t, nil)
+	var logs bytes.Buffer
+	prevLog := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+	rec := httptest.NewRecorder()
+	h2.Export(closingClient{rec, func() { _ = h2.db.Close() }}, newReq(http.MethodPost, "/api/v1/recovery/kit", []byte(`{}`)))
+	if !strings.Contains(logs.String(), "clearing the exported server key fingerprint") {
+		t.Errorf("log lacks keyless clear error:\n%s", logs.String())
 	}
 }
