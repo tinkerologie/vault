@@ -1,0 +1,81 @@
+package drill
+
+import "testing"
+
+func TestVolumeSelected(t *testing.T) {
+	all := []string{"/config", "/config/cache", "/media", "/etc/app.conf"}
+	for _, tc := range []struct {
+		name      string
+		selection []string
+		dest      string
+		allDests  []string
+		want      bool
+	}{
+		{"empty selection selects everything", nil, "/media", all, true},
+		{"empty destination never matches", []string{"/config/app.db"}, "", all, false},
+		{"blank selection entry ignored", []string{"", "   "}, "/config", all, false},
+		{"exact mount match", []string{"/config"}, "/config", all, true},
+		{"file mount match", []string{"/etc/app.conf"}, "/etc/app.conf", all, true},
+		{"ancestor directory selects nested mount", []string{"/config"}, "/config/cache", all, true},
+		{"child path selects containing mount", []string{"/config/app.db"}, "/config", all, true},
+		{"deepest nested mount owns path", []string{"/config/cache/tmp.db"}, "/config/cache", all, true},
+		{"parent mount does not own nested mount path", []string{"/config/cache/tmp.db"}, "/config", all, false},
+		{"sibling prefix does not match", []string{"/configuration/app.db"}, "/config", all, false},
+		{"unselected volume skipped", []string{"/config/app.db"}, "/media", all, false},
+		{"root mount owns unmatched path", []string{"/var/app.db"}, "/", []string{"/", "/config"}, true},
+		{"root mount defers to deeper mount", []string{"/config/app.db"}, "/", []string{"/", "/config"}, false},
+		{"empty allDests falls back to dest", []string{"/config/app.db"}, "/config", nil, true},
+		{"windows separators normalised", []string{`\config\sub\app.db`}, "/config", all, true},
+		{"blank entry in allDests ignored", []string{"/config/app.db"}, "/config", []string{"", "/config"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := VolumeSelected(tc.selection, tc.dest, tc.allDests); got != tc.want {
+				t.Errorf("VolumeSelected(%v, %q, %v) = %v, want %v", tc.selection, tc.dest, tc.allDests, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestListingDownloadBytesFor(t *testing.T) {
+	// Without DownloadSteps, falls back to DownloadBytes (clamped non-negative).
+	if got := (Listing{DownloadBytes: 1234}).DownloadBytesFor([]string{"app.db"}); got != 1234 {
+		t.Fatalf("fallback DownloadBytesFor = %d, want 1234", got)
+	}
+	if got := (Listing{DownloadBytes: -5}).DownloadBytesFor([]string{"app.db"}); got != 0 {
+		t.Fatalf("negative DownloadBytesFor = %d, want 0", got)
+	}
+
+	step1 := StepDownload{
+		BaseBytes:       500,
+		AllDestinations: []string{"/config", "/media"},
+		Volumes: []VolumeDownload{
+			{Destination: "/config", Size: 1000},
+			{Destination: "/media", Size: 9000000},
+		},
+	}
+	step2 := StepDownload{
+		BaseBytes:       300,
+		AllDestinations: []string{"/config", "/media"},
+		Volumes: []VolumeDownload{
+			{Destination: "/config", Size: 200},
+			{Destination: "/media", Size: 5000000},
+		},
+	}
+	if got := step1.TotalBytes(); got != 9001500 {
+		t.Fatalf("step1.TotalBytes = %d, want 9001500", got)
+	}
+
+	l := Listing{
+		DownloadBytes: step1.TotalBytes() + step2.TotalBytes(),
+		DownloadSteps: []StepDownload{step1, step2},
+	}
+	if got := l.DownloadBytesFor([]string{"/config/app.db"}); got != 500+1000+300+200 {
+		t.Fatalf("DownloadBytesFor(/config/app.db) = %d, want %d", got, 2000)
+	}
+	if got := l.DownloadBytesFor([]string{"/media/movie.mkv"}); got != 500+9000000+300+5000000 {
+		t.Fatalf("DownloadBytesFor(/media/movie.mkv) = %d, want %d", got, 14000800)
+	}
+	if got := l.DownloadBytesFor(nil); got != l.DownloadBytes {
+		t.Fatalf("DownloadBytesFor(nil) = %d, want %d", got, l.DownloadBytes)
+	}
+}

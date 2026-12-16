@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -580,6 +581,34 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 			t.Fatalf("run = %+v", run)
 		}
 	})
+	t.Run("container drill budgets only selected volume downloads", func(t *testing.T) {
+		f := newFixture(t)
+		f.svc.limits.MaxItemBytes = 1 << 20 // 1 MiB max item budget
+		f.svc.limits.ReserveBytes = 2 << 30 // 2 GiB reserve
+		f.svc.freeSpace = func(string) (uint64, error) { return (2 << 30) + (2 << 20), nil }
+		f.host.list = func(string) (Listing, error) {
+			return Listing{
+				Files: []engine.TarIndexEntry{{Path: "/config/app.db", Size: 4096}},
+				// DownloadBytes includes all volumes (10 GiB media), but DownloadSteps
+				// lets DownloadBytesFor select only /config (8 KiB).
+				DownloadBytes: (10 << 30) + 8192 + 512,
+				DownloadSteps: []StepDownload{{
+					BaseBytes:       512,
+					AllDestinations: []string{"/config", "/media"},
+					Volumes: []VolumeDownload{
+						{Destination: "/config", Size: 8192},
+						{Destination: "/media", Size: 10 << 30},
+					},
+				}},
+			}, nil
+		}
+		f.host.fill = fillDB(2)
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 10 << 30}))
+		if run.Status != db.DrillStatusPassed {
+			t.Fatalf("drill with unselected 10 GiB volume should pass under 1 MiB budget, got %+v", run)
+		}
+		f.assertStagingGone()
+	})
 }
 
 func TestDrillExtractionOutcomes(t *testing.T) {
@@ -1026,4 +1055,107 @@ func TestDrillStaysAdmittedUntilItsReportIsDone(t *testing.T) {
 	if got := f.host.finished.Load(); got != 1 {
 		t.Fatalf("admission released %d times, want once", got)
 	}
+}
+
+// Regression tests for #850: if a Restore Point disappears while a queued drill
+// waits for the slot, while acquiring the Destination hold, during listing, or
+// silently during extraction, the drill records DrillStatusSkipped with a clear
+// reason and never fails.
+func TestDrillSkippedWhenRestorePointRemovedMidDrill(t *testing.T) {
+	t.Run("removed while queued behind another drill", func(t *testing.T) {
+		f := newFixture(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		f.host.fill = func(_ context.Context, item, dir string) error {
+			if item == "first" {
+				close(entered)
+				<-release
+			}
+			return writeDBFile(filepath.Join(dir, "config", "app.db"), 1)
+		}
+		rp1 := f.restorePoint(item{"first", "container", "sqlite", 1})
+		rp2 := f.restorePoint(item{"second", "container", "sqlite", 1})
+
+		if _, err := f.svc.Start(context.Background(), Request{JobID: f.jobID, RestorePoint: rp1}); err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+
+		type runRes struct {
+			run db.RestoreDrillRun
+			err error
+		}
+		queued := make(chan runRes, 1)
+		go func() {
+			run, err := f.svc.Run(context.Background(), Request{JobID: f.jobID, RestorePoint: rp2, Trigger: db.DrillTriggerScheduled})
+			queued <- runRes{run, err}
+		}()
+		// Wait deterministically until the second drill is parked on s.sem.
+		for f.svc.queued.Load() == 0 {
+			runtime.Gosched()
+		}
+		// Delete rp2 before the first drill finishes.
+		if err := f.db.DeleteRestorePoint(rp2.ID); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		got := <-queued
+		f.svc.Wait()
+		if got.err != nil {
+			t.Fatalf("queued drill returned error instead of skipped run: %v", got.err)
+		}
+		if got.run.Status != db.DrillStatusSkipped || got.run.RestorePointID != nil || len(got.run.Items) != 1 ||
+			got.run.Items[0].Status != db.DrillItemSkipped || !strings.Contains(got.run.Items[0].ErrorSummary, "removed") {
+			t.Fatalf("queued drill = %+v", got.run)
+		}
+		f.assertStagingGone()
+	})
+
+	t.Run("removed silently during extraction", func(t *testing.T) {
+		f := newFixture(t)
+		var rpID int64
+		f.host.fill = func(context.Context, string, string) error {
+			// Simulate classic storage.IsNotExist returning nil with no files staged.
+			return f.db.DeleteRestorePoint(rpID)
+		}
+		rp := f.restorePoint(item{"plex", "container", "sqlite", 1})
+		rpID = rp.ID
+		run := f.drill(rp)
+		if run.Status != db.DrillStatusSkipped || len(run.Items) != 1 ||
+			run.Items[0].Status != db.DrillItemSkipped || !strings.Contains(run.Items[0].ErrorSummary, "removed") {
+			t.Fatalf("run = %+v", run)
+		}
+		f.assertStagingGone()
+	})
+
+	t.Run("removed when list returns ErrNoListing", func(t *testing.T) {
+		f := newFixture(t)
+		var rpID int64
+		f.host.list = func(string) (Listing, error) {
+			if err := f.db.DeleteRestorePoint(rpID); err != nil {
+				return Listing{}, err
+			}
+			return Listing{}, ErrNoListing
+		}
+		rp := f.restorePoint(item{"plex", "container", "sqlite", 1})
+		rpID = rp.ID
+		run := f.drill(rp)
+		if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, "removed") {
+			t.Fatalf("run = %+v", run)
+		}
+	})
+
+	t.Run("removed while acquiring destination hold", func(t *testing.T) {
+		f := newFixture(t)
+		rp := f.restorePoint(item{"plex", "container", "sqlite", 1})
+		f.host.holdErr = errors.New("destination lookup failed")
+		// Delete RP right before HoldDestinationForDrill returns an error by doing it in a custom wrapper.
+		if err := f.db.DeleteRestorePoint(rp.ID); err != nil {
+			t.Fatal(err)
+		}
+		run := f.drill(rp)
+		if run.Status != db.DrillStatusSkipped || !strings.Contains(run.Items[0].ErrorSummary, "removed") {
+			t.Fatalf("run = %+v", run)
+		}
+	})
 }

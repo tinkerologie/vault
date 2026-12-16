@@ -215,22 +215,41 @@ func TestListForDrillChains(t *testing.T) {
 	ctx := context.Background()
 	// A pre-listing incremental chain: /config archived in the full only,
 	// /data in both. Every step's index is merged, later steps winning.
+	// DownloadBytes excludes image.tar and sidecars, and DownloadBytesFor
+	// excludes unselected volume archives (#858).
 	f.volumes("full", "plex",
 		map[string]any{"destination": "/config", "backed_up": true, "archive": "volume_0.tar"},
 		map[string]any{"destination": "/data", "backed_up": true, "archive": "volume_1.tar"},
 	)
+	f.raw("full", "plex", "config.json", make([]byte, 20))
+	f.raw("full", "plex", "image.tar", make([]byte, 5000))
+	f.raw("full", "plex", "volume_0.tar", make([]byte, 60))
+	f.raw("full", "plex", "volume_1.tar", make([]byte, 40))
 	f.sidecar("full", "plex", "volume_0.tar"+engine.IndexSuffix, engine.TarIndexEntry{Path: "app.db", Size: 1})
 	f.sidecar("full", "plex", "volume_1.tar"+engine.IndexSuffix, engine.TarIndexEntry{Path: "x.db", Size: 1})
-	full := f.point("full", "full", 0, `{"item_sizes":{"plex":100}}`)
+	full := f.point("full", "full", 0, `{"item_sizes":{"plex":5255}}`)
 	f.volumes("inc", "plex",
 		map[string]any{"destination": "/config", "backed_up": true, "archive": "volume_0.tar"},
 		map[string]any{"destination": "/data", "backed_up": true, "archive": "volume_1.tar"},
 	)
+	f.raw("inc", "plex", "config.json", make([]byte, 20))
+	f.raw("inc", "plex", "image.tar", make([]byte, 5000))
+	f.raw("inc", "plex", "volume_1.tar", make([]byte, 5))
 	f.sidecar("inc", "plex", "volume_1.tar"+engine.IndexSuffix, engine.TarIndexEntry{Path: "x.db", Size: 7})
-	inc := f.point("inc", "incremental", full.ID, `{"item_sizes":{"plex":5}}`)
+	inc := f.point("inc", "incremental", full.ID, `{"item_sizes":{"plex":5160}}`)
 	l, err := f.r.ListForDrill(ctx, inc, "plex", "container")
-	if err != nil || paths(l) != "/config/app.db,/data/x.db" || l.DownloadBytes != 105 || l.Files[1].Size != 7 {
-		t.Fatalf("chain listing = %+v, %v", l, err)
+	volInfoFull, _ := os.Stat(filepath.Join(f.root, "full", "plex", "volumes.json"))
+	volInfoInc, _ := os.Stat(filepath.Join(f.root, "inc", "plex", "volumes.json"))
+	wantBase := volInfoFull.Size() + 20 + volInfoInc.Size() + 20
+	wantAll := wantBase + 60 + 40 + 5
+	if err != nil || paths(l) != "/config/app.db,/data/x.db" || l.DownloadBytes != wantAll || l.Files[1].Size != 7 {
+		t.Fatalf("chain listing = %+v, %v (want DownloadBytes=%d)", l, err, wantAll)
+	}
+	if got := l.DownloadBytesFor([]string{"/config/app.db"}); got != wantBase+60 {
+		t.Fatalf("DownloadBytesFor(/config/app.db) = %d, want %d (excludes image.tar and volume_1.tar)", got, wantBase+60)
+	}
+	if got := l.DownloadBytesFor([]string{"/data/x.db"}); got != wantBase+40+5 {
+		t.Fatalf("DownloadBytesFor(/data/x.db) = %d, want %d (excludes image.tar and volume_0.tar)", got, wantBase+40+5)
 	}
 
 	// A volume no step lists fails.

@@ -53,13 +53,39 @@ type Candidate struct {
 type Listing struct {
 	Files []engine.TarIndexEntry
 	// DownloadBytes is what the restore downloads before extracting: the
-	// classic archives of every chain step that holds the item. A
-	// deduplicated restore streams chunks and downloads nothing first.
+	// classic archives of every chain step that holds the item. For a classic
+	// container item this excludes the saved image and sidecars; when
+	// DownloadSteps is populated, DownloadBytesFor narrows it further to the
+	// volume archives that hold the planned paths. A deduplicated restore
+	// streams chunks and downloads nothing first.
 	DownloadBytes int64
+	// DownloadSteps records each classic container chain step's downloadable
+	// files (always-fetched metadata/base bytes and per-volume archives) so
+	// DownloadBytesFor budgets only the archives selected for the drill (#858).
+	DownloadSteps []StepDownload
 	// Dump is the item's Database Dump artefact as the backup recorded it,
 	// for a container whose dump a throwaway server replays (#794); nil
 	// when the point holds none.
 	Dump *DumpRecord
+}
+
+// StepDownload is one classic container chain step's drill download breakdown.
+type StepDownload struct {
+	// BaseBytes is the size of files the drill always fetches for this step
+	// (config.json, volumes.json, other metadata, and any volume archive not
+	// mapped by volumes.json).
+	BaseBytes int64
+	// AllDestinations lists every mount destination in the step's volumes.json
+	// so nested mounts route paths to the deepest containing destination.
+	AllDestinations []string
+	// Volumes lists each mapped volume archive and its stored size.
+	Volumes []VolumeDownload
+}
+
+// VolumeDownload is one mapped volume archive in a classic container step.
+type VolumeDownload struct {
+	Destination string
+	Size        int64
 }
 
 // DumpRecord is what the backup recorded about an item's Database Dump: the

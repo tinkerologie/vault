@@ -6143,6 +6143,9 @@ func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint
 // #345), which is why the ordered step directories are returned alongside the
 // merged one: the prune reads each step's manifest and sidecars from them.
 func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.RestorePoint, itemName, passphrase string, reporter restoreProgressReporter, tmpDir string) (string, []string, error) {
+	if engine.IsIsolatedDrill(ctx) {
+		ctx = withDrillContainer(ctx)
+	}
 	stepDirs := make([]string, 0, len(chain))
 	for i, rp := range chain {
 		if !rpContainsItem(rp, itemName) {
@@ -6208,7 +6211,11 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 
 	download := r.beginPhase(reporter.RunID, itemName, "download")
 	readBefore := storage.DiagStatsFrom(ctx).Snapshot().BytesRead
-	err = r.stageRestorePointItem(ctx, restorePoint, itemName, tmpDir, passphrase, 0, 40, reporter)
+	stageCtx := ctx
+	if itemType == "container" && engine.IsIsolatedDrill(ctx) {
+		stageCtx = withDrillContainer(ctx)
+	}
+	err = r.stageRestorePointItem(stageCtx, restorePoint, itemName, tmpDir, passphrase, 0, 40, reporter)
 	download.end(err, map[string]any{"bytes_read": storage.DiagStatsFrom(ctx).Snapshot().BytesRead - readBefore})
 	if err != nil {
 		return err
@@ -6442,6 +6449,16 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 		r.runLog(reporter.RunID, runLogLevelWarn,
 			fmt.Sprintf("Ignored %d file(s) in the backup of %s that this backup never recorded: %s", len(unlisted), itemName, strings.Join(unlisted, ", ")), nil)
 	}
+
+	concurrency := max(job.EffectiveUploadConcurrency(), 1)
+	preDownloaded := 0
+	if engine.IsIsolatedDrill(ctx) && (isDrillContainer(ctx) || looksLikeContainerRestoreFiles(restoreFiles)) {
+		restoreFiles, preDownloaded, err = r.stageContainerDrillFilter(ctx, adapter, restoreFiles, tmpDir, passphrase, job.Compression, expectedChecksums, concurrency)
+		if err != nil {
+			return err
+		}
+	}
+
 	var totalBytes int64
 	for _, fi := range restoreFiles {
 		if fi.Size > 0 {
@@ -6451,8 +6468,10 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 
 	if len(restoreFiles) == 0 {
 		r.reportRestoreProgress(reporter, phaseEnd, "Restore data ready")
-		r.runLog(reporter.RunID, runLogLevelWarn,
-			fmt.Sprintf("No restore data found for %s (restore point %d)", itemName, restorePoint.ID), nil)
+		if preDownloaded == 0 {
+			r.runLog(reporter.RunID, runLogLevelWarn,
+				fmt.Sprintf("No restore data found for %s (restore point %d)", itemName, restorePoint.ID), nil)
+		}
 		return nil
 	}
 
@@ -6460,8 +6479,6 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 	r.runLog(reporter.RunID, runLogLevelInfo,
 		fmt.Sprintf("Downloading %s: %d file(s), size=%s", itemName, len(restoreFiles), format.Bytes(float64(totalBytes))),
 		map[string]any{"item_name": itemName, "files": len(restoreFiles), "size_bytes": totalBytes})
-
-	concurrency := max(job.EffectiveUploadConcurrency(), 1)
 
 	var (
 		dlMu sync.Mutex
@@ -7114,13 +7131,6 @@ func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestina
 		log.Printf("runner: skipping LTR retention for legacy history job %d (%q)", job.ID, job.Name)
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		log.Printf("runner: failed to create adapter for LTR retention cleanup: %v", err)
-	}
-	defer storage.CloseAdapter(adapter)
-	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
-	defer stopOnCancel()
 
 	allRestorePoints, err := r.db.ListRestorePoints(jobID)
 	if err != nil {
@@ -7132,22 +7142,7 @@ func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestina
 	log.Printf("runner: LTR retention for job %d: keeping %d of %d restore points (policy: latest=%d, daily=%d, weekly=%d, monthly=%d, yearly=%d)",
 		jobID, len(protected), len(allRestorePoints),
 		policy.KeepLatest, policy.KeepDaily, policy.KeepWeekly, policy.KeepMonthly, policy.KeepYearly)
-	for _, rp := range allRestorePoints {
-		if ctx.Err() != nil {
-			log.Printf("runner: LTR retention sweep for job %d cancelled; remaining restore points untouched until the next run", jobID)
-			return
-		}
-		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
-			continue
-		}
-		r.deleteVMCheckpointsForRP(rp)
-		if adapter != nil && rp.StoragePath != "" {
-			_ = r.deleteJobRestorePointDir(adapter, dest.ID, jobID, rp.StoragePath) // best-effort; errors are logged inside
-		}
-		if err := r.db.DeleteRestorePoint(rp.ID); err != nil {
-			log.Printf("runner: failed to delete restore point %d for job %d: %v", rp.ID, jobID, err)
-		}
-	}
+	r.deleteExpiredRestorePoints(ctx, dest, jobID, "LTR retention", allRestorePoints, protected)
 }
 
 // enforceRetention deletes old restore points and their storage files.
@@ -7163,13 +7158,6 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 		log.Printf("runner: skipping retention for legacy history job %d (%q)", job.ID, job.Name)
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		log.Printf("runner: failed to create adapter for retention cleanup: %v", err)
-	}
-	defer storage.CloseAdapter(adapter)
-	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
-	defer stopOnCancel()
 
 	allRestorePoints, err := r.db.ListRestorePoints(jobID)
 	if err != nil {
@@ -7178,13 +7166,46 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 	}
 
 	protected := protectedRestorePointIDs(allRestorePoints, keepCount, keepDays, time.Now())
+	r.deleteExpiredRestorePoints(ctx, dest, jobID, "retention", allRestorePoints, protected)
+}
+
+// deleteExpiredRestorePoints removes every non-legacy Restore Point outside
+// protected under the Destination's exclusive maintenance lock (#850). When a
+// Restore Drill, import or replication sync holds the Destination, the sweep is
+// deferred to the next run rather than stalling the Backup Run or deleting a
+// point mid-drill.
+func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.StorageDestination, jobID int64, label string, allRestorePoints []db.RestorePoint, protected map[int64]struct{}) {
+	var expired []db.RestorePoint
 	for _, rp := range allRestorePoints {
-		if ctx.Err() != nil {
-			log.Printf("runner: retention sweep for job %d cancelled; remaining restore points untouched until the next run", jobID)
-			return
-		}
 		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
 			continue
+		}
+		expired = append(expired, rp)
+	}
+	if len(expired) == 0 {
+		return
+	}
+
+	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
+	if !claimed {
+		log.Printf("runner: deferring %s sweep for job %d on destination %d (%q): destination is held by another operation (%d restore point(s) left for next sweep)",
+			label, jobID, dest.ID, dest.Name, len(expired))
+		return
+	}
+	defer releaseDest()
+
+	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	if err != nil {
+		log.Printf("runner: failed to create adapter for %s cleanup: %v", label, err)
+	}
+	defer storage.CloseAdapter(adapter)
+	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
+	defer stopOnCancel()
+
+	for _, rp := range expired {
+		if ctx.Err() != nil {
+			log.Printf("runner: %s sweep for job %d cancelled; remaining restore points untouched until the next run", label, jobID)
+			return
 		}
 		// Best-effort cleanup of libvirt checkpoints associated with VM
 		// items in this restore point. Failures are logged and ignored

@@ -400,6 +400,10 @@ func (s *Service) begin(ctx context.Context, req Request) (db.RestoreDrillRun, c
 		Trigger: trigger, Status: db.DrillStatusRunning, StartedAt: s.now(),
 	}
 	id, err := s.db.CreateRestoreDrillRun(ctx, run)
+	if err != nil && s.restorePointGone(ctx, rpID) {
+		run.RestorePointID = nil
+		id, err = s.db.CreateRestoreDrillRun(ctx, run)
+	}
 	if err != nil {
 		done()
 		return db.RestoreDrillRun{}, nil, nil, err
@@ -609,8 +613,11 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 	// Destination's lock, so nothing can remove the point in between.
 	heldCtx, release, err := s.host.HoldDestinationForDrill(ctx, rp)
 	if err != nil {
-		if ctx.Err() != nil {
+		switch {
+		case ctx.Err() != nil:
 			return early(db.DrillItemCancelled, "Cancelled while waiting for Destination maintenance to finish")
+		case s.restorePointGone(ctx, rp.ID):
+			return early(db.DrillItemSkipped, "The Restore Point was removed while the drill ran")
 		}
 		return early(db.DrillItemFailed, "Could not hold the Destination for the drill: "+sanitize(err.Error()))
 	}
@@ -618,15 +625,19 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 	releaseDest := func() { releaseOnce.Do(release) }
 	defer releaseDest()
 
+	if s.restorePointGone(ctx, rp.ID) {
+		return early(db.DrillItemSkipped, "The Restore Point was removed while the drill ran")
+	}
+
 	listing, err := s.host.ListForDrill(heldCtx, rp, c.Name, c.Type)
 	if err != nil {
 		switch {
 		case ctx.Err() != nil:
 			return early(db.DrillItemCancelled, "Cancelled while reading the backup's file list")
-		case errors.Is(err, ErrNoListing):
-			return early(db.DrillItemSkipped, ErrNoListing.Error())
 		case s.restorePointGone(ctx, rp.ID):
 			return early(db.DrillItemSkipped, "The Restore Point was removed while the drill ran")
+		case errors.Is(err, ErrNoListing):
+			return early(db.DrillItemSkipped, ErrNoListing.Error())
 		}
 		return early(db.DrillItemFailed, "Could not read the backup's file list: "+sanitize(err.Error()))
 	}
@@ -660,7 +671,7 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 
 	paths, need := selection(listing, plans)
 	if len(paths) > 0 {
-		need += listing.DownloadBytes
+		need += listing.DownloadBytesFor(paths)
 	}
 	wantDump := false
 	for _, p := range plans {
@@ -741,6 +752,9 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 		}
 	}
 	if len(paths) > 0 || wantDump {
+		if s.restorePointGone(ctx, rp.ID) {
+			return every(db.DrillItemSkipped, "The Restore Point was removed while the drill ran")
+		}
 		if err := staging.Intact(); err != nil {
 			return every(db.DrillItemFailed, "Stopped: "+errStagingMoved.Error()+"; nothing it restored was tested")
 		}
@@ -876,6 +890,9 @@ func dirUsage(dir string) (int64, error) {
 }
 
 func (s *Service) restorePointGone(ctx context.Context, id int64) bool {
+	if id <= 0 {
+		return false
+	}
 	_, err := s.db.GetRestorePointContext(context.WithoutCancel(ctx), id)
 	return errors.Is(err, db.ErrNotFound)
 }
