@@ -14,6 +14,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/storage"
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 func TestAdaptiveSettingIntInvalidFallsBackA458(t *testing.T) {
@@ -95,7 +96,7 @@ func TestAdaptivePostponeRecheckA458(t *testing.T) {
 	if !r.adaptivePostpone(enabledID, "a458-enabled", "busy") {
 		t.Fatal("enabled job postpone should defer")
 	}
-	waitForA458(t, func() bool {
+	testutil.Eventually(t, func() bool {
 		r.postponeMu.Lock()
 		defer r.postponeMu.Unlock()
 		_, d1 := r.postponedSince[disabledID]
@@ -113,7 +114,7 @@ func TestAdaptivePostponeRecheckA458(t *testing.T) {
 			}
 		}
 		return false
-	})
+	}, 0)
 	// A run reads "completed" before RunJob finishes finalizing (the DB
 	// backup still writes into the destination temp dir). RunJob holds r.mu
 	// until it returns, so taking it here waits for that work; otherwise
@@ -177,18 +178,6 @@ func shortenAdaptiveRecheckA458(t *testing.T) {
 	prev := minAdaptiveRecheck
 	minAdaptiveRecheck = 10 * time.Millisecond
 	t.Cleanup(func() { minAdaptiveRecheck = prev })
-}
-
-// waitForA458 polls cond until it holds or 30s pass.
-func waitForA458(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition not met within 30s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 }
 
 func TestFreeSpaceAtRealA458(t *testing.T) {

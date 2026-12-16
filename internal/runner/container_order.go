@@ -296,23 +296,33 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 	return res.Stopped, failures
 }
 
+// startStoppedTargets restarts targets (given in stop order) in start order,
+// applying post-start waits. Returns the start-order slice, per-name errors,
+// and any Docker connection error.
+func (r *Runner) startStoppedTargets(ctx context.Context, runID int64, stopOrder []engine.ContainerStopTarget, plan containerOrderPlan) ([]engine.ContainerStopTarget, map[string]error, error) {
+	startOrder := slices.Clone(stopOrder)
+	slices.Reverse(startOrder)
+	ctl, err := r.containerCtl()
+	if err != nil {
+		failures := make(map[string]error, len(startOrder))
+		for _, t := range startOrder {
+			failures[t.Name] = fmt.Errorf("connecting to Docker: %w", err)
+		}
+		return startOrder, failures, err
+	}
+	defer closeContainerCtl(ctl)
+	return startOrder, r.startContainersInOrder(ctx, runID, ctl, startOrder, plan), nil
+}
+
 // restartStoppedContainers restarts, in start order, the containers a
 // stop_all batch stopped, applying post-start waits. stopped is in stop
 // order. Failures are logged and returned by container name.
 func (r *Runner) restartStoppedContainers(ctx context.Context, runID int64, stopped []engine.ContainerStopTarget, plan containerOrderPlan) map[string]error {
-	startOrder := slices.Clone(stopped)
-	slices.Reverse(startOrder)
-	ctl, err := r.containerCtl()
-	if err != nil {
-		failures := map[string]error{}
-		for _, t := range startOrder {
-			failures[t.Name] = fmt.Errorf("connecting to Docker: %w", err)
-		}
-		r.runLog(runID, runLogLevelError, fmt.Sprintf("Could not restart %d container(s): %v", len(startOrder), err), nil)
+	startOrder, failures, connErr := r.startStoppedTargets(ctx, runID, stopped, plan)
+	if connErr != nil {
+		r.runLog(runID, runLogLevelError, fmt.Sprintf("Could not restart %d container(s): %v", len(startOrder), connErr), nil)
 		return failures
 	}
-	defer closeContainerCtl(ctl)
-	failures := r.startContainersInOrder(ctx, runID, ctl, startOrder, plan)
 	for name, e := range failures {
 		r.runLog(runID, runLogLevelError, fmt.Sprintf("Restart failed: %s: %v", name, e),
 			map[string]any{"item_name": name, "error": e.Error()})
