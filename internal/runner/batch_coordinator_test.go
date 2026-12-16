@@ -261,4 +261,3 @@ func TestStopAllBatchNilSafe(t *testing.T) {
 	}
 	b.abandon()
 }
-

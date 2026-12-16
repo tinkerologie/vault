@@ -85,7 +85,7 @@ func TestEventsJSONFormat(t *testing.T) {
 			t.Errorf("Failure leaked into JSON: %v", item)
 		}
 		if item["key"] == string(EventDrillSuccess) {
-			if optIn, ok := item["opt_in"].(bool); !ok || !optIn {
+			if offByDefault, ok := item["opt_in"].(bool); !ok || !offByDefault {
 				t.Errorf("drill.success opt_in = %v, want true", item["opt_in"])
 			}
 		} else if _, has := item["opt_in"]; has {

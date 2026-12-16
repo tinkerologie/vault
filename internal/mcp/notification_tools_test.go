@@ -333,13 +333,13 @@ func TestMCPNotificationToolsReadOnlyAndAssistantKeyGating(t *testing.T) {
 		_ = entry.server.Run(actx, serverTransport)
 	}()
 	client := mcp.NewClient(&mcp.Implementation{Name: "assistant-test", Version: "1.0.0"}, nil)
-	asess, err := client.Connect(actx, clientTransport, nil)
+	assistantSession, err := client.Connect(actx, clientTransport, nil)
 	if err != nil {
 		t.Fatalf("connect assistant: %v", err)
 	}
-	t.Cleanup(func() { asess.Close() })
+	t.Cleanup(func() { assistantSession.Close() })
 
-	atools, err := asess.ListTools(actx, nil)
+	atools, err := assistantSession.ListTools(actx, nil)
 	if err != nil {
 		t.Fatalf("assistant ListTools: %v", err)
 	}
