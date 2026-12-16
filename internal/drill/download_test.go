@@ -100,8 +100,10 @@ func TestListingChainMergeBytesFor(t *testing.T) {
 		t.Fatalf("no DownloadSteps ChainMergeBytesFor = %d, want 0", got)
 	}
 
+	const giB = 1024 * 1024 * 1024
 	step1 := StepDownload{
-		BaseBytes:       500,
+		BaseBytes:       16*giB + 500, // e.g., 16 GiB database.sql + 500 B sidecars/unmapped
+		MergeBytes:      500,          // selective merge skips database.sql
 		AllDestinations: []string{"/config", "/media"},
 		Volumes: []VolumeDownload{
 			{Destination: "/config", Size: 1000},
@@ -109,7 +111,8 @@ func TestListingChainMergeBytesFor(t *testing.T) {
 		},
 	}
 	step2 := StepDownload{
-		BaseBytes:       300,
+		BaseBytes:       16*giB + 300, // second step's 16 GiB database.sql + 300 B sidecars
+		MergeBytes:      300,
 		AllDestinations: []string{"/config", "/media"},
 		Volumes: []VolumeDownload{
 			{Destination: "/config", Size: 200},
@@ -123,8 +126,9 @@ func TestListingChainMergeBytesFor(t *testing.T) {
 		t.Fatalf("single-step ChainMergeBytesFor = %d, want 0", got)
 	}
 
-	// Multi-step classic container chains budget merged selected files + base bytes,
-	// while still excluding unselected volumes (/media) and image.tar.
+	// Multi-step classic container chains budget merged selected files + MergeBytes
+	// only, excluding Database Dump files in BaseBytes, unselected volumes (/media),
+	// and image.tar.
 	multi := Listing{
 		DownloadBytes: step1.TotalBytes() + step2.TotalBytes(),
 		DownloadSteps: []StepDownload{step1, step2},
@@ -137,7 +141,7 @@ func TestListingChainMergeBytesFor(t *testing.T) {
 		t.Fatalf("multi-step ChainMergeBytesFor(nil) = %d, want %d", got, multi.DownloadBytes)
 	}
 	// Negative inputs are clamped non-negative.
-	negSteps := Listing{DownloadSteps: []StepDownload{{BaseBytes: -10}, {BaseBytes: -20}}}
+	negSteps := Listing{DownloadSteps: []StepDownload{{MergeBytes: -10}, {MergeBytes: -20}}}
 	if got := negSteps.ChainMergeBytesFor([]string{"/config/app.db"}, -5); got != 0 {
 		t.Fatalf("negative ChainMergeBytesFor = %d, want 0", got)
 	}

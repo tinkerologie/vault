@@ -117,6 +117,20 @@ func readClassicVolumesJSON(adapter storage.Adapter, byName map[string]string, p
 	return volumes, true, nil
 }
 
+// isChainMergeSidecar reports whether base is one of the plain metadata
+// sidecars copied by engine.MergeContainerChainStagingSelected during a
+// selective merge. Database Dump files (database.sql*, database.archive*,
+// database.rdb*, database.meta.json, .dbdump_replay) are skipped by selective
+// merge and return false.
+func isChainMergeSidecar(base string) bool {
+	switch strings.TrimSuffix(base, ".age") {
+	case "config.json", "template.xml", "volumes.json":
+		return true
+	default:
+		return false
+	}
+}
+
 // buildContainerStepDownload computes the drill download breakdown for one
 // classic container chain step (#858), matching stageContainerDrillFilter's
 // exact selection rules so the staging budget reflects what will be fetched.
@@ -136,7 +150,8 @@ func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]
 		if fi.Size <= 0 {
 			continue
 		}
-		kind, tarBase := classifyContainerDrillFile(path.Base(fi.Path))
+		base := path.Base(fi.Path)
+		kind, tarBase := classifyContainerDrillFile(base)
 		switch kind {
 		case drillFileSkip:
 			continue
@@ -145,11 +160,15 @@ func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]
 				sd.Volumes = append(sd.Volumes, drill.VolumeDownload{Destination: dest, Size: fi.Size})
 				continue
 			}
-			// Unmapped volume archive: conservatively always fetched, matching
-			// engine.MergeContainerChainStagingSelected.
+			// Unmapped volume archive: conservatively always fetched and overlaid
+			// whole by engine.MergeContainerChainStagingSelected.
 			sd.BaseBytes += fi.Size
+			sd.MergeBytes += fi.Size
 		case drillFileBase:
 			sd.BaseBytes += fi.Size
+			if isChainMergeSidecar(base) {
+				sd.MergeBytes += fi.Size
+			}
 		}
 	}
 	return sd

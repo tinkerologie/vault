@@ -263,7 +263,14 @@ func FollowLinks(p string) (string, error) {
 		p = wd + string(filepath.Separator) + p
 	}
 	vol := filepath.VolumeName(p)
-	resolved := vol + string(filepath.Separator)
+	rootDir := vol + string(filepath.Separator)
+	rootFS, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rootFS.Close() }()
+
+	resolved := rootDir
 	rest := splitPath(p[len(vol):])
 	links := 0
 	missingDepth := 0
@@ -283,7 +290,11 @@ func FollowLinks(p string) (string, error) {
 			missingDepth++
 			continue
 		}
-		info, err := os.Lstat(next)
+		relNext, relErr := filepath.Rel(rootDir, next)
+		if relErr != nil || !filepath.IsLocal(relNext) {
+			return "", fmt.Errorf("path component %q escapes volume root", part)
+		}
+		info, err := rootFS.Lstat(relNext)
 		if errors.Is(err, fs.ErrNotExist) {
 			resolved = next
 			missingDepth = 1
@@ -299,7 +310,7 @@ func FollowLinks(p string) (string, error) {
 		if links++; links > maxLinks {
 			return "", fmt.Errorf("more than %d symbolic links in %q", maxLinks, p)
 		}
-		target, err := os.Readlink(next)
+		target, err := rootFS.Readlink(relNext)
 		if err != nil {
 			return "", err
 		}
@@ -308,7 +319,15 @@ func FollowLinks(p string) (string, error) {
 		// resolved parent directory.
 		if filepath.IsAbs(target) {
 			targetVol := filepath.VolumeName(target)
-			resolved = targetVol + string(filepath.Separator)
+			if newRoot := targetVol + string(filepath.Separator); newRoot != rootDir {
+				_ = rootFS.Close()
+				rootFS, err = os.OpenRoot(newRoot)
+				if err != nil {
+					return "", err
+				}
+				rootDir = newRoot
+			}
+			resolved = rootDir
 			rest = append(splitPath(target[len(targetVol):]), rest...)
 		} else {
 			rest = append(splitPath(target), rest...)

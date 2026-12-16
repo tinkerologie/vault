@@ -631,6 +631,7 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 			DownloadSteps: []StepDownload{
 				{
 					BaseBytes:       512,
+					MergeBytes:      512,
 					AllDestinations: []string{"/config", "/media"},
 					Volumes: []VolumeDownload{
 						{Destination: "/config", Size: 20 << 20},
@@ -639,6 +640,7 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 				},
 				{
 					BaseBytes:       512,
+					MergeBytes:      512,
 					AllDestinations: []string{"/config", "/media"},
 					Volumes: []VolumeDownload{
 						{Destination: "/config", Size: 10 << 20},

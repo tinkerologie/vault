@@ -72,9 +72,14 @@ type Listing struct {
 // StepDownload is one classic container chain step's drill download breakdown.
 type StepDownload struct {
 	// BaseBytes is the size of files the drill always fetches for this step
-	// (config.json, volumes.json, other metadata, and any volume archive not
-	// mapped by volumes.json).
+	// (config.json, volumes.json, other metadata, Database Dumps, and any
+	// volume archive not mapped by volumes.json).
 	BaseBytes int64
+	// MergeBytes is the subset of BaseBytes that MergeContainerChainStagingSelected
+	// writes to staging/merged during a selective chain merge (config.json,
+	// template.xml, volumes.json sidecars and unmapped volume archives — never
+	// Database Dump files, which selective merge skips).
+	MergeBytes int64
 	// AllDestinations lists every mount destination in the step's volumes.json
 	// so nested mounts route paths to the deepest containing destination.
 	AllDestinations []string

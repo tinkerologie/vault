@@ -459,3 +459,34 @@ func TestReadStagedVolumesJSON_OversizedReturnsBoundedError(t *testing.T) {
 		t.Fatalf("missing volumes.json err = %v, want reading volumes.json", err)
 	}
 }
+
+func TestBuildContainerStepDownloadExcludesDatabaseDumpsFromMergeBytes(t *testing.T) {
+	const giB = 1024 * 1024 * 1024
+	vols := []classicVolumeEntry{
+		{Destination: "/config", BackedUp: true, Archive: "volume_0.tar"},
+	}
+	entries := []storage.FileInfo{
+		{Path: "job/run/app/config.json", Size: 200},
+		{Path: "job/run/app/volumes.json.age", Size: 150},
+		{Path: "job/run/app/template.xml", Size: 100},
+		{Path: "job/run/app/database.sql", Size: 16 * giB},
+		{Path: "job/run/app/database.meta.json", Size: 80},
+		{Path: "job/run/app/image.tar.zst", Size: 2 * giB},
+		{Path: "job/run/app/volume_0.tar.zst", Size: 5000},
+		{Path: "job/run/app/volume_unmapped.tar.zst", Size: 700},
+	}
+	sd := buildContainerStepDownload(entries, nil, vols)
+	wantBase := int64(200 + 150 + 100 + 16*giB + 80 + 700)
+	if sd.BaseBytes != wantBase {
+		t.Fatalf("BaseBytes = %d, want %d", sd.BaseBytes, wantBase)
+	}
+	// Selective chain merge copies only config.json/volumes.json/template.xml
+	// and unmapped volumes — never database.sql or database.meta.json.
+	wantMerge := int64(200 + 150 + 100 + 700)
+	if sd.MergeBytes != wantMerge {
+		t.Fatalf("MergeBytes = %d, want %d (must exclude 16 GiB database.sql)", sd.MergeBytes, wantMerge)
+	}
+	if len(sd.Volumes) != 1 || sd.Volumes[0].Destination != "/config" || sd.Volumes[0].Size != 5000 {
+		t.Fatalf("Volumes = %+v, want 1 /config entry of 5000", sd.Volumes)
+	}
+}

@@ -64,8 +64,9 @@ func (l Listing) DownloadBytesFor(paths []string) int64 {
 //     selectedBytes; unselected volumes and image.tar are never merged, and
 //     the per-volume work tree is removed before final extraction into data/,
 //     so peak extra usage beyond download + data is one copy of selectedBytes);
-//   - copied metadata sidecars and any unmapped volume archives (counted in
-//     each step's BaseBytes, since unmapped archives are overlaid whole).
+//   - copied metadata sidecars (config.json, template.xml, volumes.json) and
+//     any unmapped volume archives (counted in each step's MergeBytes; Database
+//     Dump files are NOT copied by selective merge and are excluded here).
 func (l Listing) ChainMergeBytesFor(paths []string, selectedBytes int64) int64 {
 	if len(l.DownloadSteps) <= 1 {
 		return 0
@@ -73,11 +74,11 @@ func (l Listing) ChainMergeBytesFor(paths []string, selectedBytes int64) int64 {
 	if len(paths) == 0 {
 		return l.DownloadBytesFor(nil)
 	}
-	var baseBytes int64
+	var mergeBytes int64
 	for _, step := range l.DownloadSteps {
-		baseBytes += max(step.BaseBytes, 0)
+		mergeBytes += max(step.MergeBytes, 0)
 	}
-	return max(selectedBytes, 0) + baseBytes
+	return max(selectedBytes, 0) + mergeBytes
 }
 
 // VolumeSelected reports whether a container volume mounted at destination
