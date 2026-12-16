@@ -40,6 +40,12 @@ func Write(w io.Writer, kit Kit, serverKey []byte) error {
 	if kit.Jobs == nil {
 		kit.Jobs = []Job{}
 	}
+	if kit.NotificationChannels == nil {
+		kit.NotificationChannels = []NotificationChannel{}
+	}
+	if kit.DeadMansSwitch.Jobs == nil {
+		kit.DeadMansSwitch.Jobs = []JobDeadMansSwitch{}
+	}
 	if kit.Steps == nil {
 		kit.Steps = recoverySteps(kit)
 	}
@@ -146,7 +152,7 @@ func readme(kit Kit) string {
 	line("VAULT DISASTER RECOVERY KIT")
 	line("===========================")
 	line("")
-	line("This kit holds no storage passwords, S3 keys, API keys or Backup Passphrases.")
+	line("This kit holds no storage passwords, S3 keys, API keys, notification secrets, push URLs or Backup Passphrases.")
 	line("Keep those in your password manager; you will need them to recover.")
 	line("")
 	line("SERVER")
@@ -194,6 +200,56 @@ func readme(kit Kit) string {
 		}
 	}
 	line("")
+	line("NOTIFICATION CHANNELS")
+	if len(kit.NotificationChannels) == 0 {
+		line("  None configured.")
+	}
+	for _, ch := range kit.NotificationChannels {
+		line("  %s (%s, %s)", t(ch.Name), t(ch.Type), enabled(ch.Enabled))
+		if len(ch.Events) > 0 {
+			evts := make([]string, len(ch.Events))
+			for i, e := range ch.Events {
+				evts[i] = t(e)
+			}
+			line("    Events: %s", strings.Join(evts, ", "))
+		} else {
+			line("    Events: none")
+		}
+		if ch.MinAnomalySeverity != "" {
+			line("    Minimum anomaly severity: %s", t(ch.MinAnomalySeverity))
+		}
+		for _, k := range sortedKeys(ch.Details) {
+			line("    %s: %s", k, t(fmt.Sprint(ch.Details[k])))
+		}
+		if len(ch.Secrets) > 0 {
+			line("    Secrets to re-enter:")
+			for _, k := range sortedStringKeys(ch.Secrets) {
+				line("      %s: %s", k, ch.Secrets[k])
+			}
+		}
+	}
+	line("")
+	line("DEAD MAN'S SWITCH")
+	if kit.DeadMansSwitch.Global == nil && len(kit.DeadMansSwitch.Jobs) == 0 {
+		line("  None configured.")
+	}
+	if g := kit.DeadMansSwitch.Global; g != nil {
+		line("  Global (%s, %s)", t(g.Mode), enabled(g.Enabled))
+		line("    Interval: %s", t(orNone(g.Interval)))
+		line("    Treat partial backups as unhealthy: %s", yesNo(g.TreatPartialUnhealthy))
+		line("    Withhold unhealthy check-ins: %s", yesNo(g.WithholdUnhealthy))
+		if g.PushURL != "" {
+			line("    push_url: %s", g.PushURL)
+		}
+	}
+	for _, j := range kit.DeadMansSwitch.Jobs {
+		line("  Job %s (%s, %s)", t(j.JobName), t(j.Mode), enabled(j.Enabled))
+		line("    Treat partial backups as healthy: %s", yesNo(j.PartialHealthy))
+		if j.PushURL != "" {
+			line("    push_url: %s", j.PushURL)
+		}
+	}
+	line("")
 	line("RECOVERY STEPS")
 	for i, s := range kit.Steps {
 		line("  %d. %s", i+1, s)
@@ -228,15 +284,20 @@ func sortedKeys(m map[string]any) []string {
 	return slices.Sorted(maps.Keys(m))
 }
 
+func sortedStringKeys(m map[string]string) []string {
+	return slices.Sorted(maps.Keys(m))
+}
+
 var guideTemplate = template.Must(template.New("guide").Funcs(template.FuncMap{
-	"rfc3339": func(t time.Time) string { return t.Format(time.RFC3339) },
-	"bytes":   func(n int64) string { return format.Bytes(float64(n)) },
-	"yesNo":   yesNo,
-	"enabled": enabled,
-	"orNone":  orNone,
-	"keys":    sortedKeys,
-	"inc":     func(i int) int { return i + 1 },
-	"keyPath": func() string { return ServerKeyPath },
+	"rfc3339":    func(t time.Time) string { return t.Format(time.RFC3339) },
+	"bytes":      func(n int64) string { return format.Bytes(float64(n)) },
+	"yesNo":      yesNo,
+	"enabled":    enabled,
+	"orNone":     orNone,
+	"keys":       sortedKeys,
+	"stringKeys": sortedStringKeys,
+	"inc":        func(i int) int { return i + 1 },
+	"keyPath":    func() string { return ServerKeyPath },
 	"json": func(v any) string {
 		b, _ := json.MarshalIndent(v, "", "  ")
 		return string(b)
@@ -267,7 +328,7 @@ const guideHTML = `<!DOCTYPE html>
 <body>
 <h1>Vault Disaster Recovery Kit</h1>
 <p>Server <strong>{{.Server.Hostname}}</strong>, exported {{rfc3339 .Server.ExportedAt}}. Print this page or save it as PDF from your browser.</p>
-<p class="note"><strong>No secrets inside:</strong> this kit holds no storage passwords, S3 keys, API keys or Backup Passphrases. Keep those in your password manager.{{if .Server.ServerKeyIncluded}} <strong>This kit does include vault.key: read SECURITY-WARNING.txt.</strong>{{end}}</p>
+<p class="note"><strong>No secrets inside:</strong> this kit holds no storage passwords, S3 keys, API keys, notification secrets, push URLs or Backup Passphrases. Keep those in your password manager.{{if .Server.ServerKeyIncluded}} <strong>This kit does include vault.key: read SECURITY-WARNING.txt.</strong>{{end}}</p>
 
 <section>
 <h2>Server</h2>
@@ -316,6 +377,42 @@ const guideHTML = `<!DOCTYPE html>
 <tr><th scope="row">Schedule</th><td><code>{{orNone .Schedule}}</code> ({{enabled .Enabled}})</td></tr>
 <tr><th scope="row">Latest Restore Point</th><td>{{with .LatestRestorePoint}}{{rfc3339 .CreatedAt}}, {{bytes .SizeBytes}} ({{.BackupType}}){{else}}none{{end}}</td></tr>
 <tr><th scope="row">Backup Items</th><td>{{if .Items}}<ul>{{range .Items}}<li>{{.Name}} ({{.Type}})</li>{{end}}</ul>{{else}}none{{end}}</td></tr>
+</table>
+</section>
+{{end}}
+
+<h2>Notification Channels</h2>
+{{if not .NotificationChannels}}<p>No Notification Channels are configured.</p>{{end}}
+{{range .NotificationChannels}}<section>
+<h3>{{.Name}} <small>({{.Type}}, {{enabled .Enabled}})</small></h3>
+<table>
+<tr><th scope="row">Events</th><td>{{if .Events}}{{range $i, $e := .Events}}{{if $i}}, {{end}}<code>{{$e}}</code>{{end}}{{else}}none{{end}}</td></tr>
+{{if .MinAnomalySeverity}}<tr><th scope="row">Minimum anomaly severity</th><td><code>{{.MinAnomalySeverity}}</code></td></tr>{{end}}
+{{$d := .Details}}{{range keys $d}}<tr><th scope="row">{{.}}</th><td><code>{{index $d .}}</code></td></tr>
+{{end}}{{$s := .Secrets}}{{if $s}}<tr><th scope="row">Secrets to re-enter</th><td>{{range $i, $k := stringKeys $s}}{{if $i}}, {{end}}<code>{{$k}}</code>: <code>{{index $s $k}}</code>{{end}}</td></tr>{{end}}
+</table>
+</section>
+{{end}}
+
+<h2>Dead Man's Switch</h2>
+{{if and (not .DeadMansSwitch.Global) (not .DeadMansSwitch.Jobs)}}<p>No Dead Man's Switch is configured.</p>{{end}}
+{{with .DeadMansSwitch.Global}}<section>
+<h3>Global <small>({{.Mode}}, {{enabled .Enabled}})</small></h3>
+<table>
+<tr><th scope="row">Mode</th><td><code>{{.Mode}}</code></td></tr>
+<tr><th scope="row">Interval</th><td><code>{{orNone .Interval}}</code></td></tr>
+<tr><th scope="row">Treat partial backups as unhealthy</th><td>{{yesNo .TreatPartialUnhealthy}}</td></tr>
+<tr><th scope="row">Withhold unhealthy check-ins</th><td>{{yesNo .WithholdUnhealthy}}</td></tr>
+{{if .PushURL}}<tr><th scope="row">push_url</th><td><code>{{.PushURL}}</code></td></tr>{{end}}
+</table>
+</section>
+{{end}}
+{{range .DeadMansSwitch.Jobs}}<section>
+<h3>Job: {{.JobName}} <small>({{.Mode}}, {{enabled .Enabled}})</small></h3>
+<table>
+<tr><th scope="row">Mode</th><td><code>{{.Mode}}</code></td></tr>
+<tr><th scope="row">Treat partial backups as healthy</th><td>{{yesNo .PartialHealthy}}</td></tr>
+{{if .PushURL}}<tr><th scope="row">push_url</th><td><code>{{.PushURL}}</code></td></tr>{{end}}
 </table>
 </section>
 {{end}}

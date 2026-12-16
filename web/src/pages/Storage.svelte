@@ -613,7 +613,24 @@
               </div>
               <div class="min-w-0">
                 <h2 class="text-sm font-semibold text-text truncate">{dest.name}</h2>
-                <span class="text-xs text-text-dim uppercase">{dest.type}</span>
+                <div class="flex flex-wrap items-center gap-1.5 mt-0.5">
+                  <span class="text-xs text-text-dim uppercase">{dest.type}</span>
+                  {#if typeof dest.offsite === 'boolean'}
+                    {@const manual = dest.counts_as_offsite != null}
+                    {@const baseLabel = dest.offsite ? 'Offsite' : 'On site'}
+                    {@const fullLabel = manual ? `${baseLabel} (set manually)` : baseLabel}
+                    <span
+                      role="note"
+                      aria-label="Offsite classification for {dest.name}: {fullLabel}"
+                      data-offsite={dest.offsite ? 'offsite' : 'onsite'}
+                      data-offsite-manual={manual ? 'true' : 'false'}
+                      title={manual ? 'Offsite classification overridden manually in destination settings' : 'Default offsite classification for this storage type'}
+                      class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap {dest.offsite ? 'bg-vault/15 text-vault-text' : 'bg-surface-3 text-text-muted'}"
+                    >
+                      {fullLabel}
+                    </span>
+                  {/if}
+                </div>
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-1">
