@@ -74,6 +74,9 @@ func TestUniqueRunPath(t *testing.T) {
 	for attempt := 4; attempt <= maxRunPathAttempts; attempt++ {
 		occupy(fmt.Sprintf("%s-%d", base, attempt))
 	}
+	if got := uniqueRunPath(dest, base, 44); got != base+"-r44" {
+		t.Errorf("got %q, want the run-ID fallback %q once numbered paths are exhausted", got, base+"-r44")
+	}
 	// An ambiguous error (e.g. permission error rather than NotExist) on candidate
 	// must fall back to the run ID instead of assuming the candidate is free.
 	// Root reads a mode-0 directory anyway, so the case cannot be built there.

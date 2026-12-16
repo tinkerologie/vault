@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/drill"
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 // fakeDrills records scheduled drills. block, when set, holds Run until it
@@ -221,15 +222,12 @@ func TestScheduledDrillCoalescesPerJob(t *testing.T) {
 	job, _ := scheduledJob(t, d, "dbs", true)
 	drills := &fakeDrills{block: make(chan struct{})}
 	s, _ := newTestSchedule(t, d, drills, Options{})
+	unblock := sync.OnceFunc(func() { close(drills.block) })
+	t.Cleanup(unblock)
 	s.Trigger(job.ID)
-	for deadline := time.Now().Add(5 * time.Second); len(drills.requests()) == 0; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			close(drills.block)
-			t.Fatal("the first scheduled drill never started")
-		}
-	}
+	testutil.Eventually(t, func() bool { return len(drills.requests()) > 0 }, 0)
 	s.Trigger(job.ID)
-	close(drills.block)
+	unblock()
 	s.Wait()
 	if n := len(drills.requests()); n != 1 {
 		t.Fatalf("drills = %d, want 1", n)
