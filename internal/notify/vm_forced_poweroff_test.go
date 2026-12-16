@@ -4,18 +4,12 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/tinkerologie/vault/internal/db"
 )
 
 func TestVMForcedPoweroffEventIsRegistered(t *testing.T) {
 	spec, ok := LookupEvent(EventVMForcedPoweroff)
 	if !ok || spec.BackupOutcome || !spec.Failure || spec.Group != "Backup Run" || spec.Label == "" {
 		t.Fatalf("spec = %+v, registered %v", spec, ok)
-	}
-	// The db upgrade writes the same key as data.
-	if string(EventVMForcedPoweroff) != db.VMForcedPoweroffEvent {
-		t.Fatalf("event key %q differs from the db migration's %q", EventVMForcedPoweroff, db.VMForcedPoweroffEvent)
 	}
 }
 

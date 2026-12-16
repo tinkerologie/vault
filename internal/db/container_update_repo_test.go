@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/notifyevents"
 )
 
 func openFresh801(t *testing.T) *DB {
@@ -110,18 +112,19 @@ func TestUpgradeSubscribesFailureChannelsToContainerUpdateFailed(t *testing.T) {
 	path := legacyDB(t, map[string]string{"discord_webhook_url": fixtureWebhook, "discord_notify_on": "failure"})
 	d := openAt(t, path)
 	byType := channelsByType(t, d)
-	if u := byType["unraid"][0]; !slices.Contains(u.Events, ContainerUpdateFailedEvent) {
+	updateEvent := string(notifyevents.ContainerUpdateFailed)
+	if u := byType["unraid"][0]; !slices.Contains(u.Events, updateEvent) {
 		t.Fatalf("Unraid events = %v", u.Events)
 	}
 	discord := byType["discord"][0]
-	discord.Events = slices.DeleteFunc(discord.Events, func(e string) bool { return e == ContainerUpdateFailedEvent })
+	discord.Events = slices.DeleteFunc(discord.Events, func(e string) bool { return e == updateEvent })
 	if _, err := d.writer().Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, eventsJSON(discord.Events), discord.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateContainerUpdateFailedEvent(d.writer()); err != nil {
+	if err := subscribeFailureChannelsOnce(d.writer(), notifyevents.ContainerUpdateFailed, ContainerUpdateFailedEventMigrationKey); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := d.GetNotificationChannel(discord.ID); slices.Contains(got.Events, ContainerUpdateFailedEvent) {
+	if got, _ := d.GetNotificationChannel(discord.ID); slices.Contains(got.Events, updateEvent) {
 		t.Fatal("re-subscribed after the operator unsubscribed")
 	}
 }
