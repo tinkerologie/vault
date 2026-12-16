@@ -52,6 +52,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Preserve segmented manifest chunks during deduplication garbage collection and include them in manifest closure walks (`WalkManifestClosure`), preventing GC sweep and compaction from deleting live manifest segments and ensuring quick/deep verification covers them ([#867](https://github.com/tinkerologie/vault/issues/867)).
 - Restoring only selected files of a container no longer replays its Database Dump: the dump covers the whole database, so replaying it rewrote data the operator left unselected. The dump is saved for manual replay instead, and the restore review no longer lists a database replay for such a restore.
 - Offer containers and other items that have left their job in the Restore wizard when their only Restore Points are older deduplicated backups that recorded no item type. Vault now takes the type from another Restore Point of the job or from the backup run that made the point, and leaves the item out when that evidence is missing or disagrees (#835).
 - Restore containers that a **Stop all containers** Job (or a Container Group) stopped before backing them up as running again. Their backups saved the stopped state, so a restore left them off; Vault now records that they were running before it stopped them (#800).
