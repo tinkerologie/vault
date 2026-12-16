@@ -250,6 +250,118 @@ describe('labels and error hints (#694, #711)', () => {
   })
 })
 
+describe('Database Dump outcome per item (#844)', () => {
+  it('shows Database Dump failed with an icon and the recorded reason on a failed dump', async () => {
+    const log = JSON.stringify([
+      {
+        name: 'postgres-app',
+        type: 'container',
+        status: 'ok',
+        size_bytes: 4096,
+        settings: '{"database_dump":true,"secret_hint":"/do/not/render"}',
+        database_dump: {
+          captured: false,
+          kind: 'postgres',
+          uncompressed_bytes: 0,
+          validated: false,
+          oplog: false,
+          error: 'pg_dump: connection refused',
+        },
+      },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+
+    render(History)
+    const badge = await screen.findByText('Database Dump failed')
+    const chip = badge.closest('[data-database-dump="failed"]')
+    expect(chip).toBeTruthy()
+    expect(chip?.querySelector('svg[aria-hidden="true"]')).toBeTruthy()
+    expect(screen.getByText('pg_dump: connection refused')).toBeTruthy()
+    expect(screen.queryByText(/\/do\/not\/render/)).toBeNull()
+  })
+
+  it('shows engine kind, formatted dump size, icon, and warnings on a captured dump', async () => {
+    const log = JSON.stringify([
+      {
+        name: 'immich-db',
+        type: 'container',
+        status: 'ok',
+        size_bytes: 64 * 1024 * 1024,
+        database_dump: {
+          captured: true,
+          kind: 'postgres',
+          uncompressed_bytes: 12 * 1024 * 1024,
+          validated: true,
+          oplog: false,
+        },
+      },
+      {
+        name: 'appdata-folder',
+        type: 'folder',
+        status: 'ok',
+        size_bytes: 2 * 1024 * 1024,
+        database_dump: {
+          captured: true,
+          kind: 'sqlite',
+          uncompressed_bytes: 512 * 1024,
+          validated: true,
+          oplog: false,
+          warnings: ['Database lives on /mnt/user; consider an Exclusive Share'],
+        },
+      },
+      {
+        name: 'custom-db',
+        type: 'container',
+        status: 'ok',
+        database_dump: {
+          captured: true,
+          kind: 'cockroach',
+          uncompressed_bytes: 2048,
+          validated: true,
+          oplog: false,
+        },
+      },
+      {
+        name: 'minimal-db',
+        type: 'container',
+        status: 'ok',
+        database_dump: {
+          captured: true,
+        },
+      },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+
+    render(History)
+    const pgBadge = await screen.findByText(/Database Dump: PostgreSQL · 12(\.0)? MB/)
+    const pgChip = pgBadge.closest('[data-database-dump="captured"]')
+    expect(pgChip).toBeTruthy()
+    expect(pgChip?.querySelector('svg[aria-hidden="true"]')).toBeTruthy()
+
+    const sqliteBadge = screen.getByText(/Database Dump: SQLite · 512 KB/)
+    expect(sqliteBadge.closest('[data-database-dump="captured"]')).toBeTruthy()
+    expect(screen.getByText('Database lives on /mnt/user; consider an Exclusive Share')).toBeTruthy()
+
+    const customBadge = screen.getByText(/Database Dump: cockroach · 2 KB/)
+    expect(customBadge.closest('[data-database-dump="captured"]')).toBeTruthy()
+    expect(screen.getByText('Database Dump captured').closest('[data-database-dump="captured"]')).toBeTruthy()
+  })
+
+  it('renders nothing new for items without database_dump', async () => {
+    const log = JSON.stringify([
+      { name: 'nginx', type: 'container', status: 'ok', size_bytes: 1024 },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+
+    render(History)
+    await screen.findByText('nginx')
+    expect(document.querySelector('[data-database-dump]')).toBeNull()
+    expect(document.querySelector('[data-database-dump-error]')).toBeNull()
+    expect(document.querySelector('[data-database-dump-warnings]')).toBeNull()
+    expect(screen.queryByText(/Database Dump/)).toBeNull()
+  })
+})
+
 describe('run links (#720)', () => {
   // Newest first, as the API returns them: run 30 is on top and run 1 is last.
   const LOG = JSON.stringify([{ name: 'plex', type: 'container', status: 'completed' }])
