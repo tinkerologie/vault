@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/tinkerologie/vault/internal/notifyevents"
 )
 
 const schema = `
@@ -728,11 +730,50 @@ const NotificationChannelsMigrationKey = "notification_channels_migrated"
 // m1NotificationEvents are the canonical events of Milestone 1, in display
 // order. The migration writes them as data, so later registry additions do
 // not change what an upgraded channel subscribes to.
-var m1NotificationEvents = []string{"backup.success", "backup.partial", "backup.failure", "restore.success", "restore.failure", "anomaly"}
+var m1NotificationEvents = []notifyevents.Event{
+	notifyevents.BackupSuccess,
+	notifyevents.BackupPartial,
+	notifyevents.BackupFailure,
+	notifyevents.RestoreSuccess,
+	notifyevents.RestoreFailure,
+	notifyevents.Anomaly,
+}
 
 // unraidNotificationEvents adds missing-item alerts, which always went to
 // Unraid whatever its toggle said and never went to Discord.
-var unraidNotificationEvents = []string{"backup.success", "backup.partial", "backup.failure", "backup.items_missing", "restore.success", "restore.failure", "anomaly"}
+var unraidNotificationEvents = []notifyevents.Event{
+	notifyevents.BackupSuccess,
+	notifyevents.BackupPartial,
+	notifyevents.BackupFailure,
+	notifyevents.ItemsMissing,
+	notifyevents.RestoreSuccess,
+	notifyevents.RestoreFailure,
+	notifyevents.Anomaly,
+}
+
+var unraidMutedNotificationEvents = []notifyevents.Event{
+	notifyevents.ItemsMissing,
+	notifyevents.Anomaly,
+}
+
+var discordFailureNotificationEvents = []notifyevents.Event{
+	notifyevents.BackupPartial,
+	notifyevents.BackupFailure,
+	notifyevents.RestoreFailure,
+	notifyevents.Anomaly,
+}
+
+var discordNeverNotificationEvents = []notifyevents.Event{
+	notifyevents.Anomaly,
+}
+
+func eventKeyStrings(events []notifyevents.Event) []string {
+	keys := make([]string, len(events))
+	for i, e := range events {
+		keys[i] = string(e)
+	}
+	return keys
+}
 
 // migrateNotificationChannels seeds the built-in Unraid channel and turns a
 // configured Discord webhook into a "Discord" channel, once. The marker and
@@ -777,10 +818,10 @@ func migrateNotificationChannels(database *sql.DB) error {
 	// just those.
 	unraidEvents := unraidNotificationEvents
 	if unraid != "true" {
-		unraidEvents = []string{"backup.items_missing", "anomaly"}
+		unraidEvents = unraidMutedNotificationEvents
 	}
 	if _, err := tx.Exec(`INSERT INTO notification_channels (name, type, enabled, builtin, events, config)
-		VALUES ('Unraid', 'unraid', 1, 1, ?, '{}') ON CONFLICT DO NOTHING`, eventsJSON(unraidEvents)); err != nil {
+		VALUES ('Unraid', 'unraid', 1, 1, ?, '{}') ON CONFLICT DO NOTHING`, eventsJSON(eventKeyStrings(unraidEvents))); err != nil {
 		return fmt.Errorf("seeding Unraid channel: %w", err)
 	}
 
@@ -817,14 +858,14 @@ func migrateNotificationChannels(database *sql.DB) error {
 		events := m1NotificationEvents
 		switch notifyOn {
 		case "failure":
-			events = []string{"backup.partial", "backup.failure", "restore.failure", "anomaly"}
+			events = discordFailureNotificationEvents
 		case "never":
 			// "never" muted backup alerts only; Anomalies still reached Discord.
-			events = []string{"anomaly"}
+			events = discordNeverNotificationEvents
 		}
 		rawCfg, _ := json.Marshal(cfg)
 		if _, err := tx.Exec(`INSERT INTO notification_channels (name, type, enabled, events, config)
-			VALUES ('Discord', 'discord', 1, ?, ?)`, eventsJSON(events), string(rawCfg)); err != nil {
+			VALUES ('Discord', 'discord', 1, ?, ?)`, eventsJSON(eventKeyStrings(events)), string(rawCfg)); err != nil {
 			return fmt.Errorf("migrating Discord channel: %w", err)
 		}
 		if _, err := tx.Exec(`UPDATE settings SET value = '' WHERE key = 'discord_webhook_url'`); err != nil {
@@ -838,7 +879,7 @@ func migrateNotificationChannels(database *sql.DB) error {
 				return err
 			}
 		}
-		if slices.Contains(events, "backup.success") {
+		if slices.Contains(events, notifyevents.BackupSuccess) {
 			var muted int
 			if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE TRIM(LOWER(substr(COALESCE(notify_on, '') || ',', 1,
 				instr(COALESCE(notify_on, '') || ',', ',') - 1))) <> 'always'`).Scan(&muted); err != nil {
@@ -856,57 +897,39 @@ func migrateNotificationChannels(database *sql.DB) error {
 	return tx.Commit()
 }
 
-// VMForcedPoweroffEvent is the Notification Channel event for a cold VM
-// backup that powered a guest off (#836). The notify registry owns the key;
-// it is repeated here because the db package cannot import notify.
-const VMForcedPoweroffEvent = "vm.forced_poweroff"
-
 // VMForcedPoweroffEventMigrationKey records the one-time #836 subscription.
 const VMForcedPoweroffEventMigrationKey = "vm_forced_poweroff_event_migrated"
-
-// migrateVMForcedPoweroffEvent subscribes every channel that receives
-// backup.failure to vm.forced_poweroff, once. It runs after
-// migrateNotificationChannels so seeded and migrated channels are included.
-// The marker keeps a later unsubscribe from being undone. A row whose events
-// cannot be read is left as it is.
-func migrateVMForcedPoweroffEvent(database *sql.DB) error {
-	return subscribeFailureChannelsOnce(database, VMForcedPoweroffEvent, VMForcedPoweroffEventMigrationKey)
-}
-
-// ContainerUpdateFailedEvent is the Notification Channel event for a
-// post-backup auto-update that left a container not running (#801).
-const ContainerUpdateFailedEvent = "container.update_failed"
 
 // ContainerUpdateFailedEventMigrationKey records the one-time #801
 // subscription.
 const ContainerUpdateFailedEventMigrationKey = "container_update_failed_event_migrated"
 
-// migrateContainerUpdateFailedEvent subscribes every channel that receives
-// backup.failure to container.update_failed, once, like vm.forced_poweroff.
-func migrateContainerUpdateFailedEvent(database *sql.DB) error {
-	return subscribeFailureChannelsOnce(database, ContainerUpdateFailedEvent, ContainerUpdateFailedEventMigrationKey)
-}
-
-// DrillFailureEvent is the Notification Channel event for a Restore Drill
-// with a failed Database Dump (#795). The notify registry owns the key; it is
-// repeated here because the db package cannot import notify.
-const DrillFailureEvent = "drill.failure"
-
 // DrillFailureEventMigrationKey records the one-time #795 subscription.
 const DrillFailureEventMigrationKey = "drill_failure_event_migrated"
 
-// migrateDrillFailureEvent subscribes every channel that receives
-// backup.failure to drill.failure, once, like vm.forced_poweroff; that also
-// covers a fresh install's built-in Unraid channel. drill.success is opt-in
-// and never added.
-func migrateDrillFailureEvent(database *sql.DB) error {
-	return subscribeFailureChannelsOnce(database, DrillFailureEvent, DrillFailureEventMigrationKey)
+type failureChannelEventMigration struct {
+	event     notifyevents.Event
+	markerKey string
+}
+
+// failureChannelEventMigrations lists the one-time subscriptions applied to
+// every Notification Channel that already receives backup.failure, in order.
+// It runs after migrateNotificationChannels so seeded and migrated channels are
+// included; drill.success is opt-in and never added.
+var failureChannelEventMigrations = []failureChannelEventMigration{
+	{event: notifyevents.VMForcedPoweroff, markerKey: VMForcedPoweroffEventMigrationKey},
+	{event: notifyevents.ContainerUpdateFailed, markerKey: ContainerUpdateFailedEventMigrationKey},
+	{event: notifyevents.DrillFailure, markerKey: DrillFailureEventMigrationKey},
 }
 
 // subscribeFailureChannelsOnce subscribes every channel that receives
 // backup.failure to event, once (the marker keeps a later unsubscribe from
 // being undone). A row whose events cannot be read is left as it is.
-func subscribeFailureChannelsOnce(database *sql.DB, event, markerKey string) error {
+func subscribeFailureChannelsOnce(database *sql.DB, event notifyevents.Event, markerKey string) error {
+	if !notifyevents.Known(event) {
+		return fmt.Errorf("unknown notification event %q", event)
+	}
+	eventKey := string(event)
 	tx, err := database.Begin()
 	if err != nil {
 		return err
@@ -940,8 +963,8 @@ func subscribeFailureChannelsOnce(database *sql.DB, event, markerKey string) err
 		if json.Unmarshal([]byte(raw), &events) != nil {
 			continue
 		}
-		if slices.Contains(events, "backup.failure") && !slices.Contains(events, event) {
-			updates[id] = eventsJSON(append(events, event))
+		if slices.Contains(events, string(notifyevents.BackupFailure)) && !slices.Contains(events, eventKey) {
+			updates[id] = eventsJSON(append(events, eventKey))
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -949,7 +972,7 @@ func subscribeFailureChannelsOnce(database *sql.DB, event, markerKey string) err
 	}
 	for id, events := range updates {
 		if _, err := tx.Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, events, id); err != nil {
-			return fmt.Errorf("subscribing channel %d to %s: %w", id, event, err)
+			return fmt.Errorf("subscribing channel %d to %s: %w", id, eventKey, err)
 		}
 	}
 	return tx.Commit()

@@ -105,31 +105,31 @@ with the same header through `mcp-remote`.
 
 ## Available Tools
 
-Vault offers 34 tools to host-local and administrator clients. Assistant Keys expose three inspection tools and four more tools when **Allow Restore Requests** is enabled. For settings, encryption, recovery planning and storage import, use the [REST API](api.md).
+Vault offers 37 tools to host-local and administrator clients. Assistant Keys expose three inspection tools and four more tools when **Allow Restore Requests** is enabled. For settings, encryption, recovery planning and storage import, use the [REST API](api.md).
 
 ### Jobs
 
-| Tool              | Description                                                                                                                                                                                                                                                                                                                                                                                  |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_jobs`       | List all backup jobs                                                                                                                                                                                                                                                                                                                                                                         |
-| `get_job`         | Get a job and its items                                                                                                                                                                                                                                                                                                                                                                      |
-| `create_job`      | Create a new backup job. Container item `settings` accept `group` and `skip_backup` (Container Groups)                                                                                                                                                                                                                                                                                       |
-| `update_job`      | Update an existing job. Accepts `container_order`, `respect_autostart_delays`, `default_stop_timeout_seconds`, `snapshot_resume`, `auto_update_containers`, `auto_update_observe_seconds` (30–300), `vm_shutdown_timeout_seconds` (30–3600), `vm_shutdown_failure_policy` (`force` or `abort`) and `drill_schedule` (cron, or `""` for manual Restore Drills only) among its optional fields |
-| `delete_job`      | Delete a job                                                                                                                                                                                                                                                                                                                                                                                 |
-| `run_job`         | Start a backup immediately                                                                                                                                                                                                                                                                                                                                                                   |
-| `get_job_history` | Job run history                                                                                                                                                                                                                                                                                                                                                                              |
+| Tool              | Description                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_jobs`       | List all backup jobs                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `get_job`         | Get a job and its items; includes non-blocking `advisories` (such as `flash_unencrypted_destination`) when any apply                                                                                                                                                                                                                                                                                                                     |
+| `create_job`      | Create a new backup job. Container item `settings` accept `group` and `skip_backup` (Container Groups). Returns non-blocking `advisories` when any apply                                                                                                                                                                                                                                                                                 |
+| `update_job`      | Update an existing job. Accepts `container_order`, `respect_autostart_delays`, `default_stop_timeout_seconds`, `snapshot_resume`, `auto_update_containers`, `auto_update_observe_seconds` (30–300), `vm_shutdown_timeout_seconds` (30–3600), `vm_shutdown_failure_policy` (`force` or `abort`) and `drill_schedule` (cron, or `""` for manual Restore Drills only) among its optional fields. Returns non-blocking `advisories` when any apply |
+| `delete_job`      | Delete a job                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `run_job`         | Start a backup immediately                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `get_job_history` | Job run history (see [Per-item run results](api.md#per-item-run-results) for the `log` array schema)                                                                                                                                                                                                                                                                                                                                     |
 
 ### Storage
 
-| Tool                 | Description                                                                              |
-| -------------------- | ---------------------------------------------------------------------------------------- |
-| `list_storage`       | List storage destinations                                                                |
-| `get_storage`        | Get a storage destination                                                                |
-| `create_storage`     | Create a storage destination. Optional `counts_as_offsite` overrides the offsite default |
-| `update_storage`     | Update a storage destination. Optional `counts_as_offsite` sets the offsite override     |
-| `delete_storage`     | Delete a storage destination                                                             |
-| `test_storage`       | Test a storage connection                                                                |
-| `list_storage_files` | List files in storage                                                                    |
+| Tool                 | Description                                                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_storage`       | List storage destinations                                                                                                                                       |
+| `get_storage`        | Get a storage destination                                                                                                                                       |
+| `create_storage`     | Create a storage destination. Optional `counts_as_offsite` overrides the offsite default                                                                        |
+| `update_storage`     | Update a storage destination. Optional `counts_as_offsite` sets the offsite override; set `reset_counts_as_offsite: true` to clear it back to the backend default |
+| `delete_storage`     | Delete a storage destination                                                                                                                                    |
+| `test_storage`       | Test a storage connection                                                                                                                                       |
+| `list_storage_files` | List files in storage                                                                                                                                           |
 
 ### Discovery
 
@@ -142,13 +142,14 @@ Vault offers 34 tools to host-local and administrator clients. Assistant Keys ex
 
 ### Status
 
-| Tool                 | Description                                                                                                                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `get_health`         | Basic health check                                                                                                                                                                  |
-| `get_health_summary` | Dashboard health metrics, including `no_offsite_copy`, `offsite_copy`, `dead_mans_switch_delivery_error`, `setup_checklist`, `drills_passing`, `drills_failing` and `last_drill_at` |
-| `get_runner_status`  | Current backup/restore state, with phase, byte and file counters, rate, and ETA                                                                                                     |
-| `get_activity_log`   | Recent activity log                                                                                                                                                                 |
-| `get_run_logs`       | Per-run streaming log entries                                                                                                                                                       |
+| Tool                      | Description                                                                                                                                                                                                                                                           |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_health`              | Basic health check                                                                                                                                                                                                                                                    |
+| `get_health_summary`      | Dashboard health metrics, including `no_offsite_copy`, `offsite_copy`, `dead_mans_switch_delivery_error`, `setup_checklist`, `drills_passing`, `drills_failing` and `last_drill_at`                                                                                   |
+| `get_recovery_kit_status` | Read-only Disaster Recovery Kit export status: `exported_at` (RFC 3339 or `null`), `status` (`never`, `current`, `stale`, or `unknown` for legacy exports recorded without a fingerprint), and `matches_current_server_key`. Never returns key material or kit contents |
+| `get_runner_status`       | Current backup/restore state, with phase, byte and file counters, rate, and ETA                                                                                                                                                                                       |
+| `get_activity_log`        | Recent activity log                                                                                                                                                                                                                                                   |
+| `get_run_logs`            | Per-run streaming log entries                                                                                                                                                                                                                                         |
 
 ### Restore
 
@@ -187,6 +188,13 @@ Follow legacy requests in Unraid through the review link or **History**. To foll
 | `list_anomalies`      | List recorded anomalies |
 | `get_anomaly`         | Read one anomaly        |
 | `acknowledge_anomaly` | Acknowledge one anomaly |
+
+### Notifications
+
+| Tool                         | Description                                                                                                                                                                                    |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_notification_channels` | List configured Notification Channels with masked secrets, subscribed events, delivery status (`last_sent_at`, `last_error`, `last_error_at`), `credentials_locked` and warnings               |
+| `test_notification_channel`  | Send a test message through a saved Notification Channel by `id` and record its delivery status. Accepts no config or destination input, is rate limited to 10/min, and is absent in read-only mode |
 
 ## REST-Only Endpoints
 

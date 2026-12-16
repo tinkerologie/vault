@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy } from 'svelte'
   import { api } from '../lib/api.js'
   import { onBeforeLeave } from '../lib/router.svelte.js'
   import { guardUnload } from '../lib/unsaved.js'
@@ -13,8 +14,9 @@
    *   timeoutMinutes?: string,
    *   readOnly?: boolean,
    *   onsaved?: (settings: Record<string, string>) => void,
+   *   ondirtychange?: ((dirty: boolean) => void) | null,
    * }} */
-  let { memoryMiB = '1024', timeoutMinutes = '10', readOnly = false, onsaved = () => {} } = $props()
+  let { memoryMiB = '1024', timeoutMinutes = '10', readOnly = false, onsaved = () => {}, ondirtychange = null } = $props()
 
   const MEMORY = { min: 256, max: 8192 }
   const TIMEOUT = { min: 2, max: 60 }
@@ -39,8 +41,9 @@
   let dirty = $derived(String(memory) !== String(memoryMiB) || String(timeout) !== String(timeoutMinutes))
   let valid = $derived(memoryValue !== null && timeoutValue !== null)
 
-  // Unsaved limits ask before the page is left or the tab closes (#855), as
-  // the Settings sections do.
+  // Unsaved limits ask before the page is left or the tab closes (#855). When
+  // embedded in a page that shares one guard across sections (#860), report
+  // dirtiness to the parent instead of registering a competing leave guard.
   let answerLeave = $state(null)
   function confirmLeave() {
     if (readOnly || !dirty) return true
@@ -52,9 +55,16 @@
     })
   }
   $effect(() => {
+    if (ondirtychange) {
+      ondirtychange(!readOnly && dirty)
+      return
+    }
     const stopUnload = guardUnload(() => !readOnly && dirty)
     const stopLeave = onBeforeLeave(confirmLeave)
     return () => { stopUnload(); stopLeave() }
+  })
+  onDestroy(() => {
+    ondirtychange?.(false)
   })
 
   async function save() {

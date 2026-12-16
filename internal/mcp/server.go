@@ -13,11 +13,13 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
+	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -31,9 +33,11 @@ type MCPServer struct {
 	// Job write below goes through it; none of them may touch s.db directly.
 	// Before it existed, jobs created here were never handed to the scheduler
 	// and so silently never ran.
-	intake *jobintake.Intake
-	server *mcp.Server
-	config Config
+	intake            *jobintake.Intake
+	server            *mcp.Server
+	config            Config
+	notifyEnv         notify.Env
+	notifyTestLimiter *slidingWindowLimiter
 
 	assistantMu      sync.Mutex
 	assistants       map[int64]*assistantTransport
@@ -46,6 +50,7 @@ type Config struct {
 	Version         string
 	ReadOnly        bool
 	RestoreRequests *restorerequest.Service
+	NotifyEnv       notify.Env
 }
 
 // New creates a new MCP server with all Vault tools registered.
@@ -59,12 +64,14 @@ func New(database *db.DB, r *runner.Runner, intake *jobintake.Intake, configs ..
 	}
 
 	s := &MCPServer{
-		db:            database,
-		runner:        r,
-		intake:        intake,
-		config:        cfg,
-		assistants:    make(map[int64]*assistantTransport),
-		assistantStop: context.Background(),
+		db:                database,
+		runner:            r,
+		intake:            intake,
+		config:            cfg,
+		notifyEnv:         cfg.NotifyEnv,
+		notifyTestLimiter: newSlidingWindowLimiter(handlers.ChannelTestRatePerMinute, time.Minute),
+		assistants:        make(map[int64]*assistantTransport),
+		assistantStop:     context.Background(),
 	}
 
 	mcpSrv := mcp.NewServer(
@@ -165,6 +172,7 @@ func (s *MCPServer) registerTools() {
 	// Health and status tools
 	s.addGetHealthTool()
 	s.addGetHealthSummaryTool()
+	s.addGetRecoveryKitStatusTool()
 	s.addGetRunnerStatusTool()
 	s.addGetActivityLogTool()
 	s.addGetRunLogsTool()
@@ -183,6 +191,9 @@ func (s *MCPServer) registerTools() {
 
 	// Anomaly tools
 	s.addAnomalyTools()
+
+	// Notification Channel tools
+	s.addNotificationTools()
 }
 
 // --- Job Tools ---
@@ -221,6 +232,9 @@ func (s *MCPServer) addGetJobTool() {
 			return nil, nil, fmt.Errorf("getting job items: %w", err)
 		}
 		result := map[string]any{"job": job, "items": items}
+		if adv := handlers.JobAdvisories(s.db, job, items); len(adv) > 0 {
+			result["advisories"] = adv
+		}
 		r, _ := textResult(result)
 		return r, nil, nil
 	})
@@ -302,11 +316,15 @@ func (s *MCPServer) addCreateJobTool() {
 			})
 		}
 
-		saved, _, err := s.intake.Create(job, items)
+		saved, savedItems, err := s.intake.Create(job, items)
 		if err != nil {
 			return nil, nil, intakeError("creating job", err)
 		}
-		r, _ := textResult(map[string]any{"id": saved.ID, "message": "job created"})
+		result := map[string]any{"id": saved.ID, "message": "job created"}
+		if adv := handlers.JobAdvisories(s.db, saved, savedItems); len(adv) > 0 {
+			result["advisories"] = adv
+		}
+		r, _ := textResult(result)
 		return r, nil, nil
 	})
 }
@@ -669,10 +687,15 @@ func (s *MCPServer) addUpdateJobTool() {
 		// goes through Job Intake, so the merged job is validated and the
 		// scheduler picks up a changed schedule. Passing nil items leaves the
 		// job's items untouched; this tool does not edit them.
-		if _, _, err := s.intake.Update(input.ID, job, nil); err != nil {
+		updated, updatedItems, err := s.intake.Update(input.ID, job, nil)
+		if err != nil {
 			return nil, nil, intakeError(fmt.Sprintf("updating job %d", input.ID), err)
 		}
-		r, _ := textResult(map[string]any{"message": "job updated", "id": input.ID})
+		result := map[string]any{"message": "job updated", "id": input.ID}
+		if adv := handlers.JobAdvisories(s.db, updated, updatedItems); len(adv) > 0 {
+			result["advisories"] = adv
+		}
+		r, _ := textResult(result)
 		return r, nil, nil
 	})
 }
@@ -754,11 +777,12 @@ func (s *MCPServer) addCreateStorageTool() {
 }
 
 type updateStorageInput struct {
-	ID              int64  `json:"id"`
-	Name            string `json:"name,omitempty"`
-	Type            string `json:"type,omitempty"`
-	Config          string `json:"config,omitempty"`
-	CountsAsOffsite *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit to keep the current setting"`
+	ID                   int64  `json:"id"`
+	Name                 string `json:"name,omitempty"`
+	Type                 string `json:"type,omitempty"`
+	Config               string `json:"config,omitempty"`
+	CountsAsOffsite      *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit to keep the current setting"`
+	ResetCountsAsOffsite bool   `json:"reset_counts_as_offsite,omitempty" jsonschema:"set true to clear the counts_as_offsite override and use the backend default; cannot be combined with counts_as_offsite"`
 }
 
 // addUpdateStorageTool registers update_storage. A changed type or config is
@@ -768,6 +792,9 @@ func (s *MCPServer) addUpdateStorageTool() {
 		Name:        "update_storage",
 		Description: "Update an existing storage destination. Only provided fields are changed.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input updateStorageInput) (*mcp.CallToolResult, any, error) {
+		if input.ResetCountsAsOffsite && input.CountsAsOffsite != nil {
+			return nil, nil, fmt.Errorf("cannot specify both counts_as_offsite and reset_counts_as_offsite")
+		}
 		dest, err := s.db.GetStorageDestination(input.ID)
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
@@ -775,7 +802,9 @@ func (s *MCPServer) addUpdateStorageTool() {
 		if input.Name != "" {
 			dest.Name = input.Name
 		}
-		if input.CountsAsOffsite != nil {
+		if input.ResetCountsAsOffsite {
+			dest.CountsAsOffsite = nil
+		} else if input.CountsAsOffsite != nil {
 			dest.CountsAsOffsite = input.CountsAsOffsite
 		}
 		storedType := dest.Type

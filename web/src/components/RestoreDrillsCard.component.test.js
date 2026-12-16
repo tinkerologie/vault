@@ -267,5 +267,61 @@ describe('RestoreDrillsCard', () => {
       await fireEvent.click(within(pg).getByRole('button', { name: 'Show details' }))
       expect(within(pg).getByText('Drill image chosen for this item: postgres:17 (image 333333333333)')).toBeTruthy()
     })
+
+    it('guards editing controls and other Jobs while a schedule save is pending (#860)', async () => {
+      api.getRecoveryDrills.mockResolvedValue(WITH_JOBS)
+      let finishSave
+      api.updateJobDrillSchedule.mockImplementation(() => new Promise((resolve) => { finishSave = resolve }))
+      render(RestoreDrillsCard)
+
+      const apps = await waitFor(() => job('Apps'))
+      const media = job('Media')
+      await fireEvent.click(within(apps).getByRole('button', { name: 'Edit drill schedule for Apps' }))
+
+      const editorCheckbox = within(apps).getByLabelText('Run Restore Drills on a schedule')
+      const saveBtn = within(apps).getByRole('button', { name: 'Save schedule' })
+      const cancelBtn = within(apps).getByRole('button', { name: 'Cancel' })
+      const mediaEditBtn = within(media).getByRole('button', { name: 'Edit drill schedule for Media' })
+      const freqBtn = within(apps).getByRole('button', { name: 'Daily' })
+
+      await fireEvent.click(saveBtn)
+      await waitFor(() => expect(saveBtn.disabled).toBe(true))
+      expect(cancelBtn.disabled).toBe(true)
+      expect(mediaEditBtn.disabled).toBe(true)
+      expect(editorCheckbox.disabled).toBe(true)
+      expect(freqBtn.matches(':disabled')).toBe(true)
+
+      // Even if a click fires on the disabled other Job button, it cannot switch editors.
+      await fireEvent.click(mediaEditBtn)
+      expect(within(media).queryByRole('button', { name: 'Save schedule' })).toBeNull()
+
+      finishSave({ job_id: 1, job_name: 'Apps', drill_schedule: '0 5 * * 0' })
+      await waitFor(() => expect(within(job('Apps')).queryByRole('button', { name: 'Save schedule' })).toBeNull())
+      expect(within(job('Media')).getByRole('button', { name: 'Edit drill schedule for Media' }).disabled).toBe(false)
+    })
+
+    it('reports dirty schedule state and preserves an open draft across refreshVersion updates (#860)', async () => {
+      api.getRecoveryDrills.mockResolvedValue(WITH_JOBS)
+      const ondirtychange = vi.fn()
+      const { rerender } = render(RestoreDrillsCard, { refreshVersion: 0, ondirtychange })
+      const media = await waitFor(() => job('Media'))
+
+      await fireEvent.click(within(media).getByRole('button', { name: 'Edit drill schedule for Media' }))
+      // Unmodified draft is clean.
+      expect(ondirtychange).toHaveBeenLastCalledWith(false)
+
+      await fireEvent.click(within(media).getByLabelText('Run Restore Drills on a schedule'))
+      await waitFor(() => expect(ondirtychange).toHaveBeenLastCalledWith(true))
+
+      // Refreshing server data via refreshVersion keeps the open draft intact.
+      await rerender({ refreshVersion: 1, ondirtychange })
+      await waitFor(() => expect(api.getRecoveryDrills).toHaveBeenCalledTimes(2))
+      expect(within(job('Media')).getByLabelText('Run Restore Drills on a schedule').checked).toBe(true)
+      expect(within(job('Media')).getByRole('button', { name: 'Save schedule' })).toBeTruthy()
+      expect(ondirtychange).toHaveBeenLastCalledWith(true)
+
+      await fireEvent.click(within(job('Media')).getByRole('button', { name: 'Cancel' }))
+      await waitFor(() => expect(ondirtychange).toHaveBeenLastCalledWith(false))
+    })
   })
 })

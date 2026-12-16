@@ -581,6 +581,45 @@ func TestHealthSummary_NeverRunJobIsNotStale(t *testing.T) {
 	}
 }
 
+func TestHealthSummary_NeverSucceededOverdueJobIsStaleWithNullLastSuccess(t *testing.T) {
+	d := newTestDB(t)
+	overdueID := seedHealthJob(t, d, db.Job{Name: "never-succeeded", Enabled: true, Schedule: "0 2 * * *"})
+	disabledID := seedHealthJob(t, d, db.Job{Name: "disabled-never", Enabled: false, Schedule: "0 2 * * *"})
+	manualID := seedHealthJob(t, d, db.Job{Name: "manual-never", Enabled: true, Schedule: ""})
+	replicatedID := seedHealthJob(t, d, db.Job{Name: "replicated-never", Enabled: true, Schedule: "0 2 * * *"})
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "peer-dest", Type: "local", Config: `{"path":"/tmp"}`})
+	if err != nil {
+		t.Fatalf("create destination: %v", err)
+	}
+	sourceID, err := d.CreateReplicationSource(db.ReplicationSource{Name: "peer", Type: "vault", URL: "http://x", StorageDestID: destID})
+	if err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	if _, err := d.Exec(`UPDATE jobs SET source_id = ? WHERE id = ?`, sourceID, replicatedID); err != nil {
+		t.Fatalf("mark replicated: %v", err)
+	}
+
+	old := time.Now().UTC().Add(-5 * healthDay)
+	for _, id := range []int64{overdueID, disabledID, manualID, replicatedID} {
+		if _, err := d.Exec(`UPDATE jobs SET created_at = ? WHERE id = ?`, old, id); err != nil {
+			t.Fatalf("age job %d: %v", id, err)
+		}
+	}
+
+	stale, _ := fetchHealthSummary(t, d)["stale_jobs"].([]any)
+	if len(stale) != 1 {
+		t.Fatalf("stale_jobs = %v, want only never-succeeded", stale)
+	}
+	entry := stale[0].(map[string]any)
+	if entry["name"] != "never-succeeded" || entry["enabled"] != true {
+		t.Errorf("stale entry = %v", entry)
+	}
+	if val, present := entry["last_success_at"]; !present || val != nil {
+		t.Errorf("last_success_at = %v (present=%v), want explicit null", val, present)
+	}
+}
+
 func TestHealthSummary_StaleFromRestorePointWhenHistoryPurged(t *testing.T) {
 	d := newTestDB(t)
 	jobID := seedHealthJob(t, d, db.Job{Name: "purged", Enabled: true, Schedule: "0 2 * * *"})

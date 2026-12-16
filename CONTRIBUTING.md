@@ -135,6 +135,14 @@ npx vitest run --project unit
 npx vitest run --project component
 ```
 
+### Adding a Storage Backend
+
+1. Implement the `Adapter` interface in `internal/storage/` and register the backend in `internal/storage/factory.go`.
+2. Classify every JSON config field of the backend in `internal/drkit/destination.go` under `publicFields`, `secretFields`, or `ignoredFields`.
+3. Run `go test ./internal/drkit/...` to verify the classification.
+
+The guard test `TestStorageAdapterFieldsClassified` inspects `internal/storage/factory.go` and every adapter config struct. It fails if any backend or JSON field is unclassified for the Disaster Recovery Kit.
+
 ---
 
 ## Commit Message Guidelines

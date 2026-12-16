@@ -15,8 +15,8 @@
   // place (#855). With Restore Drills turned off it shows the history and the
   // kept schedules without any action. It reloads on restore_drill_* events;
   // it never polls.
-  /** @type {{ readOnly?: boolean }} */
-  let { readOnly = false } = $props()
+  /** @type {{ readOnly?: boolean, refreshVersion?: number, ondirtychange?: ((dirty: boolean) => void) | null }} */
+  let { readOnly = false, refreshVersion = 0, ondirtychange = null } = $props()
 
   const uid = $props.id()
   let loading = $state(true)
@@ -53,9 +53,23 @@
 
   onMount(() => {
     load()
-    return onWsMessage((msg) => {
+    const unsub = onWsMessage((msg) => {
       if (msg?.type === 'restore_drill_started' || msg?.type === 'restore_drill_completed') load()
     })
+    return () => {
+      unsub()
+      ondirtychange?.(false)
+    }
+  })
+
+  // Refresh server data in place when Drill settings change (#860), without
+  // remounting the card or losing an open schedule draft.
+  let lastRefresh = 0
+  $effect(() => {
+    if (refreshVersion !== lastRefresh) {
+      lastRefresh = refreshVersion
+      load()
+    }
   })
 
   function key(it) {
@@ -86,24 +100,30 @@
   }
 
   function editSchedule(g) {
+    if (savingSchedule) return
     editing = g.job_id
     draft = g.drill_schedule || ''
     scheduleError = ''
   }
 
   async function saveSchedule(g) {
+    if (savingSchedule) return
+    const jobId = g.job_id
+    const submitted = draft
     savingSchedule = true
     scheduleError = ''
     try {
-      const saved = await api.updateJobDrillSchedule(g.job_id, draft)
-      const schedule = saved?.drill_schedule ?? draft
-      const known = jobs.some((j) => j.job_id === g.job_id)
+      const saved = await api.updateJobDrillSchedule(jobId, submitted)
+      const schedule = saved?.drill_schedule ?? submitted
+      const known = jobs.some((j) => j.job_id === jobId)
       jobs = known
-        ? jobs.map((j) => (j.job_id === g.job_id ? { ...j, drill_schedule: schedule } : j))
-        : [...jobs, { job_id: g.job_id, job_name: g.job_name, enabled: true, drill_schedule: schedule }]
-      editing = null
+        ? jobs.map((j) => (j.job_id === jobId ? { ...j, drill_schedule: schedule } : j))
+        : [...jobs, { job_id: jobId, job_name: g.job_name, enabled: true, drill_schedule: schedule }]
+      if (editing === jobId) editing = null
     } catch (e) {
-      scheduleError = `Could not save the drill schedule of ${g.job_name}: ${e?.message || 'request failed'}`
+      if (editing === jobId) {
+        scheduleError = `Could not save the drill schedule of ${g.job_name}: ${e?.message || 'request failed'}`
+      }
     } finally {
       savingSchedule = false
     }
@@ -126,6 +146,11 @@
     return out.filter((g) => g.items.length > 0)
   })
   const actions = $derived(!readOnly && drillsOn)
+  const editingGroup = $derived(editing == null ? null : groups.find((g) => g.job_id === editing) || null)
+  const scheduleDirty = $derived(actions && editingGroup !== null && draft.trim() !== (editingGroup.drill_schedule || '').trim())
+  $effect(() => {
+    ondirtychange?.(scheduleDirty)
+  })
 
   async function cancel() {
     if (!active) return
@@ -214,7 +239,7 @@
               {#if actions}
                 <div class="flex items-center gap-2 shrink-0">
                   {#if !isEditing}
-                    <button type="button" class="btn btn-secondary text-xs" onclick={() => editSchedule(g)} aria-label="Edit drill schedule for {g.job_name}">
+                    <button type="button" class="btn btn-secondary text-xs" onclick={() => editSchedule(g)} disabled={savingSchedule} aria-label="Edit drill schedule for {g.job_name}">
                       Edit schedule
                     </button>
                   {/if}
@@ -233,7 +258,7 @@
             </div>
             {#if actions && isEditing}
               <div class="px-4 py-3 border-t border-border space-y-3" data-drill-schedule-editor>
-                <DrillScheduleOptions bind:value={draft} />
+                <DrillScheduleOptions bind:value={draft} disabled={savingSchedule} />
                 {#if scheduleError}<p class="text-xs text-danger" role="alert">{scheduleError}</p>{/if}
                 <div class="flex items-center gap-2">
                   <button type="button" class="btn btn-primary text-xs" onclick={() => saveSchedule(g)} disabled={savingSchedule}>

@@ -339,11 +339,20 @@
     return Array.from(new Set(unit.items.map(item => item.name)))
   }
 
+  function unitItemTypes(unit) {
+    const map = {}
+    for (const item of unit.items) {
+      const t = item.type === 'flash' ? 'folder' : (item.type || item.item_type)
+      if (t) map[item.name] = t
+    }
+    return map
+  }
+
   function getUnitRestoreSig(unit) {
     const s = getUnitSettings(unit.jobId)
     return JSON.stringify({
       r: unit?.point?.id ?? null,
-      items: unitItemNames(unit).sort(),
+      items: unit.items.map(item => `${item.type}:${item.name}`).sort(),
       p: s.passphrase,
       o: s.showDestOverride,
       d: s.showDestOverride ? s.restoreDestination : '',
@@ -369,7 +378,7 @@
       preflightResult: null,
       preflightSig: getUnitRestoreSig(unit),
     })
-    const payload = { items: unitItemNames(unit) }
+    const payload = { items: unitItemNames(unit), item_types: unitItemTypes(unit) }
     if (s.showDestOverride && s.restoreDestination.trim()) payload.destination = s.restoreDestination.trim()
     if (s.passphrase) payload.passphrase = s.passphrase
     // Never awaited: a slow or failed path lookup must not hold up the checks.
@@ -716,17 +725,17 @@
     const sorted = [...items]
     switch (sortBy) {
       case 'alpha-desc':
-        sorted.sort((a, b) => itemDisplayLabel(b).localeCompare(itemDisplayLabel(a), undefined, { sensitivity: 'base' }))
+        sorted.sort((a, b) => itemDisplayLabel(b).localeCompare(itemDisplayLabel(a), undefined, { sensitivity: 'base' }) || b.type.localeCompare(a.type))
         break
       case 'type':
         sorted.sort((a, b) => a.type.localeCompare(b.type) || itemDisplayLabel(a).localeCompare(itemDisplayLabel(b), undefined, { sensitivity: 'base' }))
         break
       case 'jobs':
-        sorted.sort((a, b) => b.jobs.length - a.jobs.length || itemDisplayLabel(a).localeCompare(itemDisplayLabel(b), undefined, { sensitivity: 'base' }))
+        sorted.sort((a, b) => b.jobs.length - a.jobs.length || itemDisplayLabel(a).localeCompare(itemDisplayLabel(b), undefined, { sensitivity: 'base' }) || a.type.localeCompare(b.type))
         break
       case 'alpha-asc':
       default:
-        sorted.sort((a, b) => itemDisplayLabel(a).localeCompare(itemDisplayLabel(b), undefined, { sensitivity: 'base' }))
+        sorted.sort((a, b) => itemDisplayLabel(a).localeCompare(itemDisplayLabel(b), undefined, { sensitivity: 'base' }) || a.type.localeCompare(b.type))
         break
     }
     return sorted
@@ -1177,6 +1186,7 @@
       const payload = {
         restore_point_id: unit.point.id,
         items: unitItemNames(unit),
+        item_types: unitItemTypes(unit),
         clean_destination: s.cleanDestination && !unitHasPartialSelection(unit),
       }
       if (s.showDestOverride && s.restoreDestination.trim()) {

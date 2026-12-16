@@ -888,6 +888,76 @@ func TestPathBarriersRejectSuspiciousPaths(t *testing.T) {
 	}
 }
 
+func TestOpenFileValidatedRefusesSymlinks(t *testing.T) {
+	dir := t.TempDir()
+
+	victim := filepath.Join(dir, "victim.db")
+	if err := os.WriteFile(victim, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkToExisting := filepath.Join(dir, "snap-link.db")
+	if err := os.Symlink(victim, linkToExisting); err != nil {
+		t.Fatal(err)
+	}
+
+	danglingTarget := filepath.Join(dir, "never-create.db")
+	danglingLink := filepath.Join(dir, "dangling-link.db")
+	if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Opening an existing symlink target for write/truncate must fail without touching victim.
+	if f, err := openFileValidated(linkToExisting, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600); err == nil {
+		_ = f.Close()
+		t.Fatal("openFileValidated(existing symlink, O_WRONLY|O_CREATE|O_TRUNC) succeeded, want refusal")
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "original" {
+		t.Fatalf("victim file modified through symlink: %q (err=%v)", got, err)
+	}
+
+	// Opening a dangling symlink for write/create must fail without creating its target.
+	if f, err := openFileValidated(danglingLink, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600); err == nil {
+		_ = f.Close()
+		t.Fatal("openFileValidated(dangling symlink, O_WRONLY|O_CREATE|O_TRUNC) succeeded, want refusal")
+	}
+	if _, err := os.Lstat(danglingTarget); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink target was created (err=%v)", err)
+	}
+
+	// Reading through a symlink via openValidated must also fail.
+	if f, err := openValidated(linkToExisting); err == nil {
+		_ = f.Close()
+		t.Fatal("openValidated(symlink) succeeded, want refusal")
+	}
+
+	// copyFile to a symlink target must fail and preserve victim.
+	src := filepath.Join(dir, "src.db")
+	if err := os.WriteFile(src, []byte("new-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFile(src, linkToExisting); err == nil {
+		t.Fatal("copyFile to symlink target succeeded, want refusal")
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "original" {
+		t.Fatalf("victim file modified by copyFile through symlink: %q (err=%v)", got, err)
+	}
+	if err := copyFile(src, danglingLink); err == nil {
+		t.Fatal("copyFile to dangling symlink target succeeded, want refusal")
+	}
+	if _, err := os.Lstat(danglingTarget); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink target created by copyFile (err=%v)", err)
+	}
+
+	// Regular file writes and reads continue to succeed.
+	regular := filepath.Join(dir, "regular.db")
+	if err := copyFile(src, regular); err != nil {
+		t.Fatalf("copyFile to regular file failed: %v", err)
+	}
+	if got, err := os.ReadFile(regular); err != nil || string(got) != "new-data" {
+		t.Fatalf("regular file content = %q (err=%v)", got, err)
+	}
+}
+
 func TestSnapshotCloseCoalescesQueuedFlush(t *testing.T) {
 	d := setupTestDB(t)
 	path := filepath.Join(t.TempDir(), "snapshot.db")

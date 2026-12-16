@@ -3,17 +3,12 @@ package notify
 import (
 	"strings"
 	"testing"
-
-	"github.com/tinkerologie/vault/internal/db"
 )
 
 func TestContainerUpdateFailedEventIsRegistered(t *testing.T) {
 	spec, ok := LookupEvent(EventContainerUpdateFailed)
 	if !ok || spec.BackupOutcome || !spec.Failure || spec.Group != "Backup Run" || spec.Label == "" {
 		t.Fatalf("spec = %+v, registered %v", spec, ok)
-	}
-	if string(EventContainerUpdateFailed) != db.ContainerUpdateFailedEvent {
-		t.Fatalf("event key %q differs from the db migration's %q", EventContainerUpdateFailed, db.ContainerUpdateFailedEvent)
 	}
 }
 

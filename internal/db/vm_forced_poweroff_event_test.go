@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/tinkerologie/vault/internal/notifyevents"
 )
 
 // Channels subscribed to backup.failure also get vm.forced_poweroff on
@@ -15,11 +17,12 @@ func TestUpgradeSubscribesFailureChannelsToForcedPoweroff(t *testing.T) {
 	path := legacyDB(t, map[string]string{"discord_webhook_url": fixtureWebhook, "discord_notify_on": "failure"})
 	d := openAt(t, path)
 	byType := channelsByType(t, d)
-	if u := byType["unraid"][0]; !slices.Contains(u.Events, VMForcedPoweroffEvent) {
+	vmEvent := string(notifyevents.VMForcedPoweroff)
+	if u := byType["unraid"][0]; !slices.Contains(u.Events, vmEvent) {
 		t.Fatalf("Unraid events = %v", u.Events)
 	}
 	discord := byType["discord"][0]
-	if !slices.Contains(discord.Events, VMForcedPoweroffEvent) {
+	if !slices.Contains(discord.Events, vmEvent) {
 		t.Fatalf("Discord events = %v", discord.Events)
 	}
 
@@ -31,18 +34,18 @@ func TestUpgradeSubscribesFailureChannelsToForcedPoweroff(t *testing.T) {
 	if _, err := d.writer().Exec(`DELETE FROM settings WHERE key = ?`, VMForcedPoweroffEventMigrationKey); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateVMForcedPoweroffEvent(d.writer()); err != nil {
+	if err := subscribeFailureChannelsOnce(d.writer(), notifyevents.VMForcedPoweroff, VMForcedPoweroffEventMigrationKey); err != nil {
 		t.Fatal(err)
 	}
 	got, err := d.GetNotificationChannel(quiet.ID)
-	if err != nil || slices.Contains(got.Events, VMForcedPoweroffEvent) {
+	if err != nil || slices.Contains(got.Events, vmEvent) {
 		t.Fatalf("quiet channel = %v, %v", got.Events, err)
 	}
 	// Already subscribed: no duplicate.
 	got, _ = d.GetNotificationChannel(discord.ID)
 	n := 0
 	for _, e := range got.Events {
-		if e == VMForcedPoweroffEvent {
+		if e == vmEvent {
 			n++
 		}
 	}
@@ -51,14 +54,14 @@ func TestUpgradeSubscribesFailureChannelsToForcedPoweroff(t *testing.T) {
 	}
 
 	// The operator unsubscribes; the marker stops a later open re-adding it.
-	got.Events = slices.DeleteFunc(got.Events, func(e string) bool { return e == VMForcedPoweroffEvent })
+	got.Events = slices.DeleteFunc(got.Events, func(e string) bool { return e == vmEvent })
 	if _, err := d.writer().Exec(`UPDATE notification_channels SET events = ? WHERE id = ?`, eventsJSON(got.Events), got.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateVMForcedPoweroffEvent(d.writer()); err != nil {
+	if err := subscribeFailureChannelsOnce(d.writer(), notifyevents.VMForcedPoweroff, VMForcedPoweroffEventMigrationKey); err != nil {
 		t.Fatal(err)
 	}
-	if again, _ := d.GetNotificationChannel(discord.ID); slices.Contains(again.Events, VMForcedPoweroffEvent) {
+	if again, _ := d.GetNotificationChannel(discord.ID); slices.Contains(again.Events, vmEvent) {
 		t.Fatalf("unsubscribed channel was re-subscribed: %v", again.Events)
 	}
 }
@@ -71,7 +74,7 @@ func TestVMForcedPoweroffMigrationSkipsUnreadableEvents(t *testing.T) {
 	if _, err := d.writer().Exec(`DELETE FROM settings WHERE key = ?`, VMForcedPoweroffEventMigrationKey); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateVMForcedPoweroffEvent(d.writer()); err != nil {
+	if err := subscribeFailureChannelsOnce(d.writer(), notifyevents.VMForcedPoweroff, VMForcedPoweroffEventMigrationKey); err != nil {
 		t.Fatalf("migration failed on an unreadable row: %v", err)
 	}
 	var events string
@@ -86,13 +89,13 @@ func TestVMForcedPoweroffMigrationReportsDatabaseErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if err := migrateVMForcedPoweroffEvent(raw); err == nil || !strings.Contains(err.Error(), "recording migration") {
+	if err := subscribeFailureChannelsOnce(raw, notifyevents.VMForcedPoweroff, VMForcedPoweroffEventMigrationKey); err == nil || !strings.Contains(err.Error(), "recording migration") {
 		t.Fatalf("no settings table: err = %v", err)
 	}
 	if _, err := raw.Exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateVMForcedPoweroffEvent(raw); err == nil || !strings.Contains(err.Error(), "reading notification channels") {
+	if err := subscribeFailureChannelsOnce(raw, notifyevents.VMForcedPoweroff, VMForcedPoweroffEventMigrationKey); err == nil || !strings.Contains(err.Error(), "reading notification channels") {
 		t.Fatalf("no channels table: err = %v", err)
 	}
 	// The failed attempt rolled back, so the marker is not left behind.
@@ -101,7 +104,7 @@ func TestVMForcedPoweroffMigrationReportsDatabaseErrors(t *testing.T) {
 		t.Fatalf("marker rows = %d, %v", n, err)
 	}
 	_ = raw.Close()
-	if err := migrateVMForcedPoweroffEvent(raw); err == nil {
+	if err := subscribeFailureChannelsOnce(raw, notifyevents.VMForcedPoweroff, VMForcedPoweroffEventMigrationKey); err == nil {
 		t.Fatal("closed database accepted")
 	}
 }

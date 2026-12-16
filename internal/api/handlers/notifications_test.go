@@ -274,8 +274,32 @@ func TestChannelDeleteRevertsJobs(t *testing.T) {
 func TestNotificationEventsCatalog(t *testing.T) {
 	f := newChannelFixture(t)
 	w, out := f.do(http.MethodGet, "/events", "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"key":"backup.failure"`) || !strings.Contains(w.Body.String(), `"type":"discord"`) {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"type":"discord"`) {
 		t.Fatalf("events = %d %v", w.Code, out)
+	}
+	var payload struct {
+		Events []map[string]any `json:"events"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal /events: %v", err)
+	}
+	want := []map[string]any{
+		{"key": "backup.success", "label": "Backup succeeded", "group": "Backup Run"},
+		{"key": "backup.partial", "label": "Partial Backup", "group": "Backup Run"},
+		{"key": "backup.failure", "label": "Backup failed or stalled", "group": "Backup Run"},
+		{"key": "backup.items_missing", "label": "Items missing", "group": "Backup Run"},
+		{"key": "restore.success", "label": "Restore succeeded", "group": "Restore Run"},
+		{"key": "restore.failure", "label": "Restore failed", "group": "Restore Run"},
+		{"key": "anomaly", "label": "Anomaly raised", "group": "Anomaly"},
+		{"key": "vm.forced_poweroff", "label": "VM forced off during backup", "group": "Backup Run"},
+		{"key": "container.update_failed", "label": "Container auto-update needs attention", "group": "Backup Run"},
+		{"key": "drill.failure", "label": "Restore Drill failed", "group": "Restore Drill"},
+		{"key": "drill.success", "label": "Restore Drill passed", "group": "Restore Drill", "opt_in": true},
+	}
+	wantJSON, _ := json.Marshal(want)
+	gotJSON, _ := json.Marshal(payload.Events)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("/events events =\n  %s\nwant\n  %s", gotJSON, wantJSON)
 	}
 }
 
@@ -391,5 +415,36 @@ func TestChannelWithInvalidOptionalSettingsStillSends(t *testing.T) {
 	}
 	if w, _ := f.do(http.MethodPost, "/channels/test", `{"type":"discord","config":{`+bad+`}}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("draft test = %d, want 400", w.Code)
+	}
+}
+
+func TestChannelTestSavedErrorBranches(t *testing.T) {
+	f := newChannelFixture(t)
+	chID := f.create(`{"name":"Ops","type":"discord","config":{"webhook_url":"` + hookA + `"}}`)
+
+	// Non-numeric ID -> 400.
+	if w, _ := f.do(http.MethodPost, "/channels/not-an-id/test", ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad id = %d, want 400", w.Code)
+	}
+
+	// Credentials Locked -> 409 Conflict.
+	f.db.SetCredentialKey([]byte("fedcba9876543210fedcba9876543210"))
+	if w, _ := f.do(http.MethodPost, "/channels/"+id(chID)+"/test", ""); w.Code != http.StatusConflict {
+		t.Fatalf("locked test = %d, want 409", w.Code)
+	}
+
+	// Database closed during delivery recording -> 500.
+	f.db.SetCredentialKey([]byte("0123456789abcdef0123456789abcdef"))
+	h := NewNotificationHandler(f.db)
+	h.SetEnv(notify.Env{Unraid: func(string, string, string, notify.Importance) error {
+		_ = f.db.Close()
+		return nil
+	}})
+	r := chi.NewRouter()
+	r.Post("/channels/{id}/test", h.TestSaved)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/channels/1/test", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("record delivery error = %d, want 500", w.Code)
 	}
 }

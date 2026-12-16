@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/crypto"
@@ -18,6 +19,83 @@ import (
 	"github.com/tinkerologie/vault/internal/drkit"
 	"github.com/tinkerologie/vault/internal/health"
 )
+
+// DRKitExportedFingerprintSetting records the Server Key fingerprint at the
+// time the Disaster Recovery Kit was last exported (#841). Unlike
+// db.ServerKeyFingerprintSetting, daemon start-up never overwrites it, so
+// comparing the two detects a kit exported before a Server Key change.
+const DRKitExportedFingerprintSetting = "dr_kit_exported_fingerprint"
+
+func init() {
+	protectedSettingKeys[DRKitExportedFingerprintSetting] = true
+}
+
+// RecoveryKitStatus values reported by ReadRecoveryKitStatus and MCP
+// get_recovery_kit_status.
+const (
+	RecoveryKitStatusNever   = "never"
+	RecoveryKitStatusCurrent = "current"
+	RecoveryKitStatusStale   = "stale"
+	RecoveryKitStatusUnknown = "unknown"
+)
+
+// RecoveryKitStatus describes when the Disaster Recovery Kit was last exported
+// and whether that export matches the currently loaded Server Key. It never
+// carries key material, fingerprints, kit contents, or Destination details.
+type RecoveryKitStatus struct {
+	ExportedAt              *string `json:"exported_at"`
+	Status                  string  `json:"status"`
+	MatchesCurrentServerKey *bool   `json:"matches_current_server_key"`
+}
+
+// ReadRecoveryKitStatus reads the recorded Disaster Recovery Kit export status
+// from database and compares the export-time fingerprint against the loaded
+// Server Key fingerprint.
+//
+// Exports recorded before export-time fingerprints were persisted (or without
+// a configured Server Key) report status "unknown" with matches_current_server_key
+// null, rather than "stale".
+func ReadRecoveryKitStatus(database *db.DB) (RecoveryKitStatus, error) {
+	rawExportedAt, err := database.GetSetting(drkit.ExportedAtSetting, "")
+	if err != nil {
+		return RecoveryKitStatus{}, fmt.Errorf("reading %s: %w", drkit.ExportedAtSetting, err)
+	}
+	exportedAt := strings.TrimSpace(rawExportedAt)
+	if exportedAt == "" {
+		return RecoveryKitStatus{Status: RecoveryKitStatusNever}, nil
+	}
+	if _, err := time.Parse(time.RFC3339, exportedAt); err != nil {
+		return RecoveryKitStatus{Status: RecoveryKitStatusNever}, nil
+	}
+
+	status := RecoveryKitStatus{
+		ExportedAt: &exportedAt,
+		Status:     RecoveryKitStatusUnknown,
+	}
+
+	exportedFP, err := database.GetSetting(DRKitExportedFingerprintSetting, "")
+	if err != nil {
+		return RecoveryKitStatus{}, fmt.Errorf("reading %s: %w", DRKitExportedFingerprintSetting, err)
+	}
+	currentFP, err := database.GetSetting(db.ServerKeyFingerprintSetting, "")
+	if err != nil {
+		return RecoveryKitStatus{}, fmt.Errorf("reading %s: %w", db.ServerKeyFingerprintSetting, err)
+	}
+	exportedFP = strings.TrimSpace(exportedFP)
+	currentFP = strings.TrimSpace(currentFP)
+	if exportedFP == "" || currentFP == "" {
+		return status, nil
+	}
+
+	matches := exportedFP == currentFP
+	status.MatchesCurrentServerKey = &matches
+	if matches {
+		status.Status = RecoveryKitStatusCurrent
+	} else {
+		status.Status = RecoveryKitStatusStale
+	}
+	return status, nil
+}
 
 // MaxRecoveryKitRequestBytes bounds the body of POST /recovery/kit, which
 // carries one boolean.
@@ -155,10 +233,17 @@ func (h *RecoveryKitHandler) recordExport(now time.Time, keyIncluded bool) {
 		log.Printf("recovery kit: recording the export: %v", err)
 	}
 	if len(h.serverKey) != crypto.ServerKeySize {
+		if err := h.db.SetSetting(DRKitExportedFingerprintSetting, ""); err != nil {
+			log.Printf("recovery kit: clearing the exported server key fingerprint: %v", err)
+		}
 		return
 	}
-	if err := h.db.SetSetting(db.ServerKeyFingerprintSetting, crypto.ServerKeyFingerprint(h.serverKey)); err != nil {
+	fp := crypto.ServerKeyFingerprint(h.serverKey)
+	if err := h.db.SetSetting(db.ServerKeyFingerprintSetting, fp); err != nil {
 		log.Printf("recovery kit: recording the server key fingerprint: %v", err)
+	}
+	if err := h.db.SetSetting(DRKitExportedFingerprintSetting, fp); err != nil {
+		log.Printf("recovery kit: recording the exported server key fingerprint: %v", err)
 	}
 	if keyIncluded {
 		if err := health.RecordServerKeyCopy(h.db, h.serverKey, now); err != nil {

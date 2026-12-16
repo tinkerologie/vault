@@ -30,7 +30,7 @@ var nvramRoots = []string{"/etc/libvirt/qemu/nvram", "/var/lib/libvirt/qemu/nvra
 // tempRoots returns the temp directories, as written and resolved.
 func tempRoots() []string {
 	roots := []string{"/tmp", "/private/tmp", filepath.Clean(os.TempDir())}
-	if resolved, err := resolveExistingPrefix(filepath.Clean(os.TempDir())); err == nil {
+	if resolved, err := FollowLinks(filepath.Clean(os.TempDir())); err == nil {
 		roots = append(roots, resolved)
 	}
 	return roots
@@ -172,7 +172,7 @@ func CheckSnapshotLocation(p string) (string, error) {
 // ResolvesUnderRoots reports whether p's symlink-resolved form is one of roots
 // or lies beneath one. Failure to resolve counts as outside.
 func ResolvesUnderRoots(p string, roots []string) bool {
-	resolved, err := resolveExistingPrefix(filepath.Clean(p))
+	resolved, err := FollowLinks(p)
 	if err != nil {
 		return false
 	}
@@ -189,7 +189,7 @@ func ResolvesUnderRoots(p string, roots []string) bool {
 // LstatPinned inspects p's final component through a pinned handle to its
 // resolved parent. Callers apply the appropriate path policy first.
 func LstatPinned(p string) (os.FileInfo, error) {
-	parent, err := resolveExistingPrefix(filepath.Dir(p))
+	parent, err := FollowLinks(filepath.Dir(p))
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +223,7 @@ func checkPolicy(p, what, hint string, allowed func(string) bool) (string, error
 	}
 	// Any resolution failure other than "does not exist" (permission denied,
 	// a loop) fails closed: the resolved form cannot be checked.
-	resolved, err := resolveExistingPrefix(cleaned)
+	resolved, err := FollowLinks(cleaned)
 	if err != nil {
 		return "", fmt.Errorf("%s %q cannot be resolved: %w", what, cleaned, err)
 	}

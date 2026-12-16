@@ -60,6 +60,105 @@ test.describe('Disaster Recovery Restore Drills (#855)', () => {
     expect(state.settings).toContainEqual({ restore_drills_enabled: 'false' });
   });
 
+  test('saving Drill Container limits preserves an open schedule draft (#860)', async ({ page }) => {
+    await setupVaultMockApi(page);
+    const state = { enabled: true, schedule: '', puts: [] as unknown[], settings: [] as unknown[] };
+    await mockDrills(page, state);
+    await page.goto('/#/recovery/drills');
+
+    const job = page.locator('[data-drill-job="1"]');
+    await job.getByRole('button', { name: 'Edit drill schedule for Databases' }).click();
+    await job.getByLabel('Run Restore Drills on a schedule').check();
+    await expect(job.getByLabel('Run Restore Drills on a schedule')).toBeChecked();
+
+    const limits = page.locator('[data-restore-drill-limits]');
+    await limits.getByLabel('Memory per container (MiB)').fill('2048');
+    await limits.getByRole('button', { name: 'Save' }).click();
+    await expect(limits.getByText('Restore Drill limits saved')).toBeVisible();
+
+    // The open schedule editor and its unsaved draft survived the settings refresh.
+    await expect(job.getByLabel('Run Restore Drills on a schedule')).toBeChecked();
+    await expect(job.getByRole('button', { name: 'Save schedule' })).toBeVisible();
+  });
+
+  test('pending schedule save disables editing controls and other Jobs until it finishes (#860)', async ({ page }) => {
+    await setupVaultMockApi(page);
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+    await page.route(/\/api\/v1\/recovery\/drills$/, (route) => route.fulfill({
+      json: {
+        enabled: true, active: null,
+        items: [
+          { job_id: 1, job_name: 'Databases', item_name: 'pg', dump_kind: 'postgres', latest: passed, last_passed: passed },
+          { job_id: 2, job_name: 'Media', item_name: 'jellyfin', dump_kind: 'sqlite', latest: null, last_passed: null },
+        ],
+        jobs: [
+          { job_id: 1, job_name: 'Databases', enabled: true, drill_schedule: '' },
+          { job_id: 2, job_name: 'Media', enabled: true, drill_schedule: '' },
+        ],
+      },
+    }));
+    await page.route(/\/api\/v1\/jobs\/1\/drill-schedule$/, async (route) => {
+      const body = route.request().postDataJSON();
+      await saveGate;
+      await route.fulfill({ json: { job_id: 1, job_name: 'Databases', enabled: true, drill_schedule: body.drill_schedule } });
+    });
+
+    await page.goto('/#/recovery/drills');
+    const job1 = page.locator('[data-drill-job="1"]');
+    const job2 = page.locator('[data-drill-job="2"]');
+
+    await job1.getByRole('button', { name: 'Edit drill schedule for Databases' }).click();
+    await job1.getByLabel('Run Restore Drills on a schedule').check();
+    await job1.getByRole('button', { name: 'Save schedule' }).click();
+
+    await expect(job1.getByRole('button', { name: 'Save schedule' })).toBeDisabled();
+    await expect(job1.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    await expect(job1.getByLabel('Run Restore Drills on a schedule')).toBeDisabled();
+    await expect(job1.getByRole('button', { name: 'Daily' })).toBeDisabled();
+    await expect(job2.getByRole('button', { name: 'Edit drill schedule for Media' })).toBeDisabled();
+
+    releaseSave();
+    await expect(job1.getByRole('button', { name: 'Save schedule' })).toHaveCount(0);
+    await expect(job1.getByText(/^Scheduled: Weekly on Sun/)).toBeVisible();
+    await expect(job2.getByRole('button', { name: 'Edit drill schedule for Media' })).toBeEnabled();
+  });
+
+  test('dirty schedule draft guards in-app navigation and reload/close (#860)', async ({ page }) => {
+    await setupVaultMockApi(page);
+    const state = { enabled: true, schedule: '', puts: [] as unknown[], settings: [] as unknown[] };
+    await mockDrills(page, state);
+    await page.goto('/#/recovery/drills');
+
+    const job = page.locator('[data-drill-job="1"]');
+    await job.getByRole('button', { name: 'Edit drill schedule for Databases' }).click();
+    await job.getByLabel('Run Restore Drills on a schedule').check();
+
+    // Reload/tab-close guard (beforeunload) is active while the draft is dirty.
+    const prevented = await page.evaluate(() => {
+      const e = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(e);
+      return e.defaultPrevented;
+    });
+    expect(prevented).toBe(true);
+
+    // In-app navigation prompts; Keep editing stays with the draft intact.
+    const dialog = page.getByRole('dialog', { name: 'Discard changes?' });
+    await page.getByRole('navigation').getByRole('link', { name: 'Jobs' }).first().click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Unsaved Restore Drill schedule changes will be lost.');
+    await dialog.getByRole('button', { name: 'Keep editing' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page).toHaveURL(/#\/recovery/);
+    await expect(job.getByLabel('Run Restore Drills on a schedule')).toBeChecked();
+
+    // Choosing Discard leaves the page.
+    await page.getByRole('navigation').getByRole('link', { name: 'Jobs' }).first().click();
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Discard' }).click();
+    await expect(page).toHaveURL(/#\/jobs$/);
+  });
+
   test.describe('phone layout', () => {
     test.use({ viewport: { width: 375, height: 812 } });
 
