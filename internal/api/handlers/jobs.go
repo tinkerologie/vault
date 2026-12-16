@@ -263,7 +263,7 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				log.Printf("jobs: listing restore points for job %d: %v", job.ID, err)
 			} else {
-				entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), jobItems, points))
+				entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), points))
 			}
 		}
 		result = append(result, entry)
@@ -281,16 +281,12 @@ type historicalItem struct {
 }
 
 // resolvedItemTypes returns each point's recorded item types, plus resolved
-// types for the untyped items no longer in the job (#835); history leaves the
-// job's own items to the job. If the evidence can't be read, it falls back to
+// types for untyped members (#835, #843) so historicalItems can filter
+// strictly by (name, type). If the evidence can't be read, it falls back to
 // the recorded types alone: an older untyped item then stays hidden, as
 // before, rather than the job's whole history disappearing.
-func (h *JobHandler) resolvedItemTypes(ctx context.Context, jobItems []db.JobItem, points []db.RestorePoint) map[int64]map[string]string {
-	inJob := make(map[string]bool, len(jobItems))
-	for _, item := range jobItems {
-		inJob[item.ItemName] = true
-	}
-	resolved, err := h.db.ResolveItemTypesContext(ctx, points, func(name string) bool { return !inJob[name] })
+func (h *JobHandler) resolvedItemTypes(ctx context.Context, points []db.RestorePoint) map[int64]map[string]string {
+	resolved, err := h.db.ResolveItemTypesContext(ctx, points, nil)
 	if err == nil {
 		return resolved
 	}

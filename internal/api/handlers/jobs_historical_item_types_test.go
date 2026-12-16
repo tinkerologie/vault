@@ -279,7 +279,7 @@ func TestResolvedItemTypes_UnreadableEvidenceFailsClosed(t *testing.T) {
 		{ID: 1, JobID: 1, JobRunID: 1, Metadata: legacyDedupPointMetadata},
 		{ID: 2, JobID: 1, Metadata: `{"item_sizes":{"Plex":1},"item_types":{"Plex":"container"}}`},
 	}
-	got := h.resolvedItemTypes(context.Background(), nil, points)
+	got := h.resolvedItemTypes(context.Background(), points)
 	if len(got[1]) != 0 || got[2]["Plex"] != "container" {
 		t.Fatalf("resolved = %v, want recorded types only", got)
 	}
@@ -331,5 +331,25 @@ func TestItemType_UnheldItemNeedsNoEvidence(t *testing.T) {
 	}
 	if got := h.itemType(context.Background(), jobID, db.RestorePoint{ID: rpID, JobID: jobID, JobRunID: rp.JobRunID}, "Sonarr"); got != "" {
 		t.Fatalf("point with unknown membership = %q, want none", got)
+	}
+}
+
+// An untyped dedup Restore Point whose run log records folder "app" stays
+// visible in historical_items when the Job currently holds container "app":
+// resolvedItemTypes must not skip resolution by name alone (#843).
+func TestJobList_HistoryResolvesUntypedItemSharingNameWithDifferentCurrentType(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	jobID := seedJob(t, d)
+	seedJobItem(t, d, jobID, "container", "app")
+	seedPointWithRunLog(t, d, jobID,
+		`{"item_manifests":{"app":"aa"},"item_sizes":{"app":10}}`,
+		map[string]string{"app": "folder"},
+	)
+
+	got := listHistoricalItems(t, h)
+	want := listedHistoricalItem{ItemName: "app", ItemType: "folder", RestorePoints: 1}
+	if len(got) != 1 || got["app"] != want {
+		t.Fatalf("historical items = %+v, want only %+v", got, want)
 	}
 }

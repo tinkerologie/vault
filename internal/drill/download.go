@@ -23,11 +23,27 @@ func (l Listing) DownloadBytesFor(paths []string) int64 {
 	if len(l.DownloadSteps) == 0 {
 		return max(l.DownloadBytes, 0)
 	}
+	selectAll := len(paths) == 0
+	var normPaths []string
+	if !selectAll {
+		normPaths = normaliseContainerPaths(paths)
+	}
 	var total int64
 	for _, step := range l.DownloadSteps {
 		total += max(step.BaseBytes, 0)
+		var normDests []string
+		if !selectAll && len(normPaths) > 0 {
+			normDests = normaliseContainerPaths(step.AllDestinations)
+		}
 		for _, v := range step.Volumes {
-			if v.Size > 0 && VolumeSelected(paths, v.Destination, step.AllDestinations) {
+			if v.Size <= 0 {
+				continue
+			}
+			if selectAll {
+				total += v.Size
+				continue
+			}
+			if dest := normaliseContainerPath(v.Destination); dest != "" && volumeSelectedNormalised(normPaths, dest, normDests) {
 				total += v.Size
 			}
 		}
@@ -51,18 +67,22 @@ func VolumeSelected(selection []string, destination string, allDests []string) b
 	if dest == "" {
 		return false
 	}
-	for _, sel := range selection {
-		p := normaliseContainerPath(sel)
-		if p == "" {
-			continue
-		}
+	normSel := normaliseContainerPaths(selection)
+	if len(normSel) == 0 {
+		return false
+	}
+	return volumeSelectedNormalised(normSel, dest, normaliseContainerPaths(allDests))
+}
+
+func volumeSelectedNormalised(normSelection []string, dest string, normAllDests []string) bool {
+	for _, p := range normSelection {
 		if p == dest || containsContainerPath(dest, p) {
 			return true
 		}
 		if !containsContainerPath(p, dest) {
 			continue
 		}
-		if deepestContainerDest(p, allDests, dest) != dest {
+		if deepestContainerDest(p, normAllDests, dest) != dest {
 			continue
 		}
 		if dest == "/" {
@@ -82,11 +102,10 @@ func containsContainerPath(child, parent string) bool {
 	return strings.HasPrefix(child, parent+"/")
 }
 
-func deepestContainerDest(p string, dests []string, fallback string) string {
+func deepestContainerDest(p string, normDests []string, fallback string) string {
 	best := ""
-	for _, d := range dests {
-		nd := normaliseContainerPath(d)
-		if nd == "" || (nd != p && !containsContainerPath(p, nd)) {
+	for _, nd := range normDests {
+		if nd != p && !containsContainerPath(p, nd) {
 			continue
 		}
 		if len(nd) > len(best) {
@@ -97,6 +116,19 @@ func deepestContainerDest(p string, dests []string, fallback string) string {
 		return fallback
 	}
 	return best
+}
+
+func normaliseContainerPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if np := normaliseContainerPath(p); np != "" {
+			out = append(out, np)
+		}
+	}
+	return out
 }
 
 func normaliseContainerPath(p string) string {

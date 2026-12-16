@@ -78,4 +78,18 @@ func TestListingDownloadBytesFor(t *testing.T) {
 	if got := l.DownloadBytesFor(nil); got != l.DownloadBytes {
 		t.Fatalf("DownloadBytesFor(nil) = %d, want %d", got, l.DownloadBytes)
 	}
+	if got := l.DownloadBytesFor([]string{"", "   "}); got != 500+300 {
+		t.Fatalf("DownloadBytesFor(blank) = %d, want %d", got, 800)
+	}
+	stepWithZero := StepDownload{
+		BaseBytes:       100,
+		AllDestinations: []string{"/config"},
+		Volumes: []VolumeDownload{
+			{Destination: "/config", Size: 0},
+			{Destination: "", Size: 50},
+		},
+	}
+	if got := (Listing{DownloadSteps: []StepDownload{stepWithZero}}).DownloadBytesFor([]string{"/config/app.db"}); got != 100 {
+		t.Fatalf("DownloadBytesFor(zero/empty vol) = %d, want 100", got)
+	}
 }

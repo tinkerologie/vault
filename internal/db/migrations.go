@@ -967,6 +967,10 @@ func subscribeFailureChannelsOnce(database *sql.DB, event notifyevents.Event, ma
 			updates[id] = eventsJSON(append(events, eventKey))
 		}
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("reading notification channels: %w", err)
+	}
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("reading notification channels: %w", err)
 	}

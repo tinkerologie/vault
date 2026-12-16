@@ -574,7 +574,7 @@ A Job Run's `log` field (returned by `GET /jobs/{id}/history`, `GET /history`, `
 | Field                      | Type             | When present                                                                                                                      | Description                                                                                                                                                                             |
 | -------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`                     | string           | Always                                                                                                                            | Backup Item name (container, VM, folder/flash path, plugin, or ZFS dataset).                                                                                                            |
-| `type`                     | string           | Always                                                                                                                            | Item type (`container`, `vm`, `folder`, `flash`, `plugin`, or `zfs`).                                                                                                                   |
+| `type`                     | string           | Always                                                                                                                            | Item type (`container`, `vm`, `folder`, `plugin`, or `zfs`; Flash Drive Backups use `folder` with `"preset": "flash"` in `settings`).                                                   |
 | `item_id`                  | string           | Normal Backup Items (omitted on synthetic restart-failure entries for Coordinate stop/start only containers)                      | Saved item identifier from the Job Item.                                                                                                                                                |
 | `settings`                 | string           | Normal Backup Items (omitted on synthetic restart-failure entries)                                                                | JSON-encoded per-item settings string from the Job Item.                                                                                                                                |
 | `status`                   | string           | Always                                                                                                                            | `"ok"` when the item's backup succeeded (even when `skipped_files` or `database_dump.error` is set), or `"failed"` when stopping, staging, backing up, uploading, or restarting failed. |
@@ -664,10 +664,10 @@ All other fields — including `verified`, `unchanged`, `database_dump.warnings`
     }
   },
   {
-    "name": "flash",
-    "type": "flash",
+    "name": "Flash Drive",
+    "type": "folder",
     "item_id": "flash",
-    "settings": "{\"flash_scope\":\"full\"}",
+    "settings": "{\"preset\":\"flash\",\"flash_scope\":\"full\"}",
     "status": "ok",
     "size_bytes": 314572800,
     "skipped_files": ["/boot/config/corrupt.bin"]

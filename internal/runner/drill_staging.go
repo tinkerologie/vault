@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path"
@@ -156,6 +155,20 @@ func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]
 	return sd
 }
 
+func readStagedVolumesJSON(manifestPath string, limit int64) ([]classicVolumeEntry, error) {
+	f, err := os.Open(manifestPath) // #nosec G304 -- manifestPath is vault-controlled staging
+	if err != nil {
+		return nil, fmt.Errorf("reading volumes.json: %w", err)
+	}
+	var vols []classicVolumeEntry
+	err = bounded.DecodeJSON(f, limit, &vols)
+	_ = f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("reading volumes.json: %w", err)
+	}
+	return vols, nil
+}
+
 // stageContainerDrillFilter narrows restoreFiles for an isolated classic
 // container Restore Drill (#858):
 //
@@ -178,7 +191,7 @@ func (r *Runner) stageContainerDrillFilter(
 	var allDests []string
 	volManifestIdx := -1
 	for i, fi := range restoreFiles {
-		if localRestoreName(filepath.Base(fi.Path)) == "volumes.json" {
+		if localRestoreName(path.Base(fi.Path)) == "volumes.json" {
 			volManifestIdx = i
 			break
 		}
@@ -190,12 +203,11 @@ func (r *Runner) stageContainerDrillFilter(
 			return nil, 0, err
 		}
 		alreadyDone = 1
-		if data, err := os.ReadFile(filepath.Join(tmpDir, "volumes.json")); err == nil { // #nosec G304 -- tmpDir is vault-controlled staging
-			var vols []classicVolumeEntry
-			if json.Unmarshal(data, &vols) == nil {
-				byArchive, allDests = mapVolumeDestinations(vols)
-			}
+		vols, err := readStagedVolumesJSON(filepath.Join(tmpDir, "volumes.json"), bounded.ManifestBytes)
+		if err != nil {
+			return nil, 0, err
 		}
+		byArchive, allDests = mapVolumeDestinations(vols)
 	}
 
 	filtered := make([]storage.FileInfo, 0, len(restoreFiles))
@@ -203,7 +215,7 @@ func (r *Runner) stageContainerDrillFilter(
 		if i == volManifestIdx {
 			continue // already downloaded and verified into tmpDir
 		}
-		kind, tarBase := classifyContainerDrillFile(filepath.Base(fi.Path))
+		kind, tarBase := classifyContainerDrillFile(path.Base(fi.Path))
 		switch kind {
 		case drillFileSkip:
 			continue
