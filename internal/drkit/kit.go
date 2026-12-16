@@ -1,16 +1,18 @@
 // Package drkit builds the Disaster Recovery Kit: an offline ZIP holding the
 // non-secret facts an operator needs to rebuild a server or read backups
-// without Vault (#784).
+// without Vault (#784, #847).
 //
-// The kit never contains storage passwords, S3 keys, API keys, Backup
-// Passphrases or sealed credentials. Destination settings are copied by an
-// allowlist of known non-secret fields per backend, so a field added to an
-// adapter later stays out until someone decides it is safe. The Server Key
-// (vault.key) is included only when the caller passes it to Write.
+// The kit never contains storage passwords, S3 keys, API keys, notification
+// secrets, Dead Man's Switch push URLs, Backup Passphrases or sealed
+// credentials. Destination and Notification Channel settings are copied by
+// per-provider allowlists of known non-secret fields, so a field added later
+// stays out until someone decides it is safe. The Server Key (vault.key) is
+// included only when the caller passes it to Write.
 package drkit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -35,11 +37,13 @@ const ExportedAtSetting = db.DRKitExportedAtSetting
 // Kit is the content of recovery-manifest.json; the HTML guide and README are
 // rendered from the same value.
 type Kit struct {
-	FormatVersion int           `json:"format_version"`
-	Server        Server        `json:"server"`
-	Destinations  []Destination `json:"destinations"`
-	Jobs          []Job         `json:"jobs"`
-	Steps         []string      `json:"steps"`
+	FormatVersion        int                   `json:"format_version"`
+	Server               Server                `json:"server"`
+	Destinations         []Destination         `json:"destinations"`
+	Jobs                 []Job                 `json:"jobs"`
+	NotificationChannels []NotificationChannel `json:"notification_channels"`
+	DeadMansSwitch       DeadMansSwitch        `json:"dead_mans_switch"`
+	Steps                []string              `json:"steps"`
 }
 
 // Server describes the Vault installation the kit came from.
@@ -89,8 +93,9 @@ type Options struct {
 }
 
 // Collect reads the kit's content from the database. It reads settings,
-// Destinations, Jobs, their items and each Job's newest Restore Point, and
-// nothing else.
+// Destinations, Jobs, their items, each Job's newest Restore Point,
+// Notification Channels, and Dead Man's Switch configurations, and nothing
+// else.
 func Collect(ctx context.Context, database *db.DB, opts Options) (Kit, error) {
 	hash, err := database.GetSetting("encryption_passphrase_hash", "")
 	if err != nil {
@@ -106,8 +111,10 @@ func Collect(ctx context.Context, database *db.DB, opts Options) (Kit, error) {
 			ServerKeyFingerprint:       crypto.ServerKeyFingerprint(opts.ServerKey),
 			BackupPassphraseConfigured: hash != "",
 		},
-		Destinations: []Destination{},
-		Jobs:         []Job{},
+		Destinations:         []Destination{},
+		Jobs:                 []Job{},
+		NotificationChannels: []NotificationChannel{},
+		DeadMansSwitch:       DeadMansSwitch{Jobs: []JobDeadMansSwitch{}},
 	}
 
 	dests, err := database.ListStorageDestinations()
@@ -134,7 +141,30 @@ func Collect(ctx context.Context, database *db.DB, opts Options) (Kit, error) {
 			return Kit{}, err
 		}
 		kit.Jobs = append(kit.Jobs, job)
+
+		sw, err := database.GetJobDeadMansSwitch(j.ID)
+		if err != nil && !errors.Is(err, db.ErrNotFound) {
+			return Kit{}, fmt.Errorf("reading dead man's switch for job %d: %w", j.ID, err)
+		}
+		if err == nil {
+			kit.DeadMansSwitch.Jobs = append(kit.DeadMansSwitch.Jobs, describeJobDeadMansSwitch(j.Name, sw))
+		}
 	}
+
+	channels, err := database.ListNotificationChannels()
+	if err != nil {
+		return Kit{}, fmt.Errorf("listing notification channels: %w", err)
+	}
+	for _, ch := range channels {
+		kit.NotificationChannels = append(kit.NotificationChannels, describeNotificationChannel(ch))
+	}
+
+	globalDMS, err := database.GetGlobalDeadMansSwitch()
+	if err != nil {
+		return Kit{}, fmt.Errorf("reading global dead man's switch: %w", err)
+	}
+	kit.DeadMansSwitch.Global = describeGlobalDeadMansSwitch(globalDMS)
+
 	kit.Steps = recoverySteps(kit)
 	return kit, nil
 }
@@ -169,10 +199,30 @@ func recoverySteps(kit Kit) []string {
 	if kit.Server.BackupPassphraseConfigured {
 		steps = append(steps, "Enter your Backup Passphrase when Vault asks for it. It is not in this kit.")
 	}
+	if kit.hasAlertingSecrets() {
+		steps = append(steps, "Re-enter Notification Channel secrets and Dead Man's Switch push URLs marked "+SecretPlaceholder+" under Settings → Notifications and each Job's settings so alerting stays active.")
+	}
 	return append(steps,
 		"Check folder paths on Disaster Recovery and remap any that differ on the new server, then restore your Backup Items from their Restore Points.",
 		"Without a running Vault server, read backups straight from a Destination with the vault recover commands in this kit. Save the Destination's template from recovery-manifest.json (or the templates folder) as a file and replace each "+SecretPlaceholder+" with the real value first.",
 	)
+}
+
+func (k Kit) hasAlertingSecrets() bool {
+	for _, ch := range k.NotificationChannels {
+		if len(ch.Secrets) > 0 {
+			return true
+		}
+	}
+	if k.DeadMansSwitch.Global != nil && k.DeadMansSwitch.Global.PushURL != "" {
+		return true
+	}
+	for _, j := range k.DeadMansSwitch.Jobs {
+		if j.PushURL != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func keyHint(s Server) string {

@@ -58,6 +58,19 @@ var secretFields = map[string][]string{
 	"webdav": {"password"},
 }
 
+// ignoredFields lists, per backend, adapter config fields that are deliberately
+// omitted from the kit because they are neither secret nor needed for read-only
+// recovery (for example, upload timeouts, bandwidth caps, and multipart/chunk
+// sizing). The "*" key covers universal fields parsed for every backend in
+// internal/storage/factory.go.
+//
+//nolint:unused // Read by TestStorageAdapterFieldsClassified to guard against unclassified adapter fields.
+var ignoredFields = map[string][]string{
+	"*":      {"bandwidth_limit_mbps"},
+	"s3":     {"upload_timeout_minutes", "part_size_mb"},
+	"webdav": {"timeout_seconds", "stall_timeout_seconds", "chunk_size_mb"},
+}
+
 var alwaysSecret = map[string]bool{"s3/access_key": true, "s3/secret_key": true}
 
 // urlFields hold URLs: only scheme, host and path are kept, so a login or a
