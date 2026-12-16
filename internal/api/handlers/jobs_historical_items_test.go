@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -194,17 +195,37 @@ func TestRestore_ItemTypeChangedSinceBackupIsRefused(t *testing.T) {
 func TestResolveNamedRestoreTargets(t *testing.T) {
 	t.Parallel()
 	point := db.RestorePoint{Metadata: `{"item_types":{"app":"container","plex":"container"}}`}
+	untypedPoint := db.RestorePoint{Metadata: `{"item_sizes":{"app":10,"plex":20}}`}
 	jobItems := []db.JobItem{{ItemName: "plex", ItemType: "container"}, {ItemName: "share", ItemType: "folder"}}
 
-	got, err := resolveNamedRestoreTargets(jobItems, point, []string{"plex", "share"}, nil)
+	got, err := resolveNamedRestoreTargets(jobItems, point, []string{"plex", "share"}, nil, nil)
 	if err != nil || len(got) != 2 || got[0].Type != "container" || got[1].Type != "folder" {
 		t.Fatalf("matching types: %+v %v", got, err)
 	}
-	if got, err := resolveNamedRestoreTargets(nil, point, []string{"app"}, nil); err != nil || got[0].Type != "container" {
+	if got, err := resolveNamedRestoreTargets(nil, point, []string{"app"}, nil, nil); err != nil || got[0].Type != "container" {
 		t.Fatalf("historical item: %+v %v", got, err)
 	}
-	if _, err := resolveNamedRestoreTargets([]db.JobItem{{ItemName: "app", ItemType: "folder"}}, point, []string{"app"}, nil); err == nil || !strings.Contains(err.Error(), "type changed") {
+	if _, err := resolveNamedRestoreTargets([]db.JobItem{{ItemName: "app", ItemType: "folder"}}, point, []string{"app"}, nil, nil); err == nil || !strings.Contains(err.Error(), "type changed") {
 		t.Fatalf("type changed: %v", err)
+	}
+	// Explicit requestedTypes (#843): validates against point recorded/inferred type or matching job pair.
+	if got, err := resolveNamedRestoreTargets([]db.JobItem{{ItemName: "app", ItemType: "folder"}}, point, []string{"app"}, map[string]string{"app": "container"}, nil); err != nil || got[0].Type != "container" {
+		t.Fatalf("explicit requestedType matching point: %+v %v", got, err)
+	}
+	if _, err := resolveNamedRestoreTargets(nil, point, []string{"app"}, map[string]string{"app": "folder"}, nil); err == nil || !strings.Contains(err.Error(), "type changed") {
+		t.Fatalf("explicit requestedType mismatching point: %v", err)
+	}
+	if got, err := resolveNamedRestoreTargets(jobItems, untypedPoint, []string{"plex"}, map[string]string{"plex": "container"}, nil); err != nil || got[0].Type != "container" {
+		t.Fatalf("explicit requestedType matching untyped job pair: %+v %v", got, err)
+	}
+	if got, err := resolveNamedRestoreTargets(nil, untypedPoint, []string{"app"}, map[string]string{"app": "folder"}, func([]string) map[string]string { return map[string]string{"app": "folder"} }); err != nil || got[0].Type != "folder" {
+		t.Fatalf("explicit requestedType matching inferred point type: %+v %v", got, err)
+	}
+	if _, err := resolveNamedRestoreTargets(jobItems, untypedPoint, []string{"plex"}, map[string]string{"plex": "folder"}, nil); err == nil || !strings.Contains(err.Error(), "type changed") {
+		t.Fatalf("explicit requestedType mismatching untyped job pair: %v", err)
+	}
+	if _, err := resolveNamedRestoreTargets(nil, untypedPoint, []string{"ghost"}, map[string]string{"ghost": "folder"}, nil); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("explicit requestedType unknown item: %v", err)
 	}
 }
 
@@ -266,5 +287,154 @@ func TestRemovedItemWithoutLocation_FailsClosedOnDBError(t *testing.T) {
 	name, err := removedItemWithoutLocation(1, []restoreTarget{{Name: "gone", Type: "folder"}}, d)
 	if err == nil {
 		t.Fatalf("removedItemWithoutLocation on a closed DB = (%q, nil), want an error", name)
+	}
+}
+
+func seedHistoricalPointAt(t *testing.T, d *db.DB, jobID int64, metadata string, at time.Time) int64 {
+	t.Helper()
+	rpID := seedHistoricalPoint(t, d, jobID, metadata)
+	if _, err := d.Exec(`UPDATE restore_points SET created_at = ? WHERE id = ?`, at.UTC().Format("2006-01-02 15:04:05"), rpID); err != nil {
+		t.Fatalf("update restore_points created_at: %v", err)
+	}
+	return rpID
+}
+
+// Reusing one name for two different item types over time must keep both
+// entries in historical_items, keyed by (name, type) with separate counts,
+// latest backup times, and deterministic (name, type) ordering (#843).
+func TestJobList_HistoryKeysReusedNameByNameAndType(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	jobID := seedJob(t, d)
+
+	t1 := time.Date(2026, 10, 1, 2, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 10, 3, 2, 0, 0, 0, time.UTC)
+
+	seedHistoricalPointAt(t, d, jobID, `{"item_sizes":{"app":10},"item_types":{"app":"folder"}}`, t1)
+	seedHistoricalPointAt(t, d, jobID, `{"item_sizes":{"app":12},"item_types":{"app":"folder"}}`, t2)
+	seedHistoricalPointAt(t, d, jobID, `{"item_sizes":{"app":20},"item_types":{"app":"container"}}`, t3)
+
+	w := httptest.NewRecorder()
+	h.List(w, newReq(http.MethodGet, "/api/v1/jobs?details=true&history=true", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body: %s", w.Code, w.Body.String())
+	}
+	var jobs []struct {
+		HistoricalItems []historicalItem `json:"historical_items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &jobs); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %+v", jobs)
+	}
+	want := []historicalItem{
+		{ItemName: "app", ItemType: "container", LastBackupAt: t3.Format(time.RFC3339), RestorePoints: 1},
+		{ItemName: "app", ItemType: "folder", LastBackupAt: t2.Format(time.RFC3339), RestorePoints: 2},
+	}
+	got := jobs[0].HistoricalItems
+	if len(got) != len(want) {
+		t.Fatalf("historical_items = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("historical_items[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// A current Job Item hides only a historical entry with the same name AND type;
+// a removed folder "app" remains listed while a current container "app" is in
+// the Job, and stays restorable when the caller passes its type (#843).
+func TestJobList_CurrentItemHidesOnlyMatchingNameAndType(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	jobID := seedJob(t, d)
+	seedJobItem(t, d, jobID, "container", "app")
+
+	t1 := time.Date(2026, 10, 1, 2, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)
+	folderRP := seedHistoricalPointAt(t, d, jobID, `{"item_sizes":{"app":10},"item_types":{"app":"folder"}}`, t1)
+	seedHistoricalPointAt(t, d, jobID, `{"item_sizes":{"app":20},"item_types":{"app":"container"}}`, t2)
+
+	w := httptest.NewRecorder()
+	h.List(w, newReq(http.MethodGet, "/api/v1/jobs?details=true&history=true", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body: %s", w.Code, w.Body.String())
+	}
+	var jobs []struct {
+		HistoricalItems []historicalItem `json:"historical_items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &jobs); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := []historicalItem{
+		{ItemName: "app", ItemType: "folder", LastBackupAt: t1.Format(time.RFC3339), RestorePoints: 1},
+	}
+	if len(jobs) != 1 || len(jobs[0].HistoricalItems) != 1 || jobs[0].HistoricalItems[0] != want[0] {
+		t.Fatalf("historical_items = %+v, want %+v", jobs, want)
+	}
+
+	// Preflight and Restore for the removed folder "app" succeed when item_types
+	// specifies "folder", still require a destination (since folder "app" is no
+	// longer in the job), and refuse a mismatched type.
+	idStr := strconv.FormatInt(jobID, 10)
+	rpStr := strconv.FormatInt(folderRP, 10)
+	preflightPath := "/api/v1/jobs/" + idStr + "/restore-points/" + rpStr + "/preflight"
+	restorePath := "/api/v1/jobs/" + idStr + "/restore"
+
+	pre := postJSON(t, h.RestorePointPreflight, preflightPath, map[string]any{
+		"items": []string{"app"}, "item_types": map[string]string{"app": "folder"}, "destination": "/mnt/user/restored",
+	}, "id", idStr, "rpid", rpStr)
+	if pre.Code != http.StatusOK {
+		t.Fatalf("preflight historical folder: status = %d; body: %s", pre.Code, pre.Body.String())
+	}
+	badPre := postJSON(t, h.RestorePointPreflight, preflightPath, map[string]any{
+		"items": []string{"app"}, "item_types": map[string]string{"app": "container"},
+	}, "id", idStr, "rpid", rpStr)
+	if badPre.Code != http.StatusBadRequest || !strings.Contains(badPre.Body.String(), "type changed") {
+		t.Fatalf("preflight mismatched type: status = %d; body: %s", badPre.Code, badPre.Body.String())
+	}
+	noDest := postJSON(t, h.Restore, restorePath, map[string]any{
+		"restore_point_id": folderRP, "items": []string{"app"}, "item_types": map[string]string{"app": "folder"},
+	}, "id", idStr)
+	if noDest.Code != http.StatusBadRequest || !strings.Contains(noDest.Body.String(), "choose a restore destination") {
+		t.Fatalf("restore removed folder without dest: status = %d; body: %s", noDest.Code, noDest.Body.String())
+	}
+	okRestore := postJSON(t, h.Restore, restorePath, map[string]any{
+		"restore_point_id": folderRP, "items": []string{"app"}, "item_types": map[string]string{"app": "folder"}, "destination": "/mnt/user/restored",
+	}, "id", idStr)
+	if okRestore.Code != http.StatusAccepted {
+		t.Fatalf("restore historical folder: status = %d; body: %s", okRestore.Code, okRestore.Body.String())
+	}
+	h.runner.WaitForBackgroundWork()
+}
+
+func TestHistoricalItems_DeterministicOrderAndEmptyTypeSkipped(t *testing.T) {
+	t.Parallel()
+	t1 := time.Date(2026, 10, 1, 2, 0, 0, 0, time.UTC)
+	points := []db.RestorePoint{
+		{ID: 1, CreatedAt: t1, Metadata: `{"item_sizes":{"zeta":1,"alpha":2,"blank":3}}`},
+		{ID: 2, CreatedAt: t1, Metadata: `{"item_sizes":{"alpha":4}}`},
+		{ID: 3, CreatedAt: t1, Metadata: `{}`},
+	}
+	types := map[int64]map[string]string{
+		1: {"zeta": "vm", "alpha": "folder", "blank": ""},
+		2: {"alpha": "container"},
+	}
+	got := historicalItems(nil, points, types)
+	want := []historicalItem{
+		{ItemName: "alpha", ItemType: "container", LastBackupAt: t1.Format(time.RFC3339), RestorePoints: 1},
+		{ItemName: "alpha", ItemType: "folder", LastBackupAt: t1.Format(time.RFC3339), RestorePoints: 1},
+		{ItemName: "zeta", ItemType: "vm", LastBackupAt: t1.Format(time.RFC3339), RestorePoints: 1},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("historicalItems = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("historicalItems[%d] = %+v, want %+v", i, got[i], want[i])
+		}
 	}
 }

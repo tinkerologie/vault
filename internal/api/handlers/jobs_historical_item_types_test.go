@@ -287,7 +287,7 @@ func TestResolvedItemTypes_UnreadableEvidenceFailsClosed(t *testing.T) {
 	if types := resolve([]string{"Plex"}); types != nil {
 		t.Fatalf("point types = %v, want none", types)
 	}
-	if _, err := resolveNamedRestoreTargets(nil, points[0], []string{"Plex"}, resolve); err == nil {
+	if _, err := resolveNamedRestoreTargets(nil, points[0], []string{"Plex"}, nil, resolve); err == nil {
 		t.Fatal("untyped item restored without evidence")
 	}
 }
