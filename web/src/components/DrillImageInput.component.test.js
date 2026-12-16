@@ -35,4 +35,14 @@ describe('DrillImageInput (#855)', () => {
     await fireEvent.input(input(), { target: { value: 'postgres:17' } })
     expect(onvalidity).toHaveBeenLastCalledWith(true)
   })
+
+  it('clears an invalid state when unmounted (#860)', async () => {
+    const onvalidity = vi.fn()
+    const { unmount } = render(DrillImageInput, { name: 'pg', kind: 'postgres', value: 'postgres:16', onchange: vi.fn(), onvalidity })
+    expect(onvalidity).toHaveBeenLastCalledWith(true)
+    await fireEvent.input(input(), { target: { value: 'bad image' } })
+    expect(onvalidity).toHaveBeenLastCalledWith(false)
+    unmount()
+    expect(onvalidity).toHaveBeenLastCalledWith(true)
+  })
 })

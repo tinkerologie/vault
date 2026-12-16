@@ -11,7 +11,9 @@
   import FlashProtectionHint from '../components/FlashProtectionHint.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
   import SetupChecklist from '../components/SetupChecklist.svelte'
-  import { getSubpath } from '../lib/router.svelte.js'
+  import { getSubpath, onBeforeLeave } from '../lib/router.svelte.js'
+  import { guardUnload } from '../lib/unsaved.js'
+  import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import RestoreDrillsCard from '../components/RestoreDrillsCard.svelte'
   import RestoreDrillSettings from '../components/RestoreDrillSettings.svelte'
   import { ICONS } from '../lib/icons.js'
@@ -92,8 +94,36 @@
   })
 
   // The Restore Drills switch changes what the card offers and whether the
-  // checklist has step 6, so both are read again.
+  // checklist has step 6, so both are read again without remounting the card
+  // (#860).
   let drillsVersion = $state(0)
+  let limitsDirty = $state(false)
+  let scheduleDirty = $state(false)
+  let hasUnsavedDrillChanges = $derived(!isReplicaMode() && (limitsDirty || scheduleDirty))
+  let discardMessage = $derived(
+    limitsDirty && scheduleDirty
+      ? 'Unsaved Restore Drill limits and schedule changes will be lost.'
+      : scheduleDirty
+        ? 'Unsaved Restore Drill schedule changes will be lost.'
+        : 'Unsaved Restore Drill limits will be lost.',
+  )
+
+  let answerLeave = $state(null)
+  function confirmLeave() {
+    if (!hasUnsavedDrillChanges) return true
+    return new Promise((resolve) => {
+      answerLeave = (ok) => {
+        answerLeave = null
+        resolve(ok)
+      }
+    })
+  }
+  $effect(() => {
+    const stopUnload = guardUnload(() => hasUnsavedDrillChanges)
+    const stopLeave = onBeforeLeave(confirmLeave)
+    return () => { stopUnload(); stopLeave() }
+  })
+
   async function afterDrillSettings(next) {
     if (next) settings = { ...settings, ...next }
     drillsVersion++
@@ -298,14 +328,15 @@
     {/if}
 
     <!-- Restore Drills (#793): proof each database backup restores, with
-         each Job's schedule (#855). -->
+         each Job's schedule (#855). Refreshes in place so an open schedule
+         draft survives limits updates (#860). -->
     <div id="drills" class="scroll-mt-4">
-      {#key drillsVersion}<RestoreDrillsCard readOnly={isReplicaMode()} />{/key}
+      <RestoreDrillsCard readOnly={isReplicaMode()} refreshVersion={drillsVersion} ondirtychange={(d) => (scheduleDirty = d)} />
     </div>
 
     <!-- Drill settings (#855): the switch and the container limits. -->
     <div id="drill-settings" class="scroll-mt-4">
-      <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} />
+      <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} ondirtychange={(d) => (limitsDirty = d)} />
     </div>
 
     <!-- Recovery Steps -->
@@ -407,3 +438,13 @@
     {@render itemList('Unprotected Items', 'These items are not included in any backup job.', unprotectedItems, protectionDot('unprotected'), 'bg-surface-3')}
   {/if}
 </div>
+
+<ConfirmDialog
+  show={answerLeave !== null}
+  title="Discard changes?"
+  message={discardMessage}
+  confirmLabel="Discard"
+  cancelLabel="Keep editing"
+  onconfirm={() => answerLeave?.(true)}
+  oncancel={() => answerLeave?.(false)}
+/>
