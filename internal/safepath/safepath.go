@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -195,7 +196,7 @@ func ValidateLocalStorageRoot(p string) (string, error) {
 	if err := checkStorageRoot(p, cleaned); err != nil {
 		return "", err
 	}
-	resolved, err := resolveExistingPrefix(cleaned)
+	resolved, err := FollowLinks(cleaned)
 	if err != nil {
 		return "", fmt.Errorf("storage path %q cannot be resolved: %w", cleaned, err)
 	}
@@ -233,41 +234,99 @@ func isStrictDescendantPath(parent, child string) bool {
 	return strings.HasPrefix(child, parent+string(filepath.Separator))
 }
 
-// ResolveExistingPrefix resolves symlinks in the deepest existing ancestor of p,
-// re-appends the part that does not exist yet, and maps macOS /private aliases
-// to their short form. Errors other than "does not exist" are returned.
+// maxLinks bounds the symlinks FollowLinks resolves, like the kernel's ELOOP
+// limit, so a loop fails closed.
+const maxLinks = 40
+
+// ResolveExistingPrefix resolves every symlink in p (including dangling links),
+// keeps the part that does not exist yet, and maps macOS /private aliases to
+// their short form. Any error other than "does not exist" fails closed.
 func ResolveExistingPrefix(p string) (string, error) {
-	resolved, err := resolveExistingPrefix(filepath.Clean(p))
+	resolved, err := FollowLinks(p)
 	if err != nil {
 		return "", err
 	}
 	return canonicalAlias(resolved), nil
 }
 
-// resolveExistingPrefix resolves symlinks in the deepest existing ancestor of
-// p and re-appends the part that does not exist yet. Any error other than
-// "does not exist" fails closed.
-func resolveExistingPrefix(p string) (string, error) {
-	cur := p
-	var rest []string
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			for i := len(rest) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, rest[i])
-			}
-			return resolved, nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
+// FollowLinks resolves every symlink in p, component by component, and keeps
+// the part that does not exist yet. Unlike filepath.EvalSymlinks it also
+// follows dangling links and applies ".." after link resolution rather than
+// lexically beforehand. Any error other than "does not exist" fails closed,
+// and chains longer than maxLinks return an error.
+func FollowLinks(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
 			return "", err
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return p, nil
-		}
-		rest = append(rest, filepath.Base(cur))
-		cur = parent
+		p = wd + string(filepath.Separator) + p
 	}
+	vol := filepath.VolumeName(p)
+	resolved := vol + string(filepath.Separator)
+	rest := splitPath(p[len(vol):])
+	links := 0
+	missingDepth := 0
+	for len(rest) > 0 {
+		part := rest[0]
+		rest = rest[1:]
+		if part == ".." {
+			resolved = filepath.Dir(resolved)
+			if missingDepth > 0 {
+				missingDepth--
+			}
+			continue
+		}
+		next := filepath.Join(resolved, part)
+		if missingDepth > 0 {
+			resolved = next
+			missingDepth++
+			continue
+		}
+		info, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) {
+			resolved = next
+			missingDepth = 1
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		if links++; links > maxLinks {
+			return "", fmt.Errorf("more than %d symbolic links in %q", maxLinks, p)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		// Apply ".." components after preceding links rather than cleaning
+		// lexically. A relative target continues from the link's already-
+		// resolved parent directory.
+		if filepath.IsAbs(target) {
+			targetVol := filepath.VolumeName(target)
+			resolved = targetVol + string(filepath.Separator)
+			rest = append(splitPath(target[len(targetVol):]), rest...)
+		} else {
+			rest = append(splitPath(target), rest...)
+		}
+	}
+	return resolved, nil
+}
+
+// splitPath returns the non-empty, non-"." path components of p, keeping ".."
+// for FollowLinks to apply after resolving preceding symlinks.
+func splitPath(p string) []string {
+	var parts []string
+	for part := range strings.SplitSeq(p, string(filepath.Separator)) {
+		if part != "" && part != "." {
+			parts = append(parts, part)
+		}
+	}
+	return parts
 }
 
 // NormalizeRestorePointPath validates a restore point's storage path: a

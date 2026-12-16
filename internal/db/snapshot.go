@@ -468,21 +468,11 @@ func openFileValidated(p string, flag int, perm os.FileMode) (*os.File, error) {
 	if !filepath.IsAbs(valid) || strings.Contains(valid, "../") || strings.Contains(valid, "..\\") || strings.HasSuffix(valid, "/..") || strings.HasSuffix(valid, "\\..") {
 		return nil, fmt.Errorf("refusing to open suspicious path %q", p)
 	}
-	return os.OpenFile(valid, flag, perm) // #nosec G304 -- validated above
+	return openNoFollowFile(valid, flag, perm)
 }
 
 func openValidated(p string) (*os.File, error) {
-	if !filepath.IsAbs(p) || strings.Contains(p, "../") || strings.Contains(p, "..\\") || strings.HasSuffix(p, "/..") || strings.HasSuffix(p, "\\..") {
-		return nil, fmt.Errorf("refusing to open suspicious path %q", p)
-	}
-	valid, err := validateSnapshotPath(p)
-	if err != nil {
-		return nil, fmt.Errorf("refusing to open suspicious path %q: %w", p, err)
-	}
-	if !filepath.IsAbs(valid) || strings.Contains(valid, "../") || strings.Contains(valid, "..\\") || strings.HasSuffix(valid, "/..") || strings.HasSuffix(valid, "\\..") {
-		return nil, fmt.Errorf("refusing to open suspicious path %q", p)
-	}
-	return os.Open(valid) // #nosec G304 -- validated above
+	return openFileValidated(p, os.O_RDONLY, 0)
 }
 
 func chtimesValidated(p string, atime, mtime time.Time) error {
