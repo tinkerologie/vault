@@ -93,3 +93,52 @@ func TestListingDownloadBytesFor(t *testing.T) {
 		t.Fatalf("DownloadBytesFor(zero/empty vol) = %d, want 100", got)
 	}
 }
+
+func TestListingChainMergeBytesFor(t *testing.T) {
+	// Dedup / folder listings without DownloadSteps do not run container chain merge.
+	if got := (Listing{DownloadBytes: 1234}).ChainMergeBytesFor([]string{"/config/app.db"}, 4096); got != 0 {
+		t.Fatalf("no DownloadSteps ChainMergeBytesFor = %d, want 0", got)
+	}
+
+	step1 := StepDownload{
+		BaseBytes:       500,
+		AllDestinations: []string{"/config", "/media"},
+		Volumes: []VolumeDownload{
+			{Destination: "/config", Size: 1000},
+			{Destination: "/media", Size: 9000000},
+		},
+	}
+	step2 := StepDownload{
+		BaseBytes:       300,
+		AllDestinations: []string{"/config", "/media"},
+		Volumes: []VolumeDownload{
+			{Destination: "/config", Size: 200},
+			{Destination: "/media", Size: 5000000},
+		},
+	}
+
+	// Single-step classic containers restore directly without stageContainerChainMerged.
+	single := Listing{DownloadBytes: step1.TotalBytes(), DownloadSteps: []StepDownload{step1}}
+	if got := single.ChainMergeBytesFor([]string{"/config/app.db"}, 4096); got != 0 {
+		t.Fatalf("single-step ChainMergeBytesFor = %d, want 0", got)
+	}
+
+	// Multi-step classic container chains budget merged selected files + base bytes,
+	// while still excluding unselected volumes (/media) and image.tar.
+	multi := Listing{
+		DownloadBytes: step1.TotalBytes() + step2.TotalBytes(),
+		DownloadSteps: []StepDownload{step1, step2},
+	}
+	if got := multi.ChainMergeBytesFor([]string{"/config/app.db"}, 4096); got != 4096+500+300 {
+		t.Fatalf("multi-step ChainMergeBytesFor(/config/app.db) = %d, want %d", got, 4896)
+	}
+	// Empty selection merges every downloaded archive.
+	if got := multi.ChainMergeBytesFor(nil, 0); got != multi.DownloadBytes {
+		t.Fatalf("multi-step ChainMergeBytesFor(nil) = %d, want %d", got, multi.DownloadBytes)
+	}
+	// Negative inputs are clamped non-negative.
+	negSteps := Listing{DownloadSteps: []StepDownload{{BaseBytes: -10}, {BaseBytes: -20}}}
+	if got := negSteps.ChainMergeBytesFor([]string{"/config/app.db"}, -5); got != 0 {
+		t.Fatalf("negative ChainMergeBytesFor = %d, want 0", got)
+	}
+}

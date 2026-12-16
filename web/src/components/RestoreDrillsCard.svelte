@@ -147,7 +147,7 @@
   })
   const actions = $derived(!readOnly && drillsOn)
   const editingGroup = $derived(editing == null ? null : groups.find((g) => g.job_id === editing) || null)
-  const scheduleDirty = $derived(actions && editingGroup !== null && draft.trim() !== (editingGroup.drill_schedule || '').trim())
+  const scheduleDirty = $derived(!readOnly && editingGroup !== null && draft.trim() !== (editingGroup.drill_schedule || '').trim())
   $effect(() => {
     ondirtychange?.(scheduleDirty)
   })

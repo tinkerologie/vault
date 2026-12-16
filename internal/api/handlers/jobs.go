@@ -760,16 +760,26 @@ func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.Resp
 // itemType resolves an item's type ("container", "folder", "plugin", …).
 //
 // The Restore Point's own record comes first: it describes the data being
-// browsed, and it outlives the item's place in the job (#669). The job's item
-// is the fallback for points made before item types were recorded, and for an
-// item that has left the job, the type resolved from the job's other points
-// and the point's backup run (#835). Returns "" when nothing knows the item.
+// browsed, and it outlives the item's place in the job (#669). For untyped
+// points that hold the item, evidence from the backup run and sibling points
+// is checked next (#835, #843) so a current job item that later reused the
+// same name with a different type cannot misclassify the older point. The
+// job's current item is the last fallback for legacy points with neither
+// recorded types nor run-log evidence. Returns "" when nothing knows the item.
 // Callers treat that as "not a container", which is the safe default: it
 // leaves manifest keys untouched rather than dropping paths that only look
 // synthetic.
 func (h *JobHandler) itemType(ctx context.Context, jobID int64, rp db.RestorePoint, itemName string) string {
 	if kind := rp.RecordedItemTypes()[itemName]; kind != "" {
 		return kind
+	}
+	// Only an item this point holds can have evidence worth reading.
+	if members, known := rp.BackedUpItems(); known {
+		if _, member := members[itemName]; member {
+			if kind := h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]; kind != "" {
+				return kind
+			}
+		}
 	}
 	items, err := h.db.GetJobItems(jobID)
 	if err != nil {
@@ -783,13 +793,7 @@ func (h *JobHandler) itemType(ctx context.Context, jobID int64, rp db.RestorePoi
 			return it.ItemType
 		}
 	}
-	// Only an item this point holds can have evidence worth reading.
-	if members, known := rp.BackedUpItems(); !known {
-		return ""
-	} else if _, member := members[itemName]; !member {
-		return ""
-	}
-	return h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]
+	return ""
 }
 
 // resolvedPointItemTypes returns a function that resolves the types of the

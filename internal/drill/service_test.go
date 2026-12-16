@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +16,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/tempdir"
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 // fakeHost stands in for the Runner. extract "restores" an item by running
@@ -609,6 +609,76 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 		}
 		f.assertStagingGone()
 	})
+	t.Run("multi-step classic container chain budgets merged archive copy while excluding unselected volumes", func(t *testing.T) {
+		f := newFixture(t)
+		f.svc.limits.MaxItemBytes = 500 << 20
+		f.svc.limits.ReserveBytes = 2 << 30
+		f.svc.limits.DiskPoll = 5 * time.Millisecond
+		f.svc.freeSpace = func(string) (uint64, error) { return (2 << 30) + (500 << 20), nil }
+		// Peak disk usage during stageContainerChainMerged + extraction:
+		// step downloads (30 MiB) + merged tar (100 MiB) + extracted DB (100 MiB) = 230 MiB.
+		// Without ChainMergeBytesFor, need would be 130 MiB (+ 64 MiB slack = 194 MiB),
+		// causing the guard to abort with errOverBudget.
+		var polls atomic.Int32
+		f.svc.usage = func(string) (int64, error) {
+			polls.Add(1)
+			return 230 << 20, nil
+		}
+		multiListing := Listing{
+			Files: []engine.TarIndexEntry{{Path: "/config/app.db", Size: 100 << 20}},
+			// Excludes image.tar; /media is 15 GiB across steps and must stay excluded.
+			DownloadBytes: (15 << 30) + (30 << 20) + 1024,
+			DownloadSteps: []StepDownload{
+				{
+					BaseBytes:       512,
+					AllDestinations: []string{"/config", "/media"},
+					Volumes: []VolumeDownload{
+						{Destination: "/config", Size: 20 << 20},
+						{Destination: "/media", Size: 10 << 30},
+					},
+				},
+				{
+					BaseBytes:       512,
+					AllDestinations: []string{"/config", "/media"},
+					Volumes: []VolumeDownload{
+						{Destination: "/config", Size: 10 << 20},
+						{Destination: "/media", Size: 5 << 30},
+					},
+				},
+			},
+		}
+		f.host.list = func(string) (Listing, error) { return multiListing, nil }
+		f.host.fill = func(ctx context.Context, _, dir string) error {
+			testutil.Eventually(t, func() bool { return polls.Load() >= 2 }, 5*time.Second)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return writeDBFile(filepath.Join(dir, "config", "app.db"), 2)
+		}
+		run := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 15 << 30}))
+		if run.Status != db.DrillStatusPassed {
+			t.Fatalf("multi-step chain drill should pass with merged archive budgeted, got %+v", run)
+		}
+		f.assertStagingGone()
+
+		// Tightening MaxItemBytes to 150 MiB skips the multi-step chain (needs 230 MiB),
+		// while a single-step container (needs 120 MiB, no chain merge) still passes.
+		f.svc.limits.MaxItemBytes = 150 << 20
+		f.svc.usage = dirUsage
+		f.host.fill = fillDB(2)
+		skipped := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 15 << 30}))
+		if skipped.Status != db.DrillStatusSkipped || !strings.Contains(skipped.Items[0].ErrorSummary, "stage at most") {
+			t.Fatalf("multi-step chain exceeding MaxItemBytes with merge bytes = %+v, want skipped", skipped)
+		}
+		singleListing := multiListing
+		singleListing.DownloadSteps = multiListing.DownloadSteps[:1]
+		f.host.list = func(string) (Listing, error) { return singleListing, nil }
+		passedSingle := f.drill(f.restorePoint(item{"plex", "container", "sqlite", 10 << 30}))
+		if passedSingle.Status != db.DrillStatusPassed {
+			t.Fatalf("single-step container should not add chain merge bytes, got %+v", passedSingle)
+		}
+		f.assertStagingGone()
+	})
 }
 
 func TestDrillExtractionOutcomes(t *testing.T) {
@@ -1066,6 +1136,12 @@ func TestDrillSkippedWhenRestorePointRemovedMidDrill(t *testing.T) {
 		f := newFixture(t)
 		entered := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseFirst := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(func() {
+			releaseFirst()
+			f.svc.Wait()
+		})
 		f.host.fill = func(_ context.Context, item, dir string) error {
 			if item == "first" {
 				close(entered)
@@ -1091,14 +1167,12 @@ func TestDrillSkippedWhenRestorePointRemovedMidDrill(t *testing.T) {
 			queued <- runRes{run, err}
 		}()
 		// Wait deterministically until the second drill is parked on s.sem.
-		for f.svc.queued.Load() == 0 {
-			runtime.Gosched()
-		}
+		testutil.Eventually(t, func() bool { return f.svc.queued.Load() > 0 }, 5*time.Second)
 		// Delete rp2 before the first drill finishes.
 		if err := f.db.DeleteRestorePoint(rp2.ID); err != nil {
 			t.Fatal(err)
 		}
-		close(release)
+		releaseFirst()
 		got := <-queued
 		f.svc.Wait()
 		if got.err != nil {

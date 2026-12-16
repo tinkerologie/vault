@@ -669,9 +669,11 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 		return append(applicable.all(status, reason), extra...)
 	}
 
-	paths, need := selection(listing, plans)
+	paths, selectedBytes := selection(listing, plans)
+	need := selectedBytes
 	if len(paths) > 0 {
 		need += listing.DownloadBytesFor(paths)
+		need += listing.ChainMergeBytesFor(paths, selectedBytes)
 	}
 	wantDump := false
 	for _, p := range plans {

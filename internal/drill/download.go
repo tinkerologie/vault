@@ -51,6 +51,35 @@ func (l Listing) DownloadBytesFor(paths []string) int64 {
 	return total
 }
 
+// ChainMergeBytesFor returns the extra temporary bytes stageContainerChainMerged
+// writes under staging/merged alongside the downloaded chain step archives and
+// the final extracted drill files (#858). Single-step classic restores
+// (len(DownloadSteps) <= 1) and deduplicated restores do not run the chain
+// merge and need 0 extra bytes.
+//
+// For multi-step classic container chains (len(DownloadSteps) > 1),
+// MergeContainerChainStagingSelected keeps all downloaded step directories on
+// disk while writing:
+//   - uncompressed merged tar archives for the selected files (bounded by
+//     selectedBytes; unselected volumes and image.tar are never merged, and
+//     the per-volume work tree is removed before final extraction into data/,
+//     so peak extra usage beyond download + data is one copy of selectedBytes);
+//   - copied metadata sidecars and any unmapped volume archives (counted in
+//     each step's BaseBytes, since unmapped archives are overlaid whole).
+func (l Listing) ChainMergeBytesFor(paths []string, selectedBytes int64) int64 {
+	if len(l.DownloadSteps) <= 1 {
+		return 0
+	}
+	if len(paths) == 0 {
+		return l.DownloadBytesFor(nil)
+	}
+	var baseBytes int64
+	for _, step := range l.DownloadSteps {
+		baseBytes += max(step.BaseBytes, 0)
+	}
+	return max(selectedBytes, 0) + baseBytes
+}
+
 // VolumeSelected reports whether a container volume mounted at destination
 // holds any path in selection, using the same nested-mount routing as
 // engine's selective container restore and chain merge:

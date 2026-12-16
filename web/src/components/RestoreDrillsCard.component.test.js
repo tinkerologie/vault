@@ -323,5 +323,33 @@ describe('RestoreDrillsCard', () => {
       await fireEvent.click(within(job('Media')).getByRole('button', { name: 'Cancel' }))
       await waitFor(() => expect(ondirtychange).toHaveBeenLastCalledWith(false))
     })
+
+    it('keeps reporting dirty schedule state when Restore Drills are turned off with a dirty draft open (#860)', async () => {
+      api.getRecoveryDrills.mockResolvedValue(WITH_JOBS)
+      const ondirtychange = vi.fn()
+      const { rerender } = render(RestoreDrillsCard, { refreshVersion: 0, ondirtychange })
+      const media = await waitFor(() => job('Media'))
+
+      await fireEvent.click(within(media).getByRole('button', { name: 'Edit drill schedule for Media' }))
+      await fireEvent.click(within(media).getByLabelText('Run Restore Drills on a schedule'))
+      await waitFor(() => expect(ondirtychange).toHaveBeenLastCalledWith(true))
+
+      // Turning Restore Drills off hides the editor, but the unsaved draft still exists.
+      api.getRecoveryDrills.mockResolvedValue({ ...WITH_JOBS, enabled: false })
+      await rerender({ refreshVersion: 1, ondirtychange })
+      await waitFor(() => expect(screen.getByText(/Restore Drills are turned off/)).toBeTruthy())
+      expect(within(job('Media')).queryByRole('button', { name: 'Save schedule' })).toBeNull()
+      expect(ondirtychange).toHaveBeenLastCalledWith(true)
+
+      // Turning Restore Drills back on reveals the preserved dirty draft; Cancel clears it.
+      api.getRecoveryDrills.mockResolvedValue(WITH_JOBS)
+      await rerender({ refreshVersion: 2, ondirtychange })
+      await waitFor(() => expect(within(job('Media')).getByRole('button', { name: 'Save schedule' })).toBeTruthy())
+      expect(within(job('Media')).getByLabelText('Run Restore Drills on a schedule').checked).toBe(true)
+      expect(ondirtychange).toHaveBeenLastCalledWith(true)
+
+      await fireEvent.click(within(job('Media')).getByRole('button', { name: 'Cancel' }))
+      await waitFor(() => expect(ondirtychange).toHaveBeenLastCalledWith(false))
+    })
   })
 })
