@@ -35,6 +35,7 @@ func TestToolsSurfaceDBErrors_458(t *testing.T) {
 		{"test_storage", map[string]any{"id": 1}},
 		{"list_storage_files", map[string]any{"id": 1}},
 		{"get_health_summary", map[string]any{}},
+		{"get_recovery_kit_status", map[string]any{}},
 		{"get_activity_log", map[string]any{}},
 		{"get_run_logs", map[string]any{"run_id": 1}},
 		{"list_restore_points", map[string]any{"job_id": 1}},
@@ -43,6 +44,8 @@ func TestToolsSurfaceDBErrors_458(t *testing.T) {
 		{"delete_replication", map[string]any{"id": 1}},
 		{"list_anomalies", map[string]any{}},
 		{"acknowledge_anomaly", map[string]any{"id": 1, "action": "dismiss"}},
+		{"list_notification_channels", map[string]any{}},
+		{"test_notification_channel", map[string]any{"id": 1}},
 	}
 	for _, c := range calls {
 		r := callToolRaw(t, session, ctx, c.name, c.args)

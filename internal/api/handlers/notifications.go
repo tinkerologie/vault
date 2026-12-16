@@ -22,6 +22,10 @@ const maxChannelNameRunes = 64
 // the Unraid helper at 30.
 const channelTestTimeout = 35 * time.Second
 
+// ChannelTestRatePerMinute limits Notification Channel test sends per minute
+// across REST and MCP.
+const ChannelTestRatePerMinute = 10
+
 // NotificationHandler serves /api/v1/notifications (ADR 0015).
 type NotificationHandler struct {
 	db       *db.DB
@@ -48,8 +52,9 @@ func NewNotificationHandler(database *db.DB) *NotificationHandler {
 // servers through the outbound transport.
 func (h *NotificationHandler) SetEnv(env notify.Env) { h.env = env }
 
-// channelResponse is a channel as the API returns it: secrets masked.
-type channelResponse struct {
+// ChannelResponse is a Notification Channel as the API and MCP return it:
+// secrets are always masked with credentials.RedactionMarker.
+type ChannelResponse struct {
 	ID                 int64           `json:"id"`
 	Name               string          `json:"name"`
 	Type               string          `json:"type"`
@@ -69,13 +74,17 @@ type channelResponse struct {
 	UpdatedAt          time.Time       `json:"updated_at"`
 }
 
-func toChannelResponse(ch db.NotificationChannel, jobCount int) channelResponse {
+type channelResponse = ChannelResponse
+
+// ToChannelResponse converts a persisted NotificationChannel into its masked
+// API/MCP representation.
+func ToChannelResponse(ch db.NotificationChannel, jobCount int) ChannelResponse {
 	cfg, _ := notify.ParseConfig(ch.Config)
 	warnings := notify.Warnings(ch.Type, cfg)
 	if warnings == nil {
 		warnings = []string{}
 	}
-	return channelResponse{
+	return ChannelResponse{
 		ID: ch.ID, Name: ch.Name, Type: ch.Type, Enabled: ch.Enabled, Builtin: ch.Builtin,
 		Events: ch.Events, MinAnomalySeverity: ch.MinAnomalySeverity,
 		Config:            json.RawMessage(credentials.Mask(ch.Config)),
@@ -85,6 +94,28 @@ func toChannelResponse(ch db.NotificationChannel, jobCount int) channelResponse 
 		LastSentAt:        ch.LastSentAt, LastError: ch.LastError, LastErrorAt: ch.LastErrorAt,
 		CreatedAt: ch.CreatedAt, UpdatedAt: ch.UpdatedAt,
 	}
+}
+
+func toChannelResponse(ch db.NotificationChannel, jobCount int) channelResponse {
+	return ToChannelResponse(ch, jobCount)
+}
+
+// ListNotificationChannels returns every Notification Channel with masked
+// secrets and its explicit Job count.
+func ListNotificationChannels(database *db.DB) ([]ChannelResponse, error) {
+	channels, err := database.ListNotificationChannels()
+	if err != nil {
+		return nil, err
+	}
+	counts, err := database.NotificationChannelJobCounts()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ChannelResponse, 0, len(channels))
+	for _, ch := range channels {
+		out = append(out, ToChannelResponse(ch, counts[ch.ID]))
+	}
+	return out, nil
 }
 
 // Events lists the registered events and providers.
@@ -101,19 +132,10 @@ func (h *NotificationHandler) Events(w http.ResponseWriter, _ *http.Request) {
 //
 //	GET /api/v1/notifications/channels
 func (h *NotificationHandler) List(w http.ResponseWriter, _ *http.Request) {
-	channels, err := h.db.ListNotificationChannels()
+	out, err := ListNotificationChannels(h.db)
 	if err != nil {
 		respondInternalError(w, err)
 		return
-	}
-	counts, err := h.db.NotificationChannelJobCounts()
-	if err != nil {
-		respondInternalError(w, err)
-		return
-	}
-	out := make([]channelResponse, 0, len(channels))
-	for _, ch := range channels {
-		out = append(out, toChannelResponse(ch, counts[ch.ID]))
 	}
 	respondJSON(w, http.StatusOK, out)
 }
@@ -409,29 +431,61 @@ func (h *NotificationHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// SendNotificationTest sends a test message through one channel configuration,
+// bounded by channelTestTimeout, returning a sanitised error or
+// credentials.ErrLocked.
+func SendNotificationTest(ctx context.Context, env notify.Env, typ, config string) error {
+	ctx, cancel := context.WithTimeout(ctx, channelTestTimeout)
+	defer cancel()
+	return notify.Deliver(ctx, env, typ, config, notify.TestMessage())
+}
+
+// TestSavedNotificationChannel sends a test message through a saved channel
+// and records the outcome as its delivery status.
+//
+// If the channel is not found, err wraps db.ErrNotFound. If its credentials
+// are locked, err is credentials.ErrLocked and delivery status is untouched.
+// Otherwise err is non-nil only on database error, and sendErr holds the
+// sanitised provider error (nil on success).
+func TestSavedNotificationChannel(ctx context.Context, database *db.DB, env notify.Env, id int64) (sendErr error, err error) {
+	ch, err := database.GetNotificationChannel(id)
+	if err != nil {
+		return nil, err
+	}
+	sendErr = SendNotificationTest(ctx, env, ch.Type, ch.Config)
+	if errors.Is(sendErr, credentials.ErrLocked) {
+		return nil, sendErr
+	}
+	errMsg := ""
+	if sendErr != nil {
+		errMsg = sendErr.Error()
+	}
+	if rerr := database.RecordNotificationDelivery(ch.ID, time.Now(), errMsg); rerr != nil {
+		return nil, rerr
+	}
+	return sendErr, nil
+}
+
 // TestSaved sends a test message through a saved channel and records the
 // outcome as its delivery status.
 //
 //	POST /api/v1/notifications/channels/{id}/test
 func (h *NotificationHandler) TestSaved(w http.ResponseWriter, r *http.Request) {
-	ch, ok := h.load(w, r)
+	id, ok := parseID(w, r, "id")
 	if !ok {
 		return
 	}
-	err := h.send(r.Context(), ch.Type, ch.Config)
-	if errors.Is(err, credentials.ErrLocked) {
+	sendErr, err := TestSavedNotificationChannel(r.Context(), h.db, h.env, id)
+	switch {
+	case errors.Is(err, db.ErrNotFound):
+		respondError(w, http.StatusNotFound, "notification channel not found")
+	case errors.Is(err, credentials.ErrLocked):
 		respondError(w, http.StatusConflict, err.Error())
-		return
+	case err != nil:
+		respondInternalError(w, err)
+	default:
+		respondTestResult(w, sendErr)
 	}
-	errMsg := ""
-	if err != nil {
-		errMsg = err.Error()
-	}
-	if rerr := h.db.RecordNotificationDelivery(ch.ID, time.Now(), errMsg); rerr != nil {
-		respondInternalError(w, rerr)
-		return
-	}
-	respondTestResult(w, err)
 }
 
 // TestDraft sends a test message through an unsaved channel. With an id, the
@@ -492,9 +546,7 @@ func (h *NotificationHandler) TestDraft(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *NotificationHandler) send(ctx context.Context, typ, config string) error {
-	ctx, cancel := context.WithTimeout(ctx, channelTestTimeout)
-	defer cancel()
-	return notify.Deliver(ctx, h.env, typ, config, notify.TestMessage())
+	return SendNotificationTest(ctx, h.env, typ, config)
 }
 
 func respondTestResult(w http.ResponseWriter, err error) {

@@ -87,4 +87,72 @@ func TestMCPStorageOffsiteOverride(t *testing.T) {
 	if dest.CountsAsOffsite == nil || *dest.CountsAsOffsite {
 		t.Fatalf("override after rename = %v, want false", dest.CountsAsOffsite)
 	}
+
+	// Passing reset_counts_as_offsite=false leaves the override unchanged.
+	if r := callToolRaw(t, session, ctx, "update_storage", map[string]any{"id": dest.ID, "reset_counts_as_offsite": false}); r.IsError {
+		t.Fatalf("reset=false: %+v", r.Content)
+	}
+	dest, _ = d.GetStorageDestination(dest.ID)
+	if dest.CountsAsOffsite == nil || *dest.CountsAsOffsite {
+		t.Fatalf("override after reset=false = %v, want false", dest.CountsAsOffsite)
+	}
+
+	// Passing both counts_as_offsite and reset_counts_as_offsite=true is rejected.
+	if r := callToolRaw(t, session, ctx, "update_storage", map[string]any{
+		"id":                      dest.ID,
+		"counts_as_offsite":       true,
+		"reset_counts_as_offsite": true,
+	}); !r.IsError {
+		t.Fatalf("expected error when both counts_as_offsite and reset_counts_as_offsite are set, got %+v", r.Content)
+	}
+	dest, _ = d.GetStorageDestination(dest.ID)
+	if dest.CountsAsOffsite == nil || *dest.CountsAsOffsite {
+		t.Fatalf("override after rejected conflict = %v, want false", dest.CountsAsOffsite)
+	}
+
+	// Set override to true and add a Restore Point so health evaluation sees it as offsite.
+	if r := callToolRaw(t, session, ctx, "update_storage", map[string]any{"id": dest.ID, "counts_as_offsite": true}); r.IsError {
+		t.Fatalf("set true: %+v", r.Content)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "usb-job", Enabled: true, StorageDestID: dest.ID, Schedule: "@daily"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, BackupType: "full", StoragePath: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	beforeReset := healthSummaryOverMCP(t, func() string { return callTool(t, session, ctx, "get_health_summary", map[string]any{}) })
+	if beforeReset["no_offsite_copy"] != false {
+		t.Fatalf("no_offsite_copy with local promoted to offsite = %v, want false", beforeReset["no_offsite_copy"])
+	}
+
+	// Resetting counts_as_offsite clears the override back to the backend default.
+	if r := callToolRaw(t, session, ctx, "update_storage", map[string]any{"id": dest.ID, "reset_counts_as_offsite": true}); r.IsError {
+		t.Fatalf("reset: %+v", r.Content)
+	}
+	dest, _ = d.GetStorageDestination(dest.ID)
+	if dest.CountsAsOffsite != nil {
+		t.Fatalf("override after reset = %v, want nil", *dest.CountsAsOffsite)
+	}
+
+	// MCP storage read reports explicit counts_as_offsite: null.
+	getRaw := callTool(t, session, ctx, "get_storage", map[string]any{"id": dest.ID})
+	var gotStorage map[string]any
+	if err := json.Unmarshal([]byte(getRaw), &gotStorage); err != nil {
+		t.Fatalf("decode get_storage: %v", err)
+	}
+	val, exists := gotStorage["counts_as_offsite"]
+	if !exists || val != nil {
+		t.Fatalf("get_storage counts_as_offsite = (%v, exists=%v), want (nil, true)", val, exists)
+	}
+
+	// Health summary falls back to local backend default (not offsite -> warning active).
+	afterReset := healthSummaryOverMCP(t, func() string { return callTool(t, session, ctx, "get_health_summary", map[string]any{}) })
+	if afterReset["no_offsite_copy"] != true {
+		t.Fatalf("no_offsite_copy after reset to local default = %v, want true", afterReset["no_offsite_copy"])
+	}
 }

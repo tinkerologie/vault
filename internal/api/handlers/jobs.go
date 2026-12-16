@@ -384,7 +384,7 @@ func (h *JobHandler) Create(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusCreated, struct {
 		db.Job
 		Items      []db.JobItem  `json:"items"`
-		Advisories []jobAdvisory `json:"advisories,omitempty"`
+		Advisories []JobAdvisory `json:"advisories,omitempty"`
 	}{job, items, h.jobAdvisories(job, items)})
 }
 
@@ -430,7 +430,7 @@ func (h *JobHandler) Update(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, struct {
 		db.Job
 		Items      []db.JobItem  `json:"items"`
-		Advisories []jobAdvisory `json:"advisories,omitempty"`
+		Advisories []JobAdvisory `json:"advisories,omitempty"`
 	}{job, items, h.jobAdvisories(job, items)})
 }
 

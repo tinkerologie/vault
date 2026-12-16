@@ -393,3 +393,34 @@ func TestChannelWithInvalidOptionalSettingsStillSends(t *testing.T) {
 		t.Fatalf("draft test = %d, want 400", w.Code)
 	}
 }
+
+func TestChannelTestSavedErrorBranches(t *testing.T) {
+	f := newChannelFixture(t)
+	chID := f.create(`{"name":"Ops","type":"discord","config":{"webhook_url":"` + hookA + `"}}`)
+
+	// Non-numeric ID -> 400.
+	if w, _ := f.do(http.MethodPost, "/channels/not-an-id/test", ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad id = %d, want 400", w.Code)
+	}
+
+	// Credentials Locked -> 409 Conflict.
+	f.db.SetCredentialKey([]byte("fedcba9876543210fedcba9876543210"))
+	if w, _ := f.do(http.MethodPost, "/channels/"+id(chID)+"/test", ""); w.Code != http.StatusConflict {
+		t.Fatalf("locked test = %d, want 409", w.Code)
+	}
+
+	// Database closed during delivery recording -> 500.
+	f.db.SetCredentialKey([]byte("0123456789abcdef0123456789abcdef"))
+	h := NewNotificationHandler(f.db)
+	h.SetEnv(notify.Env{Unraid: func(string, string, string, notify.Importance) error {
+		_ = f.db.Close()
+		return nil
+	}})
+	r := chi.NewRouter()
+	r.Post("/channels/{id}/test", h.TestSaved)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/channels/1/test", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("record delivery error = %d, want 500", w.Code)
+	}
+}
