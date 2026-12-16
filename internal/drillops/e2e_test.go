@@ -223,3 +223,90 @@ func TestScheduledDrillAlertsEndToEnd(t *testing.T) {
 		t.Fatalf("skipped_image_missing raised an Anomaly: %v", err)
 	}
 }
+
+// TestRestorePointRemovedMidDrillSendsNoFailureOrAnomaly verifies #850 end to
+// end: when the drilled Restore Point is removed while the drill runs, the
+// drill records DrillStatusSkipped and neither dispatches drill.failure nor
+// raises a restore_drill_failed Anomaly.
+func TestRestorePointRemovedMidDrillSendsNoFailureOrAnomaly(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	t.Cleanup(tempdir.SetCachePathsForTest([]string{"/nonexistent-cache-path"}))
+	stage, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSetting("staging_dir_override", stage); err != nil {
+		t.Fatal(err)
+	}
+
+	job, _ := scheduledJob(t, d, "KeepOne", false)
+	runLog, _ := json.Marshal([]map[string]any{{"name": "postgres", "type": "container", "status": "ok",
+		"database_dump": map[string]any{"captured": true, "kind": "postgres"}}})
+	runID, _ := d.CreateJobRun(db.JobRun{JobID: job.ID, Status: "completed", RunType: "backup"})
+	if _, err := d.Exec(`UPDATE job_runs SET log = ? WHERE id = ?`, string(runLog), runID); err != nil {
+		t.Fatal(err)
+	}
+	rpID, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: job.ID, BackupType: "full", StoragePath: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp, err := d.GetRestorePoint(rpID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ch, err := d.CreateNotificationChannel(db.NotificationChannel{
+		Name: "ops-850", Type: "testonly-drillops", Enabled: true,
+		Events: []string{string(notify.EventDrillFailure), string(notify.EventAnomaly)},
+		Config: `{"name":"ops-850"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO job_notification_channels (job_id, channel_id) VALUES (?, ?)`, job.ID, ch.ID); err != nil {
+		t.Fatal(err)
+	}
+	e2eSent.take() // clear any prior test entries
+
+	host := deleteMidDrillHost{db: d, rpID: rp.ID}
+	svc := drill.NewService(d, host, drill.Limits{ReserveBytes: 1, DiskPoll: 5 * time.Millisecond}, &switchKind{})
+	svc.SetRAMCheck(func(string) bool { return false })
+	dispatcher := notify.NewDispatcher(d, notify.Env{})
+	evaluator := anomaly.NewEvaluator(d, ws.NewHub(), &anomaly.Registry{}, anomaly.RealClock{})
+	evaluator.SetNotifier(anomaly.NewRealNotifier(dispatcher))
+	svc.AddObserver(Alerts(d, dispatcher, evaluator))
+
+	got, err := svc.Run(context.Background(), drill.Request{JobID: job.ID, RestorePoint: rp, Trigger: db.DrillTriggerScheduled})
+	if err != nil {
+		t.Fatalf("svc.Run: %v", err)
+	}
+	dispatcher.Wait()
+
+	if got.Status != db.DrillStatusSkipped {
+		t.Fatalf("status = %q, want %q (run=%+v)", got.Status, db.DrillStatusSkipped, got)
+	}
+	if sent := e2eSent.take(); len(sent) != 0 {
+		t.Fatalf("unexpected notifications sent for removed Restore Point: %v", sent)
+	}
+	fp := anomaly.RestoreDrillFailedFingerprint(job.ID, "postgres")
+	if _, err := d.GetOpenAnomalyByFingerprint(fp); err != db.ErrNotFound {
+		t.Fatalf("unexpected restore_drill_failed Anomaly raised: %v", err)
+	}
+}
+
+type deleteMidDrillHost struct {
+	e2eHost
+	db   *db.DB
+	rpID int64
+}
+
+func (h deleteMidDrillHost) ExtractForDrill(context.Context, db.RestorePoint, string, string, []string, string, string) error {
+	if err := h.db.DeleteRestorePoint(h.rpID); err != nil {
+		return err
+	}
+	return context.DeadlineExceeded // any extraction error after point disappears
+}

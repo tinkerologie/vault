@@ -84,6 +84,9 @@ func (r *Runner) ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemNa
 		defer release()
 	}
 	ctx = withReadOnlyDestination(engine.WithRestoreSelection(engine.WithRestoreScratch(engine.WithIsolatedDrill(ctx), scratch), paths))
+	if itemType == "container" {
+		ctx = withDrillContainer(ctx)
+	}
 	restore := r.restoreItemChain
 	if r.drillRestoreFn != nil {
 		restore = r.drillRestoreFn
