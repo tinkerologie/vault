@@ -251,6 +251,8 @@ describe('false "Backups healthy" (#527)', () => {
     ['several unhealthy destinations', { unhealthy: ['NAS', 'S3'] }, 'danger', ['/storage'], '2 storage destinations are unhealthy'],
     ['a disabled job gone stale', { summary: { ...SUMMARY, stale_jobs: [STALE] } }, 'warning', ['/jobs'], 'Disabled job "Photos" last backed up 2025-03-12'],
     ['an enabled job gone stale', { summary: { ...SUMMARY, stale_jobs: [{ ...STALE, enabled: true }] } }, 'warning', ['/jobs'], 'Job "Photos" last backed up 2025-03-12'],
+    ['an enabled job that has never backed up', { summary: { ...SUMMARY, stale_jobs: [{ id: 4, name: 'Appdata', enabled: true, last_success_at: null }] } }, 'warning', ['/jobs'], 'Job "Appdata" has never backed up'],
+    ['a disabled job that has never backed up', { summary: { ...SUMMARY, stale_jobs: [{ id: 4, name: 'Appdata', enabled: false, last_success_at: null }] } }, 'warning', ['/jobs'], 'Disabled job "Appdata" has never backed up'],
     ['several stale jobs', { summary: { ...SUMMARY, stale_jobs: [STALE, STALE] } }, 'warning', ['/jobs'], '2 jobs have no recent backup'],
     ['a low score', { summary: { ...SUMMARY, health_score: 40 } }, 'warning', ['/history'], 'Health score 40 of 100'],
     ['a middling score', { summary: { ...SUMMARY, health_score: 79 } }, 'warning', ['/history'], 'Health score 79 of 100'],
@@ -350,6 +352,17 @@ describe('false "Backups healthy" (#527)', () => {
     })
   })
 
+  it('shows never-backed-up attention on a fresh server once the job is overdue, and stays in setup without jobs', () => {
+    const overdueFresh = { ...FRESH, stale_jobs: [{ id: 4, name: 'Appdata', enabled: true, last_success_at: null }] }
+    expect(deriveBackupStatus({ hasStorage: true, hasJobs: false, summary: overdueFresh }).state).toBe('setup')
+    expect(deriveBackupStatus({ hasStorage: true, hasJobs: true, pending: 2, total: 2, summary: FRESH }).state).toBe('waiting')
+    const status = deriveBackupStatus({ hasStorage: true, hasJobs: true, pending: 2, total: 2, summary: overdueFresh })
+    expect(status.state).toBe('attention')
+    expect(status.tone).toBe('warning')
+    expect(status.detail).toBe('Job "Appdata" has never backed up · 2 items waiting for first backup')
+    expect(healthText(overdueFresh, { pending: 2 })).toBe('Needs attention · 1 overdue · 2 pending')
+  })
+
   describe('the banner and the health tile never conflict', () => {
     const SUMMARIES = [
       SUMMARY,
@@ -357,6 +370,7 @@ describe('false "Backups healthy" (#527)', () => {
       { ...SUMMARY, health_score: 40 },
       { ...SUMMARY, health_score: 0, recent_success: 0, last_success_at: null },
       { ...SUMMARY, stale_jobs: [STALE] },
+      { ...FRESH, stale_jobs: [{ id: 4, name: 'Appdata', enabled: true, last_success_at: null }] },
       { ...FRESH, recent_success: 1 },
       FRESH,
     ]

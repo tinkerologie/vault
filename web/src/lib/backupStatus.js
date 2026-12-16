@@ -91,7 +91,9 @@ function storageSummary(names) {
 function staleSummary(jobs) {
   if (jobs.length !== 1) return `${jobs.length} jobs have no recent backup`
   const { name, enabled, last_success_at: last } = jobs[0]
-  return `${enabled ? 'Job' : 'Disabled job'} "${name}" last backed up ${String(last).slice(0, 10)}`
+  const label = `${enabled ? 'Job' : 'Disabled job'} "${name}"`
+  if (!last) return `${label} has never backed up`
+  return `${label} last backed up ${String(last).slice(0, 10)}`
 }
 
 function verdict(state, tone, title, detail, issues = []) {
