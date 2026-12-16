@@ -11,7 +11,9 @@ import (
 // WalkManifestClosure walks the dedup manifest graph rooted at the given
 // top-level manifest IDs and returns every reachable chunk ID, partitioned
 // into manifest chunks (the tops plus any nested container-volume
-// sub-manifests) and leaf data chunks. The returned slices are de-duplicated.
+// sub-manifests) and leaf chunks (file data, installer payloads, and any
+// segment chunks belonging to segmented manifests). The returned slices are
+// de-duplicated.
 //
 // Why this exists: container manifests reference file data only *indirectly*.
 // Each `__vol__<dest>` entry's single chunk is a sub-manifest ID (a
@@ -40,17 +42,20 @@ func WalkManifestClosure(repo *dedup.Repo, tops []dedup.ID) (manifests, data []d
 	}
 	seen := make(map[dedup.ID]struct{})
 
-	var walk func(id dedup.ID) error
-	walk = func(id dedup.ID) error {
-		if _, ok := seen[id]; ok {
-			return nil
-		}
+	var walkDecoded func(id dedup.ID, m dedup.Manifest, segments []dedup.ID) error
+	walkDecoded = func(id dedup.ID, m dedup.Manifest, segments []dedup.ID) error {
 		seen[id] = struct{}{}
 		manifests = append(manifests, id)
 
-		m, err := repo.GetManifest(id)
-		if err != nil {
-			return fmt.Errorf("walk manifest %x: %w", id[:8], err)
+		// Include any segment chunks of a segmented manifest in data (not
+		// manifests, because callers like RunGC decode every entry in
+		// manifests as a full manifest) so quick/deep verify covers them too.
+		for _, segID := range segments {
+			if _, ok := seen[segID]; ok {
+				continue
+			}
+			seen[segID] = struct{}{}
+			data = append(data, segID)
 		}
 		for key, entry := range m.Files {
 			isVol := strings.HasPrefix(key, containerVolPrefix)
@@ -59,12 +64,13 @@ func WalkManifestClosure(repo *dedup.Repo, tops []dedup.ID) (manifests, data []d
 					continue
 				}
 				// A __vol__ entry's chunk is expected to be a sub-manifest.
-				// Confirm by decoding before recursing so a pathological data
-				// chunk under such a key can't derail the walk.
+				// Confirm by decoding once before recursing so a pathological
+				// data chunk under such a key can't derail the walk and large
+				// segmented sub-manifests are not fetched and decoded twice.
 				if isVol {
-					_, derr := repo.GetManifest(c)
+					subM, subSegments, derr := repo.GetManifestWithSegments(c)
 					if derr == nil {
-						if werr := walk(c); werr != nil {
+						if werr := walkDecoded(c, subM, subSegments); werr != nil {
 							return werr
 						}
 						continue
@@ -89,6 +95,17 @@ func WalkManifestClosure(repo *dedup.Repo, tops []dedup.ID) (manifests, data []d
 			}
 		}
 		return nil
+	}
+
+	walk := func(id dedup.ID) error {
+		if _, ok := seen[id]; ok {
+			return nil
+		}
+		m, segments, err := repo.GetManifestWithSegments(id)
+		if err != nil {
+			return fmt.Errorf("walk manifest %x: %w", id[:8], err)
+		}
+		return walkDecoded(id, m, segments)
 	}
 
 	for _, t := range tops {

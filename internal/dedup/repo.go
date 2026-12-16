@@ -630,39 +630,51 @@ var ErrNotManifest = errors.New("chunk is not a manifest")
 // transparently handles both layouts: a v1 single-chunk manifest, and a
 // SegmentedManifest envelope whose segments are reassembled before decoding.
 func (r *Repo) GetManifest(id ID) (Manifest, error) {
+	m, _, err := r.GetManifestWithSegments(id)
+	return m, err
+}
+
+// GetManifestWithSegments fetches and parses a manifest like GetManifest and
+// additionally returns the chunk IDs of any SegmentedManifest segments that
+// were reassembled to produce it (nil for a v1 single-chunk manifest).
+//
+// Callers that track chunk reachability or verify chunk closures (RunGC,
+// WalkManifestClosure) must use this so manifest segment chunks are protected
+// alongside the root envelope and data chunks.
+func (r *Repo) GetManifestWithSegments(id ID) (Manifest, []ID, error) {
 	body, err := r.Get(id)
 	if err != nil {
-		return Manifest{}, err
+		return Manifest{}, nil, err
 	}
 	if !isSegmentedManifest(body) {
 		m, err := DecodeManifest(body)
 		if err != nil {
-			return Manifest{}, fmt.Errorf("dedup: decode manifest: %w: %w", ErrNotManifest, err)
+			return Manifest{}, nil, fmt.Errorf("dedup: decode manifest: %w: %w", ErrNotManifest, err)
 		}
-		return m, nil
+		return m, nil, nil
 	}
 	var env SegmentedManifest
 	if err := json.Unmarshal(body, &env); err != nil {
-		return Manifest{}, fmt.Errorf("dedup: decode manifest envelope: %w: %w", ErrNotManifest, err)
+		return Manifest{}, nil, fmt.Errorf("dedup: decode manifest envelope: %w: %w", ErrNotManifest, err)
 	}
 	// PutManifest only segments a manifest too big for one chunk, so an envelope
 	// with no segments is file data that happens to look like one.
 	if len(env.Segments) == 0 {
-		return Manifest{}, fmt.Errorf("dedup: manifest envelope has no segments: %w", ErrNotManifest)
+		return Manifest{}, nil, fmt.Errorf("dedup: manifest envelope has no segments: %w", ErrNotManifest)
 	}
 	var buf bytes.Buffer
 	for i, segID := range env.Segments {
 		seg, err := r.Get(segID)
 		if err != nil {
-			return Manifest{}, fmt.Errorf("dedup: get manifest segment %d/%d: %w", i+1, len(env.Segments), err)
+			return Manifest{}, nil, fmt.Errorf("dedup: get manifest segment %d/%d: %w", i+1, len(env.Segments), err)
 		}
 		buf.Write(seg)
 	}
 	m, err := DecodeManifest(buf.Bytes())
 	if err != nil {
-		return Manifest{}, fmt.Errorf("dedup: decode reassembled manifest: %w", err)
+		return Manifest{}, nil, fmt.Errorf("dedup: decode reassembled manifest: %w", err)
 	}
-	return m, nil
+	return m, env.Segments, nil
 }
 
 // Stats returns a snapshot of dedup metrics for this destination. Cheap;

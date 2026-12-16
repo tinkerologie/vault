@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -448,5 +449,99 @@ func TestCollectLiveManifestIDsFromMetadataItemManifests(t *testing.T) {
 	}
 	if len(ids) != 2 {
 		t.Errorf("got %d live IDs, want 2: %x", len(ids), ids)
+	}
+}
+
+// Regression test for #867 at the Runner GC seam: multiple restore points
+// referencing the same segmented manifest remain readable and pass consecutive
+// CollectLiveManifestIDs + RunGC cycles (with compaction enabled).
+func TestCollectLiveManifestIDsAndGCPreserveSegmentedManifest(t *testing.T) {
+	t.Parallel()
+	r, database, storageDir := setupTestRunner(t)
+	r.serverKey = testServerKey()
+	dest := makeDedupDest(t, database, storageDir)
+
+	jobID, err := database.CreateJob(db.Job{
+		Name: "02-Docker-Config-Build-Recovery", BackupTypeChain: "full", StorageDestID: dest.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	if err != nil {
+		t.Fatalf("NewAdapter: %v", err)
+	}
+	defer storage.CloseAdapter(adapter)
+	repo, err := dedup.InitRepo(database, adapter, dest.ID, r.serverKey)
+	if err != nil {
+		t.Fatalf("InitRepo: %v", err)
+	}
+
+	leafID, err := repo.Put([]byte("security-updates-payload"))
+	if err != nil {
+		t.Fatalf("Put leaf: %v", err)
+	}
+	files := make(map[string]dedup.ManifestEntry, 12000)
+	longPrefix := strings.Repeat("subdir/", 40)
+	for i := range 12000 {
+		files[fmt.Sprintf("%sfile-%06d.dat", longPrefix, i)] = dedup.ManifestEntry{
+			Mode:    0o644,
+			ModTime: "2026-12-14T00:00:00Z",
+			Size:    24,
+			Chunks:  []dedup.ID{leafID},
+		}
+	}
+	mID, err := repo.PutManifest("security-updates", dedup.Manifest{
+		Version: dedup.ManifestVersion,
+		Item:    "security-updates",
+		Files:   files,
+	})
+	if err != nil {
+		t.Fatalf("PutManifest: %v", err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Retain multiple restore points referencing the same segmented manifest.
+	for i := range 3 {
+		runID, err := database.CreateJobRun(db.JobRun{
+			JobID: jobID, Status: "completed", BackupType: "full",
+		})
+		if err != nil {
+			t.Fatalf("CreateJobRun %d: %v", i, err)
+		}
+		rpID, err := database.CreateRestorePoint(db.RestorePoint{
+			JobRunID: runID, JobID: jobID, BackupType: "full",
+			StoragePath: fmt.Sprintf("02-Docker-Config-Build-Recovery/%d_run", i+1),
+		})
+		if err != nil {
+			t.Fatalf("CreateRestorePoint %d: %v", i, err)
+		}
+		if err := database.SetRestorePointManifestID(rpID, mID[:]); err != nil {
+			t.Fatalf("SetRestorePointManifestID %d: %v", i, err)
+		}
+	}
+
+	live1, err := r.collectLiveManifestIDs(repo, dest.ID)
+	if err != nil {
+		t.Fatalf("first collectLiveManifestIDs: %v", err)
+	}
+	if len(live1) != 1 || live1[0] != mID {
+		t.Fatalf("live1 = %x, want [%x]", live1, mID)
+	}
+	if _, err := dedup.RunGC(repo, live1, dedup.GCOptions{CompactMinDeadRatio: 0.01}); err != nil {
+		t.Fatalf("first RunGC: %v", err)
+	}
+	if _, err := repo.GetManifest(mID); err != nil {
+		t.Fatalf("GetManifest after first GC: %v", err)
+	}
+
+	live2, err := r.collectLiveManifestIDs(repo, dest.ID)
+	if err != nil {
+		t.Fatalf("second collectLiveManifestIDs: %v", err)
+	}
+	if _, err := dedup.RunGC(repo, live2, dedup.GCOptions{CompactMinDeadRatio: 0.01}); err != nil {
+		t.Fatalf("second RunGC: %v", err)
 	}
 }

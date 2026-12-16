@@ -60,9 +60,15 @@ func RunGC(r *Repo, live []ID, opts GCOptions) (GCResult, error) {
 	reachable := make(map[ID]struct{}, 1024)
 	for _, mID := range live {
 		reachable[mID] = struct{}{} // the manifest's own chunk is reachable too
-		m, err := r.GetManifest(mID)
+		m, segments, err := r.GetManifestWithSegments(mID)
 		if err != nil {
 			return res, fmt.Errorf("gc: load manifest %x: %w", mID, err)
+		}
+		// Segmented manifests store their JSON body across separate segment
+		// chunks referenced by the root envelope; mark every segment reachable
+		// so neither sweep nor compaction can drop them (#867).
+		for _, segID := range segments {
+			reachable[segID] = struct{}{}
 		}
 		for _, f := range m.Files {
 			for _, c := range f.Chunks {
