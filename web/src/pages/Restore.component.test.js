@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte'
 
 const routerState = vi.hoisted(() => ({ hash: '#/restore' }))
 
@@ -22,6 +22,13 @@ vi.mock('../lib/api.js', () => ({
     listJobsForRestore: vi.fn(),
     getRunnerStatus: vi.fn(),
     getRestorePoints: vi.fn(),
+    getRestorePointContents: vi.fn(),
+    preflightRestore: vi.fn(),
+    restoreWriteTargets: vi.fn(),
+    restoreJob: vi.fn(),
+    getRun: vi.fn(),
+    getRunLogs: vi.fn(),
+    getJobHistory: vi.fn(),
     listRestoreRequests: vi.fn(),
     listMounts: vi.fn(),
     getAppdataMigrationSession: vi.fn(),
@@ -606,6 +613,141 @@ describe('Restore page — Imported History Jobs (#808)', () => {
     expect(await screen.findByText(/Created Vault Job "AppData Backup"/i)).toBeTruthy()
     await waitFor(() => {
       expect(screen.queryByRole('button', { name: /Convert to Vault Job/i })).toBeNull()
+    })
+  })
+})
+
+describe('Restore page — historical items sharing a name with different types (#843)', () => {
+  const reusedNameJob = {
+    id: 1,
+    name: 'Mixed Job',
+    job_kind: 'standard',
+    enabled: true,
+    encryption: 'none',
+    items: [],
+    historical_items: [
+      { item_name: 'app', item_type: 'container', last_backup_at: '2026-10-03T02:00:00Z', restore_points: 1 },
+      { item_name: 'app', item_type: 'folder', last_backup_at: '2026-10-02T02:00:00Z', restore_points: 2 },
+    ],
+  }
+
+  const folderPoint = {
+    id: 101,
+    job_id: 1,
+    backup_type: 'full',
+    created_at: '2026-10-02T02:00:00Z',
+    size_bytes: 1024,
+    metadata: JSON.stringify({ item_sizes: { app: 1024 }, item_types: { app: 'folder' } }),
+  }
+
+  const containerPoint = {
+    id: 102,
+    job_id: 1,
+    backup_type: 'full',
+    created_at: '2026-10-03T02:00:00Z',
+    size_bytes: 2048,
+    metadata: JSON.stringify({ item_sizes: { app: 2048 }, item_types: { app: 'container' } }),
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    routerState.hash = '#/restore'
+    api.getRunnerStatus.mockResolvedValue({ active: false })
+    api.listRestoreRequests.mockResolvedValue({ requests: [] })
+    api.listMounts.mockResolvedValue([])
+    api.listJobsForRestore.mockResolvedValue([reusedNameJob])
+    api.getRestorePoints.mockResolvedValue([containerPoint, folderPoint])
+    api.preflightRestore.mockResolvedValue({ ok: true, checks: [{ id: 'storage', label: 'Storage reachable', status: 'ok' }] })
+    api.restoreWriteTargets.mockResolvedValue({ items: [] })
+    api.restoreJob.mockResolvedValue({ message: 'restore started' })
+  })
+
+  it('shows both app entries distinctly and restores the chosen folder type with its Restore Point', async () => {
+    render(Restore)
+
+    const containerCard = await screen.findByRole('button', { name: /app\s+Container/i })
+    const folderCard = screen.getByRole('button', { name: /app\s+Folder/i })
+    expect(containerCard).toBeTruthy()
+    expect(folderCard).toBeTruthy()
+
+    await fireEvent.click(folderCard)
+    await fireEvent.click(screen.getByRole('button', { name: /^Next/ }))
+
+    // Only the folder Restore Point (101) covers app (Folder), not the container point (102).
+    const pointBtns = await waitFor(() => {
+      const btns = screen.getAllByRole('button', { pressed: false }).filter((b) => b.getAttribute('aria-describedby')?.includes('-rp-'))
+      expect(btns).toHaveLength(1)
+      return btns
+    })
+    expect(pointBtns[0].getAttribute('aria-describedby')).toContain('-rp-101')
+
+    await fireEvent.click(pointBtns[0])
+    await fireEvent.click(await screen.findByRole('radio', { name: 'Custom destination' }))
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Custom restore destination' }), { target: { value: '/mnt/user/restored-app' } })
+    await fireEvent.click(screen.getByRole('button', { name: /Run checks|Re-check/ }))
+
+    await waitFor(() => {
+      expect(api.preflightRestore).toHaveBeenCalledWith(1, 101, expect.objectContaining({
+        items: ['app'],
+        item_types: { app: 'folder' },
+        destination: '/mnt/user/restored-app',
+      }))
+    })
+
+    const startBtn = screen.getAllByRole('button', { name: /Start Restore/ })[0]
+    await waitFor(() => expect(startBtn.disabled).toBe(false))
+    await fireEvent.click(startBtn)
+    const dialog = await screen.findByRole('dialog', { name: 'Restore and Delete Extra Files' })
+    await fireEvent.input(within(dialog).getByRole('textbox'), { target: { value: 'RESTORE' } })
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Start Restore' }))
+
+    await waitFor(() => {
+      expect(api.restoreJob).toHaveBeenCalledWith(1, expect.objectContaining({
+        restore_point_id: 101,
+        items: ['app'],
+        item_types: { app: 'folder' },
+        destination: '/mnt/user/restored-app',
+      }))
+    })
+  })
+
+  it('restores the chosen container type with its own Restore Point', async () => {
+    render(Restore)
+
+    const containerCard = await screen.findByRole('button', { name: /app\s+Container/i })
+    await fireEvent.click(containerCard)
+    await fireEvent.click(screen.getByRole('button', { name: /^Next/ }))
+
+    const pointBtns = await waitFor(() => {
+      const btns = screen.getAllByRole('button', { pressed: false }).filter((b) => b.getAttribute('aria-describedby')?.includes('-rp-'))
+      expect(btns).toHaveLength(1)
+      return btns
+    })
+    expect(pointBtns[0].getAttribute('aria-describedby')).toContain('-rp-102')
+
+    await fireEvent.click(pointBtns[0])
+    await fireEvent.click(await screen.findByRole('button', { name: /Run checks|Re-check/ }))
+
+    await waitFor(() => {
+      expect(api.preflightRestore).toHaveBeenCalledWith(1, 102, expect.objectContaining({
+        items: ['app'],
+        item_types: { app: 'container' },
+      }))
+    })
+
+    const startBtn = screen.getAllByRole('button', { name: /Start Restore/ })[0]
+    await waitFor(() => expect(startBtn.disabled).toBe(false))
+    await fireEvent.click(startBtn)
+    const dialog = await screen.findByRole('dialog', { name: 'Restore and Delete Extra Files' })
+    await fireEvent.input(within(dialog).getByRole('textbox'), { target: { value: 'RESTORE' } })
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Start Restore' }))
+
+    await waitFor(() => {
+      expect(api.restoreJob).toHaveBeenCalledWith(1, expect.objectContaining({
+        restore_point_id: 102,
+        items: ['app'],
+        item_types: { app: 'container' },
+      }))
     })
   })
 })

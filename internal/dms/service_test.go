@@ -16,6 +16,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/outbound/outboundtest"
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 type serviceFixture struct {
@@ -398,7 +399,7 @@ func TestRunChecksInAfterStartupThenOnInterval(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { f.svc.Run(ctx); close(done) }()
-	waitFor(t, func() bool { return len(f.fake.got()) >= 3 })
+	testutil.Eventually(t, func() bool { return len(f.fake.got()) >= 3 }, 0)
 	cancel()
 	select {
 	case <-done:
@@ -438,7 +439,7 @@ func TestRunIdlesWhileDisabledAndWakesOnReconfigure(t *testing.T) {
 	}
 	f.global(nil)
 	f.svc.Reconfigure()
-	waitFor(t, func() bool { return len(f.fake.got()) == 1 })
+	testutil.Eventually(t, func() bool { return len(f.fake.got()) == 1 }, 0)
 	cancel()
 	<-done
 }
@@ -455,18 +456,6 @@ func TestIntervals(t *testing.T) {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-}
-
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("condition not met in time")
 }
 
 func TestNilServiceIsSafe(t *testing.T) {
@@ -511,7 +500,7 @@ func TestStorageFailuresAreReportedNotFatal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { f.svc.Run(ctx); close(done) }()
-	waitFor(t, func() bool {
+	testutil.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		for _, l := range f.logs {
@@ -520,7 +509,7 @@ func TestStorageFailuresAreReportedNotFatal(t *testing.T) {
 			}
 		}
 		return false
-	})
+	}, 0)
 	cancel()
 	<-done
 }
@@ -608,7 +597,7 @@ func TestRunRetriesAFailedGlobalRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { f.svc.Run(ctx); close(done) }()
-	waitFor(t, func() bool { return len(f.fake.got()) == 1 })
+	testutil.Eventually(t, func() bool { return len(f.fake.got()) == 1 }, 0)
 	cancel()
 	<-done
 	if g := f.reload(0); g.LastStatus != db.DeadMansSwitchOK || g.LastError != "" {
@@ -629,7 +618,7 @@ func TestFailedGlobalReadIsRecordedForTheHealthSummary(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { f.svc.Run(ctx); close(done) }()
-	waitFor(t, func() bool { return calls.Load() >= 3 })
+	testutil.Eventually(t, func() bool { return calls.Load() >= 3 }, 0)
 	cancel()
 	<-done
 	g := f.reload(0)

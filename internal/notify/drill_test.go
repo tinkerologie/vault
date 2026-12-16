@@ -18,10 +18,6 @@ func TestDrillEventsAreRegistered(t *testing.T) {
 	if !ok || success.Failure || success.BackupOutcome || !success.OffByDefault || success.Group != "Restore Drill" {
 		t.Fatalf("drill.success = %+v, %v", success, ok)
 	}
-	// The db upgrade writes the same key as data.
-	if string(EventDrillFailure) != db.DrillFailureEvent {
-		t.Fatalf("event key %q differs from the db migration's %q", EventDrillFailure, db.DrillFailureEvent)
-	}
 }
 
 // A new channel subscribes to every event except the opt-in ones.

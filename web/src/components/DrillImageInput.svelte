@@ -15,6 +15,7 @@
    * - onvalidity(valid): told as the text is typed whether it is an image
    *   name, so the Job can refuse to save while it is not
    */
+  import { onDestroy, onMount } from 'svelte'
   let { name, kind = '', value = '', onchange, onvalidity } = $props()
 
   const LABELS = { postgres: 'PostgreSQL', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB', redis: 'Redis', valkey: 'Valkey' }
@@ -26,6 +27,13 @@
   const trimmed = $derived(text.trim())
   const valid = $derived(trimmed === '' || REF.test(trimmed))
   const engine = $derived(LABELS[kind] || 'database')
+
+  onMount(() => {
+    onvalidity?.(valid)
+  })
+  onDestroy(() => {
+    onvalidity?.(true)
+  })
 
   function check(e) {
     const next = e.currentTarget.value.trim()

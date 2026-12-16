@@ -10,8 +10,9 @@
    *   settings?: Record<string, string>,
    *   readOnly?: boolean,
    *   onsaved?: (settings: Record<string, string>) => void,
+   *   ondirtychange?: ((dirty: boolean) => void) | null,
    * }} */
-  let { settings = {}, readOnly = false, onsaved = () => {} } = $props()
+  let { settings = {}, readOnly = false, onsaved = () => {}, ondirtychange = null } = $props()
 
   const uid = $props.id()
   let saving = $state(false)
@@ -60,6 +61,7 @@
       timeoutMinutes={settings?.drill_container_timeout_minutes ?? '10'}
       {readOnly}
       {onsaved}
+      {ondirtychange}
     />
   </div>
 </section>

@@ -263,7 +263,7 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				log.Printf("jobs: listing restore points for job %d: %v", job.ID, err)
 			} else {
-				entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), jobItems, points))
+				entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), points))
 			}
 		}
 		result = append(result, entry)
@@ -281,16 +281,12 @@ type historicalItem struct {
 }
 
 // resolvedItemTypes returns each point's recorded item types, plus resolved
-// types for the untyped items no longer in the job (#835); history leaves the
-// job's own items to the job. If the evidence can't be read, it falls back to
+// types for untyped members (#835, #843) so historicalItems can filter
+// strictly by (name, type). If the evidence can't be read, it falls back to
 // the recorded types alone: an older untyped item then stays hidden, as
 // before, rather than the job's whole history disappearing.
-func (h *JobHandler) resolvedItemTypes(ctx context.Context, jobItems []db.JobItem, points []db.RestorePoint) map[int64]map[string]string {
-	inJob := make(map[string]bool, len(jobItems))
-	for _, item := range jobItems {
-		inJob[item.ItemName] = true
-	}
-	resolved, err := h.db.ResolveItemTypesContext(ctx, points, func(name string) bool { return !inJob[name] })
+func (h *JobHandler) resolvedItemTypes(ctx context.Context, points []db.RestorePoint) map[int64]map[string]string {
+	resolved, err := h.db.ResolveItemTypesContext(ctx, points, nil)
 	if err == nil {
 		return resolved
 	}
@@ -302,35 +298,45 @@ func (h *JobHandler) resolvedItemTypes(ctx context.Context, jobItems []db.JobIte
 	return resolved
 }
 
-// historicalItems lists the items recorded in points that are not in the job.
-// Only names with a recorded or resolved type (see db.ResolveItemTypesContext)
-// are listed, because a restore needs one; a name still in the job is left to
-// the job's own item. types holds each point's types, keyed by point ID.
+type historicalItemKey struct {
+	name string
+	kind string
+}
+
+// historicalItems lists the items recorded in points that are not in the job
+// with the same name and type (#843). Only (name, type) pairs with a recorded
+// or resolved type (see db.ResolveItemTypesContext) are listed, because a
+// restore needs one; a current job item hides only the matching (name, type).
+// types holds each point's types, keyed by point ID.
 func historicalItems(jobItems []db.JobItem, points []db.RestorePoint, types map[int64]map[string]string) []historicalItem {
-	current := make(map[string]struct{}, len(jobItems))
+	current := make(map[historicalItemKey]struct{}, len(jobItems))
 	for _, item := range jobItems {
-		current[item.ItemName] = struct{}{}
+		current[historicalItemKey{name: item.ItemName, kind: item.ItemType}] = struct{}{}
 	}
-	byName := map[string]*historicalItem{}
-	var order []string
+	byKey := map[historicalItemKey]*historicalItem{}
+	var order []historicalItemKey
 	for _, point := range points {
 		members, known := point.BackedUpItems()
 		if !known {
 			continue
 		}
 		for name, kind := range types[point.ID] {
+			if kind == "" {
+				continue
+			}
 			if _, member := members[name]; !member {
 				continue
 			}
-			if _, inJob := current[name]; inJob {
+			key := historicalItemKey{name: name, kind: kind}
+			if _, inJob := current[key]; inJob {
 				continue
 			}
 			created := point.CreatedAt.UTC().Format(time.RFC3339)
-			item, seen := byName[name]
+			item, seen := byKey[key]
 			if !seen {
 				item = &historicalItem{ItemName: name, ItemType: kind}
-				byName[name] = item
-				order = append(order, name)
+				byKey[key] = item
+				order = append(order, key)
 			}
 			item.RestorePoints++
 			if created > item.LastBackupAt {
@@ -338,10 +344,15 @@ func historicalItems(jobItems []db.JobItem, points []db.RestorePoint, types map[
 			}
 		}
 	}
-	sort.Strings(order)
+	slices.SortFunc(order, func(a, b historicalItemKey) int {
+		if c := strings.Compare(a.name, b.name); c != 0 {
+			return c
+		}
+		return strings.Compare(a.kind, b.kind)
+	})
 	out := make([]historicalItem, 0, len(order))
-	for _, name := range order {
-		out = append(out, *byName[name])
+	for _, key := range order {
+		out = append(out, *byKey[key])
 	}
 	return out
 }
@@ -369,7 +380,7 @@ func (h *JobHandler) Create(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusCreated, struct {
 		db.Job
 		Items      []db.JobItem  `json:"items"`
-		Advisories []jobAdvisory `json:"advisories,omitempty"`
+		Advisories []JobAdvisory `json:"advisories,omitempty"`
 	}{job, items, h.jobAdvisories(job, items)})
 }
 
@@ -415,7 +426,7 @@ func (h *JobHandler) Update(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, struct {
 		db.Job
 		Items      []db.JobItem  `json:"items"`
-		Advisories []jobAdvisory `json:"advisories,omitempty"`
+		Advisories []JobAdvisory `json:"advisories,omitempty"`
 	}{job, items, h.jobAdvisories(job, items)})
 }
 
@@ -749,16 +760,26 @@ func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.Resp
 // itemType resolves an item's type ("container", "folder", "plugin", …).
 //
 // The Restore Point's own record comes first: it describes the data being
-// browsed, and it outlives the item's place in the job (#669). The job's item
-// is the fallback for points made before item types were recorded, and for an
-// item that has left the job, the type resolved from the job's other points
-// and the point's backup run (#835). Returns "" when nothing knows the item.
+// browsed, and it outlives the item's place in the job (#669). For untyped
+// points that hold the item, evidence from the backup run and sibling points
+// is checked next (#835, #843) so a current job item that later reused the
+// same name with a different type cannot misclassify the older point. The
+// job's current item is the last fallback for legacy points with neither
+// recorded types nor run-log evidence. Returns "" when nothing knows the item.
 // Callers treat that as "not a container", which is the safe default: it
 // leaves manifest keys untouched rather than dropping paths that only look
 // synthetic.
 func (h *JobHandler) itemType(ctx context.Context, jobID int64, rp db.RestorePoint, itemName string) string {
 	if kind := rp.RecordedItemTypes()[itemName]; kind != "" {
 		return kind
+	}
+	// Only an item this point holds can have evidence worth reading.
+	if members, known := rp.BackedUpItems(); known {
+		if _, member := members[itemName]; member {
+			if kind := h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]; kind != "" {
+				return kind
+			}
+		}
 	}
 	items, err := h.db.GetJobItems(jobID)
 	if err != nil {
@@ -772,13 +793,7 @@ func (h *JobHandler) itemType(ctx context.Context, jobID int64, rp db.RestorePoi
 			return it.ItemType
 		}
 	}
-	// Only an item this point holds can have evidence worth reading.
-	if members, known := rp.BackedUpItems(); !known {
-		return ""
-	} else if _, member := members[itemName]; !member {
-		return ""
-	}
-	return h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]
+	return ""
 }
 
 // resolvedPointItemTypes returns a function that resolves the types of the
@@ -1543,9 +1558,10 @@ func (h *JobHandler) parseRestoreScope(w http.ResponseWriter, r *http.Request) (
 		return restoreScope{}, false
 	}
 	var req struct {
-		Passphrase  string   `json:"passphrase"`
-		Destination string   `json:"destination"`
-		Items       []string `json:"items"`
+		Passphrase  string            `json:"passphrase"`
+		Destination string            `json:"destination"`
+		Items       []string          `json:"items"`
+		ItemTypes   map[string]string `json:"item_types"`
 	}
 	// The body can be empty or contain exactly one JSON value.
 	decoder := json.NewDecoder(r.Body)
@@ -1598,7 +1614,7 @@ func (h *JobHandler) parseRestoreScope(w http.ResponseWriter, r *http.Request) (
 			respondInternalError(w, fmt.Errorf("fetching job items: %w", err))
 			return restoreScope{}, false
 		}
-		targets, err = resolveNamedRestoreTargets(jobItems, rp, req.Items, h.resolvedPointItemTypes(r.Context(), rp))
+		targets, err = resolveNamedRestoreTargets(jobItems, rp, req.Items, req.ItemTypes, h.resolvedPointItemTypes(r.Context(), rp))
 		if err != nil {
 			respondError(w, http.StatusBadRequest, err.Error())
 			return restoreScope{}, false
@@ -1683,22 +1699,32 @@ type restoreTarget struct {
 	Type string
 }
 
-// resolveNamedRestoreTargets resolves each requested name to a type: the
-// job's item first, then the type the Restore Point recorded, so an item that
-// has left its job can still be restored from points that hold it (#669). A
-// name the job and the point record with different types is refused. A name
-// neither knows takes the type resolved from evidence, when resolve is given
-// and finds one (#835). Membership of the point is still checked by
-// validateRestorePointTargets.
-func resolveNamedRestoreTargets(jobItems []db.JobItem, point db.RestorePoint, names []string, resolve func(names []string) map[string]string) ([]restoreTarget, error) {
+// resolveNamedRestoreTargets resolves each requested name to a type. When
+// requestedTypes names a type for an item (e.g. a historical entry chosen from
+// the Restore wizard when the job now holds another type under the same name,
+// #843), that type is validated against the Restore Point's recorded or
+// resolved type (or a matching current job item on legacy untyped points).
+// Otherwise, the job's item is used first, then the type the Restore Point
+// recorded (#669), refusing a name the job and the point record with different
+// types. A name neither knows takes the type resolved from evidence, when
+// resolve is given and finds one (#835). Membership of the point is still
+// checked by validateRestorePointTargets.
+func resolveNamedRestoreTargets(jobItems []db.JobItem, point db.RestorePoint, names []string, requestedTypes map[string]string, resolve func(names []string) map[string]string) ([]restoreTarget, error) {
 	types := make(map[string]string, len(jobItems))
+	jobPairs := make(map[historicalItemKey]bool, len(jobItems))
 	for _, item := range jobItems {
 		types[item.ItemName] = item.ItemType
+		jobPairs[historicalItemKey{name: item.ItemName, kind: item.ItemType}] = true
 	}
 	recorded := point.RecordedItemTypes()
 	var unknown []string
 	for _, name := range names {
-		if _, inJob := types[name]; !inJob && recorded[name] == "" {
+		if recorded[name] != "" {
+			continue
+		}
+		if requestedTypes[name] != "" {
+			unknown = append(unknown, name)
+		} else if _, inJob := types[name]; !inJob {
 			unknown = append(unknown, name)
 		}
 	}
@@ -1708,6 +1734,27 @@ func resolveNamedRestoreTargets(jobItems []db.JobItem, point db.RestorePoint, na
 	}
 	targets := make([]restoreTarget, 0, len(names))
 	for _, name := range names {
+		if reqType := requestedTypes[name]; reqType != "" {
+			pointType := recorded[name]
+			if pointType == "" {
+				pointType = inferred[name]
+			}
+			if pointType != "" {
+				if pointType != reqType {
+					return nil, itemTypeChangedError(name, pointType, reqType)
+				}
+				targets = append(targets, restoreTarget{Name: name, Type: reqType})
+				continue
+			}
+			if jobPairs[historicalItemKey{name: name, kind: reqType}] {
+				targets = append(targets, restoreTarget{Name: name, Type: reqType})
+				continue
+			}
+			if jobType, inJob := types[name]; inJob {
+				return nil, itemTypeChangedError(name, jobType, reqType)
+			}
+			return nil, fmt.Errorf("item not found in job or restore point: %s", name)
+		}
 		itemType, ok := types[name]
 		pointType := recorded[name]
 		if !ok && pointType == "" {
@@ -1729,20 +1776,20 @@ func resolveNamedRestoreTargets(jobItems []db.JobItem, point db.RestorePoint, na
 }
 
 // removedItemWithoutLocation returns the first folder or ZFS target that is no
-// longer in the job. Its original location comes from the job's item, so
-// restoring it needs an explicit destination (#669). Containers and VMs
-// restore from their saved configuration and don't need one.
+// longer in the job with that name and type. Its original location comes from
+// the job's item, so restoring it needs an explicit destination (#669, #843).
+// Containers and VMs restore from their saved configuration and don't need one.
 func removedItemWithoutLocation(jobID int64, targets []restoreTarget, database *db.DB) (string, error) {
 	items, err := database.GetJobItems(jobID)
 	if err != nil {
 		return "", fmt.Errorf("loading job items: %w", err)
 	}
-	inJob := make(map[string]bool, len(items))
+	inJob := make(map[historicalItemKey]bool, len(items))
 	for _, item := range items {
-		inJob[item.ItemName] = true
+		inJob[historicalItemKey{name: item.ItemName, kind: item.ItemType}] = true
 	}
 	for _, t := range targets {
-		if !inJob[t.Name] && (t.Type == "folder" || t.Type == "zfs") {
+		if !inJob[historicalItemKey{name: t.Name, kind: t.Type}] && (t.Type == "folder" || t.Type == "zfs") {
 			return t.Name, nil
 		}
 	}
@@ -1783,12 +1830,13 @@ func restoreDestinationForTargets(dest string, targets []restoreTarget) (string,
 //	POST /api/v1/jobs/{id}/restore
 func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		RestorePointID int64    `json:"restore_point_id"`
-		Items          []string `json:"items"`
-		ItemName       string   `json:"item_name"`
-		ItemType       string   `json:"item_type"`
-		Destination    string   `json:"destination"`
-		Passphrase     string   `json:"passphrase"`
+		RestorePointID int64             `json:"restore_point_id"`
+		Items          []string          `json:"items"`
+		ItemTypes      map[string]string `json:"item_types"`
+		ItemName       string            `json:"item_name"`
+		ItemType       string            `json:"item_type"`
+		Destination    string            `json:"destination"`
+		Passphrase     string            `json:"passphrase"`
 		// FilePaths is the optional per-item include-list used by the
 		// partial-restore file picker. Keys are item names; values are
 		// tar entry paths chosen from the index sidecar. Items absent
@@ -1887,7 +1935,7 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(req.Items) > 0 {
-			targets, err = resolveNamedRestoreTargets(jobItems, *found, req.Items, h.resolvedPointItemTypes(r.Context(), *found))
+			targets, err = resolveNamedRestoreTargets(jobItems, *found, req.Items, req.ItemTypes, h.resolvedPointItemTypes(r.Context(), *found))
 			if err != nil {
 				respondError(w, http.StatusBadRequest, err.Error())
 				return

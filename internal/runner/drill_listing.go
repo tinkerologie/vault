@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -108,14 +107,17 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 			}
 		}
 		steps = append(steps, step)
-		if sizes, ok := step.ItemSizes(); ok {
-			listing.DownloadBytes += max(sizes[itemName], 0)
+		if itemType != "container" {
+			if sizes, ok := step.ItemSizes(); ok {
+				listing.DownloadBytes += max(sizes[itemName], 0)
+			}
 		}
 	}
 	if len(steps) == 0 {
 		return drill.Listing{}, drill.ErrNoListing
 	}
 	newest := chain[len(chain)-1]
+	catalogs := make(map[int64]stepCatalog, len(steps))
 
 	// The newest point's effective listing is the item as this point
 	// restores it. A backup made before listings has none for any volume.
@@ -123,9 +125,15 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 	if err != nil {
 		return drill.Listing{}, err
 	}
+	catalogs[newest.ID] = stepCatalog{entries: eff.entries, vols: eff.vols}
 	switch {
 	case eff.found && len(eff.missing) == 0:
 		listing.Files = eff.files
+		if itemType == "container" {
+			if err := r.populateContainerDownloadSteps(ctx, adapter, steps, itemName, pass, catalogs, &listing); err != nil {
+				return drill.Listing{}, err
+			}
+		}
 		return listing, nil
 	case eff.found && len(eff.present) > 0:
 		return drill.Listing{}, fmt.Errorf("volume %s: %w", eff.missing[0], errDrillListingIncomplete)
@@ -142,6 +150,7 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 		if err != nil {
 			return drill.Listing{}, err
 		}
+		catalogs[step.ID] = stepCatalog{entries: idx.entries, vols: idx.vols}
 		if !idx.found {
 			if len(steps) == 1 {
 				return drill.Listing{}, drill.ErrNoListing
@@ -177,6 +186,11 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 		listing.Files = append(listing.Files, f)
 	}
 	sort.Slice(listing.Files, func(i, j int) bool { return listing.Files[i].Path < listing.Files[j].Path })
+	if itemType == "container" {
+		if err := r.populateContainerDownloadSteps(ctx, adapter, steps, itemName, pass, catalogs, &listing); err != nil {
+			return drill.Listing{}, err
+		}
+	}
 	return listing, nil
 }
 
@@ -253,7 +267,9 @@ func (r *Runner) drillSidecarFiles(ctx context.Context, adapter storage.Adapter,
 
 	if itemType == "container" {
 		if _, ok := byName["volumes.json"]; ok || byName["volumes.json.age"] != "" {
-			return drillVolumeFiles(adapter, byName, suffix, pass, read)
+			sf, err := drillVolumeFiles(adapter, byName, suffix, pass, read)
+			sf.entries = entries
+			return sf, err
 		}
 	}
 	var names []string
@@ -264,7 +280,7 @@ func (r *Runner) drillSidecarFiles(ctx context.Context, adapter storage.Adapter,
 	}
 	sort.Strings(names)
 	if len(names) == 0 {
-		return sidecarFiles{}, nil
+		return sidecarFiles{entries: entries}, nil
 	}
 	if len(names) > 1 {
 		// A folder has one archive. Two lists cannot both be the item.
@@ -274,7 +290,49 @@ func (r *Runner) drillSidecarFiles(ctx context.Context, adapter storage.Adapter,
 	if err != nil {
 		return sidecarFiles{}, fmt.Errorf("reading %s: %w: %w", names[0], errDrillListingIncomplete, err)
 	}
-	return sidecarFiles{files: idx.Files, found: true}, nil
+	return sidecarFiles{files: idx.Files, found: true, entries: entries}, nil
+}
+
+type stepCatalog struct {
+	entries []storage.FileInfo
+	vols    []classicVolumeEntry
+}
+
+func (r *Runner) populateContainerDownloadSteps(
+	ctx context.Context,
+	adapter storage.Adapter,
+	steps []db.RestorePoint,
+	itemName, pass string,
+	catalogs map[int64]stepCatalog,
+	listing *drill.Listing,
+) error {
+	for _, step := range steps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cat, ok := catalogs[step.ID]
+		if !ok {
+			entries, err := adapter.List(path.Join(step.StoragePath, itemName))
+			if err != nil {
+				if storage.IsNotExist(err) {
+					continue
+				}
+				return fmt.Errorf("listing step %d files: %w", step.ID, err)
+			}
+			byName := make(map[string]string, len(entries))
+			for _, e := range entries {
+				if !e.IsDir {
+					byName[path.Base(e.Path)] = e.Path
+				}
+			}
+			vols, _, _ := readClassicVolumesJSON(adapter, byName, pass)
+			cat = stepCatalog{entries: entries, vols: vols}
+		}
+		sd := buildContainerStepDownload(cat.entries, parseItemChecksums(step.Metadata, itemName), cat.vols)
+		listing.DownloadSteps = append(listing.DownloadSteps, sd)
+		listing.DownloadBytes += sd.TotalBytes()
+	}
+	return nil
 }
 
 // sidecarFiles is one point's sidecar for an item. For a container, missing
@@ -284,32 +342,19 @@ type sidecarFiles struct {
 	files            []engine.TarIndexEntry
 	found            bool
 	missing, present []string
+	entries          []storage.FileInfo
+	vols             []classicVolumeEntry
 }
 
 // drillVolumeFiles merges a container's per-volume sidecars. A volume whose
 // sidecar cannot be read is an error; one this point does not hold is
 // reported in missing for the caller to judge.
 func drillVolumeFiles(adapter storage.Adapter, byName map[string]string, suffix, pass string, read func(string) (engine.TarIndex, bool, error)) (sidecarFiles, error) {
-	p := byName["volumes.json"]
-	if p == "" {
-		p = byName["volumes.json.age"]
-	}
-	rc, err := openDrillSidecar(adapter, p, pass)
+	volumes, _, err := readClassicVolumesJSON(adapter, byName, pass)
 	if err != nil {
-		return sidecarFiles{}, fmt.Errorf("reading volumes.json: %w: %w", errDrillListingIncomplete, err)
+		return sidecarFiles{}, fmt.Errorf("%w: %w", errDrillListingIncomplete, err)
 	}
-	var volumes []struct {
-		Destination string `json:"destination"`
-		BackedUp    bool   `json:"backed_up"`
-		Archive     string `json:"archive,omitempty"`
-		IsFile      bool   `json:"is_file,omitempty"`
-	}
-	err = bounded.DecodeJSON(rc, bounded.ManifestBytes, &volumes)
-	_ = rc.Close()
-	if err != nil {
-		return sidecarFiles{}, fmt.Errorf("reading volumes.json: %w: %w", errDrillListingIncomplete, err)
-	}
-	out := sidecarFiles{found: true}
+	out := sidecarFiles{found: true, vols: volumes}
 	for _, v := range volumes {
 		if !v.BackedUp || v.Archive == "" || v.Destination == "" {
 			continue

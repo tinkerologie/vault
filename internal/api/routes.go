@@ -46,10 +46,6 @@ func keyByRemoteAddr(r *http.Request) (string, error) {
 // submitted passphrase with bcrypt (issue #564).
 const setEncryptionRatePerMinute = 10
 
-// channelTestRatePerMinute limits Notification Channel test sends, which
-// make outbound requests to operator-chosen endpoints.
-const channelTestRatePerMinute = 10
-
 const (
 	recoveryCatalogRoute  = "/recovery/catalog"
 	restorePointsRoute    = "/recovery/restore-points"
@@ -255,7 +251,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// the outbound SSRF policy and are rate limited like channel tests.
 		dmsH := handlers.NewDeadMansSwitchHandler(s.db, s.config.Version)
 		s.deadMansSwitchHandler = dmsH
-		dmsTestLimit := httprate.LimitBy(channelTestRatePerMinute, time.Minute, keyByRemoteAddr)
+		dmsTestLimit := httprate.LimitBy(handlers.ChannelTestRatePerMinute, time.Minute, keyByRemoteAddr)
 
 		r.Route("/jobs", func(r chi.Router) {
 			if s.config.ReadOnly {
@@ -405,7 +401,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			if s.config.ReadOnly {
 				r.Use(ReadOnlyGuard)
 			}
-			testLimit := httprate.LimitBy(channelTestRatePerMinute, time.Minute, keyByRemoteAddr)
+			testLimit := httprate.LimitBy(handlers.ChannelTestRatePerMinute, time.Minute, keyByRemoteAddr)
 			r.Get("/events", notifyH.Events)
 			r.Get("/channels", notifyH.List)
 			r.Post("/channels", notifyH.Create)

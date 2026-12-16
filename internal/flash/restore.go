@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/safepath"
 )
 
 // ErrBootOverwrite refuses restoring a Flash Drive Backup onto the live USB
@@ -58,14 +59,14 @@ func CheckRestoreTarget(target string) error {
 		return ErrBootOverwrite
 	}
 	resolvedBoot := boot
-	if rb, err := followLinks(boot); err == nil {
+	if rb, err := safepath.FollowLinks(boot); err == nil {
 		resolvedBoot = rb
 	}
 	// Both readings count: the kernel's, which applies ".." after the links
 	// before it (from the path as written), and the cleaned one a restore
 	// that cleans the path first would use.
 	for _, p := range []string{trimmed, cleaned} {
-		resolved, err := followLinks(p)
+		resolved, err := safepath.FollowLinks(p)
 		if err != nil {
 			return fmt.Errorf("%w: %w %q: %v", ErrBootOverwrite, ErrUnresolvedTarget, cleaned, err)
 		}
@@ -97,14 +98,14 @@ func CheckBootRootTarget(target string) error {
 	cleaned := filepath.Clean(trimmed)
 	boot := filepath.Clean(bootRoot)
 	bootReadings := []string{boot}
-	if rb, err := followLinks(boot); err == nil && rb != boot {
+	if rb, err := safepath.FollowLinks(boot); err == nil && rb != boot {
 		bootReadings = append(bootReadings, rb)
 	}
 	readings := []string{cleaned}
 	for _, p := range []string{trimmed, cleaned} {
 		// An unresolvable path cannot be written either; the lexical
 		// reading above still applies.
-		if resolved, err := followLinks(p); err == nil {
+		if resolved, err := safepath.FollowLinks(p); err == nil {
 			readings = append(readings, resolved)
 		}
 	}
@@ -134,70 +135,6 @@ func sameFileAsBoot(boot, target string) bool {
 		}
 	}
 	return false
-}
-
-// maxLinks bounds the symlinks followLinks resolves, like the kernel's
-// ELOOP limit, so a loop fails closed.
-const maxLinks = 40
-
-// followLinks resolves every symlink in p, component by component, and keeps
-// the part that does not exist yet. Unlike filepath.EvalSymlinks it also
-// follows a dangling link, so dest -> /boot/new (not created yet) still
-// resolves onto the boot drive. Any error but "does not exist" is returned.
-func followLinks(p string) (string, error) {
-	resolved := string(filepath.Separator)
-	rest := splitPath(p)
-	links := 0
-	for len(rest) > 0 {
-		part := rest[0]
-		rest = rest[1:]
-		if part == ".." {
-			resolved = filepath.Dir(resolved)
-			continue
-		}
-		next := filepath.Join(resolved, part)
-		info, err := os.Lstat(next)
-		if errors.Is(err, fs.ErrNotExist) {
-			// Nothing below a missing component exists, so no more links.
-			return filepath.Join(append([]string{next}, rest...)...), nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&fs.ModeSymlink == 0 {
-			resolved = next
-			continue
-		}
-		if links++; links > maxLinks {
-			return "", fmt.Errorf("more than %d symbolic links in %q", maxLinks, p)
-		}
-		target, err := os.Readlink(next)
-		if err != nil {
-			return "", err
-		}
-		// A relative target continues from the link's (resolved) folder.
-		// Its ".." components are applied one at a time, never cleaned
-		// lexically, because a component before them may be a link too.
-		more := splitPath(target)
-		if !filepath.IsAbs(target) {
-			more = append(splitPath(resolved), more...)
-		}
-		rest = append(more, rest...)
-		resolved = string(filepath.Separator)
-	}
-	return resolved, nil
-}
-
-// splitPath returns the components of an absolute path, without empty or
-// "." ones; ".." is kept for followLinks to apply after resolving links.
-func splitPath(p string) []string {
-	var parts []string
-	for _, part := range strings.Split(p, string(filepath.Separator)) {
-		if part != "" && part != "." {
-			parts = append(parts, part)
-		}
-	}
-	return parts
 }
 
 func onBoot(boot, p string) bool {

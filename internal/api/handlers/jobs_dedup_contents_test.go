@@ -360,3 +360,78 @@ func TestRestorePointContents_ChainStepDedupRepoUnavailable(t *testing.T) {
 		t.Fatalf("status = %d, want 404; body: %s", w.Code, w.Body.String())
 	}
 }
+
+// TestRestorePointContents_UntypedDedupPointUsesPointEvidenceOverCurrentJobItem
+// verifies #843: when a Job currently configures a folder named "app" and an
+// older untyped dedup Restore Point backed up a container named "app" (recorded
+// in run_log_entries), browsing that Restore Point resolves its type from the
+// point's evidence ("container") rather than the current Job Item ("folder"),
+// returning real container volume files instead of raw __inspect/__vol__ keys.
+func TestRestorePointContents_UntypedDedupPointUsesPointEvidenceOverCurrentJobItem(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	dest := seedDedupDest(t, d)
+	mID := writeContainerManifest(t, d, dest)
+
+	jobID, err := d.CreateJob(db.Job{Name: "same-name-retype-" + nextUnique(), StorageDestID: dest.ID})
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	// Current Job Item is a folder named "app".
+	if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "app"}); err != nil {
+		t.Fatalf("AddJobItem: %v", err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "success"})
+	if err != nil {
+		t.Fatalf("CreateJobRun: %v", err)
+	}
+	logData, _ := json.Marshal(map[string]any{"item_name": "app", "item_type": "container"})
+	if _, err := d.AppendRunLog(context.Background(), db.RunLogEntry{
+		RunID:   runID,
+		Level:   "info",
+		Message: "Backing up app (container)",
+		Data:    string(logData),
+	}); err != nil {
+		t.Fatalf("AppendRunLog: %v", err)
+	}
+	meta, _ := json.Marshal(map[string]any{
+		"item_manifests": map[string]string{"app": hex.EncodeToString(mID[:])},
+		"item_sizes":     map[string]int64{"app": 1024},
+	})
+	rpID, err := d.CreateRestorePoint(db.RestorePoint{
+		JobRunID:    runID,
+		JobID:       jobID,
+		BackupType:  "full",
+		StoragePath: "dedup-retype-" + nextUnique(),
+		Metadata:    string(meta),
+	})
+	if err != nil {
+		t.Fatalf("CreateRestorePoint: %v", err)
+	}
+
+	w := browseContents(t, h, jobID, rpID, "app")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	var idx engine.TarIndex
+	if err := json.Unmarshal(w.Body.Bytes(), &idx); err != nil {
+		t.Fatalf("decode body: %v (%s)", err, w.Body.String())
+	}
+	got := make(map[string]int64, len(idx.Files))
+	for _, f := range idx.Files {
+		got[f.Path] = f.Size
+	}
+	want := map[string]int64{
+		"/config/settings.yml":  120,
+		"/config/logs/plex.log": 4096,
+		"/config/Library":       0,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("files = %v, want %v (must not leak synthetic __inspect/__vol__ entries)", got, want)
+	}
+	for p, sz := range want {
+		if got[p] != sz {
+			t.Errorf("file %q size = %d, want %d", p, got[p], sz)
+		}
+	}
+}

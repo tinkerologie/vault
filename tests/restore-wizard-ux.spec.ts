@@ -280,7 +280,55 @@ test.describe('Items only restore points still hold (#669)', () => {
     const restore = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/jobs/1/restore'));
     await page.getByRole('checkbox', { name: /Clear the destination first/ }).uncheck();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).click();
-    expect((await restore).postDataJSON()).toMatchObject({ restore_point_id: 1001, items: ['sonarr'] });
+    expect((await restore).postDataJSON()).toMatchObject({ restore_point_id: 1001, items: ['sonarr'], item_types: { sonarr: 'container' } });
+  });
+
+  test('same-name historical items of different types stay distinct and restore the chosen type (#843)', async ({ page }) => {
+    const jobs = createInitialMockJobs();
+    jobs[0].items = [];
+    jobs[0].historical_items = [
+      { item_name: 'app', item_type: 'container', last_backup_at: '2026-10-03T02:00:00Z', restore_points: 1 },
+      { item_name: 'app', item_type: 'folder', last_backup_at: '2026-10-02T02:00:00Z', restore_points: 1 },
+    ];
+    await setupVaultMockApi(page, { jobs });
+    await page.route('**/jobs/1/restore-points', route => route.fulfill({ json: [
+      {
+        id: 1002, job_id: 1, backup_type: 'full', created_at: '2026-10-03T02:00:00Z', size_bytes: 20, chain_depth: 1,
+        metadata: JSON.stringify({ item_sizes: { app: 20 }, item_types: { app: 'container' } }),
+      },
+      {
+        id: 1001, job_id: 1, backup_type: 'full', created_at: '2026-10-02T02:00:00Z', size_bytes: 10, chain_depth: 1,
+        metadata: JSON.stringify({ item_sizes: { app: 10 }, item_types: { app: 'folder' } }),
+      },
+    ] }));
+    await page.goto('/#/restore');
+
+    const containerCard = page.getByRole('button', { name: /app\s+Container/i });
+    const folderCard = page.getByRole('button', { name: /app\s+Folder/i });
+    await expect(containerCard).toBeVisible();
+    await expect(folderCard).toBeVisible();
+
+    await folderCard.click();
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
+    // Only the folder Restore Point is listed for app (Folder).
+    await expect(page.getByText('1 restore point', { exact: true })).toBeVisible();
+    await dockerPoint(page).click();
+
+    await page.getByRole('radio', { name: 'Custom destination' }).check();
+    await page.getByLabel('Custom restore destination').fill('/mnt/user/restored-app');
+    const preflight = page.waitForRequest(req => req.url().endsWith('/preflight'));
+    await page.getByRole('button', { name: 'Run checks', exact: true }).click();
+    expect((await preflight).postDataJSON()).toMatchObject({ items: ['app'], item_types: { app: 'folder' }, destination: '/mnt/user/restored-app' });
+
+    const restore = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/jobs/1/restore'));
+    await page.getByRole('checkbox', { name: /Clear the destination first/ }).uncheck();
+    await page.getByRole('button', { name: 'Start Restore', exact: true }).click();
+    expect((await restore).postDataJSON()).toMatchObject({
+      restore_point_id: 1001,
+      items: ['app'],
+      item_types: { app: 'folder' },
+      destination: '/mnt/user/restored-app',
+    });
   });
 });
 
