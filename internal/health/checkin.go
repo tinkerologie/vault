@@ -205,19 +205,3 @@ func newestDecisiveRun(runs []db.JobRun) *db.JobRun {
 	}
 	return nil
 }
-
-// neverSucceededIsOverdue reports whether a scheduled Job with no success
-// and no Restore Point has had its chance: its first scheduled run after
-// creation has come and gone, plus the day of grace jobIsStale allows.
-func neverSucceededIsOverdue(job db.Job, now time.Time) bool {
-	if job.CreatedAt.IsZero() {
-		return false
-	}
-	next, err := scheduleStepper(job.Schedule)
-	if err != nil {
-		return now.Sub(job.CreatedAt) > defaultStaleAfter
-	}
-	// Schedules run in the daemon's local time; the database returns UTC.
-	first, ok := next(job.CreatedAt.In(now.Location()))
-	return ok && now.After(first.Add(24*time.Hour))
-}

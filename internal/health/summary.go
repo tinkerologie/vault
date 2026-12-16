@@ -14,12 +14,14 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 )
 
-// staleJob names a job whose newest backup is older than its cadence allows.
+// staleJob names a job whose newest backup is older than its cadence allows,
+// or an enabled scheduled job that has never succeeded and is past its first
+// scheduled run plus grace (#849).
 type staleJob struct {
-	ID            int64     `json:"id"`
-	Name          string    `json:"name"`
-	Enabled       bool      `json:"enabled"`
-	LastSuccessAt time.Time `json:"last_success_at"`
+	ID            int64      `json:"id"`
+	Name          string     `json:"name"`
+	Enabled       bool       `json:"enabled"`
+	LastSuccessAt *time.Time `json:"last_success_at"`
 }
 
 // isBackupRun reports whether a run is a backup, not a restore. Older rows have
@@ -114,8 +116,14 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 			}
 		}
 		// A replicated job runs on its source, so its age here says nothing.
-		if job.SourceID == 0 && newestBackup != nil && jobIsStale(job, *newestBackup, now) {
-			staleJobs = append(staleJobs, staleJob{ID: job.ID, Name: job.Name, Enabled: job.Enabled, LastSuccessAt: *newestBackup})
+		if job.SourceID == 0 {
+			switch {
+			case newestBackup != nil && jobIsStale(job, *newestBackup, now):
+				ts := *newestBackup
+				staleJobs = append(staleJobs, staleJob{ID: job.ID, Name: job.Name, Enabled: job.Enabled, LastSuccessAt: &ts})
+			case newestBackup == nil && neverSucceededIsOverdue(job, now):
+				staleJobs = append(staleJobs, staleJob{ID: job.ID, Name: job.Name, Enabled: job.Enabled})
+			}
 		}
 
 		runs, err := database.GetJobRuns(job.ID, 10)

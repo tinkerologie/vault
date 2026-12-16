@@ -452,3 +452,168 @@ func TestCheckPolicyRefusesAsWrittenBeforeResolving(t *testing.T) {
 		t.Errorf("unresolvable permitted path: %v", err)
 	}
 }
+
+func TestResolveExistingPrefixFollowsDanglingChainedAndDotDotLinks(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonDir := canonicalAlias(realDir)
+
+	if err := os.MkdirAll(filepath.Join(dir, "sub", "nested"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dangling symlink pointing outside the root to a not-yet-created path.
+	danglingOutside := filepath.Join(dir, "dangling-etc")
+	if err := os.Symlink("/etc/vault-nonexistent-848", danglingOutside); err != nil {
+		t.Fatal(err)
+	}
+
+	// Chained relative -> relative -> dangling absolute symlink.
+	relHop1 := filepath.Join(dir, "sub", "hop1")
+	if err := os.Symlink("nested/hop2", relHop1); err != nil {
+		t.Fatal(err)
+	}
+	relHop2 := filepath.Join(dir, "sub", "nested", "hop2")
+	if err := os.Symlink("../../dangling-etc/child", relHop2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Relative symlink "up" -> ".." to test ".." applied AFTER link resolution.
+	if err := os.Symlink("..", filepath.Join(dir, "sub", "up")); err != nil {
+		t.Fatal(err)
+	}
+	// Chained link whose target contains a relative link before another component.
+	if err := os.Symlink("sub/up/target-new", filepath.Join(dir, "via-up")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dangling symlink pointing inside dir, then ".." back into dir to another link.
+	danglingInside := filepath.Join(dir, "dangling-inside")
+	if err := os.Symlink(filepath.Join(dir, "missing-dir"), danglingInside); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct loop, mutual loop, and chain exceeding maxLinks.
+	selfLoop := filepath.Join(dir, "self-loop")
+	if err := os.Symlink(selfLoop, selfLoop); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(dir, "loop-a")
+	loopB := filepath.Join(dir, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"dangling symlink itself", danglingOutside, "/etc/vault-nonexistent-848"},
+		{"child below dangling symlink", filepath.Join(danglingOutside, "a", "b"), "/etc/vault-nonexistent-848/a/b"},
+		{"chained relative and absolute dangling links", filepath.Join(relHop1, "leaf"), "/etc/vault-nonexistent-848/child/leaf"},
+		{"chained link through relative .. link", filepath.Join(dir, "via-up", "x"), filepath.Join(canonDir, "target-new", "x")},
+		// Built without filepath.Join so ".." is preserved for the resolver.
+		{"dot-dot after symlink resolves target first", dir + "/sub/up/../" + filepath.Base(dir) + "/dangling-etc/x", "/etc/vault-nonexistent-848/x"},
+		{"dot-dot after dangling link back to another link", danglingInside + "/../dangling-etc/x", "/etc/vault-nonexistent-848/x"},
+		{"non-existent path without links", filepath.Join(dir, "fresh", "child"), filepath.Join(canonDir, "fresh", "child")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveExistingPrefix(tc.in)
+			if err != nil {
+				t.Fatalf("ResolveExistingPrefix(%q) error = %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Errorf("ResolveExistingPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// Loops and non-ENOENT filesystem errors must fail closed.
+	for _, bad := range []string{
+		selfLoop,
+		filepath.Join(selfLoop, "x"),
+		loopA,
+		filepath.Join(loopA, "x"),
+		filepath.Join(dir, "blocker", "child"),
+	} {
+		if got, err := ResolveExistingPrefix(bad); err == nil {
+			t.Errorf("ResolveExistingPrefix(%q) = %q, want error", bad, got)
+		}
+	}
+
+	// Relative paths resolve against the current working directory.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWD, err := ResolveExistingPrefix(wd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ResolveExistingPrefix("nonexistent-rel-848/leaf"); err != nil {
+		t.Fatalf("ResolveExistingPrefix(relative) error = %v", err)
+	} else if want := filepath.Join(wantWD, "nonexistent-rel-848", "leaf"); got != want {
+		t.Errorf("ResolveExistingPrefix(relative) = %q, want %q", got, want)
+	}
+}
+
+func TestPoliciesRefuseDanglingSymlinksOutsideRoot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink("/etc/vault-nonexistent-848", dangling); err != nil {
+		t.Fatal(err)
+	}
+	loop := filepath.Join(dir, "loop")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+
+	checks := map[string]func(string) (string, error){
+		"custom":       CheckCustomRestoreDestination,
+		"volume":       CheckVolumeTarget,
+		"disk":         CheckVMDiskTarget,
+		"nvram":        CheckVMNVRAMTarget,
+		"folder":       CheckFolderLocation,
+		"containerSrc": CheckContainerMountSource,
+		"stageCleanup": CheckStageCleanupLocation,
+		"snapshot":     CheckSnapshotLocation,
+		"localStorage": ValidateLocalStorageRoot,
+	}
+	for name, check := range checks {
+		for _, target := range []string{dangling, filepath.Join(dangling, "sub"), loop, filepath.Join(loop, "sub")} {
+			if _, err := check(target); err == nil {
+				t.Errorf("%s(%q) allowed, want refusal", name, target)
+			}
+		}
+	}
+
+	roots := []string{"/mnt", "/boot"}
+	if ResolvesUnderRoots(dangling, roots) {
+		t.Error("ResolvesUnderRoots accepted dangling symlink to /etc")
+	}
+	if ResolvesUnderRoots(filepath.Join(dangling, "sub"), roots) {
+		t.Error("ResolvesUnderRoots accepted child of dangling symlink to /etc")
+	}
+
+	// Snapshot also refuses a dangling symlink whose target is inside the allowed root.
+	danglingLocal := filepath.Join(dir, "dangling-local.db")
+	if err := os.Symlink(filepath.Join(dir, "missing.db"), danglingLocal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckSnapshotLocation(danglingLocal); err == nil {
+		t.Error("CheckSnapshotLocation accepted dangling symlink inside allowed root")
+	}
+}

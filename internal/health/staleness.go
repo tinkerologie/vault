@@ -38,6 +38,24 @@ func jobIsStale(job db.Job, newest, now time.Time) bool {
 	return ok && now.After(second.Add(24*time.Hour))
 }
 
+// neverSucceededIsOverdue reports whether an enabled, scheduled Job with no
+// success and no Restore Point has had its chance: its first scheduled run
+// after creation has come and gone, plus the day of grace jobIsStale allows.
+// Shared by the health summary and the Global Dead Man's Switch check-in so
+// both surfaces agree (#849).
+func neverSucceededIsOverdue(job db.Job, now time.Time) bool {
+	if !job.Enabled || job.Schedule == "" || job.CreatedAt.IsZero() {
+		return false
+	}
+	next, err := scheduleStepper(job.Schedule)
+	if err != nil {
+		return now.Sub(job.CreatedAt) > defaultStaleAfter
+	}
+	// Schedules run in the daemon's local time; the database returns UTC.
+	first, ok := next(job.CreatedAt.In(now.Location()))
+	return ok && now.After(first.Add(24*time.Hour))
+}
+
 // scheduleStepper returns a function giving a schedule's next run after t. It
 // reports false when the schedule doesn't fire within maxScheduleGap.
 func scheduleStepper(spec string) (func(time.Time) (time.Time, bool), error) {
