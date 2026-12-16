@@ -131,6 +131,32 @@ describe('restore-plan module', () => {
       expect(coverage.missingItems[0].name).toBe('ha-vm')
       expect(coverage.missingItems[0].reason).toBe(REASON_NOT_IN_JOB)
     })
+
+    it('matches recorded item_types when one name was backed up as two different types (#843)', () => {
+      const folderApp = { name: 'app', type: 'folder', jobs: [job1] }
+      const containerApp = { name: 'app', type: 'container', jobs: [job1] }
+      const flashItem = { name: 'Flash Drive', type: 'flash', jobs: [job1] }
+      const rpFolder = {
+        id: 301,
+        jobId: 1,
+        metadata: JSON.stringify({ item_sizes: { app: 100, 'Flash Drive': 50 }, item_types: { app: 'folder', 'Flash Drive': 'folder' } }),
+      }
+      const rpContainer = {
+        id: 302,
+        jobId: 1,
+        metadata: JSON.stringify({ item_sizes: { app: 200 }, item_types: { app: 'container' } }),
+      }
+
+      expect(getPointCoverage(rpFolder, [folderApp]).coversAll).toBe(true)
+      expect(getPointCoverage(rpFolder, [containerApp]).coverageCount).toBe(0)
+      expect(getPointCoverage(rpFolder, [containerApp]).missingItems[0].reasonCode).toBe('not_in_point')
+
+      expect(getPointCoverage(rpContainer, [containerApp]).coversAll).toBe(true)
+      expect(getPointCoverage(rpContainer, [folderApp]).coverageCount).toBe(0)
+
+      // Flash Drive items are stored as folder in Restore Point metadata.
+      expect(getPointCoverage(rpFolder, [flashItem]).coversAll).toBe(true)
+    })
   })
 
   describe('assignItemsToChosenPoints', () => {

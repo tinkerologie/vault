@@ -43,8 +43,8 @@
     >
       Use weekly preset (Sunday 05:00)
     </button>
-    <div class="bg-surface-3/50 border border-border rounded-lg p-3">
+    <fieldset {disabled} class="bg-surface-3/50 border border-border rounded-lg p-3 disabled:opacity-60">
       <ScheduleBuilder bind:value />
-    </div>
+    </fieldset>
   {/if}
 </div>

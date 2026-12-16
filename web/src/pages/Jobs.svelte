@@ -633,6 +633,7 @@
           settings.database_dump = true
         } else {
           delete settings.database_dump
+          invalidDrillImages.delete(itemName)
         }
         return { ...item, settings: JSON.stringify(settings) }
       }),

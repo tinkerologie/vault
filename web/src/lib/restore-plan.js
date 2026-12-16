@@ -24,23 +24,36 @@ export function parsePointMetadata(meta) {
 }
 
 /**
- * Extract item membership from restore point metadata.
+ * Extract item membership and recorded item types from restore point metadata.
  * Mirrors the wizard and backend rule: item_sizes or item_manifests define membership.
  * If neither exists or both are empty, membership is unknown (legacy point).
  *
  * @param {object} point
- * @returns {{ known: boolean, itemNames: Set<string> }}
+ * @returns {{ known: boolean, itemNames: Set<string>, itemTypes: Record<string, string> }}
  */
 export function getPointMembership(point) {
   const meta = parsePointMetadata(point?.metadata)
   const sizes = meta.item_sizes && typeof meta.item_sizes === 'object' ? Object.keys(meta.item_sizes) : []
   const manifests = meta.item_manifests && typeof meta.item_manifests === 'object' ? Object.keys(meta.item_manifests) : []
   const itemNames = new Set([...sizes, ...manifests])
+  const itemTypes = meta.item_types && typeof meta.item_types === 'object' ? meta.item_types : {}
 
   return {
     known: itemNames.size > 0,
     itemNames,
+    itemTypes,
   }
+}
+
+/**
+ * Maps a UI item type to the item_type value stored in Restore Point metadata
+ * (Flash Drive items are stored as folder items on the server).
+ * @param {object} item
+ * @returns {string}
+ */
+function recordedTypeFor(item) {
+  const type = item?.type || item?.item_type || ''
+  return type === 'flash' ? 'folder' : type
 }
 
 /**
@@ -62,7 +75,7 @@ export function getPointMembership(point) {
  */
 export function getPointCoverage(point, selectedItems = []) {
   const pointJobId = point?.jobId ?? point?.job_id
-  const { known, itemNames } = getPointMembership(point)
+  const { known, itemNames, itemTypes } = getPointMembership(point)
   const isLegacy = !known
 
   const coveredItems = []
@@ -89,8 +102,19 @@ export function getPointCoverage(point, selectedItems = []) {
       coveredItems.push(item)
       coveredNames.push(itemName)
     } else if (itemNames.has(itemName)) {
-      coveredItems.push(item)
-      coveredNames.push(itemName)
+      const recordedType = itemTypes[itemName]
+      const wantedType = recordedTypeFor(item)
+      if (recordedType && wantedType && recordedType !== wantedType) {
+        missingItems.push({
+          item,
+          name: itemName,
+          reason: REASON_NOT_IN_POINT,
+          reasonCode: 'not_in_point',
+        })
+      } else {
+        coveredItems.push(item)
+        coveredNames.push(itemName)
+      }
     } else {
       missingItems.push({
         item,

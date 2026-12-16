@@ -151,7 +151,7 @@ test.describe('Scoped restore preflight (#655)', () => {
 
     const request = page.waitForRequest(job2Preflight);
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
-    expect((await request).postDataJSON()).toEqual({ items: ['home-assistant'] });
+    expect((await request).postDataJSON()).toEqual({ items: ['home-assistant'], item_types: { 'home-assistant': 'vm' } });
     await expect(page.getByText(detail, { exact: false })).toBeVisible();
     await expect(page.getByLabel('warning', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Start Restore', exact: true })).toBeEnabled();
