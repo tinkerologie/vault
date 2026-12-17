@@ -1320,14 +1320,14 @@ func TestFanoutEmitsItemBackupDonePerItem(t *testing.T) {
 			t.Fatalf("expected exactly 1 item_backup_done for %q, got %d (%+v)", name, len(doneByName[name]), doneByName[name])
 		}
 	}
-	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) {
+	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) || doneByName["docs"][0]["items_failed"] != float64(2) {
 		t.Errorf("docs item_backup_done = %+v", doneByName["docs"][0])
 	}
-	if doneByName["deliver-fail"][0]["status"] != "failed" || doneByName["deliver-fail"][0]["error"] == "" {
+	if doneByName["deliver-fail"][0]["status"] != "failed" || doneByName["deliver-fail"][0]["items_failed"] != float64(2) || doneByName["deliver-fail"][0]["error"] == "" {
 		t.Errorf("deliver-fail item_backup_done = %+v", doneByName["deliver-fail"][0])
 	}
 	capErr, _ := doneByName["cap-fail"][0]["error"].(string)
-	if doneByName["cap-fail"][0]["status"] != "failed" || capErr == "" || strings.Contains(capErr, "SecretPass") {
+	if doneByName["cap-fail"][0]["status"] != "failed" || doneByName["cap-fail"][0]["items_failed"] != float64(2) || capErr == "" || strings.Contains(capErr, "SecretPass") {
 		t.Errorf("cap-fail item_backup_done = %+v (must be failed with redacted error)", doneByName["cap-fail"][0])
 	}
 }

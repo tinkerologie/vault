@@ -620,4 +620,50 @@ describe('multi-destination progress events (#803)', () => {
     expect(getProgress().overallDone).toBe(1)
     expect(getProgress().overallFailed).toBe(2)
   })
+
+  it('uses absolute items_failed on item_backup_done so reloading after a capture failure never double-counts', () => {
+    // Simulate a Dashboard reload mid-run: restoreFromStatus restores overallFailed=1
+    // from /api/v1/runner/status while itemProgress starts empty.
+    restoreFromStatus({
+      active: true,
+      job_id: 11,
+      run_id: 91,
+      job_name: 'Fanout Reload',
+      items_total: 2,
+      items_done: 0,
+      items_failed: 1,
+    })
+    expect(getProgress().overallFailed).toBe(1)
+    expect(getProgress().itemProgress).toEqual({})
+
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 11,
+      run_id: 91,
+      item_name: 'ok-item',
+      item_type: 'folder',
+      items_total: 2,
+      items_done: 1,
+      items_failed: 1,
+      size_bytes: 1024,
+      status: 'completed',
+    })
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 11,
+      run_id: 91,
+      item_name: 'capture-fail',
+      item_type: 'container',
+      items_total: 2,
+      items_done: 1,
+      items_failed: 1,
+      size_bytes: 0,
+      status: 'failed',
+      error: 'tar err',
+    })
+
+    expect(getProgress().overallDone).toBe(1)
+    expect(getProgress().overallFailed).toBe(1)
+    expect(getProgress().itemProgress['capture-fail']).toMatchObject({ status: 'failed', message: 'tar err' })
+  })
 })

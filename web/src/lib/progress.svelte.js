@@ -519,12 +519,17 @@ export function handleProgressMessage(msg, jobNameResolver) {
           ...itemProgress,
           [msg.item_name]: { ...prev, percent: 100, message: msg.error || 'Failed', status: 'failed' },
         }
-        if (prev.status !== 'failed') overallFailed++
+        if (typeof msg.items_failed === 'number') {
+          overallFailed = msg.items_failed
+        } else if (prev.status !== 'failed') {
+          overallFailed++
+        }
       } else {
         itemProgress = {
           ...itemProgress,
           [msg.item_name]: { ...prev, percent: 100, message: `Done – ${formatBytes(msg.size_bytes)}`, status: 'done' },
         }
+        if (typeof msg.items_failed === 'number') overallFailed = msg.items_failed
       }
       if (msg.items_done !== undefined) overallDone = msg.items_done
       if (msg.items_total) overallTotal = msg.items_total

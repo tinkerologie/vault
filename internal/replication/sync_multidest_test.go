@@ -259,9 +259,9 @@ func TestSyncJobMultiDestSharedStoragePathNoCollisionOrChainMixing(t *testing.T)
 			t.Fatalf("synced %d RPs (%d total), want 4 distinct Primary + Secondary copies", n, len(localRPs))
 		}
 
-		primFull, ok1 := byPath["Docs/2026-12-10_010000"]
+		primFull, ok1 := byPath["Docs/2026-12-10_010000_dest11"]
 		secFull, ok2 := byPath["Docs/2026-12-10_010000_dest22"]
-		primInc, ok3 := byPath["Docs/2026-12-10_020000"]
+		primInc, ok3 := byPath["Docs/2026-12-10_020000_dest11"]
 		secInc, ok4 := byPath["Docs/2026-12-10_020000_dest22"]
 		if !ok1 || !ok2 || !ok3 || !ok4 {
 			t.Fatalf("missing expected local paths in %+v", byPath)
@@ -287,6 +287,37 @@ func TestSyncJobMultiDestSharedStoragePathNoCollisionOrChainMixing(t *testing.T)
 		n2, _, err := s.syncJob(client, src, destID, rj, localAdapter)
 		if err != nil || n2 != 0 {
 			t.Fatalf("second syncJob = %d, %v; want 0 new", n2, err)
+		}
+
+		// Promoting Secondary (dest 22) to Primary (rj.StorageDestID = 22) must
+		// NOT re-sync existing copies or link dest 22's new incremental to dest 11.
+		rj.StorageDestID = 22
+		remoteRPs = append(remoteRPs, RemoteRestorePoint{
+			ID:                   14,
+			JobID:                rj.ID,
+			StorageDestID:        22,
+			BackupType:           "incremental",
+			StoragePath:          "Docs/2026-12-10_030000",
+			ParentRestorePointID: 13,
+			Metadata:             `{"items":2}`,
+			CreatedAt:            "2026-12-10T03:00:00Z",
+		})
+		n3, _, err := s.syncJob(client, src, destID, rj, localAdapter)
+		if err != nil || n3 != 1 {
+			t.Fatalf("post-promotion syncJob = %d, %v; want exactly 1 new RP", n3, err)
+		}
+		afterPromo, err := d.ListRestorePoints(localJob.ID)
+		if err != nil || len(afterPromo) != 5 {
+			t.Fatalf("post-promotion RPs = %d (%v), want 5", len(afterPromo), err)
+		}
+		var promotedInc db.RestorePoint
+		for _, rp := range afterPromo {
+			if rp.StoragePath == "Docs/2026-12-10_030000_dest22" {
+				promotedInc = rp
+			}
+		}
+		if promotedInc.ID == 0 || promotedInc.ParentRestorePointID != secInc.ID {
+			t.Fatalf("promoted incremental = %+v, want parent=%d (dest 22 chain), not %d (dest 11)", promotedInc, secInc.ID, primInc.ID)
 		}
 	}
 

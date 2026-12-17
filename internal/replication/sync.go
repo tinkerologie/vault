@@ -515,7 +515,7 @@ func (s *Syncer) syncJob(
 		return p
 	}
 	localPathFor := func(rrp RemoteRestorePoint) string {
-		if _, lp, err := replicatedLocalPath(rj, rrp); err == nil {
+		if _, lp, err := replicatedLocalPath(rrp); err == nil {
 			return lp
 		}
 		return normPath(rrp.StoragePath)
@@ -701,17 +701,19 @@ func parentsFirst(rps []RemoteRestorePoint) []RemoteRestorePoint {
 }
 
 // replicatedLocalPath validates rrp.StoragePath and derives the local replica
-// storage path. Multi-Destination fan-out copies (#803) share <job>/<timestamp>
-// across Primary and Secondary Destinations; non-primary copies get a
-// destination-scoped local folder suffix so Primary and Secondary copies never
-// collide on disk or mix Backup Chains in localIDs.
-func replicatedLocalPath(rj RemoteJob, rrp RemoteRestorePoint) (remotePath, localPath string, err error) {
+// storage path. Whenever the peer reports a concrete rrp.StorageDestID, the
+// local path is unconditionally scoped with `_dest<id>` rather than comparing
+// against the mutable rj.StorageDestID, so promoting a Secondary Destination
+// to Primary never rewrites paths, collides on disk, or links an incremental
+// to another destination's parent copy. Legacy peers that omit StorageDestID
+// (0) keep the bare remotePath.
+func replicatedLocalPath(rrp RemoteRestorePoint) (remotePath, localPath string, err error) {
 	remotePath, err = safepath.NormalizeRestorePointPath(rrp.StoragePath)
 	if err != nil {
 		return "", "", err
 	}
 	localPath = remotePath
-	if rrp.StorageDestID > 0 && rj.StorageDestID > 0 && rrp.StorageDestID != rj.StorageDestID {
+	if rrp.StorageDestID > 0 {
 		localPath = fmt.Sprintf("%s_dest%d", remotePath, rrp.StorageDestID)
 	}
 	return remotePath, localPath, nil
@@ -792,7 +794,7 @@ func (s *Syncer) syncRestorePoint(
 	// authorises recursive deletes, so it must have the managed
 	// <job>/<run> shape (#514). Non-primary fan-out copies get a distinct local
 	// path suffix so they cannot collide with the Primary copy on disk.
-	remotePath, localPath, err := replicatedLocalPath(rj, rrp)
+	remotePath, localPath, err := replicatedLocalPath(rrp)
 	if err != nil {
 		return 0, 0, fmt.Errorf("invalid remote storage path: %w", err)
 	}

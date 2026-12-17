@@ -1137,6 +1137,12 @@ func applyFanoutDeliveryResults(baseItemResults []map[string]any, targets []fano
 // per item in baseItemResults so live UI progress transitions cleanly out of
 // staged/running and overallDone reflects final delivery outcomes.
 func (r *Runner) broadcastFanoutItemsDone(jobID, runID int64, itemsToBackUp int, verifyBackup bool, baseItemResults []map[string]any) {
+	var totalFailed int
+	for _, res := range baseItemResults {
+		if res["status"] != "ok" {
+			totalFailed++
+		}
+	}
 	var doneCount, failedCount int
 	for _, res := range baseItemResults {
 		name, _ := res["name"].(string)
@@ -1154,16 +1160,17 @@ func (r *Runner) broadcastFanoutItemsDone(jobID, runID int64, itemsToBackUp int,
 			}
 		}
 		ev := map[string]any{
-			"type":        "item_backup_done",
-			"job_id":      jobID,
-			"run_id":      runID,
-			"item_name":   name,
-			"item_type":   itemType,
-			"items_total": itemsToBackUp,
-			"items_done":  doneCount,
-			"size_bytes":  sizeBytes,
-			"verified":    verifyBackup,
-			"status":      itemStatus,
+			"type":         "item_backup_done",
+			"job_id":       jobID,
+			"run_id":       runID,
+			"item_name":    name,
+			"item_type":    itemType,
+			"items_total":  itemsToBackUp,
+			"items_done":   doneCount,
+			"items_failed": totalFailed,
+			"size_bytes":   sizeBytes,
+			"verified":     verifyBackup,
+			"status":       itemStatus,
 		}
 		if errStr != "" {
 			ev["error"] = errStr
