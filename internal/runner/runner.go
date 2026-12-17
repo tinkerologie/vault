@@ -4264,7 +4264,16 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 					}
 				},
 			}
-			if _, err := io.Copy(verifyHasher, verifyReader); err != nil {
+			var (
+				isImageRef   = localRestoreName(fileName) == engine.ContainerImageRefFile
+				imageRefCap  *boundedCaptureWriter
+				verifyWriter io.Writer = verifyHasher
+			)
+			if isImageRef {
+				imageRefCap = &boundedCaptureWriter{limit: maxEncryptedImageRefBytes}
+				verifyWriter = io.MultiWriter(verifyHasher, imageRefCap)
+			}
+			if _, err := io.Copy(verifyWriter, verifyReader); err != nil {
 				_ = reader.Close()
 				return nil, failVerify(fmt.Errorf("verification hash %s: %w", fileName, err))
 			}
@@ -4272,6 +4281,14 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 			actualHash := hex.EncodeToString(verifyHasher.Sum(nil))
 			if actualHash != expectedHash {
 				return nil, failVerify(fmt.Errorf("verification failed for %s: expected %s, got %s", fileName, expectedHash, actualHash))
+			}
+			if isImageRef {
+				if imageRefCap.overflow {
+					return nil, failVerify(fmt.Errorf("verification failed for %s: exceeds %d-byte limit", fileName, maxEncryptedImageRefBytes))
+				}
+				if err := VerifyUploadedImageRefBytes(fileName, imageRefCap.buf.Bytes(), passphrase); err != nil {
+					return nil, failVerify(fmt.Errorf("verification failed for %s: %w", fileName, err))
+				}
 			}
 			verifiedFiles++
 			reportVerify()
@@ -4292,6 +4309,29 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 	}
 
 	return checksums, nil
+}
+
+// boundedCaptureWriter captures up to limit bytes into buf while discarding any
+// overflow bytes so an io.MultiWriter paired with a hash.Hash still computes
+// the full digest without unbounded memory allocation (#877).
+type boundedCaptureWriter struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (w *boundedCaptureWriter) Write(p []byte) (int, error) {
+	if rem := w.limit - w.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			w.buf.Write(p[:rem])
+			w.overflow = true
+		} else {
+			w.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		w.overflow = true
+	}
+	return len(p), nil
 }
 
 // uploadBytes is what one staged-file upload moved: stored is the size of
