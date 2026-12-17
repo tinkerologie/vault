@@ -536,3 +536,12 @@ type MountSession struct {
 	LastActivityAt time.Time  `json:"last_activity_at"`
 	Error          string     `json:"error,omitempty"`
 }
+
+// IgnoredItem represents a discovered container or VM explicitly excluded by
+// the operator from backup protection tracking and automatic container
+// inclusion (#834).
+type IgnoredItem struct {
+	ItemType  string    `json:"item_type"`
+	ItemName  string    `json:"item_name"`
+	CreatedAt time.Time `json:"created_at"`
+}

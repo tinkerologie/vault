@@ -618,3 +618,26 @@ describe('restore drills (#793)', () => {
     await expect(api.startJobDrill(3)).rejects.toMatchObject({ status: 409, code: 'restore_drills_disabled', message: 'Restore Drills are turned off' })
   })
 })
+
+describe('ignored items (#834)', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('lists, adds, and removes ignored items with encoded URL segments', async () => {
+    const fetch = vi.fn(async () => Response.json([]))
+    vi.stubGlobal('fetch', fetch)
+
+    await api.listIgnoredItems()
+    await api.addIgnoredItem('container', 'gluetun')
+    await api.removeIgnoredItem('vm', 'Windows 11')
+
+    expect(fetch.mock.calls.map(([path, req]) => `${req.method} ${path}`)).toEqual([
+      'GET /api/v1/ignored-items',
+      'POST /api/v1/ignored-items',
+      'DELETE /api/v1/ignored-items/vm/Windows%2011',
+    ])
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
+      item_type: 'container',
+      item_name: 'gluetun',
+    })
+  })
+})

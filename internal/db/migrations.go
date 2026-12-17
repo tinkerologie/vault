@@ -386,6 +386,13 @@ CREATE TABLE IF NOT EXISTS migration_inplace_approvals (
 
 CREATE INDEX IF NOT EXISTS idx_migration_inplace_approvals_session ON migration_inplace_approvals(session_id, artifact_id);
 
+CREATE TABLE IF NOT EXISTS ignored_items (
+	item_type TEXT NOT NULL,
+	item_name TEXT NOT NULL,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (item_type, item_name)
+);
+
 -- The first job or storage destination clears the auto_created_empty mark
 -- (settingAutoCreatedEmpty), so a database the operator configures and then
 -- empties is never mistaken for one the daemon started empty (#751).

@@ -2729,6 +2729,18 @@ func (r *Runner) reconcileAutoIncludeContainers(job db.Job, items *[]db.JobItem)
 		return
 	}
 
+	ignoredList, err := r.db.ListIgnoredItems()
+	if err != nil {
+		log.Printf("runner: job %d: auto-include failed to list ignored items: %v", job.ID, err)
+		return
+	}
+	ignoredContainers := make(map[string]bool, len(ignoredList))
+	for _, ig := range ignoredList {
+		if ig.ItemType == "container" {
+			ignoredContainers[ig.ItemName] = true
+		}
+	}
+
 	tracked := make(map[string]bool, len(*items))
 	maxSortOrder := -1
 	for _, it := range *items {
@@ -2746,6 +2758,10 @@ func (r *Runner) reconcileAutoIncludeContainers(job db.Job, items *[]db.JobItem)
 			continue
 		}
 		if tracked[c.Name] {
+			continue
+		}
+		if ignoredContainers[c.Name] {
+			log.Printf("runner: job %d: skipping ignored container %q from auto-include", job.ID, c.Name)
 			continue
 		}
 		// Skip containers carrying the vault.exclude label.

@@ -6,24 +6,29 @@
 //   protected    a recent enough Restore Point holds it (green)
 //   out_of_date  its newest Restore Point is older than its schedule allows
 //   pending      in a job, waiting for its first backup
-//   unprotected  discovered, in no job
+//   unprotected  discovered, in no job, not ignored
+//   ignored      explicitly excluded by the operator from tracking (#834)
 //   unknown      the summary failed to load, so nothing is known (never green)
 
-/** @typedef {'protected'|'out_of_date'|'pending'|'unprotected'|'unknown'} ProtectionState */
+/** @typedef {'protected'|'out_of_date'|'pending'|'unprotected'|'ignored'|'unknown'} ProtectionState */
 /** @typedef {{ key: string, type: string, name: string, group: 'container'|'vm'|'folder'|'flash', source: any, state: ProtectionState, lastBackupAt: string|null }} ProtectedItem */
 
 /**
  * The state of one item key ("type:name") in the health summary.
+ * Active states (protected, out_of_date, pending) always win over ignored.
  * @param {string} key
  * @param {any} summary GET /health/summary, or null when it failed.
+ * @param {string[]} [ignoredKeys] Optional override for summary.ignored_keys.
  * @returns {ProtectionState}
  */
-export function protectionState(key, summary) {
+export function protectionState(key, summary, ignoredKeys) {
   if (!summary) return 'unknown'
   if ((summary.protected_keys || []).includes(key)) {
     return (summary.out_of_date_keys || []).includes(key) ? 'out_of_date' : 'protected'
   }
   if ((summary.pending_keys || []).includes(key)) return 'pending'
+  const ignored = ignoredKeys ?? summary.ignored_keys ?? []
+  if (ignored.includes(key)) return 'ignored'
   return 'unprotected'
 }
 
@@ -35,8 +40,9 @@ const nameOf = (key) => key.slice(key.indexOf(':') + 1)
  * @param {{ containers?: any[], vms?: any[], folders?: any[] }} [input.discovered] Discovery results.
  * @param {{ containers?: boolean, vms?: boolean, folders?: boolean }} [input.available] Whether each discovery succeeded.
  * @param {{ containers?: boolean, vms?: boolean, folders?: boolean, flash?: boolean }} [input.enabled] Which item types are tracked (Settings).
+ * @param {string[]} [input.ignoredKeys] Optional override for summary.ignored_keys.
  */
-export function classifyProtection({ summary, discovered = {}, available = {}, enabled = {} }) {
+export function classifyProtection({ summary, discovered = {}, available = {}, enabled = {}, ignoredKeys }) {
   const on = { containers: true, vms: true, folders: true, flash: true, ...enabled }
   const jobKeys = summary ? [...(summary.protected_keys || []), ...(summary.pending_keys || [])] : []
   const keysOfType = (type) => [...new Set(jobKeys.filter((key) => key.startsWith(`${type}:`)))]
@@ -45,7 +51,7 @@ export function classifyProtection({ summary, discovered = {}, available = {}, e
   /** @returns {ProtectedItem} */
   const item = (type, group, name, source) => {
     const key = `${type}:${name}`
-    return { key, type, name, group, source, state: protectionState(key, summary), lastBackupAt: lastBackups[key] ?? null }
+    return { key, type, name, group, source, state: protectionState(key, summary, ignoredKeys), lastBackupAt: lastBackups[key] ?? null }
   }
   const unique = (items) => [...new Map(items.map((it) => [it.key, it])).values()]
 
@@ -86,17 +92,27 @@ export function classifyProtection({ summary, discovered = {}, available = {}, e
   }
 
   const all = [...container, ...vm, ...folder, ...flash]
-  const count = (state) => all.filter((it) => it.state === state).length
+  const ignored = all.filter((it) => it.state === 'ignored')
+  const tracked = (list) => list.filter((it) => it.state !== 'ignored')
+  const trackedAll = tracked(all)
+  const count = (state) => trackedAll.filter((it) => it.state === state).length
   return {
     known: Boolean(summary),
-    groups: { container, vm, folder, flash },
+    groups: {
+      container: tracked(container),
+      vm: tracked(vm),
+      folder: tracked(folder),
+      flash: tracked(flash),
+    },
     items: all,
+    ignored,
     counts: {
-      total: all.length,
+      total: trackedAll.length,
       protected: count('protected'),
       outOfDate: count('out_of_date'),
       pending: count('pending'),
       unprotected: count('unprotected'),
+      ignored: ignored.length,
     },
   }
 }
@@ -108,9 +124,10 @@ export function protectedPercent(counts) {
 
 /**
  * Status dot colour per protection state (#710), shared by the Dashboard and
- * Disaster Recovery so a state looks the same on both. Unprotected and unknown
- * are neutral: green is only for verified protection, and an item waiting to be
- * added to a job is not yet a failure. Every dot sits beside its state's word.
+ * Disaster Recovery so a state looks the same on both. Unprotected, ignored and
+ * unknown are neutral: green is only for verified protection, and an item
+ * waiting to be added to a job is not yet a failure. Every dot sits beside its
+ * state's word.
  * @type {Readonly<Record<ProtectionState, string>>}
  */
 export const PROTECTION_DOT = Object.freeze({
@@ -118,6 +135,7 @@ export const PROTECTION_DOT = Object.freeze({
   out_of_date: 'bg-warning',
   pending: 'bg-info',
   unprotected: 'bg-surface-5',
+  ignored: 'bg-surface-5',
   unknown: 'bg-surface-5',
 })
 

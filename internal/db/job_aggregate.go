@@ -102,6 +102,14 @@ func (d *DB) saveJobWithItems(ctx context.Context, job Job, items []JobItem, che
 			return Job{}, nil, fmt.Errorf("insert job item: %w", err)
 		}
 	}
+	// Adding a container or VM to a standard Job automatically removes it from
+	// ignored_items inside the same transaction (#834). Legacy History Jobs are
+	// read-only imported records and never alter active ignore state.
+	if !job.IsLegacyHistory() && len(items) > 0 {
+		if err := deleteIgnoredItemsForJobItems(ctx, tx, items); err != nil {
+			return Job{}, nil, err
+		}
+	}
 	if job.NotificationChannelIDs != nil {
 		if err := setJobChannelIDs(ctx, tx, job.ID, *job.NotificationChannelIDs); err != nil {
 			return Job{}, nil, err

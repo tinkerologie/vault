@@ -70,6 +70,7 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `up_to_date_items`: items with a Restore Point new enough for the job's schedule. `protected_items` and `protected_keys` still count every item with any Restore Point.
 - `out_of_date_items` and `out_of_date_keys`: items whose newest Restore Point is older than the schedule allows. Replica jobs are never out of date.
 - `pending_items`: items in a job that have no Restore Point yet.
+- `ignored_keys`: sorted list of persisted `type:name` keys (for example `["container:gluetun", "vm:test-ubuntu"]`) explicitly excluded by the operator from backup protection tracking and `auto_include_containers` (#834). Always an array (`[]` when empty).
 - `item_last_backup_at`: the newest Restore Point time per `type:name` key.
 - `no_offsite_copy`: `true` when retained Restore Points exist, none is on a Destination that counts as offsite, the instance is not a read-only replica, and `offsite_copy_acknowledged` is not `true` (#785). A fresh install with no Restore Points never warns. Imported History and replicated Jobs are not counted.
 - `offsite_copy`: the evaluation behind `no_offsite_copy`: `retained_restore_points`, `offsite_restore_points`, `acknowledged`, `read_only` and `no_offsite_copy`.
@@ -532,6 +533,16 @@ A Test Ping always sends the healthy signal and returns `200` with `ok`, `sent`,
 | GET    | `/presets/exclusions`  | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                             |
 | GET    | `/presets/flash`       | Flash Drive Backup scopes (`scopes`, `default_scope`), the safety exclusions every Flash Drive Backup applies (`safety_exclusions`) and `logs_pattern` |
 | GET    | `/icons/{type}/{name}` | Cached Unraid icon for a `container` or `vm` (PNG, JPEG or WebP only; 404 when none). Read-only and confined to Unraid's icon directories              |
+
+## Ignored Items
+
+Operators can mark specific discovered containers or VMs as Ignored Items (#834) so they are excluded from backup protection tracking, unprotected warnings, and `auto_include_containers`. Adding an Ignored Item to a Job automatically removes it from `ignored_items` inside the Job mutation transaction.
+
+| Method | Endpoint                       | Description                                                                                                                                                              |
+| ------ | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| GET    | `/ignored-items`               | List all persisted Ignored Items (`[{item_type, item_name, created_at}]`), ordered by `item_type`, `item_name`                                                           |
+| POST   | `/ignored-items`               | Idempotently ignore a container or VM (`{item_type: "container" \| "vm", item_name: "..."}`). Returns `201` on insert, `200` if already ignored. Blocked on replicas (`403`) |
+| DELETE | `/ignored-items/{type}/{name}` | Remove an Ignored Item (`type` is `container` or `vm`; `404` when not present). Blocked on replicas (`403`)                                                              |
 
 ## Activity Logs
 

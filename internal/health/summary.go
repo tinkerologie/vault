@@ -166,6 +166,12 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 	pendingKeys := classes.pendingKeys()
 	outOfDateKeys := classes.outOfDateKeys()
 
+	ignoredKeys, igErr := database.ListIgnoredItemKeysContext(ctx)
+	if igErr != nil {
+		log.Printf("health summary: listing ignored items: %v", igErr)
+		ignoredKeys = []string{}
+	}
+
 	totalItems := len(classes.all)
 	protectedItems := len(protectedKeys)
 	upToDateItems := protectedItems - len(outOfDateKeys)
@@ -242,6 +248,7 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		"pending_items":         len(pendingKeys),
 		"out_of_date_keys":      outOfDateKeys,
 		"out_of_date_items":     len(outOfDateKeys),
+		"ignored_keys":          ignoredKeys,
 		"up_to_date_items":      upToDateItems,
 		"item_last_backup_at":   classes.newestBackups(),
 		"server_key_at_risk":    keyAtRisk,

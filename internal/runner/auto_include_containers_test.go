@@ -366,3 +366,80 @@ func TestAutoIncludeContainers_DisabledPreservesMissingItems(t *testing.T) {
 		t.Fatalf("ghost-container should be preserved in job_items when auto-include is false")
 	}
 }
+
+func TestAutoIncludeContainers_SkipsIgnoredContainers(t *testing.T) {
+	t.Parallel()
+	r, d := newTestRunner(t)
+	destID := createTestLocalDest(t, d)
+
+	jobID, err := d.CreateJob(db.Job{
+		Name:                  "job-skip-ignored-" + nextUniqueRunner(t),
+		StorageDestID:         destID,
+		BackupTypeChain:       "full",
+		Enabled:               true,
+		AutoIncludeContainers: true,
+	})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+
+	// Ignore one container and one VM with the same name as a non-ignored container
+	// to verify type scoping.
+	if _, _, err := d.AddIgnoredItem("container", "gluetun"); err != nil {
+		t.Fatalf("AddIgnoredItem container: %v", err)
+	}
+	if _, _, err := d.AddIgnoredItem("vm", "postgres"); err != nil {
+		t.Fatalf("AddIgnoredItem vm: %v", err)
+	}
+
+	r.containerLister = func() ([]engine.BackupItem, error) {
+		return []engine.BackupItem{
+			{Name: "gluetun", Type: "container", Settings: map[string]any{"id": "c-glu", "image": "qmcgaw/gluetun"}},
+			{Name: "postgres", Type: "container", Settings: map[string]any{"id": "c-pg", "image": "postgres:16"}},
+		}, nil
+	}
+
+	job, err := d.GetJob(jobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	var items []db.JobItem
+	r.reconcileAutoIncludeContainers(job, &items)
+
+	dbItems, err := d.GetJobItems(jobID)
+	if err != nil {
+		t.Fatalf("get items: %v", err)
+	}
+	if len(dbItems) != 1 || dbItems[0].ItemName != "postgres" {
+		t.Fatalf("after first reconcile got %+v, want only postgres", dbItems)
+	}
+
+	// Un-ignoring gluetun allows auto-include to add it on the next run.
+	if err := d.DeleteIgnoredItem("container", "gluetun"); err != nil {
+		t.Fatalf("DeleteIgnoredItem: %v", err)
+	}
+	r.reconcileAutoIncludeContainers(job, &items)
+
+	dbItems, err = d.GetJobItems(jobID)
+	if err != nil {
+		t.Fatalf("get items after un-ignore: %v", err)
+	}
+	if len(dbItems) != 2 {
+		t.Fatalf("after un-ignore got %d items (%+v), want 2", len(dbItems), dbItems)
+	}
+
+	// If ignored_items cannot be read, reconcileAutoIncludeContainers fails closed
+	// rather than accidentally auto-adding ignored containers.
+	if _, err := d.Exec(`DROP TABLE ignored_items`); err != nil {
+		t.Fatalf("drop ignored_items: %v", err)
+	}
+	r.containerLister = func() ([]engine.BackupItem, error) {
+		return []engine.BackupItem{
+			{Name: "brand-new", Type: "container", Settings: map[string]any{"id": "c-new", "image": "alpine"}},
+		}, nil
+	}
+	r.reconcileAutoIncludeContainers(job, &items)
+	if len(items) != 2 {
+		t.Fatalf("after ignored_items read error got %d items, want 2 (fail closed)", len(items))
+	}
+}

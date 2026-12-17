@@ -85,6 +85,8 @@ type Server struct {
 	notificationHandler *handlers.NotificationHandler
 	// deadMansSwitchHandler serves the Dead Man's Switch settings (#788).
 	deadMansSwitchHandler *handlers.DeadMansSwitchHandler
+	// ignoredItemsHandler manages Ignored Items excluded from protection tracking (#834).
+	ignoredItemsHandler *handlers.IgnoredItemsHandler
 
 	// configChangeHook is called after any handler mutates persistent
 	// configuration. It flushes the DB to USB flash.
@@ -220,6 +222,9 @@ func (s *Server) SetConfigChangeHook(fn handlers.ConfigChangeHook) {
 	}
 	if s.deadMansSwitchHandler != nil {
 		s.deadMansSwitchHandler.SetConfigChangeHook(fn)
+	}
+	if s.ignoredItemsHandler != nil {
+		s.ignoredItemsHandler.SetConfigChangeHook(fn)
 	}
 	if s.syncer != nil {
 		s.syncer.SetConfigChangeHook(fn)

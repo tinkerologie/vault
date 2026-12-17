@@ -152,6 +152,13 @@
   let apiKeyRevoking = $state(false)
   let confirmApiKeyRevoke = $state(false)
 
+  // Ignored Items state (#834)
+  /** @type {Array<{ item_type: string, item_name: string, created_at?: string }>} */
+  let ignoredItems = $state([])
+  let ignoredItemsLoading = $state(false)
+  let ignoredItemsError = $state('')
+  let removingIgnoredKey = $state('')
+
   // About card state (merged into the existing "About Vault" card).
   /** @type {Array<{ version: string, date?: string, sections: Record<string, string[]> }>} */
   let releases = $state([])
@@ -283,6 +290,7 @@
       // Not awaited: the memory card fills in when the snapshot arrives,
       // and a daemon without a diagnostics collector simply leaves it empty.
       api.getRuntime().then((r) => { runtimeInfo = r }).catch(() => {})
+      loadIgnoredItems()
     } catch (e) {
       console.error('Settings load error:', e)
     } finally {
@@ -290,6 +298,35 @@
       aboutLoading = false
     }
   })
+
+  async function loadIgnoredItems() {
+    if (typeof api.listIgnoredItems !== 'function') return
+    ignoredItemsLoading = true
+    ignoredItemsError = ''
+    try {
+      const list = await api.listIgnoredItems()
+      ignoredItems = Array.isArray(list) ? list : []
+    } catch (e) {
+      ignoredItemsError = e.message || 'Could not load ignored items'
+    } finally {
+      ignoredItemsLoading = false
+    }
+  }
+
+  async function removeIgnoredItem(item) {
+    if (readOnly || removingIgnoredKey) return
+    const key = `${item.item_type}:${item.item_name}`
+    removingIgnoredKey = key
+    try {
+      await api.removeIgnoredItem(item.item_type, item.item_name)
+      ignoredItems = ignoredItems.filter((it) => !(it.item_type === item.item_type && it.item_name === item.item_name))
+      showToast(`Un-ignored ${item.item_name}`, 'success')
+    } catch (e) {
+      showToast(e.message || `Could not un-ignore ${item.item_name}`, 'error')
+    } finally {
+      removingIgnoredKey = ''
+    }
+  }
 
   async function toggleBackupTarget(key) {
     if (readOnly) return
@@ -1304,6 +1341,58 @@
               label="Toggle flash drive backup tracking"
             />
           </div>
+        </div>
+      </div>
+
+      <!-- Ignored Items (#834) -->
+      <div id="set-ignored-items" class="bg-surface-2 border border-border rounded-xl overflow-hidden" data-ignored-items-settings>
+        <div class="px-5 py-4 border-b border-border flex items-center justify-between gap-2">
+          <div>
+            <h2 class="text-base font-semibold text-text">
+              Ignored Items{#if ignoredItems.length > 0} <span class="text-sm font-normal text-text-dim tabular-nums">({ignoredItems.length})</span>{/if}
+            </h2>
+            <p class="text-xs text-text-muted mt-0.5">Containers and VMs excluded from backup protection tracking and automatic container inclusion. Includes persisted entries for items no longer on this server.</p>
+          </div>
+        </div>
+        <div class="p-5">
+          {#if ignoredItemsError}
+            <div class="flex items-center justify-between gap-3 text-xs text-danger" role="alert">
+              <span>{ignoredItemsError}</span>
+              <button type="button" onclick={loadIgnoredItems} class="text-vault-text hover:underline font-medium shrink-0">Retry</button>
+            </div>
+          {:else if ignoredItemsLoading && ignoredItems.length === 0}
+            <p class="text-xs text-text-muted">Loading ignored items…</p>
+          {:else if ignoredItems.length === 0}
+            <p class="text-xs text-text-muted">No ignored items. You can ignore unprotected containers or VMs from the Dashboard Protection panel.</p>
+          {:else}
+            <ul class="space-y-2">
+              {#each ignoredItems as item (`${item.item_type}:${item.item_name}`)}
+                {@const key = `${item.item_type}:${item.item_name}`}
+                <li class="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-surface-3">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <span class="text-2xs px-1.5 py-0.5 rounded bg-surface-4 text-text-muted font-medium shrink-0">
+                      {item.item_type === 'vm' ? 'VM' : 'Container'}
+                    </span>
+                    <span class="text-sm text-text font-medium break-words min-w-0">{item.item_name}</span>
+                    {#if item.created_at}
+                      <span class="text-2xs text-text-dim tabular-nums shrink-0">Ignored {formatDate(item.created_at)}</span>
+                    {/if}
+                  </div>
+                  {#if !readOnly}
+                    <button
+                      type="button"
+                      onclick={() => removeIgnoredItem(item)}
+                      disabled={removingIgnoredKey === key}
+                      aria-label="Un-ignore {item.item_name}"
+                      class="text-xs px-2.5 py-1 rounded-md border border-border bg-surface-2 text-text-muted hover:text-text hover:border-vault/40 transition-colors disabled:opacity-50 shrink-0"
+                    >
+                      {removingIgnoredKey === key ? 'Removing…' : 'Un-ignore'}
+                    </button>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
         </div>
       </div>
 
