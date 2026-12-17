@@ -290,6 +290,17 @@ func TestMergeContainerChainStagingErrors(t *testing.T) {
 			wantErr: "merge image archive",
 		},
 		{
+			name: "image descriptor copy fails",
+			setup: func(t *testing.T) ([]string, string) {
+				step := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(step, ContainerImageRefFile), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return []string{step}, t.TempDir()
+			},
+			wantErr: "merge image descriptor",
+		},
+		{
 			name: "work dir creation fails",
 			setup: func(t *testing.T) ([]string, string) {
 				step := t.TempDir()
@@ -540,6 +551,110 @@ func TestMergeContainerChainStagingCarriesTheNewestDatabaseDump(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(out, name)); !os.IsNotExist(err) {
 				t.Fatalf("%s from an older step was staged: %v", name, err)
 			}
+		}
+	})
+}
+
+// TestMergeContainerChainStagingDigestAndArchiveSources verifies the #875
+// chain staging merge rules: the newest step holding either image_ref.json or
+// image.tar* selects the merged image source without ever pairing a newer
+// digest-only step with an older image.tar, while preserving legacy image.tar*
+// (and image_meta.json) inheritance on older archive-only chains and keeping
+// image_ref.json staged during selective Restore Drills.
+func TestMergeContainerChainStagingDigestAndArchiveSources(t *testing.T) {
+	t.Parallel()
+
+	writeFiles := func(t *testing.T, dir string, files map[string]string) {
+		t.Helper()
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	refA := `{"version":1,"disposition":"digest","image":"nginx:1.27","digest":"docker.io/library/nginx@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`
+	refB := `{"version":1,"disposition":"digest","image":"nginx:1.27","digest":"docker.io/library/nginx@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"}`
+
+	t.Run("newest step image_ref.json wins on digest-only chain", func(t *testing.T) {
+		t.Parallel()
+		full, inc, out := t.TempDir(), t.TempDir(), t.TempDir()
+		writeFiles(t, full, map[string]string{"config.json": `{"step":1}`, ContainerImageRefFile: refA})
+		writeFiles(t, inc, map[string]string{"config.json": `{"step":2}`, ContainerImageRefFile: refB})
+
+		if err := MergeContainerChainStaging(context.Background(), []string{full, inc}, out); err != nil {
+			t.Fatalf("MergeContainerChainStaging() error = %v", err)
+		}
+		assertMergedFile(t, out, ContainerImageRefFile, refB)
+		if _, err := findArchive(out, "image.tar"); err == nil {
+			t.Fatal("unexpected image.tar in digest-only merged output")
+		}
+	})
+
+	t.Run("selective drill merge still stages newest image_ref.json for offline validation", func(t *testing.T) {
+		t.Parallel()
+		full, inc, out := t.TempDir(), t.TempDir(), t.TempDir()
+		writeFiles(t, full, map[string]string{"config.json": `{"step":1}`, ContainerImageRefFile: refA})
+		writeFiles(t, inc, map[string]string{"config.json": `{"step":2}`, ContainerImageRefFile: refB})
+
+		if err := MergeContainerChainStagingSelected(context.Background(), []string{full, inc}, out, []string{"/config/app.db"}); err != nil {
+			t.Fatalf("MergeContainerChainStagingSelected() error = %v", err)
+		}
+		assertMergedFile(t, out, ContainerImageRefFile, refB)
+	})
+
+	t.Run("newest image_ref.json stops walk and never inherits older image.tar", func(t *testing.T) {
+		t.Parallel()
+		full, inc, out := t.TempDir(), t.TempDir(), t.TempDir()
+		writeFiles(t, full, map[string]string{"config.json": `{"step":1}`, "image.tar": "stale-archive", "image_meta.json": `{"image_tag":"nginx:1.26"}`})
+		writeFiles(t, inc, map[string]string{"config.json": `{"step":2}`, ContainerImageRefFile: refB})
+
+		if err := MergeContainerChainStaging(context.Background(), []string{full, inc}, out); err != nil {
+			t.Fatalf("MergeContainerChainStaging() error = %v", err)
+		}
+		assertMergedFile(t, out, ContainerImageRefFile, refB)
+		if _, err := os.Stat(filepath.Join(out, "image.tar")); !os.IsNotExist(err) {
+			t.Fatalf("stale ancestor image.tar must not be inherited alongside image_ref.json: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(out, "image_meta.json")); !os.IsNotExist(err) {
+			t.Fatalf("stale ancestor image_meta.json must not be inherited alongside image_ref.json: %v", err)
+		}
+	})
+
+	t.Run("legacy archive chain inherits older image.tar.gz and image_meta.json on full merge", func(t *testing.T) {
+		t.Parallel()
+		full, inc, out := t.TempDir(), t.TempDir(), t.TempDir()
+		writeFiles(t, full, map[string]string{
+			"config.json":     `{"step":1}`,
+			"image.tar.gz":    "compressed-archive",
+			"image_meta.json": `{"image_tag":"nginx:1.27"}`,
+		})
+		writeFiles(t, inc, map[string]string{"config.json": `{"step":2}`})
+
+		if err := MergeContainerChainStaging(context.Background(), []string{full, inc}, out); err != nil {
+			t.Fatalf("MergeContainerChainStaging() error = %v", err)
+		}
+		assertMergedFile(t, out, "image.tar.gz", "compressed-archive")
+		assertMergedFile(t, out, "image_meta.json", `{"image_tag":"nginx:1.27"}`)
+		if _, err := os.Stat(filepath.Join(out, ContainerImageRefFile)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected %s in archive chain output: %v", ContainerImageRefFile, err)
+		}
+	})
+
+	t.Run("selective drill merge omits archive image.tar and does not fall through to older image_ref.json", func(t *testing.T) {
+		t.Parallel()
+		full, inc, out := t.TempDir(), t.TempDir(), t.TempDir()
+		writeFiles(t, full, map[string]string{"config.json": `{"step":1}`, ContainerImageRefFile: refA})
+		writeFiles(t, inc, map[string]string{"config.json": `{"step":2}`, "image.tar": "archive-v2", "image_meta.json": `{"image_tag":"local:v2"}`})
+
+		if err := MergeContainerChainStagingSelected(context.Background(), []string{full, inc}, out, []string{"/config/app.db"}); err != nil {
+			t.Fatalf("MergeContainerChainStagingSelected() error = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(out, "image.tar")); !os.IsNotExist(err) {
+			t.Fatalf("selective drill merge must omit image.tar: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(out, ContainerImageRefFile)); !os.IsNotExist(err) {
+			t.Fatalf("selective drill merge must not inherit older image_ref.json behind newer image.tar: %v", err)
 		}
 	})
 }

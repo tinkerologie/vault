@@ -16,9 +16,11 @@ import (
 // classic container restore into a single directory that
 // ContainerHandler.Restore can consume. Sidecar files (config.json,
 // template.xml, volumes.json) are taken from the newest step that has them;
-// image.tar (whose compression suffix varies) is located via findArchive.
-// Each volume_*.tar is the overlay of every step's archive, oldest first, so
-// unchanged files from the base full backup survive a later partial
+// the newest step containing either image_ref.json (digest-only) or image.tar*
+// (archive, located via findArchive along with image_meta.json if present)
+// supplies the image source without pairing a digest-only step with an older
+// archive. Each volume_*.tar is the overlay of every step's archive, oldest
+// first, so unchanged files from the base full backup survive a later partial
 // differential/incremental archive (issue #320). stepDirs MUST be ordered
 // oldest first.
 func MergeContainerChainStaging(ctx context.Context, stepDirs []string, outDir string) error {
@@ -51,19 +53,35 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 	}
 
-	// image.tar: locate across steps (compression suffix varies). A
-	// selective merge serves an isolated Restore Drill, which never loads
-	// the image, so a second copy of it is not staged (#794).
+	// Image source: walk newest-first and stop at the first step holding
+	// either a digest descriptor (image_ref.json) or an image archive
+	// (image.tar*), so a digest-only step never inherits an older image.tar
+	// while legacy archive-only chains still inherit image.tar* from an older
+	// step (#665, #875). A selective merge serves an isolated Restore Drill:
+	// it stages image_ref.json for offline validation, and omits image.tar*
+	// since a drill never loads the saved image (#794).
 	for _, stepDir := range slices.Backward(stepDirs) {
-		if selection != nil {
+		refSrc := filepath.Join(stepDir, ContainerImageRefFile)
+		if _, err := os.Stat(refSrc); err == nil {
+			if err := mergeCopyFile(refSrc, filepath.Join(outDir, ContainerImageRefFile)); err != nil {
+				return fmt.Errorf("merge image descriptor: %w", err)
+			}
 			break
 		}
 		src, err := findArchive(stepDir, "image.tar")
 		if err != nil {
 			continue
 		}
-		if err := mergeCopyFile(src, filepath.Join(outDir, filepath.Base(src))); err != nil {
-			return fmt.Errorf("merge image archive: %w", err)
+		if selection == nil {
+			if err := mergeCopyFile(src, filepath.Join(outDir, filepath.Base(src))); err != nil {
+				return fmt.Errorf("merge image archive: %w", err)
+			}
+			metaSrc := filepath.Join(stepDir, "image_meta.json")
+			if info, mErr := os.Stat(metaSrc); mErr == nil && info.Mode().IsRegular() {
+				if err := mergeCopyFile(metaSrc, filepath.Join(outDir, "image_meta.json")); err != nil {
+					return fmt.Errorf("merge image metadata: %w", err)
+				}
+			}
 		}
 		break
 	}

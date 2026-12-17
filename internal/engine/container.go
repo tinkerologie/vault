@@ -1371,6 +1371,11 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// changed relative to the parent step, or the container was
 				// recreated since changedSince.
 				prevDigest, _ := item.Settings[SettingPrevImageDigest].(string)
+				if prevDigest != "" {
+					if canonicalPrev, pErr := ParseCanonicalSHA256Digest(prevDigest); pErr == nil {
+						prevDigest = canonicalPrev
+					}
+				}
 				if !hasChangedSince || prevDigest == "" || prevDigest != digestRef {
 					wroteChangedContent = true
 				} else if createdAt, cErr := time.Parse(time.RFC3339Nano, inspect.Created); cErr == nil && createdAt.After(changedSince) {

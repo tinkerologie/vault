@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	containertypes "github.com/moby/moby/api/types/container"
 	imagetypes "github.com/moby/moby/api/types/image"
@@ -275,4 +276,122 @@ func TestChunkStagedContainer_SynthesizesImageMetaFromImageRef(t *testing.T) {
 	if _, err := ChunkStagedItem(t.Context(), BackupItem{Type: "container", Name: "web"}, badDir, repo, nil, StagedChunkOptions{}, noopProgress); err == nil {
 		t.Fatal("expected malformed image_ref.json to fail ChunkStagedItem")
 	}
+}
+
+func TestContainerBackup_DigestOnlyIncrementalImageOnlyChangeAndUnchanged(t *testing.T) {
+	withTestTemplatesDir(t)
+
+	changedSince := time.Now().Add(-1 * time.Hour).UTC()
+	stale := time.Now().Add(-3 * time.Hour)
+	oldCreated := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339Nano)
+
+	makeStaleContainer := func(t *testing.T, digest string) (containertypes.InspectResponse, *fakeDocker458, string) {
+		t.Helper()
+		volDir := t.TempDir()
+		p := filepath.Join(volDir, "data.txt")
+		if err := os.WriteFile(p, []byte("unchanged"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{p, volDir} {
+			if err := os.Chtimes(target, stale, stale); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := dbContainer458(false, false)
+		c.ID = "cid-inc"
+		c.Name = "/web"
+		c.Created = oldCreated
+		c.Image = "sha256:running-id"
+		c.Config.Image = "nginx:1.27"
+		c.Mounts = []containertypes.MountPoint{
+			{Type: mounttypes.TypeBind, Source: volDir, Destination: "/data"},
+		}
+		f := backupFake458(c)
+		f.containerInspect = func(_ context.Context, _ string) (client.ContainerInspectResult, error) {
+			return client.ContainerInspectResult{Container: c}, nil
+		}
+		f.imageInspect = func(_ context.Context, _ string) (client.ImageInspectResult, error) {
+			return client.ImageInspectResult{
+				InspectResponse: imagetypes.InspectResponse{
+					ID:          c.Image,
+					RepoDigests: []string{"nginx@" + digest},
+				},
+			}, nil
+		}
+		return c, f, volDir
+	}
+
+	t.Run("image-only digest change counts as changed content even when volumes are unchanged", func(t *testing.T) {
+		c, f, volDir := makeStaleContainer(t, testDigestB)
+		destDir := t.TempDir()
+		item := BackupItem{
+			Type:        "container",
+			Name:        "web",
+			Compression: "none",
+			Settings: map[string]any{
+				"id":                            c.ID,
+				"no_stop":                       true,
+				"appdata_only":                  false,
+				"changed_since":                 changedSince.Format(time.RFC3339),
+				"prev_volume_listing_paths":     map[string][]string{volDir: {"data.txt"}},
+				SettingContainerImageDigestOnly: true,
+				SettingPrevImageDigest:          "docker.io/library/nginx@" + testDigestA,
+			},
+		}
+
+		res, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, destDir, noopProgress)
+		if err != nil {
+			t.Fatalf("Backup error = %v", err)
+		}
+		if unchanged, _ := res.Meta[MetaUnchanged].(bool); unchanged {
+			t.Fatalf("Meta[%q] = true on image-only digest change, want false/unset", MetaUnchanged)
+		}
+		wantDigest := "docker.io/library/nginx@" + testDigestB
+		if got := res.Meta[MetaContainerImageDigest]; got != wantDigest {
+			t.Fatalf("Meta[%s] = %v, want %q", MetaContainerImageDigest, got, wantDigest)
+		}
+		rawRef, err := os.ReadFile(filepath.Join(destDir, ContainerImageRefFile))
+		if err != nil {
+			t.Fatalf("reading %s: %v", ContainerImageRefFile, err)
+		}
+		ref, err := ParseContainerImageRef(rawRef)
+		if err != nil || ref.Digest != wantDigest {
+			t.Fatalf("parsed image_ref.json = %+v (err=%v), want digest %s", ref, err, wantDigest)
+		}
+	})
+
+	t.Run("same digest with unchanged volumes still writes image_ref.json and marks unchanged", func(t *testing.T) {
+		for _, prev := range []string{
+			"docker.io/library/nginx@" + testDigestA,
+			"nginx@" + testDigestA, // short canonical form must normalize to same digest
+		} {
+			c, f, volDir := makeStaleContainer(t, testDigestA)
+			destDir := t.TempDir()
+			item := BackupItem{
+				Type:        "container",
+				Name:        "web",
+				Compression: "none",
+				Settings: map[string]any{
+					"id":                            c.ID,
+					"no_stop":                       true,
+					"appdata_only":                  false,
+					"changed_since":                 changedSince.Format(time.RFC3339),
+					"prev_volume_listing_paths":     map[string][]string{volDir: {"data.txt"}},
+					SettingContainerImageDigestOnly: true,
+					SettingPrevImageDigest:          prev,
+				},
+			}
+
+			res, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, destDir, noopProgress)
+			if err != nil {
+				t.Fatalf("Backup(prev=%q) error = %v", prev, err)
+			}
+			if unchanged, _ := res.Meta[MetaUnchanged].(bool); !unchanged {
+				t.Fatalf("Backup(prev=%q): Meta[%q] = %v, want true", prev, MetaUnchanged, res.Meta[MetaUnchanged])
+			}
+			if _, err := os.Stat(filepath.Join(destDir, ContainerImageRefFile)); err != nil {
+				t.Fatalf("Backup(prev=%q): expected %s to be written on every step: %v", prev, ContainerImageRefFile, err)
+			}
+		}
+	})
 }

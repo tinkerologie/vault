@@ -137,6 +137,36 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		return
 	}
 
+	// Pre-flight container image format check per classic target (#665, #875,
+	// ADR 0018): evaluate each classic Destination independently against its
+	// own parent chain while keeping Deduplicated Destinations unaffected.
+	var promotionNotes []string
+	needFormatPrecheck := false
+	for _, t := range healthy {
+		if !t.dest.DedupEnabled && t.bt.BackupType != "full" && t.bt.ParentRP != nil {
+			needFormatPrecheck = true
+			break
+		}
+	}
+	if needFormatPrecheck {
+		effectiveFormats := r.resolveEffectiveContainerImageFormats(context.Background(), job, items)
+		for _, t := range healthy {
+			if t.dest.DedupEnabled || t.bt.BackupType == "full" || t.bt.ParentRP == nil {
+				continue
+			}
+			if promoted, reason := r.chainImageFormatTransition(t.bt.ParentRP, effectiveFormats); promoted {
+				log.Printf("runner: job %d dest %d (%s): promoting %s backup to full: %s",
+					jobID, t.dest.ID, t.dest.Name, t.bt.BackupType, reason)
+				promotionNotes = append(promotionNotes, fmt.Sprintf("Destination %q promoted to full chain boundary: %s", t.dest.Name, reason))
+				t.bt = backupTypeResult{BackupType: "full"}
+			}
+		}
+		runBackupType = healthy[0].bt.BackupType
+		if targets[0].healthy() {
+			runBackupType = targets[0].bt.BackupType
+		}
+	}
+
 	itemsToBackUp := len(items) - countCoordinateOnly(items)
 	run := db.JobRun{
 		JobID:        job.ID,
@@ -154,6 +184,9 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	run.ID = runID
 	jobStart := time.Now().UTC()
 	defer r.forgetHealthGroup(runID)
+	for _, note := range promotionNotes {
+		r.runLog(runID, runLogLevelInfo, note, nil)
+	}
 
 	userCancelled := false
 	if r.deadMansSwitch != nil {
@@ -1410,6 +1443,11 @@ func (r *Runner) configureFanoutBackupItem(
 		backupItem.Settings["changed_since"] = earliestTarget.bt.ParentRP.CreatedAt.Format(time.RFC3339)
 		r.setSQLiteReference(backupItem.Settings, item.ItemType, earliestTarget.bt.ParentRP)
 		if !earliestTarget.dest.DedupEnabled {
+			if item.ItemType == "container" {
+				if prevDigest, ok := sharedClassicFanoutParentDigest(healthy, item.ItemName); ok {
+					backupItem.Settings[engine.SettingPrevImageDigest] = prevDigest
+				}
+			}
 			var listingPaths []string
 			var volumeListingPaths map[string][]string
 			var volumeResolvedSources map[string]string
@@ -1611,6 +1649,14 @@ func (r *Runner) deliverCapturedItemsToDest(
 		destErrors       []string
 	)
 
+	allCapturedFull := true
+	for _, c := range captured {
+		if !c.fullCapture {
+			allCapturedFull = false
+			break
+		}
+	}
+
 	for _, c := range captured {
 		if ctx.Err() != nil {
 			destErrors = append(destErrors, ctx.Err().Error())
@@ -1636,15 +1682,20 @@ func (r *Runner) deliverCapturedItemsToDest(
 				}
 			}
 		} else {
-			itemPath := filepath.Join(t.basePath, c.dbItem.ItemName)
-			checksums, itemErr = r.uploadStagedFilesN(
-				ctx, runID, c.tmpDir, t.dest, itemPath,
-				job.VerifyBackup, encryptPassphrase, job.Compression,
-				c.dbItem.ItemType, c.dbItem.ItemName, concurrency,
-			)
-			if itemErr == nil && c.result != nil {
-				for _, f := range c.result.Files {
-					itemSize += f.Size
+			if c.dbItem.ItemType == "container" && !allCapturedFull {
+				itemErr = r.checkCapturedContainerFormatAgainstParent(c.dbItem.ItemName, t.bt.BackupType, t.dest.DedupEnabled, t.bt.ParentRP, c.result)
+			}
+			if itemErr == nil {
+				itemPath := filepath.Join(t.basePath, c.dbItem.ItemName)
+				checksums, itemErr = r.uploadStagedFilesN(
+					ctx, runID, c.tmpDir, t.dest, itemPath,
+					job.VerifyBackup, encryptPassphrase, job.Compression,
+					c.dbItem.ItemType, c.dbItem.ItemName, concurrency,
+				)
+				if itemErr == nil && c.result != nil {
+					for _, f := range c.result.Files {
+						itemSize += f.Size
+					}
 				}
 			}
 		}
