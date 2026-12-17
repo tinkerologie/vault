@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -29,6 +31,8 @@ const (
 type RecoveryEvidence struct {
 	Point               PointIdentity        `json:"restore_point"`
 	Item                ItemSelection        `json:"item"`
+	ImageFormat         string               `json:"image_format,omitempty"`
+	ImageDigest         string               `json:"image_digest,omitempty"`
 	Membership          Status               `json:"membership"`
 	ItemTypeEvidence    Status               `json:"item_type_evidence"`
 	Chain               RecoveryChain        `json:"chain"`
@@ -54,6 +58,8 @@ type RecoveryChain struct {
 type RecoveryChainStep struct {
 	RestorePointID   int64              `json:"restore_point_id"`
 	BackupType       string             `json:"backup_type"`
+	ImageFormat      string             `json:"image_format,omitempty"`
+	ImageDigest      string             `json:"image_digest,omitempty"`
 	Membership       Status             `json:"membership"`
 	ItemTypeEvidence Status             `json:"item_type_evidence"`
 	DataRequired     bool               `json:"data_required"`
@@ -68,6 +74,7 @@ type RecoveryVerification struct {
 	StartedAt            *time.Time `json:"started_at,omitempty"`
 	CompletedAt          *time.Time `json:"completed_at,omitempty"`
 	VerifiedDuringBackup *bool      `json:"verified_during_backup"`
+	Warnings             string     `json:"warnings,omitempty"`
 }
 
 type restoreChainError struct {
@@ -136,6 +143,10 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 	}
 	points, failure := walkRestoreChain(ctx, database, point, maxEvidenceChainDepth)
 	_, deduplicated, selectedManifestErr := lookupItemManifest(point, item.ItemName)
+	if failure != nil && failure.reason == "depth_limit" && standaloneImportedDedup(point, deduplicated) {
+		points = []db.RestorePoint{point}
+		failure = nil
+	}
 	if failure == nil {
 		switch {
 		case isDependentPoint(point) && points[0].BackupType != "full" && !standaloneImportedDedup(point, deduplicated):
@@ -150,6 +161,9 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 		Membership: Membership(point, item), ItemTypeEvidence: recordedItemType(point, item),
 		Chain:        RecoveryChain{Status: Confirmed, Steps: make([]RecoveryChainStep, 0, len(points))},
 		Verification: recoveryVerification(ctx, database, point), Warnings: make([]string, 0, 2),
+	}
+	if item.ItemType == "container" && result.Membership != Missing {
+		result.ImageFormat, result.ImageDigest, _ = containerStepImageMeta(point, item.ItemName, deduplicated)
 	}
 	if failure != nil {
 		result.Chain.Status, result.Chain.Reason = failure.status, failure.reason
@@ -168,13 +182,18 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 		required := selected || (!deduplicated && (member != Missing || sameName))
 		entry := RecoveryChainStep{RestorePointID: step.ID, BackupType: IdentifyPoint(step).BackupType, Membership: member,
 			ItemTypeEvidence: recordedItemType(step, item), DataRequired: required}
+		var unsupportedImageFormat bool
+		if item.ItemType == "container" && member != Missing {
+			_, stepDedup := resolveManifestID(step, item.ItemName)
+			entry.ImageFormat, entry.ImageDigest, unsupportedImageFormat = containerStepImageMeta(step, item.ItemName, stepDedup)
+		}
 		if required {
 			entry.Artifacts = Unknown
 			manifestErr := selectedManifestErr
 			if !selected {
 				_, _, manifestErr = lookupItemManifest(step, item.ItemName)
 			}
-			if manifestErr != nil {
+			if manifestErr != nil || unsupportedImageFormat {
 				entry.Artifacts = Broken
 			}
 		}
@@ -233,10 +252,12 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 	return result, nil
 }
 
-// Imported dedup manifests are complete snapshots. Import does not recreate
-// parent IDs, so this case is distinct from a recorded parent that is missing.
+// Imported dedup manifests are complete snapshots. Even when parent links
+// connect consecutive imported increments (for example in a mixed
+// VM+container Job or consecutive dedup increments imported without their
+// original full), each dedup item's saved manifest is self-contained (#665).
 func standaloneImportedDedup(point db.RestorePoint, deduplicated bool) bool {
-	if !deduplicated || point.ParentRestorePointID != 0 {
+	if !deduplicated {
 		return false
 	}
 	var meta struct {
@@ -267,6 +288,7 @@ func recoveryVerification(ctx context.Context, database *db.DB, point db.Restore
 			result.Mode = run.Mode
 		}
 		result.StartedAt, result.CompletedAt = &run.StartedAt, run.CompletedAt
+		result.Warnings = run.Warnings
 	}
 	return result
 }
@@ -329,7 +351,12 @@ func probeRecoveryArtifacts(ctx context.Context, database *db.DB, jobID int64, p
 		if item.ItemType == "vm" {
 			reviewed = vmReviewAdapter(dest.Type, adapter)
 		}
-		probe := evidenceProbe{adapter: wrap(reviewed), remaining: maxEvidenceRequests}
+		wrapped := wrap(reviewed)
+		var readable storage.Adapter
+		if sameAdapterPointer(wrapped, reviewed) {
+			readable = reviewed
+		}
+		probe := evidenceProbe{adapter: wrapped, readable: readable, remaining: maxEvidenceRequests}
 		for i, step := range steps {
 			if ctx.Err() != nil {
 				return
@@ -375,9 +402,37 @@ type RecoveryMetadata interface {
 
 type evidenceProbe struct {
 	adapter                   RecoveryMetadata
+	readable                  storage.Adapter
 	remaining                 int
 	classicObjects            []storage.FileInfo
 	replayEvidenceUnavailable bool
+}
+
+func containerStepImageMeta(point db.RestorePoint, itemName string, deduplicated bool) (format, digest string, unsupported bool) {
+	if deduplicated {
+		return db.ImageFormatDigest, point.ItemImageDigests()[itemName], false
+	}
+	if _, badFormat, err := point.ValidateImageFormats(itemName); err != nil {
+		return badFormat, "", true
+	}
+	recordedFormat := point.ItemImageFormats()[itemName]
+	recordedDigest := point.ItemImageDigests()[itemName]
+	if recordedFormat == db.ImageFormatDigest {
+		return db.ImageFormatDigest, recordedDigest, false
+	}
+	return db.ImageFormatArchive, "", false
+}
+
+// sameAdapterPointer reports whether wrap returned reviewed unwrapped without
+// panicking on non-comparable wrapper types. When wrap returns a read-blocking
+// wrapper such as recovery.metadataReadOnlyAdapter, this returns false so
+// evidence probing never attempts storage Read calls (ADR 0009).
+func sameAdapterPointer(wrapped RecoveryMetadata, reviewed storage.Adapter) bool {
+	if wrapped == nil || reviewed == nil {
+		return false
+	}
+	wv, rv := reflect.ValueOf(wrapped), reflect.ValueOf(reviewed)
+	return wv.Kind() == reflect.Pointer && rv.Kind() == reflect.Pointer && wv.Pointer() == rv.Pointer()
 }
 
 func (p *evidenceProbe) inspect(ctx context.Context, database *db.DB, destID int64, point db.RestorePoint, item ItemSelection, selectedDeduplicated bool) Status {
@@ -505,9 +560,18 @@ func (p *evidenceProbe) classic(point db.RestorePoint, item ItemSelection) Statu
 	required := []string{"data.tar"}
 	switch item.ItemType {
 	case "container":
+		if _, _, err := point.ValidateImageFormats(item.ItemName); err != nil {
+			return Broken
+		}
+		format := point.ItemImageFormats()[item.ItemName]
 		required = []string{"config.json"}
-		if point.BackupType == "full" {
-			required = append(required, "image.tar")
+		switch format {
+		case db.ImageFormatDigest:
+			required = append(required, engine.ContainerImageRefFile)
+		default:
+			if point.BackupType == "full" {
+				required = append(required, "image.tar")
+			}
 		}
 	case "vm":
 		required = []string{"domain.xml"}
@@ -527,6 +591,11 @@ func (p *evidenceProbe) classic(point db.RestorePoint, item ItemSelection) Statu
 			return Broken
 		}
 	}
+	if item.ItemType == "container" && point.ItemImageFormats()[item.ItemName] == db.ImageFormatDigest {
+		if status := p.verifyDigestImageRef(point, item.ItemName, selected); status != Confirmed {
+			return status
+		}
+	}
 	if item.ItemType == "vm" {
 		return vmDiskEvidence(selected, expected)
 	}
@@ -543,6 +612,58 @@ func (p *evidenceProbe) classic(point db.RestorePoint, item ItemSelection) Statu
 		}) {
 			return Unknown
 		}
+	}
+	return Confirmed
+}
+
+func (p *evidenceProbe) verifyDigestImageRef(point db.RestorePoint, itemName string, selected []storage.FileInfo) Status {
+	recordedDigest := point.ItemImageDigests()[itemName]
+	canonical, err := engine.ParseCanonicalSHA256Digest(recordedDigest)
+	if err != nil {
+		return Broken
+	}
+	idx := slices.IndexFunc(selected, func(file storage.FileInfo) bool {
+		return localRestoreName(path.Base(file.Path)) == engine.ContainerImageRefFile
+	})
+	if idx < 0 {
+		return Missing
+	}
+	imgRefFile := selected[idx]
+	// Enforce metadata-only size caps before returning early for .age or
+	// metadata-only adapters (p.readable == nil) so oversized sidecars are
+	// always flagged Broken without issuing any storage Read calls (#665).
+	if strings.HasSuffix(path.Base(imgRefFile.Path), ".age") {
+		if imgRefFile.Size > maxEncryptedImageRefBytes {
+			return Broken
+		}
+		// Encrypted image_ref.json.age cannot be parsed without a passphrase.
+		return Confirmed
+	}
+	if imgRefFile.Size > engine.MaxContainerImageRefBytes {
+		return Broken
+	}
+	if p.readable == nil {
+		return Confirmed
+	}
+	if p.remaining <= 0 {
+		return Unknown
+	}
+	p.remaining--
+	rc, err := p.readable.Read(imgRefFile.Path)
+	if err != nil {
+		if storage.IsNotExist(err) {
+			return Missing
+		}
+		return Unknown
+	}
+	data, readErr := io.ReadAll(io.LimitReader(rc, engine.MaxContainerImageRefBytes+1))
+	_ = rc.Close()
+	if readErr != nil {
+		return Unknown
+	}
+	ref, parseErr := engine.ParseContainerImageRef(data)
+	if parseErr != nil || ref.Digest != canonical {
+		return Broken
 	}
 	return Confirmed
 }

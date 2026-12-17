@@ -298,14 +298,15 @@ func toJobDestinations(specs []secondaryDestSpec) []db.JobDestination {
 }
 
 type createJobInput struct {
-	Name                  string              `json:"name"`
-	Description           string              `json:"description,omitempty"`
-	Schedule              string              `json:"schedule"`
-	StorageDestID         int64               `json:"storage_dest_id"`
-	SecondaryDestinations []secondaryDestSpec `json:"secondary_destinations,omitempty"`
-	Compression           string              `json:"compression,omitempty"`
-	Encryption            string              `json:"encryption,omitempty"`
-	Items                 []jobItemSpec       `json:"items"`
+	Name                     string              `json:"name"`
+	Description              string              `json:"description,omitempty"`
+	Schedule                 string              `json:"schedule"`
+	StorageDestID            int64               `json:"storage_dest_id"`
+	SecondaryDestinations    []secondaryDestSpec `json:"secondary_destinations,omitempty"`
+	Compression              string              `json:"compression,omitempty"`
+	Encryption               string              `json:"encryption,omitempty"`
+	ContainerImageDigestOnly bool                `json:"container_image_digest_only,omitempty" jsonschema:"omit container image.tar on classic Destinations when a proven sha256 repository digest exists; default false"`
+	Items                    []jobItemSpec       `json:"items"`
 }
 
 type jobItemSpec struct {
@@ -339,6 +340,7 @@ func (s *MCPServer) addCreateJobTool() {
 		if input.Encryption != "" {
 			job.Encryption = input.Encryption
 		}
+		job.ContainerImageDigestOnly = input.ContainerImageDigestOnly
 
 		items := make([]db.JobItem, 0, len(input.Items))
 		for i, spec := range input.Items {
@@ -634,6 +636,8 @@ type updateJobInput struct {
 	VMShutdownFailurePolicy  string `json:"vm_shutdown_failure_policy,omitempty" jsonschema:"cold VM backups when the guest does not shut down in time: force (power off and continue) or abort (fail the item and notify)"`
 	// Scheduled Restore Drills (#795).
 	DrillSchedule *string `json:"drill_schedule,omitempty" jsonschema:"cron expression for scheduled Restore Drills of the latest Restore Point, or an empty string for manual drills only"`
+	// Digest-Only Container Backups (#665, ADR 0018).
+	ContainerImageDigestOnly *bool `json:"container_image_digest_only,omitempty" jsonschema:"omit container image.tar on classic Destinations when a proven sha256 repository digest exists; falls back to image.tar for digest-less images"`
 }
 
 func (s *MCPServer) addUpdateJobTool() {
@@ -727,6 +731,9 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.DrillSchedule != nil {
 			job.DrillSchedule = *input.DrillSchedule
+		}
+		if input.ContainerImageDigestOnly != nil {
+			job.ContainerImageDigestOnly = *input.ContainerImageDigestOnly
 		}
 		// The merge above is this tool's own concern — it is how an
 		// optional-field MCP schema turns into a whole Job. The write itself

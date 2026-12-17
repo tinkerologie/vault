@@ -1,6 +1,6 @@
 <script>
   import { formatBytes, formatDate, relTime, itemTypeCountLabel } from '../lib/utils.js'
-  import { getPointCoverage } from '../lib/restore-plan.js'
+  import { getPointCoverage, getPointContainerImageInfo } from '../lib/restore-plan.js'
   import { resolveRestorePointDestName } from '../lib/multi-dest.js'
   import { isEmbedded } from '../lib/runtime-config.js'
   import { scrollHostTo } from '../lib/embed.js'
@@ -229,6 +229,8 @@
           {@const itemCount = itemCountOf(rp)}
           {@const coverage = selectedItems.length > 0 ? getPointCoverage(rp, selectedItems) : null}
           {@const destLabel = destLabelFor(rp)}
+          {@const imageInfo = getPointContainerImageInfo(rp, selectedItems)}
+          {@const digestEntries = imageInfo.digestItems.filter((d) => d.digest)}
           <li class="relative flex items-stretch gap-1 bg-surface-2 border rounded-lg transition-colors
               {selected ? 'border-vault ring-1 ring-vault' : recommended ? 'border-vault/40 hover:border-vault/60' : 'border-border hover:border-vault/30'}">
             <!-- timeline node -->
@@ -268,6 +270,15 @@
                   {#if meta.verified}
                     <span class="text-xs px-1.5 py-0.5 rounded-full bg-success/15 text-success font-medium">Verified</span>
                   {/if}
+                  {#if imageInfo.hasDigestOnly}
+                    <span
+                      class="text-xs px-1.5 py-0.5 rounded-full font-medium bg-info/15 text-info"
+                      data-digest-only-badge
+                      title="Digest-only container backup: restores by pinning the recorded image digest from local cache or registry"
+                    >
+                      Digest-only
+                    </span>
+                  {/if}
                   {#if drills?.badgeFor(rp)}
                     {@const badge = drills.badgeFor(rp)}
                     <span class="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded-full font-medium {badge.tone}" data-drill-badge>
@@ -296,6 +307,22 @@
                     <span>{itemTypeCountLabel(itemCount, itemType)}</span>
                   {/if}
                 </span>
+
+                {#if digestEntries.length === 1}
+                  <span class="block mt-1.5 text-xs text-text-dim" data-digest-only-summary>
+                    <span class="text-text-muted">Image digest:</span>
+                    <code class="font-mono text-2xs text-text break-all">{digestEntries[0].digest}</code>
+                  </span>
+                {:else if digestEntries.length > 1}
+                  <span class="block mt-1.5 space-y-0.5 text-xs text-text-dim" data-digest-only-summary>
+                    {#each digestEntries as entry (entry.name)}
+                      <span class="block">
+                        <span class="text-text-muted">{entry.name}:</span>
+                        <code class="font-mono text-2xs text-text break-all">{entry.digest}</code>
+                      </span>
+                    {/each}
+                  </span>
+                {/if}
 
                 {#if coverage}
                   <span class="block mt-2 text-xs">

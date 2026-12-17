@@ -126,6 +126,10 @@ _Avoid_: differential backup
 A backup of changes since the full backup in its chain.
 _Avoid_: incremental backup
 
+**Digest-Only Container Backup**:
+A classic Docker container backup that omits the saved image archive and records the running container's immutable repository digest so restore pins or pulls that exact image instead.
+_Avoid_: skip image, imageless backup, pull-on-restore
+
 **Stale Item**:
 A Job Item whose source is confirmed missing and is skipped until it reappears or its selection is removed.
 _Avoid_: unprotected item

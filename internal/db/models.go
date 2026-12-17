@@ -88,6 +88,13 @@ type Job struct {
 	// AutoIncludeContainers automatically discovers and adds newly created Docker
 	// containers to this job on each backup run (issue #324).
 	AutoIncludeContainers bool `json:"auto_include_containers"`
+	// ContainerImageDigestOnly opts the Job's classic Destinations into
+	// Digest-Only Container Backups (#665, ADR 0018): omit image.tar and store
+	// only the running container's immutable repository digest when proven,
+	// falling back to saving image.tar with a warning for digest-less images.
+	// Omitted values default to false (legacy image.tar archive behavior).
+	// No-op on Deduplicated Destinations.
+	ContainerImageDigestOnly bool `json:"container_image_digest_only"`
 	// ContainerOrder picks how container items are ordered (#798):
 	// ContainerOrderUnraid follows the Unraid Docker-tab order, falling back
 	// to ContainerOrderCustom (sort_order) at run time when userprefs.cfg is
@@ -554,6 +561,7 @@ type VerifyRun struct {
 	StartedAt      time.Time  `json:"started_at"`
 	CompletedAt    *time.Time `json:"completed_at"`
 	ErrorSummary   string     `json:"error_summary"`
+	Warnings       string     `json:"warnings,omitempty"`
 }
 
 // Anomaly represents a detected anomaly event in the system.

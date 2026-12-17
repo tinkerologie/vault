@@ -217,6 +217,107 @@ func TestJobAutoIncludeContainersRoundTrip(t *testing.T) {
 	}
 }
 
+func TestJobContainerImageDigestOnlyRoundTrip(t *testing.T) {
+	d := setupTestDB(t)
+	destID, _ := d.CreateStorageDestination(StorageDestination{Name: "test", Type: "local", Config: "{}"})
+
+	// Default when omitted is false.
+	defaultID, err := d.CreateJob(Job{
+		Name:            "default-archive-job",
+		StorageDestID:   destID,
+		BackupTypeChain: "full",
+	})
+	if err != nil {
+		t.Fatalf("Create default job error = %v", err)
+	}
+	defaultGot, err := d.GetJob(defaultID)
+	if err != nil {
+		t.Fatalf("Get default job error = %v", err)
+	}
+	if defaultGot.ContainerImageDigestOnly {
+		t.Errorf("ContainerImageDigestOnly default = true, want false")
+	}
+
+	// Explicit true persists across GetJob, GetJobByName, ListJobs, and UpdateJob.
+	id, err := d.CreateJob(Job{
+		Name:                     "digest-only-job",
+		StorageDestID:            destID,
+		BackupTypeChain:          "full",
+		ContainerImageDigestOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("Create error = %v", err)
+	}
+
+	got, err := d.GetJob(id)
+	if err != nil {
+		t.Fatalf("Get error = %v", err)
+	}
+	if !got.ContainerImageDigestOnly {
+		t.Errorf("ContainerImageDigestOnly after create = false, want true")
+	}
+
+	byName, err := d.GetJobByName("digest-only-job")
+	if err != nil {
+		t.Fatalf("GetJobByName error = %v", err)
+	}
+	if !byName.ContainerImageDigestOnly {
+		t.Errorf("GetJobByName ContainerImageDigestOnly = false, want true")
+	}
+
+	got.ContainerImageDigestOnly = false
+	if err := d.UpdateJob(got); err != nil {
+		t.Fatalf("Update error = %v", err)
+	}
+	got2, err := d.GetJob(id)
+	if err != nil {
+		t.Fatalf("GetJob after update error = %v", err)
+	}
+	if got2.ContainerImageDigestOnly {
+		t.Errorf("ContainerImageDigestOnly after update to false = true, want false")
+	}
+
+	jobs, err := d.ListJobs()
+	if err != nil {
+		t.Fatalf("ListJobs error = %v", err)
+	}
+	found := false
+	for _, j := range jobs {
+		if j.ID == id {
+			found = true
+			if j.ContainerImageDigestOnly {
+				t.Errorf("ListJobs ContainerImageDigestOnly = true, want false")
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("ListJobs did not return job with ID %d", id)
+	}
+
+	// Replicated jobs also persist container_image_digest_only.
+	srcID, err := d.CreateReplicationSource(ReplicationSource{Name: "peer", URL: "http://peer:24085", StorageDestID: destID})
+	if err != nil {
+		t.Fatalf("CreateReplicationSource error = %v", err)
+	}
+	replicatedID, err := d.CreateReplicatedJob(Job{
+		Name:                     "replicated-digest-job",
+		StorageDestID:            destID,
+		SourceID:                 srcID,
+		BackupTypeChain:          "full",
+		ContainerImageDigestOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateReplicatedJob error = %v", err)
+	}
+	repJobs, err := d.ListReplicatedJobs(srcID)
+	if err != nil {
+		t.Fatalf("ListReplicatedJobs error = %v", err)
+	}
+	if len(repJobs) != 1 || repJobs[0].ID != replicatedID || !repJobs[0].ContainerImageDigestOnly {
+		t.Errorf("ListReplicatedJobs = %+v, want ID=%d with ContainerImageDigestOnly=true", repJobs, replicatedID)
+	}
+}
+
 func TestGetJobByName(t *testing.T) {
 	d := setupTestDB(t)
 	destID, _ := d.CreateStorageDestination(StorageDestination{Name: "test", Type: "local", Config: "{}"})
@@ -383,6 +484,22 @@ func TestRestorePointChain(t *testing.T) {
 	}
 	if lastAny.ID != incrID {
 		t.Errorf("last any ID = %d, want %d", lastAny.ID, incrID)
+	}
+
+	// SetRestorePointParent updates parent_restore_point_id cleanly.
+	incr2ID, err := d.CreateRestorePoint(RestorePoint{
+		JobRunID: runID, JobID: jobID, BackupType: "incremental",
+		StoragePath: "/backups/chain-job/incr2", Metadata: "{}", SizeBytes: 128,
+	})
+	if err != nil {
+		t.Fatalf("CreateRestorePoint (incr2) error = %v", err)
+	}
+	if err := d.SetRestorePointParent(incr2ID, incrID); err != nil {
+		t.Fatalf("SetRestorePointParent error = %v", err)
+	}
+	rp2, err := d.GetRestorePoint(incr2ID)
+	if err != nil || rp2.ParentRestorePointID != incrID {
+		t.Fatalf("GetRestorePoint(incr2) parent = %d, err = %v (want %d)", rp2.ParentRestorePointID, err, incrID)
 	}
 }
 

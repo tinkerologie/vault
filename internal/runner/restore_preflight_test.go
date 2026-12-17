@@ -274,7 +274,20 @@ func TestPreflightRestore_SeparatesDestinationAndStaging(t *testing.T) {
 			return 0, errors.New("unexpected probe")
 		}
 	}
-	point := db.RestorePoint{BackupType: "incremental", SizeBytes: 20 << 30}
+	jobID, err := d.CreateJob(db.Job{Name: "sep-space-job", StorageDestID: job.StorageDestID, BackupTypeChain: "incremental"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.ID = jobID
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "completed", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullID, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, StorageDestID: job.StorageDestID, BackupType: "full", StoragePath: "sep-space-job/full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	point := db.RestorePoint{JobID: jobID, BackupType: "incremental", ParentRestorePointID: fullID, SizeBytes: 20 << 30}
 	for _, tc := range []struct {
 		dest, status, detail string
 		zfs                  bool

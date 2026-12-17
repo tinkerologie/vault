@@ -1328,59 +1328,124 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// containers. Snapshots stage in destDir, the run's staging directory.
 	sq := containerSQLite(item, destDir)
 
-	runErr := func() error {
-		// Step 3: Save image.
-		includeImage := true
-		if hasChangedSince {
-			if createdAt, err := time.Parse(time.RFC3339Nano, inspect.Created); err == nil && !createdAt.After(changedSince) {
-				includeImage = false
-			}
+	setMeta := func(k string, v any) {
+		if result.Meta == nil {
+			result.Meta = map[string]any{}
 		}
-		if includeImage {
-			progress(item.Name, 40, "saving image")
-			imageName := inspect.Config.Image
-			imgReader, err := h.cli.ImageSave(ctx, []string{imageName})
-			if err != nil {
-				return fmt.Errorf("saving image: %w", err)
-			}
-			imagePath := filepath.Join(destDir, "image.tar"+archiveExt(item.Compression))
-			imgFile, err := os.Create(imagePath) // #nosec G304 — destDir is vault-controlled temp directory
-			if err != nil {
-				_ = imgReader.Close()
-				return fmt.Errorf("creating image file: %w", err)
-			}
-			cw, closeCompress, cwErr := compressedWriter(imgFile, item.Compression)
-			if cwErr != nil {
-				_ = imgFile.Close()
-				_ = imgReader.Close()
-				return cwErr
-			}
-			if _, err := io.Copy(cw, imgReader); err != nil {
-				_ = closeCompress()
-				_ = imgFile.Close()
-				_ = imgReader.Close()
-				return fmt.Errorf("writing image: %w", err)
-			}
-			if err := closeCompress(); err != nil {
-				_ = imgFile.Close()
-				_ = imgReader.Close()
-				return fmt.Errorf("finalising image compression: %w", err)
-			}
-			_ = imgFile.Close()
-			_ = imgReader.Close()
-			result.Files = append(result.Files, backupFileInfo(imagePath))
-			wroteChangedContent = true
+		result.Meta[k] = v
+	}
 
-			// Capture image RepoDigests so restore can repopulate Unraid's
-			// docker update-status.json. `docker load` (used on restore) does
-			// not preserve RepoDigests, so without this the Unraid Docker
-			// Manager UI shows "not available" for the restored container and
-			// "Check for Updates" cannot resolve a local digest.
-			if metaPath := filepath.Join(destDir, "image_meta.json"); metaPath != "" {
-				meta := buildImageMeta(ctx, h.cli, imageName)
-				if metaBytes, mErr := json.MarshalIndent(meta, "", "  "); mErr == nil {
-					_ = os.WriteFile(metaPath, metaBytes, 0600) // #nosec G306 — metadata file, ok world-readable
-					result.Files = append(result.Files, backupFileInfo(metaPath))
+	runErr := func() error {
+		// Step 3: Save image archive OR write image_ref.json descriptor when
+		// opted into Digest-Only Container Backups (#665, ADR 0018).
+		digestOnly, _ := item.Settings[SettingContainerImageDigestOnly].(bool)
+		var capturedDigestOnly bool
+		if digestOnly {
+			var imageTag string
+			if inspect.Config != nil {
+				imageTag = inspect.Config.Image
+			}
+			digestRef, fallbackReason := resolveRunningImageDigest(ctx, h.cli, imageTag, inspect.Image)
+			if digestRef != "" {
+				progress(item.Name, 40, "recording image digest")
+				ref := ContainerImageRef{
+					Version:     ContainerImageRefVersion,
+					Disposition: ImageDispositionDigest,
+					Image:       imageTag,
+					Digest:      digestRef,
+				}
+				refBytes, mErr := json.MarshalIndent(ref, "", "  ")
+				if mErr != nil {
+					return fmt.Errorf("marshalling %s: %w", ContainerImageRefFile, mErr)
+				}
+				refPath := filepath.Join(destDir, ContainerImageRefFile)
+				if wErr := os.WriteFile(refPath, refBytes, 0600); wErr != nil {
+					return fmt.Errorf("writing %s: %w", ContainerImageRefFile, wErr)
+				}
+				result.Files = append(result.Files, backupFileInfo(refPath))
+				setMeta(MetaContainerImageFormat, ImageFormatDigest)
+				setMeta(MetaContainerImageDigest, digestRef)
+				capturedDigestOnly = true
+
+				// Mark changed whenever this is a full capture, the digest
+				// changed relative to the parent step, or the container was
+				// recreated since changedSince.
+				prevDigest, _ := item.Settings[SettingPrevImageDigest].(string)
+				if prevDigest != "" {
+					if canonicalPrev, pErr := ParseCanonicalSHA256Digest(prevDigest); pErr == nil {
+						prevDigest = canonicalPrev
+					}
+				}
+				if !hasChangedSince || prevDigest == "" || prevDigest != digestRef {
+					wroteChangedContent = true
+				} else if createdAt, cErr := time.Parse(time.RFC3339Nano, inspect.Created); cErr == nil && createdAt.After(changedSince) {
+					wroteChangedContent = true
+				}
+			} else {
+				log.Printf("engine: container %s: digest-only capture falling back to image archive: %s", item.Name, fallbackReason)
+				setMeta(MetaContainerImageFormat, ImageFormatArchive)
+				setMeta(MetaContainerImageFallback, fallbackReason)
+			}
+		} else {
+			setMeta(MetaContainerImageFormat, ImageFormatArchive)
+		}
+
+		if !capturedDigestOnly {
+			includeImage := true
+			if hasChangedSince {
+				if createdAt, err := time.Parse(time.RFC3339Nano, inspect.Created); err == nil && !createdAt.After(changedSince) {
+					includeImage = false
+				}
+			}
+			if includeImage {
+				if inspect.Config == nil {
+					return fmt.Errorf("saving image: container %s has no config metadata", item.Name)
+				}
+				progress(item.Name, 40, "saving image")
+				imageName := inspect.Config.Image
+				imgReader, err := h.cli.ImageSave(ctx, []string{imageName})
+				if err != nil {
+					return fmt.Errorf("saving image: %w", err)
+				}
+				imagePath := filepath.Join(destDir, "image.tar"+archiveExt(item.Compression))
+				imgFile, err := os.Create(imagePath) // #nosec G304 — destDir is vault-controlled temp directory
+				if err != nil {
+					_ = imgReader.Close()
+					return fmt.Errorf("creating image file: %w", err)
+				}
+				cw, closeCompress, cwErr := compressedWriter(imgFile, item.Compression)
+				if cwErr != nil {
+					_ = imgFile.Close()
+					_ = imgReader.Close()
+					return cwErr
+				}
+				if _, err := io.Copy(cw, imgReader); err != nil {
+					_ = closeCompress()
+					_ = imgFile.Close()
+					_ = imgReader.Close()
+					return fmt.Errorf("writing image: %w", err)
+				}
+				if err := closeCompress(); err != nil {
+					_ = imgFile.Close()
+					_ = imgReader.Close()
+					return fmt.Errorf("finalising image compression: %w", err)
+				}
+				_ = imgFile.Close()
+				_ = imgReader.Close()
+				result.Files = append(result.Files, backupFileInfo(imagePath))
+				wroteChangedContent = true
+
+				// Capture image RepoDigests so restore can repopulate Unraid's
+				// docker update-status.json. `docker load` (used on restore) does
+				// not preserve RepoDigests, so without this the Unraid Docker
+				// Manager UI shows "not available" for the restored container and
+				// "Check for Updates" cannot resolve a local digest.
+				if metaPath := filepath.Join(destDir, "image_meta.json"); metaPath != "" {
+					meta := buildImageMeta(ctx, h.cli, imageName)
+					if metaBytes, mErr := json.MarshalIndent(meta, "", "  "); mErr == nil {
+						_ = os.WriteFile(metaPath, metaBytes, 0600) // #nosec G306 — metadata file, ok world-readable
+						result.Files = append(result.Files, backupFileInfo(metaPath))
+					}
 				}
 			}
 		}
@@ -1808,6 +1873,45 @@ func chunkedPrevBySource(parent *dedup.Manifest, mounts []container.MountPoint, 
 	return out
 }
 
+// pinAndSettleDigestImage resolves and pins the container's backup-time image
+// digest, calls ApprovalsSettled once image checks pass, and returns a rollback
+// callback that restores the previous local tag if the caller subsequently
+// returns a non-nil error. Shared by classic digest-only Restore and
+// RestorePreparedChunked (#665).
+func (h *ContainerHandler) pinAndSettleDigestImage(ctx context.Context, item BackupItem, image string, repoDigests []string, progress ProgressFunc, logPrefix string) (pinnedImage string, rollback func(error), err error) {
+	var priorImageID string
+	if _, digestErr := backupImageRef(image, repoDigests); digestErr == nil {
+		if priorImageID, err = tagTarget(ctx, h.cli, image); err != nil {
+			return "", nil, fmt.Errorf("container restore: %w; nothing was changed", err)
+		}
+	}
+	pinnedImage, err = h.resolveChunkedImage(ctx, item, image, repoDigests, progress)
+	if err != nil {
+		return "", nil, err
+	}
+	ApprovalsSettled(ctx)
+	if pinnedImage == "" {
+		return "", func(error) {}, nil
+	}
+	var pinnedID string
+	inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), imageTagRollbackTimeout)
+	if pinned, pErr := h.cli.ImageInspect(inspectCtx, pinnedImage); pErr == nil {
+		pinnedID = pinned.ID
+	}
+	cancelInspect()
+	rollback = func(retErr error) {
+		if retErr == nil {
+			return
+		}
+		if pinnedID == "" {
+			log.Printf("engine: %s: left %s as it is: the pinned image %s could not be inspected", logPrefix, image, pinnedImage)
+			return
+		}
+		restoreImageTag(ctx, h.cli, image, priorImageID, pinnedID)
+	}
+	return pinnedImage, rollback, nil
+}
+
 // Restore restores a Docker container from a backup directory:
 //  1. Loads the image from image.tar.
 //  2. Reads the saved config (full docker inspect JSON).
@@ -1819,7 +1923,7 @@ func chunkedPrevBySource(parent *dedup.Manifest, mounts []container.MountPoint, 
 //
 // If item.Settings["restore_destination"] is set, volumes are extracted
 // under that base directory instead of their original paths.
-func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceDir string, progress ProgressFunc) error {
+func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceDir string, progress ProgressFunc) (retErr error) {
 	if reviewed, ok := reviewedContainerFrom(ctx); ok {
 		metadata, err := readStagedContainerMetadata(sourceDir)
 		if err != nil {
@@ -1836,13 +1940,22 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		}
 	}
 
-	// The image archive is located first so a backup without one still fails
-	// with that error, but nothing reaches Docker until the config is approved:
-	// loading an image can retarget shared tags. An isolated drill never loads
-	// the image, so its selective chain merge leaves it out.
-	imagePath, err := findArchive(sourceDir, "image.tar")
-	if err != nil && !IsIsolatedDrill(ctx) {
-		return fmt.Errorf("locating image archive: %w", err)
+	// Determine the staged image source first: either a classic Digest-Only
+	// Container Backup (image_ref.json, #665 / ADR 0018) or a legacy image
+	// archive (image.tar*). Validate image_ref.json strictly offline even
+	// during isolated drills, and keep Docker untouched until config and
+	// approvals are authorised.
+	imageRef, hasImageRef, imageRefErr := readContainerImageRef(sourceDir)
+	if imageRefErr != nil {
+		return fmt.Errorf("validating %s: %w", ContainerImageRefFile, imageRefErr)
+	}
+	var imagePath string
+	if !hasImageRef {
+		var err error
+		imagePath, err = findArchive(sourceDir, "image.tar")
+		if err != nil && !IsIsolatedDrill(ctx) {
+			return fmt.Errorf("locating image archive: %w", err)
+		}
 	}
 
 	// Step 1: Read and authorise the container config.
@@ -1873,6 +1986,15 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	if isolatedDrill && restoreDest == "" {
 		return fmt.Errorf("isolated restore drill requires an explicit isolated destination")
 	}
+	if isolatedDrill {
+		if hasImageRef {
+			if _, err := backupImageRef(inspect.Config.Image, []string{imageRef.Digest}); err != nil {
+				return fmt.Errorf("validating %s against config.json: %w", ContainerImageRefFile, err)
+			}
+		} else if digestOnly, _ := item.Settings[SettingContainerImageDigestOnly].(bool); digestOnly {
+			return fmt.Errorf("missing required %s for digest-only container", ContainerImageRefFile)
+		}
+	}
 	if err := inspect.checkStructuredRestorePlan(ctx, item, restoreDest); err != nil {
 		return err
 	}
@@ -1881,42 +2003,57 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 			return err
 		}
 	}
-	ApprovalsSettled(ctx)
 
-	// Step 2: Load image (skipped during non-destructive isolated drills so
-	// shared Docker image tags are never retargeted).
-	if !isolatedDrill {
-		progress(item.Name, 15, "loading image")
-		imgFile, err := os.Open(imagePath) // #nosec G304 — sourceDir is vault-controlled temp directory; findArchive only returns sourceDir-rooted paths
-		if err != nil {
-			return fmt.Errorf("opening image file: %w", err)
-		}
-		defer imgFile.Close()
-
-		// Auto-detect compression so we can hand a plain-tar stream to docker.
-		imgReader, closeImgDecompress, err := detectingReader(imgFile)
+	// Step 2: Resolve/load the container image (skipped during non-destructive
+	// isolated drills so shared Docker image tags are never retargeted).
+	//
+	// For classic Digest-Only Container Backups (image_ref.json), pin or pull
+	// the backup-time digest BEFORE ApprovalsSettled and BEFORE any container
+	// or volume mutation so ErrRestoreNeedsApproval aborts cleanly (ADR 0009,
+	// ADR 0018), mirroring RestorePreparedChunked.
+	if hasImageRef && !isolatedDrill {
+		var rollbackTag func(error)
+		inspect.pinnedImage, rollbackTag, err = h.pinAndSettleDigestImage(ctx, item, inspect.Config.Image, []string{imageRef.Digest}, progress, "digest-only restore")
 		if err != nil {
 			return err
 		}
-		defer func() { _ = closeImgDecompress() }()
-
-		resp, err := h.cli.ImageLoad(ctx, imgReader)
-		if err != nil {
-			return fmt.Errorf("loading image: %w", err)
-		}
-		// Drain the response to ensure the daemon completes the load.
-		if _, reviewed := reviewedContainerFrom(ctx); reviewed {
-			loadErr := checkContainerImageLoad(resp)
-			_ = resp.Close()
-			if loadErr != nil {
-				return fmt.Errorf("loading the reviewed image: %w", loadErr)
+		inspect.digestOnly = true
+		defer func() { rollbackTag(retErr) }()
+	} else {
+		ApprovalsSettled(ctx)
+		if !isolatedDrill {
+			progress(item.Name, 15, "loading image")
+			imgFile, err := os.Open(imagePath) // #nosec G304 — sourceDir is vault-controlled temp directory; findArchive only returns sourceDir-rooted paths
+			if err != nil {
+				return fmt.Errorf("opening image file: %w", err)
 			}
-			if err := h.checkReviewedClassicImage(ctx, inspect); err != nil {
+			defer imgFile.Close()
+
+			// Auto-detect compression so we can hand a plain-tar stream to docker.
+			imgReader, closeImgDecompress, err := detectingReader(imgFile)
+			if err != nil {
 				return err
 			}
-		} else {
-			_, _ = io.Copy(io.Discard, resp)
-			_ = resp.Close()
+			defer func() { _ = closeImgDecompress() }()
+
+			resp, err := h.cli.ImageLoad(ctx, imgReader)
+			if err != nil {
+				return fmt.Errorf("loading image: %w", err)
+			}
+			// Drain the response to ensure the daemon completes the load.
+			if _, reviewed := reviewedContainerFrom(ctx); reviewed {
+				loadErr := checkContainerImageLoad(resp)
+				_ = resp.Close()
+				if loadErr != nil {
+					return fmt.Errorf("loading the reviewed image: %w", loadErr)
+				}
+				if err := h.checkReviewedClassicImage(ctx, inspect); err != nil {
+					return err
+				}
+			} else {
+				_, _ = io.Copy(io.Discard, resp)
+				_ = resp.Close()
+			}
 		}
 	}
 
@@ -2098,8 +2235,16 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		progress(item.Name, 100, "isolated drill restore complete")
 		return nil
 	}
-	if err := h.recreateAndStartContainer(ctx, item, inspect, restoreDest, sourceDir, progress); err != nil {
-		return err
+	if hasImageRef {
+		containerID, err := h.recreateAndStartContainerID(ctx, item, inspect, restoreDest, sourceDir, progress)
+		if err != nil {
+			return err
+		}
+		seedRestoredImageStatus(ctx, h.cli, inspect.Config.Image, containerID)
+	} else {
+		if err := h.recreateAndStartContainer(ctx, item, inspect, restoreDest, sourceDir, progress); err != nil {
+			return err
+		}
 	}
 
 	progress(item.Name, 100, "restore complete")
@@ -2175,6 +2320,11 @@ type restoreInspect struct {
 	// pinnedImage is the backup-time digest the tag was pointed at, or "". It is
 	// decided during the restore and never read from the backup.
 	pinnedImage string
+	// digestOnly marks a classic Digest-Only Container Backup restore whose
+	// image was already resolved by resolveChunkedImage (pinned digest or
+	// approved unpinned pull), so recreateAndStartContainerID skips
+	// populateRepoDigestsViaPull and image_meta.json seeding.
+	digestOnly bool
 	// restored lists the mounts this restore wrote whole; nil when unknown.
 	// Shared by copies of the inspect, so the volume restore can fill it.
 	restored *restoredMounts
@@ -2468,12 +2618,14 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// when it fails (offline / private registry / etc.) we fall back to
 	// seeding from `image_meta.json` captured at backup time.
 	//
-	// A pinned chunked restore skips the pull: the digest pull already set
-	// RepoDigests, and pulling the tag would move it off the backup-time image.
-	if _, reviewed := reviewedContainerFrom(ctx); !reviewed && inspect.pinnedImage == "" {
+	// A pinned chunked or classic digest-only restore skips the pull: the
+	// digest pull already set RepoDigests (and pulling the tag would move it
+	// off the backup-time image), while an approved unpinned digest-only
+	// restore already pulled the tag inside resolveChunkedImage.
+	if _, reviewed := reviewedContainerFrom(ctx); !reviewed && inspect.pinnedImage == "" && !inspect.digestOnly {
 		_ = populateRepoDigestsViaPull(ctx, h.cli, inspect.Config.Image)
 	}
-	if sourceDir != "" {
+	if sourceDir != "" && !inspect.digestOnly {
 		restoreUnraidUpdateStatus(sourceDir, inspect.Config.Image)
 	}
 
@@ -3253,35 +3405,12 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 				_ = json.Unmarshal(metaBody, &meta)
 			}
 		}
-		var priorImageID string
-		if _, digestErr := backupImageRef(inspect.Config.Image, meta.RepoDigests); digestErr == nil {
-			if priorImageID, err = tagTarget(ctx, h.cli, inspect.Config.Image); err != nil {
-				return fmt.Errorf("container restore: %w; nothing was changed", err)
-			}
-		}
-		inspect.pinnedImage, err = h.resolveChunkedImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress)
+		var rollbackTag func(error)
+		inspect.pinnedImage, rollbackTag, err = h.pinAndSettleDigestImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress, "chunked restore")
 		if err != nil {
 			return err
 		}
-		ApprovalsSettled(ctx)
-		if inspect.pinnedImage != "" {
-			var pinnedID string
-			inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), imageTagRollbackTimeout)
-			if pinned, pErr := h.cli.ImageInspect(inspectCtx, inspect.pinnedImage); pErr == nil {
-				pinnedID = pinned.ID
-			}
-			cancelInspect()
-			defer func() {
-				if retErr == nil {
-					return
-				}
-				if pinnedID == "" {
-					log.Printf("engine: chunked restore: left %s as it is: the pinned image %s could not be inspected", inspect.Config.Image, inspect.pinnedImage)
-					return
-				}
-				restoreImageTag(ctx, h.cli, inspect.Config.Image, priorImageID, pinnedID)
-			}()
-		}
+		defer func() { rollbackTag(retErr) }()
 	} else {
 		ApprovalsSettled(ctx)
 	}

@@ -23,7 +23,7 @@ func backupImageRef(image string, repoDigests []string) (string, error) {
 		return "", fmt.Errorf("parsing image %q: %w", image, err)
 	}
 	if canonical, ok := named.(reference.Canonical); ok {
-		return canonical.String(), nil
+		return canonical.Name() + "@" + canonical.Digest().String(), nil
 	}
 	for _, rd := range repoDigests {
 		parsed, parseErr := reference.ParseNormalizedNamed(rd)
@@ -31,7 +31,7 @@ func backupImageRef(image string, repoDigests []string) (string, error) {
 			continue
 		}
 		if canonical, ok := parsed.(reference.Canonical); ok && canonical.Name() == named.Name() {
-			return canonical.String(), nil
+			return canonical.Name() + "@" + canonical.Digest().String(), nil
 		}
 	}
 	return "", errors.New("the backup recorded no digest for this image")

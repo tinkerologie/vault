@@ -959,3 +959,53 @@ func TestClientListJobsDecodesSourceID(t *testing.T) {
 		t.Errorf("jobs = %+v, want SourceID 3 then 0", jobs)
 	}
 }
+
+func TestRemoteJobDecodesAndPropagatesContainerImageDigestOnly(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"id":1,"name":"digest-job","container_image_digest_only":true},{"id":2,"name":"legacy-job"}]`))
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	jobs, err := c.ListJobs()
+	if err != nil {
+		t.Fatalf("ListJobs: %v", err)
+	}
+	if len(jobs) != 2 || !jobs[0].ContainerImageDigestOnly || jobs[1].ContainerImageDigestOnly {
+		t.Fatalf("RemoteJobs = %+v, want [true, false]", jobs)
+	}
+
+	d := openTestDB(t)
+	destID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name: "local", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination: %v", err)
+	}
+	srcID, err := d.CreateReplicationSource(db.ReplicationSource{
+		Name: "peer", Type: "remote_vault", URL: srv.URL, StorageDestID: destID,
+	})
+	if err != nil {
+		t.Fatalf("CreateReplicationSource: %v", err)
+	}
+	src, err := d.GetReplicationSource(srcID)
+	if err != nil {
+		t.Fatalf("GetReplicationSource: %v", err)
+	}
+	syncer := NewSyncer(d, ws.NewHub())
+	localID, err := syncer.ensureLocalJob(src, destID, jobs[0])
+	if err != nil {
+		t.Fatalf("ensureLocalJob: %v", err)
+	}
+	got, err := d.GetJob(localID)
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if !got.ContainerImageDigestOnly {
+		t.Fatalf("replicated job ContainerImageDigestOnly = false, want true")
+	}
+}

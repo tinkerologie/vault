@@ -8,7 +8,7 @@
   import { onWsMessage } from '../lib/ws.svelte.js'
   import { getProgress, restoreFromStatus } from '../lib/progress.svelte.js'
   import { matchesJobId, outcomeFromCompletion, outcomeFromRun, shouldClearOnSnapshot, waitForRestoreOutcome } from '../lib/restore-sync.js'
-  import { getPointCoverage, assignItemsToChosenPoints } from '../lib/restore-plan.js'
+  import { getPointCoverage, assignItemsToChosenPoints, getItemImageInfo, getPointContainerImageInfo } from '../lib/restore-plan.js'
   import {
     resolveRestorePointDestId,
     resolveRestorePointDestName,
@@ -1928,6 +1928,7 @@
       {@const preflight = s.preflightResult}
       {@const targets = unitTargets(unit)}
       {@const clears = unitClears(unit)}
+      {@const digestOnlyItems = getPointContainerImageInfo(unit.point, unit.items).digestItems}
 
       <div class="bg-surface-2 border border-border rounded-xl p-5 mb-6 space-y-5">
         {#if restoreUnits.length > 1}
@@ -1988,14 +1989,44 @@
           <p class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-2">Items to restore</p>
           <div class="flex items-center gap-2 flex-wrap">
             {#each unit.items as item (itemKey(item))}
+              {@const imgInfo = item.type === 'container' ? getItemImageInfo(unit.point, item.name) : null}
               <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-3 text-xs text-text font-medium">
                 <svg aria-hidden="true" class="w-3.5 h-3.5 {itemTypeColor(item.type)}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={itemTypeIcon(item.type)}/></svg>
                 {itemDisplayLabel(item)}
                 <span class="text-text-dim">({itemTypeSingularLabel(item.type)})</span>
+                {#if imgInfo?.isDigestOnly}
+                  <span class="text-2xs px-1.5 py-0.5 rounded-full bg-info/15 text-info font-medium" data-digest-only-badge>Digest-only</span>
+                {/if}
               </span>
             {/each}
           </div>
         </div>
+
+        {#if digestOnlyItems.length > 0}
+          <div class="bg-info/10 border border-info/30 rounded-xl p-4 flex items-start gap-3" data-testid="wizard-digest-only-info">
+            <svg aria-hidden="true" class="w-5 h-5 text-info shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/>
+            </svg>
+            <div class="min-w-0 flex-1">
+              <p class="text-sm font-medium text-info">Digest-only container backup</p>
+              <p class="text-xs text-text-muted mt-0.5">
+                No <code class="font-mono text-2xs">image.tar</code> archive was saved. Restore pins each recorded
+                immutable digest from your local Docker cache or pulls it from the registry before modifying the
+                container. If a digest is unavailable, enable <strong class="text-text">Use the image's current tag</strong> below.
+              </p>
+              {#if digestOnlyItems.some((d) => d.digest)}
+                <dl class="mt-2 space-y-1 text-xs">
+                  {#each digestOnlyItems.filter((d) => d.digest) as entry (entry.name)}
+                    <div class="flex flex-col sm:flex-row sm:items-baseline sm:gap-2">
+                      <dt class="text-text-muted shrink-0">{entry.name}</dt>
+                      <dd class="font-mono text-2xs text-text break-all">{entry.digest}</dd>
+                    </div>
+                  {/each}
+                </dl>
+              {/if}
+            </div>
+          </div>
+        {/if}
 
         {#each flashItems as item (itemKey(item))}
           <FlashRestorePanel
@@ -2168,7 +2199,7 @@
               <span>
                 Use the image's current tag
                 <span class="block text-xs text-text-dim mt-0.5">
-                  Only needed when a deduplicated backup's original image can't be found. The container then runs whatever its tag points to today.
+                  Only needed when a deduplicated or digest-only backup's original image digest can't be found locally or pulled from the registry. The container then runs whatever its tag points to today.
                 </span>
               </span>
             </label>

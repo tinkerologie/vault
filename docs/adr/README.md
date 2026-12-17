@@ -37,3 +37,5 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 - [0016: Restore Drills](0016-restore-drills.md)
 
 - [0017: Container Snapshot-and-Resume and its orchestration](0017-container-snapshot-and-resume.md)
+
+- [0018: Opt-in Digest-Only Container Backups for classic Destinations](0018-classic-digest-only-container-images.md)

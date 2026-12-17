@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -75,28 +77,28 @@ func TestStartUntilApprovalsSettled(t *testing.T) {
 	})
 }
 
-// Only container restores can need approval, and a classic one only when this
-// server cannot vouch for its backup.
+// Only container restores can need approval (host privileges or unpinned image
+// fallback on chunked and classic digest-only backups), so container restores
+// never pre-settle approvals here; ContainerHandler reports settlement once
+// past its own checks.
 func TestSettleApprovalsIfNoneApply(t *testing.T) {
 	trusted := engine.RestoreTrust{ArtifactTrusted: true}
 	cases := []struct {
 		itemType string
-		chunked  bool
 		trust    engine.RestoreTrust
 		want     bool
 	}{
-		{"folder", true, engine.RestoreTrust{}, true},
-		{"vm", false, engine.RestoreTrust{}, true},
-		{"container", false, trusted, true},
-		{"container", false, engine.RestoreTrust{}, false},
-		{"container", true, trusted, false},
+		{"folder", engine.RestoreTrust{}, true},
+		{"vm", engine.RestoreTrust{}, true},
+		{"container", trusted, false},
+		{"container", engine.RestoreTrust{}, false},
 	}
 	for _, c := range cases {
 		settled := false
 		ctx := engine.WithApprovalsSettled(engine.WithRestoreTrust(t.Context(), c.trust), func() { settled = true })
-		settleApprovalsIfNoneApply(ctx, c.itemType, c.chunked)
+		settleApprovalsIfNoneApply(ctx, c.itemType)
 		if settled != c.want {
-			t.Errorf("%s chunked=%v trusted=%v: settled = %v, want %v", c.itemType, c.chunked, c.trust.ArtifactTrusted, settled, c.want)
+			t.Errorf("%s trusted=%v: settled = %v, want %v", c.itemType, c.trust.ArtifactTrusted, settled, c.want)
 		}
 	}
 }
@@ -106,5 +108,54 @@ func TestStartRestoreItemReportsEarlyFailures(t *testing.T) {
 	r, _ := newTestRunner(t)
 	if err := r.StartRestoreItem(t.Context(), db.RestorePoint{JobID: 9999, Metadata: `{}`}, "web", "container", "", ""); err == nil {
 		t.Fatal("want error for an unknown job")
+	}
+}
+
+// Regression (#665): a locally-created (ArtifactTrusted == true), classic
+// (chunked == false), digest-only container Restore Point whose digest is
+// unavailable locally and cannot be pulled must synchronously return
+// engine.ErrRestoreNeedsApproval from StartRestoreItem (never pre-settled).
+func TestStartRestoreItem_TrustedClassicDigestOnlyReturnsNeedsApproval(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Api-Version", "1.47")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/_ping"):
+			_, _ = w.Write([]byte("OK"))
+		case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"No such image"}`))
+		case strings.HasSuffix(r.URL.Path, "/images/create"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"registry unreachable"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	t.Setenv("DOCKER_CERT_PATH", "")
+	t.Setenv("DOCKER_API_VERSION", "")
+
+	fx := newCtrcovRunnerFixture(t)
+	cfg := []byte(`{"Name":"/app","Config":{"Image":"nginx:1.27"},"State":{"Running":true}}`)
+	vols := []byte(`[]`)
+	rp := writeClassicContainerStep(t, fx, "containers/start-digest-unpinned", "full", 0,
+		map[string][]byte{
+			"config.json":                cfg,
+			"volumes.json":               vols,
+			engine.ContainerImageRefFile: testImageRefJSON(t, "nginx:1.27", testDigestRef1),
+		},
+		map[string]string{"app": db.ImageFormatDigest},
+		map[string]string{"app": testDigestRef1},
+	)
+	if !fx.r.restorePointVouched(rp, "app") {
+		t.Fatal("fixture precondition failed: expected locally-created restore point to be vouched (ArtifactTrusted == true)")
+	}
+
+	err := fx.r.StartRestoreItem(t.Context(), rp, "app", "container", "", "")
+	if !errors.Is(err, engine.ErrRestoreNeedsApproval) {
+		t.Fatalf("StartRestoreItem err = %v, want engine.ErrRestoreNeedsApproval", err)
 	}
 }

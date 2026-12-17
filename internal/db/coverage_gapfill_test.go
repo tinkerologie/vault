@@ -668,6 +668,16 @@ func TestFinishVerifyRunTruncatesLongSummary(t *testing.T) {
 	if len(got.ErrorSummary) != 4096 {
 		t.Fatalf("ErrorSummary length = %d, want 4096 (truncated)", len(got.ErrorSummary))
 	}
+	if err := d.FinishVerifyRunWithWarnings(id, "passed", "", string(big)); err != nil {
+		t.Fatalf("FinishVerifyRunWithWarnings: %v", err)
+	}
+	gotWarn, err := d.GetVerifyRun(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotWarn.Warnings) != 4096 {
+		t.Fatalf("Warnings length = %d, want 4096 (truncated)", len(gotWarn.Warnings))
+	}
 }
 
 // --- job_repo: CreateImportedJobRun ----------------------------------------

@@ -56,7 +56,8 @@ const (
 //   - volume_*.tar* archives return drillFileVolume with their ".tar" base
 //     name (matching engine.TarBaseName and volumes.json);
 //   - everything else (config.json, volumes.json, template.xml,
-//     image_meta.json, database.* metadata/dumps) returns drillFileBase.
+//     image_meta.json, image_ref.json, database.* metadata/dumps) returns
+//     drillFileBase.
 func classifyContainerDrillFile(base string) (drillFileKind, string) {
 	plain := strings.TrimSuffix(base, ".age")
 	if strings.HasSuffix(plain, engine.ListingSuffix) || strings.HasSuffix(plain, engine.IndexSuffix) {
@@ -124,7 +125,7 @@ func readClassicVolumesJSON(adapter storage.Adapter, byName map[string]string, p
 // merge and return false.
 func isChainMergeSidecar(base string) bool {
 	switch strings.TrimSuffix(base, ".age") {
-	case "config.json", "template.xml", "volumes.json":
+	case "config.json", "template.xml", "volumes.json", engine.ContainerImageRefFile:
 		return true
 	default:
 		return false
@@ -203,6 +204,7 @@ func (r *Runner) stageContainerDrillFilter(
 	restoreFiles []storage.FileInfo,
 	tmpDir, passphrase, compression string,
 	expected map[string]string,
+	requireImageRef bool,
 	concurrency int,
 ) ([]storage.FileInfo, int, error) {
 	selection := engine.RestoreSelection(ctx)
@@ -227,6 +229,34 @@ func (r *Runner) stageContainerDrillFilter(
 			return nil, 0, err
 		}
 		byArchive, allDests = mapVolumeDestinations(vols)
+	}
+
+	if requireImageRef {
+		foundImageRef := false
+		for _, fi := range restoreFiles {
+			if localRestoreName(path.Base(fi.Path)) == engine.ContainerImageRefFile {
+				foundImageRef = true
+				break
+			}
+		}
+		if !foundImageRef {
+			return nil, 0, fmt.Errorf("missing required %s in restore point", engine.ContainerImageRefFile)
+		}
+	}
+	for name := range expected {
+		if localRestoreName(name) != engine.ContainerImageRefFile {
+			continue
+		}
+		found := false
+		for _, fi := range restoreFiles {
+			if path.Base(fi.Path) == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, 0, fmt.Errorf("missing required %s in restore point", name)
+		}
 	}
 
 	filtered := make([]storage.FileInfo, 0, len(restoreFiles))

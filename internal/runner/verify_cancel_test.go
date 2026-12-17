@@ -62,7 +62,7 @@ func TestRunVerifyLoopClassicCancelled(t *testing.T) {
 	rp := rps[0]
 	rp.Metadata = `{"checksums":{"item":{"a":"00","b":"00"}}}`
 	id := c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoop(ctx, id, rp, VerifyModeDeep, dest)
+	r.runVerifyLoop(ctx, id, rp, VerifyModeDeep, dest, "")
 	assertVerifyCancelled(t, d, id)
 }
 

@@ -49,12 +49,12 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		keep_latest, keep_daily, keep_weekly, keep_monthly, keep_yearly,
 		verify_schedule, verify_mode, full_backup_schedule,
 		retry_max_override, retry_delays_override, anomaly_sensitivity,
-		max_parallel_uploads, adaptive_enabled, auto_include_containers,
+		max_parallel_uploads, adaptive_enabled, auto_include_containers, container_image_digest_only,
 		job_kind, migration_session_id, schedule_locked,
 		container_order, respect_autostart_delays, default_stop_timeout_seconds, snapshot_resume,
 		vm_shutdown_timeout_seconds, vm_shutdown_failure_policy, auto_update_containers, auto_update_observe_seconds,
 		drill_schedule)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
 		job.VMMode, job.PreScript, job.PostScript, job.NotifyOn, job.VerifyBackup, nullableID(job.StorageDestID),
@@ -62,7 +62,7 @@ func insertJob(ctx context.Context, q jobSQL, job Job) (int64, error) {
 		job.KeepLatest, job.KeepDaily, job.KeepWeekly, job.KeepMonthly, job.KeepYearly,
 		job.VerifySchedule, job.VerifyMode, job.FullBackupSchedule,
 		job.RetryMaxOverride, job.RetryDelaysOverride, job.AnomalySensitivity,
-		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
+		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers, job.ContainerImageDigestOnly,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
 		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
 		job.SnapshotResumeEnabled(),
@@ -97,6 +97,7 @@ const selectJob = `SELECT id, name, description, enabled, schedule, backup_type_
 		COALESCE(max_parallel_uploads, 1),
 		COALESCE(adaptive_enabled, 0),
 		COALESCE(auto_include_containers, 0),
+		COALESCE(container_image_digest_only, 0),
 		COALESCE(job_kind, 'standard'),
 		COALESCE(migration_session_id, 0),
 		COALESCE(schedule_locked, 0),
@@ -126,7 +127,7 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 		&job.VerifySchedule, &job.VerifyMode, &job.FullBackupSchedule,
 		&job.RetryMaxOverride, &job.RetryDelaysOverride,
 		&job.AnomalySensitivity,
-		&job.MaxParallelUploads, &job.AdaptiveEnabled, &job.AutoIncludeContainers,
+		&job.MaxParallelUploads, &job.AdaptiveEnabled, &job.AutoIncludeContainers, &job.ContainerImageDigestOnly,
 		&job.JobKind, &job.MigrationSessionID, &job.ScheduleLocked,
 		&job.ContainerOrder, &respectDelays, &stopTimeout, &snapshotResume,
 		&job.VMShutdownTimeoutSeconds, &job.VMShutdownFailurePolicy, &autoUpdate,
@@ -254,7 +255,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		verify_schedule=?, verify_mode=?, full_backup_schedule=?,
 		retry_max_override=?, retry_delays_override=?,
 		anomaly_sensitivity=?,
-		max_parallel_uploads=?, adaptive_enabled=?, auto_include_containers=?,
+		max_parallel_uploads=?, adaptive_enabled=?, auto_include_containers=?, container_image_digest_only=?,
 		job_kind=?, migration_session_id=?, schedule_locked=?,
 		container_order=?, respect_autostart_delays=?, default_stop_timeout_seconds=?, snapshot_resume=?,
 		vm_shutdown_timeout_seconds=?, vm_shutdown_failure_policy=?, auto_update_containers=?,
@@ -269,7 +270,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		job.VerifySchedule, job.VerifyMode, job.FullBackupSchedule,
 		job.RetryMaxOverride, job.RetryDelaysOverride,
 		job.AnomalySensitivity,
-		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers,
+		job.MaxParallelUploads, job.AdaptiveEnabled, job.AutoIncludeContainers, job.ContainerImageDigestOnly,
 		normalizeJobKind(job.JobKind), job.MigrationSessionID, job.ScheduleLocked,
 		normalizeContainerOrder(job.ContainerOrder), job.AutostartDelaysEnabled(), job.DefaultStopTimeout(),
 		job.SnapshotResumeEnabled(),
@@ -1102,6 +1103,13 @@ func (d *DB) ListRestorePointsPage(ctx context.Context, jobID int64, limit int) 
 
 func (d *DB) DeleteRestorePoint(id int64) error {
 	_, err := d.Exec("DELETE FROM restore_points WHERE id = ?", id)
+	return err
+}
+
+// SetRestorePointParent updates the parent_restore_point_id column for an
+// existing restore point (used when reconnecting out-of-order imported chains).
+func (d *DB) SetRestorePointParent(id, parentID int64) error {
+	_, err := d.Exec("UPDATE restore_points SET parent_restore_point_id = ? WHERE id = ?", parentID, id)
 	return err
 }
 

@@ -86,7 +86,7 @@ func TestRunVerifyLoopClassicFailuresC458(t *testing.T) {
 
 	// Unknown storage type: adapter construction fails.
 	id := c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoop(context.Background(), id, rp, VerifyModeQuick, db.StorageDestination{Type: "bogus", Config: "{}"})
+	r.runVerifyLoop(context.Background(), id, rp, VerifyModeQuick, db.StorageDestination{Type: "bogus", Config: "{}"}, "")
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" || !strings.Contains(run.ErrorSummary, "storage adapter") {
 		t.Fatalf("bogus adapter: %+v", run)
 	}
@@ -95,7 +95,7 @@ func TestRunVerifyLoopClassicFailuresC458(t *testing.T) {
 	id = c458VerifyRow(t, d, rp.ID)
 	bad := rp
 	bad.Metadata = "{not json"
-	r.runVerifyLoop(context.Background(), id, bad, VerifyModeQuick, dest)
+	r.runVerifyLoop(context.Background(), id, bad, VerifyModeQuick, dest, "")
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" || !strings.Contains(run.ErrorSummary, "parsing recorded checksums") {
 		t.Fatalf("bad metadata: %+v", run)
 	}
@@ -105,7 +105,7 @@ func TestRunVerifyLoopClassicFailuresC458(t *testing.T) {
 	id = c458VerifyRow(t, d, rp.ID)
 	many := rp
 	many.Metadata = `{"checksums":{"item":{"a":"00","b":"00","c":"00","d":"00","e":"00","f":"00"}}}`
-	r.runVerifyLoop(context.Background(), id, many, VerifyModeDeep, dest)
+	r.runVerifyLoop(context.Background(), id, many, VerifyModeDeep, dest, "")
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" || run.FilesFailed != 6 {
 		t.Fatalf("missing files: %+v", run)
 	}
@@ -124,7 +124,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 
 	// Adapter construction fails on the dedup branch.
 	id := c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoop(context.Background(), id, rp, VerifyModeQuick, db.StorageDestination{ID: dest.ID, Type: "bogus", Config: "{}", DedupEnabled: true})
+	r.runVerifyLoop(context.Background(), id, rp, VerifyModeQuick, db.StorageDestination{ID: dest.ID, Type: "bogus", Config: "{}", DedupEnabled: true}, "")
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "storage adapter") {
 		t.Fatalf("bogus adapter: %+v", run)
 	}

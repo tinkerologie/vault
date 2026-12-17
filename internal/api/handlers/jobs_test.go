@@ -2712,3 +2712,58 @@ func TestDedupManifestToTarIndex_FolderKeepsVolFileNames(t *testing.T) {
 		t.Fatalf("folder path rewritten as a file mount: %+v", idx.Files)
 	}
 }
+
+func TestJobHandler_ContainerImageDigestOnlyCreateAndUpdate(t *testing.T) {
+	h, d := newJobHandlerDB(t)
+	destID := seedStorageDest(t, d)
+
+	// 1. Legacy create payload omitting container_image_digest_only defaults to false.
+	createBody := fmt.Sprintf(`{"name":"legacy-rest","storage_dest_id":%d,"backup_type_chain":"full","compression":"none","encryption":"none","items":[{"item_type":"container","item_name":"nginx","item_id":"c1"}]}`, destID)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/jobs", strings.NewReader(createBody))
+	rec := httptest.NewRecorder()
+	h.Create(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		db.Job
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if created.ContainerImageDigestOnly {
+		t.Fatalf("omitted container_image_digest_only on create = true, want false")
+	}
+
+	// 2. Explicit PUT enabling container_image_digest_only persists true.
+	updateTrueBody := fmt.Sprintf(`{"name":"legacy-rest","storage_dest_id":%d,"backup_type_chain":"full","compression":"none","encryption":"none","container_image_digest_only":true}`, destID)
+	req = withURLParams(httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/v1/jobs/%d", created.ID), strings.NewReader(updateTrueBody)), "id", strconv.FormatInt(created.ID, 10))
+	rec = httptest.NewRecorder()
+	h.Update(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT true status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	got, err := d.GetJob(created.ID)
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if !got.ContainerImageDigestOnly {
+		t.Fatalf("ContainerImageDigestOnly after PUT true = false, want true")
+	}
+
+	// 3. Legacy PUT omitting container_image_digest_only defaults back to false.
+	updateOmittedBody := fmt.Sprintf(`{"name":"legacy-rest","storage_dest_id":%d,"backup_type_chain":"full","compression":"none","encryption":"none"}`, destID)
+	req = withURLParams(httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/v1/jobs/%d", created.ID), strings.NewReader(updateOmittedBody)), "id", strconv.FormatInt(created.ID, 10))
+	rec = httptest.NewRecorder()
+	h.Update(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT omitted status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	got2, err := d.GetJob(created.ID)
+	if err != nil {
+		t.Fatalf("GetJob after omitted PUT: %v", err)
+	}
+	if got2.ContainerImageDigestOnly {
+		t.Fatalf("ContainerImageDigestOnly after omitted PUT = true, want false")
+	}
+}

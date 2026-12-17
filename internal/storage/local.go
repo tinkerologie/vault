@@ -271,7 +271,7 @@ func (l *LocalAdapter) ListContext(ctx context.Context, prefix string) ([]FileIn
 			continue
 		}
 		files = append(files, FileInfo{
-			Path:    filepath.Join(prefix, e.Name()),
+			Path:    filepath.ToSlash(filepath.Join(prefix, e.Name())),
 			Size:    info.Size(),
 			ModTime: info.ModTime(),
 			IsDir:   e.IsDir(),

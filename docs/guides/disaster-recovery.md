@@ -15,6 +15,10 @@ Use this guide to recover Vault after a server failure, an array rebuild, or an 
 
 Make sure that you can connect to the backup storage. For an encrypted classic backup, the backup password is necessary. For a deduplicated backup, use the original `vault.key` or the password for the recovery copy on the destination.
 
+<!-- prettier-ignore -->
+!!! note "Digest-Only Container Backups and offline recovery"
+    If you opted classic container Jobs into **Digest-Only Container Backups** (`container_image_digest_only`), Vault omitted `image.tar` and stored each container's immutable `sha256:` digest in `image_ref.json` instead. Restoring those containers on a rebuilt server requires container registry access (or a local image cache containing the recorded digest), unless you explicitly enable **Use the image's current tag** (`allow_unpinned_image`) in the manual Restore wizard. Digest-only Backup Runs write storage manifest `version: 3`, so install a Vault release that supports Digest-Only Container Backups when recovering them (archive-only runs continue writing `version: 2` for downgrade compatibility). If you require completely air-gapped container restores, keep `container_image_digest_only` disabled so `image.tar` is saved.
+
 ---
 
 ## Database snapshots on the flash drive

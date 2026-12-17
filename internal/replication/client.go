@@ -129,17 +129,18 @@ func NormalizeBaseURL(baseURL string) (string, error) {
 
 // RemoteJob mirrors the fields of db.Job that we need for replication.
 type RemoteJob struct {
-	ID              int64  `json:"id"`
-	Name            string `json:"name"`
-	Description     string `json:"description"`
-	BackupTypeChain string `json:"backup_type_chain"`
-	Compression     string `json:"compression"`
-	Encryption      string `json:"encryption"`
-	ContainerMode   string `json:"container_mode"`
-	VMMode          string `json:"vm_mode"`
-	RetentionCount  int    `json:"retention_count"`
-	RetentionDays   int    `json:"retention_days"`
-	StorageDestID   int64  `json:"storage_dest_id"`
+	ID                       int64  `json:"id"`
+	Name                     string `json:"name"`
+	Description              string `json:"description"`
+	BackupTypeChain          string `json:"backup_type_chain"`
+	Compression              string `json:"compression"`
+	Encryption               string `json:"encryption"`
+	ContainerMode            string `json:"container_mode"`
+	ContainerImageDigestOnly bool   `json:"container_image_digest_only,omitempty"`
+	VMMode                   string `json:"vm_mode"`
+	RetentionCount           int    `json:"retention_count"`
+	RetentionDays            int    `json:"retention_days"`
+	StorageDestID            int64  `json:"storage_dest_id"`
 	// SourceID is non-zero when the job is itself a replica on the remote
 	// peer. Older peers omit the field, so the zero value means "local".
 	SourceID int64 `json:"source_id"`

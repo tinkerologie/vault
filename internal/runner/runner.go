@@ -1088,6 +1088,20 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 
+	// Pre-flight container image format check (#665, #875, ADR 0018):
+	// promote incremental/differential classic runs to a Full Backup whenever
+	// any backed-up container transitions between archive and digest-only (or
+	// lands a new digest-only container on an archive-only chain).
+	var imageFormatPromotionReason string
+	if !dest.DedupEnabled && btResult.BackupType != "full" && btResult.ParentRP != nil {
+		effectiveFormats := r.resolveEffectiveContainerImageFormats(context.Background(), job, items)
+		if promoted, reason := r.chainImageFormatTransition(btResult.ParentRP, effectiveFormats); promoted {
+			log.Printf("runner: job %d: promoting %s backup to full: %s", jobID, btResult.BackupType, reason)
+			imageFormatPromotionReason = reason
+			btResult = backupTypeResult{BackupType: "full"}
+		}
+	}
+
 	// Containers only coordinated with their Container Group (skip_backup)
 	// are stopped and started but never backed up (#800).
 	itemsToBackUp := len(items) - countCoordinateOnly(items)
@@ -1106,6 +1120,11 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	}
 	run.ID = runID
 	defer r.forgetHealthGroup(runID)
+	if imageFormatPromotionReason != "" {
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Promoted backup to full chain boundary: %s", imageFormatPromotionReason),
+			map[string]any{"reason": imageFormatPromotionReason})
+	}
 
 	// Per-Job Dead Man's Switch (#788): /start now, the outcome once every
 	// other deferred step (including panic recovery) has settled the run.
@@ -1294,6 +1313,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		itemsWithDumpFailures int
 		itemResults           []map[string]any
 		itemChecksums         = make(map[string]map[string]string)
+		itemImageFormats      = make(map[string]string)
+		itemImageDigests      = make(map[string]string)
 		vmCheckpoints         = make(map[string]string)
 		// zfsSnapshots records the ZFS snapshot created per item so the next
 		// incremental/differential run can resolve its -i parent from the
@@ -1588,6 +1609,11 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				// dedup path carries forward via the parent manifest in the engine,
 				// so it never takes this branch.
 				if !dest.DedupEnabled {
+					if item.ItemType == "container" {
+						if prevDigest := btResult.ParentRP.ItemImageDigests()[item.ItemName]; prevDigest != "" {
+							backupItem.Settings[engine.SettingPrevImageDigest] = prevDigest
+						}
+					}
 					var listingPaths []string
 					var volumeListingPaths map[string][]string
 					var volumeResolvedSources map[string]string
@@ -1677,6 +1703,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			})
 			stageCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)
 			tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(stageCtx, runID, backupItem, dest)
+			if stageErr == nil && item.ItemType == "container" {
+				if fmtErr := r.checkCapturedContainerFormatAgainstParent(item.ItemName, btResult.BackupType, dest.DedupEnabled, btResult.ParentRP, stageResult); fmtErr != nil {
+					cleanup()
+					stageErr = fmtErr
+				}
+			}
 			vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, stageErr)
 			if vmNote != "" {
 				vmShutdownNotes = append(vmShutdownNotes, vmNote)
@@ -1815,6 +1847,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemsWithDumpFailures++
 			}
 			r.noteSnapshotResume(runID, item.ItemName, resEntry, result)
+			if item.ItemType == "container" {
+				r.recordContainerImageResult(runID, item.ItemName, dest.DedupEnabled, resEntry, result, itemImageFormats, itemImageDigests)
+			}
 			markVaultRestarted(vaultRestarted, item.ItemName, result)
 			// For ZFS items, capture the snapshot the engine created so future
 			// incremental/differential backups can reference it as their -i
@@ -2124,6 +2159,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					itemsWithDumpFailures++
 				}
 				r.noteSnapshotResume(runID, s.dbItem.ItemName, resEntry, s.result)
+				if s.dbItem.ItemType == "container" {
+					r.recordContainerImageResult(runID, s.dbItem.ItemName, dest.DedupEnabled, resEntry, s.result, itemImageFormats, itemImageDigests)
+				}
 				markVaultRestarted(vaultRestarted, s.dbItem.ItemName, s.result)
 				if s.dbItem.ItemType == "zfs" {
 					captureZFSResult(s.engineItem.Settings, s.result, s.dbItem.ItemName, zfsSnapshots, resEntry)
@@ -2367,6 +2405,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		if len(zfsSnapshots) > 0 {
 			rpMeta["zfs_snapshots"] = zfsSnapshots
 		}
+		if !dest.DedupEnabled {
+			if len(itemImageFormats) > 0 {
+				rpMeta["item_image_formats"] = itemImageFormats
+			}
+			if len(itemImageDigests) > 0 {
+				rpMeta["item_image_digests"] = itemImageDigests
+			}
+		}
 		// item_manifests carries one hex-encoded dedup manifest ID per item
 		// for dedup destinations. The restore path uses this to resolve the
 		// per-item manifest within a multi-item restore point. For
@@ -2436,8 +2482,18 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// persisted (CreateRestorePoint above), so a bounded/abandoned manifest
 		// write only degrades out-of-band recovery, not normal DB-driven restore.
 		manifestDest := dest // stable copy for closure
+		var manifestImg manifestImageMeta
+		if !manifestDest.DedupEnabled {
+			manifestImg = manifestImageMeta{
+				formats: itemImageFormats,
+				digests: itemImageDigests,
+			}
+		}
+		if btResult.BackupType != "full" && btResult.ParentRP != nil && btResult.ParentRP.StoragePath != "" {
+			manifestImg.parentStoragePath = btResult.ParentRP.StoragePath
+		}
 		r.runFinalizationStep("manifest", jobID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
-			r.writeManifest(stepCtx, manifestDest, basePath, job, items, runID, btResult.BackupType, itemsDone, itemsFailed, totalSize, itemChecksums, itemManifests, timestamp, encryptPassphrase)
+			r.writeManifest(stepCtx, manifestDest, basePath, job, items, runID, btResult.BackupType, itemsDone, itemsFailed, totalSize, itemChecksums, itemManifests, timestamp, encryptPassphrase, manifestImg)
 		})
 
 		// Auto-backup the SQLite database to a centralised storage location.
@@ -3592,6 +3648,12 @@ func (r *Runner) backupItem(ctx context.Context, runID int64, item engine.Backup
 	}
 	defer cleanup()
 
+	if item.Type == "container" {
+		if fmtErr := r.checkCapturedContainerFormatAgainstParent(item.Name, "", dest.DedupEnabled, parentRP, result); fmtErr != nil {
+			return nil, nil, fmtErr
+		}
+	}
+
 	checksums, err := r.uploadStagedFilesN(ctx, runID, tmpDir, dest, storagePath, verify, passphrase, compression, item.Type, item.Name, concurrency)
 	if err != nil {
 		return nil, nil, err
@@ -4205,7 +4267,16 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 					}
 				},
 			}
-			if _, err := io.Copy(verifyHasher, verifyReader); err != nil {
+			var (
+				isImageRef   = itemType == "container" && localRestoreName(fileName) == engine.ContainerImageRefFile
+				imageRefCap  *boundedCaptureWriter
+				verifyWriter io.Writer = verifyHasher
+			)
+			if isImageRef {
+				imageRefCap = &boundedCaptureWriter{limit: maxEncryptedImageRefBytes}
+				verifyWriter = io.MultiWriter(verifyHasher, imageRefCap)
+			}
+			if _, err := io.Copy(verifyWriter, verifyReader); err != nil {
 				_ = reader.Close()
 				return nil, failVerify(fmt.Errorf("verification hash %s: %w", fileName, err))
 			}
@@ -4213,6 +4284,14 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 			actualHash := hex.EncodeToString(verifyHasher.Sum(nil))
 			if actualHash != expectedHash {
 				return nil, failVerify(fmt.Errorf("verification failed for %s: expected %s, got %s", fileName, expectedHash, actualHash))
+			}
+			if isImageRef {
+				if imageRefCap.overflow {
+					return nil, failVerify(fmt.Errorf("verification failed for %s: exceeds %d-byte limit", fileName, maxEncryptedImageRefBytes))
+				}
+				if err := VerifyUploadedImageRefBytes(fileName, imageRefCap.buf.Bytes(), passphrase); err != nil {
+					return nil, failVerify(fmt.Errorf("verification failed for %s: %w", fileName, err))
+				}
 			}
 			verifiedFiles++
 			reportVerify()
@@ -4233,6 +4312,29 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 	}
 
 	return checksums, nil
+}
+
+// boundedCaptureWriter captures up to limit bytes into buf while discarding any
+// overflow bytes so an io.MultiWriter paired with a hash.Hash still computes
+// the full digest without unbounded memory allocation (#877).
+type boundedCaptureWriter struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (w *boundedCaptureWriter) Write(p []byte) (int, error) {
+	if rem := w.limit - w.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			w.buf.Write(p[:rem])
+			w.overflow = true
+		} else {
+			w.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		w.overflow = true
+	}
+	return len(p), nil
 }
 
 // uploadBytes is what one staged-file upload moved: stored is the size of
@@ -5171,12 +5273,13 @@ func startUntilApprovalsSettled(ctx context.Context, itemName string, restore fu
 }
 
 // settleApprovalsIfNoneApply tells a waiting caller the restore cannot be
-// refused for want of approval. Only a container restore can be: a chunked one
-// may need its image's current tag approved, and a classic one needs approval
-// only for host access from a backup this server cannot vouch for. Otherwise
-// the container handler reports it once past its own checks.
-func settleApprovalsIfNoneApply(ctx context.Context, itemType string, chunked bool) {
-	if itemType != "container" || (!chunked && engine.RestoreTrustFrom(ctx).ArtifactTrusted) {
+// refused for want of approval. Only container restores can need approval —
+// for host privileges on untrusted backups, or for unpinned image fallback on
+// chunked and classic digest-only backups — and both ContainerHandler.Restore
+// and ContainerHandler.RestorePreparedChunked unconditionally call
+// engine.ApprovalsSettled once their own checks pass.
+func settleApprovalsIfNoneApply(ctx context.Context, itemType string) {
+	if itemType != "container" {
 		engine.ApprovalsSettled(ctx)
 	}
 }
@@ -5204,6 +5307,9 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 	}
 	if isUnrepairedAppdataRestorePoint(restorePoint) {
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
+	}
+	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
+		return err
 	}
 	flashOpts, isFlash, err := r.FlashRestorePoint(restorePoint, itemName, itemType)
 	if err != nil {
@@ -5238,6 +5344,9 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		if failure != nil {
 			return fmt.Errorf("building restore chain: %w", failure)
 		}
+		if err := checkChainImageFormatSupported(chain, itemName); err != nil {
+			return err
+		}
 		// Dedup restore points (folder, container, plugin) carry a COMPLETE
 		// manifest — BackupChunked walks the item and, for differential/
 		// incremental runs, carries unchanged entries forward from the parent
@@ -5252,8 +5361,11 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 			r.runLog(reporter.RunID, runLogLevelInfo,
 				fmt.Sprintf("Restore point %d carries a complete dedup manifest — restoring %s directly (no chain replay)", restorePoint.ID, itemName),
 				map[string]any{"restore_point_id": restorePoint.ID, "item_name": itemName})
-			settleApprovalsIfNoneApply(ctx, itemType, true)
+			settleApprovalsIfNoneApply(ctx, itemType)
 			return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+		}
+		if len(chain) == 0 || chain[0].BackupType != "full" {
+			return fmt.Errorf("cannot restore %s backup (restore point %d): missing base full backup in chain", restorePoint.BackupType, restorePoint.ID)
 		}
 		for _, step := range chain[:len(chain)-1] {
 			if rpContainsItem(step, itemName) {
@@ -5266,7 +5378,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		// to be this server's own, not just the one selected.
 		trust.ArtifactTrusted = trust.ArtifactTrusted && r.chainProvenanceLocal(chain, itemName)
 		ctx = engine.WithRestoreTrust(ctx, trust)
-		settleApprovalsIfNoneApply(ctx, itemType, false)
+		settleApprovalsIfNoneApply(ctx, itemType)
 		if usesMergedRestoreChain(itemType) {
 			return r.restoreMergedChain(ctx, chain, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 		}
@@ -5309,7 +5421,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		}
 		return nil
 	}
-	settleApprovalsIfNoneApply(ctx, itemType, chunked)
+	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 }
 
@@ -6101,7 +6213,7 @@ func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint
 		if err := flattenVMChain(ctx, stepDirs, flattenedDir); err != nil {
 			return fmt.Errorf("flattening VM chain: %w", err)
 		}
-		return r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, flattenedDir, filePaths, cleanDestination, reporter, 40, 100)
+		return r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, flattenedDir, filePaths, cleanDestination, false, reporter, 40, 100)
 	}
 
 	if itemType == "container" {
@@ -6113,7 +6225,7 @@ func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint
 		if err != nil {
 			return err
 		}
-		if err := r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, mergedDir, filePaths, cleanDestination, reporter, 40, 100); err != nil {
+		if err := r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, mergedDir, filePaths, cleanDestination, chainItemIsDigestOnly(chain, itemName), reporter, 40, 100); err != nil {
 			return err
 		}
 		// The merge is a pure union, so a file deleted after the base full
@@ -6148,7 +6260,21 @@ func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint
 		return fmt.Errorf("item %q is not present in the restore chain", itemName)
 	}
 
-	return r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, reporter, 40, 100)
+	return r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, false, reporter, 40, 100)
+}
+
+// chainItemIsDigestOnly reports whether the newest step in chain that records
+// an explicit container image format for itemName uses classic digest-only mode.
+func chainItemIsDigestOnly(chain []db.RestorePoint, itemName string) bool {
+	for i := len(chain) - 1; i >= 0; i-- {
+		if !rpContainsItem(chain[i], itemName) {
+			continue
+		}
+		if format := chain[i].ItemImageFormats()[itemName]; format != "" {
+			return format == db.ImageFormatDigest
+		}
+	}
+	return false
 }
 
 // stageContainerChainMerged stages each restore point in a classic container
@@ -6184,6 +6310,13 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 		if err := r.stageRestorePointItem(ctx, rp, itemName, stepDir, passphrase, phaseStart, phaseEnd, reporter); err != nil {
 			return "", nil, fmt.Errorf("staging chain step %d (id=%d): %w", i+1, rp.ID, err)
 		}
+		if rp.ItemImageFormats()[itemName] == db.ImageFormatDigest {
+			refPath := filepath.Join(stepDir, engine.ContainerImageRefFile)
+			info, statErr := os.Stat(refPath)
+			if statErr != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				return "", nil, fmt.Errorf("staging chain step %d (id=%d): missing required %s for digest-only container %q", i+1, rp.ID, engine.ContainerImageRefFile, itemName)
+			}
+		}
 		stepDirs = append(stepDirs, stepDir)
 	}
 	if len(stepDirs) == 0 {
@@ -6215,6 +6348,9 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	if isUnrepairedAppdataRestorePoint(restorePoint) {
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
+	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
+		return err
+	}
 	manifestID, chunked, err := lookupItemManifest(restorePoint, itemName)
 	if err != nil {
 		return err
@@ -6243,7 +6379,8 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 
 	engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseProcessing})
 	extract := r.beginPhase(reporter.RunID, itemName, "extract")
-	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, reporter, 40, 100)
+	digestOnly := itemType == "container" && restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
+	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, digestOnly, reporter, 40, 100)
 	tally := engine.RestoreTallyFrom(ctx)
 	extract.end(err, map[string]any{"files_restored": tally.Files(), "bytes_restored": tally.Bytes()})
 	return err
@@ -6447,12 +6584,16 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 
 	// Parse checksums from restore point metadata for verification.
 	expectedChecksums := parseItemChecksums(restorePoint.Metadata, itemName)
+	requireImageRef := restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
 
 	if files == nil {
 		files, err = adapter.List(itemStoragePath)
 	}
 	if err != nil {
 		if storage.IsNotExist(err) {
+			if requireImageRef {
+				return fmt.Errorf("missing required %s for digest-only container %q (restore point %d)", engine.ContainerImageRefFile, itemName, restorePoint.ID)
+			}
 			r.reportRestoreProgress(reporter, phaseEnd, "Restore data ready")
 			r.runLog(reporter.RunID, runLogLevelWarn,
 				fmt.Sprintf("No restore data found for %s (restore point %d)", itemName, restorePoint.ID), nil)
@@ -6469,11 +6610,23 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 		r.runLog(reporter.RunID, runLogLevelWarn,
 			fmt.Sprintf("Ignored %d file(s) in the backup of %s that this backup never recorded: %s", len(unlisted), itemName, strings.Join(unlisted, ", ")), nil)
 	}
+	if requireImageRef {
+		foundImageRef := false
+		for _, fi := range restoreFiles {
+			if localRestoreName(path.Base(fi.Path)) == engine.ContainerImageRefFile {
+				foundImageRef = true
+				break
+			}
+		}
+		if !foundImageRef {
+			return fmt.Errorf("missing required %s for digest-only container %q (restore point %d)", engine.ContainerImageRefFile, itemName, restorePoint.ID)
+		}
+	}
 
 	concurrency := max(job.EffectiveUploadConcurrency(), 1)
 	preDownloaded := 0
 	if engine.IsIsolatedDrill(ctx) && (isDrillContainer(ctx) || looksLikeContainerRestoreFiles(restoreFiles)) {
-		restoreFiles, preDownloaded, err = r.stageContainerDrillFilter(ctx, adapter, restoreFiles, tmpDir, passphrase, job.Compression, expectedChecksums, concurrency)
+		restoreFiles, preDownloaded, err = r.stageContainerDrillFilter(ctx, adapter, restoreFiles, tmpDir, passphrase, job.Compression, expectedChecksums, requireImageRef, concurrency)
 		if err != nil {
 			return err
 		}
@@ -6731,7 +6884,7 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, itemType, destination, tmpDir string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter, phaseStart, phaseEnd int) error {
+func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, itemType, destination, tmpDir string, filePaths []string, cleanDestination, digestOnly bool, reporter restoreProgressReporter, phaseStart, phaseEnd int) error {
 	var handler engine.Handler
 	var err error
 	switch itemType {
@@ -6810,6 +6963,9 @@ func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, i
 	// tree clear their resolved target first; the rest ignore the setting,
 	// and every handler declines it for a partial restore.
 	backupItem.Settings[engine.SettingCleanDestination] = cleanDestination
+	if itemType == "container" && digestOnly {
+		backupItem.Settings[engine.SettingContainerImageDigestOnly] = true
+	}
 
 	return handler.Restore(ctx, backupItem, tmpDir, progress)
 }
@@ -7028,7 +7184,7 @@ func (r *Runner) ResolvePassphrase() string {
 // destination has dedup enabled; pass nil/empty for non-dedup jobs. Without
 // it, restoring an imported dedup backup on another instance can't resolve
 // chunks because the manifest-ID linkage lives only in the local DB.
-func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, basePath string, job db.Job, items []db.JobItem, runID int64, backupType string, itemsDone, itemsFailed int, totalSize int64, itemChecksums map[string]map[string]string, itemManifests map[string]string, timestamp string, encryptPassphrase string) {
+func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, basePath string, job db.Job, items []db.JobItem, runID int64, backupType string, itemsDone, itemsFailed int, totalSize int64, itemChecksums map[string]map[string]string, itemManifests map[string]string, timestamp string, encryptPassphrase string, extra ...manifestImageMeta) {
 	// Serialize items so a future import can recreate JobItems with the
 	// correct type, name, and per-item settings (e.g. folder path,
 	// container exclude_paths, ZFS dataset). Without this, importing a
@@ -7047,34 +7203,52 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 		manifestItems = append(manifestItems, entry)
 	}
 
+	var imageMeta manifestImageMeta
+	if len(extra) > 0 {
+		imageMeta = extra[0]
+	}
+	manifestVersion := manifestVersionForRun(dest.DedupEnabled, imageMeta.formats)
+
 	manifest := map[string]any{
-		"version":           manifestVersionCurrent,
-		"job_name":          job.Name,
-		"job_id":            job.ID,
-		"run_id":            runID,
-		"backup_type":       backupType,
-		"backup_type_chain": job.BackupTypeChain,
-		"encryption":        job.Encryption,
-		"compression":       job.Compression,
-		"retention_count":   job.RetentionCount,
-		"retention_days":    job.RetentionDays,
-		"container_mode":    job.ContainerMode,
-		"vm_mode":           job.VMMode,
-		"notify_on":         job.NotifyOn,
-		"verify_backup":     job.VerifyBackup,
-		"items":             manifestItems,
-		"items_done":        itemsDone,
-		"items_failed":      itemsFailed,
-		"size_bytes":        totalSize,
-		"verified":          job.VerifyBackup,
-		"timestamp":         timestamp,
-		"created_at":        time.Now().UTC().Format(time.RFC3339),
+		"version":                     manifestVersion,
+		"job_name":                    job.Name,
+		"job_id":                      job.ID,
+		"run_id":                      runID,
+		"backup_type":                 backupType,
+		"backup_type_chain":           job.BackupTypeChain,
+		"encryption":                  job.Encryption,
+		"compression":                 job.Compression,
+		"retention_count":             job.RetentionCount,
+		"retention_days":              job.RetentionDays,
+		"container_mode":              job.ContainerMode,
+		"container_image_digest_only": job.ContainerImageDigestOnly,
+		"vm_mode":                     job.VMMode,
+		"notify_on":                   job.NotifyOn,
+		"verify_backup":               job.VerifyBackup,
+		"items":                       manifestItems,
+		"items_done":                  itemsDone,
+		"items_failed":                itemsFailed,
+		"size_bytes":                  totalSize,
+		"verified":                    job.VerifyBackup,
+		"timestamp":                   timestamp,
+		"created_at":                  time.Now().UTC().Format(time.RFC3339),
 	}
 	if len(itemChecksums) > 0 {
 		manifest["checksums"] = itemChecksums
 	}
 	if len(itemManifests) > 0 {
 		manifest["item_manifests"] = itemManifests
+	}
+	if !dest.DedupEnabled {
+		if len(imageMeta.formats) > 0 {
+			manifest["item_image_formats"] = imageMeta.formats
+		}
+		if len(imageMeta.digests) > 0 {
+			manifest["item_image_digests"] = imageMeta.digests
+		}
+	}
+	if backupType != "full" && imageMeta.parentStoragePath != "" && (!dest.DedupEnabled || manifestHasClassicItems(items, itemManifests)) {
+		manifest["parent_storage_path"] = imageMeta.parentStoragePath
 	}
 
 	data, err := json.MarshalIndent(manifest, "", "  ")
@@ -7768,11 +7942,17 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 	return nil
 }
 
-// manifestVersionCurrent is the manifest.json schema version written by
-// writeManifest and the highest version this daemon knows how to import.
-// Manifests with a higher version (written by a newer Vault) are skipped
-// with a clear log line instead of being silently mis-parsed as legacy.
-const manifestVersionCurrent = 2
+// Manifest schema versions written by writeManifest and supported on import.
+// Archive-only and deduplicated Backup Runs stay on manifestVersionArchive (2)
+// for downgrade compatibility; classic runs containing at least one
+// Digest-Only Container Backup write manifestVersionDigestOnly (3) (#665, #876).
+// Manifests with a higher version (written by a newer Vault) are skipped with
+// an actionable upgrade warning instead of being silently mis-parsed as legacy.
+const (
+	manifestVersionArchive    = 2
+	manifestVersionDigestOnly = 3
+	manifestVersionCurrent    = manifestVersionDigestOnly
+)
 
 // manifestVersionTooNew reports whether a discovered manifest declares a
 // schema version newer than this daemon supports. A missing or non-numeric
@@ -7952,6 +8132,10 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 				log.Printf("runner: scan: skipping %s: manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", manifestPath, v, manifestVersionCurrent)
 				continue
 			}
+			if err := manifestUnsupportedImageFormat(manifest); err != nil {
+				log.Printf("runner: scan: skipping %s: %v", manifestPath, err)
+				continue
+			}
 			// Add the storage path so the import handler knows where this backup lives.
 			manifest["storage_path"] = runDir.Path
 			manifests = append(manifests, manifest)
@@ -8083,8 +8267,18 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		return unsealManifest(env, openDedup, pass)
 	}
 
-	imported := 0
-
+	type importCandidate struct {
+		manifest          map[string]any
+		jobName           string
+		storagePath       string
+		backupType        string
+		sizeBytes         float64
+		compression       string
+		encryption        string
+		runTime           time.Time
+		parentStoragePath string
+	}
+	candidates := make([]importCandidate, 0, len(backups))
 	for _, b := range backups {
 		// An imported row later authorises retention and job deletion to
 		// recursively delete its storage path, so the client-supplied path
@@ -8154,6 +8348,10 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			log.Printf("runner: import: skipping %q (%s): manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", jobName, storagePath, v, manifestVersionCurrent)
 			continue
 		}
+		if err := manifestUnsupportedImageFormat(b); err != nil {
+			log.Printf("runner: import: skipping %q (%s): %v", jobName, storagePath, err)
+			continue
+		}
 		if backupType == "" {
 			backupType = "full"
 		}
@@ -8165,6 +8363,96 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			log.Printf("runner: import: skipping %q: job name %q does not match its directory", storagePath, jobName)
 			continue
 		}
+
+		// Use the manifest's original backup time as both started_at
+		// and completed_at so the History page shows when the backup
+		// actually ran — not when it was imported. Prefer ISO-8601
+		// `created_at` (RFC3339), then the legacy `timestamp`
+		// (`2006-01-02_150405`); fall back to time.Now() if both are
+		// missing.
+		runTime := time.Time{}
+		if v, ok := b["created_at"].(string); ok && v != "" {
+			if t, err := time.Parse(time.RFC3339, v); err == nil {
+				runTime = t
+			}
+		}
+		if runTime.IsZero() {
+			if v, ok := b["timestamp"].(string); ok && v != "" {
+				if t, err := time.Parse("2006-01-02_150405", v); err == nil {
+					runTime = t
+				}
+			}
+		}
+		if runTime.IsZero() {
+			runTime = time.Now()
+		}
+
+		var parentStoragePath string
+		if backupType != "full" {
+			if rawParent, ok := b["parent_storage_path"].(string); ok && rawParent != "" {
+				if normParent, pErr := safepath.NormalizeRestorePointPath(rawParent); pErr == nil && normParent != storagePath && jobNameMatchesDir(jobName, path.Dir(normParent)) {
+					parentStoragePath = normParent
+				}
+			}
+		}
+
+		candidates = append(candidates, importCandidate{
+			manifest:          b,
+			jobName:           jobName,
+			storagePath:       storagePath,
+			backupType:        backupType,
+			sizeBytes:         sizeBytes,
+			compression:       compression,
+			encryption:        encryption,
+			runTime:           runTime,
+			parentStoragePath: parentStoragePath,
+		})
+	}
+
+	// Process manifests oldest-first, preferring "full" ahead of dependent
+	// incremental/differential steps on equal timestamps so base restore points
+	// are created before their children (#665).
+	slices.SortStableFunc(candidates, func(a, b importCandidate) int {
+		if !a.runTime.Equal(b.runTime) {
+			if a.runTime.Before(b.runTime) {
+				return -1
+			}
+			return 1
+		}
+		aFull := a.backupType == "full"
+		bFull := b.backupType == "full"
+		if aFull != bFull {
+			if aFull {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.storagePath, b.storagePath)
+	})
+
+	type importRPKey struct {
+		jobID       int64
+		storagePath string
+	}
+	type pendingImportParent struct {
+		rpID              int64
+		jobID             int64
+		parentStoragePath string
+	}
+	seededJobs := map[int64]bool{}
+	pathToRP := map[importRPKey]int64{}
+	parentByRPID := map[int64]int64{}
+	var pendingLinks []pendingImportParent
+	imported := 0
+
+	for _, cand := range candidates {
+		b := cand.manifest
+		jobName := cand.jobName
+		storagePath := cand.storagePath
+		backupType := cand.backupType
+		sizeBytes := cand.sizeBytes
+		compression := cand.compression
+		encryption := cand.encryption
 
 		// Find or create the job.
 		job, err := r.db.GetJobByName(jobName)
@@ -8202,20 +8490,22 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			if v, ok := b["verify_backup"].(bool); ok {
 				verifyBackup = v
 			}
+			containerImageDigestOnly, _ := b["container_image_digest_only"].(bool)
 
 			job = db.Job{
-				Name:            jobName,
-				Enabled:         false,
-				BackupTypeChain: chain,
-				RetentionCount:  retentionCount,
-				RetentionDays:   retentionDays,
-				Compression:     compression,
-				Encryption:      encryption,
-				ContainerMode:   containerMode,
-				VMMode:          vmMode,
-				NotifyOn:        notifyOn,
-				VerifyBackup:    verifyBackup,
-				StorageDestID:   storageDestID,
+				Name:                     jobName,
+				Enabled:                  false,
+				BackupTypeChain:          chain,
+				RetentionCount:           retentionCount,
+				RetentionDays:            retentionDays,
+				Compression:              compression,
+				Encryption:               encryption,
+				ContainerMode:            containerMode,
+				ContainerImageDigestOnly: containerImageDigestOnly,
+				VMMode:                   vmMode,
+				NotifyOn:                 notifyOn,
+				VerifyBackup:             verifyBackup,
+				StorageDestID:            storageDestID,
 			}
 			job.ID, err = r.db.CreateJob(job)
 			if err != nil {
@@ -8238,19 +8528,25 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 		}
 
-		// Check if a restore point with this storage_path already exists on this destination.
-		existingRPs, err := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID)
-		if err == nil {
-			duplicate := false
-			for _, rp := range existingRPs {
-				if rp.StoragePath == storagePath {
-					duplicate = true
-					break
+		// Seed existing restore points for this job on this destination once so
+		// duplicate checks and parent-chain linking see both pre-existing and
+		// newly-imported rows.
+		if !seededJobs[job.ID] {
+			if existingRPs, listErr := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID); listErr == nil {
+				for _, erp := range existingRPs {
+					pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
+					if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
+						pathToRP[importRPKey{jobID: job.ID, storagePath: norm}] = erp.ID
+					}
+					if erp.ParentRestorePointID > 0 {
+						parentByRPID[erp.ID] = erp.ParentRestorePointID
+					}
 				}
 			}
-			if duplicate {
-				continue
-			}
+			seededJobs[job.ID] = true
+		}
+		if _, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
+			continue
 		}
 
 		// Create a synthetic job run.
@@ -8280,29 +8576,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		runSizeBytes := int64(sizeBytes)
 
-		// Use the manifest's original backup time as both started_at
-		// and completed_at so the History page shows when the backup
-		// actually ran — not when it was imported. Prefer ISO-8601
-		// `created_at` (RFC3339), then the legacy `timestamp`
-		// (`2006-01-02_150405`); fall back to time.Now() if both are
-		// missing.
-		runTime := time.Time{}
-		if v, ok := b["created_at"].(string); ok && v != "" {
-			if t, err := time.Parse(time.RFC3339, v); err == nil {
-				runTime = t
-			}
-		}
-		if runTime.IsZero() {
-			if v, ok := b["timestamp"].(string); ok && v != "" {
-				if t, err := time.Parse("2006-01-02_150405", v); err == nil {
-					runTime = t
-				}
-			}
-		}
-		if runTime.IsZero() {
-			runTime = time.Now()
-		}
-
 		run := db.JobRun{
 			JobID:       job.ID,
 			Status:      db.JobRunStatusImported,
@@ -8312,10 +8585,38 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			ItemsFailed: itemsFailed,
 			SizeBytes:   runSizeBytes,
 		}
-		runID, err := r.db.CreateImportedJobRun(run, runTime)
+		runID, err := r.db.CreateImportedJobRun(run, cand.runTime)
 		if err != nil {
 			log.Printf("runner: import: failed to create job run for %q: %v", jobName, err)
 			continue
+		}
+
+		// For dedup backups the manifest carries item_manifests: a map of
+		// item name -> hex-encoded dedup manifest ID. Propagate it so the
+		// restore path's resolveManifestID lookup succeeds for imported
+		// dedup restore points. Without this, the row would appear in the
+		// UI but restore would fail (chunks unreachable, IDs lost).
+		itemManifests := map[string]string{}
+		if v, ok := b["item_manifests"].(map[string]any); ok {
+			for name, raw := range v {
+				if hexID, ok := raw.(string); ok && hexID != "" {
+					itemManifests[name] = hexID
+				}
+			}
+		}
+
+		// Reconnect parent links when this manifest contains at least one
+		// classic (non-dedup) item (for example classic containers, folders,
+		// or VMs on a deduplicated Destination). Purely deduplicated snapshots
+		// carry complete per-item manifests for every item and stay parentless
+		// on import so arbitrarily long imported dedup histories never hit
+		// ancestor chain limits (#665).
+		hasClassicItems := importedManifestHasClassicItems(b, itemManifests)
+		var parentID int64
+		if hasClassicItems && cand.parentStoragePath != "" {
+			if pid, ok := pathToRP[importRPKey{jobID: job.ID, storagePath: cand.parentStoragePath}]; ok && pid > 0 {
+				parentID = pid
+			}
 		}
 
 		// Build metadata JSON from manifest. The native runner stores
@@ -8333,6 +8634,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		if itemsFailed > 0 {
 			rpMeta["items_failed"] = itemsFailed
 		}
+		if parentID > 0 {
+			rpMeta["parent_restore_point_id"] = parentID
+		}
 		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
 			rpMeta["item_sizes"] = v
 		}
@@ -8347,32 +8651,26 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			// key for diagnostics / future use without breaking the UI.
 			rpMeta["manifest_items"] = rawItems
 		}
-		// For dedup backups the manifest carries item_manifests: a map of
-		// item name -> hex-encoded dedup manifest ID. Propagate it so the
-		// restore path's resolveManifestID lookup succeeds for imported
-		// dedup restore points. Without this, the row would appear in the
-		// UI but restore would fail (chunks unreachable, IDs lost).
-		itemManifests := map[string]string{}
-		if v, ok := b["item_manifests"].(map[string]any); ok {
-			for name, raw := range v {
-				if hexID, ok := raw.(string); ok && hexID != "" {
-					itemManifests[name] = hexID
-				}
-			}
-		}
 		if len(itemManifests) > 0 {
 			rpMeta["item_manifests"] = itemManifests
+		}
+		if itemFormats := extractManifestStringMap(b, "item_image_formats"); len(itemFormats) > 0 {
+			rpMeta["item_image_formats"] = itemFormats
+		}
+		if itemDigests := extractManifestStringMap(b, "item_image_digests"); len(itemDigests) > 0 {
+			rpMeta["item_image_digests"] = itemDigests
 		}
 		metaBytes, _ := json.Marshal(rpMeta)
 
 		rp := db.RestorePoint{
-			JobRunID:      runID,
-			JobID:         job.ID,
-			StorageDestID: storageDestID,
-			BackupType:    backupType,
-			StoragePath:   storagePath,
-			Metadata:      string(metaBytes),
-			SizeBytes:     int64(sizeBytes),
+			JobRunID:             runID,
+			JobID:                job.ID,
+			StorageDestID:        storageDestID,
+			BackupType:           backupType,
+			StoragePath:          storagePath,
+			Metadata:             string(metaBytes),
+			SizeBytes:            int64(sizeBytes),
+			ParentRestorePointID: parentID,
 		}
 		// Mirror a single dedup ID onto the row for legacy readers. The
 		// item map stays authoritative for item-specific restore dispatch.
@@ -8393,8 +8691,44 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				log.Printf("runner: import: failed to persist manifest_id for rp %d: %v", rpID, err)
 			}
 		}
+		pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}] = rpID
+		if parentID > 0 {
+			parentByRPID[rpID] = parentID
+		} else if hasClassicItems && cand.parentStoragePath != "" {
+			pendingLinks = append(pendingLinks, pendingImportParent{
+				rpID:              rpID,
+				jobID:             job.ID,
+				parentStoragePath: cand.parentStoragePath,
+			})
+		}
 
 		imported++
+	}
+
+	// Second pass for dependent steps whose parent was imported later in the
+	// same batch (e.g. equal timestamps with non-chronological folder names).
+	for _, pending := range pendingLinks {
+		pid, ok := pathToRP[importRPKey{jobID: pending.jobID, storagePath: pending.parentStoragePath}]
+		if !ok || pid <= 0 || pid == pending.rpID {
+			continue
+		}
+		cyclic := false
+		for cur, steps := pid, 0; cur > 0 && steps <= len(parentByRPID); steps++ {
+			if cur == pending.rpID {
+				cyclic = true
+				break
+			}
+			cur = parentByRPID[cur]
+		}
+		if cyclic {
+			log.Printf("runner: import: skipping cyclic parent link %d -> %d", pending.rpID, pid)
+			continue
+		}
+		if err := r.db.SetRestorePointParent(pending.rpID, pid); err != nil {
+			log.Printf("runner: import: failed to link parent %d for rp %d: %v", pid, pending.rpID, err)
+			continue
+		}
+		parentByRPID[pending.rpID] = pid
 	}
 
 	if imported > 0 {

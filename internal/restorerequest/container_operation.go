@@ -74,7 +74,7 @@ func (op *Operation) captureContainer(ctx context.Context, r *runner.Runner, pas
 	op.Effects = []string{"stop_existing_container", "remove_existing_container", "recreate_container"}
 	if effects.ImageDigest != "" {
 		op.Effects = append(op.Effects, "pin_saved_image")
-	} else if !op.ManualRestoreRequired {
+	} else if !op.ManualRestoreRequired && effects.ImageFormat != engine.ImageFormatDigest {
 		op.Effects = append(op.Effects, "load_saved_image")
 	}
 	if effects.Start {

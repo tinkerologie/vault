@@ -574,6 +574,9 @@ func (s *Syncer) syncJob(
 		}
 		// Checked before downloading, so a refused point leaves no files.
 		err := dedupUnsupported(rrp)
+		if err == nil {
+			err = unsupportedImageFormat(rrp)
+		}
 		var parentID, rpID, bytes int64
 		if err == nil {
 			parentID, err = localParent(rrp, remoteByID, lookupLocalID)
@@ -693,6 +696,25 @@ func dedupUnsupported(rrp RemoteRestorePoint) error {
 		return errDedupUnsupported
 	}
 	return nil
+}
+
+// ErrUnsupportedImageFormat marks a remote restore point refused because its
+// metadata declares a container image format that this Vault binary does not
+// understand (#665, #876).
+var ErrUnsupportedImageFormat = errors.New("unsupported container image format")
+
+// unsupportedImageFormat returns an error wrapping ErrUnsupportedImageFormat
+// when rrp.Metadata declares a malformed or unrecognized container image
+// format under item_image_formats.
+func unsupportedImageFormat(rrp RemoteRestorePoint) error {
+	badItem, badFormat, err := (db.RestorePoint{Metadata: rrp.Metadata}).ValidateImageFormats("")
+	if err == nil {
+		return nil
+	}
+	if badItem == "" {
+		return fmt.Errorf("%w: malformed item_image_formats metadata — upgrade Vault to sync this restore point", ErrUnsupportedImageFormat)
+	}
+	return fmt.Errorf("%w: item %q declares %q — upgrade Vault to sync this restore point", ErrUnsupportedImageFormat, badItem, badFormat)
 }
 
 // parentsFirst orders restore points so each one follows the parent it lists,
@@ -826,19 +848,20 @@ func (s *Syncer) ensureLocalJob(src db.ReplicationSource, destID int64, rj Remot
 
 	// Create a new replicated job. Disabled so it won't run backups locally.
 	job := db.Job{
-		Name:            localName,
-		Description:     fmt.Sprintf("Replicated from %s", src.Name),
-		Enabled:         false,
-		BackupTypeChain: rj.BackupTypeChain,
-		Compression:     rj.Compression,
-		Encryption:      rj.Encryption,
-		ContainerMode:   rj.ContainerMode,
-		VMMode:          rj.VMMode,
-		RetentionCount:  rj.RetentionCount,
-		RetentionDays:   rj.RetentionDays,
-		NotifyOn:        "failure",
-		StorageDestID:   destID,
-		SourceID:        src.ID,
+		Name:                     localName,
+		Description:              fmt.Sprintf("Replicated from %s", src.Name),
+		Enabled:                  false,
+		BackupTypeChain:          rj.BackupTypeChain,
+		Compression:              rj.Compression,
+		Encryption:               rj.Encryption,
+		ContainerMode:            rj.ContainerMode,
+		ContainerImageDigestOnly: rj.ContainerImageDigestOnly,
+		VMMode:                   rj.VMMode,
+		RetentionCount:           rj.RetentionCount,
+		RetentionDays:            rj.RetentionDays,
+		NotifyOn:                 "failure",
+		StorageDestID:            destID,
+		SourceID:                 src.ID,
 	}
 	return s.db.CreateReplicatedJob(job)
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -46,6 +47,11 @@ func TestLocalList(t *testing.T) {
 	}
 	if len(files) != 2 {
 		t.Errorf("List() returned %d files, want 2", len(files))
+	}
+	for _, f := range files {
+		if strings.Contains(f.Path, `\`) || !strings.HasPrefix(f.Path, "backups/") {
+			t.Errorf("List() returned non-slash storage path %q, want backups/<name>", f.Path)
+		}
 	}
 }
 
