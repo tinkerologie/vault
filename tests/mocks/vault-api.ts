@@ -405,6 +405,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     },
   ];
 
+  let ignoredItems: { item_type: string; item_name: string; created_at: string }[] = [];
+
   // Notification Channels and the Global Dead Man's Switch (#783, #788).
   // Secret config values are masked on the way out; the masked marker on the
   // way in keeps the stored value, as the API does.
@@ -499,6 +501,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           server_version: '2026.09.01',
           degraded: false,
           uptime: 3600,
+          ignored_keys: ignoredItems.map((i) => `${i.item_type}:${i.item_name}`).sort(),
         }),
       });
     }
@@ -1371,6 +1374,39 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         status: 200,
         contentType: 'application/zip',
         body: 'PK_MOCK_DIAGNOSTICS_ZIP_CONTENT',
+      });
+    }
+
+    if (path === '/api/v1/ignored-items') {
+      if (method === 'POST') {
+        const payload = request.postDataJSON() ?? {};
+        const itemType = String(payload.item_type ?? '').trim();
+        const itemName = String(payload.item_name ?? '').trim();
+        const existing = ignoredItems.find((i) => i.item_type === itemType && i.item_name === itemName);
+        if (existing) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(existing) });
+        }
+        const created = { item_type: itemType, item_name: itemName, created_at: new Date().toISOString() };
+        ignoredItems = [...ignoredItems, created].sort((a, b) => `${a.item_type}:${a.item_name}`.localeCompare(`${b.item_type}:${b.item_name}`));
+        return route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(ignoredItems),
+      });
+    }
+
+    const ignoredDeleteMatch = /^\/api\/v1\/ignored-items\/([^/]+)\/(.+)$/.exec(path);
+    if (ignoredDeleteMatch && method === 'DELETE') {
+      const itemType = decodeURIComponent(ignoredDeleteMatch[1]);
+      const itemName = decodeURIComponent(ignoredDeleteMatch[2]);
+      const before = ignoredItems.length;
+      ignoredItems = ignoredItems.filter((i) => !(i.item_type === itemType && i.item_name === itemName));
+      return route.fulfill({
+        status: ignoredItems.length < before ? 200 : 404,
+        contentType: 'application/json',
+        body: JSON.stringify(ignoredItems.length < before ? { message: 'Ignored item removed' } : { error: 'not found' }),
       });
     }
 
