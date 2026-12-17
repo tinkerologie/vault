@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { MAX_STOP_TIMEOUT_SECONDS, configuredSections, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink } from './jobForm.js'
+import { MAX_STOP_TIMEOUT_SECONDS, classifyJobDestinations, configuredSections, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink } from './jobForm.js'
 
 const defaults = {
   retention_count: 5, retention_days: 30, keep_latest: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0,
@@ -135,5 +135,44 @@ describe('MAX_STOP_TIMEOUT_SECONDS', () => {
   // internal/engine.MaxStopTimeoutSeconds; a Go test keeps the two equal.
   it('matches the engine stop timeout cap', () => {
     expect(MAX_STOP_TIMEOUT_SECONDS).toBe(600)
+  })
+})
+
+describe('classifyJobDestinations (#878)', () => {
+  const storage = [
+    { id: 1, name: 'Classic Local', dedup_enabled: false },
+    { id: 2, name: 'Dedup S3', dedup_enabled: true },
+    { id: 3, name: 'Classic WebDAV', dedup_enabled: false },
+    { id: 4, name: 'Dedup NAS', dedup_enabled: true },
+  ]
+
+  it('reports none selected when primary is unset and secondaries are empty', () => {
+    expect(classifyJobDestinations(0, [], storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
+    expect(classifyJobDestinations(null, null, storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
+    expect(classifyJobDestinations(999, [], storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
+  })
+
+  it('identifies classic-only destinations', () => {
+    expect(classifyJobDestinations(1, [], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false })
+    expect(classifyJobDestinations(1, [{ storage_dest_id: 3 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false })
+  })
+
+  it('identifies deduplicated-only destinations', () => {
+    expect(classifyJobDestinations(2, [], storage)).toEqual({ hasSelected: true, hasClassic: false, allDedup: true })
+    expect(classifyJobDestinations(2, [{ storage_dest_id: 4 }], storage)).toEqual({ hasSelected: true, hasClassic: false, allDedup: true })
+  })
+
+  it('identifies mixed classic and deduplicated destinations regardless of primary role', () => {
+    expect(classifyJobDestinations(1, [{ storage_dest_id: 2 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false })
+    expect(classifyJobDestinations(2, [{ storage_dest_id: 3 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false })
+  })
+
+  it('tolerates string IDs, duplicate entries, and missing storage lists', () => {
+    expect(classifyJobDestinations('2', [{ storage_dest_id: '2' }, { storage_dest_id: 0 }], storage)).toEqual({
+      hasSelected: true,
+      hasClassic: false,
+      allDedup: true,
+    })
+    expect(classifyJobDestinations(1, [], null)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
   })
 })

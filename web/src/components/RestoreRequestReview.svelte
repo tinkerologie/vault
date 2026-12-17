@@ -31,6 +31,16 @@
   let canStop = $derived(nativeApproval && request?.run_id && request.run?.active &&
     runStatus === 'running' && !stopping && !stopStatus)
   let displayedStatus = $derived(runStatus === 'running' && stopStatus && stopStatus !== 'stopping' ? stopStatus : runStatus)
+  let evidenceDigestStep = $derived.by(() => {
+    const steps = request?.chain?.steps || []
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (steps[i]?.image_format === 'digest') return steps[i]
+    }
+    return null
+  })
+  let containerIsDigestOnly = $derived(
+    Boolean(request?.container && (request.container.image_format === 'digest' || (!request.container.image_format && request.container.image_digest))),
+  )
 
   const lifetime = new AbortController()
   let refreshTimer
@@ -279,6 +289,9 @@
           {#each request.chain.steps as step (step.restore_point_id)}
             <li>#{step.restore_point_id} · {step.backup_type} · membership {step.membership}
               {#if step.data_required} · data {step.artifacts || 'unknown'}{:else} · catalog only{/if}
+              {#if step.image_format === 'digest'}
+                <span class="ml-1 inline-block rounded-full bg-info/15 px-1.5 py-0.5 text-2xs font-medium text-info" data-digest-only-badge>Digest-only</span>
+              {/if}
               {#if step.vm_targets?.length} · disks {step.vm_targets.join(', ')}{/if}
             </li>
           {/each}
@@ -295,18 +308,23 @@
     </div>
     {#if request.container}
       <div class="mt-4 text-sm">
-        <h3 class="font-medium text-text">Docker container</h3>
+        <div class="flex flex-wrap items-center gap-2">
+          <h3 class="font-medium text-text">Docker container</h3>
+          {#if containerIsDigestOnly}
+            <span class="rounded-full bg-info/15 px-1.5 py-0.5 text-xs font-medium text-info" data-digest-only-badge>Digest-only</span>
+          {/if}
+        </div>
         <dl class="mt-1 grid gap-2 text-text-muted sm:grid-cols-2">
           <div><dt>Name</dt><dd class="break-all text-text">{request.container.name}</dd></div>
           <div><dt>Image</dt><dd class="break-all text-text">{request.container.image}</dd></div>
           {#if request.container.image_id && !request.container.image_digest}
             <div class="sm:col-span-2"><dt>Saved image ID</dt>
-              <dd class="break-all text-text">{request.container.image_id}</dd>
+              <dd class="break-all font-mono text-xs text-text">{request.container.image_id}</dd>
             </div>
           {/if}
           {#if request.container.image_digest}
             <div class="sm:col-span-2"><dt>Backup-time image digest</dt>
-              <dd class="break-all text-text">{request.container.image_digest}</dd>
+              <dd class="break-all font-mono text-xs text-text">{request.container.image_digest}</dd>
             </div>
           {/if}
         </dl>
@@ -325,6 +343,19 @@
               <li><span class="break-all">{volume.mount} → {volume.target}</span> · {labels[volume.write_mode]}</li>
             {/each}
           </ul>
+        {/if}
+      </div>
+    {:else if evidenceDigestStep}
+      <div class="mt-4 text-sm">
+        <div class="flex flex-wrap items-center gap-2">
+          <h3 class="font-medium text-text">Container image</h3>
+          <span class="rounded-full bg-info/15 px-1.5 py-0.5 text-xs font-medium text-info" data-digest-only-badge>Digest-only</span>
+        </div>
+        {#if evidenceDigestStep.image_digest}
+          <dl class="mt-1 text-text-muted">
+            <dt>Backup-time image digest</dt>
+            <dd class="break-all font-mono text-xs text-text">{evidenceDigestStep.image_digest}</dd>
+          </dl>
         {/if}
       </div>
     {/if}

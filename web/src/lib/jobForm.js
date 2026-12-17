@@ -137,3 +137,34 @@ export function parseEditLink(rawHash) {
   if (!/^[1-9]\d*$/.test(edit)) return null
   return { jobId: Number(edit), item: params.get('item') || '' }
 }
+
+/**
+ * Classifies the Destinations selected on a Job form (Primary + Secondary) into
+ * Classic vs Deduplicated so Classic-only container options (such as Digest-Only
+ * Container Backups, #665 / #878) can appear only when relevant.
+ *
+ * @param {number | string | null | undefined} storageDestId
+ * @param {Array<{ storage_dest_id?: number | string }> | null | undefined} secondaryDestinations
+ * @param {Array<{ id?: number | string, dedup_enabled?: boolean }> | null | undefined} storageList
+ * @returns {{ hasSelected: boolean, hasClassic: boolean, allDedup: boolean }}
+ */
+export function classifyJobDestinations(storageDestId, secondaryDestinations, storageList) {
+  const list = Array.isArray(storageList) ? storageList : []
+  if (list.length === 0) return { hasSelected: false, hasClassic: false, allDedup: false }
+  const byId = new Map(list.map((d) => [Number(d?.id || 0), d]))
+  const ids = new Set()
+  const primaryId = Number(storageDestId || 0)
+  if (primaryId > 0) ids.add(primaryId)
+  for (const sd of Array.isArray(secondaryDestinations) ? secondaryDestinations : []) {
+    const id = Number(sd?.storage_dest_id || 0)
+    if (id > 0) ids.add(id)
+  }
+  const resolved = [...ids].map((id) => byId.get(id)).filter(Boolean)
+  if (resolved.length === 0) return { hasSelected: false, hasClassic: false, allDedup: false }
+  const hasClassic = resolved.some((d) => !d.dedup_enabled)
+  return {
+    hasSelected: true,
+    hasClassic,
+    allDedup: !hasClassic,
+  }
+}

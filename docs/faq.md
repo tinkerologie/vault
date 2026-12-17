@@ -26,6 +26,19 @@ See [Disaster Recovery](guides/disaster-recovery.md) for the procedure to recove
 Yes. A container backup includes the container image, its XML template when available, and its mapped volumes. This includes named volumes and appdata paths.
 You can exclude subpaths for each container. See [Backup Jobs](guides/backup-jobs.md).
 
+## Can I skip saving Docker image archives (`image.tar`) to save space?
+
+Yes. On Classic Destinations, enable **Digest-only container images** (`container_image_digest_only`) in the Job Editor under Container options (Deduplicated Destinations already store image digests without `image.tar`). Vault verifies an immutable `sha256:` repository digest for each running container and writes a small `image_ref.json` descriptor instead of `image.tar`.
+
+Keep these trade-offs in mind:
+
+- **Registry access on restore:** Restoring requires registry access whenever the recorded digest is not already in the local Docker cache, unless you explicitly approve **Use the image's current tag** (`allow_unpinned_image`) in the manual Restore wizard.
+- **Automatic local-image fallback:** Locally built or digest-less images automatically fall back to saving `image.tar` with a warning, and the Backup Run still finishes as `completed`.
+- **Full Backup Chain boundaries:** Switching a container between `archive` and `digest` automatically promotes that run to a Full Backup so digest-only chains never depend on archive ancestors.
+- **Minimum Vault version:** Digest-only Backup Runs write storage manifest `version: 3` (archive-only runs stay on `version: 2`), so recovery requires a Vault version that supports Digest-Only Container Backups.
+
+See [Backup Jobs](guides/backup-jobs.md#digest-only-container-images).
+
 ## What about a container that has no volumes?
 
 Vault backs up the container image and configuration even when the container has no mounts.

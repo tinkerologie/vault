@@ -32,6 +32,7 @@
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
   import SnapshotResumeOption from '../components/SnapshotResumeOption.svelte'
   import AutoUpdateOption from '../components/AutoUpdateOption.svelte'
+  import ContainerImageDigestOption from '../components/ContainerImageDigestOption.svelte'
   import ScriptBrowser from '../components/ScriptBrowser.svelte'
   import TypePicker from '../components/TypePicker.svelte'
   import Tooltip from '../components/Tooltip.svelte'
@@ -39,7 +40,7 @@
   import StorageForm from '../components/StorageForm.svelte'
   import TypedConfirmField from '../components/TypedConfirmField.svelte'
   import { snapshot, isDirty, createDialogHistory, guardUnload } from '../lib/unsaved.js'
-  import { configuredSections, readFormMode, writeFormMode, nameFieldError, parseEditLink } from '../lib/jobForm.js'
+  import { classifyJobDestinations, configuredSections, readFormMode, writeFormMode, nameFieldError, parseEditLink } from '../lib/jobForm.js'
   import { getRawHash } from '../lib/router.svelte.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS, PAGE_ICONS } from '../lib/icons.js'
@@ -469,6 +470,8 @@
       // Post-backup container auto-update is opt-in (#801).
       auto_update_containers: false,
       auto_update_observe_seconds: 30,
+      // Digest-only container images for Classic Destinations is opt-in (#665).
+      container_image_digest_only: false,
       // Cold VM backups (#836): wait 5 minutes, then force a power-off.
       vm_shutdown_timeout_seconds: 300,
       vm_shutdown_failure_policy: 'force',
@@ -910,6 +913,7 @@
         snapshot_resume: data.job.snapshot_resume ?? false,
         auto_update_containers: data.job.auto_update_containers ?? false,
         auto_update_observe_seconds: data.job.auto_update_observe_seconds || 30,
+        container_image_digest_only: data.job.container_image_digest_only ?? false,
         vm_shutdown_timeout_seconds: data.job.vm_shutdown_timeout_seconds || 300,
         vm_shutdown_failure_policy: data.job.vm_shutdown_failure_policy || 'force',
         encryption: data.job.encryption || 'none',
@@ -1075,6 +1079,7 @@
         snapshot_resume: fullJob.snapshot_resume ?? false,
         auto_update_containers: fullJob.auto_update_containers ?? false,
         auto_update_observe_seconds: fullJob.auto_update_observe_seconds || 30,
+        container_image_digest_only: fullJob.container_image_digest_only ?? false,
         vm_shutdown_timeout_seconds: fullJob.vm_shutdown_timeout_seconds || 300,
         vm_shutdown_failure_policy: fullJob.vm_shutdown_failure_policy || 'force',
         retry_max_override: fullJob.retry_max_override == null ? '' : String(fullJob.retry_max_override),
@@ -1300,6 +1305,7 @@
   }
 
   let hasContainers = $derived(form.items.some(i => i.item_type === 'container'))
+  let jobDestinationModes = $derived(classifyJobDestinations(form.storage_dest_id, form.secondary_destinations, storageList))
 
   // Snapshot-and-Resume hint (#799): ask once, when a Job first has
   // containers, whether the appdata share is on a ZFS or btrfs pool.
@@ -2052,6 +2058,11 @@
           <AutoUpdateOption
             bind:enabled={form.auto_update_containers}
             bind:observeSeconds={form.auto_update_observe_seconds}
+          />
+          <ContainerImageDigestOption
+            bind:enabled={form.container_image_digest_only}
+            hasClassicDestination={jobDestinationModes.hasClassic}
+            allDedupDestinations={jobDestinationModes.allDedup}
           />
         {/if}
 
@@ -2959,6 +2970,12 @@
             <span class="text-text-muted">Backup Type</span>
             <span class="text-text capitalize">{form.backup_type_chain}</span>
           </div>
+          {#if hasContainers && jobDestinationModes.hasClassic && form.container_image_digest_only}
+            <div class="flex justify-between">
+              <span class="text-text-muted">Container Images</span>
+              <span class="text-text">Digest-only</span>
+            </div>
+          {/if}
           <div class="flex justify-between">
             <span class="text-text-muted">Compression</span>
             <span class="text-text capitalize">{form.compression}{#if form.compression !== 'none' && form.compression_level} · {form.compression_level}{/if}</span>
