@@ -28,6 +28,8 @@
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS } from '../lib/icons.js'
   import { doneCountClass } from '../lib/outcome-colour.js'
+  import RunDestinationsList from '../components/RunDestinationsList.svelte'
+  import { hasMultiDestRunDetails } from '../lib/multi-dest.js'
 
   /** Count open anomalies associated with a specific job run. */
   function runAnomalyCounts(runId) {
@@ -551,7 +553,7 @@
   // Capped at the five newest to avoid expanding a wall of historical failures.
   function autoExpandRecentFailures() {
     const recent = allRuns
-      .filter(r => (r.status === 'failed' || r.status === 'error' || r.status === 'partial') && hasLogDetails(r))
+      .filter(r => (r.status === 'failed' || r.status === 'error' || r.status === 'partial') && (hasLogDetails(r) || hasMultiDestRunDetails(r)))
       .slice(0, 5)
     for (const r of recent) {
       if (autoExpandedRunIds.has(r.id)) continue
@@ -951,7 +953,8 @@
                 {@const icon = statusIcon(run.status)}
                 {@const anomalyCounts = runAnomalyCounts(run.id)}
                 {@const speed = runSpeed(run)}
-                {@const expandable = hasLogDetails(run) || Boolean(run.acknowledged_at)}
+                {@const multiDest = hasMultiDestRunDetails(run)}
+                {@const expandable = hasLogDetails(run) || Boolean(run.acknowledged_at) || multiDest}
                 <div id="run-{run.id}" class="bg-surface-2 border border-border rounded-xl p-4 hover:border-vault/30 transition-all">
                   <!-- With details to show, the run's name is the disclosure button and its
                        ::after stretches over this row, so the whole summary stays clickable
@@ -1010,6 +1013,11 @@
                           {/if}
                           {#if run.backup_type}
                             <span class="text-xs text-text-dim capitalize">{run.backup_type}</span>
+                          {/if}
+                          {#if multiDest}
+                            <span class="text-xs px-2 py-0.5 rounded-full bg-surface-3 text-text-muted tabular-nums">
+                              {run.destinations.length} destinations
+                            </span>
                           {/if}
                           <!-- Anomaly badge for this run -->
                           {#if anomalyCounts.critical > 0 || anomalyCounts.warning > 0 || anomalyCounts.info > 0}
@@ -1073,6 +1081,9 @@
                             <div><dt class="inline font-semibold">Reason</dt> <dd class="inline whitespace-pre-wrap break-words">{run.acknowledge_reason}</dd></div>
                           {/if}
                         </dl>
+                      {/if}
+                      {#if multiDest}
+                        <RunDestinationsList destinations={run.destinations} />
                       {/if}
                       {#if Array.isArray(items)}
                         <p class="text-xs font-medium text-text-muted uppercase tracking-wider mb-2">Per-Item Results</p>

@@ -15,6 +15,7 @@ let activeRun = $state(null) // { job_id, run_id, job_name, started_at, run_type
 let running = $state(false)
 let currentItem = $state(null) // { name, item_type, percent, message, detail } — detail: see detailFrom (#456)
 let itemProgress = $state({}) // { item_name: { percent, message, item_type, status } }
+let destinationProgress = $state({}) // { [storage_dest_id]: { storage_dest_id, storage_dest_name, role, status, backup_type, size_bytes, restore_point_id, error } }
 let overallDone = $state(0)
 let overallFailed = $state(0)
 let overallTotal = $state(0)
@@ -41,6 +42,7 @@ export function getProgress() {
     get running() { return running },
     get currentItem() { return currentItem },
     get itemProgress() { return itemProgress },
+    get destinationProgress() { return destinationProgress },
     get overallDone() { return overallDone },
     get overallFailed() { return overallFailed },
     get overallTotal() { return overallTotal },
@@ -76,6 +78,7 @@ export function restoreFromStatus(status) {
   jobQueue = status.queue || []
   cancelling = !!status.cancelling
   itemProgress = {}
+  destinationProgress = {}
   if (status.current_item) {
     currentItem = {
       name: status.current_item,
@@ -194,6 +197,7 @@ export function markJobActiveOptimistically(jobId, jobName) {
   }
   currentItem = null
   itemProgress = {}
+  destinationProgress = {}
   overallDone = 0
   overallFailed = 0
   overallTotal = 0
@@ -210,6 +214,7 @@ export function clearActiveRun() {
   activeRun = null
   currentItem = null
   itemProgress = {}
+  destinationProgress = {}
   overallDone = 0
   overallFailed = 0
   overallTotal = 0
@@ -306,7 +311,8 @@ export function handleProgressMessage(msg, jobNameResolver) {
        msg.type === 'item_backup_done' || msg.type === 'item_backup_failed' ||
        msg.type === 'restore_progress' || msg.type === 'item_restore_done' ||
        msg.type === 'item_restore_failed' ||
-       msg.type === 'item_staged' || msg.type === 'item_upload_start')) {
+       msg.type === 'item_staged' || msg.type === 'item_upload_start' ||
+       msg.type === 'destination_backup_start' || msg.type === 'destination_backup_done')) {
     const jName = msg.job_name || activeRun?.job_name || jobNameResolver?.(msg.job_id) || `Job #${msg.job_id}`
     activeRun = {
       job_id: msg.job_id,
@@ -339,6 +345,7 @@ export function handleProgressMessage(msg, jobNameResolver) {
       }
       currentItem = null
       itemProgress = {}
+      destinationProgress = {}
       overallDone = 0
       overallFailed = 0
       overallTotal = msg.items_total || 0
@@ -371,6 +378,47 @@ export function handleProgressMessage(msg, jobNameResolver) {
         phaseMessage = n > 0
           ? `Uploading ${n} staged item${n === 1 ? '' : 's'} to remote storage...`
           : 'Uploading to remote storage...'
+      }
+      return true
+    }
+    case 'destination_backup_start': {
+      const destId = msg.storage_dest_id
+      if (destId != null) {
+        const key = String(destId)
+        destinationProgress = {
+          ...destinationProgress,
+          [key]: {
+            storage_dest_id: destId,
+            storage_dest_name: msg.storage_dest_name || `Destination #${destId}`,
+            role: msg.role || 'primary',
+            status: 'running',
+            backup_type: msg.backup_type || '',
+            size_bytes: 0,
+            restore_point_id: 0,
+            error: '',
+          },
+        }
+      }
+      return true
+    }
+    case 'destination_backup_done': {
+      const destId = msg.storage_dest_id
+      if (destId != null) {
+        const key = String(destId)
+        const prev = destinationProgress[key] || {}
+        destinationProgress = {
+          ...destinationProgress,
+          [key]: {
+            ...prev,
+            storage_dest_id: destId,
+            storage_dest_name: msg.storage_dest_name || prev.storage_dest_name || `Destination #${destId}`,
+            role: msg.role || prev.role || 'primary',
+            status: msg.status || 'completed',
+            restore_point_id: msg.restore_point_id || 0,
+            size_bytes: msg.size_bytes || 0,
+            error: msg.error || '',
+          },
+        }
       }
       return true
     }
@@ -545,6 +593,7 @@ export function handleProgressMessage(msg, jobNameResolver) {
           activeRun = null
           currentItem = null
           itemProgress = {}
+          destinationProgress = {}
           overallDone = 0
           overallFailed = 0
           overallTotal = 0

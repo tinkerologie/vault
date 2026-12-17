@@ -1,0 +1,534 @@
+package engine
+
+import (
+	"archive/tar"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/dedup"
+)
+
+// ChunkStagedItem streams a frozen classic capture in stageDir into repo with
+// file-level content-defined chunking and writes a native dedup.Manifest that
+// is identical in layout to what BackupChunked produces directly.
+//
+// Used by multi-Destination fan-out (#803 / ADR 0014): workloads (and their
+// containers) are captured ONCE to stageDir, restarted immediately, and then
+// fanned out to any mix of Classic and Deduplicated Destinations without
+// re-stopping containers or re-reading live filesystems.
+//
+// When parent is non-nil and the staged archive carries an effective listing
+// sidecar (.listing.json), unchanged files omitted from an incremental archive
+// are carried forward from parent while deleted files are dropped.
+func ChunkStagedItem(
+	ctx context.Context,
+	item BackupItem,
+	stageDir string,
+	repo *dedup.Repo,
+	parent *dedup.Manifest,
+	progress ProgressFunc,
+) (dedup.ID, error) {
+	if repo == nil {
+		return dedup.ID{}, errors.New("staged chunk: dedup repo is nil")
+	}
+	root, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged chunk: open staging dir: %w", err)
+	}
+	defer root.Close()
+
+	switch item.Type {
+	case "folder":
+		return chunkStagedFolder(ctx, root, item, repo, parent, progress)
+	case "plugin":
+		return chunkStagedPlugin(ctx, root, item, repo, parent, progress)
+	case "container":
+		return chunkStagedContainer(ctx, root, item, repo, parent, progress)
+	default:
+		return dedup.ID{}, fmt.Errorf("staged chunk: unsupported chunked item type %q", item.Type)
+	}
+}
+
+// SupportsStagedChunking reports whether itemType produces a chunked dedup
+// manifest via ChunkStagedItem (the same types that implement ChunkedHandler).
+func SupportsStagedChunking(itemType string) bool {
+	return itemType == "folder" || itemType == "plugin" || itemType == "container"
+}
+
+func chunkStagedFolder(
+	ctx context.Context,
+	root *os.Root,
+	item BackupItem,
+	repo *dedup.Repo,
+	parent *dedup.Manifest,
+	progress ProgressFunc,
+) (dedup.ID, error) {
+	archiveName, err := findRootArchive(root, "data.tar")
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged folder %q: %w", item.Name, err)
+	}
+	m, totalBytes, err := buildManifestFromStagedTar(ctx, root, archiveName, item.Name, repo, parent, progress)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged folder %q: %w", item.Name, err)
+	}
+	manifestID, err := repo.PutManifest(item.Name, m)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged folder %q: write manifest: %w", item.Name, err)
+	}
+	if progress != nil {
+		progress(item.Name, 100, fmt.Sprintf("manifest written (%d entries, %s)", len(m.Files), humanizeBytes(float64(totalBytes))))
+	}
+	return manifestID, nil
+}
+
+func chunkStagedPlugin(
+	ctx context.Context,
+	root *os.Root,
+	item BackupItem,
+	repo *dedup.Repo,
+	parent *dedup.Manifest,
+	progress ProgressFunc,
+) (dedup.ID, error) {
+	pluginName, _ := item.Settings["id"].(string)
+	if pluginName == "" {
+		pluginName = item.Name
+	}
+	safeName, err := normalizeRestoreComponent(pluginName)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged plugin %q: invalid plugin name: %w", item.Name, err)
+	}
+
+	m := dedup.Manifest{
+		Version: dedup.ManifestVersion,
+		Item:    item.Name,
+		Files:   map[string]dedup.ManifestEntry{},
+	}
+	if archiveName, aErr := findRootArchive(root, "config.tar"); aErr == nil {
+		m, _, err = buildManifestFromStagedTar(ctx, root, archiveName, item.Name, repo, parent, progress)
+		if err != nil {
+			return dedup.ID{}, fmt.Errorf("staged plugin %q: %w", item.Name, err)
+		}
+	} else if !errors.Is(aErr, os.ErrNotExist) {
+		return dedup.ID{}, fmt.Errorf("staged plugin %q: locate config archive: %w", item.Name, aErr)
+	}
+
+	plgData, err := root.ReadFile(safeName + ".plg")
+	if err == nil {
+		chunkID, pErr := repo.Put(plgData)
+		if pErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged plugin %q: store .plg: %w", item.Name, pErr)
+		}
+		m.Installer = &dedup.ManifestEntry{Size: int64(len(plgData)), Chunks: []dedup.ID{chunkID}}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return dedup.ID{}, fmt.Errorf("staged plugin %q: read .plg: %w", item.Name, err)
+	}
+
+	manifestID, err := repo.PutManifest(item.Name, m)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged plugin %q: write manifest: %w", item.Name, err)
+	}
+	if progress != nil {
+		progress(item.Name, 100, fmt.Sprintf("manifest written (%d entries)", len(m.Files)))
+	}
+	return manifestID, nil
+}
+
+func chunkStagedContainer(
+	ctx context.Context,
+	root *os.Root,
+	item BackupItem,
+	repo *dedup.Repo,
+	parent *dedup.Manifest,
+	progress ProgressFunc,
+) (dedup.ID, error) {
+	m := dedup.Manifest{
+		Version: dedup.ManifestVersion,
+		Item:    item.Name,
+		Files:   map[string]dedup.ManifestEntry{},
+	}
+
+	// 1. Container inspect JSON (config.json -> __inspect).
+	inspectBody, err := root.ReadFile("config.json")
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged container %q: read config.json: %w", item.Name, err)
+	}
+	inspectChunkID, err := repo.Put(inspectBody)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged container %q: put inspect: %w", item.Name, err)
+	}
+	m.Files[containerInspectKey] = dedup.ManifestEntry{
+		Size:   int64(len(inspectBody)),
+		Chunks: []dedup.ID{inspectChunkID},
+	}
+
+	// 2. Optional image_meta.json -> __image_meta.
+	if metaBody, rErr := root.ReadFile("image_meta.json"); rErr == nil {
+		metaChunkID, pErr := repo.Put(metaBody)
+		if pErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: put image_meta: %w", item.Name, pErr)
+		}
+		m.Files[containerImageMetaKey] = dedup.ManifestEntry{
+			Size:   int64(len(metaBody)),
+			Chunks: []dedup.ID{metaChunkID},
+		}
+	}
+
+	// 3. Optional Unraid template XML (template.xml -> __template), falling back
+	// to parent carry-forward on incremental captures when template was unchanged.
+	if tmplEntry, ok, tErr := chunkRootSmallFile(root, containerTemplateFile, repo); tErr != nil {
+		return dedup.ID{}, fmt.Errorf("staged container %q: put template: %w", item.Name, tErr)
+	} else if ok {
+		m.Files[containerTemplateKey] = tmplEntry
+	} else if parent != nil {
+		if prevTmpl, hasPrev := parent.Files[containerTemplateKey]; hasPrev {
+			m.Files[containerTemplateKey] = prevTmpl
+		}
+	}
+
+	// 4. Optional Database Dump (database.sql[.gz|.zst] -> __dbdump__,
+	// database.meta.json -> __dbdump_meta__, database.replay -> __dbdump_replay__).
+	if dumpName, dErr := findRootArchive(root, DatabaseDumpFile); dErr == nil {
+		dumpEntry, cErr := chunkDecompressedRootFile(ctx, root, dumpName, repo)
+		if cErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: chunk database dump: %w", item.Name, cErr)
+		}
+		m.Files[ContainerDBDumpKey] = dumpEntry
+		if metaEntry, ok, mErr := chunkRootSmallFile(root, DatabaseDumpMetaFile, repo); mErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: put database dump meta: %w", item.Name, mErr)
+		} else if ok {
+			m.Files[ContainerDBDumpMetaKey] = metaEntry
+		}
+		if _, rErr := root.Stat(DatabaseReplayMarker); rErr == nil {
+			m.Files[ContainerDBReplayKey] = dedup.ManifestEntry{}
+		}
+	}
+
+	// 5. Volumes from volumes.json.
+	var vols []volumeManifestEntry
+	if volsRaw, vErr := root.ReadFile("volumes.json"); vErr == nil {
+		if jErr := json.Unmarshal(volsRaw, &vols); jErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: parse volumes.json: %w", item.Name, jErr)
+		}
+	} else if !errors.Is(vErr, os.ErrNotExist) {
+		return dedup.ID{}, fmt.Errorf("staged container %q: read volumes.json: %w", item.Name, vErr)
+	}
+
+	for _, vol := range vols {
+		if err := ctx.Err(); err != nil {
+			return dedup.ID{}, err
+		}
+		key := containerVolPrefix + vol.Destination
+		if !vol.BackedUp {
+			// When an incremental capture skipped an unchanged volume, carry
+			// forward the parent's volume sub-manifest if one exists.
+			if vol.SkipReason == skipReasonUnchanged && parent != nil {
+				if prev, ok := parent.Files[key]; ok && len(prev.Chunks) > 0 {
+					m.Files[key] = prev
+					continue
+				}
+				if prevFile, ok := parent.Files[containerVolFilePrefix+vol.Destination]; ok && len(prevFile.Chunks) > 0 {
+					m.Files[containerVolFilePrefix+vol.Destination] = prevFile
+					continue
+				}
+			}
+			m.Files[key] = dedup.ManifestEntry{Size: volumeSkippedSize}
+			continue
+		}
+		if !safeVolumeArchiveName(vol.Archive) {
+			return dedup.ID{}, fmt.Errorf("staged container %q: unsafe volume archive name %q", item.Name, vol.Archive)
+		}
+		if vol.IsFile {
+			entry, fErr := chunkSingleFileFromStagedTar(ctx, root, vol.Archive, repo)
+			if fErr != nil {
+				return dedup.ID{}, fmt.Errorf("staged container %q: chunk file mount %s: %w", item.Name, vol.Destination, fErr)
+			}
+			m.Files[containerVolFilePrefix+vol.Destination] = entry
+			continue
+		}
+
+		var volParent *dedup.Manifest
+		if parent != nil {
+			if prev, ok := parent.Files[key]; ok && len(prev.Chunks) > 0 {
+				if sub, gErr := repo.GetManifest(prev.Chunks[0]); gErr == nil {
+					volParent = &sub
+				}
+			}
+		}
+		volManifest, _, vErr := buildManifestFromStagedTar(ctx, root, vol.Archive, vol.Destination, repo, volParent, progress)
+		if vErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: chunk volume %s: %w", item.Name, vol.Destination, vErr)
+		}
+		volManifestID, pErr := repo.PutManifest(vol.Destination, volManifest)
+		if pErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: write volume %s manifest: %w", item.Name, vol.Destination, pErr)
+		}
+		m.Files[key] = volumePointerEntry(vol.Source, volManifestID)
+	}
+
+	manifestID, err := repo.PutManifest(item.Name, m)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("staged container %q: write manifest: %w", item.Name, err)
+	}
+	if progress != nil {
+		progress(item.Name, 100, fmt.Sprintf("manifest written (%d entries)", len(m.Files)))
+	}
+	return manifestID, nil
+}
+
+// buildManifestFromStagedTar reads a staged tar (plain, gzip, or zstd) from
+// root and chunks every regular file entry into repo using file-level CDC.
+func buildManifestFromStagedTar(
+	ctx context.Context,
+	root *os.Root,
+	archiveName string,
+	itemLabel string,
+	repo *dedup.Repo,
+	parent *dedup.Manifest,
+	progress ProgressFunc,
+) (dedup.Manifest, int64, error) {
+	m := dedup.Manifest{
+		Version: dedup.ManifestVersion,
+		Item:    itemLabel,
+		Files:   map[string]dedup.ManifestEntry{},
+	}
+
+	chunker, err := dedup.NewChunker(repo.SplitterSecret())
+	if err != nil {
+		return dedup.Manifest{}, 0, fmt.Errorf("init chunker: %w", err)
+	}
+
+	f, err := root.Open(archiveName)
+	if err != nil {
+		return dedup.Manifest{}, 0, fmt.Errorf("open archive %s: %w", archiveName, err)
+	}
+	defer f.Close()
+
+	dr, closeDecomp, err := DecompressingReader(f)
+	if err != nil {
+		return dedup.Manifest{}, 0, fmt.Errorf("open decompressor for %s: %w", archiveName, err)
+	}
+	defer func() { _ = closeDecomp() }()
+
+	tr := tar.NewReader(dr)
+	var totalBytes int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return dedup.Manifest{}, 0, err
+		}
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return dedup.Manifest{}, 0, fmt.Errorf("read tar header in %s: %w", archiveName, err)
+		}
+
+		rel := cleanStagedTarRel(hdr.Name)
+		if rel == "" || rel == "." {
+			continue
+		}
+
+		mode := uint32(hdr.Mode & 0o7777) // #nosec G115 -- masked to 12 permission bits
+		modTime := hdr.ModTime.UTC().Format(time.RFC3339)
+		uid, gid := hdr.Uid, hdr.Gid
+		var uidPtr, gidPtr *int
+		if uid >= 0 && gid >= 0 {
+			u, g := uid, gid
+			uidPtr, gidPtr = &u, &g
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			m.Files[rel] = dedup.ManifestEntry{
+				Mode:    mode,
+				ModTime: modTime,
+				IsDir:   true,
+				UID:     uidPtr,
+				GID:     gidPtr,
+			}
+		case tar.TypeReg:
+			chunks, written, cErr := chunkStreamIntoRepo(ctx, chunker, repo, tr)
+			if cErr != nil {
+				return dedup.Manifest{}, 0, fmt.Errorf("chunk %s: %w", rel, cErr)
+			}
+			totalBytes += written
+			m.Files[rel] = dedup.ManifestEntry{
+				Size:    written,
+				Mode:    mode,
+				ModTime: modTime,
+				Chunks:  chunks,
+				UID:     uidPtr,
+				GID:     gidPtr,
+			}
+			if progress != nil {
+				progress(itemLabel, -1, "chunked "+rel)
+			}
+		}
+	}
+
+	// Carry forward unchanged files from parent when this archive was an
+	// incremental capture with an authoritative effective listing sidecar.
+	if parent != nil {
+		if listing, ok := readRootListing(root, archiveName+ListingSuffix); ok {
+			for _, le := range listing.Files {
+				rel := cleanStagedTarRel(le.Path)
+				if rel == "" || rel == "." {
+					continue
+				}
+				if _, already := m.Files[rel]; already {
+					continue
+				}
+				if prev, hasPrev := parent.Files[rel]; hasPrev {
+					m.Files[rel] = prev
+					totalBytes += prev.Size
+				}
+			}
+		}
+	}
+
+	return m, totalBytes, nil
+}
+
+func chunkSingleFileFromStagedTar(ctx context.Context, root *os.Root, archiveName string, repo *dedup.Repo) (dedup.ManifestEntry, error) {
+	chunker, err := dedup.NewChunker(repo.SplitterSecret())
+	if err != nil {
+		return dedup.ManifestEntry{}, fmt.Errorf("init chunker: %w", err)
+	}
+	f, err := root.Open(archiveName)
+	if err != nil {
+		return dedup.ManifestEntry{}, err
+	}
+	defer f.Close()
+
+	dr, closeDecomp, err := DecompressingReader(f)
+	if err != nil {
+		return dedup.ManifestEntry{}, err
+	}
+	defer func() { _ = closeDecomp() }()
+
+	tr := tar.NewReader(dr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return dedup.ManifestEntry{}, fmt.Errorf("single-file archive %s has no regular file entry", archiveName)
+		}
+		if err != nil {
+			return dedup.ManifestEntry{}, err
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		chunks, written, cErr := chunkStreamIntoRepo(ctx, chunker, repo, tr)
+		if cErr != nil {
+			return dedup.ManifestEntry{}, cErr
+		}
+		entry := dedup.ManifestEntry{
+			Size:    written,
+			Mode:    uint32(hdr.Mode & 0o7777), // #nosec G115 -- masked to 12 permission bits
+			ModTime: hdr.ModTime.UTC().Format(time.RFC3339),
+			Chunks:  chunks,
+		}
+		if hdr.Uid >= 0 && hdr.Gid >= 0 {
+			u, g := hdr.Uid, hdr.Gid
+			entry.UID, entry.GID = &u, &g
+		}
+		return entry, nil
+	}
+}
+
+func chunkStreamIntoRepo(ctx context.Context, chunker *dedup.Chunker, repo *dedup.Repo, r io.Reader) ([]dedup.ID, int64, error) {
+	var chunks []dedup.ID
+	var total int64
+	if err := chunker.Split(r, func(chunk []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id, err := repo.Put(chunk)
+		if err != nil {
+			return err
+		}
+		chunks = append(chunks, id)
+		total += int64(len(chunk))
+		return nil
+	}); err != nil {
+		return nil, 0, err
+	}
+	return chunks, total, nil
+}
+
+func chunkDecompressedRootFile(ctx context.Context, root *os.Root, name string, repo *dedup.Repo) (dedup.ManifestEntry, error) {
+	chunker, err := dedup.NewChunker(repo.SplitterSecret())
+	if err != nil {
+		return dedup.ManifestEntry{}, fmt.Errorf("init chunker: %w", err)
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return dedup.ManifestEntry{}, err
+	}
+	defer f.Close()
+	dr, closeDecomp, err := DecompressingReader(f)
+	if err != nil {
+		return dedup.ManifestEntry{}, err
+	}
+	defer func() { _ = closeDecomp() }()
+	chunks, written, err := chunkStreamIntoRepo(ctx, chunker, repo, dr)
+	if err != nil {
+		return dedup.ManifestEntry{}, err
+	}
+	return dedup.ManifestEntry{Size: written, Chunks: chunks}, nil
+}
+
+func chunkRootSmallFile(root *os.Root, name string, repo *dedup.Repo) (dedup.ManifestEntry, bool, error) {
+	data, err := root.ReadFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return dedup.ManifestEntry{}, false, nil
+	}
+	if err != nil {
+		return dedup.ManifestEntry{}, false, err
+	}
+	id, err := repo.Put(data)
+	if err != nil {
+		return dedup.ManifestEntry{}, false, err
+	}
+	return dedup.ManifestEntry{Size: int64(len(data)), Chunks: []dedup.ID{id}}, true, nil
+}
+
+func findRootArchive(root *os.Root, base string) (string, error) {
+	for _, ext := range []string{".zst", ".gz", ""} {
+		name := base + ext
+		if fi, err := root.Stat(name); err == nil && !fi.IsDir() {
+			return name, nil
+		}
+	}
+	return "", os.ErrNotExist
+}
+
+func readRootListing(root *os.Root, name string) (TarIndex, bool) {
+	f, err := root.Open(name)
+	if err != nil {
+		return TarIndex{}, false
+	}
+	defer f.Close()
+	idx, err := ReadTarIndex(f)
+	if err != nil {
+		return TarIndex{}, false
+	}
+	return idx, true
+}
+
+func cleanStagedTarRel(name string) string {
+	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(name), "./"))
+	clean = strings.TrimPrefix(clean, "/")
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return ""
+	}
+	return clean
+}

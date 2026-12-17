@@ -135,7 +135,7 @@ func (r *Runner) InspectVMRestoreRequest(ctx context.Context, plan ApprovedResto
 
 func (r *Runner) inspectVMRestore(ctx context.Context, result *VMRestoreReview, destination, passphrase string) error {
 	plan := &result.Plan
-	dest, err := r.db.GetStorageDestinationContext(ctx, plan.Job.StorageDestID)
+	dest, err := r.db.GetStorageDestinationContext(ctx, db.EffectiveStorageDestID(plan.Point, plan.Job))
 	if errors.Is(err, db.ErrNotFound) {
 		result.Chain.Status, result.Chain.Reason = Missing, "required_data_unusable"
 		result.Reasons = append(result.Reasons, result.Chain.Reason)

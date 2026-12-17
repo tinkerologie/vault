@@ -153,6 +153,13 @@ func getJob(ctx context.Context, q jobSQL, id int64) (Job, error) {
 		return job, err
 	}
 	job.NotificationChannelIDs = &ids
+	secDests, err := listJobDestinations(ctx, q, id)
+	if err != nil {
+		return job, err
+	}
+	if len(secDests) > 0 {
+		job.SecondaryDestinations = secDests
+	}
 	return job, nil
 }
 
@@ -182,12 +189,19 @@ func (d *DB) ListJobsContext(ctx context.Context) ([]Job, error) {
 	if err != nil {
 		return nil, err
 	}
+	secDests, err := d.allJobDestinations(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for i := range jobs {
 		ids := channels[jobs[i].ID]
 		if ids == nil {
 			ids = []int64{}
 		}
 		jobs[i].NotificationChannelIDs = &ids
+		if sds := secDests[jobs[i].ID]; len(sds) > 0 {
+			jobs[i].SecondaryDestinations = sds
+		}
 	}
 	return jobs, nil
 }
@@ -292,7 +306,18 @@ func (d *DB) DeleteJob(id int64) error {
 // GetJobByName looks up a job by its unique name. Returns ErrNotFound if
 // no matching job exists.
 func (d *DB) GetJobByName(name string) (Job, error) {
-	return scanJob(d.QueryRow(selectJob+" WHERE name = ?", name))
+	job, err := scanJob(d.QueryRow(selectJob+" WHERE name = ?", name))
+	if err != nil {
+		return job, err
+	}
+	secDests, err := listJobDestinations(context.Background(), d, job.ID)
+	if err != nil {
+		return job, err
+	}
+	if len(secDests) > 0 {
+		job.SecondaryDestinations = secDests
+	}
+	return job, nil
 }
 
 // normalizeItemSettings turns a blank settings blob into "{}" so the stored
@@ -632,10 +657,16 @@ func (d *DB) CreateReplicatedRestorePoint(run JobRun, rp RestorePoint, ts time.T
 	}
 
 	// job_id is read from the run just inserted, so the two rows always agree.
+	rpDestID := rp.StorageDestID
+	if rpDestID == 0 {
+		rpDestID = destID
+	}
 	res, err = tx.Exec(
-		`INSERT INTO restore_points (job_run_id, job_id, backup_type, storage_path, metadata,
+		`INSERT INTO restore_points (job_run_id, job_id, storage_dest_id, backup_type, storage_path, metadata,
 			size_bytes, parent_restore_point_id, source_id, manifest_id, created_at)
-			SELECT id, job_id, ?, ?, ?, ?, ?, ?, ?, ? FROM job_runs WHERE id = ?`,
+			SELECT id, job_id, CASE WHEN ? > 0 THEN ? ELSE COALESCE((SELECT storage_dest_id FROM jobs WHERE id = job_runs.job_id), 0) END,
+			       ?, ?, ?, ?, ?, ?, ?, ? FROM job_runs WHERE id = ?`,
+		rpDestID, rpDestID,
 		rp.BackupType, rp.StoragePath, rp.Metadata,
 		rp.SizeBytes, rp.ParentRestorePointID, rp.SourceID, rp.ManifestID, at, runID,
 	)
@@ -697,8 +728,9 @@ func (d *DB) CountRunningBackupsOnDestination(storageDestID int64) (int, error) 
 		 JOIN jobs j ON j.id = r.job_id
 		 WHERE r.status = 'running'
 		   AND COALESCE(r.run_type, 'backup') = 'backup'
-		   AND j.storage_dest_id = ?`,
-		storageDestID,
+		   AND (j.storage_dest_id = ?
+		        OR EXISTS (SELECT 1 FROM job_destinations jd WHERE jd.job_id = j.id AND jd.storage_dest_id = ?))`,
+		storageDestID, storageDestID,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("counting running backups on destination %d: %w", storageDestID, err)
@@ -771,7 +803,14 @@ func (d *DB) ListRecentRuns(limit int) ([]JobRun, error) {
 		}
 		runs = append(runs, run)
 	}
-	return runs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	if err := d.attachRunDestinations(context.Background(), runs); err != nil {
+		return nil, err
+	}
+	return runs, nil
 }
 
 // ListJobRuns returns the newest runs for every job in one globally sorted
@@ -815,6 +854,10 @@ func (d *DB) ListJobRuns(ctx context.Context, limitPerJob int) ([]JobRun, error)
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate job runs: %w", err)
 	}
+	_ = rows.Close()
+	if err := d.attachRunDestinations(ctx, runs); err != nil {
+		return nil, err
+	}
 	return runs, nil
 }
 
@@ -838,7 +881,17 @@ func (d *DB) GetJobRun(id int64) (JobRun, error) {
 	if err == sql.ErrNoRows {
 		return run, ErrNotFound
 	}
-	return run, err
+	if err != nil {
+		return run, err
+	}
+	dests, dErr := d.ListJobRunDestinations(run.ID)
+	if dErr != nil {
+		return run, dErr
+	}
+	if len(dests) > 0 {
+		run.Destinations = dests
+	}
+	return run, nil
 }
 
 // AcknowledgeJobRuns records review metadata for terminal problem runs.
@@ -897,7 +950,7 @@ func (d *DB) GetJobRuns(jobID int64, limit int) ([]JobRun, error) {
 		CASE WHEN completed_at IS NOT NULL THEN CAST((julianday(completed_at) - julianday(started_at)) * 86400 AS INTEGER) ELSE NULL END,
 		retry_of_run_id, COALESCE(retry_attempt, 0), retry_next_at, stalled_at, COALESCE(stall_reason, ''),
 		acknowledged_at, acknowledged_by, acknowledge_reason, stop_requested_at, stopped_by
-		FROM job_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?`, jobID, limit,
+		FROM job_runs WHERE job_id = ? ORDER BY started_at DESC, id DESC LIMIT ?`, jobID, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -916,7 +969,14 @@ func (d *DB) GetJobRuns(jobID int64, limit int) ([]JobRun, error) {
 		}
 		runs = append(runs, run)
 	}
-	return runs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	if err := d.attachRunDestinations(context.Background(), runs); err != nil {
+		return nil, err
+	}
+	return runs, nil
 }
 
 // GetJobRunsSince returns a job's runs started at or after `since`, with only
@@ -970,11 +1030,15 @@ func (d *DB) GetLastSuccessfulBackupAt(jobID int64) (*time.Time, error) {
 
 // Restore Points
 
-const selectRestorePoint = `SELECT id, job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
-			COALESCE(parent_restore_point_id, 0), COALESCE(source_id, 0), manifest_id,
-			COALESCE(legacy_source, ''), COALESCE(legacy_set_id, 0), COALESCE(legacy_available, 1),
-			created_at
-		FROM restore_points`
+const selectRestorePoint = `SELECT rp.id, rp.job_run_id, rp.job_id, rp.backup_type, rp.storage_path, rp.metadata, rp.size_bytes,
+			COALESCE(rp.parent_restore_point_id, 0), COALESCE(rp.source_id, 0), rp.manifest_id,
+			COALESCE(rp.legacy_source, ''), COALESCE(rp.legacy_set_id, 0), COALESCE(rp.legacy_available, 1),
+			COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0),
+			COALESCE(sd.name, ''),
+			rp.created_at
+		FROM restore_points rp
+		LEFT JOIN jobs j ON j.id = rp.job_id
+		LEFT JOIN storage_destinations sd ON sd.id = COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id)`
 
 func scanRestorePoint(row interface{ Scan(...any) error }) (RestorePoint, error) {
 	var rp RestorePoint
@@ -982,6 +1046,7 @@ func scanRestorePoint(row interface{ Scan(...any) error }) (RestorePoint, error)
 		&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
 		&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID,
 		&rp.LegacySource, &rp.LegacySetID, &rp.LegacyAvailable,
+		&rp.StorageDestID, &rp.StorageDestName,
 		&rp.CreatedAt)
 	return rp, err
 }
@@ -992,9 +1057,9 @@ func (d *DB) CreateRestorePoint(rp RestorePoint) (int64, error) {
 		legacyAvailable = rp.LegacyAvailable
 	}
 	res, err := d.Exec(
-		`INSERT INTO restore_points (job_run_id, job_id, backup_type, storage_path, metadata, size_bytes, parent_restore_point_id, source_id, legacy_source, legacy_set_id, legacy_available)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rp.JobRunID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes, rp.ParentRestorePointID, rp.SourceID, rp.LegacySource, rp.LegacySetID, legacyAvailable,
+		`INSERT INTO restore_points (job_run_id, job_id, storage_dest_id, backup_type, storage_path, metadata, size_bytes, parent_restore_point_id, source_id, legacy_source, legacy_set_id, legacy_available)
+		VALUES (?, ?, CASE WHEN ? > 0 THEN ? ELSE COALESCE((SELECT storage_dest_id FROM jobs WHERE id = ?), 0) END, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StorageDestID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes, rp.ParentRestorePointID, rp.SourceID, rp.LegacySource, rp.LegacySetID, legacyAvailable,
 	)
 	if err != nil {
 		return 0, err
@@ -1010,9 +1075,10 @@ func (d *DB) ListRestorePointsContext(ctx context.Context, jobID int64) ([]Resto
 	return d.ListRestorePointsPage(ctx, jobID, 0)
 }
 
-// ListRestorePointsPage returns the newest Restore Points for a Job.
+// ListRestorePointsPage returns the newest Restore Points for a Job, preferring
+// the Job's Primary Destination ahead of Secondary copies from the same run.
 func (d *DB) ListRestorePointsPage(ctx context.Context, jobID int64, limit int) ([]RestorePoint, error) {
-	query := selectRestorePoint + ` WHERE job_id = ? ORDER BY created_at DESC, id DESC`
+	query := selectRestorePoint + ` WHERE rp.job_id = ? ORDER BY rp.created_at DESC, CASE WHEN COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = COALESCE(j.storage_dest_id, 0) THEN 0 ELSE 1 END ASC, rp.id DESC`
 	args := []any{jobID}
 	if limit > 0 {
 		query += " LIMIT ?"
@@ -1053,9 +1119,9 @@ func (d *DB) DeleteOldRestorePoints(jobID int64, keepCount int) error {
 // sorted oldest first.
 func (d *DB) GetOldRestorePoints(jobID int64, keepCount int) ([]RestorePoint, error) {
 	rows, err := d.Query(
-		selectRestorePoint+` WHERE job_id = ? AND id NOT IN
+		selectRestorePoint+` WHERE rp.job_id = ? AND rp.id NOT IN
 		(SELECT id FROM restore_points WHERE job_id = ? ORDER BY created_at DESC LIMIT ?)
-		ORDER BY created_at ASC`,
+		ORDER BY rp.created_at ASC`,
 		jobID, jobID, keepCount,
 	)
 	if err != nil {
@@ -1077,8 +1143,8 @@ func (d *DB) GetOldRestorePoints(jobID int64, keepCount int) ([]RestorePoint, er
 // number of days, sorted oldest first.
 func (d *DB) GetExpiredRestorePoints(jobID int64, olderThanDays int) ([]RestorePoint, error) {
 	rows, err := d.Query(
-		selectRestorePoint+` WHERE job_id = ? AND created_at < datetime('now', '-' || ? || ' days')
-		ORDER BY created_at ASC`,
+		selectRestorePoint+` WHERE rp.job_id = ? AND rp.created_at < datetime('now', '-' || ? || ' days')
+		ORDER BY rp.created_at ASC`,
 		jobID, olderThanDays,
 	)
 	if err != nil {
@@ -1112,7 +1178,7 @@ func (d *DB) GetRestorePoint(id int64) (RestorePoint, error) {
 }
 
 func (d *DB) GetRestorePointContext(ctx context.Context, id int64) (RestorePoint, error) {
-	rp, err := scanRestorePoint(d.QueryRowContext(ctx, selectRestorePoint+` WHERE id = ?`, id))
+	rp, err := scanRestorePoint(d.QueryRowContext(ctx, selectRestorePoint+` WHERE rp.id = ?`, id))
 	if err == sql.ErrNoRows {
 		return rp, ErrNotFound
 	}
@@ -1123,17 +1189,18 @@ func (d *DB) GetRestorePointContext(ctx context.Context, id int64) (RestorePoint
 // backup type for a job. Returns sql.ErrNoRows if none exist.
 func (d *DB) GetLastRestorePointByType(jobID int64, backupType string) (RestorePoint, error) {
 	return scanRestorePoint(d.QueryRow(
-		selectRestorePoint+` WHERE job_id = ? AND backup_type = ?
-		ORDER BY created_at DESC, id DESC LIMIT 1`, jobID, backupType,
+		selectRestorePoint+` WHERE rp.job_id = ? AND rp.backup_type = ?
+		ORDER BY rp.created_at DESC, CASE WHEN COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = COALESCE(j.storage_dest_id, 0) THEN 0 ELSE 1 END ASC, rp.id DESC LIMIT 1`, jobID, backupType,
 	))
 }
 
 // GetLastRestorePoint returns the most recent restore point for a job,
-// regardless of type. Returns sql.ErrNoRows if none exist.
+// regardless of type. Prefers the Primary Destination when multiple copies
+// share a timestamp. Returns sql.ErrNoRows if none exist.
 func (d *DB) GetLastRestorePoint(jobID int64) (RestorePoint, error) {
 	return scanRestorePoint(d.QueryRow(
-		selectRestorePoint+` WHERE job_id = ?
-		ORDER BY created_at DESC, id DESC LIMIT 1`, jobID,
+		selectRestorePoint+` WHERE rp.job_id = ?
+		ORDER BY rp.created_at DESC, CASE WHEN COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = COALESCE(j.storage_dest_id, 0) THEN 0 ELSE 1 END ASC, rp.id DESC LIMIT 1`, jobID,
 	))
 }
 

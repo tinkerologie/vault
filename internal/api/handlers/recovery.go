@@ -136,12 +136,18 @@ func (h *RecoveryHandler) GetPlan(w http.ResponseWriter, r *http.Request) {
 			latestRP = &rps[0]
 		}
 
+		storageName := storageNames[job.StorageDestID]
+		if latestRP != nil {
+			if name := storageNames[db.EffectiveStorageDestID(*latestRP, job)]; name != "" {
+				storageName = name
+			}
+		}
 		for _, item := range items {
 			key := item.ItemType + ":" + item.ItemName
 			si := stepItem{
 				Name:            item.ItemName,
 				Type:            item.ItemType,
-				StorageName:     storageNames[job.StorageDestID],
+				StorageName:     storageName,
 				HasRestorePoint: latestRP != nil,
 			}
 			if item.ItemType == "folder" {

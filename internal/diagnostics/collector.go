@@ -159,6 +159,9 @@ func (c *Collector) Collect() (*DiagnosticBundle, error) {
 				KeepYearly:        j.KeepYearly,
 				StorageDestID:     j.StorageDestID,
 			}
+			for _, sd := range j.SecondaryDestinations {
+				ji.SecondaryDestIDs = append(ji.SecondaryDestIDs, sd.StorageDestID)
+			}
 			if items, err := c.db.GetJobItems(j.ID); err == nil {
 				ji.ItemCount = len(items)
 				for _, it := range items {

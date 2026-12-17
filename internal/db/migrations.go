@@ -685,6 +685,45 @@ var alterMigrations = []string{
 	// Custom drill image (#855): whether a drill ran the operator's drill
 	// image for the item. Existing rows ran the recorded image.
 	"ALTER TABLE restore_drill_items ADD COLUMN custom_image INTEGER NOT NULL DEFAULT 0",
+	// Multi-Destination Job fan-out (#803 / ADR 0014). Secondary Destinations
+	// attach to a Job via job_destinations (optional per-Destination retention
+	// overrides); job_run_destinations tracks per-Destination run outcomes;
+	// restore_points.storage_dest_id scopes each Restore Point to the
+	// Destination that holds it.
+	`CREATE TABLE IF NOT EXISTS job_destinations (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+		storage_dest_id INTEGER NOT NULL REFERENCES storage_destinations(id) ON DELETE CASCADE,
+		inherit_retention INTEGER NOT NULL DEFAULT 1,
+		retention_count INTEGER NOT NULL DEFAULT 0,
+		retention_days INTEGER NOT NULL DEFAULT 0,
+		keep_latest INTEGER NOT NULL DEFAULT 0,
+		keep_daily INTEGER NOT NULL DEFAULT 0,
+		keep_weekly INTEGER NOT NULL DEFAULT 0,
+		keep_monthly INTEGER NOT NULL DEFAULT 0,
+		keep_yearly INTEGER NOT NULL DEFAULT 0,
+		sort_order INTEGER NOT NULL DEFAULT 0,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(job_id, storage_dest_id))`,
+	"CREATE INDEX IF NOT EXISTS idx_job_destinations_job ON job_destinations(job_id, sort_order, id)",
+	"CREATE INDEX IF NOT EXISTS idx_job_destinations_dest ON job_destinations(storage_dest_id)",
+	`CREATE TABLE IF NOT EXISTS job_run_destinations (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_run_id INTEGER NOT NULL REFERENCES job_runs(id) ON DELETE CASCADE,
+		storage_dest_id INTEGER NOT NULL,
+		storage_dest_name TEXT NOT NULL DEFAULT '',
+		role TEXT NOT NULL,
+		status TEXT NOT NULL,
+		error TEXT NOT NULL DEFAULT '',
+		restore_point_id INTEGER NOT NULL DEFAULT 0,
+		size_bytes INTEGER NOT NULL DEFAULT 0,
+		started_at DATETIME,
+		completed_at DATETIME,
+		UNIQUE(job_run_id, storage_dest_id))`,
+	"CREATE INDEX IF NOT EXISTS idx_job_run_destinations_run ON job_run_destinations(job_run_id, id)",
+	"ALTER TABLE restore_points ADD COLUMN storage_dest_id INTEGER NOT NULL DEFAULT 0",
+	"CREATE INDEX IF NOT EXISTS idx_restore_points_job_dest ON restore_points(job_id, storage_dest_id, created_at DESC, id DESC)",
+	"CREATE INDEX IF NOT EXISTS idx_restore_points_dest ON restore_points(storage_dest_id)",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
@@ -1098,4 +1137,11 @@ var dataMigrations = []string{
 	// Drop Database Dump size history of Job Items that no longer exist
 	// (#790), so a re-added item starts a fresh baseline. Idempotent.
 	pruneOrphanDBDumpSamplesSQL,
+	// Backfill restore_points.storage_dest_id from jobs.storage_dest_id for
+	// rows created before multi-Destination fan-out (#803 / ADR 0014).
+	// Idempotent: once populated, storage_dest_id > 0 and zero rows match.
+	`UPDATE restore_points
+	    SET storage_dest_id = COALESCE((SELECT j.storage_dest_id FROM jobs j WHERE j.id = restore_points.job_id), 0)
+	  WHERE storage_dest_id = 0
+	    AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = restore_points.job_id AND j.storage_dest_id IS NOT NULL AND j.storage_dest_id > 0)`,
 }

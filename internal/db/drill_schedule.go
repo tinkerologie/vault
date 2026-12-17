@@ -17,8 +17,9 @@ func (d *DB) CountActiveRunsOnDestination(ctx context.Context, storageDestID int
 		 JOIN jobs j ON j.id = r.job_id
 		 WHERE r.status = 'running'
 		   AND COALESCE(r.run_type, 'backup') IN ('backup', 'restore')
-		   AND j.storage_dest_id = ?`,
-		storageDestID,
+		   AND (j.storage_dest_id = ?
+		        OR EXISTS (SELECT 1 FROM job_destinations jd WHERE jd.job_id = j.id AND jd.storage_dest_id = ?))`,
+		storageDestID, storageDestID,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("counting active runs on destination %d: %w", storageDestID, err)

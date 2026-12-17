@@ -949,6 +949,15 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 
+	// Multi-Destination fan-out (#803 / ADR 0014): when a Job has one or more
+	// Secondary Destinations attached, capture workloads once locally and fan
+	// out concurrently to Primary + Secondary Destinations. Single-Destination
+	// Jobs stay on the existing fast path below.
+	if len(job.SecondaryDestinations) > 0 {
+		r.runMultiDestJob(job, items, opts)
+		return
+	}
+
 	dest, err := r.db.GetStorageDestination(job.StorageDestID)
 	if err != nil {
 		log.Printf("runner: failed to get storage for job %d: %v", jobID, err)
@@ -1072,125 +1081,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	// originalItemCount and staleNames are captured outside the stale-detection
 	// block so the all-items-missing guard below (#138) can report how many
 	// targets were expected and which ones vanished.
-	originalItemCount := len(items)
-	var staleNames []string
-	{
-		inv := r.gatherInventory()
-		var staleIDs, reappearedIDs []int64
-		var staleInfo []map[string]any
-		kept := items[:0]
-		for _, item := range items {
-			settings, err := item.ParsedSettings()
-			if err != nil {
-				log.Printf("runner: job %d: item %d malformed settings JSON: %v", jobID, item.ID, err)
-			}
-			status := inv.Status(item.ItemType, item.ItemName, settings)
-			if status == engine.StatusMissing {
-				if job.AutoIncludeContainers && inv.ContainersAvailable && item.ItemType == "container" {
-					// Auto-prune deleted containers after grace period (issue #324).
-					// If missing for the first time, track MissingSince so transient downtime or recreates
-					// don't immediately delete the container configuration.
-					if item.MissingSince != nil {
-						if missingTime, err := time.Parse(time.RFC3339, *item.MissingSince); err == nil && time.Since(missingTime) >= r.pruneGracePeriod() {
-							if err := r.db.DeleteJobItem(item.ID); err != nil {
-								log.Printf("runner: job %d: auto-remove deleted container %q (id %d): %v", jobID, item.ItemName, item.ID, err)
-							} else {
-								log.Printf("runner: job %d: auto-removed container %q absent since %s (exceeded grace period)", jobID, item.ItemName, *item.MissingSince)
-								continue
-							}
-						}
-					}
-				}
-				staleIDs = append(staleIDs, item.ID)
-				staleNames = append(staleNames, item.ItemName)
-				staleInfo = append(staleInfo, map[string]any{
-					"item_id":   item.ID,
-					"item_type": item.ItemType,
-					"item_name": item.ItemName,
-				})
-				log.Printf("runner: job %d: stale %s item %q skipped (no longer exists)", jobID, item.ItemType, item.ItemName)
-				continue
-			}
-			// Only clear the missing flag when the item is confirmed PRESENT.
-			// StatusUnknown (e.g. Docker/libvirt temporarily down) must leave the
-			// flag untouched so a transient outage can't clear a real stale mark.
-			if status == engine.StatusPresent && item.MissingSince != nil {
-				reappearedIDs = append(reappearedIDs, item.ID)
-			}
-			kept = append(kept, item)
-		}
-		items = kept
-		if len(staleIDs) > 0 {
-			if err := r.db.MarkJobItemsMissing(staleIDs, time.Now().UTC().Format(time.RFC3339)); err != nil {
-				log.Printf("runner: job %d: mark stale items: %v", jobID, err)
-			}
-			if r.notifier != nil {
-				r.notifier.Dispatch(notify.ItemsMissingMessage(job.Name, len(staleIDs)), notify.Route{JobID: jobID})
-			}
-			r.broadcast(map[string]any{
-				"type":   "stale_items_detected",
-				"job_id": jobID,
-				"count":  len(staleIDs),
-				"items":  staleInfo,
-			})
-		}
-		if len(reappearedIDs) > 0 {
-			if err := r.db.ClearJobItemsMissing(reappearedIDs); err != nil {
-				log.Printf("runner: job %d: clear stale flags: %v", jobID, err)
-			}
-		}
-	}
-
-	// #138 — if every configured item is stale (its backing container/VM/
-	// folder/plugin/dataset no longer exists on this server) there is nothing
-	// left to back up. Previously the job proceeded with an empty item list and
-	// reported "completed" with zero items, masking the fact that the backup
-	// targets are gone. Fail the run instead so the operator is alerted and the
-	// reliability detector sees the failure. This is NOT a transient/destination
-	// problem, so we do not schedule a retry or trip the circuit breaker — the
-	// fix is for the operator to re-add or remove the missing targets.
-	if len(items) == 0 && len(staleNames) > 0 {
-		errMsg := fmt.Sprintf(
-			"All %d configured backup target(s) are missing from this server and were skipped: %s. Nothing was backed up.",
-			originalItemCount, strings.Join(staleNames, ", "))
-		log.Printf("runner: job %d: %s", jobID, errMsg)
-		failed := db.JobRun{
-			JobID:        job.ID,
-			Status:       "failed",
-			BackupType:   btResult.BackupType,
-			ItemsTotal:   originalItemCount,
-			ItemsFailed:  originalItemCount,
-			RetryAttempt: opts.retryAttempt,
-			RetryOfRunID: opts.retryOfRunIDPtr(),
-		}
-		runID, createErr := r.db.CreateJobRun(failed)
-		if createErr != nil {
-			log.Printf("runner: failed to create all-stale failed run for job %d: %v", jobID, createErr)
-			return
-		}
-		failed.ID = runID
-		failed.Log = errMsg
-		r.runLog(runID, runLogLevelError, errMsg, map[string]any{"missing_items": staleNames})
-		if updErr := r.db.UpdateJobRun(failed); updErr != nil {
-			log.Printf("runner: failed to update all-stale failed run %d: %v", runID, updErr)
-		}
-		r.logActivity("error", "backup",
-			fmt.Sprintf("Backup failed, job=%q", job.Name),
-			terminalDetails(map[string]any{
-				"job_id": jobID, "run_id": runID, "error": errMsg,
-				"missing_items": staleNames,
-			}))
-		r.broadcast(map[string]any{
-			"type":   "job_run_completed",
-			"job_id": jobID,
-			"run_id": runID,
-			"status": "failed",
-		})
-		if r.evaluator != nil {
-			r.evaluator.EnqueueRun(runID)
-		}
-		// Nothing to retry: the targets are gone, so the failure is final.
-		r.reportDeadMansSwitch(job, failed, opts, false)
+	// Stale-item detection (#119 / #138).
+	var ok bool
+	items, ok = r.filterStaleItems(job, items, btResult.BackupType, opts)
+	if !ok {
 		return
 	}
 
@@ -2490,6 +2384,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		rp := db.RestorePoint{
 			JobRunID:             runID,
 			JobID:                jobID,
+			StorageDestID:        dest.ID,
 			BackupType:           btResult.BackupType,
 			StoragePath:          basePath,
 			Metadata:             string(metadata),
@@ -2516,6 +2411,20 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			if err := r.db.SetRestorePointManifestID(rpID, rp.ManifestID); err != nil {
 				log.Printf("runner: failed to persist manifest_id for rp %d: %v", rpID, err)
 			}
+		}
+		doneAt := time.Now().UTC()
+		if _, rdErr := r.db.UpsertJobRunDestination(db.JobRunDestination{
+			JobRunID:        runID,
+			StorageDestID:   dest.ID,
+			StorageDestName: dest.Name,
+			Role:            db.JobRunDestRolePrimary,
+			Status:          status,
+			RestorePointID:  rpID,
+			SizeBytes:       totalSize,
+			StartedAt:       &jobStart,
+			CompletedAt:     &doneAt,
+		}); rdErr != nil {
+			log.Printf("runner: failed to record primary run destination for run %d: %v", runID, rdErr)
 		}
 
 		// Write manifest.json to storage for out-of-band recovery. For dedup
@@ -2691,6 +2600,119 @@ func (r *Runner) listLiveContainers() ([]engine.BackupItem, error) {
 		return nil, err
 	}
 	return ch.ListItems()
+}
+
+// filterStaleItems skips missing targets, marks/clears missing_since flags,
+// auto-prunes absent containers past the grace period (#324), and records a
+// failed run when every configured item is missing (#138). Returns ok=false
+// when the run was terminated by the all-items-missing guard.
+func (r *Runner) filterStaleItems(job db.Job, items []db.JobItem, backupType string, opts runOptions) ([]db.JobItem, bool) {
+	jobID := job.ID
+	originalItemCount := len(items)
+	var staleNames []string
+	inv := r.gatherInventory()
+	var staleIDs, reappearedIDs []int64
+	var staleInfo []map[string]any
+	kept := items[:0]
+	for _, item := range items {
+		settings, err := item.ParsedSettings()
+		if err != nil {
+			log.Printf("runner: job %d: item %d malformed settings JSON: %v", jobID, item.ID, err)
+		}
+		status := inv.Status(item.ItemType, item.ItemName, settings)
+		if status == engine.StatusMissing {
+			if job.AutoIncludeContainers && inv.ContainersAvailable && item.ItemType == "container" {
+				if item.MissingSince != nil {
+					if missingTime, err := time.Parse(time.RFC3339, *item.MissingSince); err == nil && time.Since(missingTime) >= r.pruneGracePeriod() {
+						if err := r.db.DeleteJobItem(item.ID); err != nil {
+							log.Printf("runner: job %d: auto-remove deleted container %q (id %d): %v", jobID, item.ItemName, item.ID, err)
+						} else {
+							log.Printf("runner: job %d: auto-removed container %q absent since %s (exceeded grace period)", jobID, item.ItemName, *item.MissingSince)
+							continue
+						}
+					}
+				}
+			}
+			staleIDs = append(staleIDs, item.ID)
+			staleNames = append(staleNames, item.ItemName)
+			staleInfo = append(staleInfo, map[string]any{
+				"item_id":   item.ID,
+				"item_type": item.ItemType,
+				"item_name": item.ItemName,
+			})
+			log.Printf("runner: job %d: stale %s item %q skipped (no longer exists)", jobID, item.ItemType, item.ItemName)
+			continue
+		}
+		if status == engine.StatusPresent && item.MissingSince != nil {
+			reappearedIDs = append(reappearedIDs, item.ID)
+		}
+		kept = append(kept, item)
+	}
+	items = kept
+	if len(staleIDs) > 0 {
+		if err := r.db.MarkJobItemsMissing(staleIDs, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			log.Printf("runner: job %d: mark stale items: %v", jobID, err)
+		}
+		if r.notifier != nil {
+			r.notifier.Dispatch(notify.ItemsMissingMessage(job.Name, len(staleIDs)), notify.Route{JobID: jobID})
+		}
+		r.broadcast(map[string]any{
+			"type":   "stale_items_detected",
+			"job_id": jobID,
+			"count":  len(staleIDs),
+			"items":  staleInfo,
+		})
+	}
+	if len(reappearedIDs) > 0 {
+		if err := r.db.ClearJobItemsMissing(reappearedIDs); err != nil {
+			log.Printf("runner: job %d: clear stale flags: %v", jobID, err)
+		}
+	}
+
+	if len(items) == 0 && len(staleNames) > 0 {
+		errMsg := fmt.Sprintf(
+			"All %d configured backup target(s) are missing from this server and were skipped: %s. Nothing was backed up.",
+			originalItemCount, strings.Join(staleNames, ", "))
+		log.Printf("runner: job %d: %s", jobID, errMsg)
+		failed := db.JobRun{
+			JobID:        job.ID,
+			Status:       "failed",
+			BackupType:   backupType,
+			ItemsTotal:   originalItemCount,
+			ItemsFailed:  originalItemCount,
+			RetryAttempt: opts.retryAttempt,
+			RetryOfRunID: opts.retryOfRunIDPtr(),
+		}
+		runID, createErr := r.db.CreateJobRun(failed)
+		if createErr != nil {
+			log.Printf("runner: failed to create all-stale failed run for job %d: %v", jobID, createErr)
+			return nil, false
+		}
+		failed.ID = runID
+		failed.Log = errMsg
+		r.runLog(runID, runLogLevelError, errMsg, map[string]any{"missing_items": staleNames})
+		if updErr := r.db.UpdateJobRun(failed); updErr != nil {
+			log.Printf("runner: failed to update all-stale failed run %d: %v", runID, updErr)
+		}
+		r.logActivity("error", "backup",
+			fmt.Sprintf("Backup failed, job=%q", job.Name),
+			terminalDetails(map[string]any{
+				"job_id": jobID, "run_id": runID, "error": errMsg,
+				"missing_items": staleNames,
+			}))
+		r.broadcast(map[string]any{
+			"type":   "job_run_completed",
+			"job_id": jobID,
+			"run_id": runID,
+			"status": "failed",
+		})
+		if r.evaluator != nil {
+			r.evaluator.EnqueueRun(runID)
+		}
+		r.reportDeadMansSwitch(job, failed, opts, false)
+		return nil, false
+	}
+	return items, true
 }
 
 // gatherInventory returns a live system inventory snapshot, using containerLister when injected.
@@ -3432,9 +3454,10 @@ func (r *Runner) collectLiveManifestIDs(repo *dedup.Repo, destID int64) ([]dedup
 // cannot.
 func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.ID, error) {
 	rows, err := d.Query(`
-        SELECT id, manifest_id, metadata
-          FROM restore_points
-         WHERE job_id IN (SELECT id FROM jobs WHERE storage_dest_id = ?)`, destID)
+        SELECT rp.id, rp.manifest_id, rp.metadata
+          FROM restore_points rp
+          LEFT JOIN jobs j ON j.id = rp.job_id
+         WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) = ?`, destID)
 	if err != nil {
 		return nil, err
 	}
@@ -4717,7 +4740,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		}))
 	destName, destType := "", ""
 	if job, jErr := r.db.GetJob(restorePoint.JobID); jErr == nil {
-		if d, dErr := r.db.GetStorageDestination(job.StorageDestID); dErr == nil {
+		if d, dErr := r.db.GetStorageDestination(db.EffectiveStorageDestID(restorePoint, job)); dErr == nil {
 			destName, destType = d.Name, d.Type
 		}
 	}
@@ -5302,7 +5325,7 @@ func (r *Runner) pruneChainResurrected(chain []db.RestorePoint, itemName, destin
 	if err != nil {
 		return
 	}
-	dest, err := r.db.GetStorageDestination(job.StorageDestID)
+	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(newest, job))
 	if err != nil {
 		return
 	}
@@ -6296,7 +6319,7 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	if err != nil {
 		return fmt.Errorf("getting job: %w", err)
 	}
-	dest, err := r.db.GetStorageDestination(job.StorageDestID)
+	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
 	if err != nil {
 		return fmt.Errorf("getting storage destination: %w", err)
 	}
@@ -6403,7 +6426,7 @@ func (r *Runner) stageRestorePointItem(ctx context.Context, restorePoint db.Rest
 		return fmt.Errorf("getting job: %w", err)
 	}
 
-	dest, err := r.db.GetStorageDestination(job.StorageDestID)
+	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(restorePoint, job))
 	if err != nil {
 		return fmt.Errorf("getting storage destination: %w", err)
 	}
@@ -7129,15 +7152,23 @@ func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestina
 		return
 	}
 
-	allRestorePoints, err := r.db.ListRestorePoints(jobID)
+	var (
+		allRestorePoints []db.RestorePoint
+		err              error
+	)
+	if dest.ID > 0 {
+		allRestorePoints, err = r.db.ListRestorePointsForDest(ctx, jobID, dest.ID)
+	} else {
+		allRestorePoints, err = r.db.ListRestorePoints(jobID)
+	}
 	if err != nil {
-		log.Printf("runner: failed to list restore points for job %d: %v", jobID, err)
+		log.Printf("runner: failed to list restore points for job %d dest %d: %v", jobID, dest.ID, err)
 		return
 	}
 
 	protected := ltrProtectedRestorePointIDs(allRestorePoints, policy, time.Local)
-	log.Printf("runner: LTR retention for job %d: keeping %d of %d restore points (policy: latest=%d, daily=%d, weekly=%d, monthly=%d, yearly=%d)",
-		jobID, len(protected), len(allRestorePoints),
+	log.Printf("runner: LTR retention for job %d dest %d (%q): keeping %d of %d restore points (policy: latest=%d, daily=%d, weekly=%d, monthly=%d, yearly=%d)",
+		jobID, dest.ID, dest.Name, len(protected), len(allRestorePoints),
 		policy.KeepLatest, policy.KeepDaily, policy.KeepWeekly, policy.KeepMonthly, policy.KeepYearly)
 	r.deleteExpiredRestorePoints(ctx, dest, jobID, "LTR retention", allRestorePoints, protected)
 }
@@ -7156,9 +7187,17 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 		return
 	}
 
-	allRestorePoints, err := r.db.ListRestorePoints(jobID)
+	var (
+		allRestorePoints []db.RestorePoint
+		err              error
+	)
+	if dest.ID > 0 {
+		allRestorePoints, err = r.db.ListRestorePointsForDest(ctx, jobID, dest.ID)
+	} else {
+		allRestorePoints, err = r.db.ListRestorePoints(jobID)
+	}
 	if err != nil {
-		log.Printf("runner: failed to list restore points for job %d: %v", jobID, err)
+		log.Printf("runner: failed to list restore points for job %d dest %d: %v", jobID, dest.ID, err)
 		return
 	}
 
@@ -7330,36 +7369,56 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 		return fmt.Errorf("%w: legacy history job %q storage is read-only", ErrCleanupRefused, job.Name)
 	}
 
-	dest, err := r.db.GetStorageDestination(job.StorageDestID)
-	if err != nil {
-		return fmt.Errorf("getting storage destination for job %d: %w", jobID, err)
-	}
-	if dest.IsReadOnlyLegacy() {
-		return fmt.Errorf("%w: read-only legacy destination %q cannot be cleaned", ErrCleanupRefused, dest.Name)
-	}
-
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		return fmt.Errorf("creating storage adapter: %w", err)
-	}
-	defer storage.CloseAdapter(adapter)
-
 	rps, err := r.db.ListRestorePoints(jobID)
 	if err != nil {
 		return fmt.Errorf("listing restore points for job %d: %w", jobID, err)
 	}
-
-	for _, rp := range rps {
-		if rp.StoragePath != "" {
-			_ = r.deleteJobRestorePointDir(adapter, dest.ID, jobID, rp.StoragePath) // best-effort; errors are logged inside
+	pathsByDest := make(map[int64][]string)
+	destOrder := make([]int64, 0, 1+len(job.SecondaryDestinations))
+	addDest := func(destID int64) {
+		if destID <= 0 {
+			return
+		}
+		if _, seen := pathsByDest[destID]; !seen {
+			pathsByDest[destID] = nil
+			destOrder = append(destOrder, destID)
 		}
 	}
-
-	// Sweep the job directory for managed run folders the rows missed. Only
-	// directories holding a manifest.json are deleted, so foreign content in
-	// a directory that shares the job's name survives (#514).
-	_ = r.sweepManagedRunDirs(adapter, dest, jobID, job.Name) // best-effort
-
+	addDest(job.StorageDestID)
+	for _, sd := range job.SecondaryDestinations {
+		addDest(sd.StorageDestID)
+	}
+	for _, rp := range rps {
+		effDest := db.EffectiveStorageDestID(rp, job)
+		addDest(effDest)
+		if rp.StoragePath != "" && effDest > 0 {
+			pathsByDest[effDest] = append(pathsByDest[effDest], rp.StoragePath)
+		}
+	}
+	if len(destOrder) == 0 {
+		return fmt.Errorf("getting storage destination for job %d: %w", jobID, db.ErrNotFound)
+	}
+	for _, destID := range destOrder {
+		dest, dErr := r.db.GetStorageDestination(destID)
+		if dErr != nil {
+			return fmt.Errorf("getting storage destination %d for job %d: %w", destID, jobID, dErr)
+		}
+		if dest.IsReadOnlyLegacy() {
+			return fmt.Errorf("%w: read-only legacy destination %q cannot be cleaned", ErrCleanupRefused, dest.Name)
+		}
+		adapter, aErr := storage.NewAdapter(dest.Type, dest.Config)
+		if aErr != nil {
+			return fmt.Errorf("creating storage adapter for destination %d: %w", destID, aErr)
+		}
+		for _, p := range pathsByDest[destID] {
+			_ = r.deleteJobRestorePointDir(adapter, dest.ID, jobID, p) // best-effort; errors are logged inside
+		}
+		// Sweep the job directory for managed run folders the rows missed. Only
+		// directories holding a manifest.json are deleted, so foreign content in
+		// a directory that shares the job's name survives (#514).
+		_ = r.sweepManagedRunDirs(adapter, dest, jobID, job.Name) // best-effort
+		storage.CloseAdapter(adapter)
+	}
 	return nil
 }
 
@@ -7497,14 +7556,20 @@ func (r *Runner) reclaimDedupAfterJobDelete(adapter storage.Adapter, jobID int64
 			release()
 		}
 	}()
-	remaining, err := r.db.CountJobsByStorageDestID(dest.ID)
+	remainingJobs, err := r.db.CountAllJobsByStorageDestID(dest.ID)
 	if err != nil {
 		log.Printf("runner: dedup cleanup: counting jobs for dest %d: %v", dest.ID, err)
 		return
 	}
-	if remaining > 0 {
-		// Other jobs still share the repo — reclaim only orphaned chunks. GC
-		// claims the destination itself.
+	remainingRPs, err := r.db.CountRestorePointsByStorageDestID(dest.ID)
+	if err != nil {
+		log.Printf("runner: dedup cleanup: counting restore points for dest %d: %v", dest.ID, err)
+		return
+	}
+	if remainingJobs > 0 || remainingRPs > 0 {
+		// Other jobs or preserved Restore Points (e.g. from a detached
+		// Secondary Destination) still reference this repo — reclaim only
+		// orphaned chunks. GC claims the destination itself.
 		release()
 		release = nil
 		r.RunDedupGC(dest, fmt.Sprintf("job-delete-%d", jobID))
@@ -7655,7 +7720,7 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 		errs = append(errs, fmt.Errorf("list jobs: %w", err))
 	}
 	for _, job := range jobs {
-		if job.StorageDestID != dest.ID || job.IsLegacyHistory() {
+		if job.IsLegacyHistory() {
 			continue
 		}
 		rps, err := r.db.ListRestorePoints(job.ID)
@@ -7664,6 +7729,9 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 			continue
 		}
 		for _, rp := range rps {
+			if db.EffectiveStorageDestID(rp, job) != dest.ID {
+				continue
+			}
 			if rp.StoragePath == "" || rp.IsLegacy() {
 				continue
 			}
@@ -8100,7 +8168,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 
 		// Find or create the job.
 		job, err := r.db.GetJobByName(jobName)
-		if err == nil && job.StorageDestID != storageDestID {
+		if err == nil && !job.UsesStorageDestination(storageDestID) {
 			log.Printf("runner: import: skipping %q: job %q uses another destination", storagePath, jobName)
 			continue
 		}
@@ -8298,12 +8366,13 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		metaBytes, _ := json.Marshal(rpMeta)
 
 		rp := db.RestorePoint{
-			JobRunID:    runID,
-			JobID:       job.ID,
-			BackupType:  backupType,
-			StoragePath: storagePath,
-			Metadata:    string(metaBytes),
-			SizeBytes:   int64(sizeBytes),
+			JobRunID:      runID,
+			JobID:         job.ID,
+			StorageDestID: storageDestID,
+			BackupType:    backupType,
+			StoragePath:   storagePath,
+			Metadata:      string(metaBytes),
+			SizeBytes:     int64(sizeBytes),
 		}
 		// Mirror a single dedup ID onto the row for legacy readers. The
 		// item map stays authoritative for item-specific restore dispatch.
@@ -8601,6 +8670,13 @@ type backupTypeResult struct {
 // opts.forceType == "full" short-circuits all of it: the run was requested as
 // a full regardless of the chain.
 func (r *Runner) resolveBackupType(job db.Job, opts runOptions) backupTypeResult {
+	return r.resolveBackupTypeForDest(job, job.StorageDestID, opts)
+}
+
+// resolveBackupTypeForDest resolves the backup type and parent Restore Point
+// scoped independently to (job.ID, destID) so each Destination maintains its
+// own Backup Chain (#803 / ADR 0014).
+func (r *Runner) resolveBackupTypeForDest(job db.Job, destID int64, opts runOptions) backupTypeResult {
 	// A forced full has no parent by definition: it is the new base of the
 	// chain that later incrementals and differentials attach to (#322).
 	if opts.forceType == "full" {
@@ -8613,18 +8689,18 @@ func (r *Runner) resolveBackupType(job db.Job, opts runOptions) backupTypeResult
 
 	switch chain {
 	case "incremental":
-		lastRP, err := r.db.GetLastRestorePoint(job.ID)
+		lastRP, err := r.db.GetLastRestorePointForDest(job.ID, destID)
 		if err != nil {
-			// No previous restore points — force a full backup.
-			log.Printf("runner: no previous restore point for job %d, creating full backup", job.ID)
+			// No previous restore points on this destination — force a full backup.
+			log.Printf("runner: no previous restore point for job %d on dest %d, creating full backup", job.ID, destID)
 			return backupTypeResult{BackupType: "full"}
 		}
 		return backupTypeResult{BackupType: "incremental", ParentRP: &lastRP}
 
 	case "differential":
-		lastFull, err := r.db.GetLastRestorePointByType(job.ID, "full")
+		lastFull, err := r.db.GetLastRestorePointByTypeForDest(job.ID, destID, "full")
 		if err != nil {
-			log.Printf("runner: no previous full restore point for job %d, creating full backup", job.ID)
+			log.Printf("runner: no previous full restore point for job %d on dest %d, creating full backup", job.ID, destID)
 			return backupTypeResult{BackupType: "full"}
 		}
 		return backupTypeResult{BackupType: "differential", ParentRP: &lastFull}

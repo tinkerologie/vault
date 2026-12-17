@@ -72,7 +72,7 @@ func (r *Runner) PreflightRestore(job db.Job, rp db.RestorePoint, opts Preflight
 		add(c)
 	}
 
-	dest, err := r.db.GetStorageDestination(job.StorageDestID)
+	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
 	if err != nil {
 		add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "fail", Detail: "storage destination not found"})
 		return PreflightResult{OK: false, Checks: checks}

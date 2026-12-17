@@ -38,8 +38,13 @@ type Job struct {
 	NotificationChannelIDs *[]int64 `json:"notification_channel_ids,omitempty"`
 	VerifyBackup           bool     `json:"verify_backup"`
 	StorageDestID          int64    `json:"storage_dest_id"`
-	SourceID               int64    `json:"source_id"`
-	DeferRemoteUpload      bool     `json:"defer_remote_upload"`
+	// SecondaryDestinations attaches optional additional Storage Destinations
+	// to this Job (ADR 0014 / #803). Omitted in JSON when empty for backward
+	// compatibility. On Update, nil preserves the saved Secondary Destinations
+	// and a non-nil slice (including empty) replaces them.
+	SecondaryDestinations []JobDestination `json:"secondary_destinations,omitempty"`
+	SourceID              int64            `json:"source_id"`
+	DeferRemoteUpload     bool             `json:"defer_remote_upload"`
 	// Long-Term Retention (LTR) buckets. Each defaults to 0 (disabled).
 	// If any of the five is > 0 the runner uses LTR classification and
 	// ignores RetentionCount / RetentionDays.
@@ -235,6 +240,103 @@ func (j Job) EffectiveUploadConcurrency() int {
 	return n
 }
 
+// AllStorageDestIDs returns the Job's Primary Destination ID (if > 0) followed
+// by all attached Secondary Destination IDs in sort order.
+func (j Job) AllStorageDestIDs() []int64 {
+	out := make([]int64, 0, 1+len(j.SecondaryDestinations))
+	if j.StorageDestID > 0 {
+		out = append(out, j.StorageDestID)
+	}
+	for _, sd := range j.SecondaryDestinations {
+		if sd.StorageDestID > 0 {
+			out = append(out, sd.StorageDestID)
+		}
+	}
+	return out
+}
+
+// UsesStorageDestination reports whether destID is this Job's Primary
+// Destination or one of its attached Secondary Destinations.
+func (j Job) UsesStorageDestination(destID int64) bool {
+	if destID <= 0 {
+		return false
+	}
+	if j.StorageDestID == destID {
+		return true
+	}
+	for _, sd := range j.SecondaryDestinations {
+		if sd.StorageDestID == destID {
+			return true
+		}
+	}
+	return false
+}
+
+// JobDestination attaches an optional Secondary Storage Destination to a Job
+// (ADR 0014 / #803). When InheritRetention is true (default), the Job's own
+// retention policy applies; when false, the override fields govern pruning
+// on this Destination independently.
+type JobDestination struct {
+	ID               int64     `json:"id,omitempty"`
+	JobID            int64     `json:"job_id,omitempty"`
+	StorageDestID    int64     `json:"storage_dest_id"`
+	StorageDestName  string    `json:"storage_dest_name,omitempty"`
+	InheritRetention bool      `json:"inherit_retention"`
+	RetentionCount   int       `json:"retention_count"`
+	RetentionDays    int       `json:"retention_days"`
+	KeepLatest       int       `json:"keep_latest"`
+	KeepDaily        int       `json:"keep_daily"`
+	KeepWeekly       int       `json:"keep_weekly"`
+	KeepMonthly      int       `json:"keep_monthly"`
+	KeepYearly       int       `json:"keep_yearly"`
+	SortOrder        int       `json:"sort_order"`
+	CreatedAt        time.Time `json:"created_at,omitempty"`
+}
+
+// UnmarshalJSON defaults InheritRetention to true when omitted from JSON so
+// callers attaching a Secondary Destination with only storage_dest_id inherit
+// the Job's retention policy per ADR 0014.
+func (d *JobDestination) UnmarshalJSON(data []byte) error {
+	type alias JobDestination
+	aux := struct {
+		*alias
+		InheritRetention *bool `json:"inherit_retention"`
+	}{
+		alias: (*alias)(d),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.InheritRetention != nil {
+		d.InheritRetention = *aux.InheritRetention
+	} else {
+		d.InheritRetention = true
+	}
+	return nil
+}
+
+// Roles recorded in job_run_destinations.role (#803 / ADR 0014).
+const (
+	JobRunDestRolePrimary   = "primary"
+	JobRunDestRoleSecondary = "secondary"
+)
+
+// JobRunDestination records the per-Destination outcome of a Backup Run
+// (ADR 0014 / #803).
+type JobRunDestination struct {
+	ID              int64      `json:"id"`
+	JobRunID        int64      `json:"job_run_id"`
+	StorageDestID   int64      `json:"storage_dest_id"`
+	StorageDestName string     `json:"storage_dest_name"`
+	Role            string     `json:"role"`
+	Status          string     `json:"status"`
+	Error           string     `json:"error,omitempty"`
+	RestorePointID  int64      `json:"restore_point_id,omitempty"`
+	SizeBytes       int64      `json:"size_bytes"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	CompletedAt     *time.Time `json:"completed_at,omitempty"`
+}
+
 type JobItem struct {
 	ID        int64  `json:"id"`
 	JobID     int64  `json:"job_id"`
@@ -305,17 +407,20 @@ type JobRun struct {
 	StalledAt   *time.Time `json:"stalled_at"`
 	StallReason string     `json:"stall_reason"`
 	// Review metadata is separate from the original run outcome.
-	AcknowledgedAt    *time.Time `json:"acknowledged_at"`
-	AcknowledgedBy    *string    `json:"acknowledged_by"`
-	AcknowledgeReason *string    `json:"acknowledge_reason"`
-	StopRequestedAt   *time.Time `json:"stop_requested_at,omitempty"`
-	StoppedBy         string     `json:"stopped_by,omitempty"`
+	AcknowledgedAt    *time.Time          `json:"acknowledged_at"`
+	AcknowledgedBy    *string             `json:"acknowledged_by"`
+	AcknowledgeReason *string             `json:"acknowledge_reason"`
+	StopRequestedAt   *time.Time          `json:"stop_requested_at,omitempty"`
+	StoppedBy         string              `json:"stopped_by,omitempty"`
+	Destinations      []JobRunDestination `json:"destinations,omitempty"`
 }
 
 type RestorePoint struct {
 	ID                   int64     `json:"id"`
 	JobRunID             int64     `json:"job_run_id"`
 	JobID                int64     `json:"job_id"`
+	StorageDestID        int64     `json:"storage_dest_id"`
+	StorageDestName      string    `json:"storage_dest_name,omitempty"`
 	BackupType           string    `json:"backup_type"`
 	StoragePath          string    `json:"storage_path"`
 	Metadata             string    `json:"metadata"`
@@ -327,6 +432,15 @@ type RestorePoint struct {
 	LegacySetID          int64     `json:"legacy_set_id,omitempty"`
 	LegacyAvailable      bool      `json:"legacy_available"`
 	CreatedAt            time.Time `json:"created_at"`
+}
+
+// EffectiveStorageDestID returns the Storage Destination ID that holds rp,
+// falling back to job.StorageDestID for rows predating #803.
+func EffectiveStorageDestID(rp RestorePoint, job Job) int64 {
+	if rp.StorageDestID > 0 {
+		return rp.StorageDestID
+	}
+	return job.StorageDestID
 }
 
 // IsLegacy reports whether this restore point was imported as read-only legacy

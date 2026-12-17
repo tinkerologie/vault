@@ -262,14 +262,50 @@ func (s *MCPServer) addRunJobTool() {
 	})
 }
 
+type secondaryDestSpec struct {
+	StorageDestID    int64 `json:"storage_dest_id"`
+	InheritRetention *bool `json:"inherit_retention,omitempty"`
+	RetentionCount   int   `json:"retention_count,omitempty"`
+	RetentionDays    int   `json:"retention_days,omitempty"`
+	KeepLatest       int   `json:"keep_latest,omitempty"`
+	KeepDaily        int   `json:"keep_daily,omitempty"`
+	KeepWeekly       int   `json:"keep_weekly,omitempty"`
+	KeepMonthly      int   `json:"keep_monthly,omitempty"`
+	KeepYearly       int   `json:"keep_yearly,omitempty"`
+}
+
+func toJobDestinations(specs []secondaryDestSpec) []db.JobDestination {
+	out := make([]db.JobDestination, 0, len(specs))
+	for i, spec := range specs {
+		inherit := true
+		if spec.InheritRetention != nil {
+			inherit = *spec.InheritRetention
+		}
+		out = append(out, db.JobDestination{
+			StorageDestID:    spec.StorageDestID,
+			InheritRetention: inherit,
+			RetentionCount:   spec.RetentionCount,
+			RetentionDays:    spec.RetentionDays,
+			KeepLatest:       spec.KeepLatest,
+			KeepDaily:        spec.KeepDaily,
+			KeepWeekly:       spec.KeepWeekly,
+			KeepMonthly:      spec.KeepMonthly,
+			KeepYearly:       spec.KeepYearly,
+			SortOrder:        i,
+		})
+	}
+	return out
+}
+
 type createJobInput struct {
-	Name          string        `json:"name"`
-	Description   string        `json:"description,omitempty"`
-	Schedule      string        `json:"schedule"`
-	StorageDestID int64         `json:"storage_dest_id"`
-	Compression   string        `json:"compression,omitempty"`
-	Encryption    string        `json:"encryption,omitempty"`
-	Items         []jobItemSpec `json:"items"`
+	Name                  string              `json:"name"`
+	Description           string              `json:"description,omitempty"`
+	Schedule              string              `json:"schedule"`
+	StorageDestID         int64               `json:"storage_dest_id"`
+	SecondaryDestinations []secondaryDestSpec `json:"secondary_destinations,omitempty"`
+	Compression           string              `json:"compression,omitempty"`
+	Encryption            string              `json:"encryption,omitempty"`
+	Items                 []jobItemSpec       `json:"items"`
 }
 
 type jobItemSpec struct {
@@ -294,6 +330,9 @@ func (s *MCPServer) addCreateJobTool() {
 		job.Description = input.Description
 		job.Schedule = input.Schedule
 		job.StorageDestID = input.StorageDestID
+		if len(input.SecondaryDestinations) > 0 {
+			job.SecondaryDestinations = toJobDestinations(input.SecondaryDestinations)
+		}
 		if input.Compression != "" {
 			job.Compression = input.Compression
 		}
@@ -565,21 +604,22 @@ func (s *MCPServer) addListRestorePointsTool() {
 // --- Update Job Tool ---
 
 type updateJobInput struct {
-	ID              int64  `json:"id"`
-	Name            string `json:"name,omitempty"`
-	Description     string `json:"description,omitempty"`
-	Enabled         *bool  `json:"enabled,omitempty"`
-	Schedule        string `json:"schedule,omitempty"`
-	RetentionCount  *int   `json:"retention_count,omitempty"`
-	RetentionDays   *int   `json:"retention_days,omitempty"`
-	Compression     string `json:"compression,omitempty"`
-	Encryption      string `json:"encryption,omitempty"`
-	StorageDestID   *int64 `json:"storage_dest_id,omitempty"`
-	BackupTypeChain string `json:"backup_type_chain,omitempty"`
-	ContainerMode   string `json:"container_mode,omitempty"`
-	VMMode          string `json:"vm_mode,omitempty"`
-	NotifyOn        string `json:"notify_on,omitempty"`
-	VerifyBackup    *bool  `json:"verify_backup,omitempty"`
+	ID                    int64                `json:"id"`
+	Name                  string               `json:"name,omitempty"`
+	Description           string               `json:"description,omitempty"`
+	Enabled               *bool                `json:"enabled,omitempty"`
+	Schedule              string               `json:"schedule,omitempty"`
+	RetentionCount        *int                 `json:"retention_count,omitempty"`
+	RetentionDays         *int                 `json:"retention_days,omitempty"`
+	Compression           string               `json:"compression,omitempty"`
+	Encryption            string               `json:"encryption,omitempty"`
+	StorageDestID         *int64               `json:"storage_dest_id,omitempty"`
+	SecondaryDestinations *[]secondaryDestSpec `json:"secondary_destinations,omitempty"`
+	BackupTypeChain       string               `json:"backup_type_chain,omitempty"`
+	ContainerMode         string               `json:"container_mode,omitempty"`
+	VMMode                string               `json:"vm_mode,omitempty"`
+	NotifyOn              string               `json:"notify_on,omitempty"`
+	VerifyBackup          *bool                `json:"verify_backup,omitempty"`
 	// Container orchestration (#798).
 	ContainerOrder            string `json:"container_order,omitempty" jsonschema:"unraid (Docker-tab order) or custom (item order)"`
 	RespectAutostartDelays    *bool  `json:"respect_autostart_delays,omitempty" jsonschema:"apply Unraid post-start waits when restarting stopped containers"`
@@ -631,6 +671,12 @@ func (s *MCPServer) addUpdateJobTool() {
 		}
 		if input.StorageDestID != nil {
 			job.StorageDestID = *input.StorageDestID
+		}
+		if input.SecondaryDestinations != nil {
+			job.SecondaryDestinations = toJobDestinations(*input.SecondaryDestinations)
+		} else {
+			// Preserve existing secondary destinations when omitted.
+			job.SecondaryDestinations = nil
 		}
 		if input.BackupTypeChain != "" {
 			job.BackupTypeChain = input.BackupTypeChain
@@ -858,10 +904,18 @@ func (s *MCPServer) addDeleteStorageTool() {
 		if count > 0 {
 			return nil, nil, fmt.Errorf("cannot delete storage %d: %d jobs still reference it", input.ID, count)
 		}
+		secondaryCount, err := s.db.CountSecondaryJobsByStorageDestID(input.ID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("checking secondary dependent jobs: %w", err)
+		}
 		if err := s.db.DeleteStorageDestination(input.ID); err != nil {
 			return nil, nil, fmt.Errorf("deleting storage %d: %w", input.ID, err)
 		}
-		r, _ := textResult(map[string]any{"message": "storage deleted"})
+		resp := map[string]any{"message": "storage deleted"}
+		if secondaryCount > 0 {
+			resp["detached_jobs"] = secondaryCount
+		}
+		r, _ := textResult(resp)
 		return r, nil, nil
 	})
 }

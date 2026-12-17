@@ -358,6 +358,9 @@ func (d *DB) DeleteStorageDestination(id int64) error {
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
 
+	if _, err := tx.Exec("DELETE FROM job_destinations WHERE storage_dest_id = ?", id); err != nil {
+		return fmt.Errorf("delete storage destination: detach secondary job destinations: %w", err)
+	}
 	if _, err := tx.Exec("UPDATE jobs SET storage_dest_id = NULL WHERE storage_dest_id = ?", id); err != nil {
 		return fmt.Errorf("delete storage destination: orphan jobs: %w", err)
 	}
@@ -743,9 +746,10 @@ func (d *DB) DedupAggregates(storageID int64) (DedupAggregates, error) {
 	// point. Restore points are hard-deleted, so no soft-delete filter needed.
 	var logical sql.NullInt64
 	if err := d.QueryRow(`
-        SELECT COALESCE(SUM(size_bytes), 0)
-          FROM restore_points
-         WHERE job_id IN (SELECT id FROM jobs WHERE storage_dest_id=?)`, storageID).Scan(&logical); err != nil {
+        SELECT COALESCE(SUM(rp.size_bytes), 0)
+          FROM restore_points rp
+          LEFT JOIN jobs j ON j.id = rp.job_id
+         WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) = ?`, storageID).Scan(&logical); err != nil {
 		return agg, fmt.Errorf("aggregate logical bytes: %w", err)
 	}
 	agg.LogicalBytes = logical.Int64

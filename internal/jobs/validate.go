@@ -162,6 +162,59 @@ func normalize(job *db.Job) error {
 	}
 
 	job.CompressionLevel = normalizeCompressionLevel(job.Compression, job.CompressionLevel)
+	if err := normalizeSecondaryDestinations(job); err != nil {
+		return err
+	}
+	return nil
+}
+
+// normalizeSecondaryDestinations validates and normalizes a Job's optional
+// Secondary Destinations (#803 / ADR 0014). A nil slice is preserved so Update
+// callers that omit the field keep the saved selection.
+func normalizeSecondaryDestinations(job *db.Job) error {
+	if len(job.SecondaryDestinations) == 0 {
+		return nil
+	}
+	if job.IsLegacyHistory() {
+		return invalid("secondary_destinations", "legacy history jobs cannot have secondary destinations")
+	}
+	if job.SourceID != 0 {
+		return invalid("secondary_destinations", "replicated jobs cannot have secondary destinations")
+	}
+	seen := make(map[int64]struct{}, len(job.SecondaryDestinations))
+	for i := range job.SecondaryDestinations {
+		sd := &job.SecondaryDestinations[i]
+		if sd.StorageDestID <= 0 {
+			return invalid("secondary_destinations", "secondary destination storage_dest_id must be a positive integer")
+		}
+		if job.StorageDestID > 0 && sd.StorageDestID == job.StorageDestID {
+			return invalid("secondary_destinations", "secondary destination %d cannot match the primary storage destination", sd.StorageDestID)
+		}
+		if _, dup := seen[sd.StorageDestID]; dup {
+			return invalid("secondary_destinations", "duplicate secondary destination %d", sd.StorageDestID)
+		}
+		seen[sd.StorageDestID] = struct{}{}
+		sd.SortOrder = i
+		if sd.InheritRetention {
+			sd.RetentionCount = 0
+			sd.RetentionDays = 0
+			sd.KeepLatest = 0
+			sd.KeepDaily = 0
+			sd.KeepWeekly = 0
+			sd.KeepMonthly = 0
+			sd.KeepYearly = 0
+			continue
+		}
+		if sd.RetentionCount < 0 {
+			return invalid("secondary_destinations", "secondary destination %d retention_count must not be negative", sd.StorageDestID)
+		}
+		if sd.RetentionDays < 0 {
+			return invalid("secondary_destinations", "secondary destination %d retention_days must not be negative", sd.StorageDestID)
+		}
+		if sd.KeepLatest < 0 || sd.KeepDaily < 0 || sd.KeepWeekly < 0 || sd.KeepMonthly < 0 || sd.KeepYearly < 0 {
+			return invalid("secondary_destinations", "secondary destination %d LTR retention buckets must not be negative", sd.StorageDestID)
+		}
+	}
 	return nil
 }
 

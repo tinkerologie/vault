@@ -216,11 +216,13 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 	// When deleting backup files too, capture everything the cleanup needs
 	// BEFORE removing the job row — the job and its restore points
 	// cascade-delete, so they're gone once DeleteJob runs.
+	type destCleanup struct {
+		dest  db.StorageDestination
+		paths []string
+	}
 	var (
 		cleanupJobName string
-		cleanupDest    db.StorageDestination
-		cleanupPaths   []string
-		doCleanup      bool
+		cleanups       []destCleanup
 	)
 	if opts.DeleteFiles && i.runner != nil {
 		job, jErr := i.db.GetJob(id)
@@ -229,31 +231,50 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 			if job.IsLegacyHistory() {
 				return DeleteOutcome{}, invalid("deleteFiles", "cannot delete files on a legacy history job")
 			}
-			dest, dErr := i.db.GetStorageDestination(job.StorageDestID)
-			switch {
-			case dErr == nil:
-				if dest.IsReadOnlyLegacy() {
-					return DeleteOutcome{}, invalid("deleteFiles", "cannot delete files on a read-only legacy storage destination")
-				}
-				rps, rErr := i.db.ListRestorePoints(id)
-				if rErr != nil {
-					// A real DB error here means we can't enumerate what to
-					// clean; fail loudly rather than silently leaking files.
-					return DeleteOutcome{}, rErr
-				}
-				for _, rp := range rps {
-					if rp.StoragePath != "" {
-						cleanupPaths = append(cleanupPaths, rp.StoragePath)
-					}
-				}
-				cleanupJobName, cleanupDest, doCleanup = job.Name, dest, true
-			case errors.Is(dErr, db.ErrNotFound):
-				// Orphaned job (issue #113): no destination to clean. Proceed
-				// with a record-only delete.
-				log.Printf("job %d has no storage destination; deleting record only", id) // #nosec G706 //nolint:gosec // id is an int64 from the caller
-			default:
-				return DeleteOutcome{}, dErr
+			rps, rErr := i.db.ListRestorePoints(id)
+			if rErr != nil {
+				// A real DB error here means we can't enumerate what to
+				// clean; fail loudly rather than silently leaking files.
+				return DeleteOutcome{}, rErr
 			}
+			pathsByDest := make(map[int64][]string)
+			destOrder := make([]int64, 0, 1+len(job.SecondaryDestinations))
+			addDest := func(destID int64) {
+				if destID <= 0 {
+					return
+				}
+				if _, seen := pathsByDest[destID]; !seen {
+					pathsByDest[destID] = nil
+					destOrder = append(destOrder, destID)
+				}
+			}
+			addDest(job.StorageDestID)
+			for _, sd := range job.SecondaryDestinations {
+				addDest(sd.StorageDestID)
+			}
+			for _, rp := range rps {
+				effDest := db.EffectiveStorageDestID(rp, job)
+				addDest(effDest)
+				if rp.StoragePath != "" && effDest > 0 {
+					pathsByDest[effDest] = append(pathsByDest[effDest], rp.StoragePath)
+				}
+			}
+			for _, destID := range destOrder {
+				dest, dErr := i.db.GetStorageDestination(destID)
+				switch {
+				case dErr == nil:
+					if dest.IsReadOnlyLegacy() {
+						return DeleteOutcome{}, invalid("deleteFiles", "cannot delete files on a read-only legacy storage destination")
+					}
+					cleanups = append(cleanups, destCleanup{dest: dest, paths: pathsByDest[destID]})
+				case errors.Is(dErr, db.ErrNotFound):
+					// Orphaned job/destination (issue #113): no destination to clean.
+					log.Printf("job %d destination %d no longer exists; skipping storage cleanup for it", id, destID) // #nosec G706 //nolint:gosec // IDs are int64
+				default:
+					return DeleteOutcome{}, dErr
+				}
+			}
+			cleanupJobName = job.Name
 		case errors.Is(jErr, db.ErrNotFound):
 			// Job already gone; DeleteJob below is idempotent.
 		default:
@@ -267,11 +288,11 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		}
 		return DeleteOutcome{}, err
 	}
-	if doCleanup {
-		i.runner.CleanupJobStorageAsync(id, cleanupJobName, cleanupDest, cleanupPaths)
+	for _, c := range cleanups {
+		i.runner.CleanupJobStorageAsync(id, cleanupJobName, c.dest, c.paths)
 	}
 	i.applyEffects()
-	return DeleteOutcome{CleanupStarted: doCleanup}, nil
+	return DeleteOutcome{CleanupStarted: len(cleanups) > 0}, nil
 }
 
 // checkRequest validates fields and caller-supplied paths before taking the
@@ -309,12 +330,20 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 			if job.JobKind != "" && job.JobKind != db.JobKindLegacyHistory {
 				return invalid("job_kind", "legacy history job kind cannot be changed")
 			}
+			if len(job.SecondaryDestinations) > 0 {
+				return invalid("secondary_destinations", "legacy history jobs cannot have secondary destinations")
+			}
 		} else if current != nil && current.IsProductionLocked() && job.Enabled {
 			return ErrScheduleLocked
 		}
 		// The persisted origin owns the destination of a replicated Job.
-		if current := state.Current; current != nil && current.SourceID != 0 && destID != current.StorageDestID {
-			return invalid("storage_dest_id", "the destination of a replicated job follows its replication source and cannot be changed")
+		if current := state.Current; current != nil && current.SourceID != 0 {
+			if destID != current.StorageDestID {
+				return invalid("storage_dest_id", "the destination of a replicated job follows its replication source and cannot be changed")
+			}
+			if len(job.SecondaryDestinations) > 0 {
+				return invalid("secondary_destinations", "replicated jobs cannot have secondary destinations")
+			}
 		}
 		if destID != 0 && !state.DestinationFound {
 			return invalid("storage_dest_id", "storage destination %d not found", destID)
@@ -328,6 +357,28 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 		}
 		if reason, bad := folderSourceOverlap(localDestPath(state.Destination), overlapItems); bad {
 			return invalid("", "%s", reason)
+		}
+		// Validate Secondary Destinations (#803 / ADR 0014).
+		effectiveSecondaries := job.SecondaryDestinations
+		if effectiveSecondaries == nil && state.Current != nil {
+			effectiveSecondaries = state.Current.SecondaryDestinations
+			for _, sd := range effectiveSecondaries {
+				if destID > 0 && sd.StorageDestID == destID {
+					return invalid("storage_dest_id", "primary storage destination %d is already attached as a secondary destination", destID)
+				}
+			}
+		}
+		for _, sd := range effectiveSecondaries {
+			secDest, ok := state.SecondaryDestinations[sd.StorageDestID]
+			if !ok {
+				return invalid("secondary_destinations", "secondary storage destination %d not found", sd.StorageDestID)
+			}
+			if secDest.IsReadOnlyLegacy() {
+				return invalid("secondary_destinations", "cannot assign a read-only legacy storage destination as a secondary destination")
+			}
+			if reason, bad := folderSourceOverlap(localDestPath(secDest), overlapItems); bad {
+				return invalid("", "%s", reason)
+			}
 		}
 		return nil
 	}
