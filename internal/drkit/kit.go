@@ -61,12 +61,13 @@ type Server struct {
 
 // Job is one Job's inventory.
 type Job struct {
-	Name               string        `json:"name"`
-	Enabled            bool          `json:"enabled"`
-	Schedule           string        `json:"schedule"`
-	Destination        string        `json:"destination"`
-	Items              []Item        `json:"items"`
-	LatestRestorePoint *RestorePoint `json:"latest_restore_point"`
+	Name                  string        `json:"name"`
+	Enabled               bool          `json:"enabled"`
+	Schedule              string        `json:"schedule"`
+	Destination           string        `json:"destination"`
+	SecondaryDestinations []string      `json:"secondary_destinations,omitempty"`
+	Items                 []Item        `json:"items"`
+	LatestRestorePoint    *RestorePoint `json:"latest_restore_point"`
 }
 
 // Item is one Backup Item of a Job.
@@ -136,7 +137,7 @@ func Collect(ctx context.Context, database *db.DB, opts Options) (Kit, error) {
 		if j.IsLegacyHistory() {
 			continue
 		}
-		job, err := describeJob(ctx, database, j, names[j.StorageDestID])
+		job, err := describeJob(ctx, database, j, names)
 		if err != nil {
 			return Kit{}, err
 		}
@@ -169,8 +170,13 @@ func Collect(ctx context.Context, database *db.DB, opts Options) (Kit, error) {
 	return kit, nil
 }
 
-func describeJob(ctx context.Context, database *db.DB, j db.Job, destination string) (Job, error) {
-	job := Job{Name: j.Name, Enabled: j.Enabled, Schedule: j.Schedule, Destination: destination, Items: []Item{}}
+func describeJob(ctx context.Context, database *db.DB, j db.Job, names map[int64]string) (Job, error) {
+	job := Job{Name: j.Name, Enabled: j.Enabled, Schedule: j.Schedule, Destination: names[j.StorageDestID], Items: []Item{}}
+	for _, sd := range j.SecondaryDestinations {
+		if name := names[sd.StorageDestID]; name != "" {
+			job.SecondaryDestinations = append(job.SecondaryDestinations, name)
+		}
+	}
 	items, err := database.GetJobItemsContext(ctx, j.ID)
 	if err != nil {
 		return Job{}, fmt.Errorf("listing items of job %d: %w", j.ID, err)

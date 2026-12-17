@@ -1,0 +1,85 @@
+// Settings: persisted Ignored Items management, including stale entries not on host (#834).
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte'
+import Settings from './Settings.svelte'
+import { navigate } from '../lib/router.svelte.js'
+import { api, isReplicaMode } from '../lib/api.js'
+
+vi.mock('../lib/api.js', () => ({
+  isReplicaMode: vi.fn(() => false),
+  api: {
+    health: vi.fn(async () => ({ version: 'test' })),
+    getSettings: vi.fn(async () => ({ replication_enabled: 'false', retry_max_default: '2' })),
+    updateSettings: vi.fn(async (patch) => ({ ...patch })),
+    getEncryptionStatus: vi.fn(async () => null),
+    getStagingInfo: vi.fn(async () => null),
+    getDatabaseInfo: vi.fn(async () => null),
+    getAPIKeyStatus: vi.fn(async () => null),
+    getChangelog: vi.fn(async () => []),
+    getLatestRelease: vi.fn(async () => null),
+    getAppdataPath: vi.fn(async () => null),
+    getRuntime: vi.fn(async () => null),
+    listAssistantKeys: vi.fn(async () => []),
+    listIgnoredItems: vi.fn(async () => []),
+    removeIgnoredItem: vi.fn(async () => ({ deleted: true })),
+  },
+}))
+
+async function openGeneral() {
+  await navigate('/settings/general')
+  render(Settings)
+  return screen.findByRole('heading', { name: /Ignored Items/ })
+}
+
+describe('Settings Ignored Items (#834)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(isReplicaMode).mockReturnValue(false)
+    vi.mocked(api.listIgnoredItems).mockResolvedValue([])
+  })
+
+  it('displays persisted ignored items (including absent containers/VMs) and removes them on Un-ignore', async () => {
+    vi.mocked(api.listIgnoredItems).mockResolvedValueOnce([
+      { item_type: 'container', item_name: 'old-removed-container', created_at: '2026-12-01T10:00:00Z' },
+      { item_type: 'vm', item_name: 'scratch-vm', created_at: '2026-12-02T11:00:00Z' },
+    ])
+
+    await openGeneral()
+
+    expect(await screen.findByText('old-removed-container')).toBeTruthy()
+    expect(screen.getByText('scratch-vm')).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Un-ignore old-removed-container' }))
+    await waitFor(() => expect(api.removeIgnoredItem).toHaveBeenCalledWith('container', 'old-removed-container'))
+    await waitFor(() => expect(screen.queryByText('old-removed-container')).toBeNull())
+    expect(screen.getByText('scratch-vm')).toBeTruthy()
+  })
+
+  it('shows empty state when no items are ignored', async () => {
+    await openGeneral()
+    expect(await screen.findByText(/No ignored items\./)).toBeTruthy()
+  })
+
+  it('shows an error and retries when loading ignored items fails', async () => {
+    vi.mocked(api.listIgnoredItems)
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValueOnce([{ item_type: 'container', item_name: 'gluetun', created_at: '2026-12-01T10:00:00Z' }])
+
+    await openGeneral()
+    expect(await screen.findByText('network down')).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('gluetun')).toBeTruthy()
+  })
+
+  it('hides Un-ignore controls in replica mode', async () => {
+    vi.mocked(isReplicaMode).mockReturnValue(true)
+    vi.mocked(api.listIgnoredItems).mockResolvedValueOnce([
+      { item_type: 'container', item_name: 'gluetun', created_at: '2026-12-01T10:00:00Z' },
+    ])
+
+    await openGeneral()
+    expect(await screen.findByText('gluetun')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Un-ignore gluetun' })).toBeNull()
+  })
+})

@@ -32,7 +32,8 @@ describe('protectionState', () => {
 describe('classifyProtection', () => {
   it('counts every item once, in one state', () => {
     const result = classifyProtection({ summary: SUMMARY, discovered: DISCOVERED, available: ALL_AVAILABLE })
-    expect(result.counts).toEqual({ total: 6, protected: 3, outOfDate: 1, pending: 1, unprotected: 1 })
+    expect(result.counts).toEqual({ total: 6, protected: 3, outOfDate: 1, pending: 1, unprotected: 1, ignored: 0 })
+    expect(result.ignored).toEqual([])
     expect(result.known).toBe(true)
   })
 
@@ -97,5 +98,103 @@ describe('classifyProtection with flash tracking off', () => {
       enabled: { flash: false, folders: true },
     })
     expect(result.items.map((it) => it.name)).toEqual(['media'])
+  })
+})
+
+describe('classifyProtection with ignored items (#834)', () => {
+  it('classifies ignored non-job items as ignored and excludes them from total and unprotected', () => {
+    const summary = {
+      protected_keys: ['container:plex'],
+      out_of_date_keys: [],
+      pending_keys: [],
+      ignored_keys: ['container:gluetun', 'vm:scratch'],
+    }
+    const result = classifyProtection({
+      summary,
+      discovered: {
+        containers: [{ name: 'plex' }, { name: 'gluetun' }],
+        vms: [{ name: 'scratch' }],
+      },
+      available: { containers: true, vms: true },
+    })
+    expect(result.counts).toEqual({
+      total: 1,
+      protected: 1,
+      outOfDate: 0,
+      pending: 0,
+      unprotected: 0,
+      ignored: 2,
+    })
+    expect(protectedPercent(result.counts)).toBe(100)
+    expect(result.ignored.map((it) => it.key)).toEqual(['container:gluetun', 'vm:scratch'])
+    expect(result.groups.container.map((it) => it.name)).toEqual(['plex'])
+    expect(result.groups.vm).toEqual([])
+    expect(result.items.find((it) => it.key === 'container:gluetun')?.state).toBe('ignored')
+  })
+
+  it('lets active protection states win over ignored if both coexist', () => {
+    const summary = {
+      protected_keys: ['container:plex', 'container:grafana'],
+      out_of_date_keys: ['container:grafana'],
+      pending_keys: ['vm:win11'],
+      ignored_keys: ['container:plex', 'container:grafana', 'vm:win11'],
+    }
+    expect(protectionState('container:plex', summary)).toBe('protected')
+    expect(protectionState('container:grafana', summary)).toBe('out_of_date')
+    expect(protectionState('vm:win11', summary)).toBe('pending')
+
+    const result = classifyProtection({
+      summary,
+      discovered: {
+        containers: [{ name: 'plex' }, { name: 'grafana' }],
+        vms: [{ name: 'win11' }],
+      },
+      available: { containers: true, vms: true },
+    })
+    expect(result.counts).toEqual({
+      total: 3,
+      protected: 1,
+      outOfDate: 1,
+      pending: 1,
+      unprotected: 0,
+      ignored: 0,
+    })
+    expect(result.ignored).toEqual([])
+  })
+
+  it('keeps protectedPercent at 0 when all discovered workloads are ignored', () => {
+    const summary = {
+      protected_keys: [],
+      out_of_date_keys: [],
+      pending_keys: [],
+      ignored_keys: ['container:gluetun', 'container:sabnzbd'],
+    }
+    const result = classifyProtection({
+      summary,
+      discovered: { containers: [{ name: 'gluetun' }, { name: 'sabnzbd' }] },
+      available: { containers: true },
+    })
+    expect(result.counts).toEqual({
+      total: 0,
+      protected: 0,
+      outOfDate: 0,
+      pending: 0,
+      unprotected: 0,
+      ignored: 2,
+    })
+    expect(protectedPercent(result.counts)).toBe(0)
+    expect(result.ignored).toHaveLength(2)
+  })
+
+  it('accepts an explicit ignoredKeys override parameter', () => {
+    const summary = { protected_keys: [], pending_keys: [] }
+    const result = classifyProtection({
+      summary,
+      discovered: { containers: [{ name: 'gluetun' }] },
+      available: { containers: true },
+      ignoredKeys: ['container:gluetun'],
+    })
+    expect(result.counts.ignored).toBe(1)
+    expect(result.counts.total).toBe(0)
   })
 })

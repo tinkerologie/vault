@@ -18,12 +18,20 @@ const AdvisoryFlashUnencrypted = "flash_unencrypted_destination"
 
 // JobAdvisories returns the advisories for job and its items. A Destination
 // that cannot be read yields none: the advisory is a hint, not a check.
+// Checks both Primary and Secondary Destinations (#803).
 func JobAdvisories(database *db.DB, job db.Job, items []db.JobItem) []JobAdvisory {
-	dest, err := database.GetStorageDestination(job.StorageDestID)
-	if err != nil {
-		return nil
+	unencrypted := false
+	for _, destID := range job.AllStorageDestIDs() {
+		dest, err := database.GetStorageDestination(destID)
+		if err != nil {
+			continue
+		}
+		if flash.UnencryptedDestination(job, dest, items) {
+			unencrypted = true
+			break
+		}
 	}
-	if !flash.UnencryptedDestination(job, dest, items) {
+	if !unencrypted {
 		return nil
 	}
 	return []JobAdvisory{{

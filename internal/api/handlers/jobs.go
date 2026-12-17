@@ -585,7 +585,7 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 		respondInternalError(w, err)
 		return
 	}
-	dest, err := h.db.GetStorageDestination(job.StorageDestID)
+	dest, err := h.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1377,7 +1377,7 @@ func (h *JobHandler) DeleteRestorePoint(w http.ResponseWriter, r *http.Request) 
 		job, jErr := h.db.GetJob(jobID)
 		switch {
 		case jErr == nil:
-			dest, dErr := h.db.GetStorageDestination(job.StorageDestID)
+			dest, dErr := h.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
 			switch {
 			case dErr == nil:
 				cleanupDest, doCleanup = dest, true

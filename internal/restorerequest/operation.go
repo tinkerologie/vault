@@ -95,7 +95,7 @@ func (s *Service) capture(ctx context.Context, in Input, passphrase string) (Ope
 		return Operation{}, fmt.Errorf("loading Job %d: %w", in.JobID, err)
 	}
 	op := Operation{
-		Input: in, StorageDestID: job.StorageDestID,
+		Input: in, StorageDestID: db.EffectiveStorageDestID(point, job),
 		plan: runner.ApprovedRestorePlan{Job: job, Point: point, Item: item},
 		Review: Review{
 			JobName: job.Name, Item: item, RestorePoint: runner.IdentifyPoint(point), Reasons: []string{},

@@ -47,7 +47,16 @@
   import Switch from '../components/Switch.svelte'
   import FlashDriveOptions from '../components/FlashDriveOptions.svelte'
   import FlashEncryptionWarning from '../components/FlashEncryptionWarning.svelte'
+  import SecondaryDestinationsSection from '../components/SecondaryDestinationsSection.svelte'
   import { flashUnencrypted, isFlashItem } from '../lib/flash.js'
+  import {
+    supportsSecondaryDestinations,
+    hydrateSecondaryDestinations,
+    reconcilePrimaryChange,
+    normalizeSecondaryDestinations,
+    jobUsesStorageDest,
+    secondaryDestinationNames,
+  } from '../lib/multi-dest.js'
 
   let loading = $state(true)
   let jobs = $state([])
@@ -107,7 +116,7 @@
       if (isImportedHistoryJob(j)) return false
       if (statusFilter === 'enabled' && !j.enabled) return false
       if (statusFilter === 'disabled' && j.enabled) return false
-      if (storageFilter !== 0 && j.storage_dest_id !== storageFilter) return false
+      if (storageFilter !== 0 && !jobUsesStorageDest(j, storageFilter)) return false
       if (q && !(`${j.name} ${j.description || ''}`.toLowerCase().includes(q))) return false
       return true
     })
@@ -332,6 +341,17 @@
 
   // Form state
   let form = $state(defaultForm())
+  let canUseSecondaryDestinations = $derived(supportsSecondaryDestinations(editing))
+
+  // If the user switches Primary Destination to one already listed as a
+  // Secondary Destination, drop that duplicate Secondary automatically (#803).
+  $effect(() => {
+    const primaryId = Number(form.storage_dest_id || 0)
+    if (primaryId > 0 && Array.isArray(form.secondary_destinations) &&
+        form.secondary_destinations.some((d) => Number(d?.storage_dest_id || 0) === primaryId)) {
+      form.secondary_destinations = reconcilePrimaryChange(form.secondary_destinations, primaryId)
+    }
+  })
 
   // LTR retention preview state (Feature C). Recomputed via a debounced
   // effect whenever any keep_* field changes on an editing job. Inactive
@@ -454,6 +474,7 @@
       vm_shutdown_failure_policy: 'force',
       encryption: 'none',
       storage_dest_id: 0,
+      secondary_destinations: [],
       retry_max_override: '',
       retry_delays_override: '',
       anomaly_sensitivity: '',
@@ -893,6 +914,7 @@
         vm_shutdown_failure_policy: data.job.vm_shutdown_failure_policy || 'force',
         encryption: data.job.encryption || 'none',
         storage_dest_id: data.job.storage_dest_id || 0,
+        secondary_destinations: hydrateSecondaryDestinations(data.job),
         // Backend uses null to mean "fall back to the global default". The
         // form keeps them as strings so the inputs bind cleanly; we round
         // trip them back to null on save when blank.
@@ -929,6 +951,14 @@
     try {
       const payload = { ...form }
       delete payload.selectedTypes
+      if (canUseSecondaryDestinations) {
+        payload.secondary_destinations = normalizeSecondaryDestinations(
+          form.secondary_destinations,
+          form.storage_dest_id,
+        )
+      } else {
+        delete payload.secondary_destinations
+      }
       // Normalise retry overrides: blank → null so the backend falls back
       // to the global default; otherwise coerce the max to an int and pass
       // the delays JSON through verbatim (already validated above).
@@ -1013,6 +1043,7 @@
         description: fullJob.description || '',
         schedule: fullJob.schedule ?? '',
         storage_dest_id: fullJob.storage_dest_id || 0,
+        secondary_destinations: hydrateSecondaryDestinations(fullJob),
         compression: fullJob.compression || 'zstd',
         compression_level: fullJob.compression_level || '',
         encryption: fullJob.encryption || 'none',
@@ -1124,7 +1155,13 @@
   }
 
   function jobFlashUnencrypted(job) {
-    return flashUnencrypted({ encryption: job.encryption, items: flashItemsByJob[job.id] }, storageList.find(s => s.id === job.storage_dest_id))
+    const destIds = [
+      job.storage_dest_id,
+      ...(job.secondary_destinations || []).map((sd) => sd.storage_dest_id),
+    ].filter((id) => Number(id) > 0)
+    return destIds.some((id) =>
+      flashUnencrypted({ encryption: job.encryption, items: flashItemsByJob[job.id] }, storageList.find((s) => s.id === id)),
+    )
   }
 
   function replaceFormItem(next) {
@@ -1278,7 +1315,13 @@
   let hasVMs = $derived(form.items.some(i => i.item_type === 'vm'))
   let hasFolders = $derived(form.items.some(i => i.item_type === 'folder' && parseItemSettings(i).preset !== 'flash'))
   let hasFlash = $derived(form.items.some(i => i.item_type === 'folder' && parseItemSettings(i).preset === 'flash'))
-  let formFlashUnencrypted = $derived(flashUnencrypted(form, storageList.find(s => s.id === form.storage_dest_id)))
+  let formFlashUnencrypted = $derived.by(() => {
+    const destIds = [
+      form.storage_dest_id,
+      ...(form.secondary_destinations || []).map((sd) => sd.storage_dest_id),
+    ].filter((id) => Number(id) > 0)
+    return destIds.some((id) => flashUnencrypted(form, storageList.find((s) => s.id === id)))
+  })
   let hasPlugins = $derived(form.items.some(i => i.item_type === 'plugin'))
   let hasZFS = $derived(form.items.some(i => i.item_type === 'zfs'))
   let selectedVMItems = $derived(form.items.filter(i => i.item_type === 'vm'))
@@ -1624,6 +1667,7 @@
   {:else}
     <div class="space-y-3">
       {#each filteredJobs as job (job.id)}
+        {@const secNames = secondaryDestinationNames(job, storageList)}
         <div class="bg-surface-2 border border-border rounded-xl p-5 hover:border-vault/30 hover:shadow-sm transition-all {selectedJobs.has(job.id) ? 'ring-1 ring-vault/40' : ''}">
           <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 sm:gap-0">
             <div class="flex-1 min-w-0">
@@ -1724,9 +1768,18 @@
                     Next: {relTimeUntil(nextRuns[String(job.id)])}
                   </span>
                 {/if}
-                <span class="flex items-center gap-1">
-                  <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={PAGE_ICONS['/storage']}/></svg>
-                  {getStorageName(job.storage_dest_id)}
+                <span class="flex items-center gap-1 flex-wrap">
+                  <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={PAGE_ICONS['/storage']}/></svg>
+                  <span>{getStorageName(job.storage_dest_id)}</span>
+                  {#if secNames.length > 0}
+                    <span
+                      class="text-2xs px-1.5 py-0.5 rounded-full bg-surface-3 text-text-muted font-medium max-w-60 truncate"
+                      title={`Secondary destinations: ${secNames.join(', ')}`}
+                      data-job-secondary-badge
+                    >
+                      +{secNames.length} secondary · {secNames.join(', ')}
+                    </span>
+                  {/if}
                 </span>
                 <span class="flex items-center gap-1">
                   <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.shield}/></svg>
@@ -1923,7 +1976,12 @@
         </div>
 
         <div>
-          <label for="storage" class="block text-sm font-medium text-text-muted mb-1.5">Storage Destination</label>
+          <div class="flex items-center justify-between gap-2 mb-1.5">
+            <label for="storage" class="block text-sm font-medium text-text-muted">Storage Destination</label>
+            {#if canUseSecondaryDestinations}
+              <span class="text-xs text-text-dim">Primary</span>
+            {/if}
+          </div>
           <select id="storage" bind:value={form.storage_dest_id}
             class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
             <option value={0}>– Select –</option>
@@ -1951,6 +2009,15 @@
             </div>
           {/if}
         </div>
+
+        {#if canUseSecondaryDestinations && writableStorageList.length > 0}
+          <SecondaryDestinationsSection
+            primaryDestId={form.storage_dest_id}
+            {writableStorageList}
+            bind:secondaryDestinations={form.secondary_destinations}
+            jobRetentionDefaults={{ retention_count: form.retention_count, retention_days: form.retention_days }}
+          />
+        {/if}
       </div>
 
     {/if}
@@ -2874,10 +2941,20 @@
             <span class="text-text-muted">Schedule</span>
             <span class="text-text">{describeSchedule(form.schedule)}</span>
           </div>
-          <div class="flex justify-between">
-            <span class="text-text-muted">Storage</span>
-            <span class="text-text">{getStorageName(form.storage_dest_id)}</span>
+          <div class="flex justify-between gap-4">
+            <span class="text-text-muted">{form.secondary_destinations.length > 0 ? 'Primary Storage' : 'Storage'}</span>
+            <span class="text-text text-right">{getStorageName(form.storage_dest_id)}</span>
           </div>
+          {#if form.secondary_destinations.length > 0}
+            <div class="flex justify-between gap-4">
+              <span class="text-text-muted shrink-0">Additional Destinations</span>
+              <span class="text-text text-right">
+                {form.secondary_destinations
+                  .map((sd) => `${getStorageName(sd.storage_dest_id)}${sd.inherit_retention === false ? ' (custom retention)' : ''}`)
+                  .join(', ')}
+              </span>
+            </div>
+          {/if}
           <div class="flex justify-between">
             <span class="text-text-muted">Backup Type</span>
             <span class="text-text capitalize">{form.backup_type_chain}</span>

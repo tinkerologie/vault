@@ -560,4 +560,11 @@ export const api = {
       timeoutMs: TEST_TIMEOUT_MS,
       acceptConflict: true,
     }),
+
+  // Ignored items (#834)
+  listIgnoredItems: () => request('GET', '/ignored-items'),
+  addIgnoredItem: (itemType, itemName) =>
+    request('POST', '/ignored-items', { item_type: itemType, item_name: itemName }),
+  removeIgnoredItem: (itemType, itemName) =>
+    request('DELETE', `/ignored-items/${encodeURIComponent(itemType)}/${encodeURIComponent(itemName)}`),
 }

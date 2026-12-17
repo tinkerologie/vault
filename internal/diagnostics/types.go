@@ -272,6 +272,7 @@ type JobInfo struct {
 	KeepMonthly       int           `json:"keep_monthly,omitempty"`
 	KeepYearly        int           `json:"keep_yearly,omitempty"`
 	StorageDestID     int64         `json:"storage_dest_id"`
+	SecondaryDestIDs  []int64       `json:"secondary_dest_ids,omitempty"`
 	ItemCount         int           `json:"item_count"`
 	Items             []JobItemInfo `json:"items,omitempty"`
 }

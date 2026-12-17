@@ -142,6 +142,10 @@
   const allProtected = $derived(protection.known && counts.total > 0 && counts.protected === counts.total)
   const unprotectedItems = $derived(protection.items.filter(it => it.state === 'unprotected'))
   const pendingItems = $derived(protection.items.filter(it => it.state === 'pending'))
+  const ignoredItems = $derived(protection.ignored)
+  let showIgnoredItems = $state(false)
+  let unignoringKey = $state('')
+  let unignoreError = $state('')
   const ringColor = $derived(!protection.known || counts.total === 0 ? 'var(--color-border)' : allProtected ? 'var(--color-success)' : readinessPct >= 50 ? 'var(--color-warning)' : 'var(--color-danger)')
   const serverKeyAtRisk = $derived(Boolean(summary?.server_key_at_risk))
   const noOffsiteCopy = $derived(Boolean(summary?.no_offsite_copy))
@@ -151,9 +155,24 @@
 
   function readinessText() {
     if (!protection.known) return "Vault couldn't load protection status, so readiness is unknown."
+    if (counts.total === 0 && counts.ignored > 0) return 'No tracked workloads. All currently discovered items are ignored.'
     if (counts.total === 0) return 'No items to protect yet. Add containers, VMs, or folders to a backup job to get started.'
     if (allProtected) return 'All items are protected and up to date.'
     return `${formatInt(counts.protected)} of ${plural(counts.total, 'item')} protected and up to date.`
+  }
+
+  async function unignoreItem(it) {
+    if (isReplicaMode() || unignoringKey) return
+    unignoringKey = it.key
+    unignoreError = ''
+    try {
+      await api.removeIgnoredItem(it.type, it.name)
+      await refreshSummary()
+    } catch (e) {
+      unignoreError = e.message || `Could not un-ignore ${it.name}`
+    } finally {
+      unignoringKey = ''
+    }
   }
 
   // vault.key is the only key to deduplicated backups (#714). Downloading it in
@@ -256,7 +275,7 @@
               class="transition-all duration-1000" />
           </svg>
           <div class="absolute inset-0 flex items-center justify-center">
-            <span class="text-lg font-bold text-text tabular-nums">{!protection.known || counts.total === 0 ? '—' : `${readinessPct}%`}</span>
+            <span class="text-lg font-bold text-text tabular-nums">{!protection.known ? '—' : counts.total === 0 ? (counts.ignored > 0 ? '0%' : '—') : `${readinessPct}%`}</span>
           </div>
         </div>
         <div class="min-w-0">
@@ -436,6 +455,55 @@
     <!-- Pending and unprotected are different problems, listed apart (#694). -->
     {@render itemList('Pending first backup', 'In a backup job, but not in any restore point yet. They are backed up on the next run.', pendingItems, protectionDot('pending'), 'bg-surface-3')}
     {@render itemList('Unprotected Items', 'These items are not included in any backup job.', unprotectedItems, protectionDot('unprotected'), 'bg-surface-3')}
+
+    {#if ignoredItems.length > 0}
+      <div class="bg-surface-2 border border-border rounded-xl mt-8 overflow-hidden" data-ignored-section>
+        <div class="relative px-5 py-4 flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <h3 class="text-base font-semibold text-text">
+              <button
+                type="button"
+                onclick={() => { showIgnoredItems = !showIgnoredItems }}
+                aria-expanded={showIgnoredItems}
+                aria-controls="recovery-ignored-items"
+                class="text-left after:absolute after:inset-0 after:content-['']"
+              >
+                Ignored <span class="text-sm font-normal text-text-dim tabular-nums">({formatInt(ignoredItems.length)})</span>
+              </button>
+            </h3>
+            <p class="text-xs text-text-muted mt-0.5">Excluded from backup protection tracking and automatic container inclusion.</p>
+          </div>
+          <svg aria-hidden="true" class="w-4 h-4 text-text-muted transition-transform shrink-0 {showIgnoredItems ? 'rotate-180' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronDown}/></svg>
+        </div>
+        {#if showIgnoredItems}
+          <div id="recovery-ignored-items" class="px-5 pb-5 pt-3 border-t border-border">
+            {#if unignoreError}
+              <p class="text-xs text-danger mb-3" role="alert">{unignoreError}</p>
+            {/if}
+            <ul class="space-y-2">
+              {#each ignoredItems as it (it.key)}
+                <li class="flex items-center gap-2 px-3 py-2 rounded-lg bg-surface-3" data-protection-state="ignored">
+                  <div class="w-2 h-2 rounded-full shrink-0 {protectionDot('ignored')}" aria-hidden="true"></div>
+                  <span class="text-sm text-text break-words min-w-0">{it.name}</span>
+                  <span class="text-xs text-text-muted ml-auto shrink-0">{TYPE_TAGS[it.type] ?? it.type}</span>
+                  {#if !isReplicaMode()}
+                    <button
+                      type="button"
+                      onclick={() => unignoreItem(it)}
+                      disabled={unignoringKey === it.key}
+                      aria-label="Un-ignore {it.name}"
+                      class="text-2xs px-2 py-1 rounded-md border border-border bg-surface-2 text-text-muted hover:text-text hover:border-vault/40 transition-colors disabled:opacity-50 shrink-0"
+                    >
+                      {unignoringKey === it.key ? 'Updating…' : 'Un-ignore'}
+                    </button>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+      </div>
+    {/if}
   {/if}
 </div>
 

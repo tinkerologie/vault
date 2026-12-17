@@ -184,7 +184,7 @@
       }
       const jobNameResolver = (id) => jobs.find(j => j.id === id)?.name
       handleProgressMessage(msg, jobNameResolver)
-      if (msg.type === 'item_backup_done') {
+      if (msg.type === 'item_backup_done' && msg.status !== 'failed') {
         liveCumulativeBytes += msg.size_bytes || 0
         if (!liveStartTime) liveStartTime = Date.now()
         const elapsed = (Date.now() - liveStartTime) / 1000
@@ -402,24 +402,29 @@
   const unprotectedCount = $derived(protectionCounts.unprotected)
   const outOfDateCount = $derived(protectionCounts.outOfDate)
   const pendingCount = $derived(protectionCounts.pending)
+  const ignoredItems = $derived(protection.ignored)
+  const ignoredCount = $derived(protectionCounts.ignored)
   // Any unprotected item (not yet in a backup, of any type) → show the CTA.
   const hasUnprotectedItems = $derived(unprotectedCount > 0)
 
   const totalItems = $derived(protectionCounts.total)
   const totalProtected = $derived(protectionCounts.protected)
   const protectionPct = $derived(protectedPercent(protectionCounts))
+  // Neutral state when no workloads are tracked (for example when every
+  // discovered container/VM is ignored): stay at 0% rather than 100% (#834).
+  const noTrackedWorkloads = $derived(protection.known && totalItems === 0)
   // Collapse uses exact membership, not the rounded percentage: 199/200 rounds
   // to 100% but still has an item that must stay visible.
   const fullyProtected = $derived(protection.known && totalItems > 0 && totalProtected === totalItems)
   // Bar goes green only when every item is truly protected and up to date, and
-  // stays neutral while protection is unknown.
-  const protectionBar = $derived(!protection.known ? 'bg-surface-5' : fullyProtected ? 'bg-success' : protectionPct >= 50 ? 'bg-warning' : 'bg-danger')
-  const protectionText = $derived(!protection.known ? 'text-text-dim' : fullyProtected ? 'text-success' : protectionPct >= 50 ? 'text-warning' : 'text-danger')
+  // stays neutral while protection is unknown or no workloads are tracked.
+  const protectionBar = $derived(!protection.known || noTrackedWorkloads ? 'bg-surface-5' : fullyProtected ? 'bg-success' : protectionPct >= 50 ? 'bg-warning' : 'bg-danger')
+  const protectionText = $derived(!protection.known || noTrackedWorkloads ? 'text-text-dim' : fullyProtected ? 'text-success' : protectionPct >= 50 ? 'text-warning' : 'text-danger')
 
   // Collapse the Protection Status panel when everything is covered (issue #211
-  // / E7). Below 100% the panel is always expanded so unprotected/pending items
-  // stay visible; at 100% it collapses by default and the user's manual choice
-  // persists in localStorage.
+  // / E7) or when no workloads are tracked (#834). Below 100% the panel is
+  // always expanded so unprotected/pending items stay visible; at 100% it
+  // collapses by default and the user's manual choice persists in localStorage.
   const PROTECTION_EXPANDED_KEY = 'vault:dash:protectionExpanded'
   let protectionExpandedPref = $state(readProtectionPref())
   function readProtectionPref() {
@@ -428,12 +433,42 @@
       return v === null ? null : v === 'true'
     } catch { return null }
   }
-  const protectionExpanded = $derived(!fullyProtected ? true : (protectionExpandedPref ?? false))
+  const protectionExpanded = $derived((!fullyProtected && !noTrackedWorkloads) ? true : (protectionExpandedPref ?? false))
   let showProtectedItems = $state(false)
+  let showIgnoredItems = $state(false)
+  let busyIgnoredKey = $state('')
   const needsProtectionItems = $derived(
     [...protection.groups.container, ...protection.groups.vm, ...protection.groups.folder, ...protection.groups.flash]
-      .filter((it) => it.state !== 'protected')
+      .filter((it) => it.state !== 'protected' && it.state !== 'ignored')
   )
+
+  async function ignoreItem(it) {
+    if (isReplicaMode() || busyIgnoredKey) return
+    busyIgnoredKey = it.key
+    try {
+      await api.addIgnoredItem(it.type, it.name)
+      await refreshHealthSummary()
+      showToast(`Ignored ${it.name}`, 'success')
+    } catch (e) {
+      showToast(e.message || `Could not ignore ${it.name}`, 'error')
+    } finally {
+      busyIgnoredKey = ''
+    }
+  }
+
+  async function unignoreItem(it) {
+    if (isReplicaMode() || busyIgnoredKey) return
+    busyIgnoredKey = it.key
+    try {
+      await api.removeIgnoredItem(it.type, it.name)
+      await refreshHealthSummary()
+      showToast(`Un-ignored ${it.name}`, 'success')
+    } catch (e) {
+      showToast(e.message || `Could not un-ignore ${it.name}`, 'error')
+    } finally {
+      busyIgnoredKey = ''
+    }
+  }
   const protectedGroups = $derived({
     container: protection.groups.container.filter((it) => it.state === 'protected'),
     vm: protection.groups.vm.filter((it) => it.state === 'protected'),
@@ -829,7 +864,7 @@
     if (id === 'progress') return Boolean(progress.activeRun)
     if (id === 'storageCombined' || id === 'storagePerTarget') return storageCaps.length > 0
     if (id === 'anomalies') return getAnomalyEnabled()
-    if (id === 'protection') return totalItems > 0
+    if (id === 'protection') return totalItems > 0 || ignoredCount > 0
     if (id === 'savings') return storage.some(s => s.dedup_enabled)
     if (id === 'largest') return largestBackups.length > 0
     if (id === 'retention') return jobsWithRetention.length > 0
@@ -1039,8 +1074,8 @@
 {/snippet}
 
 {#snippet tProtected()}
-  {@const ringTone = !protection.known ? 'neutral' : fullyProtected ? 'emerald' : protectionPct >= 50 ? 'amber' : 'rose'}
-  {@const ringStroke = !protection.known ? 'var(--color-surface-4)' : fullyProtected ? 'var(--color-success)' : protectionPct >= 50 ? 'var(--color-warning)' : 'var(--color-danger)'}
+  {@const ringTone = !protection.known || noTrackedWorkloads ? 'neutral' : fullyProtected ? 'emerald' : protectionPct >= 50 ? 'amber' : 'rose'}
+  {@const ringStroke = !protection.known || noTrackedWorkloads ? 'var(--color-surface-4)' : fullyProtected ? 'var(--color-success)' : protectionPct >= 50 ? 'var(--color-warning)' : 'var(--color-danger)'}
   {@const litBlocks = protection.known ? Math.round((protectionPct / 100) * RETRO_RING_BLOCKS.length) : 0}
   <div class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col retro-stat-tile">
     {@render mHead(CATALOG.protected.icon, 'Protected', ringTone)}
@@ -1049,6 +1084,8 @@
         <p class="text-metric leading-none font-bold text-text tabular-nums">{protection.known ? formatInt(totalProtected) : '–'}<span class="text-base text-text-dim font-semibold">/{formatInt(totalItems)}</span></p>
         {#if !protection.known}
           <p class="text-2xs text-text-dim mt-1.5 font-medium">Protection status unavailable</p>
+        {:else if noTrackedWorkloads}
+          <p class="text-2xs text-text-dim mt-1.5 font-medium">No tracked workloads</p>
         {:else if fullyProtected}
           <p class="text-2xs text-success mt-1.5 font-medium">All items protected</p>
         {:else}
@@ -1145,6 +1182,7 @@
     {@const overallPct = progress.overallTotal > 0 ? Math.min(100, Math.round((((progress.overallDone + progress.overallFailed) + (activeItemPct / 100)) / progress.overallTotal) * 100)) : activeItemPct}
     {@const elapsedStr = progress.elapsedSec >= 3600 ? `${Math.floor(progress.elapsedSec / 3600)}h ${Math.floor((progress.elapsedSec % 3600) / 60)}m` : progress.elapsedSec >= 60 ? `${Math.floor(progress.elapsedSec / 60)}m ${progress.elapsedSec % 60}s` : `${progress.elapsedSec}s`}
     {@const activeRunLabel = progress.activeRun.run_type === 'restore' ? 'Restore in progress' : 'Backup in progress'}
+    {@const liveDests = Object.values(progress.destinationProgress || {})}
     <!-- Not a live region: the timer and counts change every second (#686). The
          page's progress announcer speaks for start, phase and finish. -->
     <div class="bg-surface-2 border border-vault/30 rounded-xl p-3.5">
@@ -1176,6 +1214,16 @@
         <ItemProgress item={progress.currentItem} runType={progress.activeRun.run_type} />
       {/if}
       {#if progress.phaseMessage}<p class="text-2xs text-warning animate-pulse mt-1">{progress.phaseMessage}</p>{/if}
+      {#if liveDests.length > 1 || liveDests.some((d) => d.role === 'secondary')}
+        <div class="flex flex-wrap gap-1.5 mt-2" data-live-destinations>
+          {#each liveDests as d (d.storage_dest_id)}
+            <span class="inline-flex items-center gap-1 text-2xs px-1.5 py-0.5 rounded bg-surface-3 text-text-muted">
+              <span class="font-medium text-text">{d.storage_dest_name}</span>
+              <span class="capitalize text-text-dim">{d.status}</span>
+            </span>
+          {/each}
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col">
@@ -1268,8 +1316,32 @@
       {@render pendingBadge()}
     {:else if it.state === 'unknown'}
       <span class="text-2xs text-text-dim shrink-0">status unknown</span>
+    {:else if it.state === 'ignored'}
+      <span class="text-2xs text-text-dim shrink-0">ignored</span>
+      {#if !isReplicaMode()}
+        <button
+          type="button"
+          onclick={() => unignoreItem(it)}
+          disabled={busyIgnoredKey === it.key}
+          aria-label="Un-ignore {it.name}"
+          class="text-2xs px-2 py-1 rounded-md border border-border bg-surface-2 text-text-muted hover:text-text hover:border-vault/40 transition-colors disabled:opacity-50 shrink-0"
+        >
+          {busyIgnoredKey === it.key ? 'Updating…' : 'Un-ignore'}
+        </button>
+      {/if}
     {:else}
       <span class="text-2xs text-text-dim shrink-0">unprotected</span>
+      {#if (it.type === 'container' || it.type === 'vm') && !isReplicaMode()}
+        <button
+          type="button"
+          onclick={() => ignoreItem(it)}
+          disabled={busyIgnoredKey === it.key}
+          aria-label="Ignore {it.name}"
+          class="text-2xs px-2 py-1 rounded-md border border-border bg-surface-2 text-text-muted hover:text-text hover:border-vault/40 transition-colors disabled:opacity-50 shrink-0"
+        >
+          {busyIgnoredKey === it.key ? 'Ignoring…' : 'Ignore'}
+        </button>
+      {/if}
     {/if}
   </div>
 {/snippet}
@@ -1290,24 +1362,31 @@
 {/snippet}
 
 {#snippet tProtection()}
-  {#if totalItems > 0}
+  {#if totalItems > 0 || ignoredCount > 0}
     <div class="bg-surface-2 border border-border rounded-xl">
       <div class="px-4 py-3 flex items-center justify-between gap-2 flex-wrap {protectionExpanded ? 'border-b border-border' : ''}">
         <div class="flex items-center gap-2 min-w-0 flex-wrap">
-          <span class="w-6 h-6 rounded-lg {fullyProtected ? 'bg-hue-emerald-bg/15 text-hue-emerald' : 'bg-hue-amber-bg/15 text-hue-amber'} flex items-center justify-center shrink-0"><svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={CATALOG.protection.icon}/></svg></span>
+          <span class="w-6 h-6 rounded-lg {noTrackedWorkloads ? 'bg-surface-3 text-text-muted' : fullyProtected ? 'bg-hue-emerald-bg/15 text-hue-emerald' : 'bg-hue-amber-bg/15 text-hue-amber'} flex items-center justify-center shrink-0"><svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={CATALOG.protection.icon}/></svg></span>
           <span class="text-2xs font-semibold uppercase tracking-wider text-text-muted">Protection</span>
           {#if protection.known}
-            <span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 {fullyProtected ? 'bg-success/15 text-success' : protectionPct >= 50 ? 'bg-warning/15 text-warning' : 'bg-danger/15 text-danger'}">
-              {formatInt(totalProtected)}/{formatInt(totalItems)} protected · {protectionPct}%
-            </span>
-            {#if outOfDateCount > 0}<span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 bg-warning/15 text-warning">{formatInt(outOfDateCount)} out of date</span>{/if}
+            {#if noTrackedWorkloads}
+              <span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 bg-surface-3 text-text-muted">
+                No tracked workloads · 0%
+              </span>
+            {:else}
+              <span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 {fullyProtected ? 'bg-success/15 text-success' : protectionPct >= 50 ? 'bg-warning/15 text-warning' : 'bg-danger/15 text-danger'}">
+                {formatInt(totalProtected)}/{formatInt(totalItems)} protected · {protectionPct}%
+              </span>
+              {#if outOfDateCount > 0}<span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 bg-warning/15 text-warning">{formatInt(outOfDateCount)} out of date</span>{/if}
+            {/if}
+            {#if ignoredCount > 0}<span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 bg-surface-3 text-text-muted">{formatInt(ignoredCount)} ignored</span>{/if}
           {:else}
             <span class="text-xs px-2 py-0.5 rounded-full font-medium shrink-0 bg-surface-3 text-text-muted">Status unknown</span>
           {/if}
         </div>
         {#if hasUnprotectedItems && !isReplicaMode()}
           <a href="#/jobs" class="text-xs text-vault-text hover:underline transition-colors font-medium">+ Add to Backup</a>
-        {:else if fullyProtected}
+        {:else if fullyProtected || noTrackedWorkloads}
           <button onclick={toggleProtection} aria-expanded={protectionExpanded} class="flex items-center gap-1 text-xs font-medium text-text-muted hover:text-text transition-colors">
             {protectionExpanded ? 'Hide items' : 'Show items'}
             <svg aria-hidden="true" class="w-4 h-4 transition-transform {protectionExpanded ? 'rotate-180' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronDown}/></svg>
@@ -1316,11 +1395,15 @@
       </div>
       {#if protectionExpanded}
         <div class="p-5">
-          <div class="w-full h-2 bg-surface-4 rounded-full overflow-hidden mb-5">
-            <div class="h-full rounded-full transition-[width] duration-500 ease-[cubic-bezier(0.23,1,0.32,1)] {protectionBar}" style="width: {protection.known ? protectionPct : 0}%"></div>
-          </div>
+          {#if totalItems > 0}
+            <div class="w-full h-2 bg-surface-4 rounded-full overflow-hidden mb-5">
+              <div class="h-full rounded-full transition-[width] duration-500 ease-[cubic-bezier(0.23,1,0.32,1)] {protectionBar}" style="width: {protection.known ? protectionPct : 0}%"></div>
+            </div>
+          {/if}
           <div class="space-y-6">
-            {#if needsProtectionItems.length > 0}
+            {#if noTrackedWorkloads}
+              <p class="text-sm text-text-muted">No tracked workloads. All currently discovered items are ignored.</p>
+            {:else if needsProtectionItems.length > 0}
               <div>
                 <div class="flex items-center gap-2 mb-3">
                   <svg aria-hidden="true" class="w-4 h-4 text-warning" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
@@ -1355,6 +1438,24 @@
               {@render protGroup('Virtual Machines', 'text-hue-purple', ITEM_TYPE_ICONS.vm, protection.groups.vm)}
               {@render protGroup('Folders', 'text-text-muted', ICONS.folder, protection.groups.folder)}
               {@render protGroup('Flash Drive', 'text-text-muted', ITEM_TYPE_ICONS.flash, protection.groups.flash)}
+            {/if}
+            {#if ignoredItems.length > 0}
+              <div class="{totalItems > 0 ? 'pt-4 border-t border-border' : ''}" data-ignored-section>
+                <button
+                  type="button"
+                  onclick={() => { showIgnoredItems = !showIgnoredItems }}
+                  aria-expanded={showIgnoredItems}
+                  class="flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
+                >
+                  <svg aria-hidden="true" class="w-4 h-4 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] {showIgnoredItems ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+                  <span class="tabular-nums">Ignored ({formatInt(ignoredItems.length)})</span>
+                </button>
+                {#if showIgnoredItems}
+                  <div class="prot-item-grid grid gap-1.5 mt-4" in:fly={{ y: prefersReducedMotion() ? 0 : -4, duration: prefersReducedMotion() ? 0 : 150, easing: cubicOut }} out:fade={{ duration: prefersReducedMotion() ? 0 : 100 }}>
+                    {#each ignoredItems as it (it.key)}{@render protItemRow(it)}{/each}
+                  </div>
+                {/if}
+              </div>
             {/if}
           </div>
         </div>
@@ -1402,7 +1503,7 @@
     {@render mHead(CATALOG.recovery.icon, 'Recovery readiness')}
     <p class="text-metric leading-none font-bold tabular-nums {protectionText}">{protection.known ? `${protectionPct}%` : '–'}</p>
     <div class="h-1.5 bg-surface-4 rounded-full overflow-hidden mt-2.5"><div class="h-full {protectionBar}" style="width: {protection.known ? protectionPct : 0}%"></div></div>
-    <p class="text-2xs text-text-muted mt-1.5 tabular-nums">{#if protection.known}{formatInt(totalProtected)} of {formatInt(totalItems)} protected{#if outOfDateCount > 0} · {formatInt(outOfDateCount)} out of date{/if}{:else}Protection status unavailable{/if}</p>
+    <p class="text-2xs text-text-muted mt-1.5 tabular-nums">{#if protection.known}{#if noTrackedWorkloads}No tracked workloads{:else}{formatInt(totalProtected)} of {formatInt(totalItems)} protected{#if outOfDateCount > 0} · {formatInt(outOfDateCount)} out of date{/if}{/if}{:else}Protection status unavailable{/if}</p>
   </a>
 {/snippet}
 

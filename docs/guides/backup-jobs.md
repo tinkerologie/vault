@@ -223,7 +223,19 @@ The restore uses the local values for `mountpoint`, `canmount`, and `overlay`, o
 
 ### Step 2 — Where & when
 
-Select which storage destination this job will write to. If you have not added one yet, save the wizard and go to **Storage** first — see [Storage Destinations](storage-destinations.md). This step also sets the schedule.
+Select the **Primary** storage destination this job will write to. If you have not added one yet, use **Add storage** right inside the wizard or go to **Storage** first — see [Storage Destinations](storage-destinations.md). This step also sets the schedule.
+
+#### Multiple Storage Destinations (Primary + Secondary)
+
+Any standard Backup Job can attach zero or more **Additional Destinations** alongside its required **Primary Destination** so you can write local and offsite copies in one run without stopping containers twice.
+
+- **Single-capture fan-out.** During a Backup Run, Vault stops containers only once per item or Container Group, captures each item once to a frozen local capture (your local Primary Destination or the Staging Area), restarts containers immediately, and then delivers concurrently (bounded by the Job's upload concurrency) to the Primary and every Secondary Destination.
+- **Any mix of Classic and Deduplicated Destinations.** You can combine Classic and Deduplicated Destinations freely (Classic + Classic, Dedup + Dedup, or Classic + Dedup). Each Deduplicated Destination streams into its own chunk repository with its own keys and chunk index.
+- **Independent Backup Chains.** Every Destination that succeeds creates its own Restore Point and maintains an independent Backup Chain (`parent_restore_point_id` scoped per `(Job, Destination)`). When a newly attached or lagging Destination has no baseline for an incremental or differential Job, Vault takes one shared full capture on that run (so containers still stop only once) and records a self-contained Full Backup on each Destination — with Deduplicated Destinations automatically deduplicating unchanged chunks — before subsequent runs resume incremental or differential backups across all Destinations.
+- **Optional per-Destination retention.** Each Secondary Destination inherits the Job's Retention Policy by default (**Inherit Job retention**). Uncheck it to set an independent simple retention (`Keep Last` / `Keep For`) or Long-Term Retention (LTR) policy for that Destination; pruning runs independently per `(Job, Destination)`.
+- **Partial failures, retries, and Verification.** If the Primary Destination fails, Vault still delivers to healthy Secondary Destinations. When at least one Destination succeeds and one or more fail, the Backup Run finishes as a **Partial Backup** (keeping succeeded Restore Points usable), records per-Destination status and errors in **History**, and skips automatic full-Job retries so healthy containers are not stopped again. Automatic retries still fire when every Destination fails. Post-backup and scheduled Verification check all Destinations on the Job.
+- **Restoring from a Secondary copy.** On the **Restore** page, Restore Points display their Destination badge. When a Backup Run produced copies on multiple Destinations, Vault recommends the Primary Destination copy by default and provides a Destination filter so you can explicitly choose and restore from any Secondary copy.
+- **Lifecycle.** Removing a Secondary Destination from a Job keeps its existing Restore Points available for recovery. Deleting a Storage Destination that is only used as a Secondary detaches it from those Jobs with a confirmation notice without disabling them, whereas deleting a Primary Destination keeps the existing Primary guard. Secondary Destinations are not available on Replicated Jobs or Imported History Jobs.
 
 #### Schedule
 

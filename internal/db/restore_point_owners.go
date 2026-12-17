@@ -18,7 +18,8 @@ func (d *DB) ListRestorePointOwners(destID, excludeJobID int64) ([]RestorePointO
 		  FROM restore_points rp
 		  JOIN jobs j ON j.id = rp.job_id
 		 WHERE rp.job_id <> ? AND rp.storage_path <> ''
-		   AND (j.storage_dest_id = ? OR j.storage_dest_id IS NULL)`,
+		   AND (COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) = ?
+		        OR COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) IS NULL)`,
 		excludeJobID, destID)
 	if err != nil {
 		return nil, err

@@ -62,38 +62,52 @@ func (r *Runner) RunScheduledVerify(jobID int64, mode string) {
 		log.Printf("runner: scheduled verify: cannot load job %d: %v", jobID, err)
 		return
 	}
-	rp, err := r.db.GetLastRestorePoint(jobID)
-	if err != nil {
-		log.Printf("runner: scheduled verify: job %d (%s) has no restore points yet, skipping", jobID, job.Name)
+	// Scheduled verification covers every Destination attached to the Job
+	// (Primary + all Secondary Destinations, #803 / ADR 0014), verifying each
+	// Destination's latest Restore Point independently.
+	destIDs := job.AllStorageDestIDs()
+	if len(destIDs) == 0 {
+		log.Printf("runner: scheduled verify: job %d (%s) has no storage destinations, skipping", jobID, job.Name)
 		return
 	}
-	// #290: a deep verify streams and re-hashes every chunk, saturating the
-	// destination's disk/network. If a backup is already running against the
-	// same destination, starting one now turns that backup into an apparent
-	// freeze from heavy contention. Defer the deep verify to its next
-	// scheduled tick and surface why, rather than piling onto the destination.
-	// Quick verify only issues HEADs, so it is cheap enough to let through.
-	if VerifyMode(mode) == VerifyModeDeep {
-		if active, cerr := r.db.CountRunningBackupsOnDestination(job.StorageDestID); cerr != nil {
-			log.Printf("runner: scheduled verify: job %d (%s): could not check for active backups, proceeding: %v", jobID, job.Name, cerr)
-		} else if active > 0 {
-			msg := fmt.Sprintf("Deep verify for %q deferred: a backup is running on the same storage destination", job.Name)
-			log.Printf("runner: scheduled verify: %s (active backups=%d); will retry at the next scheduled verify", msg, active)
-			r.logActivity("info", "verify", msg, structuredDetails(map[string]any{
-				"job_id":          jobID,
-				"storage_dest_id": job.StorageDestID,
-				"active_backups":  active,
-			}))
-			return
+	var verifiedAny bool
+	for _, destID := range destIDs {
+		rp, rpErr := r.db.GetLastRestorePointForDest(jobID, destID)
+		if rpErr != nil {
+			continue
 		}
+		verifiedAny = true
+		// #290: a deep verify streams and re-hashes every chunk, saturating the
+		// destination's disk/network. If a backup is already running against the
+		// same destination, starting one now turns that backup into an apparent
+		// freeze from heavy contention. Defer the deep verify to its next
+		// scheduled tick and surface why, rather than piling onto the destination.
+		// Quick verify only issues HEADs, so it is cheap enough to let through.
+		if VerifyMode(mode) == VerifyModeDeep {
+			if active, cerr := r.db.CountRunningBackupsOnDestination(destID); cerr != nil {
+				log.Printf("runner: scheduled verify: job %d (%s) dest %d: could not check for active backups, proceeding: %v", jobID, job.Name, destID, cerr)
+			} else if active > 0 {
+				msg := fmt.Sprintf("Deep verify for %q deferred: a backup is running on the same storage destination", job.Name)
+				log.Printf("runner: scheduled verify: %s (dest=%d, active backups=%d); will retry at the next scheduled verify", msg, destID, active)
+				r.logActivity("info", "verify", msg, structuredDetails(map[string]any{
+					"job_id":          jobID,
+					"storage_dest_id": destID,
+					"active_backups":  active,
+				}))
+				continue
+			}
+		}
+		id, vErr := r.RunVerify(rp, VerifyMode(mode))
+		if vErr != nil {
+			log.Printf("runner: scheduled verify: dispatch failed for job %d dest %d: %v", jobID, destID, vErr)
+			continue
+		}
+		log.Printf("runner: scheduled verify queued for job %d (%s), dest=%d, mode=%s, verify_run_id=%d, restore_point_id=%d",
+			jobID, job.Name, destID, mode, id, rp.ID)
 	}
-	id, err := r.RunVerify(rp, VerifyMode(mode))
-	if err != nil {
-		log.Printf("runner: scheduled verify: dispatch failed for job %d: %v", jobID, err)
-		return
+	if !verifiedAny {
+		log.Printf("runner: scheduled verify: job %d (%s) has no restore points yet, skipping", jobID, job.Name)
 	}
-	log.Printf("runner: scheduled verify queued for job %d (%s), mode=%s, verify_run_id=%d, restore_point_id=%d",
-		jobID, job.Name, mode, id, rp.ID)
 }
 
 // RunVerify executes a verification of one restore point. It returns the
@@ -108,9 +122,10 @@ func (r *Runner) RunVerify(rp db.RestorePoint, mode VerifyMode) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("loading job for restore point %d: %w", rp.ID, err)
 	}
-	dest, err := r.db.GetStorageDestination(job.StorageDestID)
+	destID := db.EffectiveStorageDestID(rp, job)
+	dest, err := r.db.GetStorageDestination(destID)
 	if err != nil {
-		return 0, fmt.Errorf("loading storage destination %d: %w", job.StorageDestID, err)
+		return 0, fmt.Errorf("loading storage destination %d: %w", destID, err)
 	}
 	if !r.tryMarkStart() {
 		return 0, ErrRunnerDraining

@@ -78,21 +78,26 @@ func (h *SettingsHandler) uploadBudgetWarnings(limit int64) ([]UploadBudgetWarni
 		return nil, fmt.Errorf("listing jobs: %w", err)
 	}
 	for _, j := range jobs {
-		i, ok := s3Dests[j.StorageDestID]
-		if !ok || !j.Enabled {
+		if !j.Enabled {
 			continue
 		}
-		est, err := storage.S3UploadBufferBytes(dests[i].Config, j.EffectiveUploadConcurrency())
-		if err != nil || est <= limit {
-			continue
+		for _, destID := range j.AllStorageDestIDs() {
+			i, ok := s3Dests[destID]
+			if !ok {
+				continue
+			}
+			est, err := storage.S3UploadBufferBytes(dests[i].Config, j.EffectiveUploadConcurrency())
+			if err != nil || est <= limit {
+				continue
+			}
+			out = append(out, UploadBudgetWarning{
+				JobID:         j.ID,
+				JobName:       j.Name,
+				Destination:   dests[i].Name,
+				EstimateBytes: est,
+				LimitBytes:    limit,
+			})
 		}
-		out = append(out, UploadBudgetWarning{
-			JobID:         j.ID,
-			JobName:       j.Name,
-			Destination:   dests[i].Name,
-			EstimateBytes: est,
-			LimitBytes:    limit,
-		})
 	}
 	return out, nil
 }

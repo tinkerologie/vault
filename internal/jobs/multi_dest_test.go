@@ -1,0 +1,300 @@
+package jobs_test
+
+import (
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/jobs"
+	"github.com/tinkerologie/vault/internal/runner"
+)
+
+type recordingCleanupRunner struct {
+	mu       sync.Mutex
+	cleanups map[int64][]string
+}
+
+func (r *recordingCleanupRunner) Status() runner.RunStatus { return runner.RunStatus{} }
+func (r *recordingCleanupRunner) CancelJob(int64) error    { return nil }
+func (r *recordingCleanupRunner) Broadcast(map[string]any) {}
+func (r *recordingCleanupRunner) CleanupJobStorageAsync(_ int64, _ string, dest db.StorageDestination, paths []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cleanups == nil {
+		r.cleanups = map[int64][]string{}
+	}
+	r.cleanups[dest.ID] = append(r.cleanups[dest.ID], paths...)
+}
+
+func TestIntakeSecondaryDestinationsValidationAndLifecycle(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	rootDir := t.TempDir()
+	primDir := filepath.Join(rootDir, "primary")
+	secDir := filepath.Join(rootDir, "secondary")
+	srcDir := filepath.Join(rootDir, "source")
+
+	primID, _ := d.CreateStorageDestination(db.StorageDestination{Name: "primary", Type: "local", Config: `{"path":"` + primDir + `"}`})
+	secID, _ := d.CreateStorageDestination(db.StorageDestination{Name: "secondary", Type: "local", Config: `{"path":"` + secDir + `"}`})
+	roID, _ := d.CreateStorageDestination(db.StorageDestination{Name: "legacy-ro", Type: "local", Config: `{"path":"/tmp/ro"}`, ReadOnly: true})
+	overlapID, _ := d.CreateStorageDestination(db.StorageDestination{Name: "overlap", Type: "local", Config: `{"path":"` + srcDir + `"}`})
+
+	fakeRunner := &recordingCleanupRunner{}
+	intake := jobs.New(d, fakeRunner, nil, nil, nil)
+
+	validItem := db.JobItem{ItemType: "folder", ItemName: "docs", ItemID: srcDir, Settings: `{"path":"` + srcDir + `"}`}
+
+	cases := []struct {
+		name    string
+		job     db.Job
+		items   []db.JobItem
+		wantErr string
+	}{
+		{
+			name: "zero secondary id",
+			job: db.Job{
+				Name: "bad-zero", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: 0, InheritRetention: true}},
+			},
+			wantErr: "positive integer",
+		},
+		{
+			name: "secondary equals primary",
+			job: db.Job{
+				Name: "bad-same", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: primID, InheritRetention: true}},
+			},
+			wantErr: "cannot match the primary",
+		},
+		{
+			name: "duplicate secondary",
+			job: db.Job{
+				Name: "bad-dup", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{
+					{StorageDestID: secID, InheritRetention: true},
+					{StorageDestID: secID, InheritRetention: true},
+				},
+			},
+			wantErr: "duplicate secondary",
+		},
+		{
+			name: "non-existent secondary",
+			job: db.Job{
+				Name: "bad-missing", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: 99999, InheritRetention: true}},
+			},
+			wantErr: "not found",
+		},
+		{
+			name: "read-only legacy secondary",
+			job: db.Job{
+				Name: "bad-ro", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: roID, InheritRetention: true}},
+			},
+			wantErr: "read-only legacy",
+		},
+		{
+			name: "replicated job with secondary",
+			job: db.Job{
+				Name: "bad-repl", StorageDestID: primID, SourceID: 1,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+			},
+			wantErr: "replicated jobs",
+		},
+		{
+			name: "legacy history job with secondary",
+			job: db.Job{
+				Name: "bad-hist", StorageDestID: primID, JobKind: db.JobKindLegacyHistory,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+			},
+			wantErr: "legacy history jobs",
+		},
+		{
+			name: "negative retention_count override",
+			job: db.Job{
+				Name: "bad-ret-count", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: false, RetentionCount: -1}},
+			},
+			wantErr: "retention_count",
+		},
+		{
+			name: "negative retention_days override",
+			job: db.Job{
+				Name: "bad-ret-days", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: false, RetentionDays: -1}},
+			},
+			wantErr: "retention_days",
+		},
+		{
+			name: "negative LTR override",
+			job: db.Job{
+				Name: "bad-ltr", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: false, KeepWeekly: -2}},
+			},
+			wantErr: "LTR retention",
+		},
+		{
+			name: "secondary overlaps folder source",
+			job: db.Job{
+				Name: "bad-overlap", StorageDestID: primID,
+				SecondaryDestinations: []db.JobDestination{{StorageDestID: overlapID, InheritRetention: true}},
+			},
+			items:   []db.JobItem{validItem},
+			wantErr: "overlaps",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := intake.Create(tc.job, tc.items)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if _, ok := jobs.IsValidation(err); !ok {
+				t.Fatalf("expected ValidationError, got %T: %v", err, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	// Verify atomic rollback: zero jobs created so far.
+	if all, _ := d.ListJobs(); len(all) != 0 {
+		t.Fatalf("expected 0 jobs after rejected creates, got %d", len(all))
+	}
+
+	// Create a valid multi-dest job.
+	created, _, err := intake.Create(db.Job{
+		Name:          "valid-multi",
+		StorageDestID: primID,
+		SecondaryDestinations: []db.JobDestination{
+			{StorageDestID: secID, InheritRetention: false, RetentionCount: 2},
+		},
+	}, []db.JobItem{validItem})
+	if err != nil {
+		t.Fatalf("Create valid multi-dest: %v", err)
+	}
+	if len(created.SecondaryDestinations) != 1 || created.SecondaryDestinations[0].StorageDestID != secID {
+		t.Fatalf("unexpected SecondaryDestinations: %+v", created.SecondaryDestinations)
+	}
+
+	// Reject switching Primary to existing Secondary when SecondaryDestinations is omitted.
+	swapPrimary := created
+	swapPrimary.StorageDestID = secID
+	swapPrimary.SecondaryDestinations = nil
+	if _, _, err := intake.Update(created.ID, swapPrimary, nil); err == nil || !strings.Contains(err.Error(), "already attached as a secondary") {
+		t.Fatalf("expected collision error when switching primary to attached secondary, got %v", err)
+	}
+
+	// Record restore points on both destinations, then detach secondary and verify RP survives.
+	runID, _ := d.CreateJobRun(db.JobRun{JobID: created.ID, Status: "completed", BackupType: "full"})
+	_, _ = d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: created.ID, StorageDestID: primID, BackupType: "full", StoragePath: "valid-multi/r1"})
+	secRPID, _ := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: created.ID, StorageDestID: secID, BackupType: "full", StoragePath: "valid-multi/r1"})
+
+	detach := created
+	detach.SecondaryDestinations = []db.JobDestination{}
+	detached, _, err := intake.Update(created.ID, detach, nil)
+	if err != nil {
+		t.Fatalf("Update detach: %v", err)
+	}
+	if len(detached.SecondaryDestinations) != 0 {
+		t.Fatalf("expected 0 secondary destinations after detach, got %d", len(detached.SecondaryDestinations))
+	}
+	if rp, err := d.GetRestorePoint(secRPID); err != nil || rp.StorageDestID != secID {
+		t.Fatalf("detaching secondary must preserve its Restore Point, got %+v, %v", rp, err)
+	}
+
+	// Delete with DeleteFiles=true cleans up BOTH Primary and detached Secondary destinations!
+	outcome, err := intake.Delete(created.ID, jobs.DeleteOptions{DeleteFiles: true})
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if !outcome.CleanupStarted {
+		t.Fatalf("expected CleanupStarted=true")
+	}
+	if len(fakeRunner.cleanups[primID]) != 1 || len(fakeRunner.cleanups[secID]) != 1 {
+		t.Fatalf("expected cleanup on both primary (%d) and secondary (%d), got %+v", primID, secID, fakeRunner.cleanups)
+	}
+
+	// Reject secondary destinations on Replicated Jobs and Legacy History Jobs.
+	if _, _, err := intake.Create(db.Job{
+		Name: "replicated-sec", StorageDestID: primID, SourceID: 1,
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, []db.JobItem{validItem}); err == nil || !strings.Contains(err.Error(), "replicated jobs") {
+		t.Fatalf("expected replicated job secondary rejection, got %v", err)
+	}
+	if _, _, err := intake.Create(db.Job{
+		Name: "legacy-sec", StorageDestID: primID, JobKind: db.JobKindLegacyHistory,
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, []db.JobItem{validItem}); err == nil || !strings.Contains(err.Error(), "legacy history") {
+		t.Fatalf("expected legacy history job secondary rejection, got %v", err)
+	}
+
+	// Delete with DeleteFiles=true when a job still has an attached secondary dest,
+	// and when a restore point references a deleted destination (skipped gracefully).
+	attachedJob, _, err := intake.Create(db.Job{
+		Name: "attached-del", StorageDestID: primID,
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, []db.JobItem{validItem})
+	if err != nil {
+		t.Fatalf("Create attached-del: %v", err)
+	}
+	goneDestID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name: "gone-sec", Type: "local", Config: `{"path":"` + filepath.Join(t.TempDir(), "gone") + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run2, _ := d.CreateJobRun(db.JobRun{JobID: attachedJob.ID, Status: "completed", BackupType: "full"})
+	_, _ = d.CreateRestorePoint(db.RestorePoint{JobRunID: run2, JobID: attachedJob.ID, StorageDestID: goneDestID, BackupType: "full", StoragePath: "attached-del/r1"})
+	_ = d.DeleteStorageDestination(goneDestID)
+	if out2, err := intake.Delete(attachedJob.ID, jobs.DeleteOptions{DeleteFiles: true}); err != nil || !out2.CleanupStarted {
+		t.Fatalf("Delete attached-del with deleted RP dest: out=%+v err=%v", out2, err)
+	}
+
+	// Delete with DeleteFiles=true refuses if any RP resides on a read-only legacy destination.
+	roJob, _, err := intake.Create(db.Job{
+		Name: "ro-rp-del", StorageDestID: primID,
+	}, []db.JobItem{validItem})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run3, _ := d.CreateJobRun(db.JobRun{JobID: roJob.ID, Status: "completed", BackupType: "full"})
+	_, _ = d.CreateRestorePoint(db.RestorePoint{JobRunID: run3, JobID: roJob.ID, StorageDestID: roID, BackupType: "full", StoragePath: "ro-rp-del/r1"})
+	if _, err := intake.Delete(roJob.ID, jobs.DeleteOptions{DeleteFiles: true}); err == nil || !strings.Contains(err.Error(), "read-only legacy") {
+		t.Fatalf("expected read-only legacy delete refusal, got %v", err)
+	}
+
+	// Reject adding secondary destinations on Update of existing legacy history and replicated jobs.
+	legacyID, err := d.CreateJob(db.Job{Name: "existing-legacy", StorageDestID: primID, JobKind: db.JobKindLegacyHistory, BackupTypeChain: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := intake.Update(legacyID, db.Job{
+		Name: "existing-legacy", StorageDestID: primID, BackupTypeChain: "full",
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, nil); err == nil || !strings.Contains(err.Error(), "legacy history") {
+		t.Fatalf("expected Update legacy secondary rejection, got %v", err)
+	}
+	srcID, err := d.CreateReplicationSource(db.ReplicationSource{Name: "peer", Type: "remote_vault", URL: "http://peer.local", StorageDestID: primID, Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replicatedID, err := d.CreateReplicatedJob(db.Job{Name: "[peer] rep", StorageDestID: primID, SourceID: srcID, BackupTypeChain: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := intake.Update(replicatedID, db.Job{
+		Name: "[peer] rep", StorageDestID: primID, BackupTypeChain: "full",
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, nil); err == nil || !strings.Contains(err.Error(), "replicated jobs") {
+		t.Fatalf("expected Update replicated secondary rejection, got %v", err)
+	}
+}

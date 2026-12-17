@@ -16,12 +16,16 @@ type jobSQL interface {
 
 // JobMutationState holds the persisted records used to check a pending Job
 // mutation. Current is nil on create. A zero destination ID leaves Destination
-// empty and DestinationFound false.
+// empty and DestinationFound false. SecondaryDestinations maps each requested
+// secondary storage destination ID that exists in storage_destinations to its
+// record so Job Intake can validate existence, read-only status, and local
+// path overlap under the write lock without re-entering the pool.
 type JobMutationState struct {
-	Current          *Job
-	Items            []JobItem
-	Destination      StorageDestination
-	DestinationFound bool
+	Current               *Job
+	Items                 []JobItem
+	Destination           StorageDestination
+	DestinationFound      bool
+	SecondaryDestinations map[int64]StorageDestination
 }
 
 // CreateJobWithItems inserts the Job and its items in one transaction.
@@ -66,6 +70,38 @@ func (d *DB) saveJobWithItems(ctx context.Context, job Job, items []JobItem, che
 		}
 		state.Destination, state.DestinationFound = dest, err == nil
 	}
+	if len(job.SecondaryDestinations) > 0 {
+		state.SecondaryDestinations = make(map[int64]StorageDestination, len(job.SecondaryDestinations))
+		for _, sd := range job.SecondaryDestinations {
+			if sd.StorageDestID <= 0 {
+				continue
+			}
+			if _, seen := state.SecondaryDestinations[sd.StorageDestID]; seen {
+				continue
+			}
+			dest, err := d.getStorageDestination(ctx, tx, sd.StorageDestID)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return Job{}, nil, fmt.Errorf("read secondary destination %d: %w", sd.StorageDestID, err)
+			}
+			if err == nil {
+				state.SecondaryDestinations[sd.StorageDestID] = dest
+			}
+		}
+	} else if !create && job.SecondaryDestinations == nil && state.Current != nil && len(state.Current.SecondaryDestinations) > 0 {
+		// Preserving existing secondary destinations when omitted on Update:
+		// load them so folderSourceOverlap checks still cover them if items
+		// changed in this update.
+		state.SecondaryDestinations = make(map[int64]StorageDestination, len(state.Current.SecondaryDestinations))
+		for _, sd := range state.Current.SecondaryDestinations {
+			dest, err := d.getStorageDestination(ctx, tx, sd.StorageDestID)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return Job{}, nil, fmt.Errorf("read existing secondary destination %d: %w", sd.StorageDestID, err)
+			}
+			if err == nil {
+				state.SecondaryDestinations[sd.StorageDestID] = dest
+			}
+		}
+	}
 	if check != nil {
 		if err := check(state); err != nil {
 			return Job{}, nil, err
@@ -102,8 +138,27 @@ func (d *DB) saveJobWithItems(ctx context.Context, job Job, items []JobItem, che
 			return Job{}, nil, fmt.Errorf("insert job item: %w", err)
 		}
 	}
+	// Adding a container or VM to a standard Job automatically removes it from
+	// ignored_items inside the same transaction (#834). Legacy History Jobs are
+	// read-only imported records and never alter active ignore state.
+	if !job.IsLegacyHistory() && len(items) > 0 {
+		if err := deleteIgnoredItemsForJobItems(ctx, tx, items); err != nil {
+			return Job{}, nil, err
+		}
+	}
 	if job.NotificationChannelIDs != nil {
 		if err := setJobChannelIDs(ctx, tx, job.ID, *job.NotificationChannelIDs); err != nil {
+			return Job{}, nil, err
+		}
+	}
+	if create {
+		if len(job.SecondaryDestinations) > 0 {
+			if err := replaceJobDestinations(ctx, tx, job.ID, job.SecondaryDestinations); err != nil {
+				return Job{}, nil, err
+			}
+		}
+	} else if job.SecondaryDestinations != nil {
+		if err := replaceJobDestinations(ctx, tx, job.ID, job.SecondaryDestinations); err != nil {
 			return Job{}, nil, err
 		}
 	}

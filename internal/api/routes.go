@@ -421,6 +421,19 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.With(dmsTestLimit).Post("/test", dmsH.TestGlobal)
 		})
 
+		// Ignored Items (#834): containers and VMs excluded from backup
+		// protection tracking and auto_include_containers.
+		ignoredItemsH := handlers.NewIgnoredItemsHandler(s.db, s.runner)
+		s.ignoredItemsHandler = ignoredItemsH
+		r.Route("/ignored-items", func(r chi.Router) {
+			if s.config.ReadOnly {
+				r.Use(ReadOnlyGuard)
+			}
+			r.Get("/", ignoredItemsH.List)
+			r.Post("/", ignoredItemsH.Add)
+			r.Delete("/{type}/{name}", ignoredItemsH.Delete)
+		})
+
 		// API key management sits outside /settings so a replica can use it: a
 		// read-only replica still needs a key before anything remote can reach it.
 		r.Route("/settings/api-key", func(r chi.Router) {

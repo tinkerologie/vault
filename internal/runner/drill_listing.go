@@ -66,7 +66,7 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 	if err != nil {
 		return drill.Listing{}, fmt.Errorf("getting job: %w", err)
 	}
-	dest, err := r.db.GetStorageDestination(job.StorageDestID)
+	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
 	if err != nil {
 		return drill.Listing{}, fmt.Errorf("getting destination: %w", err)
 	}

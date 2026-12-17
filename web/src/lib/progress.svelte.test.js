@@ -489,3 +489,181 @@ describe('structured progress detail (#456)', () => {
     expect(getProgress().currentItem.detail ?? null).toBeNull()
   })
 })
+
+describe('multi-destination progress events (#803)', () => {
+  it('tracks destination_backup_start and destination_backup_done and resets on new run', () => {
+    clearActiveRun()
+    expect(handleProgressMessage({
+      type: 'job_run_started',
+      job_id: 7,
+      run_id: 70,
+      job_name: 'Multi-Dest Docker',
+      items_total: 2,
+    })).toBe(true)
+
+    expect(handleProgressMessage({
+      type: 'destination_backup_start',
+      job_id: 7,
+      run_id: 70,
+      storage_dest_id: 1,
+      storage_dest_name: 'Local Pool',
+      role: 'primary',
+      backup_type: 'full',
+    })).toBe(true)
+    expect(handleProgressMessage({
+      type: 'destination_backup_start',
+      job_id: 7,
+      run_id: 70,
+      storage_dest_id: 2,
+      storage_dest_name: 'Offsite S3',
+      role: 'secondary',
+      backup_type: 'incremental',
+    })).toBe(true)
+
+    expect(getProgress().destinationProgress['1']).toMatchObject({
+      storage_dest_name: 'Local Pool',
+      role: 'primary',
+      status: 'running',
+      backup_type: 'full',
+    })
+    expect(getProgress().destinationProgress['2']).toMatchObject({
+      storage_dest_name: 'Offsite S3',
+      role: 'secondary',
+      status: 'running',
+      backup_type: 'incremental',
+    })
+
+    expect(handleProgressMessage({
+      type: 'destination_backup_done',
+      job_id: 7,
+      run_id: 70,
+      storage_dest_id: 1,
+      storage_dest_name: 'Local Pool',
+      role: 'primary',
+      status: 'completed',
+      restore_point_id: 101,
+      size_bytes: 4096,
+    })).toBe(true)
+    expect(handleProgressMessage({
+      type: 'destination_backup_done',
+      job_id: 7,
+      run_id: 70,
+      storage_dest_id: 2,
+      storage_dest_name: 'Offsite S3',
+      role: 'secondary',
+      status: 'failed',
+      error: 'bucket unreachable',
+    })).toBe(true)
+
+    expect(getProgress().destinationProgress['1']).toMatchObject({
+      status: 'completed',
+      restore_point_id: 101,
+      size_bytes: 4096,
+      error: '',
+    })
+    expect(getProgress().destinationProgress['2']).toMatchObject({
+      status: 'failed',
+      error: 'bucket unreachable',
+    })
+
+    // Starting a new run clears previous destination progress.
+    handleProgressMessage({ type: 'job_run_started', job_id: 8, run_id: 71, job_name: 'Single Dest', items_total: 1 })
+    expect(getProgress().destinationProgress).toEqual({})
+  })
+
+  it('transitions staged items out of running on combined multi-dest item_backup_done events', () => {
+    handleProgressMessage({ type: 'job_run_started', job_id: 9, run_id: 90, job_name: 'Fanout', items_total: 3 })
+    handleProgressMessage({ type: 'item_staged', job_id: 9, run_id: 90, item_name: 'ok-item', item_type: 'folder' })
+    handleProgressMessage({ type: 'item_staged', job_id: 9, run_id: 90, item_name: 'deliver-fail', item_type: 'container' })
+    handleProgressMessage({ type: 'item_backup_failed', job_id: 9, run_id: 90, item_name: 'capture-fail', item_type: 'container', error: 'tar err' })
+
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 9,
+      run_id: 90,
+      item_name: 'ok-item',
+      item_type: 'folder',
+      items_total: 3,
+      items_done: 1,
+      size_bytes: 2048,
+      status: 'completed',
+    })
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 9,
+      run_id: 90,
+      item_name: 'deliver-fail',
+      item_type: 'container',
+      items_total: 3,
+      items_done: 1,
+      size_bytes: 0,
+      status: 'failed',
+      error: 'all destinations failed',
+    })
+    // Emitting terminal item_backup_done for an item already failed during capture must not double-count overallFailed.
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 9,
+      run_id: 90,
+      item_name: 'capture-fail',
+      item_type: 'container',
+      items_total: 3,
+      items_done: 1,
+      size_bytes: 0,
+      status: 'failed',
+      error: 'tar err',
+    })
+
+    expect(getProgress().itemProgress['ok-item']).toMatchObject({ status: 'done', percent: 100 })
+    expect(getProgress().itemProgress['deliver-fail']).toMatchObject({ status: 'failed', percent: 100, message: 'all destinations failed' })
+    expect(getProgress().itemProgress['capture-fail']).toMatchObject({ status: 'failed', percent: 100, message: 'tar err' })
+    expect(getProgress().overallDone).toBe(1)
+    expect(getProgress().overallFailed).toBe(2)
+  })
+
+  it('uses absolute items_failed on item_backup_done so reloading after a capture failure never double-counts', () => {
+    // Simulate a Dashboard reload mid-run: restoreFromStatus restores overallFailed=1
+    // from /api/v1/runner/status while itemProgress starts empty.
+    restoreFromStatus({
+      active: true,
+      job_id: 11,
+      run_id: 91,
+      job_name: 'Fanout Reload',
+      items_total: 2,
+      items_done: 0,
+      items_failed: 1,
+    })
+    expect(getProgress().overallFailed).toBe(1)
+    expect(getProgress().itemProgress).toEqual({})
+
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 11,
+      run_id: 91,
+      item_name: 'ok-item',
+      item_type: 'folder',
+      items_total: 2,
+      items_done: 1,
+      items_failed: 1,
+      size_bytes: 1024,
+      status: 'completed',
+    })
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 11,
+      run_id: 91,
+      item_name: 'capture-fail',
+      item_type: 'container',
+      items_total: 2,
+      items_done: 1,
+      items_failed: 1,
+      size_bytes: 0,
+      status: 'failed',
+      error: 'tar err',
+    })
+
+    expect(getProgress().overallDone).toBe(1)
+    expect(getProgress().overallFailed).toBe(1)
+    expect(getProgress().itemProgress['capture-fail']).toMatchObject({ status: 'failed', message: 'tar err' })
+  })
+})

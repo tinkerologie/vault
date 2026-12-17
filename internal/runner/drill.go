@@ -76,8 +76,9 @@ func (r *Runner) ExtractForDrill(ctx context.Context, rp db.RestorePoint, itemNa
 	if err != nil {
 		return fmt.Errorf("getting job: %w", err)
 	}
-	if held, _ := ctx.Value(drillHeldKey{}).(int64); held == 0 || held != job.StorageDestID {
-		release, err := maintlock.HoldDestinationContext(ctx, r.db, job.StorageDestID)
+	destID := db.EffectiveStorageDestID(rp, job)
+	if held, _ := ctx.Value(drillHeldKey{}).(int64); held == 0 || held != destID {
+		release, err := maintlock.HoldDestinationContext(ctx, r.db, destID)
 		if err != nil {
 			return fmt.Errorf("waiting for Destination maintenance to finish: %w", err)
 		}
@@ -106,11 +107,12 @@ func (r *Runner) HoldDestinationForDrill(ctx context.Context, rp db.RestorePoint
 	if err != nil {
 		return nil, nil, fmt.Errorf("getting job: %w", err)
 	}
-	release, err := maintlock.HoldDestinationContext(ctx, r.db, job.StorageDestID)
+	destID := db.EffectiveStorageDestID(rp, job)
+	release, err := maintlock.HoldDestinationContext(ctx, r.db, destID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("waiting for Destination maintenance to finish: %w", err)
 	}
-	return context.WithValue(ctx, drillHeldKey{}, job.StorageDestID), release, nil
+	return context.WithValue(ctx, drillHeldKey{}, destID), release, nil
 }
 
 // LogActivity records an Activity Log entry and tells the UI.

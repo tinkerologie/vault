@@ -3,6 +3,8 @@
   import { runStatusLabel } from '../lib/statusLabels.js'
   import { ICONS } from '../lib/icons.js'
   import InlineSpinner from './InlineSpinner.svelte'
+  import RunDestinationsList from './RunDestinationsList.svelte'
+  import { hasMultiDestRunDetails } from '../lib/multi-dest.js'
 
   let { runs = [], maxItems = 8 } = $props()
 
@@ -110,6 +112,10 @@
                   </div>
                   <span class="text-xs text-text-dim shrink-0 tabular-nums" title={relTime(run.started_at)}>{formatDate(run.started_at)}</span>
                 </div>
+                <!-- Per-destination outcomes (#803) -->
+                {#if hasMultiDestRunDetails(run)}
+                  <RunDestinationsList destinations={run.destinations} compact />
+                {/if}
                 <!-- Per-item breakdown -->
                 {#if items.length > 0}
                   <div class="flex flex-wrap gap-1.5 mt-1.5">
