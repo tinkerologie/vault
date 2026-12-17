@@ -1983,9 +1983,6 @@
             {/if}
           </div>
           <select id="storage" bind:value={form.storage_dest_id}
-            onchange={() => {
-              form.secondary_destinations = reconcilePrimaryChange(form.secondary_destinations, form.storage_dest_id)
-            }}
             class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
             <option value={0}>– Select –</option>
             {#each writableStorageList as s (s.id)}

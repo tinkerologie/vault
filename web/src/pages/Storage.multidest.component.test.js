@@ -113,4 +113,32 @@ describe('Storage delete dialog — Primary vs Secondary Destination (#803)', ()
       expect(api.deleteStorage).toHaveBeenCalledWith(20, { deleteFiles: false, force: true })
     })
   })
+
+  it('updates Secondary detach copy when Delete Vault backup files is selected', async () => {
+    api.getDependentJobs.mockResolvedValue({
+      jobs: [],
+      job_count: 0,
+      primary_jobs: [],
+      primary_job_count: 0,
+      secondary_jobs: [{ id: 1, name: 'Nightly Docker' }],
+      secondary_job_count: 1,
+    })
+
+    render(Storage)
+    await screen.findByRole('heading', { name: 'Offsite S3' })
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete storage: Offsite S3' }))
+
+    const dialog = await screen.findByRole('dialog')
+    const secWarn = dialog.querySelector('[data-secondary-detach-warning]')
+    expect(secWarn.textContent).toContain('existing Restore Points will be preserved')
+
+    const radios = within(dialog).getAllByRole('radio')
+    await fireEvent.click(radios[1])
+
+    await waitFor(() => {
+      expect(secWarn.textContent).not.toContain('existing Restore Points will be preserved')
+      expect(secWarn.textContent).toContain('Vault backup files stored on this destination will be deleted')
+      expect(secWarn.textContent).toContain('Restore Points on other destinations remain untouched')
+    })
+  })
 })

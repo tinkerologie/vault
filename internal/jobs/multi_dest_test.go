@@ -222,4 +222,79 @@ func TestIntakeSecondaryDestinationsValidationAndLifecycle(t *testing.T) {
 	if len(fakeRunner.cleanups[primID]) != 1 || len(fakeRunner.cleanups[secID]) != 1 {
 		t.Fatalf("expected cleanup on both primary (%d) and secondary (%d), got %+v", primID, secID, fakeRunner.cleanups)
 	}
+
+	// Reject secondary destinations on Replicated Jobs and Legacy History Jobs.
+	if _, _, err := intake.Create(db.Job{
+		Name: "replicated-sec", StorageDestID: primID, SourceID: 1,
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, []db.JobItem{validItem}); err == nil || !strings.Contains(err.Error(), "replicated jobs") {
+		t.Fatalf("expected replicated job secondary rejection, got %v", err)
+	}
+	if _, _, err := intake.Create(db.Job{
+		Name: "legacy-sec", StorageDestID: primID, JobKind: db.JobKindLegacyHistory,
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, []db.JobItem{validItem}); err == nil || !strings.Contains(err.Error(), "legacy history") {
+		t.Fatalf("expected legacy history job secondary rejection, got %v", err)
+	}
+
+	// Delete with DeleteFiles=true when a job still has an attached secondary dest,
+	// and when a restore point references a deleted destination (skipped gracefully).
+	attachedJob, _, err := intake.Create(db.Job{
+		Name: "attached-del", StorageDestID: primID,
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, []db.JobItem{validItem})
+	if err != nil {
+		t.Fatalf("Create attached-del: %v", err)
+	}
+	goneDestID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name: "gone-sec", Type: "local", Config: `{"path":"` + filepath.Join(t.TempDir(), "gone") + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run2, _ := d.CreateJobRun(db.JobRun{JobID: attachedJob.ID, Status: "completed", BackupType: "full"})
+	_, _ = d.CreateRestorePoint(db.RestorePoint{JobRunID: run2, JobID: attachedJob.ID, StorageDestID: goneDestID, BackupType: "full", StoragePath: "attached-del/r1"})
+	_ = d.DeleteStorageDestination(goneDestID)
+	if out2, err := intake.Delete(attachedJob.ID, jobs.DeleteOptions{DeleteFiles: true}); err != nil || !out2.CleanupStarted {
+		t.Fatalf("Delete attached-del with deleted RP dest: out=%+v err=%v", out2, err)
+	}
+
+	// Delete with DeleteFiles=true refuses if any RP resides on a read-only legacy destination.
+	roJob, _, err := intake.Create(db.Job{
+		Name: "ro-rp-del", StorageDestID: primID,
+	}, []db.JobItem{validItem})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run3, _ := d.CreateJobRun(db.JobRun{JobID: roJob.ID, Status: "completed", BackupType: "full"})
+	_, _ = d.CreateRestorePoint(db.RestorePoint{JobRunID: run3, JobID: roJob.ID, StorageDestID: roID, BackupType: "full", StoragePath: "ro-rp-del/r1"})
+	if _, err := intake.Delete(roJob.ID, jobs.DeleteOptions{DeleteFiles: true}); err == nil || !strings.Contains(err.Error(), "read-only legacy") {
+		t.Fatalf("expected read-only legacy delete refusal, got %v", err)
+	}
+
+	// Reject adding secondary destinations on Update of existing legacy history and replicated jobs.
+	legacyID, err := d.CreateJob(db.Job{Name: "existing-legacy", StorageDestID: primID, JobKind: db.JobKindLegacyHistory, BackupTypeChain: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := intake.Update(legacyID, db.Job{
+		Name: "existing-legacy", StorageDestID: primID, BackupTypeChain: "full",
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, nil); err == nil || !strings.Contains(err.Error(), "legacy history") {
+		t.Fatalf("expected Update legacy secondary rejection, got %v", err)
+	}
+	srcID, err := d.CreateReplicationSource(db.ReplicationSource{Name: "peer", Type: "remote_vault", URL: "http://peer.local", StorageDestID: primID, Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repID, err := d.CreateReplicatedJob(db.Job{Name: "[peer] rep", StorageDestID: primID, SourceID: srcID, BackupTypeChain: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := intake.Update(repID, db.Job{
+		Name: "[peer] rep", StorageDestID: primID, BackupTypeChain: "full",
+		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
+	}, nil); err == nil || !strings.Contains(err.Error(), "replicated jobs") {
+		t.Fatalf("expected Update replicated secondary rejection, got %v", err)
+	}
 }

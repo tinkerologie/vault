@@ -334,7 +334,9 @@ func TestMultiDestIndependentBackupChains(t *testing.T) {
 	}
 
 	// Attach new Secondary Destination and run 2:
-	// Primary MUST stay incremental (linked to primRP1), Secondary MUST take full!
+	// Because the newly attached Secondary has no parent, Phase 1 captures a full
+	// archive for the item; both destinations honestly record a full Restore Point
+	// (no obsolete parent chain).
 	if err := d.SetJobDestinations(ctx, jobID, []db.JobDestination{
 		{StorageDestID: sec.ID, InheritRetention: true},
 	}); err != nil {
@@ -346,8 +348,8 @@ func TestMultiDestIndependentBackupChains(t *testing.T) {
 	r.RunJobManual(jobID)
 
 	primRP2, err := d.GetLastRestorePointForDest(jobID, prim.ID)
-	if err != nil || primRP2.BackupType != "incremental" || primRP2.ParentRestorePointID != primRP1.ID {
-		t.Fatalf("Run 2 Primary RP = type=%q parent=%d (want incremental, parent=%d)", primRP2.BackupType, primRP2.ParentRestorePointID, primRP1.ID)
+	if err != nil || primRP2.BackupType != "full" || primRP2.ParentRestorePointID != 0 {
+		t.Fatalf("Run 2 Primary RP = type=%q parent=%d (want full, parent=0)", primRP2.BackupType, primRP2.ParentRestorePointID)
 	}
 	secRP1, err := d.GetLastRestorePointForDest(jobID, sec.ID)
 	if err != nil || secRP1.BackupType != "full" || secRP1.ParentRestorePointID != 0 {
@@ -367,6 +369,37 @@ func TestMultiDestIndependentBackupChains(t *testing.T) {
 	}
 	if secRP2.BackupType != "incremental" || secRP2.ParentRestorePointID != secRP1.ID {
 		t.Fatalf("Run 3 Secondary RP = type=%q parent=%d, want incremental parent=%d", secRP2.BackupType, secRP2.ParentRestorePointID, secRP1.ID)
+	}
+
+	// Run 4: Open breaker on Secondary so only Primary advances its incremental chain.
+	if err := d.OpenBreaker(sec.ID, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "d.txt"), []byte("v4"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.RunJobManual(jobID)
+	primRP4, _ := d.GetLastRestorePointForDest(jobID, prim.ID)
+	if primRP4.BackupType != "incremental" || primRP4.ParentRestorePointID != primRP3.ID {
+		t.Fatalf("Run 4 Primary RP = type=%q parent=%d, want incremental parent=%d", primRP4.BackupType, primRP4.ParentRestorePointID, primRP3.ID)
+	}
+
+	// Run 5: Close Secondary breaker; BOTH destinations take incremental using
+	// earliest parent (secRP2) while each chains to its own independent parent!
+	if err := d.CloseBreaker(sec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "e.txt"), []byte("v5"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.RunJobManual(jobID)
+	primRP5, _ := d.GetLastRestorePointForDest(jobID, prim.ID)
+	secRP3, _ := d.GetLastRestorePointForDest(jobID, sec.ID)
+	if primRP5.BackupType != "incremental" || primRP5.ParentRestorePointID != primRP4.ID {
+		t.Fatalf("Run 5 Primary RP = type=%q parent=%d, want incremental parent=%d", primRP5.BackupType, primRP5.ParentRestorePointID, primRP4.ID)
+	}
+	if secRP3.BackupType != "incremental" || secRP3.ParentRestorePointID != secRP2.ID {
+		t.Fatalf("Run 5 Secondary RP = type=%q parent=%d, want incremental parent=%d", secRP3.BackupType, secRP3.ParentRestorePointID, secRP2.ID)
 	}
 }
 

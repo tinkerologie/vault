@@ -152,6 +152,7 @@ type RemoteRestorePoint struct {
 	ID                   int64  `json:"id"`
 	JobRunID             int64  `json:"job_run_id"`
 	JobID                int64  `json:"job_id"`
+	StorageDestID        int64  `json:"storage_dest_id,omitempty"`
 	BackupType           string `json:"backup_type"`
 	StoragePath          string `json:"storage_path"`
 	Metadata             string `json:"metadata"`

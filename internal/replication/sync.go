@@ -794,8 +794,14 @@ func (s *Syncer) syncRestorePoint(
 		}
 	}
 
-	// Recursively list and download all files in the remote storage path.
-	totalBytes, err := s.downloadDir(client, rj.StorageDestID, storagePath, localAdapter)
+	// Recursively list and download all files in the remote storage path from
+	// the Destination holding this Restore Point (falling back to the Job's
+	// Primary Destination for peers that predate per-RP storage_dest_id).
+	effDestID := rj.StorageDestID
+	if rrp.StorageDestID > 0 {
+		effDestID = rrp.StorageDestID
+	}
+	totalBytes, err := s.downloadDir(client, effDestID, storagePath, localAdapter)
 	if err != nil {
 		return 0, totalBytes, err
 	}

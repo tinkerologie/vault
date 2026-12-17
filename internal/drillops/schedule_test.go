@@ -336,10 +336,24 @@ func TestScheduledDrillRereadsTheJobWhileDeferring(t *testing.T) {
 	drills := &fakeDrills{}
 	s, waits := newTestSchedule(t, d, drills, Options{DeferRetry: 10 * time.Minute, MaxDefer: time.Hour})
 	waits.hook = func(n int) {
-		if n == 2 { // first deferral wait: move the Job
+		if n == 2 { // first deferral wait: move the Job and place a newer Restore Point on freeDest
 			moved, _ := d.GetJob(job.ID)
 			moved.StorageDestID = freeDest
 			if err := d.UpdateJob(moved); err != nil {
+				t.Error(err)
+			}
+			runID, err := d.CreateJobRun(db.JobRun{JobID: job.ID, Status: "success", RunType: "backup"})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if _, err := d.CreateRestorePoint(db.RestorePoint{
+				JobRunID:      runID,
+				JobID:         job.ID,
+				StorageDestID: freeDest,
+				BackupType:    "full",
+				StoragePath:   "/free",
+			}); err != nil {
 				t.Error(err)
 			}
 		}
@@ -365,10 +379,75 @@ func TestScheduledDrillRereadsTheJobWhileDeferring(t *testing.T) {
 	if err := d.UpdateJob(moved); err != nil {
 		t.Fatal(err)
 	}
+	// Make the latest Restore Point point back at busyDest so the second trigger defers.
+	runID2, err := d.CreateJobRun(db.JobRun{JobID: job.ID, Status: "success", RunType: "backup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateRestorePoint(db.RestorePoint{
+		JobRunID:      runID2,
+		JobID:         job.ID,
+		StorageDestID: busyDest,
+		BackupType:    "full",
+		StoragePath:   "/busy2",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	s.Trigger(job.ID)
 	s.Wait()
 	if len(drills.requests()) != 1 {
 		t.Fatal("drilled after the schedule was cleared")
+	}
+}
+
+// A scheduled Restore Drill checks contention on the Destination holding the
+// target Restore Point (e.g. a Secondary Destination after a partial run),
+// rather than only checking the Job's Primary Destination.
+func TestScheduledDrillChecksRestorePointDestination(t *testing.T) {
+	d := openDB(t)
+	job, _ := scheduledJob(t, d, "multi-dest-drill", false)
+	secDest, err := d.CreateStorageDestination(db.StorageDestination{Name: "sec", Type: "local", Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Latest (and only) Restore Point lives on the Secondary Destination.
+	rpRun, err := d.CreateJobRun(db.JobRun{JobID: job.ID, Status: "partial", RunType: "backup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateRestorePoint(db.RestorePoint{
+		JobRunID:      rpRun,
+		JobID:         job.ID,
+		StorageDestID: secDest,
+		BackupType:    "full",
+		StoragePath:   "/sec-copy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Another Job has an active Backup Run on secDest while job.StorageDestID (Primary) is idle.
+	otherJob, err := d.CreateJob(db.Job{Name: "sec-writer", Enabled: true, BackupTypeChain: "full", StorageDestID: secDest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRunID, err := d.CreateJobRun(db.JobRun{JobID: otherJob, Status: "running", RunType: "backup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	drills := &fakeDrills{}
+	s, waits := newTestSchedule(t, d, drills, Options{DeferRetry: 10 * time.Minute, MaxDefer: time.Hour})
+	waits.hook = func(n int) {
+		if n == 2 { // finish the active run on secDest after the first deferral wait
+			_ = d.UpdateJobRun(db.JobRun{ID: activeRunID, JobID: otherJob, Status: "completed"})
+		}
+	}
+	s.Trigger(job.ID)
+	s.Wait()
+	if len(drills.requests()) != 1 {
+		t.Fatalf("expected drill to run once secDest cleared, got %d requests", len(drills.requests()))
+	}
+	if len(waits.all()) < 2 {
+		t.Fatalf("expected at least one deferral while secDest was busy, waits=%v", waits.all())
 	}
 }
 

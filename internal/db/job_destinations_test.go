@@ -332,4 +332,65 @@ func TestJobDestinationsAggregateAndQueries(t *testing.T) {
 	if err != nil || fallbackRP.ID == 0 || fallbackRP.StorageDestID == pID {
 		t.Fatalf("GetLastRestorePointPreferPrimary fallback = %+v, %v", fallbackRP, err)
 	}
+
+	// Model helper methods: AllStorageDestIDs, HasSecondaryDestinations, EffectiveStorageDestID.
+	jModel := Job{
+		StorageDestID: pID,
+		SecondaryDestinations: []JobDestination{
+			{StorageDestID: s2ID},
+			{StorageDestID: 0}, // ignored
+		},
+	}
+	allIDs := jModel.AllStorageDestIDs()
+	if len(allIDs) != 2 || allIDs[0] != pID || allIDs[1] != s2ID {
+		t.Fatalf("AllStorageDestIDs = %v, want [%d %d]", allIDs, pID, s2ID)
+	}
+	if !jModel.UsesStorageDestination(pID) || !jModel.UsesStorageDestination(s2ID) || jModel.UsesStorageDestination(0) || jModel.UsesStorageDestination(99999) {
+		t.Fatalf("UsesStorageDestination returned unexpected result")
+	}
+	if got := EffectiveStorageDestID(RestorePoint{StorageDestID: s2ID}, jModel); got != s2ID {
+		t.Fatalf("EffectiveStorageDestID explicit = %d, want %d", got, s2ID)
+	}
+	if got := EffectiveStorageDestID(RestorePoint{StorageDestID: 0}, jModel); got != pID {
+		t.Fatalf("EffectiveStorageDestID fallback = %d, want %d", got, pID)
+	}
+	// ListJobs exercises allJobDestinations LEFT JOIN storage_destinations.
+	allJobs, err := d.ListJobs()
+	if err != nil || len(allJobs) == 0 {
+		t.Fatalf("ListJobs = %+v, %v", allJobs, err)
+	}
+	if len(allJobs[0].SecondaryDestinations) != 1 || allJobs[0].SecondaryDestinations[0].StorageDestName != "secondary-dedup" {
+		t.Fatalf("ListJobs LEFT JOIN name = %+v", allJobs[0].SecondaryDestinations)
+	}
+
+	// Closed-DB error paths for job_destinations.go queries.
+	closedDB, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closedDB.Close()
+	if _, err := closedDB.ListJobDestinations(1); err == nil {
+		t.Errorf("expected error from ListJobDestinations on closed DB")
+	}
+	if _, err := closedDB.allJobDestinations(ctx); err == nil {
+		t.Errorf("expected error from allJobDestinations on closed DB")
+	}
+	if err := closedDB.SetJobDestinations(ctx, 1, []JobDestination{{StorageDestID: 2}}); err == nil {
+		t.Errorf("expected error from SetJobDestinations on closed DB")
+	}
+	if _, err := closedDB.UpsertJobRunDestination(JobRunDestination{JobRunID: 1, StorageDestID: 2}); err == nil {
+		t.Errorf("expected error from UpsertJobRunDestination on closed DB")
+	}
+	if _, err := closedDB.ListJobRunDestinations(1); err == nil {
+		t.Errorf("expected error from ListJobRunDestinations on closed DB")
+	}
+	if err := closedDB.attachRunDestinations(ctx, []JobRun{{ID: 1}}); err == nil {
+		t.Errorf("expected error from attachRunDestinations on closed DB")
+	}
+	if _, err := closedDB.ListSecondaryJobsByStorageDestID(1); err == nil {
+		t.Errorf("expected error from ListSecondaryJobsByStorageDestID on closed DB")
+	}
+	if _, err := closedDB.ListRestorePointsForDest(ctx, 1, 2); err == nil {
+		t.Errorf("expected error from ListRestorePointsForDest on closed DB")
+	}
 }

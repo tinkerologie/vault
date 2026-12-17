@@ -3,7 +3,6 @@ package engine
 import (
 	"archive/tar"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/dedup"
 )
 
@@ -116,11 +116,9 @@ func chunkStagedPlugin(
 		if err != nil {
 			return dedup.ID{}, fmt.Errorf("staged plugin %q: %w", item.Name, err)
 		}
-	} else if !errors.Is(aErr, os.ErrNotExist) {
-		return dedup.ID{}, fmt.Errorf("staged plugin %q: locate config archive: %w", item.Name, aErr)
 	}
 
-	plgData, err := root.ReadFile(safeName + ".plg")
+	plgData, err := readRootBounded(root, safeName+".plg", bounded.ManifestBytes)
 	if err == nil {
 		chunkID, pErr := repo.Put(plgData)
 		if pErr != nil {
@@ -156,7 +154,7 @@ func chunkStagedContainer(
 	}
 
 	// 1. Container inspect JSON (config.json -> __inspect).
-	inspectBody, err := root.ReadFile("config.json")
+	inspectBody, err := readRootBounded(root, "config.json", bounded.ManifestBytes)
 	if err != nil {
 		return dedup.ID{}, fmt.Errorf("staged container %q: read config.json: %w", item.Name, err)
 	}
@@ -170,7 +168,7 @@ func chunkStagedContainer(
 	}
 
 	// 2. Optional image_meta.json -> __image_meta.
-	if metaBody, rErr := root.ReadFile("image_meta.json"); rErr == nil {
+	if metaBody, rErr := readRootBounded(root, "image_meta.json", bounded.ManifestBytes); rErr == nil {
 		metaChunkID, pErr := repo.Put(metaBody)
 		if pErr != nil {
 			return dedup.ID{}, fmt.Errorf("staged container %q: put image_meta: %w", item.Name, pErr)
@@ -179,6 +177,8 @@ func chunkStagedContainer(
 			Size:   int64(len(metaBody)),
 			Chunks: []dedup.ID{metaChunkID},
 		}
+	} else if !errors.Is(rErr, os.ErrNotExist) {
+		return dedup.ID{}, fmt.Errorf("staged container %q: read image_meta.json: %w", item.Name, rErr)
 	}
 
 	// 3. Optional Unraid template XML (template.xml -> __template), falling back
@@ -213,8 +213,10 @@ func chunkStagedContainer(
 
 	// 5. Volumes from volumes.json.
 	var vols []volumeManifestEntry
-	if volsRaw, vErr := root.ReadFile("volumes.json"); vErr == nil {
-		if jErr := json.Unmarshal(volsRaw, &vols); jErr != nil {
+	if vf, vErr := root.Open("volumes.json"); vErr == nil {
+		jErr := bounded.DecodeJSON(vf, bounded.ManifestBytes, &vols)
+		_ = vf.Close()
+		if jErr != nil {
 			return dedup.ID{}, fmt.Errorf("staged container %q: parse volumes.json: %w", item.Name, jErr)
 		}
 	} else if !errors.Is(vErr, os.ErrNotExist) {
@@ -317,6 +319,25 @@ func buildManifestFromStagedTar(
 	}
 	defer func() { _ = closeDecomp() }()
 
+	// Load effective listing sidecar when present (used both to propagate
+	// SQLiteSnapshot flags onto freshly chunked files and to carry forward
+	// unchanged files from parent on incremental captures).
+	listing, hasListing := readRootListing(root, archiveName+ListingSuffix)
+	var snapshotPaths map[string]bool
+	if hasListing {
+		for _, le := range listing.Files {
+			if !le.SQLiteSnapshot {
+				continue
+			}
+			if rel := cleanStagedTarRel(le.Path); rel != "" && rel != "." {
+				if snapshotPaths == nil {
+					snapshotPaths = make(map[string]bool)
+				}
+				snapshotPaths[rel] = true
+			}
+		}
+	}
+
 	tr := tar.NewReader(dr)
 	var totalBytes int64
 	for {
@@ -361,12 +382,13 @@ func buildManifestFromStagedTar(
 			}
 			totalBytes += written
 			m.Files[rel] = dedup.ManifestEntry{
-				Size:    written,
-				Mode:    mode,
-				ModTime: modTime,
-				Chunks:  chunks,
-				UID:     uidPtr,
-				GID:     gidPtr,
+				Size:           written,
+				Mode:           mode,
+				ModTime:        modTime,
+				Chunks:         chunks,
+				UID:            uidPtr,
+				GID:            gidPtr,
+				SQLiteSnapshot: snapshotPaths[rel],
 			}
 			if progress != nil {
 				progress(itemLabel, -1, "chunked "+rel)
@@ -376,20 +398,18 @@ func buildManifestFromStagedTar(
 
 	// Carry forward unchanged files from parent when this archive was an
 	// incremental capture with an authoritative effective listing sidecar.
-	if parent != nil {
-		if listing, ok := readRootListing(root, archiveName+ListingSuffix); ok {
-			for _, le := range listing.Files {
-				rel := cleanStagedTarRel(le.Path)
-				if rel == "" || rel == "." {
-					continue
-				}
-				if _, already := m.Files[rel]; already {
-					continue
-				}
-				if prev, hasPrev := parent.Files[rel]; hasPrev {
-					m.Files[rel] = prev
-					totalBytes += prev.Size
-				}
+	if parent != nil && hasListing {
+		for _, le := range listing.Files {
+			rel := cleanStagedTarRel(le.Path)
+			if rel == "" || rel == "." {
+				continue
+			}
+			if _, already := m.Files[rel]; already {
+				continue
+			}
+			if prev, hasPrev := parent.Files[rel]; hasPrev {
+				m.Files[rel] = prev
+				totalBytes += prev.Size
 			}
 		}
 	}
@@ -416,6 +436,9 @@ func chunkSingleFileFromStagedTar(ctx context.Context, root *os.Root, archiveNam
 
 	tr := tar.NewReader(dr)
 	for {
+		if err := ctx.Err(); err != nil {
+			return dedup.ManifestEntry{}, err
+		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			return dedup.ManifestEntry{}, fmt.Errorf("single-file archive %s has no regular file entry", archiveName)
@@ -486,8 +509,17 @@ func chunkDecompressedRootFile(ctx context.Context, root *os.Root, name string, 
 	return dedup.ManifestEntry{Size: written, Chunks: chunks}, nil
 }
 
+func readRootBounded(root *os.Root, name string, limit int64) ([]byte, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return bounded.ReadAll(f, limit)
+}
+
 func chunkRootSmallFile(root *os.Root, name string, repo *dedup.Repo) (dedup.ManifestEntry, bool, error) {
-	data, err := root.ReadFile(name)
+	data, err := readRootBounded(root, name, bounded.ManifestBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return dedup.ManifestEntry{}, false, nil
 	}

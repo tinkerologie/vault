@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 )
@@ -19,11 +18,12 @@ func (d *DB) ListJobDestinationsContext(ctx context.Context, jobID int64) ([]Job
 
 func listJobDestinations(ctx context.Context, q jobSQL, jobID int64) ([]JobDestination, error) {
 	rows, err := q.QueryContext(ctx, `
-		SELECT jd.id, jd.job_id, jd.storage_dest_id,
+		SELECT jd.id, jd.job_id, jd.storage_dest_id, COALESCE(sd.name, ''),
 		       jd.inherit_retention, jd.retention_count, jd.retention_days,
 		       jd.keep_latest, jd.keep_daily, jd.keep_weekly, jd.keep_monthly, jd.keep_yearly,
 		       jd.sort_order, jd.created_at
 		  FROM job_destinations jd
+		  LEFT JOIN storage_destinations sd ON sd.id = jd.storage_dest_id
 		 WHERE jd.job_id = ?
 		 ORDER BY jd.sort_order ASC, jd.id ASC`, jobID)
 	if err != nil {
@@ -34,7 +34,7 @@ func listJobDestinations(ctx context.Context, q jobSQL, jobID int64) ([]JobDesti
 	for rows.Next() {
 		var jd JobDestination
 		if err := rows.Scan(
-			&jd.ID, &jd.JobID, &jd.StorageDestID,
+			&jd.ID, &jd.JobID, &jd.StorageDestID, &jd.StorageDestName,
 			&jd.InheritRetention, &jd.RetentionCount, &jd.RetentionDays,
 			&jd.KeepLatest, &jd.KeepDaily, &jd.KeepWeekly, &jd.KeepMonthly, &jd.KeepYearly,
 			&jd.SortOrder, &jd.CreatedAt,
@@ -46,40 +46,17 @@ func listJobDestinations(ctx context.Context, q jobSQL, jobID int64) ([]JobDesti
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate job destinations: %w", err)
 	}
-	if len(out) > 0 {
-		enrichJobDestinationNames(ctx, q, out)
-	}
 	return out, nil
-}
-
-func enrichJobDestinationNames(ctx context.Context, q jobSQL, dests []JobDestination) {
-	rows, err := q.QueryContext(ctx, `SELECT id, name FROM storage_destinations`)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	names := make(map[int64]string)
-	for rows.Next() {
-		var id int64
-		var name string
-		if rows.Scan(&id, &name) == nil {
-			names[id] = name
-		}
-	}
-	for i := range dests {
-		if name, ok := names[dests[i].StorageDestID]; ok {
-			dests[i].StorageDestName = name
-		}
-	}
 }
 
 func (d *DB) allJobDestinations(ctx context.Context) (map[int64][]JobDestination, error) {
 	rows, err := d.QueryContext(ctx, `
-		SELECT jd.id, jd.job_id, jd.storage_dest_id,
+		SELECT jd.id, jd.job_id, jd.storage_dest_id, COALESCE(sd.name, ''),
 		       jd.inherit_retention, jd.retention_count, jd.retention_days,
 		       jd.keep_latest, jd.keep_daily, jd.keep_weekly, jd.keep_monthly, jd.keep_yearly,
 		       jd.sort_order, jd.created_at
 		  FROM job_destinations jd
+		  LEFT JOIN storage_destinations sd ON sd.id = jd.storage_dest_id
 		 ORDER BY jd.job_id ASC, jd.sort_order ASC, jd.id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list all job destinations: %w", err)
@@ -89,7 +66,7 @@ func (d *DB) allJobDestinations(ctx context.Context) (map[int64][]JobDestination
 	for rows.Next() {
 		var jd JobDestination
 		if err := rows.Scan(
-			&jd.ID, &jd.JobID, &jd.StorageDestID,
+			&jd.ID, &jd.JobID, &jd.StorageDestID, &jd.StorageDestName,
 			&jd.InheritRetention, &jd.RetentionCount, &jd.RetentionDays,
 			&jd.KeepLatest, &jd.KeepDaily, &jd.KeepWeekly, &jd.KeepMonthly, &jd.KeepYearly,
 			&jd.SortOrder, &jd.CreatedAt,
@@ -100,12 +77,6 @@ func (d *DB) allJobDestinations(ctx context.Context) (map[int64][]JobDestination
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate job destinations: %w", err)
-	}
-	if len(byJob) > 0 {
-		for jobID, slice := range byJob {
-			enrichJobDestinationNames(ctx, d, slice)
-			byJob[jobID] = slice
-		}
 	}
 	return byJob, nil
 }
@@ -385,7 +356,7 @@ func (d *DB) GetLastRestorePointByTypeForDest(jobID, destID int64, backupType st
 // preferring the Job's Primary Destination when multiple copies share the same
 // run or timestamp (e.g. default target for Restore Drills or quick restore).
 func (d *DB) GetLastRestorePointPreferPrimary(jobID int64) (RestorePoint, error) {
-	rp, err := scanRestorePoint(d.QueryRow(
+	return scanRestorePoint(d.QueryRow(
 		selectRestorePoint+`
 		 WHERE rp.job_id = ?
 		 ORDER BY rp.created_at DESC,
@@ -393,8 +364,4 @@ func (d *DB) GetLastRestorePointPreferPrimary(jobID int64) (RestorePoint, error)
 		          rp.id DESC
 		 LIMIT 1`, jobID,
 	))
-	if err == sql.ErrNoRows {
-		return rp, err
-	}
-	return rp, err
 }

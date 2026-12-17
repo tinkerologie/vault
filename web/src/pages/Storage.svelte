@@ -1004,7 +1004,13 @@
     {#if confirmDelete.secondaryJobCount > 0}
       <div class="mt-3 p-3 bg-info/10 border border-info/30 rounded-lg" data-secondary-detach-warning>
         <p class="text-sm text-info font-medium flex items-center gap-1.5"><svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg> {confirmDelete.secondaryJobCount} job{confirmDelete.secondaryJobCount !== 1 ? 's' : ''} use{confirmDelete.secondaryJobCount === 1 ? 's' : ''} this storage as a Secondary Destination</p>
-        <p class="text-xs text-text-dim mt-1">Those jobs will stay enabled with this Secondary Destination detached, and their existing Restore Points will be preserved.</p>
+        <p class="text-xs text-text-dim mt-1">
+          {#if confirmDelete.deleteFiles}
+            Those jobs will stay enabled with this Secondary Destination detached. Vault backup files stored on this destination will be deleted, while Restore Points on other destinations remain untouched.
+          {:else}
+            Those jobs will stay enabled with this Secondary Destination detached, and their existing Restore Points will be preserved.
+          {/if}
+        </p>
         {#if confirmDelete.secondaryJobs.length > 0}
           <p class="text-xs text-text-muted mt-1">Affected jobs: {confirmDelete.secondaryJobs.map((j) => j.name).join(', ')}</p>
         {/if}

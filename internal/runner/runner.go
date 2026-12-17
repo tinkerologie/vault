@@ -8238,8 +8238,8 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 		}
 
-		// Check if a restore point with this storage_path already exists.
-		existingRPs, err := r.db.ListRestorePoints(job.ID)
+		// Check if a restore point with this storage_path already exists on this destination.
+		existingRPs, err := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID)
 		if err == nil {
 			duplicate := false
 			for _, rp := range existingRPs {

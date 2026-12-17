@@ -319,31 +319,48 @@ export function isPrimaryRestorePoint(point, job) {
  */
 export function sortRestorePointsForDisplay(points, jobs = []) {
   const jobMap = toJobMap(jobs)
-  return [...(Array.isArray(points) ? points : [])].sort((a, b) => {
-    const jobA = Number(a?.jobId ?? a?.job_id ?? 0)
-    const jobB = Number(b?.jobId ?? b?.job_id ?? 0)
-    const sameRun =
-      jobA > 0 &&
-      jobA === jobB &&
-      Number(a?.job_run_id || 0) > 0 &&
-      Number(a.job_run_id) === Number(b?.job_run_id || 0)
+  const list = Array.isArray(points) ? points : []
 
-    if (sameRun) {
-      const job = jobMap.get(jobA)
-      const aPrimary = isPrimaryRestorePoint(a, job)
-      const bPrimary = isPrimaryRestorePoint(b, job)
-      if (aPrimary !== bPrimary) return aPrimary ? -1 : 1
+  const toTimestamp = (p) => {
+    const ms = new Date(p?.created_at || 0).getTime()
+    return Number.isFinite(ms) ? ms : 0
+  }
+  const groupKey = (p) => {
+    const jobId = Number(p?.jobId ?? p?.job_id ?? 0)
+    const runId = Number(p?.job_run_id || 0)
+    return jobId > 0 && runId > 0 ? `${jobId}:${runId}` : ''
+  }
+
+  // Precompute each (jobId, job_run_id) group's canonical timestamp (max created_at
+  // in that group) so the comparator is strictly transitive across all pairs.
+  const groupMaxTime = new Map()
+  for (const p of list) {
+    const key = groupKey(p)
+    if (!key) continue
+    const ts = toTimestamp(p)
+    const prev = groupMaxTime.get(key)
+    if (prev === undefined || ts > prev) {
+      groupMaxTime.set(key, ts)
     }
+  }
 
-    const timeDiff = new Date(b?.created_at || 0).getTime() - new Date(a?.created_at || 0).getTime()
+  const canonicalTime = (p) => {
+    const key = groupKey(p)
+    return key ? (groupMaxTime.get(key) ?? toTimestamp(p)) : toTimestamp(p)
+  }
+
+  return [...list].sort((a, b) => {
+    const timeDiff = canonicalTime(b) - canonicalTime(a)
     if (timeDiff !== 0) return timeDiff
 
-    if (jobA === jobB) {
-      const job = jobMap.get(jobA)
-      const aPrimary = isPrimaryRestorePoint(a, job)
-      const bPrimary = isPrimaryRestorePoint(b, job)
-      if (aPrimary !== bPrimary) return aPrimary ? -1 : 1
-    }
+    const runDiff = Number(b?.job_run_id || 0) - Number(a?.job_run_id || 0)
+    if (runDiff !== 0) return runDiff
+
+    const jobA = jobMap.get(Number(a?.jobId ?? a?.job_id ?? 0))
+    const jobB = jobMap.get(Number(b?.jobId ?? b?.job_id ?? 0))
+    const aPrimary = isPrimaryRestorePoint(a, jobA)
+    const bPrimary = isPrimaryRestorePoint(b, jobB)
+    if (aPrimary !== bPrimary) return aPrimary ? -1 : 1
 
     const nameDiff = String(a?.storage_dest_name || '').localeCompare(String(b?.storage_dest_name || ''))
     if (nameDiff !== 0) return nameDiff

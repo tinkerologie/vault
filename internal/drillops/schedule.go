@@ -181,13 +181,18 @@ func (s *Schedule) currentJob(jobID int64) (db.Job, bool) {
 	return job, job.Enabled && job.DrillSchedule != "" && !job.IsLegacyHistory()
 }
 
-// waitForDestination defers while a Backup Run or Restore Run uses the Job's
-// Destination. It reports false when the drill should not run: the wait
-// ended, the bound passed, or the Job changed.
+// waitForDestination defers while a Backup Run or Restore Run uses the
+// Destination holding the Job's target Restore Point (falling back to the Job's
+// Primary Destination when no Restore Point exists yet). It reports false when
+// the drill should not run: the wait ended, the bound passed, or the Job changed.
 func (s *Schedule) waitForDestination(ctx context.Context, job db.Job) bool {
 	var deferred time.Duration
 	for {
-		active, err := s.db.CountActiveRunsOnDestination(ctx, job.StorageDestID)
+		destID := job.StorageDestID
+		if rp, rpErr := s.db.GetLastRestorePoint(job.ID); rpErr == nil {
+			destID = db.EffectiveStorageDestID(rp, job)
+		}
+		active, err := s.db.CountActiveRunsOnDestination(ctx, destID)
 		if err != nil {
 			// The drill only reads, so an unreadable count does not stop it.
 			log.Printf("drill schedule: job %d: checking the Destination: %v", job.ID, err)

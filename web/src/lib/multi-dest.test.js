@@ -196,4 +196,51 @@ describe('multi-dest helpers (#803)', () => {
       { id: 2, name: 'Offsite S3', isPrimary: false },
     ])
   })
+
+  it('keeps sortRestorePointsForDisplay strictly transitive across interleaved runs and jobs', () => {
+    const jobs = [
+      { id: 10, name: 'Job A', storage_dest_id: 1 },
+      { id: 20, name: 'Job B', storage_dest_id: 1 },
+    ]
+    // Run 50 on Job 10 has Primary at T+01s and Secondary at T+10s.
+    // Job 20 has a single RP at T+05s (strictly between T+01s and T+10s).
+    // A naive pairwise comparator produces a cycle (P < S via sameRun, S < B via time, B < P via time).
+    // Grouping by (jobId, job_run_id) max timestamp (T+10s) yields a strict total order: P, S, B.
+    const rpPrimary = {
+      id: 301,
+      job_id: 10,
+      job_run_id: 50,
+      storage_dest_id: 1,
+      storage_dest_name: 'Primary',
+      created_at: '2026-12-10T02:00:01Z',
+    }
+    const rpOtherJob = {
+      id: 302,
+      job_id: 20,
+      job_run_id: 60,
+      storage_dest_id: 1,
+      storage_dest_name: 'Primary',
+      created_at: '2026-12-10T02:00:05Z',
+    }
+    const rpSecondary = {
+      id: 303,
+      job_id: 10,
+      job_run_id: 50,
+      storage_dest_id: 2,
+      storage_dest_name: 'Secondary',
+      created_at: '2026-12-10T02:00:10Z',
+    }
+
+    const perms = [
+      [rpPrimary, rpOtherJob, rpSecondary],
+      [rpPrimary, rpSecondary, rpOtherJob],
+      [rpOtherJob, rpPrimary, rpSecondary],
+      [rpOtherJob, rpSecondary, rpPrimary],
+      [rpSecondary, rpPrimary, rpOtherJob],
+      [rpSecondary, rpOtherJob, rpPrimary],
+    ]
+    for (const input of perms) {
+      expect(sortRestorePointsForDisplay(input, jobs).map((p) => p.id)).toEqual([301, 303, 302])
+    }
+  })
 })
