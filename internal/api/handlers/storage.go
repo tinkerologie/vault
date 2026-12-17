@@ -316,16 +316,23 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check for dependent jobs.
+	// Check for dependent jobs (Primary vs Secondary-only, #803 / ADR 0014).
 	jobCount, err := h.db.CountJobsByStorageDestID(id)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	secondaryCount, err := h.db.CountSecondaryJobsByStorageDestID(id)
 	if err != nil {
 		respondInternalError(w, err)
 		return
 	}
 	if jobCount > 0 && r.URL.Query().Get("force") != "true" {
 		respondJSON(w, http.StatusConflict, map[string]any{
-			"error":     "storage destination has dependent jobs",
-			"job_count": jobCount,
+			"error":               "storage destination has dependent jobs",
+			"job_count":           jobCount,
+			"primary_job_count":   jobCount,
+			"secondary_job_count": secondaryCount,
 		})
 		return
 	}
@@ -378,12 +385,17 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
-	if disabled > 0 || cleanupErr != nil {
+	if disabled > 0 || secondaryCount > 0 || cleanupErr != nil {
 		body := map[string]any{"deleted": true}
 		if disabled > 0 {
 			log.Printf("storage: deleted destination %d and disabled %d dependent job(s)", id, disabled) // #nosec G706 //nolint:gosec // ids are ints, not request-controlled strings
 			body["disabled_jobs"] = disabled
 			body["disabled_notice"] = "dependent jobs were disabled and must be re-pointed at a storage destination"
+		}
+		if secondaryCount > 0 {
+			log.Printf("storage: deleted destination %d and detached %d secondary job reference(s) without disabling jobs", id, secondaryCount) // #nosec G706 //nolint:gosec // ids are ints
+			body["detached_jobs"] = secondaryCount
+			body["detached_notice"] = "secondary destination was detached from affected jobs without disabling them"
 		}
 		if cleanupErr != nil {
 			body["cleanup_error"] = cleanupErr.Error()
@@ -1186,9 +1198,18 @@ func (h *StorageHandler) DependentJobs(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
+	secondaryJobs, err := h.db.ListSecondaryJobsByStorageDestID(id)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
-		"jobs":      jobs,
-		"job_count": len(jobs),
+		"jobs":                jobs,
+		"job_count":           len(jobs),
+		"primary_jobs":        jobs,
+		"primary_job_count":   len(jobs),
+		"secondary_jobs":      secondaryJobs,
+		"secondary_job_count": len(secondaryJobs),
 	})
 }
 
