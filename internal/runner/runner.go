@@ -7246,9 +7246,9 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 		if len(imageMeta.digests) > 0 {
 			manifest["item_image_digests"] = imageMeta.digests
 		}
-		if backupType != "full" && imageMeta.parentStoragePath != "" {
-			manifest["parent_storage_path"] = imageMeta.parentStoragePath
-		}
+	}
+	if backupType != "full" && imageMeta.parentStoragePath != "" {
+		manifest["parent_storage_path"] = imageMeta.parentStoragePath
 	}
 
 	data, err := json.MarshalIndent(manifest, "", "  ")
@@ -8605,13 +8605,13 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 		}
 
-		// Reconnect parent links only for classic (non-dedup) restore points.
-		// Deduplicated restore points carry complete self-contained manifests
-		// and stay independent on import so standaloneImportedDedup approves
-		// them even when consecutive dedup increments are imported without
-		// their original full backup (#665).
+		// Reconnect parent links when the recorded parent_storage_path matches
+		// an existing or imported restore point for this job. This preserves
+		// classic chains (including VM increments on deduplicated Destinations
+		// and mixed VM+container Jobs), while standaloneImportedDedup still
+		// approves complete imported dedup snapshots even without a full base.
 		var parentID int64
-		if len(itemManifests) == 0 && cand.parentStoragePath != "" {
+		if cand.parentStoragePath != "" {
 			if pid, ok := pathToRP[importRPKey{jobID: job.ID, storagePath: cand.parentStoragePath}]; ok && pid > 0 {
 				parentID = pid
 			}
@@ -8692,7 +8692,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}] = rpID
 		if parentID > 0 {
 			parentByRPID[rpID] = parentID
-		} else if len(itemManifests) == 0 && cand.parentStoragePath != "" {
+		} else if cand.parentStoragePath != "" {
 			pendingLinks = append(pendingLinks, pendingImportParent{
 				rpID:              rpID,
 				jobID:             job.ID,

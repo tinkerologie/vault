@@ -248,10 +248,12 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 	return result, nil
 }
 
-// Imported dedup manifests are complete snapshots. Import does not recreate
-// parent IDs, so this case is distinct from a recorded parent that is missing.
+// Imported dedup manifests are complete snapshots. Even when parent links
+// connect consecutive imported increments (for example in a mixed
+// VM+container Job or consecutive dedup increments imported without their
+// original full), each dedup item's saved manifest is self-contained (#665).
 func standaloneImportedDedup(point db.RestorePoint, deduplicated bool) bool {
-	if !deduplicated || point.ParentRestorePointID != 0 {
+	if !deduplicated {
 		return false
 	}
 	var meta struct {

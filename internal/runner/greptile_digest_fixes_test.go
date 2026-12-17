@@ -579,12 +579,14 @@ func TestDigestOnlyChainRestore_RefusesMissingLatestImageRef(t *testing.T) {
 	}
 }
 
-// TestImportBackups_DedupIncrementsStayParentlessAndApproved verifies that
-// importing consecutive deduplicated incremental manifests without their base
-// full backup keeps ParentRestorePointID = 0 so InspectRecovery treats each
-// self-contained dedup snapshot as confirmed rather than missing_full_backup
-// (#665 Greptile round 2).
-func TestImportBackups_DedupIncrementsStayParentlessAndApproved(t *testing.T) {
+// TestImportBackups_DedupAndMixedVMChainApproval verifies both:
+//  1. Consecutive imported deduplicated increments without their base full keep
+//     parent links AND are still confirmed by InspectRecovery because each dedup
+//     manifest is a complete snapshot (standaloneImportedDedup).
+//  2. Mixed VM+container backups on a deduplicated Destination preserve parent
+//     links across import so the classic VM increment retains its base full in
+//     its restore chain (#665 Greptile round 3).
+func TestImportBackups_DedupAndMixedVMChainApproval(t *testing.T) {
 	d, err := db.Open(filepath.Join(t.TempDir(), "vault.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -602,10 +604,30 @@ func TestImportBackups_DedupIncrementsStayParentlessAndApproved(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	writeManifests := func(entries []map[string]any) {
+		t.Helper()
+		for _, b := range entries {
+			sp := b["storage_path"].(string)
+			dir := filepath.Join(storageRoot, filepath.FromSlash(sp))
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
 	r := New(d, nil, nil)
 	manifestHex1 := strings.Repeat("a", 64)
 	manifestHex2 := strings.Repeat("b", 64)
-	backups := []map[string]any{
+
+	// Subcase 1: Two consecutive dedup increments imported without their base full.
+	dedupOnlyBackups := []map[string]any{
 		{
 			"version":             float64(2),
 			"job_name":            "dedup-import-job",
@@ -639,26 +661,10 @@ func TestImportBackups_DedupIncrementsStayParentlessAndApproved(t *testing.T) {
 			"item_manifests":      map[string]any{"app": manifestHex2},
 		},
 	}
-	for _, b := range backups {
-		sp := b["storage_path"].(string)
-		dir := filepath.Join(storageRoot, filepath.FromSlash(sp))
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		raw, err := json.Marshal(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	writeManifests(dedupOnlyBackups)
+	if imported, err := r.ImportBackups(destID, dedupOnlyBackups, ""); err != nil || imported != 2 {
+		t.Fatalf("ImportBackups(dedup-only) = (%d, %v), want (2, nil)", imported, err)
 	}
-
-	imported, err := r.ImportBackups(destID, backups, "")
-	if err != nil || imported != 2 {
-		t.Fatalf("ImportBackups = (%d, %v), want (2, nil)", imported, err)
-	}
-
 	job, err := d.GetJobByName("dedup-import-job")
 	if err != nil {
 		t.Fatalf("GetJobByName: %v", err)
@@ -668,15 +674,84 @@ func TestImportBackups_DedupIncrementsStayParentlessAndApproved(t *testing.T) {
 		t.Fatalf("ListRestorePoints = (%d, %v), want 2", len(rps), err)
 	}
 	for _, rp := range rps {
-		if rp.ParentRestorePointID != 0 {
-			t.Fatalf("imported dedup rp %d (%s) got ParentRestorePointID=%d, want 0", rp.ID, rp.StoragePath, rp.ParentRestorePointID)
-		}
 		ev, err := InspectRecovery(t.Context(), d, rp.ID, ItemSelection{ItemType: "container", ItemName: "app"}, func(a storage.Adapter) RecoveryMetadata { return a })
 		if err != nil {
 			t.Fatalf("InspectRecovery(%d): %v", rp.ID, err)
 		}
 		if ev.Chain.Status != Confirmed || ev.Chain.Reason != "" {
-			t.Fatalf("imported dedup rp %d chain = %+v, want Confirmed with empty reason", rp.ID, ev.Chain)
+			t.Fatalf("imported dedup rp %d (parent=%d) chain = %+v, want Confirmed with empty reason", rp.ID, rp.ParentRestorePointID, ev.Chain)
 		}
+	}
+
+	// Subcase 2: Mixed VM (classic) + container (dedup) job on a dedup destination
+	// preserves parent links on import so the VM increment stays connected to its full base.
+	mixedBackups := []map[string]any{
+		{
+			"version":           float64(2),
+			"job_name":          "mixed-vm-dedup-job",
+			"run_id":            float64(10),
+			"backup_type":       "full",
+			"backup_type_chain": "incremental",
+			"storage_path":      "mixed-vm-dedup-job/2026-12-17_12-00-00",
+			"timestamp":         "2026-12-17_12-00-00",
+			"created_at":        "2026-12-17T12:00:00Z",
+			"items": []any{
+				map[string]any{"name": "app", "type": "container", "id": "app"},
+				map[string]any{"name": "ubuntu-vm", "type": "vm", "id": "ubuntu-vm"},
+			},
+			"items_done":     float64(2),
+			"size_bytes":     float64(2048),
+			"item_sizes":     map[string]any{"app": float64(512), "ubuntu-vm": float64(1536)},
+			"item_manifests": map[string]any{"app": manifestHex1},
+		},
+		{
+			"version":             float64(2),
+			"job_name":            "mixed-vm-dedup-job",
+			"run_id":              float64(11),
+			"backup_type":         "incremental",
+			"backup_type_chain":   "incremental",
+			"storage_path":        "mixed-vm-dedup-job/2026-12-17_13-00-00",
+			"parent_storage_path": "mixed-vm-dedup-job/2026-12-17_12-00-00",
+			"timestamp":           "2026-12-17_13-00-00",
+			"created_at":          "2026-12-17T13:00:00Z",
+			"items": []any{
+				map[string]any{"name": "app", "type": "container", "id": "app"},
+				map[string]any{"name": "ubuntu-vm", "type": "vm", "id": "ubuntu-vm"},
+			},
+			"items_done":     float64(2),
+			"size_bytes":     float64(1024),
+			"item_sizes":     map[string]any{"app": float64(512), "ubuntu-vm": float64(512)},
+			"item_manifests": map[string]any{"app": manifestHex2},
+		},
+	}
+	writeManifests(mixedBackups)
+	if imported, err := r.ImportBackups(destID, mixedBackups, ""); err != nil || imported != 2 {
+		t.Fatalf("ImportBackups(mixed) = (%d, %v), want (2, nil)", imported, err)
+	}
+	mixedJob, err := d.GetJobByName("mixed-vm-dedup-job")
+	if err != nil {
+		t.Fatalf("GetJobByName(mixed): %v", err)
+	}
+	mixedRPs, err := d.ListRestorePoints(mixedJob.ID)
+	if err != nil || len(mixedRPs) != 2 {
+		t.Fatalf("ListRestorePoints(mixed) = (%d, %v), want 2", len(mixedRPs), err)
+	}
+	var fullRP, incRP db.RestorePoint
+	for _, rp := range mixedRPs {
+		if rp.BackupType == "full" {
+			fullRP = rp
+		} else {
+			incRP = rp
+		}
+	}
+	if incRP.ParentRestorePointID != fullRP.ID {
+		t.Fatalf("mixed VM+dedup incRP.ParentRestorePointID = %d, want fullRP.ID = %d", incRP.ParentRestorePointID, fullRP.ID)
+	}
+	vmEv, err := InspectRecovery(t.Context(), d, incRP.ID, ItemSelection{ItemType: "vm", ItemName: "ubuntu-vm"}, func(a storage.Adapter) RecoveryMetadata { return a })
+	if err != nil {
+		t.Fatalf("InspectRecovery(vm): %v", err)
+	}
+	if vmEv.Chain.Status != Confirmed || len(vmEv.Chain.Steps) != 2 {
+		t.Fatalf("mixed VM chain = %+v, want Confirmed with 2 steps [full, inc]", vmEv.Chain)
 	}
 }
