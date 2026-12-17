@@ -80,3 +80,60 @@ func keys(m map[string]struct{}) []string {
 	}
 	return out
 }
+
+func TestRestorePointImageFormatAndDigestHelpers(t *testing.T) {
+	if !IsSupportedImageFormat("") || !IsSupportedImageFormat(ImageFormatArchive) || !IsSupportedImageFormat(ImageFormatDigest) {
+		t.Fatal("expected empty, archive, and digest formats to be supported")
+	}
+	if IsSupportedImageFormat("oci-v2") {
+		t.Fatal("expected unknown format oci-v2 to be unsupported")
+	}
+
+	t.Run("empty and malformed metadata", func(t *testing.T) {
+		for _, meta := range []string{"", "{", `{"item_sizes":{"app":1}}`} {
+			rp := RestorePoint{Metadata: meta}
+			if got := rp.ItemImageFormats(); len(got) != 0 {
+				t.Errorf("meta %q: ItemImageFormats = %v, want empty", meta, got)
+			}
+			if got := rp.ItemImageDigests(); len(got) != 0 {
+				t.Errorf("meta %q: ItemImageDigests = %v, want empty", meta, got)
+			}
+			if got := rp.UnsupportedImageFormats(); len(got) != 0 {
+				t.Errorf("meta %q: UnsupportedImageFormats = %v, want empty", meta, got)
+			}
+		}
+	})
+
+	t.Run("supported formats and digests", func(t *testing.T) {
+		rp := RestorePoint{
+			Metadata: `{"item_image_formats":{"nginx":"digest","localapp":"archive"},"item_image_digests":{"nginx":"docker.io/library/nginx@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}`,
+		}
+		formats := rp.ItemImageFormats()
+		if formats["nginx"] != ImageFormatDigest || formats["localapp"] != ImageFormatArchive {
+			t.Fatalf("ItemImageFormats = %v", formats)
+		}
+		digests := rp.ItemImageDigests()
+		if digests["nginx"] != "docker.io/library/nginx@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+			t.Fatalf("ItemImageDigests = %v", digests)
+		}
+		if unsup := rp.UnsupportedImageFormats(); len(unsup) != 0 {
+			t.Fatalf("UnsupportedImageFormats = %v, want empty", unsup)
+		}
+	})
+
+	t.Run("unsupported string and non-string formats", func(t *testing.T) {
+		rp := RestorePoint{
+			Metadata: `{"item_image_formats":{"nginx":"digest","future":"oci-v2","weird":123}}`,
+		}
+		unsup := rp.UnsupportedImageFormats()
+		if len(unsup) != 2 {
+			t.Fatalf("UnsupportedImageFormats = %v, want 2 entries", unsup)
+		}
+		if unsup["future"] != "oci-v2" {
+			t.Errorf("unsup[future] = %q, want oci-v2", unsup["future"])
+		}
+		if unsup["weird"] != "123" {
+			t.Errorf("unsup[weird] = %q, want 123", unsup["weird"])
+		}
+	})
+}

@@ -201,6 +201,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"Job.MaxParallelUploads":        "Maximum number of uploads at the same time for this job. A value of 0 uses the default of 3.",
 	"Job.AdaptiveEnabled":           "If true, Vault postpones a backup while a container, VM, or folder for the job is active. Vault checks again until the items become idle or the time limit ends. Global adaptive settings supply the limits.",
 	"Job.AutoIncludeContainers":     "If true, Vault adds new Docker containers to the job during a backup run. Vault skips containers with the vault.exclude label.",
+	"Job.ContainerImageDigestOnly":  "If true, classic Destinations omit container image.tar archives whenever Vault proves an immutable sha256 repository digest for the running image, recording image_ref.json instead and falling back to image.tar with a warning for digest-less images. No-op on Deduplicated Destinations.",
 	"Job.JobKind":                   "Job classification (standard or legacy_history) for AppData Backup migration.",
 	"Job.MigrationSessionID":        "Optional foreign key linking a migrated job to its AppData Backup migration session.",
 	"Job.ScheduleLocked":            "If true, the job schedule is locked until migration settings review and recovery validation complete.",

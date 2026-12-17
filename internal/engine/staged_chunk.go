@@ -3,6 +3,7 @@ package engine
 import (
 	"archive/tar"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -190,9 +191,12 @@ func chunkStagedContainer(
 		Chunks: []dedup.ID{inspectChunkID},
 	}
 
-	// 2. Optional image_meta.json -> __image_meta, falling back to parent
-	// carry-forward on incremental captures when classic backup skipped saving
-	// the unchanged image.
+	// 2. Optional image_meta.json -> __image_meta. When classic digest-only
+	// capture omitted image.tar/image_meta.json and wrote image_ref.json,
+	// synthesize __image_meta from image_ref.json so Deduplicated Destinations
+	// attached to the same Job still receive the pinned digest (ADR 0014 +
+	// ADR 0018). Otherwise fall back to parent carry-forward on incremental
+	// captures when classic backup skipped saving the unchanged image.
 	if metaBody, rErr := readRootBounded(root, "image_meta.json", bounded.ManifestBytes); rErr == nil {
 		metaChunkID, pErr := repo.Put(metaBody)
 		if pErr != nil {
@@ -204,6 +208,28 @@ func chunkStagedContainer(
 		}
 	} else if !errors.Is(rErr, os.ErrNotExist) {
 		return dedup.ID{}, fmt.Errorf("staged container %q: read image_meta.json: %w", item.Name, rErr)
+	} else if refBody, refErr := readRootBounded(root, ContainerImageRefFile, MaxContainerImageRefBytes); refErr == nil {
+		ref, pErr := ParseContainerImageRef(refBody)
+		if pErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: parse %s: %w", item.Name, ContainerImageRefFile, pErr)
+		}
+		synth, mErr := json.Marshal(imageMeta{
+			ImageTag:    ref.Image,
+			RepoDigests: []string{ref.Digest},
+		})
+		if mErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: marshal synthesized image_meta: %w", item.Name, mErr)
+		}
+		metaChunkID, putErr := repo.Put(synth)
+		if putErr != nil {
+			return dedup.ID{}, fmt.Errorf("staged container %q: put synthesized image_meta: %w", item.Name, putErr)
+		}
+		m.Files[containerImageMetaKey] = dedup.ManifestEntry{
+			Size:   int64(len(synth)),
+			Chunks: []dedup.ID{metaChunkID},
+		}
+	} else if !errors.Is(refErr, os.ErrNotExist) {
+		return dedup.ID{}, fmt.Errorf("staged container %q: read %s: %w", item.Name, ContainerImageRefFile, refErr)
 	} else if parent != nil {
 		if prevMeta, hasPrev := parent.Files[containerImageMetaKey]; hasPrev && len(prevMeta.Chunks) > 0 {
 			m.Files[containerImageMetaKey] = prevMeta
