@@ -514,6 +514,10 @@ func (s *Syncer) syncJob(
 		}
 		return p
 	}
+	barePathCount := make(map[string]int, len(remoteRPs))
+	for _, rrp := range remoteRPs {
+		barePathCount[normPath(rrp.StoragePath)]++
+	}
 	localPathFor := func(rrp RemoteRestorePoint) string {
 		if _, lp, err := replicatedLocalPath(rrp); err == nil {
 			return lp
@@ -523,6 +527,25 @@ func (s *Syncer) syncJob(
 	localIDs := make(map[string]int64, len(localRPs))
 	for _, lrp := range localRPs {
 		localIDs[normPath(lrp.StoragePath)] = lrp.ID
+	}
+	// lookupLocalID finds an already-synced local copy for rrp. It prefers the
+	// destination-scoped path (<path>_dest<id>) and falls back to a pre-upgrade
+	// bare path (<path>) only when no other remote copy shares that bare path,
+	// preventing upgraded replicas from re-downloading their existing history
+	// while never allowing multi-destination copies to collide or mix chains.
+	lookupLocalID := func(rrp RemoteRestorePoint) (int64, bool) {
+		if id, ok := localIDs[localPathFor(rrp)]; ok {
+			return id, true
+		}
+		if rrp.StorageDestID > 0 {
+			bare := normPath(rrp.StoragePath)
+			if barePathCount[bare] == 1 {
+				if id, ok := localIDs[bare]; ok {
+					return id, true
+				}
+			}
+		}
+		return 0, false
 	}
 	remoteByID := make(map[int64]RemoteRestorePoint, len(remoteRPs))
 	for _, rrp := range remoteRPs {
@@ -538,10 +561,10 @@ func (s *Syncer) syncJob(
 	// Parents first, so an incremental or differential point can be linked to
 	// the local copy of the backup it builds on.
 	for _, rrp := range parentsFirst(remoteRPs) {
-		localPath := localPathFor(rrp)
-		if _, ok := localIDs[localPath]; ok {
+		if _, ok := lookupLocalID(rrp); ok {
 			continue // Already synced.
 		}
+		localPath := localPathFor(rrp)
 
 		if peerRuns == nil {
 			peerRuns, history = s.peerRuns(client, src.Name, rj)
@@ -550,7 +573,7 @@ func (s *Syncer) syncJob(
 		err := dedupUnsupported(rrp)
 		var parentID, rpID, bytes int64
 		if err == nil {
-			parentID, err = localParent(rrp, remoteByID, localIDs, localPathFor)
+			parentID, err = localParent(rrp, remoteByID, lookupLocalID)
 		}
 		var peerRun *RemoteRun
 		if err == nil {
@@ -722,7 +745,7 @@ func replicatedLocalPath(rrp RemoteRestorePoint) (remotePath, localPath string, 
 // localParent returns the local restore point that holds the copy of rrp's
 // parent, or 0 when rrp stands alone. A point whose parent has no local copy
 // cannot be restored, so that is an error rather than a standalone point.
-func localParent(rrp RemoteRestorePoint, remoteByID map[int64]RemoteRestorePoint, localIDs map[string]int64, localPathFor func(RemoteRestorePoint) string) (int64, error) {
+func localParent(rrp RemoteRestorePoint, remoteByID map[int64]RemoteRestorePoint, lookupLocalID func(RemoteRestorePoint) (int64, bool)) (int64, error) {
 	if rrp.ParentRestorePointID <= 0 {
 		return 0, nil
 	}
@@ -730,7 +753,7 @@ func localParent(rrp RemoteRestorePoint, remoteByID map[int64]RemoteRestorePoint
 	if !ok || rrp.ParentRestorePointID == rrp.ID {
 		return 0, fmt.Errorf("%s backup depends on restore point %d, which the peer does not list, so it could not be restored", rrp.BackupType, rrp.ParentRestorePointID)
 	}
-	id, ok := localIDs[localPathFor(parent)]
+	id, ok := lookupLocalID(parent)
 	if !ok {
 		return 0, fmt.Errorf("%s backup depends on %q, which was not copied, so it could not be restored", rrp.BackupType, parent.StoragePath)
 	}

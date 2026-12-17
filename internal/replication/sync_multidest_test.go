@@ -324,3 +324,145 @@ func TestSyncJobMultiDestSharedStoragePathNoCollisionOrChainMixing(t *testing.T)
 	t.Run("both chains stay isolated", func(t *testing.T) { runScenario(t, false) })
 	t.Run("secondary incremental refuses primary parent when secondary full missing", func(t *testing.T) { runScenario(t, true) })
 }
+
+// TestSyncJobUpgradeFromBarePathsNoRedownload verifies that an upgraded replica
+// holding pre-#803 bare paths (e.g. "Docs/2026-12-10_010000") does NOT
+// re-download its existing retained primary history when the peer starts
+// returning concrete StorageDestIDs, and chains new post-upgrade incrementals
+// onto the existing pre-upgrade local full copy.
+func TestSyncJobUpgradeFromBarePathsNoRedownload(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	rj := RemoteJob{ID: 7, Name: "Docs", BackupTypeChain: "incremental", StorageDestID: 11}
+	remoteRPs := []RemoteRestorePoint{
+		{
+			ID:            10,
+			JobID:         rj.ID,
+			StorageDestID: 11,
+			BackupType:    "full",
+			StoragePath:   "Docs/2026-12-10_010000",
+			CreatedAt:     "2026-12-10T01:00:00Z",
+		},
+		{
+			ID:                   11,
+			JobID:                rj.ID,
+			StorageDestID:        11,
+			BackupType:           "incremental",
+			StoragePath:          "Docs/2026-12-10_020000",
+			ParentRestorePointID: 10,
+			CreatedAt:            "2026-12-10T02:00:00Z",
+		},
+	}
+
+	var (
+		mu             sync.Mutex
+		listedPrefixes []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/jobs/7/restore-points":
+			_ = json.NewEncoder(w).Encode(remoteRPs)
+		case r.URL.Path == "/api/v1/jobs/7/history":
+			_ = json.NewEncoder(w).Encode([]RemoteRun{})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/storage/") && strings.HasSuffix(r.URL.Path, "/list"):
+			prefix := r.URL.Query().Get("prefix")
+			mu.Lock()
+			listedPrefixes = append(listedPrefixes, prefix)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]StorageFile{
+				{Name: "marker.txt", Path: prefix + "/marker.txt", Size: 6, IsDir: false},
+			})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/storage/") && strings.HasSuffix(r.URL.Path, "/files"):
+			_, _ = w.Write([]byte("synced"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	localDestDir := filepath.Join(t.TempDir(), "local")
+	destID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name: "local", Type: "local", Config: `{"path":"` + localDestDir + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcID, err := d.CreateReplicationSource(db.ReplicationSource{
+		Name: "peer", Type: "remote_vault", URL: srv.URL, StorageDestID: destID, Config: "{}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := d.GetReplicationSource(srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewSyncer(d, nil)
+	client, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localAdapter := storage.NewLocalAdapter(localDestDir)
+
+	// Seed pre-upgrade local job + bare-path Restore Point (no _dest11 suffix).
+	localJobID, err := s.ensureLocalJob(src, destID, rj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preRunID, err := d.CreateJobRun(db.JobRun{JobID: localJobID, Status: "success", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preFullID, err := d.CreateRestorePoint(db.RestorePoint{
+		JobRunID:      preRunID,
+		JobID:         localJobID,
+		StorageDestID: destID,
+		BackupType:    "full",
+		StoragePath:   "Docs/2026-12-10_010000",
+		SourceID:      src.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Post-upgrade sync MUST skip the already-synced bare full copy and sync ONLY the new incremental.
+	n, _, err := s.syncJob(client, src, destID, rj, localAdapter)
+	if err != nil {
+		t.Fatalf("syncJob failed: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("synced %d new RPs, want 1 (must NOT re-download pre-upgrade full)", n)
+	}
+	mu.Lock()
+	gotListed := append([]string(nil), listedPrefixes...)
+	mu.Unlock()
+	if len(gotListed) != 1 || gotListed[0] != "Docs/2026-12-10_020000" {
+		t.Fatalf("listed remote prefixes = %v, want only [Docs/2026-12-10_020000]", gotListed)
+	}
+
+	localRPs, err := d.ListRestorePoints(localJobID)
+	if err != nil || len(localRPs) != 2 {
+		t.Fatalf("local RPs = %+v (%v), want 2", localRPs, err)
+	}
+	var incRP db.RestorePoint
+	for _, rp := range localRPs {
+		if rp.StoragePath == "Docs/2026-12-10_020000_dest11" {
+			incRP = rp
+		}
+	}
+	if incRP.ID == 0 || incRP.ParentRestorePointID != preFullID {
+		t.Fatalf("post-upgrade incremental = %+v, want parent=%d (pre-upgrade bare full)", incRP, preFullID)
+	}
+
+	// Second sync MUST be a no-op (0 new).
+	n2, _, err := s.syncJob(client, src, destID, rj, localAdapter)
+	if err != nil || n2 != 0 {
+		t.Fatalf("second syncJob = %d, %v; want 0 new", n2, err)
+	}
+}
