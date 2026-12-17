@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -338,6 +339,7 @@ func TestSyncJobUpgradeFromBarePathsNoRedownload(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 
 	rj := RemoteJob{ID: 7, Name: "Docs", BackupTypeChain: "incremental", StorageDestID: 11}
+	fullMeta := `{"items":2,"items_failed":0}`
 	remoteRPs := []RemoteRestorePoint{
 		{
 			ID:            10,
@@ -345,6 +347,7 @@ func TestSyncJobUpgradeFromBarePathsNoRedownload(t *testing.T) {
 			StorageDestID: 11,
 			BackupType:    "full",
 			StoragePath:   "Docs/2026-12-10_010000",
+			Metadata:      fullMeta,
 			CreatedAt:     "2026-12-10T01:00:00Z",
 		},
 		{
@@ -354,6 +357,7 @@ func TestSyncJobUpgradeFromBarePathsNoRedownload(t *testing.T) {
 			BackupType:           "incremental",
 			StoragePath:          "Docs/2026-12-10_020000",
 			ParentRestorePointID: 10,
+			Metadata:             `{"items":2}`,
 			CreatedAt:            "2026-12-10T02:00:00Z",
 		},
 	}
@@ -410,23 +414,25 @@ func TestSyncJobUpgradeFromBarePathsNoRedownload(t *testing.T) {
 	}
 	localAdapter := storage.NewLocalAdapter(localDestDir)
 
-	// Seed pre-upgrade local job + bare-path Restore Point (no _dest11 suffix).
+	// Seed pre-upgrade local job + bare-path Restore Point (no _dest11 suffix)
+	// the way pre-#803 CreateReplicatedRestorePoint persisted it.
 	localJobID, err := s.ensureLocalJob(src, destID, rj)
 	if err != nil {
 		t.Fatal(err)
 	}
-	preRunID, err := d.CreateJobRun(db.JobRun{JobID: localJobID, Status: "success", BackupType: "full"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	preFullID, err := d.CreateRestorePoint(db.RestorePoint{
-		JobRunID:      preRunID,
-		JobID:         localJobID,
-		StorageDestID: destID,
-		BackupType:    "full",
-		StoragePath:   "Docs/2026-12-10_010000",
-		SourceID:      src.ID,
-	})
+	preCreated, _ := time.Parse(time.RFC3339, "2026-12-10T01:00:00Z")
+	_, preFullID, err := d.CreateReplicatedRestorePoint(
+		db.JobRun{JobID: localJobID, Status: "success", BackupType: "full"},
+		db.RestorePoint{
+			JobID:       localJobID,
+			BackupType:  "full",
+			StoragePath: "Docs/2026-12-10_010000",
+			Metadata:    s.rewriteMetadata(fullMeta, src.Name),
+			SourceID:    src.ID,
+		},
+		preCreated,
+		destID,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,5 +470,209 @@ func TestSyncJobUpgradeFromBarePathsNoRedownload(t *testing.T) {
 	n2, _, err := s.syncJob(client, src, destID, rj, localAdapter)
 	if err != nil || n2 != 0 {
 		t.Fatalf("second syncJob = %d, %v; want 0 new", n2, err)
+	}
+}
+
+// TestSyncJobBarePathFallbackRejectsUnverifiedCopies verifies that the legacy
+// bare-path fallback NEVER mistakes an old incomplete Primary copy for a
+// retained Secondary copy (or any copy with mismatched origin/metadata/type/time)
+// even when barePathCount == 1 after Primary pruning.
+func TestSyncJobBarePathFallbackRejectsUnverifiedCopies(t *testing.T) {
+	cases := []struct {
+		name          string
+		rjPrimaryDest int64
+		remoteDestID  int64
+		remoteType    string
+		remoteMeta    string
+		remoteCreated string
+		localMeta     string
+		localCreated  string
+		wantLocalPath string
+		wantIncPath   string
+	}{
+		{
+			name:          "primary pruned and secondary retained at same path",
+			rjPrimaryDest: 11,
+			remoteDestID:  22,
+			remoteType:    "full",
+			remoteMeta:    `{"items":2,"items_failed":0}`,
+			remoteCreated: "2026-12-10T01:00:00Z",
+			localMeta:     `{"items":1,"items_failed":1}`,
+			localCreated:  "2026-12-10T01:00:00Z",
+			wantLocalPath: "Docs/2026-12-10_010000_dest22",
+			wantIncPath:   "Docs/2026-12-10_020000_dest22",
+		},
+		{
+			name:          "secondary promoted to primary but metadata differs from incomplete primary copy",
+			rjPrimaryDest: 22,
+			remoteDestID:  22,
+			remoteType:    "full",
+			remoteMeta:    `{"items":2,"items_failed":0}`,
+			remoteCreated: "2026-12-10T01:00:00Z",
+			localMeta:     `{"items":1,"items_failed":1}`,
+			localCreated:  "2026-12-10T01:00:00Z",
+			wantLocalPath: "Docs/2026-12-10_010000_dest22",
+			wantIncPath:   "Docs/2026-12-10_020000_dest22",
+		},
+		{
+			name:          "unknown origin with empty metadata downloads destination-scoped copy",
+			rjPrimaryDest: 11,
+			remoteDestID:  11,
+			remoteType:    "full",
+			remoteMeta:    `{}`,
+			remoteCreated: "2026-12-10T01:00:00Z",
+			localMeta:     `{}`,
+			localCreated:  "2026-12-10T01:00:00Z",
+			wantLocalPath: "Docs/2026-12-10_010000_dest11",
+			wantIncPath:   "Docs/2026-12-10_020000_dest11",
+		},
+		{
+			name:          "timestamp mismatch rejects bare fallback",
+			rjPrimaryDest: 11,
+			remoteDestID:  11,
+			remoteType:    "full",
+			remoteMeta:    `{"items":2,"items_failed":0}`,
+			remoteCreated: "2026-12-10T01:00:05Z",
+			localMeta:     `{"items":2,"items_failed":0}`,
+			localCreated:  "2026-12-10T01:00:00Z",
+			wantLocalPath: "Docs/2026-12-10_010000_dest11",
+			wantIncPath:   "Docs/2026-12-10_020000_dest11",
+		},
+		{
+			name:          "backup type mismatch rejects bare fallback",
+			rjPrimaryDest: 11,
+			remoteDestID:  11,
+			remoteType:    "differential",
+			remoteMeta:    `{"items":2,"items_failed":0}`,
+			remoteCreated: "2026-12-10T01:00:00Z",
+			localMeta:     `{"items":2,"items_failed":0}`,
+			localCreated:  "2026-12-10T01:00:00Z",
+			wantLocalPath: "Docs/2026-12-10_010000_dest11",
+			wantIncPath:   "Docs/2026-12-10_020000_dest11",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := db.Open(":memory:")
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = d.Close() })
+
+			rj := RemoteJob{ID: 7, Name: "Docs", BackupTypeChain: "incremental", StorageDestID: tc.rjPrimaryDest}
+			remoteRPs := []RemoteRestorePoint{
+				{
+					ID:            10,
+					JobID:         rj.ID,
+					StorageDestID: tc.remoteDestID,
+					BackupType:    tc.remoteType,
+					StoragePath:   "Docs/2026-12-10_010000",
+					Metadata:      tc.remoteMeta,
+					CreatedAt:     tc.remoteCreated,
+				},
+				{
+					ID:                   11,
+					JobID:                rj.ID,
+					StorageDestID:        tc.remoteDestID,
+					BackupType:           "incremental",
+					StoragePath:          "Docs/2026-12-10_020000",
+					ParentRestorePointID: 10,
+					Metadata:             `{"items":2}`,
+					CreatedAt:            "2026-12-10T02:00:00Z",
+				},
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/api/v1/jobs/7/restore-points":
+					_ = json.NewEncoder(w).Encode(remoteRPs)
+				case r.URL.Path == "/api/v1/jobs/7/history":
+					_ = json.NewEncoder(w).Encode([]RemoteRun{})
+				case strings.HasPrefix(r.URL.Path, "/api/v1/storage/") && strings.HasSuffix(r.URL.Path, "/list"):
+					prefix := r.URL.Query().Get("prefix")
+					_ = json.NewEncoder(w).Encode([]StorageFile{
+						{Name: "marker.txt", Path: prefix + "/marker.txt", Size: 6, IsDir: false},
+					})
+				case strings.HasPrefix(r.URL.Path, "/api/v1/storage/") && strings.HasSuffix(r.URL.Path, "/files"):
+					_, _ = w.Write([]byte("fresh!"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			localDestDir := filepath.Join(t.TempDir(), "local")
+			destID, err := d.CreateStorageDestination(db.StorageDestination{
+				Name: "local", Type: "local", Config: `{"path":"` + localDestDir + `"}`,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srcID, err := d.CreateReplicationSource(db.ReplicationSource{
+				Name: "peer", Type: "remote_vault", URL: srv.URL, StorageDestID: destID, Config: "{}",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			src, err := d.GetReplicationSource(srcID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s := NewSyncer(d, nil)
+			client, err := NewClient(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			localAdapter := storage.NewLocalAdapter(localDestDir)
+
+			localJobID, err := s.ensureLocalJob(src, destID, rj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldCreated, _ := time.Parse(time.RFC3339, tc.localCreated)
+			_, oldBareID, err := d.CreateReplicatedRestorePoint(
+				db.JobRun{JobID: localJobID, Status: "partial", BackupType: "full"},
+				db.RestorePoint{
+					JobID:       localJobID,
+					BackupType:  "full",
+					StoragePath: "Docs/2026-12-10_010000",
+					Metadata:    s.rewriteMetadata(tc.localMeta, src.Name),
+					SourceID:    src.ID,
+				},
+				oldCreated,
+				destID,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Must download BOTH the destination-scoped full and incremental — never attaching to oldBareID.
+			n, _, err := s.syncJob(client, src, destID, rj, localAdapter)
+			if err != nil {
+				t.Fatalf("syncJob failed: %v", err)
+			}
+			if n != 2 {
+				t.Fatalf("synced %d new RPs, want 2 (must NOT reuse unverified bare copy %d)", n, oldBareID)
+			}
+			localRPs, err := d.ListRestorePoints(localJobID)
+			if err != nil || len(localRPs) != 3 {
+				t.Fatalf("local RPs = %+v (%v), want 3", localRPs, err)
+			}
+			byPath := make(map[string]db.RestorePoint, len(localRPs))
+			for _, rp := range localRPs {
+				byPath[rp.StoragePath] = rp
+			}
+			scopedFull, okFull := byPath[tc.wantLocalPath]
+			scopedInc, okInc := byPath[tc.wantIncPath]
+			if !okFull || !okInc {
+				t.Fatalf("expected scoped paths %q and %q in %+v", tc.wantLocalPath, tc.wantIncPath, byPath)
+			}
+			if scopedInc.ParentRestorePointID != scopedFull.ID || scopedInc.ParentRestorePointID == oldBareID {
+				t.Fatalf("scoped incremental parent = %d, want %d (must not attach to old bare copy %d)", scopedInc.ParentRestorePointID, scopedFull.ID, oldBareID)
+			}
+		})
 	}
 }

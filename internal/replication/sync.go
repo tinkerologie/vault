@@ -525,14 +525,17 @@ func (s *Syncer) syncJob(
 		return normPath(rrp.StoragePath)
 	}
 	localIDs := make(map[string]int64, len(localRPs))
+	localByPath := make(map[string]db.RestorePoint, len(localRPs))
 	for _, lrp := range localRPs {
-		localIDs[normPath(lrp.StoragePath)] = lrp.ID
+		np := normPath(lrp.StoragePath)
+		localIDs[np] = lrp.ID
+		localByPath[np] = lrp
 	}
 	// lookupLocalID finds an already-synced local copy for rrp. It prefers the
 	// destination-scoped path (<path>_dest<id>) and falls back to a pre-upgrade
-	// bare path (<path>) only when no other remote copy shares that bare path,
-	// preventing upgraded replicas from re-downloading their existing history
-	// while never allowing multi-destination copies to collide or mix chains.
+	// bare path (<path>) only when no other remote copy shares that bare path
+	// AND verifiedLegacyBareMatch confirms the local copy matches rrp's origin,
+	// backup type, metadata, and timestamp.
 	lookupLocalID := func(rrp RemoteRestorePoint) (int64, bool) {
 		if id, ok := localIDs[localPathFor(rrp)]; ok {
 			return id, true
@@ -540,8 +543,8 @@ func (s *Syncer) syncJob(
 		if rrp.StorageDestID > 0 {
 			bare := normPath(rrp.StoragePath)
 			if barePathCount[bare] == 1 {
-				if id, ok := localIDs[bare]; ok {
-					return id, true
+				if lrp, ok := localByPath[bare]; ok && s.verifiedLegacyBareMatch(lrp, rj, rrp, src.Name) {
+					return lrp.ID, true
 				}
 			}
 		}
@@ -740,6 +743,45 @@ func replicatedLocalPath(rrp RemoteRestorePoint) (remotePath, localPath string, 
 		localPath = fmt.Sprintf("%s_dest%d", remotePath, rrp.StorageDestID)
 	}
 	return remotePath, localPath, nil
+}
+
+// verifiedLegacyBareMatch reports whether a pre-#803 local bare-path Restore
+// Point (stored at <job>/<run> without a _dest<id> suffix) is a verified match
+// for rrp. Listing uniqueness alone cannot distinguish an incomplete Primary
+// copy from a retained Secondary copy at the same path after pruning, so we
+// require:
+//  1. rrp belongs to the job's Primary Destination (pre-#803 replicas never
+//     synced Secondary Destinations),
+//  2. identical BackupType,
+//  3. non-empty, exact metadata equality after adding replicated_from, and
+//  4. matching CreatedAt timestamp (truncated to seconds) when rrp.CreatedAt
+//     is a valid RFC3339 timestamp.
+//
+// When any condition is missing or differs (unknown origin), this returns false
+// so syncJob downloads a separate destination-scoped copy (<path>_dest<id>).
+func (s *Syncer) verifiedLegacyBareMatch(lrp db.RestorePoint, rj RemoteJob, rrp RemoteRestorePoint, sourceName string) bool {
+	if rrp.StorageDestID <= 0 || rj.StorageDestID <= 0 || rrp.StorageDestID != rj.StorageDestID {
+		return false
+	}
+	if lrp.BackupType != rrp.BackupType {
+		return false
+	}
+	if strings.TrimSpace(rrp.Metadata) == "" || strings.TrimSpace(lrp.Metadata) == "" {
+		return false
+	}
+	var remoteObj map[string]any
+	if err := json.Unmarshal([]byte(rrp.Metadata), &remoteObj); err != nil || len(remoteObj) == 0 {
+		return false
+	}
+	if lrp.Metadata != s.rewriteMetadata(rrp.Metadata, sourceName) {
+		return false
+	}
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(rrp.CreatedAt)); err == nil {
+		if !lrp.CreatedAt.UTC().Truncate(time.Second).Equal(ts.UTC().Truncate(time.Second)) {
+			return false
+		}
+	}
+	return true
 }
 
 // localParent returns the local restore point that holds the copy of rrp's
