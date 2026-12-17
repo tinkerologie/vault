@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -185,6 +186,28 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 		return drillDumpSource{}, err
 	}
 	imageMeta, _ := read("image_meta.json", 1<<20)
+	if len(imageMeta) == 0 {
+		rawRef, refErr := read(engine.ContainerImageRefFile, int64(engine.MaxContainerImageRefBytes)+1)
+		if refErr != nil {
+			return drillDumpSource{}, refErr
+		}
+		if len(rawRef) > 0 {
+			ref, parseErr := engine.ParseContainerImageRef(rawRef)
+			if parseErr != nil {
+				return drillDumpSource{}, fmt.Errorf("validating %s: %w", engine.ContainerImageRefFile, parseErr)
+			}
+			imageMeta, err = json.Marshal(struct {
+				ImageTag    string   `json:"image_tag"`
+				RepoDigests []string `json:"repo_digests"`
+			}{
+				ImageTag:    ref.Image,
+				RepoDigests: []string{ref.Digest},
+			})
+			if err != nil {
+				return drillDumpSource{}, fmt.Errorf("encoding drill image metadata: %w", err)
+			}
+		}
+	}
 	info.Image = engine.DrillImageFromRecords(config, imageMeta)
 	return drillDumpSource{
 		info: info,

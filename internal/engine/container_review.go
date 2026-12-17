@@ -31,6 +31,7 @@ type ContainerRestoreEffects struct {
 	Name           string                  `json:"name"`
 	Image          string                  `json:"image"`
 	ImageID        string                  `json:"image_id,omitempty"`
+	ImageFormat    string                  `json:"image_format,omitempty"`
 	ImageDigest    string                  `json:"image_digest,omitempty"`
 	Destination    string                  `json:"destination,omitempty"`
 	Start          bool                    `json:"start"`
@@ -53,6 +54,7 @@ type ContainerBackupMetadata struct {
 	Inspect  []byte
 	Volumes  []byte
 	Template []byte
+	ImageRef []byte
 	Files    []string
 }
 
@@ -63,6 +65,7 @@ type ContainerRestoreReview struct {
 	InspectDigest    [32]byte
 	TemplateDigest   [32]byte
 	VolumeMetaDigest [32]byte
+	ImageRefDigest   [32]byte
 }
 
 var ErrContainerReviewChanged = errors.New("reviewed container configuration or location changed")
@@ -71,7 +74,8 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 	if len(steps) == 0 {
 		return ContainerRestoreReview{}, errors.New("missing required container backup data")
 	}
-	var config, volumes, template []byte
+	var config, volumes, template, imageRef []byte
+	var imageSource string
 	files := map[string]bool{}
 	for _, step := range steps {
 		if len(step.Inspect) != 0 {
@@ -90,8 +94,30 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 		for archive := range archives {
 			files[archive] = true
 		}
+		stepHasImageRefFile := slices.ContainsFunc(step.Files, func(name string) bool {
+			return filepath.Base(name) == ContainerImageRefFile
+		})
+		if step.ImageRef != nil || stepHasImageRefFile {
+			imageSource = ImageFormatDigest
+			imageRef = step.ImageRef
+		} else if _, hasArchive := archives["image.tar"]; hasArchive {
+			imageSource = ImageFormatArchive
+			imageRef = nil
+		}
 	}
-	if !files["image.tar"] {
+	var digests []string
+	switch imageSource {
+	case ImageFormatDigest:
+		ref, err := ParseContainerImageRef(imageRef)
+		if err != nil {
+			return ContainerRestoreReview{}, fmt.Errorf("validating %s: %w", ContainerImageRefFile, err)
+		}
+		digests = []string{ref.Digest}
+	case ImageFormatArchive:
+		if !files["image.tar"] {
+			return ContainerRestoreReview{}, errors.New("backup has no container image archive")
+		}
+	default:
 		return ContainerRestoreReview{}, errors.New("backup has no container image archive")
 	}
 	manifest, err := decodeContainerVolumes(volumes)
@@ -107,7 +133,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 		marker = marker || name == DatabaseReplayMarker
 	}
 	replay := hasDump && marker
-	result, err := h.reviewContainerRestore(ctx, item, config, template, nil, destination, clean, hasDump, replay,
+	result, err := h.reviewContainerRestore(ctx, item, config, template, digests, destination, clean, hasDump, replay,
 		func(mount mountInfo, i int) (string, error) {
 			entry, found := findVolumeManifestEntry(manifest, mount.Source, i)
 			if deliberatelySkipped(manifest, mount.Source, mount.Destination) {
@@ -127,7 +153,9 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 			}
 			return "configuration_only", nil
 		})
+	result.Effects.ImageFormat = imageSource
 	result.VolumeMetaDigest = sha256.Sum256(volumes)
+	result.ImageRefDigest = sha256.Sum256(imageRef)
 	return result, err
 }
 
@@ -163,7 +191,7 @@ func (h *ContainerHandler) ReviewChunkedRestore(ctx context.Context, item Backup
 	dump, hasDump := m.Files[ContainerDBDumpKey]
 	hasDump = hasDump && len(dump.Chunks) > 0
 	_, replay := m.Files[ContainerDBReplayKey]
-	return h.reviewContainerRestore(ctx, item, config, template, digests, destination, clean, hasDump, hasDump && replay,
+	result, err := h.reviewContainerRestore(ctx, item, config, template, digests, destination, clean, hasDump, hasDump && replay,
 		func(mount mountInfo, _ int) (string, error) {
 			if e, ok := m.Files[containerVolFilePrefix+mount.Destination]; ok && e.Size >= 0 && (e.Size == 0 || len(e.Chunks) > 0) {
 				return "overwrite_file", nil
@@ -173,6 +201,8 @@ func (h *ContainerHandler) ReviewChunkedRestore(ctx context.Context, item Backup
 			}
 			return "configuration_only", nil
 		})
+	result.Effects.ImageFormat = ImageFormatDigest
+	return result, err
 }
 
 func containerReviewBlob(repo ContainerRestoreRepository, manifest dedup.Manifest, name string) ([]byte, error) {
@@ -361,8 +391,9 @@ func (review ContainerRestoreReview) matches(other ContainerRestoreReview) bool 
 	volumes, freshVolumes := effects.Volumes, fresh.Volumes
 	effects.Volumes, fresh.Volumes = nil, nil
 	return review.InspectDigest == other.InspectDigest && review.TemplateDigest == other.TemplateDigest &&
-		review.VolumeMetaDigest == other.VolumeMetaDigest &&
-		effects.Name == fresh.Name && effects.Image == fresh.Image && effects.ImageID == fresh.ImageID && effects.ImageDigest == fresh.ImageDigest &&
+		review.VolumeMetaDigest == other.VolumeMetaDigest && review.ImageRefDigest == other.ImageRefDigest &&
+		effects.Name == fresh.Name && effects.Image == fresh.Image && effects.ImageID == fresh.ImageID &&
+		effects.ImageFormat == fresh.ImageFormat && effects.ImageDigest == fresh.ImageDigest &&
 		effects.Destination == fresh.Destination && effects.Start == fresh.Start && effects.Template == fresh.Template &&
 		effects.DatabaseDump == fresh.DatabaseDump && effects.DatabaseReplay == fresh.DatabaseReplay &&
 		slices.Equal(effects.Binds, fresh.Binds) && slices.Equal(volumes, freshVolumes)
@@ -371,7 +402,8 @@ func (review ContainerRestoreReview) matches(other ContainerRestoreReview) bool 
 func readStagedContainerMetadata(dir string) (ContainerBackupMetadata, error) {
 	var result ContainerBackupMetadata
 	for name, target := range map[string]*[]byte{
-		"config.json": &result.Inspect, "volumes.json": &result.Volumes, containerTemplateFile: &result.Template,
+		"config.json": &result.Inspect, "volumes.json": &result.Volumes,
+		containerTemplateFile: &result.Template, ContainerImageRefFile: &result.ImageRef,
 	} {
 		file, err := os.Open(filepath.Join(dir, name)) // #nosec G304 -- fixed filenames within private restore staging
 		if os.IsNotExist(err) {
