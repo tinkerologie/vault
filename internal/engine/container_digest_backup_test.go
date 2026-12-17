@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -394,4 +395,32 @@ func TestContainerBackup_DigestOnlyIncrementalImageOnlyChangeAndUnchanged(t *tes
 			}
 		}
 	})
+}
+
+func TestContainerBackup_ArchiveNilConfigReturnsError(t *testing.T) {
+	withTestTemplatesDir(t)
+
+	c := dbContainer458(false, false)
+	c.ID = "cid-nil-config"
+	c.Name = "/nilcfg"
+	c.Config = nil
+	f := backupFake458(c)
+	f.containerInspect = func(_ context.Context, _ string) (client.ContainerInspectResult, error) {
+		return client.ContainerInspectResult{Container: c}, nil
+	}
+
+	item := BackupItem{
+		Type:        "container",
+		Name:        "nilcfg",
+		Compression: "none",
+		Settings: map[string]any{
+			"id":           c.ID,
+			"no_stop":      true,
+			"appdata_only": false,
+		},
+	}
+	_, err := (&ContainerHandler{cli: f}).Backup(t.Context(), item, t.TempDir(), noopProgress)
+	if err == nil || !strings.Contains(err.Error(), "saving image") {
+		t.Fatalf("Backup with nil Config err = %v, want clear saving image error", err)
+	}
 }

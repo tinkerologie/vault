@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/dedup"
 )
 
@@ -204,5 +205,13 @@ func TestReadStagedContainerMetadata_IncludesImageRef(t *testing.T) {
 	}
 	if string(meta.ImageRef) != string(refBytes) {
 		t.Fatalf("ImageRef = %q, want %q", meta.ImageRef, refBytes)
+	}
+
+	// Oversized image_ref.json (>64 KiB) must be rejected with bounded.ErrTooLarge (#665).
+	if err := os.WriteFile(filepath.Join(dir, ContainerImageRefFile), make([]byte, MaxContainerImageRefBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readStagedContainerMetadata(dir); !errors.Is(err, bounded.ErrTooLarge) {
+		t.Fatalf("oversized staged image_ref.json err = %v, want bounded.ErrTooLarge", err)
 	}
 }

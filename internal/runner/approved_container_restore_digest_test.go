@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/engine"
 )
 
@@ -82,6 +83,17 @@ func TestReviewContainerRestore_ClassicDigestOnlySingleChainEncryptedAndUnsuppor
 	if _, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(badStep, step1), "", "", false); err == nil || !strings.Contains(err.Error(), "unsupported container image format") {
 		t.Fatalf("unsupported ancestor step err = %v, want upgrade error", err)
 	}
+	malformedStep := fx.point(t, "digest-malformed-array",
+		`{"item_sizes":{"app":64},"item_types":{"app":"container"},"item_image_formats":["oci-v2"]}`,
+		0,
+		map[string][]byte{"config.json": cfg, "volumes.json": vols, engine.ContainerImageRefFile: ref1},
+	)
+	if _, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(malformedStep), "", "", false); !errors.Is(err, ErrUnsupportedImageFormat) {
+		t.Fatalf("malformed non-object item_image_formats err = %v, want ErrUnsupportedImageFormat", err)
+	}
+	if _, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(malformedStep, step1), "", "", false); !errors.Is(err, ErrUnsupportedImageFormat) {
+		t.Fatalf("malformed ancestor item_image_formats err = %v, want ErrUnsupportedImageFormat", err)
+	}
 
 	// 5. Post-review tampering of image_ref.json is caught during approved restore execution before Docker mutations.
 	calls := ctrcovDockerDaemon(t)
@@ -109,5 +121,32 @@ func TestReviewContainerRestore_ClassicDigestOnlySingleChainEncryptedAndUnsuppor
 	}
 	if got := calls(); len(got) != 0 {
 		t.Fatalf("tampered restore mutated Docker: %v", got)
+	}
+
+	// 6. Oversized image_ref.json (>64 KiB) and oversized image_ref.json.age (>128 KiB)
+	// are rejected by the tight 64 KiB metadata read bound (#665).
+	oversizedPlain := fx.point(t, "digest-oversized-plain",
+		`{"item_sizes":{"app":64},"item_types":{"app":"container"},"item_image_formats":{"app":"digest"},"item_image_digests":{"app":"`+testDigestRef1+`"}}`,
+		0,
+		map[string][]byte{
+			"config.json":                cfg,
+			"volumes.json":               vols,
+			engine.ContainerImageRefFile: make([]byte, engine.MaxContainerImageRefBytes+1),
+		},
+	)
+	if _, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(oversizedPlain), "", "", false); !errors.Is(err, bounded.ErrTooLarge) {
+		t.Fatalf("oversized plaintext image_ref.json err = %v, want bounded.ErrTooLarge", err)
+	}
+	oversizedAge := fx.point(t, "digest-oversized-age",
+		`{"item_sizes":{"app":64},"item_types":{"app":"container"},"item_image_formats":{"app":"digest"},"item_image_digests":{"app":"`+testDigestRef1+`"}}`,
+		0,
+		map[string][]byte{
+			"config.json.age":                     testEncryptAge(t, pass, cfg),
+			"volumes.json.age":                    testEncryptAge(t, pass, vols),
+			engine.ContainerImageRefFile + ".age": make([]byte, 2*engine.MaxContainerImageRefBytes+1),
+		},
+	)
+	if _, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(oversizedAge), "", pass, false); !errors.Is(err, bounded.ErrTooLarge) {
+		t.Fatalf("oversized encrypted image_ref.json.age err = %v, want bounded.ErrTooLarge", err)
 	}
 }

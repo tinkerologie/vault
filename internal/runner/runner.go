@@ -4265,7 +4265,7 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 				},
 			}
 			var (
-				isImageRef   = localRestoreName(fileName) == engine.ContainerImageRefFile
+				isImageRef   = itemType == "container" && localRestoreName(fileName) == engine.ContainerImageRefFile
 				imageRefCap  *boundedCaptureWriter
 				verifyWriter io.Writer = verifyHasher
 			)
@@ -5270,12 +5270,13 @@ func startUntilApprovalsSettled(ctx context.Context, itemName string, restore fu
 }
 
 // settleApprovalsIfNoneApply tells a waiting caller the restore cannot be
-// refused for want of approval. Only a container restore can be: a chunked one
-// may need its image's current tag approved, and a classic one needs approval
-// only for host access from a backup this server cannot vouch for. Otherwise
-// the container handler reports it once past its own checks.
-func settleApprovalsIfNoneApply(ctx context.Context, itemType string, chunked bool) {
-	if itemType != "container" || (!chunked && engine.RestoreTrustFrom(ctx).ArtifactTrusted) {
+// refused for want of approval. Only container restores can need approval —
+// for host privileges on untrusted backups, or for unpinned image fallback on
+// chunked and classic digest-only backups — and both ContainerHandler.Restore
+// and ContainerHandler.RestorePreparedChunked unconditionally call
+// engine.ApprovalsSettled once their own checks pass.
+func settleApprovalsIfNoneApply(ctx context.Context, itemType string) {
+	if itemType != "container" {
 		engine.ApprovalsSettled(ctx)
 	}
 }
@@ -5357,7 +5358,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 			r.runLog(reporter.RunID, runLogLevelInfo,
 				fmt.Sprintf("Restore point %d carries a complete dedup manifest — restoring %s directly (no chain replay)", restorePoint.ID, itemName),
 				map[string]any{"restore_point_id": restorePoint.ID, "item_name": itemName})
-			settleApprovalsIfNoneApply(ctx, itemType, true)
+			settleApprovalsIfNoneApply(ctx, itemType)
 			return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 		}
 		for _, step := range chain[:len(chain)-1] {
@@ -5371,7 +5372,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		// to be this server's own, not just the one selected.
 		trust.ArtifactTrusted = trust.ArtifactTrusted && r.chainProvenanceLocal(chain, itemName)
 		ctx = engine.WithRestoreTrust(ctx, trust)
-		settleApprovalsIfNoneApply(ctx, itemType, false)
+		settleApprovalsIfNoneApply(ctx, itemType)
 		if usesMergedRestoreChain(itemType) {
 			return r.restoreMergedChain(ctx, chain, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 		}
@@ -5414,7 +5415,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		}
 		return nil
 	}
-	settleApprovalsIfNoneApply(ctx, itemType, chunked)
+	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 }
 
@@ -6206,7 +6207,7 @@ func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint
 		if err := flattenVMChain(ctx, stepDirs, flattenedDir); err != nil {
 			return fmt.Errorf("flattening VM chain: %w", err)
 		}
-		return r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, flattenedDir, filePaths, cleanDestination, reporter, 40, 100)
+		return r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, flattenedDir, filePaths, cleanDestination, false, reporter, 40, 100)
 	}
 
 	if itemType == "container" {
@@ -6218,7 +6219,7 @@ func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint
 		if err != nil {
 			return err
 		}
-		if err := r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, mergedDir, filePaths, cleanDestination, reporter, 40, 100); err != nil {
+		if err := r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, mergedDir, filePaths, cleanDestination, chainItemIsDigestOnly(chain, itemName), reporter, 40, 100); err != nil {
 			return err
 		}
 		// The merge is a pure union, so a file deleted after the base full
@@ -6253,7 +6254,21 @@ func (r *Runner) restoreMergedChain(ctx context.Context, chain []db.RestorePoint
 		return fmt.Errorf("item %q is not present in the restore chain", itemName)
 	}
 
-	return r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, reporter, 40, 100)
+	return r.restoreStagedItem(ctx, chain[len(chain)-1].JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, false, reporter, 40, 100)
+}
+
+// chainItemIsDigestOnly reports whether the newest step in chain that records
+// an explicit container image format for itemName uses classic digest-only mode.
+func chainItemIsDigestOnly(chain []db.RestorePoint, itemName string) bool {
+	for i := len(chain) - 1; i >= 0; i-- {
+		if !rpContainsItem(chain[i], itemName) {
+			continue
+		}
+		if format := chain[i].ItemImageFormats()[itemName]; format != "" {
+			return format == db.ImageFormatDigest
+		}
+	}
+	return false
 }
 
 // stageContainerChainMerged stages each restore point in a classic container
@@ -6351,7 +6366,8 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 
 	engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseProcessing})
 	extract := r.beginPhase(reporter.RunID, itemName, "extract")
-	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, reporter, 40, 100)
+	digestOnly := itemType == "container" && restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
+	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, digestOnly, reporter, 40, 100)
 	tally := engine.RestoreTallyFrom(ctx)
 	extract.end(err, map[string]any{"files_restored": tally.Files(), "bytes_restored": tally.Bytes()})
 	return err
@@ -6581,7 +6597,8 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 	concurrency := max(job.EffectiveUploadConcurrency(), 1)
 	preDownloaded := 0
 	if engine.IsIsolatedDrill(ctx) && (isDrillContainer(ctx) || looksLikeContainerRestoreFiles(restoreFiles)) {
-		restoreFiles, preDownloaded, err = r.stageContainerDrillFilter(ctx, adapter, restoreFiles, tmpDir, passphrase, job.Compression, expectedChecksums, concurrency)
+		requireImageRef := restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
+		restoreFiles, preDownloaded, err = r.stageContainerDrillFilter(ctx, adapter, restoreFiles, tmpDir, passphrase, job.Compression, expectedChecksums, requireImageRef, concurrency)
 		if err != nil {
 			return err
 		}
@@ -6839,7 +6856,7 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, itemType, destination, tmpDir string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter, phaseStart, phaseEnd int) error {
+func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, itemType, destination, tmpDir string, filePaths []string, cleanDestination, digestOnly bool, reporter restoreProgressReporter, phaseStart, phaseEnd int) error {
 	var handler engine.Handler
 	var err error
 	switch itemType {
@@ -6918,6 +6935,9 @@ func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, i
 	// tree clear their resolved target first; the rest ignore the setting,
 	// and every handler declines it for a partial restore.
 	backupItem.Settings[engine.SettingCleanDestination] = cleanDestination
+	if itemType == "container" && digestOnly {
+		backupItem.Settings[engine.SettingContainerImageDigestOnly] = true
+	}
 
 	return handler.Restore(ctx, backupItem, tmpDir, progress)
 }

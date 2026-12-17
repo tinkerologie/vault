@@ -193,9 +193,13 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		bytesRead    int64
 		failures     []string
 	)
-	for itemName, format := range rp.UnsupportedImageFormats() {
+	if badItem, badFormat, fmtErr := rp.ValidateImageFormats(""); fmtErr != nil {
 		filesFailed++
-		failures = append(failures, fmt.Sprintf("%s: unsupported container image format %q — upgrade Vault to verify this restore point", itemName, format))
+		if badItem == "" {
+			failures = append(failures, fmt.Sprintf("malformed item_image_formats metadata (%s) — upgrade Vault to verify this restore point", badFormat))
+		} else {
+			failures = append(failures, fmt.Sprintf("%s: unsupported container image format %q — upgrade Vault to verify this restore point", badItem, badFormat))
+		}
 	}
 	recordedDigests := rp.ItemImageDigests()
 	digestRefItems := map[string]string{}
@@ -586,14 +590,15 @@ func (r *Runner) verifyDigestImageRefFile(ctx context.Context, adapter storage.A
 	if err != nil {
 		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: err}
 	}
-	if recordedDigest != "" {
-		canonicalRecorded, err := engine.ParseCanonicalSHA256Digest(recordedDigest)
-		if err != nil {
-			return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: fmt.Errorf("invalid recorded image digest metadata: %w", err)}
-		}
-		if ref.Digest != canonicalRecorded {
-			return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: fmt.Errorf("image_ref.json digest %q does not match recorded digest %q", ref.Digest, canonicalRecorded)}
-		}
+	if recordedDigest == "" {
+		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: errors.New("missing recorded image digest metadata for digest-only container")}
+	}
+	canonicalRecorded, err := engine.ParseCanonicalSHA256Digest(recordedDigest)
+	if err != nil {
+		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: fmt.Errorf("invalid recorded image digest metadata: %w", err)}
+	}
+	if ref.Digest != canonicalRecorded {
+		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: fmt.Errorf("image_ref.json digest %q does not match recorded digest %q", ref.Digest, canonicalRecorded)}
 	}
 	return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw))}
 }

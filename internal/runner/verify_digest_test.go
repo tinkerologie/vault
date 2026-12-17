@@ -274,12 +274,47 @@ func TestRunVerify_ClassicDigestOnlyDetectsFailures(t *testing.T) {
 				nil,
 			),
 		},
+		{
+			name: "missing_recorded_digest_metadata",
+			rp: makeCase("missing-meta-digest",
+				map[string][]byte{"config.json": cfg, "volumes.json": vols, engine.ContainerImageRefFile: validRef},
+				map[string]string{"app": db.ImageFormatDigest},
+				nil,
+				nil,
+			),
+		},
+		{
+			name: "malformed_non_object_image_formats",
+			rp: makeCase("malformed-array-formats",
+				map[string][]byte{"config.json": cfg, "volumes.json": vols, engine.ContainerImageRefFile: validRef},
+				nil,
+				nil,
+				func(rp db.RestorePoint) {
+					var meta map[string]any
+					if err := json.Unmarshal([]byte(rp.Metadata), &meta); err != nil {
+						t.Fatal(err)
+					}
+					meta["item_image_formats"] = []string{"oci-v2"}
+					updated, err := json.Marshal(meta)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := fx.d.Exec(`UPDATE restore_points SET metadata = ? WHERE id = ?`, string(updated), rp.ID); err != nil {
+						t.Fatal(err)
+					}
+				},
+			),
+		},
 	}
 
 	for _, tc := range cases {
 		for _, mode := range []VerifyMode{VerifyModeQuick, VerifyModeDeep} {
 			t.Run(tc.name+"/"+string(mode), func(t *testing.T) {
-				verifyID, err := fx.r.RunVerify(tc.rp, mode)
+				rp, err := fx.d.GetRestorePoint(tc.rp.ID)
+				if err != nil {
+					t.Fatalf("GetRestorePoint(%d): %v", tc.rp.ID, err)
+				}
+				verifyID, err := fx.r.RunVerify(rp, mode)
 				if err != nil {
 					t.Fatalf("RunVerify: %v", err)
 				}
@@ -290,6 +325,21 @@ func TestRunVerify_ClassicDigestOnlyDetectsFailures(t *testing.T) {
 			})
 		}
 	}
+
+	// PreflightRestore must also reject malformed non-object item_image_formats (["oci-v2"]).
+	t.Run("preflight_rejects_malformed_non_object_image_formats", func(t *testing.T) {
+		rp := makeCase("preflight-malformed-array",
+			map[string][]byte{"config.json": cfg, "volumes.json": vols, engine.ContainerImageRefFile: validRef},
+			nil,
+			nil,
+			nil,
+		)
+		rp.Metadata = `{"item_sizes":{"app":64},"item_types":{"app":"container"},"item_image_formats":["oci-v2"]}`
+		res := fx.r.PreflightRestore(fx.job, rp, PreflightRestoreOptions{Items: []string{"app"}})
+		if res.OK {
+			t.Fatalf("PreflightRestore succeeded for malformed item_image_formats array: %+v", res)
+		}
+	})
 }
 
 func TestRunVerify_LegacyArchiveContainerRegression(t *testing.T) {

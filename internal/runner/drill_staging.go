@@ -204,6 +204,7 @@ func (r *Runner) stageContainerDrillFilter(
 	restoreFiles []storage.FileInfo,
 	tmpDir, passphrase, compression string,
 	expected map[string]string,
+	requireImageRef bool,
 	concurrency int,
 ) ([]storage.FileInfo, int, error) {
 	selection := engine.RestoreSelection(ctx)
@@ -230,6 +231,18 @@ func (r *Runner) stageContainerDrillFilter(
 		byArchive, allDests = mapVolumeDestinations(vols)
 	}
 
+	if requireImageRef {
+		foundImageRef := false
+		for _, fi := range restoreFiles {
+			if localRestoreName(path.Base(fi.Path)) == engine.ContainerImageRefFile {
+				foundImageRef = true
+				break
+			}
+		}
+		if !foundImageRef {
+			return nil, 0, fmt.Errorf("missing required %s in restore point", engine.ContainerImageRefFile)
+		}
+	}
 	for name := range expected {
 		if localRestoreName(name) != engine.ContainerImageRefFile {
 			continue

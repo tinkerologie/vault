@@ -191,7 +191,7 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 		if refErr != nil {
 			return drillDumpSource{}, refErr
 		}
-		if len(rawRef) > 0 {
+		if rawRef != nil {
 			ref, parseErr := engine.ParseContainerImageRef(rawRef)
 			if parseErr != nil {
 				return drillDumpSource{}, fmt.Errorf("validating %s: %w", engine.ContainerImageRefFile, parseErr)

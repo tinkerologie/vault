@@ -438,4 +438,60 @@ func TestVerifyDigestImageRef_EdgeCases(t *testing.T) {
 	if got := errProbe.verifyDigestImageRef(point, "app", normal); got != Unknown {
 		t.Fatalf("read error = %s, want Unknown", got)
 	}
+
+	// Metadata-only probe (readable == nil) must still enforce size bounds for
+	// both plaintext image_ref.json (>64 KiB) and encrypted image_ref.json.age
+	// (> maxEncryptedImageRefBytes) without issuing any storage Read calls (#665).
+	metaOnlyProbe := &evidenceProbe{readable: nil, remaining: 4}
+	if got := metaOnlyProbe.verifyDigestImageRef(point, "app", oversized); got != Broken {
+		t.Fatalf("metadata-only oversized image_ref.json = %s, want Broken", got)
+	}
+	oversizedAge := []storage.FileInfo{{Path: "p/app/" + engine.ContainerImageRefFile + ".age", Size: maxEncryptedImageRefBytes + 1}}
+	if got := metaOnlyProbe.verifyDigestImageRef(point, "app", oversizedAge); got != Broken {
+		t.Fatalf("metadata-only oversized image_ref.json.age = %s, want Broken", got)
+	}
+	validAge := []storage.FileInfo{{Path: "p/app/" + engine.ContainerImageRefFile + ".age", Size: maxEncryptedImageRefBytes}}
+	if got := metaOnlyProbe.verifyDigestImageRef(point, "app", validAge); got != Confirmed {
+		t.Fatalf("metadata-only bounded image_ref.json.age = %s, want Confirmed", got)
+	}
+}
+
+func TestInspectRecovery_MalformedNonObjectImageFormatsBroken(t *testing.T) {
+	fx := newCtrcovRunnerFixture(t)
+	item := ItemSelection{ItemType: "container", ItemName: "app"}
+	cfg := []byte(`{"Name":"/app","Config":{"Image":"nginx:1.27"},"State":{"Running":true}}`)
+	vols := []byte(`[]`)
+
+	rp := writeClassicContainerStep(t, fx, "containers/malformed-array", "full", 0,
+		map[string][]byte{
+			"config.json":                cfg,
+			"volumes.json":               vols,
+			engine.ContainerImageRefFile: testImageRefJSON(t, "nginx:1.27", testDigestRef1),
+		},
+		nil, nil,
+	)
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(rp.Metadata), &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta["item_image_formats"] = []string{"oci-v2"}
+	updated, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.d.Exec(`UPDATE restore_points SET metadata = ? WHERE id = ?`, string(updated), rp.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	metaOnly := func(a storage.Adapter) RecoveryMetadata { return metadataOnlyReadBlocker{t: t, inner: a} }
+	ev, err := InspectRecovery(t.Context(), fx.d, rp.ID, item, metaOnly)
+	if err != nil {
+		t.Fatalf("InspectRecovery: %v", err)
+	}
+	if ev.EligibleForApproval {
+		t.Fatalf("malformed non-object item_image_formats must not be eligible: %+v", ev)
+	}
+	if len(ev.Chain.Steps) != 1 || ev.Chain.Steps[0].Artifacts != Broken {
+		t.Fatalf("steps = %+v, want single Broken step", ev.Chain.Steps)
+	}
 }

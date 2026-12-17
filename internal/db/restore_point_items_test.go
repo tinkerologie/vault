@@ -136,4 +136,57 @@ func TestRestorePointImageFormatAndDigestHelpers(t *testing.T) {
 			t.Errorf("unsup[weird] = %q, want 123", unsup["weird"])
 		}
 	})
+
+	t.Run("ValidateImageFormats accepts valid and rejects malformed or unsupported", func(t *testing.T) {
+		validMetas := []string{
+			"",
+			"{",
+			`{}`,
+			`{"item_image_formats":null}`,
+			`{"item_image_formats":{"web":"digest","local":"archive","legacy":"","empty":null}}`,
+		}
+		for _, meta := range validMetas {
+			rp := RestorePoint{Metadata: meta}
+			if bi, bf, err := rp.ValidateImageFormats(""); err != nil || bi != "" || bf != "" {
+				t.Errorf("ValidateImageFormats('') on %s = (%q, %q, %v), want nil", meta, bi, bf, err)
+			}
+			if bi, bf, err := rp.ValidateImageFormats("web"); err != nil || bi != "" || bf != "" {
+				t.Errorf("ValidateImageFormats('web') on %s = (%q, %q, %v), want nil", meta, bi, bf, err)
+			}
+		}
+
+		// Malformed non-object item_image_formats rejected for both scoped and unscoped checks.
+		for _, meta := range []string{
+			`{"item_image_formats":["oci-v2"]}`,
+			`{"item_image_formats":"oci-v2"}`,
+			`{"item_image_formats":123}`,
+		} {
+			rp := RestorePoint{Metadata: meta}
+			for _, item := range []string{"", "web"} {
+				bi, bf, err := rp.ValidateImageFormats(item)
+				if err == nil || bi != "" || bf == "" {
+					t.Errorf("ValidateImageFormats(%q) on %s = (%q, %q, %v), want top-level error", item, meta, bi, bf, err)
+				}
+			}
+		}
+
+		// Per-item malformed and unsupported entries.
+		rpMixed := RestorePoint{Metadata: `{"item_image_formats":{"good":"archive","num":123,"future":"oci-v2"}}`}
+		if bi, bf, err := rpMixed.ValidateImageFormats("good"); err != nil || bi != "" || bf != "" {
+			t.Errorf("ValidateImageFormats('good') = (%q, %q, %v), want nil", bi, bf, err)
+		}
+		if bi, bf, err := rpMixed.ValidateImageFormats("absent"); err != nil || bi != "" || bf != "" {
+			t.Errorf("ValidateImageFormats('absent') = (%q, %q, %v), want nil", bi, bf, err)
+		}
+		if bi, bf, err := rpMixed.ValidateImageFormats("num"); err == nil || bi != "num" || bf != "123" {
+			t.Errorf("ValidateImageFormats('num') = (%q, %q, %v), want (num, 123, err)", bi, bf, err)
+		}
+		if bi, bf, err := rpMixed.ValidateImageFormats("future"); err == nil || bi != "future" || bf != "oci-v2" {
+			t.Errorf("ValidateImageFormats('future') = (%q, %q, %v), want (future, oci-v2, err)", bi, bf, err)
+		}
+		// Unscoped check reports deterministically in sorted item-name order ("future" before "num").
+		if bi, bf, err := rpMixed.ValidateImageFormats(""); err == nil || bi != "future" || bf != "oci-v2" {
+			t.Errorf("ValidateImageFormats('') = (%q, %q, %v), want (future, oci-v2, err)", bi, bf, err)
+		}
+	})
 }

@@ -404,11 +404,11 @@ func containerStepImageMeta(point db.RestorePoint, itemName string, deduplicated
 	if deduplicated {
 		return db.ImageFormatDigest, point.ItemImageDigests()[itemName], false
 	}
+	if _, badFormat, err := point.ValidateImageFormats(itemName); err != nil {
+		return badFormat, "", true
+	}
 	recordedFormat := point.ItemImageFormats()[itemName]
 	recordedDigest := point.ItemImageDigests()[itemName]
-	if recordedFormat != "" && !db.IsSupportedImageFormat(recordedFormat) {
-		return recordedFormat, "", true
-	}
 	if recordedFormat == db.ImageFormatDigest {
 		return db.ImageFormatDigest, recordedDigest, false
 	}
@@ -552,10 +552,10 @@ func (p *evidenceProbe) classic(point db.RestorePoint, item ItemSelection) Statu
 	required := []string{"data.tar"}
 	switch item.ItemType {
 	case "container":
-		format := point.ItemImageFormats()[item.ItemName]
-		if format != "" && !db.IsSupportedImageFormat(format) {
+		if _, _, err := point.ValidateImageFormats(item.ItemName); err != nil {
 			return Broken
 		}
+		format := point.ItemImageFormats()[item.ItemName]
 		required = []string{"config.json"}
 		switch format {
 		case db.ImageFormatDigest:
@@ -614,9 +614,6 @@ func (p *evidenceProbe) verifyDigestImageRef(point db.RestorePoint, itemName str
 	if err != nil {
 		return Broken
 	}
-	if p.readable == nil {
-		return Confirmed
-	}
 	idx := slices.IndexFunc(selected, func(file storage.FileInfo) bool {
 		return localRestoreName(path.Base(file.Path)) == engine.ContainerImageRefFile
 	})
@@ -624,12 +621,21 @@ func (p *evidenceProbe) verifyDigestImageRef(point db.RestorePoint, itemName str
 		return Missing
 	}
 	imgRefFile := selected[idx]
-	// Encrypted image_ref.json.age cannot be parsed without a passphrase.
+	// Enforce metadata-only size caps before returning early for .age or
+	// metadata-only adapters (p.readable == nil) so oversized sidecars are
+	// always flagged Broken without issuing any storage Read calls (#665).
 	if strings.HasSuffix(path.Base(imgRefFile.Path), ".age") {
+		if imgRefFile.Size > maxEncryptedImageRefBytes {
+			return Broken
+		}
+		// Encrypted image_ref.json.age cannot be parsed without a passphrase.
 		return Confirmed
 	}
 	if imgRefFile.Size > engine.MaxContainerImageRefBytes {
 		return Broken
+	}
+	if p.readable == nil {
+		return Confirmed
 	}
 	if p.remaining <= 0 {
 		return Unknown

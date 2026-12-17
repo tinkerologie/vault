@@ -2,6 +2,8 @@ package db
 
 import (
 	"encoding/json"
+	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -205,4 +207,70 @@ func (rp RestorePoint) UnsupportedImageFormats() map[string]string {
 		}
 	}
 	return unsupported
+}
+
+// ValidateImageFormats checks rp.Metadata["item_image_formats"] for malformed
+// structure (non-object JSON such as an array, string, or number, or non-string
+// entry values) and unsupported container image format strings (#665).
+//
+// When itemName is non-empty, structural malformation of item_image_formats or
+// a malformed/unsupported entry for itemName fails validation while unrelated
+// items are ignored. When itemName is empty, every entry is checked in
+// deterministic sorted order.
+//
+// Returns (badItem, badFormat, err) where badItem is "" for top-level
+// structural malformation of item_image_formats, or the offending item name.
+func (rp RestorePoint) ValidateImageFormats(itemName string) (badItem, badFormat string, err error) {
+	trimmed := strings.TrimSpace(rp.Metadata)
+	if trimmed == "" {
+		return "", "", nil
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &top); err != nil {
+		return "", "", nil
+	}
+	raw, present := top["item_image_formats"]
+	if !present {
+		return "", "", nil
+	}
+	rawTrimmed := strings.TrimSpace(string(raw))
+	if rawTrimmed == "" || rawTrimmed == "null" {
+		return "", "", nil
+	}
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+		return "", rawTrimmed, fmt.Errorf("malformed item_image_formats metadata")
+	}
+	validateEntry := func(name string, val json.RawMessage) (string, string, error) {
+		valTrimmed := strings.TrimSpace(string(val))
+		if valTrimmed == "" || valTrimmed == "null" {
+			return "", "", nil
+		}
+		var format string
+		if err := json.Unmarshal(val, &format); err != nil {
+			return name, valTrimmed, fmt.Errorf("item %q declares malformed container image format %s", name, valTrimmed)
+		}
+		if !IsSupportedImageFormat(format) {
+			return name, format, fmt.Errorf("item %q declares unsupported container image format %q", name, format)
+		}
+		return "", "", nil
+	}
+	if itemName != "" {
+		val, ok := entries[itemName]
+		if !ok {
+			return "", "", nil
+		}
+		return validateEntry(itemName, val)
+	}
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if bi, bf, vErr := validateEntry(name, entries[name]); vErr != nil {
+			return bi, bf, vErr
+		}
+	}
+	return "", "", nil
 }

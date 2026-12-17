@@ -35,6 +35,22 @@ func TestDrillStaging_ImageRefSidecarBudget(t *testing.T) {
 	if sd.BaseBytes != 380 || sd.MergeBytes != 380 {
 		t.Fatalf("StepDownload = %+v, want BaseBytes=380 MergeBytes=380", sd)
 	}
+
+	// chainItemIsDigestOnly inspects the newest step containing the item.
+	chain := []db.RestorePoint{
+		{Metadata: `{"item_sizes":{"app":1},"item_image_formats":{"app":"digest"}}`},
+		{Metadata: `{"item_sizes":{"other":1},"item_image_formats":{"other":"archive"}}`},
+		{Metadata: `{"item_sizes":{"app":1}}`},
+	}
+	if !chainItemIsDigestOnly(chain, "app") {
+		t.Fatal("chainItemIsDigestOnly(app) = false, want true")
+	}
+	if chainItemIsDigestOnly(chain, "other") {
+		t.Fatal("chainItemIsDigestOnly(other) = true, want false")
+	}
+	if chainItemIsDigestOnly(nil, "app") {
+		t.Fatal("chainItemIsDigestOnly(nil, app) = true, want false")
+	}
 }
 
 func TestDrillDumpClassic_FallsBackToImageRef(t *testing.T) {
@@ -90,6 +106,15 @@ func TestDrillDumpClassic_FallsBackToImageRef(t *testing.T) {
 	f.raw("d3", "pg", engine.ContainerImageRefFile, []byte(`{corrupt`))
 	if _, err := f.r.ListForDrill(ctx, f.point("d3", "full", 0, ""), "pg", "container"); err == nil {
 		t.Fatal("corrupt image_ref.json should fail drill dump listing")
+	}
+
+	// 4. Present-but-empty 0-byte image_ref.json fails drill dump listing cleanly (#665).
+	f.raw("d4", "pg", "database.sql.gz", gz(t, dump))
+	f.raw("d4", "pg", engine.DatabaseDumpMetaFile, meta)
+	f.raw("d4", "pg", "config.json", drillInspect)
+	f.raw("d4", "pg", engine.ContainerImageRefFile, []byte{})
+	if _, err := f.r.ListForDrill(ctx, f.point("d4", "full", 0, ""), "pg", "container"); err == nil {
+		t.Fatal("0-byte image_ref.json should fail drill dump listing")
 	}
 }
 
@@ -319,6 +344,61 @@ func TestSQLiteRestoreDrillOfClassicDigestOnlyContainer(t *testing.T) {
 		run2, _ := drillRunStaged(t, d2db, backup2)
 		if run2.Status != db.DrillStatusFailed {
 			t.Fatalf("drill with corrupt image_ref.json = %+v, want failed", run2)
+		}
+	})
+
+	t.Run("missing_image_ref_without_verify_backup_fails_drill", func(t *testing.T) {
+		src := t.TempDir()
+		writeSQLiteDB791(t, filepath.Join(src, "library.db"))
+		fake := &fakeDockerDigestDrill{t: t, digest: d1}
+		srv := httptest.NewServer(fake.serve("plex", src))
+		t.Cleanup(srv.Close)
+		t.Setenv("DOCKER_HOST", "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
+		t.Setenv("DOCKER_TLS_VERIFY", "")
+		t.Setenv("DOCKER_CERT_PATH", "")
+		t.Setenv("DOCKER_API_VERSION", "")
+
+		r, d := newTestRunner(t)
+		r.serverKey = make([]byte, 32)
+		storageRoot := t.TempDir()
+		cfg, _ := json.Marshal(map[string]string{"path": storageRoot})
+		destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "ct-dig-noverify-" + nextUniqueRunner(t), Type: "local", Config: string(cfg)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobID, err := d.CreateJob(db.Job{
+			Name:                     "ct-dig-noverify-" + nextUniqueRunner(t),
+			StorageDestID:            destID,
+			BackupTypeChain:          "full",
+			Enabled:                  true,
+			Compression:              "none",
+			Encryption:               "none",
+			ContainerMode:            "one_by_one",
+			ContainerImageDigestOnly: true,
+			VerifyBackup:             false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := json.Marshal(map[string]any{"no_stop": true, "appdata_only": false, engine.SettingSQLiteOnlineBackup: true})
+		if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "container", ItemName: "plex", ItemID: "plex", Settings: string(settings)}); err != nil {
+			t.Fatal(err)
+		}
+		r.RunJob(jobID)
+		rp, err := d.GetLastRestorePoint(jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(parseItemChecksums(rp.Metadata, "plex")) != 0 {
+			t.Fatalf("expected no checksums when verify_backup=false, got metadata=%s", rp.Metadata)
+		}
+		if err := os.Remove(filepath.Join(storageRoot, rp.StoragePath, "plex", engine.ContainerImageRefFile)); err != nil {
+			t.Fatal(err)
+		}
+		fake.drilling.Store(true)
+		err = r.ExtractForDrill(t.Context(), rp, "plex", "container", []string{"/config/library.db"}, t.TempDir(), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), engine.ContainerImageRefFile) {
+			t.Fatalf("ExtractForDrill(verify_backup=false, missing image_ref.json) err = %v, want missing image_ref.json error", err)
 		}
 	})
 }

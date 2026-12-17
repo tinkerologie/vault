@@ -144,6 +144,12 @@ func TestSyncSourceDigestOnlyAndUnsupportedImageFormats(t *testing.T) {
 				Metadata:    `{"items":1,"item_image_formats":"oci-v2"}`,
 			},
 			{
+				ID:          16,
+				BackupType:  "full",
+				StoragePath: "J/malformed-array",
+				Metadata:    `{"items":1,"item_image_formats":["oci-v2"]}`,
+			},
+			{
 				ID:          15,
 				BackupType:  "full",
 				StoragePath: "J/valid-archive",
@@ -203,7 +209,7 @@ func TestSyncSourceDigestOnlyAndUnsupportedImageFormats(t *testing.T) {
 		}
 
 		// Unsupported points must NEVER have been listed, downloaded, or written to local storage.
-		for _, bad := range []string{"J/future-oci-v2", "J/future-oci-v2-child", "J/malformed-number", "J/malformed-non-object"} {
+		for _, bad := range []string{"J/future-oci-v2", "J/future-oci-v2-child", "J/malformed-number", "J/malformed-non-object", "J/malformed-array"} {
 			if listed[bad] != 0 {
 				t.Errorf("unsupported point %s was listed %d times", bad, listed[bad])
 			}
