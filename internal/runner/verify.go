@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -50,6 +51,7 @@ type VerifyResult struct {
 	Expected string // expected SHA-256 (deep mode only)
 	Actual   string // actual SHA-256  (deep mode only)
 	Size     int64  // bytes read for this file (deep mode)
+	Warning  string // non-empty when ciphertext verified cleanly but content is locked with a different passphrase
 	Err      error  // non-nil on missing file, size mismatch, or checksum mismatch
 }
 
@@ -117,6 +119,15 @@ func (r *Runner) RunScheduledVerify(jobID int64, mode string) {
 // so the API call is non-blocking. The Runner's job-mutex is NOT taken —
 // verification runs concurrently with scheduled backups.
 func (r *Runner) RunVerify(rp db.RestorePoint, mode VerifyMode) (int64, error) {
+	return r.RunVerifyWithPassphrase(rp, mode, "")
+}
+
+// RunVerifyWithPassphrase executes a verification of one restore point using
+// an optional caller-supplied passphrase to decrypt encrypted metadata such as
+// digest-only container image_ref.json.age descriptors (#665). When passphrase
+// is empty, verification falls back to the host's configured passphrase and
+// reports locked encrypted copies separately from damaged content.
+func (r *Runner) RunVerifyWithPassphrase(rp db.RestorePoint, mode VerifyMode, passphrase string) (int64, error) {
 	if !mode.IsValid() {
 		return 0, fmt.Errorf("invalid verify mode %q (want %q or %q)", mode, VerifyModeQuick, VerifyModeDeep)
 	}
@@ -141,7 +152,7 @@ func (r *Runner) RunVerify(rp db.RestorePoint, mode VerifyMode) (int64, error) {
 		defer r.markFinish()
 		ctx, cancel := r.verifyContext()
 		defer cancel()
-		r.runVerifyLoop(ctx, id, rp, mode, dest)
+		r.runVerifyLoop(ctx, id, rp, mode, dest, passphrase)
 	}()
 	return id, nil
 }
@@ -153,7 +164,7 @@ func (r *Runner) RunVerify(rp db.RestorePoint, mode VerifyMode) (int64, error) {
 // path: there are no per-file tarballs on storage, just a manifest plus a
 // pack of chunks. The dedup branch is in runVerifyLoopDedup; the classic
 // per-file flow below is unchanged.
-func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination) {
+func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination, explicitPassphrase string) {
 	// A dedup restore point is identified by either the single-item
 	// manifest_id shortcut OR per-item IDs in metadata.item_manifests
 	// (multi-item jobs). The classic per-file path below has neither and
@@ -192,6 +203,7 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		filesFailed  int
 		bytesRead    int64
 		failures     []string
+		warnings     []string
 	)
 	if badItem, badFormat, fmtErr := rp.ValidateImageFormats(""); fmtErr != nil {
 		filesFailed++
@@ -224,9 +236,16 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 			failures = append(failures, fmt.Sprintf("%s/%s: missing recorded checksum for digest-only container", itemName, engine.ContainerImageRefFile))
 		}
 	}
-	var passphrase string
+	var (
+		passphrase   string
+		explicitPass = explicitPassphrase != ""
+	)
 	if len(digestRefItems) > 0 {
-		passphrase = r.resolvePassphrase()
+		if explicitPass {
+			passphrase = explicitPassphrase
+		} else {
+			passphrase = r.resolvePassphrase()
+		}
 	}
 
 	for storageRelPath, want := range expected {
@@ -237,7 +256,7 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		fullPath := path.Join(rp.StoragePath, storageRelPath)
 		var result VerifyResult
 		if itemName, isDigestRef := digestRefItems[storageRelPath]; isDigestRef {
-			result = r.verifyDigestImageRefFile(ctx, adapter, fullPath, want, recordedDigests[itemName], passphrase)
+			result = r.verifyDigestImageRefFile(ctx, adapter, fullPath, want, recordedDigests[itemName], passphrase, explicitPass)
 		} else {
 			result = r.verifyOneFile(ctx, adapter, fullPath, want, mode)
 		}
@@ -250,6 +269,9 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		if result.Err != nil {
 			filesFailed++
 			failures = append(failures, fmt.Sprintf("%s: %v", fullPath, result.Err))
+		} else if result.Warning != "" {
+			warnings = append(warnings, fmt.Sprintf("%s: %s", fullPath, result.Warning))
+			log.Printf("runner: verify run %d warning for %s: %s", verifyID, fullPath, result.Warning)
 		}
 		if filesChecked%5 == 0 || result.Err != nil {
 			if err := r.db.UpdateVerifyRunProgress(verifyID, filesChecked, filesFailed, bytesRead); err != nil {
@@ -278,14 +300,18 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		summary = strings.Join(failures, "\n")
 	}
 	r.finishVerify(verifyID, status, summary)
-	r.broadcast(map[string]any{
+	completeEvent := map[string]any{
 		"type":          "verify_complete",
 		"verify_run_id": verifyID,
 		"status":        status,
 		"files_checked": filesChecked,
 		"files_failed":  filesFailed,
 		"bytes_read":    bytesRead,
-	})
+	}
+	if len(warnings) > 0 {
+		completeEvent["warnings"] = warnings
+	}
+	r.broadcast(completeEvent)
 }
 
 // runVerifyLoopDedup verifies a dedup restore point. Quick mode reads the
@@ -541,15 +567,26 @@ func (r *Runner) verifyOneFile(ctx context.Context, adapter storage.Adapter, sto
 	return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: n}
 }
 
-const maxEncryptedImageRefBytes = 2 * engine.MaxContainerImageRefBytes
+const (
+	maxEncryptedImageRefBytes = 2 * engine.MaxContainerImageRefBytes
+	ageHeaderPrefix           = "age-encryption.org/v1\n"
+	lockedImageRefWarning     = "locked: encrypted with a different passphrase; ciphertext integrity verified (supply a passphrase to verify decrypted image_ref.json)"
+)
 
 // verifyDigestImageRefFile validates a classic digest-only container's
 // image_ref.json (or image_ref.json.age) strictly offline: checks presence
 // and size, reads bounded bytes, verifies SHA-256 against the recorded
-// checksum, decrypts when .age, validates JSON structure and canonical
-// sha256 digest via engine.ParseContainerImageRef, and confirms consistency
-// with the Restore Point's recorded item_image_digests entry (#877).
-func (r *Runner) verifyDigestImageRefFile(ctx context.Context, adapter storage.Adapter, storagePath string, want recordedChecksum, recordedDigest, passphrase string) VerifyResult {
+// checksum, validates recorded canonical digest metadata, decrypts when .age,
+// validates JSON structure and canonical sha256 digest via
+// engine.ParseContainerImageRef, and confirms consistency with the Restore
+// Point's recorded item_image_digests entry (#877, #665).
+//
+// When an intact .age descriptor is verified without an explicit passphrase
+// and cannot be unlocked by the host's current global passphrase (e.g., an
+// encrypted replica, imported backup, or key-rotated backup), ciphertext
+// integrity, age header framing, and recorded digest metadata are verified and
+// a locked Warning is returned instead of reporting the backup as damaged.
+func (r *Runner) verifyDigestImageRefFile(ctx context.Context, adapter storage.Adapter, storagePath string, want recordedChecksum, recordedDigest, passphrase string, explicitPassphrase bool) VerifyResult {
 	info, err := adapter.Stat(storagePath)
 	if err != nil {
 		return VerifyResult{Path: storagePath, Err: fmt.Errorf("stat: %w", err)}
@@ -586,16 +623,47 @@ func (r *Runner) verifyDigestImageRefFile(ctx context.Context, adapter storage.A
 			Err:      errors.New("checksum mismatch"),
 		}
 	}
-	ref, err := parseStoredImageRefBytes(path.Base(storagePath), raw, passphrase)
-	if err != nil {
-		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: err}
-	}
 	if recordedDigest == "" {
 		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: errors.New("missing recorded image digest metadata for digest-only container")}
 	}
 	canonicalRecorded, err := engine.ParseCanonicalSHA256Digest(recordedDigest)
 	if err != nil {
 		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: fmt.Errorf("invalid recorded image digest metadata: %w", err)}
+	}
+	baseName := path.Base(storagePath)
+	isEncrypted := strings.HasSuffix(baseName, ".age")
+	if isEncrypted {
+		if !bytes.HasPrefix(raw, []byte(ageHeaderPrefix)) {
+			return VerifyResult{
+				Path:     storagePath,
+				Expected: want.SHA256,
+				Actual:   actual,
+				Size:     int64(len(raw)),
+				Err:      fmt.Errorf("%s does not have a valid age header", baseName),
+			}
+		}
+		if !explicitPassphrase && passphrase == "" {
+			return VerifyResult{
+				Path:     storagePath,
+				Expected: want.SHA256,
+				Actual:   actual,
+				Size:     int64(len(raw)),
+				Warning:  lockedImageRefWarning,
+			}
+		}
+	}
+	ref, err := parseStoredImageRefBytes(baseName, raw, passphrase)
+	if err != nil {
+		if isEncrypted && !explicitPassphrase && crypto.IsWrongPassphrase(err) {
+			return VerifyResult{
+				Path:     storagePath,
+				Expected: want.SHA256,
+				Actual:   actual,
+				Size:     int64(len(raw)),
+				Warning:  lockedImageRefWarning,
+			}
+		}
+		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: err}
 	}
 	if ref.Digest != canonicalRecorded {
 		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: fmt.Errorf("image_ref.json digest %q does not match recorded digest %q", ref.Digest, canonicalRecorded)}

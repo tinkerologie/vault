@@ -72,6 +72,9 @@ func (r *Runner) PreflightRestore(job db.Job, rp db.RestorePoint, opts Preflight
 	if c, ok := r.checkImageFormatPreflight(rp, opts); ok {
 		add(c)
 	}
+	if c, ok := r.checkChainPreflight(rp, opts); ok {
+		add(c)
+	}
 	if c, ok := r.checkFlashPreflight(rp, opts); ok {
 		add(c)
 	}
@@ -450,6 +453,37 @@ func (r *Runner) checkImageFormatPreflight(rp db.RestorePoint, opts PreflightRes
 				Detail: err.Error(),
 			}, true
 		}
+	}
+	return PreflightCheck{}, false
+}
+
+// checkChainPreflight blocks restoring a classic incremental or differential
+// Restore Point whose Backup Chain is broken or missing its base Full Backup
+// (for example, an imported incremental backup whose base full backup was not
+// imported). Deduplicated points carry complete manifests and are unaffected.
+func (r *Runner) checkChainPreflight(rp db.RestorePoint, opts PreflightRestoreOptions) (PreflightCheck, bool) {
+	if rp.BackupType != "incremental" && rp.BackupType != "differential" {
+		return PreflightCheck{}, false
+	}
+	if _, staged, _ := preflightStagingNeeds(rp, opts); !staged {
+		return PreflightCheck{}, false
+	}
+	chain, failure := walkRestoreChain(context.Background(), r.db, rp, 0)
+	if failure != nil {
+		return PreflightCheck{
+			ID:     "chain",
+			Label:  "Backup chain complete",
+			Status: "fail",
+			Detail: fmt.Sprintf("cannot restore %s backup (restore point %d): %v", rp.BackupType, rp.ID, failure),
+		}, true
+	}
+	if len(chain) == 0 || chain[0].BackupType != "full" {
+		return PreflightCheck{
+			ID:     "chain",
+			Label:  "Backup chain complete",
+			Status: "fail",
+			Detail: fmt.Sprintf("cannot restore %s backup (restore point %d): missing base full backup in chain", rp.BackupType, rp.ID),
+		}, true
 	}
 	return PreflightCheck{}, false
 }

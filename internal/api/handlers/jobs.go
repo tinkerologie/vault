@@ -1206,7 +1206,7 @@ func sortRestorePointsNewestFirst(points []db.RestorePoint) []db.RestorePoint {
 
 // VerifyRestorePoint kicks off a verification of a restore point.
 //
-//	POST /api/v1/jobs/{id}/restore-points/{rpid}/verify  {"mode": "quick"|"deep"}
+//	POST /api/v1/jobs/{id}/restore-points/{rpid}/verify  {"mode": "quick"|"deep", "passphrase": "..."}
 //
 // Returns 202 + {"verify_run_id": N} so the caller can poll
 // GET /verify-runs/{vrid} or subscribe to WebSocket verify_progress events.
@@ -1220,7 +1220,8 @@ func (h *JobHandler) VerifyRestorePoint(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Mode string `json:"mode"`
+		Mode       string `json:"mode"`
+		Passphrase string `json:"passphrase,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
@@ -1249,7 +1250,7 @@ func (h *JobHandler) VerifyRestorePoint(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	id, err := h.runner.RunVerify(rp, mode)
+	id, err := h.runner.RunVerifyWithPassphrase(rp, mode, req.Passphrase)
 	if errors.Is(err, runner.ErrRunnerDraining) {
 		respondError(w, http.StatusServiceUnavailable, err.Error())
 		return

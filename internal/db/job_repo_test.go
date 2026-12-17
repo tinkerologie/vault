@@ -485,6 +485,22 @@ func TestRestorePointChain(t *testing.T) {
 	if lastAny.ID != incrID {
 		t.Errorf("last any ID = %d, want %d", lastAny.ID, incrID)
 	}
+
+	// SetRestorePointParent updates parent_restore_point_id cleanly.
+	incr2ID, err := d.CreateRestorePoint(RestorePoint{
+		JobRunID: runID, JobID: jobID, BackupType: "incremental",
+		StoragePath: "/backups/chain-job/incr2", Metadata: "{}", SizeBytes: 128,
+	})
+	if err != nil {
+		t.Fatalf("CreateRestorePoint (incr2) error = %v", err)
+	}
+	if err := d.SetRestorePointParent(incr2ID, incrID); err != nil {
+		t.Fatalf("SetRestorePointParent error = %v", err)
+	}
+	rp2, err := d.GetRestorePoint(incr2ID)
+	if err != nil || rp2.ParentRestorePointID != incrID {
+		t.Fatalf("GetRestorePoint(incr2) parent = %d, err = %v (want %d)", rp2.ParentRestorePointID, err, incrID)
+	}
 }
 
 func TestGetJobRunsDurationSeconds(t *testing.T) {

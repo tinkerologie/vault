@@ -90,26 +90,112 @@ func TestRunVerify_ClassicDigestOnlyEncryptedOffline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunVerify(%s): %v", mode, err)
 		}
-		run := waitForVerifyCompletion(t, fx.d, verifyID, 5*time.Second)
+		run := waitForVerifyCompletion(t, fx.d, verifyID, 15*time.Second)
 		if run.Status != "passed" || run.FilesFailed != 0 {
 			t.Fatalf("encrypted %s: status=%q failed=%d summary=%q", mode, run.Status, run.FilesFailed, run.ErrorSummary)
 		}
 	}
 
-	// Wrong passphrase fails decryption of image_ref.json.age without leaking the passphrase.
-	if err := fx.d.SetSetting("encryption_passphrase", "wrong-passphrase"); err != nil {
+	// Different host global passphrase on an intact age-encrypted copy (e.g.
+	// replica, imported backup, or key-rotated backup) must NOT fail as damaged:
+	// ciphertext SHA-256, age header, and recorded canonical digest all verify,
+	// and verifyDigestImageRefFile reports a locked warning instead of an error.
+	if err := fx.d.SetSetting("encryption_passphrase", "other-host-passphrase"); err != nil {
 		t.Fatal(err)
 	}
-	verifyID, err := fx.r.RunVerify(encRP, VerifyModeDeep)
+	for _, mode := range []VerifyMode{VerifyModeQuick, VerifyModeDeep} {
+		verifyID, err := fx.r.RunVerify(encRP, mode)
+		if err != nil {
+			t.Fatalf("RunVerify(%s, different host pass): %v", mode, err)
+		}
+		run := waitForVerifyCompletion(t, fx.d, verifyID, 15*time.Second)
+		if run.Status != "passed" || run.FilesFailed != 0 {
+			t.Fatalf("different host passphrase (%s): status=%q failed=%d summary=%q, want passed", mode, run.Status, run.FilesFailed, run.ErrorSummary)
+		}
+	}
+
+	// No host global passphrase configured: intact age-encrypted copy also passes
+	// as locked (ciphertext + age header + recorded canonical digest verified).
+	if err := fx.d.SetSetting("encryption_passphrase", ""); err != nil {
+		t.Fatal(err)
+	}
+	verifyIDNoPass, err := fx.r.RunVerify(encRP, VerifyModeDeep)
 	if err != nil {
-		t.Fatalf("RunVerify wrong pass: %v", err)
+		t.Fatalf("RunVerify(no host pass): %v", err)
 	}
-	run := waitForVerifyCompletion(t, fx.d, verifyID, 5*time.Second)
-	if run.Status != "failed" || run.FilesFailed == 0 {
-		t.Fatalf("wrong passphrase: status=%q failed=%d", run.Status, run.FilesFailed)
+	runNoPass := waitForVerifyCompletion(t, fx.d, verifyIDNoPass, 15*time.Second)
+	if runNoPass.Status != "passed" || runNoPass.FilesFailed != 0 {
+		t.Fatalf("no host passphrase: status=%q failed=%d summary=%q, want passed", runNoPass.Status, runNoPass.FilesFailed, runNoPass.ErrorSummary)
 	}
-	if strings.Contains(run.ErrorSummary, "wrong-passphrase") || strings.Contains(run.ErrorSummary, pass) {
-		t.Fatalf("error summary leaked passphrase: %q", run.ErrorSummary)
+
+	// Explicit passphrase via RunVerifyWithPassphrase succeeds with the right
+	// passphrase (even when host global passphrase is empty) and fails cleanly
+	// with a wrong explicit passphrase without leaking either passphrase.
+	verifyIDExplicitOK, err := fx.r.RunVerifyWithPassphrase(encRP, VerifyModeDeep, pass)
+	if err != nil {
+		t.Fatalf("RunVerifyWithPassphrase(correct): %v", err)
+	}
+	runExplicitOK := waitForVerifyCompletion(t, fx.d, verifyIDExplicitOK, 15*time.Second)
+	if runExplicitOK.Status != "passed" || runExplicitOK.FilesFailed != 0 {
+		t.Fatalf("explicit correct passphrase: status=%q failed=%d summary=%q", runExplicitOK.Status, runExplicitOK.FilesFailed, runExplicitOK.ErrorSummary)
+	}
+
+	const wrongExplicit = "wrong-explicit-passphrase"
+	verifyIDExplicitWrong, err := fx.r.RunVerifyWithPassphrase(encRP, VerifyModeDeep, wrongExplicit)
+	if err != nil {
+		t.Fatalf("RunVerifyWithPassphrase(wrong): %v", err)
+	}
+	runExplicitWrong := waitForVerifyCompletion(t, fx.d, verifyIDExplicitWrong, 15*time.Second)
+	if runExplicitWrong.Status != "failed" || runExplicitWrong.FilesFailed == 0 {
+		t.Fatalf("explicit wrong passphrase: status=%q failed=%d, want failed", runExplicitWrong.Status, runExplicitWrong.FilesFailed)
+	}
+	if strings.Contains(runExplicitWrong.ErrorSummary, wrongExplicit) || strings.Contains(runExplicitWrong.ErrorSummary, pass) {
+		t.Fatalf("error summary leaked passphrase: %q", runExplicitWrong.ErrorSummary)
+	}
+
+	// Tampered .age ciphertext (checksum mismatch) and non-age corrupt blob
+	// (even with matching checksum) MUST fail hard even when no passphrase is set.
+	nonAgeRP := writeClassicContainerStep(t, fx, "containers/verify-enc-nonage", "full", 0,
+		map[string][]byte{
+			"config.json.age":                     testEncryptAge(t, pass, cfg),
+			"volumes.json.age":                    testEncryptAge(t, pass, vols),
+			engine.ContainerImageRefFile + ".age": []byte("not-an-age-ciphertext-blob"),
+		},
+		map[string]string{"app": db.ImageFormatDigest},
+		map[string]string{"app": testDigestRef1},
+	)
+	verifyIDNonAge, err := fx.r.RunVerify(nonAgeRP, VerifyModeQuick)
+	if err != nil {
+		t.Fatalf("RunVerify(non-age): %v", err)
+	}
+	runNonAge := waitForVerifyCompletion(t, fx.d, verifyIDNonAge, 15*time.Second)
+	if runNonAge.Status != "failed" || runNonAge.FilesFailed == 0 {
+		t.Fatalf("non-age corrupt blob: status=%q failed=%d, want failed", runNonAge.Status, runNonAge.FilesFailed)
+	}
+
+	tamperedAgeRP := writeClassicContainerStep(t, fx, "containers/verify-enc-tampered", "full", 0,
+		map[string][]byte{
+			"config.json.age":                     testEncryptAge(t, pass, cfg),
+			"volumes.json.age":                    testEncryptAge(t, pass, vols),
+			engine.ContainerImageRefFile + ".age": testEncryptAge(t, pass, ref),
+		},
+		map[string]string{"app": db.ImageFormatDigest},
+		map[string]string{"app": testDigestRef1},
+	)
+	if err := os.WriteFile(
+		filepath.Join(fx.root, tamperedAgeRP.StoragePath, "app", engine.ContainerImageRefFile+".age"),
+		testEncryptAge(t, pass, testImageRefJSON(t, "nginx:1.27", testDigestRef2)),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	verifyIDTampered, err := fx.r.RunVerify(tamperedAgeRP, VerifyModeQuick)
+	if err != nil {
+		t.Fatalf("RunVerify(tampered age): %v", err)
+	}
+	runTampered := waitForVerifyCompletion(t, fx.d, verifyIDTampered, 15*time.Second)
+	if runTampered.Status != "failed" || runTampered.FilesFailed == 0 {
+		t.Fatalf("tampered age ciphertext: status=%q failed=%d, want failed", runTampered.Status, runTampered.FilesFailed)
 	}
 }
 

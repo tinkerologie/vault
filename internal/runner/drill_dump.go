@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -126,6 +128,9 @@ func (r *Runner) openDedupDrillDump(ctx context.Context, adapter storage.Adapter
 }
 
 func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoint, itemName string) (drillDumpSource, error) {
+	if err := checkRestorePointImageFormatSupported(rp, itemName); err != nil {
+		return drillDumpSource{}, err
+	}
 	entries, err := adapter.List(path.Join(rp.StoragePath, itemName))
 	if errors.Is(err, fs.ErrNotExist) {
 		// No directory for the item: it holds no dump either.
@@ -185,27 +190,18 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 	if err != nil {
 		return drillDumpSource{}, err
 	}
-	imageMeta, _ := read("image_meta.json", 1<<20)
-	if len(imageMeta) == 0 {
-		rawRef, imageRefErr := read(engine.ContainerImageRefFile, int64(engine.MaxContainerImageRefBytes)+1)
-		if imageRefErr != nil {
-			return drillDumpSource{}, imageRefErr
+	isDigestOnly := rp.ItemImageFormats()[itemName] == db.ImageFormatDigest
+	var imageMeta []byte
+	if !isDigestOnly {
+		imageMeta, _ = read("image_meta.json", 1<<20)
+	}
+	if isDigestOnly || len(imageMeta) == 0 {
+		refMeta, imgRefErr := loadClassicDrillImageRefMeta(adapter, rp, itemName, byName, pass, isDigestOnly)
+		if imgRefErr != nil {
+			return drillDumpSource{}, imgRefErr
 		}
-		if rawRef != nil {
-			ref, parseErr := engine.ParseContainerImageRef(rawRef)
-			if parseErr != nil {
-				return drillDumpSource{}, fmt.Errorf("validating %s: %w", engine.ContainerImageRefFile, parseErr)
-			}
-			imageMeta, err = json.Marshal(struct {
-				ImageTag    string   `json:"image_tag"`
-				RepoDigests []string `json:"repo_digests"`
-			}{
-				ImageTag:    ref.Image,
-				RepoDigests: []string{ref.Digest},
-			})
-			if err != nil {
-				return drillDumpSource{}, fmt.Errorf("encoding drill image metadata: %w", err)
-			}
+		if refMeta != nil {
+			imageMeta = refMeta
 		}
 	}
 	info.Image = engine.DrillImageFromRecords(config, imageMeta)
@@ -221,4 +217,89 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 		},
 		close: func() { storage.CloseAdapter(adapter) },
 	}, nil
+}
+
+// loadClassicDrillImageRefMeta loads and verifies image_ref.json (or
+// image_ref.json.age) for a classic Database Dump Restore Drill (#665). When
+// isDigestOnly is true, presence, recorded checksum (when checksums exist),
+// descriptor validity, and recorded item_image_digests match are all mandatory.
+func loadClassicDrillImageRefMeta(adapter storage.Adapter, rp db.RestorePoint, itemName string, byName map[string]storage.FileInfo, pass string, isDigestOnly bool) ([]byte, error) {
+	plainFile, hasPlain := byName[engine.ContainerImageRefFile]
+	ageFile, hasAge := byName[engine.ContainerImageRefFile+".age"]
+	if hasPlain && hasAge {
+		return nil, fmt.Errorf("ambiguous %s for container %q (both plaintext and encrypted present)", engine.ContainerImageRefFile, itemName)
+	}
+	var (
+		storedName string
+		fileInfo   storage.FileInfo
+	)
+	switch {
+	case hasPlain:
+		storedName, fileInfo = engine.ContainerImageRefFile, plainFile
+	case hasAge:
+		storedName, fileInfo = engine.ContainerImageRefFile+".age", ageFile
+	default:
+		if isDigestOnly {
+			return nil, fmt.Errorf("missing required %s for digest-only container %q", engine.ContainerImageRefFile, itemName)
+		}
+		return nil, nil
+	}
+
+	rc, err := adapter.Read(fileInfo.Path)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", storedName, err)
+	}
+	rawStored, readErr := io.ReadAll(io.LimitReader(rc, maxEncryptedImageRefBytes+1))
+	_ = rc.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("reading %s: %w", storedName, readErr)
+	}
+	if len(rawStored) == 0 {
+		return nil, fmt.Errorf("%s is empty", storedName)
+	}
+	if len(rawStored) > maxEncryptedImageRefBytes {
+		return nil, fmt.Errorf("%s exceeds %d-byte limit", storedName, maxEncryptedImageRefBytes)
+	}
+
+	if expected := parseItemChecksums(rp.Metadata, itemName); len(expected) > 0 {
+		wantHash, ok := expected[storedName]
+		if !ok {
+			return nil, fmt.Errorf("missing recorded checksum for %s", storedName)
+		}
+		sum := sha256.Sum256(rawStored)
+		if actual := hex.EncodeToString(sum[:]); actual != wantHash {
+			return nil, fmt.Errorf("%s checksum mismatch", storedName)
+		}
+	}
+
+	ref, err := parseStoredImageRefBytes(storedName, rawStored, pass)
+	if err != nil {
+		return nil, err
+	}
+
+	if isDigestOnly {
+		recordedDigest := rp.ItemImageDigests()[itemName]
+		if recordedDigest == "" {
+			return nil, fmt.Errorf("missing recorded image digest metadata for digest-only container %q", itemName)
+		}
+		canonicalRecorded, err := engine.ParseCanonicalSHA256Digest(recordedDigest)
+		if err != nil {
+			return nil, fmt.Errorf("invalid recorded image digest metadata for %q: %w", itemName, err)
+		}
+		if ref.Digest != canonicalRecorded {
+			return nil, fmt.Errorf("%s digest %q does not match recorded digest %q", engine.ContainerImageRefFile, ref.Digest, canonicalRecorded)
+		}
+	}
+
+	imageMeta, err := json.Marshal(struct {
+		ImageTag    string   `json:"image_tag"`
+		RepoDigests []string `json:"repo_digests"`
+	}{
+		ImageTag:    ref.Image,
+		RepoDigests: []string{ref.Digest},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encoding drill image metadata: %w", err)
+	}
+	return imageMeta, nil
 }
