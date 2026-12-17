@@ -6,16 +6,22 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/maintlock"
+	"github.com/tinkerologie/vault/internal/ws"
 )
 
 // TestFanoutFlashScopeChangedOnSecondaryForcesFullCapture verifies Fix 1:
@@ -873,6 +879,17 @@ func TestFanoutStopAllFailuresPanicAndCancellation(t *testing.T) {
 	if len(panRuns) != 1 || panRuns[0].Status != "failed" || strings.Contains(panRuns[0].Log, "secret") {
 		t.Fatalf("main panic run = %+v, want failed without secret", panRuns)
 	}
+	// Greptile Issue 9: EVERY healthy destination row must transition from "running" to "failed" on capture-phase panic!
+	panDests, err := d2.ListJobRunDestinations(panRuns[0].ID)
+	if err != nil || len(panDests) != 2 {
+		t.Fatalf("ListJobRunDestinations after panic = %+v, %v; want 2 rows", panDests, err)
+	}
+	for _, pd := range panDests {
+		if pd.Status != "failed" || pd.CompletedAt == nil || pd.Error == "" || strings.Contains(pd.Error, "secret") {
+			t.Errorf("panic dest row %q = status=%q completedAt=%v err=%q; want failed with completedAt and redacted error",
+				pd.StorageDestName, pd.Status, pd.CompletedAt, pd.Error)
+		}
+	}
 
 	// 4. User cancellation mid-capture!
 	r3, d3, _ := setupTestRunner(t)
@@ -976,5 +993,341 @@ func TestFanoutIncrementalClassicPlusDedupLoadsParentManifest(t *testing.T) {
 	rNoKey.serverKey = nil
 	if _, _, _, err := rNoKey.deliverStagedItemDedup(ctx, 1, capturedItemEntry{dbItem: db.JobItem{ItemName: "docs", ItemType: "folder"}}, &fanoutTarget{dest: dedupSec}, false); err == nil || !strings.Contains(err.Error(), "open dedup repo") {
 		t.Fatalf("expected open dedup repo error with missing key, got %v", err)
+	}
+}
+
+type spyContainerUpdater struct {
+	mu       sync.Mutex
+	prepared []string
+}
+
+func (s *spyContainerUpdater) Prepare(_ context.Context, target engine.ContainerUpdateTarget) (pendingContainerUpdate, engine.ContainerUpdateOutcome) {
+	s.mu.Lock()
+	s.prepared = append(s.prepared, target.Name)
+	s.mu.Unlock()
+	return nil, engine.ContainerUpdateOutcome{Status: engine.UpdateUpToDate}
+}
+
+func (s *spyContainerUpdater) Hold(context.Context, engine.ContainerUpdateTarget) (pendingContainerUpdate, error) {
+	return nil, nil
+}
+
+func (s *spyContainerUpdater) Reconcile(context.Context, engine.UpdateJournalEntry) engine.ReconcileResult {
+	return engine.ReconcileResult{}
+}
+
+func (s *spyContainerUpdater) Close() error { return nil }
+
+// TestFanoutAutoUpdateSkipsContainerWithAllDeliveriesFailed verifies Greptile
+// Issue 2: a container that captured cleanly in Phase 1 but failed delivery on
+// EVERY destination (while another item succeeded and created Restore Points)
+// MUST NOT be passed to container auto-update. Conversely, when at least one
+// destination persists a usable Restore Point containing the container, it IS
+// eligible for auto-update.
+func TestFanoutAutoUpdateSkipsContainerWithAllDeliveriesFailed(t *testing.T) {
+	runCase := func(t *testing.T, writeConfigJSON bool) []string {
+		t.Helper()
+		r, d, _ := setupTestRunner(t)
+		r.serverKey = bytes.Repeat([]byte{0x55}, 32)
+		ctx := context.Background()
+
+		prim := createLocalDestWithMode(t, d, "au-prim", filepath.Join(t.TempDir(), "p"), true)
+		sec := createLocalDestWithMode(t, d, "au-sec", filepath.Join(t.TempDir(), "s"), true)
+		folderSrc := makeTestFolderSource(t, map[string]string{"note.txt": "ok"})
+
+		spy := &spyContainerUpdater{}
+		r.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
+		r.containerControl = func() (containerController, error) { return &fakeSingleCaptureContainerCtl{}, nil }
+		r.containerHealth = func(_ string, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
+			return &engine.HealthCheckResult{ContainerName: name, Status: "healthy"}, nil
+		}
+		r.containerUpdate = func() (containerUpdater, error) { return spy, nil }
+		r.containerBackupHandler = func() (engine.Handler, error) {
+			return &hookContainerBackupHandler{onBackup: func(_ context.Context, item engine.BackupItem, destDir string) (*engine.BackupResult, error) {
+				if err := os.MkdirAll(destDir, 0o750); err != nil {
+					return nil, err
+				}
+				if writeConfigJSON {
+					_ = os.WriteFile(filepath.Join(destDir, "config.json"), []byte(`{"Name":"/`+item.Name+`"}`), 0o600)
+				}
+				_ = os.WriteFile(filepath.Join(destDir, "volumes.json"), []byte(`[]`), 0o600)
+				return &engine.BackupResult{
+					ItemName: item.Name,
+					Success:  true,
+					Files:    []engine.BackupFile{{Name: "volumes.json", Size: 2}},
+				}, nil
+			}}, nil
+		}
+
+		autoOn := true
+		jobID, err := d.CreateJob(db.Job{
+			Name:                 "au-fanout",
+			Enabled:              true,
+			BackupTypeChain:      "full",
+			ContainerMode:        "stop_all",
+			Compression:          "none",
+			AutoUpdateContainers: &autoOn,
+			StorageDestID:        prim.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetJobDestinations(ctx, jobID, []db.JobDestination{{StorageDestID: sec.ID, InheritRetention: true}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "docs", ItemID: folderSrc, Settings: `{"path":"` + folderSrc + `"}`}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "container", ItemName: "app", ItemID: "cid-app", Settings: `{"auto_update":"on"}`}); err != nil {
+			t.Fatal(err)
+		}
+
+		r.RunJobManual(jobID)
+
+		// Verify Restore Points were created on both destinations (at least for "docs").
+		primRPs, _ := d.ListRestorePointsForDest(ctx, jobID, prim.ID)
+		secRPs, _ := d.ListRestorePointsForDest(ctx, jobID, sec.ID)
+		if len(primRPs) != 1 || len(secRPs) != 1 {
+			t.Fatalf("expected 1 RP per destination, got prim=%d sec=%d", len(primRPs), len(secRPs))
+		}
+		if !writeConfigJSON {
+			runs, _ := d.GetJobRuns(jobID, 1)
+			if len(runs) != 1 || runs[0].Status != "partial" {
+				t.Fatalf("expected partial run when container failed delivery on all dests, got %+v", runs)
+			}
+			if !strings.Contains(runs[0].Log, `"status":"failed"`) || !strings.Contains(runs[0].Log, "its backup did not succeed in this run") {
+				t.Fatalf("expected run log to mark app failed and auto-update skipped, got %s", runs[0].Log)
+			}
+		}
+
+		spy.mu.Lock()
+		defer spy.mu.Unlock()
+		return append([]string(nil), spy.prepared...)
+	}
+
+	if prepared := runCase(t, false); len(prepared) != 0 {
+		t.Fatalf("container whose delivery failed on EVERY destination MUST NOT be auto-updated, got prepared=%v", prepared)
+	}
+	if prepared := runCase(t, true); len(prepared) != 1 || prepared[0] != "app" {
+		t.Fatalf("container persisted in Restore Point SHOULD be auto-updated, got prepared=%v", prepared)
+	}
+}
+
+// TestFanoutRetryScheduledWhenPrimaryBreakerOpenAndSecondaryTransient verifies
+// Greptile Issue 6: when Primary's circuit breaker is already open and
+// Secondary fails a transient preflight error (so all destinations are
+// unavailable), scheduleRetryIfDue picks the retry-eligible Secondary instead
+// of Primary and schedules a retry. When all destinations have open breakers,
+// no retry is scheduled.
+func TestFanoutRetryScheduledWhenPrimaryBreakerOpenAndSecondaryTransient(t *testing.T) {
+	r, d, _ := setupTestRunner(t)
+	ctx := context.Background()
+
+	// Primary: open breaker.
+	prim := createLocalDestWithMode(t, d, "br-prim", filepath.Join(t.TempDir(), "p"), false)
+	if err := d.OpenBreaker(prim.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+
+	// Secondary: closed breaker, then replace its local path with a regular file -> transient preflight failure.
+	secPath := filepath.Join(t.TempDir(), "file-not-dir")
+	sec := createLocalDestWithMode(t, d, "br-sec", secPath, false)
+	if err := os.RemoveAll(secPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secPath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srcDir := makeTestFolderSource(t, map[string]string{"a.txt": "1"})
+	jobID, err := d.CreateJob(db.Job{
+		Name:            "breaker-retry-job",
+		Enabled:         true,
+		BackupTypeChain: "full",
+		Compression:     "none",
+		StorageDestID:   prim.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetJobDestinations(ctx, jobID, []db.JobDestination{{StorageDestID: sec.ID, InheritRetention: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "docs", ItemID: srcDir, Settings: `{"path":"` + srcDir + `"}`}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-manual run: Primary breaker open, Secondary transient preflight fail -> RetryNextAt MUST be set!
+	r.RunJob(jobID)
+	runs, err := d.GetJobRuns(jobID, 5)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("GetJobRuns = %+v, %v", runs, err)
+	}
+	if runs[0].Status != "skipped" {
+		t.Fatalf("status = %q, want skipped", runs[0].Status)
+	}
+	if runs[0].RetryNextAt == nil {
+		t.Fatalf("expected RetryNextAt to be scheduled when Secondary failed transient preflight while Primary breaker is open")
+	}
+
+	// Now open Secondary's breaker too -> all breakers open -> RetryNextAt MUST be nil!
+	if err := d.OpenBreaker(sec.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	r.RunJob(jobID)
+	runs, err = d.GetJobRuns(jobID, 5)
+	if err != nil || len(runs) < 2 {
+		t.Fatalf("GetJobRuns 2 = %+v, %v", runs, err)
+	}
+	if runs[0].Status != "skipped" || runs[0].RetryNextAt != nil {
+		t.Fatalf("when ALL breakers are open, expected skipped with nil RetryNextAt, got status=%q retry=%v", runs[0].Status, runs[0].RetryNextAt)
+	}
+	// Cover retryEligibleDest edge cases: empty, stale in-memory closed when DB is open (fallback), and unsaved dest (ID=0).
+	if _, ok := r.retryEligibleDest(nil); ok {
+		t.Errorf("expected retryEligibleDest(nil) == false")
+	}
+	staleClosed := db.StorageDestination{ID: prim.ID, Name: prim.Name, BreakerState: "closed"}
+	if got, ok := r.retryEligibleDest([]fanoutTarget{{dest: staleClosed}}); !ok || got.ID != prim.ID {
+		t.Errorf("expected fallback to targets[0] when DB breaker is open, got %+v, %v", got, ok)
+	}
+	if got, ok := r.retryEligibleDest([]fanoutTarget{{dest: db.StorageDestination{ID: 0, Name: "ephemeral"}}}); !ok || got.Name != "ephemeral" {
+		t.Errorf("expected ephemeral dest returned when ID==0, got %+v, %v", got, ok)
+	}
+
+	// Cover applyFanoutDeliveryResults size backfill and default error message when no per-item/dest error was recorded.
+	edgeResults := []map[string]any{
+		{"name": "sized", "type": "folder", "status": "ok", "size_bytes": int64(0)},
+		{"name": "noerr", "type": "container", "status": "ok", "size_bytes": int64(10)},
+	}
+	applyFanoutDeliveryResults(edgeResults, []fanoutTarget{
+		{
+			dest:           prim,
+			restorePointID: 42,
+			deliveredItems: map[fanoutItemKey]int64{{itemType: "folder", itemName: "sized"}: 999},
+		},
+	})
+	if edgeResults[0]["size_bytes"] != int64(999) {
+		t.Errorf("expected size_bytes backfilled to 999, got %v", edgeResults[0]["size_bytes"])
+	}
+	if edgeResults[1]["status"] != "failed" || edgeResults[1]["error"] != "delivery failed on all destinations" {
+		t.Errorf("expected default delivery failure message, got %+v", edgeResults[1])
+	}
+}
+
+// TestFanoutEmitsItemBackupDonePerItem verifies Greptile Issue 8: after
+// multi-destination fan-out finishes, ONE combined terminal item_backup_done
+// WebSocket event is emitted per Backup Item with accurate status
+// ("completed" vs "failed"), items_done, items_total, and redacted errors.
+func TestFanoutEmitsItemBackupDonePerItem(t *testing.T) {
+	r, d, _ := setupTestRunner(t)
+	r.serverKey = bytes.Repeat([]byte{0x33}, 32)
+	ctx := context.Background()
+
+	hub := ws.NewHub()
+	go hub.Run()
+	t.Cleanup(hub.Stop)
+	r.hub = hub
+
+	srv := httptest.NewServer(http.HandlerFunc(hub.HandleWS))
+	t.Cleanup(srv.Close)
+
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+
+	var (
+		evMu   sync.Mutex
+		events []map[string]any
+		doneCh = make(chan struct{})
+	)
+	go func() {
+		defer close(doneCh)
+		for {
+			_, raw, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var m map[string]any
+			if json.Unmarshal(raw, &m) == nil {
+				evMu.Lock()
+				events = append(events, m)
+				evMu.Unlock()
+				if m["type"] == "job_run_completed" {
+					return
+				}
+			}
+		}
+	}()
+
+	prim := createLocalDestWithMode(t, d, "ws-prim", filepath.Join(t.TempDir(), "p"), true)
+	sec := createLocalDestWithMode(t, d, "ws-sec", filepath.Join(t.TempDir(), "s"), true)
+	folderSrc := makeTestFolderSource(t, map[string]string{"readme.txt": "hello world"})
+
+	r.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
+	r.containerControl = func() (containerController, error) { return &fakeSingleCaptureContainerCtl{}, nil }
+	r.containerBackupHandler = func() (engine.Handler, error) {
+		return &hookContainerBackupHandler{onBackup: func(_ context.Context, item engine.BackupItem, destDir string) (*engine.BackupResult, error) {
+			if item.Name == "cap-fail" {
+				return nil, errors.New("capture boom https://u:SecretPass@host/x")
+			}
+			// "deliver-fail" omits config.json so Phase 2 dedup delivery fails on all destinations.
+			_ = os.MkdirAll(destDir, 0o750)
+			_ = os.WriteFile(filepath.Join(destDir, "volumes.json"), []byte(`[]`), 0o600)
+			return &engine.BackupResult{ItemName: item.Name, Success: true, Files: []engine.BackupFile{{Name: "volumes.json", Size: 2}}}, nil
+		}}, nil
+	}
+
+	jobID, err := d.CreateJob(db.Job{
+		Name:            "ws-fanout",
+		Enabled:         true,
+		BackupTypeChain: "full",
+		ContainerMode:   "stop_all",
+		Compression:     "none",
+		StorageDestID:   prim.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = d.SetJobDestinations(ctx, jobID, []db.JobDestination{{StorageDestID: sec.ID, InheritRetention: true}})
+	_, _ = d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "docs", ItemID: folderSrc, Settings: `{"path":"` + folderSrc + `"}`})
+	_, _ = d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "container", ItemName: "deliver-fail", ItemID: "cid-df", Settings: `{}`})
+	_, _ = d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "container", ItemName: "cap-fail", ItemID: "cid-cf", Settings: `{}`})
+
+	r.RunJobManual(jobID)
+
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for job_run_completed WS event")
+	}
+
+	evMu.Lock()
+	gotEvents := append([]map[string]any(nil), events...)
+	evMu.Unlock()
+
+	doneByName := map[string][]map[string]any{}
+	for _, ev := range gotEvents {
+		if ev["type"] == "item_backup_done" {
+			name, _ := ev["item_name"].(string)
+			doneByName[name] = append(doneByName[name], ev)
+		}
+	}
+
+	for _, name := range []string{"docs", "deliver-fail", "cap-fail"} {
+		if len(doneByName[name]) != 1 {
+			t.Fatalf("expected exactly 1 item_backup_done for %q, got %d (%+v)", name, len(doneByName[name]), doneByName[name])
+		}
+	}
+	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) {
+		t.Errorf("docs item_backup_done = %+v", doneByName["docs"][0])
+	}
+	if doneByName["deliver-fail"][0]["status"] != "failed" || doneByName["deliver-fail"][0]["error"] == "" {
+		t.Errorf("deliver-fail item_backup_done = %+v", doneByName["deliver-fail"][0])
+	}
+	capErr, _ := doneByName["cap-fail"][0]["error"].(string)
+	if doneByName["cap-fail"][0]["status"] != "failed" || capErr == "" || strings.Contains(capErr, "SecretPass") {
+		t.Errorf("cap-fail item_backup_done = %+v (must be failed with redacted error)", doneByName["cap-fail"][0])
 	}
 }

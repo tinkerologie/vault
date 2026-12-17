@@ -570,4 +570,54 @@ describe('multi-destination progress events (#803)', () => {
     handleProgressMessage({ type: 'job_run_started', job_id: 8, run_id: 71, job_name: 'Single Dest', items_total: 1 })
     expect(getProgress().destinationProgress).toEqual({})
   })
+
+  it('transitions staged items out of running on combined multi-dest item_backup_done events', () => {
+    handleProgressMessage({ type: 'job_run_started', job_id: 9, run_id: 90, job_name: 'Fanout', items_total: 3 })
+    handleProgressMessage({ type: 'item_staged', job_id: 9, run_id: 90, item_name: 'ok-item', item_type: 'folder' })
+    handleProgressMessage({ type: 'item_staged', job_id: 9, run_id: 90, item_name: 'deliver-fail', item_type: 'container' })
+    handleProgressMessage({ type: 'item_backup_failed', job_id: 9, run_id: 90, item_name: 'capture-fail', item_type: 'container', error: 'tar err' })
+
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 9,
+      run_id: 90,
+      item_name: 'ok-item',
+      item_type: 'folder',
+      items_total: 3,
+      items_done: 1,
+      size_bytes: 2048,
+      status: 'completed',
+    })
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 9,
+      run_id: 90,
+      item_name: 'deliver-fail',
+      item_type: 'container',
+      items_total: 3,
+      items_done: 1,
+      size_bytes: 0,
+      status: 'failed',
+      error: 'all destinations failed',
+    })
+    // Emitting terminal item_backup_done for an item already failed during capture must not double-count overallFailed.
+    handleProgressMessage({
+      type: 'item_backup_done',
+      job_id: 9,
+      run_id: 90,
+      item_name: 'capture-fail',
+      item_type: 'container',
+      items_total: 3,
+      items_done: 1,
+      size_bytes: 0,
+      status: 'failed',
+      error: 'tar err',
+    })
+
+    expect(getProgress().itemProgress['ok-item']).toMatchObject({ status: 'done', percent: 100 })
+    expect(getProgress().itemProgress['deliver-fail']).toMatchObject({ status: 'failed', percent: 100, message: 'all destinations failed' })
+    expect(getProgress().itemProgress['capture-fail']).toMatchObject({ status: 'failed', percent: 100, message: 'tar err' })
+    expect(getProgress().overallDone).toBe(1)
+    expect(getProgress().overallFailed).toBe(2)
+  })
 })

@@ -514,9 +514,17 @@ export function handleProgressMessage(msg, jobNameResolver) {
     case 'item_backup_done': {
       phaseMessage = null
       const prev = itemProgress[msg.item_name] || {}
-      itemProgress = {
-        ...itemProgress,
-        [msg.item_name]: { ...prev, percent: 100, message: `Done – ${formatBytes(msg.size_bytes)}`, status: 'done' },
+      if (msg.status === 'failed') {
+        itemProgress = {
+          ...itemProgress,
+          [msg.item_name]: { ...prev, percent: 100, message: msg.error || 'Failed', status: 'failed' },
+        }
+        if (prev.status !== 'failed') overallFailed++
+      } else {
+        itemProgress = {
+          ...itemProgress,
+          [msg.item_name]: { ...prev, percent: 100, message: `Done – ${formatBytes(msg.size_bytes)}`, status: 'done' },
+        }
       }
       if (msg.items_done !== undefined) overallDone = msg.items_done
       if (msg.items_total) overallTotal = msg.items_total

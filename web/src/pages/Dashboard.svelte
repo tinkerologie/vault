@@ -184,7 +184,7 @@
       }
       const jobNameResolver = (id) => jobs.find(j => j.id === id)?.name
       handleProgressMessage(msg, jobNameResolver)
-      if (msg.type === 'item_backup_done') {
+      if (msg.type === 'item_backup_done' && msg.status !== 'failed') {
         liveCumulativeBytes += msg.size_bytes || 0
         if (!liveStartTime) liveStartTime = Date.now()
         const elapsed = (Date.now() - liveStartTime) / 1000

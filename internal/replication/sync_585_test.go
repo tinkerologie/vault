@@ -320,7 +320,7 @@ func TestSyncSourceParentMapping585(t *testing.T) {
 	})
 
 	if msg := func() string {
-		_, err := localParent(orphan, map[int64]RemoteRestorePoint{}, nil, func(s string) string { return s })
+		_, err := localParent(orphan, map[int64]RemoteRestorePoint{}, nil, func(r RemoteRestorePoint) string { return r.StoragePath })
 		return err.Error()
 	}(); !strings.Contains(msg, "depends on restore point 99") {
 		t.Errorf("missing-parent reason = %q", msg)

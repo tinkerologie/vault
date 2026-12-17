@@ -514,6 +514,12 @@ func (s *Syncer) syncJob(
 		}
 		return p
 	}
+	localPathFor := func(rrp RemoteRestorePoint) string {
+		if _, lp, err := replicatedLocalPath(rj, rrp); err == nil {
+			return lp
+		}
+		return normPath(rrp.StoragePath)
+	}
 	localIDs := make(map[string]int64, len(localRPs))
 	for _, lrp := range localRPs {
 		localIDs[normPath(lrp.StoragePath)] = lrp.ID
@@ -532,8 +538,8 @@ func (s *Syncer) syncJob(
 	// Parents first, so an incremental or differential point can be linked to
 	// the local copy of the backup it builds on.
 	for _, rrp := range parentsFirst(remoteRPs) {
-		path := normPath(rrp.StoragePath)
-		if _, ok := localIDs[path]; ok {
+		localPath := localPathFor(rrp)
+		if _, ok := localIDs[localPath]; ok {
 			continue // Already synced.
 		}
 
@@ -544,7 +550,7 @@ func (s *Syncer) syncJob(
 		err := dedupUnsupported(rrp)
 		var parentID, rpID, bytes int64
 		if err == nil {
-			parentID, err = localParent(rrp, remoteByID, localIDs, normPath)
+			parentID, err = localParent(rrp, remoteByID, localIDs, localPathFor)
 		}
 		var peerRun *RemoteRun
 		if err == nil {
@@ -564,7 +570,7 @@ func (s *Syncer) syncJob(
 			continue
 		}
 		// A peer listing the same path twice must not record it twice.
-		localIDs[path] = rpID
+		localIDs[localPath] = rpID
 		newCount++
 		totalBytes += bytes
 	}
@@ -694,10 +700,27 @@ func parentsFirst(rps []RemoteRestorePoint) []RemoteRestorePoint {
 	return out
 }
 
+// replicatedLocalPath validates rrp.StoragePath and derives the local replica
+// storage path. Multi-Destination fan-out copies (#803) share <job>/<timestamp>
+// across Primary and Secondary Destinations; non-primary copies get a
+// destination-scoped local folder suffix so Primary and Secondary copies never
+// collide on disk or mix Backup Chains in localIDs.
+func replicatedLocalPath(rj RemoteJob, rrp RemoteRestorePoint) (remotePath, localPath string, err error) {
+	remotePath, err = safepath.NormalizeRestorePointPath(rrp.StoragePath)
+	if err != nil {
+		return "", "", err
+	}
+	localPath = remotePath
+	if rrp.StorageDestID > 0 && rj.StorageDestID > 0 && rrp.StorageDestID != rj.StorageDestID {
+		localPath = fmt.Sprintf("%s_dest%d", remotePath, rrp.StorageDestID)
+	}
+	return remotePath, localPath, nil
+}
+
 // localParent returns the local restore point that holds the copy of rrp's
 // parent, or 0 when rrp stands alone. A point whose parent has no local copy
 // cannot be restored, so that is an error rather than a standalone point.
-func localParent(rrp RemoteRestorePoint, remoteByID map[int64]RemoteRestorePoint, localIDs map[string]int64, normPath func(string) string) (int64, error) {
+func localParent(rrp RemoteRestorePoint, remoteByID map[int64]RemoteRestorePoint, localIDs map[string]int64, localPathFor func(RemoteRestorePoint) string) (int64, error) {
 	if rrp.ParentRestorePointID <= 0 {
 		return 0, nil
 	}
@@ -705,7 +728,7 @@ func localParent(rrp RemoteRestorePoint, remoteByID map[int64]RemoteRestorePoint
 	if !ok || rrp.ParentRestorePointID == rrp.ID {
 		return 0, fmt.Errorf("%s backup depends on restore point %d, which the peer does not list, so it could not be restored", rrp.BackupType, rrp.ParentRestorePointID)
 	}
-	id, ok := localIDs[normPath(parent.StoragePath)]
+	id, ok := localIDs[localPathFor(parent)]
 	if !ok {
 		return 0, fmt.Errorf("%s backup depends on %q, which was not copied, so it could not be restored", rrp.BackupType, parent.StoragePath)
 	}
@@ -767,16 +790,17 @@ func (s *Syncer) syncRestorePoint(
 ) (rpID, bytes int64, err error) {
 	// The peer's storage path becomes a local restore point row that later
 	// authorises recursive deletes, so it must have the managed
-	// <job>/<run> shape (#514).
-	storagePath, err := safepath.NormalizeRestorePointPath(rrp.StoragePath)
+	// <job>/<run> shape (#514). Non-primary fan-out copies get a distinct local
+	// path suffix so they cannot collide with the Primary copy on disk.
+	remotePath, localPath, err := replicatedLocalPath(rj, rrp)
 	if err != nil {
 		return 0, 0, fmt.Errorf("invalid remote storage path: %w", err)
 	}
 
 	// Claim first, so the check below and the download cover the same state.
-	release, claimed := s.claimPath(destID, storagePath)
+	release, claimed := s.claimPath(destID, localPath)
 	if !claimed {
-		return 0, 0, fmt.Errorf("%w: %q overlaps a sync already in progress", errPathRefused, storagePath)
+		return 0, 0, fmt.Errorf("%w: %q overlaps a sync already in progress", errPathRefused, localPath)
 	}
 	defer release()
 
@@ -789,8 +813,8 @@ func (s *Syncer) syncRestorePoint(
 		return 0, 0, fmt.Errorf("check restore point path ownership: %w", err)
 	}
 	for _, o := range owners {
-		if storage.PathsOverlap(storagePath, o.StoragePath) {
-			return 0, 0, fmt.Errorf("%w: %q overlaps a restore point of local job %d", errPathRefused, storagePath, o.JobID)
+		if storage.PathsOverlap(localPath, o.StoragePath) {
+			return 0, 0, fmt.Errorf("%w: %q overlaps a restore point of local job %d", errPathRefused, localPath, o.JobID)
 		}
 	}
 
@@ -801,7 +825,12 @@ func (s *Syncer) syncRestorePoint(
 	if rrp.StorageDestID > 0 {
 		effDestID = rrp.StorageDestID
 	}
-	totalBytes, err := s.downloadDir(client, effDestID, storagePath, localAdapter)
+	var totalBytes int64
+	if remotePath == localPath {
+		totalBytes, err = s.downloadDir(client, effDestID, remotePath, localAdapter)
+	} else {
+		totalBytes, err = s.downloadDirTo(client, effDestID, remotePath, localPath, localAdapter)
+	}
 	if err != nil {
 		return 0, totalBytes, err
 	}
@@ -820,7 +849,7 @@ func (s *Syncer) syncRestorePoint(
 	rp := db.RestorePoint{
 		JobID:                localJobID,
 		BackupType:           rrp.BackupType,
-		StoragePath:          storagePath,
+		StoragePath:          localPath,
 		Metadata:             metadata,
 		SizeBytes:            totalBytes,
 		ParentRestorePointID: parentID,
@@ -1019,8 +1048,12 @@ const maxDownloadDepth = 32
 // directory is visited once, and recursion depth is bounded, so a
 // self-referencing listing cannot loop forever.
 func (s *Syncer) downloadDir(client remoteFiles, storageID int64, dirPath string, localAdapter storage.Adapter) (int64, error) {
+	return s.downloadDirTo(client, storageID, dirPath, dirPath, localAdapter)
+}
+
+func (s *Syncer) downloadDirTo(client remoteFiles, storageID int64, remoteDir, localDir string, localAdapter storage.Adapter) (int64, error) {
 	mode := matchUndecided
-	return s.downloadDirConfined(client, storageID, dirPath, path.Clean(dirPath), localAdapter, map[string]bool{}, &mode, 0)
+	return s.downloadDirConfined(client, storageID, remoteDir, path.Clean(localDir), localAdapter, map[string]bool{}, &mode, 0)
 }
 
 // downloadDirConfined is downloadDir's recursive step: it lists remoteDir,

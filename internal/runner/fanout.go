@@ -23,6 +23,11 @@ import (
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
+type fanoutItemKey struct {
+	itemType string
+	itemName string
+}
+
 // fanoutTarget represents one destination (Primary or Secondary) participating
 // in a multi-Destination Backup Run (#803 / ADR 0014).
 type fanoutTarget struct {
@@ -41,6 +46,8 @@ type fanoutTarget struct {
 	sizeBytes      int64
 	itemsDone      int
 	itemsFailed    int
+	deliveredItems map[fanoutItemKey]int64
+	itemErrors     map[fanoutItemKey]string
 	startedAt      time.Time
 	completedAt    time.Time
 }
@@ -202,11 +209,22 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		if rec := recover(); rec != nil {
 			panicMsg := redactStorageError(fmt.Sprintf("Internal error (panic): %v", rec))
 			log.Printf("runner: PANIC during multi-dest job %d run %d: %s", jobID, runID, panicMsg)
+			doneAt := time.Now().UTC()
+			for i := range targets {
+				t := &targets[i]
+				if t.status == "" || t.status == "running" {
+					t.status = "failed"
+					t.errMsg = panicMsg
+					t.completedAt = doneAt
+					r.persistFanoutDest(runID, t)
+					r.broadcastFanoutDestDone(jobID, runID, t)
+				}
+			}
 			run.Status = "failed"
 			run.Log = panicMsg
 			r.runLog(runID, runLogLevelError, panicMsg, nil)
-			if len(healthy) > 0 {
-				r.scheduleRetryIfDue(&run, job, healthy[0].dest, opts)
+			if retryDest, ok := r.retryEligibleDest(targets); ok {
+				r.scheduleRetryIfDue(&run, job, retryDest, opts)
 			}
 			_ = r.db.UpdateJobRun(run)
 			r.broadcast(map[string]any{
@@ -285,7 +303,9 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 			run.Status = "failed"
 			run.Log = "Encryption enabled but no passphrase configured in settings\n"
 			r.runLog(runID, runLogLevelError, "Encryption enabled but no passphrase configured in settings", nil)
-			r.scheduleRetryIfDue(&run, job, healthy[0].dest, opts)
+			if retryDest, ok := r.retryEligibleDest(targets); ok {
+				r.scheduleRetryIfDue(&run, job, retryDest, opts)
+			}
 			_ = r.db.UpdateJobRun(run)
 			r.broadcast(map[string]any{"type": "job_run_completed", "job_id": jobID, "run_id": runID, "status": "failed"})
 			return
@@ -301,7 +321,9 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 			run.Log = fmt.Sprintf("Pre-script failed: %v\nOutput: %s", err, output)
 			r.runLog(runID, runLogLevelError, fmt.Sprintf("Pre-script failed: %v", err),
 				map[string]any{"output": strings.TrimSpace(output)})
-			r.scheduleRetryIfDue(&run, job, healthy[0].dest, opts)
+			if retryDest, ok := r.retryEligibleDest(targets); ok {
+				r.scheduleRetryIfDue(&run, job, retryDest, opts)
+			}
 			_ = r.db.UpdateJobRun(run)
 			r.logActivity("error", "backup",
 				fmt.Sprintf("Pre-script failed, job=%q", job.Name),
@@ -717,6 +739,14 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		}
 	}
 
+	// Reconcile per-item delivery results against actual persisted Restore
+	// Points so items that captured cleanly but failed delivery on every
+	// destination are downgraded to "failed" (protecting post-backup container
+	// auto-update and run logs), then emit one terminal item_backup_done event
+	// per item so browser progress rows transition cleanly out of staged/running.
+	applyFanoutDeliveryResults(baseItemResults, targets)
+	r.broadcastFanoutItemsDone(jobID, runID, itemsToBackUp, job.VerifyBackup, baseItemResults)
+
 	// Compute overall run counters & status across all targets.
 	cancelled := ctx.Err() != nil
 	if cancelled {
@@ -754,11 +784,15 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	switch status {
 	case "failed":
 		if !r.skipRetryForShutdownAborts(runID, itemsFailed, vmShutdownAborts) {
-			r.scheduleRetryIfDue(&run, job, healthy[0].dest, opts)
+			if retryDest, ok := r.retryEligibleDest(targets); ok {
+				r.scheduleRetryIfDue(&run, job, retryDest, opts)
+			}
 		}
 	case "cancelled":
 		if !userCancelled {
-			r.scheduleRetryIfDue(&run, job, healthy[0].dest, opts)
+			if retryDest, ok := r.retryEligibleDest(targets); ok {
+				r.scheduleRetryIfDue(&run, job, retryDest, opts)
+			}
 		}
 	}
 	if err := r.db.UpdateJobRun(run); err != nil {
@@ -1008,8 +1042,10 @@ func (r *Runner) recordAllDestinationsUnavailable(job db.Job, targets []fanoutTa
 	skipped.ID = runID
 	skipped.Log = "All destinations unavailable: " + strings.Join(reasons, "; ")
 	r.runLog(runID, runLogLevelWarn, skipped.Log, nil)
-	if anyPreflightFailed && len(targets) > 0 {
-		r.scheduleRetryIfDue(&skipped, job, targets[0].dest, opts)
+	if anyPreflightFailed {
+		if retryDest, ok := r.retryEligibleDest(targets); ok {
+			r.scheduleRetryIfDue(&skipped, job, retryDest, opts)
+		}
 	}
 	_ = r.db.UpdateJobRun(skipped)
 	r.broadcast(map[string]any{
@@ -1019,6 +1055,122 @@ func (r *Runner) recordAllDestinationsUnavailable(job db.Job, targets []fanoutTa
 		"status": "skipped",
 	})
 	r.reportDeadMansSwitch(job, skipped, opts, false)
+}
+
+// retryEligibleDest returns the first target whose circuit breaker is not open
+// so scheduleRetryIfDue can schedule a retry even when Primary's breaker is
+// already open while a Secondary failed a transient error. Falls back to
+// targets[0].dest when all targets have open breakers so scheduleRetryIfDue
+// declines to retry.
+func (r *Runner) retryEligibleDest(targets []fanoutTarget) (db.StorageDestination, bool) {
+	if len(targets) == 0 {
+		return db.StorageDestination{}, false
+	}
+	for i := range targets {
+		t := &targets[i]
+		if t.breakerOpen || t.dest.BreakerState == "open" {
+			continue
+		}
+		if t.dest.ID > 0 {
+			if fresh, err := r.db.GetStorageDestination(t.dest.ID); err == nil {
+				if fresh.BreakerState != "open" {
+					return fresh, true
+				}
+				continue
+			}
+		}
+		return t.dest, true
+	}
+	return targets[0].dest, true
+}
+
+// applyFanoutDeliveryResults downgrades any Phase-1 captured item in
+// baseItemResults to "failed" unless at least one Destination actually
+// delivered that item AND persisted a usable Restore Point containing it.
+func applyFanoutDeliveryResults(baseItemResults []map[string]any, targets []fanoutTarget) {
+	for _, res := range baseItemResults {
+		if res["status"] != "ok" {
+			continue
+		}
+		name, _ := res["name"].(string)
+		typ, _ := res["type"].(string)
+		key := fanoutItemKey{itemType: typ, itemName: name}
+
+		var (
+			delivered   bool
+			maxSize     int64
+			deliveryErr []string
+		)
+		for i := range targets {
+			t := &targets[i]
+			if t.restorePointID > 0 {
+				if sz, ok := t.deliveredItems[key]; ok {
+					delivered = true
+					if sz > maxSize {
+						maxSize = sz
+					}
+					continue
+				}
+			}
+			if errMsg, ok := t.itemErrors[key]; ok && errMsg != "" {
+				deliveryErr = append(deliveryErr, fmt.Sprintf("%s: %s", t.dest.Name, errMsg))
+			} else if t.errMsg != "" {
+				deliveryErr = append(deliveryErr, fmt.Sprintf("%s: %s", t.dest.Name, t.errMsg))
+			}
+		}
+		if delivered {
+			if existingSize, _ := res["size_bytes"].(int64); existingSize == 0 && maxSize > 0 {
+				res["size_bytes"] = maxSize
+			}
+			continue
+		}
+		res["status"] = "failed"
+		if len(deliveryErr) > 0 {
+			res["error"] = redactStorageError(strings.Join(deliveryErr, "; "))
+		} else {
+			res["error"] = "delivery failed on all destinations"
+		}
+	}
+}
+
+// broadcastFanoutItemsDone emits one combined terminal item_backup_done event
+// per item in baseItemResults so live UI progress transitions cleanly out of
+// staged/running and overallDone reflects final delivery outcomes.
+func (r *Runner) broadcastFanoutItemsDone(jobID, runID int64, itemsToBackUp int, verifyBackup bool, baseItemResults []map[string]any) {
+	var doneCount, failedCount int
+	for _, res := range baseItemResults {
+		name, _ := res["name"].(string)
+		itemType, _ := res["type"].(string)
+		sizeBytes, _ := res["size_bytes"].(int64)
+		itemStatus := "completed"
+		errStr := ""
+		if res["status"] == "ok" {
+			doneCount++
+		} else {
+			failedCount++
+			itemStatus = "failed"
+			if rawErr, _ := res["error"].(string); rawErr != "" {
+				errStr = redactStorageError(rawErr)
+			}
+		}
+		ev := map[string]any{
+			"type":        "item_backup_done",
+			"job_id":      jobID,
+			"run_id":      runID,
+			"item_name":   name,
+			"item_type":   itemType,
+			"items_total": itemsToBackUp,
+			"items_done":  doneCount,
+			"size_bytes":  sizeBytes,
+			"verified":    verifyBackup,
+			"status":      itemStatus,
+		}
+		if errStr != "" {
+			ev["error"] = errStr
+		}
+		r.broadcast(ev)
+	}
+	r.updateRunProgress(doneCount, failedCount, "")
 }
 
 func (r *Runner) holdFanoutDestinations(ctx context.Context, healthy []*fanoutTarget) (func(), error) {
@@ -1485,9 +1637,14 @@ func (r *Runner) deliverCapturedItemsToDest(
 			}
 		}
 
+		itemKey := fanoutItemKey{itemType: c.dbItem.ItemType, itemName: c.dbItem.ItemName}
 		if itemErr != nil {
 			t.itemsFailed++
 			safeErr := redactStorageError(itemErr.Error())
+			if t.itemErrors == nil {
+				t.itemErrors = make(map[fanoutItemKey]string)
+			}
+			t.itemErrors[itemKey] = safeErr
 			destErrors = append(destErrors, fmt.Sprintf("%s: %s", c.dbItem.ItemName, safeErr))
 			r.runLog(runID, runLogLevelError,
 				fmt.Sprintf("Delivery to %q (%s) failed for %s: %s", t.dest.Name, t.role, c.dbItem.ItemName, safeErr),
@@ -1502,6 +1659,10 @@ func (r *Runner) deliverCapturedItemsToDest(
 		}
 
 		t.itemsDone++
+		if t.deliveredItems == nil {
+			t.deliveredItems = make(map[fanoutItemKey]int64, len(captured))
+		}
+		t.deliveredItems[itemKey] = itemSize
 		if !c.fullCapture {
 			allDeliveredFull = false
 		}
@@ -1710,7 +1871,7 @@ func (r *Runner) deliverStagedItemDedup(
 		r.lastProgressMu.Unlock()
 	}
 
-	mid, err := engine.ChunkStagedItem(ctx, c.engineItem, c.tmpDir, repo, parent, progress)
+	mid, err := engine.ChunkStagedItem(ctx, c.engineItem, c.tmpDir, repo, parent, engine.StagedChunkOptions{Incremental: isIncremental}, progress)
 	if err != nil {
 		return 0, nil, false, fmt.Errorf("chunk staged item: %w", err)
 	}

@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -70,7 +72,7 @@ func TestChunkStagedItemFolderAndDedup(t *testing.T) {
 	repo, cleanup := openTestDedupRepoForStaged(t)
 	defer cleanup()
 
-	mid1, err := ChunkStagedItem(ctx, item, stage1, repo, nil, nil)
+	mid1, err := ChunkStagedItem(ctx, item, stage1, repo, nil, StagedChunkOptions{}, nil)
 	if err != nil {
 		t.Fatalf("ChunkStagedItem 1: %v", err)
 	}
@@ -104,7 +106,7 @@ func TestChunkStagedItemFolderAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetManifest 1: %v", err)
 	}
-	mid2, err := ChunkStagedItem(ctx, item, stage2, repo, &parent, nil)
+	mid2, err := ChunkStagedItem(ctx, item, stage2, repo, &parent, StagedChunkOptions{}, nil)
 	if err != nil {
 		t.Fatalf("ChunkStagedItem 2: %v", err)
 	}
@@ -180,7 +182,7 @@ func TestChunkStagedItemContainer(t *testing.T) {
 	defer cleanup()
 
 	item := BackupItem{Name: "app", Type: "container"}
-	mid, err := ChunkStagedItem(ctx, item, stageDir, repo, nil, nil)
+	mid, err := ChunkStagedItem(ctx, item, stageDir, repo, nil, StagedChunkOptions{}, nil)
 	if err != nil {
 		t.Fatalf("ChunkStagedItem container: %v", err)
 	}
@@ -229,7 +231,7 @@ func TestChunkStagedItemPluginAndErrors(t *testing.T) {
 	if err := tarDirectory(ctx, cfgSrc, filepath.Join(stageDir, "config.tar.zst"), nil, "zstd"); err != nil {
 		t.Fatal(err)
 	}
-	mid, err := ChunkStagedItem(ctx, BackupItem{Name: "myplug", Type: "plugin"}, stageDir, repo, nil, nil)
+	mid, err := ChunkStagedItem(ctx, BackupItem{Name: "myplug", Type: "plugin"}, stageDir, repo, nil, StagedChunkOptions{}, nil)
 	if err != nil {
 		t.Fatalf("ChunkStagedItem plugin: %v", err)
 	}
@@ -263,7 +265,7 @@ func TestChunkStagedItemPluginAndErrors(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(incStage, "config.tar.gz"+ListingSuffix), idxBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mid2, err := ChunkStagedItem(ctx, BackupItem{Name: "myplug", Type: "plugin"}, incStage, repo, &m, nil)
+	mid2, err := ChunkStagedItem(ctx, BackupItem{Name: "myplug", Type: "plugin"}, incStage, repo, &m, StagedChunkOptions{Incremental: true}, nil)
 	if err != nil {
 		t.Fatalf("ChunkStagedItem plugin incremental: %v", err)
 	}
@@ -282,16 +284,16 @@ func TestChunkStagedItemPluginAndErrors(t *testing.T) {
 	}
 
 	// Error cases.
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "x", Type: "folder"}, stageDir, nil, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "x", Type: "folder"}, stageDir, nil, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for nil repo")
 	}
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "x", Type: "vm"}, stageDir, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "x", Type: "vm"}, stageDir, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for unsupported type vm")
 	}
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "empty", Type: "folder"}, t.TempDir(), repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "empty", Type: "folder"}, t.TempDir(), repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for folder stageDir with no data.tar*")
 	}
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "missing", Type: "folder"}, filepath.Join(t.TempDir(), "does-not-exist"), repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "missing", Type: "folder"}, filepath.Join(t.TempDir(), "does-not-exist"), repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for nonexistent stageDir")
 	}
 	if SupportsStagedChunking("vm") || SupportsStagedChunking("zfs") || !SupportsStagedChunking("folder") || !SupportsStagedChunking("container") || !SupportsStagedChunking("plugin") {
@@ -337,7 +339,7 @@ func TestChunkStagedItemSQLiteSnapshotAndCarryForward(t *testing.T) {
 
 	var progressEvents int
 	prog := func(string, int, string) { progressEvents++ }
-	mid, err := ChunkStagedItem(ctx, BackupItem{Name: "db-folder", Type: "folder"}, stageDir, repo, nil, prog)
+	mid, err := ChunkStagedItem(ctx, BackupItem{Name: "db-folder", Type: "folder"}, stageDir, repo, nil, StagedChunkOptions{}, prog)
 	if err != nil {
 		t.Fatalf("ChunkStagedItem folder with sqlite snapshot: %v", err)
 	}
@@ -402,7 +404,7 @@ func TestChunkStagedItemSQLiteSnapshotAndCarryForward(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stage1, "volumes.json"), vols1, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cMid1, err := ChunkStagedItem(ctx, BackupItem{Name: "c1", Type: "container"}, stage1, repo, nil, prog)
+	cMid1, err := ChunkStagedItem(ctx, BackupItem{Name: "c1", Type: "container"}, stage1, repo, nil, StagedChunkOptions{}, prog)
 	if err != nil {
 		t.Fatalf("container full chunk: %v", err)
 	}
@@ -442,7 +444,7 @@ func TestChunkStagedItemSQLiteSnapshotAndCarryForward(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stage2, "volumes.json"), vols2, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cMid2, err := ChunkStagedItem(ctx, BackupItem{Name: "c1", Type: "container"}, stage2, repo, &cParent, prog)
+	cMid2, err := ChunkStagedItem(ctx, BackupItem{Name: "c1", Type: "container"}, stage2, repo, &cParent, StagedChunkOptions{Incremental: true}, prog)
 	if err != nil {
 		t.Fatalf("container incremental chunk: %v", err)
 	}
@@ -480,43 +482,43 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	defer cleanup()
 
 	// 1. Plugin invalid name (path traversal).
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "../evil", Type: "plugin", Settings: map[string]any{"id": "../evil"}}, t.TempDir(), repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "../evil", Type: "plugin", Settings: map[string]any{"id": "../evil"}}, t.TempDir(), repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for invalid plugin name")
 	}
 	// 2. Plugin corrupt config.tar + .plg is a directory (read error).
 	plugBadTar := t.TempDir()
 	_ = os.WriteFile(filepath.Join(plugBadTar, "config.tar"), []byte("not-a-valid-tar-archive-at-all"), 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugBadTar, repo, nil, func(string, int, string) {}); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugBadTar, repo, nil, StagedChunkOptions{}, func(string, int, string) {}); err == nil {
 		t.Errorf("expected error for corrupt plugin config.tar")
 	}
 	plugBadPlg := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(plugBadPlg, "p1.plg"), 0o750)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugBadPlg, repo, nil, func(string, int, string) {}); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugBadPlg, repo, nil, StagedChunkOptions{}, func(string, int, string) {}); err == nil {
 		t.Errorf("expected error when .plg is a directory")
 	}
 	// Plugin with progress callback and no config.tar.
 	plugOnly := t.TempDir()
 	_ = os.WriteFile(filepath.Join(plugOnly, "p1.plg"), []byte("<PLUGIN/>"), 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugOnly, repo, nil, func(string, int, string) {}); err != nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugOnly, repo, nil, StagedChunkOptions{}, func(string, int, string) {}); err != nil {
 		t.Errorf("plugin with only .plg failed: %v", err)
 	}
 
 	// 3. Container missing config.json.
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, t.TempDir(), repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, t.TempDir(), repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for missing config.json")
 	}
 	// 4. Container image_meta.json read error (directory instead of file — Fix 6).
 	badMeta := t.TempDir()
 	_ = os.WriteFile(filepath.Join(badMeta, "config.json"), []byte(`{}`), 0o600)
 	_ = os.MkdirAll(filepath.Join(badMeta, "image_meta.json"), 0o750)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badMeta, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badMeta, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error when image_meta.json is unreadable directory")
 	}
 	// 5. Container template.xml read error (directory).
 	badTmpl := t.TempDir()
 	_ = os.WriteFile(filepath.Join(badTmpl, "config.json"), []byte(`{}`), 0o600)
 	_ = os.MkdirAll(filepath.Join(badTmpl, containerTemplateFile), 0o750)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badTmpl, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badTmpl, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error when template.xml is directory")
 	}
 	// 6. Container database dump meta read error (directory).
@@ -524,27 +526,27 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(badDumpMeta, "config.json"), []byte(`{}`), 0o600)
 	_ = os.WriteFile(filepath.Join(badDumpMeta, DatabaseDumpFile), []byte("SELECT 1;"), 0o600)
 	_ = os.MkdirAll(filepath.Join(badDumpMeta, DatabaseDumpMetaFile), 0o750)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badDumpMeta, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badDumpMeta, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error when database.meta.json is directory")
 	}
 	// 7. Container database dump bad gzip stream.
 	badDump := t.TempDir()
 	_ = os.WriteFile(filepath.Join(badDump, "config.json"), []byte(`{}`), 0o600)
 	_ = os.WriteFile(filepath.Join(badDump, DatabaseDumpFile+".gz"), []byte{0x1f, 0x8b, 0x08, 0x00, 0xff}, 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badDump, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badDump, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for corrupt gzip database dump")
 	}
 	// 8. Container invalid volumes.json & directory volumes.json.
 	badVolJSON := t.TempDir()
 	_ = os.WriteFile(filepath.Join(badVolJSON, "config.json"), []byte(`{}`), 0o600)
 	_ = os.WriteFile(filepath.Join(badVolJSON, "volumes.json"), []byte("{not-json"), 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badVolJSON, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badVolJSON, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for invalid volumes.json")
 	}
 	badVolDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(badVolDir, "config.json"), []byte(`{}`), 0o600)
 	_ = os.MkdirAll(filepath.Join(badVolDir, "volumes.json"), 0o750)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badVolDir, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, badVolDir, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error when volumes.json is directory")
 	}
 	// 9. Unsafe volume archive name.
@@ -552,7 +554,7 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(unsafeVol, "config.json"), []byte(`{}`), 0o600)
 	unsafeBytes, _ := json.Marshal([]volumeManifestEntry{{Destination: "/cfg", BackedUp: true, Archive: "../escape.tar"}})
 	_ = os.WriteFile(filepath.Join(unsafeVol, "volumes.json"), unsafeBytes, 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, unsafeVol, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, unsafeVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for unsafe volume archive name")
 	}
 	// 10. Missing volume archive & missing single-file archive & empty single-file tar.
@@ -560,14 +562,14 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(missingVol, "config.json"), []byte(`{}`), 0o600)
 	missVolBytes, _ := json.Marshal([]volumeManifestEntry{{Destination: "/cfg", BackedUp: true, Archive: volumeArchiveBase("/cfg") + ".tar"}})
 	_ = os.WriteFile(filepath.Join(missingVol, "volumes.json"), missVolBytes, 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, missingVol, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, missingVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for missing volume archive")
 	}
 	missingFileVol := t.TempDir()
 	_ = os.WriteFile(filepath.Join(missingFileVol, "config.json"), []byte(`{}`), 0o600)
 	missFileBytes, _ := json.Marshal([]volumeManifestEntry{{Destination: "/f", BackedUp: true, IsFile: true, Archive: volumeArchiveBase("/f") + ".tar"}})
 	_ = os.WriteFile(filepath.Join(missingFileVol, "volumes.json"), missFileBytes, 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, missingFileVol, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, missingFileVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for missing single-file archive")
 	}
 	emptyFileVol := t.TempDir()
@@ -577,7 +579,7 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	_ = tarDirectory(ctx, emptyDir, filepath.Join(emptyFileVol, emptyTarName), nil, "none")
 	emptyFileBytes, _ := json.Marshal([]volumeManifestEntry{{Destination: "/f", BackedUp: true, IsFile: true, Archive: emptyTarName}})
 	_ = os.WriteFile(filepath.Join(emptyFileVol, "volumes.json"), emptyFileBytes, 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, emptyFileVol, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, emptyFileVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for single-file archive containing no regular file")
 	}
 
@@ -588,10 +590,10 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	fSrc := t.TempDir()
 	_ = os.WriteFile(filepath.Join(fSrc, "a.txt"), []byte("hello"), 0o600)
 	_ = tarDirectory(ctx, fSrc, filepath.Join(folderStage, "data.tar"), nil, "none")
-	if _, err := ChunkStagedItem(cancelCtx, BackupItem{Name: "f", Type: "folder"}, folderStage, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(cancelCtx, BackupItem{Name: "f", Type: "folder"}, folderStage, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected context cancelled error for folder")
 	}
-	if _, err := ChunkStagedItem(cancelCtx, BackupItem{Name: "c", Type: "container"}, missingVol, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(cancelCtx, BackupItem{Name: "c", Type: "container"}, missingVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected context cancelled error in container volume loop")
 	}
 	root, err := os.OpenRoot(folderStage)
@@ -602,18 +604,18 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	if _, err := chunkSingleFileFromStagedTar(cancelCtx, root, "data.tar", repo); err == nil {
 		t.Errorf("expected context cancelled error in chunkSingleFileFromStagedTar")
 	}
-	if _, ok := readRootListing(root, "corrupt.listing.json"); ok {
-		t.Errorf("expected readRootListing false for missing file")
+	if _, ok, rErr := readRootListing(root, "corrupt.listing.json"); ok || rErr != nil {
+		t.Errorf("expected readRootListing (false, nil) for missing file, got (%v, %v)", ok, rErr)
 	}
 	_ = os.WriteFile(filepath.Join(folderStage, "corrupt.listing.json"), []byte("{bad"), 0o600)
-	if _, ok := readRootListing(root, "corrupt.listing.json"); ok {
-		t.Errorf("expected readRootListing false for corrupt JSON")
+	if _, ok, rErr := readRootListing(root, "corrupt.listing.json"); ok || rErr == nil {
+		t.Errorf("expected readRootListing (false, err) for corrupt JSON, got (%v, %v)", ok, rErr)
 	}
 
 	// 12. Corrupt gzip/zstd stream hits DecompressingReader error paths in folder, single-file, and db dump.
 	badGzipStage := t.TempDir()
 	_ = os.WriteFile(filepath.Join(badGzipStage, "data.tar.gz"), []byte{0x1f, 0x8b, 0x00, 0x00}, 0o600)
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "badgz", Type: "folder"}, badGzipStage, repo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "badgz", Type: "folder"}, badGzipStage, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected decompressor error for corrupt data.tar.gz")
 	}
 	badGzipRoot, err := os.OpenRoot(badGzipStage)
@@ -687,34 +689,34 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 
 	// Folder: chunk already exists in failRepo? No, folderStage has fresh content -> chunk Put fails.
 	primeNextPutFail()
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "f-chunk", Type: "folder"}, folderStage, failRepo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "f-chunk", Type: "folder"}, folderStage, failRepo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected folder chunk Put error on failing adapter")
 	}
 	// Put folder content once with writes allowed, then re-run with primeNextPutFail so PutManifest fails!
 	fa.failWrite = false
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "f-seed", Type: "folder"}, folderStage, failRepo, nil, nil); err != nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "f-seed", Type: "folder"}, folderStage, failRepo, nil, StagedChunkOptions{}, nil); err != nil {
 		t.Fatalf("seed folder: %v", err)
 	}
 	if err := failRepo.Flush(); err != nil {
 		t.Fatalf("flush seed: %v", err)
 	}
 	primeNextPutFail()
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "f-manifest-fail", Type: "folder"}, folderStage, failRepo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "f-manifest-fail", Type: "folder"}, folderStage, failRepo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected folder PutManifest error on failing adapter")
 	}
 
 	// Plugin: .plg Put fails, then seed .plg and fail PutManifest.
 	primeNextPutFail()
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugOnly, failRepo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugOnly, failRepo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected plugin .plg Put error on failing adapter")
 	}
 	fa.failWrite = false
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugOnly, failRepo, nil, nil); err != nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1", Type: "plugin"}, plugOnly, failRepo, nil, StagedChunkOptions{}, nil); err != nil {
 		t.Fatalf("seed plugin: %v", err)
 	}
 	_ = failRepo.Flush()
 	primeNextPutFail()
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1-manifest-fail", Type: "plugin"}, plugOnly, failRepo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "p1-manifest-fail", Type: "plugin"}, plugOnly, failRepo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected plugin PutManifest error on failing adapter")
 	}
 
@@ -728,7 +730,7 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(contStage, "volumes.json"), volJSON, 0o600)
 
 	primeNextPutFail()
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-insp", Type: "container"}, contStage, failRepo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-insp", Type: "container"}, contStage, failRepo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected container inspect Put error")
 	}
 	// Seed config.json so image_meta is the first new Put!
@@ -736,7 +738,7 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	_, _ = failRepo.Put([]byte(`{"id":"unique-c-inspect-12345678901234567890"}`))
 	_ = failRepo.Flush()
 	primeNextPutFail()
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-meta", Type: "container"}, contStage, failRepo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-meta", Type: "container"}, contStage, failRepo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected container image_meta Put error")
 	}
 	// Seed image_meta so volume PutManifest is the first new Put!
@@ -744,17 +746,17 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	_, _ = failRepo.Put([]byte(`{"img":"unique-img-meta-12345678901234567890"}`))
 	_ = failRepo.Flush()
 	primeNextPutFail()
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-vol-mf", Type: "container"}, contStage, failRepo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-vol-mf", Type: "container"}, contStage, failRepo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected container volume PutManifest error")
 	}
 	// Seed full container so top-level PutManifest (with new item name) fails!
 	fa.failWrite = false
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-seed", Type: "container"}, contStage, failRepo, nil, nil); err != nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-seed", Type: "container"}, contStage, failRepo, nil, StagedChunkOptions{}, nil); err != nil {
 		t.Fatalf("seed container: %v", err)
 	}
 	_ = failRepo.Flush()
 	primeNextPutFail()
-	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-top-manifest-fail-unique-name-12345", Type: "container"}, contStage, failRepo, nil, nil); err == nil {
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c-top-manifest-fail-unique-name-12345", Type: "container"}, contStage, failRepo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected container top-level PutManifest error")
 	}
 
@@ -788,4 +790,315 @@ func (a *toggleFailWriteAdapter) Write(path string, r io.Reader) error {
 		return os.ErrPermission
 	}
 	return a.Adapter.Write(path, r)
+}
+
+// TestChunkStagedContainerDatabaseDumpEngines verifies Greptile Issue 1:
+// PostgreSQL/MySQL (database.sql), MongoDB (database.archive), Redis/Valkey
+// (database.rdb), and standalone SQLite metadata (database.meta.json) are all
+// preserved identically to direct BackupChunked, including compression,
+// companion metadata, and replay markers.
+func TestChunkStagedContainerDatabaseDumpEngines(t *testing.T) {
+	ctx := context.Background()
+	repo, cleanup := openTestDedupRepoForStaged(t)
+	defer cleanup()
+
+	writeCompressed := func(t *testing.T, path, codec string, payload []byte) {
+		t.Helper()
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cw, closeComp, err := compressedWriter(f, codec)
+		if err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if _, err := cw.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := closeComp(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name       string
+		dumpFile   string
+		codec      string
+		payload    []byte
+		meta       DatabaseDumpMeta
+		withReplay bool
+		expectDump bool
+	}{
+		{
+			name:       "postgres-sql",
+			dumpFile:   DatabaseDumpFile + ".gz",
+			codec:      "gzip",
+			payload:    []byte("CREATE TABLE t(id int); INSERT INTO t VALUES (1);\n"),
+			meta:       DatabaseDumpMeta{Kind: DatabasePostgres, UncompressedBytes: 48, Validated: true},
+			withReplay: true,
+			expectDump: true,
+		},
+		{
+			name:       "mongodb-archive",
+			dumpFile:   MongoDumpFile + ".zst",
+			codec:      "zstd",
+			payload:    []byte("MONGO-ARCHIVE-BSON-PAYLOAD-12345"),
+			meta:       DatabaseDumpMeta{Kind: DatabaseMongoDB, UncompressedBytes: 32, Validated: true, Oplog: true},
+			withReplay: true,
+			expectDump: true,
+		},
+		{
+			name:       "redis-rdb",
+			dumpFile:   RedisDumpFile + ".gz",
+			codec:      "gzip",
+			payload:    []byte("REDIS0011\xff\x01\x02\x03\x04\x05\x06\x07\x08"),
+			meta:       DatabaseDumpMeta{Kind: DatabaseRedis, UncompressedBytes: 18, Validated: true},
+			withReplay: true,
+			expectDump: true,
+		},
+		{
+			name:       "valkey-rdb-plain",
+			dumpFile:   RedisDumpFile,
+			codec:      "none",
+			payload:    []byte("REDIS0012VALKEY-RDB"),
+			meta:       DatabaseDumpMeta{Kind: DatabaseValkey, UncompressedBytes: 19, Validated: true},
+			withReplay: false,
+			expectDump: true,
+		},
+		{
+			name:       "sqlite-meta-only",
+			meta:       DatabaseDumpMeta{Kind: DatabaseSQLite, UncompressedBytes: 4096, Validated: true},
+			withReplay: false,
+			expectDump: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stageDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(stageDir, "config.json"), []byte(`{"Name":"/`+tc.name+`"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.dumpFile != "" {
+				writeCompressed(t, filepath.Join(stageDir, tc.dumpFile), tc.codec, tc.payload)
+			}
+			if err := WriteDatabaseDumpMeta(stageDir, tc.meta); err != nil {
+				t.Fatal(err)
+			}
+			if tc.withReplay {
+				if err := os.WriteFile(filepath.Join(stageDir, DatabaseReplayMarker), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			mid, err := ChunkStagedItem(ctx, BackupItem{Name: tc.name, Type: "container"}, stageDir, repo, nil, StagedChunkOptions{}, nil)
+			if err != nil {
+				t.Fatalf("ChunkStagedItem(%s): %v", tc.name, err)
+			}
+			if err := repo.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			m, err := repo.GetManifest(mid)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			dumpEntry, hasDump := m.Files[ContainerDBDumpKey]
+			if hasDump != tc.expectDump {
+				t.Fatalf("hasDump = %v, want %v", hasDump, tc.expectDump)
+			}
+			if tc.expectDump {
+				var got bytes.Buffer
+				for _, cid := range dumpEntry.Chunks {
+					chunk, gErr := repo.Get(cid)
+					if gErr != nil {
+						t.Fatalf("repo.Get dump chunk: %v", gErr)
+					}
+					got.Write(chunk)
+				}
+				if !bytes.Equal(got.Bytes(), tc.payload) {
+					t.Fatalf("decompressed dump payload = %q, want %q", got.Bytes(), tc.payload)
+				}
+			}
+
+			gotMeta, ok, err := DatabaseDumpMetaFromManifest(repo, m)
+			if err != nil || !ok || gotMeta != tc.meta {
+				t.Fatalf("DatabaseDumpMetaFromManifest = %+v, ok=%v, err=%v; want %+v", gotMeta, ok, err, tc.meta)
+			}
+
+			_, hasReplay := m.Files[ContainerDBReplayKey]
+			if hasReplay != tc.withReplay {
+				t.Fatalf("hasReplay = %v, want %v", hasReplay, tc.withReplay)
+			}
+		})
+	}
+}
+
+// TestChunkStagedIncrementalRequiresListing verifies Greptile Issue 3:
+// incremental conversion MUST fail explicitly when .listing.json is missing or
+// unreadable instead of silently dropping unchanged files.
+func TestChunkStagedIncrementalRequiresListing(t *testing.T) {
+	ctx := context.Background()
+	repo, cleanup := openTestDedupRepoForStaged(t)
+	defer cleanup()
+
+	// Seed a full folder parent manifest with two files.
+	fullSrc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(fullSrc, "unchanged.txt"), []byte("keep-me"), 0o600)
+	_ = os.WriteFile(filepath.Join(fullSrc, "changed.txt"), []byte("v1"), 0o600)
+	fullStage := t.TempDir()
+	if err := tarDirectory(ctx, fullSrc, filepath.Join(fullStage, "data.tar"), nil, "none"); err != nil {
+		t.Fatal(err)
+	}
+	midFull, err := ChunkStagedItem(ctx, BackupItem{Name: "docs", Type: "folder"}, fullStage, repo, nil, StagedChunkOptions{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := repo.GetManifest(midFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental stage contains ONLY changed.txt and NO .listing.json!
+	incSrc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(incSrc, "changed.txt"), []byte("v2"), 0o600)
+	incStage := t.TempDir()
+	if err := tarDirectory(ctx, incSrc, filepath.Join(incStage, "data.tar"), nil, "none"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing .listing.json with StagedChunkOptions{Incremental: true} MUST fail.
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "docs", Type: "folder"}, incStage, repo, &parent, StagedChunkOptions{Incremental: true}, nil); err == nil || !strings.Contains(err.Error(), "missing required listing sidecar") {
+		t.Fatalf("expected missing listing sidecar error, got %v", err)
+	}
+	// 2. Missing .listing.json detected via changed_since in Settings MUST fail.
+	itemCS := BackupItem{Name: "docs", Type: "folder", Settings: map[string]any{"changed_since": "2026-12-01T00:00:00Z"}}
+	if _, err := ChunkStagedItem(ctx, itemCS, incStage, repo, &parent, StagedChunkOptions{}, nil); err == nil || !strings.Contains(err.Error(), "missing required listing sidecar") {
+		t.Fatalf("expected missing listing sidecar error via changed_since, got %v", err)
+	}
+	// 3. Incremental with nil parent MUST fail.
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "docs", Type: "folder"}, incStage, repo, nil, StagedChunkOptions{Incremental: true}, nil); err == nil || !strings.Contains(err.Error(), "requires a parent manifest") {
+		t.Fatalf("expected nil parent error for incremental capture, got %v", err)
+	}
+	// 4. Corrupt .listing.json on incremental MUST fail.
+	_ = os.WriteFile(filepath.Join(incStage, "data.tar"+ListingSuffix), []byte("{corrupt"), 0o600)
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "docs", Type: "folder"}, incStage, repo, &parent, StagedChunkOptions{Incremental: true}, nil); err == nil || !strings.Contains(err.Error(), "read incremental listing") {
+		t.Fatalf("expected read incremental listing error for corrupt JSON, got %v", err)
+	}
+	// 5. Incremental container volume with missing parent sub-manifest in repo MUST fail.
+	contStage := t.TempDir()
+	_ = os.WriteFile(filepath.Join(contStage, "config.json"), []byte(`{"Name":"/c"}`), 0o600)
+	volArch := volumeArchiveBase("/data") + ".tar"
+	_ = tarDirectory(ctx, incSrc, filepath.Join(contStage, volArch), nil, "none")
+	volListing, _ := json.Marshal(TarIndex{Version: 1, Files: []TarIndexEntry{{Path: "changed.txt"}}})
+	_ = os.WriteFile(filepath.Join(contStage, volArch+ListingSuffix), volListing, 0o600)
+	volsBytes, _ := json.Marshal([]volumeManifestEntry{{Source: "/data", Destination: "/data", BackedUp: true, Archive: volArch, RootMode: 0o755}})
+	_ = os.WriteFile(filepath.Join(contStage, "volumes.json"), volsBytes, 0o600)
+	brokenParent := dedup.Manifest{
+		Version: dedup.ManifestVersion,
+		Item:    "c",
+		Files: map[string]dedup.ManifestEntry{
+			containerVolPrefix + "/data": {Chunks: []dedup.ID{{0xde, 0xad, 0xbe, 0xef}}},
+		},
+	}
+	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, contStage, repo, &brokenParent, StagedChunkOptions{Incremental: true}, nil); err == nil || !strings.Contains(err.Error(), "load parent volume") {
+		t.Fatalf("expected load parent volume error, got %v", err)
+	}
+}
+
+// TestChunkStagedContainerImageMetaCarryForwardAndCapturedRootMeta verifies
+// Greptile Issue 4 (carrying forward __image_meta on incremental captures when
+// image_meta.json is omitted) and Issue 7 (using volumes.json RootMode/RootUID/
+// RootGID instead of re-statting live vol.Source after containers restart).
+func TestChunkStagedContainerImageMetaCarryForwardAndCapturedRootMeta(t *testing.T) {
+	ctx := context.Background()
+	repo, cleanup := openTestDedupRepoForStaged(t)
+	defer cleanup()
+
+	// Create a real host directory with mode 0700 to prove ChunkStagedItem uses
+	// volumes.json's captured RootMode (0751) / RootUID (99) / RootGID (100)
+	// rather than live os.Stat(vol.Source)!
+	liveDir := t.TempDir()
+	if err := os.Chmod(liveDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nonexistentSource := filepath.Join(t.TempDir(), "removed-after-capture")
+
+	volSrc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(volSrc, "app.conf"), []byte("k=v\n"), 0o600)
+
+	volLiveArch := volumeArchiveBase(liveDir) + ".tar"
+	volGoneArch := volumeArchiveBase(nonexistentSource) + ".tar"
+
+	stage1 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(stage1, "config.json"), []byte(`{"Name":"/web"}`), 0o600)
+	origImageMeta := []byte(`{"image_tag":"nginx:1.27","repo_digests":["nginx@sha256:abcdef0123456789"]}`)
+	_ = os.WriteFile(filepath.Join(stage1, "image_meta.json"), origImageMeta, 0o600)
+	if err := tarDirectory(ctx, volSrc, filepath.Join(stage1, volLiveArch), nil, "none"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tarDirectory(ctx, volSrc, filepath.Join(stage1, volGoneArch), nil, "none"); err != nil {
+		t.Fatal(err)
+	}
+	vols1, _ := json.Marshal([]volumeManifestEntry{
+		{Source: liveDir, Destination: "/live", BackedUp: true, Archive: volLiveArch, RootMode: 0o751, RootUID: 99, RootGID: 100},
+		{Source: nonexistentSource, Destination: "/gone", BackedUp: true, Archive: volGoneArch, RootMode: 0o775, RootUID: 1000, RootGID: 1000},
+	})
+	_ = os.WriteFile(filepath.Join(stage1, "volumes.json"), vols1, 0o600)
+
+	mid1, err := ChunkStagedItem(ctx, BackupItem{Name: "web", Type: "container"}, stage1, repo, nil, StagedChunkOptions{}, nil)
+	if err != nil {
+		t.Fatalf("stage1 ChunkStagedItem: %v", err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m1, err := repo.GetManifest(mid1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Issue 7: captured RootMode/RootUID/RootGID used for BOTH liveDir (0751 != live 0700) and nonexistentSource (0775)!
+	liveEntry := m1.Files[containerVolPrefix+"/live"]
+	if liveEntry.Mode != 0o751 || liveEntry.UID == nil || *liveEntry.UID != 99 || liveEntry.GID == nil || *liveEntry.GID != 100 {
+		t.Fatalf("live vol entry = mode=%#o uid=%v gid=%v, want mode=0751 uid=99 gid=100", liveEntry.Mode, liveEntry.UID, liveEntry.GID)
+	}
+	goneEntry := m1.Files[containerVolPrefix+"/gone"]
+	if goneEntry.Mode != 0o775 || goneEntry.UID == nil || *goneEntry.UID != 1000 || goneEntry.GID == nil || *goneEntry.GID != 1000 {
+		t.Fatalf("gone vol entry = mode=%#o uid=%v gid=%v, want mode=0775 uid=1000 gid=1000", goneEntry.Mode, goneEntry.UID, goneEntry.GID)
+	}
+
+	// Stage 2 (incremental): omit image_meta.json just like classic incremental capture does.
+	stage2 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(stage2, "config.json"), []byte(`{"Name":"/web"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(stage2, "volumes.json"), []byte(`[{"source":"`+liveDir+`","destination":"/live","backed_up":false,"skip_reason":"unchanged"}]`), 0o600)
+
+	mid2, err := ChunkStagedItem(ctx, BackupItem{Name: "web", Type: "container"}, stage2, repo, &m1, StagedChunkOptions{Incremental: true}, nil)
+	if err != nil {
+		t.Fatalf("stage2 incremental ChunkStagedItem: %v", err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := repo.GetManifest(mid2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Issue 4: __image_meta carried forward from m1 with identical chunk ID and payload!
+	metaEntry, ok := m2.Files[ContainerImageMetaKey]
+	if !ok || len(metaEntry.Chunks) != 1 || metaEntry.Chunks[0] != m1.Files[ContainerImageMetaKey].Chunks[0] {
+		t.Fatalf("expected %s carried forward from parent, got %+v vs parent %+v", ContainerImageMetaKey, metaEntry, m1.Files[ContainerImageMetaKey])
+	}
+	gotMetaBytes, err := repo.Get(metaEntry.Chunks[0])
+	if err != nil || !bytes.Equal(gotMetaBytes, origImageMeta) {
+		t.Fatalf("carried-forward image_meta payload = %q, %v; want %q", gotMetaBytes, err, origImageMeta)
+	}
 }
