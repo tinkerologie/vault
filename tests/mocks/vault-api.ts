@@ -77,7 +77,34 @@ export interface MockStorageDestination {
   last_health_check_error?: string;
   breaker_state?: string;
   breaker_opened_at?: string;
-  capacity?: { free_bytes: number; total_bytes: number };
+  capacity?: MockCapacity | null;
+}
+
+/**
+ * A Destination's capacity as GET /storage serves it: every field is always
+ * present (0 or '' when unknown, internal/api/handlers/storage.go). Pinned by
+ * tests/contracts/daemon-shapes.json (#890).
+ */
+export interface MockCapacity {
+  total_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+  probed_at: string;
+  source: string;
+  error: string;
+}
+
+/** Build a capacity payload; `used` defaults to total minus free, like statfs. */
+export function mockCapacity(total: number, free: number, overrides: Partial<MockCapacity> = {}): MockCapacity {
+  return {
+    total_bytes: total,
+    used_bytes: Math.max(0, total - free),
+    free_bytes: free,
+    probed_at: '2026-11-10T12:00:00Z',
+    source: 'statfs',
+    error: '',
+    ...overrides,
+  };
 }
 
 /**
@@ -221,7 +248,7 @@ export const createInitialMockStorage = (): MockStorageDestination[] => [
     dedup_enabled: true,
     backup_database_enabled: true,
     stage_beside_destination: false,
-    capacity: { free_bytes: 1000000000000, total_bytes: 4000000000000 },
+    capacity: mockCapacity(4000000000000, 1000000000000),
   },
   {
     id: 2,
@@ -235,7 +262,8 @@ export const createInitialMockStorage = (): MockStorageDestination[] => [
     dedup_enabled: true,
     backup_database_enabled: false,
     stage_beside_destination: false,
-    capacity: { free_bytes: 0, total_bytes: 0 },
+    // Object storage has no quota: total and free are 0 and used is the prefix's object total.
+    capacity: mockCapacity(0, 0, { used_bytes: 250000000000, source: 's3-list-sum' }),
   },
   {
     id: 3,
@@ -249,7 +277,7 @@ export const createInitialMockStorage = (): MockStorageDestination[] => [
     dedup_enabled: false,
     backup_database_enabled: false,
     stage_beside_destination: false,
-    capacity: { free_bytes: 0, total_bytes: 0 },
+    capacity: mockCapacity(0, 0, { source: '', error: 'statvfs not supported by server' }),
   },
 ];
 
@@ -304,6 +332,88 @@ export interface VaultMockOptions {
   anomalies?: Record<string, unknown>[];
   /** Notification Channels to start from; defaults to the built-in Unraid channel only. */
   notificationChannels?: Record<string, unknown>[];
+}
+
+const TREND_PERIOD_BUCKET: Record<string, string> = { '7d': 'run', '30d': 'day', '90d': 'day', '6m': 'week', '1y': 'week' };
+
+/**
+ * GET /history/trend as the daemon serves it (internal/api/handlers/history.go):
+ * size buckets carry total_bytes and per-category bytes; duration buckets carry
+ * the average run duration and run count. Pinned by
+ * tests/contracts/daemon-shapes.json (#890).
+ */
+export function mockHistoryTrend(period = '30d', metric = 'size'): Record<string, unknown> {
+  const GB = 1024 ** 3;
+  const days = ['2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04'];
+  const points = days.map((day, i) => (metric === 'duration'
+    ? { start: `${day}T00:00:00Z`, avg_duration_seconds: 180 + i * 15, run_count: 2 }
+    : { start: `${day}T00:00:00Z`, total_bytes: (i + 3) * GB, categories: { containers: GB, vms: (i + 2) * GB } }));
+  return { period, bucket: TREND_PERIOD_BUCKET[period] ?? 'day', metric, points };
+}
+
+/**
+ * GET /health/summary as the daemon serves it (internal/api/handlers/health.go):
+ * every counter, key list and nested object is always present. By default every
+ * mocked job item is protected by a recent Restore Point and setup is complete.
+ * Pinned by tests/contracts/daemon-shapes.json (#890).
+ */
+export function mockHealthSummary(jobs: MockJob[], ignoredKeys: string[] = []): Record<string, unknown> {
+  const ignored = new Set(ignoredKeys);
+  const keys = [...new Set(jobs.flatMap((j) => (j.items ?? []).map((i) => `${i.item_type}:${i.item_name}`)))]
+    .filter((k) => !ignored.has(k))
+    .sort();
+  const lastBackup = '2026-11-10T12:00:00Z';
+  // The daemon's step list (internal/health/checklist.go), all complete.
+  const steps = [
+    { id: 'first_clean_backup', title: 'First clean Backup Run', href: '/jobs', action: 'Go to Jobs' },
+    { id: 'offsite_copy', title: 'Offsite copy configured', href: '/storage', action: 'Go to Storage' },
+    { id: 'alerts', title: 'Alerts configured', href: '/settings/notifications', action: 'Set up alerts' },
+    { id: 'recovery_key', title: 'Recovery key protected', href: '/settings/security', action: 'Protect the key' },
+    { id: 'dr_kit', title: 'Disaster Recovery Kit exported', href: '/recovery/dr-kit', action: 'Export the kit' },
+  ].map((step) => ({ ...step, description: `${step.title}.`, complete: true }));
+  return {
+    health_score: 100,
+    success_rate: 100,
+    last_success_at: lastBackup,
+    recent_success: 5,
+    recent_failed: 0,
+    recent_partial: 0,
+    recent_skipped: 0,
+    recent_cancelled: 0,
+    outstanding_failed: 0,
+    outstanding_partial: 0,
+    outstanding_skipped: 0,
+    outstanding_cancelled: 0,
+    total_items: keys.length,
+    protected_items: keys.length,
+    up_to_date_items: keys.length,
+    out_of_date_items: 0,
+    pending_items: 0,
+    protection_pct: keys.length ? 100 : 0,
+    protected_keys: keys,
+    out_of_date_keys: [],
+    pending_keys: [],
+    ignored_keys: ignoredKeys,
+    item_last_backup_at: Object.fromEntries(keys.map((k) => [k, lastBackup])),
+    stale_jobs: [],
+    server_key_at_risk: false,
+    no_offsite_copy: false,
+    offsite_copy: { acknowledged: false, no_offsite_copy: false, offsite_restore_points: 2, read_only: false, retained_restore_points: 4 },
+    dead_mans_switch: { delivery_errors: 0, enabled_jobs: 0, global_enabled: false, global_status: '' },
+    dead_mans_switch_delivery_error: false,
+    drills_passing: 0,
+    drills_failing: 0,
+    last_drill_at: null,
+    setup_checklist: {
+      all_complete: true,
+      collapsed: true,
+      completed_at: lastBackup,
+      completed_steps: steps.length,
+      dismissed: false,
+      steps,
+      total_steps: steps.length,
+    },
+  };
 }
 
 /** The masked-secret marker the API returns in place of a stored secret. */
@@ -497,13 +607,10 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(healthSummary ?? {
-          unraid_connected: true,
-          server_version: '2026.09.01',
-          degraded: false,
-          uptime: 3600,
-          ignored_keys: ignoredItems.map((i) => `${i.item_type}:${i.item_name}`).sort(),
-        }),
+        body: JSON.stringify(healthSummary ?? mockHealthSummary(
+          jobsList,
+          ignoredItems.map((i) => `${i.item_type}:${i.item_name}`).sort(),
+        )),
       });
     }
 
@@ -944,12 +1051,14 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
 
     const storageCapMatch = path.match(/\/storage\/(\d+)\/capacity-check$/);
     if (storageCapMatch && method === 'POST') {
+      // A fresh probe returns storage.Capacity, which has no error field.
+      const { error: _error, ...probe } = mockCapacity(4000000000000, 1000000000000, { probed_at: new Date().toISOString() });
+      const dest = storageList.find((d) => d.id === Number(storageCapMatch[1]));
+      if (dest) dest.capacity = { ...probe, error: '' };
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({
-          capacity: { free_bytes: 1000000000000, total_bytes: 4000000000000 },
-        }),
+        body: JSON.stringify({ capacity: probe }),
       });
     }
 
@@ -1098,7 +1207,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           offsite: typeof payload.counts_as_offsite === 'boolean'
             ? payload.counts_as_offsite
             : ['s3', 'sftp', 'webdav', 'smb', 'nfs'].includes(payload.type),
-          capacity: { free_bytes: 1000000000000, total_bytes: 4000000000000 },
+          capacity: mockCapacity(4000000000000, 1000000000000),
         };
         storageList.push(createdStorage);
         return route.fulfill({
@@ -1166,12 +1275,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({
-          points: [
-            { date: '2026-10-01', value: 10737418240 },
-            { date: '2026-10-02', value: 0 },
-          ],
-        }),
+        body: JSON.stringify(mockHistoryTrend(url.searchParams.get('period') || '30d', url.searchParams.get('metric') || 'size')),
       });
     }
 

@@ -1,0 +1,232 @@
+package handlers
+
+import (
+	"encoding/json"
+	"flag"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
+)
+
+// The daemon shape contract (#890) pins the JSON shape of the responses the
+// Playwright mock API (tests/mocks/vault-api.ts) imitates. This test builds the
+// shapes from the real handlers; tests/mock-contract.spec.ts checks the mock's
+// defaults against the same committed file, so the two cannot drift apart.
+//
+// Regenerate after an intentional API change with:
+//
+//	go test ./internal/api/handlers -run TestDaemonShapeContract -update-contracts
+var updateContracts = flag.Bool("update-contracts", false, "rewrite tests/contracts/daemon-shapes.json from the live handlers")
+
+const contractFile = "../../../tests/contracts/daemon-shapes.json"
+
+// mapPaths lists object fields keyed by data (category names, item keys)
+// rather than by a fixed schema. Their skeleton keeps a single "*" entry.
+var contractMapPaths = map[string]map[string]bool{
+	"history_trend":          {"points[].categories": true},
+	"history_trend_duration": {},
+	"storage_capacity":       {},
+	"capacity_check":         {},
+	"health_summary":         {"item_last_backup_at": true},
+}
+
+// shapeSkeleton replaces every scalar with its JSON type name, keeps the first
+// element of each array and collapses data-keyed maps, so the result only
+// changes when a field is added, removed, renamed or changes type.
+func shapeSkeleton(v any, path string, maps map[string]bool) any {
+	switch t := v.(type) {
+	case map[string]any:
+		if maps[path] {
+			if len(t) == 0 {
+				return map[string]any{}
+			}
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			return map[string]any{"*": shapeSkeleton(t[keys[0]], path+".*", maps)}
+		}
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			child := k
+			if path != "" {
+				child = path + "." + k
+			}
+			out[k] = shapeSkeleton(val, child, maps)
+		}
+		return out
+	case []any:
+		if len(t) == 0 {
+			return []any{}
+		}
+		return []any{shapeSkeleton(t[0], path+"[]", maps)}
+	case string:
+		return "string"
+	case float64:
+		return "number"
+	case bool:
+		return "boolean"
+	default:
+		return "null"
+	}
+}
+
+func decodeAny(t *testing.T, body []byte) any {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		t.Fatalf("decode: %v (%s)", err, body)
+	}
+	return v
+}
+
+// seedContractDB gives every contract field a non-empty value: a container
+// job with a completed, sized Backup Run and a Restore Point, and a probed
+// Destination.
+func seedContractDB(t *testing.T, d *db.DB) int64 {
+	t.Helper()
+	cfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "contract-dest", Type: "local", Config: string(cfg)})
+	if err != nil {
+		t.Fatalf("create destination: %v", err)
+	}
+	if err := d.UpdateStorageDestinationCapacity(destID, db.CapacityRecord{
+		TotalBytes: 4 << 40, UsedBytes: 1 << 40, FreeBytes: 3 << 40, ProbedAt: time.Now().UTC(), Source: "statfs",
+	}, ""); err != nil {
+		t.Fatalf("set capacity: %v", err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "contract-job", Enabled: true, StorageDestID: destID})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	seedProtectedItem(t, d, jobID, "plex", time.Hour)
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running", BackupType: "full"})
+	if err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+	if err := d.UpdateJobRun(db.JobRun{ID: runID, Status: "success", ItemsDone: 1, SizeBytes: 1 << 30}); err != nil {
+		t.Fatalf("finish run: %v", err)
+	}
+	// Give the run a duration so the duration trend has a point too.
+	if _, err := d.Exec(`UPDATE job_runs SET started_at = ? WHERE id = ?`, time.Now().UTC().Add(-3*time.Minute).Format("2006-01-02 15:04:05"), runID); err != nil {
+		t.Fatalf("age run: %v", err)
+	}
+	return destID
+}
+
+func buildDaemonShapes(t *testing.T) map[string]any {
+	t.Helper()
+	sh := newStorageHandlerForTest(t)
+	d := sh.db
+	destID := seedContractDB(t, d)
+
+	get := func(name string, serve func(w http.ResponseWriter, r *http.Request), url string) any {
+		w := httptest.NewRecorder()
+		serve(w, newReq(http.MethodGet, url, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status %d (%s)", name, w.Code, w.Body.String())
+		}
+		return decodeAny(t, w.Body.Bytes())
+	}
+
+	trend := get("history_trend", NewHistoryHandler(d).Trend, "/api/v1/history/trend?period=30d&metric=size")
+	if pts, _ := trend.(map[string]any)["points"].([]any); len(pts) == 0 {
+		t.Fatalf("history_trend: seeded run produced no points: %v", trend)
+	}
+
+	duration := get("history_trend_duration", NewHistoryHandler(d).Trend, "/api/v1/history/trend?period=30d&metric=duration")
+	if pts, _ := duration.(map[string]any)["points"].([]any); len(pts) == 0 {
+		t.Fatalf("history_trend_duration: seeded run produced no points: %v", duration)
+	}
+
+	list, _ := get("storage", sh.List, "/api/v1/storage").([]any)
+	if len(list) == 0 {
+		t.Fatalf("storage: no destinations listed")
+	}
+	capacity := list[0].(map[string]any)["capacity"]
+	if capacity == nil {
+		t.Fatalf("storage: seeded destination has no capacity")
+	}
+
+	w := httptest.NewRecorder()
+	sh.RefreshCapacity(w, reqWithID(http.MethodPost, "/api/v1/storage/x/capacity-check", idStr(destID), nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("capacity_check: status %d (%s)", w.Code, w.Body.String())
+	}
+	probe := decodeAny(t, w.Body.Bytes()).(map[string]any)
+
+	health := get("health_summary", NewHealthHandler(d).Summary, "/api/v1/health/summary")
+
+	return map[string]any{
+		"history_trend":          shapeSkeleton(trend, "", contractMapPaths["history_trend"]),
+		"history_trend_duration": shapeSkeleton(duration, "", contractMapPaths["history_trend_duration"]),
+		"storage_capacity":       shapeSkeleton(capacity, "", contractMapPaths["storage_capacity"]),
+		"capacity_check":         shapeSkeleton(probe, "", contractMapPaths["capacity_check"]),
+		"health_summary":         shapeSkeleton(health, "", contractMapPaths["health_summary"]),
+	}
+}
+
+func TestDaemonShapeContract(t *testing.T) {
+	got, err := json.MarshalIndent(map[string]any{
+		"_about":    "Generated by TestDaemonShapeContract (internal/api/handlers/contract_shapes_test.go); checked against the Playwright mock by tests/mock-contract.spec.ts (#890). Do not edit by hand.",
+		"map_paths": contractMapPaths,
+		"shapes":    buildDaemonShapes(t),
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	got = append(got, '\n')
+
+	path := filepath.FromSlash(contractFile)
+	if *updateContracts {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatalf("write contract: %v", err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v (generate it with -update-contracts)", path, err)
+	}
+	// Compare parsed JSON so the file's formatting (Prettier rewraps it in
+	// pre-commit) never matters, only its content.
+	var gotV, wantV any
+	if err := json.Unmarshal(got, &gotV); err != nil {
+		t.Fatalf("decode generated contract: %v", err)
+	}
+	if err := json.Unmarshal(want, &wantV); err != nil {
+		t.Fatalf("decode %s: %v", path, err)
+	}
+	if !reflect.DeepEqual(gotV, wantV) {
+		t.Fatalf("daemon response shapes changed; update the Playwright mock defaults in tests/mocks/vault-api.ts, then run\n"+
+			"  go test ./internal/api/handlers -run TestDaemonShapeContract -update-contracts\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+func TestShapeSkeleton(t *testing.T) {
+	t.Parallel()
+	in := map[string]any{
+		"s": "x", "n": 1.5, "b": true, "z": nil, "empty": []any{},
+		"list": []any{map[string]any{"k": "v"}, map[string]any{"other": 1.0}},
+		"cats": map[string]any{"vms": 2.0, "containers": 1.0},
+	}
+	got, _ := json.Marshal(shapeSkeleton(in, "", map[string]bool{"cats": true}))
+	want := `{"b":"boolean","cats":{"*":"number"},"empty":[],"list":[{"k":"string"}],"n":"number","s":"string","z":"null"}`
+	if string(got) != want {
+		t.Fatalf("skeleton = %s, want %s", got, want)
+	}
+	if got, _ := json.Marshal(shapeSkeleton(map[string]any{}, "", map[string]bool{"": true})); string(got) != `{}` {
+		t.Fatalf("empty map skeleton = %s", got)
+	}
+}

@@ -135,6 +135,16 @@ npx vitest run --project unit
 npx vitest run --project component
 ```
 
+### Keeping the Mock API in Step with the Daemon
+
+The end-to-end layer runs against `tests/mocks/vault-api.ts`, not a real daemon, so its defaults must use the daemon's response shapes. `tests/contracts/daemon-shapes.json` pins the shapes of the History trend, Storage capacity and Health summary responses. `TestDaemonShapeContract` (`internal/api/handlers/contract_shapes_test.go`) fails when a handler's shape stops matching the file, and `tests/mock-contract.spec.ts` fails when the mock's defaults do. After an intentional API change, update the mock defaults, then regenerate the file:
+
+```bash
+go test ./internal/api/handlers -run TestDaemonShapeContract -update-contracts
+```
+
+Serve a malformed payload, for example to test UI hardening, from a `page.route()` override or a mock option in that spec, never from the mock's defaults.
+
 ### Adding a Storage Backend
 
 1. Implement the `Adapter` interface in `internal/storage/` and register the backend in `internal/storage/factory.go`.
