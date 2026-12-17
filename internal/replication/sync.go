@@ -574,6 +574,9 @@ func (s *Syncer) syncJob(
 		}
 		// Checked before downloading, so a refused point leaves no files.
 		err := dedupUnsupported(rrp)
+		if err == nil {
+			err = unsupportedImageFormat(rrp)
+		}
 		var parentID, rpID, bytes int64
 		if err == nil {
 			parentID, err = localParent(rrp, remoteByID, lookupLocalID)
@@ -693,6 +696,44 @@ func dedupUnsupported(rrp RemoteRestorePoint) error {
 		return errDedupUnsupported
 	}
 	return nil
+}
+
+// ErrUnsupportedImageFormat marks a remote restore point refused because its
+// metadata declares a container image format that this Vault binary does not
+// understand (#665, #876).
+var ErrUnsupportedImageFormat = errors.New("unsupported container image format")
+
+// unsupportedImageFormat returns an error wrapping ErrUnsupportedImageFormat
+// when rrp.Metadata declares a malformed or unrecognized container image
+// format under item_image_formats.
+func unsupportedImageFormat(rrp RemoteRestorePoint) error {
+	trimmed := strings.TrimSpace(rrp.Metadata)
+	if trimmed == "" {
+		return nil
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &top); err == nil {
+		if raw, present := top["item_image_formats"]; present {
+			rawTrimmed := strings.TrimSpace(string(raw))
+			if rawTrimmed != "" && rawTrimmed != "null" {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+					return fmt.Errorf("%w: malformed item_image_formats metadata — upgrade Vault to sync this restore point", ErrUnsupportedImageFormat)
+				}
+			}
+		}
+	}
+	unsupported := (db.RestorePoint{Metadata: rrp.Metadata}).UnsupportedImageFormats()
+	if len(unsupported) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(unsupported))
+	for name := range unsupported {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	first := names[0]
+	return fmt.Errorf("%w: item %q declares %q — upgrade Vault to sync this restore point", ErrUnsupportedImageFormat, first, unsupported[first])
 }
 
 // parentsFirst orders restore points so each one follows the parent it lists,

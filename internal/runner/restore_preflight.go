@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +69,9 @@ func (r *Runner) PreflightRestore(job db.Job, rp db.RestorePoint, opts Preflight
 		checks = append(checks, c)
 	}
 
+	if c, ok := r.checkImageFormatPreflight(rp, opts); ok {
+		add(c)
+	}
 	if c, ok := r.checkFlashPreflight(rp, opts); ok {
 		add(c)
 	}
@@ -413,4 +417,39 @@ func (r *Runner) checkFlashPreflight(rp db.RestorePoint, opts PreflightRestoreOp
 	}
 	c.Status, c.Detail = "ok", "The Flash Drive Backup goes to a staging location, not the running boot drive."
 	return c, true
+}
+
+// checkImageFormatPreflight blocks restores whose Restore Point or ancestor
+// Backup Chain declares a container image format that this daemon does not
+// support (#665, #876). It reports nothing when all recorded formats are
+// supported so legacy archive and digest-only preflights stay concise.
+func (r *Runner) checkImageFormatPreflight(rp db.RestorePoint, opts PreflightRestoreOptions) (PreflightCheck, bool) {
+	steps := []db.RestorePoint{rp}
+	if rp.BackupType == "incremental" || rp.BackupType == "differential" {
+		if chain, failure := walkRestoreChain(context.Background(), r.db, rp, 0); failure == nil && len(chain) > 0 {
+			steps = chain
+		}
+	}
+	if len(opts.Items) == 0 {
+		if err := checkChainImageFormatSupported(steps, ""); err != nil {
+			return PreflightCheck{
+				ID:     "image_format",
+				Label:  "Container image format supported",
+				Status: "fail",
+				Detail: err.Error(),
+			}, true
+		}
+		return PreflightCheck{}, false
+	}
+	for _, name := range opts.Items {
+		if err := checkChainImageFormatSupported(steps, name); err != nil {
+			return PreflightCheck{
+				ID:     "image_format",
+				Label:  "Container image format supported",
+				Status: "fail",
+				Detail: err.Error(),
+			}, true
+		}
+	}
+	return PreflightCheck{}, false
 }
