@@ -30,7 +30,17 @@
   let testingIds = $state(new SvelteSet())
   let testResults = $state(new SvelteMap())
   let toast = $state({ message: '', type: 'info', key: 0 })
-  let confirmDelete = $state({ show: false, id: 0, name: '', deleteFiles: false, jobCount: 0 })
+  const emptyConfirmDelete = () => ({
+    show: false,
+    id: 0,
+    name: '',
+    deleteFiles: false,
+    primaryJobCount: 0,
+    primaryJobs: [],
+    secondaryJobCount: 0,
+    secondaryJobs: [],
+  })
+  let confirmDelete = $state(emptyConfirmDelete())
   // Deleting the backup files too needs the typed word (#689).
   let deleteWord = $state('')
   let depCounts = $state(new SvelteMap())
@@ -333,8 +343,10 @@
       await Promise.all(list.map(async (d) => {
         try {
           const result = await api.getDependentJobs(d.id)
-          counts.set(d.id, result?.job_count || 0)
-        } catch { /* ignore */ counts.set(d.id, 0) }
+          const primary = result?.primary_job_count ?? result?.job_count ?? 0
+          const secondary = result?.secondary_job_count ?? 0
+          counts.set(d.id, { primary, secondary })
+        } catch { /* ignore */ counts.set(d.id, { primary: 0, secondary: 0 }) }
       }))
       if (gen !== loadGeneration) return
       depCounts = counts
@@ -376,26 +388,47 @@
   }
 
   async function deleteStorage(id, name) {
-    // Check for dependent jobs before showing the dialog.
-    let jobCount = 0
+    // Check for dependent jobs (Primary vs Secondary-only, #803) before showing the dialog.
+    let primaryJobCount = 0
+    let primaryJobs = []
+    let secondaryJobCount = 0
+    let secondaryJobs = []
     try {
       const result = await api.getDependentJobs(id)
-      jobCount = result?.job_count || 0
+      primaryJobs = Array.isArray(result?.primary_jobs)
+        ? result.primary_jobs
+        : (Array.isArray(result?.jobs) ? result.jobs : [])
+      primaryJobCount = result?.primary_job_count ?? result?.job_count ?? primaryJobs.length
+      secondaryJobs = Array.isArray(result?.secondary_jobs) ? result.secondary_jobs : []
+      secondaryJobCount = result?.secondary_job_count ?? secondaryJobs.length
     } catch { /* ignore */ }
     deleteWord = ''
-    confirmDelete = { show: true, id, name, deleteFiles: false, jobCount }
+    confirmDelete = {
+      show: true,
+      id,
+      name,
+      deleteFiles: false,
+      primaryJobCount,
+      primaryJobs,
+      secondaryJobCount,
+      secondaryJobs,
+    }
   }
 
   async function doDeleteStorage() {
-    const { id, deleteFiles, jobCount } = confirmDelete
+    const { id, deleteFiles, primaryJobCount } = confirmDelete
     if (deleteFiles && deleteWord !== 'DELETE') return
-    confirmDelete = { show: false, id: 0, name: '', deleteFiles: false, jobCount: 0 }
+    confirmDelete = emptyConfirmDelete()
     try {
-      const res = await api.deleteStorage(id, { deleteFiles, force: jobCount > 0 })
+      const res = await api.deleteStorage(id, { deleteFiles, force: primaryJobCount > 0 })
       if (res?.cleanup_error) {
         // The record is gone but some backup files could not be removed
         // (or were refused as not Vault-managed, #514).
         showToast(`Storage deleted, but some backup files were not removed: ${res.cleanup_error}`, 'warning')
+      } else if (res?.detached_notice && res?.disabled_notice) {
+        showToast(`Storage deleted. ${res.disabled_notice}; ${res.detached_notice}.`, 'success')
+      } else if (res?.detached_notice) {
+        showToast(`Storage deleted — ${res.detached_notice}`, 'success')
       } else {
         showToast(deleteFiles ? 'Storage and Vault backup files deleted' : 'Storage deleted (backup files kept)', 'success')
       }
@@ -602,7 +635,8 @@
       {#each destinations as dest (dest.id)}
         {@const cfg = parseConfig(dest.config)}
         {@const tr = testResults.get(dest.id)}
-        {@const jobCount = depCounts.get(dest.id) || 0}
+        {@const depUsage = depCounts.get(dest.id) || { primary: 0, secondary: 0 }}
+        {@const jobCount = depUsage.primary + depUsage.secondary}
         <div class="bg-surface-2 border border-border rounded-xl p-5 hover:border-vault/30 hover:shadow-sm transition-all flex flex-col">
           <div class="flex flex-wrap items-start justify-between gap-2 mb-3">
             <div class="flex items-center gap-3 min-w-0">
@@ -863,7 +897,12 @@
           <div class="flex items-center gap-2 pt-3 border-t border-border mt-auto">
             <span class="text-xs text-text-dim whitespace-nowrap" title={formatDate(dest.created_at)}>Added {formatDateCompact(dest.created_at)}</span>
             {#if jobCount > 0}
-              <span class="text-xs px-2.5 py-1 rounded-full bg-surface-3 text-text-muted font-medium whitespace-nowrap tabular-nums">{jobCount} job{jobCount !== 1 ? 's' : ''}</span>
+              <span
+                class="text-xs px-2.5 py-1 rounded-full bg-surface-3 text-text-muted font-medium whitespace-nowrap tabular-nums"
+                title={depUsage.secondary > 0 ? `${depUsage.primary} primary, ${depUsage.secondary} secondary` : undefined}
+              >
+                {`${jobCount} job${jobCount !== 1 ? 's' : ''}${depUsage.primary === 0 && depUsage.secondary > 0 ? ' (secondary)' : ''}`}
+              </span>
             {:else}
               <span class="text-xs text-text-dim whitespace-nowrap">No jobs</span>
             {/if}
@@ -949,14 +988,26 @@
   confirmLabel={confirmDelete.deleteFiles ? 'Delete Storage & Files' : 'Delete Storage'}
   confirmDisabled={confirmDelete.deleteFiles && deleteWord !== 'DELETE'}
   onconfirm={doDeleteStorage}
-  oncancel={() => { confirmDelete = { show: false, id: 0, name: '', deleteFiles: false, jobCount: 0 } }}
+  oncancel={() => { confirmDelete = emptyConfirmDelete() }}
 >
   {#snippet description()}Are you sure you want to delete <strong class="text-text">{confirmDelete.name}</strong>?{/snippet}
 
-    {#if confirmDelete.jobCount > 0}
-      <div class="mt-3 p-3 bg-warning/10 border border-warning/30 rounded-lg">
-        <p class="text-sm text-warning font-medium flex items-center gap-1.5"><svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg> {confirmDelete.jobCount} job{confirmDelete.jobCount !== 1 ? 's' : ''} use{confirmDelete.jobCount === 1 ? 's' : ''} this storage</p>
-        <p class="text-xs text-text-dim mt-1">Those jobs will no longer have a storage destination and will fail to run.</p>
+    {#if confirmDelete.primaryJobCount > 0}
+      <div class="mt-3 p-3 bg-warning/10 border border-warning/30 rounded-lg" data-primary-delete-warning>
+        <p class="text-sm text-warning font-medium flex items-center gap-1.5"><svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg> {confirmDelete.primaryJobCount} job{confirmDelete.primaryJobCount !== 1 ? 's' : ''} use{confirmDelete.primaryJobCount === 1 ? 's' : ''} this storage as Primary</p>
+        <p class="text-xs text-text-dim mt-1">Those jobs will be disabled and will need to be re-pointed at a storage destination before they can run.</p>
+        {#if confirmDelete.primaryJobs.length > 0}
+          <p class="text-xs text-text-muted mt-1">Primary jobs: {confirmDelete.primaryJobs.map((j) => j.name).join(', ')}</p>
+        {/if}
+      </div>
+    {/if}
+    {#if confirmDelete.secondaryJobCount > 0}
+      <div class="mt-3 p-3 bg-info/10 border border-info/30 rounded-lg" data-secondary-detach-warning>
+        <p class="text-sm text-info font-medium flex items-center gap-1.5"><svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg> {confirmDelete.secondaryJobCount} job{confirmDelete.secondaryJobCount !== 1 ? 's' : ''} use{confirmDelete.secondaryJobCount === 1 ? 's' : ''} this storage as a Secondary Destination</p>
+        <p class="text-xs text-text-dim mt-1">Those jobs will stay enabled with this Secondary Destination detached, and their existing Restore Points will be preserved.</p>
+        {#if confirmDelete.secondaryJobs.length > 0}
+          <p class="text-xs text-text-muted mt-1">Affected jobs: {confirmDelete.secondaryJobs.map((j) => j.name).join(', ')}</p>
+        {/if}
       </div>
     {/if}
 

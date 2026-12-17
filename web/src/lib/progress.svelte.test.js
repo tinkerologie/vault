@@ -489,3 +489,85 @@ describe('structured progress detail (#456)', () => {
     expect(getProgress().currentItem.detail ?? null).toBeNull()
   })
 })
+
+describe('multi-destination progress events (#803)', () => {
+  it('tracks destination_backup_start and destination_backup_done and resets on new run', () => {
+    clearActiveRun()
+    expect(handleProgressMessage({
+      type: 'job_run_started',
+      job_id: 7,
+      run_id: 70,
+      job_name: 'Multi-Dest Docker',
+      items_total: 2,
+    })).toBe(true)
+
+    expect(handleProgressMessage({
+      type: 'destination_backup_start',
+      job_id: 7,
+      run_id: 70,
+      storage_dest_id: 1,
+      storage_dest_name: 'Local Pool',
+      role: 'primary',
+      backup_type: 'full',
+    })).toBe(true)
+    expect(handleProgressMessage({
+      type: 'destination_backup_start',
+      job_id: 7,
+      run_id: 70,
+      storage_dest_id: 2,
+      storage_dest_name: 'Offsite S3',
+      role: 'secondary',
+      backup_type: 'incremental',
+    })).toBe(true)
+
+    expect(getProgress().destinationProgress['1']).toMatchObject({
+      storage_dest_name: 'Local Pool',
+      role: 'primary',
+      status: 'running',
+      backup_type: 'full',
+    })
+    expect(getProgress().destinationProgress['2']).toMatchObject({
+      storage_dest_name: 'Offsite S3',
+      role: 'secondary',
+      status: 'running',
+      backup_type: 'incremental',
+    })
+
+    expect(handleProgressMessage({
+      type: 'destination_backup_done',
+      job_id: 7,
+      run_id: 70,
+      storage_dest_id: 1,
+      storage_dest_name: 'Local Pool',
+      role: 'primary',
+      status: 'completed',
+      restore_point_id: 101,
+      size_bytes: 4096,
+    })).toBe(true)
+    expect(handleProgressMessage({
+      type: 'destination_backup_done',
+      job_id: 7,
+      run_id: 70,
+      storage_dest_id: 2,
+      storage_dest_name: 'Offsite S3',
+      role: 'secondary',
+      status: 'failed',
+      error: 'bucket unreachable',
+    })).toBe(true)
+
+    expect(getProgress().destinationProgress['1']).toMatchObject({
+      status: 'completed',
+      restore_point_id: 101,
+      size_bytes: 4096,
+      error: '',
+    })
+    expect(getProgress().destinationProgress['2']).toMatchObject({
+      status: 'failed',
+      error: 'bucket unreachable',
+    })
+
+    // Starting a new run clears previous destination progress.
+    handleProgressMessage({ type: 'job_run_started', job_id: 8, run_id: 71, job_name: 'Single Dest', items_total: 1 })
+    expect(getProgress().destinationProgress).toEqual({})
+  })
+})

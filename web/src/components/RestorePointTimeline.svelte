@@ -1,6 +1,7 @@
 <script>
   import { formatBytes, formatDate, relTime, itemTypeCountLabel } from '../lib/utils.js'
   import { getPointCoverage } from '../lib/restore-plan.js'
+  import { resolveRestorePointDestName } from '../lib/multi-dest.js'
   import { isEmbedded } from '../lib/runtime-config.js'
   import { scrollHostTo } from '../lib/embed.js'
   import InlineSpinner from './InlineSpinner.svelte'
@@ -21,6 +22,9 @@
     selectedItems = [],
     /** Optional DrillTracker (#793): Drilled / Drill Failed badges and a Run Restore Drill action. */
     drills = null,
+    /** Optional Storage Destinations + Jobs for resolving Restore Point Destination badges (#803). */
+    storageList = [],
+    jobs = [],
   } = $props()
 
   function isSelected(rp) {
@@ -139,10 +143,15 @@
     return `${plural(day.points.length, 'restore point')} (${detail})`
   }
 
+  function destLabelFor(rp) {
+    return resolveRestorePointDestName(rp, storageList, jobs)
+  }
+
   function pointLabel(rp) {
     const d = new Date(rp.created_at)
     const when = Number.isNaN(d.getTime()) ? 'Unknown date' : `${dayLabel(d)} ${timeLabel(d)}`
-    return [`Restore point ${when}`, rp.backup_type, rp.jobName].filter(Boolean).join(', ')
+    const dest = destLabelFor(rp)
+    return [`Restore point ${when}`, rp.backup_type, rp.jobName, dest].filter(Boolean).join(', ')
   }
 
   function coverageText(coverage) {
@@ -219,6 +228,7 @@
           {@const dsz = displaySize(rp)}
           {@const itemCount = itemCountOf(rp)}
           {@const coverage = selectedItems.length > 0 ? getPointCoverage(rp, selectedItems) : null}
+          {@const destLabel = destLabelFor(rp)}
           <li class="relative flex items-stretch gap-1 bg-surface-2 border rounded-lg transition-colors
               {selected ? 'border-vault ring-1 ring-vault' : recommended ? 'border-vault/40 hover:border-vault/60' : 'border-border hover:border-vault/30'}">
             <!-- timeline node -->
@@ -242,6 +252,15 @@
                   {/if}
                   {#if rp.jobName}
                     <span class="text-xs px-2 py-0.5 rounded-full bg-surface-3 text-text font-medium">{rp.jobName}</span>
+                  {/if}
+                  {#if destLabel}
+                    <span
+                      class="text-xs px-2 py-0.5 rounded-full font-medium {rp.isPrimaryDestination === false ? 'bg-info/15 text-info' : 'bg-surface-3 text-text-muted'}"
+                      data-rp-destination
+                      title={rp.isPrimaryDestination === false ? `Secondary destination: ${destLabel}` : `Destination: ${destLabel}`}
+                    >
+                      {destLabel}
+                    </span>
                   {/if}
                   {#if recommended}
                     <span class="text-xs px-1.5 py-0.5 rounded-full bg-surface-3 text-text-muted font-medium">Recommended</span>

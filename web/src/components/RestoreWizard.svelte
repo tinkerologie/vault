@@ -9,6 +9,13 @@
   import { getProgress, restoreFromStatus } from '../lib/progress.svelte.js'
   import { matchesJobId, outcomeFromCompletion, outcomeFromRun, shouldClearOnSnapshot, waitForRestoreOutcome } from '../lib/restore-sync.js'
   import { getPointCoverage, assignItemsToChosenPoints } from '../lib/restore-plan.js'
+  import {
+    resolveRestorePointDestId,
+    resolveRestorePointDestName,
+    isPrimaryRestorePoint,
+    sortRestorePointsForDisplay,
+    collectRestorePointDestinations,
+  } from '../lib/multi-dest.js'
   import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint } from '../lib/restore-wizard-state.js'
   import { formatDate, formatBytes, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
   import { createFileTreeModel } from '../lib/file-tree-model.js'
@@ -47,7 +54,9 @@
 
   let loading = $state(false)
   let allItems = $state([])
+  let storageList = $state([])
   let restorePoints = $state([])
+  let destinationFilter = $state(0) // 0 = all destinations, else storage_dest_id
   let typeFilter = $state('all')
   let deletingRpId = $state(null)
   // Restore Drill badges and actions on the Restore Points list (#793).
@@ -563,6 +572,9 @@
 
   onMount(() => {
     reconcileRestoring()
+    Promise.resolve(api.listStorage?.()).then((list) => {
+      if (Array.isArray(list)) storageList = list
+    }).catch(() => {})
     const unsub = onWsMessage((msg) => {
       if (drills.handle(msg)) return
       if (msg.type === 'job_run_started') {
@@ -798,11 +810,28 @@
     for (const status of jobPointsStatus.values()) {
       all.push(...status.points)
     }
-    restorePoints = all
-      .filter(p => getPointCoverage(p, selectedItemsArray).coverageCount > 0)
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+    restorePoints = sortRestorePointsForDisplay(
+      all.filter(p => getPointCoverage(p, selectedItemsArray).coverageCount > 0),
+      jobs,
+    )
     drills.load(relevantJobs.map(j => j.id))
   }
+
+  let availableRestoreDestinations = $derived(
+    collectRestorePointDestinations(restorePoints, storageList, jobs),
+  )
+
+  let filteredRestorePoints = $derived(
+    destinationFilter === 0
+      ? restorePoints
+      : restorePoints.filter((p) => resolveRestorePointDestId(p, jobs) === destinationFilter),
+  )
+
+  $effect(() => {
+    if (destinationFilter !== 0 && !availableRestoreDestinations.some((d) => d.id === destinationFilter)) {
+      destinationFilter = 0
+    }
+  })
 
   async function retryJobFetch(jobId) {
     const cur = jobPointsStatus.get(jobId)
@@ -811,12 +840,7 @@
     try {
       const job = jobs.find(j => j.id === jobId)
       const pts = (await api.getRestorePoints(jobId)) || []
-      const enriched = pts.map(p => ({
-        ...p,
-        jobName: job?.name || cur.jobName,
-        jobId: jobId,
-        encryption: job?.encryption,
-      }))
+      const enriched = enrichPoints(pts, job, jobId)
       jobPointsStatus.set(jobId, {
         ...cur,
         loading: false,
@@ -852,7 +876,14 @@
   }
 
   function enrichPoints(pts, job, jobId) {
-    return pts.map(p => ({ ...p, jobName: job?.name, jobId, encryption: job?.encryption }))
+    return pts.map((p) => ({
+      ...p,
+      jobName: job?.name || jobPointsStatus.get(jobId)?.jobName,
+      jobId,
+      encryption: job?.encryption,
+      storage_dest_id: p.storage_dest_id || job?.storage_dest_id || 0,
+      isPrimaryDestination: isPrimaryRestorePoint(p, job),
+    }))
   }
 
   async function proceedToStep2() {
@@ -1121,7 +1152,7 @@
     !allUnitsPreflightPassing
   )
 
-  let recommendedRpId = $derived(restorePoints[0]?.id ?? null)
+  let recommendedRpId = $derived(filteredRestorePoints[0]?.id ?? null)
 
   function chainDependencies(rp) {
     return Math.max(0, (rp?.chain_depth || 1) - 1)
@@ -1745,8 +1776,31 @@
         <p class="text-xs text-text-dim mt-1">Checked jobs: {relevantJobs.map(j => j.name).join(', ')}</p>
       </div>
     {:else}
+      {#if availableRestoreDestinations.length > 1}
+        <div class="flex items-center gap-2 flex-wrap mb-3" role="group" aria-label="Filter restore points by destination" data-rp-dest-filter>
+          <span class="text-xs font-medium text-text-muted">Destination:</span>
+          <button
+            type="button"
+            aria-pressed={destinationFilter === 0}
+            onclick={() => { destinationFilter = 0 }}
+            class="text-xs px-2.5 py-1 rounded-full font-medium transition-colors cursor-pointer {destinationFilter === 0 ? 'bg-vault text-on-vault' : 'bg-surface-2 border border-border text-text-muted hover:text-text'}"
+          >
+            All ({restorePoints.length})
+          </button>
+          {#each availableRestoreDestinations as dest (dest.id)}
+            <button
+              type="button"
+              aria-pressed={destinationFilter === dest.id}
+              onclick={() => { destinationFilter = dest.id }}
+              class="text-xs px-2.5 py-1 rounded-full font-medium transition-colors cursor-pointer {destinationFilter === dest.id ? 'bg-vault text-on-vault' : 'bg-surface-2 border border-border text-text-muted hover:text-text'}"
+            >
+              {dest.name}{dest.isPrimary ? ' (Primary)' : ''}
+            </button>
+          {/each}
+        </div>
+      {/if}
       <RestorePointTimeline
-        points={restorePoints}
+        points={filteredRestorePoints}
         chosenPoints={chosenPoints}
         selectedId={selectedPoint?.id ?? null}
         recommendedId={recommendedRpId}
@@ -1757,8 +1811,10 @@
         itemType={commonItemType(selectedItemsArray)}
         selectedItems={selectedItemsArray}
         {drills}
+        {storageList}
+        {jobs}
       />
-      <p class="text-xs text-text-dim mt-3 text-center">{restorePoints.length} restore point{restorePoints.length !== 1 ? 's' : ''}</p>
+      <p class="text-xs text-text-dim mt-3 text-center">{filteredRestorePoints.length} restore point{filteredRestorePoints.length !== 1 ? 's' : ''}</p>
 
       <!-- Step 2 Continue: a single job advances on choosing a point, so the
            button only appears once a plan is complete or several jobs need choices (#705). -->
@@ -1815,6 +1871,12 @@
             <span class="text-text-muted">Restore Point</span>
             <span class="text-text">{formatDate(unit.point.created_at)}</span>
           </div>
+          {#if resolveRestorePointDestName(unit.point, storageList, jobs)}
+            <div class="flex justify-between">
+              <span class="text-text-muted">Destination</span>
+              <span class="text-text font-medium">{resolveRestorePointDestName(unit.point, storageList, jobs)}</span>
+            </div>
+          {/if}
           <div class="flex justify-between">
             <span class="text-text-muted">Size</span>
             <span class="text-text">{formatBytes(selectedRestoreSize(unit.point, unit.items))}</span>
@@ -1841,7 +1903,7 @@
                   <span class="{chainHealthTone(unit.point)}">{chainHealthLabel(unit.point)}</span>
                 </div>
                 <div class="text-text-dim text-2xs">
-                  {unit.items.length} item{unit.items.length !== 1 ? 's' : ''} · {formatDate(unit.point.created_at)} ({formatBytes(selectedRestoreSize(unit.point, unit.items))})
+                  {unit.items.length} item{unit.items.length !== 1 ? 's' : ''} · {formatDate(unit.point.created_at)} ({formatBytes(selectedRestoreSize(unit.point, unit.items))}){#if resolveRestorePointDestName(unit.point, storageList, jobs)} · {resolveRestorePointDestName(unit.point, storageList, jobs)}{/if}
                 </div>
               </div>
             {/each}

@@ -1145,6 +1145,7 @@
     {@const overallPct = progress.overallTotal > 0 ? Math.min(100, Math.round((((progress.overallDone + progress.overallFailed) + (activeItemPct / 100)) / progress.overallTotal) * 100)) : activeItemPct}
     {@const elapsedStr = progress.elapsedSec >= 3600 ? `${Math.floor(progress.elapsedSec / 3600)}h ${Math.floor((progress.elapsedSec % 3600) / 60)}m` : progress.elapsedSec >= 60 ? `${Math.floor(progress.elapsedSec / 60)}m ${progress.elapsedSec % 60}s` : `${progress.elapsedSec}s`}
     {@const activeRunLabel = progress.activeRun.run_type === 'restore' ? 'Restore in progress' : 'Backup in progress'}
+    {@const liveDests = Object.values(progress.destinationProgress || {})}
     <!-- Not a live region: the timer and counts change every second (#686). The
          page's progress announcer speaks for start, phase and finish. -->
     <div class="bg-surface-2 border border-vault/30 rounded-xl p-3.5">
@@ -1176,6 +1177,16 @@
         <ItemProgress item={progress.currentItem} runType={progress.activeRun.run_type} />
       {/if}
       {#if progress.phaseMessage}<p class="text-2xs text-warning animate-pulse mt-1">{progress.phaseMessage}</p>{/if}
+      {#if liveDests.length > 1 || liveDests.some((d) => d.role === 'secondary')}
+        <div class="flex flex-wrap gap-1.5 mt-2" data-live-destinations>
+          {#each liveDests as d (d.storage_dest_id)}
+            <span class="inline-flex items-center gap-1 text-2xs px-1.5 py-0.5 rounded bg-surface-3 text-text-muted">
+              <span class="font-medium text-text">{d.storage_dest_name}</span>
+              <span class="capitalize text-text-dim">{d.status}</span>
+            </span>
+          {/each}
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col">
