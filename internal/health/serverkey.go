@@ -65,14 +65,16 @@ func serverKeyAtRisk(database *db.DB, jobs []db.Job) bool {
 	// confirmed its escrow for that passphrase (written on the next backup).
 	hash, _ := database.GetSetting("encryption_passphrase_hash", "")
 	for _, job := range jobs {
-		if !dedup[job.StorageDestID] {
-			continue
-		}
-		if hash == "" {
-			return true
-		}
-		if confirmed, _ := database.GetSetting(db.DedupEscrowConfirmedPrefix+strconv.FormatInt(job.StorageDestID, 10), ""); confirmed != db.EscrowConfirmation(hash) {
-			return true
+		for _, destID := range job.AllStorageDestIDs() {
+			if !dedup[destID] {
+				continue
+			}
+			if hash == "" {
+				return true
+			}
+			if confirmed, _ := database.GetSetting(db.DedupEscrowConfirmedPrefix+strconv.FormatInt(destID, 10), ""); confirmed != db.EscrowConfirmation(hash) {
+				return true
+			}
 		}
 	}
 	return false

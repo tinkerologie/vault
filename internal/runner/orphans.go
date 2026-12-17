@@ -71,23 +71,15 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 		}
 	}
 
-	// Collect every active restore-point storage_path for jobs that
-	// target this destination. Each path is treated as a prefix; any
-	// file underneath belongs to a known backup.
+	// Collect every active restore-point storage_path that belongs to this
+	// destination across ALL jobs (Primary, Secondary, or detached Secondary).
+	// Each path is treated as a prefix; any file underneath belongs to a known backup.
 	jobs, err := r.db.ListJobs()
 	if err != nil {
 		return nil, 0, fmt.Errorf("list jobs: %w", err)
 	}
 	known := make([]string, 0, 32)
 	for _, job := range jobs {
-		// A replicated job from a source with no fixed destination has no
-		// destination of its own but keeps its files on one, so its paths
-		// count as known everywhere.
-		unbound := job.SourceID != 0 && job.StorageDestID == 0
-		_, sharedLegacy := sameLegacyDestIDs[job.StorageDestID]
-		if job.StorageDestID != dest.ID && !unbound && !sharedLegacy {
-			continue
-		}
 		// Missing rows would make live backups look orphaned, so a failure
 		// here fails the whole scan.
 		rps, err := r.db.ListRestorePoints(job.ID)
@@ -95,7 +87,16 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 			return nil, 0, fmt.Errorf("list restore points for job %d: %w", job.ID, err)
 		}
 		for _, rp := range rps {
-			if rp.StoragePath != "" {
+			if rp.StoragePath == "" {
+				continue
+			}
+			effDest := db.EffectiveStorageDestID(rp, job)
+			// A replicated job from a source with no fixed destination has no
+			// destination of its own but keeps its files on one, so its paths
+			// count as known everywhere.
+			unbound := job.SourceID != 0 && effDest == 0
+			_, sharedLegacy := sameLegacyDestIDs[effDest]
+			if effDest == dest.ID || unbound || sharedLegacy {
 				known = append(known, strings.Trim(rp.StoragePath, "/"))
 			}
 		}

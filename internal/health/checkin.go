@@ -128,7 +128,9 @@ func EvaluateCheckIn(ctx context.Context, database *db.DB, now time.Time, opts C
 			return p, err
 		}
 		p.JobsMonitored++
-		usedDests[job.StorageDestID] = true
+		for _, did := range job.AllStorageDestIDs() {
+			usedDests[did] = true
+		}
 
 		lastSuccess, err := database.GetLastSuccessfulBackupAt(job.ID)
 		if err != nil {

@@ -426,18 +426,23 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 		return nil, fmt.Errorf("mount: get job %d: %w", jobID, err)
 	}
 
-	dest, err := m.db.GetStorageDestination(job.StorageDestID)
+	rp, rpErr := m.db.GetRestorePoint(rpID)
+	destID := job.StorageDestID
+	if rpErr == nil {
+		destID = db.EffectiveStorageDestID(rp, job)
+	}
+
+	dest, err := m.db.GetStorageDestination(destID)
 	if err != nil {
-		return nil, fmt.Errorf("mount: get storage %d: %w", job.StorageDestID, err)
+		return nil, fmt.Errorf("mount: get storage %d: %w", destID, err)
 	}
 
 	if !dest.DedupEnabled {
 		return nil, errors.New("mount: only deduplicated backups support random-access FUSE mounting")
 	}
 
-	rp, err := m.db.GetRestorePoint(rpID)
-	if err != nil {
-		return nil, fmt.Errorf("mount: get restore point %d: %w", rpID, err)
+	if rpErr != nil {
+		return nil, fmt.Errorf("mount: get restore point %d: %w", rpID, rpErr)
 	}
 
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)

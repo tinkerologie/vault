@@ -303,7 +303,11 @@ func probeRecoveryArtifacts(ctx context.Context, database *db.DB, jobID int64, p
 		if err != nil {
 			return
 		}
-		dest, err := database.GetStorageDestinationContext(ctx, job.StorageDestID)
+		destID := job.StorageDestID
+		if len(points) > 0 && points[0].JobID == job.ID {
+			destID = db.EffectiveStorageDestID(points[0], job)
+		}
+		dest, err := database.GetStorageDestinationContext(ctx, destID)
 		if errors.Is(err, db.ErrNotFound) {
 			for i, step := range steps {
 				if step.Artifacts == Unknown {

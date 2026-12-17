@@ -31,18 +31,44 @@ func AnnotateRestorePoints(job db.Job, points []db.RestorePoint) []AnnotatedRest
 
 func annotateRestorePoints(job db.Job, points []db.RestorePoint, now time.Time) []AnnotatedRestorePoint {
 	sorted := sortRestorePointsNewest(points)
-	var (
-		directKeep map[int64]struct{}
-		protected  map[int64]struct{}
-	)
-	if ltr := ltrPolicyFromJob(job); ltr.IsActive() {
-		directKeep = ltrDirectlyKept(sorted, ltr, time.Local)
-		protected = ltrProtectedRestorePointIDs(sorted, ltr, time.Local)
-	} else {
-		directKeep = directlyKeptRestorePointIDs(sorted, job.RetentionCount, job.RetentionDays, now)
-		protected = protectedRestorePointIDs(sorted, job.RetentionCount, job.RetentionDays, now)
+
+	// Retention runs independently per (Job, Destination), applying either the
+	// Job's policy (Primary or inheriting Secondary) or a Secondary's override.
+	overrideByDest := make(map[int64]db.JobDestination, len(job.SecondaryDestinations))
+	for _, sd := range job.SecondaryDestinations {
+		overrideByDest[sd.StorageDestID] = sd
 	}
-	dependencyCounts := retainedDependencyCounts(sorted, directKeep)
+	byDest := make(map[int64][]db.RestorePoint)
+	for _, rp := range sorted {
+		destID := db.EffectiveStorageDestID(rp, job)
+		byDest[destID] = append(byDest[destID], rp)
+	}
+	directKeep := make(map[int64]struct{}, len(sorted))
+	protected := make(map[int64]struct{}, len(sorted))
+	dependencyCounts := make(map[int64]int)
+	for destID, group := range byDest {
+		var (
+			groupDirect    map[int64]struct{}
+			groupProtected map[int64]struct{}
+		)
+		ltr, keepCount, keepDays := effectiveRetentionForDest(job, destID, overrideByDest)
+		if ltr.IsActive() {
+			groupDirect = ltrDirectlyKept(group, ltr, time.Local)
+			groupProtected = ltrProtectedRestorePointIDs(group, ltr, time.Local)
+		} else {
+			groupDirect = directlyKeptRestorePointIDs(group, keepCount, keepDays, now)
+			groupProtected = protectedRestorePointIDs(group, keepCount, keepDays, now)
+		}
+		for id := range groupDirect {
+			directKeep[id] = struct{}{}
+		}
+		for id := range groupProtected {
+			protected[id] = struct{}{}
+		}
+		for id, cnt := range retainedDependencyCounts(group, groupDirect) {
+			dependencyCounts[id] += cnt
+		}
+	}
 	byID := make(map[int64]db.RestorePoint, len(sorted))
 	for _, rp := range sorted {
 		byID[rp.ID] = rp
@@ -73,6 +99,23 @@ func annotateRestorePoints(job db.Job, points []db.RestorePoint, now time.Time) 
 	}
 
 	return annotated
+}
+
+// effectiveRetentionForDest returns the LTR policy or count/days retention
+// effective for (job, destID): Primary and inheriting Secondaries use the Job's
+// policy; a Secondary with inherit_retention == false uses its own overrides.
+func effectiveRetentionForDest(job db.Job, destID int64, overrides map[int64]db.JobDestination) (LTRPolicy, int, int) {
+	if sd, ok := overrides[destID]; ok && !sd.InheritRetention {
+		ltr := LTRPolicy{
+			KeepLatest:  sd.KeepLatest,
+			KeepDaily:   sd.KeepDaily,
+			KeepWeekly:  sd.KeepWeekly,
+			KeepMonthly: sd.KeepMonthly,
+			KeepYearly:  sd.KeepYearly,
+		}
+		return ltr, sd.RetentionCount, sd.RetentionDays
+	}
+	return ltrPolicyFromJob(job), job.RetentionCount, job.RetentionDays
 }
 
 func sortRestorePointsNewest(points []db.RestorePoint) []db.RestorePoint {
