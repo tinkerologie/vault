@@ -170,7 +170,7 @@ func (l *LocalAdapter) listBounded(ctx context.Context, prefix string, limit int
 		if !info.Mode().IsRegular() && !info.IsDir() {
 			return nil, errBoundedMetadataUnavailable
 		}
-		out = append(out, FileInfo{Path: filepath.Join(prefix, entry.Name()), Size: info.Size(), IsDir: info.IsDir()})
+		out = append(out, FileInfo{Path: filepath.ToSlash(filepath.Join(prefix, entry.Name())), Size: info.Size(), IsDir: info.IsDir()})
 	}
 	return out, nil
 }
@@ -290,7 +290,7 @@ func (a *S3Adapter) listBounded(ctx context.Context, prefix string, limit int) (
 	for _, object := range page.Contents {
 		name := strings.TrimPrefix(aws.ToString(object.Key), key+"/")
 		if name != "" && !strings.Contains(name, "/") {
-			out = append(out, FileInfo{Path: filepath.Join(prefix, name), Size: aws.ToInt64(object.Size)})
+			out = append(out, FileInfo{Path: filepath.ToSlash(filepath.Join(prefix, name)), Size: aws.ToInt64(object.Size)})
 		}
 	}
 	return out, nil
