@@ -674,6 +674,9 @@ func TestImportBackups_DedupAndMixedVMChainApproval(t *testing.T) {
 		t.Fatalf("ListRestorePoints = (%d, %v), want 2", len(rps), err)
 	}
 	for _, rp := range rps {
+		if rp.ParentRestorePointID != 0 {
+			t.Fatalf("pure dedup imported rp %d got ParentRestorePointID=%d, want 0", rp.ID, rp.ParentRestorePointID)
+		}
 		ev, err := InspectRecovery(t.Context(), d, rp.ID, ItemSelection{ItemType: "container", ItemName: "app"}, func(a storage.Adapter) RecoveryMetadata { return a })
 		if err != nil {
 			t.Fatalf("InspectRecovery(%d): %v", rp.ID, err)
@@ -753,5 +756,48 @@ func TestImportBackups_DedupAndMixedVMChainApproval(t *testing.T) {
 	}
 	if vmEv.Chain.Status != Confirmed || len(vmEv.Chain.Steps) != 2 {
 		t.Fatalf("mixed VM chain = %+v, want Confirmed with 2 steps [full, inc]", vmEv.Chain)
+	}
+
+	// Subcase 3: A long chain (> maxEvidenceChainDepth = 128) of imported
+	// deduplicated increments still confirms immediately without hitting depth_limit.
+	longJobID, err := d.CreateJob(db.Job{Name: "long-dedup-import", StorageDestID: destID, BackupTypeChain: "incremental", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	longRunID, err := d.CreateJobRun(db.JobRun{JobID: longJobID, Status: db.JobRunStatusImported, BackupType: "incremental"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	longMeta, _ := json.Marshal(map[string]any{
+		"items":          1,
+		"job_name":       "long-dedup-import",
+		"backup_type":    "incremental",
+		"imported":       true,
+		"item_sizes":     map[string]int64{"app": 512},
+		"item_manifests": map[string]string{"app": manifestHex2},
+	})
+	var prevID int64
+	for i := range maxEvidenceChainDepth + 5 {
+		rpID, err := d.CreateRestorePoint(db.RestorePoint{
+			JobRunID:             longRunID,
+			JobID:                longJobID,
+			StorageDestID:        destID,
+			BackupType:           "incremental",
+			StoragePath:          fmt.Sprintf("long-dedup-import/run-%03d", i+1),
+			Metadata:             string(longMeta),
+			SizeBytes:            512,
+			ParentRestorePointID: prevID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevID = rpID
+	}
+	longEv, err := InspectRecovery(t.Context(), d, prevID, ItemSelection{ItemType: "container", ItemName: "app"}, func(a storage.Adapter) RecoveryMetadata { return a })
+	if err != nil {
+		t.Fatalf("InspectRecovery(long dedup): %v", err)
+	}
+	if longEv.Chain.Status != Confirmed || longEv.Chain.Reason != "" || len(longEv.Chain.Steps) != 1 {
+		t.Fatalf("long imported dedup chain = %+v, want Confirmed single self-contained step", longEv.Chain)
 	}
 }

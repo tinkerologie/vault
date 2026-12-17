@@ -7247,7 +7247,7 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 			manifest["item_image_digests"] = imageMeta.digests
 		}
 	}
-	if backupType != "full" && imageMeta.parentStoragePath != "" {
+	if backupType != "full" && imageMeta.parentStoragePath != "" && (!dest.DedupEnabled || manifestHasClassicItems(items, itemManifests)) {
 		manifest["parent_storage_path"] = imageMeta.parentStoragePath
 	}
 
@@ -8605,13 +8605,15 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 		}
 
-		// Reconnect parent links when the recorded parent_storage_path matches
-		// an existing or imported restore point for this job. This preserves
-		// classic chains (including VM increments on deduplicated Destinations
-		// and mixed VM+container Jobs), while standaloneImportedDedup still
-		// approves complete imported dedup snapshots even without a full base.
+		// Reconnect parent links when this manifest contains at least one
+		// classic (non-dedup) item (for example classic containers, folders,
+		// or VMs on a deduplicated Destination). Purely deduplicated snapshots
+		// carry complete per-item manifests for every item and stay parentless
+		// on import so arbitrarily long imported dedup histories never hit
+		// ancestor chain limits (#665).
+		hasClassicItems := importedManifestHasClassicItems(b, itemManifests)
 		var parentID int64
-		if cand.parentStoragePath != "" {
+		if hasClassicItems && cand.parentStoragePath != "" {
 			if pid, ok := pathToRP[importRPKey{jobID: job.ID, storagePath: cand.parentStoragePath}]; ok && pid > 0 {
 				parentID = pid
 			}
@@ -8692,7 +8694,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}] = rpID
 		if parentID > 0 {
 			parentByRPID[rpID] = parentID
-		} else if cand.parentStoragePath != "" {
+		} else if hasClassicItems && cand.parentStoragePath != "" {
 			pendingLinks = append(pendingLinks, pendingImportParent{
 				rpID:              rpID,
 				jobID:             job.ID,

@@ -143,6 +143,10 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 	}
 	points, failure := walkRestoreChain(ctx, database, point, maxEvidenceChainDepth)
 	_, deduplicated, selectedManifestErr := lookupItemManifest(point, item.ItemName)
+	if failure != nil && failure.reason == "depth_limit" && standaloneImportedDedup(point, deduplicated) {
+		points = []db.RestorePoint{point}
+		failure = nil
+	}
 	if failure == nil {
 		switch {
 		case isDependentPoint(point) && points[0].BackupType != "full" && !standaloneImportedDedup(point, deduplicated):

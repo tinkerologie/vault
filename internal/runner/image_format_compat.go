@@ -121,3 +121,48 @@ func checkChainImageFormatSupported(chain []db.RestorePoint, itemName string) er
 	}
 	return nil
 }
+
+// manifestHasClassicItems reports whether a Backup Run captured at least one
+// non-deduplicated (classic) item whose incremental/differential chain depends
+// on parent links (for example classic containers, folders, or VMs on a
+// deduplicated Destination).
+func manifestHasClassicItems(items []db.JobItem, itemManifests map[string]string) bool {
+	if len(itemManifests) == 0 {
+		return true
+	}
+	for _, it := range items {
+		if it.ItemName != "" && itemManifests[it.ItemName] == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// importedManifestHasClassicItems reports whether an imported manifest.json
+// includes at least one classic (non-deduplicated) item that requires parent
+// chain links on import. Purely deduplicated snapshots (every item covered by
+// item_manifests) are self-contained and remain parentless on import (#665).
+func importedManifestHasClassicItems(b map[string]any, itemManifests map[string]string) bool {
+	if len(itemManifests) == 0 {
+		return true
+	}
+	if rawItems, ok := b["items"].([]any); ok {
+		for _, raw := range rawItems {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, _ := m["name"].(string); name != "" && itemManifests[name] == "" {
+				return true
+			}
+		}
+	}
+	if sizes, ok := b["item_sizes"].(map[string]any); ok {
+		for name := range sizes {
+			if name != "" && itemManifests[name] == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
