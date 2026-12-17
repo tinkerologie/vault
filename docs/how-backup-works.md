@@ -6,7 +6,7 @@ This page explains the concepts behind a Vault backup. For the exact field names
 
 A Vault job backs up one or more sources on your Unraid host:
 
-- **Docker containers** — the container image, its XML template, and every mapped appdata volume. You can exclude specific paths per container.
+- **Docker containers** — the container image (or, when opted in on classic Destinations, its immutable repository digest via **Digest-Only Container Backups**), its XML template, and every mapped appdata volume. You can exclude specific paths per container.
 - **libvirt VMs** — captured in live-snapshot or cold mode, with NVRAM preserved.
 - **ZFS datasets** — using native `zfs send`/`receive` with snapshot management.
 - **Folders and plugins** — any path on the host, plus all installed Unraid plugins.
@@ -45,6 +45,16 @@ For deduplicated storage destinations, manifests are automatically encrypted usi
 ## Deduplication
 
 Vault uses content-defined deduplication (Keyed-FastCDC with a per-destination dedup repository) so that repeated data across runs and sources is stored only once. This reduces the storage footprint of backup chains. Maintenance helpers `vault dedup gc` and `vault dedup repair` are available for garbage collection and repository repair.
+
+## Digest-Only Container Backups
+
+On classic (non-deduplicated) Destinations, container backups save `image.tar` by default so restores remain completely offline. When storage or upload bandwidth is constrained, you can opt a Job into **Digest-Only Container Backups** (`container_image_digest_only`, off by default; a no-op on Deduplicated Destinations, which already store image digests without `image.tar`):
+
+- **Proof before omit & automatic fallback.** Before omitting `image.tar`, Vault inspects the running container's image ID and verifies a canonical `sha256:` repository digest for its configured image. When verified, Vault writes a small per-step `image_ref.json` descriptor (encrypted as `image_ref.json.age` when age encryption is enabled) instead of `image.tar`. If the image was built locally or has no matching repository digest, Vault automatically falls back to saving `image.tar`, records a warning, and finishes the Backup Run as `completed` (not a **Partial Backup**).
+- **Full Backup Chain boundaries.** Vault tracks each container's effective format (`digest` or `archive`) per Restore Point. Whenever any container transitions between `archive` and `digest` (by toggling the Job setting, triggering a local-image fallback, or later returning to a registry digest), Vault promotes that run to a **Full Backup** with no parent in the prior format so a digest-only chain never depends on an archive ancestor. Multi-container Jobs with one always-digest container and one always-local container remain incremental after the initial Full Backup. If only a container's image digest changes between runs while volumes stay unchanged, Vault records the new digest rather than marking the container unchanged.
+- **Offline/registry trade-off & approval.** Restoring a Digest-Only Container Backup pins the recorded backup-time digest from the local Docker image cache or pulls `repo@sha256:...` from the registry before modifying the existing container or volumes. If the digest is unavailable locally and cannot be pulled, restore stops before making any changes and requires explicit operator approval (`allow_unpinned_image` / **Use the image's current tag**) to run the tag's current image instead.
+- **Minimum reader version & conditional manifest v3.** Archive-only Backup Runs continue writing storage `manifest.json` `version: 2` for full downgrade compatibility. Backup Runs containing at least one Digest-Only Container Backup write `version: 3`, requiring a Vault release that supports Digest-Only Container Backups. Older Vault binaries skip `version: 3` manifests on scan/import and refuse digest-only points before touching Docker or workload files if encountered via catalogue or replication.
+- **Offline Verification & Restore Drills.** Post-backup Verification, scheduled Verification, Recovery Evidence, and Isolated Restore Drills remain strictly offline — validating `image_ref.json` presence, checksum, JSON structure, and digest syntax without contacting registries or pulling images.
 
 ## Staging work area
 

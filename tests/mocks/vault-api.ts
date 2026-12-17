@@ -44,6 +44,7 @@ export interface MockJob {
   defer_remote_upload?: boolean;
   adaptive_enabled?: boolean;
   auto_include_containers?: boolean;
+  container_image_digest_only?: boolean;
   encryption?: string;
   retry_max_override?: string | number | null;
   retry_delays_override?: string | null;

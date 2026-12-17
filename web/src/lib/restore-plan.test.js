@@ -10,6 +10,8 @@ import {
   defaultItemKey,
   buildRestoreUnits,
   isPlanComplete,
+  getItemImageInfo,
+  getPointContainerImageInfo,
 } from './restore-plan.js'
 
 describe('restore-plan module', () => {
@@ -296,6 +298,87 @@ describe('restore-plan module', () => {
       expect(units).toHaveLength(2)
       expect(isPlanComplete([itemPlex, itemVM], chosen)).toBe(true)
       expect(isPlanComplete([itemPlex, { name: 'missing', jobs: [] }], chosen)).toBe(false)
+    })
+  })
+
+  describe('getItemImageInfo & getPointContainerImageInfo (#665 / #878)', () => {
+    const digestA = 'docker.io/library/nginx@sha256:' + 'a'.repeat(64)
+    const digestB = 'ghcr.io/org/app@sha256:' + 'b'.repeat(64)
+
+    const digestPoint = {
+      id: 50,
+      metadata: JSON.stringify({
+        item_types: { web: 'container', api: 'container', localapp: 'container', docs: 'folder' },
+        item_image_formats: { web: 'digest', api: 'digest', localapp: 'archive' },
+        item_image_digests: { web: digestA, api: digestB },
+      }),
+    }
+
+    const legacyArchivePoint = {
+      id: 51,
+      metadata: JSON.stringify({
+        item_types: { web: 'container' },
+        item_sizes: { web: 4096 },
+      }),
+    }
+
+    it('reads single item format and digest cleanly', () => {
+      expect(getItemImageInfo(digestPoint, 'web')).toEqual({
+        format: 'digest',
+        digest: digestA,
+        isDigestOnly: true,
+      })
+      expect(getItemImageInfo(digestPoint, 'localapp')).toEqual({
+        format: 'archive',
+        digest: '',
+        isDigestOnly: false,
+      })
+      expect(getItemImageInfo(legacyArchivePoint, 'web')).toEqual({
+        format: '',
+        digest: '',
+        isDigestOnly: false,
+      })
+      expect(getItemImageInfo(null, 'web')).toEqual({
+        format: '',
+        digest: '',
+        isDigestOnly: false,
+      })
+    })
+
+    it('summarizes all digest-only containers when selectedItems is empty', () => {
+      expect(getPointContainerImageInfo(digestPoint)).toEqual({
+        hasDigestOnly: true,
+        digestItems: [
+          { name: 'web', digest: digestA },
+          { name: 'api', digest: digestB },
+        ],
+      })
+    })
+
+    it('scopes digest-only info to selected container items', () => {
+      expect(getPointContainerImageInfo(digestPoint, [{ type: 'container', name: 'web' }])).toEqual({
+        hasDigestOnly: true,
+        digestItems: [{ name: 'web', digest: digestA }],
+      })
+      expect(getPointContainerImageInfo(digestPoint, [{ type: 'container', name: 'localapp' }])).toEqual({
+        hasDigestOnly: false,
+        digestItems: [],
+      })
+      expect(getPointContainerImageInfo(digestPoint, [{ type: 'folder', name: 'web' }])).toEqual({
+        hasDigestOnly: false,
+        digestItems: [],
+      })
+    })
+
+    it('returns false for legacy archive points and malformed metadata', () => {
+      expect(getPointContainerImageInfo(legacyArchivePoint)).toEqual({
+        hasDigestOnly: false,
+        digestItems: [],
+      })
+      expect(getPointContainerImageInfo({ metadata: '{invalid' })).toEqual({
+        hasDigestOnly: false,
+        digestItems: [],
+      })
     })
   })
 })

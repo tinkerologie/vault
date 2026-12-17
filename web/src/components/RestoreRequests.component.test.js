@@ -178,3 +178,101 @@ it('shows the reviewed VM disks and measured readiness for the linked run', asyn
   expect(within(readiness).getByText('QEMU guest agent').nextElementSibling.textContent).toBe('Passed')
   expect(within(readiness).getByText('Application health').nextElementSibling.textContent).toBe('Unchecked')
 })
+
+it('badges digest-only container Restore Requests and chain steps and displays the recorded digest (#665 / #878)', async () => {
+  const digestRef = 'docker.io/library/nginx@sha256:' + 'c'.repeat(64)
+  api.getRestoreRequest.mockResolvedValue({
+    ...request,
+    id: 'ctr-digest',
+    job_name: 'Classic Docker',
+    item: { item_name: 'nginx', item_type: 'container' },
+    chain: {
+      status: 'confirmed',
+      steps: [
+        { restore_point_id: 10, backup_type: 'full', image_format: 'digest', image_digest: digestRef, membership: 'confirmed', data_required: true, artifacts: 'confirmed' },
+        { restore_point_id: 11, backup_type: 'incremental', image_format: 'digest', image_digest: digestRef, membership: 'confirmed', data_required: true, artifacts: 'confirmed' },
+      ],
+    },
+    container: {
+      name: 'nginx',
+      image: 'nginx:1.27',
+      image_format: 'digest',
+      image_digest: digestRef,
+      start: true,
+      template: true,
+      database_dump: false,
+      database_replay: false,
+      volumes: [{ mount: '/etc/nginx', target: '/mnt/user/appdata/nginx', write_mode: 'replace' }],
+    },
+    effects: ['stop_existing_container', 'remove_existing_container', 'recreate_container', 'pin_saved_image', 'start_container'],
+    warnings: [],
+    eligible_for_approval: true,
+  })
+  render(RestoreRequestReview, { requestId: 'ctr-digest' })
+  const review = screen.getByRole('region', { name: 'Restore Request review' })
+  await within(review).findByText('Docker container')
+  const badges = review.querySelectorAll('[data-digest-only-badge]')
+  expect(badges.length).toBeGreaterThanOrEqual(2)
+  expect(within(review).getByText(digestRef)).toBeTruthy()
+  expect(within(review).getByText('Use the recorded backup-time image digest.')).toBeTruthy()
+})
+
+it('shows Recovery Evidence digest-only info even before encrypted container metadata is unlocked (#665 / #878)', async () => {
+  const digestRef = 'ghcr.io/org/app@sha256:' + 'd'.repeat(64)
+  api.getRestoreRequest.mockResolvedValue({
+    ...request,
+    id: 'ctr-locked',
+    job_name: 'Encrypted Docker',
+    item: { item_name: 'app', item_type: 'container' },
+    requires_metadata_review: true,
+    requires_passphrase: true,
+    eligible_for_approval: false,
+    ineligibility_reasons: ['backup_metadata_locked'],
+    chain: {
+      status: 'confirmed',
+      steps: [
+        { restore_point_id: 21, backup_type: 'full', image_format: 'digest', image_digest: digestRef, membership: 'confirmed', data_required: true, artifacts: 'confirmed' },
+      ],
+    },
+    effects: [],
+    warnings: [],
+  })
+  render(RestoreRequestReview, { requestId: 'ctr-locked' })
+  const review = screen.getByRole('region', { name: 'Restore Request review' })
+  await within(review).findByText(digestRef)
+  expect(review.querySelectorAll('[data-digest-only-badge]').length).toBeGreaterThanOrEqual(1)
+})
+
+it('does not show Digest-only badges for archive container Restore Requests (#665 / #878)', async () => {
+  api.getRestoreRequest.mockResolvedValue({
+    ...request,
+    id: 'ctr-archive',
+    job_name: 'Archive Docker',
+    item: { item_name: 'legacy', item_type: 'container' },
+    chain: {
+      status: 'confirmed',
+      steps: [
+        { restore_point_id: 30, backup_type: 'full', image_format: 'archive', membership: 'confirmed', data_required: true, artifacts: 'confirmed' },
+      ],
+    },
+    container: {
+      name: 'legacy',
+      image: 'my-local:dev',
+      image_id: 'sha256:' + 'e'.repeat(64),
+      image_format: 'archive',
+      start: true,
+      template: false,
+      database_dump: false,
+      database_replay: false,
+      volumes: [],
+    },
+    effects: ['stop_existing_container', 'remove_existing_container', 'recreate_container', 'load_saved_image'],
+    warnings: [],
+    eligible_for_approval: true,
+  })
+  render(RestoreRequestReview, { requestId: 'ctr-archive' })
+  const review = screen.getByRole('region', { name: 'Restore Request review' })
+  await within(review).findByText('my-local:dev')
+  expect(review.querySelectorAll('[data-digest-only-badge]')).toHaveLength(0)
+  expect(within(review).getByText('Load the saved Docker image.')).toBeTruthy()
+})

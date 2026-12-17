@@ -125,3 +125,64 @@ describe('RestorePointTimeline Restore Drills (#793)', () => {
     expect(screen.queryByRole('button', { name: /Restore Drill/ })).toBeNull()
   })
 })
+
+describe('RestorePointTimeline Digest-Only Container Backups (#665 / #878)', () => {
+  const digestWeb = 'docker.io/library/nginx@sha256:' + 'a'.repeat(64)
+  const digestApi = 'ghcr.io/org/api@sha256:' + 'b'.repeat(64)
+
+  const digestPoint = {
+    ...point(10, '2026-12-10T10:00:00Z'),
+    jobId: 7,
+    jobName: 'Classic Containers',
+    metadata: JSON.stringify({
+      item_sizes: { web: 2048, api: 4096, local: 8192 },
+      item_types: { web: 'container', api: 'container', local: 'container' },
+      item_image_formats: { web: 'digest', api: 'digest', local: 'archive' },
+      item_image_digests: { web: digestWeb, api: digestApi },
+    }),
+  }
+
+  const archivePoint = {
+    ...point(11, '2026-12-09T10:00:00Z'),
+    jobId: 7,
+    jobName: 'Classic Containers',
+    metadata: JSON.stringify({
+      item_sizes: { web: 74_000_000 },
+      item_types: { web: 'container' },
+      item_image_formats: { web: 'archive' },
+    }),
+  }
+
+  it('displays the Digest-only badge and recorded digest for digest-only container points and omits them on archive points', () => {
+    render(RestorePointTimeline, {
+      points: [digestPoint, archivePoint],
+      selectedItems: [{ type: 'container', name: 'web', jobs: [{ id: 7 }] }],
+    })
+    const badges = document.querySelectorAll('[data-digest-only-badge]')
+    expect(badges).toHaveLength(1)
+    expect(badges[0].textContent?.trim()).toBe('Digest-only')
+    expect(screen.getByText(digestWeb)).toBeTruthy()
+    expect(screen.queryByText(digestApi)).toBeNull()
+  })
+
+  it('lists each digest when multiple digest-only containers are selected and hides the badge when only an archive container is selected', () => {
+    const { unmount } = render(RestorePointTimeline, {
+      points: [digestPoint],
+      selectedItems: [
+        { type: 'container', name: 'web', jobs: [{ id: 7 }] },
+        { type: 'container', name: 'api', jobs: [{ id: 7 }] },
+      ],
+    })
+    expect(document.querySelectorAll('[data-digest-only-badge]')).toHaveLength(1)
+    expect(screen.getByText(digestWeb)).toBeTruthy()
+    expect(screen.getByText(digestApi)).toBeTruthy()
+    unmount()
+
+    render(RestorePointTimeline, {
+      points: [digestPoint],
+      selectedItems: [{ type: 'container', name: 'local', jobs: [{ id: 7 }] }],
+    })
+    expect(document.querySelectorAll('[data-digest-only-badge]')).toHaveLength(0)
+    expect(screen.queryByText(digestWeb)).toBeNull()
+  })
+})

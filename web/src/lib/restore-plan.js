@@ -277,3 +277,75 @@ export function buildRestoreUnits(selectedItems = [], chosenPoints = new Map()) 
 export function isPlanComplete(selectedItems = [], chosenPoints = new Map()) {
   return assignItemsToChosenPoints(selectedItems, chosenPoints).isComplete
 }
+
+/**
+ * Reads a single container item's recorded image format (`digest` | `archive` | '')
+ * and canonical repository digest from Restore Point metadata (#665 / #878).
+ *
+ * @param {object | null | undefined} point
+ * @param {string} itemName
+ * @returns {{ format: string, digest: string, isDigestOnly: boolean }}
+ */
+export function getItemImageInfo(point, itemName) {
+  if (!point || !itemName) return { format: '', digest: '', isDigestOnly: false }
+  const meta = parsePointMetadata(point.metadata)
+  const formats = meta.item_image_formats && typeof meta.item_image_formats === 'object' ? meta.item_image_formats : {}
+  const digests = meta.item_image_digests && typeof meta.item_image_digests === 'object' ? meta.item_image_digests : {}
+  const format = typeof formats[itemName] === 'string' ? formats[itemName] : ''
+  const digest = typeof digests[itemName] === 'string' ? digests[itemName] : ''
+  return {
+    format,
+    digest,
+    isDigestOnly: format === 'digest',
+  }
+}
+
+/**
+ * Summarizes digest-only container items recorded on a Restore Point, optionally
+ * scoped to the currently selected container items (#665 / #878).
+ *
+ * @param {object | null | undefined} point
+ * @param {Array<object>} [selectedItems]
+ * @returns {{ hasDigestOnly: boolean, digestItems: Array<{ name: string, digest: string }> }}
+ */
+export function getPointContainerImageInfo(point, selectedItems = []) {
+  const meta = parsePointMetadata(point?.metadata)
+  const formats = meta.item_image_formats && typeof meta.item_image_formats === 'object' ? meta.item_image_formats : {}
+  const digests = meta.item_image_digests && typeof meta.item_image_digests === 'object' ? meta.item_image_digests : {}
+
+  const candidateNames = []
+  const seen = new Set()
+  if (Array.isArray(selectedItems) && selectedItems.length > 0) {
+    for (const item of selectedItems) {
+      const type = item?.type || item?.item_type || ''
+      if (type && type !== 'container') continue
+      const name = item?.name || item?.item_name || ''
+      if (name && !seen.has(name)) {
+        seen.add(name)
+        candidateNames.push(name)
+      }
+    }
+  } else {
+    for (const name of Object.keys(formats)) {
+      if (!seen.has(name)) {
+        seen.add(name)
+        candidateNames.push(name)
+      }
+    }
+  }
+
+  const digestItems = []
+  for (const name of candidateNames) {
+    if (formats[name] === 'digest') {
+      digestItems.push({
+        name,
+        digest: typeof digests[name] === 'string' ? digests[name] : '',
+      })
+    }
+  }
+
+  return {
+    hasDigestOnly: digestItems.length > 0,
+    digestItems,
+  }
+}
