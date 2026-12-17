@@ -523,6 +523,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	backupH := &selectiveFanoutContainerBackupHandler{
 		failBackup: map[string]error{"stagefail": errors.New("tar read error")},
 	}
+	r.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
 	r.containerControl = func() (containerController, error) { return ctl, nil }
 	r.containerBackupHandler = func() (engine.Handler, error) { return backupH, nil }
 	r.containerHealth = func(_ string, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
@@ -794,6 +795,7 @@ func TestFanoutStopAllFailuresPanicAndCancellation(t *testing.T) {
 		failStop:  map[string]error{"c-stopfail": errors.New("stop err"), "c-coordfail": errors.New("coord stop err")},
 		failStart: map[string]error{"c-restartfail": errors.New("start err")},
 	}
+	r1.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
 	r1.containerControl = func() (containerController, error) { return ctl1, nil }
 	r1.containerBackupHandler = func() (engine.Handler, error) { return &selectiveFanoutContainerBackupHandler{}, nil }
 	r1.containerHealth = func(_ string, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
@@ -856,6 +858,7 @@ func TestFanoutStopAllFailuresPanicAndCancellation(t *testing.T) {
 	r2, d2, _ := setupTestRunner(t)
 	prim2 := createLocalDestWithMode(t, d2, "pan-prim", filepath.Join(t.TempDir(), "p"), false)
 	sec2 := createLocalDestWithMode(t, d2, "pan-sec", filepath.Join(t.TempDir(), "s"), false)
+	r2.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
 	r2.containerControl = func() (containerController, error) { return &fakeSingleCaptureContainerCtl{}, nil }
 	r2.containerBackupHandler = func() (engine.Handler, error) {
 		return &hookContainerBackupHandler{onBackup: func(context.Context, engine.BackupItem, string) (*engine.BackupResult, error) {
@@ -875,6 +878,7 @@ func TestFanoutStopAllFailuresPanicAndCancellation(t *testing.T) {
 	r3, d3, _ := setupTestRunner(t)
 	prim3 := createLocalDestWithMode(t, d3, "can-prim", filepath.Join(t.TempDir(), "p"), false)
 	sec3 := createLocalDestWithMode(t, d3, "can-sec", filepath.Join(t.TempDir(), "s"), false)
+	r3.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
 	r3.containerControl = func() (containerController, error) { return &fakeSingleCaptureContainerCtl{}, nil }
 	canJobID, _ := d3.CreateJob(db.Job{Name: "cancel-mid", Enabled: true, BackupTypeChain: "full", ContainerMode: "stop_all", StorageDestID: prim3.ID})
 	r3.containerBackupHandler = func() (engine.Handler, error) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -244,6 +245,7 @@ func TestMultiDestSingleContainerStopStartOnce(t *testing.T) {
 
 	fakeHandler := &fakeSingleCaptureContainerHandler{}
 	fakeCtl := &fakeSingleCaptureContainerCtl{}
+	r.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
 	r.containerBackupHandler = func() (engine.Handler, error) { return fakeHandler, nil }
 	r.containerControl = func() (containerController, error) { return fakeCtl, nil }
 	r.containerHealth = func(_ string, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
