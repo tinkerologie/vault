@@ -5,7 +5,7 @@ Vault protects Unraid workloads and manages their backup, replication and recove
 ## Backup configuration
 
 **Job**:
-A saved backup policy that selects items, a Destination, a schedule and backup options.
+A saved backup policy that selects items, a Primary Destination, optional Secondary Destinations, a schedule and backup options.
 _Avoid_: backup run, task
 
 **Job Item**:
@@ -43,6 +43,14 @@ _Avoid_: kill VM, hard stop timeout
 **Destination**:
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location
+
+**Primary Destination**:
+The required main Destination assigned to a Job that anchors its backup policy and default restore lookup.
+_Avoid_: main target, default repo
+
+**Secondary Destination**:
+An optional additional Destination attached to a Job that receives a fan-out copy of each Backup Run, with optional independent Retention Policy.
+_Avoid_: mirror, replica, replication target
 
 ## Execution and recovery data
 
@@ -181,8 +189,12 @@ An item selected by a Job without recorded protection in a retained Restore Poin
 _Avoid_: protected item
 
 **Unprotected Item**:
-A discovered item with no record of protection. The recovery summary includes Pending Items. The Dashboard uses this label only for items outside the protected and pending groups.
+A discovered, non-ignored item with no record of protection. The recovery summary includes Pending Items. The Dashboard uses this label only for items outside the protected, pending, and ignored groups.
 _Avoid_: assuming every view reports the same count
+
+**Ignored Item**:
+A discovered item explicitly excluded by the operator from backup protection tracking and automatic container inclusion.
+_Avoid_: excluded path, stale item, unprotected item
 
 **Offsite Copy**:
 A retained Restore Point on a Destination that counts as offsite, so it would survive losing this server. Local paths default to on site and network backends to offsite; the operator can override either per Destination.
