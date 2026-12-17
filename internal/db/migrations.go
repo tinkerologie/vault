@@ -724,6 +724,9 @@ var alterMigrations = []string{
 	"ALTER TABLE restore_points ADD COLUMN storage_dest_id INTEGER NOT NULL DEFAULT 0",
 	"CREATE INDEX IF NOT EXISTS idx_restore_points_job_dest ON restore_points(job_id, storage_dest_id, created_at DESC, id DESC)",
 	"CREATE INDEX IF NOT EXISTS idx_restore_points_dest ON restore_points(storage_dest_id)",
+	// Opt-in Digest-Only Container Backups for classic Destinations (#665 / ADR 0018).
+	// Existing rows default to 0 (legacy image.tar archive behavior).
+	"ALTER TABLE jobs ADD COLUMN container_image_digest_only INTEGER NOT NULL DEFAULT 0",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

@@ -250,31 +250,32 @@ type StorageInfo struct {
 // VM mode, ZFS dataset names) are critical for triaging "my backup
 // isn't doing what I expect" reports.
 type JobInfo struct {
-	ID                int64         `json:"id"`
-	Name              string        `json:"name"`
-	Schedule          string        `json:"schedule"`
-	Enabled           bool          `json:"enabled"`
-	BackupTypeChain   string        `json:"backup_type_chain"`
-	Compression       string        `json:"compression"`
-	HasEncryption     bool          `json:"has_encryption"`
-	ContainerMode     string        `json:"container_mode,omitempty"`
-	VMMode            string        `json:"vm_mode,omitempty"`
-	NotifyOn          string        `json:"notify_on,omitempty"`
-	VerifyBackup      bool          `json:"verify_backup"`
-	VerifySchedule    string        `json:"verify_schedule,omitempty"`
-	VerifyMode        string        `json:"verify_mode,omitempty"`
-	DeferRemoteUpload bool          `json:"defer_remote_upload"`
-	RetentionCount    int           `json:"retention_count"`
-	RetentionDays     int           `json:"retention_days"`
-	KeepLatest        int           `json:"keep_latest,omitempty"`
-	KeepDaily         int           `json:"keep_daily,omitempty"`
-	KeepWeekly        int           `json:"keep_weekly,omitempty"`
-	KeepMonthly       int           `json:"keep_monthly,omitempty"`
-	KeepYearly        int           `json:"keep_yearly,omitempty"`
-	StorageDestID     int64         `json:"storage_dest_id"`
-	SecondaryDestIDs  []int64       `json:"secondary_dest_ids,omitempty"`
-	ItemCount         int           `json:"item_count"`
-	Items             []JobItemInfo `json:"items,omitempty"`
+	ID                       int64         `json:"id"`
+	Name                     string        `json:"name"`
+	Schedule                 string        `json:"schedule"`
+	Enabled                  bool          `json:"enabled"`
+	BackupTypeChain          string        `json:"backup_type_chain"`
+	Compression              string        `json:"compression"`
+	HasEncryption            bool          `json:"has_encryption"`
+	ContainerMode            string        `json:"container_mode,omitempty"`
+	ContainerImageDigestOnly bool          `json:"container_image_digest_only,omitempty"`
+	VMMode                   string        `json:"vm_mode,omitempty"`
+	NotifyOn                 string        `json:"notify_on,omitempty"`
+	VerifyBackup             bool          `json:"verify_backup"`
+	VerifySchedule           string        `json:"verify_schedule,omitempty"`
+	VerifyMode               string        `json:"verify_mode,omitempty"`
+	DeferRemoteUpload        bool          `json:"defer_remote_upload"`
+	RetentionCount           int           `json:"retention_count"`
+	RetentionDays            int           `json:"retention_days"`
+	KeepLatest               int           `json:"keep_latest,omitempty"`
+	KeepDaily                int           `json:"keep_daily,omitempty"`
+	KeepWeekly               int           `json:"keep_weekly,omitempty"`
+	KeepMonthly              int           `json:"keep_monthly,omitempty"`
+	KeepYearly               int           `json:"keep_yearly,omitempty"`
+	StorageDestID            int64         `json:"storage_dest_id"`
+	SecondaryDestIDs         []int64       `json:"secondary_dest_ids,omitempty"`
+	ItemCount                int           `json:"item_count"`
+	Items                    []JobItemInfo `json:"items,omitempty"`
 }
 
 // JobItemInfo describes one backup target inside a job. Settings are

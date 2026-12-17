@@ -217,3 +217,87 @@ func TestMCPUpdateJobReplicatedDestinationIsReadOnly600(t *testing.T) {
 		t.Fatalf("job = dest %d retention %d, want dest %d retention 9", job.StorageDestID, job.RetentionCount, dests[0])
 	}
 }
+
+func TestMCPContainerImageDigestOnlyCreateAndUpdate(t *testing.T) {
+	session, database, _ := setupCountingReloads(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	storage := callTool(t, session, ctx, "create_storage", map[string]any{
+		"name":   "S-digest",
+		"type":   "local",
+		"config": `{"path":"` + t.TempDir() + `"}`,
+	})
+	storageID := jsonField[float64](t, storage, "id")
+
+	// Omitted on create_job defaults to false.
+	defaultRes := callTool(t, session, ctx, "create_job", map[string]any{
+		"name":            "mcp-default-archive",
+		"schedule":        "0 3 * * *",
+		"storage_dest_id": storageID,
+		"items":           []map[string]any{{"item_type": "container", "item_name": "app", "item_id": "1"}},
+	})
+	defaultJobID := int64(jsonField[float64](t, defaultRes, "id"))
+	defaultJob, err := database.GetJob(defaultJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultJob.ContainerImageDigestOnly {
+		t.Fatalf("create_job omitted container_image_digest_only = true, want false")
+	}
+
+	// Explicit true on create_job persists true.
+	optInRes := callTool(t, session, ctx, "create_job", map[string]any{
+		"name":                        "mcp-digest-only",
+		"schedule":                    "0 3 * * *",
+		"storage_dest_id":             storageID,
+		"container_image_digest_only": true,
+		"items":                       []map[string]any{{"item_type": "container", "item_name": "app", "item_id": "1"}},
+	})
+	optInJobID := int64(jsonField[float64](t, optInRes, "id"))
+	optInJob, err := database.GetJob(optInJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !optInJob.ContainerImageDigestOnly {
+		t.Fatalf("create_job container_image_digest_only=true persisted false")
+	}
+
+	// Omitted on partial update_job leaves existing setting intact.
+	callTool(t, session, ctx, "update_job", map[string]any{
+		"id":       optInJobID,
+		"schedule": "0 4 * * *",
+	})
+	afterUnrelatedUpdate, err := database.GetJob(optInJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterUnrelatedUpdate.ContainerImageDigestOnly {
+		t.Fatalf("update_job omitting container_image_digest_only cleared true")
+	}
+
+	// Explicit false on update_job disables it; explicit true re-enables it.
+	callTool(t, session, ctx, "update_job", map[string]any{
+		"id":                          optInJobID,
+		"container_image_digest_only": false,
+	})
+	afterFalse, err := database.GetJob(optInJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterFalse.ContainerImageDigestOnly {
+		t.Fatalf("update_job container_image_digest_only=false left true")
+	}
+
+	callTool(t, session, ctx, "update_job", map[string]any{
+		"id":                          defaultJobID,
+		"container_image_digest_only": true,
+	})
+	afterTrue, err := database.GetJob(defaultJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterTrue.ContainerImageDigestOnly {
+		t.Fatalf("update_job container_image_digest_only=true left false")
+	}
+}

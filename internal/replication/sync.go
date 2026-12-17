@@ -826,19 +826,20 @@ func (s *Syncer) ensureLocalJob(src db.ReplicationSource, destID int64, rj Remot
 
 	// Create a new replicated job. Disabled so it won't run backups locally.
 	job := db.Job{
-		Name:            localName,
-		Description:     fmt.Sprintf("Replicated from %s", src.Name),
-		Enabled:         false,
-		BackupTypeChain: rj.BackupTypeChain,
-		Compression:     rj.Compression,
-		Encryption:      rj.Encryption,
-		ContainerMode:   rj.ContainerMode,
-		VMMode:          rj.VMMode,
-		RetentionCount:  rj.RetentionCount,
-		RetentionDays:   rj.RetentionDays,
-		NotifyOn:        "failure",
-		StorageDestID:   destID,
-		SourceID:        src.ID,
+		Name:                     localName,
+		Description:              fmt.Sprintf("Replicated from %s", src.Name),
+		Enabled:                  false,
+		BackupTypeChain:          rj.BackupTypeChain,
+		Compression:              rj.Compression,
+		Encryption:               rj.Encryption,
+		ContainerMode:            rj.ContainerMode,
+		ContainerImageDigestOnly: rj.ContainerImageDigestOnly,
+		VMMode:                   rj.VMMode,
+		RetentionCount:           rj.RetentionCount,
+		RetentionDays:            rj.RetentionDays,
+		NotifyOn:                 "failure",
+		StorageDestID:            destID,
+		SourceID:                 src.ID,
 	}
 	return s.db.CreateReplicatedJob(job)
 }

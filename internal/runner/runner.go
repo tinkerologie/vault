@@ -1294,6 +1294,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		itemsWithDumpFailures int
 		itemResults           []map[string]any
 		itemChecksums         = make(map[string]map[string]string)
+		itemImageFormats      = make(map[string]string)
+		itemImageDigests      = make(map[string]string)
 		vmCheckpoints         = make(map[string]string)
 		// zfsSnapshots records the ZFS snapshot created per item so the next
 		// incremental/differential run can resolve its -i parent from the
@@ -1815,6 +1817,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				itemsWithDumpFailures++
 			}
 			r.noteSnapshotResume(runID, item.ItemName, resEntry, result)
+			if item.ItemType == "container" {
+				r.recordContainerImageResult(runID, item.ItemName, dest.DedupEnabled, resEntry, result, itemImageFormats, itemImageDigests)
+			}
 			markVaultRestarted(vaultRestarted, item.ItemName, result)
 			// For ZFS items, capture the snapshot the engine created so future
 			// incremental/differential backups can reference it as their -i
@@ -2124,6 +2129,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 					itemsWithDumpFailures++
 				}
 				r.noteSnapshotResume(runID, s.dbItem.ItemName, resEntry, s.result)
+				if s.dbItem.ItemType == "container" {
+					r.recordContainerImageResult(runID, s.dbItem.ItemName, dest.DedupEnabled, resEntry, s.result, itemImageFormats, itemImageDigests)
+				}
 				markVaultRestarted(vaultRestarted, s.dbItem.ItemName, s.result)
 				if s.dbItem.ItemType == "zfs" {
 					captureZFSResult(s.engineItem.Settings, s.result, s.dbItem.ItemName, zfsSnapshots, resEntry)
@@ -2366,6 +2374,14 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 		if len(zfsSnapshots) > 0 {
 			rpMeta["zfs_snapshots"] = zfsSnapshots
+		}
+		if !dest.DedupEnabled {
+			if len(itemImageFormats) > 0 {
+				rpMeta["item_image_formats"] = itemImageFormats
+			}
+			if len(itemImageDigests) > 0 {
+				rpMeta["item_image_digests"] = itemImageDigests
+			}
 		}
 		// item_manifests carries one hex-encoded dedup manifest ID per item
 		// for dedup destinations. The restore path uses this to resolve the
@@ -7048,27 +7064,28 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 	}
 
 	manifest := map[string]any{
-		"version":           manifestVersionCurrent,
-		"job_name":          job.Name,
-		"job_id":            job.ID,
-		"run_id":            runID,
-		"backup_type":       backupType,
-		"backup_type_chain": job.BackupTypeChain,
-		"encryption":        job.Encryption,
-		"compression":       job.Compression,
-		"retention_count":   job.RetentionCount,
-		"retention_days":    job.RetentionDays,
-		"container_mode":    job.ContainerMode,
-		"vm_mode":           job.VMMode,
-		"notify_on":         job.NotifyOn,
-		"verify_backup":     job.VerifyBackup,
-		"items":             manifestItems,
-		"items_done":        itemsDone,
-		"items_failed":      itemsFailed,
-		"size_bytes":        totalSize,
-		"verified":          job.VerifyBackup,
-		"timestamp":         timestamp,
-		"created_at":        time.Now().UTC().Format(time.RFC3339),
+		"version":                     manifestVersionCurrent,
+		"job_name":                    job.Name,
+		"job_id":                      job.ID,
+		"run_id":                      runID,
+		"backup_type":                 backupType,
+		"backup_type_chain":           job.BackupTypeChain,
+		"encryption":                  job.Encryption,
+		"compression":                 job.Compression,
+		"retention_count":             job.RetentionCount,
+		"retention_days":              job.RetentionDays,
+		"container_mode":              job.ContainerMode,
+		"container_image_digest_only": job.ContainerImageDigestOnly,
+		"vm_mode":                     job.VMMode,
+		"notify_on":                   job.NotifyOn,
+		"verify_backup":               job.VerifyBackup,
+		"items":                       manifestItems,
+		"items_done":                  itemsDone,
+		"items_failed":                itemsFailed,
+		"size_bytes":                  totalSize,
+		"verified":                    job.VerifyBackup,
+		"timestamp":                   timestamp,
+		"created_at":                  time.Now().UTC().Format(time.RFC3339),
 	}
 	if len(itemChecksums) > 0 {
 		manifest["checksums"] = itemChecksums
@@ -8202,20 +8219,22 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			if v, ok := b["verify_backup"].(bool); ok {
 				verifyBackup = v
 			}
+			containerImageDigestOnly, _ := b["container_image_digest_only"].(bool)
 
 			job = db.Job{
-				Name:            jobName,
-				Enabled:         false,
-				BackupTypeChain: chain,
-				RetentionCount:  retentionCount,
-				RetentionDays:   retentionDays,
-				Compression:     compression,
-				Encryption:      encryption,
-				ContainerMode:   containerMode,
-				VMMode:          vmMode,
-				NotifyOn:        notifyOn,
-				VerifyBackup:    verifyBackup,
-				StorageDestID:   storageDestID,
+				Name:                     jobName,
+				Enabled:                  false,
+				BackupTypeChain:          chain,
+				RetentionCount:           retentionCount,
+				RetentionDays:            retentionDays,
+				Compression:              compression,
+				Encryption:               encryption,
+				ContainerMode:            containerMode,
+				ContainerImageDigestOnly: containerImageDigestOnly,
+				VMMode:                   vmMode,
+				NotifyOn:                 notifyOn,
+				VerifyBackup:             verifyBackup,
+				StorageDestID:            storageDestID,
 			}
 			job.ID, err = r.db.CreateJob(job)
 			if err != nil {

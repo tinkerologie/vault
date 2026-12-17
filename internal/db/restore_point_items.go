@@ -1,6 +1,23 @@
 package db
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
+
+// Classic container image formats recorded in RestorePoint.Metadata under
+// "item_image_formats" (#665, ADR 0018).
+const (
+	ImageFormatArchive = "archive"
+	ImageFormatDigest  = "digest"
+)
+
+// IsSupportedImageFormat reports whether a recorded container image format
+// value is understood by this version of Vault. Empty means legacy/untagged
+// (archive behavior).
+func IsSupportedImageFormat(format string) bool {
+	return format == "" || format == ImageFormatArchive || format == ImageFormatDigest
+}
 
 // BackedUpItems reports which item names a restore point actually contains,
 // derived from the per-item membership recorded in its metadata when the
@@ -110,4 +127,82 @@ func (rp RestorePoint) RecordedItemTypes() map[string]string {
 		}
 	}
 	return types
+}
+
+// ItemImageFormats returns the per-item classic container image format
+// recorded in rp.Metadata["item_image_formats"] ("archive", "digest", or any
+// unrecognized/non-string value so compatibility gates can reject it).
+func (rp RestorePoint) ItemImageFormats() map[string]string {
+	if rp.Metadata == "" {
+		return nil
+	}
+	var meta struct {
+		ItemImageFormats map[string]json.RawMessage `json:"item_image_formats"`
+	}
+	if err := json.Unmarshal([]byte(rp.Metadata), &meta); err != nil || len(meta.ItemImageFormats) == 0 {
+		return nil
+	}
+	formats := make(map[string]string, len(meta.ItemImageFormats))
+	for name, raw := range meta.ItemImageFormats {
+		if name == "" {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			if s != "" {
+				formats[name] = s
+			}
+			continue
+		}
+		if trimmed := strings.TrimSpace(string(raw)); trimmed != "" && trimmed != "null" {
+			formats[name] = trimmed
+		}
+	}
+	if len(formats) == 0 {
+		return nil
+	}
+	return formats
+}
+
+// ItemImageDigests returns the per-item canonical immutable container image
+// digests recorded in rp.Metadata["item_image_digests"].
+func (rp RestorePoint) ItemImageDigests() map[string]string {
+	if rp.Metadata == "" {
+		return nil
+	}
+	var meta struct {
+		ItemImageDigests map[string]string `json:"item_image_digests"`
+	}
+	if err := json.Unmarshal([]byte(rp.Metadata), &meta); err != nil || len(meta.ItemImageDigests) == 0 {
+		return nil
+	}
+	digests := make(map[string]string, len(meta.ItemImageDigests))
+	for name, digest := range meta.ItemImageDigests {
+		if name != "" && digest != "" {
+			digests[name] = digest
+		}
+	}
+	if len(digests) == 0 {
+		return nil
+	}
+	return digests
+}
+
+// UnsupportedImageFormats returns any entries from rp.ItemImageFormats() whose
+// format is non-empty and not supported by this version of Vault.
+func (rp RestorePoint) UnsupportedImageFormats() map[string]string {
+	formats := rp.ItemImageFormats()
+	if len(formats) == 0 {
+		return nil
+	}
+	var unsupported map[string]string
+	for name, format := range formats {
+		if format != "" && !IsSupportedImageFormat(format) {
+			if unsupported == nil {
+				unsupported = make(map[string]string)
+			}
+			unsupported[name] = format
+		}
+	}
+	return unsupported
 }

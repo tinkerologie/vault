@@ -352,6 +352,9 @@ func containerItemSettings(job db.Job, settings map[string]any, globalExcludes [
 	if db.KeepRunning(settings) {
 		out["no_stop"] = true
 	}
+	if job.ContainerImageDigestOnly {
+		out[engine.SettingContainerImageDigestOnly] = true
+	}
 	// Merge here rather than in the engine: this is the only layer with
 	// both the settings table and the per-item blob, and every engine
 	// consumer already reads exclude_paths, so they all pick the global
@@ -372,4 +375,48 @@ func containerItemSettings(job db.Job, settings map[string]any, globalExcludes [
 		out["database_dump"] = dd
 	}
 	return out
+}
+
+// noteContainerImageCapture records a classic container capture's effective
+// image format, digest, and any archive-fallback warning on resEntry and in
+// the run log (#665, ADR 0018). A fallback to image.tar is a warning only and
+// never downgrades the Backup Run to a Partial Backup.
+func (r *Runner) noteContainerImageCapture(runID int64, itemName string, resEntry map[string]any, result *engine.BackupResult) {
+	if result == nil {
+		return
+	}
+	if fmtStr, ok := result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" {
+		if resEntry != nil {
+			resEntry["container_image_format"] = fmtStr
+		}
+	}
+	if digestStr, ok := result.Meta[engine.MetaContainerImageDigest].(string); ok && digestStr != "" {
+		if resEntry != nil {
+			resEntry["container_image_digest"] = digestStr
+		}
+	}
+	if warn, ok := result.Meta[engine.MetaContainerImageFallback].(string); ok && warn != "" {
+		if resEntry != nil {
+			resEntry["image_fallback_warning"] = warn
+		}
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Container %s fell back to saving image archive: %s", itemName, warn),
+			map[string]any{"item_name": itemName, "image_fallback_warning": warn})
+	}
+}
+
+// recordContainerImageResult records classic container image metadata onto the
+// run's Restore Point maps (skipped for Deduplicated Destinations, which store
+// image metadata inside chunked manifests) and logs any archive-fallback warning.
+func (r *Runner) recordContainerImageResult(runID int64, itemName string, dedupDest bool, resEntry map[string]any, result *engine.BackupResult, itemImageFormats, itemImageDigests map[string]string) {
+	if dedupDest || result == nil {
+		return
+	}
+	r.noteContainerImageCapture(runID, itemName, resEntry, result)
+	if fmtStr, ok := result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" && itemImageFormats != nil {
+		itemImageFormats[itemName] = fmtStr
+	}
+	if digestStr, ok := result.Meta[engine.MetaContainerImageDigest].(string); ok && digestStr != "" && itemImageDigests != nil {
+		itemImageDigests[itemName] = digestStr
+	}
 }

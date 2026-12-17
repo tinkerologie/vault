@@ -652,6 +652,9 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 			itemsWithDumpFailures++
 		}
 		r.noteSnapshotResume(runID, c.dbItem.ItemName, resEntry, c.result)
+		if c.dbItem.ItemType == "container" {
+			r.noteContainerImageCapture(runID, c.dbItem.ItemName, resEntry, c.result)
+		}
 		markVaultRestarted(vaultRestarted, c.dbItem.ItemName, c.result)
 		maps.Copy(resEntry, c.vmMeta)
 		baseItemResults = append(baseItemResults, resEntry)
@@ -1599,6 +1602,8 @@ func (r *Runner) deliverCapturedItemsToDest(
 		itemTypes        = make(map[string]string, len(captured))
 		itemChecksums    = make(map[string]map[string]string)
 		itemManifests    = make(map[string]string)
+		itemImageFormats = make(map[string]string)
+		itemImageDigests = make(map[string]string)
 		vmCheckpoints    = make(map[string]string)
 		zfsSnapshots     = make(map[string]string)
 		dedupVerified    bool
@@ -1691,6 +1696,14 @@ func (r *Runner) deliverCapturedItemsToDest(
 				vmCheckpoints[c.dbItem.ItemName] = cp
 			}
 		}
+		if c.dbItem.ItemType == "container" && !t.dest.DedupEnabled && c.result != nil {
+			if fmtStr, ok := c.result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" {
+				itemImageFormats[c.dbItem.ItemName] = fmtStr
+			}
+			if digestStr, ok := c.result.Meta[engine.MetaContainerImageDigest].(string); ok && digestStr != "" {
+				itemImageDigests[c.dbItem.ItemName] = digestStr
+			}
+		}
 	}
 
 	t.completedAt = time.Now().UTC()
@@ -1749,6 +1762,14 @@ func (r *Runner) deliverCapturedItemsToDest(
 		}
 		if len(zfsSnapshots) > 0 {
 			rpMeta["zfs_snapshots"] = zfsSnapshots
+		}
+		if !t.dest.DedupEnabled {
+			if len(itemImageFormats) > 0 {
+				rpMeta["item_image_formats"] = itemImageFormats
+			}
+			if len(itemImageDigests) > 0 {
+				rpMeta["item_image_digests"] = itemImageDigests
+			}
 		}
 		if len(itemManifests) > 0 {
 			rpMeta["item_manifests"] = itemManifests

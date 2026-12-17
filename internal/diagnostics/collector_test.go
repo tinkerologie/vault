@@ -627,3 +627,32 @@ func TestCPUFraction(t *testing.T) {
 		t.Fatalf("cpuFraction(1, 4) = %v, want 0.25", got)
 	}
 }
+
+func TestCollectIncludesContainerImageDigestOnly(t *testing.T) {
+	t.Parallel()
+	d := openTestDB(t)
+	destID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name:   "local",
+		Type:   "local",
+		Config: `{"path":"` + t.TempDir() + `"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination: %v", err)
+	}
+	if _, err := d.CreateJob(db.Job{
+		Name:                     "digest-diag-job",
+		StorageDestID:            destID,
+		BackupTypeChain:          "full",
+		ContainerImageDigestOnly: true,
+	}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	c := NewCollector(d, nil, "test", nil)
+	report, err := c.Collect()
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(report.Jobs) != 1 || !report.Jobs[0].ContainerImageDigestOnly {
+		t.Fatalf("diagnostics Jobs = %+v, want ContainerImageDigestOnly=true", report.Jobs)
+	}
+}
