@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -191,13 +193,50 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		bytesRead    int64
 		failures     []string
 	)
+	for itemName, format := range rp.UnsupportedImageFormats() {
+		filesFailed++
+		failures = append(failures, fmt.Sprintf("%s: unsupported container image format %q — upgrade Vault to verify this restore point", itemName, format))
+	}
+	recordedDigests := rp.ItemImageDigests()
+	digestRefItems := map[string]string{}
+	for itemName, format := range rp.ItemImageFormats() {
+		if format != db.ImageFormatDigest {
+			continue
+		}
+		plainKey := path.Join(itemName, engine.ContainerImageRefFile)
+		ageKey := path.Join(itemName, engine.ContainerImageRefFile+".age")
+		_, hasPlain := expected[plainKey]
+		_, hasAge := expected[ageKey]
+		switch {
+		case hasPlain && hasAge:
+			filesFailed++
+			failures = append(failures, fmt.Sprintf("%s: ambiguous %s (both plaintext and encrypted checksums present)", itemName, engine.ContainerImageRefFile))
+		case hasPlain:
+			digestRefItems[plainKey] = itemName
+		case hasAge:
+			digestRefItems[ageKey] = itemName
+		default:
+			filesFailed++
+			failures = append(failures, fmt.Sprintf("%s/%s: missing recorded checksum for digest-only container", itemName, engine.ContainerImageRefFile))
+		}
+	}
+	var passphrase string
+	if len(digestRefItems) > 0 {
+		passphrase = r.resolvePassphrase()
+	}
+
 	for storageRelPath, want := range expected {
 		if ctx.Err() != nil {
 			r.finishVerifyCancelled(verifyID, filesChecked, filesFailed, bytesRead)
 			return
 		}
 		fullPath := path.Join(rp.StoragePath, storageRelPath)
-		result := r.verifyOneFile(ctx, adapter, fullPath, want, mode)
+		var result VerifyResult
+		if itemName, isDigestRef := digestRefItems[storageRelPath]; isDigestRef {
+			result = r.verifyDigestImageRefFile(ctx, adapter, fullPath, want, recordedDigests[itemName], passphrase)
+		} else {
+			result = r.verifyOneFile(ctx, adapter, fullPath, want, mode)
+		}
 		if ctx.Err() != nil {
 			r.finishVerifyCancelled(verifyID, filesChecked, filesFailed, bytesRead+result.Size)
 			return
@@ -496,6 +535,95 @@ func (r *Runner) verifyOneFile(ctx context.Context, adapter storage.Adapter, sto
 		}
 	}
 	return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: n}
+}
+
+const maxEncryptedImageRefBytes = 2 * engine.MaxContainerImageRefBytes
+
+// verifyDigestImageRefFile validates a classic digest-only container's
+// image_ref.json (or image_ref.json.age) strictly offline: checks presence
+// and size, reads bounded bytes, verifies SHA-256 against the recorded
+// checksum, decrypts when .age, validates JSON structure and canonical
+// sha256 digest via engine.ParseContainerImageRef, and confirms consistency
+// with the Restore Point's recorded item_image_digests entry (#877).
+func (r *Runner) verifyDigestImageRefFile(ctx context.Context, adapter storage.Adapter, storagePath string, want recordedChecksum, recordedDigest, passphrase string) VerifyResult {
+	info, err := adapter.Stat(storagePath)
+	if err != nil {
+		return VerifyResult{Path: storagePath, Err: fmt.Errorf("stat: %w", err)}
+	}
+	if want.Size > 0 && info.Size != want.Size {
+		return VerifyResult{Path: storagePath, Err: fmt.Errorf("size mismatch: storage=%d, recorded=%d", info.Size, want.Size)}
+	}
+	if info.Size <= 0 {
+		return VerifyResult{Path: storagePath, Err: fmt.Errorf("%s is empty", path.Base(storagePath))}
+	}
+	if info.Size > maxEncryptedImageRefBytes {
+		return VerifyResult{Path: storagePath, Err: fmt.Errorf("%s exceeds %d-byte limit", path.Base(storagePath), maxEncryptedImageRefBytes)}
+	}
+	rc, err := storage.ReadContext(ctx, adapter, storagePath)
+	if err != nil {
+		return VerifyResult{Path: storagePath, Err: fmt.Errorf("read: %w", err)}
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(&verifyCtxReader{ctx: ctx, r: rc}, maxEncryptedImageRefBytes+1))
+	_ = rc.Close()
+	if readErr != nil {
+		return VerifyResult{Path: storagePath, Size: int64(len(raw)), Err: fmt.Errorf("stream: %w", readErr)}
+	}
+	if len(raw) > maxEncryptedImageRefBytes {
+		return VerifyResult{Path: storagePath, Size: int64(len(raw)), Err: fmt.Errorf("%s exceeds %d-byte limit", path.Base(storagePath), maxEncryptedImageRefBytes)}
+	}
+	sum := sha256.Sum256(raw)
+	actual := hex.EncodeToString(sum[:])
+	if want.SHA256 != "" && actual != want.SHA256 {
+		return VerifyResult{
+			Path:     storagePath,
+			Expected: want.SHA256,
+			Actual:   actual,
+			Size:     int64(len(raw)),
+			Err:      errors.New("checksum mismatch"),
+		}
+	}
+	ref, err := parseStoredImageRefBytes(path.Base(storagePath), raw, passphrase)
+	if err != nil {
+		return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: err}
+	}
+	if recordedDigest != "" {
+		canonicalRecorded, err := engine.ParseCanonicalSHA256Digest(recordedDigest)
+		if err != nil {
+			return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: fmt.Errorf("invalid recorded image digest metadata: %w", err)}
+		}
+		if ref.Digest != canonicalRecorded {
+			return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw)), Err: fmt.Errorf("image_ref.json digest %q does not match recorded digest %q", ref.Digest, canonicalRecorded)}
+		}
+	}
+	return VerifyResult{Path: storagePath, Expected: want.SHA256, Actual: actual, Size: int64(len(raw))}
+}
+
+// VerifyUploadedImageRefBytes validates a read-back image_ref.json (or
+// image_ref.json.age) payload strictly offline for post-backup verification
+// (#877). Non-image_ref files are a no-op.
+func VerifyUploadedImageRefBytes(fileName string, raw []byte, passphrase string) error {
+	if localRestoreName(path.Base(fileName)) != engine.ContainerImageRefFile {
+		return nil
+	}
+	_, err := parseStoredImageRefBytes(path.Base(fileName), raw, passphrase)
+	return err
+}
+
+func parseStoredImageRefBytes(baseName string, raw []byte, passphrase string) (engine.ContainerImageRef, error) {
+	plainReader, closePlain, _, err := OpenStoredStream(bytes.NewReader(raw), baseName, passphrase)
+	if err != nil {
+		return engine.ContainerImageRef{}, fmt.Errorf("opening %s: %w", baseName, err)
+	}
+	plaintext, readErr := bounded.ReadAll(plainReader, engine.MaxContainerImageRefBytes)
+	_ = closePlain()
+	if readErr != nil {
+		return engine.ContainerImageRef{}, fmt.Errorf("reading %s: %w", baseName, readErr)
+	}
+	ref, err := engine.ParseContainerImageRef(plaintext)
+	if err != nil {
+		return engine.ContainerImageRef{}, fmt.Errorf("validating %s: %w", engine.ContainerImageRefFile, err)
+	}
+	return ref, nil
 }
 
 // verifyCtxReader stops a verification read between buffers once ctx is

@@ -1944,6 +1944,15 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	if isolatedDrill && restoreDest == "" {
 		return fmt.Errorf("isolated restore drill requires an explicit isolated destination")
 	}
+	if isolatedDrill {
+		if hasImageRef {
+			if _, err := backupImageRef(inspect.Config.Image, []string{imageRef.Digest}); err != nil {
+				return fmt.Errorf("validating %s against config.json: %w", ContainerImageRefFile, err)
+			}
+		} else if digestOnly, _ := item.Settings[SettingContainerImageDigestOnly].(bool); digestOnly {
+			return fmt.Errorf("missing required %s for digest-only container", ContainerImageRefFile)
+		}
+	}
 	if err := inspect.checkStructuredRestorePlan(ctx, item, restoreDest); err != nil {
 		return err
 	}

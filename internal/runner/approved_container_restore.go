@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/crypto"
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -105,6 +106,15 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 		return work, nil
 	}
 
+	if format := plan.Point.ItemImageFormats()[plan.Item.ItemName]; format != "" && !db.IsSupportedImageFormat(format) {
+		return work, fmt.Errorf("cannot restore %s: unsupported container image format %q — upgrade Vault to restore this backup", plan.Item.ItemName, format)
+	}
+	for _, step := range plan.Steps {
+		if format := step.Point.ItemImageFormats()[plan.Item.ItemName]; format != "" && !db.IsSupportedImageFormat(format) {
+			return work, fmt.Errorf("cannot restore %s: unsupported container image format %q — upgrade Vault to restore this backup", plan.Item.ItemName, format)
+		}
+	}
+
 	remaining := 16 << 20
 	var steps []engine.ContainerBackupMetadata
 	for _, step := range plan.Steps {
@@ -123,6 +133,8 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 				target = &metadata.Volumes
 			case "template.xml":
 				target = &metadata.Template
+			case engine.ContainerImageRefFile:
+				target = &metadata.ImageRef
 			default:
 				continue
 			}
