@@ -1862,8 +1862,15 @@ func (r *Runner) deliverCapturedItemsToDest(
 			localDone := t.itemsDone
 			localFailed := t.itemsFailed + captureFailedCount
 			localSize := t.sizeBytes
+			var manifestImg manifestImageMeta
+			if !localDest.DedupEnabled {
+				manifestImg = manifestImageMeta{
+					formats: itemImageFormats,
+					digests: itemImageDigests,
+				}
+			}
 			r.runFinalizationStep(fmt.Sprintf("manifest-dest-%d", localDest.ID), job.ID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
-				r.writeManifest(stepCtx, localDest, localBase, job, allItems, runID, localBT, localDone, localFailed, localSize, itemChecksums, itemManifests, timestamp, encryptPassphrase)
+				r.writeManifest(stepCtx, localDest, localBase, job, allItems, runID, localBT, localDone, localFailed, localSize, itemChecksums, itemManifests, timestamp, encryptPassphrase, manifestImg)
 			})
 		}
 	}

@@ -2482,8 +2482,15 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// persisted (CreateRestorePoint above), so a bounded/abandoned manifest
 		// write only degrades out-of-band recovery, not normal DB-driven restore.
 		manifestDest := dest // stable copy for closure
+		var manifestImg manifestImageMeta
+		if !manifestDest.DedupEnabled {
+			manifestImg = manifestImageMeta{
+				formats: itemImageFormats,
+				digests: itemImageDigests,
+			}
+		}
 		r.runFinalizationStep("manifest", jobID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
-			r.writeManifest(stepCtx, manifestDest, basePath, job, items, runID, btResult.BackupType, itemsDone, itemsFailed, totalSize, itemChecksums, itemManifests, timestamp, encryptPassphrase)
+			r.writeManifest(stepCtx, manifestDest, basePath, job, items, runID, btResult.BackupType, itemsDone, itemsFailed, totalSize, itemChecksums, itemManifests, timestamp, encryptPassphrase, manifestImg)
 		})
 
 		// Auto-backup the SQLite database to a centralised storage location.
@@ -5257,6 +5264,9 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 	if isUnrepairedAppdataRestorePoint(restorePoint) {
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
+	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
+		return err
+	}
 	flashOpts, isFlash, err := r.FlashRestorePoint(restorePoint, itemName, itemType)
 	if err != nil {
 		return err
@@ -5289,6 +5299,9 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		chain, failure := walkRestoreChain(ctx, r.db, restorePoint, 0)
 		if failure != nil {
 			return fmt.Errorf("building restore chain: %w", failure)
+		}
+		if err := checkChainImageFormatSupported(chain, itemName); err != nil {
+			return err
 		}
 		// Dedup restore points (folder, container, plugin) carry a COMPLETE
 		// manifest — BackupChunked walks the item and, for differential/
@@ -6267,6 +6280,9 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	if isUnrepairedAppdataRestorePoint(restorePoint) {
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
+	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
+		return err
+	}
 	manifestID, chunked, err := lookupItemManifest(restorePoint, itemName)
 	if err != nil {
 		return err
@@ -7080,7 +7096,7 @@ func (r *Runner) ResolvePassphrase() string {
 // destination has dedup enabled; pass nil/empty for non-dedup jobs. Without
 // it, restoring an imported dedup backup on another instance can't resolve
 // chunks because the manifest-ID linkage lives only in the local DB.
-func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, basePath string, job db.Job, items []db.JobItem, runID int64, backupType string, itemsDone, itemsFailed int, totalSize int64, itemChecksums map[string]map[string]string, itemManifests map[string]string, timestamp string, encryptPassphrase string) {
+func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, basePath string, job db.Job, items []db.JobItem, runID int64, backupType string, itemsDone, itemsFailed int, totalSize int64, itemChecksums map[string]map[string]string, itemManifests map[string]string, timestamp string, encryptPassphrase string, extra ...manifestImageMeta) {
 	// Serialize items so a future import can recreate JobItems with the
 	// correct type, name, and per-item settings (e.g. folder path,
 	// container exclude_paths, ZFS dataset). Without this, importing a
@@ -7099,8 +7115,14 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 		manifestItems = append(manifestItems, entry)
 	}
 
+	var imageMeta manifestImageMeta
+	if len(extra) > 0 {
+		imageMeta = extra[0]
+	}
+	manifestVersion := manifestVersionForRun(dest.DedupEnabled, imageMeta.formats)
+
 	manifest := map[string]any{
-		"version":                     manifestVersionCurrent,
+		"version":                     manifestVersion,
 		"job_name":                    job.Name,
 		"job_id":                      job.ID,
 		"run_id":                      runID,
@@ -7128,6 +7150,14 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 	}
 	if len(itemManifests) > 0 {
 		manifest["item_manifests"] = itemManifests
+	}
+	if !dest.DedupEnabled {
+		if len(imageMeta.formats) > 0 {
+			manifest["item_image_formats"] = imageMeta.formats
+		}
+		if len(imageMeta.digests) > 0 {
+			manifest["item_image_digests"] = imageMeta.digests
+		}
 	}
 
 	data, err := json.MarshalIndent(manifest, "", "  ")
@@ -7821,11 +7851,17 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 	return nil
 }
 
-// manifestVersionCurrent is the manifest.json schema version written by
-// writeManifest and the highest version this daemon knows how to import.
-// Manifests with a higher version (written by a newer Vault) are skipped
-// with a clear log line instead of being silently mis-parsed as legacy.
-const manifestVersionCurrent = 2
+// Manifest schema versions written by writeManifest and supported on import.
+// Archive-only and deduplicated Backup Runs stay on manifestVersionArchive (2)
+// for downgrade compatibility; classic runs containing at least one
+// Digest-Only Container Backup write manifestVersionDigestOnly (3) (#665, #876).
+// Manifests with a higher version (written by a newer Vault) are skipped with
+// an actionable upgrade warning instead of being silently mis-parsed as legacy.
+const (
+	manifestVersionArchive    = 2
+	manifestVersionDigestOnly = 3
+	manifestVersionCurrent    = manifestVersionDigestOnly
+)
 
 // manifestVersionTooNew reports whether a discovered manifest declares a
 // schema version newer than this daemon supports. A missing or non-numeric
@@ -8003,6 +8039,10 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 			}
 			if v, tooNew := manifestVersionTooNew(manifest); tooNew {
 				log.Printf("runner: scan: skipping %s: manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", manifestPath, v, manifestVersionCurrent)
+				continue
+			}
+			if err := manifestUnsupportedImageFormat(manifest); err != nil {
+				log.Printf("runner: scan: skipping %s: %v", manifestPath, err)
 				continue
 			}
 			// Add the storage path so the import handler knows where this backup lives.
@@ -8205,6 +8245,10 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if v, tooNew := manifestVersionTooNew(b); tooNew {
 			log.Printf("runner: import: skipping %q (%s): manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", jobName, storagePath, v, manifestVersionCurrent)
+			continue
+		}
+		if err := manifestUnsupportedImageFormat(b); err != nil {
+			log.Printf("runner: import: skipping %q (%s): %v", jobName, storagePath, err)
 			continue
 		}
 		if backupType == "" {
@@ -8417,6 +8461,12 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if len(itemManifests) > 0 {
 			rpMeta["item_manifests"] = itemManifests
+		}
+		if itemFormats := extractManifestStringMap(b, "item_image_formats"); len(itemFormats) > 0 {
+			rpMeta["item_image_formats"] = itemFormats
+		}
+		if itemDigests := extractManifestStringMap(b, "item_image_digests"); len(itemDigests) > 0 {
+			rpMeta["item_image_digests"] = itemDigests
 		}
 		metaBytes, _ := json.Marshal(rpMeta)
 
