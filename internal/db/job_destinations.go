@@ -18,14 +18,13 @@ func (d *DB) ListJobDestinationsContext(ctx context.Context, jobID int64) ([]Job
 
 func listJobDestinations(ctx context.Context, q jobSQL, jobID int64) ([]JobDestination, error) {
 	rows, err := q.QueryContext(ctx, `
-		SELECT jd.id, jd.job_id, jd.storage_dest_id, COALESCE(sd.name, ''),
-		       jd.inherit_retention, jd.retention_count, jd.retention_days,
-		       jd.keep_latest, jd.keep_daily, jd.keep_weekly, jd.keep_monthly, jd.keep_yearly,
-		       jd.sort_order, jd.created_at
-		  FROM job_destinations jd
-		  LEFT JOIN storage_destinations sd ON sd.id = jd.storage_dest_id
-		 WHERE jd.job_id = ?
-		 ORDER BY jd.sort_order ASC, jd.id ASC`, jobID)
+		SELECT id, job_id, storage_dest_id,
+		       inherit_retention, retention_count, retention_days,
+		       keep_latest, keep_daily, keep_weekly, keep_monthly, keep_yearly,
+		       sort_order, created_at
+		  FROM job_destinations
+		 WHERE job_id = ?
+		 ORDER BY sort_order ASC, id ASC`, jobID)
 	if err != nil {
 		return nil, fmt.Errorf("list job destinations for job %d: %w", jobID, err)
 	}
@@ -34,7 +33,7 @@ func listJobDestinations(ctx context.Context, q jobSQL, jobID int64) ([]JobDesti
 	for rows.Next() {
 		var jd JobDestination
 		if err := rows.Scan(
-			&jd.ID, &jd.JobID, &jd.StorageDestID, &jd.StorageDestName,
+			&jd.ID, &jd.JobID, &jd.StorageDestID,
 			&jd.InheritRetention, &jd.RetentionCount, &jd.RetentionDays,
 			&jd.KeepLatest, &jd.KeepDaily, &jd.KeepWeekly, &jd.KeepMonthly, &jd.KeepYearly,
 			&jd.SortOrder, &jd.CreatedAt,
@@ -46,18 +45,29 @@ func listJobDestinations(ctx context.Context, q jobSQL, jobID int64) ([]JobDesti
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate job destinations: %w", err)
 	}
+	// Close rows before issuing the follow-up name query so single-connection
+	// SQLite pools (SetMaxOpenConns(1)) never deadlock.
+	_ = rows.Close()
+	if len(out) > 0 {
+		names, err := loadStorageDestinationNames(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			out[i].StorageDestName = names[out[i].StorageDestID]
+		}
+	}
 	return out, nil
 }
 
 func (d *DB) allJobDestinations(ctx context.Context) (map[int64][]JobDestination, error) {
 	rows, err := d.QueryContext(ctx, `
-		SELECT jd.id, jd.job_id, jd.storage_dest_id, COALESCE(sd.name, ''),
-		       jd.inherit_retention, jd.retention_count, jd.retention_days,
-		       jd.keep_latest, jd.keep_daily, jd.keep_weekly, jd.keep_monthly, jd.keep_yearly,
-		       jd.sort_order, jd.created_at
-		  FROM job_destinations jd
-		  LEFT JOIN storage_destinations sd ON sd.id = jd.storage_dest_id
-		 ORDER BY jd.job_id ASC, jd.sort_order ASC, jd.id ASC`)
+		SELECT id, job_id, storage_dest_id,
+		       inherit_retention, retention_count, retention_days,
+		       keep_latest, keep_daily, keep_weekly, keep_monthly, keep_yearly,
+		       sort_order, created_at
+		  FROM job_destinations
+		 ORDER BY job_id ASC, sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list all job destinations: %w", err)
 	}
@@ -66,7 +76,7 @@ func (d *DB) allJobDestinations(ctx context.Context) (map[int64][]JobDestination
 	for rows.Next() {
 		var jd JobDestination
 		if err := rows.Scan(
-			&jd.ID, &jd.JobID, &jd.StorageDestID, &jd.StorageDestName,
+			&jd.ID, &jd.JobID, &jd.StorageDestID,
 			&jd.InheritRetention, &jd.RetentionCount, &jd.RetentionDays,
 			&jd.KeepLatest, &jd.KeepDaily, &jd.KeepWeekly, &jd.KeepMonthly, &jd.KeepYearly,
 			&jd.SortOrder, &jd.CreatedAt,
@@ -78,7 +88,43 @@ func (d *DB) allJobDestinations(ctx context.Context) (map[int64][]JobDestination
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate job destinations: %w", err)
 	}
+	// Close rows before issuing the follow-up name query so single-connection
+	// SQLite pools (SetMaxOpenConns(1)) never deadlock.
+	_ = rows.Close()
+	if len(byJob) > 0 {
+		names, err := loadStorageDestinationNames(ctx, d)
+		if err != nil {
+			return nil, err
+		}
+		for jobID, slice := range byJob {
+			for i := range slice {
+				slice[i].StorageDestName = names[slice[i].StorageDestID]
+			}
+			byJob[jobID] = slice
+		}
+	}
 	return byJob, nil
+}
+
+func loadStorageDestinationNames(ctx context.Context, q jobSQL) (map[int64]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, name FROM storage_destinations`)
+	if err != nil {
+		return nil, fmt.Errorf("list storage destination names: %w", err)
+	}
+	defer rows.Close()
+	names := make(map[int64]string)
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, fmt.Errorf("scan storage destination name: %w", err)
+		}
+		names[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate storage destination names: %w", err)
+	}
+	return names, nil
 }
 
 func replaceJobDestinations(ctx context.Context, q jobSQL, jobID int64, dests []JobDestination) error {
