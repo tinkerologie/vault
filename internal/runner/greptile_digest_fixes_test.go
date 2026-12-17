@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/storage"
 )
 
 func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.T) {
@@ -574,5 +576,107 @@ func TestDigestOnlyChainRestore_RefusesMissingLatestImageRef(t *testing.T) {
 				t.Fatalf("live volume mutated during failed restore: %q, %v", got, err)
 			}
 		})
+	}
+}
+
+// TestImportBackups_DedupIncrementsStayParentlessAndApproved verifies that
+// importing consecutive deduplicated incremental manifests without their base
+// full backup keeps ParentRestorePointID = 0 so InspectRecovery treats each
+// self-contained dedup snapshot as confirmed rather than missing_full_backup
+// (#665 Greptile round 2).
+func TestImportBackups_DedupIncrementsStayParentlessAndApproved(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	storageRoot := t.TempDir()
+	destID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name:         "dedup-import-dest",
+		Type:         "local",
+		Config:       fmt.Sprintf(`{"path":%q}`, storageRoot),
+		DedupEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(d, nil, nil)
+	manifestHex1 := strings.Repeat("a", 64)
+	manifestHex2 := strings.Repeat("b", 64)
+	backups := []map[string]any{
+		{
+			"version":             float64(2),
+			"job_name":            "dedup-import-job",
+			"run_id":              float64(1),
+			"backup_type":         "incremental",
+			"backup_type_chain":   "incremental",
+			"storage_path":        "dedup-import-job/2026-12-17_10-00-00",
+			"parent_storage_path": "dedup-import-job/2026-12-17_09-00-00",
+			"timestamp":           "2026-12-17_10-00-00",
+			"created_at":          "2026-12-17T10:00:00Z",
+			"items":               []any{map[string]any{"name": "app", "type": "container", "id": "app"}},
+			"items_done":          float64(1),
+			"size_bytes":          float64(512),
+			"item_sizes":          map[string]any{"app": float64(512)},
+			"item_manifests":      map[string]any{"app": manifestHex1},
+		},
+		{
+			"version":             float64(2),
+			"job_name":            "dedup-import-job",
+			"run_id":              float64(2),
+			"backup_type":         "incremental",
+			"backup_type_chain":   "incremental",
+			"storage_path":        "dedup-import-job/2026-12-17_11-00-00",
+			"parent_storage_path": "dedup-import-job/2026-12-17_10-00-00",
+			"timestamp":           "2026-12-17_11-00-00",
+			"created_at":          "2026-12-17T11:00:00Z",
+			"items":               []any{map[string]any{"name": "app", "type": "container", "id": "app"}},
+			"items_done":          float64(1),
+			"size_bytes":          float64(512),
+			"item_sizes":          map[string]any{"app": float64(512)},
+			"item_manifests":      map[string]any{"app": manifestHex2},
+		},
+	}
+	for _, b := range backups {
+		sp := b["storage_path"].(string)
+		dir := filepath.Join(storageRoot, filepath.FromSlash(sp))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	imported, err := r.ImportBackups(destID, backups, "")
+	if err != nil || imported != 2 {
+		t.Fatalf("ImportBackups = (%d, %v), want (2, nil)", imported, err)
+	}
+
+	job, err := d.GetJobByName("dedup-import-job")
+	if err != nil {
+		t.Fatalf("GetJobByName: %v", err)
+	}
+	rps, err := d.ListRestorePoints(job.ID)
+	if err != nil || len(rps) != 2 {
+		t.Fatalf("ListRestorePoints = (%d, %v), want 2", len(rps), err)
+	}
+	for _, rp := range rps {
+		if rp.ParentRestorePointID != 0 {
+			t.Fatalf("imported dedup rp %d (%s) got ParentRestorePointID=%d, want 0", rp.ID, rp.StoragePath, rp.ParentRestorePointID)
+		}
+		ev, err := InspectRecovery(t.Context(), d, rp.ID, ItemSelection{ItemType: "container", ItemName: "app"}, func(a storage.Adapter) RecoveryMetadata { return a })
+		if err != nil {
+			t.Fatalf("InspectRecovery(%d): %v", rp.ID, err)
+		}
+		if ev.Chain.Status != Confirmed || ev.Chain.Reason != "" {
+			t.Fatalf("imported dedup rp %d chain = %+v, want Confirmed with empty reason", rp.ID, ev.Chain)
+		}
 	}
 }

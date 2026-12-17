@@ -561,6 +561,7 @@ type VerifyRun struct {
 	StartedAt      time.Time  `json:"started_at"`
 	CompletedAt    *time.Time `json:"completed_at"`
 	ErrorSummary   string     `json:"error_summary"`
+	Warnings       string     `json:"warnings,omitempty"`
 }
 
 // Anomaly represents a detected anomaly event in the system.

@@ -74,6 +74,7 @@ type RecoveryVerification struct {
 	StartedAt            *time.Time `json:"started_at,omitempty"`
 	CompletedAt          *time.Time `json:"completed_at,omitempty"`
 	VerifiedDuringBackup *bool      `json:"verified_during_backup"`
+	Warnings             string     `json:"warnings,omitempty"`
 }
 
 type restoreChainError struct {
@@ -281,6 +282,7 @@ func recoveryVerification(ctx context.Context, database *db.DB, point db.Restore
 			result.Mode = run.Mode
 		}
 		result.StartedAt, result.CompletedAt = &run.StartedAt, run.CompletedAt
+		result.Warnings = run.Warnings
 	}
 	return result
 }

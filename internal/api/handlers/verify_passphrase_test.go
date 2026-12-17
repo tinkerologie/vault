@@ -166,8 +166,8 @@ func TestVerifyRestorePoint_WithPassphrase(t *testing.T) {
 	if strings.Contains(bodyOK, backupPass) {
 		t.Fatalf("response echoed passphrase: %s", bodyOK)
 	}
-	if vrOK.Status != "passed" || vrOK.FilesFailed != 0 {
-		t.Fatalf("correct explicit passphrase: status=%q failed=%d summary=%q", vrOK.Status, vrOK.FilesFailed, vrOK.ErrorSummary)
+	if vrOK.Status != "passed" || vrOK.FilesFailed != 0 || vrOK.Warnings != "" {
+		t.Fatalf("correct explicit passphrase: status=%q failed=%d summary=%q warnings=%q", vrOK.Status, vrOK.FilesFailed, vrOK.ErrorSummary, vrOK.Warnings)
 	}
 
 	// 2. Wrong explicit passphrase fails and never leaks passphrase.
@@ -182,9 +182,27 @@ func TestVerifyRestorePoint_WithPassphrase(t *testing.T) {
 		t.Fatalf("error summary leaked passphrase: %q", vrWrong.ErrorSummary)
 	}
 
-	// 3. Omitting passphrase with a different host global passphrase passes locked (ciphertext verified).
+	// 3. Omitting passphrase with a different host global passphrase passes locked (ciphertext verified)
+	// and persists the warning so GetVerifyRun and verify-runs history APIs expose it (#665).
 	_, _, vrLocked := triggerAndWait(`{"mode":"quick"}`)
 	if vrLocked.Status != "passed" || vrLocked.FilesFailed != 0 {
 		t.Fatalf("locked default verify: status=%q failed=%d summary=%q, want passed", vrLocked.Status, vrLocked.FilesFailed, vrLocked.ErrorSummary)
+	}
+	if !strings.Contains(vrLocked.Warnings, "locked") {
+		t.Fatalf("locked default verify warnings = %q, want locked warning persisted", vrLocked.Warnings)
+	}
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/jobs/1/verify-runs/1", nil)
+	getReq = withURLParams(getReq, "id", strconv.FormatInt(jobID, 10), "vrid", strconv.FormatInt(vrLocked.ID, 10))
+	getW := httptest.NewRecorder()
+	h.GetVerifyRun(getW, getReq)
+	if getW.Code != http.StatusOK || !strings.Contains(getW.Body.String(), `"warnings"`) || !strings.Contains(getW.Body.String(), "locked") {
+		t.Fatalf("GetVerifyRun(%d) = %d %s, want warnings field with locked note", vrLocked.ID, getW.Code, getW.Body.String())
+	}
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/jobs/1/restore-points/1/verify-runs", nil)
+	listReq = withURLParams(listReq, "id", strconv.FormatInt(jobID, 10), "rpid", strconv.FormatInt(rpID, 10))
+	listW := httptest.NewRecorder()
+	h.ListRestorePointVerifyRuns(listW, listReq)
+	if listW.Code != http.StatusOK || !strings.Contains(listW.Body.String(), `"warnings"`) || !strings.Contains(listW.Body.String(), "locked") {
+		t.Fatalf("ListRestorePointVerifyRuns = %d %s, want warnings field with locked note", listW.Code, listW.Body.String())
 	}
 }

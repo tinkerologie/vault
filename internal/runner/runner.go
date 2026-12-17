@@ -7246,9 +7246,9 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 		if len(imageMeta.digests) > 0 {
 			manifest["item_image_digests"] = imageMeta.digests
 		}
-	}
-	if backupType != "full" && imageMeta.parentStoragePath != "" {
-		manifest["parent_storage_path"] = imageMeta.parentStoragePath
+		if backupType != "full" && imageMeta.parentStoragePath != "" {
+			manifest["parent_storage_path"] = imageMeta.parentStoragePath
+		}
 	}
 
 	data, err := json.MarshalIndent(manifest, "", "  ")
@@ -8591,8 +8591,27 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			continue
 		}
 
+		// For dedup backups the manifest carries item_manifests: a map of
+		// item name -> hex-encoded dedup manifest ID. Propagate it so the
+		// restore path's resolveManifestID lookup succeeds for imported
+		// dedup restore points. Without this, the row would appear in the
+		// UI but restore would fail (chunks unreachable, IDs lost).
+		itemManifests := map[string]string{}
+		if v, ok := b["item_manifests"].(map[string]any); ok {
+			for name, raw := range v {
+				if hexID, ok := raw.(string); ok && hexID != "" {
+					itemManifests[name] = hexID
+				}
+			}
+		}
+
+		// Reconnect parent links only for classic (non-dedup) restore points.
+		// Deduplicated restore points carry complete self-contained manifests
+		// and stay independent on import so standaloneImportedDedup approves
+		// them even when consecutive dedup increments are imported without
+		// their original full backup (#665).
 		var parentID int64
-		if cand.parentStoragePath != "" {
+		if len(itemManifests) == 0 && cand.parentStoragePath != "" {
 			if pid, ok := pathToRP[importRPKey{jobID: job.ID, storagePath: cand.parentStoragePath}]; ok && pid > 0 {
 				parentID = pid
 			}
@@ -8629,19 +8648,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			// Keep the original manifest items under a non-conflicting
 			// key for diagnostics / future use without breaking the UI.
 			rpMeta["manifest_items"] = rawItems
-		}
-		// For dedup backups the manifest carries item_manifests: a map of
-		// item name -> hex-encoded dedup manifest ID. Propagate it so the
-		// restore path's resolveManifestID lookup succeeds for imported
-		// dedup restore points. Without this, the row would appear in the
-		// UI but restore would fail (chunks unreachable, IDs lost).
-		itemManifests := map[string]string{}
-		if v, ok := b["item_manifests"].(map[string]any); ok {
-			for name, raw := range v {
-				if hexID, ok := raw.(string); ok && hexID != "" {
-					itemManifests[name] = hexID
-				}
-			}
 		}
 		if len(itemManifests) > 0 {
 			rpMeta["item_manifests"] = itemManifests
@@ -8686,7 +8692,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}] = rpID
 		if parentID > 0 {
 			parentByRPID[rpID] = parentID
-		} else if cand.parentStoragePath != "" {
+		} else if len(itemManifests) == 0 && cand.parentStoragePath != "" {
 			pendingLinks = append(pendingLinks, pendingImportParent{
 				rpID:              rpID,
 				jobID:             job.ID,

@@ -35,13 +35,23 @@ func (d *DB) UpdateVerifyRunProgress(id int64, filesChecked, filesFailed int, by
 // Any error_summary is truncated to a sane size (4 KiB) to keep the DB
 // row small.
 func (d *DB) FinishVerifyRun(id int64, status, errorSummary string) error {
+	return d.FinishVerifyRunWithWarnings(id, status, errorSummary, "")
+}
+
+// FinishVerifyRunWithWarnings records the terminal status, completion
+// timestamp, error summary, and any non-fatal warnings (such as locked
+// encrypted sidecars whose ciphertext integrity verified without decryption).
+func (d *DB) FinishVerifyRunWithWarnings(id int64, status, errorSummary, warnings string) error {
 	const maxSummary = 4096
 	if len(errorSummary) > maxSummary {
 		errorSummary = errorSummary[:maxSummary]
 	}
+	if len(warnings) > maxSummary {
+		warnings = warnings[:maxSummary]
+	}
 	_, err := d.Exec(
-		`UPDATE verify_runs SET status=?, completed_at=CURRENT_TIMESTAMP, error_summary=? WHERE id=?`,
-		status, errorSummary, id,
+		`UPDATE verify_runs SET status=?, completed_at=CURRENT_TIMESTAMP, error_summary=?, warnings=? WHERE id=?`,
+		status, errorSummary, warnings, id,
 	)
 	return err
 }
@@ -51,10 +61,10 @@ func (d *DB) GetVerifyRun(id int64) (VerifyRun, error) {
 	var v VerifyRun
 	err := d.QueryRow(
 		`SELECT id, restore_point_id, mode, status, files_checked, files_failed, bytes_read,
-		started_at, completed_at, COALESCE(error_summary, '')
+		started_at, completed_at, COALESCE(error_summary, ''), COALESCE(warnings, '')
 		FROM verify_runs WHERE id = ?`, id,
 	).Scan(&v.ID, &v.RestorePointID, &v.Mode, &v.Status, &v.FilesChecked, &v.FilesFailed,
-		&v.BytesRead, &v.StartedAt, &v.CompletedAt, &v.ErrorSummary)
+		&v.BytesRead, &v.StartedAt, &v.CompletedAt, &v.ErrorSummary, &v.Warnings)
 	if err == sql.ErrNoRows {
 		return v, ErrNotFound
 	}
@@ -71,7 +81,7 @@ func (d *DB) ListRecentVerifyRuns(limit int) ([]VerifyRun, error) {
 	}
 	rows, err := d.Query(
 		`SELECT id, restore_point_id, mode, status, files_checked, files_failed, bytes_read,
-		started_at, completed_at, COALESCE(error_summary, '')
+		started_at, completed_at, COALESCE(error_summary, ''), COALESCE(warnings, '')
 		FROM verify_runs
 		ORDER BY started_at DESC LIMIT ?`,
 		limit,
@@ -84,7 +94,7 @@ func (d *DB) ListRecentVerifyRuns(limit int) ([]VerifyRun, error) {
 	for rows.Next() {
 		var v VerifyRun
 		if err := rows.Scan(&v.ID, &v.RestorePointID, &v.Mode, &v.Status, &v.FilesChecked,
-			&v.FilesFailed, &v.BytesRead, &v.StartedAt, &v.CompletedAt, &v.ErrorSummary); err != nil {
+			&v.FilesFailed, &v.BytesRead, &v.StartedAt, &v.CompletedAt, &v.ErrorSummary, &v.Warnings); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -111,7 +121,7 @@ func (d *DB) ListVerifyRunsForJob(jobID int64, limit int) ([]VerifyRun, error) {
 	rows, err := d.Query(
 		`SELECT vr.id, vr.restore_point_id, vr.mode, vr.status,
 		        vr.files_checked, vr.files_failed, vr.bytes_read,
-		        vr.started_at, vr.completed_at, COALESCE(vr.error_summary, '')
+		        vr.started_at, vr.completed_at, COALESCE(vr.error_summary, ''), COALESCE(vr.warnings, '')
 		FROM verify_runs vr
 		JOIN restore_points rp ON rp.id = vr.restore_point_id
 		WHERE rp.job_id = ?
@@ -127,7 +137,7 @@ func (d *DB) ListVerifyRunsForJob(jobID int64, limit int) ([]VerifyRun, error) {
 		var v VerifyRun
 		if err := rows.Scan(&v.ID, &v.RestorePointID, &v.Mode, &v.Status,
 			&v.FilesChecked, &v.FilesFailed, &v.BytesRead,
-			&v.StartedAt, &v.CompletedAt, &v.ErrorSummary); err != nil {
+			&v.StartedAt, &v.CompletedAt, &v.ErrorSummary, &v.Warnings); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -147,7 +157,7 @@ func (d *DB) ListVerifyRunsForRestorePointContext(ctx context.Context, restorePo
 	}
 	rows, err := d.QueryContext(ctx,
 		`SELECT id, restore_point_id, mode, status, files_checked, files_failed, bytes_read,
-		started_at, completed_at, COALESCE(error_summary, '')
+		started_at, completed_at, COALESCE(error_summary, ''), COALESCE(warnings, '')
 		FROM verify_runs WHERE restore_point_id = ?
 		ORDER BY started_at DESC, id DESC LIMIT ?`,
 		restorePointID, limit,
@@ -160,7 +170,7 @@ func (d *DB) ListVerifyRunsForRestorePointContext(ctx context.Context, restorePo
 	for rows.Next() {
 		var v VerifyRun
 		if err := rows.Scan(&v.ID, &v.RestorePointID, &v.Mode, &v.Status, &v.FilesChecked,
-			&v.FilesFailed, &v.BytesRead, &v.StartedAt, &v.CompletedAt, &v.ErrorSummary); err != nil {
+			&v.FilesFailed, &v.BytesRead, &v.StartedAt, &v.CompletedAt, &v.ErrorSummary, &v.Warnings); err != nil {
 			return nil, err
 		}
 		out = append(out, v)

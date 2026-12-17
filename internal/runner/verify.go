@@ -299,7 +299,7 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		status = "failed"
 		summary = strings.Join(failures, "\n")
 	}
-	r.finishVerify(verifyID, status, summary)
+	r.finishVerifyWithWarnings(verifyID, status, summary, strings.Join(warnings, "\n"))
 	completeEvent := map[string]any{
 		"type":          "verify_complete",
 		"verify_run_id": verifyID,
@@ -714,7 +714,11 @@ func (v *verifyCtxReader) Read(p []byte) (int, error) {
 }
 
 func (r *Runner) finishVerify(verifyID int64, status, errorSummary string) {
-	if err := r.db.FinishVerifyRun(verifyID, status, errorSummary); err != nil {
+	r.finishVerifyWithWarnings(verifyID, status, errorSummary, "")
+}
+
+func (r *Runner) finishVerifyWithWarnings(verifyID int64, status, errorSummary, warnings string) {
+	if err := r.db.FinishVerifyRunWithWarnings(verifyID, status, errorSummary, warnings); err != nil {
 		log.Printf("runner: failed to mark verify run %d as %s: %v", verifyID, status, err)
 	}
 }
