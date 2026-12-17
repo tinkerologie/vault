@@ -1,11 +1,9 @@
 package runner
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
 )
@@ -102,39 +100,14 @@ func extractManifestStringMap(m map[string]any, key string) map[string]string {
 // for any item when itemName is empty). Callers invoke this before any storage
 // download, staging, Docker API call, or filesystem write (#665, #876).
 func checkRestorePointImageFormatSupported(rp db.RestorePoint, itemName string) error {
-	trimmed := strings.TrimSpace(rp.Metadata)
-	if trimmed == "" {
+	badItem, badFormat, err := rp.ValidateImageFormats(itemName)
+	if err == nil {
 		return nil
 	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(trimmed), &top); err == nil {
-		if raw, present := top["item_image_formats"]; present {
-			rawTrimmed := strings.TrimSpace(string(raw))
-			if rawTrimmed != "" && rawTrimmed != "null" {
-				var obj map[string]json.RawMessage
-				if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-					return fmt.Errorf("%w: restore point %d has malformed item_image_formats metadata — upgrade Vault to restore this backup", ErrUnsupportedImageFormat, rp.ID)
-				}
-			}
-		}
+	if badItem == "" {
+		return fmt.Errorf("%w: restore point %d has malformed item_image_formats metadata — upgrade Vault to restore this backup", ErrUnsupportedImageFormat, rp.ID)
 	}
-	unsupported := rp.UnsupportedImageFormats()
-	if len(unsupported) == 0 {
-		return nil
-	}
-	if itemName != "" {
-		if format, bad := unsupported[itemName]; bad {
-			return fmt.Errorf("%w: cannot restore %q from restore point %d: container image format %q is not supported by this daemon — upgrade Vault to restore this backup", ErrUnsupportedImageFormat, itemName, rp.ID, format)
-		}
-		return nil
-	}
-	names := make([]string, 0, len(unsupported))
-	for name := range unsupported {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	first := names[0]
-	return fmt.Errorf("%w: cannot restore %q from restore point %d: container image format %q is not supported by this daemon — upgrade Vault to restore this backup", ErrUnsupportedImageFormat, first, rp.ID, unsupported[first])
+	return fmt.Errorf("%w: cannot restore %q from restore point %d: container image format %q is not supported by this daemon — upgrade Vault to restore this backup", ErrUnsupportedImageFormat, badItem, rp.ID, badFormat)
 }
 
 // checkChainImageFormatSupported validates every step in a Backup Chain before

@@ -401,18 +401,24 @@ func (review ContainerRestoreReview) matches(other ContainerRestoreReview) bool 
 
 func readStagedContainerMetadata(dir string) (ContainerBackupMetadata, error) {
 	var result ContainerBackupMetadata
-	for name, target := range map[string]*[]byte{
-		"config.json": &result.Inspect, "volumes.json": &result.Volumes,
-		containerTemplateFile: &result.Template, ContainerImageRefFile: &result.ImageRef,
+	for _, entry := range []struct {
+		name   string
+		target *[]byte
+		limit  int64
+	}{
+		{"config.json", &result.Inspect, ContainerReviewMetadataLimit},
+		{"volumes.json", &result.Volumes, ContainerReviewMetadataLimit},
+		{containerTemplateFile, &result.Template, ContainerReviewMetadataLimit},
+		{ContainerImageRefFile, &result.ImageRef, MaxContainerImageRefBytes},
 	} {
-		file, err := os.Open(filepath.Join(dir, name)) // #nosec G304 -- fixed filenames within private restore staging
+		file, err := os.Open(filepath.Join(dir, entry.name)) // #nosec G304 -- fixed filenames within private restore staging
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
 			return ContainerBackupMetadata{}, err
 		}
-		*target, err = bounded.ReadAll(file, ContainerReviewMetadataLimit)
+		*entry.target, err = bounded.ReadAll(file, entry.limit)
 		_ = file.Close()
 		if err != nil {
 			return ContainerBackupMetadata{}, err

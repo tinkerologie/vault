@@ -707,33 +707,14 @@ var ErrUnsupportedImageFormat = errors.New("unsupported container image format")
 // when rrp.Metadata declares a malformed or unrecognized container image
 // format under item_image_formats.
 func unsupportedImageFormat(rrp RemoteRestorePoint) error {
-	trimmed := strings.TrimSpace(rrp.Metadata)
-	if trimmed == "" {
+	badItem, badFormat, err := (db.RestorePoint{Metadata: rrp.Metadata}).ValidateImageFormats("")
+	if err == nil {
 		return nil
 	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(trimmed), &top); err == nil {
-		if raw, present := top["item_image_formats"]; present {
-			rawTrimmed := strings.TrimSpace(string(raw))
-			if rawTrimmed != "" && rawTrimmed != "null" {
-				var obj map[string]json.RawMessage
-				if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-					return fmt.Errorf("%w: malformed item_image_formats metadata — upgrade Vault to sync this restore point", ErrUnsupportedImageFormat)
-				}
-			}
-		}
+	if badItem == "" {
+		return fmt.Errorf("%w: malformed item_image_formats metadata — upgrade Vault to sync this restore point", ErrUnsupportedImageFormat)
 	}
-	unsupported := (db.RestorePoint{Metadata: rrp.Metadata}).UnsupportedImageFormats()
-	if len(unsupported) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(unsupported))
-	for name := range unsupported {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	first := names[0]
-	return fmt.Errorf("%w: item %q declares %q — upgrade Vault to sync this restore point", ErrUnsupportedImageFormat, first, unsupported[first])
+	return fmt.Errorf("%w: item %q declares %q — upgrade Vault to sync this restore point", ErrUnsupportedImageFormat, badItem, badFormat)
 }
 
 // parentsFirst orders restore points so each one follows the parent it lists,

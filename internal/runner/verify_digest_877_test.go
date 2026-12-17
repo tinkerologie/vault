@@ -137,6 +137,23 @@ func TestUploadStagedFilesN_PostBackupVerifyImageRef(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("non_container_item_uploading_image_ref_filename_not_rejected", func(t *testing.T) {
+		tmpDir := stageDir(t, map[string][]byte{
+			engine.ContainerImageRefFile: []byte("arbitrary non-container user file"),
+		})
+		storagePath := "folders/post-verify-non-container/docs"
+		checksums, err := fx.r.uploadStagedFilesN(
+			context.Background(), fx.runID, tmpDir, fx.dest, storagePath,
+			true, "", "none", "folder", "docs", 2,
+		)
+		if err != nil {
+			t.Fatalf("uploadStagedFilesN for folder with image_ref.json should succeed, got: %v", err)
+		}
+		if checksums[engine.ContainerImageRefFile] == "" {
+			t.Fatalf("expected checksum for %s, got %v", engine.ContainerImageRefFile, checksums)
+		}
+	})
 }
 
 func TestBoundedCaptureWriter(t *testing.T) {

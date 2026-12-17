@@ -270,3 +270,96 @@ func TestResolveRunningImageDigest_FallbackCases(t *testing.T) {
 		}
 	})
 }
+
+func TestTaggedCanonicalDigestNormalization(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		taggedRef     string
+		wantCanonical string
+		dockerRepoDig string
+	}{
+		{
+			name:          "docker hub tagged canonical",
+			taggedRef:     "nginx:1.27@" + testDigestA,
+			wantCanonical: "docker.io/library/nginx@" + testDigestA,
+			dockerRepoDig: "nginx@" + testDigestA,
+		},
+		{
+			name:          "custom registry tagged canonical",
+			taggedRef:     "ghcr.io/org/app:v2@" + testDigestA,
+			wantCanonical: "ghcr.io/org/app@" + testDigestA,
+			dockerRepoDig: "ghcr.io/org/app@" + testDigestA,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotParsed, err := ParseCanonicalSHA256Digest(tc.taggedRef)
+			if err != nil {
+				t.Fatalf("ParseCanonicalSHA256Digest(%q) err = %v", tc.taggedRef, err)
+			}
+			if gotParsed != tc.wantCanonical {
+				t.Fatalf("ParseCanonicalSHA256Digest(%q) = %q, want %q", tc.taggedRef, gotParsed, tc.wantCanonical)
+			}
+
+			gotBackupRef, err := backupImageRef(tc.taggedRef, nil)
+			if err != nil {
+				t.Fatalf("backupImageRef(%q, nil) err = %v", tc.taggedRef, err)
+			}
+			if gotBackupRef != tc.wantCanonical {
+				t.Fatalf("backupImageRef(%q, nil) = %q, want %q", tc.taggedRef, gotBackupRef, tc.wantCanonical)
+			}
+
+			gotFromRepoDigests, err := backupImageRef(strings.Split(tc.taggedRef, "@")[0], []string{tc.taggedRef})
+			if err != nil {
+				t.Fatalf("backupImageRef(tag, [%q]) err = %v", tc.taggedRef, err)
+			}
+			if gotFromRepoDigests != tc.wantCanonical {
+				t.Fatalf("backupImageRef(tag, [%q]) = %q, want %q", tc.taggedRef, gotFromRepoDigests, tc.wantCanonical)
+			}
+
+			raw := `{"version":1,"disposition":"digest","image":"` + tc.taggedRef + `","digest":"` + tc.taggedRef + `"}`
+			ref, err := ParseContainerImageRef([]byte(raw))
+			if err != nil {
+				t.Fatalf("ParseContainerImageRef(%s) err = %v", raw, err)
+			}
+			if ref.Digest != tc.wantCanonical {
+				t.Fatalf("ParseContainerImageRef Digest = %q, want %q", ref.Digest, tc.wantCanonical)
+			}
+
+			// Simulate Docker daemon returning tagless RepoDigests after pull.
+			pulled := false
+			cli := &fakeDocker458{
+				imageInspect: func(_ context.Context, ref string) (client.ImageInspectResult, error) {
+					if !pulled {
+						return client.ImageInspectResult{}, errors.New("not found")
+					}
+					if ref != tc.wantCanonical {
+						return client.ImageInspectResult{}, errors.New("unexpected inspect ref: " + ref)
+					}
+					return client.ImageInspectResult{
+						InspectResponse: image.InspectResponse{
+							ID:          "sha256:pulled-id",
+							RepoDigests: []string{tc.dockerRepoDig},
+						},
+					}, nil
+				},
+				imagePull: func(_ context.Context, ref string) (client.ImagePullResponse, error) {
+					if ref != tc.wantCanonical {
+						return nil, errors.New("unexpected pull ref: " + ref)
+					}
+					pulled = true
+					return &fakePullResponse{Reader: strings.NewReader("")}, nil
+				},
+			}
+			if err := pinBackupImage(context.Background(), cli, tc.taggedRef, gotBackupRef); err != nil {
+				t.Fatalf("pinBackupImage(%q, %q) err = %v", tc.taggedRef, gotBackupRef, err)
+			}
+			if !pulled {
+				t.Fatalf("expected ImagePull to be invoked for %s", tc.wantCanonical)
+			}
+		})
+	}
+}

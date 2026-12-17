@@ -86,7 +86,7 @@ func ParseCanonicalSHA256Digest(digestRef string) (string, error) {
 			return "", fmt.Errorf("invalid hex character in sha256 digest %q", digestRef)
 		}
 	}
-	return canonical.String(), nil
+	return canonical.Name() + "@" + d.String(), nil
 }
 
 // ParseContainerImageRef strictly validates a classic image_ref.json sidecar

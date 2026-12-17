@@ -11,7 +11,6 @@ import (
 
 	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/crypto"
-	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -106,12 +105,12 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 		return work, nil
 	}
 
-	if format := plan.Point.ItemImageFormats()[plan.Item.ItemName]; format != "" && !db.IsSupportedImageFormat(format) {
-		return work, fmt.Errorf("cannot restore %s: unsupported container image format %q — upgrade Vault to restore this backup", plan.Item.ItemName, format)
+	if err := checkRestorePointImageFormatSupported(plan.Point, plan.Item.ItemName); err != nil {
+		return work, err
 	}
 	for _, step := range plan.Steps {
-		if format := step.Point.ItemImageFormats()[plan.Item.ItemName]; format != "" && !db.IsSupportedImageFormat(format) {
-			return work, fmt.Errorf("cannot restore %s: unsupported container image format %q — upgrade Vault to restore this backup", plan.Item.ItemName, format)
+		if err := checkRestorePointImageFormatSupported(step.Point, plan.Item.ItemName); err != nil {
+			return work, err
 		}
 	}
 
@@ -126,6 +125,7 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 			name := localRestoreName(filepath.Base(object.Path))
 			metadata.Files = append(metadata.Files, name)
 			var target *[]byte
+			fileLimit := engine.ContainerReviewMetadataLimit
 			switch name {
 			case "config.json":
 				target = &metadata.Inspect
@@ -135,10 +135,11 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 				target = &metadata.Template
 			case engine.ContainerImageRefFile:
 				target = &metadata.ImageRef
+				fileLimit = int64(engine.MaxContainerImageRefBytes)
 			default:
 				continue
 			}
-			*target, err = readApprovedRestoreMetadata(adapter, object, passphrase, min(engine.ContainerReviewMetadataLimit, int64(remaining)))
+			*target, err = readApprovedRestoreMetadata(adapter, object, passphrase, min(fileLimit, int64(remaining)))
 			if err != nil {
 				return work, fmt.Errorf("reading container metadata %s: %w", name, err)
 			}

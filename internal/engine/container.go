@@ -1398,6 +1398,9 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				}
 			}
 			if includeImage {
+				if inspect.Config == nil {
+					return fmt.Errorf("saving image: container %s has no config metadata", item.Name)
+				}
 				progress(item.Name, 40, "saving image")
 				imageName := inspect.Config.Image
 				imgReader, err := h.cli.ImageSave(ctx, []string{imageName})
@@ -1870,6 +1873,45 @@ func chunkedPrevBySource(parent *dedup.Manifest, mounts []container.MountPoint, 
 	return out
 }
 
+// pinAndSettleDigestImage resolves and pins the container's backup-time image
+// digest, calls ApprovalsSettled once image checks pass, and returns a rollback
+// callback that restores the previous local tag if the caller subsequently
+// returns a non-nil error. Shared by classic digest-only Restore and
+// RestorePreparedChunked (#665).
+func (h *ContainerHandler) pinAndSettleDigestImage(ctx context.Context, item BackupItem, image string, repoDigests []string, progress ProgressFunc, logPrefix string) (pinnedImage string, rollback func(error), err error) {
+	var priorImageID string
+	if _, digestErr := backupImageRef(image, repoDigests); digestErr == nil {
+		if priorImageID, err = tagTarget(ctx, h.cli, image); err != nil {
+			return "", nil, fmt.Errorf("container restore: %w; nothing was changed", err)
+		}
+	}
+	pinnedImage, err = h.resolveChunkedImage(ctx, item, image, repoDigests, progress)
+	if err != nil {
+		return "", nil, err
+	}
+	ApprovalsSettled(ctx)
+	if pinnedImage == "" {
+		return "", func(error) {}, nil
+	}
+	var pinnedID string
+	inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), imageTagRollbackTimeout)
+	if pinned, pErr := h.cli.ImageInspect(inspectCtx, pinnedImage); pErr == nil {
+		pinnedID = pinned.ID
+	}
+	cancelInspect()
+	rollback = func(retErr error) {
+		if retErr == nil {
+			return
+		}
+		if pinnedID == "" {
+			log.Printf("engine: %s: left %s as it is: the pinned image %s could not be inspected", logPrefix, image, pinnedImage)
+			return
+		}
+		restoreImageTag(ctx, h.cli, image, priorImageID, pinnedID)
+	}
+	return pinnedImage, rollback, nil
+}
+
 // Restore restores a Docker container from a backup directory:
 //  1. Loads the image from image.tar.
 //  2. Reads the saved config (full docker inspect JSON).
@@ -1970,36 +2012,13 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	// or volume mutation so ErrRestoreNeedsApproval aborts cleanly (ADR 0009,
 	// ADR 0018), mirroring RestorePreparedChunked.
 	if hasImageRef && !isolatedDrill {
-		var priorImageID string
-		if _, digestErr := backupImageRef(inspect.Config.Image, []string{imageRef.Digest}); digestErr == nil {
-			if priorImageID, err = tagTarget(ctx, h.cli, inspect.Config.Image); err != nil {
-				return fmt.Errorf("container restore: %w; nothing was changed", err)
-			}
-		}
-		inspect.pinnedImage, err = h.resolveChunkedImage(ctx, item, inspect.Config.Image, []string{imageRef.Digest}, progress)
+		var rollbackTag func(error)
+		inspect.pinnedImage, rollbackTag, err = h.pinAndSettleDigestImage(ctx, item, inspect.Config.Image, []string{imageRef.Digest}, progress, "digest-only restore")
 		if err != nil {
 			return err
 		}
 		inspect.digestOnly = true
-		ApprovalsSettled(ctx)
-		if inspect.pinnedImage != "" {
-			var pinnedID string
-			inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), imageTagRollbackTimeout)
-			if pinned, pErr := h.cli.ImageInspect(inspectCtx, inspect.pinnedImage); pErr == nil {
-				pinnedID = pinned.ID
-			}
-			cancelInspect()
-			defer func() {
-				if retErr == nil {
-					return
-				}
-				if pinnedID == "" {
-					log.Printf("engine: digest-only restore: left %s as it is: the pinned image %s could not be inspected", inspect.Config.Image, inspect.pinnedImage)
-					return
-				}
-				restoreImageTag(ctx, h.cli, inspect.Config.Image, priorImageID, pinnedID)
-			}()
-		}
+		defer func() { rollbackTag(retErr) }()
 	} else {
 		ApprovalsSettled(ctx)
 		if !isolatedDrill {
@@ -3386,35 +3405,12 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 				_ = json.Unmarshal(metaBody, &meta)
 			}
 		}
-		var priorImageID string
-		if _, digestErr := backupImageRef(inspect.Config.Image, meta.RepoDigests); digestErr == nil {
-			if priorImageID, err = tagTarget(ctx, h.cli, inspect.Config.Image); err != nil {
-				return fmt.Errorf("container restore: %w; nothing was changed", err)
-			}
-		}
-		inspect.pinnedImage, err = h.resolveChunkedImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress)
+		var rollbackTag func(error)
+		inspect.pinnedImage, rollbackTag, err = h.pinAndSettleDigestImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress, "chunked restore")
 		if err != nil {
 			return err
 		}
-		ApprovalsSettled(ctx)
-		if inspect.pinnedImage != "" {
-			var pinnedID string
-			inspectCtx, cancelInspect := context.WithTimeout(context.WithoutCancel(ctx), imageTagRollbackTimeout)
-			if pinned, pErr := h.cli.ImageInspect(inspectCtx, inspect.pinnedImage); pErr == nil {
-				pinnedID = pinned.ID
-			}
-			cancelInspect()
-			defer func() {
-				if retErr == nil {
-					return
-				}
-				if pinnedID == "" {
-					log.Printf("engine: chunked restore: left %s as it is: the pinned image %s could not be inspected", inspect.Config.Image, inspect.pinnedImage)
-					return
-				}
-				restoreImageTag(ctx, h.cli, inspect.Config.Image, priorImageID, pinnedID)
-			}()
-		}
+		defer func() { rollbackTag(retErr) }()
 	} else {
 		ApprovalsSettled(ctx)
 	}
