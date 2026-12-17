@@ -1106,6 +1106,13 @@ func (d *DB) DeleteRestorePoint(id int64) error {
 	return err
 }
 
+// SetRestorePointParent updates the parent_restore_point_id column for an
+// existing restore point (used when reconnecting out-of-order imported chains).
+func (d *DB) SetRestorePointParent(id, parentID int64) error {
+	_, err := d.Exec("UPDATE restore_points SET parent_restore_point_id = ? WHERE id = ?", parentID, id)
+	return err
+}
+
 func (d *DB) DeleteOldRestorePoints(jobID int64, keepCount int) error {
 	_, err := d.Exec(
 		`DELETE FROM restore_points WHERE job_id = ? AND id NOT IN

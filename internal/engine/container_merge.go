@@ -53,37 +53,46 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 	}
 
-	// Image source: walk newest-first and stop at the first step holding
-	// either a digest descriptor (image_ref.json) or an image archive
-	// (image.tar*), so a digest-only step never inherits an older image.tar
-	// while legacy archive-only chains still inherit image.tar* from an older
-	// step (#665, #875). A selective merge serves an isolated Restore Drill:
-	// it stages image_ref.json for offline validation, and omits image.tar*
-	// since a drill never loads the saved image (#794).
-	for _, stepDir := range slices.Backward(stepDirs) {
-		refSrc := filepath.Join(stepDir, ContainerImageRefFile)
-		if _, err := os.Stat(refSrc); err == nil {
-			if err := mergeCopyFile(refSrc, filepath.Join(outDir, ContainerImageRefFile)); err != nil {
+	// Image source: inspect the newest step first.
+	// - If the newest step holds image_ref.json, copy it and stop (never pair
+	//   a digest-only step with an older image.tar*).
+	// - If the newest step holds image.tar*, copy it (on non-selective merges)
+	//   plus image_meta.json if present and stop.
+	// - Otherwise walk older steps newest-first: if an older step holds
+	//   image_ref.json, refuse the damaged digest-only chain instead of
+	//   silently pinning an older digest with newer volume data (#665); legacy
+	//   archive-only chains still inherit image.tar* (and image_meta.json).
+	if len(stepDirs) > 0 {
+		newestDir := stepDirs[len(stepDirs)-1]
+		newestRef := filepath.Join(newestDir, ContainerImageRefFile)
+		if _, err := os.Stat(newestRef); err == nil {
+			if err := mergeCopyFile(newestRef, filepath.Join(outDir, ContainerImageRefFile)); err != nil {
 				return fmt.Errorf("merge image descriptor: %w", err)
 			}
-			break
-		}
-		src, err := findArchive(stepDir, "image.tar")
-		if err != nil {
-			continue
-		}
-		if selection == nil {
-			if err := mergeCopyFile(src, filepath.Join(outDir, filepath.Base(src))); err != nil {
-				return fmt.Errorf("merge image archive: %w", err)
-			}
-			metaSrc := filepath.Join(stepDir, "image_meta.json")
-			if info, mErr := os.Stat(metaSrc); mErr == nil && info.Mode().IsRegular() {
-				if err := mergeCopyFile(metaSrc, filepath.Join(outDir, "image_meta.json")); err != nil {
-					return fmt.Errorf("merge image metadata: %w", err)
+		} else if src, err := findArchive(newestDir, "image.tar"); err == nil {
+			if selection == nil {
+				if err := copyMergedImageArchive(newestDir, src, outDir); err != nil {
+					return err
 				}
 			}
+		} else {
+			for _, stepDir := range slices.Backward(stepDirs[:len(stepDirs)-1]) {
+				refSrc := filepath.Join(stepDir, ContainerImageRefFile)
+				if _, err := os.Stat(refSrc); err == nil {
+					return fmt.Errorf("digest-only container chain is missing %s in latest step", ContainerImageRefFile)
+				}
+				src, err := findArchive(stepDir, "image.tar")
+				if err != nil {
+					continue
+				}
+				if selection == nil {
+					if err := copyMergedImageArchive(stepDir, src, outDir); err != nil {
+						return err
+					}
+				}
+				break
+			}
 		}
-		break
 	}
 
 	// Database Dump: the newest step's dump, its metadata and its replay
@@ -272,6 +281,19 @@ func TarBaseName(name string) string {
 		return before + ".tar"
 	}
 	return name
+}
+
+func copyMergedImageArchive(stepDir, archiveSrc, outDir string) error {
+	if err := mergeCopyFile(archiveSrc, filepath.Join(outDir, filepath.Base(archiveSrc))); err != nil {
+		return fmt.Errorf("merge image archive: %w", err)
+	}
+	metaSrc := filepath.Join(stepDir, "image_meta.json")
+	if info, mErr := os.Stat(metaSrc); mErr == nil && info.Mode().IsRegular() {
+		if err := mergeCopyFile(metaSrc, filepath.Join(outDir, "image_meta.json")); err != nil {
+			return fmt.Errorf("merge image metadata: %w", err)
+		}
+	}
+	return nil
 }
 
 func mergeCopyFile(src, dst string) error {

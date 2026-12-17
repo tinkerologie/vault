@@ -1869,6 +1869,9 @@ func (r *Runner) deliverCapturedItemsToDest(
 					digests: itemImageDigests,
 				}
 			}
+			if localBT != "full" && parentID > 0 && t.bt.ParentRP != nil && t.bt.ParentRP.StoragePath != "" {
+				manifestImg.parentStoragePath = t.bt.ParentRP.StoragePath
+			}
 			r.runFinalizationStep(fmt.Sprintf("manifest-dest-%d", localDest.ID), job.ID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
 				r.writeManifest(stepCtx, localDest, localBase, job, allItems, runID, localBT, localDone, localFailed, localSize, itemChecksums, itemManifests, timestamp, encryptPassphrase, manifestImg)
 			})

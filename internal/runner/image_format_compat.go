@@ -17,8 +17,9 @@ var ErrUnsupportedImageFormat = errors.New("unsupported container image format")
 // into writeManifest so conditional manifest versioning (v2 vs v3) and
 // out-of-band import preserve each item's effective image format (#665, #876).
 type manifestImageMeta struct {
-	formats map[string]string
-	digests map[string]string
+	formats           map[string]string
+	digests           map[string]string
+	parentStoragePath string
 }
 
 // manifestVersionForRun selects manifest.json schema version 3 when a classic

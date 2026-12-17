@@ -290,6 +290,36 @@ func TestMergeContainerChainStagingErrors(t *testing.T) {
 			wantErr: "merge image archive",
 		},
 		{
+			name: "inherited older image archive copy fails",
+			setup: func(t *testing.T) ([]string, string) {
+				full := t.TempDir()
+				inc := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(full, "image.tar"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return []string{full, inc}, t.TempDir()
+			},
+			wantErr: "merge image archive",
+		},
+		{
+			name: "image metadata copy fails",
+			setup: func(t *testing.T) ([]string, string) {
+				step := t.TempDir()
+				out := t.TempDir()
+				if err := os.WriteFile(filepath.Join(step, "image.tar"), []byte("img"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(step, "image_meta.json"), []byte(`{}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(out, "image_meta.json"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return []string{step}, out
+			},
+			wantErr: "merge image metadata",
+		},
+		{
 			name: "image descriptor copy fails",
 			setup: func(t *testing.T) ([]string, string) {
 				step := t.TempDir()
@@ -655,6 +685,32 @@ func TestMergeContainerChainStagingDigestAndArchiveSources(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(out, ContainerImageRefFile)); !os.IsNotExist(err) {
 			t.Fatalf("selective drill merge must not inherit older image_ref.json behind newer image.tar: %v", err)
+		}
+	})
+
+	t.Run("missing image_ref.json in latest step refuses instead of inheriting older descriptor", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			selection []string
+		}{
+			{"full_merge", nil},
+			{"selective_drill_merge", []string{"/config/app.db"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				full, inc, out := t.TempDir(), t.TempDir(), t.TempDir()
+				writeFiles(t, full, map[string]string{"config.json": `{"step":1}`, ContainerImageRefFile: refA})
+				writeFiles(t, inc, map[string]string{"config.json": `{"step":2}`})
+
+				err := MergeContainerChainStagingSelected(context.Background(), []string{full, inc}, out, tc.selection)
+				if err == nil || !strings.Contains(err.Error(), ContainerImageRefFile) {
+					t.Fatalf("MergeContainerChainStagingSelected() err = %v, want missing %s error", err, ContainerImageRefFile)
+				}
+				if _, statErr := os.Stat(filepath.Join(out, ContainerImageRefFile)); !os.IsNotExist(statErr) {
+					t.Fatalf("must not copy older %s into merged output: %v", ContainerImageRefFile, statErr)
+				}
+			})
 		}
 	})
 }

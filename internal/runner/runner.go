@@ -2489,6 +2489,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				digests: itemImageDigests,
 			}
 		}
+		if btResult.BackupType != "full" && btResult.ParentRP != nil && btResult.ParentRP.StoragePath != "" {
+			manifestImg.parentStoragePath = btResult.ParentRP.StoragePath
+		}
 		r.runFinalizationStep("manifest", jobID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
 			r.writeManifest(stepCtx, manifestDest, basePath, job, items, runID, btResult.BackupType, itemsDone, itemsFailed, totalSize, itemChecksums, itemManifests, timestamp, encryptPassphrase, manifestImg)
 		})
@@ -5361,6 +5364,9 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 			settleApprovalsIfNoneApply(ctx, itemType)
 			return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 		}
+		if len(chain) == 0 || chain[0].BackupType != "full" {
+			return fmt.Errorf("cannot restore %s backup (restore point %d): missing base full backup in chain", restorePoint.BackupType, restorePoint.ID)
+		}
 		for _, step := range chain[:len(chain)-1] {
 			if rpContainsItem(step, itemName) {
 				if _, _, err := lookupItemManifest(step, itemName); err != nil {
@@ -6304,6 +6310,13 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 		if err := r.stageRestorePointItem(ctx, rp, itemName, stepDir, passphrase, phaseStart, phaseEnd, reporter); err != nil {
 			return "", nil, fmt.Errorf("staging chain step %d (id=%d): %w", i+1, rp.ID, err)
 		}
+		if rp.ItemImageFormats()[itemName] == db.ImageFormatDigest {
+			refPath := filepath.Join(stepDir, engine.ContainerImageRefFile)
+			info, statErr := os.Stat(refPath)
+			if statErr != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				return "", nil, fmt.Errorf("staging chain step %d (id=%d): missing required %s for digest-only container %q", i+1, rp.ID, engine.ContainerImageRefFile, itemName)
+			}
+		}
 		stepDirs = append(stepDirs, stepDir)
 	}
 	if len(stepDirs) == 0 {
@@ -6571,12 +6584,16 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 
 	// Parse checksums from restore point metadata for verification.
 	expectedChecksums := parseItemChecksums(restorePoint.Metadata, itemName)
+	requireImageRef := restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
 
 	if files == nil {
 		files, err = adapter.List(itemStoragePath)
 	}
 	if err != nil {
 		if storage.IsNotExist(err) {
+			if requireImageRef {
+				return fmt.Errorf("missing required %s for digest-only container %q (restore point %d)", engine.ContainerImageRefFile, itemName, restorePoint.ID)
+			}
 			r.reportRestoreProgress(reporter, phaseEnd, "Restore data ready")
 			r.runLog(reporter.RunID, runLogLevelWarn,
 				fmt.Sprintf("No restore data found for %s (restore point %d)", itemName, restorePoint.ID), nil)
@@ -6593,11 +6610,22 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 		r.runLog(reporter.RunID, runLogLevelWarn,
 			fmt.Sprintf("Ignored %d file(s) in the backup of %s that this backup never recorded: %s", len(unlisted), itemName, strings.Join(unlisted, ", ")), nil)
 	}
+	if requireImageRef {
+		foundImageRef := false
+		for _, fi := range restoreFiles {
+			if localRestoreName(path.Base(fi.Path)) == engine.ContainerImageRefFile {
+				foundImageRef = true
+				break
+			}
+		}
+		if !foundImageRef {
+			return fmt.Errorf("missing required %s for digest-only container %q (restore point %d)", engine.ContainerImageRefFile, itemName, restorePoint.ID)
+		}
+	}
 
 	concurrency := max(job.EffectiveUploadConcurrency(), 1)
 	preDownloaded := 0
 	if engine.IsIsolatedDrill(ctx) && (isDrillContainer(ctx) || looksLikeContainerRestoreFiles(restoreFiles)) {
-		requireImageRef := restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
 		restoreFiles, preDownloaded, err = r.stageContainerDrillFilter(ctx, adapter, restoreFiles, tmpDir, passphrase, job.Compression, expectedChecksums, requireImageRef, concurrency)
 		if err != nil {
 			return err
@@ -7218,6 +7246,9 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 		if len(imageMeta.digests) > 0 {
 			manifest["item_image_digests"] = imageMeta.digests
 		}
+	}
+	if backupType != "full" && imageMeta.parentStoragePath != "" {
+		manifest["parent_storage_path"] = imageMeta.parentStoragePath
 	}
 
 	data, err := json.MarshalIndent(manifest, "", "  ")
@@ -8236,8 +8267,18 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		return unsealManifest(env, openDedup, pass)
 	}
 
-	imported := 0
-
+	type importCandidate struct {
+		manifest          map[string]any
+		jobName           string
+		storagePath       string
+		backupType        string
+		sizeBytes         float64
+		compression       string
+		encryption        string
+		runTime           time.Time
+		parentStoragePath string
+	}
+	candidates := make([]importCandidate, 0, len(backups))
 	for _, b := range backups {
 		// An imported row later authorises retention and job deletion to
 		// recursively delete its storage path, so the client-supplied path
@@ -8323,6 +8364,96 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			continue
 		}
 
+		// Use the manifest's original backup time as both started_at
+		// and completed_at so the History page shows when the backup
+		// actually ran — not when it was imported. Prefer ISO-8601
+		// `created_at` (RFC3339), then the legacy `timestamp`
+		// (`2006-01-02_150405`); fall back to time.Now() if both are
+		// missing.
+		runTime := time.Time{}
+		if v, ok := b["created_at"].(string); ok && v != "" {
+			if t, err := time.Parse(time.RFC3339, v); err == nil {
+				runTime = t
+			}
+		}
+		if runTime.IsZero() {
+			if v, ok := b["timestamp"].(string); ok && v != "" {
+				if t, err := time.Parse("2006-01-02_150405", v); err == nil {
+					runTime = t
+				}
+			}
+		}
+		if runTime.IsZero() {
+			runTime = time.Now()
+		}
+
+		var parentStoragePath string
+		if backupType != "full" {
+			if rawParent, ok := b["parent_storage_path"].(string); ok && rawParent != "" {
+				if normParent, pErr := safepath.NormalizeRestorePointPath(rawParent); pErr == nil && normParent != storagePath && jobNameMatchesDir(jobName, path.Dir(normParent)) {
+					parentStoragePath = normParent
+				}
+			}
+		}
+
+		candidates = append(candidates, importCandidate{
+			manifest:          b,
+			jobName:           jobName,
+			storagePath:       storagePath,
+			backupType:        backupType,
+			sizeBytes:         sizeBytes,
+			compression:       compression,
+			encryption:        encryption,
+			runTime:           runTime,
+			parentStoragePath: parentStoragePath,
+		})
+	}
+
+	// Process manifests oldest-first, preferring "full" ahead of dependent
+	// incremental/differential steps on equal timestamps so base restore points
+	// are created before their children (#665).
+	slices.SortStableFunc(candidates, func(a, b importCandidate) int {
+		if !a.runTime.Equal(b.runTime) {
+			if a.runTime.Before(b.runTime) {
+				return -1
+			}
+			return 1
+		}
+		aFull := a.backupType == "full"
+		bFull := b.backupType == "full"
+		if aFull != bFull {
+			if aFull {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.storagePath, b.storagePath)
+	})
+
+	type importRPKey struct {
+		jobID       int64
+		storagePath string
+	}
+	type pendingImportParent struct {
+		rpID              int64
+		jobID             int64
+		parentStoragePath string
+	}
+	seededJobs := map[int64]bool{}
+	pathToRP := map[importRPKey]int64{}
+	parentByRPID := map[int64]int64{}
+	var pendingLinks []pendingImportParent
+	imported := 0
+
+	for _, cand := range candidates {
+		b := cand.manifest
+		jobName := cand.jobName
+		storagePath := cand.storagePath
+		backupType := cand.backupType
+		sizeBytes := cand.sizeBytes
+		compression := cand.compression
+		encryption := cand.encryption
+
 		// Find or create the job.
 		job, err := r.db.GetJobByName(jobName)
 		if err == nil && !job.UsesStorageDestination(storageDestID) {
@@ -8397,19 +8528,25 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 		}
 
-		// Check if a restore point with this storage_path already exists on this destination.
-		existingRPs, err := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID)
-		if err == nil {
-			duplicate := false
-			for _, rp := range existingRPs {
-				if rp.StoragePath == storagePath {
-					duplicate = true
-					break
+		// Seed existing restore points for this job on this destination once so
+		// duplicate checks and parent-chain linking see both pre-existing and
+		// newly-imported rows.
+		if !seededJobs[job.ID] {
+			if existingRPs, listErr := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID); listErr == nil {
+				for _, erp := range existingRPs {
+					pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
+					if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
+						pathToRP[importRPKey{jobID: job.ID, storagePath: norm}] = erp.ID
+					}
+					if erp.ParentRestorePointID > 0 {
+						parentByRPID[erp.ID] = erp.ParentRestorePointID
+					}
 				}
 			}
-			if duplicate {
-				continue
-			}
+			seededJobs[job.ID] = true
+		}
+		if _, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
+			continue
 		}
 
 		// Create a synthetic job run.
@@ -8439,29 +8576,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		runSizeBytes := int64(sizeBytes)
 
-		// Use the manifest's original backup time as both started_at
-		// and completed_at so the History page shows when the backup
-		// actually ran — not when it was imported. Prefer ISO-8601
-		// `created_at` (RFC3339), then the legacy `timestamp`
-		// (`2006-01-02_150405`); fall back to time.Now() if both are
-		// missing.
-		runTime := time.Time{}
-		if v, ok := b["created_at"].(string); ok && v != "" {
-			if t, err := time.Parse(time.RFC3339, v); err == nil {
-				runTime = t
-			}
-		}
-		if runTime.IsZero() {
-			if v, ok := b["timestamp"].(string); ok && v != "" {
-				if t, err := time.Parse("2006-01-02_150405", v); err == nil {
-					runTime = t
-				}
-			}
-		}
-		if runTime.IsZero() {
-			runTime = time.Now()
-		}
-
 		run := db.JobRun{
 			JobID:       job.ID,
 			Status:      db.JobRunStatusImported,
@@ -8471,10 +8585,17 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			ItemsFailed: itemsFailed,
 			SizeBytes:   runSizeBytes,
 		}
-		runID, err := r.db.CreateImportedJobRun(run, runTime)
+		runID, err := r.db.CreateImportedJobRun(run, cand.runTime)
 		if err != nil {
 			log.Printf("runner: import: failed to create job run for %q: %v", jobName, err)
 			continue
+		}
+
+		var parentID int64
+		if cand.parentStoragePath != "" {
+			if pid, ok := pathToRP[importRPKey{jobID: job.ID, storagePath: cand.parentStoragePath}]; ok && pid > 0 {
+				parentID = pid
+			}
 		}
 
 		// Build metadata JSON from manifest. The native runner stores
@@ -8491,6 +8612,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if itemsFailed > 0 {
 			rpMeta["items_failed"] = itemsFailed
+		}
+		if parentID > 0 {
+			rpMeta["parent_restore_point_id"] = parentID
 		}
 		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
 			rpMeta["item_sizes"] = v
@@ -8531,13 +8655,14 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		metaBytes, _ := json.Marshal(rpMeta)
 
 		rp := db.RestorePoint{
-			JobRunID:      runID,
-			JobID:         job.ID,
-			StorageDestID: storageDestID,
-			BackupType:    backupType,
-			StoragePath:   storagePath,
-			Metadata:      string(metaBytes),
-			SizeBytes:     int64(sizeBytes),
+			JobRunID:             runID,
+			JobID:                job.ID,
+			StorageDestID:        storageDestID,
+			BackupType:           backupType,
+			StoragePath:          storagePath,
+			Metadata:             string(metaBytes),
+			SizeBytes:            int64(sizeBytes),
+			ParentRestorePointID: parentID,
 		}
 		// Mirror a single dedup ID onto the row for legacy readers. The
 		// item map stays authoritative for item-specific restore dispatch.
@@ -8558,8 +8683,44 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				log.Printf("runner: import: failed to persist manifest_id for rp %d: %v", rpID, err)
 			}
 		}
+		pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}] = rpID
+		if parentID > 0 {
+			parentByRPID[rpID] = parentID
+		} else if cand.parentStoragePath != "" {
+			pendingLinks = append(pendingLinks, pendingImportParent{
+				rpID:              rpID,
+				jobID:             job.ID,
+				parentStoragePath: cand.parentStoragePath,
+			})
+		}
 
 		imported++
+	}
+
+	// Second pass for dependent steps whose parent was imported later in the
+	// same batch (e.g. equal timestamps with non-chronological folder names).
+	for _, pending := range pendingLinks {
+		pid, ok := pathToRP[importRPKey{jobID: pending.jobID, storagePath: pending.parentStoragePath}]
+		if !ok || pid <= 0 || pid == pending.rpID {
+			continue
+		}
+		cyclic := false
+		for cur, steps := pid, 0; cur > 0 && steps <= len(parentByRPID); steps++ {
+			if cur == pending.rpID {
+				cyclic = true
+				break
+			}
+			cur = parentByRPID[cur]
+		}
+		if cyclic {
+			log.Printf("runner: import: skipping cyclic parent link %d -> %d", pending.rpID, pid)
+			continue
+		}
+		if err := r.db.SetRestorePointParent(pending.rpID, pid); err != nil {
+			log.Printf("runner: import: failed to link parent %d for rp %d: %v", pid, pending.rpID, err)
+			continue
+		}
+		parentByRPID[pending.rpID] = pid
 	}
 
 	if imported > 0 {

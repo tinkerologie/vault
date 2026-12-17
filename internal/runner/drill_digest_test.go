@@ -118,6 +118,228 @@ func TestDrillDumpClassic_FallsBackToImageRef(t *testing.T) {
 	}
 }
 
+func TestDrillDumpClassic_DigestOnlyValidation(t *testing.T) {
+	const (
+		pgDigest1 = "docker.io/library/postgres@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+		pgDigest2 = "docker.io/library/postgres@sha256:5555555555555555555555555555555555555555555555555555555555555555"
+	)
+	f := newListingFixture(t)
+	ctx := context.Background()
+	dump := []byte("CREATE TABLE t (id int);\n")
+	gzDump := gz(t, dump)
+	meta, _ := json.Marshal(engine.DatabaseDumpMeta{Kind: engine.DatabasePostgres, UncompressedBytes: int64(len(dump)), Validated: true})
+	ref1 := testImageRefJSON(t, "postgres:16", pgDigest1)
+	ref2 := testImageRefJSON(t, "postgres:16", pgDigest2)
+
+	makeMeta := func(checksums map[string]string, formats any, digests map[string]string) string {
+		t.Helper()
+		m := map[string]any{
+			"item_sizes": map[string]int64{"pg": 128},
+			"item_types": map[string]string{"pg": "container"},
+		}
+		if len(checksums) > 0 {
+			m["checksums"] = map[string]map[string]string{"pg": checksums}
+		}
+		if formats != nil {
+			m["item_image_formats"] = formats
+		}
+		if len(digests) > 0 {
+			m["item_image_digests"] = digests
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	t.Run("valid_plaintext_digest_only_passes", func(t *testing.T) {
+		f.raw("dv-ok", "pg", "database.sql.gz", gzDump)
+		f.raw("dv-ok", "pg", engine.DatabaseDumpMetaFile, meta)
+		f.raw("dv-ok", "pg", "config.json", drillInspect)
+		f.raw("dv-ok", "pg", engine.ContainerImageRefFile, ref1)
+		rp := f.point("dv-ok", "full", 0, makeMeta(
+			map[string]string{
+				"database.sql.gz":            testSHA256Hex(gzDump),
+				engine.DatabaseDumpMetaFile:  testSHA256Hex(meta),
+				"config.json":                testSHA256Hex(drillInspect),
+				engine.ContainerImageRefFile: testSHA256Hex(ref1),
+			},
+			map[string]string{"pg": db.ImageFormatDigest},
+			map[string]string{"pg": pgDigest1},
+		))
+		l, err := f.r.ListForDrill(ctx, rp, "pg", "container")
+		if err != nil || l.Dump == nil || len(l.Dump.Image.RepoDigests) != 1 || l.Dump.Image.RepoDigests[0] != pgDigest1 {
+			t.Fatalf("valid digest-only dump listing = %+v, err = %v", l, err)
+		}
+		outPath, err := f.r.ExtractDumpForDrill(ctx, rp, "pg", t.TempDir())
+		if err != nil {
+			t.Fatalf("ExtractDumpForDrill: %v", err)
+		}
+		if got, _ := os.ReadFile(outPath); string(got) != string(dump) {
+			t.Fatalf("extracted dump = %q, want %q", got, dump)
+		}
+	})
+
+	t.Run("valid_encrypted_age_digest_only_passes", func(t *testing.T) {
+		pass := "drill-digest-age-pass"
+		if err := f.d.SetSetting("encryption_passphrase", pass); err != nil {
+			t.Fatal(err)
+		}
+		encDump := seal(t, pass, gzDump)
+		encMeta := seal(t, pass, meta)
+		encCfg := seal(t, pass, drillInspect)
+		encRef := seal(t, pass, ref1)
+		f.raw("dv-enc-ok", "pg", "database.sql.gz.age", encDump)
+		f.raw("dv-enc-ok", "pg", engine.DatabaseDumpMetaFile+".age", encMeta)
+		f.raw("dv-enc-ok", "pg", "config.json.age", encCfg)
+		f.raw("dv-enc-ok", "pg", engine.ContainerImageRefFile+".age", encRef)
+		rp := f.point("dv-enc-ok", "full", 0, makeMeta(
+			map[string]string{
+				"database.sql.gz.age":                 testSHA256Hex(encDump),
+				engine.DatabaseDumpMetaFile + ".age":  testSHA256Hex(encMeta),
+				"config.json.age":                     testSHA256Hex(encCfg),
+				engine.ContainerImageRefFile + ".age": testSHA256Hex(encRef),
+			},
+			map[string]string{"pg": db.ImageFormatDigest},
+			map[string]string{"pg": pgDigest1},
+		))
+		l, err := f.r.ListForDrill(ctx, rp, "pg", "container")
+		if err != nil || l.Dump == nil || len(l.Dump.Image.RepoDigests) != 1 || l.Dump.Image.RepoDigests[0] != pgDigest1 {
+			t.Fatalf("valid encrypted digest-only dump listing = %+v, err = %v", l, err)
+		}
+	})
+
+	t.Run("missing_image_ref_fails", func(t *testing.T) {
+		f.raw("dv-missing", "pg", "database.sql.gz", gzDump)
+		f.raw("dv-missing", "pg", engine.DatabaseDumpMetaFile, meta)
+		f.raw("dv-missing", "pg", "config.json", drillInspect)
+		rp := f.point("dv-missing", "full", 0, makeMeta(
+			map[string]string{
+				"database.sql.gz":           testSHA256Hex(gzDump),
+				engine.DatabaseDumpMetaFile: testSHA256Hex(meta),
+				"config.json":               testSHA256Hex(drillInspect),
+			},
+			map[string]string{"pg": db.ImageFormatDigest},
+			map[string]string{"pg": pgDigest1},
+		))
+		if _, err := f.r.ListForDrill(ctx, rp, "pg", "container"); err == nil || !strings.Contains(err.Error(), engine.ContainerImageRefFile) {
+			t.Fatalf("missing image_ref.json err = %v, want missing %s error", err, engine.ContainerImageRefFile)
+		}
+		if _, err := f.r.ExtractDumpForDrill(ctx, rp, "pg", t.TempDir()); err == nil || !strings.Contains(err.Error(), engine.ContainerImageRefFile) {
+			t.Fatalf("ExtractDumpForDrill missing image_ref.json err = %v", err)
+		}
+	})
+
+	t.Run("tampered_image_ref_checksum_mismatch_fails", func(t *testing.T) {
+		f.raw("dv-tampered", "pg", "database.sql.gz", gzDump)
+		f.raw("dv-tampered", "pg", engine.DatabaseDumpMetaFile, meta)
+		f.raw("dv-tampered", "pg", "config.json", drillInspect)
+		// Stored file is ref2, but recorded checksum is for ref1.
+		f.raw("dv-tampered", "pg", engine.ContainerImageRefFile, ref2)
+		rp := f.point("dv-tampered", "full", 0, makeMeta(
+			map[string]string{
+				"database.sql.gz":            testSHA256Hex(gzDump),
+				engine.DatabaseDumpMetaFile:  testSHA256Hex(meta),
+				"config.json":                testSHA256Hex(drillInspect),
+				engine.ContainerImageRefFile: testSHA256Hex(ref1),
+			},
+			map[string]string{"pg": db.ImageFormatDigest},
+			map[string]string{"pg": pgDigest1},
+		))
+		if _, err := f.r.ListForDrill(ctx, rp, "pg", "container"); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("tampered image_ref.json err = %v, want checksum mismatch", err)
+		}
+	})
+
+	t.Run("digest_mismatch_vs_recorded_metadata_fails", func(t *testing.T) {
+		f.raw("dv-digest-mismatch", "pg", "database.sql.gz", gzDump)
+		f.raw("dv-digest-mismatch", "pg", engine.DatabaseDumpMetaFile, meta)
+		f.raw("dv-digest-mismatch", "pg", "config.json", drillInspect)
+		// Checksum matches ref2, but recorded item_image_digests says pgDigest1.
+		f.raw("dv-digest-mismatch", "pg", engine.ContainerImageRefFile, ref2)
+		rp := f.point("dv-digest-mismatch", "full", 0, makeMeta(
+			map[string]string{
+				"database.sql.gz":            testSHA256Hex(gzDump),
+				engine.DatabaseDumpMetaFile:  testSHA256Hex(meta),
+				"config.json":                testSHA256Hex(drillInspect),
+				engine.ContainerImageRefFile: testSHA256Hex(ref2),
+			},
+			map[string]string{"pg": db.ImageFormatDigest},
+			map[string]string{"pg": pgDigest1},
+		))
+		if _, err := f.r.ListForDrill(ctx, rp, "pg", "container"); err == nil || !strings.Contains(err.Error(), "does not match recorded digest") {
+			t.Fatalf("digest mismatch err = %v, want digest mismatch", err)
+		}
+	})
+
+	t.Run("unsupported_and_malformed_image_formats_fail", func(t *testing.T) {
+		f.raw("dv-unsupported", "pg", "database.sql.gz", gzDump)
+		f.raw("dv-unsupported", "pg", engine.DatabaseDumpMetaFile, meta)
+		f.raw("dv-unsupported", "pg", "config.json", drillInspect)
+		f.raw("dv-unsupported", "pg", engine.ContainerImageRefFile, ref1)
+
+		rpUnsupported := f.point("dv-unsupported", "full", 0, makeMeta(nil, map[string]string{"pg": "oci-v9"}, nil))
+		if _, err := f.r.ListForDrill(ctx, rpUnsupported, "pg", "container"); err == nil || !strings.Contains(err.Error(), "unsupported container image format") {
+			t.Fatalf("unsupported format err = %v, want unsupported format error", err)
+		}
+		rpMalformed := f.point("dv-unsupported", "full", 0, makeMeta(nil, []string{"oci-v2"}, nil))
+		if _, err := f.r.ListForDrill(ctx, rpMalformed, "pg", "container"); err == nil || !strings.Contains(err.Error(), "malformed item_image_formats") {
+			t.Fatalf("malformed format err = %v, want malformed format error", err)
+		}
+	})
+
+	t.Run("ambiguous_plain_and_age_image_ref_fails", func(t *testing.T) {
+		f.raw("dv-ambiguous", "pg", "database.sql.gz", gzDump)
+		f.raw("dv-ambiguous", "pg", engine.DatabaseDumpMetaFile, meta)
+		f.raw("dv-ambiguous", "pg", "config.json", drillInspect)
+		f.raw("dv-ambiguous", "pg", engine.ContainerImageRefFile, ref1)
+		f.raw("dv-ambiguous", "pg", engine.ContainerImageRefFile+".age", seal(t, "pass", ref1))
+		rp := f.point("dv-ambiguous", "full", 0, makeMeta(nil, map[string]string{"pg": db.ImageFormatDigest}, map[string]string{"pg": pgDigest1}))
+		if _, err := f.r.ListForDrill(ctx, rp, "pg", "container"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("ambiguous image_ref err = %v, want ambiguous error", err)
+		}
+	})
+
+	t.Run("oversized_missing_checksum_and_bad_recorded_digest_fail", func(t *testing.T) {
+		// Oversized image_ref.json exceeds maxEncryptedImageRefBytes.
+		f.raw("dv-oversized", "pg", "database.sql.gz", gzDump)
+		f.raw("dv-oversized", "pg", engine.DatabaseDumpMetaFile, meta)
+		f.raw("dv-oversized", "pg", "config.json", drillInspect)
+		f.raw("dv-oversized", "pg", engine.ContainerImageRefFile, []byte(strings.Repeat("x", maxEncryptedImageRefBytes+8)))
+		rpOver := f.point("dv-oversized", "full", 0, makeMeta(nil, map[string]string{"pg": db.ImageFormatDigest}, map[string]string{"pg": pgDigest1}))
+		if _, err := f.r.ListForDrill(ctx, rpOver, "pg", "container"); err == nil || !strings.Contains(err.Error(), "limit") {
+			t.Fatalf("oversized image_ref err = %v, want limit error", err)
+		}
+
+		// Checksums recorded for other files, but missing for image_ref.json.
+		f.raw("dv-nochecksum", "pg", "database.sql.gz", gzDump)
+		f.raw("dv-nochecksum", "pg", engine.DatabaseDumpMetaFile, meta)
+		f.raw("dv-nochecksum", "pg", "config.json", drillInspect)
+		f.raw("dv-nochecksum", "pg", engine.ContainerImageRefFile, ref1)
+		rpNoCS := f.point("dv-nochecksum", "full", 0, makeMeta(
+			map[string]string{"config.json": testSHA256Hex(drillInspect)},
+			map[string]string{"pg": db.ImageFormatDigest},
+			map[string]string{"pg": pgDigest1},
+		))
+		if _, err := f.r.ListForDrill(ctx, rpNoCS, "pg", "container"); err == nil || !strings.Contains(err.Error(), "missing recorded checksum") {
+			t.Fatalf("missing checksum err = %v, want missing recorded checksum", err)
+		}
+
+		// Missing recorded item_image_digests metadata.
+		rpMissingDig := f.point("dv-nochecksum", "full", 0, makeMeta(nil, map[string]string{"pg": db.ImageFormatDigest}, nil))
+		if _, err := f.r.ListForDrill(ctx, rpMissingDig, "pg", "container"); err == nil || !strings.Contains(err.Error(), "missing recorded image digest") {
+			t.Fatalf("missing recorded digest err = %v", err)
+		}
+
+		// Invalid non-canonical recorded item_image_digests metadata.
+		rpBadDig := f.point("dv-nochecksum", "full", 0, makeMeta(nil, map[string]string{"pg": db.ImageFormatDigest}, map[string]string{"pg": "not-canonical"}))
+		if _, err := f.r.ListForDrill(ctx, rpBadDig, "pg", "container"); err == nil || !strings.Contains(err.Error(), "invalid recorded image digest") {
+			t.Fatalf("invalid recorded digest err = %v", err)
+		}
+	})
+}
+
 type fakeDockerDigestDrill struct {
 	t        *testing.T
 	drilling atomic.Bool
