@@ -299,7 +299,7 @@ func TestJobContainerImageDigestOnlyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateReplicationSource error = %v", err)
 	}
-	repID, err := d.CreateReplicatedJob(Job{
+	replicatedID, err := d.CreateReplicatedJob(Job{
 		Name:                     "replicated-digest-job",
 		StorageDestID:            destID,
 		SourceID:                 srcID,
@@ -313,8 +313,8 @@ func TestJobContainerImageDigestOnlyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListReplicatedJobs error = %v", err)
 	}
-	if len(repJobs) != 1 || repJobs[0].ID != repID || !repJobs[0].ContainerImageDigestOnly {
-		t.Errorf("ListReplicatedJobs = %+v, want ID=%d with ContainerImageDigestOnly=true", repJobs, repID)
+	if len(repJobs) != 1 || repJobs[0].ID != replicatedID || !repJobs[0].ContainerImageDigestOnly {
+		t.Errorf("ListReplicatedJobs = %+v, want ID=%d with ContainerImageDigestOnly=true", repJobs, replicatedID)
 	}
 }
 

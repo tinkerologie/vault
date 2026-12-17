@@ -187,9 +187,9 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 	}
 	imageMeta, _ := read("image_meta.json", 1<<20)
 	if len(imageMeta) == 0 {
-		rawRef, refErr := read(engine.ContainerImageRefFile, int64(engine.MaxContainerImageRefBytes)+1)
-		if refErr != nil {
-			return drillDumpSource{}, refErr
+		rawRef, imageRefErr := read(engine.ContainerImageRefFile, int64(engine.MaxContainerImageRefBytes)+1)
+		if imageRefErr != nil {
+			return drillDumpSource{}, imageRefErr
 		}
 		if rawRef != nil {
 			ref, parseErr := engine.ParseContainerImageRef(rawRef)

@@ -1945,9 +1945,9 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 	// archive (image.tar*). Validate image_ref.json strictly offline even
 	// during isolated drills, and keep Docker untouched until config and
 	// approvals are authorised.
-	imageRef, hasImageRef, refErr := readContainerImageRef(sourceDir)
-	if refErr != nil {
-		return fmt.Errorf("validating %s: %w", ContainerImageRefFile, refErr)
+	imageRef, hasImageRef, imageRefErr := readContainerImageRef(sourceDir)
+	if imageRefErr != nil {
+		return fmt.Errorf("validating %s: %w", ContainerImageRefFile, imageRefErr)
 	}
 	var imagePath string
 	if !hasImageRef {

@@ -208,7 +208,7 @@ func chunkStagedContainer(
 		}
 	} else if !errors.Is(rErr, os.ErrNotExist) {
 		return dedup.ID{}, fmt.Errorf("staged container %q: read image_meta.json: %w", item.Name, rErr)
-	} else if refBody, refErr := readRootBounded(root, ContainerImageRefFile, MaxContainerImageRefBytes); refErr == nil {
+	} else if refBody, imageRefErr := readRootBounded(root, ContainerImageRefFile, MaxContainerImageRefBytes); imageRefErr == nil {
 		ref, pErr := ParseContainerImageRef(refBody)
 		if pErr != nil {
 			return dedup.ID{}, fmt.Errorf("staged container %q: parse %s: %w", item.Name, ContainerImageRefFile, pErr)
@@ -228,8 +228,8 @@ func chunkStagedContainer(
 			Size:   int64(len(synth)),
 			Chunks: []dedup.ID{metaChunkID},
 		}
-	} else if !errors.Is(refErr, os.ErrNotExist) {
-		return dedup.ID{}, fmt.Errorf("staged container %q: read %s: %w", item.Name, ContainerImageRefFile, refErr)
+	} else if !errors.Is(imageRefErr, os.ErrNotExist) {
+		return dedup.ID{}, fmt.Errorf("staged container %q: read %s: %w", item.Name, ContainerImageRefFile, imageRefErr)
 	} else if parent != nil {
 		if prevMeta, hasPrev := parent.Files[containerImageMetaKey]; hasPrev && len(prevMeta.Chunks) > 0 {
 			m.Files[containerImageMetaKey] = prevMeta
