@@ -287,11 +287,11 @@ func TestIntakeSecondaryDestinationsValidationAndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repID, err := d.CreateReplicatedJob(db.Job{Name: "[peer] rep", StorageDestID: primID, SourceID: srcID, BackupTypeChain: "full"})
+	replicatedID, err := d.CreateReplicatedJob(db.Job{Name: "[peer] rep", StorageDestID: primID, SourceID: srcID, BackupTypeChain: "full"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := intake.Update(repID, db.Job{
+	if _, _, err := intake.Update(replicatedID, db.Job{
 		Name: "[peer] rep", StorageDestID: primID, BackupTypeChain: "full",
 		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
 	}, nil); err == nil || !strings.Contains(err.Error(), "replicated jobs") {
