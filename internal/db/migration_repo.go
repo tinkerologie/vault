@@ -1387,9 +1387,10 @@ func (d *DB) RemoveImportedHistory(ctx context.Context, jobID int64) (RemoveImpo
 			if err := tx.QueryRowContext(ctx,
 				`SELECT
 					(SELECT COUNT(*) FROM jobs WHERE storage_dest_id = ?) +
+					(SELECT COUNT(*) FROM job_destinations WHERE storage_dest_id = ?) +
 					(SELECT COUNT(*) FROM replication_sources WHERE storage_dest_id = ?) +
 					(SELECT COUNT(*) FROM mount_sessions WHERE storage_dest_id = ?)`,
-				destID, destID, destID,
+				destID, destID, destID, destID,
 			).Scan(&remainingRefs); err != nil {
 				return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: count destination %d refs: %w", destID, err)
 			}

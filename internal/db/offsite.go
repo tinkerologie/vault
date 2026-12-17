@@ -6,21 +6,23 @@ import (
 )
 
 // CountRetainedRestorePointsByDestination returns, per storage destination,
-// how many retained Restore Points this server's own Jobs hold there (#785).
+// how many retained Restore Points this server's own Jobs hold there (#785, #803).
 // Imported history (ADR 0011) and replicated Jobs, which hold another
 // server's backups, are left out: neither is this server's current backup.
-// A Restore Point lives on its Job's destination.
+// Counts both Primary and Secondary Destination copies via
+// COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id).
 func (d *DB) CountRetainedRestorePointsByDestination(ctx context.Context) (map[int64]int, error) {
 	rows, err := d.QueryContext(ctx, `
-		SELECT j.storage_dest_id, COUNT(*)
+		SELECT COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) AS dest_id, COUNT(*)
 		FROM restore_points rp
 		JOIN jobs j ON j.id = rp.job_id
-		WHERE j.storage_dest_id IS NOT NULL
+		WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) IS NOT NULL
+		  AND COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) > 0
 		  AND COALESCE(j.job_kind, 'standard') <> ?
 		  AND COALESCE(j.source_id, 0) = 0
 		  AND COALESCE(rp.legacy_source, '') = ''
 		  AND COALESCE(rp.legacy_set_id, 0) = 0
-		GROUP BY j.storage_dest_id`, JobKindLegacyHistory)
+		GROUP BY dest_id`, JobKindLegacyHistory)
 	if err != nil {
 		return nil, fmt.Errorf("counting restore points by destination: %w", err)
 	}
