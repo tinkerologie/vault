@@ -1088,6 +1088,20 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 
+	// Pre-flight container image format check (#665, #875, ADR 0018):
+	// promote incremental/differential classic runs to a Full Backup whenever
+	// any backed-up container transitions between archive and digest-only (or
+	// lands a new digest-only container on an archive-only chain).
+	var imageFormatPromotionReason string
+	if !dest.DedupEnabled && btResult.BackupType != "full" && btResult.ParentRP != nil {
+		effectiveFormats := r.resolveEffectiveContainerImageFormats(context.Background(), job, items)
+		if promoted, reason := r.chainImageFormatTransition(btResult.ParentRP, effectiveFormats); promoted {
+			log.Printf("runner: job %d: promoting %s backup to full: %s", jobID, btResult.BackupType, reason)
+			imageFormatPromotionReason = reason
+			btResult = backupTypeResult{BackupType: "full"}
+		}
+	}
+
 	// Containers only coordinated with their Container Group (skip_backup)
 	// are stopped and started but never backed up (#800).
 	itemsToBackUp := len(items) - countCoordinateOnly(items)
@@ -1106,6 +1120,11 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	}
 	run.ID = runID
 	defer r.forgetHealthGroup(runID)
+	if imageFormatPromotionReason != "" {
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Promoted backup to full chain boundary: %s", imageFormatPromotionReason),
+			map[string]any{"reason": imageFormatPromotionReason})
+	}
 
 	// Per-Job Dead Man's Switch (#788): /start now, the outcome once every
 	// other deferred step (including panic recovery) has settled the run.
@@ -1590,6 +1609,11 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				// dedup path carries forward via the parent manifest in the engine,
 				// so it never takes this branch.
 				if !dest.DedupEnabled {
+					if item.ItemType == "container" {
+						if prevDigest := btResult.ParentRP.ItemImageDigests()[item.ItemName]; prevDigest != "" {
+							backupItem.Settings[engine.SettingPrevImageDigest] = prevDigest
+						}
+					}
 					var listingPaths []string
 					var volumeListingPaths map[string][]string
 					var volumeResolvedSources map[string]string
@@ -1679,6 +1703,12 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			})
 			stageCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)
 			tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(stageCtx, runID, backupItem, dest)
+			if stageErr == nil && item.ItemType == "container" {
+				if fmtErr := r.checkCapturedContainerFormatAgainstParent(item.ItemName, btResult.BackupType, dest.DedupEnabled, btResult.ParentRP, stageResult); fmtErr != nil {
+					cleanup()
+					stageErr = fmtErr
+				}
+			}
 			vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, stageErr)
 			if vmNote != "" {
 				vmShutdownNotes = append(vmShutdownNotes, vmNote)
@@ -3607,6 +3637,12 @@ func (r *Runner) backupItem(ctx context.Context, runID int64, item engine.Backup
 		return nil, nil, err
 	}
 	defer cleanup()
+
+	if item.Type == "container" {
+		if fmtErr := r.checkCapturedContainerFormatAgainstParent(item.Name, "", dest.DedupEnabled, parentRP, result); fmtErr != nil {
+			return nil, nil, fmtErr
+		}
+	}
 
 	checksums, err := r.uploadStagedFilesN(ctx, runID, tmpDir, dest, storagePath, verify, passphrase, compression, item.Type, item.Name, concurrency)
 	if err != nil {
