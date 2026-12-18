@@ -378,6 +378,35 @@ test.describe('AppData Backup Guided Migration', () => {
     await expect(page.getByText(/disable your old AppData Backup plugin/i)).toBeVisible();
   });
 
+  // Undefined bg-primary / text-on-primary classes rendered these transparent (#881).
+  test('paints the current step and the verification progress with Vault tokens', async ({ page }) => {
+    const state: MigrationMockState = {
+      detected: true,
+      hasExistingSession: false,
+      verified: false,
+      imported: false,
+      reconstructed: false,
+      completed: false,
+    };
+    await setupMigrationMocks(page, state);
+    await page.goto('/#/migration');
+    await page.getByRole('button', { name: /^Scan$/i }).click();
+    await page.getByRole('button', { name: 'Verify All' }).click();
+    await expect(page.getByText('Verified').first()).toBeVisible();
+
+    const transparent = 'rgba(0, 0, 0, 0)';
+    const current = page.locator('button[aria-current="step"]');
+    await expect(current).toHaveCount(1);
+    expect(await current.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe(transparent);
+    const badge = current.locator('span').first();
+    expect(await badge.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe(transparent);
+
+    const fill = page.getByRole('progressbar', { name: 'Archive verification progress' }).locator('div').first();
+    expect(await fill.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe(transparent);
+    // The width animates (200 ms), so wait for it rather than reading the first frame.
+    await expect.poll(() => fill.evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThan(0);
+  });
+
   test('supports keyboard resume and mobile viewport (390x844) without horizontal overflow', async ({ page }) => {
     const state: MigrationMockState = {
       detected: true,

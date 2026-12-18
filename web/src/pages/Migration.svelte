@@ -441,13 +441,13 @@
         <li>
           <button
             type="button"
-            class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors {isCurrent ? 'bg-primary/15 border border-primary/40 text-text font-semibold' : isDone ? 'bg-surface-3/60 border border-border text-text hover:bg-surface-3' : 'bg-surface/40 border border-transparent text-text-dim'} disabled:opacity-60 disabled:cursor-not-allowed"
+            class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors {isCurrent ? 'bg-vault/15 border border-vault/40 text-text font-semibold' : isDone ? 'bg-surface-3/60 border border-border text-text hover:bg-surface-3' : 'bg-surface/40 border border-transparent text-text-dim'} disabled:opacity-60 disabled:cursor-not-allowed"
             aria-current={isCurrent ? 'step' : undefined}
             disabled={!isReachable || isCurrent}
             onclick={() => goToStep(step.id)}
           >
             <span
-              class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-semibold shrink-0 {isCurrent ? 'bg-primary text-on-primary' : isDone ? 'bg-success/15 text-success' : 'bg-surface-3 text-text-muted'}"
+              class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-semibold shrink-0 {isCurrent ? 'bg-vault text-on-vault' : isDone ? 'bg-success/15 text-success' : 'bg-surface-3 text-text-muted'}"
             >
               {#if isDone}
                 <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">

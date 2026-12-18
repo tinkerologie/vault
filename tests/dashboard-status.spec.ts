@@ -548,6 +548,18 @@ test.describe('3-2-1 panel', () => {
     await expect(panel(page)).not.toContainText('Configured');
   });
 
+  // bg-surface-1 is not a Vault token, so the chosen goal rendered transparent (#881).
+  test('fills the chosen goal so it stands out from the others', async ({ page }) => {
+    await open(page, HEALTHY);
+    const chosen = page.locator('[aria-label="Backup goal"] [aria-pressed="true"]');
+    await expect(chosen).toHaveCount(1);
+    const chosenBg = await chosen.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(chosenBg).not.toBe('rgba(0, 0, 0, 0)');
+    const others = await page.locator('[aria-label="Backup goal"] [aria-pressed="false"]').evaluateAll((els) => els.map((el) => getComputedStyle(el).backgroundColor));
+    expect(others.length).toBeGreaterThan(0);
+    for (const other of others) expect(other).not.toBe(chosenBg);
+  });
+
   test('fits at 375 px', async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 812 });
     await open(page, FRESH);

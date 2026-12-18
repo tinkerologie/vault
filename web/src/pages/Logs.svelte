@@ -898,7 +898,7 @@
 
       <!-- Scroll container -->
       <div bind:this={box} use:rowGestures onscroll={handleScroll} oncopy={handleCopy}
-        class="console-scroll bg-surface-1 border border-border rounded-xl overflow-y-auto font-mono text-xs leading-tight h-[72vh]"
+        class="console-scroll bg-surface border border-border rounded-xl overflow-y-auto font-mono text-xs leading-tight h-[72vh]"
         style="overflow-anchor: none;"
         role="region" aria-label="Log console" data-log-console
       >

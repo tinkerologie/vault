@@ -57,7 +57,7 @@
       </div>
     </div>
 
-    <div class="divide-y divide-border border border-border rounded-lg overflow-hidden bg-surface-1">
+    <div class="divide-y divide-border border border-border rounded-lg overflow-hidden bg-surface">
       {#each mounts.list as m (m.id)}
         <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div class="space-y-1 min-w-0 flex-1">
