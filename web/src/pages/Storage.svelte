@@ -4,6 +4,7 @@
   import { api, isReplicaMode } from '../lib/api.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
   import { formatBytes, formatDate, formatDateCompact, parseConfig, relTime } from '../lib/utils.js'
+  import { capacityUsage } from '../lib/capacity.js'
   import Modal from '../components/Modal.svelte'
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import { replaceDatabaseSummary } from '../lib/risky-actions.js'
@@ -719,7 +720,7 @@
                protocol-level quota (S3, generic WebDAV).
                All byte values go through formatBytes() per the spec – users
                see KB/MB/GB/TB, never raw int64. -->
-          <div class="border-t border-border pt-3 mb-3 text-xs">
+          <div class="border-t border-border pt-3 mb-3 text-xs" data-capacity>
             {#if dest.capacity == null}
               <div class="flex items-center justify-between text-text-dim italic">
                 <span>Capacity not yet probed.</span>
@@ -734,19 +735,24 @@
                 </button>
               </div>
             {:else}
+              {@const usage = capacityUsage(dest.capacity)}
+              {@const pct = usage.percent}
               <div class="space-y-1.5">
                 <div class="flex justify-between">
                   <span class="text-text-muted">
-                    {dest.capacity.total_bytes > 0 ? 'Used' : 'Used (no quota)'}
+                    {usage.hasQuota ? 'Used' : 'Used (no quota)'}
                   </span>
                   <span class="font-medium text-text">
-                    {dest.capacity.total_bytes > 0
-                      ? `${formatBytes(dest.capacity.used_bytes)} / ${formatBytes(dest.capacity.total_bytes)}`
-                      : formatBytes(dest.capacity.used_bytes)}
+                    {#if usage.usedBytes == null}
+                      <span class="font-normal italic text-text-muted">Used space unavailable</span>
+                    {:else}
+                      {usage.hasQuota
+                        ? `${formatBytes(usage.usedBytes)} / ${formatBytes(usage.totalBytes)}`
+                        : formatBytes(usage.usedBytes)}
+                    {/if}
                   </span>
                 </div>
-                {#if dest.capacity.total_bytes > 0}
-                  {@const pct = (dest.capacity.used_bytes / dest.capacity.total_bytes) * 100}
+                {#if usage.hasQuota && pct != null}
                   <div
                     class="h-2 rounded-full overflow-hidden vault-meter {pct >= 90 ? 'bg-hue-rose-bg/20' : pct >= 70 ? 'bg-hue-amber-bg/20' : 'bg-hue-emerald-bg/20'}"
                     data-meter-state={pct >= 90 ? 'danger' : pct >= 70 ? 'warning' : 'ok'}
@@ -756,7 +762,7 @@
                       class:bg-hue-emerald-bg={pct < 70}
                       class:bg-hue-amber-bg={pct >= 70 && pct < 90}
                       class:bg-hue-rose-bg={pct >= 90}
-                      style="width: {Math.min(pct, 100).toFixed(1)}%"
+                      style="width: {pct.toFixed(1)}%"
                     ></div>
                   </div>
                   <div class="flex justify-between text-text-muted tabular-nums">
@@ -770,8 +776,10 @@
                       class:text-hue-amber={pct >= 70 && pct < 90}
                       class:text-hue-rose={pct >= 90}
                       class="font-medium"
-                    >{formatBytes(dest.capacity.free_bytes)} free</span>
+                    >{formatBytes(usage.freeBytes)} free</span>
                   </div>
+                {:else if usage.hasQuota}
+                  <div class="text-text-muted italic">Capacity {formatBytes(usage.totalBytes)}</div>
                 {:else}
                   <div class="text-text-muted italic">
                     {dest.type === 's3' ? 'Bucket has no protocol-level quota' : 'Quota not reported by server'}

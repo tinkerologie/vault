@@ -5,6 +5,7 @@
   import { navigate } from '../lib/router.svelte.js'
   import { api, isReplicaMode } from '../lib/api.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
+  import { capacityUsage } from '../lib/capacity.js'
   import { relTime, relTimeUntil, formatSpeed, formatBytes, largestBackupsByJob, formatInt, formatDate, itemDisplayLabel } from '../lib/utils.js'
   import { getProgress, handleProgressMessage, restoreFromStatus, syncFromStatus } from '../lib/progress.svelte.js'
   import { isJobRunningOrQueued } from '../lib/job-active.js'
@@ -584,12 +585,18 @@
   })
 
   // Storage capacity tiles derive from destinations that reported a probe.
-  const storageCaps = $derived(storage.filter(s => s.capacity && s.capacity.total_bytes > 0))
+  // capacityUsage() derives used space and guards malformed payloads (#882).
+  const storageCaps = $derived(
+    storage
+      .map(s => ({ id: s.id, name: s.name, usage: capacityUsage(s.capacity) }))
+      .filter(s => s.usage.hasQuota)
+  )
   const storageCombined = $derived.by(() => {
-    if (!storageCaps.length) return null
-    const used = storageCaps.reduce((a, s) => a + (s.capacity.used_bytes || 0), 0)
-    const total = storageCaps.reduce((a, s) => a + (s.capacity.total_bytes || 0), 0)
-    return { used, total, pct: total > 0 ? Math.round((used / total) * 100) : 0, count: storageCaps.length }
+    const known = storageCaps.filter(s => s.usage.usedBytes != null)
+    if (!known.length) return null
+    const used = known.reduce((a, s) => a + s.usage.usedBytes, 0)
+    const total = known.reduce((a, s) => a + s.usage.totalBytes, 0)
+    return { used, total, pct: Math.min(100, Math.max(0, Math.round((used / total) * 100))), count: known.length }
   })
 
   // Largest backup per job. Sourced from a broad history window (not the
@@ -1503,12 +1510,14 @@
     {#if storageCaps.length}
       <div class="flex flex-col gap-2.5">
         {#each storageCaps as s (s.id)}
-          {@const pct = s.capacity.total_bytes > 0 ? Math.round((s.capacity.used_bytes || 0) / s.capacity.total_bytes * 100) : 0}
+          {@const pct = s.usage.percent == null ? null : Math.round(s.usage.percent)}
           <div>
-            <div class="flex justify-between text-xs mb-1"><span class="text-text truncate">{s.name}</span><span class="text-text-dim shrink-0 ml-2 tabular-nums">{formatBytes(s.capacity.used_bytes || 0)}{#if s.capacity.free_bytes != null} · <span class="{pct >= 90 ? 'text-hue-rose' : pct >= 70 ? 'text-hue-amber' : 'text-hue-emerald'}">{formatBytes(s.capacity.free_bytes)} free</span>{/if}</span></div>
-            <div class="h-2 rounded-full overflow-hidden vault-meter {pct >= 90 ? 'bg-hue-rose-bg/20' : pct >= 70 ? 'bg-hue-amber-bg/20' : 'bg-hue-emerald-bg/20'}" data-meter-state={pct >= 90 ? 'danger' : pct >= 70 ? 'warning' : 'ok'}>
-              <div class="h-full rounded-full transition-[width] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none vault-meter-fill {pct >= 90 ? 'bg-hue-rose-bg' : pct >= 70 ? 'bg-hue-amber-bg' : 'bg-hue-emerald-bg'}" style="width: {pct}%"></div>
-            </div>
+            <div class="flex justify-between text-xs mb-1"><span class="text-text truncate">{s.name}</span>{#if pct == null}<span class="text-text-dim shrink-0 ml-2 italic">Used space unavailable</span>{:else}<span class="text-text-dim shrink-0 ml-2 tabular-nums">{formatBytes(s.usage.usedBytes)} · <span class="{pct >= 90 ? 'text-hue-rose' : pct >= 70 ? 'text-hue-amber' : 'text-hue-emerald'}">{formatBytes(s.usage.freeBytes)} free</span></span>{/if}</div>
+            {#if pct != null}
+              <div class="h-2 rounded-full overflow-hidden vault-meter {pct >= 90 ? 'bg-hue-rose-bg/20' : pct >= 70 ? 'bg-hue-amber-bg/20' : 'bg-hue-emerald-bg/20'}" data-meter-state={pct >= 90 ? 'danger' : pct >= 70 ? 'warning' : 'ok'}>
+                <div class="h-full rounded-full transition-[width] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none vault-meter-fill {pct >= 90 ? 'bg-hue-rose-bg' : pct >= 70 ? 'bg-hue-amber-bg' : 'bg-hue-emerald-bg'}" style="width: {pct}%"></div>
+              </div>
+            {/if}
           </div>
         {/each}
       </div>

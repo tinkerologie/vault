@@ -332,6 +332,11 @@ export interface VaultMockOptions {
   anomalies?: Record<string, unknown>[];
   /** Notification Channels to start from; defaults to the built-in Unraid channel only. */
   notificationChannels?: Record<string, unknown>[];
+  /**
+   * Body served for GET /history/trend; defaults to mockHistoryTrend(). Opt in
+   * to serve a malformed payload the daemon never sends (#882).
+   */
+  historyTrend?: (period: string, metric: string) => Record<string, unknown>;
 }
 
 const TREND_PERIOD_BUCKET: Record<string, string> = { '7d': 'run', '30d': 'day', '90d': 'day', '6m': 'week', '1y': 'week' };
@@ -1282,7 +1287,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(mockHistoryTrend(url.searchParams.get('period') || '30d', url.searchParams.get('metric') || 'size')),
+        body: JSON.stringify((options.historyTrend ?? mockHistoryTrend)(url.searchParams.get('period') || '30d', url.searchParams.get('metric') || 'size')),
       });
     }
 

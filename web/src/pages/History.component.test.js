@@ -479,3 +479,17 @@ describe('run links (#720)', () => {
     expect(await screen.findByText(/Couldn't load run 999: HTTP 500/)).toBeTruthy()
   })
 })
+
+describe('malformed trend payloads (#882)', () => {
+  it('collapses to a compact strip without Invalid Date and keeps the run list', async () => {
+    // The pre-#890 mock shape: no start, so every bucket is unplottable.
+    api.getHistoryTrend.mockResolvedValue({ period: '30d', bucket: 'day', points: [{ date: '2026-10-01', value: GB }, { date: '2026-10-02', value: GB }] })
+    const { container } = render(History)
+    expect(await screen.findByText(/Not enough data for this period/)).toBeTruthy()
+    const chart = /** @type {HTMLElement} */ (container.querySelector('[data-chart="size"]'))
+    expect(chart.dataset.chartState).toBe('empty')
+    expect(container.innerHTML).not.toMatch(/Invalid Date/)
+    expect(screen.queryByRole('table', { name: 'Backup size by date' })).toBeNull()
+    expect(await screen.findByText('Docker', { selector: 'span' })).toBeTruthy()
+  })
+})
