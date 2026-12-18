@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1057,6 +1058,84 @@ func TestDirUsage(t *testing.T) {
 	}
 	if _, err := dirUsage(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("missing directory has a usage")
+	}
+}
+
+// A file or directory that vanishes while the guard walks the staging, such
+// as a SQLite rollback journal or a server's temp file, uses no space: it
+// must not fail the walk and stop a healthy drill as over budget (#901).
+func TestDirUsageIgnoresEntriesRemovedMidWalk(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "app.db"), make([]byte, 10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		journal, sub := filepath.Join(dir, "app.db-journal"), filepath.Join(dir, "tmp")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.WriteFile(journal, []byte("j"), 0o600)
+			_ = os.Mkdir(sub, 0o700)
+			_ = os.WriteFile(filepath.Join(sub, "t"), []byte("t"), 0o600)
+			_ = os.Remove(journal)
+			_ = os.RemoveAll(sub)
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	for i := range 3000 {
+		n, err := dirUsage(dir)
+		if err != nil {
+			t.Fatalf("walk %d: dirUsage = %d, %v", i, n, err)
+		}
+		if n < 10 || n > 12 {
+			t.Fatalf("walk %d: dirUsage = %d, want 10..12", i, n)
+		}
+	}
+}
+
+// vanishedFile is a regular file whose Info fails as a file removed between
+// the directory listing and the stat would.
+type vanishedFile struct{ err error }
+
+func (vanishedFile) Name() string                 { return "app.db-journal" }
+func (vanishedFile) IsDir() bool                  { return false }
+func (vanishedFile) Type() fs.FileMode            { return 0 }
+func (v vanishedFile) Info() (fs.FileInfo, error) { return nil, v.err }
+
+// The two vanished-entry branches, exercised directly so neither depends on
+// a writer winning a race (#901). The stress test above stays as a check
+// against the real filesystem.
+func TestUsageVisitorVanishedEntries(t *testing.T) {
+	root := t.TempDir()
+	notExist := &fs.PathError{Op: "lstat", Path: filepath.Join(root, "x"), Err: fs.ErrNotExist}
+
+	var total int64
+	visit := usageVisitor(root, &total)
+	if err := visit(filepath.Join(root, "app.db-journal"), vanishedFile{err: notExist}, nil); err != nil {
+		t.Fatalf("file removed before its stat: %v, want it skipped", err)
+	}
+	if err := visit(filepath.Join(root, "tmp"), nil, notExist); err != nil {
+		t.Fatalf("directory removed before it was read: %v, want it skipped", err)
+	}
+	if total != 0 {
+		t.Fatalf("total = %d, want 0 for vanished entries", total)
+	}
+
+	if err := visit(root, nil, notExist); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("staging itself missing: %v, want the error", err)
+	}
+	denied := &fs.PathError{Op: "open", Path: filepath.Join(root, "tmp"), Err: fs.ErrPermission}
+	if err := visit(filepath.Join(root, "tmp"), nil, denied); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("unreadable directory: %v, want the error", err)
+	}
+	if err := visit(filepath.Join(root, "f"), vanishedFile{err: denied}, nil); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("unstattable file: %v, want the error", err)
 	}
 }
 

@@ -872,23 +872,39 @@ func (s *Service) guard(ctx context.Context, cancel context.CancelCauseFunc, sta
 }
 
 // dirUsage sums the sizes of the regular files under dir, without following
-// links.
+// links. An entry removed while the walk runs, such as a SQLite rollback
+// journal or a throwaway server's temp file, uses no space and is skipped:
+// failing the walk would stop a healthy drill as over budget (#901). The
+// staging itself going missing is still an error.
 func dirUsage(dir string) (int64, error) {
 	var total int64
-	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, usageVisitor(dir, &total))
+	return total, err
+}
+
+// usageVisitor adds each regular file's size under root to total. It is
+// separate from dirUsage so a test can hand it the vanished-entry errors
+// directly, without racing a writer.
+func usageVisitor(root string, total *int64) fs.WalkDirFunc {
+	return func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if path != root && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		if d.Type().IsRegular() {
 			info, err := d.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
-			total += info.Size()
+			*total += info.Size()
 		}
 		return nil
-	})
-	return total, err
+	}
 }
 
 func (s *Service) restorePointGone(ctx context.Context, id int64) bool {
