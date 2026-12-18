@@ -1,11 +1,7 @@
 // What the restore wizard's typed confirmations say (#700, #704). Plain JS so
 // the wording is unit-tested under the node Vitest project.
 
-import { effectiveItemType, parseConfig } from './utils.js'
-
-function plural(n, one, many = `${one}s`) {
-  return `${n} ${n === 1 ? one : many}`
-}
+import { effectiveItemType, parseConfig, plural } from './utils.js'
 
 const UNRECORDED_TARGETS = {
   container: "Each volume's original host path, read from the container's saved configuration",

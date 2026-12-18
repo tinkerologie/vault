@@ -1,5 +1,5 @@
 <script>
-  import { formatBytes, formatDate, relTime, itemTypeCountLabel } from '../lib/utils.js'
+  import { formatBytes, formatDate, plural, relTime, itemTypeCountLabel } from '../lib/utils.js'
   import { getPointCoverage, getPointContainerImageInfo } from '../lib/restore-plan.js'
   import { resolveRestorePointDestName } from '../lib/multi-dest.js'
   import { isEmbedded } from '../lib/runtime-config.js'
@@ -129,10 +129,6 @@
   })
 
   const TYPE_ORDER = ['full', 'differential', 'incremental']
-
-  function plural(n, one, many = `${one}s`) {
-    return `${n} ${n === 1 ? one : many}`
-  }
 
   // "2 restore points (1 full, 1 incremental)": the strip names its backup
   // types in words, not by bar style alone (#704).

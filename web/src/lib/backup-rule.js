@@ -4,13 +4,13 @@
 // setup already meets, so a single-array setup can't read as done. "Met" also
 // needs evidence: items protected, recent runs not failing, storage healthy.
 
+import { plural } from './utils.js'
+
 export const GOAL_ORDER = ['local', 'offsite', 'full']
 export const GOAL_LABELS = { local: 'Local only', offsite: 'Local + offsite', full: 'Full 3-2-1' }
 
 // The shortfall named in the label, most important first.
 const GAP_PRIORITY = ['offsite', 'local', 'media', 'copies', 'any']
-
-const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`
 
 function inputs({ storage, jobs, replicationSources }) {
   const activeIds = new Set(jobs.filter((j) => j.enabled).map((j) => j.storage_dest_id))

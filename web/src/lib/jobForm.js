@@ -1,5 +1,7 @@
 // Pure helpers for the job editor (Jobs.svelte).
 
+import { plural } from './utils.js'
+
 /** @param {{ settings?: unknown }} item */
 function itemSettings(item) {
   if (!item?.settings) return {}
@@ -66,7 +68,6 @@ export function configuredSections(form) {
   }
 }
 
-const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 const onOff = (v) => (v ? 'On' : 'Off')
 const NOTIFY_LABELS = { always: 'All backups', failure: 'Failures only', never: 'Never' }
 const LTR_KEYS = [
