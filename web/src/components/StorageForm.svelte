@@ -12,6 +12,7 @@
   import InlineSpinner from './InlineSpinner.svelte'
   import { ICONS, STORAGE_TYPE_COLORS, STORAGE_TYPE_ICONS } from '../lib/icons.js'
   import { cardClass } from '../lib/selectable.js'
+  import { modalFooter } from '../lib/dialog.js'
 
   // The value the API returns in place of a stored secret
   // (internal/credentials RedactionMarker). Sending it back keeps the secret.
@@ -26,11 +27,22 @@
     ontoast = () => {}, // (message, type) — routed to the host page's Toast
     validateLocalPath = null, // optional (path) => string extra local-path validator
     dirty = $bindable(false), // true once any field differs from how it opened (#687)
+    stickyActions = false, // inside a Modal, render the actions in its sticky footer (#883)
   } = $props()
 
   // Instance-safe ids for the checkbox title/description pairs: the form can be
   // mounted more than once (Storage modal, Recover wizard).
   const uid = $props.id()
+  const formId = `${uid}-form`
+
+  // The footer sits outside the form, so its submit button names the form (#883).
+  const setModalFooter = modalFooter()
+  const actionsInFooter = $derived(stickyActions && !!setModalFooter)
+  $effect(() => {
+    if (!actionsInFooter) return
+    setModalFooter(actions)
+    return () => setModalFooter(null)
+  })
 
   function defaultForm() {
     return {
@@ -275,7 +287,7 @@
   const storageColors = STORAGE_TYPE_COLORS
 </script>
 
-<form onsubmit={(e) => { e.preventDefault(); saveStorage() }} class="space-y-5">
+<form id={formId} onsubmit={(e) => { e.preventDefault(); saveStorage() }} class="space-y-5">
   <div>
     <label for="sname" class="block text-sm font-medium text-text-muted mb-1.5">Name</label>
     <input id="sname" type="text" bind:value={form.name} required aria-required="true"
@@ -685,6 +697,15 @@
     </label>
   </div>
 
+  {#if !actionsInFooter}
+    {@render actions()}
+  {/if}
+</form>
+
+<!-- The test result and actions: at the form's end, or in the Modal footer,
+     which draws its own top border (#883). -->
+{#snippet actions()}
+<div class={actionsInFooter ? 'space-y-3' : 'space-y-5'}>
   <div role="status" class="text-sm empty:hidden" data-testid="storage-test-result">
     {#if formTestResult?.success === false}
       <p class="flex items-start gap-1.5 text-danger">
@@ -696,7 +717,7 @@
     {/if}
   </div>
 
-  <div class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-border">
+  <div class="flex flex-wrap items-center justify-between gap-3 {actionsInFooter ? '' : 'pt-4 border-t border-border'}">
     <button type="button" onclick={testFormConnection} disabled={formTesting || saving}
       class="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border transition-colors disabled:opacity-50 disabled:cursor-not-allowed
         {formTestResult?.success === true ? 'border-success text-success bg-success/10'
@@ -719,9 +740,10 @@
       <button type="button" onclick={() => oncancel()} disabled={saving} class="px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
         Cancel
       </button>
-      <button type="submit" disabled={saving || formTesting} class="px-4 py-2 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+      <button type="submit" form={formId} disabled={saving || formTesting} class="px-4 py-2 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
         {#if saving}Saving...{:else}{submitLabel}{/if}
       </button>
     </div>
   </div>
-</form>
+</div>
+{/snippet}

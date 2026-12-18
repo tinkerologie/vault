@@ -968,6 +968,7 @@
     oncancel={requestCloseForm}
     ontoast={showToast}
     bind:dirty={formDirty}
+    stickyActions
   />
 </Modal>
 
