@@ -398,16 +398,12 @@ func (d *DB) GetLastRestorePointByTypeForDest(jobID, destID int64, backupType st
 	))
 }
 
-// GetLastRestorePointPreferPrimary returns the newest Restore Point for a Job,
-// preferring the Job's Primary Destination when multiple copies share the same
-// run or timestamp (e.g. default target for Restore Drills or quick restore).
+// GetLastRestorePointPreferPrimary returns the newest Backup Run's Restore
+// Point for a Job, preferring the Job's Primary Destination within that run
+// whatever the timestamps (e.g. default target for Restore Drills or quick
+// restore). It falls back to a Secondary point when the run has no Primary one.
 func (d *DB) GetLastRestorePointPreferPrimary(jobID int64) (RestorePoint, error) {
 	return scanRestorePoint(d.QueryRow(
-		selectRestorePoint+`
-		 WHERE rp.job_id = ?
-		 ORDER BY rp.created_at DESC,
-		          CASE WHEN COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = COALESCE(j.storage_dest_id, 0) THEN 0 ELSE 1 END ASC,
-		          rp.id DESC
-		 LIMIT 1`, jobID,
+		selectRestorePoint+` WHERE rp.job_id = ?`+restorePointRunOrder+` LIMIT 1`, jobID,
 	))
 }

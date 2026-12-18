@@ -1076,10 +1076,23 @@ func (d *DB) ListRestorePointsContext(ctx context.Context, jobID int64) ([]Resto
 	return d.ListRestorePointsPage(ctx, jobID, 0)
 }
 
-// ListRestorePointsPage returns the newest Restore Points for a Job, preferring
-// the Job's Primary Destination ahead of Secondary copies from the same run.
+// restorePointRunOrder lists a Job's Restore Points one Backup Run at a time,
+// newest run first, keyed by the run's newest point (#909). A fan-out run
+// stamps each Destination's point at a slightly different time, so within a
+// run the Primary Destination's point leads, then Secondary points newest
+// first. A run with one point keys on that point's own created_at, so
+// single-destination, Imported History and Replicated Jobs keep plain
+// newest-first order.
+const restorePointRunOrder = ` ORDER BY MAX(rp.created_at) OVER (PARTITION BY rp.job_run_id) DESC,
+	rp.job_run_id DESC,
+	CASE WHEN COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = COALESCE(j.storage_dest_id, 0) THEN 0 ELSE 1 END ASC,
+	rp.created_at DESC,
+	rp.id DESC`
+
+// ListRestorePointsPage returns the newest Restore Points for a Job, grouped by
+// Backup Run with the Job's Primary Destination leading each run.
 func (d *DB) ListRestorePointsPage(ctx context.Context, jobID int64, limit int) ([]RestorePoint, error) {
-	query := selectRestorePoint + ` WHERE rp.job_id = ? ORDER BY rp.created_at DESC, CASE WHEN COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = COALESCE(j.storage_dest_id, 0) THEN 0 ELSE 1 END ASC, rp.id DESC`
+	query := selectRestorePoint + ` WHERE rp.job_id = ?` + restorePointRunOrder
 	args := []any{jobID}
 	if limit > 0 {
 		query += " LIMIT ?"
@@ -1194,21 +1207,21 @@ func (d *DB) GetRestorePointContext(ctx context.Context, id int64) (RestorePoint
 }
 
 // GetLastRestorePointByType returns the most recent restore point of the given
-// backup type for a job. Returns sql.ErrNoRows if none exist.
+// backup type for a job: the newest run's Primary point when that run has one
+// of this type. Returns sql.ErrNoRows if none exist.
 func (d *DB) GetLastRestorePointByType(jobID int64, backupType string) (RestorePoint, error) {
 	return scanRestorePoint(d.QueryRow(
-		selectRestorePoint+` WHERE rp.job_id = ? AND rp.backup_type = ?
-		ORDER BY rp.created_at DESC, CASE WHEN COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = COALESCE(j.storage_dest_id, 0) THEN 0 ELSE 1 END ASC, rp.id DESC LIMIT 1`, jobID, backupType,
+		selectRestorePoint+` WHERE rp.job_id = ? AND rp.backup_type = ?`+restorePointRunOrder+` LIMIT 1`, jobID, backupType,
 	))
 }
 
 // GetLastRestorePoint returns the most recent restore point for a job,
-// regardless of type. Prefers the Primary Destination when multiple copies
-// share a timestamp. Returns sql.ErrNoRows if none exist.
+// regardless of type: the newest Backup Run's Primary point, even when a
+// Secondary point of that run was stamped later. Returns sql.ErrNoRows if none
+// exist.
 func (d *DB) GetLastRestorePoint(jobID int64) (RestorePoint, error) {
 	return scanRestorePoint(d.QueryRow(
-		selectRestorePoint+` WHERE rp.job_id = ?
-		ORDER BY rp.created_at DESC, CASE WHEN COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = COALESCE(j.storage_dest_id, 0) THEN 0 ELSE 1 END ASC, rp.id DESC LIMIT 1`, jobID,
+		selectRestorePoint+` WHERE rp.job_id = ?`+restorePointRunOrder+` LIMIT 1`, jobID,
 	))
 }
 
