@@ -1060,6 +1060,44 @@ func TestDirUsage(t *testing.T) {
 	}
 }
 
+// A file or directory that vanishes while the guard walks the staging, such
+// as a SQLite rollback journal or a server's temp file, uses no space: it
+// must not fail the walk and stop a healthy drill as over budget (#901).
+func TestDirUsageIgnoresEntriesRemovedMidWalk(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "app.db"), make([]byte, 10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		journal, sub := filepath.Join(dir, "app.db-journal"), filepath.Join(dir, "tmp")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.WriteFile(journal, []byte("j"), 0o600)
+			_ = os.Mkdir(sub, 0o700)
+			_ = os.WriteFile(filepath.Join(sub, "t"), []byte("t"), 0o600)
+			_ = os.Remove(journal)
+			_ = os.RemoveAll(sub)
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	for i := range 3000 {
+		n, err := dirUsage(dir)
+		if err != nil {
+			t.Fatalf("walk %d: dirUsage = %d, %v", i, n, err)
+		}
+		if n < 10 || n > 12 {
+			t.Fatalf("walk %d: dirUsage = %d, want 10..12", i, n)
+		}
+	}
+}
+
 // A refused .vault-stage is named, with the reason, in the skip (#793 R2-5).
 func TestDrillSkipNamesARefusedStageDir(t *testing.T) {
 	f := newFixture(t)
