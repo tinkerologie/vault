@@ -10,6 +10,9 @@
   // focus-ring edge, so each part keeps a 3:1 boundary in every theme style (#684;
   // checked by src/lib/palette-contrast.test.js). Extra attributes (aria-*,
   // data-testid, title) go to the button or the input.
+  // The small track is 20 px tall, so the button or label is at least 24 px
+  // (WCAG 2.5.8, #891). min-h-6 rather than .hit-target, whose unlayered
+  // minimums would beat a caller's larger touch size (Jobs' max-lg:min-h-11).
   let {
     checked = $bindable(false),
     onchange = undefined,
@@ -48,7 +51,7 @@
 </script>
 
 {#if native}
-  <label {title} class="relative inline-flex items-center shrink-0 {disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'} {className}">
+  <label {title} class="relative inline-flex items-center min-h-6 shrink-0 {disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'} {className}">
     <input
       type="checkbox"
       bind:checked
@@ -69,7 +72,7 @@
     {title}
     {disabled}
     onclick={toggle}
-    class="relative inline-flex items-center shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed {className}"
+    class="relative inline-flex items-center min-h-6 shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed {className}"
     {...rest}
   >
     <span aria-hidden="true" class={trackClass}><span class={thumbClass}></span></span>

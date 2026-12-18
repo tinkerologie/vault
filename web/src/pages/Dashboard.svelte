@@ -1263,7 +1263,7 @@
     <div class="px-4 py-3 border-b border-border flex items-center gap-2">
       <span class="w-6 h-6 rounded-lg bg-hue-purple-bg/15 text-hue-purple flex items-center justify-center shrink-0"><svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={CATALOG.jobs.icon}/></svg></span>
       <span class="text-2xs font-semibold uppercase tracking-wider text-text-muted">Backup jobs</span>
-      <a href="#/jobs" class="ml-auto text-xs text-vault-text hover:underline font-medium">View all →</a>
+      <a href="#/jobs" class="hit-target ml-auto text-xs text-vault-text hover:underline font-medium">View all →</a>
     </div>
     {#if jobs.length === 0}
       <div class="px-5 py-8 text-center text-sm text-text-muted">No backup jobs configured</div>
@@ -1403,7 +1403,7 @@
           {/if}
         </div>
         {#if hasUnprotectedItems && !isReplicaMode()}
-          <a href="#/jobs" class="text-xs text-vault-text hover:underline transition-colors font-medium">+ Add to Backup</a>
+          <a href="#/jobs" class="hit-target text-xs text-vault-text hover:underline transition-colors font-medium">+ Add to Backup</a>
         {:else if fullyProtected || noTrackedWorkloads}
           <button onclick={toggleProtection} aria-expanded={protectionExpanded} class="flex items-center gap-1 text-xs font-medium text-text-muted hover:text-text transition-colors">
             {protectionExpanded ? 'Hide items' : 'Show items'}
@@ -1436,7 +1436,7 @@
                     type="button"
                     onclick={() => { showProtectedItems = !showProtectedItems }}
                     aria-expanded={showProtectedItems}
-                    class="flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
+                    class="hit-target flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
                   >
                     <svg aria-hidden="true" class="w-4 h-4 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] {showProtectedItems ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
                     <span class="tabular-nums">Protected items ({formatInt(totalProtected)})</span>
@@ -1463,7 +1463,7 @@
                   type="button"
                   onclick={() => { showIgnoredItems = !showIgnoredItems }}
                   aria-expanded={showIgnoredItems}
-                  class="flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
+                  class="hit-target flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
                 >
                   <svg aria-hidden="true" class="w-4 h-4 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] {showIgnoredItems ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
                   <span class="tabular-nums">Ignored ({formatInt(ignoredItems.length)})</span>

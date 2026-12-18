@@ -69,7 +69,7 @@
         <button
           type="button"
           onclick={ondismiss}
-          class="pointer-events-auto text-text-muted hover:text-text p-1 -m-1 rounded transition-colors cursor-pointer"
+          class="hit-target pointer-events-auto text-text-muted hover:text-text p-1 -m-1 rounded transition-colors cursor-pointer"
           title="Hide – re-enable in Settings"
           aria-label="Hide 3-2-1 Backup Rule"
         >
