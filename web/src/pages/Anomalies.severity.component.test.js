@@ -24,7 +24,7 @@ describe('Anomalies severity column', () => {
 
     // Each row renders the badge twice: in the Severity column (sm and up) and
     // in the phone meta line. CSS shows one; both must carry the word.
-    const rows = [3, 2, 1].map((id) => screen.getByLabelText(`Select anomaly ${id}`).parentElement)
+    const rows = [3, 2, 1].map((id) => screen.getByLabelText(`Select anomaly ${id}`).closest('div'))
     const labels = rows.map((r) => [...r.querySelectorAll('[data-severity]')].map((b) => b.textContent.trim()))
     expect(labels).toEqual([['Critical', 'Critical'], ['Warning', 'Warning'], ['Info', 'Info']])
     // The count pill named itself "1 critical anomaly"; it must be gone from rows.
