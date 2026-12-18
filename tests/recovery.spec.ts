@@ -20,6 +20,41 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
     await expect(page.getByLabel('Type REPLACE to confirm')).toHaveCount(0);
   });
 
+  test('Step 1 connects storage without the write-time destination options (#887)', async ({ page }) => {
+    const created: Record<string, unknown>[] = [];
+    await page.route('**/api/v1/storage', (route) => {
+      if (route.request().method() === 'POST') created.push(route.request().postDataJSON());
+      return route.fallback();
+    });
+    await page.goto('/#/recover');
+    const main = page.getByRole('main');
+    await expect(main.getByRole('heading', { name: /Connect the storage that holds your backups/i })).toBeVisible();
+
+    // No empty-path warning before any input (F15).
+    await expect(main.getByText('Choose a directory for this destination.')).toHaveCount(0);
+
+    for (const type of ['Local Path', 'SFTP', 'SMB / CIFS', 'NFS', 'WebDAV', 'S3 / S3-Compatible']) {
+      await main.getByRole('button', { name: type, exact: true }).click();
+      await expect(main.getByText('Stage temporary backups beside this destination')).toHaveCount(0);
+      await expect(main.getByLabel(/Disk write speed limit|Bandwidth limit/)).toHaveCount(0);
+      await expect(main.getByRole('checkbox', { name: 'Enable deduplication' })).toHaveCount(0);
+      await expect(main.getByRole('combobox', { name: 'Counts as offsite copy' })).toHaveCount(0);
+      await expect(main.getByRole('button', { name: 'Test connection' })).toBeVisible();
+    }
+    await main.getByRole('button', { name: 'SFTP', exact: true }).click();
+    await expect(main.getByLabel('Host', { exact: true })).toBeVisible();
+    await expect(main.getByLabel('Password', { exact: true })).toBeVisible();
+
+    await main.getByRole('button', { name: 'Local Path', exact: true }).click();
+    await page.locator('#sname').fill('Disaster Recovery Storage');
+    await page.getByRole('textbox', { name: 'Path' }).fill('/mnt/user/backups');
+    await page.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(page.getByRole('heading', { name: /Choose which backup to restore/i })).toBeVisible();
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ dedup_enabled: false, stage_beside_destination: false, counts_as_offsite: null });
+    expect(JSON.parse(created[0].config as string)).toMatchObject({ path: '/mnt/user/backups', bandwidth_limit_mbps: 0 });
+  });
+
   test('guides administrator through 5-step disaster recovery from remote storage', async ({ page }) => {
     await page.goto('/#/recover');
 
@@ -74,7 +109,7 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
     await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible();
   });
 
-  test('unlocks deduplicated backups with the backup password after the restore (#451)', async ({ page }) => {
+  test('unlocks deduplicated backups with the Backup Passphrase after the restore (#451)', async ({ page }) => {
     const passphrases: string[] = [];
     await page.route('**/storage/dedup-keys/rewrap', async (route) => {
       const pass = route.request().postDataJSON()?.passphrase ?? '';
@@ -104,14 +139,14 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
 
     const unlock = page.getByRole('button', { name: 'Unlock' });
     await expect(unlock).toBeDisabled();
-    await page.getByLabel('Backup password').fill('wrong');
+    await page.getByLabel('Backup Passphrase').fill('wrong');
     await unlock.click();
     await expect(page.getByText(/does not open this destination/)).toBeVisible();
 
-    await page.getByLabel('Backup password').fill('correct horse');
+    await page.getByLabel('Backup Passphrase').fill('correct horse');
     await unlock.click();
-    await expect(page.getByText('✓ Dedup Backups: unlocked with your backup password.')).toBeVisible();
-    await expect(page.getByLabel('Backup password')).toHaveCount(0);
+    await expect(page.getByText('✓ Dedup Backups: unlocked with your Backup Passphrase.')).toBeVisible();
+    await expect(page.getByLabel('Backup Passphrase')).toHaveCount(0);
     expect(passphrases).toEqual(['', 'wrong', 'correct horse']);
 
     // The rest of the wizard still works.
