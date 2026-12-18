@@ -77,12 +77,29 @@ export function configuredSections(form) {
 
 const onOff = (v) => (v ? 'On' : 'Off')
 
-// Jobs.svelte saves Keep Last / Keep For as typed; an emptied field reaches the
-// daemon as 0, which the runner treats as no limit, and both at 0 keep every
-// backup (internal/runner protectedRestorePointIDs).
-function retentionSummary(form) {
-  const count = Number(form.retention_count) || 0
-  const days = Number(form.retention_days) || 0
+/**
+ * A Keep Last / Keep For value as the daemon stores it. 0 is no limit (the
+ * runner skips that dimension; both at 0 keep every backup, see internal/runner
+ * protectedRestorePointIDs), so an emptied or invalid field becomes 0 (#899).
+ *
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function retentionLimit(value) {
+  const n = Math.trunc(Number(value))
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
+/**
+ * The Retention Policy wording shared by the Step 3 summary row and the Step 4
+ * review line (#886, #899).
+ *
+ * @param {Record<string, any>} form
+ * @returns {string}
+ */
+export function retentionSummary(form) {
+  const count = retentionLimit(form.retention_count)
+  const days = retentionLimit(form.retention_days)
   if (count <= 0 && days <= 0) return 'Keeps every backup'
   return `${count > 0 ? `Last ${count}` : 'No count limit'} · ${days > 0 ? `${days} days` : 'No age limit'}`
 }

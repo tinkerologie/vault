@@ -40,7 +40,7 @@
   import StorageForm from '../components/StorageForm.svelte'
   import TypedConfirmField from '../components/TypedConfirmField.svelte'
   import { snapshot, isDirty, createDialogHistory, guardUnload } from '../lib/unsaved.js'
-  import { classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, parseEditLink } from '../lib/jobForm.js'
+  import { classifyJobDestinations, configuredSections, sectionSummaries, retentionSummary, retentionLimit, readFormMode, writeFormMode, nameFieldError, parseEditLink } from '../lib/jobForm.js'
   import { getRawHash } from '../lib/router.svelte.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS, PAGE_ICONS } from '../lib/icons.js'
@@ -887,8 +887,8 @@
         // An empty schedule is a manual-only job and must stay empty (#682).
         schedule: data.job.schedule ?? '',
         backup_type_chain: data.job.backup_type_chain || 'full',
-        retention_count: data.job.retention_count || 5,
-        retention_days: data.job.retention_days || 30,
+        retention_count: data.job.retention_count ?? 5,
+        retention_days: data.job.retention_days ?? 30,
         keep_latest: data.job.keep_latest || 0,
         keep_daily: data.job.keep_daily || 0,
         keep_weekly: data.job.keep_weekly || 0,
@@ -972,6 +972,10 @@
       // Normalise retry overrides: blank → null so the backend falls back
       // to the global default; otherwise coerce the max to an int and pass
       // the delays JSON through verbatim (already validated above).
+      // An emptied Keep Last / Keep For binds as null; the daemon reads 0 as
+      // no limit, so send that explicitly (#899).
+      payload.retention_count = retentionLimit(payload.retention_count)
+      payload.retention_days = retentionLimit(payload.retention_days)
       const retryMaxStr = String(payload.retry_max_override ?? '').trim()
       payload.retry_max_override = retryMaxStr === '' ? null : Number.parseInt(retryMaxStr, 10)
       const retryDelaysStr = String(payload.retry_delays_override ?? '').trim()
@@ -1060,8 +1064,8 @@
         container_mode: fullJob.container_mode || 'one_by_one',
         vm_mode: fullJob.vm_mode || 'snapshot',
         backup_type_chain: fullJob.backup_type_chain || 'full',
-        retention_count: fullJob.retention_count || 5,
-        retention_days: fullJob.retention_days || 30,
+        retention_count: fullJob.retention_count ?? 5,
+        retention_days: fullJob.retention_days ?? 30,
         keep_latest: fullJob.keep_latest || 0,
         keep_daily: fullJob.keep_daily || 0,
         keep_weekly: fullJob.keep_weekly || 0,
@@ -2218,14 +2222,14 @@
           <h4 id="{uid}-adv-retention" class="text-xs font-semibold uppercase tracking-wide text-text-dim">Retention &amp; verification</h4>
           <!-- Advanced: Retention -->
           <div class="relative">
-            {@render summaryTip("Retention Policy", "'Keep Last N' retains only the most recent N backups. 'Keep For N Days' removes backups older than N days. Both limits apply – whichever triggers first will prune old backups.")}
+            {@render summaryTip("Retention Policy", "'Keep Last N' retains only the most recent N backups. 'Keep For N Days' removes backups older than N days. Both limits apply – whichever triggers first will prune old backups. Leave a field empty or at 0 for no limit.")}
             <details class="group">
               {@render sectionSummary('retention', 'Retention Policy')}
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
                 <div>
                   <label for="retention_count" class="block text-xs font-medium text-text-muted mb-1">Keep Last</label>
                   <div class="flex items-center gap-2">
-                    <input id="retention_count" type="number" bind:value={form.retention_count} min="1"
+                    <input id="retention_count" type="number" bind:value={form.retention_count} min="0" placeholder="No limit"
                       class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                     <span class="text-xs text-text-dim shrink-0">backups</span>
                   </div>
@@ -2233,7 +2237,7 @@
                 <div>
                   <label for="retention_days" class="block text-xs font-medium text-text-muted mb-1">Keep For</label>
                   <div class="flex items-center gap-2">
-                    <input id="retention_days" type="number" bind:value={form.retention_days} min="1"
+                    <input id="retention_days" type="number" bind:value={form.retention_days} min="0" placeholder="No limit"
                       class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                     <span class="text-xs text-text-dim shrink-0">days</span>
                   </div>
@@ -3006,7 +3010,7 @@
                 LTR: {form.keep_latest || 0} latest / {form.keep_daily || 0} daily / {form.keep_weekly || 0} weekly / {form.keep_monthly || 0} monthly / {form.keep_yearly || 0} yearly
               </span>
             {:else}
-              <span class="text-text">{form.retention_count} backups / {form.retention_days} days</span>
+              <span class="text-text">{retentionSummary(form)}</span>
             {/if}
           </div>
           <div class="flex justify-between">

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { MAX_STOP_TIMEOUT_SECONDS, classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink } from './jobForm.js'
+import { MAX_STOP_TIMEOUT_SECONDS, classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink, retentionLimit, retentionSummary } from './jobForm.js'
 
 const defaults = {
   retention_count: 5, retention_days: 30, keep_latest: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0,
@@ -276,5 +276,18 @@ describe('classifyJobDestinations (#878)', () => {
       allDedup: true,
     })
     expect(classifyJobDestinations(1, [], null)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
+  })
+})
+
+describe('retentionLimit (#899)', () => {
+  it.each([
+    [0, 0], [null, 0], [undefined, 0], ['', 0], ['abc', 0], [-3, 0], [7, 7], ['14', 14], [2.9, 2],
+  ])('reads %j as %j', (value, want) => {
+    expect(retentionLimit(value)).toBe(want)
+  })
+
+  it('backs the review line wording', () => {
+    expect(retentionSummary({ retention_count: 0, retention_days: 0 })).toBe('Keeps every backup')
+    expect(retentionSummary({ retention_count: 3, retention_days: null })).toBe('Last 3 · No age limit')
   })
 })
