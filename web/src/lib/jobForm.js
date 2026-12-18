@@ -61,10 +61,17 @@ export function configuredSections(form) {
         nonEmpty(s.included_mounts) ||
         s.database_dump === true ||
         s.no_stop === true ||
+        s.skip_backup === true ||
+        s.auto_update === 'on' ||
+        s.auto_update === 'off' ||
+        s.snapshot_resume === 'on' ||
+        s.snapshot_resume === 'off' ||
         typeof s.sqlite_online_backup === 'boolean' ||
         Number(s.stop_timeout_seconds) > 0,
     ),
-    folders: settingsOf('folder').some((s) => nonEmpty(s.exclude_paths) || s.sqlite_online_backup === true),
+    folders: settingsOf('folder').some(
+      (s) => nonEmpty(s.exclude_paths) || s.sqlite_online_backup === true || s.flash_scope === 'config' || s.include_logs === true,
+    ),
   }
 }
 

@@ -1909,7 +1909,7 @@
       <div class="flex items-center justify-between gap-3">
         <span class="text-xs font-medium text-text-dim">{expressMode ? 'Full form' : `Step ${step} of ${totalSteps}`}</span>
         <button type="button" onclick={() => setFormMode(!expressMode)}
-          class="hit-target-touch text-xs font-medium text-vault-text hover:underline whitespace-nowrap shrink-0">
+          class="hit-target-touch inline-flex items-center min-h-6 text-xs font-medium text-vault-text hover:underline whitespace-nowrap shrink-0">
           {expressMode ? 'Switch to step-by-step' : 'Switch to full form'}
         </button>
       </div>

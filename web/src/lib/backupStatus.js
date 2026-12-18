@@ -32,6 +32,17 @@ export function countRunOutcomes(runs) {
 }
 
 /**
+ * Unacknowledged failed backups. A failed restore is left out: the 3-2-1 card
+ * says backups are failing, and the server's counters count backups only.
+ */
+export function backupFailures(runs, summary) {
+  const sample = (runs || []).filter(
+    (run) => !run.acknowledged_at && (run.run_type || 'backup') === 'backup' && (run.status === 'failed' || run.status === 'error'),
+  ).length
+  return Math.max(sample, summary?.outstanding_failed ?? summary?.recent_failed ?? 0)
+}
+
+/**
  * The run counts the verdict uses. The sample only covers ten jobs, so the
  * server's counters, which cover every job, decide; the sample can only add.
  */

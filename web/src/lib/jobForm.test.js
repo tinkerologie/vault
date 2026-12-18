@@ -141,6 +141,18 @@ describe('sectionSummaries (#886)', () => {
     })
   })
 
+  it('counts every container and Flash Drive override as customised (Greptile on #903)', () => {
+    const job = (type, settings) => sectionSummaries({ ...defaults, items: [{ item_type: type, item_name: 'x', settings: JSON.stringify(settings) }] })
+    expect(job('container', { auto_update: 'on' }).containers).toBe('1 customised')
+    expect(job('container', { auto_update: 'off' }).containers).toBe('1 customised')
+    expect(job('container', { skip_backup: true }).containers).toBe('1 customised')
+    expect(job('container', { snapshot_resume: 'off' }).containers).toBe('1 customised')
+    expect(job('container', { auto_update: null, snapshot_resume: null, skip_backup: false }).containers).toBe('Defaults')
+    expect(job('folder', { preset: 'flash', flash_scope: 'config' }).folders).toBe('1 customised')
+    expect(job('folder', { preset: 'flash', include_logs: true }).folders).toBe('1 customised')
+    expect(job('folder', { preset: 'flash', flash_scope: 'full', include_logs: false }).folders).toBe('Defaults')
+  })
+
   it('names one script, one channel, a custom drill schedule and a quick check', () => {
     const got = sectionSummaries({
       ...defaults, post_script: '/boot/post.sh', notify_on: 'never', notification_channel_ids: [4],

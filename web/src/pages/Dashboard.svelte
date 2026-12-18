@@ -26,7 +26,7 @@
   import { getAnomalyEnabled } from '../lib/settings.svelte.js'
   import { getAnomalies, listAllOpenAnomalies, setOpenList } from '../lib/anomalies.svelte.js'
   import { createDashboardLayout, SPAN_OPTIONS } from '../lib/dashboardLayout.svelte.js'
-  import { attentionCaption, attentionHref, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from '../lib/backupStatus.js'
+  import { attentionCaption, attentionHref, backupFailures, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from '../lib/backupStatus.js'
   import { classifyProtection, protectedPercent, protectionDot } from '../lib/protection.js'
   import { progressAnnouncement } from '../lib/progressAnnouncement.js'
   import { runStatusLabel } from '../lib/statusLabels.js'
@@ -531,6 +531,8 @@
   // must still count: no panel may contradict the health tile.
   const runOutcomes = $derived(mergeRunCounts(countRunOutcomes(recentRuns), healthSummary))
   const recentFailures = $derived(runOutcomes.failures)
+  // The 3-2-1 card names failing backups, so failed restores stay out of it.
+  const failingBackups = $derived(backupFailures(recentRuns, healthSummary))
   const unhealthyDests = $derived(unhealthyStorage(storage))
   // Without the health summary nothing is known to be protected, so every item
   // would look unprotected. That's unknown, not a count of problems.
@@ -1188,7 +1190,7 @@
 
 {#snippet tThreeTwoOne()}
   {#if jobs.length > 0 && backupRuleOn}
-    <ComplianceBadge {storage} {jobs} {replicationSources} ondismiss={isReplicaMode() ? undefined : dismissBackupRule} goalSetting={settings.backup_rule_goal || ''} onGoalChange={isReplicaMode() ? undefined : setBackupRuleGoal} protectedCount={healthSummary?.protected_items ?? null} failingRuns={recentFailures} unhealthyDestinations={unhealthyDests.length} />
+    <ComplianceBadge {storage} {jobs} {replicationSources} ondismiss={isReplicaMode() ? undefined : dismissBackupRule} goalSetting={settings.backup_rule_goal || ''} onGoalChange={isReplicaMode() ? undefined : setBackupRuleGoal} protectedCount={healthSummary?.protected_items ?? null} failingRuns={failingBackups} unhealthyDestinations={unhealthyDests.length} />
   {:else}
     <div class="bg-surface-2 border border-border rounded-xl p-4 text-sm text-text-dim">
       {#if jobs.length === 0}

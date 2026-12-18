@@ -234,6 +234,31 @@ test.describe('target size at 390 px with touch (#891)', () => {
   }
 });
 
+// .hit-target-touch only grows a control on a coarse pointer, so a mouse
+// user can still meet a tiny one. The Job wizard runs the sweep at desktop
+// size with a fine pointer as well (Greptile on #903).
+test.describe('target size at 1280 px with a mouse', () => {
+  test.use({ viewport: { width: 1280, height: 800 }, hasTouch: false });
+
+  test('mouse emulation reports a fine pointer', async ({ page }) => {
+    await page.goto('/');
+    expect(await page.evaluate(() => matchMedia('(pointer: fine)').matches)).toBe(true);
+  });
+
+  for (const s of SCENARIOS.filter((x) => x.name === 'Create Backup Job, Step 3')) {
+    test(`every control is at least 24 px: ${s.name}`, async ({ page }) => {
+      await settleMotion(page);
+      await setupVaultMockApi(page, s.options);
+      await page.goto(`/${s.hash}`);
+      await expect(h1(page, s.heading)).toBeVisible();
+      await page.waitForLoadState('networkidle');
+      await s.prepare?.(page);
+      await expect(page.getByRole('button', { name: 'Switch to full form' })).toBeVisible();
+      expect(await smallTargets(page), `${s.name}: controls under 24 px`).toEqual([]);
+    });
+  }
+});
+
 test.describe('the sweep itself (#891)', () => {
   // A fixture page, so each rule is shown to catch, or let through, one control.
   async function fixture(page: Page, html: string) {
