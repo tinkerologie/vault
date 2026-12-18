@@ -37,24 +37,12 @@ func (r *Runner) ReviewContainerRestore(ctx context.Context, plan ApprovedRestor
 	default:
 		return ContainerRestoreWork{}, ErrRunnerBusy
 	}
-	type result struct {
-		work ContainerRestoreWork
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		defer func() { <-approvedReadSlots }()
-		defer func() {
-			if recover() != nil {
-				done <- result{err: ErrApprovedStorageUnavailable}
-			}
-		}()
-		work, err := r.reviewContainerRestore(ctx, plan, destination, passphrase, clean)
-		done <- result{work: work, err: err}
-	}()
+	done := runApprovedRead(func() (ContainerRestoreWork, error) {
+		return r.reviewContainerRestore(ctx, plan, destination, passphrase, clean)
+	})
 	select {
-	case result := <-done:
-		return result.work, result.err
+	case res := <-done:
+		return res.value, res.err
 	case <-ctx.Done():
 		return ContainerRestoreWork{}, ErrApprovedStorageUnavailable
 	}

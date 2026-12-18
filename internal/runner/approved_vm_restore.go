@@ -101,21 +101,10 @@ func (r *Runner) InspectVMRestoreRequest(ctx context.Context, plan ApprovedResto
 	default:
 		return VMRestoreReview{}, ErrRunnerBusy
 	}
-	type response struct {
-		review VMRestoreReview
-		err    error
-	}
-	done := make(chan response, 1)
-	go func() {
-		defer func() {
-			<-approvedReadSlots
-			if recover() != nil {
-				done <- response{err: ErrApprovedStorageUnavailable}
-			}
-		}()
+	done := runApprovedRead(func() (VMRestoreReview, error) {
 		err := r.inspectVMRestore(probeCtx, &result, destination, passphrase)
-		done <- response{review: result, err: err}
-	}()
+		return result, err
+	})
 	select {
 	case answer := <-done:
 		if ctx.Err() != nil {
@@ -124,7 +113,7 @@ func (r *Runner) InspectVMRestoreRequest(ctx context.Context, plan ApprovedResto
 		if probeCtx.Err() != nil {
 			return VMRestoreReview{}, ErrApprovedStorageUnavailable
 		}
-		return answer.review, answer.err
+		return answer.value, answer.err
 	case <-probeCtx.Done():
 		if ctx.Err() != nil {
 			return VMRestoreReview{}, ctx.Err()
