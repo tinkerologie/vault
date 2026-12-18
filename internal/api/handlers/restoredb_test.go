@@ -343,6 +343,11 @@ func TestRestoreDBWrongPassphrase(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "incorrect passphrase") {
 		t.Fatalf("body = %s, want mention of incorrect passphrase", w.Body.String())
 	}
+	// Disaster Recovery shows this text as is, so it uses the glossary term
+	// and the real Settings tab (#887).
+	if !strings.Contains(w.Body.String(), "Backup Passphrase") || !strings.Contains(w.Body.String(), "Settings → Security") || strings.Contains(w.Body.String(), "Settings → Encryption") {
+		t.Fatalf("body = %s, want the Backup Passphrase set in Settings → Security", w.Body.String())
+	}
 	if err := h.db.Ping(); err != nil {
 		t.Fatalf("working DB unusable after failed restore: %v", err)
 	}
@@ -495,5 +500,20 @@ func TestRestoreDBBringsBackDedupDestinationOverNonDedupConnection(t *testing.T)
 	}
 	if len(dests) != 1 || dests[0].Name != "Dedup Backups" || !dests[0].DedupEnabled {
 		t.Fatalf("restored destinations = %+v, want only the dedup-enabled one from the backup", dests)
+	}
+}
+
+func TestRestoreDBEncryptedWithoutPassphraseNamesBackupPassphrase(t *testing.T) {
+	h, destID, storageDir := newFileBackedStorageHandler(t)
+	snapPath := writeEncryptedDBFixture(t, storageDir, "right-passphrase", nil)
+
+	body := fmt.Sprintf(`{"storage_path": %q}`, snapPath)
+	w := httptest.NewRecorder()
+	h.RestoreDB(w, reqWithID(http.MethodPost, "/storage/{id}/restore-db", strconv.FormatInt(destID, 10), []byte(body)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Backup Passphrase") || strings.Contains(w.Body.String(), "backup password") {
+		t.Fatalf("body = %s, want it to ask for the Backup Passphrase (#887)", w.Body.String())
 	}
 }
