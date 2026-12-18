@@ -3,8 +3,8 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 // Glossary guards (#902). GLOSSARY.md names the term Backup Passphrase and
-// lists "backup password" under Avoid, so the docs and user-facing web source
-// must not bring the old wording back. Test files are excluded, as are
+// lists "backup password" under Avoid, so the docs, user-facing web source
+// and the daemon's and CLI's Go messages must not bring the old wording back. Test files are excluded, as are
 // released CHANGELOG entries (CHANGELOG.md is not scanned).
 
 const ROOT = new URL('../../../', import.meta.url).pathname
@@ -23,6 +23,8 @@ function walk(dir, keep) {
 const isTest = (name) => /\.test\.[cm]?[jt]s$/.test(name)
 const DOC_FILES = walk(DOCS, (name) => name.endsWith('.md'))
 const WEB_FILES = walk(SRC, (name) => /\.(svelte|[cm]?[jt]s)$/.test(name) && !isTest(name))
+// Error and log text from the daemon and CLI reaches operators as is.
+const GO_FILES = ['internal', 'cmd'].flatMap((dir) => walk(join(ROOT, dir), (name) => name.endsWith('.go') && !name.endsWith('_test.go')))
 
 // "backup password", "Backup-Password", across a line break, any case.
 const AVOIDED = [
@@ -77,5 +79,10 @@ describe('glossary source guards (#902)', () => {
 
   it('says Backup Passphrase, never "backup password", in user-facing web source', () => {
     expect(scan(WEB_FILES)).toEqual([])
+  })
+
+  it('says Backup Passphrase, never "backup password", in Go messages', () => {
+    expect(GO_FILES.length).toBeGreaterThan(100)
+    expect(scan(GO_FILES)).toEqual([])
   })
 })
