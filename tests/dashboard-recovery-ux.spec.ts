@@ -180,7 +180,7 @@ test.describe('vault.key caution (#714)', () => {
 
     await page.goto('/#/recovery');
     const caution = page.locator('[data-server-key-caution]');
-    await expect(caution).toContainText('Save a copy of vault.key, or set a backup password');
+    await expect(caution).toContainText('Save a copy of vault.key, or set a Backup Passphrase');
     await caution.getByRole('button', { name: 'I keep a copy elsewhere' }).click();
     await expect(caution).toHaveCount(0);
     expect(posted).toEqual(['POST']);

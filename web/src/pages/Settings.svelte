@@ -1937,11 +1937,11 @@
             <p class="text-sm font-medium text-text">Download vault.key</p>
             <p class="text-xs text-text-muted mt-0.5">
               Keep a copy somewhere other than this server. If the flash drive is lost, deduplicated backups open only with
-              this file, or with the backup passphrase if one was set when they ran.
+              this file, or with the Backup Passphrase if one was set when they ran.
             </p>
             <p class="text-xs text-warning mt-1">Anyone with this file and access to your backup storage can read your deduplicated backups.</p>
             {#if !encryptionEnabled}
-              <p class="text-xs text-danger mt-1">No backup password is set, so this file is the only way to open your deduplicated backups if this server is lost.</p>
+              <p class="text-xs text-danger mt-1">No Backup Passphrase is set, so this file is the only way to open your deduplicated backups if this server is lost.</p>
             {/if}
           </div>
           {#if !isRemoteKeyClient()}
