@@ -104,6 +104,8 @@ describe('multi-dest helpers (#803)', () => {
   it.each([
     ['a no-limit Job (0/0)', { retention_count: 0, retention_days: 0 }, [0, 0]],
     ['emptied Job fields', { retention_count: null, retention_days: '' }, [0, 0]],
+    // Svelte 5 sets a cleared number input to undefined; the key is still there.
+    ['Job fields Svelte cleared to undefined', { retention_count: undefined, retention_days: undefined }, [0, 0]],
     ['a count-only Job', { retention_count: 7, retention_days: 0 }, [7, 0]],
     ['no Job values', {}, [5, 30]],
   ])('seeds a custom override from %s', (_name, jobDefaults, [count, days]) => {

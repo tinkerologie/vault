@@ -21,14 +21,16 @@ test.describe('mock API keeps no-limit retention (#899)', () => {
     await page.goto('/#/');
   });
 
-  test('POST /jobs stores a sent 0/0 and defaults only a missing value', async ({ page }) => {
+  // The REST handler decodes into a zero-valued db.Job and Job Intake applies
+  // no defaults (only MCP uses db.DefaultJob), so an omitted field is 0 too.
+  test('POST /jobs stores a sent 0/0, and an omitted value as 0 like the daemon', async ({ page }) => {
     const { id } = await call(page, 'POST', '/api/v1/jobs', { name: 'No limit', retention_count: 0, retention_days: 0 });
     const { job } = await call(page, 'GET', `/api/v1/jobs/${id}`);
     expect([job.retention_count, job.retention_days]).toEqual([0, 0]);
 
     const { id: other } = await call(page, 'POST', '/api/v1/jobs', { name: 'Defaults' });
     const { job: defaulted } = await call(page, 'GET', `/api/v1/jobs/${other}`);
-    expect([defaulted.retention_count, defaulted.retention_days]).toEqual([5, 30]);
+    expect([defaulted.retention_count, defaulted.retention_days]).toEqual([0, 0]);
   });
 
   test('PUT /jobs/{id} stores a sent 0/0', async ({ page }) => {
