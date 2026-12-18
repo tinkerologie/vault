@@ -2161,7 +2161,7 @@
           <h2 class="text-base font-semibold text-text">Restore Drills</h2>
           <p class="text-xs text-text-muted mt-0.5">The Restore Drills switch and the limits of the throwaway database containers are on the Disaster Recovery page, next to the drills.</p>
         </div>
-        <a href="#/recovery/drill-settings" class="action-link shrink-0 text-sm text-vault-text hover:underline font-medium">Open Drill settings</a>
+        <a href="#/recovery/drill-settings" class="action-link hit-target self-start sm:self-auto shrink-0 text-sm text-vault-text hover:underline font-medium">Open Drill settings</a>
       </div>
 
       <!-- History Retention -->

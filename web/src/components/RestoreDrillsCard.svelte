@@ -215,7 +215,7 @@
         <p>
           Edit a Job, open a container or folder item, and turn on SQLite Online Backup, or a Database Dump for a PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey container. After the next backup its databases can be drilled here.
         </p>
-        <a href="#/jobs" class="action-link inline-block text-xs text-vault-text hover:underline font-medium">Turn on a Database Dump in a Job</a>
+        <a href="#/jobs" class="action-link hit-target text-xs text-vault-text hover:underline font-medium">Turn on a Database Dump in a Job</a>
       </div>
     {:else}
       <div class="mt-4 space-y-4">
