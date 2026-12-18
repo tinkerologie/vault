@@ -374,17 +374,25 @@ describe('false "Backups healthy" (#527)', () => {
       { ...FRESH, recent_success: 1 },
       FRESH,
     ]
-    const COUNTS = [{}, { failures: 1 }, { warnings: 1 }, { skipped: 1 }, { cancelled: 1 }, { unhealthy: ['NAS'] }, { incomplete: true }, { unprotected: 1 }, { pending: 1 }]
+    const COUNTS = [{}, { failures: 1 }, { warnings: 1 }, { skipped: 1 }, { cancelled: 1 }, { unhealthy: ['NAS'] }, { incomplete: true }, { unprotected: 1 }, { pending: 1 }, { criticalAnomalies: 2 }]
 
     const cases = SUMMARIES.flatMap((summary) => COUNTS.map((counts) => [summary, counts]))
 
     it.each(cases)('%j with %j', (summary, counts) => {
       const status = deriveBackupStatus({ ...READY, ...counts, summary })
       const text = healthText(summary, { ...counts, unhealthy: counts.unhealthy?.length ?? 0 })
-      if (status.state === 'healthy') expect(text).not.toMatch(/needs attention|failure|skipped|cancelled|overdue|unhealthy/i)
+      if (status.state === 'healthy') expect(text).not.toMatch(/needs attention|failure|skipped|cancelled|overdue|unhealthy|anomal/i)
       if (text === 'All backups healthy') expect(status.state).toBe('healthy')
       if (/^Needs attention/.test(text)) expect(status.state).toBe('attention')
     })
+  })
+})
+
+describe('Job health tile with open critical anomalies (#889)', () => {
+  it('names them and is not green', () => {
+    expect(healthText(SUMMARY, { criticalAnomalies: 2 })).toBe('Needs attention · 2 critical anomalies')
+    expect(healthTone(SUMMARY, { criticalAnomalies: 1 })).toBe('warning')
+    expect(healthTone(SUMMARY, {})).toBe('success')
   })
 })
 

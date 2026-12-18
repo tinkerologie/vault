@@ -24,7 +24,7 @@
   import Tooltip from '../components/Tooltip.svelte'
   import Toast from '../components/Toast.svelte'
   import AnomalyBadge from '../components/AnomalyBadge.svelte'
-  import { setOpenList, getAnomalyCounts, formatAnomalyTooltip } from '../lib/anomalies.svelte.js'
+  import { listAllOpenAnomalies, setOpenList, getAnomalyCounts, formatAnomalyTooltip } from '../lib/anomalies.svelte.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS } from '../lib/icons.js'
   import { doneCountClass } from '../lib/outcome-colour.js'
@@ -303,8 +303,7 @@
 
   async function loadAnomalies() {
     try {
-      const res = await api.listAnomalies({ state: 'open', limit: 200 })
-      setOpenList(res?.anomalies ?? [])
+      setOpenList(await listAllOpenAnomalies(api))
     } catch { /* keep whatever is already loaded */ }
   }
 

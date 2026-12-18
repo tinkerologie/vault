@@ -238,8 +238,9 @@ export function announcementKey(status) {
 }
 
 // Problems the tile can't soften to "Backups OK".
-function healthProblems({ skipped = 0, cancelled = 0, unhealthy = 0 }, summary) {
+function healthProblems({ skipped = 0, cancelled = 0, unhealthy = 0, criticalAnomalies = 0 }, summary) {
   const parts = []
+  if (criticalAnomalies > 0) parts.push(plural(criticalAnomalies, 'critical anomaly', 'critical anomalies'))
   if (skipped > 0) parts.push(`${skipped} skipped`)
   if (cancelled > 0) parts.push(`${cancelled} cancelled`)
   if (unhealthy > 0) parts.push('storage unhealthy')

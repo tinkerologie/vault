@@ -16,6 +16,29 @@ export function getAnomalies() {
   }
 }
 
+const OPEN_PAGE_LIMIT = 500
+const OPEN_MAX_PAGES = 20
+
+/**
+ * Every open anomaly, read page by page (#889). One page could leave an older
+ * critical anomaly behind 100 newer ones and let the Dashboard look healthy.
+ * Throws rather than return a partial list, so a caller shows "unavailable"
+ * instead of an undercount.
+ * @param {{ listAnomalies: (filter: object) => Promise<any> }} client
+ * @returns {Promise<any[]>}
+ */
+export async function listAllOpenAnomalies(client) {
+  const list = []
+  let cursor = ''
+  for (let page = 0; page < OPEN_MAX_PAGES; page++) {
+    const res = await client.listAnomalies({ state: 'open', limit: OPEN_PAGE_LIMIT, order: 'id', cursor })
+    list.push(...(res?.anomalies ?? []))
+    cursor = res?.next_cursor ?? ''
+    if (!cursor) return list
+  }
+  throw new Error(`more than ${OPEN_PAGE_LIMIT * OPEN_MAX_PAGES} open anomalies`)
+}
+
 /** Replace the full open list (called after a refetch). */
 export function setOpenList(list) {
   openList = list || []

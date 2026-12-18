@@ -89,8 +89,26 @@ describe('Dashboard open critical anomalies (#889)', () => {
     render(Dashboard)
     expect(await screen.findByText(/2 critical anomalies open/)).toBeTruthy()
     expect(api.listAnomalies).toHaveBeenCalledWith(expect.not.objectContaining({ since: expect.anything() }))
+    expect(screen.getByText(/Needs attention · 2 critical anomalies/)).toBeTruthy()
     const link = screen.getByRole('link', { name: 'Review anomalies' })
     expect(link.getAttribute('href')).toBe('#/anomalies?severity=critical')
+  })
+
+  it('counts a critical anomaly behind a full page of newer ones', async () => {
+    const newer = Array.from({ length: 500 }, (_, i) => anomaly(1000 - i, 'warning', '2026-12-01T00:00:00Z'))
+    api.listAnomalies
+      .mockResolvedValueOnce({ anomalies: newer, next_cursor: 'p2' })
+      .mockResolvedValueOnce({ anomalies: [anomaly(7, 'critical')], next_cursor: '' })
+    render(Dashboard)
+    expect(await screen.findByText(/1 critical anomaly open/)).toBeTruthy()
+    expect(api.listAnomalies).toHaveBeenLastCalledWith(expect.objectContaining({ order: 'id', cursor: 'p2' }))
+  })
+
+  it('reads a failed anomaly load as unavailable, not healthy', async () => {
+    api.listAnomalies.mockRejectedValue(new Error('offline'))
+    render(Dashboard)
+    expect(await screen.findByText('Backup health unavailable')).toBeTruthy()
+    expect(screen.queryByText('Backups healthy')).toBeNull()
   })
 
   it('stays healthy with only warning anomalies', async () => {
