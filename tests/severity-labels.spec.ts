@@ -15,7 +15,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 375, height: 812 
     await page.goto('/#/anomalies');
     const main = page.getByRole('main');
     for (const [id, label] of [[3, 'Critical'], [2, 'Warning'], [1, 'Info']] as const) {
-      const row = main.getByRole('checkbox', { name: `Select anomaly ${id}` }).locator('xpath=..');
+      const row = main.getByRole('checkbox', { name: `Select anomaly ${id}` }).locator('xpath=ancestor::div[1]');
       const badge = row.locator('[data-severity]').filter({ visible: true });
       await expect(badge).toHaveCount(1);
       await expect(badge).toHaveText(label);

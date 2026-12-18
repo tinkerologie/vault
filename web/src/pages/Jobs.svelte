@@ -3204,7 +3204,7 @@
      the button takes the pointer; everything else passes taps to the summary.
      Put it in a `relative` wrapper with the <details>. -->
 {#snippet summaryTip(title, text)}
-  <div class="summary-tip absolute top-0 left-0 flex items-center gap-2 text-sm font-medium pointer-events-none [&_button]:pointer-events-auto">
+  <div class="summary-tip absolute top-0 left-0 flex items-center gap-2 min-h-6 text-sm font-medium pointer-events-none [&_button]:pointer-events-auto">
     <span class="w-4 h-4 shrink-0" aria-hidden="true"></span>
     <span class="invisible" aria-hidden="true">{title}</span>
     <Tooltip label={title} {text} />
