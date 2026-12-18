@@ -4,7 +4,7 @@
   import { api, isReplicaMode } from '../lib/api.js'
   import { relTime, formatBytes, formatDuration, prettyAnomalySummary } from '../lib/utils.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
-  import AnomalyBadge from '../components/AnomalyBadge.svelte'
+  import SeverityBadge from '../components/SeverityBadge.svelte'
   import Toast from '../components/Toast.svelte'
   import Skeleton from '../components/Skeleton.svelte'
   import Tooltip from '../components/Tooltip.svelte'
@@ -340,7 +340,8 @@
   }
 
   function stateBadgeClass(state) {
-    if (state === 'open') return 'bg-danger/10 text-danger'
+    // Neutral: severity already carries the urgency, so Open isn't red on every row (#884).
+    if (state === 'open') return 'bg-surface-4 text-text'
     if (state === 'resolved') return 'bg-success/10 text-success'
     if (state === 'acknowledged') return 'bg-warning/10 text-warning'
     return 'bg-surface-4 text-text-muted'
@@ -529,10 +530,10 @@
               />
               {/if}
 
-              <!-- Severity badge -->
-              <div class="sm:w-20 shrink-0">
-                <span class="sr-only">Severity: {anomaly.severity}</span>
-                <span aria-hidden="true"><AnomalyBadge count={1} severity={anomaly.severity} /></span>
+              <!-- Severity: icon plus word, never colour alone (#884). Below sm
+                   it moves to the meta line so the summary keeps its width. -->
+              <div class="hidden sm:block sm:w-20 shrink-0">
+                <span class="sr-only">Severity: </span><SeverityBadge severity={anomaly.severity} />
               </div>
 
               <!-- Summary + detector (click to expand inline). A heading per row
@@ -552,6 +553,7 @@
                 </button>
               </div>
                 <p class="lg:hidden mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-dim">
+                  <span class="sm:hidden"><span class="sr-only">Severity: </span><SeverityBadge severity={anomaly.severity} /></span>
                   <span class="sm:hidden"><span class="sr-only">Scope: </span>{@render scopeCell(anomaly)}</span>
                   <span class="md:hidden"><span class="sr-only">State: </span><span class="text-xs px-2 py-0.5 rounded-full font-medium {stateBadgeClass(anomaly.state)}">{stateLabel[anomaly.state] ?? anomaly.state}</span></span>
                   <span class="tabular-nums" title={anomaly.first_seen_at}>First seen {relTime(anomaly.first_seen_at)}</span>

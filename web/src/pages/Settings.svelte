@@ -8,6 +8,7 @@
   import { isRemoteKeyClient } from '../lib/auth.svelte.js'
   import ApiKeyLocalOnlyNotice from '../components/ApiKeyLocalOnlyNotice.svelte'
   import AssistantKeys from '../components/AssistantKeys.svelte'
+  import RatingDots from '../components/RatingDots.svelte'
   import Toast from '../components/Toast.svelte'
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import Spinner from '../components/Spinner.svelte'
@@ -2267,66 +2268,30 @@
                     <span class="ml-1.5 text-2xs px-1.5 py-0.5 rounded bg-vault/20 text-vault-text font-semibold uppercase">recommended</span>
                   </td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={4} tone="success" />
                   </td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={4} tone="info" />
                   </td>
                   <td class="py-2 text-xs text-text-muted">Best all-rounder. Fast compression & decompression with strong ratios. Industry standard for backups.</td>
                 </tr>
                 <tr class="border-b border-border/50">
                   <td class="py-2 pr-4 font-medium">Gzip</td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={3} tone="success" />
                   </td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={3} tone="info" />
                   </td>
                   <td class="py-2 text-xs text-text-muted">Universal compatibility. Moderate speed. Good if restoring on systems without zstd.</td>
                 </tr>
                 <tr>
                   <td class="py-2 pr-4 font-medium">None</td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                    </div>
+                    <RatingDots value={5} tone="success" />
                   </td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={0} tone="info" />
                   </td>
                   <td class="py-2 text-xs text-text-muted">Fastest backup/restore. Use when storage space is not a concern or data is already compressed.</td>
                 </tr>
