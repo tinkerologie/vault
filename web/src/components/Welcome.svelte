@@ -8,7 +8,7 @@
   <div class="w-20 h-20 bg-vault/10 rounded-2xl flex items-center justify-center mb-6">
     <svg aria-hidden="true" class="w-10 h-10 text-vault" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={ICONS.shield}/></svg>
   </div>
-  <h1 class="text-3xl font-bold text-text mb-2">Welcome to Vault</h1>
+  <h2 class="text-3xl font-bold text-text mb-2">Welcome to Vault</h2>
   <p class="text-text-muted max-w-md mb-10">
     Protect your Unraid server with automated backups of Docker containers, VMs, and folders.
   </p>

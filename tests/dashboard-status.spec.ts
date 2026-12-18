@@ -1,6 +1,6 @@
 import { test, expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { createInitialMockJobs, createInitialMockStorage, setupVaultMockApi, type VaultMockOptions } from './mocks/vault-api';
-import { ALL_ITEM_KEYS, BANNER_STATES, HEALTHY, run, summary } from './helpers/backup-status';
+import { ALL_ITEM_KEYS, BANNER_STATES, FIRST_RUN, HEALTHY, run, summary } from './helpers/backup-status';
 import { seedTheme } from './helpers/contrast';
 
 // The Dashboard's single backup verdict (#527).
@@ -75,11 +75,16 @@ test.describe('banner states', () => {
     await expect(banner(page).getByRole('link')).toHaveText(['Review failures', 'Review warnings', 'Add to a backup job']);
   });
 
+  // One <h1> and one setup prompt: the Welcome card, without a banner repeating it (#885).
   test('first run without storage', async ({ page }) => {
-    const state = BANNER_STATES.find((s) => s.name === 'first run, no storage')!;
-    await open(page, state.options);
-    await expect(title(page)).toHaveText('Set up your first backup');
-    await expect(page.getByRole('heading', { name: /welcome/i }).first()).toBeVisible();
+    await open(page, FIRST_RUN);
+    await expect(page.getByRole('heading', { level: 2, name: 'Welcome to Vault' })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(['Dashboard']);
+    await expect(banner(page)).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Add storage' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Get Started' })).toHaveCount(1);
+    await page.getByRole('button', { name: 'Get Started' }).click();
+    await expect(h1(page, 'Storage Destinations')).toBeVisible();
   });
 
   test('storage without a job', async ({ page }) => {
@@ -120,6 +125,27 @@ test.describe('banner states', () => {
     await expect(page.getByText('database is locked')).toBeVisible();
     await banner(page).getByRole('link', { name: 'Open Logs' }).click();
     await expect(h1(page, 'Logs')).toBeVisible();
+  });
+
+  // The Unraid proxy answers 502 when the daemon is down (#885).
+  test('an unreachable daemon gets one plain-language surface with Retry', async ({ page }) => {
+    await setupVaultMockApi(page, HEALTHY);
+    let down = true;
+    await page.route('**/api/v1/**', (route) => (down
+      ? route.fulfill(json({ error: 'vault daemon unavailable' }, 502))
+      : route.fallback()));
+    await page.goto('/#/');
+    const outage = page.getByRole('region', { name: "Vault's service isn't responding" });
+    await expect(outage).toBeVisible();
+    await expect(outage).toContainText('Settings → Utilities → Vault');
+    await expect(banner(page)).toHaveCount(0);
+    await expect(page.locator('[data-load-error]')).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Open Logs' })).toHaveCount(0);
+    await expect(page.locator('main')).not.toContainText(/HTTP 502|vault daemon unavailable/);
+    down = false;
+    await outage.getByRole('button', { name: 'Retry' }).click();
+    await expect(title(page)).toHaveText('Backups healthy');
+    await expect(outage).toHaveCount(0);
   });
 
   test('a failed health summary is unknown, and the score is not shown as 0', async ({ page }) => {
@@ -268,7 +294,6 @@ test.describe('banner actions', () => {
     { state: { healthSummary: summary(ALL_ITEM_KEYS.slice(0, 4)), historyRuns: [run(1, 'completed')] }, name: 'Add to a backup job', heading: 'Backup Jobs', hash: '#/jobs' },
     { state: { healthSummary: summary(ALL_ITEM_KEYS, { recent_failed: 1 }), historyRuns: [run(1, 'failed')] }, name: 'Review failures', heading: 'Backup & Restore History', hash: '#/history?status=failed&review=outstanding' },
     { state: { healthSummary: summary(ALL_ITEM_KEYS), historyRuns: [run(1, 'partial')] }, name: 'Review warnings', heading: 'Backup & Restore History', hash: '#/history?status=partial&review=outstanding' },
-    { state: BANNER_STATES.find((s) => s.name === 'first run, no storage')!.options, name: 'Add storage', heading: 'Storage Destinations', hash: '#/storage' },
     { state: BANNER_STATES.find((s) => s.name === 'no jobs')!.options, name: 'Create a job', heading: 'Backup Jobs', hash: '#/jobs' },
     { state: BANNER_STATES.find((s) => s.name === 'waiting for first backup')!.options, name: 'View jobs', heading: 'Backup Jobs', hash: '#/jobs' },
   ];
@@ -532,20 +557,72 @@ test.describe('Needs attention tile', () => {
 test.describe('3-2-1 panel', () => {
   const panel = (page: Page) => page.getByRole('button', { name: /^3-2-1 Backup Rule/ });
   const FRESH = BANNER_STATES.find((s) => s.name === 'waiting for first backup')!.options;
+  // The mock's three destinations, local, S3 and SFTP, each with a job: the full rule.
+  const fullRuleJobs = () => {
+    const [first, second] = createInitialMockJobs();
+    return [first, { ...second, storage_dest_id: 2 }, { ...first, id: 3, name: 'Offsite copy', storage_dest_id: 3 }];
+  };
 
-  test('reads Configured, not Met, while nothing is backed up', async ({ page }) => {
-    await open(page, FRESH);
-    await expect(panel(page)).toContainText('Configured');
+  // Both default jobs write to the one local destination (#885).
+  test('measures a local-only setup against the full rule, not the goal it meets', async ({ page }) => {
+    await open(page, HEALTHY);
+    await expect(panel(page)).toContainText('0/3 · no offsite copy');
     await expect(panel(page)).not.toContainText('Met');
     await panel(page).click();
-    await expect(page.getByText('Configured, but no items are backed up yet.')).toBeVisible();
+    await expect(page.getByText(/^Goal: Full 3-2-1/)).toBeVisible();
+    await expect(page.getByText('To reach this goal:')).toBeVisible();
+  });
+
+  test('reads Configured, not Met, while nothing is backed up', async ({ page }) => {
+    await open(page, { ...FRESH, jobs: fullRuleJobs() });
+    await expect(panel(page)).toContainText('Configured — no backups yet');
+    await expect(panel(page)).not.toContainText('Met');
+    await panel(page).click();
+    await expect(page.getByText('Configured, but no items are backed up yet.', { exact: false })).toBeVisible();
     await expect(page.getByText(/goal is met\./)).toHaveCount(0);
   });
 
-  test('reads Met once something is protected', async ({ page }) => {
-    await open(page, HEALTHY);
+  test('reads Unknown when protection data is unavailable', async ({ page }) => {
+    await setupVaultMockApi(page, { ...HEALTHY, jobs: fullRuleJobs() });
+    await page.route('**/api/v1/health/summary', (route) => route.fulfill(json({ error: 'nope' }, 500)));
+    await page.goto('/#/');
+    await expect(panel(page)).toContainText('Unknown');
+    await expect(panel(page)).not.toContainText('Met');
+  });
+
+  test('is not Met while recent backups fail', async ({ page }) => {
+    await open(page, { healthSummary: summary(ALL_ITEM_KEYS, { recent_failed: 1 }), historyRuns: [run(1, 'failed')], jobs: fullRuleJobs() });
+    await expect(panel(page)).toContainText('Configured — backups failing');
+    await expect(panel(page)).not.toContainText('Met');
+  });
+
+  test('is not Met while a destination is unhealthy', async ({ page }) => {
+    const storage = createInitialMockStorage().map((s) => (s.id === 2 ? { ...s, last_health_check_status: 'failed' } : s));
+    await open(page, { ...HEALTHY, jobs: fullRuleJobs(), storage });
+    await expect(panel(page)).toContainText('Configured — storage unhealthy');
+  });
+
+  test('reads Met once the full rule is met and something is protected', async ({ page }) => {
+    await open(page, { ...HEALTHY, jobs: fullRuleJobs() });
     await expect(panel(page)).toContainText('Met');
     await expect(panel(page)).not.toContainText('Configured');
+  });
+
+  test('is a neutral card, not a second verdict under the status banner', async ({ page }) => {
+    await open(page, { ...HEALTHY, jobs: fullRuleJobs() });
+    const card = page.locator('div.rounded-xl').filter({ has: panel(page) }).first();
+    const colours = await card.evaluate((el) => {
+      const probe = (cls: string) => {
+        const p = document.createElement('div');
+        p.className = cls;
+        document.body.append(p);
+        const c = getComputedStyle(p).backgroundColor;
+        p.remove();
+        return c;
+      };
+      return { card: getComputedStyle(el).backgroundColor, success: probe('bg-success/10'), danger: probe('bg-danger/10'), warning: probe('bg-warning/10') };
+    });
+    expect([colours.success, colours.danger, colours.warning]).not.toContain(colours.card);
   });
 
   // bg-surface-1 is not a Vault token, so the chosen goal rendered transparent (#881).
@@ -562,8 +639,8 @@ test.describe('3-2-1 panel', () => {
 
   test('fits at 375 px', async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 812 });
-    await open(page, FRESH);
-    await expect(panel(page)).toContainText('Configured');
+    await open(page, { ...FRESH, jobs: fullRuleJobs() });
+    await expect(panel(page)).toContainText('Configured — no backups yet');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   });
 });

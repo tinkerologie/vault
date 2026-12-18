@@ -20,6 +20,8 @@
   import ActivityTimeline from '../components/ActivityTimeline.svelte'
   import PullToRefresh from '../components/PullToRefresh.svelte'
   import LoadError from '../components/LoadError.svelte'
+  import DaemonOutage from '../components/DaemonOutage.svelte'
+  import { isDaemonUnreachable } from '../lib/daemon-outage.js'
   import { getAnomalyEnabled } from '../lib/settings.svelte.js'
   import { getAnomalies, listAllOpenAnomalies, setOpenList } from '../lib/anomalies.svelte.js'
   import { createDashboardLayout, SPAN_OPTIONS } from '../lib/dashboardLayout.svelte.js'
@@ -46,6 +48,9 @@
 
   let loading = $state(true)
   let error = $state('')
+  // The daemon can't be reached (proxy 502, network failure): one outage surface
+  // replaces the status banner and the load error (#885).
+  let outage = $state(false)
   let health = $state(null)
   let jobs = $state([])
   let storage = $state([])
@@ -289,8 +294,10 @@
       retentionSummary = null
       retentionError = false
       error = ''
+      outage = false
     } catch (e) {
       error = e.message || 'Failed to load dashboard'
+      outage = isDaemonUnreachable(e)
     } finally {
       loading = false
     }
@@ -536,6 +543,10 @@
   const attentionCount = $derived(recentFailures + knownUnprotected + outOfDateCount + otherProblems)
   // A replica discovers nothing, so its counts come from the summary's job items.
   const statusCounts = $derived({ pending: pendingCount, protectedCount: totalProtected + outOfDateCount, total: totalItems })
+
+  // First run: nothing configured, so the Welcome card is the setup prompt. A
+  // replica keeps its banner, which explains where its data comes from.
+  const showWelcome = $derived(!loading && !error && storage.length === 0 && jobs.length === 0 && !isReplicaMode())
 
   const backupStatus = $derived(deriveBackupStatus({
     loading,
@@ -1170,7 +1181,7 @@
 
 {#snippet tThreeTwoOne()}
   {#if jobs.length > 0 && backupRuleOn}
-    <ComplianceBadge {storage} {jobs} {replicationSources} ondismiss={isReplicaMode() ? undefined : dismissBackupRule} goalSetting={settings.backup_rule_goal || ''} onGoalChange={isReplicaMode() ? undefined : setBackupRuleGoal} protectedCount={healthSummary?.protected_items ?? null} />
+    <ComplianceBadge {storage} {jobs} {replicationSources} ondismiss={isReplicaMode() ? undefined : dismissBackupRule} goalSetting={settings.backup_rule_goal || ''} onGoalChange={isReplicaMode() ? undefined : setBackupRuleGoal} protectedCount={healthSummary?.protected_items ?? null} failingRuns={recentFailures} unhealthyDestinations={unhealthyDests.length} />
   {:else}
     <div class="bg-surface-2 border border-border rounded-xl p-4 text-sm text-text-dim">
       {#if jobs.length === 0}
@@ -1830,14 +1841,20 @@
     </div>
   {/if}
 
-  <StatusBanner status={backupStatus} />
-  {#if !isReplicaMode() && healthSummary?.no_offsite_copy}
-    <div role="region" aria-label="No offsite copy" class="bg-warning/10 border border-warning/30 rounded-xl px-4 py-3 mb-4">
-      <OffsiteCopyWarning summary={healthSummary} onchange={refreshHealthSummary} />
-    </div>
-  {/if}
-  {#if !isReplicaMode()}
-    <DrillHealthSummary summary={healthSummary} />
+  {#if outage}
+    <DaemonOutage onretry={runDashboardReload} />
+  {:else}
+    <!-- The Welcome card is the first-run call to action, so the setup banner
+         would only repeat it (#885). -->
+    {#if !showWelcome}<StatusBanner status={backupStatus} />{/if}
+    {#if !isReplicaMode() && healthSummary?.no_offsite_copy}
+      <div role="region" aria-label="No offsite copy" class="bg-warning/10 border border-warning/30 rounded-xl px-4 py-3 mb-4">
+        <OffsiteCopyWarning summary={healthSummary} onchange={refreshHealthSummary} />
+      </div>
+    {/if}
+    {#if !isReplicaMode()}
+      <DrillHealthSummary summary={healthSummary} />
+    {/if}
   {/if}
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-progress-announcer>{progressAnnouncementText}</p>
 
@@ -1888,7 +1905,7 @@
     <Skeleton variant="stats" />
     <Skeleton variant="card" count={3} />
   {:else if error}
-    <LoadError title="Couldn't load the dashboard" message={error} onretry={runDashboardReload} />
+    {#if !outage}<LoadError title="Couldn't load the dashboard" message={error} onretry={runDashboardReload} />{/if}
   {:else if storage.length === 0 && jobs.length === 0}
     <Welcome onstart={() => navigate('/storage')} onrecover={isReplicaMode() ? undefined : () => navigate('/recover')} />
   {:else}
