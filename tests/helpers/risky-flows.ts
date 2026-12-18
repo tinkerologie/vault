@@ -66,6 +66,8 @@ export interface RiskyFlow {
   /** Route glob for holding or failing the action. */
   actionUrl: RegExp;
   afterConfirm: (page: Page) => Promise<void>;
+  /** Waits until the open dialog can be confirmed, e.g. after an async count loads. */
+  ready?: (dialog: Locator) => Promise<void>;
 }
 
 export const RISKY_FLOWS: RiskyFlow[] = [
@@ -168,6 +170,9 @@ export const RISKY_FLOWS: RiskyFlow[] = [
     afterConfirm: async (page) => {
       await expect(page.getByRole('dialog')).toHaveCount(0);
       await expect(page.getByText('No logs', { exact: true })).toBeVisible();
+    },    // Purge All stays disabled until GET /activity/count answers (#888).
+    ready: async (dialog) => {
+      await expect(dialog.getByText('All 5 activity log entries are permanently deleted')).toBeVisible();
     },
   },
   {

@@ -30,6 +30,7 @@ async function openDialog(page: Page, flow: RiskyFlow) {
   await (await flow.opener(page, 'mouse')).click();
   const dialog = page.getByRole('dialog', { name: flow.title });
   await expect(dialog).toBeVisible();
+  await flow.ready?.(dialog);
   return dialog;
 }
 
@@ -129,6 +130,7 @@ for (const flow of RISKY_FLOWS) {
       await page.keyboard.press('Enter');
       await expect(cancel(dialog)).toBeFocused();
 
+      await flow.ready?.(dialog);
       // Confirm is disabled, so Tab skips it and wraps to the field.
       await page.keyboard.press('Tab');
       await expect(field(dialog)).toBeFocused();
@@ -148,6 +150,7 @@ for (const flow of RISKY_FLOWS) {
       await opener.focus();
       await page.keyboard.press('Enter');
       const dialog = page.getByRole('dialog', { name: flow.title });
+      await flow.ready?.(dialog);
       await page.keyboard.press('Shift+Tab');
       await expect(field(dialog)).toBeFocused();
       await page.keyboard.type(flow.word);
@@ -193,6 +196,7 @@ test.describe('Typed confirmation: request in flight (#525)', () => {
 
       await (await flow.opener(page, 'mouse')).click();
       const dialog = page.getByRole('dialog', { name: flow.title });
+      await flow.ready?.(dialog);
       const input = dialog.getByLabel(`Type ${flow.word} to confirm`);
       await input.fill(flow.word);
       await input.press('Enter');
