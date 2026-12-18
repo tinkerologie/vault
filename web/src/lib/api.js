@@ -1,5 +1,6 @@
 import { buildApiRequest, buildRestoreApprovalRequest, buildRestoreReviewRequest, buildRestoreStopRequest, isProxyMode } from './runtime-config.js'
 import { markAuthRequired } from './auth.svelte.js'
+import { markUnreachable } from './daemon-outage.js'
 
 /** @type {boolean} */
 let _isReplica = false
@@ -50,8 +51,10 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
     // upstream proxy) surface a clean HTTP status rather than a JSON parse error.
     text = await res.text()
   } catch (err) {
-    if (err.name === 'AbortError') throw new Error('Request timed out', { cause: err })
-    throw err
+    // Only the transport lands here: the request never got an answer from the
+    // daemon, so the Dashboard may call it an outage (daemon-outage.js).
+    if (err.name === 'AbortError') throw markUnreachable(new Error('Request timed out', { cause: err }))
+    throw markUnreachable(err)
   } finally {
     clearTimeout(timer)
   }

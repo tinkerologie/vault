@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api, setReplicaMode } from './api.js'
+import { isDaemonUnreachable } from './daemon-outage.js'
 
 describe('replica discovery', () => {
   afterEach(() => {
@@ -639,5 +640,40 @@ describe('ignored items (#834)', () => {
       item_type: 'container',
       item_name: 'gluetun',
     })
+  })
+})
+
+describe('daemon outage marking (#885)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('marks a fetch the browser could not send as unreachable', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch') }))
+    const err = await api.listJobs().catch(e => e)
+    expect(err.message).toBe('Failed to fetch')
+    expect(isDaemonUnreachable(err)).toBe(true)
+  })
+
+  it('marks its own request timeout as unreachable', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('fetch', vi.fn((_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+    })))
+    const pending = api.listJobs().catch(e => e)
+    await vi.advanceTimersByTimeAsync(15000)
+    const err = await pending
+    expect(err.message).toBe('Request timed out')
+    expect(isDaemonUnreachable(err)).toBe(true)
+  })
+
+  it('does not mark an error the daemon answered with', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"runner not configured"}', {
+      status: 503, headers: { 'content-type': 'application/json' },
+    })))
+    const err = await api.listJobs().catch(e => e)
+    expect(err.status).toBe(503)
+    expect(isDaemonUnreachable(err)).toBe(false)
   })
 })

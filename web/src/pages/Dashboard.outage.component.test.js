@@ -33,6 +33,7 @@ vi.mock('../lib/ws.svelte.js', () => ({ onWsMessage: () => () => {} }))
 vi.mock('../lib/router.svelte.js', () => ({ navigate: vi.fn() }))
 
 import Dashboard from './Dashboard.svelte'
+import { markUnreachable } from '../lib/daemon-outage.js'
 
 const httpError = (status, message) => Object.assign(new Error(message), { status })
 
@@ -64,7 +65,7 @@ describe('Dashboard daemon outage (#885)', () => {
   it.each([
     ['the Unraid proxy 502', () => httpError(502, 'vault daemon unavailable')],
     ['a bare 502', () => httpError(502, 'HTTP 502')],
-    ['a network failure', () => new TypeError('Failed to fetch')],
+    ['a network failure', () => markUnreachable(new TypeError('Failed to fetch'))],
   ])('shows one plain-language surface for %s, with Retry', async (_name, makeError) => {
     configured()
     api.health.mockRejectedValue(makeError())
@@ -101,6 +102,16 @@ describe('Dashboard daemon outage (#885)', () => {
     render(Dashboard)
     expect(await screen.findByText("Couldn't load the dashboard")).toBeTruthy()
     expect(screen.getByText('database is locked')).toBeTruthy()
+    expect(screen.queryByRole('region', { name: "Vault's service isn't responding" })).toBeNull()
+  })
+
+  it('leaves a TypeError thrown by page code to the ordinary load error', async () => {
+    configured()
+    // A null discovery response makes the Dashboard's own load code throw a
+    // TypeError; that is a bug to report, not a daemon outage.
+    api.listContainers.mockResolvedValueOnce(null)
+    render(Dashboard)
+    expect(await screen.findByText("Couldn't load the dashboard")).toBeTruthy()
     expect(screen.queryByRole('region', { name: "Vault's service isn't responding" })).toBeNull()
   })
 })
