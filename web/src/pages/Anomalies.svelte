@@ -493,13 +493,17 @@
       <!-- Table header -->
       <div class="px-4 py-3 border-b border-border flex items-center gap-3 text-xs font-medium text-text-muted">
         {#if !isReplicaMode()}
-        <input
-          type="checkbox"
-          checked={allSelected}
-          onchange={toggleSelectAll}
-          class="accent-vault w-3.5 h-3.5 shrink-0"
-          aria-label="Select all anomalies"
-        />
+        <!-- The label is the 24 px target (#891); the negative margin keeps the
+             14 px box where it was. -->
+        <label class="hit-target -m-[5px] shrink-0 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            onchange={toggleSelectAll}
+            class="accent-vault w-3.5 h-3.5 cursor-pointer"
+            aria-label="Select all anomalies"
+          />
+        </label>
         {/if}
         <!-- Visual column labels only: each row below is a heading with its
              fields named inline, so screen readers don't need these. -->
@@ -520,14 +524,16 @@
             <div class="px-4 py-3 flex flex-wrap sm:flex-nowrap items-start gap-x-3 gap-y-2">
               <!-- Checkbox -->
               {#if !isReplicaMode()}
-              <input
-                type="checkbox"
-                checked={selected.has(anomaly.id)}
-                onchange={() => toggleSelect(anomaly.id)}
-                onclick={(e) => e.stopPropagation()}
-                class="accent-vault w-3.5 h-3.5 shrink-0 mt-0.5 cursor-pointer"
-                aria-label="Select anomaly {anomaly.id}"
-              />
+              <label class="hit-target -mx-[5px] -mb-[5px] -mt-[3px] shrink-0 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={selected.has(anomaly.id)}
+                  onchange={() => toggleSelect(anomaly.id)}
+                  onclick={(e) => e.stopPropagation()}
+                  class="accent-vault w-3.5 h-3.5 cursor-pointer"
+                  aria-label="Select anomaly {anomaly.id}"
+                />
+              </label>
               {/if}
 
               <!-- Severity: icon plus word, never colour alone (#884). Below sm
@@ -543,7 +549,7 @@
               <div class="flex-1 min-w-0">
               <div role="heading" aria-level="2">
                 <button
-                  class="block w-full text-left"
+                  class="block w-full min-h-6 text-left"
                   onclick={() => toggleDetail(anomaly.id)}
                   aria-expanded={expandedId === anomaly.id}
                   aria-controls={expandedId === anomaly.id ? `anomaly-detail-${anomaly.id}` : undefined}

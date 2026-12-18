@@ -79,7 +79,7 @@
 </script>
 
 <details class="group" data-testid="job-dms">
-  <summary aria-describedby="{uid}-value" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+  <summary aria-describedby="{uid}-value" class="flex items-center gap-2 min-h-6 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
     <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" /></svg>
     Dead Man’s Switch
     <!-- The current value on the collapsed row (#886), as in Jobs.svelte. -->

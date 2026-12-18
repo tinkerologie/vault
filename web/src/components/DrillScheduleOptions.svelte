@@ -20,7 +20,7 @@
 </script>
 
 <div class="space-y-3">
-  <label class="flex items-center gap-2 text-sm text-text-muted">
+  <label class="flex items-center gap-2 min-h-6 text-sm text-text-muted">
     <input type="checkbox" checked={enabled} onchange={toggle} {disabled} aria-describedby="{uid}-help" class="accent-vault" />
     Run Restore Drills on a schedule
   </label>

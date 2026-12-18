@@ -166,7 +166,7 @@
 
 <div class="retry-delays-editor space-y-3">
   {#if supportsGlobal}
-    <label class="flex items-center gap-2 text-xs text-text-muted">
+    <label class="flex items-center gap-2 min-h-6 text-xs text-text-muted">
       <input
         type="checkbox"
         checked={useGlobal}

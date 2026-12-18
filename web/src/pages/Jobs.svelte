@@ -1909,7 +1909,7 @@
       <div class="flex items-center justify-between gap-3">
         <span class="text-xs font-medium text-text-dim">{expressMode ? 'Full form' : `Step ${step} of ${totalSteps}`}</span>
         <button type="button" onclick={() => setFormMode(!expressMode)}
-          class="text-xs font-medium text-vault-text hover:underline whitespace-nowrap shrink-0">
+          class="hit-target-touch text-xs font-medium text-vault-text hover:underline whitespace-nowrap shrink-0">
           {expressMode ? 'Switch to step-by-step' : 'Switch to full form'}
         </button>
       </div>
@@ -2333,7 +2333,7 @@
             <details class="group">
               {@render sectionSummary('verifySchedule', 'Scheduled verification')}
               <div class="mt-3 pl-6 space-y-3">
-                <label class="flex items-center gap-2 text-sm text-text-muted">
+                <label class="flex items-center gap-2 min-h-6 text-sm text-text-muted">
                   <input type="checkbox" checked={verifyEnabled} onchange={toggleVerifyEnabled} class="accent-vault" />
                   Run verification on a schedule
                 </label>
@@ -3179,7 +3179,7 @@
 
 <!-- A collapsed advanced section's <summary> row: chevron, title, value. -->
 {#snippet sectionSummary(key, title)}
-  <summary aria-describedby="{uid}-value-{key}" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+  <summary aria-describedby="{uid}-value-{key}" class="flex items-center gap-2 min-h-6 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
     <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
     {title}
     {@render sectionValue(key)}

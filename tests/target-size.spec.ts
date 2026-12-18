@@ -62,6 +62,8 @@ interface Scenario {
   plan?: boolean;
   /** Opens disclosures so the controls inside them are swept too. */
   expand?: string[];
+  /** Opens a dialog or wizard step so its controls are swept too. */
+  prepare?: (page: Page) => Promise<void>;
   /** Controls from the #891 table, so the sweep is known to have reached them. */
   expected: { role: 'button' | 'link' | 'checkbox' | 'switch'; name: string | RegExp }[];
 }
@@ -134,6 +136,69 @@ const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    // The wizard's sticky footer and the Step 3 summary rows (#883, #886).
+    name: 'Create Backup Job, Step 3',
+    hash: '#/jobs',
+    heading: 'Backup Jobs',
+    prepare: async (page) => {
+      await page.addInitScript(() => localStorage.setItem('vault.jobForm', 'steps'));
+      await page.reload();
+      await page.getByRole('button', { name: /new job/i }).click();
+      const dialog = page.getByRole('dialog', { name: 'Create Backup Job' });
+      await dialog.getByRole('button', { name: /Containers/i }).first().click();
+      await dialog.getByRole('button', { name: /plex/i }).first().click();
+      await dialog.getByRole('button', { name: 'Next', exact: true }).click();
+      await dialog.locator('#storage').selectOption({ label: 'Local Array Backup (local)' });
+      await dialog.getByRole('button', { name: 'Next', exact: true }).click();
+      await expect(dialog.getByText('Step 3 of 4')).toBeVisible();
+      // <summary> has no button role, so check the rows the sweep reaches here.
+      for (const title of ['Retention Policy', 'Adaptive Backup']) await expect(dialog.locator('summary', { hasText: title })).toBeVisible();
+    },
+    expected: [
+      { role: 'button', name: 'Back' },
+      { role: 'button', name: 'Next' },
+    ],
+  },
+  {
+    // The Add Storage dialog's sticky footer (#883).
+    name: 'Add Storage dialog',
+    hash: '#/storage',
+    heading: 'Storage Destinations',
+    prepare: async (page) => {
+      await page.getByRole('button', { name: /add storage/i }).click();
+      await expect(page.getByRole('dialog', { name: 'Add Storage' })).toBeVisible();
+    },
+    expected: [
+      { role: 'button', name: 'Test connection' },
+      { role: 'button', name: 'Cancel' },
+      { role: 'button', name: 'Add Storage' },
+    ],
+  },
+  {
+    // The header view toggles (#888).
+    name: 'Logs',
+    hash: '#/logs',
+    heading: 'Logs',
+    expected: [
+      { role: 'button', name: 'Wrap: off' },
+      { role: 'button', name: 'Collapse: on' },
+      { role: 'button', name: 'Details: off' },
+      { role: 'button', name: 'More log actions' },
+    ],
+  },
+  {
+    // An open anomaly's row and its actions (#884).
+    name: 'Anomalies',
+    hash: '#/anomalies',
+    heading: 'Anomalies',
+    expected: [
+      { role: 'checkbox', name: 'Select all anomalies' },
+      { role: 'button', name: /Unusual Backup Size Spike|size spike/i },
+      { role: 'button', name: /^Dismiss: / },
+      { role: 'button', name: /^Expected: / },
+    ],
+  },
+  {
     name: 'Settings',
     hash: '#/settings',
     heading: 'Settings',
@@ -155,6 +220,7 @@ test.describe('target size at 390 px with touch (#891)', () => {
       await page.goto(`/${s.hash}`);
       await expect(h1(page, s.heading)).toBeVisible();
       await page.waitForLoadState('networkidle');
+      await s.prepare?.(page);
       for (const name of s.expand ?? []) {
         const toggle = page.getByRole('button', { name, exact: true });
         await toggle.click();
