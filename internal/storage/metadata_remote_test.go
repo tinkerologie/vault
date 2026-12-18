@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudsoda/go-smb2"
 	"github.com/pkg/sftp"
 )
 
@@ -251,30 +252,40 @@ func TestBoundedMetadataSFTPStatEndsWithProbeContext(t *testing.T) {
 	}
 }
 
-// stallingStatSMBShare is a share on a server that stopped answering: Stat
-// and Umount wait for the request context, as go-smb2 does once WithContext
-// binds one; without it they never return.
-type stallingStatSMBShare struct {
+// stallingSMBShare is a share on a server that stopped answering: Stat,
+// Statfs and Umount wait for the request context, as go-smb2 does once
+// WithContext binds one; without it they never return.
+type stallingSMBShare struct {
 	*fakeSMBShare
 	ctx     context.Context
 	reached chan struct{}
 }
 
-func (s *stallingStatSMBShare) withContext(ctx context.Context) smbShare {
-	return &stallingStatSMBShare{fakeSMBShare: s.fakeSMBShare, ctx: ctx, reached: s.reached}
+func (s *stallingSMBShare) withContext(ctx context.Context) smbShare {
+	return &stallingSMBShare{fakeSMBShare: s.fakeSMBShare, ctx: ctx, reached: s.reached}
 }
 
-func (s *stallingStatSMBShare) Stat(string) (os.FileInfo, error) {
+func (s *stallingSMBShare) Stat(string) (os.FileInfo, error) {
+	return nil, s.stall()
+}
+
+func (s *stallingSMBShare) Statfs(string) (smb2.FileFsInfo, error) {
+	return nil, s.stall()
+}
+
+// stall signals that a request was sent and waits for an answer that never
+// comes: only the bound request context ends it.
+func (s *stallingSMBShare) stall() error {
 	close(s.reached)
 	if s.ctx == nil {
 		select {} // an unbound request is never answered
 	}
 	<-s.ctx.Done()
-	return nil, s.ctx.Err()
+	return s.ctx.Err()
 }
 
 // Umount on a share with no context waits for an answer that never comes.
-func (s *stallingStatSMBShare) Umount() error {
+func (s *stallingSMBShare) Umount() error {
 	if s.ctx == nil {
 		select {}
 	}
@@ -286,7 +297,7 @@ func (s *stallingStatSMBShare) Umount() error {
 func TestBoundedMetadataSMBStatEndsWithProbeContext(t *testing.T) {
 	t.Parallel()
 	a, share, sess := newFakeSMB(t, "")
-	stalling := &stallingStatSMBShare{fakeSMBShare: share, reached: make(chan struct{})}
+	stalling := &stallingSMBShare{fakeSMBShare: share, reached: make(chan struct{})}
 	a.connectFn = func() (smbShare, smbSession, error) { return stalling, sess, nil }
 	ctx, cancel := context.WithCancel(t.Context())
 	probe := newMetadataAdapter(a, Options{MetadataProbeLimit: 1, MetadataProbeContext: ctx})

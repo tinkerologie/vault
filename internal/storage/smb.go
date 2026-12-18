@@ -123,13 +123,32 @@ func (s *SMBAdapter) dialSMBContext(ctx context.Context) (smbShare, smbSession, 
 		return nil, nil, fmt.Errorf("smb dial: %w", err)
 	}
 
-	share, err := session.Mount(s.config.Share)
+	session, share, err := mountWithContext(ctx, dialCtx, session, s.config.Share)
 	if err != nil {
 		_ = session.Logoff()
 		return nil, nil, fmt.Errorf("mount share: %w", err)
 	}
 
 	return smb2Share{share}, session, nil
+}
+
+// smbBindableSession is the part of *smb2.Session that mountWithContext
+// uses, so the context binding can be tested without an SMB server.
+type smbBindableSession[S any] interface {
+	WithContext(ctx context.Context) S
+	Mount(share string, opts ...smb2.MountOption) (*smb2.Share, error)
+}
+
+// mountWithContext binds session to ctx and mounts share under dialCtx.
+// go-smb2 sessions default to context.Background, so an unbound Mount or
+// Logoff waits forever on a server that stops answering. Bound to ctx, a
+// later Logoff returns as soon as ctx ends and still closes the connection.
+// The bound session is returned even when Mount fails, so the caller can
+// log off.
+func mountWithContext[S smbBindableSession[S]](ctx, dialCtx context.Context, session S, share string) (S, *smb2.Share, error) {
+	session = session.WithContext(ctx)
+	mounted, err := session.WithContext(dialCtx).Mount(share)
+	return session, mounted, err
 }
 
 func (s *SMBAdapter) fullPath(path string, allowRoot bool) (string, error) {
@@ -450,24 +469,27 @@ func (s *SMBAdapter) TestConnection() error {
 // rather than failing the whole probe — capacity is informational,
 // not a liveness signal.
 //
-// Context cancellation is checked before connecting so a cancelled
-// caller (e.g. a 60s scheduler probe that has timed out) doesn't
-// pay for the SMB session negotiation.
+// The whole check is bound to ctx, as statContext is: the session is
+// dialled under ctx and the requests are bound to it, so against a
+// server that stops answering it returns ctx's error when ctx ends and
+// closes the session and its connection.
 func (s *SMBAdapter) GetCapacity(ctx context.Context) (Capacity, error) {
-	if err := ctx.Err(); err != nil {
-		return Capacity{}, err
-	}
-	share, session, err := s.connect()
+	ctx = normalizeContext(ctx)
+	share, session, err := s.connectContext(ctx)
 	if err != nil {
-		return Capacity{}, fmt.Errorf("smb: connect: %w", err)
+		return Capacity{}, fmt.Errorf("smb: connect: %w", contextOr(ctx, err))
 	}
 	defer session.Logoff()
-	defer share.Umount()
+	scoped := shareWithContext(share, ctx)
+	defer scoped.Umount()
 
 	probedAt := time.Now().UTC()
 	probePath := s.basePathOrShareRoot()
-	info, err := share.Statfs(probePath)
+	info, err := scoped.Statfs(probePath)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Capacity{}, ctxErr
+		}
 		log.Printf("smb: statfs on %s unsupported or refused: %v", probePath, err)
 		return Capacity{ProbedAt: probedAt, Source: "smb-fsctl"}, nil
 	}
