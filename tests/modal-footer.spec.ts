@@ -61,6 +61,40 @@ test.describe('sticky Modal footer at 1280x800 (#883)', () => {
     await expectReachable(page, dialog, 'Next');
   });
 
+  test('Step 3 of the job wizard groups its collapsed advanced options above the footer (#886)', async ({ page }) => {
+    await setupVaultMockApi(page);
+    await page.addInitScript(() => localStorage.setItem('vault.jobForm', 'steps'));
+    const dialog = await openNewJob(page);
+    await dialog.getByRole('button', { name: /Containers/i }).first().click();
+    await dialog.getByRole('button', { name: /plex/i }).first().click();
+    const next = dialog.getByRole('button', { name: 'Next', exact: true });
+    await next.click();
+    await dialog.locator('#storage').selectOption({ label: 'Local Array Backup (local)' });
+    await next.click();
+    await expect(dialog.getByText('Step 3 of 4')).toBeVisible();
+    const groups = ['Retention & verification', 'Workload options', 'Alerts & monitoring', 'Performance & automation'];
+    await expect(dialog.getByRole('heading', { level: 4 })).toHaveText(groups);
+    const advanced = dialog.locator('section[aria-labelledby]');
+    await expect(advanced).toHaveCount(groups.length);
+    await expect(advanced.locator('details[open]')).toHaveCount(0);
+    // Scrolled to the end, the last section's summary row and its value sit
+    // above the footer, and the footer's actions stay reachable.
+    const last = advanced.last().locator('summary').last();
+    await last.scrollIntoViewIfNeeded();
+    await expect(last).toHaveAccessibleDescription('Off');
+    const row = (await last.boundingBox())!;
+    const footerTop = (await dialog.getByRole('button', { name: 'Next', exact: true }).boundingBox())!.y;
+    expect(row.y + row.height, 'last summary row ends above the footer').toBeLessThanOrEqual(footerTop);
+    await expectReachable(page, dialog, 'Back');
+    await expectReachable(page, dialog, 'Next');
+    // Opening a section from the keyboard shows its fields and keeps the footer.
+    const retention = dialog.locator('summary', { hasText: 'Retention Policy' });
+    await retention.focus();
+    await page.keyboard.press('Enter');
+    await expect(dialog.locator('#retention_count')).toBeVisible();
+    await expectReachable(page, dialog, 'Next');
+  });
+
   test('the full job form keeps Cancel and the save actions in view', async ({ page }) => {
     await setupVaultMockApi(page);
     await page.addInitScript(() => localStorage.setItem('vault.jobForm', 'full'));

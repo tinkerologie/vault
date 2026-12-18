@@ -154,7 +154,7 @@ test.describe('Settings unsaved changes (#719)', () => {
     await page.goto('/#/jobs');
     await page.getByRole('button', { name: 'Edit job: Docker & Appdata' }).click();
     const editor = page.getByRole('dialog', { name: 'Edit Job' });
-    await editor.getByText('Container Settings, Mounts & Exclusions', { exact: true }).click();
+    await editor.locator('summary', { hasText: 'Container Settings, Mounts & Exclusions' }).click();
     await editor.getByRole('link', { name: 'Appdata Path' }).click();
     await expect(page).toHaveURL(/#\/settings\/general$/);
     const retention = page.getByRole('combobox', { name: 'History Retention' });
