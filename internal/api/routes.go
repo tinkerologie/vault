@@ -447,6 +447,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		activityH := handlers.NewActivityHandler(s.db)
 		r.Route("/activity", func(r chi.Router) {
 			r.Get("/", activityH.List)
+			r.Get("/count", activityH.Count)
 			r.With(guardReplica(s.config.ReadOnly)).Delete("/", activityH.Purge)
 		})
 

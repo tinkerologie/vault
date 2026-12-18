@@ -92,6 +92,11 @@ test.describe('Activity Logs & Run Log Viewer', () => {
     await page.getByRole('button', { name: 'More log actions' }).click();
     const purgeBtn = page.getByRole('menuitem', { name: /purge/i });
     await expect(purgeBtn).toBeVisible();
+    // The count is one GET /activity/count, not a page-through of the log (#888).
+    const activityReads: string[] = [];
+    page.on('request', (r) => {
+      if (r.method() === 'GET' && /\/activity(\/count)?(\?|$)/.test(r.url())) activityReads.push(new URL(r.url()).pathname + new URL(r.url()).search);
+    });
     await purgeBtn.click();
 
     // Confirm dialog appears
@@ -100,6 +105,7 @@ test.describe('Activity Logs & Run Log Viewer', () => {
 
     // Typed confirmation with the entry count (#888)
     await expect(confirmModal).toContainText('All 5 activity log entries are permanently deleted.');
+    expect(activityReads).toEqual(['/api/v1/activity/count']);
     const confirmBtn = confirmModal.getByRole('button', { name: /purge all/i });
     await expect(confirmBtn).toBeDisabled();
     await confirmModal.getByLabel('Type PURGE to confirm').fill('PURGE');

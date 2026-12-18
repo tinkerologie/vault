@@ -126,3 +126,35 @@ func TestExistingJobRunIDs_ScanFailureIsReturned(t *testing.T) {
 		t.Errorf("existing = %v, want nil", existing)
 	}
 }
+
+func TestCountActivityLogs(t *testing.T) {
+	d := openActivityTestDB(t)
+
+	n, err := d.CountActivityLogs()
+	if err != nil {
+		t.Fatalf("count empty: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("empty count = %d, want 0", n)
+	}
+
+	d.LogActivity("info", "backup", "one", "{}")
+	d.LogActivity("warn", "system", "two", "{}")
+	d.LogActivity("error", "health", "three", "{}")
+
+	n, err = d.CountActivityLogs()
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("count = %d, want 3 across every category", n)
+	}
+}
+
+func TestCountActivityLogsClosedDB(t *testing.T) {
+	d := openActivityTestDB(t)
+	_ = d.Close()
+	if _, err := d.CountActivityLogs(); err == nil {
+		t.Fatal("expected an error from a closed database")
+	}
+}

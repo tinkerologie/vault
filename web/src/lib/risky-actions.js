@@ -86,28 +86,8 @@ export const PURGE_HISTORY_SUMMARY = {
 }
 
 // Purging logs empties activity_log for every category (DELETE /activity); run
-// logs belong to their job runs and stay (#888).
-const ACTIVITY_PAGE = 1000 // the API's largest page
-const MAX_COUNT_PAGES = 20 // the daemon caps activity_log at 10k rows
-
-/**
- * Count every activity log entry by paging GET /activity backwards. There is no
- * count endpoint, and the Logs page buffer holds one category's entries merged
- * with run-log lines, so it can't be counted instead.
- * @param {(limit: number, category: string, beforeId: number) => Promise<{ id: number }[]>} getActivity
- * @returns {Promise<number>}
- */
-export async function countActivityEntries(getActivity) {
-  let total = 0
-  let beforeId = 0
-  for (let i = 0; i < MAX_COUNT_PAGES; i++) {
-    const page = (await getActivity(ACTIVITY_PAGE, '', beforeId)) || []
-    total += page.length
-    if (page.length < ACTIVITY_PAGE) break
-    beforeId = page[page.length - 1].id
-  }
-  return total
-}
+// logs belong to their job runs and stay (#888). The count comes from
+// GET /activity/count when the dialog opens.
 
 /**
  * @param {{ count: number | null, failed?: boolean }} state

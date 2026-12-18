@@ -75,6 +75,8 @@ func TestAssistantKeyCanOnlyReadRecoveryCatalog(t *testing.T) {
 		}{
 			{http.MethodGet, "/api/v1/settings/api-key/key"},
 			{http.MethodGet, "/api/v1/storage/1/files"},
+			{http.MethodGet, "/api/v1/activity"},
+			{http.MethodGet, "/api/v1/activity/count"},
 			{http.MethodGet, assistantKeysPath},
 			{http.MethodGet, "/api/v1/no-such-route"},
 			{http.MethodPost, "/api/v1/recovery/catalog"},

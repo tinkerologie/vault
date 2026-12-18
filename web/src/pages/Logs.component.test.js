@@ -742,7 +742,7 @@ describe('row marking and display', () => {
 
 describe('typed Purge All Logs confirmation (#888)', () => {
   afterEach(() => {
-    delete api.getActivity
+    delete api.countActivity
   })
 
   async function openPurge() {
@@ -754,9 +754,7 @@ describe('typed Purge All Logs confirmation (#888)', () => {
   }
 
   it('states the entry count and keeps Purge disabled until PURGE is typed', async () => {
-    const full = Array.from({ length: 1000 }, (_, i) => ({ id: 1234 - i }))
-    const rest = Array.from({ length: 234 }, (_, i) => ({ id: 234 - i }))
-    api.getActivity = vi.fn(async (_limit, _category, beforeId) => (beforeId ? rest : full))
+    api.countActivity = vi.fn(async () => ({ count: 1234 }))
     const purge = vi.spyOn(api, 'purgeActivity')
     await mountLogs({ entries: makeEntries(2) })
     const dialog = await openPurge()
@@ -775,10 +773,11 @@ describe('typed Purge All Logs confirmation (#888)', () => {
     await fireEvent.click(confirmBtn)
     await flush()
     expect(purge).toHaveBeenCalledTimes(1)
+    expect(api.countActivity).toHaveBeenCalledTimes(1)
   })
 
   it('keeps Purge disabled while counting', async () => {
-    api.getActivity = vi.fn(() => new Promise(() => {}))
+    api.countActivity = vi.fn(() => new Promise(() => {}))
     await mountLogs({ entries: makeEntries(2) })
     const dialog = await openPurge()
     expect(dialog.textContent).toContain('Counting…')
@@ -787,7 +786,7 @@ describe('typed Purge All Logs confirmation (#888)', () => {
   })
 
   it('still allows the purge when the count fails, and says so', async () => {
-    api.getActivity = vi.fn(async () => { throw new Error('offline') })
+    api.countActivity = vi.fn(async () => { throw new Error('offline') })
     await mountLogs({ entries: makeEntries(2) })
     const dialog = await openPurge()
     await flush()

@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
-import { PURGE_HISTORY_SUMMARY, purgeLogsSummary, countActivityEntries, replaceDatabaseSummary, restoreAnywaySummary, recoverReplaceSummary, recoverReplacesExisting } from './risky-actions.js'
+import { describe, expect, it } from 'vitest'
+import { PURGE_HISTORY_SUMMARY, purgeLogsSummary, replaceDatabaseSummary, restoreAnywaySummary, recoverReplaceSummary, recoverReplacesExisting } from './risky-actions.js'
 
 const fail = { ok: false, checks: [{ label: 'Storage reachable', status: 'ok' }, { label: 'Space', status: 'fail', detail: 'disk full' }, { label: 'Archive', status: 'fail' }] }
 const pass = { ok: true, checks: [{ label: 'Storage reachable', status: 'ok' }] }
@@ -108,29 +108,5 @@ describe('purgeLogsSummary', () => {
 
   it('says so when the count failed', () => {
     expect(purgeLogsSummary({ count: null, failed: true }).source[1].value).toBe("Couldn't count them")
-  })
-})
-
-describe('countActivityEntries', () => {
-  const pages = (sizes) => {
-    let id = sizes.reduce((a, b) => a + b, 0)
-    return sizes.map((n) => Array.from({ length: n }, () => ({ id: id-- })))
-  }
-
-  it('pages backwards through every category until a short page', async () => {
-    const [first, second] = pages([1000, 234])
-    const getActivity = vi.fn(async (_limit, _category, beforeId) => (beforeId ? second : first))
-    expect(await countActivityEntries(getActivity)).toBe(1234)
-    expect(getActivity.mock.calls).toEqual([[1000, '', 0], [1000, '', first[999].id]])
-  })
-
-  it('counts an empty log as zero', async () => {
-    expect(await countActivityEntries(async () => [])).toBe(0)
-  })
-
-  it('stops after a bounded number of pages', async () => {
-    const getActivity = vi.fn(async () => Array.from({ length: 1000 }, (_, i) => ({ id: 5000 - i })))
-    expect(await countActivityEntries(getActivity)).toBe(20000)
-    expect(getActivity).toHaveBeenCalledTimes(20)
   })
 })

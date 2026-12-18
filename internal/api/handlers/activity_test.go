@@ -431,3 +431,53 @@ func TestExistingJobRunIDs_NoIDs(t *testing.T) {
 		t.Errorf("ExistingJobRunIDs(nil) = %v, %v", existing, err)
 	}
 }
+
+func TestActivityCount(t *testing.T) {
+	tests := []struct {
+		name string
+		seed int
+	}{
+		{name: "empty", seed: 0},
+		{name: "entries in several categories", seed: 4},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDB(t)
+			h := NewActivityHandler(d)
+			categories := []string{"backup", "system", "health", "restore"}
+			for i := 0; i < tc.seed; i++ {
+				d.LogActivity("info", categories[i%len(categories)], fmt.Sprintf("msg-%d", i), "{}")
+			}
+
+			w := httptest.NewRecorder()
+			h.Count(w, newReq(http.MethodGet, "/api/v1/activity/count", nil))
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+			}
+			if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", ct)
+			}
+			var resp map[string]int64
+			if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if !maps.Equal(resp, map[string]int64{"count": int64(tc.seed)}) {
+				t.Errorf("body = %v, want {count: %d}", resp, tc.seed)
+			}
+		})
+	}
+}
+
+func TestActivityCount_DBError(t *testing.T) {
+	d := newTestDB(t)
+	h := NewActivityHandler(d)
+	_ = d.Close()
+
+	w := httptest.NewRecorder()
+	h.Count(w, newReq(http.MethodGet, "/api/v1/activity/count", nil))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body: %s", w.Code, w.Body.String())
+	}
+}

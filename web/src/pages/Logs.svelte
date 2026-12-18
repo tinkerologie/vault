@@ -26,7 +26,7 @@
   import { ICONS } from '../lib/icons.js'
   import { getStyle } from '../lib/theme.svelte.js'
   import { toggleClass } from '../lib/selectable.js'
-  import { countActivityEntries, purgeLogsSummary } from '../lib/risky-actions.js'
+  import { purgeLogsSummary } from '../lib/risky-actions.js'
 
   // Filters live in the hash query (#693): level, category, job and search
   // survive a reload, a shared link and Back.
@@ -656,7 +656,7 @@
     purgeCountFailed = false
     const seq = ++purgeCountSeq
     try {
-      const count = await countActivityEntries(api.getActivity)
+      const { count } = await api.countActivity()
       if (seq === purgeCountSeq) purgeCount = count
     } catch {
       if (seq === purgeCountSeq) purgeCountFailed = true
