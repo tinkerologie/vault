@@ -878,9 +878,17 @@ func (s *Service) guard(ctx context.Context, cancel context.CancelCauseFunc, sta
 // staging itself going missing is still an error.
 func dirUsage(dir string) (int64, error) {
 	var total int64
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, usageVisitor(dir, &total))
+	return total, err
+}
+
+// usageVisitor adds each regular file's size under root to total. It is
+// separate from dirUsage so a test can hand it the vanished-entry errors
+// directly, without racing a writer.
+func usageVisitor(root string, total *int64) fs.WalkDirFunc {
+	return func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if path != dir && errors.Is(err, fs.ErrNotExist) {
+			if path != root && errors.Is(err, fs.ErrNotExist) {
 				return nil
 			}
 			return err
@@ -893,11 +901,10 @@ func dirUsage(dir string) (int64, error) {
 			if err != nil {
 				return err
 			}
-			total += info.Size()
+			*total += info.Size()
 		}
 		return nil
-	})
-	return total, err
+	}
 }
 
 func (s *Service) restorePointGone(ctx context.Context, id int64) bool {
