@@ -42,3 +42,21 @@ export function xLabelIndexes(count) {
   indexes.push(count - 1)
   return indexes
 }
+
+/**
+ * Trend buckets whose `start` parses to a real date, in their original order,
+ * each paired with that date. Buckets without one are dropped before any
+ * scale, label, tooltip or table is built, so "Invalid Date" never renders.
+ * @param {unknown} buckets
+ * @returns {Array<{ date: Date, bucket: Record<string, any> }>}
+ */
+export function datedBuckets(buckets) {
+  if (!Array.isArray(buckets)) return []
+  const out = []
+  for (const bucket of buckets) {
+    if (!bucket || typeof bucket !== 'object' || (typeof bucket.start !== 'string' && typeof bucket.start !== 'number') || bucket.start === '') continue
+    const date = new Date(bucket.start)
+    if (Number.isFinite(date.getTime())) out.push({ date, bucket })
+  }
+  return out
+}

@@ -75,3 +75,60 @@ describe('DurationChart', () => {
     expect(screen.getByText(/Not enough data for this period/)).toBeTruthy()
   })
 })
+
+// Malformed trend payloads (#882): buckets without a parseable start are
+// dropped before scales, labels, tooltips and tables are built, and a chart
+// with fewer than two usable buckets collapses to a compact strip.
+describe('malformed trend buckets (#882)', () => {
+  const badStarts = [{ start: 'not-a-date' }, { start: '' }, { date: '2026-10-05' }]
+
+  it('SizeChart never renders Invalid Date to sighted or assistive users', async () => {
+    const buckets = [...sizeBuckets.slice(0, 2), ...badStarts.map((b) => ({ ...b, total_bytes: 5 * GB, categories: { containers: 5 * GB } })), sizeBuckets[2]]
+    const { container } = render(SizeChart, { buckets })
+    const bars = screen.getAllByRole('img')
+    expect(bars).toHaveLength(3)
+    for (const bar of bars) await fireEvent.focus(bar)
+    const table = screen.getByRole('table', { name: 'Backup size by date' })
+    expect(within(table).getAllByRole('row')).toHaveLength(4)
+    expect(container.innerHTML).not.toMatch(/Invalid Date|NaN/)
+    for (const bar of bars) expect(bar.getAttribute('aria-label')).not.toMatch(/Invalid Date/)
+  })
+
+  it('SizeChart guards non-finite sizes', () => {
+    const buckets = [...sizeBuckets, { start: '2026-10-04T12:00:00Z', total_bytes: NaN, categories: { vms: Infinity } }]
+    const { container } = render(SizeChart, { buckets })
+    expect(container.innerHTML).not.toMatch(/NaN|Infinity/)
+  })
+
+  it('SizeChart collapses to a compact strip when fewer than two buckets are usable', () => {
+    const buckets = [sizeBuckets[0], ...badStarts, { start: '2026-10-02T12:00:00Z', total_bytes: 0, categories: {} }]
+    const { container } = render(SizeChart, { buckets })
+    const chart = /** @type {HTMLElement} */ (container.querySelector('[data-chart="size"]'))
+    expect(chart.dataset.chartState).toBe('empty')
+    expect(screen.getByText(/Not enough data for this period/)).toBeTruthy()
+    expect(chart.querySelector('svg')).toBeNull()
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(/** @type {HTMLElement} */ (chart.querySelector('[data-chart-empty]')).className).not.toMatch(/py-8/)
+    expect(chart.innerHTML).not.toMatch(/Invalid Date/)
+  })
+
+  it('DurationChart drops buckets without a parseable start', async () => {
+    const buckets = [...durationBuckets, ...badStarts.map((b) => ({ ...b, avg_duration_seconds: 900, run_count: 3 }))]
+    const { container } = render(DurationChart, { buckets })
+    const bars = screen.getAllByRole('img')
+    expect(bars).toHaveLength(2)
+    for (const bar of bars) await fireEvent.focus(bar)
+    const table = screen.getByRole('table', { name: 'Job duration trend by date' })
+    expect(within(table).getAllByRole('row')).toHaveLength(3)
+    expect(container.innerHTML).not.toMatch(/Invalid Date|NaN/)
+  })
+
+  it('DurationChart collapses to a compact strip when only one bucket has a valid date', () => {
+    const buckets = [durationBuckets[0], ...badStarts.map((b) => ({ ...b, avg_duration_seconds: 900, run_count: 3 }))]
+    const { container } = render(DurationChart, { buckets })
+    const chart = /** @type {HTMLElement} */ (container.querySelector('[data-chart="duration"]'))
+    expect(chart.dataset.chartState).toBe('empty')
+    expect(chart.querySelector('svg')).toBeNull()
+    expect(/** @type {HTMLElement} */ (chart.querySelector('[data-chart-empty]')).className).not.toMatch(/py-8/)
+  })
+})

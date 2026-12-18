@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { barSlot, niceTicks, xLabelIndexes } from './chartScale.js'
+import { barSlot, datedBuckets, niceTicks, xLabelIndexes } from './chartScale.js'
 
 describe('niceTicks', () => {
   it('picks the first step giving at most five intervals and rounds the top up', () => {
@@ -34,5 +34,22 @@ describe('xLabelIndexes', () => {
   it('labels nothing without data', () => {
     expect(xLabelIndexes(0)).toEqual([])
     expect(xLabelIndexes(1)).toEqual([0])
+  })
+})
+
+describe('datedBuckets', () => {
+  it('drops buckets whose start does not parse to a date, keeping order', () => {
+    const good1 = { start: '2026-10-01T00:00:00Z', total_bytes: 1 }
+    const good2 = { start: '2026-10-03T00:00:00Z', total_bytes: 3 }
+    const out = datedBuckets([good1, { start: 'not-a-date' }, { start: '' }, {}, { start: null }, { date: '2026-10-02' }, good2])
+    expect(out.map((p) => p.bucket)).toEqual([good1, good2])
+    expect(out[0].date.toISOString()).toBe('2026-10-01T00:00:00.000Z')
+  })
+
+  it('tolerates a missing or non-array payload', () => {
+    expect(datedBuckets(undefined)).toEqual([])
+    expect(datedBuckets(null)).toEqual([])
+    expect(datedBuckets(/** @type {any} */ ({}))).toEqual([])
+    expect(datedBuckets([null, 'x'])).toEqual([])
   })
 })
