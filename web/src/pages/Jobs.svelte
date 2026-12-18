@@ -2220,11 +2220,7 @@
           <div class="relative">
             {@render summaryTip("Retention Policy", "'Keep Last N' retains only the most recent N backups. 'Keep For N Days' removes backups older than N days. Both limits apply – whichever triggers first will prune old backups.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-retention" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Retention Policy
-                {@render sectionValue('retention')}
-              </summary>
+              {@render sectionSummary('retention', 'Retention Policy')}
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
                 <div>
                   <label for="retention_count" class="block text-xs font-medium text-text-muted mb-1">Keep Last</label>
@@ -2250,11 +2246,7 @@
           <div class="relative">
             {@render summaryTip("Long-Term Retention (LTR)", "Keep N latest, plus the most recent backup per day/week/month/year. A single backup can fill multiple buckets. If any of these is > 0, the simple Retention Policy above is ignored for this job.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-ltr" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Long-Term Retention (LTR)
-                {@render sectionValue('ltr')}
-              </summary>
+              {@render sectionSummary('ltr', 'Long-Term Retention (LTR)')}
               <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-3 pl-6">
                 <div>
                   <label for="keep_latest" class="block text-xs font-medium text-text-muted mb-1">Latest</label>
@@ -2312,11 +2304,7 @@
           <div class="relative">
             {@render summaryTip("Backup Verification", "Right after each backup, re-reads the archive and checksums it to confirm nothing was corrupted in transit. Adds time but catches problems while you can still re-run. Recommended: on for important jobs.")}
             <details class="group" bind:this={verificationDetails}>
-              <summary aria-describedby="{uid}-value-verification" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Backup Verification
-                {@render sectionValue('verification')}
-              </summary>
+              {@render sectionSummary('verification', 'Backup Verification')}
               <div class="mt-3 pl-6">
                 <div class="flex items-start gap-3">
                   <Switch
@@ -2343,11 +2331,7 @@
           <div class="relative">
             {@render summaryTip("Scheduled verification", "Periodically checks that your latest backup is still intact on its destination. Quick: confirms the files exist at the right size (no download). Deep: re-downloads and checksums everything to catch silent corruption. Recommended: Quick, or Deep for critical data.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-verifySchedule" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Scheduled verification
-                {@render sectionValue('verifySchedule')}
-              </summary>
+              {@render sectionSummary('verifySchedule', 'Scheduled verification')}
               <div class="mt-3 pl-6 space-y-3">
                 <label class="flex items-center gap-2 text-sm text-text-muted">
                   <input type="checkbox" checked={verifyEnabled} onchange={toggleVerifyEnabled} class="accent-vault" />
@@ -2374,11 +2358,7 @@
           <div class="relative">
             {@render summaryTip("Scheduled Restore Drills", "Proves your Database Dumps actually restore and load, not only that the files are intact. Each drill restores the latest Restore Point's dumps into throwaway staging, checks them, and removes the staging. Empty means manual drills only; the weekly preset runs on Sundays at 05:00.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-drillSchedule" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Scheduled Restore Drills
-                {@render sectionValue('drillSchedule')}
-              </summary>
+              {@render sectionSummary('drillSchedule', 'Scheduled Restore Drills')}
               <div class="mt-3 pl-6">
                 <DrillScheduleOptions bind:value={form.drill_schedule} />
               </div>
@@ -2390,11 +2370,7 @@
             <div class="relative">
               {@render summaryTip("Scheduled full backup", "Runs a full backup on its own cadence, in addition to this job's schedule. Incremental and differential runs chain from the most recent full, so a periodic full keeps restore chains short and bounds how much a single damaged archive can cost you. Without this you need a duplicate job that differs only in backup type.")}
               <details class="group">
-                <summary aria-describedby="{uid}-value-fullSchedule" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                  <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                  Scheduled full backup
-                  {@render sectionValue('fullSchedule')}
-                </summary>
+                {@render sectionSummary('fullSchedule', 'Scheduled full backup')}
                 <div class="mt-3 pl-6 space-y-3">
                   <label class="flex items-center gap-2 text-sm text-text-muted">
                     <input type="checkbox" checked={fullBackupEnabled} onchange={toggleFullBackupEnabled} class="accent-vault" />
@@ -2423,11 +2399,7 @@
               <div class="relative">
                 {@render summaryTip("Auto-Include New Containers", "Automatically adds newly created Docker containers to this job on each backup run, and automatically prunes deleted containers.")}
                 <details class="group">
-                  <summary aria-describedby="{uid}-value-autoInclude" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                    <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                    Auto-Include New Containers
-                    {@render sectionValue('autoInclude')}
-                  </summary>
+                  {@render sectionSummary('autoInclude', 'Auto-Include New Containers')}
                   <div class="mt-3 pl-6">
                     <div class="flex items-start gap-3">
                       <Switch
@@ -2450,11 +2422,7 @@
               <div class="relative">
                 {@render summaryTip("Cold VM Shutdown", "A cold backup asks each running VM to shut down, waits for the graceful shutdown timeout, then follows your choice if the VM is still running.")}
                 <details class="group">
-                  <summary aria-describedby="{uid}-value-vmShutdown" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                    <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                    Cold VM Shutdown
-                    {@render sectionValue('vmShutdown')}
-                  </summary>
+                  {@render sectionSummary('vmShutdown', 'Cold VM Shutdown')}
                   <div class="mt-3 pl-6">
                     <VMShutdownOptions
                       bind:timeout={form.vm_shutdown_timeout_seconds}
@@ -2469,11 +2437,7 @@
               <div class="relative">
                 {@render summaryTip("VM Restore Verification", "After restoring a VM that was running at backup time, Vault auto-starts it and checks that it came up successfully.")}
                 <details class="group">
-                  <summary aria-describedby="{uid}-value-vmVerify" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                    <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                    VM Restore Verification
-                    {@render sectionValue('vmVerify')}
-                  </summary>
+                  {@render sectionSummary('vmVerify', 'VM Restore Verification')}
                   <div class="space-y-4 mt-3 pl-6">
                     <p class="text-xs text-text-dim">Applies only when a VM was running at backup time and Vault auto-starts it after restore.</p>
                     {#each selectedVMItems as vmItem (vmItem.item_name)}
@@ -2559,11 +2523,7 @@
 
             {#if hasContainers}
               <details class="group">
-                <summary aria-describedby="{uid}-value-containers" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                  <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                  Container Settings, Mounts &amp; Exclusions
-                  {@render sectionValue('containers')}
-                </summary>
+                {@render sectionSummary('containers', 'Container Settings, Mounts & Exclusions')}
                 <div class="space-y-4 mt-3 pl-6">
                   <p class="text-xs text-text-dim">Choose which mount points each container backs up. Container backups include appdata mounts by default based on the configured <a href="#/settings/general" class="text-vault-text hover:underline">Appdata Path</a>. Non-appdata bind mounts (e.g. large media or library paths) and shared data are excluded by default to prevent accidental multi-terabyte backups, while Docker named volumes and appdata mounts remain included. You can check any overridable mount to include it. System paths (like /dev, /etc/localtime or raw disks) are never backed up and cannot be included.</p>
                   {#each selectedContainerItems as cItem (cItem.item_name)}
@@ -2720,11 +2680,7 @@
 
             {#if hasFolders || hasFlash}
               <details class="group">
-                <summary aria-describedby="{uid}-value-folders" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                  <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                  Folder Settings &amp; Exclusions
-                  {@render sectionValue('folders')}
-                </summary>
+                {@render sectionSummary('folders', 'Folder Settings & Exclusions')}
                 <div class="space-y-4 mt-3 pl-6">
                   <p class="text-xs text-text-dim">Exclude subpaths or glob patterns from folder/flash backups. One per line, e.g. .Recycle.Bin or *.log.</p>
                   {#each selectedFolderItems as fItem (fItem.item_name)}
@@ -2770,11 +2726,7 @@
           <div class="relative">
             {@render summaryTip("Notifications", "Notify On picks which backup outcomes alert. Each Notification Channel must also subscribe to the event. Never mutes this Job’s backup alerts on every channel.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-notifications" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Notifications
-                {@render sectionValue('notifications')}
-              </summary>
+              {@render sectionSummary('notifications', 'Notifications')}
               <div class="mt-3 pl-6">
                 <label for="notify_on" class="block text-xs font-medium text-text-muted mb-1">Notify On</label>
                 <select
@@ -2803,11 +2755,7 @@
           <div class="relative">
             {@render summaryTip("Anomaly sensitivity", "Override the global anomaly detection sensitivity for this job. '(default)' uses the value configured in Settings → General.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-anomaly" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Anomaly sensitivity
-                {@render sectionValue('anomaly')}
-              </summary>
+              {@render sectionSummary('anomaly', 'Anomaly sensitivity')}
               <div class="mt-3 pl-6">
                 <label for="anomaly-sensitivity-override" class="block text-xs font-medium text-text-muted mb-1">
                   Sensitivity <span class="text-text-dim">(blank = global default)</span>
@@ -2834,11 +2782,7 @@
           <div class="relative">
             {@render summaryTip("Scripts", "Pre-backup scripts run before any containers are stopped. Post-backup scripts run after all items are backed up. Environment variables like VAULT_JOB_NAME and VAULT_STATUS are available.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-scripts" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Scripts
-                {@render sectionValue('scripts')}
-              </summary>
+              {@render sectionSummary('scripts', 'Scripts')}
               <div class="space-y-4 mt-3 pl-6">
                 <ScriptBrowser bind:value={form.pre_script} label="Pre-Backup Script" placeholder="/path/to/script.sh" />
                 <ScriptBrowser bind:value={form.post_script} label="Post-Backup Script" placeholder="/path/to/script.sh" />
@@ -2850,11 +2794,7 @@
           <div class="relative">
             {@render summaryTip("Override retry policy", "Per-job retry settings that override the global defaults in Settings. Leave blank to use the global values. Failed runs are retried in the background after each delay.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-retry" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Override retry policy
-                {@render sectionValue('retry')}
-              </summary>
+              {@render sectionSummary('retry', 'Override retry policy')}
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
                 <div>
                   <label for="retry-max-override" class="block text-xs font-medium text-text-muted mb-1">Max retries <span class="text-text-dim">(blank = global)</span></label>
@@ -2880,11 +2820,7 @@
           <div class="relative">
             {@render summaryTip("Upload concurrency", "How many files upload to the destination at once. Higher is faster on fast links; set to 1 for fragile or rate-limited remotes.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-concurrency" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Upload concurrency
-                {@render sectionValue('concurrency')}
-              </summary>
+              {@render sectionSummary('concurrency', 'Upload concurrency')}
               <div class="mt-3 pl-6">
                 <label for="job_parallel" class="block text-xs font-medium text-text-muted mb-1">
                   Max parallel uploads <span class="text-text-dim">(1–16)</span>
@@ -2909,11 +2845,7 @@
             <div class="relative">
               {@render summaryTip("Deferred Remote Upload", "Best for slow upload links. Stops, backs up, and restarts each container locally first, then uploads everything to the remote destination after all containers are running again. Requires sufficient local staging space.")}
               <details class="group">
-                <summary aria-describedby="{uid}-value-deferred" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                  <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                  Deferred Remote Upload
-                  {@render sectionValue('deferred')}
-                </summary>
+                {@render sectionSummary('deferred', 'Deferred Remote Upload')}
                 <div class="mt-3 pl-6">
                   <div class="flex items-start gap-3">
                     <Switch
@@ -2939,11 +2871,7 @@
           <div class="relative">
             {@render summaryTip("Adaptive Backup", "Checks whether this job's containers, VMs, or folders are actively in use before each scheduled run. Busy workloads (e.g. Plex mid-stream, a folder still being written to) postpone the backup, re-checking every few minutes until idle — or until the max-postpone window elapses, when the backup runs anyway. Manual Run Now always runs immediately. Idle thresholds are configured in Settings.")}
             <details class="group">
-              <summary aria-describedby="{uid}-value-adaptive" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Adaptive Backup
-                {@render sectionValue('adaptive')}
-              </summary>
+              {@render sectionSummary('adaptive', 'Adaptive Backup')}
               <div class="mt-3 pl-6">
                 <div class="flex items-start gap-3">
                   <Switch
@@ -3249,11 +3177,15 @@
     {/if}
 </ConfirmDialog>
 
-<!-- A summary's "More info" trigger sits outside the <summary>, because a
-     button inside one is a nested control (#608). It is laid over the summary
-     row, after an invisible copy of the title, so it stays where it was. Only
-     the button takes the pointer; everything else passes taps to the summary.
-     Put it in a `relative` wrapper with the <details>. -->
+<!-- A collapsed advanced section's <summary> row: chevron, title, value. -->
+{#snippet sectionSummary(key, title)}
+  <summary aria-describedby="{uid}-value-{key}" class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+    <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+    {title}
+    {@render sectionValue(key)}
+  </summary>
+{/snippet}
+
 <!-- The current value of a collapsed advanced section, on its summary row
      (#886). The <summary> names it with aria-describedby, so its accessible
      name stays the title. Values that differ from the defaults are stronger. -->
@@ -3266,6 +3198,11 @@
   >{summaries[key]}</span>
 {/snippet}
 
+<!-- A summary's "More info" trigger sits outside the <summary>, because a
+     button inside one is a nested control (#608). It is laid over the summary
+     row, after an invisible copy of the title, so it stays where it was. Only
+     the button takes the pointer; everything else passes taps to the summary.
+     Put it in a `relative` wrapper with the <details>. -->
 {#snippet summaryTip(title, text)}
   <div class="summary-tip absolute top-0 left-0 flex items-center gap-2 text-sm font-medium pointer-events-none [&_button]:pointer-events-auto">
     <span class="w-4 h-4 shrink-0" aria-hidden="true"></span>
