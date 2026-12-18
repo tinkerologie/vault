@@ -301,11 +301,15 @@ export function healthTone(summary, counts = {}) {
 
 /**
  * Where the Needs attention tile leads (#693): the failed runs when there are
- * any, Disaster Recovery when the count comes from items, History otherwise.
+ * any, Disaster Recovery when the count comes from items, Anomalies when only
+ * critical anomalies count (#889), History otherwise.
  */
-export function attentionHref({ failures = 0, unprotected = 0, outOfDate = 0, replica = false }) {
+export function attentionHref({ failures = 0, unprotected = 0, outOfDate = 0, criticalAnomalies = 0, otherProblems = criticalAnomalies, replica = false }) {
   if (failures > 0) return '/history?status=failed&review=outstanding'
   if (!replica && (unprotected > 0 || outOfDate > 0)) return '/recovery'
+  // Only Anomalies can resolve or dismiss them, so lead there when they are
+  // all that needs attention (#889).
+  if (criticalAnomalies > 0 && otherProblems === criticalAnomalies) return '/anomalies?severity=critical'
   return '/history'
 }
 

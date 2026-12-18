@@ -304,7 +304,8 @@ test.describe('banner actions', () => {
     await open(page, { healthSummary: summary(ALL_ITEM_KEYS.slice(0, 4), { recent_failed: 1 }), historyRuns: [run(1, 'failed'), run(2, 'partial')] });
     await expect(title(page)).toHaveText('Needs attention');
     for (const link of await banner(page).getByRole('link').all()) {
-      expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      // Rounded: Linux CI lays out a 44 px min-height at 43.99998 px.
+      expect(Math.round((await link.boundingBox())!.height)).toBeGreaterThanOrEqual(44);
     }
     expect(await banner(page).evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);

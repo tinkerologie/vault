@@ -478,6 +478,11 @@ describe('attentionHref (#693)', () => {
     [{ outOfDate: 1 }, '/recovery'],
     [{ outOfDate: 1, replica: true }, '/history'],
     [{}, '/history'],
+    [{ criticalAnomalies: 2 }, '/anomalies?severity=critical'],
+    [{ criticalAnomalies: 2, otherProblems: 2, replica: true }, '/anomalies?severity=critical'],
+    [{ criticalAnomalies: 1, otherProblems: 3 }, '/history'],
+    [{ criticalAnomalies: 1, failures: 1 }, '/history?status=failed&review=outstanding'],
+    [{ criticalAnomalies: 1, unprotected: 1 }, '/recovery'],
   ])('%j leads to %s', (input, href) => {
     expect(attentionHref(input)).toBe(href)
   })
