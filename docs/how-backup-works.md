@@ -38,7 +38,7 @@ For the exact retention fields on a job, see the [Job Configuration reference](r
 
 ## Encryption
 
-If you enable age encryption for a classic backup job, Vault encrypts the backup data and its run manifest (`manifest.json`). To read the encrypted data or manifest, use the backup password.
+If you enable age encryption for a classic backup job, Vault encrypts the backup data and its run manifest (`manifest.json`). To read the encrypted data or manifest, use the Backup Passphrase.
 
 For deduplicated storage destinations, manifests are automatically encrypted using AES-256-GCM keyed off the destination's master key, keeping metadata protected without extra user intervention.
 

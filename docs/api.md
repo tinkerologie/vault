@@ -76,7 +76,7 @@ Each job item is classified once, the same way the Dashboard, Disaster Recovery 
 - `offsite_copy`: the evaluation behind `no_offsite_copy`: `retained_restore_points`, `offsite_restore_points`, `acknowledged`, `read_only` and `no_offsite_copy`.
 - `dead_mans_switch`: `global_enabled`, `global_status`, `enabled_jobs` and `delivery_errors` for the Global and per-Job Dead Man's Switches (#788).
 - `dead_mans_switch_delivery_error`: `true` when an enabled Dead Man's Switch's last check-in could not be delivered. Quiet when no switch is configured or every switch is healthy.
-- `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no backup password is set, and no copy of the current key is recorded. Downloading the key, exporting a Disaster Recovery Kit with `vault.key`, or `POST /settings/server-key/acknowledge` records a copy for the current key.
+- `server_key_at_risk`: `true` while deduplicated backups can only be opened with this server's `vault.key`. That is the case when a job uses a deduplicated destination, no Backup Passphrase is set, and no copy of the current key is recorded. Downloading the key, exporting a Disaster Recovery Kit with `vault.key`, or `POST /settings/server-key/acknowledge` records a copy for the current key.
 - `setup_checklist`: the Setup Readiness Checklist (#789). `steps` is an ordered list of `{id, title, description, href, action, complete}`; `href` is the in-app route without the leading `#`. The list can grow (Milestone 2 added the Restore Drill step), so clients must handle any number of steps and ignore unknown `id`s. The steps are:
 
   - `first_clean_backup`: a Job other than an Imported History or replicated Job has a finished, successful Backup Run and keeps one of its own Restore Points.
@@ -840,7 +840,7 @@ For a container that needs an override, open **Restore** → **Container approva
 `POST /storage/{id}/restore-db` takes a JSON body:
 
 - `storage_path` — path of the database backup on the destination, e.g. `_vault/vault.db.latest.age` (encrypted) or a timestamped copy like `_vault/vault.db.2026-07-01T02-00-00.age`. Unencrypted backups use the `.db` extension.
-- `passphrase` — the backup password. Specify the password for an encrypted backup.
+- `passphrase` — the Backup Passphrase. Specify it for an encrypted database backup.
 - `verify_only` — when `true`, validates the backup (and passphrase) without replacing the current database.
 
 List the available backups first with `GET /storage/{id}/db-backups`.
@@ -853,7 +853,7 @@ The response's `locked_credentials` counts restored storage destinations, replic
 
 Vault protects deduplicated destinations with the server's `vault.key`. After recovery to a server with a different key, send `{"passphrase": "…"}` to `POST /storage/dedup-keys/rewrap`.
 
-The API opens each destination through its backup-password escrow and encrypts the key again with this server's key. Each deduplicated backup that runs with a backup password writes this escrow.
+The API opens each destination through its Backup Passphrase escrow and encrypts the key again with this server's key. Each deduplicated backup that runs with a Backup Passphrase writes this escrow.
 
 Vault keeps the previous `_vault/repo.json` as `_vault/repo.json.<time>.bak` until it validates the new header. Then Vault removes that copy because the old key can still open it.
 

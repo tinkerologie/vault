@@ -11,10 +11,11 @@ The 3-2-1 rule uses three copies on two types of media, with one copy at a diffe
 The Dashboard shows whether the storage destinations are likely to meet this rule.
 See [Storage Destinations](guides/storage-destinations.md).
 
-## Do I need the backup password to restore?
+## Do I need the Backup Passphrase to restore?
 
-For a classic backup with age encryption, use the password for that backup. To use age encryption, set a backup password and select age encryption on the job.
-Keep the backup password outside the server. You cannot decrypt an encrypted backup without its password.
+For a classic backup with age encryption, use the Backup Passphrase that was set when the backup ran. To use age encryption, set a Backup Passphrase and select age encryption on the job.
+A deduplicated backup opens with the original `vault.key`, or with the Backup Passphrase if a backup saved a recovery copy of the key on the destination.
+Keep the Backup Passphrase outside the server. You cannot decrypt a classic backup with age encryption without it.
 
 ## What happens if my server fails?
 

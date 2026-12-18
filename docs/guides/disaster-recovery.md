@@ -8,12 +8,12 @@ Use this guide to recover Vault after a server failure, an array rebuild, or an 
 2. Install the Vault plugin.
 3. Open **Disaster Recovery** → **Recover Vault**. On first run, you can select **Recover from a backup**.
 4. Connect to the storage destination that contains the backups.
-5. If the database backup is encrypted, enter the backup password.
+5. If the database backup is encrypted, enter the Backup Passphrase.
 6. Restore the Vault database.
 7. Change any folder paths that are different on the new server.
 8. Restore your data from **Restore**.
 
-Make sure that you can connect to the backup storage. For an encrypted classic backup, the backup password is necessary. For a deduplicated backup, use the original `vault.key` or the password for the recovery copy on the destination.
+Make sure that you can connect to the backup storage. For a classic backup with age encryption, the Backup Passphrase is necessary. For a deduplicated backup, use the original `vault.key`, or the Backup Passphrase if a backup saved a recovery copy of the key on the destination.
 
 <!-- prettier-ignore -->
 !!! note "Digest-Only Container Backups and offline recovery"
@@ -110,9 +110,9 @@ The wizard searches the `_vault` directory. It shows the database backups from n
 
 <!-- screenshot: step-2 -->
 
-### Step 2 — Backup password
+### Step 2 — Backup Passphrase
 
-If Vault encrypted the database backup, enter the backup password from the old server. Vault tests the password before it starts recovery. If the password is incorrect, enter it again. Vault skips this step for an unencrypted database backup.
+If Vault encrypted the database backup, enter the Backup Passphrase from the old server. Vault tests the passphrase before it starts recovery. If the passphrase is incorrect, enter it again. Vault skips this step for an unencrypted database backup.
 
 <!-- screenshot: step-3 -->
 
@@ -136,9 +136,9 @@ If this server already has an API key, Vault keeps that key. Vault downloads the
 
 The wizard shows any paths it cannot find on the new server. It also shows possible replacement paths. Enter a replacement path for each applicable item. You can also change the paths later on **Jobs** or **Storage**.
 
-Vault uses the old server's `vault.key` to protect deduplicated destinations. A backup password can also unlock a destination if a backup saved a recovery copy of the key with that password.
+Vault uses the old server's `vault.key` to protect deduplicated destinations. The Backup Passphrase can also unlock a destination if a backup saved a recovery copy of the key with that passphrase.
 
-The wizard uses the password from step 2 or asks for it in this step. Vault encrypts the destination keys again with this server's key. If a destination stays locked, the wizard shows which password or key to use. See [Restoring vault.key](#restoring-vaultkey).
+The wizard uses the passphrase from step 2 or asks for it in this step. Vault encrypts the destination keys again with this server's key. If a destination stays locked, the wizard shows which passphrase or key to use. See [Restoring vault.key](#restoring-vaultkey).
 
 <!-- screenshot: step-5 -->
 
@@ -152,7 +152,7 @@ The wizard shows the restored jobs and storage destinations. Open **Restore** to
 
 Export a **Disaster Recovery Kit** from **Disaster Recovery** → **Export Disaster Recovery Kit** and keep it off the server. The ZIP holds a printable `recovery-guide.html`, a `recovery-manifest.json`, a `README.txt` and `vault recover` templates for each Destination: server facts, non-secret Destination details, your Jobs and Backup Items with their latest Restore Points, non-secret Notification Channel settings, Global and per-Job Dead Man's Switch configurations, and step-by-step recovery instructions. Secret and secret-equivalent fields — storage passwords, S3 keys, API keys, webhook URLs, tokens, notification passwords, ntfy topics, Dead Man's Switch push URLs, and your Backup Passphrase — never appear in the kit; the kit marks fields to re-enter as `<ENTER_SECRET>`, so keep the real values in a password manager. From the Unraid web UI (not over an API key) you can tick **Include vault.key** to add the Server Key and a `SECURITY-WARNING.txt`; that kit then counts as your saved copy of `vault.key`, so keep it encrypted or offline. Export a new kit after you add or change Destinations, Jobs, Notification Channels, or Dead Man's Switch settings.
 
-- Keep the backup password outside the server. The password is necessary to decrypt encrypted backups.
+- Keep the Backup Passphrase outside the server. The passphrase is necessary to decrypt classic backups with age encryption and encrypted database backups.
 - Keep a copy of `vault.key` outside the server. To download the key, open **Settings** → **Security** → **Server key**. For a deduplicated destination, use the original key if the destination has no recovery copy. Vault also encrypts storage passwords and replication API keys with this key. See [Stored credentials and vault.key](#stored-credentials-and-vaultkey).
 - On at least one storage destination, enable **Include in DB backup**. Vault then writes your settings to that destination after a successful backup.
 - Keep at least one storage destination outside the server. The backups stay available if the server fails.
@@ -206,7 +206,7 @@ be unlocked.
 
 Upgrading seals existing credentials on the first start, and also rewrites the
 local snapshot, rotated snapshots and flash copies. Database backups already on
-your storage are not rewritten. Without a backup password, older ones still hold
+your storage are not rewritten. Without a Backup Passphrase, older ones still hold
 plaintext credentials until pruning removes them, after 14 more backups. Delete
 `_vault/vault.db.*` on the destination if you want them gone sooner.
 
@@ -214,7 +214,7 @@ When you uninstall Vault, it keeps `vault.key`. A new installation can use the k
 
 If you have a copy of the key or do not need the backups, you can delete `/boot/config/plugins/vault/` after uninstallation.
 
-If the destination has a recovery copy of the key, anyone with its password and access to the destination can read the backups. Use a strong backup password.
+If the destination has a recovery copy of the key, anyone with its passphrase and access to the destination can read the backups. Use a strong Backup Passphrase.
 
 ---
 
@@ -283,16 +283,16 @@ If you cannot reach the web UI, use the API from a device that can connect to Va
 The example uses an encrypted database backup. Replace `_vault/vault.db.latest.age` with the selected path. For an unencrypted `.db` file, send only the `storage_path` field. Replace `ID` with the destination ID. Replace `SERVER` with the address on which Vault listens. Use `127.0.0.1` on the server for the default configuration.
 
 ```bash
-IFS= read -rs -p 'Backup password: ' VAULT_BACKUP_PASSWORD
+IFS= read -rs -p 'Backup Passphrase: ' VAULT_BACKUP_PASSPHRASE
 printf '\n'
-printf '%s' "$VAULT_BACKUP_PASSWORD" |
+printf '%s' "$VAULT_BACKUP_PASSPHRASE" |
 jq -Rs '{storage_path: "_vault/vault.db.latest.age", passphrase: .}' |
 curl -X POST http://SERVER:24085/api/v1/storage/ID/restore-db \
   -H 'Content-Type: application/json' -d @-
-unset VAULT_BACKUP_PASSWORD
+unset VAULT_BACKUP_PASSPHRASE
 ```
 
-The `read` command reads the password without showing it on the screen. `jq` encodes the password as JSON, including quotes or backslashes. You can also supply a JSON file with `-d @restore.json`.
+The `read` command reads the passphrase without showing it on the screen. `jq` encodes the passphrase as JSON, including quotes or backslashes. You can also supply a JSON file with `-d @restore.json`.
 
 On the Vault server, you can use `curl` without an API key. From another machine, include `-H "X-API-Key: $VAULT_API_KEY"`.
 
@@ -313,8 +313,8 @@ Linux the `vault` binary from the plugin package works the same way.
 - **Access to the backup storage.** A local disk, a mounted network share, or
   the connection details of an SFTP, SMB, WebDAV or S3 destination. NFS
   exports are not mounted for you: mount the export and point `--path` at it.
-- **Deduplicated backups.** The original server key protects the deduplication master key. Copy `/boot/config/plugins/vault/vault.key` from the Unraid flash drive or its backup. Specify the file with `--key`. If the destination has a recovery copy of the key, you can use its backup password. Use `--passphrase-file` or `VAULT_PASSPHRASE`.
-- **The backup passphrase, for encrypted classic backups.** Put it in a file
+- **Deduplicated backups.** The original server key protects the deduplication master key. Copy `/boot/config/plugins/vault/vault.key` from the Unraid flash drive or its backup. Specify the file with `--key`. If the destination has a recovery copy of the key, you can use the Backup Passphrase instead. Use `--passphrase-file` or `VAULT_PASSPHRASE`.
+- **The Backup Passphrase, for classic backups with age encryption.** Put it in a file
   and pass `--passphrase-file`, or set `VAULT_PASSPHRASE`. Passphrases and
   passwords are never accepted as command-line arguments.
 
@@ -399,5 +399,5 @@ To recover on a replacement server, use the [wizard](#recovering-with-the-wizard
 - Run the path check (wizard step 4, or review Jobs/Storage) if your array or
   share layout changed.
 - Open **Restore** to restore your data.
-- Re-check Settings → Encryption and consider a fresh test backup to confirm
+- Re-check **Settings** → **Security** → **Encryption** and consider a fresh test backup to confirm
   the pipeline end to end.
