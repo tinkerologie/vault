@@ -322,8 +322,13 @@ test.describe('full job form (#712)', () => {
     for (const summary of ['Retention Policy', 'Long-Term Retention (LTR)', 'Scheduled verification', 'Scripts', 'Notifications', 'Backup Verification', 'Override retry policy', 'Upload concurrency', 'Adaptive Backup', 'Scheduled Restore Drills', 'Container Settings, Mounts & Exclusions']) {
       await expect(dialog.locator('summary', { hasText: summary })).toHaveCount(1);
     }
-    await expect(dialog.locator('summary', { hasText: 'Long-Term Retention (LTR)' })).toContainText('Configured');
-    await expect(dialog.locator('summary', { hasText: 'Scripts' })).not.toContainText('Configured');
+    // Each collapsed section shows its current value; changed ones are marked (#886).
+    const ltr = dialog.locator('summary', { hasText: 'Long-Term Retention (LTR)' });
+    await expect(ltr).toHaveAccessibleDescription('7 daily · 4 weekly · 12 monthly');
+    await expect(ltr.locator('[data-configured]')).toHaveCount(1);
+    const scripts = dialog.locator('summary', { hasText: 'Scripts' });
+    await expect(scripts).toHaveAccessibleDescription('None');
+    await expect(scripts.locator('[data-configured]')).toHaveCount(0);
     await expect(dialog.locator('#storage')).toBeVisible();
     await expect(dialog.locator('#name')).toHaveValue('Docker & Appdata');
   });

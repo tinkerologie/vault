@@ -66,6 +66,71 @@ export function configuredSections(form) {
   }
 }
 
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+const onOff = (v) => (v ? 'On' : 'Off')
+const NOTIFY_LABELS = { always: 'All backups', failure: 'Failures only', never: 'Never' }
+const LTR_KEYS = [
+  ['keep_latest', 'latest'],
+  ['keep_daily', 'daily'],
+  ['keep_weekly', 'weekly'],
+  ['keep_monthly', 'monthly'],
+  ['keep_yearly', 'yearly'],
+]
+
+/**
+ * A short value for each advanced section's collapsed summary row, so the
+ * current settings show without opening it (#886). Keys match
+ * configuredSections.
+ *
+ * @param {Record<string, any>} form
+ * @returns {Record<string, string>}
+ */
+export function sectionSummaries(form) {
+  const items = Array.isArray(form.items) ? form.items : []
+  const settingsOf = (type) => items.filter((i) => i.item_type === type).map(itemSettings)
+  const blank = (v) => String(v ?? '').trim() === ''
+  const done = configuredSections(form)
+  const ltr = LTR_KEYS.filter(([k]) => Number(form[k] || 0) > 0).map(([k, label]) => `${Number(form[k])} ${label}`)
+  const script = [!blank(form.pre_script) && 'pre', !blank(form.post_script) && 'post'].filter(Boolean)
+  const channels = Array.isArray(form.notification_channel_ids) ? form.notification_channel_ids.length : 0
+  const retry = []
+  if (!blank(form.retry_max_override)) retry.push(plural(Number(form.retry_max_override), 'retry', 'retries'))
+  if (!blank(form.retry_delays_override)) retry.push('custom delays')
+  const anomaly = String(form.anomaly_sensitivity ?? '').trim()
+  const customVMs = settingsOf('vm').filter((s) => s.restore_verify_mode && s.restore_verify_mode !== 'running').length
+  const customised = (type) => {
+    const n = settingsOf(type).filter((s) => configuredSections({ ...form, items: [{ item_type: type, settings: s }] })[`${type}s`]).length
+    return n ? `${n} customised` : 'Defaults'
+  }
+  return {
+    retention: done.ltr ? 'Replaced by LTR' : `Last ${Number(form.retention_count)} · ${Number(form.retention_days)} days`,
+    ltr: ltr.length ? ltr.join(' · ') : 'Off',
+    verifySchedule: done.verifySchedule ? `On · ${form.verify_mode === 'deep' ? 'Deep' : 'Quick'}` : 'Off',
+    drillSchedule: !done.drillSchedule
+      ? 'Manual only'
+      : String(form.drill_schedule).trim() === WEEKLY_DRILL_SCHEDULE
+        ? 'Weekly'
+        : 'Custom schedule',
+    fullSchedule: onOff(done.fullSchedule),
+    scripts:
+      script.length === 2 ? 'Pre + post' : script[0] === 'pre' ? 'Pre-backup' : script[0] === 'post' ? 'Post-backup' : 'None',
+    notifications: [NOTIFY_LABELS[form.notify_on || 'failure'] ?? 'Failures only', channels && plural(channels, 'channel')]
+      .filter(Boolean)
+      .join(' · '),
+    verification: onOff(form.verify_backup !== false),
+    retry: retry.length ? retry.join(' · ') : 'Global default',
+    anomaly: anomaly ? anomaly[0].toUpperCase() + anomaly.slice(1) : 'Global default',
+    concurrency: `${Number(form.max_parallel_uploads || 3)} at once`,
+    deferred: onOff(done.deferred),
+    adaptive: onOff(done.adaptive),
+    autoInclude: onOff(done.autoInclude),
+    vmShutdown: `${Number(form.vm_shutdown_timeout_seconds || 300)} s · ${form.vm_shutdown_failure_policy === 'abort' ? 'abort' : 'force off'}`,
+    vmVerify: customVMs ? plural(customVMs, 'custom check') : 'Running state',
+    containers: customised('container'),
+    folders: customised('folder'),
+  }
+}
+
 const FORM_MODE_KEY = 'vault.jobForm'
 
 /**

@@ -94,7 +94,8 @@ test.describe('Jobs Management & Creation Wizard', () => {
     await expect(page.getByText('Backup Mode', { exact: true })).toBeVisible();
     await expect(page.getByLabel(/backup type/i)).toBeVisible();
 
-    // Adjust retention count
+    // Adjust retention count: advanced options start collapsed (#886).
+    await page.locator('summary', { hasText: 'Retention Policy' }).click();
     const retentionCountInput = page.locator('#retention_count');
     await expect(retentionCountInput).toBeVisible();
     await retentionCountInput.fill('7');
@@ -145,6 +146,11 @@ test.describe('Jobs Management & Creation Wizard', () => {
       await nextBtn.click();
       await page.locator('#storage').selectOption({ label: storageLabel });
       await nextBtn.click();
+      // Advanced options start collapsed (#886); the section opens itself
+      // only when it carries a cost warning, so open it otherwise.
+      const summary = page.locator('summary', { hasText: 'Backup Verification' });
+      await expect(summary).toBeVisible();
+      if (!(await summary.evaluate((el) => (el.parentElement as HTMLDetailsElement).open))) await summary.click();
       const toggle = page.getByRole('checkbox', { name: 'Verify backups after writing' });
       await expect(toggle).toBeAttached();
       return toggle;
