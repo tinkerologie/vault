@@ -82,13 +82,16 @@ func (r *Runner) CheckApprovedRestorePassphrase(ctx context.Context, plan Approv
 	// worker keeps its slot until it actually returns.
 	result := make(chan error, 1)
 	go func() {
-		defer func() { <-approvedReadSlots }()
+		// Free the slot before sending, so the caller never sees it held (#896).
+		var err error
 		defer func() {
 			if recover() != nil {
-				result <- ErrApprovedStorageUnavailable
+				err = ErrApprovedStorageUnavailable
 			}
+			<-approvedReadSlots
+			result <- err
 		}()
-		result <- r.probeApprovedRestorePassphrase(ctx, plan, passphrase, chunked)
+		err = r.probeApprovedRestorePassphrase(ctx, plan, passphrase, chunked)
 	}()
 	select {
 	case err := <-result:

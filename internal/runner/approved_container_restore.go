@@ -43,14 +43,18 @@ func (r *Runner) ReviewContainerRestore(ctx context.Context, plan ApprovedRestor
 	}
 	done := make(chan result, 1)
 	go func() {
-		defer func() { <-approvedReadSlots }()
+		// The slot is freed before the result is sent, so a caller that has its
+		// answer never finds the slot still held (#896). After a timeout the
+		// worker still holds it until the storage call really returns.
+		var res result
 		defer func() {
 			if recover() != nil {
-				done <- result{err: ErrApprovedStorageUnavailable}
+				res = result{err: ErrApprovedStorageUnavailable}
 			}
+			<-approvedReadSlots
+			done <- res
 		}()
-		work, err := r.reviewContainerRestore(ctx, plan, destination, passphrase, clean)
-		done <- result{work: work, err: err}
+		res.work, res.err = r.reviewContainerRestore(ctx, plan, destination, passphrase, clean)
 	}()
 	select {
 	case result := <-done:

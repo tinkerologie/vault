@@ -107,14 +107,17 @@ func (r *Runner) InspectVMRestoreRequest(ctx context.Context, plan ApprovedResto
 	}
 	done := make(chan response, 1)
 	go func() {
+		// Free the slot before sending, so the caller never sees it held (#896).
+		var answer response
 		defer func() {
-			<-approvedReadSlots
 			if recover() != nil {
-				done <- response{err: ErrApprovedStorageUnavailable}
+				answer = response{err: ErrApprovedStorageUnavailable}
 			}
+			<-approvedReadSlots
+			done <- answer
 		}()
 		err := r.inspectVMRestore(probeCtx, &result, destination, passphrase)
-		done <- response{review: result, err: err}
+		answer = response{review: result, err: err}
 	}()
 	select {
 	case answer := <-done:
