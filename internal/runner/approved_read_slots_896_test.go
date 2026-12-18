@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,5 +38,25 @@ func TestApprovedReadSlotsFreeAfterPassphraseCheck(t *testing.T) {
 		if held := len(approvedReadSlots); held != 0 {
 			t.Fatalf("after check %d, %d read slot(s) still held", i, held)
 		}
+	}
+}
+
+func TestRunApprovedReadAnswersAfterFreeingItsSlot(t *testing.T) {
+	approvedReadSlots <- struct{}{}
+	res := <-runApprovedRead(func() (int, error) { return 7, nil })
+	if res.value != 7 || res.err != nil {
+		t.Fatalf("answer = %+v, want 7 and no error", res)
+	}
+	if held := len(approvedReadSlots); held != 0 {
+		t.Fatalf("%d read slot(s) still held after the answer", held)
+	}
+
+	approvedReadSlots <- struct{}{}
+	res = <-runApprovedRead(func() (int, error) { panic("storage adapter blew up") })
+	if !errors.Is(res.err, ErrApprovedStorageUnavailable) || res.value != 0 {
+		t.Fatalf("panicking read answered %+v, want ErrApprovedStorageUnavailable", res)
+	}
+	if held := len(approvedReadSlots); held != 0 {
+		t.Fatalf("%d read slot(s) still held after a panic", held)
 	}
 }

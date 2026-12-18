@@ -37,28 +37,12 @@ func (r *Runner) ReviewContainerRestore(ctx context.Context, plan ApprovedRestor
 	default:
 		return ContainerRestoreWork{}, ErrRunnerBusy
 	}
-	type result struct {
-		work ContainerRestoreWork
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		// The slot is freed before the result is sent, so a caller that has its
-		// answer never finds the slot still held (#896). After a timeout the
-		// worker still holds it until the storage call really returns.
-		var res result
-		defer func() {
-			if recover() != nil {
-				res = result{err: ErrApprovedStorageUnavailable}
-			}
-			<-approvedReadSlots
-			done <- res
-		}()
-		res.work, res.err = r.reviewContainerRestore(ctx, plan, destination, passphrase, clean)
-	}()
+	done := runApprovedRead(func() (ContainerRestoreWork, error) {
+		return r.reviewContainerRestore(ctx, plan, destination, passphrase, clean)
+	})
 	select {
-	case result := <-done:
-		return result.work, result.err
+	case res := <-done:
+		return res.value, res.err
 	case <-ctx.Done():
 		return ContainerRestoreWork{}, ErrApprovedStorageUnavailable
 	}
