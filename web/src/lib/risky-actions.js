@@ -2,6 +2,8 @@
 // follows the backend: restore-db reopens the database in place, purge cascades
 // from job_runs to restore_points, and purge leaves the files on storage.
 
+import { formatInt } from './utils.js'
+
 /**
  * @param {{ storageName: string, path: string, modified?: string }} backup
  * @returns {{ source: { label: string, value: string }[], consequences: string[] }}
@@ -81,4 +83,37 @@ export const PURGE_HISTORY_SUMMARY = {
     'Backup files stay on storage as orphans and must be re-imported.',
     'This cannot be undone.',
   ],
+}
+
+// Purging logs empties activity_log for every category (DELETE /activity); run
+// logs belong to their job runs and stay (#888). The count comes from
+// GET /activity/count when the dialog opens.
+
+/**
+ * @param {{ count: number | null, failed?: boolean }} state
+ *   `count` is null while counting or when counting failed.
+ * @returns {{ source: { label: string, value: string }[], consequences: string[] }}
+ */
+export function purgeLogsSummary({ count, failed = false }) {
+  const known = count !== null
+  let entries = 'Counting…'
+  if (known) entries = formatInt(count)
+  else if (failed) entries = "Couldn't count them"
+  let deleted = 'Every activity log entry is permanently deleted.'
+  if (known) {
+    deleted = count === 1
+      ? 'The 1 activity log entry is permanently deleted.'
+      : `All ${formatInt(count)} activity log entries are permanently deleted.`
+  }
+  return {
+    source: [
+      { label: 'Scope', value: 'All categories: the entire activity log, not only the filtered rows' },
+      { label: 'Log entries', value: entries },
+    ],
+    consequences: [
+      deleted,
+      'Job runs, their run logs and restore points are not affected.',
+      'This cannot be undone.',
+    ],
+  }
 }

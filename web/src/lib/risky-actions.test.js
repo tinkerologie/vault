@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PURGE_HISTORY_SUMMARY, replaceDatabaseSummary, restoreAnywaySummary, recoverReplaceSummary, recoverReplacesExisting } from './risky-actions.js'
+import { PURGE_HISTORY_SUMMARY, purgeLogsSummary, replaceDatabaseSummary, restoreAnywaySummary, recoverReplaceSummary, recoverReplacesExisting } from './risky-actions.js'
 
 const fail = { ok: false, checks: [{ label: 'Storage reachable', status: 'ok' }, { label: 'Space', status: 'fail', detail: 'disk full' }, { label: 'Archive', status: 'fail' }] }
 const pass = { ok: true, checks: [{ label: 'Storage reachable', status: 'ok' }] }
@@ -82,5 +82,31 @@ describe('PURGE_HISTORY_SUMMARY', () => {
   it('states that the scope is everything and that restore points go too', () => {
     expect(PURGE_HISTORY_SUMMARY.source[0].value).toContain('not only the filtered rows')
     expect(PURGE_HISTORY_SUMMARY.consequences.join(' ')).toContain('All restore points are deleted')
+  })
+})
+
+describe('purgeLogsSummary', () => {
+  it('states how many entries are deleted, across every category', () => {
+    const { source, consequences } = purgeLogsSummary({ count: 1234 })
+    expect(source).toEqual([
+      { label: 'Scope', value: 'All categories: the entire activity log, not only the filtered rows' },
+      { label: 'Log entries', value: '1,234' },
+    ])
+    expect(consequences[0]).toBe('All 1,234 activity log entries are permanently deleted.')
+    expect(consequences).toContain('This cannot be undone.')
+  })
+
+  it('uses the singular for one entry', () => {
+    expect(purgeLogsSummary({ count: 1 }).consequences[0]).toBe('The 1 activity log entry is permanently deleted.')
+  })
+
+  it('says it is counting while the count is pending', () => {
+    const { source, consequences } = purgeLogsSummary({ count: null })
+    expect(source[1]).toEqual({ label: 'Log entries', value: 'Counting…' })
+    expect(consequences[0]).toBe('Every activity log entry is permanently deleted.')
+  })
+
+  it('says so when the count failed', () => {
+    expect(purgeLogsSummary({ count: null, failed: true }).source[1].value).toBe("Couldn't count them")
   })
 })

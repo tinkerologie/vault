@@ -439,6 +439,7 @@ export const api = {
   // Activity Log
   getActivity: (limit = 100, category = '', beforeId = 0) =>
     request('GET', `/activity?limit=${limit}${category ? '&category=' + encodeURIComponent(category) : ''}${beforeId ? '&before_id=' + beforeId : ''}`),
+  countActivity: () => request('GET', '/activity/count'),
   purgeActivity: () => request('DELETE', '/activity'),
 
   // Run Log (per-run streaming log, issue #328)
