@@ -99,6 +99,18 @@ describe('multi-dest helpers (#803)', () => {
     expect(backToInherit.keep_monthly).toBe(0)
   })
 
+  // A Job's 0 is no limit, and an emptied field saves as 0 (#899): seed the
+  // custom override with that, and use 5 / 30 only when the Job sent nothing.
+  it.each([
+    ['a no-limit Job (0/0)', { retention_count: 0, retention_days: 0 }, [0, 0]],
+    ['emptied Job fields', { retention_count: null, retention_days: '' }, [0, 0]],
+    ['a count-only Job', { retention_count: 7, retention_days: 0 }, [7, 0]],
+    ['no Job values', {}, [5, 30]],
+  ])('seeds a custom override from %s', (_name, jobDefaults, [count, days]) => {
+    const custom = toggleSecondaryInheritRetention(emptySecondaryDestination(2), false, jobDefaults)
+    expect([custom.retention_count, custom.retention_days]).toEqual([count, days])
+  })
+
   it('excludes Primary and already-attached Secondaries and reconciles Primary changes', () => {
     const writable = [
       { id: 1, name: 'Local' },

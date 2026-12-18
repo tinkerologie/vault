@@ -9,6 +9,12 @@ function nonNegInt(value, fallback = 0) {
   return Number.isFinite(n) && n >= 0 ? n : fallback
 }
 
+// A Job's Keep Last / Keep For as the daemon will store it: 0 is no limit and
+// an emptied field saves as 0 (#899). Only a missing value takes the fallback.
+function jobRetention(value, fallback) {
+  return value === undefined ? fallback : nonNegInt(value, 0)
+}
+
 /**
  * Returns true when a Job may attach Secondary Destinations.
  * Replicated Jobs (source_id != 0) and Imported History Jobs are excluded per ADR 0014.
@@ -110,8 +116,8 @@ export function toggleSecondaryInheritRetention(entry, inherit, jobDefaults = {}
   return {
     ...entry,
     inherit_retention: false,
-    retention_count: hasAny ? nonNegInt(entry.retention_count, 0) : nonNegInt(jobDefaults.retention_count, 5) || 5,
-    retention_days: hasAny ? nonNegInt(entry.retention_days, 0) : nonNegInt(jobDefaults.retention_days, 30) || 30,
+    retention_count: hasAny ? nonNegInt(entry.retention_count, 0) : jobRetention(jobDefaults.retention_count, 5),
+    retention_days: hasAny ? nonNegInt(entry.retention_days, 0) : jobRetention(jobDefaults.retention_days, 30),
     keep_latest: nonNegInt(entry?.keep_latest, 0),
     keep_daily: nonNegInt(entry?.keep_daily, 0),
     keep_weekly: nonNegInt(entry?.keep_weekly, 0),
