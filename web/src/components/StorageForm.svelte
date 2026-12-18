@@ -28,12 +28,11 @@
     validateLocalPath = null, // optional (path) => string extra local-path validator
     dirty = $bindable(false), // true once any field differs from how it opened (#687)
     stickyActions = false, // inside a Modal, render the actions in its sticky footer (#883)
-    // 'recovery': Disaster Recovery Step 1 only connects to existing backups,
-    // so the write-time options (staging, write speed, offsite, dedup) are
-    // hidden and a new destination saves their neutral defaults (#887).
-    mode = 'default',
+    // Disaster Recovery Step 1 only connects to existing backups, so the
+    // write-time options (staging, write speed, offsite, dedup) are hidden and
+    // a new destination saves their neutral defaults (#887).
+    recovery = false,
   } = $props()
-  const recovery = $derived(mode === 'recovery')
 
   // Instance-safe ids for the checkbox title/description pairs: the form can be
   // mounted more than once (Storage modal, Recover wizard).

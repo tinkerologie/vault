@@ -237,7 +237,7 @@
       {#key dest?.id}
         <StorageForm
           initial={dest}
-          mode="recovery"
+          recovery
           submitLabel="Connect"
           onsaved={onDestinationSaved}
           oncancel={() => navigate('/recovery')}

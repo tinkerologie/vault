@@ -29,12 +29,12 @@ describe('StorageForm recovery mode', () => {
   })
 
   it('hides the write-time options for a local path', () => {
-    render(StorageForm, { props: { initial: null, mode: 'recovery' } })
+    render(StorageForm, { props: { initial: null, recovery: true } })
     for (const find of WRITE_TIME) expect(find()).toBeNull()
   })
 
   it('keeps the connection, credential and test controls', async () => {
-    render(StorageForm, { props: { initial: null, mode: 'recovery', submitLabel: 'Connect' } })
+    render(StorageForm, { props: { initial: null, recovery: true, submitLabel: 'Connect' } })
     expect(screen.getByLabelText(/^Name/)).toBeTruthy()
     expect(screen.getByRole('group', { name: 'Storage type' })).toBeTruthy()
     expect(screen.getByRole('textbox', { name: 'Path' })).toBeTruthy()
@@ -49,7 +49,7 @@ describe('StorageForm recovery mode', () => {
   })
 
   it('saves neutral write-time values', async () => {
-    render(StorageForm, { props: { initial: null, mode: 'recovery' } })
+    render(StorageForm, { props: { initial: null, recovery: true } })
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'old nas' } })
     const path = screen.getByRole('textbox', { name: 'Path' })
     await fireEvent.input(path, { target: { value: '/mnt/remotes/old/vault' } })
@@ -75,7 +75,7 @@ describe('StorageForm recovery mode', () => {
       config: JSON.stringify({ path: '/mnt/disks/usb/vault', bandwidth_limit_mbps: 80 }),
       dedup_enabled: true, stage_beside_destination: true, counts_as_offsite: true,
     }
-    render(StorageForm, { props: { initial, mode: 'recovery' } })
+    render(StorageForm, { props: { initial, recovery: true } })
     await fireEvent.submit(screen.getByRole('textbox', { name: 'Path' }).closest('form'))
     await vi.waitFor(() => expect(api.updateStorage).toHaveBeenCalled())
     const payload = api.updateStorage.mock.calls[0][1]
