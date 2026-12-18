@@ -102,8 +102,8 @@ func (h *ActivityHandler) markRunsGone(entries []db.ActivityLogEntry) {
 // category, so a purge confirmation can state what it deletes (#888).
 //
 //	GET /api/v1/activity/count
-func (h *ActivityHandler) Count(w http.ResponseWriter, _ *http.Request) {
-	n, err := h.db.CountActivityLogs()
+func (h *ActivityHandler) Count(w http.ResponseWriter, r *http.Request) {
+	n, err := h.db.CountActivityLogs(r.Context())
 	if err != nil {
 		respondInternalError(w, err)
 		return

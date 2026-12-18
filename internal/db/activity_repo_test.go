@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -130,7 +132,7 @@ func TestExistingJobRunIDs_ScanFailureIsReturned(t *testing.T) {
 func TestCountActivityLogs(t *testing.T) {
 	d := openActivityTestDB(t)
 
-	n, err := d.CountActivityLogs()
+	n, err := d.CountActivityLogs(context.Background())
 	if err != nil {
 		t.Fatalf("count empty: %v", err)
 	}
@@ -142,7 +144,7 @@ func TestCountActivityLogs(t *testing.T) {
 	d.LogActivity("warn", "system", "two", "{}")
 	d.LogActivity("error", "health", "three", "{}")
 
-	n, err = d.CountActivityLogs()
+	n, err = d.CountActivityLogs(context.Background())
 	if err != nil {
 		t.Fatalf("count: %v", err)
 	}
@@ -154,7 +156,16 @@ func TestCountActivityLogs(t *testing.T) {
 func TestCountActivityLogsClosedDB(t *testing.T) {
 	d := openActivityTestDB(t)
 	_ = d.Close()
-	if _, err := d.CountActivityLogs(); err == nil {
+	if _, err := d.CountActivityLogs(context.Background()); err == nil {
 		t.Fatal("expected an error from a closed database")
+	}
+}
+
+func TestCountActivityLogsHonoursCancelledContext(t *testing.T) {
+	d := openActivityTestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := d.CountActivityLogs(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
