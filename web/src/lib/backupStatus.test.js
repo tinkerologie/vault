@@ -374,17 +374,25 @@ describe('false "Backups healthy" (#527)', () => {
       { ...FRESH, recent_success: 1 },
       FRESH,
     ]
-    const COUNTS = [{}, { failures: 1 }, { warnings: 1 }, { skipped: 1 }, { cancelled: 1 }, { unhealthy: ['NAS'] }, { incomplete: true }, { unprotected: 1 }, { pending: 1 }]
+    const COUNTS = [{}, { failures: 1 }, { warnings: 1 }, { skipped: 1 }, { cancelled: 1 }, { unhealthy: ['NAS'] }, { incomplete: true }, { unprotected: 1 }, { pending: 1 }, { criticalAnomalies: 2 }]
 
     const cases = SUMMARIES.flatMap((summary) => COUNTS.map((counts) => [summary, counts]))
 
     it.each(cases)('%j with %j', (summary, counts) => {
       const status = deriveBackupStatus({ ...READY, ...counts, summary })
       const text = healthText(summary, { ...counts, unhealthy: counts.unhealthy?.length ?? 0 })
-      if (status.state === 'healthy') expect(text).not.toMatch(/needs attention|failure|skipped|cancelled|overdue|unhealthy/i)
+      if (status.state === 'healthy') expect(text).not.toMatch(/needs attention|failure|skipped|cancelled|overdue|unhealthy|anomal/i)
       if (text === 'All backups healthy') expect(status.state).toBe('healthy')
       if (/^Needs attention/.test(text)) expect(status.state).toBe('attention')
     })
+  })
+})
+
+describe('Job health tile with open critical anomalies (#889)', () => {
+  it('names them and is not green', () => {
+    expect(healthText(SUMMARY, { criticalAnomalies: 2 })).toBe('Needs attention · 2 critical anomalies')
+    expect(healthTone(SUMMARY, { criticalAnomalies: 1 })).toBe('warning')
+    expect(healthTone(SUMMARY, {})).toBe('success')
   })
 })
 
@@ -439,6 +447,30 @@ describe('vault.key caution (#714)', () => {
   })
 })
 
+describe('open critical anomalies (#889)', () => {
+  it('reports open critical anomalies, linking to them', () => {
+    const status = deriveBackupStatus({ ...READY, criticalAnomalies: 2 })
+    expect(status.state).toBe('attention')
+    expect(status.tone).toBe('warning')
+    expect(status.issues.find((it) => it.key === 'anomalies')).toMatchObject({
+      summary: '2 critical anomalies open', action: 'Review anomalies', href: '/anomalies?severity=critical',
+    })
+  })
+
+  it('uses the singular for one', () => {
+    expect(deriveBackupStatus({ ...READY, criticalAnomalies: 1 }).detail).toBe('1 critical anomaly open')
+  })
+
+  it('stays healthy without critical anomalies', () => {
+    expect(deriveBackupStatus({ ...READY, criticalAnomalies: 0 }).state).toBe('healthy')
+  })
+
+  it('does not raise the tone to danger on its own, but keeps danger from failures', () => {
+    expect(deriveBackupStatus({ ...READY, criticalAnomalies: 3, failures: 1 }).tone).toBe('danger')
+    expect(keys(deriveBackupStatus({ ...READY, criticalAnomalies: 3, failures: 1 }))).toEqual(['failures', 'anomalies'])
+  })
+})
+
 describe('attentionHref (#693)', () => {
   it.each([
     [{ failures: 2, unprotected: 1 }, '/history?status=failed&review=outstanding'],
@@ -446,6 +478,11 @@ describe('attentionHref (#693)', () => {
     [{ outOfDate: 1 }, '/recovery'],
     [{ outOfDate: 1, replica: true }, '/history'],
     [{}, '/history'],
+    [{ criticalAnomalies: 2 }, '/anomalies?severity=critical'],
+    [{ criticalAnomalies: 2, otherProblems: 2, replica: true }, '/anomalies?severity=critical'],
+    [{ criticalAnomalies: 1, otherProblems: 3 }, '/history'],
+    [{ criticalAnomalies: 1, failures: 1 }, '/history?status=failed&review=outstanding'],
+    [{ criticalAnomalies: 1, unprotected: 1 }, '/recovery'],
   ])('%j leads to %s', (input, href) => {
     expect(attentionHref(input)).toBe(href)
   })

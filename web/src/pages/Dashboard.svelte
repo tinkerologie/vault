@@ -21,7 +21,7 @@
   import PullToRefresh from '../components/PullToRefresh.svelte'
   import LoadError from '../components/LoadError.svelte'
   import { getAnomalyEnabled } from '../lib/settings.svelte.js'
-  import { getAnomalies, setOpenList } from '../lib/anomalies.svelte.js'
+  import { getAnomalies, listAllOpenAnomalies, setOpenList } from '../lib/anomalies.svelte.js'
   import { createDashboardLayout, SPAN_OPTIONS } from '../lib/dashboardLayout.svelte.js'
   import { attentionCaption, attentionHref, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from '../lib/backupStatus.js'
   import { classifyProtection, protectedPercent, protectionDot } from '../lib/protection.js'
@@ -260,7 +260,9 @@
 
       // Feed the anomaly tile's count from the shared store (also kept live by
       // WS). Only when anomaly detection is enabled — otherwise the tile hides.
-      if (getAnomalyEnabled()) loadAnomalyCount()
+      // Awaited with the run history below, so the banner never reads an
+      // unloaded anomaly list as "no critical anomalies" (#889).
+      const anomalyLoad = getAnomalyEnabled() ? loadAnomalyCount() : null
 
       let historyFailed = false
       const runPromises = jobs.slice(0, 10).map(async (job) => {
@@ -273,6 +275,7 @@
         }
       })
       const allRuns = await Promise.all(runPromises)
+      await anomalyLoad
       recentRuns = allRuns.flat().sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime()).slice(0, 10)
       // A replica never discovers items (api.js), so that isn't a gap there.
       statusIncomplete = historyFailed || (!isReplicaMode() && isDiscoveryIncomplete({ container: cRes, vm: vRes, folder: fRes }, hSummary))
@@ -298,8 +301,7 @@
   let anomaliesRetrying = $state(false)
   async function loadAnomalyCount() {
     try {
-      const r = await api.listAnomalies({ state: 'open', limit: 100 })
-      setOpenList(r?.anomalies ?? [])
+      setOpenList(await listAllOpenAnomalies(api))
       anomaliesError = false
     } catch {
       anomaliesError = true
@@ -526,7 +528,11 @@
   // would look unprotected. That's unknown, not a count of problems.
   const knownUnprotected = $derived(healthSummary ? unprotectedCount : 0)
   const serverKeyAtRisk = $derived(Boolean(healthSummary?.server_key_at_risk) && !isReplicaMode())
-  const otherProblems = $derived(runOutcomes.warnings + runOutcomes.skipped + runOutcomes.cancelled + unhealthyDests.length + (healthSummary?.stale_jobs?.length ?? 0) + (serverKeyAtRisk ? 1 : 0))
+  // Open critical anomalies count wherever health is summed, so the banner and
+  // both tiles agree (#889). An unknown count is unavailable, never 0.
+  const criticalAnomalies = $derived(getAnomalyEnabled() ? anomalies.openList.filter((a) => a.severity === 'critical').length : 0)
+  const anomaliesUnknown = $derived(getAnomalyEnabled() && anomaliesError)
+  const otherProblems = $derived(criticalAnomalies + runOutcomes.warnings + runOutcomes.skipped + runOutcomes.cancelled + unhealthyDests.length + (healthSummary?.stale_jobs?.length ?? 0) + (serverKeyAtRisk ? 1 : 0))
   const attentionCount = $derived(recentFailures + knownUnprotected + outOfDateCount + otherProblems)
   // A replica discovers nothing, so its counts come from the summary's job items.
   const statusCounts = $derived({ pending: pendingCount, protectedCount: totalProtected + outOfDateCount, total: totalItems })
@@ -546,7 +552,8 @@
     outOfDate: outOfDateCount,
     ...statusCounts,
     summary: healthSummary,
-    incomplete: statusIncomplete,
+    incomplete: statusIncomplete || anomaliesUnknown,
+    criticalAnomalies,
   }))
 
   // The progress card changes every second, so it is not a live region. Only a
@@ -795,7 +802,7 @@
   })
 
   const healthScore = $derived(healthSummary?.health_score ?? 0)
-  const healthCounts = $derived({ failures: recentFailures, unprotected: knownUnprotected, outOfDate: outOfDateCount, pending: statusCounts.pending, warnings: runOutcomes.warnings, skipped: runOutcomes.skipped, cancelled: runOutcomes.cancelled, unhealthy: unhealthyDests.length, incomplete: statusIncomplete })
+  const healthCounts = $derived({ failures: recentFailures, unprotected: knownUnprotected, outOfDate: outOfDateCount, pending: statusCounts.pending, warnings: runOutcomes.warnings, skipped: runOutcomes.skipped, cancelled: runOutcomes.cancelled, unhealthy: unhealthyDests.length, criticalAnomalies, incomplete: statusIncomplete || anomaliesUnknown })
   const HEALTH_COLORS = { success: 'var(--color-success)', warning: 'var(--color-warning)', danger: 'var(--color-danger)', unknown: 'var(--color-surface-4)' }
   const HEALTH_TEXT_CLASSES = { success: 'text-text', warning: 'text-warning', danger: 'text-danger', unknown: 'text-text-dim' }
   const currentHealthTone = $derived(healthTone(healthSummary, healthCounts))
@@ -1508,7 +1515,7 @@
 {/snippet}
 
 {#snippet tAttention()}
-  <a href="#{attentionHref({ failures: recentFailures, unprotected: knownUnprotected, outOfDate: outOfDateCount, replica: isReplicaMode() })}" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 transition-colors">
+  <a href="#{attentionHref({ failures: recentFailures, unprotected: knownUnprotected, outOfDate: outOfDateCount, criticalAnomalies, otherProblems, replica: isReplicaMode() })}" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 transition-colors">
     {@render mHead(CATALOG.attention.icon, 'Needs attention')}
     <p class="text-metric leading-none font-bold tabular-nums {attentionCount > 0 ? 'text-danger' : healthSummary ? 'text-success' : 'text-text-dim'}">{formatInt(attentionCount)}</p>
     <p class="text-2xs text-text-muted mt-auto pt-1.5">{attentionCaption({ failures: recentFailures, unprotected: knownUnprotected, outOfDate: outOfDateCount, other: otherProblems, fullyProtected, known: !!healthSummary })}</p>

@@ -17,7 +17,6 @@ const (
 	maxAckReasonLen  = 500
 	defaultListLimit = 100
 	maxListLimit     = 500
-	defaultSinceDays = 30
 	trajectoryDays   = 90
 )
 
@@ -91,7 +90,7 @@ func (h *AnomalyHandler) resolveAcker() anomalyAcker {
 //	severity    - repeatable or CSV
 //	scope_kind  - string
 //	scope_id    - int64
-//	since       - RFC3339 or relative (e.g. "-30d"); defaults to now-30d
+//	since       - RFC3339 or relative (e.g. "-30d"); omitted means all time
 //	limit       - int, capped at 500; defaults to 100
 //	order       - "id" pages newest-detected first and returns next_cursor;
 //	              omitted, rows come most recently seen first as one page
@@ -122,7 +121,9 @@ func (h *AnomalyHandler) List(w http.ResponseWriter, r *http.Request) {
 		scopeID = &n
 	}
 
-	// Parse since; default to now-30d.
+	// Parse since. Absent means no time bound: an open anomaly stays listed
+	// until it is resolved, dismissed or marked expected, however long ago
+	// it was last seen (#889).
 	var since *time.Time
 	if s := q.Get("since"); s != "" {
 		t, err := parseSince(s)
@@ -130,9 +131,6 @@ func (h *AnomalyHandler) List(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusBadRequest, "since: "+err.Error())
 			return
 		}
-		since = &t
-	} else {
-		t := time.Now().Add(-defaultSinceDays * 24 * time.Hour)
 		since = &t
 	}
 

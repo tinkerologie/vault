@@ -116,7 +116,7 @@ function setupVerdict({ hasStorage, replica }) {
   ])
 }
 
-function attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, stale, unprotected, outOfDate, total, summary, replica }) {
+function attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, stale, unprotected, outOfDate, total, summary, replica, criticalAnomalies }) {
   const issues = []
   if (failures > 0) {
     issues.push({ key: 'failures', summary: plural(failures, 'recent failure'), action: 'Review failures', href: '/history?status=failed&review=outstanding' })
@@ -152,6 +152,11 @@ function attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, st
   if (summary?.server_key_at_risk && !replica) {
     issues.push({ key: 'serverKey', summary: 'vault.key is the only key to your deduplicated backups', action: 'Save vault.key', href: SERVER_KEY_HREF })
   }
+  // An open critical anomaly stays on the Dashboard until it is handled (#889).
+  // Warnings and info stay on the Anomalies page, so the banner stays calm.
+  if (criticalAnomalies > 0) {
+    issues.push({ key: 'anomalies', summary: `${plural(criticalAnomalies, 'critical anomaly', 'critical anomalies')} open`, action: 'Review anomalies', href: '/anomalies?severity=critical' })
+  }
   if (isLowScore(summary)) {
     issues.push({ key: 'score', summary: `Health score ${summary.health_score ?? 0} of 100`, action: 'View history', href: '/history' })
   }
@@ -177,10 +182,12 @@ function attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, st
  * @param {number} [input.total] Items tracked on this server.
  * @param {object|null} [input.summary] GET /health/summary, or null if it failed.
  * @param {boolean} [input.incomplete] Another source the verdict relies on failed.
+ * @param {number} [input.criticalAnomalies] Open critical anomalies (0 when detection is off).
  */
 export function deriveBackupStatus({
   loading = false, error = false, replica = false, hasStorage = false, hasJobs = false, failures = 0, warnings = 0,
   skipped = 0, cancelled = 0, unhealthy = [], unprotected = 0, outOfDate = 0, pending = 0, protectedCount = 0, total = 0, summary = null, incomplete = false,
+  criticalAnomalies = 0,
 }) {
   if (loading) return verdict('loading', 'neutral', 'Checking backup status…', '')
   if (error) {
@@ -193,7 +200,7 @@ export function deriveBackupStatus({
   const waiting = pending > 0 ? plural(pending, 'item') + ' waiting for first backup' : ''
   const unknown = !summary || incomplete
   const stale = summary?.stale_jobs || []
-  const issues = attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, stale, unprotected, outOfDate, total, summary, replica })
+  const issues = attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, stale, unprotected, outOfDate, total, summary, replica, criticalAnomalies })
   if (issues.length > 0) {
     const parts = issues.map((issue) => issue.summary)
     if (waiting) parts.push(waiting)
@@ -231,8 +238,9 @@ export function announcementKey(status) {
 }
 
 // Problems the tile can't soften to "Backups OK".
-function healthProblems({ skipped = 0, cancelled = 0, unhealthy = 0 }, summary) {
+function healthProblems({ skipped = 0, cancelled = 0, unhealthy = 0, criticalAnomalies = 0 }, summary) {
   const parts = []
+  if (criticalAnomalies > 0) parts.push(plural(criticalAnomalies, 'critical anomaly', 'critical anomalies'))
   if (skipped > 0) parts.push(`${skipped} skipped`)
   if (cancelled > 0) parts.push(`${cancelled} cancelled`)
   if (unhealthy > 0) parts.push('storage unhealthy')
@@ -293,11 +301,15 @@ export function healthTone(summary, counts = {}) {
 
 /**
  * Where the Needs attention tile leads (#693): the failed runs when there are
- * any, Disaster Recovery when the count comes from items, History otherwise.
+ * any, Disaster Recovery when the count comes from items, Anomalies when only
+ * critical anomalies count (#889), History otherwise.
  */
-export function attentionHref({ failures = 0, unprotected = 0, outOfDate = 0, replica = false }) {
+export function attentionHref({ failures = 0, unprotected = 0, outOfDate = 0, criticalAnomalies = 0, otherProblems = criticalAnomalies, replica = false }) {
   if (failures > 0) return '/history?status=failed&review=outstanding'
   if (!replica && (unprotected > 0 || outOfDate > 0)) return '/recovery'
+  // Only Anomalies can resolve or dismiss them, so lead there when they are
+  // all that needs attention (#889).
+  if (criticalAnomalies > 0 && otherProblems === criticalAnomalies) return '/anomalies?severity=critical'
   return '/history'
 }
 

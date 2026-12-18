@@ -10,6 +10,7 @@ import {
   notifyBaselineUpdated,
   getAnomalyCounts,
   formatAnomalyTooltip,
+  listAllOpenAnomalies,
 } from './anomalies.svelte.js'
 
 describe('anomalies.svelte.js', () => {
@@ -226,5 +227,28 @@ describe('anomalies.svelte.js', () => {
       notifyBaselineUpdated({ sample_count: 6 })
       expect(calledWith).toEqual({ sample_count: 5 })
     })
+  })
+})
+
+describe('listAllOpenAnomalies (#889)', () => {
+  it('reads every page of open anomalies in id order', async () => {
+    const calls = []
+    const pages = { '': { anomalies: [{ id: 3 }, { id: 2 }], next_cursor: 'c1' }, c1: { anomalies: [{ id: 1, severity: 'critical' }], next_cursor: '' } }
+    const client = { listAnomalies: async (filter) => { calls.push(filter); return pages[filter.cursor] } }
+    expect((await listAllOpenAnomalies(client)).map((a) => a.id)).toEqual([3, 2, 1])
+    expect(calls).toEqual([
+      { state: 'open', limit: 500, order: 'id', cursor: '' },
+      { state: 'open', limit: 500, order: 'id', cursor: 'c1' },
+    ])
+  })
+
+  it('throws rather than return a partial list when the pages never end', async () => {
+    const client = { listAnomalies: async () => ({ anomalies: [{ id: 1 }], next_cursor: 'more' }) }
+    await expect(listAllOpenAnomalies(client)).rejects.toThrow(/more than 10000 open anomalies/)
+  })
+
+  it('passes a failed page on to the caller', async () => {
+    const client = { listAnomalies: async () => { throw new Error('offline') } }
+    await expect(listAllOpenAnomalies(client)).rejects.toThrow('offline')
   })
 })
