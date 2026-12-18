@@ -154,6 +154,74 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
     await expect(page.getByRole('heading', { name: /Vault is back/i })).toBeVisible();
   });
 
+  // The Step 1 connection saves dedup_enabled: false (#887) even when the
+  // storage holds deduplicated backups. That is safe: the database snapshot in
+  // _vault/ is never deduplicated, and restore-db replaces the whole database,
+  // so the restored destination brings its own dedup_enabled and key escrow.
+  // The wizard never tries to change dedup_enabled on its connection (which
+  // the daemon rejects with 400).
+  test('restores from storage that holds deduplicated backups (#887)', async ({ page }) => {
+    let restored = false;
+    const storageWrites: string[] = [];
+    const created: Record<string, unknown>[] = [];
+    const restoreCalls: { path: string; body: Record<string, unknown> }[] = [];
+    const rewrapPassphrases: string[] = [];
+    const restoredRows = [{ id: 3, name: 'Dedup Backups', type: 'local', config: '{"path":"/mnt/user/backups"}', dedup_enabled: true }];
+    await page.route(/\/api\/v1\/storage(\/\d+)?$/, (route) => {
+      const method = route.request().method();
+      if (method === 'GET' && route.request().url().endsWith('/api/v1/storage') && restored) {
+        return route.fulfill({ json: restoredRows });
+      }
+      if (method === 'POST') created.push(route.request().postDataJSON());
+      if (method !== 'GET') storageWrites.push(`${method} ${new URL(route.request().url()).pathname}`);
+      return route.fallback();
+    });
+    await page.route(/\/api\/v1\/jobs$/, (route) => (
+      route.request().method() === 'GET' && restored ? route.fulfill({ json: [{ id: 1, name: 'Appdata' }] }) : route.fallback()
+    ));
+    await page.route(/\/storage\/\d+\/db-backups$/, (route) => route.fulfill({
+      json: [{ path: '_vault/vault.db.latest.age', name: 'vault.db.latest.age', size: 1048576, encrypted: true, timestamp: '2026-10-05T00:00:00Z', is_latest: true }],
+    }));
+    await page.route(/\/storage\/\d+\/restore-db$/, (route) => {
+      const body = route.request().postDataJSON();
+      restoreCalls.push({ path: new URL(route.request().url()).pathname, body });
+      if (!body.verify_only) restored = true;
+      return route.fulfill({ json: body.verify_only ? { valid: true } : { message: 'Database restored successfully.', resealed: true, locked_credentials: 0 } });
+    });
+    await page.route('**/storage/dedup-keys/rewrap', (route) => {
+      const pass = route.request().postDataJSON()?.passphrase ?? '';
+      rewrapPassphrases.push(pass);
+      // The daemon walks the restored destinations, not the wizard's connection.
+      return route.fulfill({ json: { destinations: [{ storage_id: 3, name: 'Dedup Backups', status: pass === 'correct horse' ? 'rewrapped' : 'locked_wrong_passphrase' }] } });
+    });
+
+    await page.goto('/#/recover');
+    await page.locator('#sname').fill('Disaster Recovery Storage');
+    await page.getByRole('textbox', { name: 'Path' }).fill('/mnt/user/backups');
+    await page.getByRole('button', { name: 'Connect', exact: true }).click();
+
+    await page.getByLabel('Your Backup Passphrase').fill('correct horse');
+    await page.getByRole('button', { name: 'Continue', exact: true }).click();
+    await page.getByRole('button', { name: /Restore this backup/i }).click();
+    await page.getByRole('button', { name: /Yes, restore my settings/i }).click();
+
+    await expect(page.getByText('✓ Dedup Backups: unlocked with your Backup Passphrase.')).toBeVisible();
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ dedup_enabled: false });
+    const connectionID = restoreCalls[0].path.match(/\/storage\/(\d+)\//)?.[1];
+    expect(restoreCalls.map((c) => c.path)).toEqual([`/api/v1/storage/${connectionID}/restore-db`, `/api/v1/storage/${connectionID}/restore-db`]);
+    expect(restoreCalls.map((c) => c.body)).toEqual([
+      { storage_path: '_vault/vault.db.latest.age', passphrase: 'correct horse', verify_only: true },
+      { storage_path: '_vault/vault.db.latest.age', passphrase: 'correct horse', verify_only: false },
+    ]);
+    expect(rewrapPassphrases).toEqual(['correct horse']);
+    // Only the one create: nothing tried to change dedup_enabled afterwards.
+    expect(storageWrites).toEqual(['POST /api/v1/storage']);
+
+    await page.getByRole('button', { name: 'Continue', exact: true }).click();
+    await expect(page.getByText('Recovered 1 job(s) and 1 storage destination(s).')).toBeVisible();
+  });
+
   test('a failed check of the current settings is not treated as empty', async ({ page }) => {
     await page.route('**/api/v1/jobs', (route) => (route.request().method() === 'GET' ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"nope"}' }) : route.fallback()));
     await page.goto('/#/recover');

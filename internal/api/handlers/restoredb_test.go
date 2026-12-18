@@ -459,3 +459,41 @@ func TestRestoreDBKeepsTheCurrentAPIKey(t *testing.T) {
 		t.Errorf("api_key_hash = %q", got)
 	}
 }
+
+// The Disaster Recovery wizard connects storage with dedup_enabled false,
+// because it cannot know how the backups there were written (#887). The
+// restore must still bring back the deduplicated destination as it was: the
+// _vault/ snapshot is read without dedup, and the swap replaces every
+// storage row, the wizard's connection included.
+func TestRestoreDBBringsBackDedupDestinationOverNonDedupConnection(t *testing.T) {
+	h, destID, storageDir := newFileBackedStorageHandler(t)
+	conn, err := h.db.GetStorageDestination(destID)
+	if err != nil || conn.DedupEnabled {
+		t.Fatalf("recovery connection dedup_enabled = %v (err %v), want false", conn.DedupEnabled, err)
+	}
+
+	const pass = "correct horse battery"
+	cfg, _ := json.Marshal(map[string]string{"path": storageDir})
+	snapPath := writeEncryptedDBFixture(t, storageDir, pass, func(fd *db.DB) {
+		if _, err := fd.CreateStorageDestination(db.StorageDestination{
+			Name: "Dedup Backups", Type: "local", Config: string(cfg), DedupEnabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	body := fmt.Sprintf(`{"storage_path": %q, "passphrase": %q}`, snapPath, pass)
+	w := httptest.NewRecorder()
+	h.RestoreDB(w, reqWithID(http.MethodPost, "/storage/{id}/restore-db", strconv.FormatInt(destID, 10), []byte(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	dests, err := h.db.ListStorageDestinations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dests) != 1 || dests[0].Name != "Dedup Backups" || !dests[0].DedupEnabled {
+		t.Fatalf("restored destinations = %+v, want only the dedup-enabled one from the backup", dests)
+	}
+}
