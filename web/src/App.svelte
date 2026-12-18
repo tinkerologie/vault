@@ -439,16 +439,17 @@
   <!-- Mobile bottom navigation -->
   <nav class="fixed bottom-0 left-0 right-0 bg-surface-2 border-t border-border flex justify-around py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] z-40 lg:hidden" aria-label="Mobile navigation">
     {#snippet barItem(/** @type {string} */ icon, /** @type {string} */ label, /** @type {boolean} */ active, /** @type {string | null} */ path = null)}
-      <div class="relative">
+      <!-- A bar on the tab's top edge, clear of the icon and label (#883). -->
+      {#if active}
+        <span data-nav-indicator aria-hidden="true" class="absolute top-0 left-1/2 -translate-x-1/2 w-6 h-0.5 rounded-full bg-vault"></span>
+      {/if}
+      <div>
         {#if getStyle() === 'retro' && path && RETRO_NAV_ICONS[path]}
           <RetroPixelIcon rects={RETRO_NAV_ICONS[path]} class="w-5 h-5" />
         {:else}
           <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" d={icon} />
           </svg>
-        {/if}
-        {#if active}
-          <span class="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-vault"></span>
         {/if}
       </div>
       <span>{label}</span>
@@ -458,7 +459,7 @@
       <a
         href="#{item.path}"
         aria-current={active ? 'page' : undefined}
-        class="flex flex-col items-center gap-0.5 px-3 py-2 min-w-[44px] min-h-[44px] text-xs transition-colors
+        class="relative flex flex-col items-center gap-0.5 px-3 py-2 min-w-[44px] min-h-[44px] text-xs transition-colors
           {active ? 'text-vault-text' : 'text-text-muted'}"
         aria-label={item.label}
       >
@@ -472,7 +473,7 @@
       aria-expanded={moreOpen}
       aria-controls={moreOpen ? 'more-sheet' : undefined}
       aria-current={moreActive ? 'page' : undefined}
-      class="flex flex-col items-center gap-0.5 px-3 py-2 min-w-[44px] min-h-[44px] text-xs transition-colors
+      class="relative flex flex-col items-center gap-0.5 px-3 py-2 min-w-[44px] min-h-[44px] text-xs transition-colors
         {moreActive ? 'text-vault-text' : 'text-text-muted'}"
     >
       {@render barItem(moreIcon, 'More', moreActive)}

@@ -1946,7 +1946,72 @@
     </div>
   {/snippet}
 
-  <form bind:this={wizardForm} novalidate onsubmit={(e) => {
+  {#snippet footer()}
+    <!-- Navigation buttons: in the Modal's sticky footer, outside the form, so
+         the submit buttons name it through the form attribute (#883). -->
+    <div class="flex flex-col gap-3">
+      <!-- Polite live region, linked to the buttons it explains (#688). Shown
+           only after an attempt to continue, never on first render. -->
+      <p id="{uid}-step-hint" role="status" class="text-xs text-warning flex items-center gap-1.5">
+        {#if attempted && navBlocked && navHint}
+          <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+          {navHint}
+        {/if}
+      </p>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          {#if !expressMode && step > 1}
+            <button type="button" onclick={() => step--} class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
+              Back
+            </button>
+          {:else}
+            <button type="button" onclick={requestCloseWizard} class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
+              Cancel
+            </button>
+          {/if}
+        </div>
+        <div class="flex gap-2">
+          {#if !expressMode && step < totalSteps}
+            <button
+              type="submit"
+              form="{uid}-wizard-form"
+              aria-disabled={!canNext}
+              aria-describedby="{uid}-step-hint"
+              class="px-5 py-2 max-lg:min-h-11 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
+            >
+              Next
+            </button>
+          {:else}
+            <!-- Final save is gated by the full validation (canSaveExpress), not
+                 just the current step, so jumping the stepper straight to Review
+                 can't save a job with a missing name/item/storage. -->
+            <button
+              type="button"
+              disabled={saving}
+              aria-disabled={!canSaveExpress}
+              aria-describedby="{uid}-step-hint"
+              onclick={() => trySave(true)}
+              class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-vault-text border border-vault/50 hover:bg-vault/10 rounded-lg transition-colors disabled:opacity-40 aria-disabled:opacity-40"
+            >
+              {editing ? 'Save & Run' : 'Create & Run Now'}
+            </button>
+            <button
+              type="submit"
+              form="{uid}-wizard-form"
+              disabled={saving}
+              aria-disabled={!canSaveExpress}
+              aria-describedby="{uid}-step-hint"
+              class="px-5 py-2 max-lg:min-h-11 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 aria-disabled:opacity-40"
+            >
+              {#if saving}Saving...{:else}{editing ? 'Save Changes' : 'Create Job'}{/if}
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/snippet}
+
+  <form id="{uid}-wizard-form" bind:this={wizardForm} novalidate onsubmit={(e) => {
     e.preventDefault()
     if (!expressMode && step < totalSteps) tryNext()
     else trySave()
@@ -3026,72 +3091,13 @@
       </div>
     {/if}
 
-    <!-- Navigation buttons -->
-    <div class="flex flex-col gap-3 pt-5 mt-5 border-t border-border">
-      <!-- Polite live region, linked to the buttons it explains (#688). Shown
-           only after an attempt to continue, never on first render. -->
-      <p id="{uid}-step-hint" role="status" class="text-xs text-warning flex items-center gap-1.5">
-        {#if attempted && navBlocked && navHint}
-          <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
-          {navHint}
-        {/if}
-      </p>
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          {#if !expressMode && step > 1}
-            <button type="button" onclick={() => step--} class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
-              Back
-            </button>
-          {:else}
-            <button type="button" onclick={requestCloseWizard} class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
-              Cancel
-            </button>
-          {/if}
-        </div>
-        <div class="flex gap-2">
-          {#if !expressMode && step < totalSteps}
-            <button
-              type="submit"
-              aria-disabled={!canNext}
-              aria-describedby="{uid}-step-hint"
-              class="px-5 py-2 max-lg:min-h-11 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
-            >
-              Next
-            </button>
-          {:else}
-            <!-- Final save is gated by the full validation (canSaveExpress), not
-                 just the current step, so jumping the stepper straight to Review
-                 can't save a job with a missing name/item/storage. -->
-            <button
-              type="button"
-              disabled={saving}
-              aria-disabled={!canSaveExpress}
-              aria-describedby="{uid}-step-hint"
-              onclick={() => trySave(true)}
-              class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-vault-text border border-vault/50 hover:bg-vault/10 rounded-lg transition-colors disabled:opacity-40 aria-disabled:opacity-40"
-            >
-              {editing ? 'Save & Run' : 'Create & Run Now'}
-            </button>
-            <button
-              type="submit"
-              disabled={saving}
-              aria-disabled={!canSaveExpress}
-              aria-describedby="{uid}-step-hint"
-              class="px-5 py-2 max-lg:min-h-11 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 aria-disabled:opacity-40"
-            >
-              {#if saving}Saving...{:else}{editing ? 'Save Changes' : 'Create Job'}{/if}
-            </button>
-          {/if}
-        </div>
-      </div>
-    </div>
   </form>
 </Modal>
 
 <!-- Add a destination without leaving the wizard (#687) -->
 <Modal show={addingStorage} title="Add Storage" size="lg" onclose={requestCloseAddStorage}>
   {#if addingStorage}
-    <StorageForm onsaved={onStorageAdded} oncancel={requestCloseAddStorage} ontoast={showToast} bind:dirty={addStorageDirty} />
+    <StorageForm onsaved={onStorageAdded} oncancel={requestCloseAddStorage} ontoast={showToast} bind:dirty={addStorageDirty} stickyActions />
   {/if}
 </Modal>
 
