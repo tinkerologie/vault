@@ -32,6 +32,7 @@ vi.mock('../lib/api.js', async () => (await import('../test-support/scroll-box.j
 
 import Logs from './Logs.svelte'
 import { copyText } from '../lib/clipboard.js'
+import { api } from '../lib/api.js'
 import { logLine } from '../lib/logline.js'
 
 let geo
@@ -736,6 +737,120 @@ describe('row marking and display', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }))
     await flush()
     expect(screen.queryByRole('button', { name: 'Reset filters' })).toBeNull()
+  })
+})
+
+describe('typed Purge All Logs confirmation (#888)', () => {
+  afterEach(() => {
+    delete api.countActivity
+  })
+
+  async function openPurge() {
+    await fireEvent.click(screen.getByRole('button', { name: 'More log actions' }))
+    await flush()
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Purge all logs/ }))
+    await flush()
+    return screen.getByRole('dialog', { name: 'Purge All Logs' })
+  }
+
+  // The More menu stays open behind the dialog, so a second opening clicks
+  // its item directly.
+  async function reopenPurge() {
+    if (!screen.queryByRole('menuitem', { name: /Purge all logs/ })) return openPurge()
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Purge all logs/ }))
+    await flush()
+    return screen.getByRole('dialog', { name: 'Purge All Logs' })
+  }
+
+  it('states the entry count and keeps Purge disabled until PURGE is typed', async () => {
+    api.countActivity = vi.fn(async () => ({ count: 1234 }))
+    const purge = vi.spyOn(api, 'purgeActivity')
+    await mountLogs({ entries: makeEntries(2) })
+    const dialog = await openPurge()
+    await flush()
+
+    expect(dialog.textContent).toContain('All 1,234 activity log entries are permanently deleted.')
+    expect(dialog.textContent).toContain('not only the filtered rows')
+    const confirmBtn = screen.getByRole('button', { name: 'Purge All' })
+    expect(confirmBtn.disabled).toBe(true)
+
+    const word = screen.getByRole('textbox', { name: /Type PURGE to confirm/ })
+    await fireEvent.input(word, { target: { value: 'purge' } })
+    expect(confirmBtn.disabled).toBe(true)
+    await fireEvent.input(word, { target: { value: 'PURGE' } })
+    expect(confirmBtn.disabled).toBe(false)
+    await fireEvent.click(confirmBtn)
+    await flush()
+    expect(purge).toHaveBeenCalledTimes(1)
+    expect(api.countActivity).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Purge disabled while counting', async () => {
+    api.countActivity = vi.fn(() => new Promise(() => {}))
+    await mountLogs({ entries: makeEntries(2) })
+    const dialog = await openPurge()
+    expect(dialog.textContent).toContain('Counting…')
+    await fireEvent.input(screen.getByRole('textbox', { name: /Type PURGE to confirm/ }), { target: { value: 'PURGE' } })
+    expect(screen.getByRole('button', { name: 'Purge All' }).disabled).toBe(true)
+  })
+
+  it('ignores a count that answers after the dialog was reopened', async () => {
+    const pending = []
+    api.countActivity = vi.fn(() => new Promise((resolve, reject) => pending.push({ resolve, reject })))
+    await mountLogs({ entries: makeEntries(2) })
+    await openPurge()
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await flush()
+    const dialog = await reopenPurge()
+    pending[1].resolve({ count: 9 })
+    await flush()
+    pending[0].resolve({ count: 500 })
+    await flush()
+    expect(dialog.textContent).toContain('All 9 activity log entries')
+    expect(dialog.textContent).not.toContain('500')
+  })
+
+  it('ignores a failure from an earlier opening of the dialog', async () => {
+    const pending = []
+    api.countActivity = vi.fn(() => new Promise((resolve, reject) => pending.push({ resolve, reject })))
+    await mountLogs({ entries: makeEntries(2) })
+    await openPurge()
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await flush()
+    const dialog = await reopenPurge()
+    pending[0].reject(new Error('offline'))
+    await flush()
+    expect(dialog.textContent).not.toContain("Couldn't count them")
+    await fireEvent.input(screen.getByRole('textbox', { name: /Type PURGE to confirm/ }), { target: { value: 'PURGE' } })
+    expect(screen.getByRole('button', { name: 'Purge All' }).disabled).toBe(true)
+  })
+
+  it('still allows the purge when the count fails, and says so', async () => {
+    api.countActivity = vi.fn(async () => { throw new Error('offline') })
+    await mountLogs({ entries: makeEntries(2) })
+    const dialog = await openPurge()
+    await flush()
+    expect(dialog.textContent).toContain("Couldn't count them")
+    expect(dialog.textContent).toContain('Every activity log entry is permanently deleted.')
+    await fireEvent.input(screen.getByRole('textbox', { name: /Type PURGE to confirm/ }), { target: { value: 'PURGE' } })
+    expect(screen.getByRole('button', { name: 'Purge All' }).disabled).toBe(false)
+  })
+})
+
+describe('quiet header toggles (#888)', () => {
+  it('marks an active toggle with a tint and border, not a solid amber fill', async () => {
+    await mountLogs({ entries: makeEntries(2) })
+    for (const name of ['Wrap', 'Collapse', 'Details']) {
+      const btn = screen.getByRole('button', { name: new RegExp(`^${name}:`) })
+      if (btn.getAttribute('aria-pressed') !== 'true') await fireEvent.click(btn)
+      await flush()
+      const active = screen.getByRole('button', { name: new RegExp(`^${name}:`) })
+      expect(active.getAttribute('aria-pressed')).toBe('true')
+      const classes = active.className.split(/\s+/)
+      expect(classes).not.toContain('bg-vault')
+      expect(classes).not.toContain('text-on-vault')
+      expect(classes).toEqual(expect.arrayContaining(['bg-vault/10', 'text-vault-text', 'ring-1', 'ring-inset']))
+    }
   })
 })
 

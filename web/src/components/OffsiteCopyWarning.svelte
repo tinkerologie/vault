@@ -48,8 +48,8 @@
       on a Destination that doesn't count as offsite. A fire, theft or power surge that takes this server could take your backups with it.
     </p>
     <div class="flex flex-wrap items-center gap-3 mt-1.5">
-      <a href="#/storage" class="text-xs text-vault-text hover:underline font-medium">Back up to an offsite Destination →</a>
-      <button type="button" onclick={() => setAcknowledged(true)} disabled={saving} class="text-xs font-medium text-text-muted hover:text-text underline disabled:opacity-50">
+      <a href="#/storage" class="hit-target text-xs text-vault-text hover:underline font-medium">Back up to an offsite Destination →</a>
+      <button type="button" onclick={() => setAcknowledged(true)} disabled={saving} class="hit-target text-xs font-medium text-text-muted hover:text-text underline disabled:opacity-50">
         {saving ? 'Saving…' : 'My backups are copied offsite outside Vault, or pulled by another Vault'}
       </button>
       {#if saveError}<span class="text-xs text-danger" role="alert">{saveError}</span>{/if}
@@ -58,7 +58,7 @@
 {:else if showAcknowledged && acknowledged}
   <div class="flex flex-wrap items-center gap-3 text-xs text-text-muted" data-offsite-acknowledged>
     <span>You confirmed your backups are copied offsite outside Vault, so the No Offsite Copy warning is off.</span>
-    <button type="button" onclick={() => setAcknowledged(false)} disabled={saving} class="font-medium hover:text-text underline disabled:opacity-50">
+    <button type="button" onclick={() => setAcknowledged(false)} disabled={saving} class="hit-target font-medium hover:text-text underline disabled:opacity-50">
       {saving ? 'Saving…' : 'Show the warning again'}
     </button>
     {#if saveError}<span class="text-danger" role="alert">{saveError}</span>{/if}

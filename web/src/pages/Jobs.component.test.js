@@ -617,3 +617,104 @@ describe('Jobs page — MongoDB and Redis/Valkey Database Dumps (#792)', () => {
     expect(JSON.parse(payload.items[0].settings).drill_image).toBe('postgres:16')
   })
 })
+
+describe('Jobs page — grouped advanced options with summaries (#886)', () => {
+  const plex = { id: 1, item_type: 'container', item_name: 'plex', item_id: 'cid-plex', settings: '{}', sort_order: 0 }
+
+  async function openEditor(job, items = job.items) {
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest])
+    api.getJob.mockResolvedValue({ job, items })
+    api.updateJob.mockResolvedValue(job)
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: `Edit job: ${job.name}` }))
+    await screen.findByRole('button', { name: /Save Changes/i })
+    return screen.getByRole('heading', { name: 'Advanced options' }).parentElement.parentElement
+  }
+
+  /** The <summary> for a section, and the summary value it describes itself with. */
+  function section(title) {
+    const summary = [...document.querySelectorAll('summary')].find((s) => s.textContent.trim().startsWith(title))
+    const pill = document.getElementById(summary?.getAttribute('aria-describedby') ?? '')
+    return { summary, details: summary?.parentElement, value: pill?.textContent.trim() }
+  }
+
+  /** The section titles under one group heading, in order. */
+  function groupTitles(name) {
+    const heading = screen.getByRole('heading', { name, level: 4 })
+    const group = heading.closest('section')
+    expect(group.getAttribute('aria-labelledby')).toBe(heading.id)
+    // The title is the summary's own text; the value sits in a child span.
+    return [...group.querySelectorAll('summary')].map((s) => [...s.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent).join('').trim())
+  }
+
+  it('groups a container job’s advanced options under four headings, all collapsed', async () => {
+    const job = { ...standardJob, items: [plex] }
+    const advanced = await openEditor(job)
+    const headings = [...advanced.querySelectorAll('h4')].map((h) => h.textContent.trim())
+    expect(headings).toEqual(['Retention & verification', 'Workload options', 'Alerts & monitoring', 'Performance & automation'])
+    expect(groupTitles('Retention & verification')).toEqual(['Retention Policy', 'Long-Term Retention (LTR)', 'Backup Verification', 'Scheduled verification', 'Scheduled Restore Drills'])
+    expect(groupTitles('Workload options')).toEqual(['Auto-Include New Containers', 'Container Settings, Mounts & Exclusions'])
+    expect(groupTitles('Alerts & monitoring')).toEqual(['Notifications', 'Dead Man’s Switch'])
+    expect(groupTitles('Performance & automation')).toEqual(['Scripts', 'Override retry policy', 'Upload concurrency', 'Deferred Remote Upload', 'Adaptive Backup'])
+    const open = [...advanced.querySelectorAll('details')].filter((d) => d.open)
+    expect(open).toEqual([])
+  })
+
+  it('shows only the workload sections that apply to a VM job', async () => {
+    const vm = { id: 2, item_type: 'vm', item_name: 'win11', item_id: 'win11', settings: '{}', sort_order: 0 }
+    await openEditor({ ...standardJob, name: 'VM Nightly', vm_mode: 'cold', vm_shutdown_timeout_seconds: 300, vm_shutdown_failure_policy: 'force', items: [vm] })
+    expect(groupTitles('Workload options')).toEqual(['Cold VM Shutdown', 'VM Restore Verification'])
+    expect(section('Cold VM Shutdown').value).toBe('300 s · force off')
+    expect(section('Cold VM Shutdown').details.open).toBe(false)
+    expect(section('VM Restore Verification').value).toBe('Running state')
+  })
+
+  it('summarises each collapsed section’s current setting, keeping the summary name to its title', async () => {
+    const job = {
+      ...standardJob, items: [plex], retention_count: 5, retention_days: 30,
+      keep_weekly: 4, keep_monthly: 6, notify_on: 'always', notification_channel_ids: [3],
+      verify_backup: false, max_parallel_uploads: 1, post_script: '/boot/post.sh',
+    }
+    await openEditor(job)
+    expect(section('Retention Policy').value).toBe('Replaced by LTR')
+    expect(section('Long-Term Retention (LTR)').value).toBe('4 weekly · 6 monthly')
+    expect(section('Backup Verification').value).toBe('Off')
+    expect(section('Notifications').value).toBe('All backups · 1 channel')
+    expect(section('Upload concurrency').value).toBe('1 at once')
+    expect(section('Scripts').value).toBe('Post-backup')
+    expect(section('Scheduled Restore Drills').value).toBe('Manual only')
+    expect(section('Adaptive Backup').value).toBe('Off')
+    // The value is the summary's description, not part of its name.
+    const pill = document.getElementById(section('Scripts').summary.getAttribute('aria-describedby'))
+    expect(pill.getAttribute('aria-hidden')).toBe('true')
+    expect(pill.hasAttribute('data-configured')).toBe(true)
+    expect(document.getElementById(section('Adaptive Backup').summary.getAttribute('aria-describedby')).hasAttribute('data-configured')).toBe(false)
+  })
+
+  it('opens Backup Verification when it carries a remote cost warning (#457)', async () => {
+    const s3 = { id: 12, name: 'Offsite S3', type: 's3', read_only: false, migration_source: '' }
+    const job = { ...standardJob, storage_dest_id: 12, verify_backup: true, items: [plex] }
+    api.listJobs.mockResolvedValue([job])
+    api.listStorage.mockResolvedValue([writableDest, s3])
+    api.getJob.mockResolvedValue({ job, items: [plex] })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: `Edit job: ${job.name}` }))
+    await screen.findByRole('button', { name: /Save Changes/i })
+    await waitFor(() => expect(section('Backup Verification').details.open).toBe(true))
+    expect(section('Retention Policy').details.open).toBe(false)
+  })
+
+  it('opens a section from its summary and updates the summary while editing', async () => {
+    await openEditor({ ...standardJob, items: [plex], retention_count: 5, retention_days: 30 })
+    const { summary, details } = section('Retention Policy')
+    expect(section('Retention Policy').value).toBe('Last 5 · 30 days')
+    await fireEvent.click(summary)
+    expect(details.open).toBe(true)
+    await fireEvent.input(screen.getByLabelText('Keep Last'), { target: { value: '9' } })
+    expect(section('Retention Policy').value).toBe('Last 9 · 30 days')
+    await fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    expect(api.updateJob.mock.calls[0][1].retention_count).toBe(9)
+  })
+})

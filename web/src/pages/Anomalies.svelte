@@ -4,7 +4,7 @@
   import { api, isReplicaMode } from '../lib/api.js'
   import { relTime, formatBytes, formatDuration, prettyAnomalySummary } from '../lib/utils.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
-  import AnomalyBadge from '../components/AnomalyBadge.svelte'
+  import SeverityBadge from '../components/SeverityBadge.svelte'
   import Toast from '../components/Toast.svelte'
   import Skeleton from '../components/Skeleton.svelte'
   import Tooltip from '../components/Tooltip.svelte'
@@ -340,7 +340,8 @@
   }
 
   function stateBadgeClass(state) {
-    if (state === 'open') return 'bg-danger/10 text-danger'
+    // Neutral: severity already carries the urgency, so Open isn't red on every row (#884).
+    if (state === 'open') return 'bg-surface-4 text-text'
     if (state === 'resolved') return 'bg-success/10 text-success'
     if (state === 'acknowledged') return 'bg-warning/10 text-warning'
     return 'bg-surface-4 text-text-muted'
@@ -492,13 +493,17 @@
       <!-- Table header -->
       <div class="px-4 py-3 border-b border-border flex items-center gap-3 text-xs font-medium text-text-muted">
         {#if !isReplicaMode()}
-        <input
-          type="checkbox"
-          checked={allSelected}
-          onchange={toggleSelectAll}
-          class="accent-vault w-3.5 h-3.5 shrink-0"
-          aria-label="Select all anomalies"
-        />
+        <!-- The label is the 24 px target (#891); the negative margin keeps the
+             14 px box where it was. -->
+        <label class="hit-target -m-[5px] shrink-0 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            onchange={toggleSelectAll}
+            class="accent-vault w-3.5 h-3.5 cursor-pointer"
+            aria-label="Select all anomalies"
+          />
+        </label>
         {/if}
         <!-- Visual column labels only: each row below is a heading with its
              fields named inline, so screen readers don't need these. -->
@@ -519,20 +524,22 @@
             <div class="px-4 py-3 flex flex-wrap sm:flex-nowrap items-start gap-x-3 gap-y-2">
               <!-- Checkbox -->
               {#if !isReplicaMode()}
-              <input
-                type="checkbox"
-                checked={selected.has(anomaly.id)}
-                onchange={() => toggleSelect(anomaly.id)}
-                onclick={(e) => e.stopPropagation()}
-                class="accent-vault w-3.5 h-3.5 shrink-0 mt-0.5 cursor-pointer"
-                aria-label="Select anomaly {anomaly.id}"
-              />
+              <label class="hit-target -mx-[5px] -mb-[5px] -mt-[3px] shrink-0 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={selected.has(anomaly.id)}
+                  onchange={() => toggleSelect(anomaly.id)}
+                  onclick={(e) => e.stopPropagation()}
+                  class="accent-vault w-3.5 h-3.5 cursor-pointer"
+                  aria-label="Select anomaly {anomaly.id}"
+                />
+              </label>
               {/if}
 
-              <!-- Severity badge -->
-              <div class="sm:w-20 shrink-0">
-                <span class="sr-only">Severity: {anomaly.severity}</span>
-                <span aria-hidden="true"><AnomalyBadge count={1} severity={anomaly.severity} /></span>
+              <!-- Severity: icon plus word, never colour alone (#884). Below sm
+                   it moves to the meta line so the summary keeps its width. -->
+              <div class="hidden sm:block sm:w-20 shrink-0">
+                <span class="sr-only">Severity: </span><SeverityBadge severity={anomaly.severity} />
               </div>
 
               <!-- Summary + detector (click to expand inline). A heading per row
@@ -542,7 +549,7 @@
               <div class="flex-1 min-w-0">
               <div role="heading" aria-level="2">
                 <button
-                  class="block w-full text-left"
+                  class="block w-full min-h-6 text-left"
                   onclick={() => toggleDetail(anomaly.id)}
                   aria-expanded={expandedId === anomaly.id}
                   aria-controls={expandedId === anomaly.id ? `anomaly-detail-${anomaly.id}` : undefined}
@@ -552,6 +559,7 @@
                 </button>
               </div>
                 <p class="lg:hidden mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-dim">
+                  <span class="sm:hidden"><span class="sr-only">Severity: </span><SeverityBadge severity={anomaly.severity} /></span>
                   <span class="sm:hidden"><span class="sr-only">Scope: </span>{@render scopeCell(anomaly)}</span>
                   <span class="md:hidden"><span class="sr-only">State: </span><span class="text-xs px-2 py-0.5 rounded-full font-medium {stateBadgeClass(anomaly.state)}">{stateLabel[anomaly.state] ?? anomaly.state}</span></span>
                   <span class="tabular-nums" title={anomaly.first_seen_at}>First seen {relTime(anomaly.first_seen_at)}</span>

@@ -7,12 +7,12 @@
 // labelled "Job health" and names items in no job as unscored (#694). Below
 // HEALTHY_SCORE neither the banner nor the health tile may call backups healthy.
 
+import { plural } from './utils.js'
+
 const HEALTHY_SCORE = 80
 
 // Where vault.key is downloaded: the Settings Security tab (#712, #714).
 export const SERVER_KEY_HREF = '/settings/security'
-
-const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`
 
 /**
  * Counts the runs that need a look. A failed restore is a failure, but a skipped,
@@ -29,6 +29,17 @@ export function countRunOutcomes(runs) {
     else if (run.status === 'cancelled') counts.cancelled++
   }
   return counts
+}
+
+/**
+ * Unacknowledged failed backups. A failed restore is left out: the 3-2-1 card
+ * says backups are failing, and the server's counters count backups only.
+ */
+export function backupFailures(runs, summary) {
+  const sample = (runs || []).filter(
+    (run) => !run.acknowledged_at && (run.run_type || 'backup') === 'backup' && (run.status === 'failed' || run.status === 'error'),
+  ).length
+  return Math.max(sample, summary?.outstanding_failed ?? summary?.recent_failed ?? 0)
 }
 
 /**

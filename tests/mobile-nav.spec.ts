@@ -483,6 +483,8 @@ test.describe('target sizes at 375 px on touch (#530)', () => {
   test('measured info button: Recover wizard', async ({ page }) => {
     await setupVaultMockApi(page);
     await waitForPage(page, '#/recover', 'Recover Vault');
+    // Recovery mode hides Local Path's only info buttons (#887); SFTP has some.
+    await page.getByRole('button', { name: 'SFTP', exact: true }).click();
     expect(await expectInfoButtonHitAreas(page, 'Recover wizard')).toBeGreaterThan(0);
   });
 

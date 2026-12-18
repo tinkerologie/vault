@@ -18,7 +18,7 @@
         The USB Database Shadow keeps Vault's own database only. Your array assignments, licence key and plugin settings live in
         <code class="font-mono">/boot/config</code>, and a new flash drive needs them.
       </p>
-      <a href="#/jobs" class="action-link inline-block text-xs text-vault-text hover:underline font-medium">Add the Flash Drive to a backup job →</a>
+      <a href="#/jobs" class="action-link hit-target text-xs text-vault-text hover:underline font-medium">Add the Flash Drive to a backup job →</a>
     </div>
   </div>
 {/if}

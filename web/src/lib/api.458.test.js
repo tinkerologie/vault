@@ -193,6 +193,23 @@ describe('request handling', () => {
     await expect(api.health()).rejects.toMatchObject({ message: 'HTTP 502', status: 502 })
   })
 
+  it('marks a request that never reached the daemon as unreachable, but not an HTTP error', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    await expect(api.health()).rejects.toMatchObject({ unreachable: true })
+    fetchMock.mockRejectedValueOnce(new DOMException('The operation was aborted.', 'AbortError'))
+    await expect(api.health()).rejects.toMatchObject({ message: 'Request timed out', unreachable: true })
+    fetchMock.mockResolvedValueOnce(new Response('Bad Gateway', { status: 502 }))
+    await expect(api.health()).rejects.not.toHaveProperty('unreachable')
+  })
+
+  it('counts the activity log with GET /activity/count (#888)', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ count: 7 }), { status: 200 }))
+    await expect(api.countActivity()).resolves.toEqual({ count: 7 })
+    const [url, init] = fetchMock.mock.calls.at(-1)
+    expect(String(url)).toMatch(/\/activity\/count$/)
+    expect(init.method).toBe('GET')
+  })
+
   it('rethrows non-abort network errors unchanged', async () => {
     const err = new TypeError('Failed to fetch')
     fetchMock.mockRejectedValueOnce(err)

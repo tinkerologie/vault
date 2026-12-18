@@ -44,6 +44,16 @@ export function formatBytes(bytes) {
   return parseFloat((Math.round(v * 10) / 10).toFixed(1)) + ' ' + units[i]
 }
 
+/**
+ * "1 copy", "3 copies", "2 channels": a count with the noun that fits it.
+ * @param {number} n
+ * @param {string} one singular form
+ * @param {string} [many] plural form; defaults to the singular plus "s"
+ */
+export function plural(n, one, many = `${one}s`) {
+  return `${n} ${n === 1 ? one : many}`
+}
+
 /** Format an integer with thousands separators (e.g. 1234 -> "1,234"). */
 export function formatInt(n) {
   return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',')

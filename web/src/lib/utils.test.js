@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 vi.mock('./runtime-config.js', () => ({ getHour12: () => false }))
 
 import {
+  plural,
   formatBytes,
   formatDuration,
   formatDurationFromDates,
@@ -661,5 +662,22 @@ describe('runSpeed', () => {
   it('handles missing runs and sizes', () => {
     expect(runSpeed(null)).toBeNull()
     expect(runSpeed({ duration_seconds: 10 })).toBeNull()
+  })
+})
+
+describe('plural', () => {
+  it('uses the singular for exactly one', () => {
+    expect(plural(1, 'copy', 'copies')).toBe('1 copy')
+    expect(plural(1, 'item')).toBe('1 item')
+  })
+
+  it('uses the given plural for any other count', () => {
+    expect(plural(0, 'copy', 'copies')).toBe('0 copies')
+    expect(plural(3, 'storage destination is', 'storage destinations are')).toBe('3 storage destinations are')
+  })
+
+  it('adds an s when no plural is given', () => {
+    expect(plural(2, 'channel')).toBe('2 channels')
+    expect(plural(0, 'recent failure')).toBe('0 recent failures')
   })
 })

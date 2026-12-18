@@ -25,6 +25,8 @@
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS } from '../lib/icons.js'
   import { getStyle } from '../lib/theme.svelte.js'
+  import { toggleClass } from '../lib/selectable.js'
+  import { purgeLogsSummary } from '../lib/risky-actions.js'
 
   // Filters live in the hash query (#693): level, category, job and search
   // survive a reload, a shared link and Back.
@@ -65,6 +67,11 @@
   let copiedId = $state(null)
   let confirmPurge = $state(false)
   let purging = $state(false)
+  // Entries a purge would delete (#888): null while counting or after a failed count.
+  let purgeCount = $state(null)
+  let purgeCountFailed = $state(false)
+  let purgeCountSeq = 0
+  const purgeSummary = $derived(purgeLogsSummary({ count: purgeCount, failed: purgeCountFailed }))
   let moreOpen = $state(false)
   let moreButton = $state(null)
   let newCount = $state(0)
@@ -643,6 +650,19 @@
     URL.revokeObjectURL(url)
   }
 
+  async function openPurge() {
+    confirmPurge = true
+    purgeCount = null
+    purgeCountFailed = false
+    const seq = ++purgeCountSeq
+    try {
+      const { count } = await api.countActivity()
+      if (seq === purgeCountSeq) purgeCount = count
+    } catch {
+      if (seq === purgeCountSeq) purgeCountFailed = true
+    }
+  }
+
   async function handlePurge() {
     purging = true
     try {
@@ -668,17 +688,17 @@
     <div role="group" aria-label="Log actions" class="flex flex-wrap items-center gap-2 sm:justify-end">
       <div class="inline-flex rounded-lg border border-border overflow-hidden bg-surface-3">
         <button onclick={toggleWrap} aria-pressed={wrap}
-          class="px-3 py-2 text-sm transition-colors flex items-center gap-1.5 {wrap ? 'bg-vault text-on-vault font-medium' : 'text-text-muted hover:text-text'}" title="Toggle line wrapping">
+          class="px-3 py-2 text-sm transition-colors flex items-center gap-1.5 {toggleClass(wrap)}" title="Toggle line wrapping">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h10m-10 6h10M17 15l3-3-3-3"/></svg>
           Wrap: {wrap ? 'on' : 'off'}
         </button>
         <button onclick={toggleCollapse} aria-pressed={collapse}
-          class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {collapse ? 'bg-vault text-on-vault font-medium' : 'text-text-muted hover:text-text'}" title="Fold consecutive repeats of the same line into one row (off while Details is on)">
+          class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {toggleClass(collapse)}" title="Fold consecutive repeats of the same line into one row (off while Details is on)">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
           Collapse: {collapse ? 'on' : 'off'}
         </button>
         <button onclick={toggleMeta} aria-pressed={showMeta}
-          class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {showMeta ? 'bg-vault text-on-vault font-medium' : 'text-text-muted hover:text-text'}" title="Show the key=value metadata tail on each line">
+          class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {toggleClass(showMeta)}" title="Show the key=value metadata tail on each line">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg>
           Details: {showMeta ? 'on' : 'off'}
         </button>
@@ -722,7 +742,7 @@
               <button
                 type="button"
                 role="menuitem"
-                onclick={() => { confirmPurge = true }}
+                onclick={openPurge}
                 disabled={store.entries.length === 0}
                 class="w-full px-3 py-2 text-left text-sm text-danger hover:bg-danger/10 transition-colors flex items-center gap-2 disabled:opacity-40"
               >
@@ -986,11 +1006,15 @@
 <ConfirmDialog
   show={confirmPurge}
   title="Purge All Logs"
-  message="This will permanently delete all activity log entries. This action cannot be undone."
+  message="Permanently delete every entry in Vault's activity log?"
   confirmLabel="Purge All"
   busy={purging}
   busyLabel="Purging…"
   variant="danger"
+  confirmWord="PURGE"
+  confirmDisabled={purgeCount === null && !purgeCountFailed}
+  source={purgeSummary.source}
+  consequences={purgeSummary.consequences}
   onconfirm={handlePurge}
   oncancel={() => confirmPurge = false}
 />

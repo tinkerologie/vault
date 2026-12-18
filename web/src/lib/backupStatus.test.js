@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { announcementKey, attentionCaption, attentionHref, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from './backupStatus.js'
+import { announcementKey, attentionCaption, attentionHref, backupFailures, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from './backupStatus.js'
 
 // The Dashboard's single verdict (#527).
 const SUMMARY = { health_score: 100, protected_items: 7, recent_success: 5, recent_failed: 0, last_success_at: '2026-10-06T02:15:00Z' }
@@ -155,6 +155,26 @@ describe('countRunOutcomes', () => {
 
   it('accepts nothing', () => {
     expect(countRunOutcomes(null)).toEqual({ failed: 0, warnings: 0, skipped: 0, cancelled: 0 })
+  })
+})
+
+describe('backupFailures (Greptile on #903)', () => {
+  it('leaves out failed restores and acknowledged runs', () => {
+    const runs = [
+      { status: 'failed', run_type: 'restore' },
+      { status: 'error', run_type: 'restore' },
+      { status: 'failed', run_type: 'backup', acknowledged_at: '2026-12-01T00:00:00Z' },
+    ]
+    expect(backupFailures(runs, null)).toBe(0)
+  })
+
+  it('counts failed backups, a run without a type counting as a backup', () => {
+    expect(backupFailures([{ status: 'failed' }, { status: 'error', run_type: 'backup' }, { status: 'completed' }], null)).toBe(2)
+  })
+
+  it("takes the server's backup-only counter when it is larger", () => {
+    expect(backupFailures([{ status: 'failed', run_type: 'restore' }], { outstanding_failed: 3 })).toBe(3)
+    expect(backupFailures([], { recent_failed: 1 })).toBe(1)
   })
 })
 

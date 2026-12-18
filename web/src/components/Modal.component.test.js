@@ -417,3 +417,32 @@ describe('Modal backdrop (#530)', () => {
     sheetView.unmount()
   })
 })
+
+describe('Modal footer (#883)', () => {
+  it('renders no footer unless one is given', async () => {
+    await open()
+    expect(document.querySelector('[data-modal-footer]')).toBeNull()
+  })
+
+  it('renders the footer after the scroll body, outside it, so its actions never scroll away', async () => {
+    await open({ footer: html('<button type="button">Done</button>') })
+    const footer = document.querySelector('[data-modal-footer]')
+    const body = document.querySelector('[data-modal-body]')
+    expect(footer).not.toBeNull()
+    expect(body.contains(footer)).toBe(false)
+    expect(footer.parentElement).toBe(body.parentElement)
+    expect(footer.previousElementSibling).toBe(body)
+    expect(footer.textContent).toBe('Done')
+  })
+
+  it('submits the body form from a footer button linked by the form attribute', async () => {
+    const submitted = vi.fn((e) => e.preventDefault())
+    await open(
+      { footer: html('<button type="submit" form="modal-test-form">Save</button>') },
+      '<form id="modal-test-form"><input name="n"></form>',
+    )
+    document.getElementById('modal-test-form').addEventListener('submit', submitted)
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(submitted).toHaveBeenCalledTimes(1)
+  })
+})

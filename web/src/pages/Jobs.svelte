@@ -40,7 +40,7 @@
   import StorageForm from '../components/StorageForm.svelte'
   import TypedConfirmField from '../components/TypedConfirmField.svelte'
   import { snapshot, isDirty, createDialogHistory, guardUnload } from '../lib/unsaved.js'
-  import { classifyJobDestinations, configuredSections, readFormMode, writeFormMode, nameFieldError, parseEditLink } from '../lib/jobForm.js'
+  import { classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, parseEditLink } from '../lib/jobForm.js'
   import { getRawHash } from '../lib/router.svelte.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS, PAGE_ICONS } from '../lib/icons.js'
@@ -375,6 +375,12 @@
   // Per-backup verification reads the backup back from the destination, which
   // is costly over the network (#457).
   let verifyCost = $derived(verifyCostWarning(storageList, form.storage_dest_id, form.verify_backup))
+  // Advanced options start collapsed (#886), but the remote verification cost
+  // warning must still be seen (#457): open its section when it appears.
+  let verificationDetails = $state(/** @type {HTMLDetailsElement | undefined} */ (undefined))
+  $effect(() => {
+    if (verifyCost && verificationDetails) verificationDetails.open = true
+  })
   function toggleVerifyEnabled(e) {
     if (e.currentTarget.checked) {
       form.verify_schedule = form.verify_schedule || '0 4 * * 0'
@@ -1256,6 +1262,7 @@
   })
 
   let configured = $derived(configuredSections(form))
+  let summaries = $derived(sectionSummaries(form))
 
   // Stepper: a later step can only be entered when the current one is valid.
   let stepBlocked = $state('')
@@ -1305,6 +1312,7 @@
   }
 
   let hasContainers = $derived(form.items.some(i => i.item_type === 'container'))
+  let showAutoInclude = $derived(form.selectedTypes.includes('containers') || form.selectedTypes.includes('container') || hasContainers || form.auto_include_containers)
   let jobDestinationModes = $derived(classifyJobDestinations(form.storage_dest_id, form.secondary_destinations, storageList))
 
   // Snapshot-and-Resume hint (#799): ask once, when a Job first has
@@ -1641,7 +1649,7 @@
       </select>
     </div>
     <div class="flex items-center gap-3 mb-3">
-      <label class="flex items-center gap-2 text-xs text-text-muted cursor-pointer select-none">
+      <label class="hit-target flex items-center gap-2 text-xs text-text-muted cursor-pointer select-none">
         <input type="checkbox" checked={allSelected} onchange={toggleSelectAll}
           class="accent-vault w-3.5 h-3.5" />
         Select all ({selectedVisibleCount}/{filteredJobs.length})
@@ -1718,7 +1726,7 @@
                     onclick={() => startNameEdit(job)}
                     aria-label="Rename {job.name}"
                     title="Rename job"
-                    class="p-1 rounded text-text-dim hover:text-text hover:bg-surface-3 transition-colors shrink-0"
+                    class="hit-target p-1 rounded text-text-dim hover:text-text hover:bg-surface-3 transition-colors shrink-0"
                   >
                     <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
                   </button>
@@ -1901,7 +1909,7 @@
       <div class="flex items-center justify-between gap-3">
         <span class="text-xs font-medium text-text-dim">{expressMode ? 'Full form' : `Step ${step} of ${totalSteps}`}</span>
         <button type="button" onclick={() => setFormMode(!expressMode)}
-          class="text-xs font-medium text-vault-text hover:underline whitespace-nowrap shrink-0">
+          class="hit-target-touch inline-flex items-center min-h-6 text-xs font-medium text-vault-text hover:underline whitespace-nowrap shrink-0">
           {expressMode ? 'Switch to step-by-step' : 'Switch to full form'}
         </button>
       </div>
@@ -1946,7 +1954,72 @@
     </div>
   {/snippet}
 
-  <form bind:this={wizardForm} novalidate onsubmit={(e) => {
+  {#snippet footer()}
+    <!-- Navigation buttons: in the Modal's sticky footer, outside the form, so
+         the submit buttons name it through the form attribute (#883). -->
+    <div class="flex flex-col gap-3">
+      <!-- Polite live region, linked to the buttons it explains (#688). Shown
+           only after an attempt to continue, never on first render. -->
+      <p id="{uid}-step-hint" role="status" class="text-xs text-warning flex items-center gap-1.5">
+        {#if attempted && navBlocked && navHint}
+          <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+          {navHint}
+        {/if}
+      </p>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          {#if !expressMode && step > 1}
+            <button type="button" onclick={() => step--} class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
+              Back
+            </button>
+          {:else}
+            <button type="button" onclick={requestCloseWizard} class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
+              Cancel
+            </button>
+          {/if}
+        </div>
+        <div class="flex gap-2">
+          {#if !expressMode && step < totalSteps}
+            <button
+              type="submit"
+              form="{uid}-wizard-form"
+              aria-disabled={!canNext}
+              aria-describedby="{uid}-step-hint"
+              class="px-5 py-2 max-lg:min-h-11 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
+            >
+              Next
+            </button>
+          {:else}
+            <!-- Final save is gated by the full validation (canSaveExpress), not
+                 just the current step, so jumping the stepper straight to Review
+                 can't save a job with a missing name/item/storage. -->
+            <button
+              type="button"
+              disabled={saving}
+              aria-disabled={!canSaveExpress}
+              aria-describedby="{uid}-step-hint"
+              onclick={() => trySave(true)}
+              class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-vault-text border border-vault/50 hover:bg-vault/10 rounded-lg transition-colors disabled:opacity-40 aria-disabled:opacity-40"
+            >
+              {editing ? 'Save & Run' : 'Create & Run Now'}
+            </button>
+            <button
+              type="submit"
+              form="{uid}-wizard-form"
+              disabled={saving}
+              aria-disabled={!canSaveExpress}
+              aria-describedby="{uid}-step-hint"
+              class="px-5 py-2 max-lg:min-h-11 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 aria-disabled:opacity-40"
+            >
+              {#if saving}Saving...{:else}{editing ? 'Save Changes' : 'Create Job'}{/if}
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/snippet}
+
+  <form id="{uid}-wizard-form" bind:this={wizardForm} novalidate onsubmit={(e) => {
     e.preventDefault()
     if (!expressMode && step < totalSteps) tryNext()
     else trySave()
@@ -2140,743 +2213,682 @@
           <h3 id="{uid}-section-advanced" tabindex="-1" class="text-sm font-semibold text-text outline-none scroll-mt-4">Advanced options</h3>
           <span class="text-xs text-text-muted">optional — sensible defaults applied</span>
         </div>
-        <!-- Advanced: Retention -->
-        <div class="relative">
-          {@render summaryTip("Retention Policy", "'Keep Last N' retains only the most recent N backups. 'Keep For N Days' removes backups older than N days. Both limits apply – whichever triggers first will prune old backups.")}
-          <details class="group" open>
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Retention Policy
-              {#if configured.retention}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
-              <div>
-                <label for="retention_count" class="block text-xs font-medium text-text-muted mb-1">Keep Last</label>
-                <div class="flex items-center gap-2">
-                  <input id="retention_count" type="number" bind:value={form.retention_count} min="1"
-                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
-                  <span class="text-xs text-text-dim shrink-0">backups</span>
-                </div>
-              </div>
-              <div>
-                <label for="retention_days" class="block text-xs font-medium text-text-muted mb-1">Keep For</label>
-                <div class="flex items-center gap-2">
-                  <input id="retention_days" type="number" bind:value={form.retention_days} min="1"
-                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
-                  <span class="text-xs text-text-dim shrink-0">days</span>
-                </div>
-              </div>
-            </div>
-          </details>
-        </div>
-
-        <!-- Advanced: Long-Term Retention (LTR) -->
-        <div class="relative">
-          {@render summaryTip("Long-Term Retention (LTR)", "Keep N latest, plus the most recent backup per day/week/month/year. A single backup can fill multiple buckets. If any of these is > 0, the simple Retention Policy above is ignored for this job.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Long-Term Retention (LTR)
-              {#if configured.ltr}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-3 pl-6">
-              <div>
-                <label for="keep_latest" class="block text-xs font-medium text-text-muted mb-1">Latest</label>
-                <input id="keep_latest" type="number" bind:value={form.keep_latest} min="0" placeholder="0"
-                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
-              </div>
-              <div>
-                <label for="keep_daily" class="block text-xs font-medium text-text-muted mb-1">Daily</label>
-                <input id="keep_daily" type="number" bind:value={form.keep_daily} min="0" placeholder="0"
-                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
-              </div>
-              <div>
-                <label for="keep_weekly" class="block text-xs font-medium text-text-muted mb-1">Weekly</label>
-                <input id="keep_weekly" type="number" bind:value={form.keep_weekly} min="0" placeholder="0"
-                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
-              </div>
-              <div>
-                <label for="keep_monthly" class="block text-xs font-medium text-text-muted mb-1">Monthly</label>
-                <input id="keep_monthly" type="number" bind:value={form.keep_monthly} min="0" placeholder="0"
-                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
-              </div>
-              <div>
-                <label for="keep_yearly" class="block text-xs font-medium text-text-muted mb-1">Yearly</label>
-                <input id="keep_yearly" type="number" bind:value={form.keep_yearly} min="0" placeholder="0"
-                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
-              </div>
-            </div>
-            {#if ltrActive}
-              <p class="mt-2 pl-6 text-xs text-warning">Long-Term Retention is active – the simple Retention Policy above is ignored for this job.</p>
-              {#if editing}
-                <div class="mt-3 pl-6 text-xs">
-                  {#if retentionPreviewLoading}
-                    <span class="text-text-muted">Calculating preview…</span>
-                  {:else if retentionPreview && Array.isArray(retentionPreview.kept_with_ancestors) && Array.isArray(retentionPreview.kept_directly) && Array.isArray(retentionPreview.would_delete)}
-                    <div class="bg-surface-3/50 border border-border rounded-lg p-3">
-                      <p class="text-text font-medium">
-                        Would keep {retentionPreview.kept_with_ancestors.length} of {retentionPreview.total_restore_points} current restore points
-                      </p>
-                      <p class="text-text-muted mt-1">
-                        {retentionPreview.would_delete.length} would be pruned · {retentionPreview.kept_directly.length} kept directly · {retentionPreview.kept_with_ancestors.length - retentionPreview.kept_directly.length} kept as chain ancestors
-                      </p>
-                    </div>
-                  {:else if retentionPreviewError}
-                    <span class="text-danger">Preview unavailable: {retentionPreviewError}</span>
-                  {/if}
-                </div>
-              {:else}
-                <p class="mt-2 pl-6 text-xs text-text-dim">Save the job first to see how many existing restore points this policy would keep.</p>
-              {/if}
-            {/if}
-          </details>
-        </div>
-
-        <!-- Advanced: Scheduled verification (Feature A) -->
-        <div class="relative">
-          {@render summaryTip("Scheduled verification", "Periodically checks that your latest backup is still intact on its destination. Quick: confirms the files exist at the right size (no download). Deep: re-downloads and checksums everything to catch silent corruption. Recommended: Quick, or Deep for critical data.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Scheduled verification
-              {#if configured.verifySchedule}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="mt-3 pl-6 space-y-3">
-              <label class="flex items-center gap-2 text-sm text-text-muted">
-                <input type="checkbox" checked={verifyEnabled} onchange={toggleVerifyEnabled} class="accent-vault" />
-                Run verification on a schedule
-              </label>
-              {#if verifyEnabled}
-                <div class="bg-surface-3/50 border border-border rounded-lg p-3">
-                  <ScheduleBuilder bind:value={form.verify_schedule} />
+        <!-- Grouped by purpose, each collapsed with its current value on the summary row (#886). -->
+        <section aria-labelledby="{uid}-adv-retention" class="space-y-3">
+          <h4 id="{uid}-adv-retention" class="text-xs font-semibold uppercase tracking-wide text-text-dim">Retention &amp; verification</h4>
+          <!-- Advanced: Retention -->
+          <div class="relative">
+            {@render summaryTip("Retention Policy", "'Keep Last N' retains only the most recent N backups. 'Keep For N Days' removes backups older than N days. Both limits apply – whichever triggers first will prune old backups.")}
+            <details class="group">
+              {@render sectionSummary('retention', 'Retention Policy')}
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
+                <div>
+                  <label for="retention_count" class="block text-xs font-medium text-text-muted mb-1">Keep Last</label>
+                  <div class="flex items-center gap-2">
+                    <input id="retention_count" type="number" bind:value={form.retention_count} min="1"
+                      class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
+                    <span class="text-xs text-text-dim shrink-0">backups</span>
+                  </div>
                 </div>
                 <div>
-                  <label for="verify_mode" class="block text-xs font-medium text-text-muted mb-1">Mode</label>
-                  <select id="verify_mode" bind:value={form.verify_mode}
-                    class="w-full sm:w-auto px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
-                    <option value="quick">Quick (HEAD + size, no bandwidth)</option>
-                    <option value="deep">Deep (full SHA-256 reread)</option>
-                  </select>
-                </div>
-              {/if}
-            </div>
-          </details>
-        </div>
-
-        <!-- Advanced: Scheduled Restore Drills (#795) -->
-        <div class="relative">
-          {@render summaryTip("Scheduled Restore Drills", "Proves your Database Dumps actually restore and load, not only that the files are intact. Each drill restores the latest Restore Point's dumps into throwaway staging, checks them, and removes the staging. Empty means manual drills only; the weekly preset runs on Sundays at 05:00.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Scheduled Restore Drills
-              {#if configured.drillSchedule}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="mt-3 pl-6">
-              <DrillScheduleOptions bind:value={form.drill_schedule} />
-            </div>
-          </details>
-        </div>
-
-        <!-- Advanced: Scheduled full backup (issue #322) -->
-        {#if form.backup_type_chain !== 'full'}
-          <div class="relative">
-            {@render summaryTip("Scheduled full backup", "Runs a full backup on its own cadence, in addition to this job's schedule. Incremental and differential runs chain from the most recent full, so a periodic full keeps restore chains short and bounds how much a single damaged archive can cost you. Without this you need a duplicate job that differs only in backup type.")}
-            <details class="group">
-              <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Scheduled full backup
-                {#if configured.fullSchedule}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-              </summary>
-              <div class="mt-3 pl-6 space-y-3">
-                <label class="flex items-center gap-2 text-sm text-text-muted">
-                  <input type="checkbox" checked={fullBackupEnabled} onchange={toggleFullBackupEnabled} class="accent-vault" />
-                  Run a full backup on a schedule
-                </label>
-                {#if fullBackupEnabled}
-                  <div class="bg-surface-3/50 border border-border rounded-lg p-3">
-                    <ScheduleBuilder bind:value={form.full_backup_schedule} />
+                  <label for="retention_days" class="block text-xs font-medium text-text-muted mb-1">Keep For</label>
+                  <div class="flex items-center gap-2">
+                    <input id="retention_days" type="number" bind:value={form.retention_days} min="1"
+                      class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
+                    <span class="text-xs text-text-dim shrink-0">days</span>
                   </div>
-                  <p class="text-xs text-text-dim">
-                    This runs in addition to the job's own schedule above. The
-                    {form.backup_type_chain === 'incremental' ? 'incremental' : 'differential'}
-                    runs that follow chain from it, so the chain restarts at each full.
-                  </p>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Advanced: Long-Term Retention (LTR) -->
+          <div class="relative">
+            {@render summaryTip("Long-Term Retention (LTR)", "Keep N latest, plus the most recent backup per day/week/month/year. A single backup can fill multiple buckets. If any of these is > 0, the simple Retention Policy above is ignored for this job.")}
+            <details class="group">
+              {@render sectionSummary('ltr', 'Long-Term Retention (LTR)')}
+              <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-3 pl-6">
+                <div>
+                  <label for="keep_latest" class="block text-xs font-medium text-text-muted mb-1">Latest</label>
+                  <input id="keep_latest" type="number" bind:value={form.keep_latest} min="0" placeholder="0"
+                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
+                </div>
+                <div>
+                  <label for="keep_daily" class="block text-xs font-medium text-text-muted mb-1">Daily</label>
+                  <input id="keep_daily" type="number" bind:value={form.keep_daily} min="0" placeholder="0"
+                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
+                </div>
+                <div>
+                  <label for="keep_weekly" class="block text-xs font-medium text-text-muted mb-1">Weekly</label>
+                  <input id="keep_weekly" type="number" bind:value={form.keep_weekly} min="0" placeholder="0"
+                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
+                </div>
+                <div>
+                  <label for="keep_monthly" class="block text-xs font-medium text-text-muted mb-1">Monthly</label>
+                  <input id="keep_monthly" type="number" bind:value={form.keep_monthly} min="0" placeholder="0"
+                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
+                </div>
+                <div>
+                  <label for="keep_yearly" class="block text-xs font-medium text-text-muted mb-1">Yearly</label>
+                  <input id="keep_yearly" type="number" bind:value={form.keep_yearly} min="0" placeholder="0"
+                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
+                </div>
+              </div>
+              {#if ltrActive}
+                <p class="mt-2 pl-6 text-xs text-warning">Long-Term Retention is active – the simple Retention Policy above is ignored for this job.</p>
+                {#if editing}
+                  <div class="mt-3 pl-6 text-xs">
+                    {#if retentionPreviewLoading}
+                      <span class="text-text-muted">Calculating preview…</span>
+                    {:else if retentionPreview && Array.isArray(retentionPreview.kept_with_ancestors) && Array.isArray(retentionPreview.kept_directly) && Array.isArray(retentionPreview.would_delete)}
+                      <div class="bg-surface-3/50 border border-border rounded-lg p-3">
+                        <p class="text-text font-medium">
+                          Would keep {retentionPreview.kept_with_ancestors.length} of {retentionPreview.total_restore_points} current restore points
+                        </p>
+                        <p class="text-text-muted mt-1">
+                          {retentionPreview.would_delete.length} would be pruned · {retentionPreview.kept_directly.length} kept directly · {retentionPreview.kept_with_ancestors.length - retentionPreview.kept_directly.length} kept as chain ancestors
+                        </p>
+                      </div>
+                    {:else if retentionPreviewError}
+                      <span class="text-danger">Preview unavailable: {retentionPreviewError}</span>
+                    {/if}
+                  </div>
+                {:else}
+                  <p class="mt-2 pl-6 text-xs text-text-dim">Save the job first to see how many existing restore points this policy would keep.</p>
+                {/if}
+              {/if}
+            </details>
+          </div>
+
+          <!-- Advanced: Verification -->
+          <div class="relative">
+            {@render summaryTip("Backup Verification", "Right after each backup, re-reads the archive and checksums it to confirm nothing was corrupted in transit. Adds time but catches problems while you can still re-run. Recommended: on for important jobs.")}
+            <details class="group" bind:this={verificationDetails}>
+              {@render sectionSummary('verification', 'Backup Verification')}
+              <div class="mt-3 pl-6">
+                <div class="flex items-start gap-3">
+                  <Switch
+                    native
+                    bind:checked={form.verify_backup}
+                    id="job-verify-backup"
+                    aria-labelledby="verify-backup-label"
+                    aria-describedby={verifyCost ? 'verify-backup-help verify-backup-warning' : 'verify-backup-help'}
+                    class="mt-0.5"
+                  />
+                  <div>
+                    <label for="job-verify-backup" id="verify-backup-label" class="block text-sm text-text">Verify backups after writing</label>
+                    <p id="verify-backup-help" class="text-xs text-text-dim mt-0.5">Reads each file back from storage and validates SHA-256 checksums. Adds a small amount of time but ensures backup integrity.</p>
+                  </div>
+                </div>
+                {#if verifyCost}
+                  <VerifyCostWarning id="verify-backup-warning" providerCharges={verifyCost.providerCharges} />
                 {/if}
               </div>
             </details>
           </div>
-        {/if}
 
-        <!-- Advanced: Scripts -->
-        <div class="relative">
-          {@render summaryTip("Scripts", "Pre-backup scripts run before any containers are stopped. Post-backup scripts run after all items are backed up. Environment variables like VAULT_JOB_NAME and VAULT_STATUS are available.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Scripts
-              {#if configured.scripts}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="space-y-4 mt-3 pl-6">
-              <ScriptBrowser bind:value={form.pre_script} label="Pre-Backup Script" placeholder="/path/to/script.sh" />
-              <ScriptBrowser bind:value={form.post_script} label="Post-Backup Script" placeholder="/path/to/script.sh" />
-            </div>
-          </details>
-        </div>
-
-        <!-- Advanced: Notifications -->
-        <div class="relative">
-          {@render summaryTip("Notifications", "Notify On picks which backup outcomes alert. Each Notification Channel must also subscribe to the event. Never mutes this Job’s backup alerts on every channel.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Notifications
-              {#if configured.notifications}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="mt-3 pl-6">
-              <label for="notify_on" class="block text-xs font-medium text-text-muted mb-1">Notify On</label>
-              <select
-                id="notify_on"
-                bind:value={form.notify_on}
-                class="w-full sm:w-auto px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault"
-              >
-                <option value="always">All backups (success &amp; failure)</option>
-                <option value="failure">Failures only</option>
-                <option value="never">Never</option>
-              </select>
-              <JobChannelPicker bind:selected={form.notification_channel_ids} />
-            </div>
-          </details>
-        </div>
-
-        <!-- Advanced: Dead Man's Switch (#788) -->
-        <div class="relative">
-          {#key editing?.id}
-            <JobDeadMansSwitch jobId={editing?.id ?? null} />
-          {/key}
-        </div>
-
-        <!-- Advanced: Verification -->
-        <div class="relative">
-          {@render summaryTip("Backup Verification", "Right after each backup, re-reads the archive and checksums it to confirm nothing was corrupted in transit. Adds time but catches problems while you can still re-run. Recommended: on for important jobs.")}
-          <details class="group" open>
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Backup Verification
-              {#if configured.verification}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Off</span>{/if}
-            </summary>
-            <div class="mt-3 pl-6">
-              <div class="flex items-start gap-3">
-                <Switch
-                  native
-                  bind:checked={form.verify_backup}
-                  id="job-verify-backup"
-                  aria-labelledby="verify-backup-label"
-                  aria-describedby={verifyCost ? 'verify-backup-help verify-backup-warning' : 'verify-backup-help'}
-                  class="mt-0.5"
-                />
-                <div>
-                  <label for="job-verify-backup" id="verify-backup-label" class="block text-sm text-text">Verify backups after writing</label>
-                  <p id="verify-backup-help" class="text-xs text-text-dim mt-0.5">Reads each file back from storage and validates SHA-256 checksums. Adds a small amount of time but ensures backup integrity.</p>
-                </div>
-              </div>
-              {#if verifyCost}
-                <VerifyCostWarning id="verify-backup-warning" providerCharges={verifyCost.providerCharges} />
-              {/if}
-            </div>
-          </details>
-        </div>
-
-        <!-- Advanced: Retry policy override (Task 11 – resilience hardening) -->
-        <div class="relative">
-          {@render summaryTip("Override retry policy", "Per-job retry settings that override the global defaults in Settings. Leave blank to use the global values. Failed runs are retried in the background after each delay.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Override retry policy
-              {#if configured.retry}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
-              <div>
-                <label for="retry-max-override" class="block text-xs font-medium text-text-muted mb-1">Max retries <span class="text-text-dim">(blank = global)</span></label>
-                <input
-                  id="retry-max-override"
-                  type="number"
-                  min="0"
-                  max="10"
-                  bind:value={form.retry_max_override}
-                  placeholder="Global default"
-                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder:text-text-muted"
-                />
-              </div>
-              <div>
-                <div class="block text-xs font-medium text-text-muted mb-1">Delays between retries <span class="text-text-dim">(blank = global)</span></div>
-                <RetryDelaysEditor bind:value={form.retry_delays_override} placeholder="Use global default" />
-              </div>
-            </div>
-          </details>
-        </div>
-
-        <!-- Advanced: Anomaly sensitivity override (Task 19) – only when anomaly detection is enabled -->
-        {#if getAnomalyEnabled()}
-        <div class="relative">
-          {@render summaryTip("Anomaly sensitivity", "Override the global anomaly detection sensitivity for this job. '(default)' uses the value configured in Settings → General.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Anomaly sensitivity
-              {#if configured.anomaly}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="mt-3 pl-6">
-              <label for="anomaly-sensitivity-override" class="block text-xs font-medium text-text-muted mb-1">
-                Sensitivity <span class="text-text-dim">(blank = global default)</span>
-              </label>
-              <select
-                id="anomaly-sensitivity-override"
-                bind:value={form.anomaly_sensitivity}
-                class="w-full sm:w-auto px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault"
-              >
-                <option value="">(default)</option>
-                <option value="strict">Strict – flag small deviations</option>
-                <option value="balanced">Balanced</option>
-                <option value="permissive">Permissive – flag large deviations only</option>
-              </select>
-            </div>
-          </details>
-        </div>
-        {/if}
-
-        <!-- Advanced: Max parallel uploads (Task 12 – storage resilience) -->
-        <div class="relative">
-          {@render summaryTip("Upload concurrency", "How many files upload to the destination at once. Higher is faster on fast links; set to 1 for fragile or rate-limited remotes.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Upload concurrency
-              {#if configured.concurrency}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="mt-3 pl-6">
-              <label for="job_parallel" class="block text-xs font-medium text-text-muted mb-1">
-                Max parallel uploads <span class="text-text-dim">(1–16)</span>
-              </label>
-              <input
-                id="job_parallel"
-                type="number"
-                min="1"
-                max="16"
-                bind:value={form.max_parallel_uploads}
-                class="w-full sm:w-32 px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
-              />
-              <p class="text-xs text-text-dim mt-1">Higher values are faster on reliable high-bandwidth links. Lower to 1 for slow or rate-limited remotes to avoid dropped connections.</p>
-            </div>
-          </details>
-        </div>
-
-        <!-- Advanced: Deferred remote upload (#77) -->
-        {#if true}
-          {@const _selectedStorage = storageList.find(s => s.id === form.storage_dest_id)}
-          {@const _isLocalDest = !_selectedStorage || _selectedStorage.type === 'local'}
+          <!-- Advanced: Scheduled verification (Feature A) -->
           <div class="relative">
-            {@render summaryTip("Deferred Remote Upload", "Best for slow upload links. Stops, backs up, and restarts each container locally first, then uploads everything to the remote destination after all containers are running again. Requires sufficient local staging space.")}
+            {@render summaryTip("Scheduled verification", "Periodically checks that your latest backup is still intact on its destination. Quick: confirms the files exist at the right size (no download). Deep: re-downloads and checksums everything to catch silent corruption. Recommended: Quick, or Deep for critical data.")}
             <details class="group">
-              <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Deferred Remote Upload
-                {#if configured.deferred}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-              </summary>
-              <div class="mt-3 pl-6">
-                <div class="flex items-start gap-3">
-                  <Switch
-                    native
-                    bind:checked={form.defer_remote_upload}
-                    disabled={_isLocalDest}
-                    id="job-defer-upload"
-                    aria-labelledby="defer-upload-label"
-                    aria-describedby="defer-upload-description"
-                    class="mt-0.5"
-                    title={_isLocalDest ? 'Only available when destination is remote' : ''}
-                  />
-                  <div>
-                    <label for="job-defer-upload" id="defer-upload-label" class="block text-sm text-text">Defer remote upload until all backups complete</label>
-                    <p id="defer-upload-description" class="text-xs text-text-dim mt-0.5">Backs up every container to local staging first and brings them all online before any data is sent to the remote destination. {_isLocalDest ? 'Only available when destination is remote (SFTP, SMB, NFS, S3, WebDAV).' : 'Per-file uploads are retried up to 3 times with exponential backoff (5s → 30s → 2m).'}</p>
+              {@render sectionSummary('verifySchedule', 'Scheduled verification')}
+              <div class="mt-3 pl-6 space-y-3">
+                <label class="flex items-center gap-2 min-h-6 text-sm text-text-muted">
+                  <input type="checkbox" checked={verifyEnabled} onchange={toggleVerifyEnabled} class="accent-vault" />
+                  Run verification on a schedule
+                </label>
+                {#if verifyEnabled}
+                  <div class="bg-surface-3/50 border border-border rounded-lg p-3">
+                    <ScheduleBuilder bind:value={form.verify_schedule} />
                   </div>
-                </div>
+                  <div>
+                    <label for="verify_mode" class="block text-xs font-medium text-text-muted mb-1">Mode</label>
+                    <select id="verify_mode" bind:value={form.verify_mode}
+                      class="w-full sm:w-auto px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
+                      <option value="quick">Quick (HEAD + size, no bandwidth)</option>
+                      <option value="deep">Deep (full SHA-256 reread)</option>
+                    </select>
+                  </div>
+                {/if}
               </div>
             </details>
           </div>
-        {/if}
 
-        <div class="relative">
-          {@render summaryTip("Adaptive Backup", "Checks whether this job's containers, VMs, or folders are actively in use before each scheduled run. Busy workloads (e.g. Plex mid-stream, a folder still being written to) postpone the backup, re-checking every few minutes until idle — or until the max-postpone window elapses, when the backup runs anyway. Manual Run Now always runs immediately. Idle thresholds are configured in Settings.")}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Adaptive Backup
-              {#if configured.adaptive}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="mt-3 pl-6">
-              <div class="flex items-start gap-3">
-                <Switch
-                  native
-                  bind:checked={form.adaptive_enabled}
-                  label="Only back up when workloads are idle"
-                  class="mt-0.5"
-                />
-                <div>
-                  <p class="text-sm text-text">Only back up when workloads are idle</p>
-                  <p class="text-xs text-text-dim mt-0.5">Scheduled runs are postponed while containers or VMs are busy (CPU/network) or folders were recently written to, and retried automatically once things quiet down.</p>
-                </div>
-              </div>
-            </div>
-          </details>
-        </div>
-
-        {#if form.selectedTypes.includes('containers') || form.selectedTypes.includes('container') || hasContainers || form.auto_include_containers}
+          <!-- Advanced: Scheduled Restore Drills (#795) -->
           <div class="relative">
-            {@render summaryTip("Auto-Include New Containers", "Automatically adds newly created Docker containers to this job on each backup run, and automatically prunes deleted containers.")}
+            {@render summaryTip("Scheduled Restore Drills", "Proves your Database Dumps actually restore and load, not only that the files are intact. Each drill restores the latest Restore Point's dumps into throwaway staging, checks them, and removes the staging. Empty means manual drills only; the weekly preset runs on Sundays at 05:00.")}
             <details class="group">
-              <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Auto-Include New Containers
-                {#if configured.autoInclude}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-              </summary>
+              {@render sectionSummary('drillSchedule', 'Scheduled Restore Drills')}
               <div class="mt-3 pl-6">
-                <div class="flex items-start gap-3">
-                  <Switch
-                    native
-                    bind:checked={form.auto_include_containers}
-                    label="Automatically back up new containers"
-                    class="mt-0.5"
-                  />
-                  <div>
-                    <p class="text-sm text-text">Automatically back up newly discovered containers</p>
-                    <p class="text-xs text-text-dim mt-0.5">New Docker containers on this server are automatically enrolled into this job on each backup run. Auto-added containers default to backing up appdata mounts and named volumes; non-appdata bind mounts (e.g. large media shares) are excluded by default until reviewed under Container Settings, Mounts &amp; Exclusions. Containers carrying the <code class="text-vault-text font-mono text-2xs">vault.exclude</code> label are skipped.</p>
-                  </div>
-                </div>
+                <DrillScheduleOptions bind:value={form.drill_schedule} />
               </div>
             </details>
           </div>
-        {/if}
 
-        {#if hasVMs && form.vm_mode === 'cold'}
-          <div class="relative">
-            {@render summaryTip("Cold VM Shutdown", "A cold backup asks each running VM to shut down, waits for the graceful shutdown timeout, then follows your choice if the VM is still running.")}
-            <details class="group" open>
-              <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                Cold VM Shutdown
-                {#if configured.vmShutdown}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-              </summary>
-              <div class="mt-3 pl-6">
-                <VMShutdownOptions
-                  bind:timeout={form.vm_shutdown_timeout_seconds}
-                  bind:policy={form.vm_shutdown_failure_policy}
-                />
-              </div>
-            </details>
-          </div>
-        {/if}
-
-        {#if hasVMs}
-          <div class="relative">
-            {@render summaryTip("VM Restore Verification", "After restoring a VM that was running at backup time, Vault auto-starts it and checks that it came up successfully.")}
-            <details class="group" open>
-              <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-                <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-                VM Restore Verification
-                {#if configured.vmVerify}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-              </summary>
-              <div class="space-y-4 mt-3 pl-6">
-                <p class="text-xs text-text-dim">Applies only when a VM was running at backup time and Vault auto-starts it after restore.</p>
-                {#each selectedVMItems as vmItem (vmItem.item_name)}
-                  {@const verify = getVMRestoreVerifySettings(vmItem)}
-                  {@const verifyIdBase = `vm-restore-verify-${vmItem.sort_order ?? 0}`}
-                  <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-4">
-                    <div>
-                      <p class="text-sm font-medium text-text">{vmItem.item_name}</p>
-                      <p class="text-xs text-text-dim mt-0.5">Choose how Vault decides the VM is really ready after it starts.</p>
+          <!-- Advanced: Scheduled full backup (issue #322) -->
+          {#if form.backup_type_chain !== 'full'}
+            <div class="relative">
+              {@render summaryTip("Scheduled full backup", "Runs a full backup on its own cadence, in addition to this job's schedule. Incremental and differential runs chain from the most recent full, so a periodic full keeps restore chains short and bounds how much a single damaged archive can cost you. Without this you need a duplicate job that differs only in backup type.")}
+              <details class="group">
+                {@render sectionSummary('fullSchedule', 'Scheduled full backup')}
+                <div class="mt-3 pl-6 space-y-3">
+                  <label class="flex items-center gap-2 text-sm text-text-muted">
+                    <input type="checkbox" checked={fullBackupEnabled} onchange={toggleFullBackupEnabled} class="accent-vault" />
+                    Run a full backup on a schedule
+                  </label>
+                  {#if fullBackupEnabled}
+                    <div class="bg-surface-3/50 border border-border rounded-lg p-3">
+                      <ScheduleBuilder bind:value={form.full_backup_schedule} />
                     </div>
+                    <p class="text-xs text-text-dim">
+                      This runs in addition to the job's own schedule above. The
+                      {form.backup_type_chain === 'incremental' ? 'incremental' : 'differential'}
+                      runs that follow chain from it, so the chain restarts at each full.
+                    </p>
+                  {/if}
+                </div>
+              </details>
+            </div>
+          {/if}
+        </section>
 
-                    <div>
-                      <div class="block text-xs font-medium text-text-muted mb-1.5">
-                        <label for={`${verifyIdBase}-mode`}>Readiness Check</label>
-                        <Tooltip label="Readiness Check" text="Running State: quick check that the VM is powered on. QEMU Guest Agent: waits for the guest OS to respond. TCP Service: waits for a specific port to accept connections." />
+        {#if showAutoInclude || hasVMs || hasContainers || hasFolders || hasFlash}
+          <section aria-labelledby="{uid}-adv-workload" class="space-y-3">
+            <h4 id="{uid}-adv-workload" class="text-xs font-semibold uppercase tracking-wide text-text-dim">Workload options</h4>
+            {#if showAutoInclude}
+              <div class="relative">
+                {@render summaryTip("Auto-Include New Containers", "Automatically adds newly created Docker containers to this job on each backup run, and automatically prunes deleted containers.")}
+                <details class="group">
+                  {@render sectionSummary('autoInclude', 'Auto-Include New Containers')}
+                  <div class="mt-3 pl-6">
+                    <div class="flex items-start gap-3">
+                      <Switch
+                        native
+                        bind:checked={form.auto_include_containers}
+                        label="Automatically back up new containers"
+                        class="mt-0.5"
+                      />
+                      <div>
+                        <p class="text-sm text-text">Automatically back up newly discovered containers</p>
+                        <p class="text-xs text-text-dim mt-0.5">New Docker containers on this server are automatically enrolled into this job on each backup run. Auto-added containers default to backing up appdata mounts and named volumes; non-appdata bind mounts (e.g. large media shares) are excluded by default until reviewed under Container Settings, Mounts &amp; Exclusions. Containers carrying the <code class="text-vault-text font-mono text-2xs">vault.exclude</code> label are skipped.</p>
                       </div>
-                      <select
-                        id={`${verifyIdBase}-mode`}
-                        value={verify.mode}
-                        onchange={(e) => updateVMRestoreVerifySetting(vmItem.item_name, 'restore_verify_mode', e.currentTarget.value)}
-                        class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
-                      >
-                        {#each vmRestoreVerifyModes as mode (mode.value)}
-                          <option value={mode.value}>{mode.label}</option>
-                        {/each}
-                      </select>
-                      <p class="text-xs text-text-dim mt-1">{vmRestoreVerifyModes.find((mode) => mode.value === verify.mode)?.description}</p>
                     </div>
+                  </div>
+                </details>
+              </div>
+            {/if}
 
-                    {#if verify.mode !== 'running'}
-                      <div class="grid gap-4 sm:grid-cols-2">
+            {#if hasVMs && form.vm_mode === 'cold'}
+              <div class="relative">
+                {@render summaryTip("Cold VM Shutdown", "A cold backup asks each running VM to shut down, waits for the graceful shutdown timeout, then follows your choice if the VM is still running.")}
+                <details class="group">
+                  {@render sectionSummary('vmShutdown', 'Cold VM Shutdown')}
+                  <div class="mt-3 pl-6">
+                    <VMShutdownOptions
+                      bind:timeout={form.vm_shutdown_timeout_seconds}
+                      bind:policy={form.vm_shutdown_failure_policy}
+                    />
+                  </div>
+                </details>
+              </div>
+            {/if}
+
+            {#if hasVMs}
+              <div class="relative">
+                {@render summaryTip("VM Restore Verification", "After restoring a VM that was running at backup time, Vault auto-starts it and checks that it came up successfully.")}
+                <details class="group">
+                  {@render sectionSummary('vmVerify', 'VM Restore Verification')}
+                  <div class="space-y-4 mt-3 pl-6">
+                    <p class="text-xs text-text-dim">Applies only when a VM was running at backup time and Vault auto-starts it after restore.</p>
+                    {#each selectedVMItems as vmItem (vmItem.item_name)}
+                      {@const verify = getVMRestoreVerifySettings(vmItem)}
+                      {@const verifyIdBase = `vm-restore-verify-${vmItem.sort_order ?? 0}`}
+                      <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-4">
                         <div>
-                          <label for={`${verifyIdBase}-timeout`} class="block text-xs font-medium text-text-muted mb-1.5">Timeout</label>
-                          <div class="flex items-center gap-2">
-                            <input
-                              id={`${verifyIdBase}-timeout`}
-                              type="number"
-                              min="1"
-                              value={verify.timeout}
-                              oninput={(e) => updateVMRestoreVerifySetting(vmItem.item_name, 'restore_verify_timeout_seconds', e.currentTarget.value)}
-                              class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
-                            />
-                            <span class="text-xs text-text-dim shrink-0">seconds</span>
-                          </div>
+                          <p class="text-sm font-medium text-text">{vmItem.item_name}</p>
+                          <p class="text-xs text-text-dim mt-0.5">Choose how Vault decides the VM is really ready after it starts.</p>
                         </div>
 
-                        {#if verify.mode === 'tcp'}
-                          <div>
-                            <label for={`${verifyIdBase}-port`} class="block text-xs font-medium text-text-muted mb-1.5">TCP Port</label>
-                            <input
-                              id={`${verifyIdBase}-port`}
-                              type="number"
-                              min="1"
-                              max="65535"
-                              value={verify.port}
-                              oninput={(e) => updateVMRestoreVerifySetting(vmItem.item_name, 'restore_verify_tcp_port', e.currentTarget.value)}
-                              class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
-                              placeholder="8123"
-                            />
+                        <div>
+                          <div class="block text-xs font-medium text-text-muted mb-1.5">
+                            <label for={`${verifyIdBase}-mode`}>Readiness Check</label>
+                            <Tooltip label="Readiness Check" text="Running State: quick check that the VM is powered on. QEMU Guest Agent: waits for the guest OS to respond. TCP Service: waits for a specific port to accept connections." />
                           </div>
+                          <select
+                            id={`${verifyIdBase}-mode`}
+                            value={verify.mode}
+                            onchange={(e) => updateVMRestoreVerifySetting(vmItem.item_name, 'restore_verify_mode', e.currentTarget.value)}
+                            class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
+                          >
+                            {#each vmRestoreVerifyModes as mode (mode.value)}
+                              <option value={mode.value}>{mode.label}</option>
+                            {/each}
+                          </select>
+                          <p class="text-xs text-text-dim mt-1">{vmRestoreVerifyModes.find((mode) => mode.value === verify.mode)?.description}</p>
+                        </div>
 
-                          <div class="sm:col-span-2">
-                            <label for={`${verifyIdBase}-host`} class="block text-xs font-medium text-text-muted mb-1.5">Host <span class="text-text-dim">(optional)</span></label>
-                            <input
-                              id={`${verifyIdBase}-host`}
-                              type="text"
-                              value={verify.host}
-                              oninput={(e) => updateVMRestoreVerifySetting(vmItem.item_name, 'restore_verify_tcp_host', e.currentTarget.value)}
-                              class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
-                              placeholder="Auto-detect from libvirt"
-                            />
-                            <p class="text-xs text-text-dim mt-1">Leave blank to let Vault ask libvirt for the guest address. Set an explicit host when the VM uses a fixed address or libvirt cannot report it.</p>
+                        {#if verify.mode !== 'running'}
+                          <div class="grid gap-4 sm:grid-cols-2">
+                            <div>
+                              <label for={`${verifyIdBase}-timeout`} class="block text-xs font-medium text-text-muted mb-1.5">Timeout</label>
+                              <div class="flex items-center gap-2">
+                                <input
+                                  id={`${verifyIdBase}-timeout`}
+                                  type="number"
+                                  min="1"
+                                  value={verify.timeout}
+                                  oninput={(e) => updateVMRestoreVerifySetting(vmItem.item_name, 'restore_verify_timeout_seconds', e.currentTarget.value)}
+                                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
+                                />
+                                <span class="text-xs text-text-dim shrink-0">seconds</span>
+                              </div>
+                            </div>
+
+                            {#if verify.mode === 'tcp'}
+                              <div>
+                                <label for={`${verifyIdBase}-port`} class="block text-xs font-medium text-text-muted mb-1.5">TCP Port</label>
+                                <input
+                                  id={`${verifyIdBase}-port`}
+                                  type="number"
+                                  min="1"
+                                  max="65535"
+                                  value={verify.port}
+                                  oninput={(e) => updateVMRestoreVerifySetting(vmItem.item_name, 'restore_verify_tcp_port', e.currentTarget.value)}
+                                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
+                                  placeholder="8123"
+                                />
+                              </div>
+
+                              <div class="sm:col-span-2">
+                                <label for={`${verifyIdBase}-host`} class="block text-xs font-medium text-text-muted mb-1.5">Host <span class="text-text-dim">(optional)</span></label>
+                                <input
+                                  id={`${verifyIdBase}-host`}
+                                  type="text"
+                                  value={verify.host}
+                                  oninput={(e) => updateVMRestoreVerifySetting(vmItem.item_name, 'restore_verify_tcp_host', e.currentTarget.value)}
+                                  class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
+                                  placeholder="Auto-detect from libvirt"
+                                />
+                                <p class="text-xs text-text-dim mt-1">Leave blank to let Vault ask libvirt for the guest address. Set an explicit host when the VM uses a fixed address or libvirt cannot report it.</p>
+                              </div>
+                            {/if}
                           </div>
                         {/if}
                       </div>
-                    {/if}
+                    {/each}
                   </div>
-                {/each}
+                </details>
+              </div>
+            {/if}
+
+            {#if hasContainers}
+              <details class="group">
+                {@render sectionSummary('containers', 'Container Settings, Mounts & Exclusions')}
+                <div class="space-y-4 mt-3 pl-6">
+                  <p class="text-xs text-text-dim">Choose which mount points each container backs up. Container backups include appdata mounts by default based on the configured <a href="#/settings/general" class="text-vault-text hover:underline">Appdata Path</a>. Non-appdata bind mounts (e.g. large media or library paths) and shared data are excluded by default to prevent accidental multi-terabyte backups, while Docker named volumes and appdata mounts remain included. You can check any overridable mount to include it. System paths (like /dev, /etc/localtime or raw disks) are never backed up and cannot be included.</p>
+                  {#each selectedContainerItems as cItem (cItem.item_name)}
+                    {@const currentExclusions = getExclusionPaths(cItem)}
+                    {@const preset = containerPresets[cItem.item_name]}
+                    {@const allPresetLoaded = preset ? preset.every(p => currentExclusions.includes(p)) : false}
+                    {@const mounts = containerMounts[cItem.item_name]}
+                    {@const exclId = `${uid}-cexcl-${cItem.item_name}`}
+                    <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
+                      <p class="text-sm font-medium text-text">{cItem.item_name}</p>
+
+                      <ContainerItemOverrides
+                        name={cItem.item_name}
+                        settings={parseItemSettings(cItem)}
+                        groups={jobContainerGroups}
+                        onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
+                      />
+
+                      <SQLiteBackupToggle
+                        name={cItem.item_name}
+                        itemType="container"
+                        settings={parseItemSettings(cItem)}
+                        onchange={(value) => updateSQLiteBackup('container', cItem.item_name, value)}
+                      />
+
+                      <!-- Database Dump (issues #259, #792). Offered only for containers
+                           discovery recognised as a database server. -->
+                      {#if isDatabaseContainer(cItem)}
+                        <DatabaseDumpToggle
+                          name={cItem.item_name}
+                          kind={getDatabaseKind(cItem)}
+                          checked={getDatabaseDump(cItem)}
+                          onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
+                        />
+                        {#if getDatabaseDump(cItem)}
+                          <!-- Custom Restore Drill image (#855). -->
+                          <DrillImageInput
+                            name={cItem.item_name}
+                            kind={getDatabaseKind(cItem)}
+                            value={parseItemSettings(cItem).drill_image || ''}
+                            onchange={(image) => updateContainerOverrides(cItem.item_name, { drill_image: image })}
+                            onvalidity={(valid) => setDrillImageValidity(cItem.item_name, valid)}
+                          />
+                        {/if}
+                      {/if}
+
+                      <!-- Mount point toggles -->
+                      {#if mounts === undefined}
+                        <p class="text-xs text-text-dim italic">Loading mount points…</p>
+                      {:else if mounts === null}
+                        <p class="text-xs text-text-dim italic">
+                          Mount points could not be read for this container. The backup still runs and will discover
+                          mounts dynamically at backup time according to your exclusion rules.
+                        </p>
+                      {:else if mounts.length === 0}
+                        <p class="text-xs text-text-dim italic">
+                          No bind mounts or named volumes detected. Vault still backs up this container's image,
+                          its configuration and its Unraid template, so it can be recreated exactly as it is now.
+                        </p>
+                      {:else}
+                        <div class="space-y-1.5">
+                          {#each mounts as mount (mount.destination)}
+                            {@const isOverridable = mount.auto_skip && mount.overridable}
+                            {@const included = isOverridable
+                              ? (isMountForceIncluded(cItem, mount.destination) && !isMountWholeExcluded(cItem, mount.destination))
+                              : (!mount.auto_skip && !isMountWholeExcluded(cItem, mount.destination))}
+                            {@const isDisabled = mount.auto_skip && !mount.overridable}
+                            <label class="flex items-start gap-2.5 py-1 {isDisabled ? 'opacity-60' : 'cursor-pointer'}">
+                              <input
+                                type="checkbox"
+                                class="mt-0.5 accent-vault"
+                                checked={included}
+                                disabled={isDisabled}
+                                onchange={(e) => {
+                                  if (isOverridable) {
+                                    toggleForceIncludeMount(cItem.item_name, mount.destination, e.currentTarget.checked)
+                                  } else {
+                                    toggleExcludedMount(cItem.item_name, mount.destination, e.currentTarget.checked)
+                                  }
+                                }}
+                              />
+                              <span class="min-w-0 flex-1">
+                                <span class="flex items-center gap-2 flex-wrap">
+                                  <span class="text-sm font-mono text-text">{mount.destination}</span>
+                                  {#if isOverridable && included}
+                                    <span class="text-2xs uppercase tracking-wide px-1.5 py-0.5 rounded bg-vault/15 text-vault-text border border-vault/30 font-medium">included (override)</span>
+                                  {:else if mount.auto_skip}
+                                    <span class="text-2xs uppercase tracking-wide px-1.5 py-0.5 rounded bg-surface-4 text-text-muted border border-border">auto-excluded</span>
+                                  {/if}
+                                  {#if mount.type === 'volume'}
+                                    <span class="text-2xs uppercase tracking-wide px-1.5 py-0.5 rounded bg-surface-4 text-text-muted border border-border">named volume</span>
+                                  {/if}
+                                </span>
+                                <span class="block text-xs text-text-dim font-mono truncate" title={mount.source}>{mount.source}{#if mount.auto_skip && mount.skip_reason} · {mount.skip_reason}{/if}</span>
+                              </span>
+                            </label>
+                          {/each}
+                        </div>
+                      {/if}
+
+                      <!-- Advisory notes/warnings for known apps (e.g. Immich DB) -->
+                      {#if containerPresetMeta[cItem.item_name]}
+                        {@const meta = containerPresetMeta[cItem.item_name]}
+                        {#each meta.warnings as warning, warningIndex (`${warning}:${warningIndex}`)}
+                          <div class="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+                            <svg aria-hidden="true" class="w-4 h-4 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/>
+                            </svg>
+                            <span>{warning}</span>
+                          </div>
+                        {/each}
+                        {#each meta.notes as note, noteIndex (`${note}:${noteIndex}`)}
+                          <p class="text-xs text-text-dim">{note}</p>
+                        {/each}
+                      {/if}
+
+                      <!-- Additional path exclusions (globs / subpaths) -->
+                      <div class="space-y-2 pt-1 border-t border-border/60">
+                        <label for={exclId} class="block text-xs font-medium text-text-muted">Additional path exclusions<span class="sr-only"> for {cItem.item_name}</span></label>
+                        <p id="{exclId}-help" class="text-xs text-text-dim">For subpaths within an included mount or glob patterns. One per line, e.g. /config/Cache or *.log.</p>
+                        {#if preset}
+                          <button
+                            type="button"
+                            disabled={allPresetLoaded}
+                            onclick={() => {
+                              const merged = [...new Set([...currentExclusions, ...preset])]
+                              updateExclusionPaths('container', cItem.item_name, merged)
+                            }}
+                            class="text-xs px-3 py-1.5 rounded-lg border transition-colors {allPresetLoaded ? 'border-success/30 text-success bg-success/10 cursor-default' : 'border-vault/30 text-vault-text hover:bg-vault/10 cursor-pointer'}"
+                          >
+                            {allPresetLoaded ? 'Recommended exclusions loaded' : 'Load recommended exclusions'}
+                          </button>
+                        {/if}
+
+                        <textarea
+                          id={exclId}
+                          aria-describedby="{exclId}-help"
+                          value={currentExclusions.join('\n')}
+                          oninput={(e) => {
+                            const paths = e.currentTarget.value.split('\n').map(p => p.trim()).filter(Boolean)
+                            updateExclusionPaths('container', cItem.item_name, paths)
+                          }}
+                          placeholder={`/config/Cache
+    *.log`}
+                          rows="3"
+                          class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text font-mono resize-y placeholder:text-text-muted"
+                        ></textarea>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </details>
+            {/if}
+
+            {#if hasFolders || hasFlash}
+              <details class="group">
+                {@render sectionSummary('folders', 'Folder Settings & Exclusions')}
+                <div class="space-y-4 mt-3 pl-6">
+                  <p class="text-xs text-text-dim">Exclude subpaths or glob patterns from folder/flash backups. One per line, e.g. .Recycle.Bin or *.log.</p>
+                  {#each selectedFolderItems as fItem (fItem.item_name)}
+                    {@const fExclId = `${uid}-fexcl-${fItem.item_name}`}
+                    <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
+                      <label for={fExclId} class="block text-sm font-medium text-text" title={itemDisplayLabel(fItem)}><span class="sr-only">Exclusions for </span>{itemDisplayLabel(fItem)}</label>
+                      {#if isFlashItem(fItem)}
+                        <FlashDriveOptions item={fItem} onchange={replaceFormItem} />
+                      {:else}
+                        <SQLiteBackupToggle
+                          name={itemDisplayLabel(fItem)}
+                          itemType="folder"
+                          settings={parseItemSettings(fItem)}
+                          onchange={(value) => updateSQLiteBackup('folder', fItem.item_name, value)}
+                        />
+                      {/if}
+                      {#if getRecommendedExclusions(fItem).length > 0}
+                        <p class="text-xs text-vault-text">Recycle Bin plugin detected "{getRecommendedExclusions(fItem).join(', ')}" excluded automatically. Edit below to change.</p>
+                      {/if}
+                      <textarea
+                        id={fExclId}
+                        value={getExclusionPaths(fItem).join('\n')}
+                        oninput={(e) => {
+                          const paths = e.currentTarget.value.split('\n').map(p => p.trim()).filter(Boolean)
+                          updateExclusionPaths('folder', fItem.item_name, paths)
+                        }}
+                        placeholder={`.Recycle.Bin
+    *.log`}
+                        rows="3"
+                        class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text font-mono resize-y placeholder:text-text-muted"
+                      ></textarea>
+                    </div>
+                  {/each}
+                </div>
+              </details>
+            {/if}
+          </section>
+        {/if}
+
+        <section aria-labelledby="{uid}-adv-alerts" class="space-y-3">
+          <h4 id="{uid}-adv-alerts" class="text-xs font-semibold uppercase tracking-wide text-text-dim">Alerts &amp; monitoring</h4>
+          <!-- Advanced: Notifications -->
+          <div class="relative">
+            {@render summaryTip("Notifications", "Notify On picks which backup outcomes alert. Each Notification Channel must also subscribe to the event. Never mutes this Job’s backup alerts on every channel.")}
+            <details class="group">
+              {@render sectionSummary('notifications', 'Notifications')}
+              <div class="mt-3 pl-6">
+                <label for="notify_on" class="block text-xs font-medium text-text-muted mb-1">Notify On</label>
+                <select
+                  id="notify_on"
+                  bind:value={form.notify_on}
+                  class="w-full sm:w-auto px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault"
+                >
+                  <option value="always">All backups (success &amp; failure)</option>
+                  <option value="failure">Failures only</option>
+                  <option value="never">Never</option>
+                </select>
+                <JobChannelPicker bind:selected={form.notification_channel_ids} />
               </div>
             </details>
           </div>
-        {/if}
 
-        {#if hasContainers}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Container Settings, Mounts &amp; Exclusions
-              {#if configured.containers}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="space-y-4 mt-3 pl-6">
-              <p class="text-xs text-text-dim">Choose which mount points each container backs up. Container backups include appdata mounts by default based on the configured <a href="#/settings/general" class="text-vault-text hover:underline">Appdata Path</a>. Non-appdata bind mounts (e.g. large media or library paths) and shared data are excluded by default to prevent accidental multi-terabyte backups, while Docker named volumes and appdata mounts remain included. You can check any overridable mount to include it. System paths (like /dev, /etc/localtime or raw disks) are never backed up and cannot be included.</p>
-              {#each selectedContainerItems as cItem (cItem.item_name)}
-                {@const currentExclusions = getExclusionPaths(cItem)}
-                {@const preset = containerPresets[cItem.item_name]}
-                {@const allPresetLoaded = preset ? preset.every(p => currentExclusions.includes(p)) : false}
-                {@const mounts = containerMounts[cItem.item_name]}
-                {@const exclId = `${uid}-cexcl-${cItem.item_name}`}
-                <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
-                  <p class="text-sm font-medium text-text">{cItem.item_name}</p>
+          <!-- Advanced: Dead Man's Switch (#788) -->
+          <div class="relative">
+            {#key editing?.id}
+              <JobDeadMansSwitch jobId={editing?.id ?? null} />
+            {/key}
+          </div>
 
-                  <ContainerItemOverrides
-                    name={cItem.item_name}
-                    settings={parseItemSettings(cItem)}
-                    groups={jobContainerGroups}
-                    onchange={(patch) => updateContainerOverrides(cItem.item_name, patch)}
+          <!-- Advanced: Anomaly sensitivity override (Task 19) – only when anomaly detection is enabled -->
+          {#if getAnomalyEnabled()}
+          <div class="relative">
+            {@render summaryTip("Anomaly sensitivity", "Override the global anomaly detection sensitivity for this job. '(default)' uses the value configured in Settings → General.")}
+            <details class="group">
+              {@render sectionSummary('anomaly', 'Anomaly sensitivity')}
+              <div class="mt-3 pl-6">
+                <label for="anomaly-sensitivity-override" class="block text-xs font-medium text-text-muted mb-1">
+                  Sensitivity <span class="text-text-dim">(blank = global default)</span>
+                </label>
+                <select
+                  id="anomaly-sensitivity-override"
+                  bind:value={form.anomaly_sensitivity}
+                  class="w-full sm:w-auto px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault"
+                >
+                  <option value="">(default)</option>
+                  <option value="strict">Strict – flag small deviations</option>
+                  <option value="balanced">Balanced</option>
+                  <option value="permissive">Permissive – flag large deviations only</option>
+                </select>
+              </div>
+            </details>
+          </div>
+          {/if}
+        </section>
+
+        <section aria-labelledby="{uid}-adv-automation" class="space-y-3">
+          <h4 id="{uid}-adv-automation" class="text-xs font-semibold uppercase tracking-wide text-text-dim">Performance &amp; automation</h4>
+          <!-- Advanced: Scripts -->
+          <div class="relative">
+            {@render summaryTip("Scripts", "Pre-backup scripts run before any containers are stopped. Post-backup scripts run after all items are backed up. Environment variables like VAULT_JOB_NAME and VAULT_STATUS are available.")}
+            <details class="group">
+              {@render sectionSummary('scripts', 'Scripts')}
+              <div class="space-y-4 mt-3 pl-6">
+                <ScriptBrowser bind:value={form.pre_script} label="Pre-Backup Script" placeholder="/path/to/script.sh" />
+                <ScriptBrowser bind:value={form.post_script} label="Post-Backup Script" placeholder="/path/to/script.sh" />
+              </div>
+            </details>
+          </div>
+
+          <!-- Advanced: Retry policy override (Task 11 – resilience hardening) -->
+          <div class="relative">
+            {@render summaryTip("Override retry policy", "Per-job retry settings that override the global defaults in Settings. Leave blank to use the global values. Failed runs are retried in the background after each delay.")}
+            <details class="group">
+              {@render sectionSummary('retry', 'Override retry policy')}
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
+                <div>
+                  <label for="retry-max-override" class="block text-xs font-medium text-text-muted mb-1">Max retries <span class="text-text-dim">(blank = global)</span></label>
+                  <input
+                    id="retry-max-override"
+                    type="number"
+                    min="0"
+                    max="10"
+                    bind:value={form.retry_max_override}
+                    placeholder="Global default"
+                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder:text-text-muted"
                   />
+                </div>
+                <div>
+                  <div class="block text-xs font-medium text-text-muted mb-1">Delays between retries <span class="text-text-dim">(blank = global)</span></div>
+                  <RetryDelaysEditor bind:value={form.retry_delays_override} placeholder="Use global default" />
+                </div>
+              </div>
+            </details>
+          </div>
 
-                  <SQLiteBackupToggle
-                    name={cItem.item_name}
-                    itemType="container"
-                    settings={parseItemSettings(cItem)}
-                    onchange={(value) => updateSQLiteBackup('container', cItem.item_name, value)}
-                  />
+          <!-- Advanced: Max parallel uploads (Task 12 – storage resilience) -->
+          <div class="relative">
+            {@render summaryTip("Upload concurrency", "How many files upload to the destination at once. Higher is faster on fast links; set to 1 for fragile or rate-limited remotes.")}
+            <details class="group">
+              {@render sectionSummary('concurrency', 'Upload concurrency')}
+              <div class="mt-3 pl-6">
+                <label for="job_parallel" class="block text-xs font-medium text-text-muted mb-1">
+                  Max parallel uploads <span class="text-text-dim">(1–16)</span>
+                </label>
+                <input
+                  id="job_parallel"
+                  type="number"
+                  min="1"
+                  max="16"
+                  bind:value={form.max_parallel_uploads}
+                  class="w-full sm:w-32 px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
+                />
+                <p class="text-xs text-text-dim mt-1">Higher values are faster on reliable high-bandwidth links. Lower to 1 for slow or rate-limited remotes to avoid dropped connections.</p>
+              </div>
+            </details>
+          </div>
 
-                  <!-- Database Dump (issues #259, #792). Offered only for containers
-                       discovery recognised as a database server. -->
-                  {#if isDatabaseContainer(cItem)}
-                    <DatabaseDumpToggle
-                      name={cItem.item_name}
-                      kind={getDatabaseKind(cItem)}
-                      checked={getDatabaseDump(cItem)}
-                      onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
+          <!-- Advanced: Deferred remote upload (#77) -->
+          {#if true}
+            {@const _selectedStorage = storageList.find(s => s.id === form.storage_dest_id)}
+            {@const _isLocalDest = !_selectedStorage || _selectedStorage.type === 'local'}
+            <div class="relative">
+              {@render summaryTip("Deferred Remote Upload", "Best for slow upload links. Stops, backs up, and restarts each container locally first, then uploads everything to the remote destination after all containers are running again. Requires sufficient local staging space.")}
+              <details class="group">
+                {@render sectionSummary('deferred', 'Deferred Remote Upload')}
+                <div class="mt-3 pl-6">
+                  <div class="flex items-start gap-3">
+                    <Switch
+                      native
+                      bind:checked={form.defer_remote_upload}
+                      disabled={_isLocalDest}
+                      id="job-defer-upload"
+                      aria-labelledby="defer-upload-label"
+                      aria-describedby="defer-upload-description"
+                      class="mt-0.5"
+                      title={_isLocalDest ? 'Only available when destination is remote' : ''}
                     />
-                    {#if getDatabaseDump(cItem)}
-                      <!-- Custom Restore Drill image (#855). -->
-                      <DrillImageInput
-                        name={cItem.item_name}
-                        kind={getDatabaseKind(cItem)}
-                        value={parseItemSettings(cItem).drill_image || ''}
-                        onchange={(image) => updateContainerOverrides(cItem.item_name, { drill_image: image })}
-                        onvalidity={(valid) => setDrillImageValidity(cItem.item_name, valid)}
-                      />
-                    {/if}
-                  {/if}
-
-                  <!-- Mount point toggles -->
-                  {#if mounts === undefined}
-                    <p class="text-xs text-text-dim italic">Loading mount points…</p>
-                  {:else if mounts === null}
-                    <p class="text-xs text-text-dim italic">
-                      Mount points could not be read for this container. The backup still runs and will discover
-                      mounts dynamically at backup time according to your exclusion rules.
-                    </p>
-                  {:else if mounts.length === 0}
-                    <p class="text-xs text-text-dim italic">
-                      No bind mounts or named volumes detected. Vault still backs up this container's image,
-                      its configuration and its Unraid template, so it can be recreated exactly as it is now.
-                    </p>
-                  {:else}
-                    <div class="space-y-1.5">
-                      {#each mounts as mount (mount.destination)}
-                        {@const isOverridable = mount.auto_skip && mount.overridable}
-                        {@const included = isOverridable
-                          ? (isMountForceIncluded(cItem, mount.destination) && !isMountWholeExcluded(cItem, mount.destination))
-                          : (!mount.auto_skip && !isMountWholeExcluded(cItem, mount.destination))}
-                        {@const isDisabled = mount.auto_skip && !mount.overridable}
-                        <label class="flex items-start gap-2.5 py-1 {isDisabled ? 'opacity-60' : 'cursor-pointer'}">
-                          <input
-                            type="checkbox"
-                            class="mt-0.5 accent-vault"
-                            checked={included}
-                            disabled={isDisabled}
-                            onchange={(e) => {
-                              if (isOverridable) {
-                                toggleForceIncludeMount(cItem.item_name, mount.destination, e.currentTarget.checked)
-                              } else {
-                                toggleExcludedMount(cItem.item_name, mount.destination, e.currentTarget.checked)
-                              }
-                            }}
-                          />
-                          <span class="min-w-0 flex-1">
-                            <span class="flex items-center gap-2 flex-wrap">
-                              <span class="text-sm font-mono text-text">{mount.destination}</span>
-                              {#if isOverridable && included}
-                                <span class="text-2xs uppercase tracking-wide px-1.5 py-0.5 rounded bg-vault/15 text-vault-text border border-vault/30 font-medium">included (override)</span>
-                              {:else if mount.auto_skip}
-                                <span class="text-2xs uppercase tracking-wide px-1.5 py-0.5 rounded bg-surface-4 text-text-muted border border-border">auto-excluded</span>
-                              {/if}
-                              {#if mount.type === 'volume'}
-                                <span class="text-2xs uppercase tracking-wide px-1.5 py-0.5 rounded bg-surface-4 text-text-muted border border-border">named volume</span>
-                              {/if}
-                            </span>
-                            <span class="block text-xs text-text-dim font-mono truncate" title={mount.source}>{mount.source}{#if mount.auto_skip && mount.skip_reason} · {mount.skip_reason}{/if}</span>
-                          </span>
-                        </label>
-                      {/each}
+                    <div>
+                      <label for="job-defer-upload" id="defer-upload-label" class="block text-sm text-text">Defer remote upload until all backups complete</label>
+                      <p id="defer-upload-description" class="text-xs text-text-dim mt-0.5">Backs up every container to local staging first and brings them all online before any data is sent to the remote destination. {_isLocalDest ? 'Only available when destination is remote (SFTP, SMB, NFS, S3, WebDAV).' : 'Per-file uploads are retried up to 3 times with exponential backoff (5s → 30s → 2m).'}</p>
                     </div>
-                  {/if}
-
-                  <!-- Advisory notes/warnings for known apps (e.g. Immich DB) -->
-                  {#if containerPresetMeta[cItem.item_name]}
-                    {@const meta = containerPresetMeta[cItem.item_name]}
-                    {#each meta.warnings as warning, warningIndex (`${warning}:${warningIndex}`)}
-                      <div class="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
-                        <svg aria-hidden="true" class="w-4 h-4 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/>
-                        </svg>
-                        <span>{warning}</span>
-                      </div>
-                    {/each}
-                    {#each meta.notes as note, noteIndex (`${note}:${noteIndex}`)}
-                      <p class="text-xs text-text-dim">{note}</p>
-                    {/each}
-                  {/if}
-
-                  <!-- Additional path exclusions (globs / subpaths) -->
-                  <div class="space-y-2 pt-1 border-t border-border/60">
-                    <label for={exclId} class="block text-xs font-medium text-text-muted">Additional path exclusions<span class="sr-only"> for {cItem.item_name}</span></label>
-                    <p id="{exclId}-help" class="text-xs text-text-dim">For subpaths within an included mount or glob patterns. One per line, e.g. /config/Cache or *.log.</p>
-                    {#if preset}
-                      <button
-                        type="button"
-                        disabled={allPresetLoaded}
-                        onclick={() => {
-                          const merged = [...new Set([...currentExclusions, ...preset])]
-                          updateExclusionPaths('container', cItem.item_name, merged)
-                        }}
-                        class="text-xs px-3 py-1.5 rounded-lg border transition-colors {allPresetLoaded ? 'border-success/30 text-success bg-success/10 cursor-default' : 'border-vault/30 text-vault-text hover:bg-vault/10 cursor-pointer'}"
-                      >
-                        {allPresetLoaded ? 'Recommended exclusions loaded' : 'Load recommended exclusions'}
-                      </button>
-                    {/if}
-
-                    <textarea
-                      id={exclId}
-                      aria-describedby="{exclId}-help"
-                      value={currentExclusions.join('\n')}
-                      oninput={(e) => {
-                        const paths = e.currentTarget.value.split('\n').map(p => p.trim()).filter(Boolean)
-                        updateExclusionPaths('container', cItem.item_name, paths)
-                      }}
-                      placeholder={`/config/Cache
-*.log`}
-                      rows="3"
-                      class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text font-mono resize-y placeholder:text-text-muted"
-                    ></textarea>
                   </div>
                 </div>
-              {/each}
+              </details>
             </div>
-          </details>
-        {/if}
+          {/if}
 
-        {#if hasFolders || hasFlash}
-          <details class="group">
-            <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-              <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-              Folder Settings &amp; Exclusions
-              {#if configured.folders}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">Configured</span>{/if}
-            </summary>
-            <div class="space-y-4 mt-3 pl-6">
-              <p class="text-xs text-text-dim">Exclude subpaths or glob patterns from folder/flash backups. One per line, e.g. .Recycle.Bin or *.log.</p>
-              {#each selectedFolderItems as fItem (fItem.item_name)}
-                {@const fExclId = `${uid}-fexcl-${fItem.item_name}`}
-                <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
-                  <label for={fExclId} class="block text-sm font-medium text-text" title={itemDisplayLabel(fItem)}><span class="sr-only">Exclusions for </span>{itemDisplayLabel(fItem)}</label>
-                  {#if isFlashItem(fItem)}
-                    <FlashDriveOptions item={fItem} onchange={replaceFormItem} />
-                  {:else}
-                    <SQLiteBackupToggle
-                      name={itemDisplayLabel(fItem)}
-                      itemType="folder"
-                      settings={parseItemSettings(fItem)}
-                      onchange={(value) => updateSQLiteBackup('folder', fItem.item_name, value)}
-                    />
-                  {/if}
-                  {#if getRecommendedExclusions(fItem).length > 0}
-                    <p class="text-xs text-vault-text">Recycle Bin plugin detected "{getRecommendedExclusions(fItem).join(', ')}" excluded automatically. Edit below to change.</p>
-                  {/if}
-                  <textarea
-                    id={fExclId}
-                    value={getExclusionPaths(fItem).join('\n')}
-                    oninput={(e) => {
-                      const paths = e.currentTarget.value.split('\n').map(p => p.trim()).filter(Boolean)
-                      updateExclusionPaths('folder', fItem.item_name, paths)
-                    }}
-                    placeholder={`.Recycle.Bin
-*.log`}
-                    rows="3"
-                    class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text font-mono resize-y placeholder:text-text-muted"
-                  ></textarea>
+          <div class="relative">
+            {@render summaryTip("Adaptive Backup", "Checks whether this job's containers, VMs, or folders are actively in use before each scheduled run. Busy workloads (e.g. Plex mid-stream, a folder still being written to) postpone the backup, re-checking every few minutes until idle — or until the max-postpone window elapses, when the backup runs anyway. Manual Run Now always runs immediately. Idle thresholds are configured in Settings.")}
+            <details class="group">
+              {@render sectionSummary('adaptive', 'Adaptive Backup')}
+              <div class="mt-3 pl-6">
+                <div class="flex items-start gap-3">
+                  <Switch
+                    native
+                    bind:checked={form.adaptive_enabled}
+                    label="Only back up when workloads are idle"
+                    class="mt-0.5"
+                  />
+                  <div>
+                    <p class="text-sm text-text">Only back up when workloads are idle</p>
+                    <p class="text-xs text-text-dim mt-0.5">Scheduled runs are postponed while containers or VMs are busy (CPU/network) or folders were recently written to, and retried automatically once things quiet down.</p>
+                  </div>
                 </div>
-              {/each}
-            </div>
-          </details>
-        {/if}
-
-        {#if !hasVMs && !hasContainers && !hasFolders && !hasFlash}
-          <p class="text-sm text-text-dim italic">No additional advanced settings for the selected items.</p>
-        {/if}
+              </div>
+            </details>
+          </div>
+        </section>
       </div>
 
     {/if}
@@ -3026,72 +3038,13 @@
       </div>
     {/if}
 
-    <!-- Navigation buttons -->
-    <div class="flex flex-col gap-3 pt-5 mt-5 border-t border-border">
-      <!-- Polite live region, linked to the buttons it explains (#688). Shown
-           only after an attempt to continue, never on first render. -->
-      <p id="{uid}-step-hint" role="status" class="text-xs text-warning flex items-center gap-1.5">
-        {#if attempted && navBlocked && navHint}
-          <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
-          {navHint}
-        {/if}
-      </p>
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          {#if !expressMode && step > 1}
-            <button type="button" onclick={() => step--} class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
-              Back
-            </button>
-          {:else}
-            <button type="button" onclick={requestCloseWizard} class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
-              Cancel
-            </button>
-          {/if}
-        </div>
-        <div class="flex gap-2">
-          {#if !expressMode && step < totalSteps}
-            <button
-              type="submit"
-              aria-disabled={!canNext}
-              aria-describedby="{uid}-step-hint"
-              class="px-5 py-2 max-lg:min-h-11 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
-            >
-              Next
-            </button>
-          {:else}
-            <!-- Final save is gated by the full validation (canSaveExpress), not
-                 just the current step, so jumping the stepper straight to Review
-                 can't save a job with a missing name/item/storage. -->
-            <button
-              type="button"
-              disabled={saving}
-              aria-disabled={!canSaveExpress}
-              aria-describedby="{uid}-step-hint"
-              onclick={() => trySave(true)}
-              class="px-4 py-2 max-lg:min-h-11 text-sm font-medium text-vault-text border border-vault/50 hover:bg-vault/10 rounded-lg transition-colors disabled:opacity-40 aria-disabled:opacity-40"
-            >
-              {editing ? 'Save & Run' : 'Create & Run Now'}
-            </button>
-            <button
-              type="submit"
-              disabled={saving}
-              aria-disabled={!canSaveExpress}
-              aria-describedby="{uid}-step-hint"
-              class="px-5 py-2 max-lg:min-h-11 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 aria-disabled:opacity-40"
-            >
-              {#if saving}Saving...{:else}{editing ? 'Save Changes' : 'Create Job'}{/if}
-            </button>
-          {/if}
-        </div>
-      </div>
-    </div>
   </form>
 </Modal>
 
 <!-- Add a destination without leaving the wizard (#687) -->
 <Modal show={addingStorage} title="Add Storage" size="lg" onclose={requestCloseAddStorage}>
   {#if addingStorage}
-    <StorageForm onsaved={onStorageAdded} oncancel={requestCloseAddStorage} ontoast={showToast} bind:dirty={addStorageDirty} />
+    <StorageForm onsaved={onStorageAdded} oncancel={requestCloseAddStorage} ontoast={showToast} bind:dirty={addStorageDirty} stickyActions />
   {/if}
 </Modal>
 
@@ -3224,13 +3177,34 @@
     {/if}
 </ConfirmDialog>
 
+<!-- A collapsed advanced section's <summary> row: chevron, title, value. -->
+{#snippet sectionSummary(key, title)}
+  <summary aria-describedby="{uid}-value-{key}" class="flex items-center gap-2 min-h-6 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+    <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+    {title}
+    {@render sectionValue(key)}
+  </summary>
+{/snippet}
+
+<!-- The current value of a collapsed advanced section, on its summary row
+     (#886). The <summary> names it with aria-describedby, so its accessible
+     name stays the title. Values that differ from the defaults are stronger. -->
+{#snippet sectionValue(key)}
+  <span
+    id="{uid}-value-{key}"
+    aria-hidden="true"
+    data-configured={configured[key] ? '' : undefined}
+    class="ml-auto shrink-0 max-w-[50%] truncate text-xs px-2 py-0.5 rounded-full bg-surface-4 {configured[key] ? 'font-semibold text-text' : 'font-medium text-text-muted'}"
+  >{summaries[key]}</span>
+{/snippet}
+
 <!-- A summary's "More info" trigger sits outside the <summary>, because a
      button inside one is a nested control (#608). It is laid over the summary
      row, after an invisible copy of the title, so it stays where it was. Only
      the button takes the pointer; everything else passes taps to the summary.
      Put it in a `relative` wrapper with the <details>. -->
 {#snippet summaryTip(title, text)}
-  <div class="summary-tip absolute top-0 left-0 flex items-center gap-2 text-sm font-medium pointer-events-none [&_button]:pointer-events-auto">
+  <div class="summary-tip absolute top-0 left-0 flex items-center gap-2 min-h-6 text-sm font-medium pointer-events-none [&_button]:pointer-events-auto">
     <span class="w-4 h-4 shrink-0" aria-hidden="true"></span>
     <span class="invisible" aria-hidden="true">{title}</span>
     <Tooltip label={title} {text} />

@@ -43,6 +43,12 @@ const FRESH_SUMMARY = summary([], {
   health_score: 0, recent_success: 0, last_success_at: null, pending_keys: ALL_ITEM_KEYS, total_items: 7, protection_pct: 0, success_rate: 0,
 });
 
+/**
+ * Nothing configured: the Welcome card is the only setup prompt, so no status
+ * banner shows (#885).
+ */
+export const FIRST_RUN: VaultMockOptions = { jobs: [], storage: [], healthSummary: FRESH_SUMMARY, historyRuns: [] };
+
 /** One mock configuration per banner state that needs no route overrides. */
 export const BANNER_STATES: { name: string; options: VaultMockOptions; title: string }[] = [
   { name: 'healthy', options: HEALTHY, title: 'Backups healthy' },
@@ -50,7 +56,6 @@ export const BANNER_STATES: { name: string; options: VaultMockOptions; title: st
   { name: 'failures', options: { healthSummary: summary(ALL_ITEM_KEYS, { recent_failed: 1 }), historyRuns: [run(1, 'failed')] }, title: 'Needs attention' },
   { name: 'warnings', options: { healthSummary: summary(ALL_ITEM_KEYS), historyRuns: [run(1, 'partial')] }, title: 'Needs attention' },
   { name: 'skipped runs', options: { healthSummary: summary(ALL_ITEM_KEYS, { recent_skipped: 2, health_score: 40 }), historyRuns: [run(1, 'skipped')] }, title: 'Needs attention' },
-  { name: 'first run, no storage', options: { jobs: [], storage: [], healthSummary: FRESH_SUMMARY, historyRuns: [] }, title: 'Set up your first backup' },
   { name: 'no jobs', options: { jobs: [], healthSummary: FRESH_SUMMARY, historyRuns: [] }, title: 'Create your first backup job' },
   { name: 'waiting for first backup', options: { healthSummary: FRESH_SUMMARY, historyRuns: [] }, title: 'No backups completed yet' },
   { name: 'replica healthy', options: { replica: true, ...HEALTHY }, title: 'Backups healthy' },

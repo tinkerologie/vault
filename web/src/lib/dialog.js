@@ -3,7 +3,7 @@
 // gives inertness and topmost-only Escape, and this adds what it does not:
 // a deterministic focus target on open, Tab wrapping, and focus restoration when
 // the dialog is removed from the DOM (native restoration only runs on close()).
-import { tick } from 'svelte'
+import { getContext, setContext, tick } from 'svelte'
 import { setEmbeddedModalOpen } from './embed.js'
 
 const TABBABLE = 'a[href], button, input, select, textarea, summary, [tabindex]'
@@ -247,4 +247,23 @@ export function createStepFocus() {
   }
   track.reset = () => { last = undefined }
   return track
+}
+
+const FOOTER_KEY = Symbol('modal-footer')
+
+/**
+ * Called by Modal: lets content rendered inside it supply the sticky footer (#883).
+ * @param {(snippet: import('svelte').Snippet | null) => void} set
+ */
+export function provideModalFooter(set) {
+  setContext(FOOTER_KEY, set)
+}
+
+/**
+ * The enclosing Modal's footer setter, or null outside a Modal. Call during
+ * component initialisation.
+ * @returns {((snippet: import('svelte').Snippet | null) => void) | null}
+ */
+export function modalFooter() {
+  return getContext(FOOTER_KEY) ?? null
 }

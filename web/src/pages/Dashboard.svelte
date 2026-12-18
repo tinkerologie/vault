@@ -21,10 +21,12 @@
   import ActivityTimeline from '../components/ActivityTimeline.svelte'
   import PullToRefresh from '../components/PullToRefresh.svelte'
   import LoadError from '../components/LoadError.svelte'
+  import DaemonOutage from '../components/DaemonOutage.svelte'
+  import { isDaemonUnreachable } from '../lib/daemon-outage.js'
   import { getAnomalyEnabled } from '../lib/settings.svelte.js'
   import { getAnomalies, listAllOpenAnomalies, setOpenList } from '../lib/anomalies.svelte.js'
   import { createDashboardLayout, SPAN_OPTIONS } from '../lib/dashboardLayout.svelte.js'
-  import { attentionCaption, attentionHref, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from '../lib/backupStatus.js'
+  import { attentionCaption, attentionHref, backupFailures, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from '../lib/backupStatus.js'
   import { classifyProtection, protectedPercent, protectionDot } from '../lib/protection.js'
   import { progressAnnouncement } from '../lib/progressAnnouncement.js'
   import { runStatusLabel } from '../lib/statusLabels.js'
@@ -47,6 +49,9 @@
 
   let loading = $state(true)
   let error = $state('')
+  // The daemon can't be reached (proxy 502, network failure): one outage surface
+  // replaces the status banner and the load error (#885).
+  let outage = $state(false)
   let health = $state(null)
   let jobs = $state([])
   let storage = $state([])
@@ -290,8 +295,10 @@
       retentionSummary = null
       retentionError = false
       error = ''
+      outage = false
     } catch (e) {
       error = e.message || 'Failed to load dashboard'
+      outage = isDaemonUnreachable(e)
     } finally {
       loading = false
     }
@@ -524,6 +531,8 @@
   // must still count: no panel may contradict the health tile.
   const runOutcomes = $derived(mergeRunCounts(countRunOutcomes(recentRuns), healthSummary))
   const recentFailures = $derived(runOutcomes.failures)
+  // The 3-2-1 card names failing backups, so failed restores stay out of it.
+  const failingBackups = $derived(backupFailures(recentRuns, healthSummary))
   const unhealthyDests = $derived(unhealthyStorage(storage))
   // Without the health summary nothing is known to be protected, so every item
   // would look unprotected. That's unknown, not a count of problems.
@@ -537,6 +546,10 @@
   const attentionCount = $derived(recentFailures + knownUnprotected + outOfDateCount + otherProblems)
   // A replica discovers nothing, so its counts come from the summary's job items.
   const statusCounts = $derived({ pending: pendingCount, protectedCount: totalProtected + outOfDateCount, total: totalItems })
+
+  // First run: nothing configured, so the Welcome card is the setup prompt. A
+  // replica keeps its banner, which explains where its data comes from.
+  const showWelcome = $derived(!loading && !error && storage.length === 0 && jobs.length === 0 && !isReplicaMode())
 
   const backupStatus = $derived(deriveBackupStatus({
     loading,
@@ -1177,7 +1190,7 @@
 
 {#snippet tThreeTwoOne()}
   {#if jobs.length > 0 && backupRuleOn}
-    <ComplianceBadge {storage} {jobs} {replicationSources} ondismiss={isReplicaMode() ? undefined : dismissBackupRule} goalSetting={settings.backup_rule_goal || ''} onGoalChange={isReplicaMode() ? undefined : setBackupRuleGoal} protectedCount={healthSummary?.protected_items ?? null} />
+    <ComplianceBadge {storage} {jobs} {replicationSources} ondismiss={isReplicaMode() ? undefined : dismissBackupRule} goalSetting={settings.backup_rule_goal || ''} onGoalChange={isReplicaMode() ? undefined : setBackupRuleGoal} protectedCount={healthSummary?.protected_items ?? null} failingRuns={failingBackups} unhealthyDestinations={unhealthyDests.length} />
   {:else}
     <div class="bg-surface-2 border border-border rounded-xl p-4 text-sm text-text-dim">
       {#if jobs.length === 0}
@@ -1259,7 +1272,7 @@
     <div class="px-4 py-3 border-b border-border flex items-center gap-2">
       <span class="w-6 h-6 rounded-lg bg-hue-purple-bg/15 text-hue-purple flex items-center justify-center shrink-0"><svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d={CATALOG.jobs.icon}/></svg></span>
       <span class="text-2xs font-semibold uppercase tracking-wider text-text-muted">Backup jobs</span>
-      <a href="#/jobs" class="ml-auto text-xs text-vault-text hover:underline font-medium">View all →</a>
+      <a href="#/jobs" class="hit-target ml-auto text-xs text-vault-text hover:underline font-medium">View all →</a>
     </div>
     {#if jobs.length === 0}
       <div class="px-5 py-8 text-center text-sm text-text-muted">No backup jobs configured</div>
@@ -1399,7 +1412,7 @@
           {/if}
         </div>
         {#if hasUnprotectedItems && !isReplicaMode()}
-          <a href="#/jobs" class="text-xs text-vault-text hover:underline transition-colors font-medium">+ Add to Backup</a>
+          <a href="#/jobs" class="hit-target text-xs text-vault-text hover:underline transition-colors font-medium">+ Add to Backup</a>
         {:else if fullyProtected || noTrackedWorkloads}
           <button onclick={toggleProtection} aria-expanded={protectionExpanded} class="flex items-center gap-1 text-xs font-medium text-text-muted hover:text-text transition-colors">
             {protectionExpanded ? 'Hide items' : 'Show items'}
@@ -1432,7 +1445,7 @@
                     type="button"
                     onclick={() => { showProtectedItems = !showProtectedItems }}
                     aria-expanded={showProtectedItems}
-                    class="flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
+                    class="hit-target flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
                   >
                     <svg aria-hidden="true" class="w-4 h-4 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] {showProtectedItems ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
                     <span class="tabular-nums">Protected items ({formatInt(totalProtected)})</span>
@@ -1459,7 +1472,7 @@
                   type="button"
                   onclick={() => { showIgnoredItems = !showIgnoredItems }}
                   aria-expanded={showIgnoredItems}
-                  class="flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
+                  class="hit-target flex items-center gap-2 text-sm font-medium text-text-muted hover:text-text transition-colors"
                 >
                   <svg aria-hidden="true" class="w-4 h-4 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] {showIgnoredItems ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
                   <span class="tabular-nums">Ignored ({formatInt(ignoredItems.length)})</span>
@@ -1839,14 +1852,20 @@
     </div>
   {/if}
 
-  <StatusBanner status={backupStatus} />
-  {#if !isReplicaMode() && healthSummary?.no_offsite_copy}
-    <div role="region" aria-label="No offsite copy" class="bg-warning/10 border border-warning/30 rounded-xl px-4 py-3 mb-4">
-      <OffsiteCopyWarning summary={healthSummary} onchange={refreshHealthSummary} />
-    </div>
-  {/if}
-  {#if !isReplicaMode()}
-    <DrillHealthSummary summary={healthSummary} />
+  {#if outage}
+    <DaemonOutage onretry={runDashboardReload} />
+  {:else}
+    <!-- The Welcome card is the first-run call to action, so the setup banner
+         would only repeat it (#885). -->
+    {#if !showWelcome}<StatusBanner status={backupStatus} />{/if}
+    {#if !isReplicaMode() && healthSummary?.no_offsite_copy}
+      <div role="region" aria-label="No offsite copy" class="bg-warning/10 border border-warning/30 rounded-xl px-4 py-3 mb-4">
+        <OffsiteCopyWarning summary={healthSummary} onchange={refreshHealthSummary} />
+      </div>
+    {/if}
+    {#if !isReplicaMode()}
+      <DrillHealthSummary summary={healthSummary} />
+    {/if}
   {/if}
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-progress-announcer>{progressAnnouncementText}</p>
 
@@ -1897,7 +1916,7 @@
     <Skeleton variant="stats" />
     <Skeleton variant="card" count={3} />
   {:else if error}
-    <LoadError title="Couldn't load the dashboard" message={error} onretry={runDashboardReload} />
+    {#if !outage}<LoadError title="Couldn't load the dashboard" message={error} onretry={runDashboardReload} />{/if}
   {:else if storage.length === 0 && jobs.length === 0}
     <Welcome onstart={() => navigate('/storage')} onrecover={isReplicaMode() ? undefined : () => navigate('/recover')} />
   {:else}

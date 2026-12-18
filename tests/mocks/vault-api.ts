@@ -1230,6 +1230,13 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     }
 
     // Activity Log
+    if (path.endsWith('/activity/count') && method === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ count: activityLogs.length }),
+      });
+    }
     if (path.includes('/activity')) {
       if (method === 'DELETE') {
         activityLogs = [];

@@ -133,6 +133,22 @@ describe('GlobalDeadMansSwitch', () => {
 })
 
 describe('JobDeadMansSwitch', () => {
+  /** The value its collapsed summary row shows and describes itself with (#886). */
+  const summaryValue = () => {
+    const summary = screen.getByTestId('job-dms').querySelector('summary')
+    return document.getElementById(summary.getAttribute('aria-describedby'))?.textContent.trim()
+  }
+
+  it('summarises the switch on its collapsed row (#886)', async () => {
+    const first = render(JobDeadMansSwitch, { jobId: null })
+    expect(summaryValue()).toBe('Not set')
+    first.unmount()
+    vi.mocked(api.getJobDeadMansSwitch).mockResolvedValue({ ...on, job_id: 7 })
+    render(JobDeadMansSwitch, { jobId: 7 })
+    await waitFor(() => expect(summaryValue()).toBe('On'))
+    expect(screen.getByTestId('job-dms').open).toBe(false)
+  })
+
   it('asks for the Job to be saved first', () => {
     render(JobDeadMansSwitch, { jobId: null })
     expect(screen.getByText(/Save the Job first/)).toBeTruthy()

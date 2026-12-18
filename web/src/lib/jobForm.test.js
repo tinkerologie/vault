@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { MAX_STOP_TIMEOUT_SECONDS, classifyJobDestinations, configuredSections, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink } from './jobForm.js'
+import { MAX_STOP_TIMEOUT_SECONDS, classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink } from './jobForm.js'
 
 const defaults = {
   retention_count: 5, retention_days: 30, keep_latest: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0,
@@ -62,6 +62,108 @@ describe('configuredSections', () => {
     const got = configuredSections({ ...defaults, items: [{ item_type: 'container', settings: '{bad' }, { item_type: 'vm' }] })
     expect(got.containers).toBe(false)
     expect(got.vmVerify).toBe(false)
+  })
+})
+
+describe('sectionSummaries (#886)', () => {
+  it('summarises every section of a default job', () => {
+    expect(sectionSummaries(defaults)).toEqual({
+      retention: 'Last 5 · 30 days',
+      ltr: 'Off',
+      verifySchedule: 'Off',
+      drillSchedule: 'Manual only',
+      fullSchedule: 'Off',
+      scripts: 'None',
+      notifications: 'Failures only',
+      verification: 'On',
+      retry: 'Global default',
+      anomaly: 'Global default',
+      concurrency: '3 at once',
+      deferred: 'Off',
+      adaptive: 'Off',
+      autoInclude: 'Off',
+      vmShutdown: '300 s · force off',
+      vmVerify: 'Running state',
+      containers: 'Defaults',
+      folders: 'Defaults',
+    })
+  })
+
+  // Jobs.svelte saves the form as-is: an emptied Keep Last or Keep For goes to
+  // the daemon as 0, which the runner reads as "no limit" (runner.go
+  // protectedRestorePointIDs), and both at 0 skip retention entirely.
+  it.each([
+    ['an emptied Keep Last', { retention_count: null }, 'No count limit · 30 days'],
+    ['a Keep Last of 0', { retention_count: 0 }, 'No count limit · 30 days'],
+    ['an emptied Keep For', { retention_days: null }, 'Last 5 · No age limit'],
+    ['both emptied', { retention_count: null, retention_days: undefined }, 'Keeps every backup'],
+  ])('says what saving %s keeps', (_name, change, want) => {
+    expect(sectionSummaries({ ...defaults, ...change }).retention).toBe(want)
+  })
+
+  it('summarises the values a job overrides', () => {
+    const got = sectionSummaries({
+      ...defaults,
+      retention_count: 7, retention_days: 14, keep_latest: 3, keep_weekly: 4, keep_yearly: 1,
+      verify_schedule: '0 4 * * 0', verify_mode: 'deep', drill_schedule: '0 5 * * 0', full_backup_schedule: '0 4 1 * *',
+      pre_script: '/boot/pre.sh', post_script: '/boot/post.sh', notify_on: 'always', notification_channel_ids: [1, 2],
+      verify_backup: false, retry_max_override: '1', retry_delays_override: '[30,120]', anomaly_sensitivity: 'strict',
+      max_parallel_uploads: 8, defer_remote_upload: true, adaptive_enabled: true, auto_include_containers: true,
+      vm_shutdown_timeout_seconds: 600, vm_shutdown_failure_policy: 'abort',
+      items: [
+        { item_type: 'vm', settings: '{"restore_verify_mode":"tcp"}' },
+        { item_type: 'vm', settings: '{}' },
+        { item_type: 'container', settings: { excluded_mounts: ['/data'] } },
+        { item_type: 'container', settings: { no_stop: true } },
+        { item_type: 'container', settings: {} },
+        { item_type: 'folder', settings: '{"exclude_paths":["*.log"]}' },
+      ],
+    })
+    expect(got).toMatchObject({
+      retention: 'Replaced by LTR',
+      ltr: '3 latest · 4 weekly · 1 yearly',
+      verifySchedule: 'On · Deep',
+      drillSchedule: 'Weekly',
+      fullSchedule: 'On',
+      scripts: 'Pre + post',
+      notifications: 'All backups · 2 channels',
+      verification: 'Off',
+      retry: '1 retry · custom delays',
+      anomaly: 'Strict',
+      concurrency: '8 at once',
+      deferred: 'On',
+      adaptive: 'On',
+      autoInclude: 'On',
+      vmShutdown: '600 s · abort',
+      vmVerify: '1 custom check',
+      containers: '2 customised',
+      folders: '1 customised',
+    })
+  })
+
+  it('counts every container and Flash Drive override as customised (Greptile on #903)', () => {
+    const job = (type, settings) => sectionSummaries({ ...defaults, items: [{ item_type: type, item_name: 'x', settings: JSON.stringify(settings) }] })
+    expect(job('container', { auto_update: 'on' }).containers).toBe('1 customised')
+    expect(job('container', { auto_update: 'off' }).containers).toBe('1 customised')
+    expect(job('container', { skip_backup: true }).containers).toBe('1 customised')
+    expect(job('container', { snapshot_resume: 'off' }).containers).toBe('1 customised')
+    expect(job('container', { auto_update: null, snapshot_resume: null, skip_backup: false }).containers).toBe('Defaults')
+    expect(job('folder', { preset: 'flash', flash_scope: 'config' }).folders).toBe('1 customised')
+    expect(job('folder', { preset: 'flash', include_logs: true }).folders).toBe('1 customised')
+    expect(job('folder', { preset: 'flash', flash_scope: 'full', include_logs: false }).folders).toBe('Defaults')
+  })
+
+  it('names one script, one channel, a custom drill schedule and a quick check', () => {
+    const got = sectionSummaries({
+      ...defaults, post_script: '/boot/post.sh', notify_on: 'never', notification_channel_ids: [4],
+      drill_schedule: '0 2 * * 1', verify_schedule: '0 4 * * *', retry_max_override: '0',
+    })
+    expect(got.scripts).toBe('Post-backup')
+    expect(got.notifications).toBe('Never · 1 channel')
+    expect(got.drillSchedule).toBe('Custom schedule')
+    expect(got.verifySchedule).toBe('On · Quick')
+    expect(got.retry).toBe('0 retries')
+    expect(sectionSummaries({ ...defaults, pre_script: '/x.sh' }).scripts).toBe('Pre-backup')
   })
 })
 

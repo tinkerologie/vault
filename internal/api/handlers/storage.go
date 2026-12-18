@@ -783,7 +783,7 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 	encrypted := strings.HasSuffix(dbPath, ".age")
 
 	if encrypted && req.Passphrase == "" {
-		respondError(w, http.StatusBadRequest, "this backup is encrypted — enter your backup password")
+		respondError(w, http.StatusBadRequest, "this backup is encrypted — enter your Backup Passphrase")
 		return
 	}
 	// No pre-check against the CURRENT db's passphrase hash here: the age
@@ -809,7 +809,7 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 		dec, derr := crypto.DecryptReader(req.Passphrase, rc)
 		if derr != nil {
 			if crypto.IsWrongPassphrase(derr) {
-				respondError(w, http.StatusBadRequest, "incorrect passphrase — check for typos; this is the encryption password you chose in Settings → Encryption on your old server")
+				respondError(w, http.StatusBadRequest, "incorrect passphrase — check for typos; this is the Backup Passphrase you set in Settings → Security on your old server")
 				return
 			}
 			respondInternalError(w, derr)
@@ -1067,7 +1067,7 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 	if req.Passphrase == "" && len(h.serverKey) > 0 {
 		if sealed, _ := h.db.GetSetting("encryption_passphrase_sealed", ""); sealed != "" {
 			if _, err := crypto.Unseal(h.serverKey, sealed); err != nil {
-				log.Printf("RestoreDB: restored DB has a sealed passphrase that cannot be unsealed with this server's key — re-enter it in Settings → Encryption")
+				log.Printf("RestoreDB: restored DB has a sealed passphrase that cannot be unsealed with this server's key — re-enter it in Settings → Security")
 			}
 		}
 	}

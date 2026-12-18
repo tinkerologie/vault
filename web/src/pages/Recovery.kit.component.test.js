@@ -32,7 +32,7 @@ afterEach(() => vi.restoreAllMocks())
 describe('Disaster Recovery page kit export', () => {
   it('exports with vault.key and refreshes the Server Key caution and export time', async () => {
     render(Recovery)
-    expect(await screen.findByText('Save a copy of vault.key, or set a backup password')).toBeTruthy()
+    expect(await screen.findByText('Save a copy of vault.key, or set a Backup Passphrase')).toBeTruthy()
     expect(screen.getByText('No kit exported yet.')).toBeTruthy()
 
     api.getHealthSummary.mockResolvedValue({ server_key_at_risk: false })
@@ -42,21 +42,21 @@ describe('Disaster Recovery page kit export', () => {
     await fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Include vault.key' }))
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Export kit' }))
 
-    await waitFor(() => expect(screen.queryByText('Save a copy of vault.key, or set a backup password')).toBeNull())
+    await waitFor(() => expect(screen.queryByText('Save a copy of vault.key, or set a Backup Passphrase')).toBeNull())
     expect(api.exportRecoveryKit).toHaveBeenCalledWith(true)
     expect(await screen.findByText(/Last exported/)).toBeTruthy()
   })
 
   it('keeps the page as it was when the refresh fails', async () => {
     render(Recovery)
-    await screen.findByText('Save a copy of vault.key, or set a backup password')
+    await screen.findByText('Save a copy of vault.key, or set a Backup Passphrase')
     api.getHealthSummary.mockRejectedValue(new Error('offline'))
     api.getSettings.mockRejectedValue(new Error('offline'))
     await fireEvent.click(screen.getByRole('button', { name: 'Export Disaster Recovery Kit' }))
     const dialog = await screen.findByRole('dialog', { name: 'Export Disaster Recovery Kit' })
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Export kit' }))
     await waitFor(() => expect(api.exportRecoveryKit).toHaveBeenCalledWith(false))
-    expect(screen.getByText('Save a copy of vault.key, or set a backup password')).toBeTruthy()
+    expect(screen.getByText('Save a copy of vault.key, or set a Backup Passphrase')).toBeTruthy()
   })
 
   it('is not offered on a read-only replica', async () => {

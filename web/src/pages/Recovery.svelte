@@ -232,9 +232,9 @@
   </div>
 
   <nav aria-label="On this page" class="mb-6 flex flex-wrap gap-x-4 gap-y-1 text-sm">
-    <a href="#/recovery/overview" class="text-vault-text hover:underline">Overview</a>
-    <a href="#/recovery/drills" class="text-vault-text hover:underline">Restore Drills</a>
-    <a href="#/recovery/drill-settings" class="text-vault-text hover:underline">Drill settings</a>
+    <a href="#/recovery/overview" class="hit-target text-vault-text hover:underline">Overview</a>
+    <a href="#/recovery/drills" class="hit-target text-vault-text hover:underline">Restore Drills</a>
+    <a href="#/recovery/drill-settings" class="hit-target text-vault-text hover:underline">Drill settings</a>
   </nav>
 
   <div id="overview" class="scroll-mt-4"></div>
@@ -307,11 +307,11 @@
         <ul class="space-y-2">
           {#if serverKeyAtRisk}
             <li class="text-sm text-text" data-server-key-caution>
-              <p class="font-medium">Save a copy of vault.key, or set a backup password</p>
-              <p class="text-xs text-text-muted mt-0.5">No backup password is set, so vault.key is the only way to open your deduplicated backups, and it lives on the flash drive this server would lose.</p>
+              <p class="font-medium">Save a copy of vault.key, or set a Backup Passphrase</p>
+              <p class="text-xs text-text-muted mt-0.5">No Backup Passphrase is set, so vault.key is the only way to open your deduplicated backups, and it lives on the flash drive this server would lose.</p>
               <div class="flex flex-wrap items-center gap-3 mt-1.5">
-                <a href="#{SERVER_KEY_HREF}" class="text-xs text-vault-text hover:underline font-medium">Download vault.key in Settings →</a>
-                <button type="button" onclick={acknowledgeServerKey} disabled={keyAcknowledging} class="text-xs font-medium text-text-muted hover:text-text underline disabled:opacity-50">
+                <a href="#{SERVER_KEY_HREF}" class="hit-target text-xs text-vault-text hover:underline font-medium">Download vault.key in Settings →</a>
+                <button type="button" onclick={acknowledgeServerKey} disabled={keyAcknowledging} class="hit-target text-xs font-medium text-text-muted hover:text-text underline disabled:opacity-50">
                   {keyAcknowledging ? 'Saving…' : 'I keep a copy elsewhere'}
                 </button>
                 {#if keyAckError}<span class="text-xs text-danger" role="alert">{keyAckError}</span>{/if}
@@ -335,7 +335,7 @@
           {/each}
         </ul>
         {#if protection.known && counts.unprotected > 0}
-          <a href="#/jobs" class="action-link mt-3 inline-block text-xs text-vault-text hover:underline font-medium">
+          <a href="#/jobs" class="action-link hit-target mt-3 text-xs text-vault-text hover:underline font-medium">
             Configure backup jobs →
           </a>
         {/if}

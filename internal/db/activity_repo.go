@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"strings"
 )
@@ -109,6 +110,16 @@ func (d *DB) ExistingJobRunIDs(ids []int64) (map[int64]struct{}, error) {
 		existing[id] = struct{}{}
 	}
 	return existing, rows.Err()
+}
+
+// CountActivityLogs returns how many activity log entries there are, across
+// every category. The Logs page states it before a purge (#888).
+func (d *DB) CountActivityLogs(ctx context.Context) (int64, error) {
+	var n int64
+	if err := d.QueryRowContext(ctx, "SELECT COUNT(*) FROM activity_log").Scan(&n); err != nil {
+		return 0, fmt.Errorf("count activity logs: %w", err)
+	}
+	return n, nil
 }
 
 // DeleteOldActivityLogs removes entries older than the specified number of days.

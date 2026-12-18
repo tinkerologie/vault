@@ -79,10 +79,16 @@
 </script>
 
 <details class="group" data-testid="job-dms">
-  <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+  <summary aria-describedby="{uid}-value" class="flex items-center gap-2 min-h-6 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
     <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" /></svg>
     Dead Man’s Switch
-    {#if saved?.configured}<span class="ml-auto shrink-0 text-xs font-medium px-2 py-0.5 rounded-full bg-surface-4 text-text-muted">{saved.enabled ? 'On' : 'Off'}</span>{/if}
+    <!-- The current value on the collapsed row (#886), as in Jobs.svelte. -->
+    <span
+      id="{uid}-value"
+      aria-hidden="true"
+      data-configured={saved?.configured ? '' : undefined}
+      class="ml-auto shrink-0 text-xs px-2 py-0.5 rounded-full bg-surface-4 {saved?.configured ? 'font-semibold text-text' : 'font-medium text-text-muted'}"
+    >{saved?.configured ? (saved.enabled ? 'On' : 'Off') : 'Not set'}</span>
   </summary>
   <div class="mt-3 pl-6 space-y-4">
     <p class="text-xs text-text-muted">Checks in with an external monitor after each Backup Run of this Job: healthy on success, fail on a Partial Backup or a failure once retries are used up. Cancelling a run after it starts sends nothing more, so Healthchecks.io alerts when its grace time runs out.</p>

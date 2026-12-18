@@ -8,6 +8,7 @@
   import { isRemoteKeyClient } from '../lib/auth.svelte.js'
   import ApiKeyLocalOnlyNotice from '../components/ApiKeyLocalOnlyNotice.svelte'
   import AssistantKeys from '../components/AssistantKeys.svelte'
+  import RatingDots from '../components/RatingDots.svelte'
   import Toast from '../components/Toast.svelte'
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import Spinner from '../components/Spinner.svelte'
@@ -1936,11 +1937,11 @@
             <p class="text-sm font-medium text-text">Download vault.key</p>
             <p class="text-xs text-text-muted mt-0.5">
               Keep a copy somewhere other than this server. If the flash drive is lost, deduplicated backups open only with
-              this file, or with the backup passphrase if one was set when they ran.
+              this file, or with the Backup Passphrase if one was set when they ran.
             </p>
             <p class="text-xs text-warning mt-1">Anyone with this file and access to your backup storage can read your deduplicated backups.</p>
             {#if !encryptionEnabled}
-              <p class="text-xs text-danger mt-1">No backup password is set, so this file is the only way to open your deduplicated backups if this server is lost.</p>
+              <p class="text-xs text-danger mt-1">No Backup Passphrase is set, so this file is the only way to open your deduplicated backups if this server is lost.</p>
             {/if}
           </div>
           {#if !isRemoteKeyClient()}
@@ -2161,7 +2162,7 @@
           <h2 class="text-base font-semibold text-text">Restore Drills</h2>
           <p class="text-xs text-text-muted mt-0.5">The Restore Drills switch and the limits of the throwaway database containers are on the Disaster Recovery page, next to the drills.</p>
         </div>
-        <a href="#/recovery/drill-settings" class="action-link shrink-0 text-sm text-vault-text hover:underline font-medium">Open Drill settings</a>
+        <a href="#/recovery/drill-settings" class="action-link hit-target self-start sm:self-auto shrink-0 text-sm text-vault-text hover:underline font-medium">Open Drill settings</a>
       </div>
 
       <!-- History Retention -->
@@ -2267,66 +2268,30 @@
                     <span class="ml-1.5 text-2xs px-1.5 py-0.5 rounded bg-vault/20 text-vault-text font-semibold uppercase">recommended</span>
                   </td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={4} tone="success" />
                   </td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={4} tone="info" />
                   </td>
                   <td class="py-2 text-xs text-text-muted">Best all-rounder. Fast compression & decompression with strong ratios. Industry standard for backups.</td>
                 </tr>
                 <tr class="border-b border-border/50">
                   <td class="py-2 pr-4 font-medium">Gzip</td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={3} tone="success" />
                   </td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-info"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={3} tone="info" />
                   </td>
                   <td class="py-2 text-xs text-text-muted">Universal compatibility. Moderate speed. Good if restoring on systems without zstd.</td>
                 </tr>
                 <tr>
                   <td class="py-2 pr-4 font-medium">None</td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                      <div class="w-2 h-2 rounded-full bg-success"></div>
-                    </div>
+                    <RatingDots value={5} tone="success" />
                   </td>
                   <td class="py-2 pr-4">
-                    <div class="flex gap-0.5">
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                      <div class="w-2 h-2 rounded-full bg-surface-4"></div>
-                    </div>
+                    <RatingDots value={0} tone="info" />
                   </td>
                   <td class="py-2 text-xs text-text-muted">Fastest backup/restore. Use when storage space is not a concern or data is already compressed.</td>
                 </tr>

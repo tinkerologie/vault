@@ -1,11 +1,16 @@
 <script>
-  import { closeOnBackdropClick, modalDialog } from '../lib/dialog.js'
+  import { closeOnBackdropClick, modalDialog, provideModalFooter } from '../lib/dialog.js'
   import { ICONS } from '../lib/icons.js'
 
   // The only dialog implementation: everything modal composes this component.
   // With a `title` it renders the standard header and padded body. Without one,
   // the content owns its whole layout and names the dialog through `label` or
   // `labelledby`. A descendant marked `data-autofocus` takes initial focus.
+  // An optional `footer` renders below the scroll body, so its actions stay in
+  // view however long the content is (#883). Footer buttons sit outside any
+  // form in the body: link a submit button with the native `form` attribute.
+  // Content rendered inside the modal can supply the footer instead through
+  // `modalFooter()` from lib/dialog.js; an explicit `footer` wins.
   /** @type {{
    *   show: boolean,
    *   title?: string,
@@ -19,6 +24,7 @@
    *   onclose?: () => void,
    *   children?: import('svelte').Snippet,
    *   stepper?: import('svelte').Snippet,
+   *   footer?: import('svelte').Snippet,
    * }} */
   let {
     show = false,
@@ -33,7 +39,13 @@
     onclose = () => {},
     children,
     stepper,
+    footer,
   } = $props()
+
+  /** @type {import('svelte').Snippet | null} */
+  let contentFooter = $state(null)
+  provideModalFooter((snippet) => { contentFooter = snippet })
+  const activeFooter = $derived(footer ?? contentFooter)
 
   const titleId = $props.id()
   const sizeClass = { default: 'max-w-lg', md: 'max-w-md', lg: 'max-w-2xl' }
@@ -69,9 +81,14 @@
           {@render stepper()}
         </div>
       {/if}
-      <div class={title ? 'px-6 py-4 overflow-y-auto overflow-x-hidden overscroll-contain flex-1' : 'flex flex-col min-h-0 flex-1 overscroll-contain'}>
+      <div data-modal-body class={title ? 'px-6 py-4 overflow-y-auto overflow-x-hidden overscroll-contain flex-1' : 'flex flex-col min-h-0 flex-1 overscroll-contain'}>
         {@render children?.()}
       </div>
+      {#if activeFooter}
+        <div data-modal-footer class="shrink-0 px-6 py-4 border-t border-border bg-surface-2 {isSheet ? '' : 'rounded-b-xl'}">
+          {@render activeFooter()}
+        </div>
+      {/if}
     </div>
   </dialog>
 {/if}
