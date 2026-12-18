@@ -28,7 +28,12 @@
     validateLocalPath = null, // optional (path) => string extra local-path validator
     dirty = $bindable(false), // true once any field differs from how it opened (#687)
     stickyActions = false, // inside a Modal, render the actions in its sticky footer (#883)
+    // 'recovery': Disaster Recovery Step 1 only connects to existing backups,
+    // so the write-time options (staging, write speed, offsite, dedup) are
+    // hidden and a new destination saves their neutral defaults (#887).
+    mode = 'default',
   } = $props()
+  const recovery = $derived(mode === 'recovery')
 
   // Instance-safe ids for the checkbox title/description pairs: the form can be
   // mounted more than once (Storage modal, Recover wizard).
@@ -129,6 +134,12 @@
     return localStoragePathProblem(p) || (validateLocalPath ? validateLocalPath(p) : '')
   }
   let localPathProblem = $derived(form.type === 'local' ? validateLocal(form.config.path) : '')
+  // An empty path is only a problem once the user has been in the field or
+  // tried to save; until then the neutral hint shows (#887, F15).
+  let pathTouched = $state(false)
+  let showPathProblem = $derived(
+    !!localPathProblem && (pathTouched || !!pathError || !!(form.config.path ?? '').trim()),
+  )
 
   async function saveStorage() {
     if (saving) return
@@ -149,19 +160,24 @@
     }
     saving = true
     try {
+      // A new recovery connection saves neutral write-time values; when it
+      // updates, the hidden fields still hold the destination's own values.
+      const neutral = recovery && !init
+      const config = configForServer()
+      if (neutral) config.bandwidth_limit_mbps = 0
       const payload = {
         name: form.name,
         type: form.type,
-        config: JSON.stringify(configForServer()),
+        config: JSON.stringify(config),
         // Top-level: stored as its own column on storage_destinations.
         // Immutable after creation (UI gates the toggle when editing).
-        dedup_enabled: !!form.dedup_enabled,
+        dedup_enabled: !neutral && !!form.dedup_enabled,
         // Preserve the current DB fan-out value through modal saves so
         // editing other fields doesn't accidentally disable it. New
         // destinations default to false.
         backup_database_enabled: !!form.backup_database_enabled,
-        stage_beside_destination: form.type === 'local' ? !!form.stage_beside_destination : false,
-        counts_as_offsite: offsiteValue(form.offsite),
+        stage_beside_destination: !neutral && form.type === 'local' ? !!form.stage_beside_destination : false,
+        counts_as_offsite: neutral ? null : offsiteValue(form.offsite),
       }
       let result
       if (init) {
@@ -318,15 +334,16 @@
   <!-- Dynamic config fields per type -->
   {#key form.type}
   {#if form.type === 'local'}
-    <div>
+    <div oninput={() => (pathTouched = true)} onfocusout={() => (pathTouched = true)}>
       <label for="{uid}-path" class="block text-sm font-medium text-text-muted mb-1.5">Path</label>
       <PathBrowser bind:value={form.config.path} validate={validateLocal} id="{uid}-path" describedby="{uid}-path-hint" invalid={!!pathError && !!localPathProblem} />
-      {#if localPathProblem}
+      {#if showPathProblem}
         <p id="{uid}-path-hint" class="text-xs {pathError ? 'text-danger' : 'text-warning'} mt-1.5" data-testid="local-path-hint">{localPathProblem}</p>
       {:else}
         <p id="{uid}-path-hint" class="text-xs text-text-dim mt-1.5">Use a dedicated folder. Deleting this destination with its files removes only Vault's backups.</p>
       {/if}
     </div>
+    {#if !recovery}
     <label class="flex items-start gap-2 text-sm text-text-muted">
       <input type="checkbox" bind:checked={form.stage_beside_destination} class="accent-vault mt-1"
         aria-labelledby="{uid}-stage-title" aria-describedby="{uid}-stage-desc" />
@@ -337,6 +354,7 @@
         </span>
       </span>
     </label>
+    {/if}
   {:else if form.type === 'sftp'}
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
       <div class="sm:col-span-2">
@@ -639,6 +657,7 @@
   {/if}
   {/key}
 
+  {#if !recovery}
   <!-- Universal: bandwidth/write-rate throttling. For network destinations
        this protects the internet uplink; for local destinations it caps the
        disk write rate so streaming apps (Plex, Jellyfin) reading from the
@@ -696,6 +715,7 @@
       </span>
     </label>
   </div>
+  {/if}
 
   {#if !actionsInFooter}
     {@render actions()}

@@ -14,7 +14,7 @@
 
   const STEPS = [
     { n: 1, label: 'Connect storage' },
-    { n: 2, label: 'Backup password' },
+    { n: 2, label: 'Backup Passphrase' },
     { n: 3, label: 'Restore' },
     { n: 4, label: 'Check paths' },
     { n: 5, label: 'Done' },
@@ -110,7 +110,7 @@
       await api.restoreDB(dest.id, selected.path, passphrase, true)
       step = 3
     } catch (e) {
-      passError = e.message || "That password didn't match. Check for typos — this is the encryption password you chose in Settings → Encryption on your old server."
+      passError = e.message || "That passphrase didn't match. Check for typos — this is the Backup Passphrase you set in Settings → Security on your old server."
     } finally {
       verifying = false
     }
@@ -196,7 +196,7 @@
   <h1 class="text-2xl font-bold text-text">Recover Vault</h1>
   <p class="text-sm text-text-muted mt-1 mb-6">
     Bring back your jobs, storage and history from a backup. You'll need access to your backup storage
-    and your backup password — nothing from the old server.
+    and your Backup Passphrase — nothing from the old server.
   </p>
 
   <!-- Step indicator -->
@@ -237,6 +237,7 @@
       {#key dest?.id}
         <StorageForm
           initial={dest}
+          mode="recovery"
           submitLabel="Connect"
           onsaved={onDestinationSaved}
           oncancel={() => navigate('/recovery')}
@@ -247,13 +248,13 @@
 
   {:else if step === 2}
     <div class="bg-surface-2 border border-border rounded-xl p-5">
-      <h2 data-step-heading tabindex="-1" class="text-base font-semibold text-text mb-1 outline-none">Enter your backup password</h2>
+      <h2 data-step-heading tabindex="-1" class="text-base font-semibold text-text mb-1 outline-none">Enter your Backup Passphrase</h2>
       <p class="text-sm text-text-muted mb-4">
-        This is the encryption password you chose when you set up encryption on your old server
-        (Settings → Encryption). It's the only thing you need from before.
+        This is the Backup Passphrase you set when you turned on encryption on your old server
+        (Settings → Security). It's the only thing you need from before.
       </p>
       <form onsubmit={(e) => { e.preventDefault(); if (passphrase && !verifying) verifyPassword() }}>
-        <label for="recover-pass" class="block text-sm font-medium text-text-muted mb-1.5">Your backup password</label>
+        <label for="recover-pass" class="block text-sm font-medium text-text-muted mb-1.5">Your Backup Passphrase</label>
         <PasswordInput id="recover-pass" bind:value={passphrase} bind:show={showPass}
           aria-invalid={passError ? 'true' : undefined}
           aria-describedby={passError ? 'recover-pass-error' : undefined}
@@ -262,7 +263,7 @@
           <p id="recover-pass-error" class="text-sm text-danger mt-2">{passError}</p>
         {/if}
         {#if verifying}
-          <p class="text-sm text-text-muted mt-2">Checking your password — this takes a few seconds by design.</p>
+          <p class="text-sm text-text-muted mt-2">Checking your passphrase — this takes a few seconds by design.</p>
         {/if}
         <div class="flex items-center justify-between mt-5 pt-4 border-t border-border">
           <button type="button" class="btn btn-ghost" onclick={goBack}>Back</button>
@@ -281,8 +282,8 @@
       </p>
       {#if !anyEncrypted}
         <p class="text-xs text-text-dim mb-4">
-          These backups aren't encrypted, so no password is needed. To encrypt future
-          backups, set a backup password in Settings → Encryption after you finish.
+          These backups aren't encrypted, so no passphrase is needed. To encrypt future
+          backups, set a Backup Passphrase in Settings → Security after you finish.
         </p>
       {/if}
       <fieldset class="space-y-2">
@@ -329,11 +330,11 @@
       <div class="bg-surface-2 border border-border rounded-xl p-5 mb-4">
         <h2 data-step-heading tabindex="-1" class="text-base font-semibold text-text mb-1 outline-none">Deduplicated backups</h2>
         {#each unlockedDedup as r (r.storage_id)}
-          <p class="text-sm text-success">✓ {r.name}: unlocked with your backup password.</p>
+          <p class="text-sm text-success">✓ {r.name}: unlocked with your Backup Passphrase.</p>
         {/each}
         {#if lockedDedup.length > 0}
           <p class="text-sm text-text-muted mt-2 mb-2">
-            These were made by a server with a different vault.key. Enter the backup password that was set when they ran,
+            These were made by a server with a different vault.key. Enter the Backup Passphrase that was set when they ran,
             or copy the original vault.key to /boot/config/plugins/vault/ and restart Vault.
           </p>
           <ul class="text-sm mb-3">
@@ -342,7 +343,7 @@
             {/each}
           </ul>
           <form class="flex items-center gap-2" onsubmit={(e) => { e.preventDefault(); if (dedupPass && !dedupUnlocking) unlockDedup(dedupPass) }}>
-            <label class="sr-only" for="dedup-pass">Backup password</label>
+            <label class="sr-only" for="dedup-pass">Backup Passphrase</label>
             <div class="flex-1 min-w-0">
               <PasswordInput id="dedup-pass" bind:value={dedupPass}
                 class="w-full px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text max-lg:min-h-11" />
@@ -411,8 +412,8 @@
       <h2 data-step-heading tabindex="-1" class="text-xl font-bold text-text mb-2 outline-none">Vault is back</h2>
       <p class="text-sm text-text-muted max-w-md mx-auto mb-6">
         Recovered {summary.jobs} job(s) and {summary.storage} storage destination(s).
-        To bring files, containers or VMs back, use the normal Restore page. And store your backup
-        password somewhere safe off this server — it's the one thing recovery always needs.
+        To bring files, containers or VMs back, use the normal Restore page. And store your Backup
+        Passphrase somewhere safe off this server — it's the one thing recovery always needs.
       </p>
       {#if lockedCredentials > 0}
         <p class="text-sm text-warning max-w-md mx-auto mb-6" role="alert">

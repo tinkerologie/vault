@@ -331,15 +331,19 @@ test.describe('screen reader polish (#608)', () => {
     await audit(page, 'Replication row actions');
   });
 
-  async function checkStorageCheckboxes(page: Page, scope: Locator, label: string) {
-    const stage = scope.getByRole('checkbox', { name: 'Stage temporary backups beside this destination', exact: true });
-    await expect(stage).toHaveAccessibleDescription(/Prefers a hidden \.vault-stage folder/);
-    const dedup = scope.getByRole('checkbox', { name: 'Enable deduplication', exact: true });
-    await expect(dedup).toHaveAccessibleDescription(/Stores only changed data blocks/);
-    for (const box of [stage, dedup]) {
-      await box.focus();
-      await page.keyboard.press('Space');
-      await expect(box).toBeChecked();
+  // Recovery mode hides the write-time checkboxes (#887), so only the
+  // connection checkboxes are checked there.
+  async function checkStorageCheckboxes(page: Page, scope: Locator, label: string, { recovery = false } = {}) {
+    if (!recovery) {
+      const stage = scope.getByRole('checkbox', { name: 'Stage temporary backups beside this destination', exact: true });
+      await expect(stage).toHaveAccessibleDescription(/Prefers a hidden \.vault-stage folder/);
+      const dedup = scope.getByRole('checkbox', { name: 'Enable deduplication', exact: true });
+      await expect(dedup).toHaveAccessibleDescription(/Stores only changed data blocks/);
+      for (const box of [stage, dedup]) {
+        await box.focus();
+        await page.keyboard.press('Space');
+        await expect(box).toBeChecked();
+      }
     }
     await audit(page, `${label} local`);
 
@@ -377,7 +381,7 @@ test.describe('screen reader polish (#608)', () => {
 
     // The Recover wizard reuses the same form.
     await page.goto('/#/recover');
-    await checkStorageCheckboxes(page, page.getByRole('main'), 'Recover wizard');
+    await checkStorageCheckboxes(page, page.getByRole('main'), 'Recover wizard', { recovery: true });
   });
 
   for (const viewport of VIEWPORTS) {
