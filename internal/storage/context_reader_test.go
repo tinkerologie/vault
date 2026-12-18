@@ -742,6 +742,13 @@ func TestWebDAVAdapter_ContextReaderAndConcurrency(t *testing.T) {
 	f.set(func(w http.ResponseWriter, r *http.Request) bool {
 		if strings.HasSuffix(r.URL.Path, webDAVManifestSuffix) {
 			wd2Cancel()
+			// Hold the response until the client gives up, so it can only
+			// finish by seeing the cancellation (#897).
+			select {
+			case <-r.Context().Done():
+			case <-stopHandlers:
+			}
+			return true
 		}
 		return false
 	})
@@ -759,6 +766,11 @@ func TestWebDAVAdapter_ContextReaderAndConcurrency(t *testing.T) {
 	f.set(func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, webDAVManifestSuffix) {
 			listManCancel()
+			select {
+			case <-r.Context().Done():
+			case <-stopHandlers:
+			}
+			return true
 		}
 		return false
 	})
