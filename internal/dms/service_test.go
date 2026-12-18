@@ -597,7 +597,13 @@ func TestRunRetriesAFailedGlobalRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { f.svc.Run(ctx); close(done) }()
-	testutil.Eventually(t, func() bool { return len(f.fake.got()) == 1 }, 0)
+	// Wait for the recorded outcome, not just the ping: the OK status is
+	// written after the response arrives, so cancelling as soon as the fake
+	// server sees the request can leave the earlier read error in place (#911).
+	testutil.Eventually(t, func() bool {
+		g := f.reload(0)
+		return len(f.fake.got()) == 1 && g.LastStatus == db.DeadMansSwitchOK && g.LastError == ""
+	}, 0)
 	cancel()
 	<-done
 	if g := f.reload(0); g.LastStatus != db.DeadMansSwitchOK || g.LastError != "" {

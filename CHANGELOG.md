@@ -90,6 +90,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Offer containers and other items that have left their job in the Restore wizard when their only Restore Points are older deduplicated backups that recorded no item type. Vault now takes the type from another Restore Point of the job or from the backup run that made the point, and leaves the item out when that evidence is missing or disagrees (#835).
 - Restore containers that a **Stop all containers** Job (or a Container Group) stopped before backing them up as running again. Their backups saved the stopped state, so a restore left them off; Vault now records that they were running before it stopped them (#800).
 - Restore a container's Database Dump from a classic differential or incremental chain. The chain merge left out the dump, its `database.meta.json` and its replay marker, so the restore used only the volume files; it now carries the newest step's dump, metadata and marker together, and the approved-restore review reports them (#792).
+- Fix a load-sensitive Dead Man's Switch test that cancelled the service before the recovered check-in was recorded, which could fail the build ([#911](https://github.com/tinkerologie/vault/issues/911))
 
 ### Security
 
