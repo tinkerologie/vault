@@ -10,12 +10,22 @@ import (
 // Backup Run writes one Restore Point per Destination at slightly different
 // times. The list must keep each run's points together, newest run first, with
 // the Primary Destination's point leading its run whatever the timestamps.
-func TestListRestorePointsGroupsFanOutRunPrimaryFirst(t *testing.T) {
+// fanOutRunFixture is a fan-out Job with two Backup Runs. In each run the
+// Secondary Destination's point is stamped one second after the Primary's, and
+// the newer run's Primary shares a second with the older run's Secondary.
+type fanOutRunFixture struct {
+	d                                        *DB
+	jobID                                    int64
+	olderPrim, olderSec, newerPrim, newerSec int64
+}
+
+func newFanOutRunFixture(t *testing.T) fanOutRunFixture {
+	t.Helper()
 	d, err := Open(":memory:")
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 	ctx := context.Background()
 
 	primID, err := d.CreateStorageDestination(StorageDestination{Name: "primary", Type: "local", Config: `{"path":"/tmp/p"}`})
@@ -56,18 +66,27 @@ func TestListRestorePointsGroupsFanOutRunPrimaryFirst(t *testing.T) {
 		return id
 	}
 
-	// Older run: the Secondary is stamped one second after the Primary.
+	f := fanOutRunFixture{d: d, jobID: job.ID}
 	olderRun := run()
-	olderPrim := point(olderRun, primID, base)
-	olderSec := point(olderRun, secID, base.Add(time.Second))
-	// Newer run: its Primary shares a second with the older run's Secondary,
-	// and its own Secondary is stamped one second later still.
+	f.olderPrim = point(olderRun, primID, base)
+	f.olderSec = point(olderRun, secID, base.Add(time.Second))
 	newerRun := run()
-	newerPrim := point(newerRun, primID, base.Add(time.Second))
-	newerSec := point(newerRun, secID, base.Add(2*time.Second))
+	f.newerPrim = point(newerRun, primID, base.Add(time.Second))
+	f.newerSec = point(newerRun, secID, base.Add(2*time.Second))
+	return f
+}
+
+// TestListRestorePointsGroupsFanOutRunPrimaryFirst covers #909: a fan-out
+// Backup Run writes one Restore Point per Destination at slightly different
+// times. The list must keep each run's points together, newest run first, with
+// the Primary Destination's point leading its run whatever the timestamps.
+func TestListRestorePointsGroupsFanOutRunPrimaryFirst(t *testing.T) {
+	f := newFanOutRunFixture(t)
+	d, ctx := f.d, context.Background()
+	olderPrim, olderSec, newerPrim, newerSec := f.olderPrim, f.olderSec, f.newerPrim, f.newerSec
 
 	t.Run("full list groups runs newest first with Primary leading", func(t *testing.T) {
-		rps, err := d.ListRestorePointsContext(ctx, job.ID)
+		rps, err := d.ListRestorePointsContext(ctx, f.jobID)
 		if err != nil {
 			t.Fatalf("ListRestorePointsContext: %v", err)
 		}
@@ -87,7 +106,7 @@ func TestListRestorePointsGroupsFanOutRunPrimaryFirst(t *testing.T) {
 	})
 
 	t.Run("paged listing returns the newest run's Primary", func(t *testing.T) {
-		rps, err := d.ListRestorePointsPage(ctx, job.ID, 1)
+		rps, err := d.ListRestorePointsPage(ctx, f.jobID, 1)
 		if err != nil {
 			t.Fatalf("ListRestorePointsPage: %v", err)
 		}
@@ -99,7 +118,7 @@ func TestListRestorePointsGroupsFanOutRunPrimaryFirst(t *testing.T) {
 	t.Run("chain links follow the same page as the listing", func(t *testing.T) {
 		// The Recovery Catalog pages with ListRestorePointsPage and reads chain
 		// health from RestorePointChainLinks; both must select the same points.
-		links, truncated, err := d.RestorePointChainLinks(ctx, job.ID, 1, 10)
+		links, truncated, err := d.RestorePointChainLinks(ctx, f.jobID, 1, 10)
 		if err != nil {
 			t.Fatalf("RestorePointChainLinks: %v", err)
 		}
@@ -113,6 +132,32 @@ func TestListRestorePointsGroupsFanOutRunPrimaryFirst(t *testing.T) {
 			t.Fatalf("RestorePointChainLinks(page 1) = %v, want only Restore Point %d", links, newerPrim)
 		}
 	})
+}
+
+// TestLastRestorePointPicksNewestRunPrimary covers #909 for the single-row
+// queries: "the latest Restore Point" is the newest run's Primary point, even
+// when that run's Secondary point is stamped later.
+func TestLastRestorePointPicksNewestRunPrimary(t *testing.T) {
+	f := newFanOutRunFixture(t)
+	cases := []struct {
+		name string
+		get  func() (RestorePoint, error)
+	}{
+		{"GetLastRestorePoint", func() (RestorePoint, error) { return f.d.GetLastRestorePoint(f.jobID) }},
+		{"GetLastRestorePointByType", func() (RestorePoint, error) { return f.d.GetLastRestorePointByType(f.jobID, "full") }},
+		{"GetLastRestorePointPreferPrimary", func() (RestorePoint, error) { return f.d.GetLastRestorePointPreferPrimary(f.jobID) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rp, err := tc.get()
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if rp.ID != f.newerPrim {
+				t.Fatalf("%s = Restore Point %d, want the newest run's Primary %d", tc.name, rp.ID, f.newerPrim)
+			}
+		})
+	}
 }
 
 // TestListRestorePointsSingleDestinationOrderUnchanged pins the order for Jobs
