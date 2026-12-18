@@ -32,11 +32,14 @@ func (d *DB) RestorePointMembershipPage(ctx context.Context, beforeID int64, lim
 // UNION deduplicates shared links and terminates cycles. The CTE limit bounds
 // rows admitted to the recursive queue even for very long chains.
 func (d *DB) RestorePointChainLinks(ctx context.Context, jobID int64, pageSize, linkLimit int) (map[int64]RestorePoint, bool, error) {
+	// The page uses ListRestorePointsPage's order so the catalog follows the
+	// chains of exactly the points it lists.
 	rows, err := d.QueryContext(ctx, `
 		WITH RECURSIVE selected(id, backup_type, parent_id) AS (
-			SELECT id, backup_type, COALESCE(parent_restore_point_id, 0)
-			FROM restore_points WHERE job_id = ?
-			ORDER BY created_at DESC, id DESC LIMIT ?
+			SELECT rp.id, rp.backup_type, COALESCE(rp.parent_restore_point_id, 0)
+			FROM restore_points rp
+			LEFT JOIN jobs j ON j.id = rp.job_id
+			WHERE rp.job_id = ?`+restorePointRunOrder+` LIMIT ?
 		),
 		links(id, backup_type, parent_id) AS (
 			SELECT id, backup_type, parent_id FROM selected
