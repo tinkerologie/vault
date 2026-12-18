@@ -116,7 +116,7 @@ For an incremental or differential restore point, Vault shows the full backup th
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | Configure a storage destination                      | [Storage Destinations](guides/storage-destinations.md)                                   |
 | Change retention, encryption, or deduplication       | [Backup Jobs](guides/backup-jobs.md)                                                     |
-| Set a backup password                                | **Settings** → **Security** → **Encryption**                                             |
+| Set a Backup Passphrase                              | **Settings** → **Security** → **Encryption**                                             |
 | Add a Notification Channel (Discord, Email, ntfy, …) | **Settings** → **Notifications**                                                         |
 | Replicate backups to a second Vault server           | **Replication**                                                                          |
 | Verify a restore point                               | **Restore** → restore point → **Verify**                                                 |
@@ -131,7 +131,7 @@ For an incremental or differential restore point, Vault shows the full backup th
 ### Prepare for recovery
 
 1. Enable **Include in DB backup** on at least one storage destination.
-2. Keep the backup password outside the server.
+2. Keep the Backup Passphrase outside the server.
 3. Keep a copy of the server key (`vault.key`) outside the server.
 
 If you lose the server, follow the [Disaster Recovery guide](guides/disaster-recovery.md).

@@ -38,7 +38,7 @@ const escrowPath = RepoRoot + "/master.escrow.age"
 const escrowVersion = 1
 
 // KeyMismatchHint is the user-facing explanation for ErrServerKeyMismatch.
-const KeyMismatchHint = "This dedup destination was sealed with a different vault.key. Restore the original vault.key, or restore the database from the Recovery wizard with your backup password."
+const KeyMismatchHint = "This dedup destination was sealed with a different vault.key. Restore the original vault.key, or restore the database from the Disaster Recovery wizard with your Backup Passphrase."
 
 var (
 	// ErrServerKeyMismatch means the supplied server key cannot unseal the

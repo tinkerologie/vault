@@ -245,7 +245,7 @@ AppData Backup archives (`ab_YYYYMMDD_HHMMSS` folders) are **not** imported thro
 
 ## Encryption
 
-If you enable age encryption for a classic backup job, Vault encrypts its archives before upload. Keep the backup password in a safe place. Use the password to restore the encrypted backup.
+If you enable age encryption for a classic backup job, Vault encrypts its archives before upload. Keep the Backup Passphrase in a safe place. Use the passphrase to restore the encrypted backup.
 
 Vault applies age encryption the same way for all storage types.
 

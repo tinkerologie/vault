@@ -13,7 +13,7 @@ Vault supports local disk, SFTP, SMB, NFS, WebDAV, and S3-compatible storage.
 - Set a bandwidth limit for each storage destination.
 - Use full, incremental, or differential backups.
 - Keep a fixed number of restore points or use Long-Term Retention.
-- Use a backup password to encrypt backups with age.
+- Use a Backup Passphrase to encrypt classic backups with age.
 - Use content-defined deduplication to reduce storage use.
 - Use SHA-256 verification to examine backup integrity.
 - See backup and restore progress in the web UI. Vault sends updates over WebSocket.

@@ -526,7 +526,7 @@ Vault postpones scheduled deep verification if a backup runs on the same storage
 
 ## Encryption
 
-Set a backup password under **Settings** → **Security** → **Encryption**. In the job, select **Age Encryption** in **Encryption**. For a classic backup, Vault encrypts the archives before it uploads them. Use the backup password to restore a classic backup with age encryption. This procedure applies to all storage types.
+Set a Backup Passphrase under **Settings** → **Security** → **Encryption**. In the job, select **Age Encryption** in **Encryption**. For a classic backup, Vault encrypts the archives before it uploads them. Use the Backup Passphrase to restore a classic backup with age encryption. This procedure applies to all storage types.
 
 The encryption status is shown on the Dashboard's 3-2-1 compliance widget, and on each restore point's chain-health badge (along with details on the referenced full backup for chained restores).
 
@@ -548,7 +548,7 @@ Operational notes:
 - `vault dedup repair --dest <id>` rebuilds the SQLite index for chunks and packs from the `*.idx` files on storage. Use this command if the local database is lost or damaged and the destination is available. Stop Vault before you run the command.
 - Vault can use destinations with and without deduplication. Set the option when you add a destination. You cannot change the option later.
 
-On **Storage**, click **Import** on the destination. Click **Scan** in **Import Backups**. The `manifest.json` files contain deduplication manifest IDs for each item. Vault uses AES-256-GCM for manifests on deduplicated destinations. Vault uses age for manifests from jobs with age encryption. If Vault finds an age-encrypted manifest, enter the backup password to import the metadata.
+On **Storage**, click **Import** on the destination. Click **Scan** in **Import Backups**. The `manifest.json` files contain deduplication manifest IDs for each item. Vault uses AES-256-GCM for manifests on deduplicated destinations. Vault uses age for manifests from jobs with age encryption. If Vault finds an age-encrypted manifest, enter the Backup Passphrase to import the metadata.
 
 ---
 

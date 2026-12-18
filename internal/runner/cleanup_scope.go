@@ -133,7 +133,7 @@ func unsealManifest(env manifestEnvelope, openDedup func() (*dedup.Repo, error),
 		return repo.DecryptManifest(cipherBytes)
 	case "age":
 		if passphrase == "" {
-			return nil, errors.New("no backup password available")
+			return nil, errors.New("no Backup Passphrase available")
 		}
 		rd, err := crypto.DecryptReader(passphrase, bytes.NewReader(cipherBytes))
 		if err != nil {
