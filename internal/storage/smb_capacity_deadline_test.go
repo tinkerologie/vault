@@ -7,6 +7,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/cloudsoda/go-smb2"
 )
 
 // silentServer accepts one TCP connection and never writes to it. It returns
@@ -105,5 +107,45 @@ func TestSMBGetCapacityStatfsEndsWithContext(t *testing.T) {
 	}
 	if share.umounts != 1 || sess.logoffs != 1 {
 		t.Fatalf("session left open: umounts=%d logoffs=%d", share.umounts, sess.logoffs)
+	}
+}
+
+// bindRecorder is a fake go-smb2 session that remembers the context it is
+// bound to and the context Mount ran under.
+type bindRecorder struct {
+	ctx     context.Context
+	mountCh *context.Context
+	err     error
+}
+
+func (b bindRecorder) WithContext(ctx context.Context) bindRecorder {
+	b.ctx = ctx
+	return b
+}
+
+func (b bindRecorder) Mount(string, ...smb2.MountOption) (*smb2.Share, error) {
+	*b.mountCh = b.ctx
+	return nil, b.err
+}
+
+func TestMountWithContextBindsSessionAndMount(t *testing.T) {
+	type key struct{}
+	callerCtx := context.WithValue(context.Background(), key{}, "caller")
+	dialCtx := context.WithValue(callerCtx, key{}, "dial")
+
+	for _, mountErr := range []error{nil, errors.New("STATUS_BAD_NETWORK_NAME")} {
+		var mountedUnder context.Context
+		session, _, err := mountWithContext(callerCtx, dialCtx, bindRecorder{mountCh: &mountedUnder, err: mountErr}, "backups")
+		if !errors.Is(err, mountErr) {
+			t.Fatalf("mount error = %v, want %v", err, mountErr)
+		}
+		if got := mountedUnder.Value(key{}); got != "dial" {
+			t.Fatalf("Mount ran under %v, want the dial context", got)
+		}
+		// Logoff uses the returned session's context: it must be the caller's,
+		// on success and on a failed mount alike.
+		if got := session.ctx.Value(key{}); got != "caller" {
+			t.Fatalf("returned session bound to %v, want the caller's context", got)
+		}
 	}
 }

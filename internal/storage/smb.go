@@ -123,18 +123,32 @@ func (s *SMBAdapter) dialSMBContext(ctx context.Context) (smbShare, smbSession, 
 		return nil, nil, fmt.Errorf("smb dial: %w", err)
 	}
 
-	// go-smb2 sessions default to context.Background, so an unbound Mount or
-	// Logoff waits forever on a server that stops answering. Bind Logoff to
-	// the caller's ctx: once ctx ends it returns at once and still closes the
-	// connection.
-	session = session.WithContext(ctx)
-	share, err := session.WithContext(dialCtx).Mount(s.config.Share)
+	session, share, err := mountWithContext(ctx, dialCtx, session, s.config.Share)
 	if err != nil {
 		_ = session.Logoff()
 		return nil, nil, fmt.Errorf("mount share: %w", err)
 	}
 
 	return smb2Share{share}, session, nil
+}
+
+// smbBindableSession is the part of *smb2.Session that mountWithContext
+// uses, so the context binding can be tested without an SMB server.
+type smbBindableSession[S any] interface {
+	WithContext(ctx context.Context) S
+	Mount(share string, opts ...smb2.MountOption) (*smb2.Share, error)
+}
+
+// mountWithContext binds session to ctx and mounts share under dialCtx.
+// go-smb2 sessions default to context.Background, so an unbound Mount or
+// Logoff waits forever on a server that stops answering. Bound to ctx, a
+// later Logoff returns as soon as ctx ends and still closes the connection.
+// The bound session is returned even when Mount fails, so the caller can
+// log off.
+func mountWithContext[S smbBindableSession[S]](ctx, dialCtx context.Context, session S, share string) (S, *smb2.Share, error) {
+	session = session.WithContext(ctx)
+	mounted, err := session.WithContext(dialCtx).Mount(share)
+	return session, mounted, err
 }
 
 func (s *SMBAdapter) fullPath(path string, allowRoot bool) (string, error) {
