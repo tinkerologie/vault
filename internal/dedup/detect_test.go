@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"testing"
@@ -52,13 +53,20 @@ func (g writeGuard) Delete(p string) error {
 	return errors.New("delete refused")
 }
 
-// tree lists every path and size under root, to prove a probe changed nothing.
+// tree lists every file's path, size and mtime and every directory's path
+// under root, to prove a probe wrote or deleted nothing. Directory mtimes are
+// left out: NTFS updates them lazily after the files inside are written, so
+// they can change with no probe write.
 func tree(t *testing.T, root string) []string {
 	t.Helper()
 	var out []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if d.IsDir() {
+			out = append(out, p+"/")
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -156,8 +164,8 @@ func TestDetectRepositoryOnLocalStorage(t *testing.T) {
 }
 
 func TestDetectRepositoryUnreadableLocalStorage(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root reads a directory without permission")
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX permissions and a non-root user")
 	}
 	root := t.TempDir()
 	writeFile(t, root, "_vault/vault.db.20261201-020000.age")

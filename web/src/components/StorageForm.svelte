@@ -154,10 +154,10 @@
 
   // Returns whether the storage holds deduplicated backups, or null when the
   // check failed and the save must stop.
-  async function recoveryDedup(config) {
+  async function recoveryDedup(type, config) {
     if (dedupChoice) return dedupChoice === 'dedup'
     try {
-      const res = await api.detectStorageDedup({ id: init?.id, type: form.type, config: JSON.stringify(config) })
+      const res = await api.detectStorageDedup({ id: init?.id, type, config: JSON.stringify(config) })
       if (typeof res?.dedup_repository !== 'boolean') throw new Error('unexpected response')
       dedupCheck = { found: res.dedup_repository }
       return res.dedup_repository
@@ -189,12 +189,16 @@
       // A new recovery connection saves neutral write-time values; when it
       // updates, the hidden fields still hold the destination's own values.
       const neutral = recovery && !init
+      // Type and config are read together, before any await, so the save
+      // uses the connection that was checked.
+      const type = form.type
       const config = configForServer()
+      const checkedConfig = { ...config }
       if (neutral) config.bandwidth_limit_mbps = 0
       let dedupEnabled = !neutral && !!form.dedup_enabled
       if (recovery) {
         dedupMismatch = ''
-        const found = await recoveryDedup(configForServer())
+        const found = await recoveryDedup(type, checkedConfig)
         if (found === null) return
         // dedup_enabled is fixed at creation, so an edit that now points at
         // the other kind of storage cannot be saved on this connection.
@@ -208,7 +212,7 @@
       }
       const payload = {
         name: form.name,
-        type: form.type,
+        type,
         config: JSON.stringify(config),
         // Top-level: stored as its own column on storage_destinations.
         // Immutable after creation (UI gates the toggle when editing).
@@ -217,7 +221,7 @@
         // editing other fields doesn't accidentally disable it. New
         // destinations default to false.
         backup_database_enabled: !!form.backup_database_enabled,
-        stage_beside_destination: !neutral && form.type === 'local' ? !!form.stage_beside_destination : false,
+        stage_beside_destination: !neutral && type === 'local' ? !!form.stage_beside_destination : false,
         counts_as_offsite: neutral ? null : offsiteValue(form.offsite),
       }
       let result
@@ -228,7 +232,9 @@
       }
       dirty = false
       const dedupNotice = recovery && dedupCheck && 'found' in dedupCheck ? (dedupCheck.found ? DEDUP_FOUND : DEDUP_NOT_FOUND) : ''
-      onsaved(result, { dedupNotice })
+      // Stay busy until the caller is done with the saved connection (the
+      // recovery wizard lists it), so Connect cannot run twice.
+      await onsaved(result, { dedupNotice })
     } catch (e) {
       const fieldMsg = nameFieldError(e.message, 'destination')
       if (fieldMsg) {
@@ -245,7 +251,7 @@
 
   function applyType(nextType) {
     // Re-clicking the selected type must not wipe entered credentials.
-    if (nextType === form.type) return
+    if (saving || nextType === form.type) return
     const defaults = {
       local: { path: '', bandwidth_limit_mbps: 0 },
       sftp: { host: '', port: 22, user: '', password: '', base_path: '', bandwidth_limit_mbps: 0 },
@@ -366,8 +372,8 @@
     <div role="group" aria-label="Storage type" class="grid grid-cols-2 sm:grid-cols-3 gap-2">
       {#each storageTypes as t (t.value)}
         <button type="button" aria-pressed={form.type === t.value}
-          onclick={() => applyType(t.value)}
-          class="flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm text-left transition-colors
+          onclick={() => applyType(t.value)} disabled={saving}
+          class="flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed
             {cardClass(form.type === t.value)} {form.type === t.value ? 'text-text' : 'text-text-muted hover:text-text'}">
           <svg aria-hidden="true" class="w-5 h-5 shrink-0 {storageColors[t.value] || 'text-text-muted'}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={storageIcons[t.value]}/></svg>
           <span class="font-medium truncate">{t.label}{#if t.srLabel}<span class="sr-only">{t.srLabel}</span>{/if}</span>

@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -186,5 +188,49 @@ func TestDetectDedupChecksAnEditOfASavedRow(t *testing.T) {
 	w = postDetectDedup(t, h, t.Context(), map[string]any{"id": id, "type": "sftp", "config": string(moved)})
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("moved masked secret: status = %d, want 400; body %s", w.Code, w.Body.String())
+	}
+}
+
+// A probe of a server that accepts the connection and then says nothing
+// answers 504 and drops the connection when it gives up, so retrying a hung
+// server does not pile up sockets and goroutines (#900).
+func TestDetectDedupTimeoutClosesTheConnection(t *testing.T) {
+	h, _ := newDedupStorageHandler(t, false)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+	cfg, _ := json.Marshal(map[string]any{"host": "127.0.0.1", "port": port, "user": "u", "password": "p", "base_path": "/"})
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	w := postDetectDedup(t, h, ctx, map[string]string{"type": "sftp", "config": string(cfg)})
+	if w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504; body %s", w.Code, w.Body.String())
+	}
+	var conn net.Conn
+	select {
+	case conn = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the probe never connected")
+	}
+	defer conn.Close()
+	closed := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, conn) // returns once the probe closes its end
+		closed <- err
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the timed-out probe kept its connection open")
 	}
 }

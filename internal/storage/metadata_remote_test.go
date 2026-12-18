@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/pkg/sftp"
 )
 
 // boundedListContract checks the review-time listing contract shared by every
@@ -156,5 +161,152 @@ func TestBoundedMetadataStatMissingObject(t *testing.T) {
 				t.Fatalf("missing object: %v", err)
 			}
 		})
+	}
+}
+
+// stallingConn passes traffic until stall is closed, then blocks every read
+// until the conn is closed: a server that stops answering mid-session.
+type stallingConn struct {
+	net.Conn
+	stall   chan struct{}
+	reached chan struct{} // closed once a request arrives after the stall
+	once    sync.Once
+}
+
+func (c *stallingConn) Read(p []byte) (int, error) {
+	select {
+	case <-c.stall:
+		buf := make([]byte, 1)
+		for {
+			// Wait for the client to give up; a closed pipe ends the read.
+			if _, err := c.Conn.Read(buf); err != nil {
+				return 0, err
+			}
+			c.once.Do(func() { close(c.reached) })
+		}
+	default:
+		return c.Conn.Read(p)
+	}
+}
+
+// closeCountingConn records when the client side of the transport is closed.
+type closeCountingConn struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *closeCountingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// A probe Stat against an SFTP server that stops answering must end when the
+// probe context does, and close its connection, so a timed-out Disaster
+// Recovery check cannot leave a goroutine and a socket behind (#900).
+func TestBoundedMetadataSFTPStatEndsWithProbeContext(t *testing.T) {
+	t.Parallel()
+	cPipe, sPipe := net.Pipe()
+	stalled := &stallingConn{Conn: sPipe, stall: make(chan struct{}), reached: make(chan struct{})}
+	server, err := sftp.NewServer(stalled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve() }()
+	t.Cleanup(func() { _ = server.Close(); _ = sPipe.Close() })
+	client := &closeCountingConn{Conn: cPipe, closed: make(chan struct{})}
+	sc, err := sftp.NewClientPipe(client, client, sftpClientOptions()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &SFTPAdapter{
+		config: SFTPConfig{BasePath: "/"},
+		pool: newSFTPPool(1, func() (sftpConn, error) {
+			return &sftpConnection{sftp: sc, netConn: client}, nil
+		}),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	probe := newMetadataAdapter(adapter, Options{MetadataProbeLimit: 1, MetadataProbeContext: ctx})
+	close(stalled.stall)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := probe.Stat("_vault/repo.json")
+		done <- err
+	}()
+	<-stalled.reached
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Stat after the probe ended = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stat kept running after the probe context ended")
+	}
+	select {
+	case <-client.closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the probe's connection was left open")
+	}
+}
+
+// stallingStatSMBShare is a share on a server that stopped answering: Stat
+// and Umount wait for the request context, as go-smb2 does once WithContext
+// binds one; without it they never return.
+type stallingStatSMBShare struct {
+	*fakeSMBShare
+	ctx     context.Context
+	reached chan struct{}
+}
+
+func (s *stallingStatSMBShare) withContext(ctx context.Context) smbShare {
+	return &stallingStatSMBShare{fakeSMBShare: s.fakeSMBShare, ctx: ctx, reached: s.reached}
+}
+
+func (s *stallingStatSMBShare) Stat(string) (os.FileInfo, error) {
+	close(s.reached)
+	if s.ctx == nil {
+		select {} // an unbound request is never answered
+	}
+	<-s.ctx.Done()
+	return nil, s.ctx.Err()
+}
+
+// Umount on a share with no context waits for an answer that never comes.
+func (s *stallingStatSMBShare) Umount() error {
+	if s.ctx == nil {
+		select {}
+	}
+	return s.fakeSMBShare.Umount()
+}
+
+// The SMB probe Stat is bound to the probe context too, and the session it
+// opened is closed when it ends (#900).
+func TestBoundedMetadataSMBStatEndsWithProbeContext(t *testing.T) {
+	t.Parallel()
+	a, share, sess := newFakeSMB(t, "")
+	stalling := &stallingStatSMBShare{fakeSMBShare: share, reached: make(chan struct{})}
+	a.connectFn = func() (smbShare, smbSession, error) { return stalling, sess, nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	probe := newMetadataAdapter(a, Options{MetadataProbeLimit: 1, MetadataProbeContext: ctx})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := probe.Stat("_vault/repo.json")
+		done <- err
+	}()
+	<-stalling.reached
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Stat after the probe ended = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stat kept running after the probe context ended")
+	}
+	if share.umounts != 1 || sess.logoffs != 1 {
+		t.Fatalf("session left open: umounts=%d logoffs=%d", share.umounts, sess.logoffs)
 	}
 }

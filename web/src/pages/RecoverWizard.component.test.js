@@ -82,6 +82,22 @@ describe('RecoverWizard', () => {
     expect(screen.getByTestId('recover-dedup-notice').textContent).toBe('Deduplicated backups found on this storage.')
   })
 
+  // Connect stays busy while the saved connection is listed, so a second
+  // click cannot save it again under the same name (#900).
+  it('keeps Connect disabled while it lists the backups', async () => {
+    let list
+    api.listDBBackups.mockImplementationOnce(() => new Promise((resolve) => { list = resolve }))
+    render(RecoverWizard)
+    await connect()
+    await vi.waitFor(() => expect(api.listDBBackups).toHaveBeenCalled())
+    const busy = screen.getByRole('button', { name: 'Saving...' })
+    expect(busy.disabled).toBe(true)
+    await fireEvent.submit(screen.getByRole('textbox', { name: 'Path' }).closest('form'))
+    expect(api.createStorage).toHaveBeenCalledTimes(1)
+    list([backup(false)])
+    expect(await screen.findByRole('heading', { name: /Choose which backup/ })).toBeTruthy()
+  })
+
   it('points unencrypted backups at Settings → Security', async () => {
     api.listDBBackups.mockResolvedValue([backup(false)])
     render(RecoverWizard)

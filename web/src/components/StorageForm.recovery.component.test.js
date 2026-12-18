@@ -162,6 +162,34 @@ describe('StorageForm recovery mode dedup detection', () => {
     expect(api.updateStorage).not.toHaveBeenCalled()
   })
 
+  it('saves the type it checked even if the type changes during the check', async () => {
+    let answer
+    api.detectStorageDedup.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve }))
+    await connect()
+    await vi.waitFor(() => expect(api.detectStorageDedup).toHaveBeenCalled())
+    const sftp = screen.getByRole('button', { name: /SFTP/ })
+    expect(sftp.disabled).toBe(true)
+    await fireEvent.click(sftp)
+    answer({ dedup_repository: false })
+    await vi.waitFor(() => expect(api.createStorage).toHaveBeenCalled())
+    const payload = api.createStorage.mock.calls[0][0]
+    expect(payload.type).toBe('local')
+    expect(JSON.parse(payload.config).path).toBe('/mnt/remotes/old/vault')
+  })
+
+  it('stays busy until the caller has finished with the saved connection', async () => {
+    let finish
+    const onsaved = vi.fn(() => new Promise((resolve) => { finish = resolve }))
+    await connect({ onsaved })
+    await vi.waitFor(() => expect(onsaved).toHaveBeenCalled())
+    const busy = screen.getByRole('button', { name: 'Saving...' })
+    expect(busy.disabled).toBe(true)
+    await fireEvent.click(busy)
+    expect(api.createStorage).toHaveBeenCalledTimes(1)
+    finish()
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Connect' }).disabled).toBe(false))
+  })
+
   it('is not part of the normal Add Storage form', async () => {
     render(StorageForm, { props: { initial: null } })
     await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'usb' } })
