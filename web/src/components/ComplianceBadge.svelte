@@ -109,7 +109,7 @@
       <button
         type="button"
         onclick={() => selectGoal(g)}
-        class="text-xs px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap {goal === g ? 'bg-surface-1 text-text font-medium shadow-sm' : 'text-text-muted hover:text-text'}"
+        class="text-xs px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap {goal === g ? 'bg-surface-2 text-text font-medium shadow-sm' : 'text-text-muted hover:text-text'}"
         aria-pressed={goal === g}
       >{GOAL_LABELS[g]}</button>
     {/each}

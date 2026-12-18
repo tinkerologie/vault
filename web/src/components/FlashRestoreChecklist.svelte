@@ -6,7 +6,7 @@
   const uid = $props.id()
 </script>
 
-<section aria-labelledby="{uid}-title" class="bg-surface-1 border border-border rounded-lg p-4" data-flash-checklist>
+<section aria-labelledby="{uid}-title" class="bg-surface border border-border rounded-lg p-4" data-flash-checklist>
   <h4 id="{uid}-title" class="text-sm font-semibold text-text">Guided Flash Restore Checklist</h4>
   <ol class="mt-2 space-y-2 text-xs text-text-muted list-decimal list-outside pl-4">
     <li data-check="super-dat">

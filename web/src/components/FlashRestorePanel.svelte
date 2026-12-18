@@ -81,7 +81,7 @@
   </div>
 
   <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-    <div class="bg-surface-1 border border-border rounded-lg p-4 space-y-2">
+    <div class="bg-surface border border-border rounded-lg p-4 space-y-2">
       <p class="text-sm font-medium text-text">{zipLabel}</p>
       <p class="text-xs text-text-muted">
         {#if isConfig}
@@ -97,7 +97,7 @@
       </button>
     </div>
 
-    <div class="bg-surface-1 border border-border rounded-lg p-4 space-y-2">
+    <div class="bg-surface border border-border rounded-lg p-4 space-y-2">
       <p class="text-sm font-medium text-text">Extract to Staging / Custom Path</p>
       <p class="text-xs text-text-muted">
         Choose a folder under <code class="font-mono">/mnt</code> or <code class="font-mono">/tmp</code> as the custom destination below,

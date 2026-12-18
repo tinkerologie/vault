@@ -1720,7 +1720,7 @@
         </div>
 
         <!-- Items list with assigned restore point -->
-        <div class="divide-y divide-border/50 border border-border/50 rounded-lg overflow-hidden bg-surface-1 mb-3">
+        <div class="divide-y divide-border/50 border border-border/50 rounded-lg overflow-hidden bg-surface mb-3">
           {#each selectedItemsArray as item (itemKey(item))}
             {@const assignment = restorePlan.assignments.get(itemKey(item))}
             <div class="flex items-center justify-between p-2.5 text-xs">
@@ -2098,7 +2098,7 @@
           <p class="text-sm font-medium text-text-muted mb-2">Restore location{targets.length === 1 ? '' : 's'}</p>
           <ul class="space-y-1.5" data-testid="restore-targets">
             {#each targets as t (t.key)}
-              <li class="bg-surface-1 border border-border rounded-lg p-2.5 text-xs">
+              <li class="bg-surface border border-border rounded-lg p-2.5 text-xs">
                 <span class="font-medium text-text">{t.name}</span>
                 <span class="text-text-dim">({t.typeLabel})</span>
                 {#if t.paths}
@@ -2229,7 +2229,7 @@
             {@const total = entry?.totalFiles || 0}
             {@const emptyContents = !!entry?.contents && total === 0}
             {#if !supportsFilePicker(item.type)}
-              <div class="bg-surface-1 border border-border rounded-xl p-3 text-sm flex items-center justify-between gap-3">
+              <div class="bg-surface border border-border rounded-xl p-3 text-sm flex items-center justify-between gap-3">
                 <span class="flex items-center gap-2 min-w-0">
                   <span class="font-medium text-text truncate" title={itemDisplayLabel(item)}>{itemDisplayLabel(item)}</span>
                   <span class="text-xs text-text-dim shrink-0">({itemTypeSingularLabel(item.type)})</span>
@@ -2239,7 +2239,7 @@
                 </span>
               </div>
             {:else}
-              <details class="group bg-surface-1 border border-border rounded-xl" open={entry?.open || false}>
+              <details class="group bg-surface border border-border rounded-xl" open={entry?.open || false}>
                 <summary class="flex items-center justify-between gap-3 cursor-pointer select-none p-3 text-sm"
                   onclick={(e) => { e.preventDefault(); togglePickerOpen(item) }}>
                   <span class="flex items-center gap-2 min-w-0">
@@ -2337,7 +2337,7 @@
         {/if}
 
         <!-- Preflight card per unit -->
-        <div class="bg-surface-1 border border-border rounded-xl p-4">
+        <div class="bg-surface border border-border rounded-xl p-4">
           <div class="flex items-center justify-between gap-3">
             <div>
               <p class="text-sm font-medium text-text">Pre-flight checks ({unit.jobName})</p>
@@ -2655,7 +2655,7 @@
           </div>
         {/if}
 
-        <div bind:this={logContainerEl} class="max-h-56 overflow-y-auto bg-surface-1 border border-border rounded-lg p-3 font-mono text-xs space-y-1.5 select-text">
+        <div bind:this={logContainerEl} class="max-h-56 overflow-y-auto bg-surface border border-border rounded-lg p-3 font-mono text-xs space-y-1.5 select-text">
           {#if restoreLogs.length === 0}
             <p class="text-text-dim">Waiting for logs…</p>
           {:else}

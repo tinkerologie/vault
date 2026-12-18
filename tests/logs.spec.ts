@@ -6,6 +6,14 @@ test.describe('Activity Logs & Run Log Viewer', () => {
     await setupVaultMockApi(page);
   });
 
+  // The console used bg-surface-1, which is not a Vault token, so it had no fill (#881).
+  test('gives the log console a sunken fill', async ({ page }) => {
+    await page.goto('/#/logs');
+    const consoleBox = page.locator('.console-scroll');
+    await expect(consoleBox).toBeVisible();
+    expect(await consoleBox.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
+  });
+
   test('renders log entries and applies level and search filters', async ({ page }) => {
     await page.goto('/#/logs');
 

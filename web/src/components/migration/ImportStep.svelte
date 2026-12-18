@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { api } from '../../lib/api.js'
   import { ICONS } from '../../lib/icons.js'
+  import { cardClass } from '../../lib/selectable.js'
   import { isImportedHistoryJob, isReadOnlyLegacyDestination } from '../../lib/imported-history.js'
   import {
     buildChecklistItems,
@@ -834,7 +835,7 @@
             <fieldset class="space-y-2">
               <legend class="sr-only">Migration mode for {sc.label || sc.schedule_key}</legend>
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'create_new' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
+                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'create_new' ? `${cardClass(true)} text-text` : `${cardClass(false)} text-text-muted`}">
                   <input
                     type="radio"
                     name={`mode-${sc.schedule_key}`}
@@ -847,7 +848,7 @@
                   <span class="text-sm font-medium">Convert to a new Vault Job</span>
                 </label>
 
-                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'append_existing' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
+                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'append_existing' ? `${cardClass(true)} text-text` : `${cardClass(false)} text-text-muted`}">
                   <input
                     type="radio"
                     name={`mode-${sc.schedule_key}`}
@@ -860,7 +861,7 @@
                   <span class="text-sm font-medium">Append to an existing Vault Job</span>
                 </label>
 
-                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'skip' ? 'bg-primary/10 border-primary text-text' : 'bg-surface-2 border-border text-text-muted hover:border-border-hover'}">
+                <label class="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors {cfg.mode === 'skip' ? `${cardClass(true)} text-text` : `${cardClass(false)} text-text-muted`}">
                   <input
                     type="radio"
                     name={`mode-${sc.schedule_key}`}
@@ -987,7 +988,7 @@
                   <div class="flex items-center gap-2">
                     <button
                       type="button"
-                      class="text-xs text-primary hover:underline disabled:opacity-50"
+                      class="text-xs text-vault-text hover:underline disabled:opacity-50"
                       onclick={() => setAllChecklistItems(sc, true)}
                       disabled={isBusy}
                     >
@@ -1040,7 +1041,7 @@
                           </span>
                         {/if}
                         {#if item.preset === 'flash'}
-                          <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/30">
+                          <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-vault/10 text-vault-text border border-vault/30">
                             Flash
                           </span>
                         {:else if item.item_type === 'folder'}

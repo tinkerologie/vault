@@ -334,7 +334,7 @@
               <div class="flex items-center gap-2">
                 <button
                   type="button"
-                  class="text-xs text-primary hover:underline disabled:opacity-50"
+                  class="text-xs text-vault-text hover:underline disabled:opacity-50"
                   onclick={() => setAllItems(sc, true)}
                   disabled={submitting}
                 >
@@ -387,7 +387,7 @@
                       </span>
                     {/if}
                     {#if item.preset === 'flash'}
-                      <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/30">
+                      <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-vault/10 text-vault-text border border-vault/30">
                         Flash
                       </span>
                     {:else if item.item_type === 'folder'}

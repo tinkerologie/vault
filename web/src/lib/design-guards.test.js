@@ -18,6 +18,29 @@ function svelteFiles(dir) {
 
 const FILES = svelteFiles(SRC).map((path) => ({ name: relative(SRC, path), text: readFileSync(path, 'utf8') }))
 
+function scriptFiles(dir) {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name)
+    if (statSync(path).isDirectory()) return scriptFiles(path)
+    return name.endsWith('.js') && !name.endsWith('.test.js') ? [path] : []
+  })
+}
+
+/** Every colour token app.css defines (`--color-<name>:` in any theme). */
+export function definedColorTokens(css) {
+  return new Set([...css.matchAll(/--color-([a-z0-9-]+)\s*:/g)].map((m) => m[1]))
+}
+
+// A colour utility built on a token-like name: primary/secondary, a numbered
+// surface, or an on-* foreground. Tailwind generates nothing for an undefined
+// token, so the class silently renders transparent (#881).
+const TOKEN_UTILITY = /(?<![\w-])(?:bg|text|border(?:-[trblxy])?|ring|divide|outline|fill|stroke|from|via|to|accent|caret|decoration|placeholder|shadow)-((?:primary|secondary|surface-\d+|on-[a-z]+)(?:-[a-z0-9]+)*)(?:\/\d+)?(?![\w-])/g
+
+/** Token-like colour utilities in `text` whose token `defined` lacks. */
+export function undefinedColorTokens(text, defined) {
+  return [...text.matchAll(TOKEN_UTILITY)].filter((m) => !defined.has(m[1])).map((m) => m[0])
+}
+
 /** [file:line, snippet] for every match of `re` in the sources. */
 function findAll(re, keep = () => true) {
   const hits = []
@@ -46,7 +69,32 @@ describe('svgIsNamedOrHidden', () => {
   })
 })
 
+describe('undefinedColorTokens', () => {
+  const defined = new Set(['vault', 'on-vault', 'surface', 'surface-2', 'surface-3'])
+  it('flags utilities on tokens the theme does not define (#881)', () => {
+    expect(undefinedColorTokens('class="bg-primary/15 border-primary/40 text-on-primary bg-surface-1 ring-surface-9"', defined))
+      .toEqual(['bg-primary/15', 'border-primary/40', 'text-on-primary', 'bg-surface-1', 'ring-surface-9'])
+  })
+  it('accepts defined tokens and unrelated classes', () => {
+    expect(undefinedColorTokens('class="bg-surface-2 text-on-vault bg-vault/10 btn-primary primaryActionLabel text-sm border-2"', defined)).toEqual([])
+  })
+  it('reads every theme\'s colour tokens from CSS', () => {
+    expect([...definedColorTokens(':root { --color-vault: #000; } .dark { --color-on-vault:#fff; --spacing: 1px }')]).toEqual(['vault', 'on-vault'])
+  })
+})
+
 describe('design-system source guards', () => {
+  it('uses only colour tokens app.css defines, in components and lib scripts (#881)', () => {
+    const defined = definedColorTokens(readFileSync(join(SRC, 'app.css'), 'utf8'))
+    expect(defined.has('vault') && defined.has('surface-2')).toBe(true)
+    const sources = [...FILES, ...scriptFiles(SRC).map((path) => ({ name: relative(SRC, path), text: readFileSync(path, 'utf8') }))]
+    const hits = []
+    for (const { name, text } of sources) {
+      for (const cls of undefinedColorTokens(text, defined)) hits.push(`${name}: ${cls}`)
+    }
+    expect(hits).toEqual([])
+  })
+
   it('gives every <svg> aria-hidden="true" or an accessible name (#692)', () => {
     expect(findAll(/<svg\b[^>]*>/gs, (tag) => !svgIsNamedOrHidden(tag))).toEqual([])
   })
