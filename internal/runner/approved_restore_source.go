@@ -56,6 +56,33 @@ func (plan ApprovedRestorePlan) RequiresPassphrase() bool {
 
 var approvedReadSlots = make(chan struct{}, 2)
 
+// approvedRead is what an approved read worker answered.
+type approvedRead[T any] struct {
+	value T
+	err   error
+}
+
+// runApprovedRead runs work for a caller that already holds an approvedReadSlots
+// slot. The worker frees the slot before it answers, so a caller holding the
+// answer never finds the slot still taken (#896). A caller that stops waiting
+// leaves the slot with the worker until a stalled storage call really returns.
+// A panic in work is answered as ErrApprovedStorageUnavailable.
+func runApprovedRead[T any](work func() (T, error)) <-chan approvedRead[T] {
+	done := make(chan approvedRead[T], 1)
+	go func() {
+		var res approvedRead[T]
+		defer func() {
+			if recover() != nil {
+				res = approvedRead[T]{err: ErrApprovedStorageUnavailable}
+			}
+			<-approvedReadSlots
+			done <- res
+		}()
+		res.value, res.err = work()
+	}()
+	return done
+}
+
 // CheckApprovedRestorePassphrase authenticates access to the selected Backup Chain
 // before the Runner claims the Restore Request.
 func (r *Runner) CheckApprovedRestorePassphrase(ctx context.Context, plan ApprovedRestorePlan, passphrase string) error {
@@ -80,19 +107,12 @@ func (r *Runner) CheckApprovedRestorePassphrase(ctx context.Context, plan Approv
 	}
 	// A legacy storage adapter can remain blocked after cancellation. The
 	// worker keeps its slot until it actually returns.
-	result := make(chan error, 1)
-	go func() {
-		defer func() { <-approvedReadSlots }()
-		defer func() {
-			if recover() != nil {
-				result <- ErrApprovedStorageUnavailable
-			}
-		}()
-		result <- r.probeApprovedRestorePassphrase(ctx, plan, passphrase, chunked)
-	}()
+	done := runApprovedRead(func() (struct{}, error) {
+		return struct{}{}, r.probeApprovedRestorePassphrase(ctx, plan, passphrase, chunked)
+	})
 	select {
-	case err := <-result:
-		return err
+	case res := <-done:
+		return res.err
 	case <-ctx.Done():
 		return ErrApprovedStorageUnavailable
 	}
