@@ -100,3 +100,15 @@ func TestDaemonUnaffectedByReplicaGuards(t *testing.T) {
 		}
 	}
 }
+
+// Disaster Recovery Step 1 checks storage for deduplicated backups before it
+// saves (#900); the read-only check reaches its handler on a daemon and a
+// replica alike.
+func TestDetectDedupRouteReachesHandler(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		srv := NewServer(testDB(t), ServerConfig{Addr: ":0", ReadOnly: readOnly})
+		if got := replicaRequest(srv, http.MethodPost, "/api/v1/storage/detect-dedup", `{}`); got != http.StatusBadRequest {
+			t.Errorf("read-only=%v: POST /storage/detect-dedup = %d, want the handler's 400", readOnly, got)
+		}
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -437,33 +438,10 @@ func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 // #206 / E8). Mirrors TestConnection but builds an ephemeral adapter from the
 // posted {type, config} instead of loading a saved row.
 func (h *StorageHandler) TestConfig(w http.ResponseWriter, r *http.Request) {
-	var dest db.StorageDestination
-	if err := json.NewDecoder(r.Body).Decode(&dest); err != nil {
-		respondError(w, http.StatusBadRequest, "invalid JSON")
-		return
-	}
-	dest.Type = strings.TrimSpace(dest.Type)
-	if dest.Type == "" {
-		respondError(w, http.StatusBadRequest, "type is required")
-		return
-	}
-	// While editing, the modal also posts the row's id so masked secrets test
-	// with the stored values, under the same rule as saving. The mask itself is
-	// never sent to a server as a password.
-	if dest.ID != 0 {
-		stored, err := h.db.GetStorageDestination(dest.ID)
-		if err != nil {
-			respondError(w, http.StatusNotFound, "not found")
-			return
-		}
-		dest.Config, err = credentials.MergeStorageEdit(stored.Type, dest.Type, dest.Config, stored.Config)
-		if err != nil {
-			respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
-			return
-		}
-	}
-	if credentials.HasMarker(dest.Config) {
-		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": "enter the password or secret to test this connection"})
+	dest, ok := h.decodeUnsavedDestination(w, r, func(msg string) {
+		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": msg})
+	})
+	if !ok {
 		return
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
@@ -477,6 +455,99 @@ func (h *StorageHandler) TestConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+// decodeUnsavedDestination reads the {id?, type, config} an add/edit form
+// posts. While editing, the form also posts the row's id so masked secrets
+// resolve to the stored values, under the same rule as saving. The mask itself
+// is never sent to a server as a password. A config that cannot be used goes
+// to configError; a malformed request gets 400 and an unknown id 404.
+func (h *StorageHandler) decodeUnsavedDestination(w http.ResponseWriter, r *http.Request, configError func(msg string)) (db.StorageDestination, bool) {
+	var dest db.StorageDestination
+	if err := json.NewDecoder(r.Body).Decode(&dest); err != nil {
+		respondError(w, http.StatusBadRequest, "invalid JSON")
+		return dest, false
+	}
+	dest.Type = strings.TrimSpace(dest.Type)
+	if dest.Type == "" {
+		respondError(w, http.StatusBadRequest, "type is required")
+		return dest, false
+	}
+	if dest.ID != 0 {
+		stored, err := h.db.GetStorageDestination(dest.ID)
+		if err != nil {
+			respondError(w, http.StatusNotFound, "not found")
+			return dest, false
+		}
+		dest.Config, err = credentials.MergeStorageEdit(stored.Type, dest.Type, dest.Config, stored.Config)
+		if err != nil {
+			configError(err.Error())
+			return dest, false
+		}
+	}
+	if credentials.HasMarker(dest.Config) {
+		configError("enter the password or secret to test this connection")
+		return dest, false
+	}
+	return dest, true
+}
+
+// DetectDedup handles POST /api/v1/storage/detect-dedup. Disaster Recovery
+// Step 1 calls it with the unsaved connection before saving, so the
+// connection records whether the storage holds deduplicated backups even if
+// the wizard is abandoned (#900). It is read-only: the adapter is a bounded
+// metadata probe (no retries; NFS mounts read-only) and the check is one Stat.
+//
+//	→ 200 { "dedup_repository": true|false }
+//	→ 400 { "error": "<invalid request or config>" }
+//	→ 404 { "error": "not found" }  (unknown id)
+//	→ 502 { "error": "<storage error>" }  (the storage could not be read)
+//	→ 504 { "error": "probe timed out" }
+func (h *StorageHandler) DetectDedup(w http.ResponseWriter, r *http.Request) {
+	dest, ok := h.decodeUnsavedDestination(w, r, func(msg string) {
+		respondError(w, http.StatusBadRequest, msg)
+	})
+	if !ok {
+		return
+	}
+	// Must finish before the server's WriteTimeout so the 504/502 is flushed
+	// (see probeTimeoutHeadroom).
+	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout())
+	defer cancel()
+	adapter, err := storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+		MetadataProbeLimit: 1, MetadataProbeContext: ctx,
+	})
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	type outcome struct {
+		found bool
+		err   error
+	}
+	// The probe runs apart so a stalled remote Stat cannot outlive the
+	// deadline; it owns the adapter and closes it when it returns.
+	done := make(chan outcome, 1)
+	go func() {
+		defer storage.CloseAdapter(adapter)
+		found, err := dedup.DetectRepository(ctx, adapter)
+		done <- outcome{found, err}
+	}()
+	var res outcome
+	select {
+	case res = <-done:
+	case <-ctx.Done():
+		res.err = ctx.Err()
+	}
+	if res.err != nil {
+		if errors.Is(res.err, context.DeadlineExceeded) {
+			respondError(w, http.StatusGatewayTimeout, "probe timed out")
+			return
+		}
+		respondError(w, http.StatusBadGateway, res.err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"dedup_repository": res.found})
 }
 
 // CloseBreaker handles POST /api/v1/storage/{id}/breaker/close.

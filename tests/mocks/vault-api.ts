@@ -1023,6 +1023,17 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    // Disaster Recovery Step 1's read-only dedup check (#900): plain storage
+    // by default; tests that need deduplicated storage or a failed check
+    // route it themselves.
+    if (path.endsWith('/storage/detect-dedup') && method === 'POST') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ dedup_repository: false }),
+      });
+    }
+
     // Storage specific actions
     const storageTestMatch = path.match(/\/storage\/(\d+)\/test$/);
     if (storageTestMatch && method === 'POST') {

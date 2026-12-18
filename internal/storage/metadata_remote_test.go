@@ -136,3 +136,25 @@ func TestBoundedMetadataSMBListStopsAfterLimit(t *testing.T) {
 		t.Fatalf("read %d entries of an over-limit directory, want at most %d", share.entriesRead, limit+1)
 	}
 }
+
+// A probe tells a missing object from an unreadable one by IsNotExist, so a
+// missing object must report it on every remote provider (#900).
+func TestBoundedMetadataStatMissingObject(t *testing.T) {
+	t.Parallel()
+	open := map[string]func(t *testing.T, root string) Adapter{
+		"sftp": func(t *testing.T, root string) Adapter { return startSFTP458Server(t).adapter(t, root) },
+		"smb": func(t *testing.T, _ string) Adapter {
+			a, _, _ := newFakeSMB(t, "")
+			return a
+		},
+	}
+	for name, provider := range open {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			probe := newMetadataAdapter(provider(t, t.TempDir()), Options{MetadataProbeLimit: 1, MetadataProbeContext: t.Context()})
+			if _, err := probe.Stat("_vault/repo.json"); !IsNotExist(err) {
+				t.Fatalf("missing object: %v", err)
+			}
+		})
+	}
+}

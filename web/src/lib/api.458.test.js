@@ -50,6 +50,7 @@ const routes = [
   ['deleteStorage both', () => api.deleteStorage(4, { deleteFiles: true, force: true }), 'DELETE', '/api/v1/storage/4?deleteFiles=true&force=true'],
   ['testStorage', () => api.testStorage(4), 'POST', '/api/v1/storage/4/test'],
   ['testStorageConfig', () => api.testStorageConfig({ type: 'local' }), 'POST', '/api/v1/storage/test', { type: 'local' }],
+  ['detectStorageDedup', () => api.detectStorageDedup({ type: 'local' }), 'POST', '/api/v1/storage/detect-dedup', { type: 'local' }],
   ['refreshCapacity', () => api.refreshCapacity(4), 'POST', '/api/v1/storage/4/capacity-check'],
   ['closeBreaker', () => api.closeBreaker(4), 'POST', '/api/v1/storage/4/breaker/close'],
   ['restoreDB verify', () => api.restoreDB(4, 'p.db', 'pw', true), 'POST', '/api/v1/storage/4/restore-db', { storage_path: 'p.db', passphrase: 'pw', verify_only: true }],

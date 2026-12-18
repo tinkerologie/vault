@@ -7,6 +7,9 @@ const api = vi.hoisted(() => ({
   listJobs: vi.fn(async () => []),
   listStorage: vi.fn(async () => []),
   createStorage: vi.fn(async (p) => ({ id: 7, ...p })),
+  updateStorage: vi.fn(async (id, p) => ({ id, ...p })),
+  deleteStorage: vi.fn(async () => null),
+  detectStorageDedup: vi.fn(async () => ({ dedup_repository: false })),
   listDBBackups: vi.fn(),
   restoreDB: vi.fn(async () => {
     throw new Error('')
@@ -51,6 +54,32 @@ describe('RecoverWizard', () => {
     await fireEvent.submit(screen.getByLabelText('Your Backup Passphrase').closest('form'))
     expect(await screen.findByText(/in Settings → Security on your old server/)).toBeTruthy()
     expect(document.body.textContent).not.toMatch(/Settings → Encryption|backup password/i)
+  })
+
+  // A connection saved for storage with no backups is discarded, so the
+  // corrected one is checked for deduplicated backups again rather than
+  // keeping dedup_enabled from the wrong path (#900).
+  it.each([
+    ['finds no backups', () => api.listDBBackups.mockResolvedValueOnce([])],
+    ['cannot list backups', () => api.listDBBackups.mockRejectedValueOnce(new Error('timeout'))],
+  ])('discards a connection that %s, and the next Connect detects again', async (_, firstList) => {
+    firstList()
+    api.listDBBackups.mockResolvedValueOnce([backup(false)])
+    api.detectStorageDedup.mockResolvedValueOnce({ dedup_repository: false }).mockResolvedValueOnce({ dedup_repository: true })
+    render(RecoverWizard)
+    await connect()
+    await vi.waitFor(() => expect(api.deleteStorage).toHaveBeenCalledWith(7))
+    expect(screen.getByRole('heading', { name: /Connect the storage/ })).toBeTruthy()
+
+    const path = screen.getByRole('textbox', { name: 'Path' })
+    expect(path.value).toBe('/mnt/remotes/old/vault')
+    await fireEvent.input(path, { target: { value: '/mnt/remotes/old/backups' } })
+    await fireEvent.submit(path.closest('form'))
+    expect(await screen.findByRole('heading', { name: /Choose which backup/ })).toBeTruthy()
+    expect(api.updateStorage).not.toHaveBeenCalled()
+    expect(api.createStorage).toHaveBeenCalledTimes(2)
+    expect(api.createStorage.mock.calls[1][0].dedup_enabled).toBe(true)
+    expect(screen.getByTestId('recover-dedup-notice').textContent).toBe('Deduplicated backups found on this storage.')
   })
 
   it('points unencrypted backups at Settings → Security', async () => {

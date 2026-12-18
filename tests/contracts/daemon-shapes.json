@@ -119,6 +119,9 @@
       "source": "string",
       "total_bytes": "number",
       "used_bytes": "number"
+    },
+    "storage_detect_dedup": {
+      "dedup_repository": "boolean"
     }
   }
 }
