@@ -24,7 +24,9 @@
     scope: ['', 'job', 'destination'],
     since: ['-7d', '-30d', '-90d', ''],
   }
-  const FILTER_DEFAULTS = { state: 'open', severity: '', scope: '', since: '-30d' }
+  // Since defaults to all time: an open anomaly stays visible until it is
+  // handled, however long ago it was last seen (#889).
+  const FILTER_DEFAULTS = { state: 'open', severity: '', scope: '', since: '' }
   const toUrl = (value) => value || 'all'
 
   /** The filters in the current URL, with anything unknown at its default. */

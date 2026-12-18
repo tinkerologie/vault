@@ -70,6 +70,28 @@ describe('Anomalies page states', () => {
     expect(/** @type {HTMLSelectElement} */ (screen.getByLabelText('State')).value).toBe('')
   })
 
+  // An open anomaly stays visible until it's handled, however old (#889).
+  it('opens on open anomalies from all time, so old ones are not hidden', async () => {
+    api.listAnomalies.mockResolvedValue({ anomalies: [row(7, { severity: 'critical', last_seen_at: '2025-01-01T00:00:00Z' })], next_cursor: '' })
+    render(Anomalies)
+    expect(await screen.findByLabelText('Select anomaly 7')).toBeTruthy()
+    const filter = api.listAnomalies.mock.calls[0][0]
+    expect(filter.state).toBe('open')
+    expect(filter.since).toBeUndefined()
+    expect(/** @type {HTMLSelectElement} */ (screen.getByLabelText('Since')).value).toBe('')
+  })
+
+  it('keeps a shorter window chosen in the URL, and drops the default from it', async () => {
+    window.location.hash = '#/anomalies?since=-30d'
+    api.listAnomalies.mockResolvedValue({ anomalies: [], next_cursor: '' })
+    const replace = vi.spyOn(window.history, 'replaceState')
+    render(Anomalies)
+    await vi.waitFor(() => expect(api.listAnomalies).toHaveBeenCalledWith(expect.objectContaining({ since: '-30d' })))
+    await fireEvent.change(screen.getByLabelText('Since'), { target: { value: '' } })
+    expect(replace.mock.lastCall?.[2]).toBe('#/anomalies')
+    replace.mockRestore()
+  })
+
   it('writes a changed filter to the URL without adding a history entry', async () => {
     api.listAnomalies.mockResolvedValue({ anomalies: [], next_cursor: '' })
     const replace = vi.spyOn(window.history, 'replaceState')

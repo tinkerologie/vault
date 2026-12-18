@@ -547,6 +547,7 @@
     ...statusCounts,
     summary: healthSummary,
     incomplete: statusIncomplete,
+    criticalAnomalies: getAnomalyEnabled() ? anomalies.openList.filter((a) => a.severity === 'critical').length : 0,
   }))
 
   // The progress card changes every second, so it is not a live region. Only a

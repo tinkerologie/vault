@@ -439,6 +439,30 @@ describe('vault.key caution (#714)', () => {
   })
 })
 
+describe('open critical anomalies (#889)', () => {
+  it('reports open critical anomalies, linking to them', () => {
+    const status = deriveBackupStatus({ ...READY, criticalAnomalies: 2 })
+    expect(status.state).toBe('attention')
+    expect(status.tone).toBe('warning')
+    expect(status.issues.find((it) => it.key === 'anomalies')).toMatchObject({
+      summary: '2 critical anomalies open', action: 'Review anomalies', href: '/anomalies?severity=critical',
+    })
+  })
+
+  it('uses the singular for one', () => {
+    expect(deriveBackupStatus({ ...READY, criticalAnomalies: 1 }).detail).toBe('1 critical anomaly open')
+  })
+
+  it('stays healthy without critical anomalies', () => {
+    expect(deriveBackupStatus({ ...READY, criticalAnomalies: 0 }).state).toBe('healthy')
+  })
+
+  it('does not raise the tone to danger on its own, but keeps danger from failures', () => {
+    expect(deriveBackupStatus({ ...READY, criticalAnomalies: 3, failures: 1 }).tone).toBe('danger')
+    expect(keys(deriveBackupStatus({ ...READY, criticalAnomalies: 3, failures: 1 }))).toEqual(['failures', 'anomalies'])
+  })
+})
+
 describe('attentionHref (#693)', () => {
   it.each([
     [{ failures: 2, unprotected: 1 }, '/history?status=failed&review=outstanding'],
