@@ -62,6 +62,30 @@ test.describe('Activity Logs & Run Log Viewer', () => {
     await expect(page.getByRole('button', { name: 'Details: on' })).toBeVisible();
   });
 
+  test('active view toggles are a quiet tint, not a solid amber fill (#888)', async ({ page }) => {
+    await page.goto('/#/logs');
+    const solidVault = await page.evaluate(() => {
+      const probe = document.createElement('div');
+      probe.style.backgroundColor = 'var(--color-vault)';
+      document.body.append(probe);
+      const bg = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return bg;
+    });
+    expect(solidVault).toBe('rgb(184, 92, 0)');
+
+    for (const name of ['Wrap', 'Collapse', 'Details']) {
+      const toggle = page.getByRole('button', { name: new RegExp(`^${name}:`) });
+      if (await toggle.getAttribute('aria-pressed') !== 'true') await toggle.click();
+      const on = page.getByRole('button', { name: `${name}: on` });
+      await expect(on).toHaveAttribute('aria-pressed', 'true');
+      const bg = await on.evaluate((el) => getComputedStyle(el).backgroundColor);
+      expect(bg, `${name} active background`).not.toBe(solidVault);
+      await on.click();
+      await expect(page.getByRole('button', { name: `${name}: off` })).toHaveAttribute('aria-pressed', 'false');
+    }
+  });
+
   test('supports purging logs with confirmation dialog', async ({ page }) => {
     await page.goto('/#/logs');
 
@@ -74,8 +98,11 @@ test.describe('Activity Logs & Run Log Viewer', () => {
     const confirmModal = page.getByRole('dialog');
     await expect(confirmModal).toBeVisible();
 
-    // Confirm purge
+    // Typed confirmation with the entry count (#888)
+    await expect(confirmModal).toContainText('All 5 activity log entries are permanently deleted.');
     const confirmBtn = confirmModal.getByRole('button', { name: /purge all/i });
+    await expect(confirmBtn).toBeDisabled();
+    await confirmModal.getByLabel('Type PURGE to confirm').fill('PURGE');
     await confirmBtn.click();
 
     // Logs are cleared

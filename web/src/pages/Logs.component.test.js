@@ -32,6 +32,7 @@ vi.mock('../lib/api.js', async () => (await import('../test-support/scroll-box.j
 
 import Logs from './Logs.svelte'
 import { copyText } from '../lib/clipboard.js'
+import { api } from '../lib/api.js'
 import { logLine } from '../lib/logline.js'
 
 let geo
@@ -736,6 +737,81 @@ describe('row marking and display', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }))
     await flush()
     expect(screen.queryByRole('button', { name: 'Reset filters' })).toBeNull()
+  })
+})
+
+describe('typed Purge All Logs confirmation (#888)', () => {
+  afterEach(() => {
+    delete api.getActivity
+  })
+
+  async function openPurge() {
+    await fireEvent.click(screen.getByRole('button', { name: 'More log actions' }))
+    await flush()
+    await fireEvent.click(screen.getByRole('menuitem', { name: /Purge all logs/ }))
+    await flush()
+    return screen.getByRole('dialog', { name: 'Purge All Logs' })
+  }
+
+  it('states the entry count and keeps Purge disabled until PURGE is typed', async () => {
+    const full = Array.from({ length: 1000 }, (_, i) => ({ id: 1234 - i }))
+    const rest = Array.from({ length: 234 }, (_, i) => ({ id: 234 - i }))
+    api.getActivity = vi.fn(async (_limit, _category, beforeId) => (beforeId ? rest : full))
+    const purge = vi.spyOn(api, 'purgeActivity')
+    await mountLogs({ entries: makeEntries(2) })
+    const dialog = await openPurge()
+    await flush()
+
+    expect(dialog.textContent).toContain('All 1,234 activity log entries are permanently deleted.')
+    expect(dialog.textContent).toContain('not only the filtered rows')
+    const confirmBtn = screen.getByRole('button', { name: 'Purge All' })
+    expect(confirmBtn.disabled).toBe(true)
+
+    const word = screen.getByRole('textbox', { name: /Type PURGE to confirm/ })
+    await fireEvent.input(word, { target: { value: 'purge' } })
+    expect(confirmBtn.disabled).toBe(true)
+    await fireEvent.input(word, { target: { value: 'PURGE' } })
+    expect(confirmBtn.disabled).toBe(false)
+    await fireEvent.click(confirmBtn)
+    await flush()
+    expect(purge).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Purge disabled while counting', async () => {
+    api.getActivity = vi.fn(() => new Promise(() => {}))
+    await mountLogs({ entries: makeEntries(2) })
+    const dialog = await openPurge()
+    expect(dialog.textContent).toContain('Counting…')
+    await fireEvent.input(screen.getByRole('textbox', { name: /Type PURGE to confirm/ }), { target: { value: 'PURGE' } })
+    expect(screen.getByRole('button', { name: 'Purge All' }).disabled).toBe(true)
+  })
+
+  it('still allows the purge when the count fails, and says so', async () => {
+    api.getActivity = vi.fn(async () => { throw new Error('offline') })
+    await mountLogs({ entries: makeEntries(2) })
+    const dialog = await openPurge()
+    await flush()
+    expect(dialog.textContent).toContain("Couldn't count them")
+    expect(dialog.textContent).toContain('Every activity log entry is permanently deleted.')
+    await fireEvent.input(screen.getByRole('textbox', { name: /Type PURGE to confirm/ }), { target: { value: 'PURGE' } })
+    expect(screen.getByRole('button', { name: 'Purge All' }).disabled).toBe(false)
+  })
+})
+
+describe('quiet header toggles (#888)', () => {
+  it('marks an active toggle with a tint and border, not a solid amber fill', async () => {
+    await mountLogs({ entries: makeEntries(2) })
+    for (const name of ['Wrap', 'Collapse', 'Details']) {
+      const btn = screen.getByRole('button', { name: new RegExp(`^${name}:`) })
+      if (btn.getAttribute('aria-pressed') !== 'true') await fireEvent.click(btn)
+      await flush()
+      const active = screen.getByRole('button', { name: new RegExp(`^${name}:`) })
+      expect(active.getAttribute('aria-pressed')).toBe('true')
+      const classes = active.className.split(/\s+/)
+      expect(classes).not.toContain('bg-vault')
+      expect(classes).not.toContain('text-on-vault')
+      expect(classes).toEqual(expect.arrayContaining(['bg-vault/10', 'text-vault-text', 'ring-1', 'ring-inset']))
+    }
   })
 })
 

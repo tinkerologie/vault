@@ -144,6 +144,33 @@ export const RISKY_FLOWS: RiskyFlow[] = [
     },
   },
   {
+    name: 'Logs purge',
+    word: 'PURGE',
+    title: 'Purge All Logs',
+    confirmLabel: 'Purge All',
+    arrive: async (page) => {
+      await page.goto('/#/logs');
+      await expect(page.getByText('Storage capacity above 75%')).toBeVisible();
+    },
+    // Purge lives in Logs' More log actions menu (#749), which stays open behind
+    // the confirmation, so a cancelled dialog returns focus to Purge.
+    opener: async (page) => {
+      const more = page.getByRole('button', { name: 'More log actions' });
+      if (await more.getAttribute('aria-expanded') !== 'true') await more.click();
+      return page.getByRole('menuitem', { name: /purge/i });
+    },
+    isAction: (r) => r.method() === 'DELETE' && /\/activity$/.test(r.url()),
+    calls: 1,
+    // The mock holds five activity entries, counted when the dialog opens (#888).
+    source: ['All categories: the entire activity log, not only the filtered rows', 'Log entries'],
+    loss: ['All 5 activity log entries are permanently deleted', 'run logs and restore points are not affected', 'cannot be undone'],
+    actionUrl: /\/activity$/,
+    afterConfirm: async (page) => {
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+      await expect(page.getByText('No logs', { exact: true })).toBeVisible();
+    },
+  },
+  {
     name: 'Recovery wizard over an existing Vault',
     word: 'REPLACE',
     title: 'Replace Vault Database',
