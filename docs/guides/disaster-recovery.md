@@ -106,7 +106,9 @@ The wizard has five steps. Recovery **replaces the current Vault database**, inc
 2. If necessary, click **Test connection**.
 3. Click **Connect**.
 
-The wizard searches the `_vault` directory. It shows the database backups from newest to oldest.
+Before Vault saves the connection, it checks the storage for deduplicated backups and says whether it found them. The check only reads the storage. The saved connection keeps this setting even if you leave the wizard. If the check fails, fix the connection and click **Try again**, or choose **Deduplicated backups** or **Classic backups (not deduplicated)** and click **Connect**.
+
+The wizard searches the `_vault` directory. It shows the database backups from newest to oldest. If it finds none, Vault removes the connection but keeps your entries, so you can correct them and click **Connect** again.
 
 <!-- screenshot: step-2 -->
 

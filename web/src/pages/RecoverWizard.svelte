@@ -83,24 +83,44 @@
   const remapError = (e) =>
     remapResults?.find((r) => r.kind === e.kind && r.id === e.id && !r.applied)?.error
 
-  async function onDestinationSaved(newDest) {
-    dest = newDest
+  // What Step 1's dedup check found, shown while choosing a backup (#900).
+  let dedupNotice = $state('')
+
+  async function onDestinationSaved(saved, { dedupNotice: notice = '' } = {}) {
     noBackups = false
+    // Back from a later step, the form updates the existing connection.
+    if (saved.id === dest?.id) dest = saved
+    let found
     try {
-      backups = await api.listDBBackups(dest.id)
+      found = await api.listDBBackups(saved.id)
     } catch (e) {
       // Transport/server failure is not "no backups found" — don't show the
       // _vault guidance for a timeout or 500; let the user retry.
       showToast(e.message || 'Could not list backups on this storage.', 'error')
+      await discardConnection(saved)
       return
     }
-    if (backups.length === 0) {
+    if (found.length === 0) {
       noBackups = true
       showToast("We couldn't find a Vault backup here. Look for a folder named _vault on your backup storage.", 'warning')
+      await discardConnection(saved)
       return
     }
+    dest = saved
+    dedupNotice = notice
+    backups = found
     selected = backups[0]
     step = latestEncrypted ? 2 : 3
+  }
+
+  // A new connection that led to no backups is removed (its files are kept),
+  // and the form stays as typed. The next Connect then saves a new connection
+  // that is checked for deduplicated backups again: dedup_enabled is fixed
+  // once saved, so updating this one would keep it from the wrong path (#900).
+  // Removal is best effort; a leftover connection is still right for its path.
+  async function discardConnection(saved) {
+    if (saved.id === dest?.id) return
+    await api.deleteStorage(saved.id).catch(() => {})
   }
 
   async function verifyPassword() {
@@ -217,6 +237,10 @@
       {/if}
     {/each}
   </div>
+
+  {#if dedupNotice && (step === 2 || step === 3)}
+    <p class="text-sm text-text-muted mb-4" data-testid="recover-dedup-notice">{dedupNotice}</p>
+  {/if}
 
   {#if step === 1}
     <div class="bg-surface-2 border border-border rounded-xl p-5">

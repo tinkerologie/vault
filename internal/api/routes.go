@@ -174,6 +174,9 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/", storageH.List)
 			r.Post("/", storageH.Create)
 			r.Post("/test", storageH.TestConfig)
+			// Read-only: Disaster Recovery Step 1 checks for deduplicated
+			// backups before it saves its connection (#900).
+			r.Post("/detect-dedup", storageH.DetectDedup)
 			r.Get("/{id}", storageH.Get)
 			r.Put("/{id}", storageH.Update)
 			r.With(guardReplicaFileCleanup(s.config.ReadOnly)).Delete("/{id}", storageH.Delete)

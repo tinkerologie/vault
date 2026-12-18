@@ -154,13 +154,13 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
     await expect(page.getByRole('heading', { name: /Vault is back/i })).toBeVisible();
   });
 
-  // The Step 1 connection saves dedup_enabled: false (#887) even when the
-  // storage holds deduplicated backups. That is safe: the database snapshot in
-  // _vault/ is never deduplicated, and restore-db replaces the whole database,
+  // Step 1 detects the deduplicated repository and saves its connection with
+  // dedup_enabled: true (#900). restore-db then replaces the whole database,
   // so the restored destination brings its own dedup_enabled and key escrow.
   // The wizard never tries to change dedup_enabled on its connection (which
   // the daemon rejects with 400).
   test('restores from storage that holds deduplicated backups (#887)', async ({ page }) => {
+    await page.route('**/api/v1/storage/detect-dedup', (route) => route.fulfill({ json: { dedup_repository: true } }));
     let restored = false;
     const storageWrites: string[] = [];
     const created: Record<string, unknown>[] = [];
@@ -207,7 +207,7 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
 
     await expect(page.getByText('✓ Dedup Backups: unlocked with your Backup Passphrase.')).toBeVisible();
     expect(created).toHaveLength(1);
-    expect(created[0]).toMatchObject({ dedup_enabled: false });
+    expect(created[0]).toMatchObject({ dedup_enabled: true });
     const connectionID = restoreCalls[0].path.match(/\/storage\/(\d+)\//)?.[1];
     expect(restoreCalls.map((c) => c.path)).toEqual([`/api/v1/storage/${connectionID}/restore-db`, `/api/v1/storage/${connectionID}/restore-db`]);
     expect(restoreCalls.map((c) => c.body)).toEqual([
@@ -220,6 +220,57 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
 
     await page.getByRole('button', { name: 'Continue', exact: true }).click();
     await expect(page.getByText('Recovered 1 job(s) and 1 storage destination(s).')).toBeVisible();
+  });
+
+  // Leaving after Step 1 keeps a connection that is right for its storage (#900).
+  test('a connection left after Step 1 on deduplicated storage is saved as deduplicated (#900)', async ({ page }) => {
+    const probes: Record<string, unknown>[] = [];
+    await page.route('**/api/v1/storage/detect-dedup', (route) => {
+      probes.push(route.request().postDataJSON());
+      return route.fulfill({ json: { dedup_repository: true } });
+    });
+    await page.goto('/#/recover');
+    await page.locator('#sname').fill('Disaster Recovery Storage');
+    await page.getByRole('textbox', { name: 'Path' }).fill('/mnt/user/backups');
+    await page.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(page.getByRole('heading', { name: /Choose which backup to restore/i })).toBeVisible();
+    await expect(page.getByTestId('recover-dedup-notice')).toHaveText('Deduplicated backups found on this storage.');
+    expect(probes).toHaveLength(1);
+    expect(JSON.parse(probes[0].config as string)).toMatchObject({ path: '/mnt/user/backups' });
+
+    // Abandon the wizard.
+    await page.goto('/#/storage');
+    const saved = await page.evaluate(async () => (await fetch('/api/v1/storage')).json()) as { name: string; dedup_enabled: boolean }[];
+    expect(saved.find((d) => d.name === 'Disaster Recovery Storage')).toMatchObject({ dedup_enabled: true });
+  });
+
+  test('a failed dedup check blocks Step 1 until it is retried (#900)', async ({ page }) => {
+    const created: Record<string, unknown>[] = [];
+    let probes = 0;
+    await page.route('**/api/v1/storage/detect-dedup', (route) => (
+      ++probes === 1
+        ? route.fulfill({ status: 502, json: { error: 'open _vault: permission denied' } })
+        : route.fulfill({ json: { dedup_repository: true } })
+    ));
+    await page.route('**/api/v1/storage', (route) => {
+      if (route.request().method() === 'POST') created.push(route.request().postDataJSON());
+      return route.fallback();
+    });
+    await page.goto('/#/recover');
+    await page.locator('#sname').fill('Disaster Recovery Storage');
+    await page.getByRole('textbox', { name: 'Path' }).fill('/mnt/user/backups');
+    await page.getByRole('button', { name: 'Connect', exact: true }).click();
+
+    const alert = page.getByRole('alert').filter({ hasText: "Couldn't check this storage for deduplicated backups" });
+    await expect(alert).toContainText('open _vault: permission denied');
+    await expect(alert.getByRole('radio', { name: 'Deduplicated backups' })).toBeVisible();
+    await expect(alert.getByRole('radio', { name: 'Classic backups (not deduplicated)' })).toBeVisible();
+    expect(created).toHaveLength(0);
+
+    await alert.getByRole('button', { name: 'Try again' }).click();
+    await expect(page.getByRole('heading', { name: /Choose which backup to restore/i })).toBeVisible();
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ dedup_enabled: true });
   });
 
   test('a failed check of the current settings is not treated as empty', async ({ page }) => {

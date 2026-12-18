@@ -396,20 +396,30 @@ func (s *SMBAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo
 }
 
 func (s *SMBAdapter) Stat(path string) (FileInfo, error) {
-	share, session, err := s.connect()
+	return s.statContext(context.Background(), path)
+}
+
+// statContext is Stat bounded by ctx: the session is dialled under ctx and the
+// request is bound to it, so an unanswered Stat returns when ctx ends and the
+// session is closed.
+func (s *SMBAdapter) statContext(ctx context.Context, path string) (FileInfo, error) {
+	ctx = normalizeContext(ctx)
+	share, session, err := s.connectContext(ctx)
 	if err != nil {
 		return FileInfo{}, err
 	}
 	defer session.Logoff()
-	defer share.Umount()
+	// The unmount is bound too: an unbound one waits on a silent server.
+	scoped := shareWithContext(share, ctx)
+	defer scoped.Umount()
 
 	fullPath, err := s.fullPath(path, false)
 	if err != nil {
 		return FileInfo{}, err
 	}
-	info, err := share.Stat(fullPath)
+	info, err := scoped.Stat(fullPath)
 	if err != nil {
-		return FileInfo{}, err
+		return FileInfo{}, contextOr(ctx, err)
 	}
 	return FileInfo{
 		Path:    path,

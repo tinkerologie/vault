@@ -7,6 +7,7 @@ const api = vi.hoisted(() => ({
   createStorage: vi.fn(async (p) => ({ id: 9, ...p })),
   updateStorage: vi.fn(async (id, p) => ({ id, ...p })),
   testStorageConfig: vi.fn(async () => ({ success: true })),
+  detectStorageDedup: vi.fn(async () => ({ dedup_repository: false })),
 }))
 vi.mock('../lib/api.js', () => ({ api: new Proxy(api, { get: (t, k) => t[k] ?? (async () => []) }) }))
 
@@ -75,12 +76,127 @@ describe('StorageForm recovery mode', () => {
       config: JSON.stringify({ path: '/mnt/disks/usb/vault', bandwidth_limit_mbps: 80 }),
       dedup_enabled: true, stage_beside_destination: true, counts_as_offsite: true,
     }
+    api.detectStorageDedup.mockResolvedValueOnce({ dedup_repository: true })
     render(StorageForm, { props: { initial, recovery: true } })
     await fireEvent.submit(screen.getByRole('textbox', { name: 'Path' }).closest('form'))
     await vi.waitFor(() => expect(api.updateStorage).toHaveBeenCalled())
     const payload = api.updateStorage.mock.calls[0][1]
     expect(payload).toMatchObject({ dedup_enabled: true, stage_beside_destination: true, counts_as_offsite: true })
     expect(JSON.parse(payload.config).bandwidth_limit_mbps).toBe(80)
+  })
+})
+
+// Step 1 detects deduplicated storage before it saves, so the connection is
+// right even if the wizard is abandoned (#900).
+describe('StorageForm recovery mode dedup detection', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  async function connect(props = {}) {
+    const onsaved = vi.fn()
+    render(StorageForm, { props: { initial: null, recovery: true, submitLabel: 'Connect', onsaved, ...props } })
+    if (!props.initial) {
+      await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'old nas' } })
+      await fireEvent.input(screen.getByRole('textbox', { name: 'Path' }), { target: { value: '/mnt/remotes/old/vault' } })
+    }
+    await fireEvent.click(screen.getByRole('button', { name: 'Connect' }))
+    return onsaved
+  }
+
+  it('saves dedup_enabled: true on deduplicated storage', async () => {
+    api.detectStorageDedup.mockResolvedValueOnce({ dedup_repository: true })
+    const onsaved = await connect()
+    await vi.waitFor(() => expect(api.createStorage).toHaveBeenCalled())
+    expect(api.detectStorageDedup).toHaveBeenCalledTimes(1)
+    const probe = api.detectStorageDedup.mock.calls[0][0]
+    expect(probe).toMatchObject({ type: 'local' })
+    expect(JSON.parse(probe.config).path).toBe('/mnt/remotes/old/vault')
+    expect(api.createStorage.mock.calls[0][0].dedup_enabled).toBe(true)
+    expect(screen.getByTestId('storage-test-result').textContent).toContain('Deduplicated backups found on this storage.')
+    expect(onsaved).toHaveBeenCalledWith(expect.objectContaining({ id: 9 }), { dedupNotice: 'Deduplicated backups found on this storage.' })
+  })
+
+  it('saves dedup_enabled: false on classic storage', async () => {
+    api.detectStorageDedup.mockResolvedValueOnce({ dedup_repository: false })
+    const onsaved = await connect()
+    await vi.waitFor(() => expect(api.createStorage).toHaveBeenCalled())
+    expect(api.createStorage.mock.calls[0][0].dedup_enabled).toBe(false)
+    expect(onsaved.mock.calls[0][1]).toEqual({ dedupNotice: 'No deduplicated backups found on this storage.' })
+    expect(screen.getByTestId('storage-test-result').textContent).toContain('No deduplicated backups found on this storage.')
+  })
+
+  it('blocks the save when the check fails, and retries', async () => {
+    api.detectStorageDedup.mockRejectedValueOnce(new Error('open _vault: permission denied'))
+    await connect()
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain("Couldn't check this storage for deduplicated backups: open _vault: permission denied")
+    expect(api.createStorage).not.toHaveBeenCalled()
+
+    api.detectStorageDedup.mockResolvedValueOnce({ dedup_repository: true })
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await vi.waitFor(() => expect(api.createStorage).toHaveBeenCalled())
+    expect(api.detectStorageDedup).toHaveBeenCalledTimes(2)
+    expect(api.createStorage.mock.calls[0][0].dedup_enabled).toBe(true)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('saves the type the operator chooses after a failed check', async () => {
+    api.detectStorageDedup.mockRejectedValueOnce(new Error('timeout'))
+    const onsaved = await connect()
+    await screen.findByRole('alert')
+    await fireEvent.click(screen.getByRole('radio', { name: 'Deduplicated backups' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Connect' }))
+    await vi.waitFor(() => expect(api.createStorage).toHaveBeenCalled())
+    expect(api.detectStorageDedup).toHaveBeenCalledTimes(1)
+    expect(api.createStorage.mock.calls[0][0].dedup_enabled).toBe(true)
+    // A chosen type was not found by a check, so there is no line to show.
+    expect(onsaved.mock.calls[0][1]).toEqual({ dedupNotice: '' })
+  })
+
+  it('will not save a changed connection whose storage type no longer matches', async () => {
+    api.detectStorageDedup.mockResolvedValueOnce({ dedup_repository: true })
+    const initial = { id: 4, name: 'nas', type: 'local', config: JSON.stringify({ path: '/mnt/remotes/nas' }), dedup_enabled: false }
+    await connect({ initial })
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('This storage holds deduplicated backups, but this connection was saved for classic backups.')
+    expect(api.detectStorageDedup.mock.calls[0][0].id).toBe(4)
+    expect(api.updateStorage).not.toHaveBeenCalled()
+  })
+
+  it('saves the type it checked even if the type changes during the check', async () => {
+    let answer
+    api.detectStorageDedup.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve }))
+    await connect()
+    await vi.waitFor(() => expect(api.detectStorageDedup).toHaveBeenCalled())
+    const sftp = screen.getByRole('button', { name: /SFTP/ })
+    expect(sftp.disabled).toBe(true)
+    await fireEvent.click(sftp)
+    answer({ dedup_repository: false })
+    await vi.waitFor(() => expect(api.createStorage).toHaveBeenCalled())
+    const payload = api.createStorage.mock.calls[0][0]
+    expect(payload.type).toBe('local')
+    expect(JSON.parse(payload.config).path).toBe('/mnt/remotes/old/vault')
+  })
+
+  it('stays busy until the caller has finished with the saved connection', async () => {
+    let finish
+    const onsaved = vi.fn(() => new Promise((resolve) => { finish = resolve }))
+    await connect({ onsaved })
+    await vi.waitFor(() => expect(onsaved).toHaveBeenCalled())
+    const busy = screen.getByRole('button', { name: 'Saving...' })
+    expect(busy.disabled).toBe(true)
+    await fireEvent.click(busy)
+    expect(api.createStorage).toHaveBeenCalledTimes(1)
+    finish()
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Connect' }).disabled).toBe(false))
+  })
+
+  it('is not part of the normal Add Storage form', async () => {
+    render(StorageForm, { props: { initial: null } })
+    await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'usb' } })
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Path' }), { target: { value: '/mnt/disks/usb/vault' } })
+    await fireEvent.click(screen.getByRole('button', { name: 'Add Storage' }))
+    await vi.waitFor(() => expect(api.createStorage).toHaveBeenCalled())
+    expect(api.detectStorageDedup).not.toHaveBeenCalled()
   })
 })
 

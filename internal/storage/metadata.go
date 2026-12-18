@@ -129,6 +129,10 @@ func (a *metadataAdapter) Stat(p string) (FileInfo, error) {
 		return provider.statBounded(a.ctx, p)
 	case *WebDAVAdapter:
 		return provider.statBounded(p, a.splitSizes)
+	case *SFTPAdapter:
+		return provider.statContext(a.ctx, p)
+	case *SMBAdapter:
+		return provider.statContext(a.ctx, p)
 	default:
 		return a.Adapter.Stat(p)
 	}

@@ -33,7 +33,7 @@ test.describe('mock API matches the daemon shape contract', () => {
 
   test('contract covers every checked endpoint', () => {
     expect(Object.keys(contract.shapes).sort()).toEqual(
-      ['capacity_check', 'health_summary', 'history_trend', 'history_trend_duration', 'storage_capacity'],
+      ['capacity_check', 'health_summary', 'history_trend', 'history_trend_duration', 'storage_capacity', 'storage_detect_dedup'],
     );
   });
 
@@ -57,6 +57,10 @@ test.describe('mock API matches the daemon shape contract', () => {
   test('POST /storage/{id}/capacity-check', async ({ page }) => {
     const body = await call(page, 'POST', '/api/v1/storage/1/capacity-check') as { capacity: unknown };
     expect(diff('capacity_check', body)).toEqual([]);
+  });
+
+  test('POST /storage/detect-dedup', async ({ page }) => {
+    expect(diff('storage_detect_dedup', await call(page, 'POST', '/api/v1/storage/detect-dedup'))).toEqual([]);
   });
 
   test('GET /health/summary', async ({ page }) => {

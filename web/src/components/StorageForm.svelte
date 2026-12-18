@@ -22,7 +22,9 @@
   let {
     initial = null, // existing destination object when editing, null when adding
     submitLabel = 'Add Storage',
-    onsaved = () => {}, // called with the created/updated destination
+    // called with the created/updated destination; in recovery mode also with
+    // { dedupNotice }, the line saying what the dedup check found (#900)
+    onsaved = () => {},
     oncancel = () => {},
     ontoast = () => {}, // (message, type) — routed to the host page's Toast
     validateLocalPath = null, // optional (path) => string extra local-path validator
@@ -140,6 +142,31 @@
     !!localPathProblem && (pathTouched || !!pathError || !!(form.config.path ?? '').trim()),
   )
 
+  // Disaster Recovery Step 1 saves dedup_enabled from what the storage holds,
+  // so the connection is right even if the wizard is abandoned (#900).
+  // dedupCheck is { found } after a check, or { error } when it couldn't
+  // tell, which blocks the save until a retry or an explicit choice.
+  const DEDUP_FOUND = 'Deduplicated backups found on this storage.'
+  const DEDUP_NOT_FOUND = 'No deduplicated backups found on this storage.'
+  let dedupCheck = $state(null)
+  let dedupChoice = $state('') // 'dedup' | 'classic', offered after a failed check
+  let dedupMismatch = $state('')
+
+  // Returns whether the storage holds deduplicated backups, or null when the
+  // check failed and the save must stop.
+  async function recoveryDedup(type, config) {
+    if (dedupChoice) return dedupChoice === 'dedup'
+    try {
+      const res = await api.detectStorageDedup({ id: init?.id, type, config: JSON.stringify(config) })
+      if (typeof res?.dedup_repository !== 'boolean') throw new Error('unexpected response')
+      dedupCheck = { found: res.dedup_repository }
+      return res.dedup_repository
+    } catch (e) {
+      dedupCheck = { error: e?.message || 'unknown error' }
+      return null
+    }
+  }
+
   async function saveStorage() {
     if (saving) return
     nameError = ''
@@ -162,20 +189,39 @@
       // A new recovery connection saves neutral write-time values; when it
       // updates, the hidden fields still hold the destination's own values.
       const neutral = recovery && !init
+      // Type and config are read together, before any await, so the save
+      // uses the connection that was checked.
+      const type = form.type
       const config = configForServer()
+      const checkedConfig = { ...config }
       if (neutral) config.bandwidth_limit_mbps = 0
+      let dedupEnabled = !neutral && !!form.dedup_enabled
+      if (recovery) {
+        dedupMismatch = ''
+        const found = await recoveryDedup(type, checkedConfig)
+        if (found === null) return
+        // dedup_enabled is fixed at creation, so an edit that now points at
+        // the other kind of storage cannot be saved on this connection.
+        if (init && found !== !!init.dedup_enabled) {
+          dedupMismatch = found
+            ? 'This storage holds deduplicated backups, but this connection was saved for classic backups. Start the recovery again to connect it.'
+            : "This storage doesn't hold deduplicated backups, but this connection was saved for deduplicated backups. Start the recovery again to connect it."
+          return
+        }
+        dedupEnabled = found
+      }
       const payload = {
         name: form.name,
-        type: form.type,
+        type,
         config: JSON.stringify(config),
         // Top-level: stored as its own column on storage_destinations.
         // Immutable after creation (UI gates the toggle when editing).
-        dedup_enabled: !neutral && !!form.dedup_enabled,
+        dedup_enabled: dedupEnabled,
         // Preserve the current DB fan-out value through modal saves so
         // editing other fields doesn't accidentally disable it. New
         // destinations default to false.
         backup_database_enabled: !!form.backup_database_enabled,
-        stage_beside_destination: !neutral && form.type === 'local' ? !!form.stage_beside_destination : false,
+        stage_beside_destination: !neutral && type === 'local' ? !!form.stage_beside_destination : false,
         counts_as_offsite: neutral ? null : offsiteValue(form.offsite),
       }
       let result
@@ -185,7 +231,10 @@
         result = await api.createStorage(payload)
       }
       dirty = false
-      onsaved(result)
+      const dedupNotice = recovery && dedupCheck && 'found' in dedupCheck ? (dedupCheck.found ? DEDUP_FOUND : DEDUP_NOT_FOUND) : ''
+      // Stay busy until the caller is done with the saved connection (the
+      // recovery wizard lists it), so Connect cannot run twice.
+      await onsaved(result, { dedupNotice })
     } catch (e) {
       const fieldMsg = nameFieldError(e.message, 'destination')
       if (fieldMsg) {
@@ -202,7 +251,7 @@
 
   function applyType(nextType) {
     // Re-clicking the selected type must not wipe entered credentials.
-    if (nextType === form.type) return
+    if (saving || nextType === form.type) return
     const defaults = {
       local: { path: '', bandwidth_limit_mbps: 0 },
       sftp: { host: '', port: 22, user: '', password: '', base_path: '', bandwidth_limit_mbps: 0 },
@@ -260,6 +309,9 @@
   $effect(() => {
     JSON.stringify(form.config) // track all nested config fields
     formTestResult = null
+    dedupCheck = null
+    dedupChoice = ''
+    dedupMismatch = ''
   })
   async function testFormConnection() {
     if (form.type === 'local') {
@@ -320,8 +372,8 @@
     <div role="group" aria-label="Storage type" class="grid grid-cols-2 sm:grid-cols-3 gap-2">
       {#each storageTypes as t (t.value)}
         <button type="button" aria-pressed={form.type === t.value}
-          onclick={() => applyType(t.value)}
-          class="flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm text-left transition-colors
+          onclick={() => applyType(t.value)} disabled={saving}
+          class="flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed
             {cardClass(form.type === t.value)} {form.type === t.value ? 'text-text' : 'text-text-muted hover:text-text'}">
           <svg aria-hidden="true" class="w-5 h-5 shrink-0 {storageColors[t.value] || 'text-text-muted'}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={storageIcons[t.value]}/></svg>
           <span class="font-medium truncate">{t.label}{#if t.srLabel}<span class="sr-only">{t.srLabel}</span>{/if}</span>
@@ -725,6 +777,31 @@
      which draws its own top border (#883). -->
 {#snippet actions()}
 <div class={actionsInFooter ? 'space-y-3' : 'space-y-5'}>
+  {#if recovery && (dedupMismatch || dedupCheck?.error)}
+    <div role="alert" class="rounded-lg border border-danger/30 bg-danger/10 p-3 text-sm space-y-2" data-testid="dedup-check-error">
+      {#if dedupMismatch}
+        <p class="text-danger [overflow-wrap:anywhere]">{dedupMismatch}</p>
+      {:else}
+        <p class="text-danger [overflow-wrap:anywhere]">Couldn't check this storage for deduplicated backups: {dedupCheck.error}</p>
+        <p class="text-text-muted">Check the connection details and try again, or choose which kind of backups this storage holds.</p>
+        <fieldset class="space-y-1">
+          <legend class="sr-only">Backups on this storage</legend>
+          <label class="hit-target flex items-center gap-2 text-text">
+            <input type="radio" name="{uid}-dedup-choice" value="dedup" bind:group={dedupChoice} class="accent-vault" />
+            Deduplicated backups
+          </label>
+          <label class="hit-target flex items-center gap-2 text-text">
+            <input type="radio" name="{uid}-dedup-choice" value="classic" bind:group={dedupChoice} class="accent-vault" />
+            Classic backups (not deduplicated)
+          </label>
+        </fieldset>
+        <button type="button" onclick={() => { dedupChoice = ''; saveStorage() }} disabled={saving}
+          class="px-3 py-1.5 text-sm font-medium rounded-lg border border-danger/50 text-danger hover:bg-danger/10 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+          Try again
+        </button>
+      {/if}
+    </div>
+  {/if}
   <div role="status" class="text-sm empty:hidden" data-testid="storage-test-result">
     {#if formTestResult?.success === false}
       <p class="flex items-start gap-1.5 text-danger">
@@ -733,6 +810,9 @@
       </p>
     {:else if formTestResult?.success === true}
       <p class="text-success">Connection successful.</p>
+    {/if}
+    {#if recovery && dedupCheck && 'found' in dedupCheck}
+      <p class="text-text-muted">{dedupCheck.found ? DEDUP_FOUND : DEDUP_NOT_FOUND}</p>
     {/if}
   </div>
 

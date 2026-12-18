@@ -165,12 +165,22 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 
 	health := get("health_summary", NewHealthHandler(d).Summary, "/api/v1/health/summary")
 
+	// Disaster Recovery Step 1's read-only dedup check (#900).
+	detectBody, _ := json.Marshal(localBody(t.TempDir()))
+	dw := httptest.NewRecorder()
+	sh.DetectDedup(dw, newReq(http.MethodPost, "/api/v1/storage/detect-dedup", detectBody))
+	if dw.Code != http.StatusOK {
+		t.Fatalf("storage_detect_dedup: status %d (%s)", dw.Code, dw.Body.String())
+	}
+	detect := decodeAny(t, dw.Body.Bytes())
+
 	return map[string]any{
 		"history_trend":          shapeSkeleton(trend, "", contractMapPaths["history_trend"]),
 		"history_trend_duration": shapeSkeleton(duration, "", contractMapPaths["history_trend_duration"]),
 		"storage_capacity":       shapeSkeleton(capacity, "", contractMapPaths["storage_capacity"]),
 		"capacity_check":         shapeSkeleton(probe, "", contractMapPaths["capacity_check"]),
 		"health_summary":         shapeSkeleton(health, "", contractMapPaths["health_summary"]),
+		"storage_detect_dedup":   shapeSkeleton(detect, "", nil),
 	}
 }
 

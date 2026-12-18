@@ -658,24 +658,33 @@ func (s *SFTPAdapter) readDir(ctx context.Context, prefix string, allowRoot bool
 	return entries, nil
 }
 
-func (s *SFTPAdapter) Stat(path string) (_ FileInfo, retErr error) {
-	conn, err := s.pool.get()
+func (s *SFTPAdapter) Stat(path string) (FileInfo, error) {
+	return s.statContext(context.Background(), path)
+}
+
+// statContext is Stat bounded by ctx: the connection is dialled under ctx and,
+// if ctx ends mid-call, its socket deadline unblocks the call, which then
+// discards (closes) the connection instead of returning it to the pool.
+func (s *SFTPAdapter) statContext(ctx context.Context, path string) (_ FileInfo, retErr error) {
+	conn, err := s.pool.getContext(ctx)
 	if err != nil {
 		return FileInfo{}, err
 	}
 	defer func() { s.pool.put(conn, retErr) }()
-	client := conn.(*sftpConnection).sftp
+	sc := conn.(*sftpConnection)
+	client := sc.sftp
 
 	fullPath, err := s.fullPath(path, false)
 	if err != nil {
 		return FileInfo{}, err
 	}
+	defer bindNetConnDeadline(ctx, sc, &retErr)()
 	if err := verifyRemoteNoSymlinkEscape(client, s.config.BasePath, fullPath); err != nil {
-		return FileInfo{}, err
+		return FileInfo{}, contextOr(ctx, err)
 	}
 	info, err := client.Stat(fullPath)
 	if err != nil {
-		return FileInfo{}, err
+		return FileInfo{}, contextOr(ctx, err)
 	}
 	return FileInfo{
 		Path:    path,
@@ -683,6 +692,15 @@ func (s *SFTPAdapter) Stat(path string) (_ FileInfo, retErr error) {
 		ModTime: info.ModTime(),
 		IsDir:   info.IsDir(),
 	}, nil
+}
+
+// contextOr reports ctx's error in place of err once ctx has ended, so a call
+// unblocked by a cancelled or expired context says why it stopped.
+func contextOr(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
 }
 
 func (s *SFTPAdapter) TestConnection() (retErr error) {
