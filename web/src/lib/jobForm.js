@@ -69,6 +69,16 @@ export function configuredSections(form) {
 }
 
 const onOff = (v) => (v ? 'On' : 'Off')
+
+// Jobs.svelte saves Keep Last / Keep For as typed; an emptied field reaches the
+// daemon as 0, which the runner treats as no limit, and both at 0 keep every
+// backup (internal/runner protectedRestorePointIDs).
+function retentionSummary(form) {
+  const count = Number(form.retention_count) || 0
+  const days = Number(form.retention_days) || 0
+  if (count <= 0 && days <= 0) return 'Keeps every backup'
+  return `${count > 0 ? `Last ${count}` : 'No count limit'} · ${days > 0 ? `${days} days` : 'No age limit'}`
+}
 const NOTIFY_LABELS = { always: 'All backups', failure: 'Failures only', never: 'Never' }
 const LTR_KEYS = [
   ['keep_latest', 'latest'],
@@ -104,7 +114,7 @@ export function sectionSummaries(form) {
     return n ? `${n} customised` : 'Defaults'
   }
   return {
-    retention: done.ltr ? 'Replaced by LTR' : `Last ${Number(form.retention_count)} · ${Number(form.retention_days)} days`,
+    retention: done.ltr ? 'Replaced by LTR' : retentionSummary(form),
     ltr: ltr.length ? ltr.join(' · ') : 'Off',
     verifySchedule: done.verifySchedule ? `On · ${form.verify_mode === 'deep' ? 'Deep' : 'Quick'}` : 'Off',
     drillSchedule: !done.drillSchedule

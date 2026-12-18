@@ -89,6 +89,18 @@ describe('sectionSummaries (#886)', () => {
     })
   })
 
+  // Jobs.svelte saves the form as-is: an emptied Keep Last or Keep For goes to
+  // the daemon as 0, which the runner reads as "no limit" (runner.go
+  // protectedRestorePointIDs), and both at 0 skip retention entirely.
+  it.each([
+    ['an emptied Keep Last', { retention_count: null }, 'No count limit · 30 days'],
+    ['a Keep Last of 0', { retention_count: 0 }, 'No count limit · 30 days'],
+    ['an emptied Keep For', { retention_days: null }, 'Last 5 · No age limit'],
+    ['both emptied', { retention_count: null, retention_days: undefined }, 'Keeps every backup'],
+  ])('says what saving %s keeps', (_name, change, want) => {
+    expect(sectionSummaries({ ...defaults, ...change }).retention).toBe(want)
+  })
+
   it('summarises the values a job overrides', () => {
     const got = sectionSummaries({
       ...defaults,
