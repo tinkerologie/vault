@@ -26,10 +26,11 @@ const WEB_FILES = walk(SRC, (name) => /\.(svelte|[cm]?[jt]s)$/.test(name) && !is
 // Error and log text from the daemon and CLI reaches operators as is.
 const GO_FILES = ['internal', 'cmd'].flatMap((dir) => walk(join(ROOT, dir), (name) => name.endsWith('.go') && !name.endsWith('_test.go')))
 
-// "backup password", "Backup-Password", across a line break, any case.
+// "backup password", "Backup-Password", across a line break, any case; and a
+// Settings → Encryption path, bold or plain, that skips the Security tab.
 const AVOIDED = [
   { term: 'backup password', re: /backup[\s-]+password/gi },
-  { term: 'Settings → Encryption', re: /settings\s*(?:→|->|>)\s*(?:\*\*)?encryption/gi },
+  { term: 'Settings → Encryption', re: /settings(?:\*\*)?\s*(?:→|->|>)\s*(?:\*\*)?encryption/gi },
 ]
 
 /** [line, term] for every avoided term in `text`. */
@@ -57,12 +58,14 @@ describe('avoidedTerms', () => {
 
   it('flags a Settings → Encryption path that skips Security', () => {
     expect(avoidedTerms('Re-check Settings → Encryption')).toHaveLength(1)
-    expect(avoidedTerms('**Settings** → **Encryption**')).toHaveLength(0)
+    expect(avoidedTerms('**Settings** → **Encryption**')).toHaveLength(1)
+    expect(avoidedTerms('**Settings**->Encryption')).toHaveLength(1)
     expect(avoidedTerms('Settings > Encryption')).toHaveLength(1)
   })
 
   it('accepts the glossary wording', () => {
     expect(avoidedTerms('Enter the Backup Passphrase under Settings → Security → Encryption.')).toEqual([])
+    expect(avoidedTerms('Open **Settings** → **Security** → **Encryption**.')).toEqual([])
     expect(avoidedTerms('`passphrase` and VAULT_BACKUP_PASSPHRASE, storage passwords')).toEqual([])
   })
 })
