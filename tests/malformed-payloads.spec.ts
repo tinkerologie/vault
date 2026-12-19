@@ -38,6 +38,7 @@ test('History collapses a trend with unparseable timestamps and keeps Job Runs i
   });
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto('/#/history');
+  await page.getByRole('button', { name: /^Filters & trends/ }).click();
   const chart = page.locator('[data-chart="size"]');
   await expect(chart).toHaveAttribute('data-chart-state', 'empty');
   await expect(chart).toContainText('Not enough data for this period');

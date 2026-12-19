@@ -22,6 +22,11 @@ const completed = { id: 8, job_id: 2, status: 'completed', started_at: '2026-10-
 const GB = 1024 ** 3
 const TREND = { period: '30d', bucket: 'day', points: ['2026-10-01', '2026-10-02'].map((day) => ({ start: `${day}T00:00:00Z`, total_bytes: GB, categories: { containers: GB } })) }
 
+/** Opens "Filters & trends", where job, Needs review and the trend chart live (#919). */
+async function openFilters() {
+  await fireEvent.click(await screen.findByRole('button', { name: /^Filters & trends/ }))
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   window.location.hash = '#/history'
@@ -123,6 +128,7 @@ describe('failed loads (#681)', () => {
     api.getHistoryTrend.mockReset()
     api.getHistoryTrend.mockRejectedValueOnce(new Error('HTTP 500')).mockResolvedValue(TREND)
     render(History)
+    await openFilters()
     expect(await screen.findByText("Couldn't load the size trend for 30d")).toBeTruthy()
     expect(screen.queryByRole('table', { name: 'Backup size by date' })).toBeNull()
     await fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
@@ -133,6 +139,7 @@ describe('failed loads (#681)', () => {
     api.getHistoryTrend.mockReset()
     api.getHistoryTrend.mockResolvedValueOnce(TREND).mockRejectedValueOnce(new Error('HTTP 500'))
     render(History)
+    await openFilters()
     await screen.findByRole('table', { name: 'Backup size by date' })
     await fireEvent.click(screen.getByRole('button', { name: '7d' }))
     expect(await screen.findByText("Couldn't load the size trend for 7d")).toBeTruthy()
@@ -154,6 +161,7 @@ describe('hierarchy (#699)', () => {
     render(History)
     const select = await screen.findByRole('checkbox', { name: 'Select run 7 for acknowledgement' })
     expect(screen.queryByRole('region', { name: 'Run acknowledgement' })).toBeNull()
+    await openFilters()
     expect(screen.getByRole('button', { name: 'Select all needing review (1)' })).toBeTruthy()
     await fireEvent.click(select)
     const toolbar = screen.getByRole('region', { name: 'Run acknowledgement' })
@@ -198,8 +206,12 @@ describe('labels and error hints (#694, #711)', () => {
   it('explains a socket error and keeps the raw text under Details', async () => {
     const raw = 'backup chunked: backup volume /var/run/docker.sock: folder: open source root: open /run/docker.sock: no such device or address'
     api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log: JSON.stringify([{ name: 'portainer', type: 'container', status: 'failed', error: raw }]) }])
-    render(History)
-    expect(await screen.findByText("The Docker socket can't be backed up.")).toBeTruthy()
+    const { container } = render(History)
+    await screen.findByText('VM Backups', { selector: 'span' })
+    const hint = /** @type {HTMLElement} */ (container.querySelector('[data-error-scope="item"]'))
+    expect(within(hint).getByText("The Docker socket can't be backed up.")).toBeTruthy()
+    // The run header names the cause in plain words too.
+    expect(container.querySelector('[data-run-failure]')?.textContent).toBe("The Docker socket can't be backed up.")
     expect(screen.getByText(/Exclude \/var\/run\/docker.sock/)).toBeTruthy()
     expect(screen.getByRole('link', { name: 'Edit VM Backups' }).getAttribute('href')).toBe('#/jobs?edit=1&item=portainer')
     const details = /** @type {HTMLDetailsElement} */ (screen.getByText('Details').closest('details'))
@@ -485,11 +497,133 @@ describe('malformed trend payloads (#882)', () => {
     // The pre-#890 mock shape: no start, so every bucket is unplottable.
     api.getHistoryTrend.mockResolvedValue({ period: '30d', bucket: 'day', points: [{ date: '2026-10-01', value: GB }, { date: '2026-10-02', value: GB }] })
     const { container } = render(History)
+    await openFilters()
     expect(await screen.findByText(/Not enough data for this period/)).toBeTruthy()
     const chart = /** @type {HTMLElement} */ (container.querySelector('[data-chart="size"]'))
     expect(chart.dataset.chartState).toBe('empty')
     expect(container.innerHTML).not.toMatch(/Invalid Date/)
     expect(screen.queryByRole('table', { name: 'Backup size by date' })).toBeNull()
     expect(await screen.findByText('Docker', { selector: 'span' })).toBeTruthy()
+  })
+})
+
+describe('one message for a shared cause (#919)', () => {
+  const DOCKER_DOWN = 'loading image: failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory'
+  const dockerRestore = {
+    id: 384, job_id: 2, status: 'failed', run_type: 'restore', started_at: '2026-10-01T12:00:00Z', items_total: 11, items_done: 0, items_failed: 11,
+    log: JSON.stringify(Array.from({ length: 11 }, (_, i) => ({ name: `app${i}`, type: 'container', status: 'failed', error: DOCKER_DOWN }))),
+  }
+
+  it('explains a Docker outage once at run level on a Restore Run', async () => {
+    api.getHistory.mockResolvedValue([dockerRestore])
+    const { container } = render(History)
+    await screen.findByText('11 of 11 containers failed for the same reason')
+    const details = /** @type {HTMLElement} */ (container.querySelector('#run-details-384'))
+    const hints = details.querySelectorAll('[data-error-hint="docker-unavailable"]')
+    expect(hints).toHaveLength(1)
+    expect(hints[0].getAttribute('data-error-scope')).toBe('run')
+    expect(details.querySelectorAll('[data-error-scope="item"]')).toHaveLength(0)
+    expect(within(/** @type {HTMLElement} */ (hints[0])).getByText("Docker wasn't running, so nothing was restored.")).toBeTruthy()
+    expect(within(/** @type {HTMLElement} */ (hints[0])).getByText(/Start Docker on the Unraid server \(Settings → Docker\), then run the restore again\./)).toBeTruthy()
+    expect(container.textContent).not.toMatch(/update the job's items|no longer exists/)
+    // One raw error under one Details, not eleven.
+    expect(details.querySelectorAll('details')).toHaveLength(1)
+    expect(within(details).getAllByText(DOCKER_DOWN)).toHaveLength(1)
+    // Every item is still listed by name.
+    for (let i = 0; i < 11; i++) expect(within(details).getByText(`app${i}`)).toBeTruthy()
+  })
+
+  it('puts the plain-words cause in the run header instead of the raw chain', async () => {
+    api.getHistory.mockResolvedValue([{ ...dockerRestore, log: dockerRestore.log }])
+    const { container } = render(History)
+    await screen.findByText('11 of 11 containers failed for the same reason')
+    const header = /** @type {HTMLElement} */ (container.querySelector('[data-run-failure]'))
+    expect(header.textContent).toBe("Docker wasn't running, so nothing was restored.")
+    expect(header.textContent).not.toMatch(/more failed|dial unix/)
+  })
+
+  it('keeps per-item hints when items failed for different reasons', async () => {
+    const log = JSON.stringify([
+      { name: 'web', type: 'container', status: 'failed', error: DOCKER_DOWN },
+      { name: 'db', type: 'container', status: 'failed', error: 'open /mnt/user/appdata/db: permission denied' },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, log }])
+    const { container } = render(History)
+    await screen.findByText("Docker wasn't running, so nothing was backed up.")
+    expect(container.querySelectorAll('[data-error-scope="run"]')).toHaveLength(0)
+    expect(container.querySelectorAll('[data-error-scope="item"]')).toHaveLength(2)
+    expect(container.querySelector('[data-error-hint="permission"]')).toBeTruthy()
+    // Mixed causes keep the raw first error in the header.
+    expect(container.querySelector('[data-run-failure]')?.textContent).toBe(`${DOCKER_DOWN} (+1 more failed)`)
+  })
+
+  it('shows a shared unknown error once with the raw text', async () => {
+    const log = JSON.stringify([
+      { name: 'a', type: 'vm', status: 'failed', error: 'checksum mismatch in chunk 42' },
+      { name: 'b', type: 'vm', status: 'failed', error: 'checksum mismatch in chunk 42' },
+      { name: 'c', type: 'vm', status: 'ok' },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', log }])
+    const { container } = render(History)
+    await screen.findByText('2 of 3 VMs failed for the same reason')
+    const run = /** @type {HTMLElement} */ (container.querySelector('[data-error-scope="run"]'))
+    expect(run.getAttribute('data-error-hint')).toBe('unknown')
+    expect(within(run).getByText('checksum mismatch in chunk 42')).toBeTruthy()
+    expect(container.querySelectorAll('[data-error-scope="item"]')).toHaveLength(0)
+  })
+
+  it('offers the job edit link once for a shared socket on a Backup Run', async () => {
+    const raw = 'backup volume /var/run/docker.sock: open /run/docker.sock: no such device or address'
+    const log = JSON.stringify([
+      { name: 'portainer', type: 'container', status: 'failed', error: raw },
+      { name: 'dockge', type: 'container', status: 'failed', error: raw },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, log }])
+    render(History)
+    await screen.findByText('2 of 2 containers failed for the same reason')
+    expect(screen.getAllByRole('link', { name: 'Edit VM Backups' })).toHaveLength(1)
+  })
+})
+
+describe('Filters & trends disclosure (#919)', () => {
+  it('keeps search, status and type visible and hides the rest until opened', async () => {
+    render(History)
+    await screen.findByText('Docker', { selector: 'span' })
+    expect(screen.getByRole('textbox', { name: 'Search runs' })).toBeTruthy()
+    expect(screen.getByRole('combobox', { name: 'Filter by status' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Restores' })).toBeTruthy()
+    expect(screen.queryByRole('combobox', { name: 'Filter by job' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: 'Needs review' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: 'Trend metric' })).toBeNull()
+    expect(screen.queryByRole('table', { name: 'Backup size by date' })).toBeNull()
+
+    const toggle = screen.getByRole('button', { name: 'Filters & trends' })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    await fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByRole('combobox', { name: 'Filter by job' })).toBeTruthy()
+    expect(screen.getByRole('checkbox', { name: 'Needs review' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Select all needing review (1)' })).toBeTruthy()
+    expect(screen.getByRole('group', { name: 'Trend period' })).toBeTruthy()
+    expect(await screen.findByRole('table', { name: 'Backup size by date' })).toBeTruthy()
+    await fireEvent.click(toggle)
+    expect(screen.queryByRole('combobox', { name: 'Filter by job' })).toBeNull()
+  })
+
+  it('opens on load when the URL sets a job and counts the active filters', async () => {
+    window.location.hash = '#/history?job=1&review=outstanding'
+    render(History)
+    const toggle = await screen.findByRole('button', { name: /^Filters & trends/ })
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(toggle.textContent).toMatch(/2 active/)
+    expect(/** @type {HTMLSelectElement} */ (screen.getByRole('combobox', { name: 'Filter by job' })).value).toBe('1')
+  })
+
+  it('opens when a new hash sets Needs review while the page is open', async () => {
+    render(History)
+    await screen.findByText('Docker', { selector: 'span' })
+    window.location.hash = '#/history?review=outstanding'
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+    expect(/** @type {HTMLInputElement} */ (await screen.findByRole('checkbox', { name: 'Needs review' })).checked).toBe(true)
   })
 })

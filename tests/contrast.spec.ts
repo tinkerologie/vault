@@ -155,6 +155,8 @@ for (const { style, mode, label } of THEMES) {
       await expectNoContrastViolations(page, `${label} History restore runs`);
       await main.getByRole('button', { name: 'All', exact: true }).first().click();
 
+      await main.getByRole('button', { name: /^Filters & trends/ }).click();
+
       await page.locator('main svg g[role="img"]').first().hover();
       await expect(page.locator('main .pointer-events-none.bg-surface-3')).toBeVisible();
       await expectNoContrastViolations(page, `${label} History chart tooltip`);
