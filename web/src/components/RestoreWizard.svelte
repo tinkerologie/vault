@@ -80,6 +80,9 @@
     allowUnpinnedImage: false,
     acknowledgeContainerRemap: false,
     passphrase: '',
+    // The passphrase the write-targets lookup may send: set when the field
+    // loses focus, on Enter or when the checks run, never while typing (#926).
+    pathsPassphrase: '',
     // Flash Drive Backups (#797): startArray="no" in the extracted disk.cfg.
     disableAutostart: true,
     preflightResult: null,
@@ -392,14 +395,24 @@
   // An encrypted Restore Point needs the Backup Passphrase before its
   // container and VM configuration can be read (#926).
   function unitNeedsPassphraseForPaths(unit) {
-    return unit.point?.encryption === 'age' && !getUnitSettings(unit.jobId).passphrase
+    return unit.point?.encryption === 'age' && !getUnitSettings(unit.jobId).pathsPassphrase
+  }
+
+  // Lets the write-targets lookup send the passphrase as typed so far.
+  function commitPassphrase(jobId) {
+    const s = getUnitSettings(jobId)
+    if (s.pathsPassphrase !== s.passphrase) updateUnitSetting(jobId, { pathsPassphrase: s.passphrase })
   }
 
   // The write-targets request for a unit, or null when none is needed or
-  // possible. `key` names the Restore Point and the exact body.
+  // possible. `key` names the Restore Point and the exact body. It carries
+  // the committed passphrase, so typing never sends a partial one.
   function writeTargetsRequest(unit) {
     if (!unit?.point || !unitHasServerPaths(unit) || unitNeedsPassphraseForPaths(unit)) return null
     const payload = unitScopePayload(unit)
+    delete payload.passphrase
+    const committed = getUnitSettings(unit.jobId).pathsPassphrase
+    if (committed) payload.passphrase = committed
     return { payload, key: JSON.stringify([unit.point.id, payload]) }
   }
 
@@ -412,6 +425,7 @@
 
   async function runPreflight(unit) {
     if (!unit?.point || isUnitPreflightRunning(unit)) return
+    commitPassphrase(unit.jobId)
     const requestId = ++preflightRequestSeq
     updateUnitSetting(unit.jobId, {
       preflightRequestId: requestId,
@@ -455,8 +469,9 @@
   }
 
   // Step 3 reads the exact host paths on its own as soon as it opens, and
-  // again when the restore location, Restore Point, items or passphrase
-  // change (#926). Typing is debounced; the first lookup of a unit is not.
+  // again when the restore location, Restore Point, items or committed
+  // passphrase change (#926). Typing is debounced; the first lookup of a unit
+  // is not.
   const WRITE_TARGETS_DEBOUNCE_MS = 400
   $effect(() => {
     if (step !== 3) return
@@ -2240,6 +2255,8 @@
               <PasswordInput id="rw_passphrase_{unit.jobId}" value={s.passphrase}
                 toggleLabel="Show passphrase"
                 oninput={(e) => updateUnitSetting(unit.jobId, { passphrase: e.target.value })}
+                onblur={() => commitPassphrase(unit.jobId)}
+                onkeydown={(e) => { if (e.key === 'Enter') commitPassphrase(unit.jobId) }}
                 placeholder="Enter passphrase used to encrypt this backup"
                 class="w-full px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault" />
             </div>
