@@ -16,7 +16,7 @@ func TestRunLogBatchRouteIsWired(t *testing.T) {
 	req.Host = "127.0.0.1:24085"
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"runs":{}}` {
-		t.Fatalf("GET /runs/logs = %d %s, want 200 {\"runs\":{}}", w.Code, w.Body.String())
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"remaining_ids":[],"runs":{}}` {
+		t.Fatalf("GET /runs/logs = %d %s, want 200 {\"remaining_ids\":[],\"runs\":{}}", w.Code, w.Body.String())
 	}
 }
