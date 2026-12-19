@@ -185,9 +185,12 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 			t.Fatalf("expected 404 for VM without icon, got %d", rr.Code)
 		}
 
-		def := NewIconHandler()
+		def := NewIconHandler("")
 		if len(def.containerIconDirs) == 0 || def.vmIconDir == "" || def.libvirtXMLDir == "" {
 			t.Fatalf("NewIconHandler missing default paths: %+v", def)
+		}
+		if withCache := NewIconHandler("/var/local/vault/icons"); withCache.containerIconDirs[len(withCache.containerIconDirs)-1] != "/var/local/vault/icons" || len(withCache.containerIconDirs) != len(def.containerIconDirs)+1 {
+			t.Fatalf("NewIconHandler must search the icon cache after Unraid's directories: %v", withCache.containerIconDirs)
 		}
 
 		emptyH := &IconHandler{containerIconDirs: []string{filepath.Join(tmp, "missing")}}
@@ -334,5 +337,76 @@ func TestIconHandler_LookupReadsEachListingOnce(t *testing.T) {
 	var nilH *IconHandler
 	if nilH.Lookup().HasIcon("container", "plex") {
 		t.Error("a nil IconHandler's lookup must report no icon")
+	}
+}
+
+// Unraid serves cached container icons up to at least romm's 676,610 bytes,
+// so Vault accepts icons up to 2 MiB and refuses one byte more (#949).
+func TestIconHandler_TwoMiBCap(t *testing.T) {
+	dir := t.TempDir()
+	png := []byte("\x89PNG\r\n\x1a\n")
+	sized := func(n int) []byte { return append(append([]byte{}, png...), make([]byte, n-len(png))...) }
+	for name, size := range map[string]int{"romm": 676610, "edge": 2 << 20, "over": 2<<20 + 1} {
+		if err := os.WriteFile(filepath.Join(dir, name+"-icon.png"), sized(size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &IconHandler{containerIconDirs: []string{dir}}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{{"romm", true}, {"edge", true}, {"over", false}} {
+		if got := h.HasIcon("container", tc.name); got != tc.want {
+			t.Errorf("HasIcon(container, %q) = %v, want %v", tc.name, got, tc.want)
+		}
+		rr := httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest("container", tc.name))
+		if served := rr.Code == http.StatusOK; served != tc.want {
+			t.Errorf("GetIcon(container, %q) status %d, want served=%v", tc.name, rr.Code, tc.want)
+		}
+		if tc.want && rr.Body.Len() == 0 {
+			t.Errorf("GetIcon(container, %q) served an empty body", tc.name)
+		}
+	}
+}
+
+// VM icons come from the icon attribute of Unraid's <vmtemplate> libvirt
+// metadata, as Unraid writes it: namespaced, either quote style, any
+// attribute order, and a domain name with spaces (#949).
+func TestIconHandler_VMIconFromLibvirtMetadata(t *testing.T) {
+	tmp := t.TempDir()
+	vmImgDir, libvirtDir := filepath.Join(tmp, "images"), filepath.Join(tmp, "qemu")
+	for _, d := range []string{vmImgDir, libvirtDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	png := []byte("\x89PNG\r\n\x1a\nfake-png")
+	for _, f := range []string{"windows11.png", "ubuntu.png"} {
+		if err := os.WriteFile(filepath.Join(vmImgDir, f), png, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	domains := map[string]string{
+		"Windows 11": `<domain type='kvm' id='1'>
+  <name>Windows 11</name>
+  <metadata>
+    <vmtemplate xmlns="unraid" name="Windows 11" iconold="windows.png" icon="windows11.png" os="windows11" webui="" storage="default"/>
+  </metadata>
+</domain>`,
+		"Ubuntu": `<domain type='kvm'><name>Ubuntu</name><metadata><vmtemplate xmlns='unraid' name='Ubuntu' icon='ubuntu.png' os='ubuntu'/></metadata></domain>`,
+		// Only the file name is used, inside the template images directory.
+		"Pathed": `<domain><metadata><vmtemplate xmlns="unraid" icon="../../../etc/ubuntu.png"/></metadata></domain>`,
+	}
+	for name, xml := range domains {
+		if err := os.WriteFile(filepath.Join(libvirtDir, name+".xml"), []byte(xml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &IconHandler{vmIconDir: vmImgDir, libvirtXMLDir: libvirtDir}
+	for name, want := range map[string]bool{"Windows 11": true, "Ubuntu": true, "Pathed": true, "Missing": false} {
+		if got := h.HasIcon("vm", name); got != want {
+			t.Errorf("HasIcon(vm, %q) = %v, want %v", name, got, want)
+		}
 	}
 }

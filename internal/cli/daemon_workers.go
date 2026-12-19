@@ -37,6 +37,11 @@ type daemonWorkers struct {
 	drillSchedule interface {
 		Run(context.Context)
 	}
+	// icons fetches remote container icons Unraid has not cached (#949).
+	// Nil on replicas, which serve no icons.
+	icons interface {
+		Run(context.Context)
+	}
 	heartbeatPath string
 	discovery     bool
 	addr          string
@@ -94,6 +99,10 @@ func (w daemonWorkers) start(ctx context.Context) api.WorkerShutdown {
 	if w.drillSchedule != nil {
 		// Idle until a drill is due; stops waiting drills with ctx.
 		loops.Go(func() { w.drillSchedule.Run(ctx) })
+	}
+	if w.icons != nil {
+		// Syncs at start and every few minutes; stops with ctx.
+		loops.Go(func() { w.icons.Run(ctx) })
 	}
 	joinDiscovery := startDiscovery(ctx, w.discovery, w.addr, w.tls)
 	return api.WorkerShutdown{

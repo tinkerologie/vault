@@ -561,6 +561,7 @@ var daemonCmd = &cobra.Command{
 			ServerKey:      serverKey,
 			Version:        version,
 			AllowedOrigins: resolveAllowedOrigins(allowedOrigins, cfgPath),
+			IconCacheDir:   iconCacheDir,
 		}
 		if hybridMode && snapshotMgr != nil {
 			cfg.RestoreRequestFlush = snapshotMgr.FlushToUSB
@@ -778,6 +779,7 @@ var daemonCmd = &cobra.Command{
 			notifications:        notifyDispatcher,
 			deadMansSwitch:       deadMansSwitch,
 			drillSchedule:        drillSchedule,
+			icons:                newIconFetcher(iconCacheDir),
 			heartbeatPath:        filepath.Join(hbDir, "heartbeat"),
 			discovery:            mdns,
 			addr:                 addr,

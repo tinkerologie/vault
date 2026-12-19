@@ -48,6 +48,9 @@ type ServerConfig struct {
 	OperatorProof       *operatorproof.Verifier
 	vmRestoreHost       func() (runner.VMRestoreHost, error)
 	MigrationOptions    []migration.Option
+	// IconCacheDir is where the daemon's background icon fetcher caches
+	// remote container icons (#949). Empty on replicas and in tests.
+	IconCacheDir string
 }
 
 type Server struct {
