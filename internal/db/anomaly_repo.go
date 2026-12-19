@@ -193,7 +193,7 @@ type DestinationPassResolve struct {
 	DestID     int64    // the Destination the trend pass scored
 	Detectors  []string // trend detectors that scored it without error or ErrNoSignal
 	Raised     []string // fingerprints the pass raised or refreshed; never resolved
-	Severities []string // severities that auto-resolve (never critical)
+	Severities []string // severities that auto-resolve
 	ResolvedAt time.Time
 }
 

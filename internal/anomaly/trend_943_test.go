@@ -169,8 +169,10 @@ func TestEvaluateTrend943_CleanPassResolvesSoftAnomalies(t *testing.T) {
 	}
 }
 
-// TestEvaluateTrend943_CriticalStaysOpen: a critical is never auto-resolved.
-func TestEvaluateTrend943_CriticalStaysOpen(t *testing.T) {
+// TestEvaluateTrend943_CriticalResolvesAfterRecovery: free space is a measured
+// fact, so a critical low-space alert resolves once a pass that scored the
+// Destination no longer raises it.
+func TestEvaluateTrend943_CriticalResolvesAfterRecovery(t *testing.T) {
 	d, ev, hub := newTrend943(t)
 	dest := createDest943(t, d, "dest-d")
 	seedSamples943(t, d, dest, healthyFree, constTotal)
@@ -178,8 +180,31 @@ func TestEvaluateTrend943_CriticalStaysOpen(t *testing.T) {
 
 	ev.EvaluateTrendDetectors()
 
+	if isOpen(t, d, fp) {
+		t.Error("critical free_bytes_low still open after free space recovered")
+	}
+	if got := bulkResolvedPayloads(t, hub); len(got) != 1 || got[0]["count"] != 1 {
+		t.Errorf("bulk_resolved events = %v, want one with count=1", got)
+	}
+}
+
+// TestEvaluateTrend943_SkippedPassKeepsCritical: a pass that could not score
+// the Destination (resize leaves fewer than 14 samples) keeps a critical open.
+func TestEvaluateTrend943_SkippedPassKeepsCritical(t *testing.T) {
+	d, ev, hub := newTrend943(t)
+	dest := createDest943(t, d, "dest-d")
+	seedSamples943(t, d, dest, healthyFree, func(i int) int64 {
+		if i >= 15 {
+			return 2 * tib
+		}
+		return tib
+	})
+	fp := seedDestAnomaly(t, d, "capacity_trajectory", dest, "free_bytes_low", SeverityCritical)
+
+	ev.EvaluateTrendDetectors()
+
 	if !isOpen(t, d, fp) {
-		t.Error("critical free_bytes_low was auto-resolved, want it kept open")
+		t.Error("critical free_bytes_low resolved by a pass that skipped the Destination")
 	}
 	if got := bulkResolvedPayloads(t, hub); len(got) != 0 {
 		t.Errorf("anomaly.bulk_resolved events = %v, want none", got)

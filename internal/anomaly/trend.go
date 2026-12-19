@@ -101,16 +101,17 @@ func (e *Evaluator) PruneOldAnomalies() {
 }
 
 // resolveDestinationAnomalies resolves, after a trend pass over destination
-// destID, its open info/warning Anomalies that the detectors in evaluated
-// raised on an earlier pass and did not raise again on this one (#943).
-// Critical Anomalies are never auto-resolved; they require explicit
-// acknowledgement.
+// destID, its open Anomalies that the detectors in evaluated raised on an
+// earlier pass and did not raise again on this one (#943). Unlike a Job's
+// Anomalies, criticals resolve too: a trend detector scores measured free
+// space, so a pass that scored the Destination and no longer fires is proof
+// the condition has cleared. A skipped or failed pass resolves nothing.
 func (e *Evaluator) resolveDestinationAnomalies(destID int64, evaluated, raised []string) {
 	n, err := e.db.ResolveDestinationAnomaliesAfterPass(db.DestinationPassResolve{
 		DestID:     destID,
 		Detectors:  evaluated,
 		Raised:     raised,
-		Severities: []string{string(SeverityInfo), string(SeverityWarning)},
+		Severities: []string{string(SeverityInfo), string(SeverityWarning), string(SeverityCritical)},
 		ResolvedAt: e.clock.Now(),
 	})
 	if err != nil {
@@ -118,7 +119,7 @@ func (e *Evaluator) resolveDestinationAnomalies(destID int64, evaluated, raised 
 		return
 	}
 	if n > 0 {
-		log.Printf("INFO anomaly: resolved %d soft anomaly(s) after trend pass of destination %d", n, destID)
+		log.Printf("INFO anomaly: resolved %d anomaly(s) after trend pass of destination %d", n, destID)
 		e.broadcastData("anomaly.bulk_resolved", map[string]any{
 			"destination_id": destID,
 			"count":          n,
