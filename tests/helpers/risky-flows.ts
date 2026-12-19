@@ -111,7 +111,7 @@ export const RISKY_FLOWS: RiskyFlow[] = [
     isAction: (r) => r.method() === 'POST' && /\/jobs\/\d+\/restore$/.test(r.url()),
     calls: 2,
     source: ['VM Backups', 'Docker & Appdata', 'Backup present on storage: backup files were not found on storage', 'Original location'],
-    loss: ['All 2 selected jobs are submitted, including 1 that failed pre-flight checks', 'Existing data at the destination is overwritten', 'incomplete data'],
+    loss: ['All 2 selected jobs are submitted, including 1 that failed pre-flight checks', 'Existing data at the restore location is overwritten', 'incomplete data'],
     actionUrl: /\/jobs\/\d+\/restore$/,
     afterConfirm: async (page) => {
       await expect(page.getByRole('dialog')).toHaveCount(0);

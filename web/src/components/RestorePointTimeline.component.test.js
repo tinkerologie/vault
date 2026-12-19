@@ -89,6 +89,19 @@ describe('RestorePointTimeline points (#704)', () => {
     })
     expect(screen.getByText('Contains the selected item')).toBeTruthy()
   })
+
+  // Green means Verified only (#932): full coverage is neutral ink.
+  it('shows full coverage in neutral ink and keeps green for Verified', () => {
+    const item = { name: 'plex', jobs: [{ id: 7 }] }
+    render(RestorePointTimeline, {
+      points: [job(1, '2026-11-01T10:00:00Z', { metadata: JSON.stringify({ item_sizes: { plex: 1 }, verified: true }) })],
+      selectedItems: [item],
+    })
+    const coverage = screen.getByText('Contains the selected item')
+    expect(coverage.className).not.toMatch(/success|emerald/)
+    expect(coverage.className).toMatch(/\btext-text\b/)
+    expect(screen.getByText('Verified').className).toMatch(/\btext-success\b/)
+  })
 })
 
 describe('RestorePointTimeline Restore Drills (#793)', () => {

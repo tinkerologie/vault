@@ -18,7 +18,7 @@ async function reachStep3(page: Page) {
 // Clearing is off by default (#925); these tests tick it to reach the typed
 // RESTORE confirmation that lists the paths.
 async function clearBothDestinations(page: Page) {
-  const clearing = page.getByRole('checkbox', { name: /Clear the destination first/ });
+  const clearing = page.getByRole('checkbox', { name: /Clear the restore location first/ });
   await clearing.first().check();
   await clearing.nth(1).check();
 }
@@ -77,8 +77,8 @@ test.describe('Exact container and VM restore paths (#716)', () => {
     await reachStep3(page);
     const plex = page.getByTestId('restore-targets').first().getByTestId('restore-write-targets');
     await expect(plex).toContainText('/mnt/user/appdata/plex');
-    await page.getByRole('radio', { name: 'Custom destination' }).first().check();
-    await page.getByLabel('Custom restore destination').first().fill('/mnt/user/restore-copy');
+    await page.getByRole('radio', { name: 'Custom location' }).first().check();
+    await page.getByLabel('Custom restore location').first().fill('/mnt/user/restore-copy');
     await expect(plex).toContainText('/mnt/user/restore-copy/plex');
     expect(requests).toContainEqual(expect.objectContaining({ items: ['plex'], destination: '/mnt/user/restore-copy' }));
   });

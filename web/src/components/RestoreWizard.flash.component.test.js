@@ -88,8 +88,8 @@ describe('RestoreWizard with a Flash Drive Backup', () => {
     const start = () => screen.getAllByRole('button', { name: /Start Restore/ })[0]
     // No destination yet: the restore cannot start.
     await waitFor(() => expect(start().disabled).toBe(true))
-    await fireEvent.click(screen.getByRole('radio', { name: 'Custom destination' }))
-    const input = screen.getByRole('textbox', { name: 'Custom restore destination' })
+    await fireEvent.click(screen.getByRole('radio', { name: 'Custom location' }))
+    const input = screen.getByRole('textbox', { name: 'Custom restore location' })
     await fireEvent.input(input, { target: { value: '/mnt/user/flash-restore' } })
     await fireEvent.click(screen.getByRole('button', { name: /Run checks|Re-check/ }))
     await waitFor(() => expect(api.preflightRestore).toHaveBeenCalledWith(1, 5, expect.objectContaining({ destination: '/mnt/user/flash-restore' })))

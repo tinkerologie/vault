@@ -100,7 +100,7 @@
     <div class="bg-surface border border-border rounded-lg p-4 space-y-2">
       <p class="text-sm font-medium text-text">Extract to Staging / Custom Path</p>
       <p class="text-xs text-text-muted">
-        Choose a folder under <code class="font-mono">/mnt</code> or <code class="font-mono">/tmp</code> as the custom destination below,
+        Choose a folder under <code class="font-mono">/mnt</code> or <code class="font-mono">/tmp</code> as the custom location below,
         then restore everything or pick files in the list. Files keep the flash drive's layout{isConfig ? ', under config/' : ''}.
       </p>
       <button type="button" class="btn-secondary text-sm inline-flex items-center gap-2" disabled={!!busy || !selectedFile}

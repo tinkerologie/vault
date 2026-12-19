@@ -329,7 +329,7 @@
                     {#if coverage.isLegacy}
                       <span class="px-1.5 py-0.5 rounded bg-surface-3 text-text-muted">Item list not recorded for this backup</span>
                     {:else if coverage.coversAll}
-                      <span class="text-hue-emerald font-medium">{coverageText(coverage)}</span>
+                      <span class="text-text font-medium">{coverageText(coverage)}</span>
                     {:else}
                       <span class="text-hue-amber font-medium">{coverageText(coverage)}</span>
                     {/if}

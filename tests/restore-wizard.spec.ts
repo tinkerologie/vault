@@ -190,8 +190,8 @@ test.describe('Scoped restore preflight (#655)', () => {
     const first = page.waitForRequest(job2Preflight);
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     await first;
-    await page.getByLabel('Custom destination', { exact: true }).check();
-    await page.getByLabel(/Custom restore destination/i).fill('/mnt/cache/vm-copy');
+    await page.getByLabel('Custom location', { exact: true }).check();
+    await page.getByLabel(/Custom restore location/i).fill('/mnt/cache/vm-copy');
     const start = page.getByRole('button', { name: 'Start Restore', exact: true });
     await expect(start).toBeDisabled();
     await expect(page.getByText(/Inputs changed since the last check/)).toBeVisible();
@@ -320,8 +320,8 @@ test.describe('Restore Wizard Multi-Job Flow (#438)', () => {
     expect(restoreRequests.some(r => r.url.endsWith('/jobs/2/restore'))).toBe(false);
 
     // A destination edited during the first request was never checked or submitted.
-    await page.getByRole('radio', { name: 'Custom destination' }).nth(1).check();
-    await page.getByLabel('Custom restore destination').fill('/mnt/cache/unchecked');
+    await page.getByRole('radio', { name: 'Custom location' }).nth(1).check();
+    await page.getByLabel('Custom restore location').fill('/mnt/cache/unchecked');
 
     // Release Job 1 response
     releaseJob1Restore();
@@ -356,11 +356,11 @@ test.describe('Restore Wizard Multi-Job Flow (#438)', () => {
     // Select restore point (in single-job flow, selecting the point covering all items auto-advances to Step 3)
     await page.getByRole('button', { name: /Docker & Appdata/i }).first().click();
 
-    // Switch to Custom destination
-    await page.getByLabel(/Custom destination/i).first().click();
+    // Switch to Custom location
+    await page.getByLabel(/Custom location/i).first().click();
 
-    // Custom restore destination input is now visible
-    const destInput = page.getByLabel(/Custom restore destination/i);
+    // Custom restore location input is now visible
+    const destInput = page.getByLabel(/Custom restore location/i);
     await expect(destInput).toBeVisible();
 
     // Type a custom destination path

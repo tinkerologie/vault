@@ -82,8 +82,8 @@ Vault keeps the dump as a separate file in these conditions:
 
 Vault moves the dump from temporary storage to a permanent location. The restore progress and logs show the path (`database dump saved to …`).
 
-- With a custom destination, Vault uses `<destination>/<container>-database.sql` (with the compression suffix if applicable).
-- Without a custom destination, Vault puts the file next to the first restored volume (for example, `/mnt/user/appdata/<container>-database.sql`).
+- With a custom restore location, Vault uses `<location>/<container>-database.sql` (with the compression suffix if applicable).
+- Without a custom restore location, Vault puts the file next to the first restored volume (for example, `/mnt/user/appdata/<container>-database.sql`).
 
 Vault starts the file name with the container name to prevent conflicts in a shared directory. You can import the dump manually (for example, `mysql < database.sql`, `psql -f database.sql`, or `mongorestore --archive=<container>-database.archive`; a Redis snapshot is copied in as `dump.rdb` while the server is stopped). This procedure applies to classic and deduplicated backups.
 
@@ -218,7 +218,7 @@ Vault uses `zfs send` for full backups and `zfs send -i` for incremental backups
 
 Vault restores with `zfs receive -F`. This command keeps properties and child datasets. It overwrites the dataset in the job item. For a local job without a configured dataset, Vault uses the dataset name of the item.
 
-For an imported or replicated job, set a dataset on the item or select a dataset as the restore destination. Vault refuses the restore without an explicit target for these jobs. Vault does not select a pool root as the restore destination automatically.
+For an imported or replicated job, set a dataset on the item or select a dataset as the restore location. Vault refuses the restore without an explicit target for these jobs. Vault does not select a pool root as the restore location automatically.
 
 After an upgrade, examine the target of jobs that an older version imported. The target can be a dataset name from the backup. Vault marks older imported items during upgrade if it can find their run history. If you purged that history, Vault treats the job as local.
 
@@ -575,12 +575,12 @@ only write to these locations:
 
 | Restore                   | Allowed locations                                                                                                                                |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Custom destination        | Under `/mnt`, a temp directory, or `/boot/config/plugins/<name>`                                                                                 |
+| Custom location           | Under `/mnt`, a temp directory, or `/boot/config/plugins/<name>`                                                                                 |
 | Container volume in place | Under `/mnt`, `/var/lib/docker/volumes/<name>/_data`, `/boot/config/plugins/<name>`, or a bind the same-named container on this host already has |
 | VM disk in place          | Under `/mnt` or `/var/lib/libvirt/images`                                                                                                        |
 | VM NVRAM in place         | `/etc/libvirt/qemu/nvram`, `/var/lib/libvirt/qemu/nvram`, or under `/mnt`                                                                        |
 | Folder in place           | The job's own path, which can be anywhere except protected system trees such as `/etc`, `/usr` and `/var/lib`                                    |
 
-If a restore is refused, pick a custom destination under `/mnt` and move the data
-afterwards. A custom destination for a VM must be under `/mnt` or a temp directory. A
+If a restore is refused, pick a custom location under `/mnt` and move the data
+afterwards. A custom location for a VM must be under `/mnt` or a temp directory. A
 symlink that leads outside these locations is refused too.

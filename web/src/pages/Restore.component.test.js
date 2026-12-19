@@ -682,8 +682,8 @@ describe('Restore page — historical items sharing a name with different types 
     expect(pointBtns[0].getAttribute('aria-describedby')).toContain('-rp-101')
 
     await fireEvent.click(pointBtns[0])
-    await fireEvent.click(await screen.findByRole('radio', { name: 'Custom destination' }))
-    await fireEvent.input(screen.getByRole('textbox', { name: 'Custom restore destination' }), { target: { value: '/mnt/user/restored-app' } })
+    await fireEvent.click(await screen.findByRole('radio', { name: 'Custom location' }))
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Custom restore location' }), { target: { value: '/mnt/user/restored-app' } })
     await fireEvent.click(screen.getByRole('button', { name: /Run checks|Re-check/ }))
 
     await waitFor(() => {

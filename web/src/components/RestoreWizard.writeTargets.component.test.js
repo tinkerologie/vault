@@ -103,8 +103,8 @@ describe('RestoreWizard exact host paths on entering step 3 (#926)', () => {
     await choosePoint(7)
     await waitFor(() => expect(targets().textContent).toContain('/mnt/user/appdata/plex'))
 
-    await fireEvent.click(screen.getByRole('radio', { name: 'Custom destination' }))
-    await fireEvent.input(screen.getByLabelText('Custom restore destination'), { target: { value: ' /mnt/user/restore-copy ' } })
+    await fireEvent.click(screen.getByRole('radio', { name: 'Custom location' }))
+    await fireEvent.input(screen.getByLabelText('Custom restore location'), { target: { value: ' /mnt/user/restore-copy ' } })
     await waitFor(() => expect(targets().textContent).toContain('/mnt/user/restore-copy/plex'))
     expect(api.restoreWriteTargets).toHaveBeenLastCalledWith(1, 7, { items: ['plex'], item_types: { plex: 'container' }, destination: '/mnt/user/restore-copy' })
     expect(api.preflightRestore).not.toHaveBeenCalled()

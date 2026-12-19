@@ -73,7 +73,7 @@ describe('restoreTargetFor with server write targets (#716)', () => {
     expect(restoreTargetFor({ type: 'container', name: 'plex' }, '', other).unresolved)
       .toBe('Exact paths could not be checked before the restore.')
     expect(restoreTargetFor({ type: 'container', name: 'plex' }, '/mnt/user/restore', other)).toMatchObject({
-      path: '/mnt/user/restore', description: 'Custom destination',
+      path: '/mnt/user/restore', description: 'Custom location',
     })
   })
 
