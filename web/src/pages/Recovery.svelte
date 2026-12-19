@@ -8,7 +8,6 @@
   import Spinner from '../components/Spinner.svelte'
   import LoadError from '../components/LoadError.svelte'
   import RecoveryKitExport from '../components/RecoveryKitExport.svelte'
-  import FlashProtectionHint from '../components/FlashProtectionHint.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
   import SetupChecklist from '../components/SetupChecklist.svelte'
   import { getSubpath, onBeforeLeave } from '../lib/router.svelte.js'
@@ -150,6 +149,10 @@
   const serverKeyAtRisk = $derived(Boolean(summary?.server_key_at_risk))
   const noOffsiteCopy = $derived(Boolean(summary?.no_offsite_copy))
   const needsAttention = $derived(protection.known && (counts.unprotected + counts.pending + counts.outOfDate > 0))
+  // An unprotected Flash Drive is its own "Before you need it" item (#796,
+  // #918), so the generic unprotected line counts only the other items.
+  const flashUnprotected = $derived(protection.known ? (protection.groups?.flash ?? []).filter((it) => it.state === 'unprotected').length : 0)
+  const otherUnprotected = $derived(counts.unprotected - flashUnprotected)
 
   const plural = (n, one, many = `${one}s`) => `${formatInt(n)} ${n === 1 ? one : many}`
 
@@ -239,24 +242,31 @@
 
   <div id="overview" class="scroll-mt-4"></div>
 
-  <div class="bg-surface-2 border border-border rounded-xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center gap-3">
-    <div class="flex-1">
-      <h2 class="text-sm font-medium text-text">Recovering after a server rebuild?</h2>
-      <p class="text-xs text-text-muted">
-        The Recover Vault wizard reconnects your backup storage and restores your settings step by step.
-      </p>
+  <!-- Recover Vault is the page's one primary action, placed after the steps
+       it carries out; the kit is preparation, so its button is secondary
+       (#918). Both stay available while the plan loads or fails. -->
+  {#snippet recoverActions()}
+    <div class="bg-surface-2 border border-border rounded-xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center gap-3" data-recover-vault>
+      <div class="flex-1">
+        <h2 class="text-sm font-medium text-text">Recovering after a server rebuild?</h2>
+        <p class="text-xs text-text-muted">
+          The Recover Vault wizard reconnects your backup storage and restores your settings step by step.
+        </p>
+      </div>
+      <a href="#/recover" class="btn btn-primary shrink-0 text-center">Recover Vault</a>
     </div>
-    <a href="#/recover" class="btn btn-primary shrink-0 text-center">Recover Vault</a>
-  </div>
 
-  {#if !isReplicaMode()}
-    <RecoveryKitExport exportedAt={settings.dr_kit_exported_at || ''} onexported={afterKitExport} />
-  {/if}
+    {#if !isReplicaMode()}
+      <RecoveryKitExport exportedAt={settings.dr_kit_exported_at || ''} onexported={afterKitExport} />
+    {/if}
+  {/snippet}
 
   {#if loading}
     <Spinner text="Loading recovery plan..." />
+    {@render recoverActions()}
   {:else if error}
     <LoadError title="Couldn't load the recovery plan" message={error} onretry={retry} {retrying} />
+    {@render recoverActions()}
   {:else if plan}
     {#if !isReplicaMode() && summary?.setup_checklist}
       <SetupChecklist checklist={summary.setup_checklist} variant="recovery" open={anchor === 'setup-checklist'} onchange={refreshSummary} />
@@ -298,8 +308,6 @@
       {/if}
     </div>
 
-    <FlashProtectionHint {protection} />
-
     <!-- Checklist: what to fix before disaster strikes -->
     {#if serverKeyAtRisk || noOffsiteCopy || needsAttention || plan.warnings?.length > 0}
       <div class="bg-warning/10 border border-warning/30 rounded-xl p-4 mb-8" data-recovery-checklist>
@@ -321,8 +329,18 @@
           {#if noOffsiteCopy}
             <li class="text-sm text-text"><OffsiteCopyWarning {summary} onchange={refreshSummary} /></li>
           {/if}
-          {#if protection.known && counts.unprotected > 0}
-            <li class="text-xs text-text-muted">• {plural(counts.unprotected, 'item is', 'items are')} not in any backup job</li>
+          {#if flashUnprotected > 0}
+            <li class="text-sm text-text" data-flash-unprotected>
+              <p class="font-medium">Your flash drive is not backed up</p>
+              <p class="text-xs text-text-muted mt-0.5">
+                The USB Database Shadow keeps Vault's own database only. Your array assignments, licence key and plugin settings live in
+                <code class="font-mono">/boot/config</code>, and a new flash drive needs them.
+              </p>
+              <a href="#/jobs" class="action-link hit-target mt-1.5 text-xs text-vault-text hover:underline font-medium">Add the Flash Drive to a backup job →</a>
+            </li>
+          {/if}
+          {#if protection.known && otherUnprotected > 0}
+            <li class="text-xs text-text-muted">• {plural(otherUnprotected, flashUnprotected > 0 ? 'other item is' : 'item is', flashUnprotected > 0 ? 'other items are' : 'items are')} not in any backup job</li>
           {/if}
           {#if protection.known && counts.pending > 0}
             <li class="text-xs text-text-muted">• {plural(counts.pending, 'item is', 'items are')} waiting for a first backup</li>
@@ -334,7 +352,7 @@
             <li class="text-xs text-text-muted">• {w}</li>
           {/each}
         </ul>
-        {#if protection.known && counts.unprotected > 0}
+        {#if protection.known && otherUnprotected > 0}
           <a href="#/jobs" class="action-link hit-target mt-3 text-xs text-vault-text hover:underline font-medium">
             Configure backup jobs →
           </a>
@@ -346,20 +364,11 @@
       <div class="mb-6"><OffsiteCopyWarning {summary} showAcknowledged onchange={refreshSummary} /></div>
     {/if}
 
-    <!-- Restore Drills (#793): proof each database backup restores, with
-         each Job's schedule (#855). Refreshes in place so an open schedule
-         draft survives limits updates (#860). -->
-    <div id="drills" class="scroll-mt-4">
-      <RestoreDrillsCard readOnly={isReplicaMode()} refreshVersion={drillsVersion} ondirtychange={(d) => (scheduleDirty = d)} />
-    </div>
-
-    <!-- Drill settings (#855): the switch and the container limits. -->
-    <div id="drill-settings" class="scroll-mt-4">
-      <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} ondirtychange={(d) => (limitsDirty = d)} />
-    </div>
-
-    <!-- Recovery Steps -->
-    <div class="space-y-4">
+    <!-- Recovery Steps: the plan itself, ahead of drills and settings (#918). -->
+    {#if plan.steps?.length > 0}
+      <h2 class="text-base font-semibold text-text mb-3">Recovery steps</h2>
+    {/if}
+    <div class="space-y-4 mb-8">
       {#each (plan.steps || []) as step (step.step)}
         {@const status = stepStatus(step.status)}
         {@const expandable = step.items?.length > 0}
@@ -430,6 +439,20 @@
           {/if}
         </div>
       {/each}
+    </div>
+
+    {@render recoverActions()}
+
+    <!-- Restore Drills (#793): proof each database backup restores, with
+         each Job's schedule (#855). Refreshes in place so an open schedule
+         draft survives limits updates (#860). -->
+    <div id="drills" class="scroll-mt-4">
+      <RestoreDrillsCard readOnly={isReplicaMode()} refreshVersion={drillsVersion} ondirtychange={(d) => (scheduleDirty = d)} />
+    </div>
+
+    <!-- Drill settings (#855): the switch and the container limits. -->
+    <div id="drill-settings" class="scroll-mt-4">
+      <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} ondirtychange={(d) => (limitsDirty = d)} />
     </div>
 
     {#snippet itemList(title, description, items, dotClass, rowClass)}

@@ -72,6 +72,53 @@ describe('Disaster Recovery page sections (#855)', () => {
   })
 })
 
+describe('Disaster Recovery page order (#918)', () => {
+  it('puts the Recovery steps before Restore Drills and Drill settings, then Recover Vault and the kit', async () => {
+    api.getRecoveryPlan.mockResolvedValueOnce({
+      server_info: { vault_version: 'test' },
+      warnings: [],
+      steps: [{ step: 1, title: 'Install Vault Plugin', description: 'Install it', status: 'ready', items: [] }],
+    })
+    render(Recovery)
+    const step = await screen.findByRole('heading', { name: 'Install Vault Plugin' })
+    const readiness = screen.getByRole('heading', { name: 'Recovery Readiness' })
+    const recover = screen.getByRole('link', { name: 'Recover Vault' })
+    const kit = screen.getByRole('heading', { name: 'Disaster Recovery Kit' })
+    const drills = document.getElementById('drills')
+    const drillSettings = document.getElementById('drill-settings')
+    const before = (a, b) => expect(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    before(readiness, step)
+    before(step, recover)
+    before(recover, kit)
+    before(kit, drills)
+    before(drills, drillSettings)
+  })
+
+  it('keeps Recover Vault and the kit when the plan fails to load', async () => {
+    api.getRecoveryPlan.mockRejectedValueOnce(new Error('boom'))
+    render(Recovery)
+    expect(await screen.findByText("Couldn't load the recovery plan")).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Recover Vault' }).getAttribute('href')).toBe('#/recover')
+    expect(screen.getByRole('button', { name: 'Export Disaster Recovery Kit' })).toBeTruthy()
+    expect(document.getElementById('drills')).toBeNull()
+  })
+
+  it('keeps Recover Vault reachable while the plan loads', async () => {
+    api.getRecoveryPlan.mockReturnValueOnce(new Promise(() => {}))
+    render(Recovery)
+    expect(await screen.findByText('Loading recovery plan...')).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Recover Vault' })).toBeTruthy()
+  })
+
+  it('has one primary action outside dialogs, Recover Vault', async () => {
+    render(Recovery)
+    await screen.findByRole('heading', { name: 'Recovery Readiness' })
+    const primaries = [...document.querySelectorAll('.btn-primary')].filter((el) => !el.closest('[role="dialog"]'))
+    expect(primaries.map((el) => el.textContent.trim())).toEqual(['Recover Vault'])
+    expect(screen.getByRole('button', { name: 'Export Disaster Recovery Kit' }).classList.contains('btn-secondary')).toBe(true)
+  })
+})
+
 describe('Disaster Recovery schedule draft safety (#860)', () => {
   it('keeps an open schedule draft intact when saving Drill Container limits', async () => {
     api.getRecoveryDrills.mockResolvedValue(DRILLS_WITH_JOB)

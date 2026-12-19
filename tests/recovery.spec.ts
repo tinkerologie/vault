@@ -1,5 +1,7 @@
+import AxeBuilder from '@axe-core/playwright';
 import { test, expect } from '@playwright/test';
 import { setupVaultMockApi } from './mocks/vault-api';
+import { seedTheme, settleMotion } from './helpers/contrast';
 
 test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
   // First-time recovery: an empty Vault gets the light confirmation (#525).
@@ -283,5 +285,76 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
     const dialog = page.getByRole('dialog', { name: 'Replace Vault Database' });
     await expect(dialog).toContainText("couldn't check");
     await expect(dialog.getByRole('button', { name: 'Replace Database', exact: true })).toBeDisabled();
+  });
+});
+
+// The Disaster Recovery page leads with status and the plan, then the one
+// primary action, then preparation and drills (#918).
+test.describe('Disaster Recovery page order (#918)', () => {
+  const PLAN = {
+    can_recover: true,
+    server_info: { vault_version: 'test' },
+    warnings: [],
+    steps: [{ step: 1, title: 'Install Vault Plugin', description: 'Install Vault from Community Applications.', status: 'ready', items: [] }],
+  };
+
+  test.beforeEach(async ({ page }) => {
+    await setupVaultMockApi(page);
+    await page.route('**/api/v1/recovery/plan', (route) => route.fulfill({ json: PLAN }));
+  });
+
+  test('puts the Recovery steps before Restore Drills and keeps one primary action', async ({ page }) => {
+    await page.goto('/#/recovery');
+    const main = page.getByRole('main');
+    await expect(main.getByRole('heading', { name: 'Install Vault Plugin' })).toBeVisible();
+    await expect(page.locator('#drills')).toBeAttached();
+
+    const order = await page.evaluate(() => {
+      const at = (el: Element | null) => (el ? [...document.querySelectorAll('*')].indexOf(el) : -1);
+      const heading = (text: string) => [...document.querySelectorAll('h2, h3')].find((h) => h.textContent?.trim() === text) ?? null;
+      return {
+        readiness: at(heading('Recovery Readiness')),
+        steps: at(heading('Install Vault Plugin')),
+        recover: at(document.querySelector('a[href="#/recover"]')),
+        kit: at(document.getElementById('dr-kit')),
+        drills: at(document.getElementById('drills')),
+        drillSettings: at(document.getElementById('drill-settings')),
+      };
+    });
+    expect(order.readiness).toBeGreaterThan(-1);
+    expect(order.readiness).toBeLessThan(order.steps);
+    expect(order.steps).toBeLessThan(order.recover);
+    expect(order.recover).toBeLessThan(order.kit);
+    expect(order.kit).toBeLessThan(order.drills);
+    expect(order.drills).toBeLessThan(order.drillSettings);
+
+    const primaries = main.locator('.btn-primary');
+    await expect(primaries).toHaveCount(1);
+    await expect(primaries).toHaveText('Recover Vault');
+    await expect(page.locator('[data-flash-hint]')).toHaveCount(0);
+
+    await main.getByRole('button', { name: 'Export Disaster Recovery Kit' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Export Disaster Recovery Kit' });
+    await expect(dialog.getByRole('button', { name: 'Export kit' })).toHaveClass(/btn-primary/);
+  });
+
+  for (const mode of ['light', 'dark'] as const) {
+    test(`passes the axe audit in ${mode}`, async ({ page }) => {
+      await settleMotion(page);
+      await seedTheme(page, 'default', mode);
+      await page.goto('/#/recovery');
+      await expect(page.getByRole('heading', { name: 'Install Vault Plugin' })).toBeVisible();
+      const { violations } = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'])
+        .analyze();
+      expect(violations.flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(' ')}`))).toEqual([]);
+    });
+  }
+
+  test('the section links still scroll to Restore Drills and Drill settings', async ({ page }) => {
+    for (const id of ['drills', 'drill-settings']) {
+      await page.goto(`/#/recovery/${id}`);
+      await expect(page.locator(`#${id}`)).toBeInViewport();
+    }
   });
 });
