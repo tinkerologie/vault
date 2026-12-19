@@ -57,12 +57,13 @@
 
   const uid = $props.id()
 
-  // Type marker: ● full / ◐ differential / ○ incremental.
+  // Type marker: ● full / ● differential (second hue) / ○ incremental.
+  // Categorical hues, not amber or a status colour (#937).
   function dotClass(rp) {
     const t = (rp.backup_type || '').toLowerCase()
-    if (t === 'full') return 'bg-vault border-vault'
-    if (t === 'differential') return 'bg-warning border-warning'
-    return 'bg-transparent border-vault' // incremental
+    if (t === 'full') return 'bg-hue-blue-bg border-hue-blue-bg'
+    if (t === 'differential') return 'bg-hue-purple-bg border-hue-purple-bg'
+    return 'bg-transparent border-hue-blue-bg' // incremental
   }
 
   function dayKey(d) {
@@ -190,7 +191,7 @@
             >
               <span
                 aria-hidden="true"
-                class="block w-full rounded-t transition-colors {d.hasFull ? 'bg-vault/70 group-hover:bg-vault' : 'border-2 border-b-0 border-vault bg-transparent group-hover:bg-vault/20'}"
+                class="block w-full rounded-t transition-colors {d.hasFull ? 'bg-text-dim group-hover:bg-text-muted' : 'border-2 border-b-0 border-text-dim bg-transparent group-hover:bg-text-dim/20'}"
                 style="height: {Math.max(8, Math.round((d.size / maxDaySize) * 100))}%"
               ></span>
             </button>
@@ -203,8 +204,8 @@
         {/each}
       </div>
       <p class="flex items-center gap-3 flex-wrap text-xs text-text-dim mt-1">
-        <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm bg-vault/70"></span>Includes a full backup</span>
-        <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm border-2 border-vault"></span>Incremental only</span>
+        <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm bg-text-dim"></span>Includes a full backup</span>
+        <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm border-2 border-text-dim"></span>Incremental only</span>
       </p>
     </div>
   {/if}
@@ -230,7 +231,7 @@
           <li class="relative flex items-stretch gap-1 bg-surface-2 border rounded-lg transition-colors
               {selected ? 'border-vault ring-1 ring-vault' : recommended ? 'border-vault/40 hover:border-vault/60' : 'border-border hover:border-vault/30'}">
             <!-- timeline node -->
-            <span class="absolute -left-[1.30rem] top-4 w-2.5 h-2.5 rounded-full border-2 {dotClass(rp)}" aria-hidden="true"></span>
+            <span class="absolute -left-[1.30rem] top-4 w-2.5 h-2.5 rounded-full border-2 {dotClass(rp)}" data-backup-type-marker={(rp.backup_type || 'incremental').toLowerCase()} aria-hidden="true"></span>
 
             <!-- The point is one pressed/not-pressed button; its actions sit beside it, never inside (#704). -->
             <button

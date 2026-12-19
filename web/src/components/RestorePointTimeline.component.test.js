@@ -186,3 +186,31 @@ describe('RestorePointTimeline Digest-Only Container Backups (#665 / #878)', () 
     expect(screen.queryByText(digestWeb)).toBeNull()
   })
 })
+
+describe('RestorePointTimeline colours (#937)', () => {
+  const typed = (id, created_at, backup_type) => ({ ...point(id, created_at), backup_type })
+  const POINTS3 = [typed(1, '2026-10-30T10:00:00Z', 'incremental'), typed(2, '2026-11-01T10:00:00Z', 'full'), typed(3, '2026-11-01T11:00:00Z', 'differential')]
+
+  it('draws density bars in a neutral ink, filled for a full backup and outlined otherwise', () => {
+    render(RestorePointTimeline, { points: POINTS3 })
+    const buttons = [...screen.getByRole('group', { name: 'Backup activity by day' }).querySelectorAll('button')]
+    expect(buttons).toHaveLength(2)
+    const barFor = (re) => /** @type {Element} */ (buttons.find((b) => re.test(b.getAttribute('aria-label') ?? ''))?.querySelector('span'))
+    const incrementalOnly = barFor(/\(incremental\)/)
+    const withFull = barFor(/1 full/)
+    expect(incrementalOnly.className).toMatch(/\bborder-text-dim\b/)
+    expect(incrementalOnly.className).toMatch(/\bbg-transparent\b/)
+    expect(withFull.className).toMatch(/\bbg-text-dim\b/)
+    for (const bar of [incrementalOnly, withFull]) expect(bar.className).not.toMatch(/vault|warning|success/)
+  })
+
+  it('marks each backup type with a hue, not a status colour', () => {
+    const { container } = render(RestorePointTimeline, { points: POINTS3 })
+    const markers = Object.fromEntries([...container.querySelectorAll('[data-backup-type-marker]')]
+      .map((el) => [el.getAttribute('data-backup-type-marker'), el.className]))
+    expect(markers.full).toMatch(/\bbg-hue-blue-bg\b/)
+    expect(markers.differential).toMatch(/\bbg-hue-purple-bg\b/)
+    expect(markers.incremental).toMatch(/\bbg-transparent\b.*\bborder-hue-blue-bg\b/)
+    for (const cls of Object.values(markers)) expect(cls).not.toMatch(/vault|warning|success/)
+  })
+})

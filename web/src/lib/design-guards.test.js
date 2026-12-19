@@ -83,6 +83,59 @@ describe('undefinedColorTokens', () => {
   })
 })
 
+// Status colours on a chart's series, density bar or marker (#937). Amber
+// means act or chosen, green means verified, so a fill that only tells one
+// category or backup type from another uses a hue-* token. Checks the script
+// (series and marker tables), aria-hidden decorative parts (swatches, bars,
+// markers) and SVG shapes. A focus, selected or pressed variant may keep amber.
+const STATUS_FILL = /(?<![\w-])((?:[\w[\]-]+:)*)(?:bg|border(?:-[trblxy])?|fill|stroke|ring|outline)-(?:vault|success|warning|danger|info)(?:\/\d+)?(?![\w-])|--color-(?:vault|success|warning|danger|info)(?![\w-])/g
+const STATE_VARIANT = /focus|selected|pressed|checked/
+const DECORATIVE_PART = /<(?:rect|circle|ellipse|path|line|polyline|polygon)\b(?:[^>{]|\{[^}]*\})*>|<\w+\b(?:[^>{]|\{[^}]*\})*\saria-hidden="true"(?:[^>{]|\{[^}]*\})*>/g
+
+/** [line, token] for every status colour a chart source paints a series, bar or marker with. */
+export function chartStatusFills(source) {
+  const regions = []
+  for (const m of source.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/g)) regions.push([m.index, m[0]])
+  for (const m of source.matchAll(DECORATIVE_PART)) regions.push([m.index, m[0]])
+  const hits = []
+  for (const [start, text] of regions) {
+    for (const m of text.matchAll(STATUS_FILL)) {
+      if (m[1] && STATE_VARIANT.test(m[1])) continue
+      hits.push(`${source.slice(0, start + m.index).split('\n').length}: ${m[0]}`)
+    }
+  }
+  return hits
+}
+
+describe('chartStatusFills (#937)', () => {
+  it('flags status colours in series tables, marker helpers, decorative parts and SVG fills', () => {
+    const src = [
+      '<script>',
+      "  const CATEGORIES = [{ key: 'vms', color: 'var(--color-vault)' }]",
+      "  function dotClass() { return 'bg-warning border-warning' }",
+      '</script>',
+      '<span aria-hidden="true" class="block {full ? \'bg-vault/70 group-hover:bg-vault\' : \'border-vault\'}"></span>',
+      '<rect x="0" fill="var(--color-success)" />',
+    ].join('\n')
+    expect(chartStatusFills(src)).toEqual([
+      '2: --color-vault', '3: bg-warning', '3: border-warning',
+      '5: bg-vault/70', '5: group-hover:bg-vault', '5: border-vault', '6: --color-success',
+    ])
+  })
+  it('accepts hue and neutral fills, labelled status chips and selected or focus states', () => {
+    const src = [
+      '<script>',
+      "  const CATEGORIES = [{ key: 'vms', color: 'var(--color-hue-purple-bg)' }, { key: 'x', color: 'var(--color-text-dim)' }]",
+      '</script>',
+      '<span aria-hidden="true" class="bg-hue-blue-bg border-hue-blue-bg bg-text-dim focus-visible:ring-vault aria-pressed:bg-vault"></span>',
+      '<li class="{selected ? \'border-vault ring-1 ring-vault\' : \'border-border\'}">',
+      '<span class="bg-success/15 text-success">Verified</span>',
+      '<svg aria-hidden="true" class="w-4 h-4 text-warning" stroke="currentColor"><path d="M0 0" /></svg>',
+    ].join('\n')
+    expect(chartStatusFills(src)).toEqual([])
+  })
+})
+
 describe('design-system source guards', () => {
   it('uses only colour tokens app.css defines, in components and lib scripts (#881)', () => {
     const defined = definedColorTokens(readFileSync(join(SRC, 'app.css'), 'utf8'))
@@ -112,6 +165,13 @@ describe('design-system source guards', () => {
   it('renders every switch from the Switch component (#698)', () => {
     expect(findAll(/role="switch"/g, (_m, name) => !name.endsWith('Switch.svelte'))).toEqual([])
     expect(findAll(/class="sr-only peer"/g, (_m, name) => !name.endsWith('Switch.svelte'))).toEqual([])
+  })
+
+  it('colours chart series, density bars and markers with hues, not status tokens (#937)', () => {
+    const charts = FILES.filter(({ name }) => /(^|\/)(\w*Chart|RestorePointTimeline)\.svelte$/.test(name))
+    expect(charts.map(({ name }) => name)).toEqual(expect.arrayContaining(['components/SizeChart.svelte', 'components/RestorePointTimeline.svelte']))
+    const hits = charts.flatMap(({ name, text }) => chartStatusFills(text).map((hit) => `${name}:${hit}`))
+    expect(hits, 'use a hue-* token for a series or marker and a neutral token for a density bar').toEqual([])
   })
 
   it('keeps every busy ConfirmDialog worded with a busyLabel (#698)', () => {
