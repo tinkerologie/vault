@@ -132,7 +132,7 @@
               onblur={() => focusedIndex = -1}
             >
               <rect x={slot.x} y="0" width={slot.width} height="100" fill="transparent" />
-              <rect x={slot.x} y={y(p.duration)} width={slot.width} height={100 - y(p.duration)} fill="var(--color-vault)" />
+              <rect x={slot.x} y={y(p.duration)} width={slot.width} height={100 - y(p.duration)} fill="var(--color-hue-blue-bg)" />
               {#if focusedIndex === i}
                 <rect x={slot.x} y="0" width={slot.width} height="100" fill="none" stroke="var(--color-text)" stroke-width="2" vector-effect="non-scaling-stroke" />
               {/if}

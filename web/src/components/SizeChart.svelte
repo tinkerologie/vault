@@ -8,12 +8,14 @@
 
   // Four stable backup-target categories. We deliberately keep the palette
   // small (Veeam / Duplicati / Backblaze converge on the same idea) so the
-  // chart is readable at a glance instead of an unreadable rainbow.
+  // chart is readable at a glance instead of an unreadable rainbow. Series use
+  // categorical hues, never amber (act or chosen) or emerald (verified) (#937).
+  // Folders take the deeper cyan tone: cyan-bg is under 3:1 on a light card.
   const CATEGORIES = [
-    { key: 'containers', label: 'Containers', color: 'var(--color-info)' },
-    { key: 'vms',        label: 'VMs',        color: 'var(--color-vault)' },
-    { key: 'folders',    label: 'Folders & Files', color: 'var(--color-success)' },
-    { key: 'flash',      label: 'Flash',      color: 'var(--color-warning)' },
+    { key: 'containers', label: 'Containers', color: 'var(--color-hue-blue-bg)' },
+    { key: 'vms',        label: 'VMs',        color: 'var(--color-hue-purple-bg)' },
+    { key: 'folders',    label: 'Folders & Files', color: 'var(--color-hue-cyan)' },
+    { key: 'flash',      label: 'Flash',      color: 'var(--color-hue-rose-bg)' },
     { key: 'other',      label: 'Other',      color: 'var(--color-text-dim)' },
   ]
 
@@ -124,7 +126,7 @@
     <div class="flex items-center gap-3 flex-wrap">
       {#each activeCategories as cat (cat.key)}
         <div class="flex items-center gap-1.5 text-xs text-text-dim">
-          <span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm" style="background: {cat.color}"></span>
+          <span aria-hidden="true" data-legend-swatch={cat.key} class="inline-block w-2.5 h-2.5 rounded-sm" style="background: {cat.color}"></span>
           <span>{cat.label}</span>
         </div>
       {/each}
@@ -175,7 +177,7 @@
             >
               <rect x={slot.x} y="0" width={slot.width} height="100" fill="transparent" />
               {#each bandsFor(p) as band (band.key)}
-                <rect x={slot.x} y={band.yTop} width={slot.width} height={band.height} fill={band.color} />
+                <rect data-series={band.key} x={slot.x} y={band.yTop} width={slot.width} height={band.height} fill={band.color} />
               {/each}
               {#if focusedIndex === i}
                 <rect x={slot.x} y="0" width={slot.width} height="100" fill="none" stroke="var(--color-text)" stroke-width="2" vector-effect="non-scaling-stroke" />

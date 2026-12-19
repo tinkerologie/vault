@@ -185,6 +185,10 @@ function pairs(c) {
   add('dedup fill on its track', c('vault'), over(c('hue-emerald-bg'), 0.2, c('surface-2')), 3)
   add('selected card border', c('vault'), over(c('vault'), 0.1, c('surface-2')), 3)
   add('active-run dot', c('hue-orange-bg'), c('surface-2'), 3)
+  // Chart series and Restore Point type markers on their card (#937); the
+  // Folders series uses hue-cyan, already held to 4.5:1 as text above.
+  for (const h of ['blue', 'purple', 'rose']) add(`hue-${h}-bg chart fill on surface-2`, c(`hue-${h}-bg`), c('surface-2'), 3)
+  add('density bar on its card', c('text-dim'), c('surface-2'), 3)
   return list
 }
 
