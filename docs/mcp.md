@@ -163,7 +163,7 @@ Vault offers 37 tools to host-local and administrator clients. Assistant Keys ex
 
 #### Migrate `restore_item` clients
 
-Keep sending `job_id`, `restore_point_id`, `item_type` and the exact `item_name`. Omit `destination` to use the original location. The default `clean_destination` value is `true`. Send `false` to request a merge where the item type permits it. Submit each item in a separate request.
+Keep sending `job_id`, `restore_point_id`, `item_type` and the exact `item_name`. Omit `destination` to use the original location. Omitted or `false`, `clean_destination` requests a merge. Send `true` to request that the restore location is cleared first, where the item type permits it. A VM restore always replaces its disks, so an omitted value requests `replace` for `item_type: vm`. Before #944 an omitted value requested the clear for every item type. Submit each item in a separate request.
 
 Read `id`, `status: pending`, `review_link`, `expires_at` and `eligible_for_approval` from the result. Show the review link to the operator. Resolve the relative link against the Unraid web UI origin. The link carries no authorization. The same response applies to the global API Key, host-local MCP and a permitted Assistant Key.
 

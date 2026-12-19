@@ -175,12 +175,20 @@
   onMount(() => {
     void runDashboardReload()
     void checkAppdataMigrationBanner()
-    // Re-pack tiles when any tile's measured height changes (data load, theme,
-    // font) or the viewport resizes. Content height depends only on tile width
-    // (fixed by its column span), never on the row position we assign — so
-    // applying a position can't feed back into the measurement. No loop.
+    // Re-pack tiles whenever any tile's natural content height may have changed
+    // (#947). A packed tile's box is fixed by its row span, so it doesn't resize
+    // when its content does: watching the tile alone misses a disclosure that
+    // opens or closes. So also re-pack on any DOM change inside a tile (expand
+    // or collapse, data arriving), on a tile body outgrowing its box (images),
+    // on a theme or font change, and on viewport resize. Content height
+    // depends only on tile width, never on the row we assign, and compact()
+    // only writes the grid's class and the tiles' own attributes, which
+    // watchTileContent ignores — so applying a position can't loop.
     compactObs = new ResizeObserver(() => scheduleCompact())
-    for (const el of Object.values(tileEls)) compactObs.observe(el)
+    for (const el of Object.values(tileEls)) observeTile(el)
+    const themeObs = new MutationObserver(() => scheduleCompact())
+    themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    document.fonts?.addEventListener?.('loadingdone', scheduleCompact)
     const onResize = () => scheduleCompact()
     window.addEventListener('resize', onResize)
     // Restore progress overlay if a backup/restore is already running.
@@ -218,6 +226,8 @@
         dashboardReloadTimer = null
       }
       compactObs?.disconnect()
+      themeObs.disconnect()
+      document.fonts?.removeEventListener?.('loadingdone', scheduleCompact)
       window.removeEventListener('resize', onResize)
       if (compactRaf) window.cancelAnimationFrame(compactRaf)
     }
@@ -983,13 +993,34 @@
   let compactRaf = 0
   let compactObs = null
 
+  // Any DOM change inside a tile re-packs (#947), except the attributes of the
+  // grid and the tiles themselves: compact() writes those (the measuring
+  // class, the position vars), so reacting to them would loop.
+  function watchTileContent(grid) {
+    const obs = new MutationObserver((records) => {
+      if (records.some((r) => r.type !== 'attributes' || (r.target !== grid && r.target.parentElement !== grid))) scheduleCompact()
+    })
+    obs.observe(grid, { subtree: true, childList: true, characterData: true, attributes: true })
+    return { destroy: () => obs.disconnect() }
+  }
+
+  // The tile, for width and viewport changes, and its body, which outgrows the
+  // tile's fixed box when content loads.
+  function observeTile(el) {
+    compactObs?.observe(el)
+    const body = el.querySelector('.dash-tile-body')
+    if (body) compactObs?.observe(body)
+  }
+
   function registerTile(el, id) {
     tileEls[id] = el
-    compactObs?.observe(el)
+    observeTile(el)
     scheduleCompact()
     return {
       destroy() {
         compactObs?.unobserve(el)
+        const body = el.querySelector('.dash-tile-body')
+        if (body) compactObs?.unobserve(body)
         if (tileEls[id] === el) delete tileEls[id]
         scheduleCompact()
       },
@@ -1013,7 +1044,9 @@
       if (el) measured.push({ id: t.id, w: t.span, h: Math.ceil(el.getBoundingClientRect().height / CELL_PX) })
     }
     grid?.classList.remove('is-measuring')
-    tilePos = packTiles(measured, GRID_COLS)
+    const next = packTiles(measured, GRID_COLS)
+    // Unchanged placement: keep the old object so nothing re-renders.
+    if (JSON.stringify(next) !== JSON.stringify(tilePos)) tilePos = next
   }
 
   // Re-pack when the set of tiles or their widths change; the ResizeObserver
@@ -1983,7 +2016,7 @@
 
     <!-- Tile grid + add-tiles panel -->
     <div class="dash-layout-row flex gap-4 items-start">
-      <div class="dash-tile-grid flex-1 min-w-0 {layout.editMode ? 'is-edit' : ''}" role="list">
+      <div use:watchTileContent class="dash-tile-grid flex-1 min-w-0 {layout.editMode ? 'is-edit' : ''}" role="list">
         {#each visibleTiles as t (t.id)}
           <div
             role="listitem"

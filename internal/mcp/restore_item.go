@@ -18,7 +18,7 @@ type restoreItemInput struct {
 	ItemName         string `json:"item_name" jsonschema:"Exact name of one whole Backup Item"`
 	ItemType         string `json:"item_type" jsonschema:"folder, container, or vm"`
 	Destination      string `json:"destination,omitempty" jsonschema:"Alternate restore location. Omit to use the configured original location"`
-	CleanDestination *bool  `json:"clean_destination,omitempty" jsonschema:"Replace destination contents (default true). Set false to merge, where supported."`
+	CleanDestination *bool  `json:"clean_destination,omitempty" jsonschema:"Set true to clear the restore location before writing the backup. Omitted or false merges into it. VM restores always replace their disks."`
 }
 
 func registerLegacyRestoreItem(server *mcp.Server, service *restorerequest.Service) {
@@ -34,9 +34,12 @@ func registerLegacyRestoreItem(server *mcp.Server, service *restorerequest.Servi
 		default:
 			return nil, restorerequest.View{}, errors.New("choose one whole folder, Docker container, or VM, or use the manual Restore wizard")
 		}
-		mode := "replace"
-		if input.CleanDestination != nil && !*input.CleanDestination {
-			mode = "merge"
+		// Omitted means merge (#944): clearing must be asked for explicitly.
+		// A VM restore always replaces its disks, so it keeps replace.
+		mode := "merge"
+		if (input.CleanDestination == nil && input.ItemType == "vm") ||
+			(input.CleanDestination != nil && *input.CleanDestination) {
+			mode = "replace"
 		}
 		result, err := service.SubmitLegacyMCP(ctx, restorerequest.PrincipalFrom(ctx), restorerequest.Input{
 			JobID: input.JobID, RestorePointID: input.RestorePointID, ItemName: input.ItemName,

@@ -3,6 +3,8 @@ package anomaly
 import (
 	"log"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
 )
 
 // anomalyRetentionDays is the default retention window for terminal-state
@@ -19,6 +21,10 @@ const anomalyRetentionDays = 90
 //  3. Runs every detector returned by reg.Trend() through the existing
 //     panic-recovering runDetector so a broken trend detector cannot prevent
 //     the others from running.
+//  4. Resolves the destination's open info/warning Anomalies from the
+//     detectors that scored it, except the fingerprints this pass raised
+//     (#943). A detector that skipped (ErrNoSignal), errored or panicked
+//     vouches for nothing.
 //
 // Errors loading destinations are logged and abort the entire pass (no
 // destinations to evaluate). Per-destination errors are logged and skipped
@@ -60,9 +66,18 @@ func (e *Evaluator) EvaluateTrendDetectors() {
 			floorLookup:       floorLookup,
 		}
 
+		var evaluated, raised []string
 		for _, det := range detectors {
-			e.runDetector(det, ec)
+			out, ok := e.runDetector(det, ec)
+			if !ok {
+				continue
+			}
+			evaluated = append(evaluated, det.Name())
+			for _, a := range out {
+				raised = append(raised, a.Fingerprint)
+			}
 		}
+		e.resolveDestinationAnomalies(dest.ID, evaluated, raised)
 	}
 
 	log.Printf("INFO anomaly: EvaluateTrendDetectors: evaluated %d destination(s) with %d trend detector(s)",
@@ -82,5 +97,32 @@ func (e *Evaluator) PruneOldAnomalies() {
 	if n > 0 {
 		log.Printf("INFO anomaly: pruned %d old terminal anomaly(s) older than %s",
 			n, cutoff.Format(time.DateOnly))
+	}
+}
+
+// resolveDestinationAnomalies resolves, after a trend pass over destination
+// destID, its open Anomalies that the detectors in evaluated raised on an
+// earlier pass and did not raise again on this one (#943). Unlike a Job's
+// Anomalies, criticals resolve too: a trend detector scores measured free
+// space, so a pass that scored the Destination and no longer fires is proof
+// the condition has cleared. A skipped or failed pass resolves nothing.
+func (e *Evaluator) resolveDestinationAnomalies(destID int64, evaluated, raised []string) {
+	n, err := e.db.ResolveDestinationAnomaliesAfterPass(db.DestinationPassResolve{
+		DestID:     destID,
+		Detectors:  evaluated,
+		Raised:     raised,
+		Severities: []string{string(SeverityInfo), string(SeverityWarning), string(SeverityCritical)},
+		ResolvedAt: e.clock.Now(),
+	})
+	if err != nil {
+		log.Printf("WARN anomaly: resolveDestinationAnomalies(dest %d): %v", destID, err)
+		return
+	}
+	if n > 0 {
+		log.Printf("INFO anomaly: resolved %d anomaly(s) after trend pass of destination %d", n, destID)
+		e.broadcastData("anomaly.bulk_resolved", map[string]any{
+			"destination_id": destID,
+			"count":          n,
+		})
 	}
 }

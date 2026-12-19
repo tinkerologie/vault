@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -38,13 +39,18 @@ func buildSamples(t0 time.Time, n int, totalBytes int64, freeFunc func(i int) in
 }
 
 // makeEC builds a minimal EvalContext with the given destination, samples, and
-// sensitivity.
+// sensitivity. Its clock reads the newest sample's time, so the history is
+// fresh.
 func makeEC(dest *db.StorageDestination, samples []db.CapacitySample, sens string) EvalContext {
+	now := time.Now()
+	if len(samples) > 0 {
+		now = samples[len(samples)-1].SampledAt
+	}
 	return EvalContext{
 		Destination:       dest,
 		CapacitySamples:   samples,
 		GlobalSensitivity: sens,
-		Clock:             NewFakeClock(time.Now()),
+		Clock:             NewFakeClock(now),
 	}
 }
 
@@ -114,7 +120,7 @@ func TestOLSFit_Degenerate(t *testing.T) {
 
 // Detector tests --------------------------------------------------------
 
-// TestCapacityTraj_TooFewSamples verifies that < 14 samples → nil.
+// TestCapacityTraj_TooFewSamples verifies that < 14 samples → ErrNoSignal.
 func TestCapacityTraj_TooFewSamples(t *testing.T) {
 	t.Parallel()
 	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -126,8 +132,8 @@ func TestCapacityTraj_TooFewSamples(t *testing.T) {
 	ec := makeEC(dest, samples, "balanced")
 	det := detectorForTest()
 	out, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("err = %v, want ErrNoSignal for < 14 samples (#943)", err)
 	}
 	if len(out) != 0 {
 		t.Errorf("expected nil anomalies for < 14 samples, got %d", len(out))
@@ -305,14 +311,12 @@ func TestCapacityTraj_TotalBytesReset(t *testing.T) {
 	ec := makeEC(dest, samples, "balanced")
 	det := detectorForTest()
 	out, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	// Post-reset window is only 5 samples → the detector skips the pass.
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("err = %v, want ErrNoSignal after reset with < 14 post-reset samples (#943)", err)
 	}
-	// Post-reset window is only 5 samples → detector returns nil.
-	for _, a := range out {
-		if a.Metric == "free_bytes_eta_days" {
-			t.Errorf("unexpected ETA anomaly after reset with < 14 post-reset samples: %+v", a)
-		}
+	if len(out) != 0 {
+		t.Errorf("unexpected anomalies after reset with < 14 post-reset samples: %+v", out)
 	}
 }
 
@@ -443,7 +447,7 @@ func TestCapacityTraj_BothAnomalies(t *testing.T) {
 	}
 }
 
-// TestCapacityTraj_NilDestination verifies that nil Destination → nil, nil.
+// TestCapacityTraj_NilDestination verifies that nil Destination → ErrNoSignal.
 func TestCapacityTraj_NilDestination(t *testing.T) {
 	t.Parallel()
 	ec := EvalContext{
@@ -453,8 +457,8 @@ func TestCapacityTraj_NilDestination(t *testing.T) {
 	}
 	det := detectorForTest()
 	out, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("err = %v, want ErrNoSignal for nil Destination (#943)", err)
 	}
 	if len(out) != 0 {
 		t.Errorf("expected nil for nil Destination, got %d anomalies", len(out))
@@ -614,5 +618,28 @@ func TestCapacity_SummaryNamesDestination(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCapacityTraj_StaleHistoryIsNoSignal: when the newest capacity sample is
+// older than capacitySampleMaxAge, the probes have stopped recording, so the
+// detector cannot vouch for the Destination's free space and skips it. A
+// sample within the bound still scores (#943).
+func TestCapacityTraj_StaleHistoryIsNoSignal(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	samples := buildSamples(t0, 20, 1<<40, func(int) int64 { return 1 << 39 })
+	newest := samples[len(samples)-1].SampledAt
+
+	stale := makeEC(makeDest(1), samples, "balanced")
+	stale.Clock = NewFakeClock(newest.Add(4 * 24 * time.Hour))
+	if out, err := detectorForTest().Evaluate(stale); !errors.Is(err, ErrNoSignal) || len(out) != 0 {
+		t.Fatalf("stale history: Evaluate = (%v, %v), want (nil, ErrNoSignal)", out, err)
+	}
+
+	fresh := makeEC(makeDest(1), samples, "balanced")
+	fresh.Clock = NewFakeClock(newest.Add(2 * 24 * time.Hour))
+	if _, err := detectorForTest().Evaluate(fresh); err != nil {
+		t.Fatalf("fresh history: Evaluate err = %v, want nil", err)
 	}
 }

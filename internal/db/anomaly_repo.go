@@ -187,6 +187,54 @@ func (d *DB) ResolveAnomaliesAfterCleanRun(r CleanRunResolve) (int64, error) {
 	return res.RowsAffected()
 }
 
+// DestinationPassResolve selects the open Anomalies of one Destination that a
+// clean trend pass resolves (#943).
+type DestinationPassResolve struct {
+	DestID     int64    // the Destination the trend pass scored
+	Detectors  []string // trend detectors that scored it without error or ErrNoSignal
+	Raised     []string // fingerprints the pass raised or refreshed; never resolved
+	Severities []string // severities that auto-resolve
+	ResolvedAt time.Time
+}
+
+// ResolveDestinationAnomaliesAfterPass flips to state='resolved' the open
+// Anomalies scoped to r.DestID (scope_kind='destination') that one of
+// r.Detectors raised, with a severity in r.Severities and a fingerprint not
+// in r.Raised. Returns the count of rows updated; empty Detectors or
+// Severities match nothing.
+func (d *DB) ResolveDestinationAnomaliesAfterPass(r DestinationPassResolve) (int64, error) {
+	if len(r.Detectors) == 0 || len(r.Severities) == 0 {
+		return 0, nil
+	}
+	args := make([]any, 0, len(r.Detectors)+len(r.Severities)+len(r.Raised)+2)
+	args = append(args, r.ResolvedAt.UTC(), r.DestID)
+	for _, det := range r.Detectors {
+		args = append(args, det)
+	}
+	for _, sev := range r.Severities {
+		args = append(args, sev)
+	}
+	query := `UPDATE anomalies
+		 SET state='resolved', resolved_at=?
+		 WHERE state='open'
+		   AND scope_kind='destination' AND scope_id=?
+		   AND detector IN (` + sqlPlaceholders(len(r.Detectors)) + `)
+		   AND severity IN (` + sqlPlaceholders(len(r.Severities)) + `)`
+	if len(r.Raised) > 0 {
+		query += `
+		   AND fingerprint NOT IN (` + sqlPlaceholders(len(r.Raised)) + `)`
+		for _, fp := range r.Raised {
+			args = append(args, fp)
+		}
+	}
+
+	res, err := d.Exec(query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("resolve anomalies after trend pass of destination %d: %w", r.DestID, err)
+	}
+	return res.RowsAffected()
+}
+
 // AckAnomaly acknowledges an open anomaly row. The state transition depends
 // on the action:
 //   - "mark_expected" → state='expected'

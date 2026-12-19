@@ -336,6 +336,89 @@ func TestAnomalyRepoResolveAnomaliesAfterCleanRun(t *testing.T) {
 	}
 }
 
+// TestAnomalyRepoResolveDestinationAnomaliesAfterPass verifies that a trend
+// pass over Destination D resolves only D's open info/warning Anomalies from
+// the detectors that scored D, minus the fingerprints the pass raised (#943).
+func TestAnomalyRepoResolveDestinationAnomaliesAfterPass(t *testing.T) {
+	d := setupTestDB(t)
+
+	const destID, otherDestID = int64(7), int64(8)
+
+	insert := func(fp string, mutate func(*Anomaly)) {
+		t.Helper()
+		a := makeAnomaly(fp)
+		a.Detector = "capacity_trajectory"
+		a.ScopeKind = "destination"
+		a.ScopeID = destID
+		mutate(&a)
+		if _, err := d.InsertOpenAnomaly(a); err != nil {
+			t.Fatalf("insert %s: %v", fp, err)
+		}
+	}
+	insert("fp-warn", func(a *Anomaly) {})
+	insert("fp-info", func(a *Anomaly) { a.Severity = "info" })
+	insert("fp-raised", func(a *Anomaly) {})
+	insert("fp-other-dest", func(a *Anomaly) { a.ScopeID = otherDestID })
+	insert("fp-job-scope", func(a *Anomaly) { a.ScopeKind = "job" })
+	insert("fp-critical", func(a *Anomaly) { a.Severity = "critical" })
+	insert("fp-other-detector", func(a *Anomaly) { a.Detector = "broken_trend" })
+
+	resolvedAt := time.Date(2026, 12, 19, 1, 2, 3, 0, time.UTC)
+	n, err := d.ResolveDestinationAnomaliesAfterPass(DestinationPassResolve{
+		DestID:     destID,
+		Detectors:  []string{"capacity_trajectory"},
+		Raised:     []string{"fp-raised"},
+		Severities: []string{"info", "warning"},
+		ResolvedAt: resolvedAt,
+	})
+	if err != nil {
+		t.Fatalf("ResolveDestinationAnomaliesAfterPass: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("resolved count = %d, want 2", n)
+	}
+	for _, fp := range []string{"fp-warn", "fp-info"} {
+		if _, err := d.GetOpenAnomalyByFingerprint(fp); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s still open (err %v), want resolved", fp, err)
+		}
+	}
+	for _, fp := range []string{"fp-raised", "fp-other-dest", "fp-job-scope", "fp-critical", "fp-other-detector"} {
+		if _, err := d.GetOpenAnomalyByFingerprint(fp); err != nil {
+			t.Errorf("%s should still be open: %v", fp, err)
+		}
+	}
+	rows, err := d.ListAnomalies(AnomalyFilter{States: []string{"resolved"}})
+	if err != nil {
+		t.Fatalf("ListAnomalies: %v", err)
+	}
+	for _, r := range rows {
+		if r.ResolvedAt == nil || !r.ResolvedAt.Equal(resolvedAt) {
+			t.Errorf("%s resolved_at = %v, want %v", r.Fingerprint, r.ResolvedAt, resolvedAt)
+		}
+	}
+
+	// No detectors or no severities → nothing to resolve; no raised
+	// fingerprints is valid and resolves every match.
+	for _, q := range []DestinationPassResolve{
+		{DestID: destID, Severities: []string{"warning"}, ResolvedAt: resolvedAt},
+		{DestID: destID, Detectors: []string{"capacity_trajectory"}, ResolvedAt: resolvedAt},
+	} {
+		n, err := d.ResolveDestinationAnomaliesAfterPass(q)
+		if err != nil || n != 0 {
+			t.Errorf("ResolveDestinationAnomaliesAfterPass(%+v) = %d, %v; want 0, nil", q, n, err)
+		}
+	}
+	n, err = d.ResolveDestinationAnomaliesAfterPass(DestinationPassResolve{
+		DestID:     destID,
+		Detectors:  []string{"capacity_trajectory"},
+		Severities: []string{"warning"},
+		ResolvedAt: resolvedAt,
+	})
+	if err != nil || n != 1 {
+		t.Errorf("resolve with no raised fingerprints = %d, %v; want 1 (fp-raised), nil", n, err)
+	}
+}
+
 // TestAnomalyRepoAckAnomaly verifies state transitions for AckAnomaly.
 func TestAnomalyRepoAckAnomaly(t *testing.T) {
 	d := setupTestDB(t)

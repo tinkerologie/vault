@@ -234,7 +234,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		jobH.SetReadOnly(s.config.ReadOnly)
 		if !s.config.ReadOnly {
 			// A replica serves no icons, so its items report none (#939).
-			jobH.SetIconLocator(handlers.NewIconHandler())
+			jobH.SetIconLocator(handlers.NewIconHandler(s.config.IconCacheDir))
 		}
 		s.jobHandler = jobH
 		if s.nextRunResolver != nil {
@@ -468,7 +468,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 
 		// Discovery endpoints are only relevant in daemon mode.
 		if !s.config.ReadOnly {
-			iconH := handlers.NewIconHandler()
+			iconH := handlers.NewIconHandler(s.config.IconCacheDir)
 			discoverH := handlers.NewDiscoverHandler(s.db)
 			discoverH.SetIconLocator(iconH)
 			r.Get("/containers", discoverH.ListContainers)

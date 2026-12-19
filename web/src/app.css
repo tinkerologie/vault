@@ -1066,9 +1066,18 @@ dialog.vault-dialog {
   border: 0;
   background: transparent;
   color: inherit;
+  /* clip, not hidden: nothing, not even scrollIntoView, can scroll the
+     dialog box and move the panel's top off screen (#948). */
   overflow: hidden;
+  overflow: clip;
   overscroll-behavior: contain;
   outline: none;
+}
+/* The panel fits the dialog box with a margin, so it fits the visible area
+   in the embedded page too, where vh measures the whole iframe (#948). */
+.vault-dialog-panel {
+  max-height: min(90vh, calc(100% - 2rem));
+  max-height: min(90dvh, calc(100% - 2rem));
 }
 dialog.vault-dialog[open] {
   display: flex;

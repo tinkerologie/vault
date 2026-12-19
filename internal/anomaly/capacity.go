@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 )
@@ -18,6 +19,15 @@ const minCapacitySamples = 14
 // a disk resize; older samples belong to a different total capacity and
 // would corrupt the regression slope.
 const totalBytesResetThreshold = 0.10
+
+// capacitySampleMaxAge is how old the newest capacity sample may be before
+// the detector treats the history as stale. The daily storage health check
+// (03:30) records one sample per Destination, so three days allows two
+// missed checks. Older history says nothing about free space now: the
+// probes have stopped, and the 90-day window can still hold enough flat
+// samples to fit a line, which would otherwise resolve an open alert with
+// no measured recovery (#943).
+const capacitySampleMaxAge = 72 * time.Hour
 
 // lowFreeFraction is the free/total ratio below which the independent
 // "free space critically low" anomaly fires, regardless of trajectory slope.
@@ -54,15 +64,23 @@ func (c *CapacityTrajectoryDetector) Kind() Kind   { return KindTrend }
 //
 // CapacitySamples must be ordered oldest → newest (ListCapacitySamples
 // returns ASC by sampled_at; the evaluator feeds them in that order).
+//
+// It returns ErrNoSignal when it cannot score the destination: no
+// destination, fewer than minCapacitySamples in the window after the last
+// disk resize, or a newest sample older than capacitySampleMaxAge. A skipped pass vouches for nothing, so the trend pass
+// resolves none of the destination's Anomalies on it (#943).
 func (c *CapacityTrajectoryDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	if ec.Destination == nil {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 	destID := ec.Destination.ID
 
 	samples := ec.CapacitySamples
 	if len(samples) < minCapacitySamples {
-		return nil, nil
+		return nil, ErrNoSignal
+	}
+	if ec.Clock != nil && ec.Clock.Now().Sub(samples[len(samples)-1].SampledAt) > capacitySampleMaxAge {
+		return nil, ErrNoSignal
 	}
 
 	// --- Window reset on total-bytes change > 10% ---
@@ -71,7 +89,7 @@ func (c *CapacityTrajectoryDetector) Evaluate(ec EvalContext) ([]Anomaly, error)
 	// window after the last reset.
 	window := capacityWindow(samples)
 	if len(window) < minCapacitySamples {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// --- OLS fit ---

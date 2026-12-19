@@ -1928,11 +1928,9 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		FilePaths map[string][]string `json:"file_paths"`
 		// CleanDestination asks each item's restore to replace its target's
 		// contents rather than merge the backup on top of them (issue #321).
-		// A pointer so an omitted field can default to enabled: the restore
-		// wizard has always warned that a restore overwrites existing data,
-		// and until now it quietly did not. Setting it to false opts back
-		// into the additive merge.
-		CleanDestination *bool `json:"clean_destination"`
+		// Omitted means false (#944): clearing deletes files the backup does
+		// not hold, so a caller has to ask for it explicitly.
+		CleanDestination bool `json:"clean_destination"`
 		// AllowHostPrivileges approves host-level container settings from a
 		// backup this server cannot vouch for, such as an imported one.
 		AllowHostPrivileges bool `json:"allow_host_privileges"`
@@ -1948,7 +1946,6 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	cleanDestination := req.CleanDestination == nil || *req.CleanDestination
 	if req.RestorePointID == 0 {
 		respondError(w, http.StatusBadRequest, "restore_point_id is required")
 		return
@@ -2089,7 +2086,7 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 			Name:             t.Name,
 			Type:             t.Type,
 			FilePaths:        req.FilePaths[t.Name],
-			CleanDestination: cleanDestination,
+			CleanDestination: req.CleanDestination,
 
 			AllowHostPrivileges: req.AllowHostPrivileges,
 			AllowUnpinnedImage:  req.AllowUnpinnedImage,

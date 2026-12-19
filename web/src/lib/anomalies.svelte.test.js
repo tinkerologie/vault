@@ -195,8 +195,80 @@ describe('anomalies.svelte.js', () => {
       setOpenList([])
     })
 
-    it('handles anomaly.bulk_resolved without throwing', () => {
-      expect(() => handleBulkResolved()).not.toThrow()
+    it('anomaly.bulk_resolved refetches the open list so resolved rows drop out (#943)', async () => {
+      setOpenList([
+        { id: 1, severity: 'critical', scope_kind: 'destination', scope_id: 3 },
+        { id: 2, severity: 'warning', scope_kind: 'job', scope_id: 9 },
+      ])
+      const client = { listAnomalies: async () => ({ anomalies: [{ id: 2, severity: 'warning', scope_kind: 'job', scope_id: 9 }] }) }
+
+      await handleBulkResolved({ destination_id: 3, count: 1 }, client)
+
+      expect(getAnomalies().openList.map((a) => a.id)).toEqual([2])
+      expect(getAnomalyCounts().critical).toBe(0)
+    })
+
+    it('anomaly.bulk_resolved keeps the list when the refetch fails', async () => {
+      setOpenList([{ id: 1, severity: 'critical' }])
+      const client = { listAnomalies: async () => { throw new Error('down') } }
+
+      await handleBulkResolved({ destination_id: 3, count: 1 }, client)
+
+      expect(getAnomalies().openList.map((a) => a.id)).toEqual([1])
+    })
+
+    it('anomaly.bulk_resolved applies only the newest of overlapping refetches', async () => {
+      setOpenList([{ id: 1, severity: 'critical' }, { id: 2, severity: 'warning' }])
+      let releaseFirst
+      const first = new Promise((resolve) => { releaseFirst = resolve })
+      const slow = { listAnomalies: () => first }
+      const fast = { listAnomalies: async () => ({ anomalies: [] }) }
+
+      const a = handleBulkResolved({ destination_id: 3, count: 1 }, slow)
+      await handleBulkResolved({ destination_id: 3, count: 1 }, fast)
+      releaseFirst({ anomalies: [{ id: 1, severity: 'critical' }] })
+      await a
+
+      expect(getAnomalies().openList).toEqual([])
+    })
+
+    it('anomaly.bulk_resolved keeps live events that arrive while it refetches', async () => {
+      setOpenList([{ id: 1, severity: 'warning' }, { id: 2, severity: 'warning' }, { id: 3, severity: 'info' }])
+      let release
+      const pending = new Promise((resolve) => { release = resolve })
+      const client = { listAnomalies: () => pending }
+
+      const refetch = handleBulkResolved({ destination_id: 3, count: 1 }, client)
+      // The server read its list before these events happened.
+      handleAnomalyRaised({ id: 10, severity: 'critical', state: 'open' })
+      handleAnomalyUpdated({ id: 2, severity: 'critical', state: 'open' })
+      handleAnomalyUpdated({ id: 3, severity: 'info', state: 'resolved' })
+      handleBulkAcked({ ids: [1] })
+      release({ anomalies: [{ id: 1, severity: 'warning' }, { id: 2, severity: 'warning' }, { id: 3, severity: 'info' }] })
+      await refetch
+
+      const list = getAnomalies().openList
+      expect(list.map((a) => a.id).sort()).toEqual([10, 2])
+      expect(list.find((a) => a.id === 2).severity).toBe('critical')
+    })
+
+    it('a dismissal during a bulk refetch stays dismissed after the replay', async () => {
+      setOpenList([{ id: 1, severity: 'critical', state: 'open' }, { id: 2, severity: 'warning', state: 'open' }])
+      let release
+      const pending = new Promise((resolve) => { release = resolve })
+      const refetch = handleBulkResolved({ destination_id: 3, count: 1 }, { listAnomalies: () => pending })
+      handleAnomalyUpdated({ id: 1, severity: 'critical', state: 'acknowledged' })
+      // The server read its list after the dismissal, so it already excludes id 1.
+      release({ anomalies: [{ id: 2, severity: 'warning', state: 'open' }] })
+      await refetch
+
+      expect(getAnomalies().openList.map((a) => a.id)).toEqual([2])
+    })
+
+    it('anomaly.updated drops a row that is no longer open, such as an acknowledged one', () => {
+      setOpenList([{ id: 1, severity: 'critical', state: 'open' }])
+      handleAnomalyUpdated({ id: 1, severity: 'critical', state: 'acknowledged' })
+      expect(getAnomalies().openList).toEqual([])
     })
 
     it('handles anomaly.updated when item was not previously in list', () => {

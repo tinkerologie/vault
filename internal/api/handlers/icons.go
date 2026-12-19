@@ -16,11 +16,15 @@ import (
 
 var vmTemplateIconRe = regexp.MustCompile(`<vmtemplate\b[^>]*\bicon=["']([^"']+)["']`)
 
-const maxIconBytes = 512 * 1024 // 512 KiB cap per icon
+// maxIconBytes caps one icon. Unraid caches icons larger than 512 KiB (romm's
+// is 676,610 bytes), so the cap leaves room for those (#949).
+const maxIconBytes = 2 << 20 // 2 MiB
 
 // IconHandler serves locally cached Unraid container and VM raster icons.
 // It only reads regular files inside fixed, known Unraid icon directories
-// using safepath confined roots and never performs outbound network fetches.
+// and Vault's own icon cache, using safepath confined roots, and never
+// performs outbound network fetches: the iconcache.Fetcher fills that cache
+// in the background (#949).
 type IconHandler struct {
 	containerIconDirs []string
 	vmIconDir         string
@@ -29,16 +33,22 @@ type IconHandler struct {
 	readDir func(dir string) ([]os.DirEntry, error)
 }
 
-// NewIconHandler creates an IconHandler configured for standard Unraid paths.
-func NewIconHandler() *IconHandler {
+// NewIconHandler creates an IconHandler configured for standard Unraid
+// paths. iconCacheDir is Vault's own container icon cache, searched after
+// Unraid's directories; empty means none.
+func NewIconHandler(iconCacheDir string) *IconHandler {
+	dirs := []string{
+		"/var/lib/docker/unraid/images",
+		"/usr/local/emhttp/state/plugins/dynamix.docker.manager/images",
+		"/boot/config/plugins/dockerMan/images",
+	}
+	if iconCacheDir != "" {
+		dirs = append(dirs, iconCacheDir)
+	}
 	return &IconHandler{
-		containerIconDirs: []string{
-			"/var/lib/docker/unraid/images",
-			"/usr/local/emhttp/state/plugins/dynamix.docker.manager/images",
-			"/boot/config/plugins/dockerMan/images",
-		},
-		vmIconDir:     "/usr/local/emhttp/plugins/dynamix.vm.manager/templates/images",
-		libvirtXMLDir: "/etc/libvirt/qemu",
+		containerIconDirs: dirs,
+		vmIconDir:         "/usr/local/emhttp/plugins/dynamix.vm.manager/templates/images",
+		libvirtXMLDir:     "/etc/libvirt/qemu",
 	}
 }
 
@@ -203,12 +213,14 @@ func iconContentType(path string) string {
 		return "image/webp"
 	case ".jpg", ".jpeg":
 		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
 	default:
 		return ""
 	}
 }
 
-var iconExts = []string{".png", ".webp", ".jpg", ".jpeg"}
+var iconExts = []string{".png", ".webp", ".jpg", ".jpeg", ".gif"}
 
 // openConfined opens dir with os.OpenRoot (confining all lookups to dir),
 // validates fileName with safepath.NormalizeComponent and Lstats it without

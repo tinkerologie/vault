@@ -454,6 +454,37 @@ for (const viewport of VIEWPORTS) {
       await expect(dialog).toBeHidden();
     });
 
+    for (const mode of ['full', 'steps'] as const) {
+      test(`the ${mode} job editor stays on screen after switching to Where & when and back (#948)`, async ({ page }) => {
+        const frame = await openEmbedded(page, { hash: '#/jobs', stored: { 'vault.jobForm': mode } });
+        await expect(h1(frame, 'Backup Jobs')).toBeVisible();
+        await settledFrameHeight(page);
+        await page.evaluate(() => window.scrollTo(0, 250));
+        await frame.getByRole('button', { name: /^Edit job:/ }).first().click();
+        const dialog = frame.getByRole('dialog', { name: 'Edit Job' });
+        await expect(dialog).toBeVisible();
+        const tabs = mode === 'full'
+          ? [dialog.getByRole('navigation', { name: 'Jump to section' }).getByRole('button', { name: 'What', exact: true }), dialog.getByRole('navigation', { name: 'Jump to section' }).getByRole('button', { name: 'Where & when', exact: true })]
+          : [dialog.getByRole('button', { name: /^Step 1: What/ }), dialog.getByRole('button', { name: /^Step 2: Where & when/ })];
+        const onScreen = async () => {
+          const panel = await dialog.locator('> div').boundingBox();
+          if (!panel || panel.y < 0 || panel.y + panel.height > viewport.height + 0.5) return false;
+          for (const target of [dialog.getByRole('heading', { name: 'Edit Job', level: 2 }), ...tabs]) {
+            const box = await target.boundingBox();
+            if (!box || box.y < 0 || box.y + box.height > viewport.height) return false;
+          }
+          return true;
+        };
+        await expect.poll(onScreen).toBe(true);
+        await tabs[1].click();
+        await page.waitForTimeout(400);
+        await expect.poll(onScreen).toBe(true);
+        await tabs[0].click();
+        await page.waitForTimeout(400);
+        await expect.poll(onScreen).toBe(true);
+      });
+    }
+
     test('a dialog follows the parent while it scrolls', async ({ page }) => {
       const frame = await openEmbedded(page, { hash: '#/settings' });
       await expect(h1(frame, 'Settings')).toBeVisible();
