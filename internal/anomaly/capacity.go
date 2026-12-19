@@ -54,15 +54,20 @@ func (c *CapacityTrajectoryDetector) Kind() Kind   { return KindTrend }
 //
 // CapacitySamples must be ordered oldest → newest (ListCapacitySamples
 // returns ASC by sampled_at; the evaluator feeds them in that order).
+//
+// It returns ErrNoSignal when it cannot score the destination: no
+// destination, or fewer than minCapacitySamples in the window after the
+// last disk resize. A skipped pass vouches for nothing, so the trend pass
+// resolves none of the destination's Anomalies on it (#943).
 func (c *CapacityTrajectoryDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	if ec.Destination == nil {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 	destID := ec.Destination.ID
 
 	samples := ec.CapacitySamples
 	if len(samples) < minCapacitySamples {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// --- Window reset on total-bytes change > 10% ---
@@ -71,7 +76,7 @@ func (c *CapacityTrajectoryDetector) Evaluate(ec EvalContext) ([]Anomaly, error)
 	// window after the last reset.
 	window := capacityWindow(samples)
 	if len(window) < minCapacitySamples {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// --- OLS fit ---

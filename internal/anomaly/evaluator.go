@@ -153,8 +153,8 @@ func (e *Evaluator) evaluateRun(runID int64) {
 	var raised int
 	var evaluated []string
 	for _, det := range e.reg.PerRun() {
-		n, ok := e.runDetector(det, ec)
-		raised += n
+		out, ok := e.runDetector(det, ec)
+		raised += len(out)
 		if ok {
 			evaluated = append(evaluated, det.Name())
 		}
@@ -174,29 +174,29 @@ func (e *Evaluator) evaluateRun(runID int64) {
 
 // runDetector calls a single detector, recovering from panics so that one
 // broken detector cannot prevent the others from running.
-// Returns len(anomalies) as reported by Evaluate() and ok=true when the
-// detector scored the run; 0 and ok=false on ErrNoSignal, error or panic.
-func (e *Evaluator) runDetector(det Detector, ec EvalContext) (raised int, ok bool) {
+// Returns the anomalies Evaluate() raised and ok=true when the detector
+// scored the run; nil and ok=false on ErrNoSignal, error or panic.
+func (e *Evaluator) runDetector(det Detector, ec EvalContext) (raised []Anomaly, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("ERROR anomaly: detector %q panicked: %v\n%s",
 				det.Name(), r, debug.Stack())
-			raised, ok = 0, false
+			raised, ok = nil, false
 		}
 	}()
 
 	anomalies, err := det.Evaluate(ec)
 	if errors.Is(err, ErrNoSignal) {
-		return 0, false
+		return nil, false
 	}
 	if err != nil {
 		log.Printf("WARN anomaly: detector %q: %v", det.Name(), err)
-		return 0, false
+		return nil, false
 	}
 	for _, a := range anomalies {
 		e.persist(a)
 	}
-	return len(anomalies), true
+	return anomalies, true
 }
 
 // broadcastAnomaly broadcasts a single-anomaly event to the WebSocket hub.

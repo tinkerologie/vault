@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -114,7 +115,7 @@ func TestOLSFit_Degenerate(t *testing.T) {
 
 // Detector tests --------------------------------------------------------
 
-// TestCapacityTraj_TooFewSamples verifies that < 14 samples → nil.
+// TestCapacityTraj_TooFewSamples verifies that < 14 samples → ErrNoSignal.
 func TestCapacityTraj_TooFewSamples(t *testing.T) {
 	t.Parallel()
 	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -126,8 +127,8 @@ func TestCapacityTraj_TooFewSamples(t *testing.T) {
 	ec := makeEC(dest, samples, "balanced")
 	det := detectorForTest()
 	out, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("err = %v, want ErrNoSignal for < 14 samples (#943)", err)
 	}
 	if len(out) != 0 {
 		t.Errorf("expected nil anomalies for < 14 samples, got %d", len(out))
@@ -305,14 +306,12 @@ func TestCapacityTraj_TotalBytesReset(t *testing.T) {
 	ec := makeEC(dest, samples, "balanced")
 	det := detectorForTest()
 	out, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	// Post-reset window is only 5 samples → the detector skips the pass.
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("err = %v, want ErrNoSignal after reset with < 14 post-reset samples (#943)", err)
 	}
-	// Post-reset window is only 5 samples → detector returns nil.
-	for _, a := range out {
-		if a.Metric == "free_bytes_eta_days" {
-			t.Errorf("unexpected ETA anomaly after reset with < 14 post-reset samples: %+v", a)
-		}
+	if len(out) != 0 {
+		t.Errorf("unexpected anomalies after reset with < 14 post-reset samples: %+v", out)
 	}
 }
 
@@ -443,7 +442,7 @@ func TestCapacityTraj_BothAnomalies(t *testing.T) {
 	}
 }
 
-// TestCapacityTraj_NilDestination verifies that nil Destination → nil, nil.
+// TestCapacityTraj_NilDestination verifies that nil Destination → ErrNoSignal.
 func TestCapacityTraj_NilDestination(t *testing.T) {
 	t.Parallel()
 	ec := EvalContext{
@@ -453,8 +452,8 @@ func TestCapacityTraj_NilDestination(t *testing.T) {
 	}
 	det := detectorForTest()
 	out, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("err = %v, want ErrNoSignal for nil Destination (#943)", err)
 	}
 	if len(out) != 0 {
 		t.Errorf("expected nil for nil Destination, got %d anomalies", len(out))
