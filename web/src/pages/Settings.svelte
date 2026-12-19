@@ -1378,14 +1378,13 @@
       </div>
 
       <!-- Ignored Items (#834) -->
-      <div id="set-ignored-items" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden" data-ignored-items-settings>
+      <div id="set-ignored-items" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden" data-ignored-items-settings>
         <div class="px-5 py-4 border-b border-border flex items-center justify-between gap-2">
           <div>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
             <h2 class="text-base font-semibold text-text">
                 Ignored Items{#if ignoredItems.length > 0} <span class="text-sm font-normal text-text-dim tabular-nums">({ignoredItems.length})</span>{/if}
               </h2>
-              {#if !readOnly}<SavedAutomatically />{/if}
             </div>
             <p class="text-xs text-text-muted mt-0.5">Containers and VMs excluded from backup protection tracking and automatic container inclusion. The Dashboard and Disaster Recovery count only the ones on this server; un-ignore any marked Not found on this server to remove them.</p>
           </div>
