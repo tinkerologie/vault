@@ -26,6 +26,7 @@
   import { getAnomalyEnabled } from '../lib/settings.svelte.js'
   import { getAnomalies, listAllOpenAnomalies, setOpenList } from '../lib/anomalies.svelte.js'
   import { createDashboardLayout, SPAN_OPTIONS } from '../lib/dashboardLayout.svelte.js'
+  import { packTiles } from '../lib/dashboardPack.js'
   import { attentionCaption, attentionHref, backupFailures, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from '../lib/backupStatus.js'
   import { classifyProtection, protectedPercent, protectionDot } from '../lib/protection.js'
   import { progressAnnouncement } from '../lib/progressAnnouncement.js'
@@ -964,16 +965,16 @@
   }
 
   // ── Vertical compaction ──────────────────────────────────────────────────
-  // Pack tiles into the 12-col grid, filling vertical gaps while keeping reading
-  // order — the gridstack/Datadog model, not masonry. Each tile keeps its
-  // natural (measured) content height, so there is neither a gap between tiles
-  // nor dead space inside them. Fine 4px row tracks with row-gap:0 and a per-tile
-  // span that folds in the 12px gap give uniform spacing.
-  // ponytail: O(cols·tiles) skyline pack; fine for ~20 tiles, revisit if it grows.
+  // Pack tiles into the 12-col grid in reading order (packTiles, #920): aligned
+  // column offsets, leftmost on ties, and a short tile stretches down to the
+  // next tile below it so no strip beside a taller neighbour stays empty. Each
+  // tile's natural content height is measured with the grid in its measuring
+  // state (every tile content-height), so a stretched tile never feeds its own
+  // stretch back into the next measurement. Fine 4px row tracks with row-gap:0
+  // and the 12px gap as each tile's bottom padding give uniform spacing.
   const GRID_COLS = 12
   const CELL_PX = 4
-  const GAP_PX = 12
-  let tileEls = {}         // id -> wrapper element (content-height)
+  let tileEls = {}         // id -> wrapper element
   let tilePos = $state({}) // id -> { col, row, span }
   let compactRaf = 0
   let compactObs = null
@@ -1000,23 +1001,15 @@
     if (typeof window === 'undefined') return
     // Below 720px the grid stacks (CSS handles it); explicit positions are off.
     if (window.innerWidth <= 720) { if (Object.keys(tilePos).length) tilePos = {}; return }
-    const cols = new Array(GRID_COLS).fill(0) // filled height (row units) per column
-    const pos = {}
+    const grid = Object.values(tileEls)[0]?.parentElement
+    grid?.classList.add('is-measuring')
+    const measured = []
     for (const t of visibleTiles) {
       const el = tileEls[t.id]
-      if (!el) continue
-      const w = Math.min(GRID_COLS, t.span)
-      const span = Math.max(1, Math.ceil((el.getBoundingClientRect().height + GAP_PX) / CELL_PX))
-      let bestX = 0, bestY = Infinity
-      for (let x = 0; x + w <= GRID_COLS; x++) {
-        let y = 0
-        for (let c = x; c < x + w; c++) if (cols[c] > y) y = cols[c]
-        if (y < bestY) { bestY = y; bestX = x }
-      }
-      for (let c = bestX; c < bestX + w; c++) cols[c] = bestY + span
-      pos[t.id] = { col: bestX + 1, row: bestY + 1, span }
+      if (el) measured.push({ id: t.id, w: t.span, h: Math.ceil(el.getBoundingClientRect().height / CELL_PX) })
     }
-    tilePos = pos
+    grid?.classList.remove('is-measuring')
+    tilePos = packTiles(measured, GRID_COLS)
   }
 
   // Re-pack when the set of tiles or their widths change; the ResizeObserver
@@ -1281,9 +1274,10 @@
         {#each jobs.slice(0, 5) as job (job.id)}
           {@const jobBusy = runningJob === job.id || isJobRunningOrQueued(progress, job.id)}
           {@const jobActive = runningJob === job.id || progress.activeRun?.job_id === job.id}
-          <div class="px-5 py-3 flex items-center justify-between gap-2">
-            <div class="min-w-0">
-              <p class="text-sm font-medium truncate {job.enabled ? 'text-text' : 'text-text-muted'}">{job.name}</p>
+          <!-- On a phone the buttons wrap under the name instead of squeezing it (#920). -->
+          <div class="px-5 py-3 flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
+            <div class="min-w-0 flex-[1_1_14rem]">
+              <p class="text-sm font-medium truncate {job.enabled ? 'text-text' : 'text-text-muted'}" data-job-name>{job.name}</p>
               <p class="text-xs text-text-dim">{job.enabled ? 'Enabled' : 'Disabled'} · {job.compression || 'none'}</p>
             </div>
             {#if !isReplicaMode()}
@@ -1981,6 +1975,7 @@
             class="dash-tile relative min-w-0 {dragActive && dragIdx === t.idx ? 'is-dragging' : ''} {dragActive && overIdx === t.idx && dragIdx !== t.idx ? 'is-dragover' : ''}"
             style="--w:{t.span}; --col:{tilePos[t.id]?.col ?? 'auto'}; --row:{tilePos[t.id]?.row ?? 'auto'}; --span:{tilePos[t.id]?.span ?? 1};"
             data-span={t.span}
+            data-tile={t.id}
             data-idx={t.idx}
             use:registerTile={t.id}
           >
@@ -2020,7 +2015,7 @@
             {/if}
             <!-- Inert while customizing: the toolbar owns the keyboard here, so Tab
                  can't reach a link or control the overlay blocks for the mouse. -->
-            <div inert={layout.editMode}>{@render tileBody(t.id)}</div>
+            <div class="dash-tile-body" inert={layout.editMode}>{@render tileBody(t.id)}</div>
           </div>
         {/each}
       </div>
@@ -2058,14 +2053,23 @@
     column-gap: 12px;
     row-gap: 0;           /* vertical 12px gap is folded into each tile's row span */
     align-content: start;
-    align-items: start;   /* tiles stay content-height so measurement never loops */
+    align-items: stretch; /* a tile fills its packed rows, so a short tile meets the one below */
   }
+  /* compact() measures natural heights in this state, so a stretch never loops. */
+  :global(.dash-tile-grid.is-measuring > .dash-tile) { align-self: start; }
   /* Position comes from the compaction pass (--col/--row/--span); before it runs
      (and on the server) tiles auto-flow at their column width. */
   :global(.dash-tile) {
     grid-column: var(--col, auto) / span var(--w, 1);
     grid-row: var(--row, auto) / span var(--span, 1);
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 12px; /* the vertical gap, inside the tile's row span */
   }
+  :global(.dash-tile-body) { flex: 1 1 auto; display: flex; flex-direction: column; }
+  :global(.dash-tile-body > :only-child) { flex: 1 1 auto; }
+  /* A block tile let its last child's bottom margin collapse away; a flex one keeps it. */
+  :global(.dash-tile-body > :last-child) { margin-bottom: 0; }
   :global(.dash-tile.is-dragging) { opacity: 0.4; }
   .prot-item-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); }
   :global(.dash-tile.is-dragover) { outline: 2px solid var(--color-info); outline-offset: 2px; border-radius: 14px; }
@@ -2082,8 +2086,8 @@
      full width. Explicit positions are cleared by compact() below 720px; these
      rules override the var-driven grid placement regardless. */
   @media (max-width: 720px) {
-    :global(.dash-tile-grid) { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: auto; column-gap: 10px; row-gap: 10px; }
-    :global(.dash-tile-grid > .dash-tile) { grid-column: span 2 !important; grid-row: auto !important; }
+    :global(.dash-tile-grid) { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: auto; column-gap: 10px; row-gap: 10px; align-items: start; }
+    :global(.dash-tile-grid > .dash-tile) { grid-column: span 2 !important; grid-row: auto !important; padding-bottom: 0; }
     :global(.dash-tile-grid > .dash-tile[data-span="3"]),
     :global(.dash-tile-grid > .dash-tile[data-span="4"]) { grid-column: span 1 !important; }
     :global(.dash-cat-list) { grid-template-columns: minmax(0, 1fr); }
