@@ -1736,7 +1736,7 @@
             </p>
           </div>
           {#if planComplete}
-            <span class="text-xs px-2.5 py-1 rounded-full bg-success/15 text-success font-medium flex items-center gap-1.5">
+            <span class="text-xs px-2.5 py-1 rounded-full bg-surface-3 border border-border text-text font-medium flex items-center gap-1.5">
               <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d={ICONS.check}/></svg>
               Plan complete
             </span>

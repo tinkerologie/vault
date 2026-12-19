@@ -206,4 +206,23 @@ describe('RestoreWizard step 2 colour (#932)', () => {
     expect(assigned.className).toMatch(/\btext-text\b/)
     expect(screen.getByText('Not covered yet').className).toMatch(/\btext-hue-amber\b/)
   })
+
+  it('says Plan complete in neutral ink with its icon, never green', async () => {
+    api.getRestorePoints.mockImplementation(async (jobId) => [pointFor(ITEMS.folder, {}, { id: 6 + jobId, job_id: jobId })])
+    render(RestoreWizard, {
+      jobs: [
+        { id: 1, name: 'Test Job', encryption: 'none', items: [ITEMS.folder], historical_items: [] },
+        { id: 2, name: 'Other Job', encryption: 'none', items: [ITEMS.folder], historical_items: [] },
+      ],
+      initialJobId: 1,
+    })
+    await fireEvent.click(await screen.findByRole('button', { name: /^Next/ }))
+    await screen.findByText('Restore Plan Coverage')
+    const points = await screen.findAllByRole('button', { pressed: false })
+    await fireEvent.click(points.find((b) => b.getAttribute('aria-describedby')?.includes('-rp-7')))
+    const badge = await screen.findByText('Plan complete')
+    expect(badge.className).not.toMatch(/success|emerald/)
+    expect(badge.className).toMatch(/\btext-text\b/)
+    expect(badge.querySelector('svg')).not.toBeNull()
+  })
 })
