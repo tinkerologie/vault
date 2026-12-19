@@ -163,7 +163,16 @@
   let ignoredItemsError = $state('')
   let removingIgnoredKey = $state('')
   // Keys of Ignored Items whose container or VM discovery no longer lists (#929).
-  let ignoredNotFound = $state(new Set())
+  // Discovery results for labelling Ignored Items (#929); null until loaded.
+  let ignoredDiscovery = $state.raw(null)
+  // Labelled by the same rule as the Dashboard and Disaster Recovery, so a
+  // type whose tracking is off is never called not found.
+  let ignoredNotFound = $derived(ignoredDiscovery
+    ? new Set(splitIgnoredItems(ignoredItems.map((it) => `${it.item_type}:${it.item_name}`), {
+      ...ignoredDiscovery,
+      enabled: { containers: containerBackupOn, vms: vmBackupOn },
+    }).notFound)
+    : new Set())
 
   // About card state (merged into the existing "About Vault" card).
   /** @type {Array<{ version: string, date?: string, sections: Record<string, string[]> }>} */
@@ -325,11 +334,10 @@
   async function checkIgnoredItemsPresent() {
     const lookup = (fn) => Promise.resolve().then(() => fn()).catch(() => ({ items: [], available: false }))
     const [cRes, vRes] = await Promise.all([lookup(api.listContainers), lookup(api.listVMs)])
-    const keys = ignoredItems.map((it) => `${it.item_type}:${it.item_name}`)
-    ignoredNotFound = new Set(splitIgnoredItems(keys, {
+    ignoredDiscovery = {
       discovered: { containers: cRes?.items, vms: vRes?.items },
       available: { containers: cRes?.available !== false, vms: vRes?.available !== false },
-    }).notFound)
+    }
   }
 
   async function removeIgnoredItem(item) {

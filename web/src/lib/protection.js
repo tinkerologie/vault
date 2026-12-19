@@ -43,20 +43,22 @@ const DISCOVERY_LIST = { container: 'containers', vm: 'vms' }
  * Splits Ignored Item keys ("type:name") by whether the item is on this server
  * (#929). An Ignored Item outlives its container or VM, so Settings lists every
  * row while the protection counts only see discovered items. An item is "not
- * found" only when its discovery succeeded and does not list it; when discovery
- * failed, or the type has no discovery, it is unchecked.
+ * found" only when its type is tracked and its discovery succeeded and does
+ * not list it; when tracking is off, discovery failed, or the type has no
+ * discovery, it is unchecked. Settings, the Dashboard and Disaster Recovery
+ * all use this rule, so they agree.
  * @param {string[] | undefined} keys
- * @param {{ discovered?: { containers?: any[], vms?: any[] }, available?: { containers?: boolean, vms?: boolean } }} [input]
+ * @param {{ discovered?: { containers?: any[], vms?: any[] }, available?: { containers?: boolean, vms?: boolean }, enabled?: { containers?: boolean, vms?: boolean } }} [input]
  * @returns {{ present: string[], notFound: string[], unchecked: string[] }}
  */
-export function splitIgnoredItems(keys, { discovered = {}, available = {} } = {}) {
+export function splitIgnoredItems(keys, { discovered = {}, available = {}, enabled = {} } = {}) {
   /** @type {{ present: string[], notFound: string[], unchecked: string[] }} */
   const out = { present: [], notFound: [], unchecked: [] }
   const names = {}
   for (const key of keys || []) {
     const sep = key.indexOf(':')
     const list = sep > 0 ? DISCOVERY_LIST[key.slice(0, sep)] : undefined
-    if (!list || !available[list]) {
+    if (!list || !available[list] || enabled[list] === false) {
       out.unchecked.push(key)
       continue
     }
@@ -126,10 +128,8 @@ export function classifyProtection({ summary, discovered = {}, available = {}, e
   const all = [...container, ...vm, ...folder, ...flash]
   // Ignored Items whose container or VM is gone are not counted above; name
   // them so a page can explain why Settings lists more (#929).
-  const trackedTypes = { container: on.containers, vm: on.vms }
   const ignoredNotFound = summary
-    ? splitIgnoredItems(ignoredKeys ?? summary.ignored_keys, { discovered, available })
-      .notFound.filter((key) => trackedTypes[key.slice(0, key.indexOf(':'))])
+    ? splitIgnoredItems(ignoredKeys ?? summary.ignored_keys, { discovered, available, enabled: on }).notFound
     : []
   const ignored = all.filter((it) => it.state === 'ignored')
   const tracked = (list) => list.filter((it) => it.state !== 'ignored')
