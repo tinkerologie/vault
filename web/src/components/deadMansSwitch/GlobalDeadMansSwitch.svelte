@@ -88,7 +88,7 @@
   }
 </script>
 
-<section class="bg-surface-2 border border-border rounded-xl overflow-hidden" aria-labelledby="{uid}-heading">
+<section data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden" aria-labelledby="{uid}-heading">
   <div class="px-5 py-4 border-b border-border flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0">
       <h2 id="{uid}-heading" class="text-base font-semibold text-text">Global Dead Man’s Switch</h2>

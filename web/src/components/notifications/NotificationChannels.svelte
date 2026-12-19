@@ -4,6 +4,7 @@
   import { onMount } from 'svelte'
   import Switch from '../Switch.svelte'
   import InlineSpinner from '../InlineSpinner.svelte'
+  import SavedAutomatically from '../SavedAutomatically.svelte'
   import ConfirmDialog from '../ConfirmDialog.svelte'
   import ChannelEditor from './ChannelEditor.svelte'
   import { api } from '../../lib/api.js'
@@ -127,10 +128,13 @@
     : [])
 </script>
 
-<div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+<div data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
   <div class="px-5 py-4 border-b border-border flex flex-wrap items-start justify-between gap-3">
     <div>
-      <h2 class="text-base font-semibold text-text">Notification Channels</h2>
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h2 class="text-base font-semibold text-text">Notification Channels</h2>
+        {#if !readOnly}<SavedAutomatically />{/if}
+      </div>
       <p class="text-xs text-text-muted mt-0.5">Where Vault sends backup, restore and Anomaly alerts. Jobs use every enabled channel unless they pick their own.</p>
     </div>
     {#if !readOnly}
