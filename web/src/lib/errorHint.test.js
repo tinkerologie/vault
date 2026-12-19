@@ -20,6 +20,13 @@ describe('errorHint', () => {
     expect(hint?.excludePath).toBe('/mnt/user/appdata/app/run.sock')
   })
 
+  it('asks to exclude the special file when the error names no path', () => {
+    const hint = errorHint('read source: is a socket', { runType: 'backup' })
+    expect(hint?.kind).toBe('special-file')
+    expect(hint?.action).toBe("Exclude the socket or special file from this job's item, then run the backup again.")
+    expect(hint?.excludePath).toBeUndefined()
+  })
+
   it('maps permission denied', () => {
     const hint = errorHint('open /mnt/user/appdata/plex/db: permission denied')
     expect(hint?.kind).toBe('permission')
