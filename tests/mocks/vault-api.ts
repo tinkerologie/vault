@@ -16,6 +16,8 @@ export interface MockJobItem {
   settings?: string;
   sort_order?: number;
   missing_since?: string;
+  /** Whether GET /icons serves an icon for the item (#939). */
+  has_icon?: boolean;
 }
 
 export interface MockJob {
@@ -61,7 +63,7 @@ export interface MockJob {
   items: MockJobItem[];
   baseline?: { job_id: number; sample_count: number };
   /** Items only retained restore points still hold (GET /jobs?history=true, #669). */
-  historical_items?: { item_name: string; item_type: string; last_backup_at?: string; restore_points?: number }[];
+  historical_items?: { item_name: string; item_type: string; last_backup_at?: string; restore_points?: number; has_icon?: boolean }[];
 }
 
 export interface MockStorageDestination {
@@ -142,8 +144,8 @@ export const createInitialMockJobs = (): MockJob[] => [
     backup_type_chain: 'full',
     created_at: '2026-09-01T00:00:00Z',
     items: [
-      { id: 101, job_id: 1, item_type: 'container', type: 'container', item_name: 'plex', name: 'plex', settings: '{}' },
-      { id: 102, job_id: 1, item_type: 'container', type: 'container', item_name: 'nextcloud', name: 'nextcloud', settings: '{}' },
+      { id: 101, job_id: 1, item_type: 'container', type: 'container', item_name: 'plex', name: 'plex', settings: '{}', has_icon: true },
+      { id: 102, job_id: 1, item_type: 'container', type: 'container', item_name: 'nextcloud', name: 'nextcloud', settings: '{}', has_icon: false },
     ],
     baseline: { job_id: 1, sample_count: 5 },
   },
@@ -169,7 +171,7 @@ export const createInitialMockJobs = (): MockJob[] => [
     backup_type_chain: 'full',
     created_at: '2026-09-05T00:00:00Z',
     items: [
-      { id: 201, job_id: 2, item_type: 'vm', type: 'vm', item_name: 'home-assistant', name: 'home-assistant', settings: '{}' },
+      { id: 201, job_id: 2, item_type: 'vm', type: 'vm', item_name: 'home-assistant', name: 'home-assistant', settings: '{}', has_icon: true },
     ],
     baseline: { job_id: 2, sample_count: 3 },
   },
@@ -464,6 +466,15 @@ export function mockUnraidChannel(overrides: Record<string, unknown> = {}): Reco
     last_sent_at: null, last_error: '', last_error_at: null, ...overrides,
   };
 }
+
+/** Items the mock serves an icon for; discovery and job items say has_icon: true for these (#939). */
+export const MOCK_ITEMS_WITH_ICONS = new Set(['container:plex', 'vm:home-assistant']);
+
+// A 1×1 transparent PNG.
+const MOCK_ICON_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
 
 export async function setupVaultMockApi(page: Page, options: VaultMockOptions = {}) {
   // Local state per page session
@@ -775,6 +786,17 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    // Item icons (#939): served only for items whose has_icon is true, and
+    // 404 otherwise, as the daemon does.
+    const iconMatch = path.match(/\/icons\/(container|vm)\/([^/]+)$/);
+    if (iconMatch) {
+      const key = `${iconMatch[1]}:${decodeURIComponent(iconMatch[2])}`;
+      if (MOCK_ITEMS_WITH_ICONS.has(key)) {
+        return route.fulfill({ status: 200, contentType: 'image/png', body: MOCK_ICON_PNG });
+      }
+      return route.fulfill({ status: 404, contentType: 'text/plain', body: '404 page not found' });
+    }
+
     // Discovery endpoints
     if (path.endsWith('/containers')) {
       return route.fulfill({
@@ -782,10 +804,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({
           available: true,
+          // The daemon's item shape (#939): details under settings, and
+          // has_icon saying whether GET /icons serves an icon.
           items: [
-            { name: 'plex', image: 'linuxserver/plex:latest', running: true, state: 'running', status: 'running' },
-            { name: 'nextcloud', image: 'nextcloud:apache', running: true, state: 'running', status: 'running' },
-            { name: 'postgres', image: 'postgres:15', running: true, state: 'running', status: 'running', settings: { database_dump: true, database_kind: 'postgres' } },
+            { name: 'plex', type: 'container', settings: { id: 'c0ffee0001', image: 'linuxserver/plex:latest', state: 'running' }, has_icon: true },
+            { name: 'nextcloud', type: 'container', settings: { id: 'c0ffee0002', image: 'nextcloud:apache', state: 'running' }, has_icon: false },
+            { name: 'postgres', type: 'container', settings: { id: 'c0ffee0003', image: 'postgres:15', state: 'running', database_dump: true, database_kind: 'postgres' }, has_icon: false },
           ],
         }),
       });
@@ -798,8 +822,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         body: JSON.stringify({
           available: true,
           items: [
-            { name: 'home-assistant', running: true, state: 'running', settings: { disk_format: 'qcow2', supports_incremental: true } },
-            { name: 'ubuntu-vm', running: true, state: 'running', settings: { disk_format: 'qcow2', supports_incremental: true } },
+            { name: 'home-assistant', type: 'vm', settings: { state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: true },
+            { name: 'ubuntu-vm', type: 'vm', settings: { state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: false },
           ],
         }),
       });
