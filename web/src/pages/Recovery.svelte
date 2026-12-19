@@ -302,7 +302,7 @@
             </p>
           {/if}
           <p class="text-xs text-text-dim mt-1 tabular-nums">
-            {plural(counts.total, 'item')} tracked · Vault v{plan.server_info?.vault_version || '?'}
+            {plural(counts.total, 'item')} tracked{#if plan.server_info?.vault_version}{` · Vault v${plan.server_info.vault_version}`}{/if}
           </p>
         </div>
       </div>

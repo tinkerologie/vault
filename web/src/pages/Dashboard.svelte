@@ -366,6 +366,7 @@
   }
 
   const enabledJobs = $derived(jobs.filter(j => j.enabled))
+  const PAUSED_RUN_HINT = 'Runs once; the schedule stays off'
 
   const containerBackupOn = $derived(settings.container_backup_enabled !== 'false')
   const vmBackupOn = $derived(settings.vm_backup_enabled !== 'false')
@@ -1277,11 +1278,13 @@
         {#each jobs.slice(0, 5) as job (job.id)}
           {@const jobBusy = runningJob === job.id || isJobRunningOrQueued(progress, job.id)}
           {@const jobActive = runningJob === job.id || progress.activeRun?.job_id === job.id}
+          <!-- A disabled Job can still run once; say so instead of hiding the button (#934). -->
+          {@const pausedHint = !job.enabled && !jobBusy}
           <!-- On a phone the buttons wrap under the name instead of squeezing it (#920). -->
           <div class="px-5 py-3 flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
             <div class="min-w-0 flex-[1_1_14rem]">
               <p class="text-sm font-medium truncate {job.enabled ? 'text-text' : 'text-text-muted'}" data-job-name>{job.name}</p>
-              <p class="text-xs text-text-dim">{job.enabled ? 'Enabled' : 'Disabled'} · {job.compression || 'none'}</p>
+              <p class="text-xs text-text-dim">{job.enabled ? 'Enabled' : 'Disabled'} · {!job.compression || job.compression === 'none' ? 'No compression' : job.compression}</p>
             </div>
             {#if !isReplicaMode()}
               <div class="flex items-center gap-2 shrink-0">
@@ -1289,7 +1292,7 @@
                   <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.refresh}/></svg>
                   Restore
                 </a>
-                <button onclick={() => runNow(job)} disabled={jobBusy} aria-label="{jobBusy ? (jobActive ? 'Running...' : 'Queued') : 'Run Now'}: {job.name}" class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg font-medium transition-colors vault-press {jobBusy ? 'bg-info/15 text-info cursor-default' : job.enabled ? 'bg-vault/10 text-vault-text hover:bg-vault/20' : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}">
+                <button onclick={() => runNow(job)} disabled={jobBusy} aria-label="{jobBusy ? (jobActive ? 'Running...' : 'Queued') : 'Run Now'}: {job.name}" title={pausedHint ? PAUSED_RUN_HINT : undefined} aria-describedby={pausedHint ? `dash-job-${job.id}-run-hint` : undefined} class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg font-medium transition-colors vault-press {jobBusy ? 'bg-info/15 text-info cursor-default' : job.enabled ? 'bg-vault/10 text-vault-text hover:bg-vault/20' : 'bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text'}">
                   {#if jobBusy}
                     <InlineSpinner size="xs" />
                     {jobActive ? 'Running…' : 'Queued'}
@@ -1298,6 +1301,7 @@
                     Run Now
                   {/if}
                 </button>
+                {#if pausedHint}<span id="dash-job-{job.id}-run-hint" class="sr-only">{PAUSED_RUN_HINT}</span>{/if}
               </div>
             {/if}
           </div>

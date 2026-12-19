@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { groupBySection, isMobileNavActive, isMoreActive, moreNavItems } from './mobile-nav.js'
+import { groupBySection, isMoreActive, isNavActive, moreNavItems, navOwner } from './mobile-nav.js'
 
 const nav = [
   { path: '/', label: 'Dashboard' },
@@ -21,25 +21,52 @@ describe('moreNavItems', () => {
   })
 })
 
-describe('isMobileNavActive', () => {
-  it('matches Home only on the exact route', () => {
-    expect(isMobileNavActive('/', '/')).toBe(true)
-    expect(isMobileNavActive('/', '/jobs')).toBe(false)
+describe('navOwner', () => {
+  it('maps a flow started from a page to that page (#938)', () => {
+    expect(navOwner('/recover')).toBe('/recovery')
+    expect(navOwner('/migration')).toBe('/storage')
   })
 
-  it('treats the recover wizard as part of Recovery', () => {
-    expect(isMobileNavActive('/recovery', '/recover')).toBe(true)
-    expect(isMobileNavActive('/recovery', '/recovery')).toBe(true)
-    expect(isMobileNavActive('/recovery', '/jobs')).toBe(false)
+  it('leaves every other route as it is', () => {
+    expect(navOwner('/')).toBe('/')
+    expect(navOwner('/recovery')).toBe('/recovery')
+    expect(navOwner('/storage')).toBe('/storage')
+    expect(navOwner('/jobs')).toBe('/jobs')
+  })
+
+  it('ignores inherited object keys', () => {
+    expect(navOwner('toString')).toBe('toString')
+    expect(navOwner('__proto__')).toBe('__proto__')
+  })
+})
+
+describe('isNavActive', () => {
+  it('matches Home only on the exact route', () => {
+    expect(isNavActive('/', '/')).toBe(true)
+    expect(isNavActive('/', '/jobs')).toBe(false)
+  })
+
+  it('treats the recover wizard as part of Disaster Recovery', () => {
+    expect(isNavActive('/recovery', '/recover')).toBe(true)
+    expect(isNavActive('/recovery', '/recovery')).toBe(true)
+    expect(isNavActive('/recovery', '/jobs')).toBe(false)
+  })
+
+  it('treats Migration as part of Storage, and nothing else (#938)', () => {
+    expect(isNavActive('/storage', '/migration')).toBe(true)
+    expect(isNavActive('/', '/migration')).toBe(false)
+    expect(isNavActive('/jobs', '/migration')).toBe(false)
+    expect(isNavActive('/restore', '/recover')).toBe(false)
   })
 })
 
 describe('isMoreActive', () => {
   const items = moreNavItems(nav, ['/', '/jobs'])
 
-  it('is true for pages in the sheet, including the recover wizard', () => {
+  it('is true for pages in the sheet, including the recover wizard and Migration', () => {
     expect(isMoreActive(items, '/storage')).toBe(true)
     expect(isMoreActive(items, '/recover')).toBe(true)
+    expect(isMoreActive(items, '/migration')).toBe(true)
   })
 
   it('is false for bar pages, and an external entry is never current', () => {
