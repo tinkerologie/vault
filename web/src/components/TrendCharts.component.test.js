@@ -52,6 +52,25 @@ describe('SizeChart', () => {
     expect(svg.closest('[role="img"]')).toBeNull()
   })
 
+  it('colours each category with its own hue, the same in the legend and the bars (#937)', () => {
+    const all = sizeBuckets.map((b) => ({ ...b, categories: { containers: GB, vms: GB, folders: GB, flash: GB, other: GB }, total_bytes: 5 * GB }))
+    const { container } = render(SizeChart, { buckets: all })
+    const expected = {
+      containers: 'var(--color-hue-blue-bg)',
+      vms: 'var(--color-hue-purple-bg)',
+      folders: 'var(--color-hue-cyan)',
+      flash: 'var(--color-hue-rose-bg)',
+      other: 'var(--color-text-dim)',
+    }
+    for (const [key, color] of Object.entries(expected)) {
+      const swatch = /** @type {HTMLElement} */ (container.querySelector(`[data-legend-swatch="${key}"]`))
+      expect(swatch.getAttribute('style')).toContain(color)
+      const fills = [...container.querySelectorAll(`rect[data-series="${key}"]`)].map((r) => r.getAttribute('fill'))
+      expect(fills).toHaveLength(3)
+      expect(new Set(fills)).toEqual(new Set([color]))
+    }
+  })
+
   it('says when the period has too little data', () => {
     render(SizeChart, { buckets: sizeBuckets.slice(0, 1) })
     expect(screen.getByText(/Not enough data for this period/)).toBeTruthy()

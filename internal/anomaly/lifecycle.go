@@ -1,8 +1,11 @@
 package anomaly
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
+
+	"github.com/tinkerologie/vault/internal/db"
 )
 
 // persist saves a newly-detected anomaly, handling the insert-or-refresh path
@@ -57,12 +60,26 @@ func (e *Evaluator) persist(a Anomaly) {
 
 	// Never downgrade an already-open anomaly's severity. Compute the effective
 	// severity as the MAX of the existing row's severity and the new observation.
+	// Every other field comes from this run, so the summary, numbers and
+	// details agree (#921); a held severity keeps the reading that set it as
+	// peak_* in details.
 	effectiveSeverity := a.Severity
+	details := a.Details
 	if severityRank(Severity(existing.Severity)) > severityRank(a.Severity) {
 		effectiveSeverity = Severity(existing.Severity)
+		details = withPeak(a.Details, existing.Details)
 	}
 
-	if err := e.db.RefreshOpenAnomaly(existing.ID, a.Observed, a.Deviation, a.LastSeenAt, string(effectiveSeverity)); err != nil {
+	if err := e.db.RefreshOpenAnomaly(existing.ID, db.AnomalyRefresh{
+		Observed:   a.Observed,
+		Expected:   a.Expected,
+		Deviation:  a.Deviation,
+		JobRunID:   a.JobRunID,
+		Summary:    a.Summary,
+		Details:    details,
+		LastSeenAt: a.LastSeenAt,
+		Severity:   string(effectiveSeverity),
+	}); err != nil {
 		log.Printf("WARN anomaly: persist refresh %d (%q): %v", existing.ID, a.Fingerprint, err)
 		return
 	}
@@ -70,7 +87,11 @@ func (e *Evaluator) persist(a Anomaly) {
 	// Construct the updated view for event payloads.
 	updated := FromDB(existing)
 	updated.Observed = a.Observed
+	updated.Expected = a.Expected
 	updated.Deviation = a.Deviation
+	updated.JobRunID = a.JobRunID
+	updated.Summary = a.Summary
+	updated.Details = details
 	updated.LastSeenAt = a.LastSeenAt
 	updated.Severity = effectiveSeverity
 
@@ -82,24 +103,65 @@ func (e *Evaluator) persist(a Anomaly) {
 	}
 }
 
-// resolveSoftAnomalies flips open info/warning anomalies for the given run to
-// state='resolved'. Critical anomalies are never auto-resolved; they require
-// explicit acknowledgement. This is called after all detectors have run so
-// that a clean run clears stale soft signals.
-func (e *Evaluator) resolveSoftAnomalies(runID int64) {
-	n, err := e.db.ResolveOpenAnomaliesForRun(
-		runID,
-		[]string{string(SeverityInfo), string(SeverityWarning)},
-		e.clock.Now(),
-	)
+// withPeak adds the reading that set a held severity to the latest run's
+// details as peak_z, peak_rule and peak_k. The peak comes from the existing
+// row's own peak_* when it already holds one, else from its z_score, rule
+// and k. Details that aren't JSON objects are returned unchanged.
+func withPeak(latest, existing string) string {
+	var prev, next map[string]any
+	if json.Unmarshal([]byte(existing), &prev) != nil || json.Unmarshal([]byte(latest), &next) != nil {
+		return latest
+	}
+	src := map[string]string{"peak_z": "z_score", "peak_rule": "rule", "peak_k": "k"}
+	if _, held := prev["peak_z"]; held {
+		src = map[string]string{"peak_z": "peak_z", "peak_rule": "peak_rule", "peak_k": "peak_k"}
+	}
+	added := false
+	for peakKey, from := range src {
+		if v, ok := prev[from]; ok {
+			next[peakKey] = v
+			added = true
+		}
+	}
+	if !added {
+		return latest
+	}
+	// Values decoded from JSON always re-encode.
+	b, _ := json.Marshal(next)
+	return string(b)
+}
+
+// resolveSoftAnomalies resolves, after a clean pass over run ec.JobRun, the
+// open info/warning Anomalies of the same Job that the detectors in
+// evaluated raised on earlier runs (#942). The clean run raised nothing, so
+// matching on its own id would never find them.
+//
+// Critical Anomalies are never auto-resolved; they require explicit
+// acknowledgement. Only job-scoped rows match: destination-scoped Anomalies
+// (capacity_trajectory) come from the trend pass and say nothing about this
+// run, and restore_drill_failed rows are resolved by a passing drill, not by
+// a backup run, so neither is in evaluated.
+func (e *Evaluator) resolveSoftAnomalies(ec EvalContext, evaluated []string) {
+	if ec.Job == nil || ec.JobRun == nil {
+		return
+	}
+	runID := ec.JobRun.ID
+	n, err := e.db.ResolveAnomaliesAfterCleanRun(db.CleanRunResolve{
+		JobID:      ec.Job.ID,
+		RunID:      runID,
+		Detectors:  evaluated,
+		Severities: []string{string(SeverityInfo), string(SeverityWarning)},
+		ResolvedAt: e.clock.Now(),
+	})
 	if err != nil {
 		log.Printf("WARN anomaly: resolveSoftAnomalies(run %d): %v", runID, err)
 		return
 	}
 	if n > 0 {
-		log.Printf("INFO anomaly: resolved %d soft anomaly(s) for run %d", n, runID)
+		log.Printf("INFO anomaly: resolved %d soft anomaly(s) after clean run %d of job %d", n, runID, ec.Job.ID)
 		e.broadcastData("anomaly.bulk_resolved", map[string]any{
 			"run_id": runID,
+			"job_id": ec.Job.ID,
 			"count":  n,
 		})
 	}

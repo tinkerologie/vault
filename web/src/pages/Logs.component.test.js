@@ -454,14 +454,14 @@ describe('Problems filter (#534)', () => {
   const entries = () => makeEntries(4).map((e, i) => ({ ...e, level: ['info', 'warn', 'warning', 'error'][i] }))
   const toggle = () => screen.getByRole('button', { name: 'Problems' })
 
-  it('toggles the level filter on and off, in step with the select', async () => {
+  it('toggles the level filter on and off; the select, which has no Problems option, reads All (#931)', async () => {
     const { store } = await mountLogs({ entries: entries() })
     const select = screen.getByRole('combobox', { name: 'Level' })
     await fireEvent.click(toggle())
     await flush()
     expect(store.levelFilter).toBe('problems')
     expect(toggle().getAttribute('aria-pressed')).toBe('true')
-    expect(select.value).toBe('problems')
+    expect(select.value).toBe('')
     expect(rowCount()).toBe(3)
 
     await fireEvent.click(toggle())
@@ -858,3 +858,35 @@ describe('quiet header toggles (#888)', () => {
 function storeEntries() {
   return current.fixture.store.entries
 }
+
+describe('one time format per row (#928)', () => {
+  // Local-time timestamps, so the expected hour is the same in every timezone.
+  const at = (h, m, s) => new Date(2026, 11, 19, h, m, s).toISOString()
+  const problem = (ts) => ({ ...makeEntries(1)[0], ts, level: 'warn', message: 'Health check, container=plex, status=unhealthy' })
+
+  afterEach(() => {
+    delete window.__VAULT_RUNTIME_CONFIG__
+  })
+
+  /** The visible time, its tooltip and the row's accessible name. */
+  function rowTimes(entry) {
+    const el = document.querySelector(`[data-entry-id="${entry.id}"]`)
+    const time = el.querySelector('span.tabular-nums')
+    return { visible: time.textContent, title: time.getAttribute('title'), label: el.querySelector('[aria-expanded]').getAttribute('aria-label') }
+  }
+
+  it.each([
+    ['12h', /^01:02:24\s(am|pm)$/i],
+    ['24h', /^13:02:24$/],
+    ['auto', /^(13:02:24|01:02:24\s(am|pm))$/i],
+  ])('shows, titles and names a row with the same clock (%s)', async (fmt, visibleClock) => {
+    window.__VAULT_RUNTIME_CONFIG__ = { timeFormat: fmt }
+    const entry = problem(at(13, 2, 24))
+    await mountLogs({ entries: [entry] })
+    const { visible, title, label } = rowTimes(entry)
+    expect(visible).toMatch(visibleClock)
+    expect(title).toContain(visible)
+    expect(label).toContain(visible)
+    expect(title).toMatch(/2026/)
+  })
+})

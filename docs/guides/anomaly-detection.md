@@ -22,6 +22,24 @@ The **Database Dump size** detector (`db_dump_size_drop`) judges each container 
 
 Vault uses the median, median absolute deviation, and Iglewicz–Hoaglin modified z-score for size and duration. One unusual run has little effect on the baseline. Vault also uses fixed rules. For example, a value more than five times the median can cause an anomaly.
 
+### How Critical and Warning are decided
+
+For size and duration, Vault compares each run with the median of the job's recent runs. The **variation score** (the modified z-score) says how far the run is from the median, measured in the job's usual run-to-run variation. The threshold **k** depends on the sensitivity: 2.5 for Strict, 3.5 for Balanced and 5 for Permissive.
+
+| Rule                  | Severity | When it fires                                                    |
+| --------------------- | -------- | ---------------------------------------------------------------- |
+| Variation score       | Critical | The score is at least 2k (7 at Balanced)                         |
+| Variation score       | Warning  | The score is above k (3.5 at Balanced)                           |
+| Growth                | Warning  | The size or duration is more than 5× the median; never Critical  |
+| Shrink (size only)    | Critical | The backup is under half the median, which can mean missing data |
+| Stall (duration only) | Critical | A cancelled run ran well past its usual duration                 |
+
+Severity follows the variation score, not the size of the change. A job whose runs barely vary can be Critical for an 11% change, while a job that varies a lot stays at Warning for a 10× jump.
+
+The Anomalies page shows a reason line under each size, duration and Database Dump anomaly that names the rule and its threshold, for example _Critical: 7.42× the usual variation for this job (Critical starts at 7×)._ Vault judges each run against the sensitivity in force for that job, including a per-job override.
+
+An open anomaly's severity never goes down. When a later run fires the same anomaly, its summary and numbers show that latest run. If an earlier run set a higher severity, the reason line says so and the details show that run's **highest variation score**.
+
 ---
 
 ## The "Learning baseline (N/10)" period
@@ -104,15 +122,16 @@ Each anomaly message describes the difference between the result and the expecte
 - **Reliability:** _This backup has failed 3 runs in a row and needs attention._
 - **Capacity:** _Storage "backups" uses 12 GB more each day. At this rate, it will run out of space in approximately 6 days._
 
-Notifications show the same sentence plus a short line of context (e.g. _Based on the last 10 samples_) instead of a raw JSON blob. The precise statistics (z-score, growth factor, window size) are still available in the structured `details` field via the API, MCP, and the web UI's **Raw details** expander.
+Notifications show the same sentence plus a short line of context (e.g. _Based on the last 10 samples_) instead of a raw JSON blob. The precise statistics (z-score, growth factor, window size, and the rule, k and sensitivity that set the severity) are still available in the structured `details` field via the API and MCP. On the Anomalies page, open an anomaly to see them as labelled fields (Observed, Usual, Change, Variation score, Runs compared); **Copy raw JSON** copies the unchanged `details` for a bug report.
 
 ---
 
 ## Lifecycle: resolve, acknowledge, mark-expected
 
-- Vault closes an info or warning anomaly when the job has a run without that anomaly.
+- Vault closes a job's info and warning anomalies when a later run of that job raises no anomaly at all. A run that raises any anomaly keeps the earlier ones open, and so does a detector that fails on that run. Destination anomalies, such as low space, are not closed by a job's run.
 - Vault keeps a critical anomaly open until you acknowledge it.
-- If you expect a change, select **Mark as expected**. Vault adjusts the threshold for that signal so the same change does not cause another alert.
+- **Dismiss** clears this alert once. A later run with the same change can raise it again.
+- If you expect a change, select **Mark expected** (the row's **Expected** button). Vault learns that this level is normal and adjusts the threshold for that signal, so similar runs aren't flagged.
 
 ---
 
@@ -138,7 +157,7 @@ To disable anomaly detection entirely, toggle **Settings → Engine → Anomaly 
 Ten finished runs are necessary. A weekly job takes ~10 weeks. Run it manually a few times to reach the baseline sooner.
 
 **I marked something expected but it alerted again — why?**
-"Mark as expected" raises the floor for that exact signal/fingerprint. A _different_ anomaly (e.g. a duration spike vs. the size growth you marked) is tracked separately and can still fire.
+"Mark expected" raises the floor for that exact signal/fingerprint. A _different_ anomaly (e.g. a duration spike vs. the size growth you marked) is tracked separately and can still fire.
 
 **Will detection slow my backups down?**
 No. Vault examines the run on a separate worker after it records the result. This does not block the backup or the next job.

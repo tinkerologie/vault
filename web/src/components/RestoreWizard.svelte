@@ -17,7 +17,7 @@
     collectRestorePointDestinations,
   } from '../lib/multi-dest.js'
   import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint } from '../lib/restore-wizard-state.js'
-  import { formatDate, formatBytes, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
+  import { formatDate, formatTime, formatBytes, relTime, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
   import { createFileTreeModel } from '../lib/file-tree-model.js'
   import PathBrowser from './PathBrowser.svelte'
   import ItemProgress from './ItemProgress.svelte'
@@ -26,7 +26,8 @@
   import Tooltip from './Tooltip.svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
   import { restoreAnywaySummary } from '../lib/risky-actions.js'
-  import { deleteRestorePointSummary, restoreTargetFor, clearingRestoreSummary } from '../lib/restore-confirm.js'
+  import { restoreTargetFor, clearingRestoreSummary, PASSPHRASE_FOR_PATHS } from '../lib/restore-confirm.js'
+  import { restorePointsLinkFor } from '../lib/jobForm.js'
   import FileTree from './FileTree.svelte'
   import PasswordInput from './PasswordInput.svelte'
   import InlineSpinner from './InlineSpinner.svelte'
@@ -58,13 +59,8 @@
   let restorePoints = $state([])
   let destinationFilter = $state(0) // 0 = all destinations, else storage_dest_id
   let typeFilter = $state('all')
-  let deletingRpId = $state(null)
   // Restore Drill badges and actions on the Restore Points list (#793).
   const drills = new DrillTracker()
-  // Deleting a restore point from step 2 asks for typed confirmation naming
-  // its date and job, and reports a failure in place (#704).
-  let confirmDeletePoint = $state(null)
-  let deleteError = $state('')
 
   // Per-unit settings keyed by job ID.
   let unitSettings = $state(new SvelteMap())
@@ -78,18 +74,23 @@
   const DEFAULT_UNIT_SETTINGS = Object.freeze({
     restoreDestination: '',
     showDestOverride: false,
-    cleanDestination: true,
+    // Off by default: clearing deletes files that are not in the backup (#925).
+    cleanDestination: false,
     allowHostPrivileges: false,
     allowUnpinnedImage: false,
     acknowledgeContainerRemap: false,
     passphrase: '',
+    // The passphrase the write-targets lookup may send: set when the field
+    // loses focus, on Enter or when the checks run, never while typing (#926).
+    pathsPassphrase: '',
     // Flash Drive Backups (#797): startArray="no" in the extracted disk.cfg.
     disableAutostart: true,
     preflightResult: null,
     preflightRequestId: 0,
     preflightSig: '',
-    // The exact container and VM host paths (#716), fetched beside the
-    // pre-flight: { requestId, sig, status: 'loading' | 'done' | 'failed', items }.
+    // The exact container and VM host paths (#716), fetched on entering
+    // step 3 and whenever the request scope changes (#926):
+    // { requestId, key, status: 'loading' | 'done' | 'failed', items }.
     writeTargets: null,
   })
 
@@ -142,10 +143,9 @@
     }
   }
 
+  // The Unraid time format, as the rest of the interface shows it (#928).
   function timeOnly(ts) {
-    if (!ts) return ''
-    const d = new Date(ts)
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    return formatTime(ts, { seconds: true })
   }
 
   function resetWizard() {
@@ -378,20 +378,65 @@
     return s.preflightRequestId !== 0 && s.preflightSig === getUnitRestoreSig(unit)
   }
 
+  // The scope the pre-flight, the write-targets lookup and the restore
+  // request all send, so the paths shown are the paths the restore writes.
+  function unitScopePayload(unit) {
+    const s = getUnitSettings(unit.jobId)
+    const payload = { items: unitItemNames(unit), item_types: unitItemTypes(unit) }
+    if (s.showDestOverride && s.restoreDestination.trim()) payload.destination = s.restoreDestination.trim()
+    if (s.passphrase) payload.passphrase = s.passphrase
+    return payload
+  }
+
+  function unitHasServerPaths(unit) {
+    return unit.items.some(item => item.type === 'container' || item.type === 'vm')
+  }
+
+  // An encrypted Restore Point needs the Backup Passphrase before its
+  // container and VM configuration can be read (#926).
+  function unitNeedsPassphraseForPaths(unit) {
+    return unit.point?.encryption === 'age' && !getUnitSettings(unit.jobId).pathsPassphrase
+  }
+
+  // Lets the write-targets lookup send the passphrase as typed so far.
+  function commitPassphrase(jobId) {
+    const s = getUnitSettings(jobId)
+    if (s.pathsPassphrase !== s.passphrase) updateUnitSetting(jobId, { pathsPassphrase: s.passphrase })
+  }
+
+  // The write-targets request for a unit, or null when none is needed or
+  // possible. `key` names the Restore Point and the exact body. It carries
+  // the committed passphrase, so typing never sends a partial one.
+  function writeTargetsRequest(unit) {
+    if (!unit?.point || !unitHasServerPaths(unit) || unitNeedsPassphraseForPaths(unit)) return null
+    const payload = unitScopePayload(unit)
+    delete payload.passphrase
+    const committed = getUnitSettings(unit.jobId).pathsPassphrase
+    if (committed) payload.passphrase = committed
+    return { payload, key: JSON.stringify([unit.point.id, payload]) }
+  }
+
+  // The unit's write targets when they answer its current request.
+  function currentWriteTargets(unit) {
+    const req = writeTargetsRequest(unit)
+    const wt = getUnitSettings(unit.jobId).writeTargets
+    return req && wt?.key === req.key ? wt : null
+  }
+
   async function runPreflight(unit) {
     if (!unit?.point || isUnitPreflightRunning(unit)) return
-    const s = getUnitSettings(unit.jobId)
+    commitPassphrase(unit.jobId)
     const requestId = ++preflightRequestSeq
     updateUnitSetting(unit.jobId, {
       preflightRequestId: requestId,
       preflightResult: null,
       preflightSig: getUnitRestoreSig(unit),
     })
-    const payload = { items: unitItemNames(unit), item_types: unitItemTypes(unit) }
-    if (s.showDestOverride && s.restoreDestination.trim()) payload.destination = s.restoreDestination.trim()
-    if (s.passphrase) payload.passphrase = s.passphrase
-    // Never awaited: a slow or failed path lookup must not hold up the checks.
-    void loadWriteTargets(unit, payload)
+    const payload = unitScopePayload(unit)
+    // A failed or missing path lookup is tried again beside the checks, never
+    // awaited: a slow lookup must not hold up the checks.
+    const wt = currentWriteTargets(unit)
+    if (!wt || wt.status === 'failed') void loadWriteTargets(unit)
     let result
     try {
       result = await api.preflightRestore(unit.jobId, unit.point.id, payload)
@@ -405,25 +450,42 @@
 
   // Fetches the exact host paths of a unit's containers and VMs (#716). A
   // failure only replaces them with the fallback sentence in step 3.
-  async function loadWriteTargets(unit, payload) {
-    if (!unit.items.some(item => item.type === 'container' || item.type === 'vm')) {
-      updateUnitSetting(unit.jobId, { writeTargets: null })
-      return
-    }
+  async function loadWriteTargets(unit) {
+    const req = writeTargetsRequest(unit)
+    if (!req) return
+    const { key, payload } = req
     const requestId = ++preflightRequestSeq
-    const sig = getUnitRestoreSig(unit)
-    updateUnitSetting(unit.jobId, { writeTargets: { requestId, sig, status: 'loading', items: [] } })
+    updateUnitSetting(unit.jobId, { writeTargets: { requestId, key, status: 'loading', items: [] } })
     let next
     try {
       const res = await api.restoreWriteTargets(unit.jobId, unit.point.id, payload)
-      next = { requestId, sig, status: 'done', items: Array.isArray(res?.items) ? res.items : [] }
+      next = { requestId, key, status: 'done', items: Array.isArray(res?.items) ? res.items : [] }
     } catch {
-      next = { requestId, sig, status: 'failed', items: [] }
+      next = { requestId, key, status: 'failed', items: [] }
     }
     if (!destroyed && unitSettings.get(unit.jobId)?.writeTargets?.requestId === requestId) {
       updateUnitSetting(unit.jobId, { writeTargets: next })
     }
   }
+
+  // Step 3 reads the exact host paths on its own as soon as it opens, and
+  // again when the restore location, Restore Point, items or committed
+  // passphrase change (#926). Typing is debounced; the first lookup of a unit
+  // is not.
+  const WRITE_TARGETS_DEBOUNCE_MS = 400
+  $effect(() => {
+    if (step !== 3) return
+    const pending = restoreUnits.filter(unit => {
+      const req = writeTargetsRequest(unit)
+      return req && getUnitSettings(unit.jobId).writeTargets?.key !== req.key
+    })
+    if (pending.length === 0) return
+    const delay = pending.some(unit => getUnitSettings(unit.jobId).writeTargets) ? WRITE_TARGETS_DEBOUNCE_MS : 0
+    const timer = setTimeout(() => {
+      for (const unit of pending) void loadWriteTargets(unit)
+    }, delay)
+    return () => clearTimeout(timer)
+  })
 
   async function runAllPreflights() {
     await Promise.all(restoreUnits.map(unit => runPreflight(unit)))
@@ -1061,7 +1123,7 @@
   }
 
   // Flash Drive Backups never go back onto the running boot drive (#797), so
-  // a unit holding one must restore to a custom destination.
+  // a unit holding one must restore to a custom location.
   function unitFlashItems(unit) {
     return (unit?.items || []).filter(isFlashItem)
   }
@@ -1161,7 +1223,8 @@
   function chainHealthTone(rp) {
     if (rp?.chain_status === 'broken') return 'text-danger'
     if (chainDependencies(rp) > 0) return 'text-info'
-    return 'text-success'
+    // Standalone is neutral: green means Verified only (#932).
+    return 'text-text'
   }
 
   function chainHealthLabel(rp) {
@@ -1216,15 +1279,8 @@
 
       const payload = {
         restore_point_id: unit.point.id,
-        items: unitItemNames(unit),
-        item_types: unitItemTypes(unit),
+        ...unitScopePayload(unit),
         clean_destination: s.cleanDestination && !unitHasPartialSelection(unit),
-      }
-      if (s.showDestOverride && s.restoreDestination.trim()) {
-        payload.destination = s.restoreDestination.trim()
-      }
-      if (s.passphrase) {
-        payload.passphrase = s.passphrase
       }
       if (s.allowHostPrivileges) payload.allow_host_privileges = true
       if (s.allowUnpinnedImage) payload.allow_unpinned_image = true
@@ -1374,12 +1430,13 @@
   let confirmRestoreAnyway = $state(false)
 
   // Where each item of a unit is restored, and whether clearing deletes files there (#700).
-  // A fresh pre-flight adds the exact container and VM host paths the server
-  // resolved (#716), from the write-targets request sent beside it.
+  // The exact container and VM host paths the server resolved (#716) are
+  // added once the write-targets lookup for the current scope answers (#926).
   function unitTargets(unit) {
     const s = getUnitSettings(unit.jobId)
     const custom = s.showDestOverride ? s.restoreDestination : ''
-    const wt = isUnitPreflightFresh(unit) && s.writeTargets?.sig === getUnitRestoreSig(unit) ? s.writeTargets : null
+    const wt = currentWriteTargets(unit)
+    const needsPassphrase = unitNeedsPassphraseForPaths(unit)
     return unit.items.map(item => {
       const pathsFromServer = item.type === 'container' || item.type === 'vm'
       let preview = null
@@ -1389,8 +1446,8 @@
         key: itemKey(item),
         name: itemDisplayLabel(item),
         typeLabel: itemTypeSingularLabel(item.type),
-        awaitingPaths: pathsFromServer && !wt,
-        loadingPaths: pathsFromServer && wt?.status === 'loading',
+        needsPassphrase: pathsFromServer && needsPassphrase,
+        loadingPaths: pathsFromServer && !needsPassphrase && (!wt || wt.status === 'loading'),
         ...restoreTargetFor(item, custom, preview),
       }
     })
@@ -1450,41 +1507,6 @@
   // next proceedToStep2 resets only jobs whose item set changed.
   function goBack() {
     if (step > 1) step -= 1
-  }
-
-  function deleteRestorePoint(rp) {
-    deleteError = ''
-    confirmDeletePoint = rp
-  }
-
-  let deletePointContent = $derived(confirmDeletePoint
-    ? deleteRestorePointSummary(confirmDeletePoint, formatDate(confirmDeletePoint.created_at))
-    : { source: [], consequences: [] })
-
-  async function confirmDeletePointNow() {
-    const rp = confirmDeletePoint
-    if (!rp || deletingRpId) return
-    deletingRpId = rp.id
-    try {
-      await api.deleteRestorePoint(rp.job_id || rp.jobId, rp.id)
-      restorePoints = restorePoints.filter(p => p.id !== rp.id)
-      for (const [jid, status] of jobPointsStatus.entries()) {
-        jobPointsStatus.set(jid, {
-          ...status,
-          points: status.points.filter(p => p.id !== rp.id)
-        })
-      }
-      if (chosenPoints.get(rp.jobId)?.id === rp.id) {
-        chosenPoints.delete(rp.jobId)
-        recordedSignatures.delete(rp.jobId)
-      }
-      updateRestorePointsList()
-    } catch (e) {
-      deleteError = `Could not delete the restore point from ${formatDate(rp.created_at)} (${rp.jobName || `Job #${rp.jobId}`}): ${e?.message || 'request failed'}`
-    } finally {
-      deletingRpId = null
-      confirmDeletePoint = null
-    }
   }
 </script>
 
@@ -1621,7 +1643,7 @@
                     <svg aria-hidden="true" class="w-3 h-3 text-on-vault" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d={ICONS.check}/></svg>
                   {/if}
                 </div>
-                <ItemIcon type={item.type} name={item.name} size="md" class="group-hover:bg-vault/10 transition-colors" />
+                <ItemIcon type={item.type} name={item.name} hasIcon={item.has_icon} size="md" class="group-hover:bg-vault/10 transition-colors" />
                 <div class="min-w-0 flex-1">
                   <p class="text-sm font-medium text-text truncate" title={itemDisplayLabel(item)}>{itemDisplayLabel(item)}</p>
                 </div>
@@ -1633,6 +1655,27 @@
                 <p class="text-xs text-text-muted truncate pl-7">No longer in a job · restore points in {item.jobs.map(j => j.name).join(', ')}</p>
               {:else}
                 <p class="text-2xs text-text-dim truncate pl-7">In {item.jobs.length} job{item.jobs.length !== 1 ? 's' : ''}: {item.jobs.map(j => j.name).join(', ')}</p>
+                {#if item.latest}
+                  <!-- Freshness of the newest Restore Point (#927). "Verified" is Verification only, never Proven Restorable. -->
+                  <p data-freshness={item.latest.out_of_date ? 'out-of-date' : item.latest.verified ? 'verified' : 'unverified'} class="mt-1 pl-7 flex items-center gap-1 text-xs text-text-muted min-w-0">
+                    <span class="truncate">Latest: {relTime(item.latest.created_at)} ·</span>
+                    {#if item.latest.out_of_date}
+                      <span class="inline-flex items-center gap-0.5 text-warning shrink-0">
+                        <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+                        older than its schedule
+                      </span>
+                      <span>·</span>
+                    {/if}
+                    {#if item.latest.verified}
+                      <span class="inline-flex items-center gap-0.5 text-success font-medium shrink-0">
+                        <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d={ICONS.check}/></svg>
+                        Verified
+                      </span>
+                    {:else}
+                      <span class="shrink-0">Not verified</span>
+                    {/if}
+                  </p>
+                {/if}
               {/if}
             </button>
           {/each}
@@ -1708,7 +1751,7 @@
             </p>
           </div>
           {#if planComplete}
-            <span class="text-xs px-2.5 py-1 rounded-full bg-success/15 text-success font-medium flex items-center gap-1.5">
+            <span class="text-xs px-2.5 py-1 rounded-full bg-surface-3 border border-border text-text font-medium flex items-center gap-1.5">
               <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d={ICONS.check}/></svg>
               Plan complete
             </span>
@@ -1731,7 +1774,7 @@
               </div>
               <div class="shrink-0 text-right">
                 {#if assignment}
-                  <span class="text-hue-emerald font-medium">
+                  <span class="text-text font-medium">
                     {assignment.point.jobName || `Job #${assignment.jobId}`} · {formatDate(assignment.point.created_at)}
                   </span>
                 {:else}
@@ -1754,16 +1797,6 @@
             </div>
           </div>
         {/if}
-      </div>
-    {/if}
-
-    {#if deleteError}
-      <div role="alert" class="bg-danger/10 border border-danger/30 rounded-xl p-3 mb-3 flex items-start justify-between gap-3 text-xs">
-        <span class="text-danger">{deleteError}</span>
-        <button type="button" onclick={() => { deleteError = '' }} aria-label="Dismiss error"
-          class="hit-target shrink-0 rounded text-text-dim hover:text-text cursor-pointer">
-          <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.close}/></svg>
-        </button>
       </div>
     {/if}
 
@@ -1805,8 +1838,6 @@
         selectedId={selectedPoint?.id ?? null}
         recommendedId={recommendedRpId}
         onSelect={(rp) => handlePointSelect(rp)}
-        onDelete={deleteRestorePoint}
-        deletingId={deletingRpId}
         sizeFor={selectedRestoreSize}
         itemType={commonItemType(selectedItemsArray)}
         selectedItems={selectedItemsArray}
@@ -1815,6 +1846,16 @@
         {jobs}
       />
       <p class="text-xs text-text-dim mt-3 text-center">{filteredRestorePoints.length} restore point{filteredRestorePoints.length !== 1 ? 's' : ''}</p>
+      <!-- Deleting a Restore Point lives with its Job, not in the restore flow (#936). -->
+      <ul class="mt-2 flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs" aria-label="Manage Restore Points">
+        {#each relevantJobs as rj (rj.id)}
+          <li>
+            <a href={'#' + restorePointsLinkFor(rj.id)} class="inline-flex items-center min-h-6 text-vault-text hover:underline underline-offset-2">
+              Manage Restore Points for {jobNameFor(rj.id)}<span aria-hidden="true">&nbsp;→</span>
+            </a>
+          </li>
+        {/each}
+      </ul>
 
       <!-- Step 2 Continue: a single job advances on choosing a point, so the
            button only appears once a plan is complete or several jobs need choices (#705). -->
@@ -2040,9 +2081,9 @@
           />
         {/each}
 
-        <!-- Destination options -->
+        <!-- Where to restore. Destination means storage; this is the restore location (#932). -->
         <div>
-          <p class="text-sm font-medium text-text-muted mb-2">Restore destination</p>
+          <p class="text-sm font-medium text-text-muted mb-2">Where to restore</p>
           <div class="space-y-2">
             <label class="flex items-center gap-2 cursor-pointer text-sm text-text">
               <input type="radio" name="rw_dest_{unit.jobId}" class="accent-vault" checked={!s.showDestOverride} disabled={needsDest}
@@ -2053,18 +2094,18 @@
             <label class="flex items-center gap-2 cursor-pointer text-sm text-text">
               <input type="radio" name="rw_dest_{unit.jobId}" class="accent-vault" checked={s.showDestOverride}
                 onchange={() => updateUnitSetting(unit.jobId, { showDestOverride: true })} />
-              Custom destination
+              Custom location
             </label>
           </div>
           {#if flashItems.length > 0}
             <p id="rw_dest_note_{unit.jobId}" class="text-xs text-warning mt-2" data-flash-destination>
               {flashItems.map(i => i.name).join(', ')} cannot be restored to its original location, the running boot drive. Choose a staging or
-              custom destination under /mnt or /tmp, or download the ZIP above.
+              custom location under /mnt or /tmp, or download the ZIP above.
             </p>
           {:else if needsDest}
             <p id="rw_dest_note_{unit.jobId}" class="text-xs text-warning mt-2" data-needs-destination>
               {unit.items.filter(i => (i.type === 'folder' || i.type === 'zfs') && (i.historicalJobIds || []).includes(unit.jobId)).map(i => i.name).join(', ')}
-              is no longer in {unit.jobName}, so its original location isn't recorded. Choose a custom destination.
+              is no longer in {unit.jobName}, so its original location isn't recorded. Choose a custom location.
             </p>
           {/if}
           {#if s.showDestOverride}
@@ -2072,7 +2113,7 @@
               <PathBrowser
                 bind:value={() => s.restoreDestination, (v) => updateUnitSetting(unit.jobId, { restoreDestination: v })}
                 onselect={(v) => updateUnitSetting(unit.jobId, { restoreDestination: v })}
-                label="Custom restore destination"
+                label="Custom restore location"
               />
               <p class="text-xs text-text-dim mt-1">Files for {unit.jobName} will be written under this path instead of their original location.</p>
             </div>
@@ -2080,7 +2121,7 @@
               <div class="mt-3 bg-warning/10 border border-warning/30 rounded-xl p-4">
                 <p class="text-sm font-medium text-warning">This also changes the live container</p>
                 <p class="text-xs text-text-muted mt-1">
-                  Restoring a container to a custom destination stops it, removes it, and recreates it with its
+                  Restoring a container to a custom location stops it, removes it, and recreates it with its
                   volume mappings pointed at the new location. The Unraid template is rewritten to match.
                 </p>
                 <label class="flex items-start gap-2 cursor-pointer text-sm text-text mt-3">
@@ -2138,10 +2179,10 @@
                   {/if}
                   {#if t.unresolved}
                     <span class="block mt-1 text-text-muted">{t.unresolved}</span>
+                  {:else if t.needsPassphrase}
+                    <span class="block mt-1 text-text-muted">{PASSPHRASE_FOR_PATHS}</span>
                   {:else if t.loadingPaths}
                     <span class="block mt-1 text-text-dim">Checking the exact host paths...</span>
-                  {:else if t.awaitingPaths}
-                    <span class="block mt-1 text-text-dim">Run the pre-flight checks to see the exact host paths.</span>
                   {/if}
                   {#if clears}
                     <span class="mt-1 flex items-center gap-1 text-danger font-medium">
@@ -2159,20 +2200,20 @@
 
         <!-- Replace vs merge -->
         <div>
-          <p class="text-sm font-medium text-text-muted mb-2">Existing files at destination</p>
+          <p class="text-sm font-medium text-text-muted mb-2">Existing files at the restore location</p>
           <label class="flex items-start gap-2 cursor-pointer text-sm text-text">
             <input type="checkbox" class="accent-vault mt-0.5" checked={s.cleanDestination}
               disabled={hasPartial}
               onchange={(e) => updateUnitSetting(unit.jobId, { cleanDestination: e.target.checked })} />
             <span>
-              Clear the destination first
+              Clear the restore location first
               <span class="block text-xs text-text-dim mt-0.5">
                 {#if hasPartial}
-                  Not available for a partial restore — clearing the destination would delete files you did not select.
+                  Not available for a partial restore — clearing the restore location would delete files you did not select.
                 {:else if s.cleanDestination}
-                  Anything at the destination not in this backup is deleted, so the restored result matches the backup exactly.
+                  Anything at the restore location not in this backup is deleted, so the restored result matches the backup exactly.
                 {:else}
-                  The backup is written over existing files. Anything not in the backup is left where it is.
+                  The backup is written over existing files. Anything not in the backup stays, such as files the app created after the backup.
                 {/if}
               </span>
             </span>
@@ -2214,6 +2255,8 @@
               <PasswordInput id="rw_passphrase_{unit.jobId}" value={s.passphrase}
                 toggleLabel="Show passphrase"
                 oninput={(e) => updateUnitSetting(unit.jobId, { passphrase: e.target.value })}
+                onblur={() => commitPassphrase(unit.jobId)}
+                onkeydown={(e) => { if (e.key === 'Enter') commitPassphrase(unit.jobId) }}
                 placeholder="Enter passphrase used to encrypt this backup"
                 class="w-full px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault" />
             </div>
@@ -2250,7 +2293,7 @@
                   <span class="text-xs text-text-muted">
                     {#if total > 0}
                       {#if sel === total}
-                        <span class="text-hue-emerald font-medium">All {total.toLocaleString()} files selected</span>
+                        <span class="text-text font-medium">All {total.toLocaleString()} files selected</span>
                       {:else if sel > 0}
                         <span class="text-hue-amber font-medium">{sel.toLocaleString()} of {total.toLocaleString()} files selected</span>
                       {:else}
@@ -2684,20 +2727,6 @@
   consequences={restoreAnywayContent.consequences}
   onconfirm={confirmRestoreAnywayNow}
   oncancel={() => confirmRestoreAnyway = false}
-/>
-
-<ConfirmDialog
-  show={confirmDeletePoint != null}
-  title="Delete Restore Point"
-  message="Delete this restore point permanently?"
-  confirmLabel="Delete Restore Point"
-  confirmWord="DELETE"
-  busy={deletingRpId != null}
-  busyLabel="Deleting…"
-  source={deletePointContent.source}
-  consequences={deletePointContent.consequences}
-  onconfirm={confirmDeletePointNow}
-  oncancel={() => { confirmDeletePoint = null }}
 />
 
 <ConfirmDialog

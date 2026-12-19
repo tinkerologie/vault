@@ -2,8 +2,12 @@
 // auto-cleanup (unmounting rendered components) comes from svelteTesting()
 // in vitest.config.js; this file only resets test doubles between tests.
 import { afterEach, vi } from 'vitest'
+import { forgetLogSession } from '../lib/logsession.js'
 
 afterEach(() => {
+  // The Logs page keeps its store for the app session (#915); each test is a
+  // new session.
+  forgetLogSession()
   vi.restoreAllMocks()
   vi.useRealTimers()
 })

@@ -68,8 +68,8 @@ export function restoreAnywaySummary(units) {
       units.length === 1
         ? 'The selected job is submitted even though its pre-flight checks failed.'
         : `All ${units.length} selected jobs are submitted, including ${failed.length} that failed pre-flight checks.`,
-      'Existing data at the destination is overwritten.',
-      ...(cleaned.length > 0 ? [`Files at the destination that are not in the backup are removed for: ${cleaned.join(', ')}.`] : []),
+      'Existing data at the restore location is overwritten.',
+      ...(cleaned.length > 0 ? [`Files at the restore location that are not in the backup are removed for: ${cleaned.join(', ')}.`] : []),
       'Failed checks can make the restore fail or leave incomplete data.',
     ],
   }

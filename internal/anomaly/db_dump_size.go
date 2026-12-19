@@ -47,24 +47,31 @@ func NewDBDumpSizeDropDetector(d *db.DB) *DBDumpSizeDropDetector {
 func (x *DBDumpSizeDropDetector) Name() string { return dbDumpSizeDropName }
 func (x *DBDumpSizeDropDetector) Kind() Kind   { return KindPerRun }
 
-// Evaluate checks every Database Dump sample recorded by the run.
+// Evaluate checks every Database Dump sample recorded by the run. It returns
+// ErrNoSignal when the run recorded no sample with an earlier one to compare.
 func (x *DBDumpSizeDropDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	if ec.Job == nil || ec.JobRun == nil || x.d == nil {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 	samples, err := x.d.ListDBDumpSamplesForRun(ec.JobRun.ID)
 	if err != nil {
 		return nil, err
 	}
 	var out []Anomaly
+	scored := false
 	for _, s := range samples {
 		prior, err := x.d.ListDBDumpSamplesBefore(ec.Job.ID, s.ItemName, ec.JobRun.ID, dbDumpWarmupSamples)
 		if err != nil {
 			return out, err
 		}
+		scored = scored || len(prior) > 0
 		if a := dbDumpSizeDrop(ec, s, prior); a != nil {
 			out = append(out, *a)
 		}
+	}
+	if !scored {
+		// No sample had an earlier one to compare with (#942).
+		return nil, ErrNoSignal
 	}
 	return out, nil
 }

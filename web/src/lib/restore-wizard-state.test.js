@@ -23,6 +23,37 @@ describe('gatherRestorableItems (#669)', () => {
     expect(plex.historicalJobIds).toEqual([2])
   })
 
+  it('carries has_icon so the icon is requested only when one exists (#939)', () => {
+    const items = gatherRestorableItems([
+      { id: 1, items: [{ item_name: 'plex', item_type: 'container', has_icon: false }, { item_name: 'radarr', item_type: 'container' }] },
+      { id: 2, items: [], historical_items: [{ item_name: 'plex', item_type: 'container', has_icon: true }, { item_name: 'gone', item_type: 'container', has_icon: false }] },
+    ])
+    const hasIcon = Object.fromEntries(items.map((i) => [i.name, i.has_icon]))
+    expect(hasIcon).toEqual({ plex: true, radarr: false, gone: false })
+  })
+
+  it("keeps each item's newest Restore Point across its jobs (#927)", () => {
+    const items = gatherRestorableItems([
+      { id: 1, items: [
+        { item_name: 'plex', item_type: 'container', latest_restore_point: { created_at: '2026-12-18T00:00:00Z', verified: true, out_of_date: false } },
+        { item_name: 'radarr', item_type: 'container' },
+      ] },
+      { id: 2, items: [
+        { item_name: 'plex', item_type: 'container', latest_restore_point: { created_at: '2026-12-19T00:00:00Z', verified: false, out_of_date: false } },
+        { item_name: 'radarr', item_type: 'container', latest_restore_point: { created_at: '2026-12-01T00:00:00Z', verified: true, out_of_date: true } },
+      ], historical_items: [{ item_name: 'gone', item_type: 'container', last_backup_at: '2026-12-02T00:00:00Z' }] },
+      { id: 3, items: [
+        { item_name: 'plex', item_type: 'container', latest_restore_point: { created_at: '2026-12-17T00:00:00Z', verified: true, out_of_date: false } },
+      ] },
+    ])
+    const latest = Object.fromEntries(items.map((i) => [i.name, i.latest]))
+    expect(latest).toEqual({
+      plex: { created_at: '2026-12-19T00:00:00Z', verified: false, out_of_date: false },
+      radarr: { created_at: '2026-12-01T00:00:00Z', verified: true, out_of_date: true },
+      gone: null,
+    })
+  })
+
   it('handles jobs without details', () => {
     expect(gatherRestorableItems([null, { id: 3 }])).toEqual([])
   })

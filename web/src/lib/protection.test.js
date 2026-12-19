@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyProtection, protectedPercent, protectionState } from './protection.js'
+import { classifyProtection, ignoredCountLabel, ignoredNotFoundNote, protectedPercent, protectionState, splitIgnoredItems } from './protection.js'
 
 const SUMMARY = {
   protected_keys: ['container:plex', 'container:grafana', 'folder:Flash Drive', 'folder:/mnt/user/docs'],
@@ -196,5 +196,107 @@ describe('classifyProtection with ignored items (#834)', () => {
     })
     expect(result.counts.ignored).toBe(1)
     expect(result.counts.total).toBe(0)
+  })
+})
+
+describe('splitIgnoredItems (#929)', () => {
+  const discovered = { containers: [{ name: 'plex' }, { name: 'gluetun' }], vms: [{ name: 'win11' }] }
+
+  it('splits Ignored Items into present on this server and not found', () => {
+    const result = splitIgnoredItems(['container:gluetun', 'container:old-app', 'vm:win11', 'vm:scratch'], {
+      discovered,
+      available: { containers: true, vms: true },
+    })
+    expect(result).toEqual({
+      present: ['container:gluetun', 'vm:win11'],
+      notFound: ['container:old-app', 'vm:scratch'],
+      unchecked: [],
+    })
+  })
+
+  it('never calls an item not found when its discovery failed', () => {
+    const result = splitIgnoredItems(['container:old-app', 'vm:scratch'], {
+      discovered,
+      available: { containers: false, vms: true },
+    })
+    expect(result).toEqual({ present: [], notFound: ['vm:scratch'], unchecked: ['container:old-app'] })
+  })
+
+  it('leaves a type whose tracking is off unchecked, as the protection counts do', () => {
+    const result = splitIgnoredItems(['container:old-app', 'vm:scratch'], {
+      discovered,
+      available: { containers: true, vms: true },
+      enabled: { containers: false },
+    })
+    expect(result).toEqual({ present: [], notFound: ['vm:scratch'], unchecked: ['container:old-app'] })
+  })
+
+  it('leaves item types without discovery unchecked and tolerates missing input', () => {
+    expect(splitIgnoredItems(['folder:/mnt/user/x', 'nocolon'], { available: { folders: true } })).toEqual({
+      present: [],
+      notFound: [],
+      unchecked: ['folder:/mnt/user/x', 'nocolon'],
+    })
+    expect(splitIgnoredItems(undefined)).toEqual({ present: [], notFound: [], unchecked: [] })
+  })
+
+  it('matches names exactly, including names with colons', () => {
+    const result = splitIgnoredItems(['container:a:b', 'container:Plex'], {
+      discovered: { containers: [{ name: 'a:b' }, { name: 'plex' }] },
+      available: { containers: true },
+    })
+    expect(result.present).toEqual(['container:a:b'])
+    expect(result.notFound).toEqual(['container:Plex'])
+  })
+})
+
+describe('classifyProtection ignoredNotFound (#929)', () => {
+  const summary = {
+    protected_keys: ['container:plex'],
+    pending_keys: [],
+    out_of_date_keys: [],
+    ignored_keys: ['container:gluetun', 'container:removed'],
+  }
+  const discovered = { containers: [{ name: 'plex' }, { name: 'gluetun' }], vms: [], folders: [] }
+
+  it('counts only discovered Ignored Items and lists the rest as not found', () => {
+    const result = classifyProtection({ summary, discovered, available: ALL_AVAILABLE })
+    expect(result.counts.ignored).toBe(1)
+    expect(result.ignoredNotFound).toEqual(['container:removed'])
+  })
+
+  it('lists none as not found while discovery is unavailable or the type is not tracked', () => {
+    expect(classifyProtection({ summary, discovered, available: { containers: false } }).ignoredNotFound).toEqual([])
+    expect(classifyProtection({ summary, discovered, available: ALL_AVAILABLE, enabled: { containers: false } }).ignoredNotFound).toEqual([])
+    expect(classifyProtection({ summary: null, discovered, available: ALL_AVAILABLE }).ignoredNotFound).toEqual([])
+  })
+
+  it('still lists an ignored key that only a job knows about as not found', () => {
+    const result = classifyProtection({
+      summary: { ...summary, protected_keys: ['container:plex', 'container:removed'] },
+      discovered,
+      available: ALL_AVAILABLE,
+    })
+    expect(result.ignoredNotFound).toEqual(['container:removed'])
+  })
+})
+
+describe('Ignored Item count wording (#929)', () => {
+  it.each([
+    [0, 0, ''],
+    [2, 0, '2 ignored'],
+    [1, 1, '1 ignored on this server · 1 more not found'],
+    [0, 2, '2 ignored, not found on this server'],
+    [1200, 3, '1,200 ignored on this server · 3 more not found'],
+  ])('%i present and %i not found reads "%s"', (present, notFound, label) => {
+    expect(ignoredCountLabel(present, notFound)).toBe(label)
+  })
+
+  it.each([
+    [0, ''],
+    [1, '1 more Ignored Item is not found on this server.'],
+    [2, '2 more Ignored Items are not found on this server.'],
+  ])('names %i not found', (notFound, note) => {
+    expect(ignoredNotFoundNote(notFound)).toBe(note)
   })
 })

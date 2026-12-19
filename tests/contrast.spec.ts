@@ -155,6 +155,8 @@ for (const { style, mode, label } of THEMES) {
       await expectNoContrastViolations(page, `${label} History restore runs`);
       await main.getByRole('button', { name: 'All', exact: true }).first().click();
 
+      await main.getByRole('button', { name: /^Filters & trends/ }).click();
+
       await page.locator('main svg g[role="img"]').first().hover();
       await expect(page.locator('main .pointer-events-none.bg-surface-3')).toBeVisible();
       await expectNoContrastViolations(page, `${label} History chart tooltip`);
@@ -167,7 +169,8 @@ for (const { style, mode, label } of THEMES) {
     test('Logs levels and focused row', async ({ page }) => {
       await page.goto('/#/logs');
       await expect(page.getByText('Failed to reach remote endpoint').first()).toBeVisible();
-      await expect(page.getByText('debug', { exact: true }).first()).toBeVisible();
+      // The daemon sends info, warn and error (plus legacy warning, shown as warn); no debug (#914).
+      await expect(page.getByText('warn', { exact: true }).first()).toBeVisible();
       await expectNoContrastViolations(page, `${label} Logs levels`);
 
       for (const message of ['Failed to reach remote endpoint', 'Verbose scheduler tick']) {

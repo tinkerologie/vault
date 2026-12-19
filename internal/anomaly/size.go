@@ -39,17 +39,18 @@ func (d *SizeDriftDetector) Name() string { return "size_drift" }
 func (d *SizeDriftDetector) Kind() Kind   { return KindPerRun }
 
 // Evaluate scores the run's size against the stored baseline using the three
-// rules described above.  Returns nil, nil (no signal) when the baseline is
-// absent, has fewer than 10 samples, or when the median is 0.
+// rules described above. Returns ErrNoSignal when the baseline is absent,
+// has fewer than 10 samples, the median is 0, or the user marked the level
+// expected.
 func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// Nil guard: EvalContext fields must be populated before dereferencing.
 	if ec.Job == nil || ec.JobRun == nil {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// Cold-start guard.
 	if ec.Baseline == nil || ec.Baseline.SampleCount < 10 {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	median := ec.Baseline.BytesMedian
@@ -58,14 +59,15 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 
 	// No signal possible without a positive median.
 	if median == 0 {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	jobID := ec.Job.ID
 	observed := float64(ec.JobRun.SizeBytes)
 	runID := ec.JobRun.ID
 
-	k := ec.Sensitivity().K()
+	sens := ec.Sensitivity()
+	k := sens.K()
 
 	// Pre-compute fingerprint and growth factor for all rules.
 	fp := Fingerprint("size_drift", ScopeJob, jobID, "total_bytes")
@@ -83,7 +85,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		} else {
 			dev = growthFactor
 		}
-		details := buildDetails(z, growthFactor, sampleCount)
+		details := buildDetails(detailFields{z, growthFactor, sampleCount, RuleShrink, sens, SeverityCritical})
 		return []Anomaly{
 			{
 				Fingerprint: fpLow,
@@ -106,7 +108,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// --- Rules A + B: high-side anomaly detection ---
 	// The high side fires ONLY on a real rule. The floor is a pure suppressor
 	// applied after a rule fires, never a trigger.
-	severity, zA := evaluateHighSide(observed, median, mad, k, sizeGrowthMultiplier)
+	severity, zA, rule := evaluateHighSide(observed, median, mad, k, sizeGrowthMultiplier)
 	if severity == "" {
 		return nil, nil
 	}
@@ -115,7 +117,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// (raising the floor), suppress re-firing while observed stays within
 	// floor + k*mad.
 	if floor := ec.ExpectedFloor(fp); floor > 0 && observed <= floor+k*mad {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// Use zA as the deviation; if mad==0 fall back to growthFactor.
@@ -126,7 +128,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		dev = growthFactor
 	}
 
-	details := buildDetails(zA, growthFactor, sampleCount)
+	details := buildDetails(detailFields{zA, growthFactor, sampleCount, rule, sens, severity})
 
 	return []Anomaly{
 		{
@@ -155,23 +157,19 @@ func sizeDriftSummary(jobName string, growthFactor float64) string {
 	return fmt.Sprintf("%q backup size %s.", jobName, humanizePercentChange(growthFactor))
 }
 
-// higherSeverity returns the more severe of two Severity values.
-// Empty string ("") is treated as "no signal" and is the lowest rank.
-func higherSeverity(a, b Severity) Severity {
-	rank := func(s Severity) int {
-		switch s {
-		case SeverityCritical:
-			return 2
-		case SeverityWarning:
-			return 1
-		default:
-			return 0
-		}
-	}
-	if rank(a) >= rank(b) {
-		return a
-	}
-	return b
+// detailFields are the standard detail fields of a size or duration Anomaly.
+// Rule names the rule that set the severity and Sensitivity the level whose k
+// it was judged against, so the UI can say why without hard-coding k (#921).
+type detailFields struct {
+	ZScore       float64
+	GrowthFactor float64
+	WindowSize   int
+	Rule         string
+	Sensitivity  Sensitivity
+	// RuleSeverity is the severity Rule gave this run. The stored row may
+	// keep a higher one an earlier run set, and z_score is rounded, so the
+	// UI reads this rather than re-deriving it from z_score (#924).
+	RuleSeverity Severity
 }
 
 // buildDetails marshals the standard detail fields to a JSON string. z_score is
@@ -180,16 +178,24 @@ func higherSeverity(a, b Severity) Severity {
 // WARN and fall back to "{}" so Details is always valid non-empty JSON.
 // Floats are rounded to 2 decimals so notifications and the UI show
 // human-friendly values (issue #134).
-func buildDetails(zScore, growthFactor float64, windowSize int) string {
+func buildDetails(f detailFields) string {
 	type detailsPayload struct {
 		ZScore       float64 `json:"z_score"`
 		GrowthFactor float64 `json:"growth_factor"`
 		WindowSize   int     `json:"window_size"`
+		Rule         string  `json:"rule"`
+		K            float64 `json:"k"`
+		Sensitivity  string  `json:"sensitivity"`
+		RuleSeverity string  `json:"rule_severity"`
 	}
 	b, err := json.Marshal(detailsPayload{
-		ZScore:       roundTo(zScore, 2),
-		GrowthFactor: roundTo(growthFactor, 2),
-		WindowSize:   windowSize,
+		ZScore:       roundTo(f.ZScore, 2),
+		GrowthFactor: roundTo(f.GrowthFactor, 2),
+		WindowSize:   f.WindowSize,
+		Rule:         f.Rule,
+		K:            f.Sensitivity.K(),
+		Sensitivity:  string(f.Sensitivity),
+		RuleSeverity: string(f.RuleSeverity),
 	})
 	if err != nil {
 		log.Printf("WARN anomaly: buildDetails marshal: %v", err)

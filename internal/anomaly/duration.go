@@ -39,20 +39,21 @@ func (d *DurationDriftDetector) Name() string { return "duration_drift" }
 func (d *DurationDriftDetector) Kind() Kind   { return KindPerRun }
 
 // Evaluate scores the run's duration against the stored baseline using the
-// rules described above. Returns nil, nil (no signal) when:
+// rules described above. Returns ErrNoSignal when:
 //   - The baseline is absent or has fewer than 10 samples (cold start).
 //   - The baseline median is 0.
 //   - DurationSeconds is nil (run not yet completed).
 //   - ItemsDone == 0 (no work was performed — not a meaningful duration signal).
+//   - The user marked this level expected (floor suppression).
 func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// Nil guard: EvalContext fields must be populated before dereferencing.
 	if ec.Job == nil || ec.JobRun == nil {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// Cold-start guard.
 	if ec.Baseline == nil || ec.Baseline.SampleCount < 10 {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	median := ec.Baseline.DurationMedian
@@ -61,12 +62,12 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 
 	// No signal possible without a positive median.
 	if median == 0 {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// DurationSeconds is nil for in-progress or never-completed runs.
 	if ec.JobRun.DurationSeconds == nil {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// ItemsDone == 0 means the run performed no actual work. A zero-work run
@@ -74,13 +75,14 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// signal. We use ItemsDone (completed items) rather than ItemsTotal because
 	// total counts planned items, not processed ones.
 	if ec.JobRun.ItemsDone == 0 {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	jobID := ec.Job.ID
 	observed := float64(*ec.JobRun.DurationSeconds)
 	runID := ec.JobRun.ID
-	k := ec.Sensitivity().K()
+	sens := ec.Sensitivity()
+	k := sens.K()
 
 	const metric = "duration_seconds"
 	fp := Fingerprint("duration_drift", ScopeJob, jobID, metric)
@@ -103,7 +105,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 			zA = ModifiedZScore(observed, median, mad)
 			dev = zA
 		}
-		details := buildDetails(zA, growthFactor, sampleCount)
+		details := buildDetails(detailFields{zA, growthFactor, sampleCount, RuleStall, sens, SeverityCritical})
 		return []Anomaly{
 			{
 				Fingerprint: fp,
@@ -128,7 +130,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// --- Rules A + B: high-side anomaly detection ---
 	// The high side fires ONLY on a real rule. The floor is a pure suppressor
 	// applied after a rule fires, never a trigger.
-	severity, zA := evaluateHighSide(observed, median, mad, k, durationGrowthMultiplier)
+	severity, zA, rule := evaluateHighSide(observed, median, mad, k, durationGrowthMultiplier)
 	if severity == "" {
 		return nil, nil
 	}
@@ -137,7 +139,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// (raising the floor), suppress re-firing while observed stays within
 	// floor + k*mad.
 	if floor := ec.ExpectedFloor(fp); floor > 0 && observed <= floor+k*mad {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// Use zA as the deviation; if mad==0 fall back to growthFactor.
@@ -148,7 +150,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		dev = growthFactor
 	}
 
-	details := buildDetails(zA, growthFactor, sampleCount)
+	details := buildDetails(detailFields{zA, growthFactor, sampleCount, rule, sens, severity})
 
 	return []Anomaly{
 		{

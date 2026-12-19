@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/svelte'
 
 const embedded = vi.hoisted(() => ({ value: false }))
@@ -57,6 +57,15 @@ describe('RestorePointTimeline points (#704)', () => {
     expect(onSelect).toHaveBeenCalledTimes(1)
   })
 
+  it('shows a point as plain content, not a pressable choice, when nothing can be chosen (#936)', () => {
+    const onDelete = vi.fn()
+    render(RestorePointTimeline, { points: [job(1, '2026-11-01T10:00:00Z')], onDelete })
+    expect(screen.queryByRole('button', { name: /^Restore point / })).toBeNull()
+    expect(document.querySelector('[aria-pressed]')).toBeNull()
+    expect(screen.getByText(/Docker & Appdata/).closest('li')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /^Delete restore point/ })).toBeTruthy()
+  })
+
   it('labels a day with h3 and names the backup types and count in the strip', () => {
     render(RestorePointTimeline, {
       points: [
@@ -80,6 +89,19 @@ describe('RestorePointTimeline points (#704)', () => {
     })
     expect(screen.getByText('Contains the selected item')).toBeTruthy()
   })
+
+  // Green means Verified only (#932): full coverage is neutral ink.
+  it('shows full coverage in neutral ink and keeps green for Verified', () => {
+    const item = { name: 'plex', jobs: [{ id: 7 }] }
+    render(RestorePointTimeline, {
+      points: [job(1, '2026-11-01T10:00:00Z', { metadata: JSON.stringify({ item_sizes: { plex: 1 }, verified: true }) })],
+      selectedItems: [item],
+    })
+    const coverage = screen.getByText('Contains the selected item')
+    expect(coverage.className).not.toMatch(/success|emerald/)
+    expect(coverage.className).toMatch(/\btext-text\b/)
+    expect(screen.getByText('Verified').className).toMatch(/\btext-success\b/)
+  })
 })
 
 describe('RestorePointTimeline Restore Drills (#793)', () => {
@@ -99,7 +121,7 @@ describe('RestorePointTimeline Restore Drills (#793)', () => {
 
   it('shows Drilled and Drill Failed badges in words and a separate drill action', async () => {
     const drills = tracker()
-    render(RestorePointTimeline, { points: [rp(1), rp(2), rp(3)], drills })
+    render(RestorePointTimeline, { points: [rp(1), rp(2), rp(3)], drills, onSelect: vi.fn() })
     expect(screen.getByText('Drilled')).toBeTruthy()
     expect(screen.getByText('Drill Failed')).toBeTruthy()
     const actions = screen.getAllByRole('button', { name: /^Run Restore Drill on restore point/ })
@@ -184,5 +206,57 @@ describe('RestorePointTimeline Digest-Only Container Backups (#665 / #878)', () 
     })
     expect(document.querySelectorAll('[data-digest-only-badge]')).toHaveLength(0)
     expect(screen.queryByText(digestWeb)).toBeNull()
+  })
+})
+
+describe('RestorePointTimeline colours (#937)', () => {
+  const typed = (id, created_at, backup_type) => ({ ...point(id, created_at), backup_type })
+  const POINTS3 = [typed(1, '2026-10-30T10:00:00Z', 'incremental'), typed(2, '2026-11-01T10:00:00Z', 'full'), typed(3, '2026-11-01T11:00:00Z', 'differential')]
+
+  it('draws density bars in a neutral ink, filled for a full backup and outlined otherwise', () => {
+    render(RestorePointTimeline, { points: POINTS3 })
+    const buttons = [...screen.getByRole('group', { name: 'Backup activity by day' }).querySelectorAll('button')]
+    expect(buttons).toHaveLength(2)
+    const barFor = (re) => /** @type {Element} */ (buttons.find((b) => re.test(b.getAttribute('aria-label') ?? ''))?.querySelector('span'))
+    const incrementalOnly = barFor(/\(incremental\)/)
+    const withFull = barFor(/1 full/)
+    expect(incrementalOnly.className).toMatch(/\bborder-text-dim\b/)
+    expect(incrementalOnly.className).toMatch(/\bbg-transparent\b/)
+    expect(withFull.className).toMatch(/\bbg-text-dim\b/)
+    for (const bar of [incrementalOnly, withFull]) expect(bar.className).not.toMatch(/vault|warning|success/)
+  })
+
+  it('marks each backup type with a hue, not a status colour', () => {
+    const { container } = render(RestorePointTimeline, { points: POINTS3 })
+    const markers = Object.fromEntries([...container.querySelectorAll('[data-backup-type-marker]')]
+      .map((el) => [el.getAttribute('data-backup-type-marker'), el.className]))
+    expect(markers.full).toMatch(/\bbg-hue-blue-bg\b/)
+    expect(markers.differential).toMatch(/\bbg-hue-purple-bg\b/)
+    expect(markers.incremental).toMatch(/\bbg-transparent\b.*\bborder-hue-blue-bg\b/)
+    for (const cls of Object.values(markers)) expect(cls).not.toMatch(/vault|warning|success/)
+  })
+})
+
+describe('RestorePointTimeline times follow the Unraid time format (#928)', () => {
+  // A local-time timestamp, so the expected hour is the same in every timezone.
+  const afternoon = new Date(2026, 10, 1, 13, 5, 0).toISOString()
+
+  afterEach(() => {
+    delete window.__VAULT_RUNTIME_CONFIG__
+  })
+
+  it('shows am/pm with 12h', () => {
+    window.__VAULT_RUNTIME_CONFIG__ = { timeFormat: '12h' }
+    render(RestorePointTimeline, { points: [point(1, afternoon)], onSelect: vi.fn() })
+    const time = screen.getByText(/^01:05\s(am|pm)$/i)
+    expect(time).toBeTruthy()
+    expect(screen.getByRole('button', { name: /01:05\s(am|pm)/i })).toBeTruthy()
+  })
+
+  it('shows a 24-hour clock with 24h', () => {
+    window.__VAULT_RUNTIME_CONFIG__ = { timeFormat: '24h' }
+    render(RestorePointTimeline, { points: [point(1, afternoon)] })
+    expect(screen.getByText('13:05')).toBeTruthy()
+    expect(screen.queryByText(/\b(am|pm)\b/i)).toBeNull()
   })
 })

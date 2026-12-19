@@ -107,8 +107,10 @@ function staleSummary(jobs) {
   return `${label} last backed up ${String(last).slice(0, 10)}`
 }
 
-function verdict(state, tone, title, detail, issues = []) {
-  return { state, tone, title, detail, issues, announcement: detail ? `${title}. ${detail}` : title }
+// notes: what the banner still says beside its issue rows, since the rows
+// replace the detail sentence (#920).
+function verdict(state, tone, title, detail, issues = [], notes = []) {
+  return { state, tone, title, detail, issues, notes, announcement: detail ? `${title}. ${detail}` : title }
 }
 
 function setupVerdict({ hasStorage, replica }) {
@@ -127,49 +129,56 @@ function setupVerdict({ hasStorage, replica }) {
   ])
 }
 
+// Danger first, so the most urgent problem leads the banner (#920). The sort is
+// stable, so issues of one severity keep their order. The announced sentence
+// keeps the original order.
+function bySeverity(issues) {
+  return [...issues].sort((a, b) => Number(b.severity === 'danger') - Number(a.severity === 'danger'))
+}
+
 function attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, stale, unprotected, outOfDate, total, summary, replica, criticalAnomalies }) {
   const issues = []
   if (failures > 0) {
-    issues.push({ key: 'failures', summary: plural(failures, 'recent failure'), action: 'Review failures', href: '/history?status=failed&review=outstanding' })
+    issues.push({ key: 'failures', severity: 'danger', summary: plural(failures, 'recent failure'), action: 'Review failures', href: '/history?status=failed&review=outstanding' })
   }
   if (skipped > 0) {
-    issues.push({ key: 'skipped', summary: `${plural(skipped, 'run')} skipped`, action: 'Review skipped runs', href: '/history?status=skipped&review=outstanding' })
+    issues.push({ key: 'skipped', severity: 'warning', summary: `${plural(skipped, 'run')} skipped`, action: 'Review skipped runs', href: '/history?status=skipped&review=outstanding' })
   }
   if (cancelled > 0) {
-    issues.push({ key: 'cancelled', summary: `${plural(cancelled, 'run')} cancelled`, action: 'Review cancelled runs', href: '/history?status=cancelled&review=outstanding' })
+    issues.push({ key: 'cancelled', severity: 'warning', summary: `${plural(cancelled, 'run')} cancelled`, action: 'Review cancelled runs', href: '/history?status=cancelled&review=outstanding' })
   }
   if (warnings > 0) {
-    issues.push({ key: 'warnings', summary: `${plural(warnings, 'run')} finished with warnings`, action: 'Review warnings', href: '/history?status=partial&review=outstanding' })
+    issues.push({ key: 'warnings', severity: 'warning', summary: `${plural(warnings, 'run')} finished with warnings`, action: 'Review warnings', href: '/history?status=partial&review=outstanding' })
   }
   if (unhealthy.length > 0) {
-    issues.push({ key: 'storage', summary: storageSummary(unhealthy), action: 'Check storage', href: '/storage' })
+    issues.push({ key: 'storage', severity: 'danger', summary: storageSummary(unhealthy), action: 'Check storage', href: '/storage' })
   }
   if (stale.length > 0) {
     // A replica has no Jobs page, but its History shows the same dates.
-    issues.push({ key: 'stale', summary: staleSummary(stale), action: 'Review jobs', href: replica ? '/history' : '/jobs' })
+    issues.push({ key: 'stale', severity: 'warning', summary: staleSummary(stale), action: 'Review jobs', href: replica ? '/history' : '/jobs' })
   }
   // Without the summary nothing is known to be protected, so every item would
   // look unprotected. That is unknown, not a problem to report. A replica doesn't
   // discover items (api.js) and has no Jobs page to add them on.
   if (summary && !replica && unprotected > 0) {
-    issues.push({ key: 'unprotected', summary: `${unprotected} of ${plural(total, 'item')} unprotected`, action: 'Add to a backup job', href: '/jobs' })
+    issues.push({ key: 'unprotected', severity: 'warning', summary: `${unprotected} of ${plural(total, 'item')} unprotected`, action: 'Add to a backup job', href: '/jobs' })
   }
   // A Restore Point exists but is older than its schedule allows (#708). A
   // replica has no Disaster Recovery page; its History shows the same dates.
   if (summary && outOfDate > 0) {
-    issues.push({ key: 'outOfDate', summary: `${outOfDate} of ${plural(total, 'item')} out of date`, action: 'Review out-of-date items', href: replica ? '/history' : '/recovery' })
+    issues.push({ key: 'outOfDate', severity: 'warning', summary: `${outOfDate} of ${plural(total, 'item')} out of date`, action: 'Review out-of-date items', href: replica ? '/history' : '/recovery' })
   }
   // vault.key would be lost with the server it protects (#714).
   if (summary?.server_key_at_risk && !replica) {
-    issues.push({ key: 'serverKey', summary: 'vault.key is the only key to your deduplicated backups', action: 'Save vault.key', href: SERVER_KEY_HREF })
+    issues.push({ key: 'serverKey', severity: 'warning', summary: 'vault.key is the only key to your deduplicated backups', action: 'Save vault.key', href: SERVER_KEY_HREF })
   }
   // An open critical anomaly stays on the Dashboard until it is handled (#889).
   // Warnings and info stay on the Anomalies page, so the banner stays calm.
   if (criticalAnomalies > 0) {
-    issues.push({ key: 'anomalies', summary: `${plural(criticalAnomalies, 'critical anomaly', 'critical anomalies')} open`, action: 'Review anomalies', href: '/anomalies?severity=critical' })
+    issues.push({ key: 'anomalies', severity: 'danger', summary: `${plural(criticalAnomalies, 'critical anomaly', 'critical anomalies')} open`, action: 'Review anomalies', href: '/anomalies?severity=critical' })
   }
   if (isLowScore(summary)) {
-    issues.push({ key: 'score', summary: `Health score ${summary.health_score ?? 0} of 100`, action: 'View history', href: '/history' })
+    issues.push({ key: 'score', severity: 'warning', summary: `Health score ${summary.health_score ?? 0} of 100`, action: 'View history', href: '/history' })
   }
   return issues
 }
@@ -214,9 +223,12 @@ export function deriveBackupStatus({
   const issues = attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, stale, unprotected, outOfDate, total, summary, replica, criticalAnomalies })
   if (issues.length > 0) {
     const parts = issues.map((issue) => issue.summary)
+    const notes = []
+    if (waiting) notes.push(waiting)
+    if (unknown) notes.push('Some status data is unavailable')
     if (waiting) parts.push(waiting)
     if (unknown) parts.push('some status data is unavailable')
-    return verdict('attention', failures > 0 || unhealthy.length > 0 ? 'danger' : 'warning', 'Needs attention', parts.join(' · '), issues)
+    return verdict('attention', failures > 0 || unhealthy.length > 0 ? 'danger' : 'warning', 'Needs attention', parts.join(' · '), bySeverity(issues), notes)
   }
 
   if (unknown) {

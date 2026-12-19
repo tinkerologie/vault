@@ -50,9 +50,11 @@ const { defaultEntries, defaultRunLogs } = vi.hoisted(() => {
 })
 
 vi.mock('./api.js', () => ({
+  RUN_LOG_BATCH_MAX_IDS: 200,
   api: {
     getActivity: vi.fn(),
     getRunLogs: vi.fn(),
+    getRunLogsBatch: vi.fn(),
   },
 }))
 
@@ -63,6 +65,7 @@ vi.mock('./ws.svelte.js', () => ({
 
 import { createUnifiedLogStore } from './unifiedlog.svelte.js'
 import { api } from './api.js'
+import { batchOverPerRun } from '../test-support/runlog-batch.js'
 
 function bottomIds(store, n) {
   return store.entries.slice(-n).map(e => `${e.type}:${e.id}@${new Date(e.ts).toISOString().slice(11, 19)}`)
@@ -76,6 +79,12 @@ function deferred() {
   })
   return { promise, resolve, reject }
 }
+
+// Every suite serves the batch run-log request from its per-run fixture.
+beforeEach(() => {
+  api.getRunLogsBatch.mockReset()
+  api.getRunLogsBatch.mockImplementation(batchOverPerRun((...a) => api.getRunLogs(...a)))
+})
 
 describe('unified log store', () => {
   let store
@@ -654,5 +663,277 @@ describe('unified log store', () => {
     await vi.waitFor(() => expect(store.searching).toBe(false), { timeout: 3000 })
     expect(attempts).toBe(2)
     expect(store.hasMore).toBe(false)
+  })
+})
+
+// #916: a full history of ~25,000 run-log lines froze the Logs page for
+// seconds. loadAll drained the deferred lines in ~170 back-to-back microtask
+// steps, each re-sorting the whole buffer with Date.parse in the comparator.
+describe('large history (#916)', () => {
+  const T0 = Date.UTC(2026, 10, 1, 0, 0, 0)
+  const RUNS = 26
+  const LINES = 1000
+  const OLDER_RUNS = 5
+  const OLDER_LINES = 200
+  const iso = (ms) => new Date(ms).toISOString()
+
+  // Newest page: 26 terminal runs of 1,000 lines whose lines interleave in
+  // time, plus 4 plain rows. Older page: 5 shorter runs, a plain row, and a
+  // run that is gone (no log, so its summary row stays).
+  function history() {
+    const runLogs = {}
+    const newest = []
+    for (let r = 1; r <= RUNS; r++) {
+      runLogs[r] = Array.from({ length: LINES }, (_, i) => ({
+        id: r * 10000 + i, run_id: r, level: 'info', message: `run ${r} line ${i}`, data: '',
+        ts: iso(T0 + 86400000 + (i * RUNS + r) * 1000),
+      }))
+      newest.push({
+        id: 5000 + r, level: 'info', category: 'backup', message: `Backup completed: job${r}`,
+        details: JSON.stringify({ run_id: r, run_log: true, job_id: r, job_name: `job${r % 3}` }),
+        created_at: iso(T0 + 86400000 + (LINES * RUNS + r) * 1000),
+      })
+    }
+    for (let p = 1; p <= 4; p++) {
+      newest.push({
+        id: 5100 + p, level: 'info', category: 'backup', message: `Backup started: plain${p}`,
+        details: JSON.stringify({ job_id: p, job_name: `job${p % 3}` }),
+        created_at: iso(T0 + 86400000 + p * 7777 * 1000 + 500),
+      })
+    }
+    newest.sort((a, b) => b.id - a.id)
+
+    const older = []
+    for (let r = 101; r <= 100 + OLDER_RUNS; r++) {
+      runLogs[r] = Array.from({ length: OLDER_LINES }, (_, i) => ({
+        id: r * 10000 + i, run_id: r, level: 'info', message: `run ${r} line ${i}`, data: '',
+        ts: iso(T0 + (i * OLDER_RUNS + r) * 1000),
+      }))
+      older.push({
+        id: 1000 + r, level: 'info', category: 'backup', message: `Backup completed: job${r}`,
+        details: JSON.stringify({ run_id: r, run_log: true, job_id: r, job_name: 'old' }),
+        created_at: iso(T0 + 3600000 + r * 1000),
+      })
+    }
+    older.push({
+      id: 900, level: 'warn', category: 'backup', message: 'Backup completed: gone',
+      details: JSON.stringify({ run_id: 999, run_log: true, job_id: 9, job_name: 'gone' }),
+      created_at: iso(T0 + 500), run_gone: true,
+    })
+    older.push({
+      id: 901, level: 'info', category: 'health', message: 'Health check',
+      details: null, created_at: iso(T0 + 1500),
+    })
+    older.sort((a, b) => b.id - a.id)
+
+    // What the console must end up holding, oldest first: every run-log line,
+    // every plain row, and the gone run's summary row — and no summary row
+    // for a run whose lines are present.
+    const expected = [
+      ...Object.values(runLogs).flat().map(l => ({ id: `rl-${l.id}`, t: Date.parse(l.ts) })),
+      ...newest.filter(e => !JSON.parse(e.details).run_log).map(e => ({ id: e.id, t: Date.parse(e.created_at) })),
+      { id: 900, t: T0 + 500 },
+      { id: 901, t: T0 + 1500 },
+    ].sort((a, b) => a.t - b.t).map(e => e.id)
+
+    return { runLogs, newest, older, expected }
+  }
+
+  async function flushMicrotasks(n = 500) {
+    for (let i = 0; i < n; i++) await Promise.resolve()
+  }
+
+  let store
+  let h
+  beforeEach(() => {
+    h = history()
+    api.getActivity.mockImplementation(async (limit = 30, _category = '', beforeId = 0) => {
+      if (!beforeId) return h.newest.slice(0, limit)
+      if (beforeId > 1200) return h.older
+      return []
+    })
+    api.getRunLogs.mockImplementation(async (runId) => ({ entries: h.runLogs[runId] || [] }))
+    store = createUnifiedLogStore()
+  })
+
+  it('loadAll yields to the browser between bounded steps and ends sorted and deduplicated', async () => {
+    await store.load()
+    expect(store.hasMore).toBe(true)
+    const firstPaint = store.entries.length
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const all = store.loadAll()
+      // Without the clock moving, only one step may run: everything else
+      // waits for the next macrotask, so the browser can paint and take input.
+      await flushMicrotasks()
+      expect(store.entries.length - firstPaint).toBeLessThanOrEqual(1000)
+
+      let steps = 0
+      while (vi.getTimerCount() > 0) {
+        const before = store.entries.length
+        await vi.runOnlyPendingTimersAsync()
+        await flushMicrotasks(50)
+        // One task never grows with the history: at most one budgeted step
+        // of run-log lines plus one page of activity rows.
+        expect(store.entries.length - before).toBeLessThanOrEqual(1000 + h.older.length)
+        steps++
+      }
+      await all
+      expect(steps).toBeGreaterThan(20)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    expect(store.hasMore).toBe(false)
+    expect(store.entries.length).toBe(h.expected.length)
+    expect(store.entries.map(e => e.id)).toEqual(h.expected)
+  })
+
+  it('a poll that brings nothing new leaves the buffer untouched', async () => {
+    await store.load()
+    await store.loadAll()
+    const before = store.entries
+    await store.loadNewer()
+    // Same array: nothing downstream (filters, rows, the DOM) has to redo
+    // its work over the whole history every 30 s.
+    expect(store.entries).toBe(before)
+  })
+
+  it('a poll keeps draining deferred lines without duplicating one that streamed live', async () => {
+    await store.load()
+    store.setupWs()
+    // Run 1 is the oldest terminal on the newest page, so its early lines are
+    // still deferred; one of them also arrives over the WebSocket.
+    expect(store.entries.some(e => e.id === 'rl-10000')).toBe(false)
+    wsHandler({ type: 'run_log', entry: h.runLogs[1][0] })
+    const before = store.entries.length
+
+    await store.loadNewer()
+    const ids = store.entries.map(e => e.id)
+    expect(ids.length).toBeGreaterThan(before)
+    expect(ids.length - before).toBeLessThanOrEqual(150)
+    expect(new Set(ids).size).toBe(ids.length)
+    const times = store.entries.map(e => Date.parse(e.ts))
+    expect(times.every((t, i) => i === 0 || times[i - 1] <= t)).toBe(true)
+  })
+
+  it('a live line merges into a large buffer without re-parsing timestamps', async () => {
+    await store.load()
+    await store.loadAll()
+    expect(store.entries.length).toBe(h.expected.length)
+    store.setupWs()
+
+    const parse = vi.spyOn(Date, 'parse')
+    try {
+      wsHandler({ type: 'run_log', entry: { id: 7, run_id: 5, level: 'info', message: 'live', ts: iso(T0 + 1000) } })
+      // One parse for the new line at most, never one per comparison.
+      expect(parse.mock.calls.length).toBeLessThanOrEqual(1)
+    } finally {
+      parse.mockRestore()
+    }
+    const ids = store.entries.map(e => e.id)
+    // T0 + 1000 sits between the gone run's summary (T0 + 500) and the
+    // health row (T0 + 1500), which are the two oldest entries.
+    expect(ids.slice(0, 3)).toEqual([900, 'rl-7', 901])
+  })
+})
+
+describe('yielding between history steps (#916)', () => {
+  it('uses scheduler.yield when the browser has it', async () => {
+    const page = Array.from({ length: 30 }, (_, i) => ({
+      id: 1000 - i, level: 'info', category: 'backup', message: `msg ${i}`, details: null,
+      created_at: new Date(Date.UTC(2026, 7, 21, 15, 0, 0) + (1000 - i) * 1000).toISOString(),
+    }))
+    api.getActivity.mockImplementation(async (_limit = 30, _category = '', beforeId = 0) => {
+      if (!beforeId) return page
+      return beforeId > 900 ? [{ ...page[0], id: 500, created_at: '2026-08-21T14:00:00Z' }] : []
+    })
+    const yieldFn = vi.fn(() => Promise.resolve())
+    vi.stubGlobal('scheduler', { yield: yieldFn })
+    try {
+      const store = createUnifiedLogStore()
+      await store.load()
+      await store.loadAll()
+      expect(yieldFn).toHaveBeenCalledTimes(1)
+      expect(store.entries[0].id).toBe(500)
+      expect(store.hasMore).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('the in-memory cap on a very large history (#916)', () => {
+  // 55 runs of 1,000 lines: 5,000 more than the 50,000-entry cap.
+  const T0 = Date.UTC(2026, 10, 1)
+  const runLogs = {}
+  const activity = []
+  for (let r = 1; r <= 55; r++) {
+    runLogs[r] = Array.from({ length: 1000 }, (_, i) => ({
+      id: r * 10000 + i, run_id: r, level: 'info', message: `run ${r} line ${i}`, data: '',
+      ts: new Date(T0 + (r * 1000 + i) * 1000).toISOString(),
+    }))
+    activity.push({
+      id: 100 + r, level: 'info', category: 'backup', message: `Backup completed: ${r}`,
+      details: JSON.stringify({ run_id: r, run_log: true, job_id: 1, job_name: 'big' }),
+      created_at: new Date(T0 + (r * 1000 + 999) * 1000).toISOString(),
+    })
+  }
+  activity.reverse()
+
+  beforeEach(() => {
+    api.getActivity.mockImplementation(async (limit = 30, _category = '', beforeId = 0) =>
+      (beforeId ? activity.filter(a => a.id < beforeId) : activity).slice(0, limit))
+    api.getRunLogs.mockImplementation(async (runId) => ({ entries: runLogs[runId] || [] }))
+  })
+
+  it('keeps the newest 50,000 entries and says older ones were dropped', async () => {
+    const store = createUnifiedLogStore()
+    await store.load()
+    await store.loadAll()
+    expect(store.pruned).toBe(true)
+    expect(store.entries.length).toBe(50000)
+    expect(store.entries[0].id).toBe('rl-60000') // run 6's first line: runs 1–5 were dropped
+    expect(store.entries.at(-1).id).toBe('rl-550999')
+  })
+
+  it('searches the dropped history when a return visit opens with a search', async () => {
+    const store = createUnifiedLogStore()
+    await store.load()
+    await store.loadAll()
+    expect(store.pruned).toBe(true)
+    store.dispose()
+
+    // The Logs page reuses the buffer only when resume() allows it.
+    const reuse = store.resume({ search: 'run 2 line 7' })
+    if (reuse) await store.catchUp()
+    else await store.load()
+    await store.loadAll()
+    expect(store.filtered.map(e => e.id)).toContain('rl-20007')
+  })
+
+  it('keeps everything while a search is looking through the history', async () => {
+    const store = createUnifiedLogStore({ search: 'line' })
+    await store.load()
+    await store.loadAll()
+    expect(store.pruned).toBe(false)
+    expect(store.entries.length).toBe(55000)
+  })
+})
+
+describe('ordering and dedupe edge cases (#916)', () => {
+  it('sorts a row with an unreadable timestamp first and keeps one summary per gone run', async () => {
+    const details = JSON.stringify({ run_id: 77, run_log: true, job_id: 1, job_name: 'gone' })
+    api.getActivity.mockImplementation(async (_limit = 30, _category = '', beforeId = 0) => beforeId ? [] : [
+      { id: 12, level: 'info', category: 'backup', message: 'Backup completed: gone (again)', details, created_at: '2026-08-21T16:00:00Z', run_gone: true },
+      { id: 11, level: 'info', category: 'backup', message: 'Backup completed: gone', details, created_at: '2026-08-21T15:00:00Z', run_gone: true },
+      { id: 10, level: 'info', category: 'health', message: 'Odd clock', details: null, created_at: 'not a date' },
+    ])
+    const store = createUnifiedLogStore()
+    await store.load()
+    // The two summaries are for the same run: the first one on the page stays.
+    expect(store.entries.map(e => e.id)).toEqual([10, 12])
+    expect(api.getRunLogs).not.toHaveBeenCalledWith(77, expect.anything())
   })
 })

@@ -677,3 +677,64 @@ describe('daemon outage marking (#885)', () => {
     expect(isDaemonUnreachable(err)).toBe(false)
   })
 })
+
+describe('Logs page requests (#915)', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  const okJSON = (body) => vi.fn(async () => Response.json(body))
+
+  it('asks for several runs\' log tails in one request', async () => {
+    const body = { runs: { 3: { entries: [], last_id: 0 } } }
+    const fetch = okJSON(body)
+    vi.stubGlobal('fetch', fetch)
+    await expect(api.getRunLogsBatch([3, 9, 12])).resolves.toEqual(body)
+    await api.getRunLogsBatch([4], { limit: 50 })
+    expect(fetch.mock.calls.map((c) => c[0])).toEqual([
+      '/api/v1/runs/logs?ids=3,9,12&tail=true&limit=1000',
+      '/api/v1/runs/logs?ids=4&tail=true&limit=50',
+    ])
+  })
+
+  // A fetch that only settles when its signal aborts, like a real one in flight.
+  const hangingFetch = () => vi.fn((_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+  }))
+
+  it.each([
+    ['getActivity', (signal) => api.getActivity(1000, '', 50, { signal })],
+    ['getRunLogs', (signal) => api.getRunLogs(3, { tail: true, signal })],
+    ['getRunLogsBatch', (signal) => api.getRunLogsBatch([3], { signal })],
+  ])('%s stops when the caller aborts, without reporting the daemon unreachable', async (_name, call) => {
+    vi.stubGlobal('fetch', hangingFetch())
+    const controller = new AbortController()
+    const pending = call(controller.signal)
+    controller.abort()
+    const err = await pending.catch((e) => e)
+    expect(err.name).toBe('AbortError')
+    expect(isDaemonUnreachable(err)).toBe(false)
+  })
+
+  it('does not send a request whose signal is already aborted', async () => {
+    const fetch = hangingFetch()
+    vi.stubGlobal('fetch', fetch)
+    const controller = new AbortController()
+    controller.abort()
+    const err = await api.getActivity(30, '', 0, { signal: controller.signal }).catch((e) => e)
+    expect(err.name).toBe('AbortError')
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('still times out as unreachable when the caller has not aborted', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.stubGlobal('fetch', hangingFetch())
+      const pending = api.getActivity(30, '', 0, { signal: new AbortController().signal }).catch((e) => e)
+      await vi.advanceTimersByTimeAsync(15000)
+      const err = await pending
+      expect(err.message).toBe('Request timed out')
+      expect(isDaemonUnreachable(err)).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

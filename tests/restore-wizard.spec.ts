@@ -1,14 +1,6 @@
 import { test, expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { setupVaultMockApi, type VaultMockOptions } from './mocks/vault-api';
 
-// Clearing the destination is on by default, so Start Restore asks for a
-// typed RESTORE that lists the affected locations (#700).
-async function confirmClearingRestore(page: Page) {
-  const dialog = page.getByRole('dialog', { name: 'Restore and Delete Extra Files' });
-  await dialog.getByRole('textbox').fill('RESTORE');
-  await dialog.getByRole('button', { name: 'Start Restore', exact: true }).click();
-}
-
 test.describe('Restore Run outcomes (#654)', () => {
   const idle = { active: false };
   const active = { active: true, job_id: 1, run_id: 7, run_type: 'restore', items_total: 1 };
@@ -21,7 +13,6 @@ test.describe('Restore Run outcomes (#654)', () => {
     await page.getByRole('button', { name: /Docker & Appdata/i }).first().click();
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).click();
-    await confirmClearingRestore(page);
   }
 
   async function startRestore(page: Page, runResult: NonNullable<VaultMockOptions['runResult']>) {
@@ -199,8 +190,8 @@ test.describe('Scoped restore preflight (#655)', () => {
     const first = page.waitForRequest(job2Preflight);
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     await first;
-    await page.getByLabel('Custom destination', { exact: true }).check();
-    await page.getByLabel(/Custom restore destination/i).fill('/mnt/cache/vm-copy');
+    await page.getByLabel('Custom location', { exact: true }).check();
+    await page.getByLabel(/Custom restore location/i).fill('/mnt/cache/vm-copy');
     const start = page.getByRole('button', { name: 'Start Restore', exact: true });
     await expect(start).toBeDisabled();
     await expect(page.getByText(/Inputs changed since the last check/)).toBeVisible();
@@ -322,7 +313,6 @@ test.describe('Restore Wizard Multi-Job Flow (#438)', () => {
     await expect(startRestoreBtn).toBeVisible();
     await expect(startRestoreBtn).toBeEnabled();
     await startRestoreBtn.click();
-    await confirmClearingRestore(page);
 
     // Verify Job 1 was submitted first while Job 2 has not started yet
     await expect.poll(() => restoreRequests.length).toBe(1);
@@ -330,8 +320,8 @@ test.describe('Restore Wizard Multi-Job Flow (#438)', () => {
     expect(restoreRequests.some(r => r.url.endsWith('/jobs/2/restore'))).toBe(false);
 
     // A destination edited during the first request was never checked or submitted.
-    await page.getByRole('radio', { name: 'Custom destination' }).nth(1).check();
-    await page.getByLabel('Custom restore destination').fill('/mnt/cache/unchecked');
+    await page.getByRole('radio', { name: 'Custom location' }).nth(1).check();
+    await page.getByLabel('Custom restore location').fill('/mnt/cache/unchecked');
 
     // Release Job 1 response
     releaseJob1Restore();
@@ -366,11 +356,11 @@ test.describe('Restore Wizard Multi-Job Flow (#438)', () => {
     // Select restore point (in single-job flow, selecting the point covering all items auto-advances to Step 3)
     await page.getByRole('button', { name: /Docker & Appdata/i }).first().click();
 
-    // Switch to Custom destination
-    await page.getByLabel(/Custom destination/i).first().click();
+    // Switch to Custom location
+    await page.getByLabel(/Custom location/i).first().click();
 
-    // Custom restore destination input is now visible
-    const destInput = page.getByLabel(/Custom restore destination/i);
+    // Custom restore location input is now visible
+    const destInput = page.getByLabel(/Custom restore location/i);
     await expect(destInput).toBeVisible();
 
     // Type a custom destination path
@@ -396,7 +386,6 @@ test.describe('Restore Wizard Multi-Job Flow (#438)', () => {
     const startRestoreBtn = page.getByRole('button', { name: /^Start Restore/i });
     await expect(startRestoreBtn).toBeEnabled();
     await startRestoreBtn.click();
-    await confirmClearingRestore(page);
 
     await expect.poll(() => restoreRequests.length).toBe(1);
     expect(restoreRequests[0].url).toContain('/jobs/1/restore');
@@ -547,7 +536,6 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
       }
     });
     await startRestoreBtn.click();
-    await confirmClearingRestore(page);
     await expect.poll(() => restoreRequests.length).toBe(1);
     expect(restoreRequests[0]).toMatchObject({ items: ['plex'] });
     expect(restoreRequests[0]).not.toHaveProperty('file_paths');
@@ -576,7 +564,7 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
     // Go back and pick another point while the first listing is in flight;
     // this resets the picker, so the late response must not repopulate it.
     await page.getByRole('button', { name: /Choose a restore point/ }).click();
-    await page.getByRole('button', { name: /Docker & Appdata/i }).nth(2).click();
+    await page.getByRole('button', { name: /^Restore point .*Docker & Appdata/ }).nth(1).click();
     await expect(summary).toContainText('Click to browse contents');
 
     release();

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import AxeBuilder from '@axe-core/playwright';
 import { test, expect, type Locator, type Page, type WebSocketRoute } from '@playwright/test';
-import { setupVaultMockApi } from './mocks/vault-api';
+import { mockActivityEntry, setupVaultMockApi } from './mocks/vault-api';
 import { expectNoContrastViolations, seedTheme, settleMotion, type ThemeMode, type ThemeStyle } from './helpers/contrast';
 
 // Warnings that show their cause, inline row details, and the Problems filter (#534).
@@ -43,25 +43,10 @@ const COPIED = [
   '2026-10-20 12:00:11  error  system  Post-script failed: Nightly',
 ];
 
-async function serveRows(page: Page, rows: Row[]) {
-  await page.route('**/api/v1/activity*', async (route) => {
-    if (route.request().method() !== 'GET') return route.fallback();
-    const url = new URL(route.request().url());
-    const beforeId = parseInt(url.searchParams.get('before_id') || '0', 10);
-    const limit = parseInt(url.searchParams.get('limit') || '30', 10);
-    const category = url.searchParams.get('category') || '';
-    const body = [...rows].reverse()
-      .filter((r) => (!beforeId || r.id < beforeId) && (!category || r.category === category))
-      .slice(0, limit);
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
-  });
-}
-
 async function openLogs(page: Page, rows: Row[] = ROWS) {
-  await setupVaultMockApi(page);
+  await setupVaultMockApi(page, { activity: rows.map(mockActivityEntry) });
   let socket: WebSocketRoute | null = null;
   await page.routeWebSocket('**/api/v1/ws', (ws) => { socket = ws; });
-  await serveRows(page, rows);
   await page.goto('/#/logs');
   const box = page.getByRole('region', { name: 'Log console' });
   await expect(box.locator(`[data-entry-id="${rows[rows.length - 1].id}"]`)).toBeVisible();
@@ -358,7 +343,8 @@ test.describe('Problems filter (#534)', () => {
     await expect(toggle).toHaveAttribute('aria-pressed', 'false');
     await toggle.click();
     await expect(toggle).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByRole('combobox', { name: 'Level' })).toHaveValue('problems');
+    // Problems is the button only (#931): the Level dropdown reads All.
+    await expect(page.getByRole('combobox', { name: 'Level' })).toHaveValue('');
     await expect(entry(box, 10)).toHaveCount(0);
     await expect(entry(box, 2)).toHaveCount(0);
     await expect(entry(box, 8)).toBeVisible();
@@ -371,11 +357,11 @@ test.describe('Problems filter (#534)', () => {
     await expect(entry(box, 10)).toBeVisible();
   });
 
-  test('the select and Reset filters drive the same state', async ({ page }) => {
+  test('the toggle, the select and Reset filters drive the same state', async ({ page }) => {
     const { box } = await openLogs(page);
     const select = page.getByRole('combobox', { name: 'Level' });
     const toggle = page.getByRole('button', { name: 'Problems' });
-    await select.selectOption({ label: 'Problems' });
+    await toggle.click();
     await expect(toggle).toHaveAttribute('aria-pressed', 'true');
     await page.getByRole('button', { name: 'Reset filters' }).click();
     await expect(toggle).toHaveAttribute('aria-pressed', 'false');
@@ -384,8 +370,12 @@ test.describe('Problems filter (#534)', () => {
 
     await select.selectOption({ label: 'Error' });
     await toggle.click();
-    await expect(select).toHaveValue('problems');
+    await expect(select).toHaveValue('');
     await expect(entry(box, 8)).toBeVisible();
+    // Choosing a level replaces Problems.
+    await select.selectOption({ label: 'Error' });
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    await expect(entry(box, 8)).toHaveCount(0);
   });
 
   test('composes with Category, Job and Search', async ({ page }) => {

@@ -22,6 +22,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -143,6 +144,19 @@ type JobHandler struct {
 	schedReload    ScheduleReloader
 	nextRun        NextRunResolver
 	onConfigChange ConfigChangeHook
+	// icons answers has_icon for listed job items (#939). Nil (a read-only
+	// replica, which serves no icons) reports no icon for every item.
+	icons IconLocator
+	// now is the clock for Restore Point freshness; nil means time.Now.
+	now func() time.Time
+}
+
+// clock returns the current time from the injected clock, or time.Now.
+func (h *JobHandler) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
 }
 
 // SetReadOnly marks the handler as serving a read-only replica.
@@ -168,6 +182,33 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 		}
 		respondWriteError(w, err, entity)
 	}
+}
+
+// SetIconLocator sets how listed job items report has_icon.
+func (h *JobHandler) SetIconLocator(icons IconLocator) {
+	h.icons = icons
+}
+
+// listedJobItem is a job item plus whether it has an icon, so the UI never
+// requests one that doesn't exist (#939).
+type listedJobItem struct {
+	db.JobItem
+	HasIcon bool `json:"has_icon"`
+	// LatestRestorePoint is set only with history=true, for an item a
+	// retained Restore Point holds (#927).
+	LatestRestorePoint *latestRestorePoint `json:"latest_restore_point,omitempty"`
+}
+
+// latestRestorePoint says how fresh and how trustworthy an item's newest
+// Restore Point in one job is, for restore wizard step 1 (#927).
+type latestRestorePoint struct {
+	CreatedAt string `json:"created_at"`
+	// Verified is true when the backup passed Verification, the same flag
+	// step 2's Verified badge reads. It never means Proven Restorable.
+	Verified bool `json:"verified"`
+	// OutOfDate uses the protection summary's rule: every job covering the
+	// item has a newest Restore Point older than its schedule allows.
+	OutOfDate bool `json:"out_of_date"`
 }
 
 // SetNextRunResolver sets the function used to look up the next scheduled run.
@@ -241,12 +282,30 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 	type detailedJob struct {
 		db.Job
-		Items    []db.JobItem   `json:"items"`
-		Baseline db.JobBaseline `json:"baseline"`
+		Items    []listedJobItem `json:"items"`
+		Baseline db.JobBaseline  `json:"baseline"`
 		// HistoricalItems is set only with history=true (#669).
 		HistoricalItems []historicalItem `json:"historical_items,omitempty"`
 	}
 	withHistory := r.URL.Query().Get("history") == "true"
+	var pointsByJob map[int64][]db.RestorePoint
+	var classes *health.ProtectionClassifier
+	if withHistory {
+		pointsByJob = make(map[int64][]db.RestorePoint, len(jobs))
+		classes = health.NewProtectionClassifier(h.clock())
+		for _, job := range jobs {
+			// One job's unreadable history shouldn't hide every job from the
+			// restore wizard; the health summary handles the same error this way.
+			points, err := h.db.ListRestorePointsContext(r.Context(), job.ID)
+			if err != nil {
+				log.Printf("jobs: listing restore points for job %d: %v", job.ID, err)
+				continue
+			}
+			pointsByJob[job.ID] = points
+			classes.AddJob(job, itemsByJob[job.ID], points)
+		}
+	}
+	icons := requestIcons(h.icons)
 	result := make([]detailedJob, 0, len(jobs))
 	for _, job := range jobs {
 		jobItems := itemsByJob[job.ID]
@@ -255,20 +314,43 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 		}
 		baseline := baselineByJob[job.ID]
 		baseline.JobID = job.ID
-		entry := detailedJob{Job: job, Items: jobItems, Baseline: baseline}
-		if withHistory {
-			// One job's unreadable history shouldn't hide every job from the
-			// restore wizard; the health summary handles the same error this way.
-			points, err := h.db.ListRestorePointsContext(r.Context(), job.ID)
-			if err != nil {
-				log.Printf("jobs: listing restore points for job %d: %v", job.ID, err)
-			} else {
-				entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), points))
+		points, havePoints := pointsByJob[job.ID]
+		var newest map[string]db.RestorePoint
+		if havePoints {
+			newest = health.NewestRestorePoints(jobItems, points)
+		}
+		listed := make([]listedJobItem, len(jobItems))
+		for i, item := range jobItems {
+			listed[i] = listedJobItem{JobItem: item, HasIcon: hasIcon(icons, item.ItemType, item.ItemName)}
+			key := health.ItemKey(item.ItemType, item.ItemName)
+			if rp, ok := newest[key]; ok {
+				listed[i].LatestRestorePoint = &latestRestorePoint{
+					CreatedAt: rp.CreatedAt.UTC().Format(time.RFC3339),
+					Verified:  restorePointVerified(rp),
+					OutOfDate: classes.IsOutOfDate(key),
+				}
+			}
+		}
+		entry := detailedJob{Job: job, Items: listed, Baseline: baseline}
+		if havePoints {
+			entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), points))
+			for i := range entry.HistoricalItems {
+				item := &entry.HistoricalItems[i]
+				item.HasIcon = hasIcon(icons, item.ItemType, item.ItemName)
 			}
 		}
 		result = append(result, entry)
 	}
 	respondJSON(w, http.StatusOK, result)
+}
+
+// restorePointVerified reports whether the backup that made rp passed
+// Verification, as recorded in its metadata.
+func restorePointVerified(rp db.RestorePoint) bool {
+	var meta struct {
+		Verified bool `json:"verified"`
+	}
+	return json.Unmarshal([]byte(rp.Metadata), &meta) == nil && meta.Verified
 }
 
 // historicalItem is a Backup Item that a job's retained Restore Points hold
@@ -278,6 +360,7 @@ type historicalItem struct {
 	ItemType      string `json:"item_type"`
 	LastBackupAt  string `json:"last_backup_at"`
 	RestorePoints int    `json:"restore_points"`
+	HasIcon       bool   `json:"has_icon"`
 }
 
 // resolvedItemTypes returns each point's recorded item types, plus resolved

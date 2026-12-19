@@ -234,3 +234,105 @@ func TestIconHandler_ContainerAndVM(t *testing.T) {
 		}
 	})
 }
+
+// HasIcon tells the UI in advance whether an icon exists, so it never asks for
+// a missing one (#939). It answers exactly what GetIcon would serve.
+func TestIconHandler_HasIcon(t *testing.T) {
+	tmp := t.TempDir()
+	containerDir := filepath.Join(tmp, "containers")
+	vmImgDir := filepath.Join(tmp, "vm-images")
+	libvirtDir := filepath.Join(tmp, "libvirt")
+	for _, d := range []string{containerDir, vmImgDir, libvirtDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	png := []byte("\x89PNG\r\n\x1a\nfake-png")
+	write(filepath.Join(containerDir, "MariaDB-icon.png"), png)
+	write(filepath.Join(containerDir, "Empty-icon.png"), nil)
+	write(filepath.Join(containerDir, "Big-icon.png"), make([]byte, maxIconBytes+1))
+	write(filepath.Join(containerDir, "Home-icon.svg"), []byte("<svg/>"))
+	write(filepath.Join(tmp, "secret.png"), png)
+	if err := os.Symlink(filepath.Join(tmp, "secret.png"), filepath.Join(containerDir, "Sym-icon.png")); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(vmImgDir, "fedora.png"), png)
+	write(filepath.Join(libvirtDir, "Fedora.xml"), []byte(`<domain><metadata><vmtemplate icon="fedora.png"/></metadata></domain>`))
+	write(filepath.Join(libvirtDir, "Broken.xml"), []byte(`<domain><metadata><vmtemplate icon="missing.png"/></metadata></domain>`))
+
+	h := &IconHandler{containerIconDirs: []string{containerDir}, vmIconDir: vmImgDir, libvirtXMLDir: libvirtDir}
+
+	for _, tc := range []struct {
+		itemType, name string
+		want           bool
+	}{
+		{"container", "MariaDB", true},
+		{"container", "mariadb", true},
+		{"vm", "Fedora", true},
+		{"container", "nextcloud", false},
+		{"container", "Empty", false},
+		{"container", "Big", false},
+		{"container", "Home", false},
+		{"container", "Sym", false},
+		{"vm", "Broken", false},
+		{"vm", "Ghost", false},
+		{"folder", "MariaDB", false},
+		{"container", "../containers/MariaDB", false},
+		{"container", "", false},
+	} {
+		if got := h.HasIcon(tc.itemType, tc.name); got != tc.want {
+			t.Errorf("HasIcon(%q, %q) = %v, want %v", tc.itemType, tc.name, got, tc.want)
+		}
+		// HasIcon and GetIcon must agree: a reported icon is served, and an
+		// item reported without one would get 404.
+		rr := httptest.NewRecorder()
+		h.GetIcon(rr, newIconRequest(tc.itemType, tc.name))
+		if served := rr.Code == http.StatusOK; served != tc.want {
+			t.Errorf("GetIcon(%q, %q) status %d disagrees with HasIcon %v", tc.itemType, tc.name, rr.Code, tc.want)
+		}
+	}
+
+	if confinedFileFits(containerDir, "../secret.png", maxIconBytes) || confinedFileFits(filepath.Join(tmp, "missing"), "a.png", maxIconBytes) {
+		t.Error("confinedFileFits must reject a traversal name and a missing directory")
+	}
+
+	var nilH *IconHandler
+	if nilH.HasIcon("container", "MariaDB") {
+		t.Error("a nil IconHandler must report no icon")
+	}
+}
+
+// A lookup made for one request reads each container icon directory's
+// listing at most once, however many items it is asked about (#939).
+func TestIconHandler_LookupReadsEachListingOnce(t *testing.T) {
+	dirA, dirB := t.TempDir(), t.TempDir()
+	png := []byte("\x89PNG\r\n\x1a\nfake-png")
+	if err := os.WriteFile(filepath.Join(dirB, "Plex-icon.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reads := map[string]int{}
+	h := &IconHandler{containerIconDirs: []string{dirA, dirB}}
+	h.readDir = func(dir string) ([]os.DirEntry, error) {
+		reads[dir]++
+		return os.ReadDir(dir)
+	}
+	lookup := h.Lookup()
+	for _, name := range []string{"plex", "sonarr", "radarr", "plex"} {
+		if got, want := lookup.HasIcon("container", name), name == "plex"; got != want {
+			t.Errorf("HasIcon(container, %q) = %v, want %v", name, got, want)
+		}
+	}
+	if reads[dirA] != 1 || reads[dirB] != 1 {
+		t.Errorf("listings read %v, want each directory once", reads)
+	}
+	var nilH *IconHandler
+	if nilH.Lookup().HasIcon("container", "plex") {
+		t.Error("a nil IconHandler's lookup must report no icon")
+	}
+}

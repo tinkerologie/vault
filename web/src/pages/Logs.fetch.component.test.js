@@ -11,6 +11,7 @@ vi.mock('../lib/api.js', () => ({
   api: {
     getActivity: (...args) => http.getActivity(...args),
     getRunLogs: async () => ({ entries: [] }),
+    getRunLogsBatch: async () => ({ runs: {} }),
     purgeActivity: async () => ({}),
   },
   isReplicaMode: () => false,
@@ -51,7 +52,7 @@ describe('Logs with the real store', () => {
     const calls = []
     http.getActivity = vi.fn(async (limit, category, beforeId) => {
       calls.push({ limit, beforeId })
-      if (beforeId === undefined) return page(100, BATCH) // newest page: a full page, so hasMore
+      if (!beforeId) return page(100, BATCH) // newest page (before_id 0): a full page, so hasMore
       // The background full-history load (silent) and the reader's scroll
       // fetch (not silent) both continue from the cursor; both fail.
       throw new Error('older page unavailable')

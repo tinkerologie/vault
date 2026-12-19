@@ -631,23 +631,30 @@
       + Test button, ~340px content + 40px card padding ≈ 380px). Grids
       drop from N columns to N-1 when the viewport can't fit N×380px;
       cards then stretch via 1fr to fill whatever room is available.
+      items-start sizes each card to its own content instead of the
+      tallest card in its row, so short cards carry no blank band (#940).
     -->
-    <div class="grid grid-cols-[repeat(auto-fit,minmax(min(380px,100%),1fr))] gap-4">
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(min(380px,100%),1fr))] items-start gap-4">
       {#each destinations as dest (dest.id)}
         {@const cfg = parseConfig(dest.config)}
         {@const tr = testResults.get(dest.id)}
         {@const depUsage = depCounts.get(dest.id) || { primary: 0, secondary: 0 }}
         {@const jobCount = depUsage.primary + depUsage.secondary}
-        <div class="bg-surface-2 border border-border rounded-xl p-5 hover:border-vault/30 hover:shadow-sm transition-all flex flex-col">
-          <div class="flex flex-wrap items-start justify-between gap-2 mb-3">
+        <div class="bg-surface-2 border border-border rounded-xl p-5 hover:border-vault/30 hover:shadow-sm transition-all flex flex-col" data-storage-card>
+          <!--
+            Fixed header (#940): the identity row truncates the user-chosen
+            name, and the actions sit on their own unwrapped row below it, so
+            the actions keep the same offset whatever the name's length.
+          -->
+          <div class="flex flex-col gap-2 mb-3">
             <div class="flex items-center gap-3 min-w-0">
               <div class="w-10 h-10 rounded-lg bg-surface-3 flex items-center justify-center shrink-0">
                 <svg aria-hidden="true" class="w-5 h-5 {storageColors[dest.type] || 'text-text-muted'}" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={storageIcons[dest.type] || storageIcons.local}/>
                 </svg>
               </div>
-              <div class="min-w-0">
-                <h2 class="text-sm font-semibold text-text truncate">{dest.name}</h2>
+              <div class="min-w-0 flex-1">
+                <h2 class="text-sm font-semibold text-text truncate" title={dest.name}>{dest.name}</h2>
                 <div class="flex flex-wrap items-center gap-1.5 mt-0.5">
                   <span class="text-xs text-text-dim uppercase">{dest.type}</span>
                   {#if typeof dest.offsite === 'boolean'}
@@ -668,7 +675,7 @@
                 </div>
               </div>
             </div>
-            <div class="flex flex-wrap items-center gap-1">
+            <div class="flex items-center gap-1 -ml-2" data-storage-card-actions>
               <!-- Browse is read-only, so it stays available in replica mode. -->
               <button onclick={() => browseDest = dest} class="flex items-center gap-1 px-2 py-1.5 max-lg:min-h-11 text-xs font-medium text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Browse files" aria-label="Browse destination files: {dest.name}">
                 <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.folder}/></svg>
@@ -902,7 +909,7 @@
             </div>
           {/if}
 
-          <div class="flex items-center gap-2 pt-3 border-t border-border mt-auto">
+          <div class="flex items-center gap-2 pt-3 border-t border-border" data-storage-card-footer>
             <span class="text-xs text-text-dim whitespace-nowrap" title={formatDate(dest.created_at)}>Added {formatDateCompact(dest.created_at)}</span>
             {#if jobCount > 0}
               <span

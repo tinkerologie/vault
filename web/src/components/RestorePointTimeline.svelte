@@ -1,5 +1,5 @@
 <script>
-  import { formatBytes, formatDate, plural, relTime, itemTypeCountLabel } from '../lib/utils.js'
+  import { formatBytes, formatDate, formatTime, plural, relTime, itemTypeCountLabel } from '../lib/utils.js'
   import { getPointCoverage, getPointContainerImageInfo } from '../lib/restore-plan.js'
   import { resolveRestorePointDestName } from '../lib/multi-dest.js'
   import { isEmbedded } from '../lib/runtime-config.js'
@@ -57,12 +57,13 @@
 
   const uid = $props.id()
 
-  // Type marker: ● full / ◐ differential / ○ incremental.
+  // Type marker: ● full / ● differential (second hue) / ○ incremental.
+  // Categorical hues, not amber or a status colour (#937).
   function dotClass(rp) {
     const t = (rp.backup_type || '').toLowerCase()
-    if (t === 'full') return 'bg-vault border-vault'
-    if (t === 'differential') return 'bg-warning border-warning'
-    return 'bg-transparent border-vault' // incremental
+    if (t === 'full') return 'bg-hue-blue-bg border-hue-blue-bg'
+    if (t === 'differential') return 'bg-hue-purple-bg border-hue-purple-bg'
+    return 'bg-transparent border-hue-blue-bg' // incremental
   }
 
   function dayKey(d) {
@@ -75,8 +76,9 @@
     if (k === dayKey(new Date(today.getTime() - 86400000))) return 'Yesterday'
     return d.toLocaleDateString([], { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })
   }
+  // The Unraid time format, as History shows it (#928).
   function timeLabel(d) {
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    return formatTime(d)
   }
   // Normalise metadata item count to a number, or null when absent/unknown.
   function itemCountOf(rp) {
@@ -190,7 +192,7 @@
             >
               <span
                 aria-hidden="true"
-                class="block w-full rounded-t transition-colors {d.hasFull ? 'bg-vault/70 group-hover:bg-vault' : 'border-2 border-b-0 border-vault bg-transparent group-hover:bg-vault/20'}"
+                class="block w-full rounded-t transition-colors {d.hasFull ? 'bg-text-dim group-hover:bg-text-muted' : 'border-2 border-b-0 border-text-dim bg-transparent group-hover:bg-text-dim/20'}"
                 style="height: {Math.max(8, Math.round((d.size / maxDaySize) * 100))}%"
               ></span>
             </button>
@@ -203,8 +205,8 @@
         {/each}
       </div>
       <p class="flex items-center gap-3 flex-wrap text-xs text-text-dim mt-1">
-        <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm bg-vault/70"></span>Includes a full backup</span>
-        <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm border-2 border-vault"></span>Incremental only</span>
+        <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm bg-text-dim"></span>Includes a full backup</span>
+        <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block w-2.5 h-2.5 rounded-sm border-2 border-text-dim"></span>Incremental only</span>
       </p>
     </div>
   {/if}
@@ -230,16 +232,18 @@
           <li class="relative flex items-stretch gap-1 bg-surface-2 border rounded-lg transition-colors
               {selected ? 'border-vault ring-1 ring-vault' : recommended ? 'border-vault/40 hover:border-vault/60' : 'border-border hover:border-vault/30'}">
             <!-- timeline node -->
-            <span class="absolute -left-[1.30rem] top-4 w-2.5 h-2.5 rounded-full border-2 {dotClass(rp)}" aria-hidden="true"></span>
+            <span class="absolute -left-[1.30rem] top-4 w-2.5 h-2.5 rounded-full border-2 {dotClass(rp)}" data-backup-type-marker={(rp.backup_type || 'incremental').toLowerCase()} aria-hidden="true"></span>
 
-            <!-- The point is one pressed/not-pressed button; its actions sit beside it, never inside (#704). -->
-            <button
-              type="button"
-              aria-pressed={selected}
-              aria-label={pointLabel(rp)}
-              aria-describedby="{uid}-rp-{rp.id}"
-              onclick={() => onSelect?.(rp)}
-              class="flex-1 min-w-0 text-left p-3 rounded-lg cursor-pointer"
+            <!-- The point is one pressed/not-pressed button; its actions sit beside it, never inside (#704).
+                 Without onSelect (a Job's Restore Points list, #936) nothing is chosen, so it is plain content. -->
+            <svelte:element
+              this={onSelect ? 'button' : 'div'}
+              type={onSelect ? 'button' : undefined}
+              aria-pressed={onSelect ? selected : undefined}
+              aria-label={onSelect ? pointLabel(rp) : undefined}
+              aria-describedby={onSelect ? `${uid}-rp-${rp.id}` : undefined}
+              onclick={onSelect ? () => onSelect(rp) : undefined}
+              class="flex-1 min-w-0 text-left p-3 rounded-lg {onSelect ? 'cursor-pointer' : ''}"
             >
               <span id="{uid}-rp-{rp.id}" class="block">
                 <span class="flex items-center gap-2 min-w-0 flex-wrap">
@@ -325,7 +329,7 @@
                     {#if coverage.isLegacy}
                       <span class="px-1.5 py-0.5 rounded bg-surface-3 text-text-muted">Item list not recorded for this backup</span>
                     {:else if coverage.coversAll}
-                      <span class="text-hue-emerald font-medium">{coverageText(coverage)}</span>
+                      <span class="text-text font-medium">{coverageText(coverage)}</span>
                     {:else}
                       <span class="text-hue-amber font-medium">{coverageText(coverage)}</span>
                     {/if}
@@ -350,7 +354,7 @@
                   </span>
                 {/if}
               </span>
-            </button>
+            </svelte:element>
 
             {#if drills?.canDrill(rp) || onDelete}
               <div class="shrink-0 flex items-start gap-1 p-2">

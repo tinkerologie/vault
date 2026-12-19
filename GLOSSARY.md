@@ -197,7 +197,7 @@ A discovered, non-ignored item with no record of protection. The recovery summar
 _Avoid_: assuming every view reports the same count
 
 **Ignored Item**:
-A discovered item explicitly excluded by the operator from backup protection tracking and automatic container inclusion.
+A container or VM explicitly excluded by the operator from backup protection tracking and automatic container inclusion. The Ignored Item persists after its container or VM is removed; Settings lists it as not found on this server, and protection counts on the Dashboard and Disaster Recovery leave it out and name the difference.
 _Avoid_: excluded path, stale item, unprotected item
 
 **Offsite Copy**:

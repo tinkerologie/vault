@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -191,7 +192,7 @@ func TestDurationDrift(t *testing.T) {
 				tc.status, tc.itemsDone,
 			)
 			got, err := det.Evaluate(ec)
-			if err != nil {
+			if err != nil && !(tc.wantNil && errors.Is(err, ErrNoSignal)) {
 				t.Fatalf("Evaluate() error: %v", err)
 			}
 			if tc.wantNil {
@@ -283,8 +284,8 @@ func TestDurationDrift_FloorSuppression(t *testing.T) {
 	}
 
 	got, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("Evaluate() error: %v", err)
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("Evaluate() error: %v, want ErrNoSignal", err)
 	}
 	if len(got) != 0 {
 		t.Fatalf("expected nil (floor suppressed), got %+v", got)
@@ -318,8 +319,8 @@ func TestDurationDrift_NilDurationSeconds(t *testing.T) {
 	}
 
 	got, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("Evaluate() error: %v", err)
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("Evaluate() error: %v, want ErrNoSignal", err)
 	}
 	if len(got) != 0 {
 		t.Fatalf("want nil for nil DurationSeconds, got %+v", got)

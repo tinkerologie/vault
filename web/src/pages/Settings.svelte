@@ -22,7 +22,10 @@
   import { getSubpath, navigate, onBeforeLeave } from '../lib/router.svelte.js'
   import { snapshot, guardUnload } from '../lib/unsaved.js'
   import { ICONS, ITEM_TYPE_ICONS } from '../lib/icons.js'
+  import InlineNotice from '../components/InlineNotice.svelte'
+  import { splitIgnoredItems } from '../lib/protection.js'
   import Switch from '../components/Switch.svelte'
+  import SavedAutomatically from '../components/SavedAutomatically.svelte'
   import NotificationChannels from '../components/notifications/NotificationChannels.svelte'
   import GlobalDeadMansSwitch from '../components/deadMansSwitch/GlobalDeadMansSwitch.svelte'
 
@@ -159,6 +162,17 @@
   let ignoredItemsLoading = $state(false)
   let ignoredItemsError = $state('')
   let removingIgnoredKey = $state('')
+  // Keys of Ignored Items whose container or VM discovery no longer lists (#929).
+  // Discovery results for labelling Ignored Items (#929); null until loaded.
+  let ignoredDiscovery = $state.raw(null)
+  // Labelled by the same rule as the Dashboard and Disaster Recovery, so a
+  // type whose tracking is off is never called not found.
+  let ignoredNotFound = $derived(ignoredDiscovery
+    ? new Set(splitIgnoredItems(ignoredItems.map((it) => `${it.item_type}:${it.item_name}`), {
+      ...ignoredDiscovery,
+      enabled: { containers: containerBackupOn, vms: vmBackupOn },
+    }).notFound)
+    : new Set())
 
   // About card state (merged into the existing "About Vault" card).
   /** @type {Array<{ version: string, date?: string, sections: Record<string, string[]> }>} */
@@ -307,10 +321,22 @@
     try {
       const list = await api.listIgnoredItems()
       ignoredItems = Array.isArray(list) ? list : []
+      if (ignoredItems.length > 0) checkIgnoredItemsPresent()
     } catch (e) {
       ignoredItemsError = e.message || 'Could not load ignored items'
     } finally {
       ignoredItemsLoading = false
+    }
+  }
+
+  // Not awaited: the list shows at once and the labels follow. A failed or
+  // unavailable discovery labels nothing, since absence is then unknown.
+  async function checkIgnoredItemsPresent() {
+    const lookup = (fn) => Promise.resolve().then(() => fn()).catch(() => ({ items: [], available: false }))
+    const [cRes, vRes] = await Promise.all([lookup(api.listContainers), lookup(api.listVMs)])
+    ignoredDiscovery = {
+      discovered: { containers: cRes?.items, vms: vRes?.items },
+      available: { containers: cRes?.available !== false, vms: vRes?.available !== false },
     }
   }
 
@@ -1222,9 +1248,12 @@
       {#if activeTab === 'general'}
 
       <!-- Appearance / Theme -->
-      <div id="set-appearance" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-appearance" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
-          <h2 class="text-base font-semibold text-text">Appearance</h2>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h2 class="text-base font-semibold text-text">Appearance</h2>
+            <SavedAutomatically />
+          </div>
         </div>
         <div class="px-5 py-4 space-y-4">
           <!-- Theme Style -->
@@ -1283,10 +1312,13 @@
         </div>
       </div>
 
-      <!-- Backup Targets -->
-      <div id="set-targets" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <!-- Protection Tracking -->
+      <div id="set-tracking" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
-          <h2 class="text-base font-semibold text-text">Backup Targets</h2>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h2 class="text-base font-semibold text-text">Protection Tracking</h2>
+            {#if !readOnly}<SavedAutomatically />{/if}
+          </div>
           <p class="text-xs text-text-muted mt-0.5">Select what Vault should monitor. Disabled items won't show as unprotected on Dashboard or Recovery.</p>
         </div>
         <div class="divide-y divide-border">
@@ -1346,13 +1378,15 @@
       </div>
 
       <!-- Ignored Items (#834) -->
-      <div id="set-ignored-items" class="bg-surface-2 border border-border rounded-xl overflow-hidden" data-ignored-items-settings>
+      <div id="set-ignored-items" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden" data-ignored-items-settings>
         <div class="px-5 py-4 border-b border-border flex items-center justify-between gap-2">
           <div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
             <h2 class="text-base font-semibold text-text">
-              Ignored Items{#if ignoredItems.length > 0} <span class="text-sm font-normal text-text-dim tabular-nums">({ignoredItems.length})</span>{/if}
-            </h2>
-            <p class="text-xs text-text-muted mt-0.5">Containers and VMs excluded from backup protection tracking and automatic container inclusion. Includes persisted entries for items no longer on this server.</p>
+                Ignored Items{#if ignoredItems.length > 0} <span class="text-sm font-normal text-text-dim tabular-nums">({ignoredItems.length})</span>{/if}
+              </h2>
+            </div>
+            <p class="text-xs text-text-muted mt-0.5">Containers and VMs excluded from backup protection tracking and automatic container inclusion. The Dashboard and Disaster Recovery count only the ones on this server; un-ignore any marked Not found on this server to remove them.</p>
           </div>
         </div>
         <div class="p-5">
@@ -1378,6 +1412,9 @@
                     {#if item.created_at}
                       <span class="text-2xs text-text-dim tabular-nums shrink-0">Ignored {formatDate(item.created_at)}</span>
                     {/if}
+                    {#if ignoredNotFound.has(key)}
+                      <span class="text-2xs px-1.5 py-0.5 rounded border border-border text-text-muted shrink-0" data-ignored-not-found>Not found on this server</span>
+                    {/if}
                   </div>
                   {#if !readOnly}
                     <button
@@ -1398,9 +1435,12 @@
       </div>
 
       <!-- Dashboard -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
-          <h2 class="text-base font-semibold text-text">Dashboard</h2>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h2 class="text-base font-semibold text-text">Dashboard</h2>
+            {#if !readOnly}<SavedAutomatically />{/if}
+          </div>
           <p class="text-xs text-text-muted mt-0.5">Control which optional panels appear on the Dashboard.</p>
         </div>
         <div class="divide-y divide-border">
@@ -1439,7 +1479,7 @@
       {#if activeTab === 'engine'}
 
       <!-- Retry policy -->
-      <div id="set-retry" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-retry" data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-retry-policy-heading"><span id="settings-retry-policy-heading">Retry Policy</span> <Tooltip label="Retry Policy" text="Failed runs are retried in the background with the delays below before being marked permanently failed. Individual jobs can override these defaults." /></h2>
           <p class="text-xs text-text-muted mt-0.5">How failed runs are retried before being marked permanently failed.</p>
@@ -1490,7 +1530,7 @@
       </div>
 
       <!-- Adaptive Upload Throttling (issue #237) -->
-      <div id="set-throttle" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-throttle" data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-upload-throttling-heading"><span id="settings-upload-throttling-heading">Upload Throttling</span> <Tooltip label="Upload Throttling" text="When enabled, Vault continuously measures non-Vault traffic on the network link and slows its own uploads so streaming services like Plex or Jellyfin keep their bandwidth. Vault speeds back up when the link goes quiet." /></h2>
           <p class="text-xs text-text-muted mt-0.5">Automatically yield upload bandwidth to other services using your internet link.</p>
@@ -1541,7 +1581,7 @@
       </div>
 
       <!-- Backup Exclusions (issues #257, #258) -->
-      <div id="set-exclusions" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-exclusions" data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-backup-exclusions-heading"><span id="settings-backup-exclusions-heading">Backup Exclusions</span> <Tooltip label="Backup Exclusions" text="Paths listed here are skipped by every folder and container backup, so you don't have to repeat them on each job. They are added to whatever a job already excludes rather than replacing it." /></h2>
           <p class="text-xs text-text-muted mt-0.5">Skip the same paths everywhere, without editing every job.</p>
@@ -1584,7 +1624,7 @@
       </div>
 
       <!-- Dedup Compaction Threshold -->
-      <div id="set-dedup" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-dedup" data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-dedup-compaction-heading"><span id="settings-dedup-compaction-heading">Dedup Compaction</span> <Tooltip label="Dedup Compaction" text="With deduplication on, deleting backups leaves gaps inside storage files. 'Run cleanup' rewrites a file once this % of it is wasted space, reclaiming it. Recommended: 50. Lower reclaims sooner (more rewriting); 100 never compacts." /></h2>
           <p class="text-xs text-text-muted mt-0.5">Threshold for repacking partially-dead dedup packs during cleanup.</p>
@@ -1630,7 +1670,7 @@
       </div>
 
       <!-- Anomaly Detection -->
-      <div id="set-anomaly" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-anomaly" data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-anomaly-detection-heading"><span id="settings-anomaly-detection-heading">Anomaly Detection</span> <Tooltip label="Anomaly Detection" text="Vault monitors backup size, duration, and reliability for statistical anomalies. Anomalies are surfaced in the Anomalies page and optionally sent as notifications." /></h2>
           <p class="text-xs text-text-muted mt-0.5">Automatically detect unusual patterns in backup behaviour.</p>
@@ -1706,9 +1746,12 @@
 
       <!-- Replication -->
       {#if health?.mode !== 'replica'}
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
-          <h2 class="text-base font-semibold text-text" aria-labelledby="settings-replication-heading"><span id="settings-replication-heading">Replication</span> <Tooltip label="Replication" text="Replication mirrors backups to other Vault instances. Disable to hide the Replication page and pause all scheduled replication syncs." /></h2>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h2 class="text-base font-semibold text-text" aria-labelledby="settings-replication-heading"><span id="settings-replication-heading">Replication</span> <Tooltip label="Replication" text="Replication mirrors backups to other Vault instances. Disable to hide the Replication page and pause all scheduled replication syncs." /></h2>
+            {#if !readOnly}<SavedAutomatically />{/if}
+          </div>
           <p class="text-xs text-text-muted mt-0.5">Show the Replication page and run scheduled replication syncs.</p>
         </div>
         <div class="divide-y divide-border">
@@ -1735,9 +1778,12 @@
       {#if activeTab === 'system'}
 
       <!-- Storage & Daemon Logging -->
-      <div id="set-logging" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-logging" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
-          <h2 class="text-base font-semibold text-text" aria-labelledby="settings-logging-heading"><span id="settings-logging-heading">Logging</span> <Tooltip label="Logging" text="Configure log output verbosity for the Vault daemon and storage adapters." /></h2>
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h2 class="text-base font-semibold text-text" aria-labelledby="settings-logging-heading"><span id="settings-logging-heading">Logging</span> <Tooltip label="Logging" text="Configure log output verbosity for the Vault daemon and storage adapters." /></h2>
+            {#if !readOnly}<SavedAutomatically />{/if}
+          </div>
           <p class="text-xs text-text-muted mt-0.5">Control daemon log levels and verbose storage tracing.</p>
         </div>
         <div class="divide-y divide-border">
@@ -1794,7 +1840,7 @@
       <!-- === SECURITY TAB === -->
       {#if activeTab === 'security'}
       <!-- Encryption -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-encryption-heading"><span id="settings-encryption-heading">Encryption</span> <Tooltip label="Encryption" text="Uses age encryption. Each job must opt in individually. The passphrase is irrecoverable if lost – store it safely." /></h2>
         </div>
@@ -1856,7 +1902,7 @@
               {:else}
                 <div class="space-y-3 max-w-sm">
                   <p class="text-sm font-medium text-text">Change encryption key</p>
-                  <p class="text-xs text-warning">Existing encrypted backups will still require the old passphrase to restore.</p>
+                  <InlineNotice tone="warning">Existing encrypted backups will still require the old passphrase to restore.</InlineNotice>
                   <div>
                     <label for="change-pass" class="block text-xs font-medium text-text-muted mb-1">New passphrase</label>
                     <PasswordInput id="change-pass" bind:value={changeNewPass} bind:show={showChangePassphrase} toggleLabel="Show passphrases" class="w-full px-3 py-2 max-lg:min-h-11 text-sm bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted" />
@@ -1928,7 +1974,7 @@
       </div>
 
       <!-- Server key (vault.key), #451 -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-server-key-heading"><span id="settings-server-key-heading">Server key</span> <Tooltip label="Server key" text="vault.key seals deduplicated backups and stored credentials. It lives on this server's flash drive." /></h2>
         </div>
@@ -1939,9 +1985,9 @@
               Keep a copy somewhere other than this server. If the flash drive is lost, deduplicated backups open only with
               this file, or with the Backup Passphrase if one was set when they ran.
             </p>
-            <p class="text-xs text-warning mt-1">Anyone with this file and access to your backup storage can read your deduplicated backups.</p>
+            <InlineNotice tone="warning" class="mt-1">Anyone with this file and access to your backup storage can read your deduplicated backups.</InlineNotice>
             {#if !encryptionEnabled}
-              <p class="text-xs text-danger mt-1">No Backup Passphrase is set, so this file is the only way to open your deduplicated backups if this server is lost.</p>
+              <InlineNotice tone="danger" class="mt-1">No Backup Passphrase is set, so this file is the only way to open your deduplicated backups if this server is lost.</InlineNotice>
             {/if}
           </div>
           {#if !isRemoteKeyClient()}
@@ -1957,7 +2003,7 @@
       </div>
 
       <!-- API Access -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-api-access-heading"><span id="settings-api-access-heading">API Access</span> <Tooltip label="API Access" text="Only needed for replication between Vault servers, and for Home Assistant when Vault is bound to this server&apos;s LAN IP. Using Vault from the Unraid web UI never needs a key." /></h2>
         </div>
@@ -2060,7 +2106,7 @@
       {#if activeTab === 'general'}
 
       <!-- Docker Appdata Path -->
-      <div id="set-appdata" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-appdata" data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-docker-appdata-path-heading"><span id="settings-docker-appdata-path-heading">Docker Appdata Path</span> <Tooltip label="Docker Appdata Path" text="The root directory where Docker containers store their configuration and runtime data on Unraid. Container backup jobs derive included mounts from this path by default." /></h2>
           <p class="text-xs text-text-muted mt-0.5">Where Docker container configurations live. Non-appdata mounts are excluded from container backups by default to prevent accidental multi-terabyte media backups.</p>
@@ -2091,7 +2137,7 @@
 
       <!-- Staging Directory -->
       {#if stagingInfo}
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text" aria-labelledby="settings-temporary-work-area-heading"><span id="settings-temporary-work-area-heading">Temporary Work Area</span> <Tooltip label="Temporary Work Area" text="The staging directory is where Vault temporarily assembles backup archives before sending them to the final storage destination." /></h2>
           <p class="text-xs text-text-muted mt-0.5">Where Vault assembles backup files before transferring them to storage.</p>
@@ -2139,10 +2185,7 @@
             </div>
             {@render unsavedNote(dirty.staging, 'staging', 'mt-2')}
             {#if stagingInfo.drill_staging_warning}
-              <p class="mt-2 flex items-start gap-1.5 text-xs text-warning" role="status" data-drill-staging-warning>
-                <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
-                <span>{stagingInfo.drill_staging_warning}. Backups can still use this location.</span>
-              </p>
+              <InlineNotice tone="warning" class="mt-2" role="status" data-drill-staging-warning>{stagingInfo.drill_staging_warning}. Backups can still use this location.</InlineNotice>
             {/if}
             {#if stagingInfo.override && !readOnly}
               <button onclick={resetStagingOverride} disabled={stagingSaving} class="mt-2 text-xs text-vault-text hover:underline">
@@ -2157,16 +2200,16 @@
       {/if}
 
       <!-- Restore Drills moved to the Disaster Recovery page (#855). -->
-      <div id="set-restore-drills" class="bg-surface-2 border border-border rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center gap-3">
+      <div id="set-restore-drills" data-save-model="none" class="bg-surface-2 border border-border rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center gap-3">
         <div class="flex-1 min-w-0">
           <h2 class="text-base font-semibold text-text">Restore Drills</h2>
           <p class="text-xs text-text-muted mt-0.5">The Restore Drills switch and the limits of the throwaway database containers are on the Disaster Recovery page, next to the drills.</p>
         </div>
-        <a href="#/recovery/drill-settings" class="action-link hit-target self-start sm:self-auto shrink-0 text-sm text-vault-text hover:underline font-medium">Open Drill settings</a>
+        <a href="#/recovery/drill-settings" class="action-link hit-target self-start sm:self-auto shrink-0 text-sm text-vault-text hover:underline font-medium">Open Drill settings in Disaster Recovery</a>
       </div>
 
       <!-- History Retention -->
-      <div id="set-history" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-history" data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 id="set-history-heading" class="text-base font-semibold text-text">History Retention</h2>
           <p class="text-xs text-text-muted mt-0.5">How long to keep backup/restore run history. Recoverable backups are not affected - they follow each job's own retention.</p>
@@ -2199,7 +2242,7 @@
       {#if activeTab === 'system'}
 
       <!-- Server Info -->
-      <div id="set-server" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-server" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">Server Information</h2>
         </div>
@@ -2227,7 +2270,7 @@
       <!-- === REFERENCE TAB === -->
       {#if activeTab === 'reference'}
       <!-- Online documentation -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">Documentation</h2>
         </div>
@@ -2245,7 +2288,7 @@
       </div>
 
       <!-- Compression Info -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">Compression Guide</h2>
         </div>
@@ -2302,7 +2345,7 @@
       </div>
 
       <!-- Backup Type Guide -->
-      <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">Backup Type Guide</h2>
         </div>
@@ -2349,7 +2392,7 @@
 
       <!-- Database Location -->
       {#if databaseInfo}
-      <div id="set-database" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-database" data-save-model={databaseInfo.mode === 'hybrid' && !isReplicaMode() ? undefined : 'none'} class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">Database Location</h2>
           <p class="text-xs text-text-muted mt-0.5">Vault's database tracks your jobs, schedules, and restore points. The storage mode determines where this data is written.</p>
@@ -2394,11 +2437,14 @@
           {/if}
         </div>
         {#if databaseInfo.mode === 'hybrid' && !isReplicaMode()}
-        <div class="px-5 py-4 border-t border-border flex items-start justify-between gap-4">
+        <div data-save-model="auto" class="px-5 py-4 border-t border-border flex items-start justify-between gap-4">
           <div class="space-y-1">
-            <div class="flex items-center gap-1.5">
-              <span class="text-sm font-medium text-text">USB Database Shadow</span>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span class="flex items-center gap-1.5">
+              <span data-save-model-title class="text-sm font-medium text-text">USB Database Shadow</span>
               <Tooltip label="USB Database Shadow" text="Keeps a shadow copy of Vault's own database (vault.db.backup) on the boot flash drive for pool-loss recovery. It is not a Flash Drive Backup: to back up the flash drive itself, add the Flash Drive to a backup job. Your mounted pool Configuration Snapshot and any remote Database Backups are stored separately." />
+              </span>
+              {#if !readOnly}<SavedAutomatically />{/if}
             </div>
             <p class="text-xs text-text-muted">
               Keep a shadow copy on the boot flash drive. Disabling removes the boot-device recovery copy (<code class="font-mono">vault.db.backup</code>), while your mounted pool Configuration Snapshot and any remote Database Backups remain separate.
@@ -2421,8 +2467,8 @@
             label="Toggle USB Database Shadow"
           />
         </div>
-        <div class="px-5 py-4 border-t border-border">
-          <span class="text-xs text-text-muted block mb-1.5">Custom save location <Tooltip label="Custom save location" text="Overrides where the persistent database snapshot is saved." /></span>
+        <div data-save-model="explicit" class="px-5 py-4 border-t border-border">
+          <span data-save-model-title class="text-xs text-text-muted block mb-1.5">Custom save location <Tooltip label="Custom save location" text="Overrides where the persistent database snapshot is saved." /></span>
           <p class="text-xs text-text-dim mb-2">Choose where the persistent database copy is stored. Defaults to SSD cache. ZFS zpools are also available as high-performance locations.</p>
           <div class="flex gap-2 items-end">
             <div class="flex-1">
@@ -2453,7 +2499,7 @@
       {/if}
 
       <!-- Memory (issue #500) -->
-      <div id="set-memory" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-memory" data-save-model="explicit" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border flex items-start justify-between gap-3">
           <div>
             <h2 class="text-base font-semibold text-text" aria-labelledby="settings-memory-heading"><span id="settings-memory-heading">Memory</span> <Tooltip label="Memory" text="Live memory and garbage-collector figures for the Vault daemon. Use them to size the memory limit and to spot regressions." /></h2>
@@ -2550,7 +2596,7 @@
       </div>
 
       <!-- Diagnostics -->
-      <div id="set-diagnostics" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-diagnostics" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">Diagnostics</h2>
         </div>
@@ -2577,7 +2623,7 @@
       </div>
 
       <!-- About Vault – single merged card -->
-      <div id="set-about" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <div id="set-about" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">About Vault</h2>
         </div>

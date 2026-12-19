@@ -83,6 +83,94 @@ describe('undefinedColorTokens', () => {
   })
 })
 
+// Status colours on a chart's series, density bar or marker (#937). Amber
+// means act or chosen, green means verified, so a fill that only tells one
+// category or backup type from another uses a hue-* token. Checks the script
+// (series and marker tables), aria-hidden decorative parts (swatches, bars,
+// markers) and SVG shapes. A focus, selected or pressed variant may keep amber.
+const STATUS_FILL = /(?<![\w-])((?:[\w[\]-]+:)*)(?:bg|border(?:-[trblxy])?|fill|stroke|ring|outline)-(?:vault|success|warning|danger|info)(?:\/\d+)?(?![\w-])|--color-(?:vault|success|warning|danger|info)(?![\w-])/g
+const STATE_VARIANT = /focus|selected|pressed|checked/
+const DECORATIVE_PART = /<(?:rect|circle|ellipse|path|line|polyline|polygon)\b(?:[^>{]|\{[^}]*\})*>|<\w+\b(?:[^>{]|\{[^}]*\})*\saria-hidden="true"(?:[^>{]|\{[^}]*\})*>/g
+
+/** [line, token] for every status colour a chart source paints a series, bar or marker with. */
+export function chartStatusFills(source) {
+  const regions = []
+  for (const m of source.matchAll(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi)) regions.push([m.index, m[0]])
+  for (const m of source.matchAll(DECORATIVE_PART)) regions.push([m.index, m[0]])
+  const hits = []
+  for (const [start, text] of regions) {
+    for (const m of text.matchAll(STATUS_FILL)) {
+      if (m[1] && STATE_VARIANT.test(m[1])) continue
+      hits.push(`${source.slice(0, start + m.index).split('\n').length}: ${m[0]}`)
+    }
+  }
+  return hits
+}
+
+describe('chartStatusFills (#937)', () => {
+  it('flags status colours in series tables, marker helpers, decorative parts and SVG fills', () => {
+    const src = [
+      '<script>',
+      "  const CATEGORIES = [{ key: 'vms', color: 'var(--color-vault)' }]",
+      "  function dotClass() { return 'bg-warning border-warning' }",
+      '</script>',
+      '<span aria-hidden="true" class="block {full ? \'bg-vault/70 group-hover:bg-vault\' : \'border-vault\'}"></span>',
+      '<rect x="0" fill="var(--color-success)" />',
+    ].join('\n')
+    expect(chartStatusFills(src)).toEqual([
+      '2: --color-vault', '3: bg-warning', '3: border-warning',
+      '5: bg-vault/70', '5: group-hover:bg-vault', '5: border-vault', '6: --color-success',
+    ])
+  })
+  it('accepts hue and neutral fills, labelled status chips and selected or focus states', () => {
+    const src = [
+      '<script>',
+      "  const CATEGORIES = [{ key: 'vms', color: 'var(--color-hue-purple-bg)' }, { key: 'x', color: 'var(--color-text-dim)' }]",
+      '</script>',
+      '<span aria-hidden="true" class="bg-hue-blue-bg border-hue-blue-bg bg-text-dim focus-visible:ring-vault aria-pressed:bg-vault"></span>',
+      '<li class="{selected ? \'border-vault ring-1 ring-vault\' : \'border-border\'}">',
+      '<span class="bg-success/15 text-success">Verified</span>',
+      '<svg aria-hidden="true" class="w-4 h-4 text-warning" stroke="currentColor"><path d="M0 0" /></svg>',
+    ].join('\n')
+    expect(chartStatusFills(src)).toEqual([])
+  })
+})
+
+// A time of day formatted outside the shared formatter (#928). Every visible,
+// tooltip and spoken time comes from formatTime/formatDateTime in utils.js, so
+// they all follow Unraid's time format. Flags any toLocaleTimeString call and a
+// bare toLocaleString() on a timestamp (a Date, or a name that reads as one);
+// toLocaleString() on a count is number formatting and is fine.
+const DATE_RECEIVER = /(?:\bnew Date\((?:[^()]|\([^()]*\))*\)|\b(?:d|dt|date|when|ts|timestamp|\w*(?:Time|_time|Date|_date|At|_at|Timestamp|_timestamp)))\)?$/
+
+/** [line, call] for every time-of-day formatting call in `source`. */
+export function localTimeCalls(source) {
+  const hits = []
+  for (const m of source.matchAll(/\.toLocaleTimeString\(|\.toLocaleString\(\s*\)/g)) {
+    const before = source.slice(Math.max(0, m.index - 200), m.index)
+    if (m[0].startsWith('.toLocaleString') && !DATE_RECEIVER.test(before)) continue
+    const line = source.slice(0, m.index).split('\n').length
+    hits.push(`${line}: ${source.slice(source.lastIndexOf('\n', m.index) + 1, m.index + m[0].length).trim()}`)
+  }
+  return hits
+}
+
+describe('localTimeCalls (#928)', () => {
+  it('flags time-of-day formatting on a timestamp', () => {
+    expect(localTimeCalls("d.toLocaleTimeString([], { hour: '2-digit' })")).toHaveLength(1)
+    expect(localTimeCalls('{new Date(entry.mod_time).toLocaleString()}')).toHaveLength(1)
+    expect(localTimeCalls('return `${d.toLocaleString()} (${rel})`')).toHaveLength(1)
+    expect(localTimeCalls('created_at.toLocaleString()')).toHaveLength(1)
+  })
+
+  it('accepts counts and date-only formatting', () => {
+    expect(localTimeCalls('{total.toLocaleString()} files')).toEqual([])
+    expect(localTimeCalls('{(rt.num_gc ?? 0).toLocaleString()}')).toEqual([])
+    expect(localTimeCalls('{model.leafCount(i).toLocaleString()}')).toEqual([])
+    expect(localTimeCalls("d.toLocaleDateString(undefined, { month: 'short' })")).toEqual([])
+  })
+})
+
 describe('design-system source guards', () => {
   it('uses only colour tokens app.css defines, in components and lib scripts (#881)', () => {
     const defined = definedColorTokens(readFileSync(join(SRC, 'app.css'), 'utf8'))
@@ -112,6 +200,29 @@ describe('design-system source guards', () => {
   it('renders every switch from the Switch component (#698)', () => {
     expect(findAll(/role="switch"/g, (_m, name) => !name.endsWith('Switch.svelte'))).toEqual([])
     expect(findAll(/class="sr-only peer"/g, (_m, name) => !name.endsWith('Switch.svelte'))).toEqual([])
+  })
+
+  it('colours chart series, density bars and markers with hues, not status tokens (#937)', () => {
+    const charts = FILES.filter(({ name }) => /(^|\/)(\w*Chart|RestorePointTimeline)\.svelte$/.test(name))
+    expect(charts.map(({ name }) => name)).toEqual(expect.arrayContaining(['components/SizeChart.svelte', 'components/RestorePointTimeline.svelte']))
+    const hits = charts.flatMap(({ name, text }) => chartStatusFills(text).map((hit) => `${name}:${hit}`))
+    expect(hits, 'use a hue-* token for a series or marker and a neutral token for a density bar').toEqual([])
+  })
+
+  it('formats times of day only in the shared formatter in utils.js (#928)', () => {
+    const sources = [...FILES, ...scriptFiles(SRC).map((path) => ({ name: relative(SRC, path), text: readFileSync(path, 'utf8') }))]
+    const hits = sources
+      .filter(({ name }) => name !== 'lib/utils.js')
+      .flatMap(({ name, text }) => localTimeCalls(text).map((hit) => `${name}:${hit}`))
+    expect(hits, 'use formatTime or formatDateTime from lib/utils.js').toEqual([])
+  })
+
+  it('calls a Restore Point a Restore Point, not a backup snapshot (#917)', () => {
+    expect(findAll(/backup snapshots?/gi), 'GLOSSARY.md: say Restore Point').toEqual([])
+  })
+
+  it('calls protection tracking by its name, not Backup Targets (#917)', () => {
+    expect(findAll(/Backup Targets/g), 'GLOSSARY.md: "target" is avoided for Destinations').toEqual([])
   })
 
   it('keeps every busy ConfirmDialog worded with a busyLabel (#698)', () => {

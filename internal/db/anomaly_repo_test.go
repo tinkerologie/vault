@@ -61,8 +61,7 @@ func TestAnomalyRepoInsertOpenIdempotent(t *testing.T) {
 		t.Fatalf("GetOpenAnomalyByFingerprint: %v", err)
 	}
 
-	// Resolve it — use a non-existent run ID; ResolveOpenAnomaliesForRun
-	// only filters on job_run_id.  Insert with a run ID so the method works.
+	// A second insert with a run ID must still conflict with the open row.
 	runID := int64(999)
 	a2 := a
 	a2.JobRunID = &runID
@@ -162,12 +161,15 @@ func TestAnomalyRepoGetAnomaly(t *testing.T) {
 	}
 }
 
-// TestAnomalyRepoRefreshOpenAnomaly verifies RefreshOpenAnomaly updates
-// last_seen_at, deviation, and severity, and leaves the rest unchanged.
+// TestAnomalyRepoRefreshOpenAnomaly verifies RefreshOpenAnomaly replaces every
+// per-run field with the latest run's values, so summary, expected, observed
+// and details describe the same run (#921), and leaves first_seen_at alone.
 func TestAnomalyRepoRefreshOpenAnomaly(t *testing.T) {
 	d := setupTestDB(t)
 
 	a := makeAnomaly("fp-refresh")
+	firstExpected := 80.0
+	a.Expected = &firstExpected
 	_, err := d.InsertOpenAnomaly(a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
@@ -179,7 +181,16 @@ func TestAnomalyRepoRefreshOpenAnomaly(t *testing.T) {
 
 	newSeen := open.LastSeenAt.Add(5 * time.Minute)
 	dev := 3.14
-	err = d.RefreshOpenAnomaly(open.ID, 200.0, &dev, newSeen, "critical")
+	expected := 150.0
+	err = d.RefreshOpenAnomaly(open.ID, AnomalyRefresh{
+		Observed:   200.0,
+		Expected:   &expected,
+		Deviation:  &dev,
+		Summary:    "latest summary",
+		Details:    `{"z_score":3.14}`,
+		LastSeenAt: newSeen,
+		Severity:   "critical",
+	})
 	if err != nil {
 		t.Fatalf("RefreshOpenAnomaly: %v", err)
 	}
@@ -190,6 +201,15 @@ func TestAnomalyRepoRefreshOpenAnomaly(t *testing.T) {
 	}
 	if refreshed.Observed != 200.0 {
 		t.Errorf("Observed = %v, want 200.0", refreshed.Observed)
+	}
+	if refreshed.Expected == nil || *refreshed.Expected != 150.0 {
+		t.Errorf("Expected = %v, want &150", refreshed.Expected)
+	}
+	if refreshed.Summary != "latest summary" {
+		t.Errorf("Summary = %q, want the latest run's", refreshed.Summary)
+	}
+	if refreshed.Details != `{"z_score":3.14}` {
+		t.Errorf("Details = %q, want the latest run's", refreshed.Details)
 	}
 	if refreshed.Severity != "critical" {
 		t.Errorf("Severity = %q, want critical", refreshed.Severity)
@@ -232,80 +252,87 @@ func TestAnomalyRepoGetOpenAnomalyByFingerprint(t *testing.T) {
 	}
 }
 
-// TestAnomalyRepoResolveOpenAnomaliesForRun verifies that only open rows
-// with the matching run ID AND matching severity are resolved, and that
-// open rows with different severities are left untouched.
-func TestAnomalyRepoResolveOpenAnomaliesForRun(t *testing.T) {
+// TestAnomalyRepoResolveAnomaliesAfterCleanRun verifies that a clean run R
+// of Job J resolves only the open info/warning Anomalies of Job J that the
+// named detectors raised on an earlier run (#942): an earlier run's row
+// carries the earlier run's id, never R's.
+func TestAnomalyRepoResolveAnomaliesAfterCleanRun(t *testing.T) {
 	d := setupTestDB(t)
 
-	runID := int64(42)
-	otherRunID := int64(99)
+	const jobID, otherJobID = int64(1), int64(2)
+	earlier, clean, later := int64(49), int64(50), int64(51)
 
-	// Row 1: severity=warning, runID=42 → should be resolved.
-	a1 := makeAnomaly("fp-resolve-1")
-	a1.Severity = "warning"
-	a1.JobRunID = &runID
-	_, err := d.InsertOpenAnomaly(a1)
+	insert := func(fp string, mutate func(*Anomaly)) {
+		t.Helper()
+		a := makeAnomaly(fp)
+		a.ScopeID = jobID
+		a.JobRunID = &earlier
+		mutate(&a)
+		if _, err := d.InsertOpenAnomaly(a); err != nil {
+			t.Fatalf("insert %s: %v", fp, err)
+		}
+	}
+	insert("fp-warn-earlier", func(a *Anomaly) {})
+	insert("fp-info-earlier", func(a *Anomaly) { a.Severity = "info" })
+	insert("fp-other-job", func(a *Anomaly) { a.ScopeID = otherJobID })
+	insert("fp-critical", func(a *Anomaly) { a.Severity = "critical" })
+	insert("fp-later-run", func(a *Anomaly) { a.JobRunID = &later })
+	insert("fp-same-run", func(a *Anomaly) { a.JobRunID = &clean })
+	insert("fp-no-run", func(a *Anomaly) { a.JobRunID = nil })
+	insert("fp-destination", func(a *Anomaly) { a.ScopeKind = "destination" })
+	insert("fp-other-detector", func(a *Anomaly) { a.Detector = "restore_drill_failed" })
+
+	resolvedAt := time.Date(2026, 12, 19, 1, 2, 3, 0, time.UTC)
+	n, err := d.ResolveAnomaliesAfterCleanRun(CleanRunResolve{
+		JobID:      jobID,
+		RunID:      clean,
+		Detectors:  []string{"test_detector", "size_drift"},
+		Severities: []string{"info", "warning"},
+		ResolvedAt: resolvedAt,
+	})
 	if err != nil {
-		t.Fatalf("insert a1: %v", err)
+		t.Fatalf("ResolveAnomaliesAfterCleanRun: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("resolved count = %d, want 2", n)
 	}
 
-	// Row 2: severity=critical, runID=42 → should NOT be resolved (not in list).
-	a2 := makeAnomaly("fp-resolve-2")
-	a2.Severity = "critical"
-	a2.JobRunID = &runID
-	_, err = d.InsertOpenAnomaly(a2)
+	for _, fp := range []string{"fp-warn-earlier", "fp-info-earlier"} {
+		if _, err := d.GetOpenAnomalyByFingerprint(fp); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s still open (err %v), want resolved", fp, err)
+		}
+	}
+	for _, fp := range []string{
+		"fp-other-job", "fp-critical", "fp-later-run", "fp-same-run",
+		"fp-no-run", "fp-destination", "fp-other-detector",
+	} {
+		if _, err := d.GetOpenAnomalyByFingerprint(fp); err != nil {
+			t.Errorf("%s should still be open: %v", fp, err)
+		}
+	}
+
+	rows, err := d.ListAnomalies(AnomalyFilter{States: []string{"resolved"}})
 	if err != nil {
-		t.Fatalf("insert a2: %v", err)
+		t.Fatalf("ListAnomalies: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("resolved rows = %d, want 2", len(rows))
+	}
+	for _, r := range rows {
+		if r.ResolvedAt == nil || !r.ResolvedAt.Equal(resolvedAt) {
+			t.Errorf("%s resolved_at = %v, want %v", r.Fingerprint, r.ResolvedAt, resolvedAt)
+		}
 	}
 
-	// Row 3: severity=info, runID=other → should NOT be resolved (wrong run).
-	a3 := makeAnomaly("fp-resolve-3")
-	a3.Severity = "info"
-	a3.JobRunID = &otherRunID
-	_, err = d.InsertOpenAnomaly(a3)
-	if err != nil {
-		t.Fatalf("insert a3: %v", err)
-	}
-
-	resolvedAt := time.Now().UTC()
-	n, err := d.ResolveOpenAnomaliesForRun(runID, []string{"warning", "info"}, resolvedAt)
-	if err != nil {
-		t.Fatalf("ResolveOpenAnomaliesForRun: %v", err)
-	}
-	if n != 1 {
-		t.Errorf("resolved count = %d, want 1 (only a1 matches run+severity)", n)
-	}
-
-	// a1 → resolved.
-	r1, err := d.GetOpenAnomalyByFingerprint("fp-resolve-1")
-	if !errors.Is(err, ErrNotFound) {
-		t.Errorf("fp-resolve-1 should not be open any more; got row %+v, err %v", r1, err)
-	}
-
-	// a2 → still open (severity not in list).
-	r2, err := d.GetOpenAnomalyByFingerprint("fp-resolve-2")
-	if err != nil {
-		t.Errorf("fp-resolve-2 should still be open: %v", err)
-	} else if r2.State != "open" {
-		t.Errorf("fp-resolve-2 state = %q, want open", r2.State)
-	}
-
-	// a3 → still open (different run ID).
-	r3, err := d.GetOpenAnomalyByFingerprint("fp-resolve-3")
-	if err != nil {
-		t.Errorf("fp-resolve-3 should still be open: %v", err)
-	} else if r3.State != "open" {
-		t.Errorf("fp-resolve-3 state = %q, want open", r3.State)
-	}
-
-	// Empty severities → 0 rows, no error.
-	n2, err := d.ResolveOpenAnomaliesForRun(runID, nil, resolvedAt)
-	if err != nil {
-		t.Fatalf("ResolveOpenAnomaliesForRun(empty) error = %v", err)
-	}
-	if n2 != 0 {
-		t.Errorf("expected 0 rows for empty severities, got %d", n2)
+	// No detectors or no severities → nothing to resolve, no error.
+	for _, q := range []CleanRunResolve{
+		{JobID: jobID, RunID: later + 1, Severities: []string{"warning"}, ResolvedAt: resolvedAt},
+		{JobID: jobID, RunID: later + 1, Detectors: []string{"test_detector"}, ResolvedAt: resolvedAt},
+	} {
+		n, err := d.ResolveAnomaliesAfterCleanRun(q)
+		if err != nil || n != 0 {
+			t.Errorf("ResolveAnomaliesAfterCleanRun(%+v) = %d, %v; want 0, nil", q, n, err)
+		}
 	}
 }
 
@@ -881,8 +908,8 @@ func TestAnomalyRepoPruneOldAnomalies(t *testing.T) {
 	old := cutoff.Add(-24 * time.Hour)
 
 	// insertAt inserts an open anomaly seen at seenAt and returns its ID.
-	// runID, when non-nil, is stamped on the row so it can later be resolved
-	// via ResolveOpenAnomaliesForRun.
+	// runID, when non-nil, is stamped on the row so a later clean run can
+	// resolve it via ResolveAnomaliesAfterCleanRun.
 	insertAt := func(fp string, seenAt time.Time, runID *int64) int64 {
 		a := makeAnomaly(fp)
 		a.LastSeenAt = seenAt
@@ -909,16 +936,20 @@ func TestAnomalyRepoPruneOldAnomalies(t *testing.T) {
 	}
 
 	// Old resolved row (state='resolved') — must be deleted. Resolve it
-	// genuinely via ResolveOpenAnomaliesForRun so the state='resolved'
+	// genuinely via ResolveAnomaliesAfterCleanRun so the state='resolved'
 	// branch of PruneOldAnomalies' WHERE-IN is exercised.
 	runID := int64(7001)
 	oldResolvedID := insertAt("fp-prune-old-resolved", old, &runID)
-	n, err := d.ResolveOpenAnomaliesForRun(runID, []string{"warning"}, old)
+	n, err := d.ResolveAnomaliesAfterCleanRun(CleanRunResolve{
+		JobID: 1, RunID: runID + 1,
+		Detectors: []string{"test_detector"}, Severities: []string{"warning"},
+		ResolvedAt: old,
+	})
 	if err != nil {
-		t.Fatalf("ResolveOpenAnomaliesForRun: %v", err)
+		t.Fatalf("ResolveAnomaliesAfterCleanRun: %v", err)
 	}
 	if n != 1 {
-		t.Fatalf("ResolveOpenAnomaliesForRun resolved %d rows, want 1", n)
+		t.Fatalf("ResolveAnomaliesAfterCleanRun resolved %d rows, want 1", n)
 	}
 
 	// Old expected row (state='expected') — must be deleted. mark_expected
@@ -984,7 +1015,7 @@ func TestAnomalyRepoListOrder(t *testing.T) {
 		}
 		ids[i] = row.ID
 	}
-	if err := d.RefreshOpenAnomaly(ids[0], 1, nil, time.Now().UTC(), "critical"); err != nil {
+	if err := d.RefreshOpenAnomaly(ids[0], AnomalyRefresh{Observed: 1, LastSeenAt: time.Now().UTC(), Severity: "critical"}); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 

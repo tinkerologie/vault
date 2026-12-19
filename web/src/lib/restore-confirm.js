@@ -18,9 +18,12 @@ const WRITE_TARGET_LABELS = {
   nvram: () => 'NVRAM',
 }
 
+/** What step 3 says when reading the exact host paths needs the Backup Passphrase (#926). */
+export const PASSPHRASE_FOR_PATHS = 'Enter the Backup Passphrase to see the exact host paths.'
+
 const UNRESOLVED_REASONS = {
-  backup_metadata_locked: 'Enter the encryption passphrase to see the exact paths.',
-  passphrase_required: 'Enter the encryption passphrase to see the exact paths.',
+  backup_metadata_locked: PASSPHRASE_FOR_PATHS,
+  passphrase_required: PASSPHRASE_FOR_PATHS,
   vm_host_unavailable: 'Exact paths could not be checked: the VM host is unavailable.',
   storage_unavailable: 'Exact paths could not be checked: the backup storage is unavailable.',
 }
@@ -59,7 +62,7 @@ function serverTargets(preview, fallback) {
  * a resolved write-targets preview supplies the exact `paths` (#716).
  *
  * @param {{ type?: string, item_type?: string, name?: string, item_name?: string, settings?: any }} item
- * @param {string} [customDestination] the unit's custom destination, if chosen
+ * @param {string} [customDestination] the unit's custom restore location, if chosen
  * @param {object} [preview] the server's write targets for this item
  * @returns {{ path: string | null, description: string, paths?: { path: string, label: string, effect: string }[], domain?: string, unresolved?: string }}
  */
@@ -68,11 +71,11 @@ export function restoreTargetFor(item, customDestination = '', preview = null) {
   const custom = (customDestination || '').trim()
   if (preview && (type === 'container' || type === 'vm')) {
     const fallback = custom
-      ? { path: custom, description: 'Custom destination' }
+      ? { path: custom, description: 'Custom location' }
       : { path: null, description: UNRECORDED_TARGETS[type] }
     return serverTargets({ type, ...preview }, fallback)
   }
-  if (custom) return { path: custom, description: 'Custom destination' }
+  if (custom) return { path: custom, description: 'Custom location' }
   const name = item?.name || item?.item_name || ''
   const settings = parseConfig(item?.settings) || {}
   if ((type === 'folder' || type === 'flash') && typeof settings.path === 'string' && settings.path) {
@@ -84,10 +87,10 @@ export function restoreTargetFor(item, customDestination = '', preview = null) {
 }
 
 /**
- * The typed confirmation for a restore that clears its destination first.
+ * The typed confirmation for a restore that clears its restore location first.
  *
  * @param {{ jobName: string, pointDate: string, targets: { name: string, typeLabel: string, path: string | null, description: string }[] }[]} units
- *   only the units that clear their destination
+ *   only the units that clear their restore location
  * @returns {{ source: { label: string, value: string }[], consequences: string[] }}
  */
 export function clearingRestoreSummary(units) {

@@ -3,12 +3,11 @@
   import { SvelteSet } from 'svelte/reactivity'
   import { api, isReplicaMode } from '../lib/api.js'
   import { formatBytes, formatDate, formatInt, relTime } from '../lib/utils.js'
-  import { classifyProtection, protectedPercent, protectionDot } from '../lib/protection.js'
+  import { classifyProtection, ignoredNotFoundNote, protectedPercent, protectionDot } from '../lib/protection.js'
   import { SERVER_KEY_HREF } from '../lib/backupStatus.js'
   import Spinner from '../components/Spinner.svelte'
   import LoadError from '../components/LoadError.svelte'
   import RecoveryKitExport from '../components/RecoveryKitExport.svelte'
-  import FlashProtectionHint from '../components/FlashProtectionHint.svelte'
   import OffsiteCopyWarning from '../components/OffsiteCopyWarning.svelte'
   import SetupChecklist from '../components/SetupChecklist.svelte'
   import { getSubpath, onBeforeLeave } from '../lib/router.svelte.js'
@@ -143,6 +142,9 @@
   const unprotectedItems = $derived(protection.items.filter(it => it.state === 'unprotected'))
   const pendingItems = $derived(protection.items.filter(it => it.state === 'pending'))
   const ignoredItems = $derived(protection.ignored)
+  // Ignored Items whose container or VM is gone are not counted, but Settings
+  // lists them, so the Ignored section names them (#929).
+  const ignoredNotFoundCount = $derived(protection.ignoredNotFound.length)
   let showIgnoredItems = $state(false)
   let unignoringKey = $state('')
   let unignoreError = $state('')
@@ -150,6 +152,10 @@
   const serverKeyAtRisk = $derived(Boolean(summary?.server_key_at_risk))
   const noOffsiteCopy = $derived(Boolean(summary?.no_offsite_copy))
   const needsAttention = $derived(protection.known && (counts.unprotected + counts.pending + counts.outOfDate > 0))
+  // An unprotected Flash Drive is its own "Before you need it" item (#796,
+  // #918), so the generic unprotected line counts only the other items.
+  const flashUnprotected = $derived(protection.known ? (protection.groups?.flash ?? []).filter((it) => it.state === 'unprotected').length : 0)
+  const otherUnprotected = $derived(counts.unprotected - flashUnprotected)
 
   const plural = (n, one, many = `${one}s`) => `${formatInt(n)} ${n === 1 ? one : many}`
 
@@ -239,24 +245,31 @@
 
   <div id="overview" class="scroll-mt-4"></div>
 
-  <div class="bg-surface-2 border border-border rounded-xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center gap-3">
-    <div class="flex-1">
-      <h2 class="text-sm font-medium text-text">Recovering after a server rebuild?</h2>
-      <p class="text-xs text-text-muted">
-        The Recover Vault wizard reconnects your backup storage and restores your settings step by step.
-      </p>
+  <!-- Recover Vault is the page's one primary action, placed after the steps
+       it carries out; the kit is preparation, so its button is secondary
+       (#918). Both stay available while the plan loads or fails. -->
+  {#snippet recoverActions()}
+    <div class="bg-surface-2 border border-border rounded-xl p-4 mb-6 flex flex-col sm:flex-row sm:items-center gap-3" data-recover-vault>
+      <div class="flex-1">
+        <h2 class="text-sm font-medium text-text">Recovering after a server rebuild?</h2>
+        <p class="text-xs text-text-muted">
+          The Recover Vault wizard reconnects your backup storage and restores your settings step by step.
+        </p>
+      </div>
+      <a href="#/recover" class="btn btn-primary shrink-0 text-center">Recover Vault</a>
     </div>
-    <a href="#/recover" class="btn btn-primary shrink-0 text-center">Recover Vault</a>
-  </div>
 
-  {#if !isReplicaMode()}
-    <RecoveryKitExport exportedAt={settings.dr_kit_exported_at || ''} onexported={afterKitExport} />
-  {/if}
+    {#if !isReplicaMode()}
+      <RecoveryKitExport exportedAt={settings.dr_kit_exported_at || ''} onexported={afterKitExport} />
+    {/if}
+  {/snippet}
 
   {#if loading}
     <Spinner text="Loading recovery plan..." />
+    {@render recoverActions()}
   {:else if error}
     <LoadError title="Couldn't load the recovery plan" message={error} onretry={retry} {retrying} />
+    {@render recoverActions()}
   {:else if plan}
     {#if !isReplicaMode() && summary?.setup_checklist}
       <SetupChecklist checklist={summary.setup_checklist} variant="recovery" open={anchor === 'setup-checklist'} onchange={refreshSummary} />
@@ -289,7 +302,7 @@
             </p>
           {/if}
           <p class="text-xs text-text-dim mt-1 tabular-nums">
-            {plural(counts.total, 'item')} tracked · Vault v{plan.server_info?.vault_version || '?'}
+            {plural(counts.total, 'item')} tracked{#if plan.server_info?.vault_version}{` · Vault v${plan.server_info.vault_version}`}{/if}
           </p>
         </div>
       </div>
@@ -297,8 +310,6 @@
         <div class="mt-4"><LoadError compact title="Couldn't load protection status" onretry={retry} {retrying} /></div>
       {/if}
     </div>
-
-    <FlashProtectionHint {protection} />
 
     <!-- Checklist: what to fix before disaster strikes -->
     {#if serverKeyAtRisk || noOffsiteCopy || needsAttention || plan.warnings?.length > 0}
@@ -321,8 +332,18 @@
           {#if noOffsiteCopy}
             <li class="text-sm text-text"><OffsiteCopyWarning {summary} onchange={refreshSummary} /></li>
           {/if}
-          {#if protection.known && counts.unprotected > 0}
-            <li class="text-xs text-text-muted">• {plural(counts.unprotected, 'item is', 'items are')} not in any backup job</li>
+          {#if flashUnprotected > 0}
+            <li class="text-sm text-text" data-flash-unprotected>
+              <p class="font-medium">Your flash drive is not backed up</p>
+              <p class="text-xs text-text-muted mt-0.5">
+                The USB Database Shadow keeps Vault's own database only. Your array assignments, licence key and plugin settings live in
+                <code class="font-mono">/boot/config</code>, and a new flash drive needs them.
+              </p>
+              <a href="#/jobs" class="action-link hit-target mt-1.5 text-xs text-vault-text hover:underline font-medium">Add the Flash Drive to a backup job →</a>
+            </li>
+          {/if}
+          {#if protection.known && otherUnprotected > 0}
+            <li class="text-xs text-text-muted">• {plural(otherUnprotected, flashUnprotected > 0 ? 'other item is' : 'item is', flashUnprotected > 0 ? 'other items are' : 'items are')} not in any backup job</li>
           {/if}
           {#if protection.known && counts.pending > 0}
             <li class="text-xs text-text-muted">• {plural(counts.pending, 'item is', 'items are')} waiting for a first backup</li>
@@ -334,7 +355,7 @@
             <li class="text-xs text-text-muted">• {w}</li>
           {/each}
         </ul>
-        {#if protection.known && counts.unprotected > 0}
+        {#if protection.known && otherUnprotected > 0}
           <a href="#/jobs" class="action-link hit-target mt-3 text-xs text-vault-text hover:underline font-medium">
             Configure backup jobs →
           </a>
@@ -346,20 +367,11 @@
       <div class="mb-6"><OffsiteCopyWarning {summary} showAcknowledged onchange={refreshSummary} /></div>
     {/if}
 
-    <!-- Restore Drills (#793): proof each database backup restores, with
-         each Job's schedule (#855). Refreshes in place so an open schedule
-         draft survives limits updates (#860). -->
-    <div id="drills" class="scroll-mt-4">
-      <RestoreDrillsCard readOnly={isReplicaMode()} refreshVersion={drillsVersion} ondirtychange={(d) => (scheduleDirty = d)} />
-    </div>
-
-    <!-- Drill settings (#855): the switch and the container limits. -->
-    <div id="drill-settings" class="scroll-mt-4">
-      <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} ondirtychange={(d) => (limitsDirty = d)} />
-    </div>
-
-    <!-- Recovery Steps -->
-    <div class="space-y-4">
+    <!-- Recovery Steps: the plan itself, ahead of drills and settings (#918). -->
+    {#if plan.steps?.length > 0}
+      <h2 class="text-base font-semibold text-text mb-3">Recovery steps</h2>
+    {/if}
+    <div class="space-y-4 mb-8">
       {#each (plan.steps || []) as step (step.step)}
         {@const status = stepStatus(step.status)}
         {@const expandable = step.items?.length > 0}
@@ -432,6 +444,20 @@
       {/each}
     </div>
 
+    {@render recoverActions()}
+
+    <!-- Restore Drills (#793): proof each database backup restores, with
+         each Job's schedule (#855). Refreshes in place so an open schedule
+         draft survives limits updates (#860). -->
+    <div id="drills" class="scroll-mt-4">
+      <RestoreDrillsCard readOnly={isReplicaMode()} refreshVersion={drillsVersion} ondirtychange={(d) => (scheduleDirty = d)} />
+    </div>
+
+    <!-- Drill settings (#855): the switch and the container limits. -->
+    <div id="drill-settings" class="scroll-mt-4">
+      <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} ondirtychange={(d) => (limitsDirty = d)} />
+    </div>
+
     {#snippet itemList(title, description, items, dotClass, rowClass)}
       {#if items.length > 0}
         <div class="bg-surface-2 border border-border rounded-xl mt-8">
@@ -456,11 +482,14 @@
     {@render itemList('Pending first backup', 'In a backup job, but not in any restore point yet. They are backed up on the next run.', pendingItems, protectionDot('pending'), 'bg-surface-3')}
     {@render itemList('Unprotected Items', 'These items are not included in any backup job.', unprotectedItems, protectionDot('unprotected'), 'bg-surface-3')}
 
-    {#if ignoredItems.length > 0}
+    {#if ignoredItems.length > 0 || ignoredNotFoundCount > 0}
       <div class="bg-surface-2 border border-border rounded-xl mt-8 overflow-hidden" data-ignored-section>
         <div class="relative px-5 py-4 flex items-center justify-between gap-3">
           <div class="min-w-0">
             <h3 class="text-base font-semibold text-text">
+              {#if ignoredItems.length === 0}
+                Ignored
+              {:else}
               <button
                 type="button"
                 onclick={() => { showIgnoredItems = !showIgnoredItems }}
@@ -470,12 +499,21 @@
               >
                 Ignored <span class="text-sm font-normal text-text-dim tabular-nums">({formatInt(ignoredItems.length)})</span>
               </button>
+              {/if}
             </h3>
             <p class="text-xs text-text-muted mt-0.5">Excluded from backup protection tracking and automatic container inclusion.</p>
+            {#if ignoredNotFoundCount > 0}
+              <p class="relative z-10 text-xs text-text-muted mt-1">
+                {ignoredNotFoundNote(ignoredNotFoundCount)}
+                <a href="#/settings/general" class="hit-target text-vault-text hover:underline font-medium">Review in Settings → Ignored Items</a>
+              </p>
+            {/if}
           </div>
+          {#if ignoredItems.length > 0}
           <svg aria-hidden="true" class="w-4 h-4 text-text-muted transition-transform shrink-0 {showIgnoredItems ? 'rotate-180' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronDown}/></svg>
+          {/if}
         </div>
-        {#if showIgnoredItems}
+        {#if showIgnoredItems && ignoredItems.length > 0}
           <div id="recovery-ignored-items" class="px-5 pb-5 pt-3 border-t border-border">
             {#if unignoreError}
               <p class="text-xs text-danger mb-3" role="alert">{unignoreError}</p>

@@ -129,7 +129,12 @@ const SCENARIOS: Scenario[] = [
     hash: '#/history',
     heading: 'Backup & Restore History',
     options: { historyRuns: [run(1, 'completed'), run(2, 'failed'), run(3, 'failed', 2)] },
+    // Needs review lives behind "Filters & trends" (#919).
+    prepare: async (page) => {
+      await page.getByRole('button', { name: /^Filters & trends/ }).click();
+    },
     expected: [
+      { role: 'button', name: /^Filters & trends/ },
       { role: 'checkbox', name: 'Needs review' },
       { role: 'button', name: /^Select all needing review/ },
       { role: 'checkbox', name: 'Select run 2 for acknowledgement' },
@@ -175,14 +180,14 @@ const SCENARIOS: Scenario[] = [
     ],
   },
   {
-    // The header view toggles (#888).
+    // The header view toggles (#888), with short labels on a phone (#923).
     name: 'Logs',
     hash: '#/logs',
     heading: 'Logs',
     expected: [
-      { role: 'button', name: 'Wrap: off' },
-      { role: 'button', name: 'Collapse: on' },
-      { role: 'button', name: 'Details: off' },
+      { role: 'button', name: 'Wrap' },
+      { role: 'button', name: 'Collapse' },
+      { role: 'button', name: 'Details' },
       { role: 'button', name: 'More log actions' },
     ],
   },
@@ -202,7 +207,7 @@ const SCENARIOS: Scenario[] = [
     name: 'Settings',
     hash: '#/settings',
     heading: 'Settings',
-    expected: [{ role: 'link', name: 'Open Drill settings' }],
+    expected: [{ role: 'link', name: 'Open Drill settings in Disaster Recovery' }],
   },
 ];
 

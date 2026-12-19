@@ -172,4 +172,45 @@ describe('Dashboard Ignored Items (#834)', () => {
     await fireEvent.click(ignoredToggle)
     expect(screen.queryByRole('button', { name: 'Un-ignore gluetun' })).toBeNull()
   })
+
+  describe('Ignored Items not on this server (#929)', () => {
+    it('names the Ignored Item that discovery no longer lists and links to Settings', async () => {
+      api.getHealthSummary.mockResolvedValue(baseSummary({ ignored_keys: ['container:gluetun', 'container:old-removed-container'] }))
+
+      render(Dashboard)
+
+      expect(await screen.findByText('1 ignored on this server · 1 more not found')).toBeTruthy()
+      await fireEvent.click(screen.getByRole('button', { name: /Show items/ }))
+      expect(await screen.findByRole('button', { name: /Ignored \(1\)/ })).toBeTruthy()
+      const section = document.querySelector('[data-ignored-section]')
+      expect(section.textContent).toContain('1 more Ignored Item is not found on this server.')
+      const link = screen.getByRole('link', { name: /Settings → Ignored Items/ })
+      expect(link.getAttribute('href')).toBe('#/settings/general')
+    })
+
+    it('still points to Settings when every Ignored Item is gone', async () => {
+      api.getHealthSummary.mockResolvedValue(baseSummary({ ignored_keys: ['container:old-a', 'vm:old-vm'] }))
+
+      render(Dashboard)
+
+      expect(await screen.findByText('2 ignored, not found on this server')).toBeTruthy()
+      const section = await waitFor(() => {
+        const el = document.querySelector('[data-ignored-section]')
+        if (!el) throw new Error('no ignored section')
+        return el
+      })
+      expect(section.textContent).toContain('2 more Ignored Items are not found on this server.')
+      expect(screen.queryByRole('button', { name: /Ignored \(/ })).toBeNull()
+    })
+
+    it('keeps the plain count when discovery failed', async () => {
+      api.listContainers.mockResolvedValue({ available: false, items: [] })
+      api.getHealthSummary.mockResolvedValue(baseSummary({ ignored_keys: ['container:old-removed-container'] }))
+
+      render(Dashboard)
+
+      await screen.findByText(/1\/1 protected/)
+      expect(screen.queryByText(/not found/)).toBeNull()
+    })
+  })
 })

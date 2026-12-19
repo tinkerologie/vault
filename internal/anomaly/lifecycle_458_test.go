@@ -1,6 +1,7 @@
 package anomaly
 
 import (
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -63,12 +64,17 @@ func TestLifecycle458_ResolveSoftAnomalies(t *testing.T) {
 	d, ev, hub, _ := newLifecycle458(t)
 	jobID, runID := seedJobAndRun(t, d)
 	ev.persist(makeTestAnomaly(jobID, runID, "size_bytes"))
-	ev.resolveSoftAnomalies(runID)
+	ec := buildTestContext(t, ev, nextRun(t, d, jobID))
+	ev.resolveSoftAnomalies(ec, []string{"stub_detector"})
 	if got := countEvents(t, hub, "anomaly.bulk_resolved"); got != 1 {
 		t.Fatalf("bulk_resolved events = %d, want 1", got)
 	}
+	ev.resolveSoftAnomalies(EvalContext{}, []string{"stub_detector"}) // no Job: nothing to scope
+	if got := countEvents(t, hub, "anomaly.bulk_resolved"); got != 1 {
+		t.Fatalf("bulk_resolved events after empty context = %d, want 1", got)
+	}
 	execSQL(t, d, `ALTER TABLE anomalies RENAME TO anomalies_hidden`)
-	ev.resolveSoftAnomalies(runID) // logged, no panic
+	ev.resolveSoftAnomalies(ec, []string{"stub_detector"}) // logged, no panic
 }
 
 func TestLifecycle458_AckAndBulkAck(t *testing.T) {
@@ -295,8 +301,8 @@ func TestReliability458_VerifyQueryFailureIsNonFatal(t *testing.T) {
 	if err != nil || len(out) != 0 {
 		t.Fatalf("Evaluate = %v, %v", out, err)
 	}
-	if out, err := det.Evaluate(EvalContext{}); out != nil || err != nil {
-		t.Errorf("nil job = %v, %v", out, err)
+	if out, err := det.Evaluate(EvalContext{}); out != nil || !errors.Is(err, ErrNoSignal) {
+		t.Errorf("nil job = %v, %v, want ErrNoSignal", out, err)
 	}
 }
 
@@ -315,8 +321,8 @@ func TestDetectors458_IdentityAndNilGuards(t *testing.T) {
 		}
 	}
 	for _, det := range []Detector{NewDurationDriftDetector(), NewSizeDriftDetector()} {
-		if out, err := det.Evaluate(EvalContext{}); out != nil || err != nil {
-			t.Errorf("%T with empty context = %v, %v", det, out, err)
+		if out, err := det.Evaluate(EvalContext{}); out != nil || !errors.Is(err, ErrNoSignal) {
+			t.Errorf("%T with empty context = %v, %v, want ErrNoSignal", det, out, err)
 		}
 	}
 	// No recent runs: no failure streak.

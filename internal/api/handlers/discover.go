@@ -18,11 +18,36 @@ type DiscoverHandler struct {
 	// tolerated (tests construct the handler bare) and falls back to the
 	// catalog default.
 	db *db.DB
+	// icons answers has_icon for container and VM items (#939). Nil reports
+	// no icon for every item.
+	icons IconLocator
 }
 
 // NewDiscoverHandler creates a new DiscoverHandler.
 func NewDiscoverHandler(database *db.DB) *DiscoverHandler {
 	return &DiscoverHandler{db: database}
+}
+
+// SetIconLocator sets how discovered containers and VMs report has_icon.
+func (h *DiscoverHandler) SetIconLocator(icons IconLocator) {
+	h.icons = icons
+}
+
+// discoveredItem is a discovered container or VM plus whether it has an icon,
+// so the UI never requests one that doesn't exist (#939).
+type discoveredItem struct {
+	engine.BackupItem
+	HasIcon bool `json:"has_icon"`
+}
+
+// withIconFlags adds has_icon to each item. icons may be nil.
+func withIconFlags(items []engine.BackupItem, icons IconLocator) []discoveredItem {
+	icons = requestIcons(icons)
+	out := make([]discoveredItem, len(items))
+	for i, item := range items {
+		out[i] = discoveredItem{BackupItem: item, HasIcon: hasIcon(icons, item.Type, item.Name)}
+	}
+	return out
 }
 
 // labelExclusionsEnabled reports the setting, defaulting to the catalog value
@@ -81,7 +106,7 @@ func (h *DiscoverHandler) ListContainers(w http.ResponseWriter, r *http.Request)
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{
-		"items":     items,
+		"items":     withIconFlags(items, h.icons),
 		"available": true,
 	})
 }
@@ -147,7 +172,7 @@ func (h *DiscoverHandler) ListVMs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{
-		"items":     items,
+		"items":     withIconFlags(items, h.icons),
 		"available": true,
 	})
 }

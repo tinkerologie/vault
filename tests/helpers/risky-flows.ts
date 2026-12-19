@@ -111,7 +111,7 @@ export const RISKY_FLOWS: RiskyFlow[] = [
     isAction: (r) => r.method() === 'POST' && /\/jobs\/\d+\/restore$/.test(r.url()),
     calls: 2,
     source: ['VM Backups', 'Docker & Appdata', 'Backup present on storage: backup files were not found on storage', 'Original location'],
-    loss: ['All 2 selected jobs are submitted, including 1 that failed pre-flight checks', 'Existing data at the destination is overwritten', 'incomplete data'],
+    loss: ['All 2 selected jobs are submitted, including 1 that failed pre-flight checks', 'Existing data at the restore location is overwritten', 'incomplete data'],
     actionUrl: /\/jobs\/\d+\/restore$/,
     afterConfirm: async (page) => {
       await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -163,16 +163,16 @@ export const RISKY_FLOWS: RiskyFlow[] = [
     },
     isAction: (r) => r.method() === 'DELETE' && /\/activity$/.test(r.url()),
     calls: 1,
-    // The mock holds five activity entries, counted when the dialog opens (#888).
+    // The mock holds eight activity entries, counted when the dialog opens (#888).
     source: ['All categories: the entire activity log, not only the filtered rows', 'Log entries'],
-    loss: ['All 5 activity log entries are permanently deleted', 'run logs and restore points are not affected', 'cannot be undone'],
+    loss: ['All 8 activity log entries are permanently deleted', 'run logs and restore points are not affected', 'cannot be undone'],
     actionUrl: /\/activity$/,
     afterConfirm: async (page) => {
       await expect(page.getByRole('dialog')).toHaveCount(0);
       await expect(page.getByText('No logs', { exact: true })).toBeVisible();
     },    // Purge All stays disabled until GET /activity/count answers (#888).
     ready: async (dialog) => {
-      await expect(dialog.getByText('All 5 activity log entries are permanently deleted')).toBeVisible();
+      await expect(dialog.getByText('All 8 activity log entries are permanently deleted')).toBeVisible();
     },
   },
   {

@@ -301,6 +301,14 @@ test.describe('mobile navigation at 375 px (#530)', () => {
     await expect(sheet(page).locator('[aria-current="page"]')).toHaveText('Disaster Recovery');
   });
 
+  test('Migration counts as part of Storage (#938)', async ({ page }) => {
+    await setupVaultMockApi(page);
+    await waitForPage(page, '#/migration', 'AppData Backup Migration');
+    await expect(bar(page).locator('[aria-current="page"]')).toHaveAccessibleName('More');
+    await openSheet(page);
+    await expect(sheet(page).locator('[aria-current="page"]')).toHaveText('Storage');
+  });
+
   for (const style of ['default', '1bit', 'retro'] as const) {
     for (const { mode, replica } of MODES) {
       test(`bar fits the viewport: ${style} ${mode}`, async ({ page }) => {
@@ -574,7 +582,9 @@ test.describe('Logs at 375 px (#530)', () => {
       expect(groupBox.y).toBeGreaterThanOrEqual(heading.y + heading.height);
 
       const buttons = group.getByRole('button');
-      await expect(buttons).toHaveCount(replica ? 5 : 6);
+      // Wrap, Collapse, Details and ⋮: Copy and Export live in ⋮ on a phone,
+      // so a replica gets the menu too (#923).
+      await expect(buttons).toHaveCount(4);
       const boxes = [];
       for (let i = 0; i < await buttons.count(); i++) boxes.push((await buttons.nth(i).boundingBox())!);
       for (const box of [heading, groupBox, ...boxes]) {
@@ -596,7 +606,10 @@ test.describe('Logs at 375 px (#530)', () => {
   test('the toolbar still works after wrapping', async ({ page }) => {
     await setupVaultMockApi(page);
     await waitForPage(page, '#/logs', 'Logs');
-    await page.getByRole('button', { name: /wrap:/i }).click();
-    await expect(page.getByRole('button', { name: 'Wrap: on' })).toHaveAttribute('aria-pressed', 'true');
+    // Wrap starts on at phone width, with a short label (#923).
+    const wrap = page.getByRole('button', { name: 'Wrap', exact: true });
+    await expect(wrap).toHaveAttribute('aria-pressed', 'true');
+    await wrap.click();
+    await expect(wrap).toHaveAttribute('aria-pressed', 'false');
   });
 });

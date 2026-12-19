@@ -2,7 +2,9 @@
   import { onMount } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { api, isReplicaMode } from '../lib/api.js'
-  import { relTime, formatBytes, formatDuration, prettyAnomalySummary } from '../lib/utils.js'
+  import { relTime, prettyAnomalySummary } from '../lib/utils.js'
+  import { anomalyReason, anomalyFacts, detectorLabel } from '../lib/anomalyReason.js'
+  import { copyText } from '../lib/clipboard.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
   import SeverityBadge from '../components/SeverityBadge.svelte'
   import Toast from '../components/Toast.svelte'
@@ -299,37 +301,14 @@
     expandedId = expandedId === id ? null : id
   }
 
-  function parsedDetails(anomaly) {
-    if (!anomaly?.details) return null
-    try { return JSON.parse(anomaly.details) } catch { return null }
+  // The raw details stay available for bug reports, unchanged (#921).
+  async function copyRawDetails(anomaly) {
+    const ok = await copyText(anomaly.details)
+    showToast(ok ? 'Raw details copied' : "Couldn't copy the raw details", ok ? 'success' : 'error')
   }
 
-  // Metric → friendly value formatting for the anomaly detail block.
-  const BYTE_METRICS = new Set(['total_bytes', 'total_bytes_low', 'free_bytes', 'free_bytes_low'])
-  const DURATION_METRICS = new Set(['duration_seconds'])
-  const DAY_METRICS = new Set(['free_bytes_eta_days'])
-
-  function trimNum(n, dp) {
-    return String(parseFloat(Number(n).toFixed(dp)))
-  }
-
-  // Render observed/expected values in units appropriate to the metric:
-  // bytes → KB/MB/GB, seconds → m/s/h, ETA → days, everything else a trimmed number.
-  function formatMetricValue(metric, value) {
-    if (value == null) return '–'
-    if (BYTE_METRICS.has(metric)) return formatBytes(value)
-    if (DURATION_METRICS.has(metric)) return formatDuration(value)
-    if (DAY_METRICS.has(metric)) return `${trimNum(value, 1)} days`
-    return trimNum(value, 2)
-  }
-
-  // Deviation is a modified z-score (or growth factor); show ~2 dp instead of a
-  // long float like -27.28833643436231.
-  function formatDeviation(value) {
-    if (value == null) return '–'
-    if (!isFinite(value)) return value > 0 ? '∞' : '−∞'
-    return trimNum(value, 2)
-  }
+  // One wording for the legend, the bulk-bar tooltip and the row titles (#921).
+  const ACTIONS_LEGEND = "Dismiss clears this alert once. Mark expected teaches Vault this level is normal, so similar runs aren't flagged."
 
   // --- Display helpers ---
   const stateLabel = {
@@ -463,7 +442,7 @@
       >
         Mark expected
       </button>
-      <Tooltip label="Mark expected" text="Mark these as normal so future runs like them won't be flagged — this teaches the baseline. Dismiss only clears them once." />
+      <Tooltip label="Mark expected" text={ACTIONS_LEGEND} />
       <button onclick={clearSelected} class="text-xs text-text-muted hover:text-text transition-colors">
         Clear
       </button>
@@ -489,6 +468,13 @@
     </div>
 
   {:else}
+    {#if !isReplicaMode()}
+      <!-- Says what the row actions do before any row is selected (#921). -->
+      <p data-testid="anomaly-actions-legend" class="text-xs text-text-muted mb-2">
+        <strong class="font-semibold text-text">Dismiss</strong> clears this alert once.
+        <strong class="font-semibold text-text">Mark expected</strong> teaches Vault this level is normal, so similar runs aren't flagged.
+      </p>
+    {/if}
     <div class="bg-surface-2 border border-border rounded-xl overflow-hidden">
       <!-- Table header -->
       <div class="px-4 py-3 border-b border-border flex items-center gap-3 text-xs font-medium text-text-muted">
@@ -555,9 +541,12 @@
                   aria-controls={expandedId === anomaly.id ? `anomaly-detail-${anomaly.id}` : undefined}
                 >
                   <span class="block text-sm text-text leading-snug">{prettyAnomalySummary(anomaly.summary)}</span>
-                  <span class="block text-xs text-text-dim mt-0.5">{anomaly.detector}</span>
+                  <span class="block text-xs text-text-dim mt-0.5">{detectorLabel(anomaly.detector)}</span>
                 </button>
               </div>
+                {#if anomalyReason(anomaly)}
+                  <p class="mt-1 text-xs text-text-muted leading-snug">{anomalyReason(anomaly)}</p>
+                {/if}
                 <p class="lg:hidden mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-dim">
                   <span class="sm:hidden"><span class="sr-only">Severity: </span><SeverityBadge severity={anomaly.severity} /></span>
                   <span class="sm:hidden"><span class="sr-only">Scope: </span>{@render scopeCell(anomaly)}</span>
@@ -587,7 +576,7 @@
                     onclick={() => ackRow(anomaly, 'dismiss')}
                     disabled={ackingId === anomaly.id}
                     class="text-xs px-2 py-1 rounded-lg bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text transition-colors disabled:opacity-40"
-                    title="Dismiss"
+                    title="Dismiss: clear this alert once"
                     aria-label="Dismiss: {rowName(anomaly)}"
                   >
                     Dismiss
@@ -596,7 +585,7 @@
                     onclick={() => ackRow(anomaly, 'mark_expected')}
                     disabled={ackingId === anomaly.id}
                     class="text-xs px-2 py-1 rounded-lg bg-surface-3 text-text-muted hover:bg-surface-4 hover:text-text transition-colors disabled:opacity-40"
-                    title="Mark as expected"
+                    title="Mark expected: don't flag runs like this again"
                     aria-label="Expected: {rowName(anomaly)}"
                   >
                     Expected
@@ -608,21 +597,26 @@
             </div>
 
             {#if expandedId === anomaly.id}
-              {@const details = parsedDetails(anomaly)}
               <div id="anomaly-detail-{anomaly.id}" class="px-4 pb-3">
-                <div class="bg-surface-3 rounded-lg p-3 text-xs text-text-muted space-y-1 text-left">
-                  <p><span class="font-medium text-text-dim">Metric:</span> {anomaly.metric}</p>
-                  <p><span class="font-medium text-text-dim">Observed:</span> {formatMetricValue(anomaly.metric, anomaly.observed)}</p>
-                  <p><span class="font-medium text-text-dim">Expected:</span> {formatMetricValue(anomaly.metric, anomaly.expected)}</p>
-                  <p><span class="font-medium text-text-dim">Deviation:</span> {formatDeviation(anomaly.deviation)}</p>
-                  {#if anomaly.ack_reason}
-                    <p><span class="font-medium text-text-dim">Ack reason:</span> {anomaly.ack_reason}</p>
-                  {/if}
-                  {#if details}
-                    <details class="mt-1">
-                      <summary class="cursor-pointer text-text-dim hover:text-text">Raw details</summary>
-                      <pre class="mt-1 whitespace-pre-wrap break-all text-2xs font-mono">{JSON.stringify(details, null, 2)}</pre>
-                    </details>
+                <div class="bg-surface-3 rounded-lg p-3 text-xs text-text-muted text-left">
+                  <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                    {#each anomalyFacts(anomaly) as fact (fact.label)}
+                      <dt class="font-medium text-text-dim">{fact.label}</dt>
+                      <dd class="text-text tabular-nums">{fact.value}</dd>
+                    {/each}
+                    {#if anomaly.ack_reason}
+                      <dt class="font-medium text-text-dim">Ack reason</dt>
+                      <dd class="text-text">{anomaly.ack_reason}</dd>
+                    {/if}
+                  </dl>
+                  {#if anomaly.details}
+                    <button
+                      type="button"
+                      onclick={() => copyRawDetails(anomaly)}
+                      class="mt-2 min-h-6 px-2 py-1 rounded-lg text-xs font-medium text-text-muted bg-surface-2 border border-border hover:bg-surface-4 hover:text-text transition-colors"
+                    >
+                      Copy raw JSON
+                    </button>
                   {/if}
                 </div>
               </div>

@@ -38,6 +38,10 @@ export function createFixtureStore({ entries = [], hasMore = false } = {}) {
   const jobs = $derived(
     _entries.map((e) => e.jobName).filter((n, i, all) => n && all.indexOf(n) === i).sort(),
   )
+  const jobIds = $derived(_entries.reduce((byName, e) => {
+    if (e.jobName && e.jobId != null && !(byName[e.jobName] ??= []).includes(e.jobId)) byName[e.jobName].push(e.jobId)
+    return byName
+  }, {}))
 
   let heldLoad = null
   let heldOlder = null
@@ -50,6 +54,7 @@ export function createFixtureStore({ entries = [], hasMore = false } = {}) {
     get entries() { return _entries },
     get filtered() { return filtered },
     get jobs() { return jobs },
+    get jobIds() { return jobIds },
     get loaded() { return _loaded },
     get loading() { return _loading },
     get loadingOlder() { return _loadingOlder },
@@ -91,6 +96,9 @@ export function createFixtureStore({ entries = [], hasMore = false } = {}) {
     setError: vi.fn((v) => { _error = v }),
     setupWs: vi.fn((cb) => { onArrive = cb ?? null; return unsubscribe }),
     dispose: vi.fn(),
+    // A return visit (#915): the history is reusable once it has loaded.
+    resume: vi.fn(() => _loaded),
+    catchUp: vi.fn(async () => {}),
   }
 
   const control = {

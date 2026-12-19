@@ -521,3 +521,34 @@ describe('unhealthyStorage (#729)', () => {
     expect(unhealthyStorage([{ name: 'NAS', last_health_check_status: 'ok', breaker_state: 'open' }])).toEqual(['NAS'])
   })
 })
+
+describe('issue severity (#920)', () => {
+  const EVERY_ISSUE = {
+    ...READY, failures: 1, skipped: 1, cancelled: 1, warnings: 1, unhealthy: ['NAS'], unprotected: 1, outOfDate: 1, total: 8,
+    criticalAnomalies: 2, summary: { ...SUMMARY, health_score: 10, server_key_at_risk: true, stale_jobs: [{ name: 'Nightly', enabled: true, last_success_at: null }] },
+  }
+
+  it('gives every attention issue a severity', () => {
+    const severities = Object.fromEntries(deriveBackupStatus(EVERY_ISSUE).issues.map((issue) => [issue.key, issue.severity]))
+    expect(severities).toEqual({
+      failures: 'danger', storage: 'danger', anomalies: 'danger',
+      skipped: 'warning', cancelled: 'warning', warnings: 'warning', stale: 'warning', unprotected: 'warning', outOfDate: 'warning', serverKey: 'warning', score: 'warning',
+    })
+  })
+
+  it('lists danger before warning, keeping the order within each', () => {
+    expect(keys(deriveBackupStatus(EVERY_ISSUE))).toEqual([
+      'failures', 'storage', 'anomalies',
+      'skipped', 'cancelled', 'warnings', 'stale', 'unprotected', 'outOfDate', 'serverKey', 'score',
+    ])
+  })
+
+  it('puts open critical anomalies before unprotected items', () => {
+    expect(keys(deriveBackupStatus({ ...READY, unprotected: 1, criticalAnomalies: 4 }))).toEqual(['anomalies', 'unprotected'])
+  })
+
+  it('keeps the announced sentence in its original order', () => {
+    const status = deriveBackupStatus({ ...READY, unprotected: 1, total: 26, criticalAnomalies: 4 })
+    expect(status.announcement).toBe('Needs attention. 1 of 26 items unprotected · 4 critical anomalies open')
+  })
+})

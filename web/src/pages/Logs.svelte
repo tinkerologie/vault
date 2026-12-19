@@ -1,7 +1,6 @@
 <script>
   import { onMount, tick, untrack } from 'svelte'
   import { api, isReplicaMode } from '../lib/api.js'
-  import { formatDate } from '../lib/utils.js'
   import { copyText } from '../lib/clipboard.js'
   import { createFollowMarker, countNewEntries } from '../lib/followmarker.js'
   import { anchoredScrollTop } from '../lib/scrollanchor.js'
@@ -15,9 +14,12 @@
   import { levelStyle, levelLabel } from '../lib/loglevel.js'
   import { formatLine, logLine, problemSummary, rowDetailsLabel, rowStamp } from '../lib/logline.js'
   import { createUnifiedLogStore } from '../lib/unifiedlog.svelte.js'
+  import { groupJobNames } from '../lib/logjobs.js'
+  import { openLogSession } from '../lib/logsession.js'
   import Spinner from '../components/Spinner.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
+  import Toast from '../components/Toast.svelte'
   import LogRowDetails from '../components/LogRowDetails.svelte'
   import LoadError from '../components/LoadError.svelte'
   import { createArrivalAnnouncer } from '../lib/logannounce.js'
@@ -31,6 +33,7 @@
   // Filters live in the hash query (#693): level, category, job and search
   // survive a reload, a shared link and Back.
   const ROUTE = '/logs'
+  const WRAP_KEY = 'vault-logs-wrap' // 'on' or 'off' once the user has toggled Wrap (#923)
   const FILTER_DEFAULTS = { level: '', category: '', job: '', q: '' }
   function urlFilters() {
     const params = readHashFilters(ROUTE)
@@ -42,7 +45,13 @@
     }
   }
 
-  const store = createUnifiedLogStore(urlFilters())
+  // The store outlives the page for the app session (#915): a return visit
+  // tops up the history it already loaded instead of downloading it again.
+  const { store, reuse } = openLogSession(createUnifiedLogStore, urlFilters())
+  // The background load is still bringing in older history (critique F2).
+  // "Oldest" waits for it: before then it would jump to a row that is not the
+  // oldest. A load that stopped (historyStopped) offers what it has.
+  const historyLoading = $derived(store.loaded && store.hasMore && !store.historyStopped && !store.error)
 
   // The console is not a live region (#686): live lines, and older rows the
   // window renders while the reader scrolls, would all be read out. This one
@@ -76,7 +85,20 @@
   let moreButton = $state(null)
   let newCount = $state(0)
   let followOffMarker = null
-  let wrap = $state(false) // console-wide line wrapping for message text (#328 round 2)
+  // Phones are below Tailwind's `sm` (640 px), the breakpoint the page's
+  // classes use. There Wrap starts on, because the cut lines are the long ones
+  // that name the item, and Copy and Export move into the ⋮ menu (#923).
+  const phoneQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 639px)') : null
+  let phone = $state(phoneQuery?.matches ?? false)
+  $effect(() => {
+    if (!phoneQuery) return
+    const onChange = (e) => { phone = e.matches }
+    phoneQuery.addEventListener('change', onChange)
+    return () => phoneQuery.removeEventListener('change', onChange)
+  })
+  // Console-wide line wrapping for message text (#328 round 2). A choice the
+  // user made wins over the width default (#923).
+  let wrap = $state(readWrapChoice() ?? phone)
   let focusedId = $state(null) // row highlighted to mark the user's focus (#328 r3 #7)
   let copiedAll = $state(false) // transient confirmation for copy-all (#328 r3 #14)
   let expanded = $state.raw(new Set()) // entries whose row is open inline (#534)
@@ -131,8 +153,15 @@
     { value: 'error', label: 'Error' },
     { value: 'warn', label: 'Warn' },
     { value: 'info', label: 'Info' },
-    { value: 'problems', label: 'Problems' },
   ]
+  // Problems is the button beside the dropdown (#931); `level=problems` in the
+  // URL still selects it, and the dropdown then reads All.
+  const levelChoice = $derived(store.levelFilter === 'problems' ? '' : store.levelFilter)
+
+  // The Jobs that exist now ({ id, name }), so the Job filter can list
+  // deleted Jobs apart by id (#931). null until known: the list then stays flat.
+  let currentJobs = $state.raw(null)
+  const jobGroups = $derived(groupJobNames(store.jobs, currentJobs, store.jobIds))
 
   onMount(() => {
     let destroyed = false
@@ -142,8 +171,16 @@
     const unsubView = embedded ? onVisibleAreaChange(handleScroll) : null
     window.addEventListener('hashchange', applyUrlFilters)
 
+    // Once per visit, beside the log load: the groups only label the names
+    // the history already holds, so a failure just leaves one flat list.
+    Promise.resolve()
+      .then(() => api.listJobs())
+      .then((list) => { if (!destroyed && Array.isArray(list)) currentJobs = list.map((j) => ({ id: j.id, name: j.name })) })
+      .catch(() => {})
+
     ;(async () => {
-      await store.load()
+      if (reuse) await store.catchUp()
+      else await store.load()
       if (destroyed) return
       await fillViewport()
       if (destroyed) return
@@ -434,7 +471,7 @@
     }
   }
 
-  const toggleWrap = () => anchoredReflow(() => { wrap = !wrap })
+  const toggleWrap = () => anchoredReflow(() => { wrap = !wrap; saveWrapChoice(wrap) })
   const toggleCollapse = () => anchoredReflow(() => { collapse = !collapse })
   const toggleMeta = () => anchoredReflow(() => { showMeta = !showMeta })
 
@@ -515,13 +552,6 @@
       await store.setCategory('')
     }
     await snapToPresent()
-  }
-
-  // ---- formatting ----
-
-  function fullTs(ts) {
-    const d = new Date(ts)
-    return Number.isNaN(d.getTime()) ? '' : formatDate(ts)
   }
 
   // ---- actions ----
@@ -639,6 +669,28 @@
     }
   }
 
+  // From the ⋮ menu the button's own "Copied" would vanish with the menu, so
+  // the result is a toast once focus is back on ⋮ (#923).
+  let toast = $state({ message: '', type: 'info', key: 0 })
+  async function copyFromMenu() {
+    const lines = formatLogLines()
+    closeMore()
+    const ok = await copyText(lines.join('\n'))
+    toast = ok
+      ? { message: `Copied ${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`, type: 'success', key: toast.key + 1 }
+      : { message: 'Could not copy the logs', type: 'error', key: toast.key + 1 }
+  }
+
+  function exportFromMenu() {
+    closeMore()
+    exportLogs()
+  }
+
+  function closeMore() {
+    moreOpen = false
+    moreButton?.focus()
+  }
+
   function exportLogs() {
     const lines = formatLogLines()
     const blob = new Blob([lines.join('\n')], { type: 'text/plain' })
@@ -676,33 +728,61 @@
       purging = false
     }
   }
+
+  // Brave Shields, Safari private mode and sandboxed iframes can throw on any
+  // localStorage access (see theme.svelte.js): without storage the width
+  // default applies and the toggle still works for this visit.
+  function readWrapChoice() {
+    try {
+      const saved = localStorage.getItem(WRAP_KEY)
+      return saved === 'on' ? true : saved === 'off' ? false : null
+    } catch {
+      return null
+    }
+  }
+
+  function saveWrapChoice(on) {
+    try {
+      localStorage.setItem(WRAP_KEY, on ? 'on' : 'off')
+    } catch { /* storage blocked: keep the choice for this visit only */ }
+  }
 </script>
+
+<Toast message={toast.message} type={toast.type} key={toast.key} />
 
 <div>
   <!-- Header -->
   <div class="flex flex-col gap-3 mb-5 sm:flex-row sm:items-center sm:justify-between">
     <div class="shrink-0">
       <h1 class="text-2xl font-bold text-text">Logs</h1>
-      <p class="text-sm text-text-muted mt-1">Unified activity and run-log output</p>
+      <!-- On a phone the console needs the height more than the page needs a subtitle (#923). -->
+      <p class="text-sm text-text-muted mt-1 max-sm:hidden">Unified activity and run-log output</p>
+      <!-- Always rendered, so the header keeps its height when the load ends.
+           Screen readers get this from the status at the end of the page. -->
+      <p class="min-h-4 mt-0.5 text-xs leading-4 text-text-muted" data-history-loading aria-hidden="true">{historyLoading ? 'Loading older history…' : ''}</p>
     </div>
     <div role="group" aria-label="Log actions" class="flex flex-wrap items-center gap-2 sm:justify-end">
       <div class="inline-flex rounded-lg border border-border overflow-hidden bg-surface-3">
         <button onclick={toggleWrap} aria-pressed={wrap}
           class="px-3 py-2 text-sm transition-colors flex items-center gap-1.5 {toggleClass(wrap)}" title="Toggle line wrapping">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h10m-10 6h10M17 15l3-3-3-3"/></svg>
-          Wrap: {wrap ? 'on' : 'off'}
+          <!-- One flex item, so the accessible name stays "Wrap: on" from sm up. -->
+          <span>Wrap<span class="max-sm:hidden" data-toggle-state>: {wrap ? 'on' : 'off'}</span></span>
         </button>
         <button onclick={toggleCollapse} aria-pressed={collapse}
           class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {toggleClass(collapse)}" title="Fold consecutive repeats of the same line into one row (off while Details is on)">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
-          Collapse: {collapse ? 'on' : 'off'}
+          <!-- One flex item, so the accessible name stays "Collapse: on" from sm up. -->
+          <span>Collapse<span class="max-sm:hidden" data-toggle-state>: {collapse ? 'on' : 'off'}</span></span>
         </button>
         <button onclick={toggleMeta} aria-pressed={showMeta}
           class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {toggleClass(showMeta)}" title="Show the key=value metadata tail on each line">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg>
-          Details: {showMeta ? 'on' : 'off'}
+          <!-- One flex item, so the accessible name stays "Details: on" from sm up. -->
+          <span>Details<span class="max-sm:hidden" data-toggle-state>: {showMeta ? 'on' : 'off'}</span></span>
         </button>
       </div>
+      {#if !phone}
       <button onclick={copyAllLogs} disabled={store.filtered.length === 0}
         class="px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text-muted hover:text-text transition-colors flex items-center gap-1.5 disabled:opacity-40" title="Copy all filtered logs">
         {#if copiedAll}
@@ -718,7 +798,9 @@
         <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.fileDownload}/></svg>
         Export
       </button>
-      {#if !isReplicaMode()}
+      {/if}
+      <!-- A replica can't purge, so at sm and up it has nothing to put here. -->
+      {#if phone || !isReplicaMode()}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
           class="relative"
@@ -739,6 +821,32 @@
           </button>
           {#if moreOpen}
             <div role="menu" aria-label="More log actions" class="absolute right-0 mt-1.5 w-44 rounded-lg bg-surface-2 border border-border shadow-lg py-1 z-30">
+              {#if phone}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={copyFromMenu}
+                  disabled={store.filtered.length === 0}
+                  class="w-full px-3 py-2 min-h-11 text-left text-sm text-text hover:bg-surface-3 transition-colors flex items-center gap-2 disabled:opacity-40"
+                >
+                  <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.copy}/></svg>
+                  Copy all
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={exportFromMenu}
+                  disabled={store.filtered.length === 0}
+                  class="w-full px-3 py-2 min-h-11 text-left text-sm text-text hover:bg-surface-3 transition-colors flex items-center gap-2 disabled:opacity-40"
+                >
+                  <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.fileDownload}/></svg>
+                  Export
+                </button>
+              {/if}
+              {#if phone && !isReplicaMode()}
+                <div role="separator" class="my-1 h-px bg-border"></div>
+              {/if}
+              {#if !isReplicaMode()}
               <button
                 type="button"
                 role="menuitem"
@@ -749,6 +857,7 @@
                 <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.trash}/></svg>
                 Purge all logs…
               </button>
+              {/if}
             </div>
           {/if}
         </div>
@@ -764,7 +873,7 @@
   {/if}
 
   <!-- Filter bar: secondary filters collapse behind Filters on <640px (#749) -->
-  <div class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4">
+  <div data-log-filters class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4">
     <button type="button" aria-pressed={store.levelFilter === 'problems'}
       onclick={() => handleLevel(store.levelFilter === 'problems' ? '' : 'problems')}
       class="px-2.5 max-sm:px-3 py-1 max-sm:py-2 min-h-6 max-sm:min-h-11 text-xs rounded-md max-sm:rounded-lg border transition-colors {store.levelFilter === 'problems' ? 'bg-vault border-vault text-on-vault font-medium' : 'bg-surface-3 border-border text-text-muted hover:text-text'}"
@@ -784,9 +893,9 @@
       <label class="flex items-center gap-1.5">
         <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Level</span>
         <select
-          value={store.levelFilter}
+          value={levelChoice}
           onchange={(e) => handleLevel(e.target.value)}
-          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.levelFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
+          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {levelChoice ? 'border-vault text-text' : ''} max-lg:min-h-11"
         >
           {#each levels as lev (lev.value)}
             <option value={lev.value}>{lev.label}</option>
@@ -807,17 +916,37 @@
         </select>
       </label>
       <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>
+      <!-- A fixed width: the Job names grow as older history loads, and a
+           dropdown sized to the longest one pushed the row sideways (#931). -->
       <label class="flex items-center gap-1.5">
         <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Job</span>
         <select
           value={store.jobFilter}
           onchange={(e) => handleJob(e.target.value)}
-          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.jobFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
+          title={store.jobFilter || undefined}
+          class="w-40 truncate px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.jobFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
         >
           <option value="">All</option>
-          {#each store.jobs as jobName (jobName)}
-            <option value={jobName}>{jobName}</option>
-          {/each}
+          {#if jobGroups}
+            {#if jobGroups.current.length}
+              <optgroup label="Current Jobs">
+                {#each jobGroups.current as jobName (jobName)}
+                  <option value={jobName}>{jobName}</option>
+                {/each}
+              </optgroup>
+            {/if}
+            {#if jobGroups.deleted.length}
+              <optgroup label="Deleted Jobs">
+                {#each jobGroups.deleted as jobName (jobName)}
+                  <option value={jobName}>{jobName}</option>
+                {/each}
+              </optgroup>
+            {/if}
+          {:else}
+            {#each store.jobs as jobName (jobName)}
+              <option value={jobName}>{jobName}</option>
+            {/each}
+          {/if}
         </select>
       </label>
       <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>
@@ -882,9 +1011,9 @@
       </button>
     {/snippet}
     {#snippet oldestButton()}
-      <button onclick={jumpToOldest}
-        class="absolute top-1 right-3 z-10 h-6 px-2 flex items-center gap-1 text-xs bg-surface-3 border border-border rounded-md text-text-muted hover:text-text shadow-lg transition-colors"
-        title="Jump to oldest log" aria-label="Jump to oldest log">
+      <button onclick={jumpToOldest} disabled={historyLoading}
+        class="absolute top-1 right-3 z-10 h-6 px-2 flex items-center gap-1 text-xs bg-surface-3 border border-border rounded-md text-text-muted hover:text-text shadow-lg transition-colors disabled:opacity-40 disabled:hover:text-text-muted disabled:cursor-not-allowed"
+        title={historyLoading ? 'Available once older history has loaded' : 'Jump to oldest log'} aria-label="Jump to oldest log">
         <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 14l7 7m0 0l7-7m-7 7V3"/></svg>
         Oldest
       </button>
@@ -905,8 +1034,6 @@
           {#if !atOldest || win.hiddenBelow}{@render oldestButton()}{/if}
         </div>
       {:else}
-        <!-- Jump to present / new-entries indicator (fixed, bottom-right whenever follow is off) -->
-        {#if !follow}{@render presentButton()}{/if}
         {#if !atOldest || win.hiddenBelow}{@render oldestButton()}{/if}
       {/if}
 
@@ -945,7 +1072,7 @@
                    controls set the row height: WCAG 2.5.8, on rows stacked tightly. -->
               {#if rowHasDetails(row, line.meta)}
                 <button type="button" onclick={() => toggleExpanded(row)} aria-expanded={open} aria-controls={open ? detailsId : undefined}
-                  aria-label={rowDetailsLabel(entry, rowStamp(entry.ts, rowTime(entry.ts)), row.repeat)} title={open ? 'Hide details' : 'Show details'}
+                  aria-label={rowDetailsLabel(entry, rowStamp(entry.ts), row.repeat)} title={open ? 'Hide details' : 'Show details'}
                   class="w-6 h-6 shrink-0 flex items-center justify-center text-text-muted hover:text-text cursor-pointer">
                   <svg aria-hidden="true" class="w-3 h-3 transition-transform {open ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d={ICONS.chevronRight}/></svg>
                 </button>
@@ -953,8 +1080,9 @@
                 <span class="w-6 h-6 shrink-0" aria-hidden="true"></span>
               {/if}
               <!-- Time only; the full date is on the day separator above and in
-                   the tooltip, which is most of the width this row used to spend. -->
-              <span class="shrink-0 text-text-muted tabular-nums" title={fullTs(entry.ts)}>{rowTime(entry.ts)}</span>
+                   the tooltip, which is most of the width this row used to spend.
+                   Text, tooltip and the button's name share one clock (#928). -->
+              <span class="shrink-0 text-text-muted tabular-nums" title={rowStamp(entry.ts)}>{rowTime(entry.ts)}</span>
               <!-- Level pill. Colour AND text, so the console still reads in
                    the monochrome themes where every hue collapses to one ink. The
                    highlighted row's tint is too strong for the level's own colour. -->
@@ -962,7 +1090,7 @@
               <span class="shrink-0 w-[7ch] truncate text-text-muted" title={entry.category}>{entry.category}</span>
               <span class="min-w-0 flex-1 flex items-center gap-1.5 max-sm:order-last max-sm:basis-full max-sm:pl-8 max-sm:pb-1">
                 <!-- On a phone the cause is the reason the row exists, so it wraps there. -->
-                <span class={`${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-nowrap overflow-hidden text-ellipsis'} ${summary ? 'max-sm:whitespace-pre-wrap max-sm:break-words' : ''} shrink-0 max-w-full ${st.text} ${entry.type === 'summary' ? 'font-medium' : ''}`} title={text}>
+                <span data-log-message class={`${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-nowrap overflow-hidden text-ellipsis'} ${summary ? 'max-sm:whitespace-pre-wrap max-sm:break-words' : ''} shrink-0 max-w-full ${st.text} ${entry.type === 'summary' ? 'font-medium' : ''}`} title={text}>
                   {text}
                 </span>
                 {#if row.repeat > 1}
@@ -996,12 +1124,18 @@
         <div class="sticky z-10 h-0" style="bottom: var(--vault-visible-bottom)">
           {#if !follow}{@render presentButton()}{/if}
         </div>
+      {:else if !follow}
+        <!-- Jump to present / new-entries indicator (bottom-right whenever follow
+             is off). After the console in the DOM: Tabbing into the rows scrolls
+             them and turns follow off, so the button must come later in the Tab
+             order to be reachable (#914). -->
+        {@render presentButton()}
       {/if}
     </div>
   {/if}
 </div>
 
-<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-log-announcer>{arrivalAnnouncement}</p>
+<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-log-announcer>{arrivalAnnouncement}{#if historyLoading}<span> Loading older history…</span>{/if}</p>
 
 <ConfirmDialog
   show={confirmPurge}

@@ -1,4 +1,10 @@
 import type { Page, Route, Request } from '@playwright/test';
+import {
+  createMockLogs, serveActivity, serveActivityCount, serveRunLogs, serveRunLogsBatch,
+  type MockActivityEntry, type MockActivityHistory, type MockLogs, type MockRunLogEntry,
+} from './logs';
+
+export * from './logs';
 
 export interface MockJobItem {
   id: number;
@@ -10,6 +16,18 @@ export interface MockJobItem {
   settings?: string;
   sort_order?: number;
   missing_since?: string;
+  /** Whether GET /icons serves an icon for the item (#939). */
+  has_icon?: boolean;
+  /** The item's newest Restore Point (GET /jobs?history=true, #927). */
+  latest_restore_point?: MockLatestRestorePoint;
+}
+
+export interface MockLatestRestorePoint {
+  created_at: string;
+  /** Passed Verification during the backup; never Proven Restorable. */
+  verified: boolean;
+  /** Older than its schedule allows in every job covering it. */
+  out_of_date: boolean;
 }
 
 export interface MockJob {
@@ -55,7 +73,7 @@ export interface MockJob {
   items: MockJobItem[];
   baseline?: { job_id: number; sample_count: number };
   /** Items only retained restore points still hold (GET /jobs?history=true, #669). */
-  historical_items?: { item_name: string; item_type: string; last_backup_at?: string; restore_points?: number }[];
+  historical_items?: { item_name: string; item_type: string; last_backup_at?: string; restore_points?: number; has_icon?: boolean }[];
 }
 
 export interface MockStorageDestination {
@@ -136,8 +154,11 @@ export const createInitialMockJobs = (): MockJob[] => [
     backup_type_chain: 'full',
     created_at: '2026-09-01T00:00:00Z',
     items: [
-      { id: 101, job_id: 1, item_type: 'container', type: 'container', item_name: 'plex', name: 'plex', settings: '{}' },
-      { id: 102, job_id: 1, item_type: 'container', type: 'container', item_name: 'nextcloud', name: 'nextcloud', settings: '{}' },
+      // latest_restore_point matches mockJob1Points (#927).
+      { id: 101, job_id: 1, item_type: 'container', type: 'container', item_name: 'plex', name: 'plex', settings: '{}', has_icon: true,
+        latest_restore_point: { created_at: '2026-10-01T02:00:00Z', verified: false, out_of_date: true } },
+      { id: 102, job_id: 1, item_type: 'container', type: 'container', item_name: 'nextcloud', name: 'nextcloud', settings: '{}', has_icon: false,
+        latest_restore_point: { created_at: '2026-10-01T02:00:00Z', verified: false, out_of_date: true } },
     ],
     baseline: { job_id: 1, sample_count: 5 },
   },
@@ -163,7 +184,8 @@ export const createInitialMockJobs = (): MockJob[] => [
     backup_type_chain: 'full',
     created_at: '2026-09-05T00:00:00Z',
     items: [
-      { id: 201, job_id: 2, item_type: 'vm', type: 'vm', item_name: 'home-assistant', name: 'home-assistant', settings: '{}' },
+      { id: 201, job_id: 2, item_type: 'vm', type: 'vm', item_name: 'home-assistant', name: 'home-assistant', settings: '{}', has_icon: true,
+        latest_restore_point: { created_at: '2026-10-01T03:00:00Z', verified: false, out_of_date: true } },
     ],
     baseline: { job_id: 2, sample_count: 3 },
   },
@@ -337,6 +359,21 @@ export interface VaultMockOptions {
    * to serve a malformed payload the daemon never sends (#882).
    */
   historyTrend?: (period: string, metric: string) => Record<string, unknown>;
+  /**
+   * Rows served by the Logs endpoints instead of createMockActivity()'s
+   * (GET /activity honours limit, before_id and category, newest first).
+   * Build them with mockActivityEntry() and mockRunDetails() (#914).
+   */
+  activity?: MockActivityEntry[];
+  /** Run-log lines by run id for GET /runs/{id}/logs; pairs with `activity`. */
+  runLogs?: Record<number, MockRunLogEntry[]>;
+  /**
+   * Serve a generated history instead of the default Logs fixture, built on
+   * first request: `{ runs: 250, linesPerRun: 120 }` is about 2,000 activity
+   * rows and 30,000 run-log lines, the size of a busy server's (#914).
+   * See createMockActivityHistory().
+   */
+  activityHistory?: MockActivityHistory;
 }
 
 const TREND_PERIOD_BUCKET: Record<string, string> = { '7d': 'run', '30d': 'day', '90d': 'day', '6m': 'week', '1y': 'week' };
@@ -444,6 +481,15 @@ export function mockUnraidChannel(overrides: Record<string, unknown> = {}): Reco
   };
 }
 
+/** Items the mock serves an icon for; discovery and job items say has_icon: true for these (#939). */
+export const MOCK_ITEMS_WITH_ICONS = new Set(['container:plex', 'vm:home-assistant']);
+
+// A 1×1 transparent PNG.
+const MOCK_ICON_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
+
 export async function setupVaultMockApi(page: Page, options: VaultMockOptions = {}) {
   // Local state per page session
   let jobsList = options.jobs ?? createInitialMockJobs();
@@ -451,13 +497,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
   let nextJobId = 3;
   let nextStorageId = 4;
 
-  let activityLogs = [
-    { id: 1, timestamp: '2026-10-06T12:00:00Z', level: 'info', category: 'backup', message: 'Job "Docker & Appdata" completed successfully', details: 'duration=15m bytes=10GB' },
-    { id: 2, timestamp: '2026-10-06T12:05:00Z', level: 'warn', category: 'health', message: 'Storage capacity above 75%', details: 'free=1TB' },
-    { id: 3, timestamp: '2026-10-06T12:10:00Z', level: 'error', category: 'system', message: 'Failed to reach remote endpoint', details: 'host=remote.example.com err=connection refused' },
-    { id: 4, timestamp: '2026-10-06T12:15:00Z', level: 'success', category: 'backup', message: 'Replication sync finished', details: 'items=2' },
-    { id: 5, timestamp: '2026-10-06T12:20:00Z', level: 'debug', category: 'system', message: 'Verbose scheduler tick', details: 'pending=0' },
-  ];
+  const logStore = createMockLogs(options);
 
   let healthSummary = options.healthSummary;
   let historyRuns: Record<string, unknown>[] = options.historyRuns ?? [
@@ -581,6 +621,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     resolved_path: '/mnt/user/recovery/merge', write_mode: 'merge', effective_write_mode: 'merge',
     effects: ['overwrite_matching_entries', 'keep_unrelated_entries'],
     eligible_for_approval: false, ineligibility_reasons: ['chain_unconfirmed'],
+  };
+  // A run the history fixtures know but the log fixture has no lines for has
+  // an empty log, as on the daemon; any other run is unknown and answers 404.
+  const logs: MockLogs = {
+    ...logStore,
+    runLog: (runId) => logStore.runLog(runId) ?? (historyRuns.some((run) => Number(run.id) === runId) ? [] : undefined),
   };
   await page.route('**/api/v1/**', async (route: Route, request: Request) => {
     const url = new URL(request.url());
@@ -754,6 +800,17 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    // Item icons (#939): served only for items whose has_icon is true, and
+    // 404 otherwise, as the daemon does.
+    const iconMatch = path.match(/\/icons\/(container|vm)\/([^/]+)$/);
+    if (iconMatch) {
+      const key = `${iconMatch[1]}:${decodeURIComponent(iconMatch[2])}`;
+      if (MOCK_ITEMS_WITH_ICONS.has(key)) {
+        return route.fulfill({ status: 200, contentType: 'image/png', body: MOCK_ICON_PNG });
+      }
+      return route.fulfill({ status: 404, contentType: 'text/plain', body: '404 page not found' });
+    }
+
     // Discovery endpoints
     if (path.endsWith('/containers')) {
       return route.fulfill({
@@ -761,10 +818,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({
           available: true,
+          // The daemon's item shape (#939): details under settings, and
+          // has_icon saying whether GET /icons serves an icon.
           items: [
-            { name: 'plex', image: 'linuxserver/plex:latest', running: true, state: 'running', status: 'running' },
-            { name: 'nextcloud', image: 'nextcloud:apache', running: true, state: 'running', status: 'running' },
-            { name: 'postgres', image: 'postgres:15', running: true, state: 'running', status: 'running', settings: { database_dump: true, database_kind: 'postgres' } },
+            { name: 'plex', type: 'container', settings: { id: 'c0ffee0001', image: 'linuxserver/plex:latest', state: 'running' }, has_icon: true },
+            { name: 'nextcloud', type: 'container', settings: { id: 'c0ffee0002', image: 'nextcloud:apache', state: 'running' }, has_icon: false },
+            { name: 'postgres', type: 'container', settings: { id: 'c0ffee0003', image: 'postgres:15', state: 'running', database_dump: true, database_kind: 'postgres' }, has_icon: false },
           ],
         }),
       });
@@ -777,8 +836,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         body: JSON.stringify({
           available: true,
           items: [
-            { name: 'home-assistant', running: true, state: 'running', settings: { disk_format: 'qcow2', supports_incremental: true } },
-            { name: 'ubuntu-vm', running: true, state: 'running', settings: { disk_format: 'qcow2', supports_incremental: true } },
+            { name: 'home-assistant', type: 'vm', settings: { state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: true },
+            { name: 'ubuntu-vm', type: 'vm', settings: { state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: false },
           ],
         }),
       });
@@ -1240,28 +1299,27 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
-    // Activity Log
+    // Activity Log and run logs (#914): daemon shapes, see tests/mocks/logs.ts.
     if (path.endsWith('/activity/count') && method === 'GET') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ count: activityLogs.length }),
-      });
+      const res = serveActivityCount(logs);
+      return route.fulfill({ status: res.status, json: res.json });
     }
-    if (path.includes('/activity')) {
+    if (/\/activity\/?$/.test(path)) {
       if (method === 'DELETE') {
-        activityLogs = [];
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ message: 'activity purged' }),
-        });
+        logs.purge();
+        return route.fulfill({ status: 204 });
       }
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(activityLogs),
-      });
+      const res = serveActivity(logs, url.searchParams);
+      return route.fulfill({ status: res.status, json: res.json });
+    }
+    if (/\/runs\/logs$/.test(path) && method === 'GET') {
+      const res = serveRunLogsBatch(logs, url.searchParams);
+      return route.fulfill({ status: res.status, json: res.json });
+    }
+    const runLogsMatch = path.match(/\/runs\/(\d+)\/logs$/);
+    if (runLogsMatch && method === 'GET') {
+      const res = serveRunLogs(logs, Number(runLogsMatch[1]), url.searchParams);
+      return route.fulfill({ status: res.status, json: res.json });
     }
 
     if (path.endsWith('/runs/ack') && method === 'POST') {
@@ -1319,25 +1377,6 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(runs),
-      });
-    }
-
-    // Run specific logs
-    const runLogsMatch = path.match(/\/runs\/(\d+)\/logs/);
-    if (runLogsMatch) {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          lines: [
-            '[INFO] Job started at 2026-10-01 02:00:00',
-            '[INFO] Inspecting container plex...',
-            '[INFO] Snapshotting volumes',
-            '[INFO] Uploading tar archive to destination',
-            '[INFO] Backup complete in 900s',
-          ],
-          total: 5,
-        }),
       });
     }
 

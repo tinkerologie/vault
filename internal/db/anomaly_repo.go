@@ -93,15 +93,31 @@ func (d *DB) InsertOpenAnomaly(a Anomaly) (inserted bool, err error) {
 	return n == 1, nil
 }
 
-// RefreshOpenAnomaly updates the mutable observation fields on an open
-// anomaly row. Used when the detector fires on the same fingerprint again
-// before the previous open row has been resolved.
-func (d *DB) RefreshOpenAnomaly(id int64, observed float64, deviation *float64, lastSeen time.Time, severity string) error {
+// AnomalyRefresh is the latest run's reading of an open anomaly.
+type AnomalyRefresh struct {
+	Observed   float64
+	Expected   *float64
+	Deviation  *float64
+	JobRunID   *int64
+	Summary    string
+	Details    string
+	LastSeenAt time.Time
+	Severity   string
+}
+
+// RefreshOpenAnomaly replaces an open anomaly's per-run fields with the
+// latest run's reading, so its summary, expected, observed, deviation and
+// details all describe the same run (#921). Used when the detector fires on
+// the same fingerprint again before the open row has been resolved. The
+// caller decides the severity (it never goes down).
+func (d *DB) RefreshOpenAnomaly(id int64, r AnomalyRefresh) error {
 	_, err := d.Exec(
 		`UPDATE anomalies
-		 SET observed=?, deviation=?, last_seen_at=?, severity=?
+		 SET observed=?, expected=?, deviation=?, job_run_id=?,
+		     summary=?, details=?, last_seen_at=?, severity=?
 		 WHERE id=? AND state='open'`,
-		observed, deviation, lastSeen.UTC(), severity, id,
+		r.Observed, r.Expected, r.Deviation, r.JobRunID,
+		r.Summary, r.Details, r.LastSeenAt.UTC(), r.Severity, id,
 	)
 	if err != nil {
 		return fmt.Errorf("refresh open anomaly %d: %w", id, err)
@@ -127,33 +143,46 @@ func (d *DB) GetOpenAnomalyByFingerprint(fingerprint string) (Anomaly, error) {
 	return a, nil
 }
 
-// ResolveOpenAnomaliesForRun flips open anomaly rows whose job_run_id
-// matches runID and whose severity is in severitiesToResolve to
-// state='resolved', stamping resolved_at. Returns the count of rows updated.
-// Used to auto-resolve soft anomalies (e.g. info/warning) after a clean run.
-func (d *DB) ResolveOpenAnomaliesForRun(runID int64, severitiesToResolve []string, resolvedAt time.Time) (int64, error) {
-	if len(severitiesToResolve) == 0 {
+// CleanRunResolve names the open Anomalies a clean run of a Job clears.
+type CleanRunResolve struct {
+	JobID      int64    // the Job the clean run belongs to
+	RunID      int64    // the clean run; only rows raised on earlier runs match
+	Detectors  []string // detectors that evaluated the clean run without error
+	Severities []string // severities that auto-resolve (never critical)
+	ResolvedAt time.Time
+}
+
+// ResolveAnomaliesAfterCleanRun flips to state='resolved' the open Anomalies
+// scoped to r.JobID (scope_kind='job') that one of r.Detectors raised on a
+// run older than r.RunID, with a severity in r.Severities. A clean run raised
+// nothing, so its stale rows carry an earlier run's id, never its own (#942).
+// Returns the count of rows updated; empty Detectors or Severities match
+// nothing.
+func (d *DB) ResolveAnomaliesAfterCleanRun(r CleanRunResolve) (int64, error) {
+	if len(r.Detectors) == 0 || len(r.Severities) == 0 {
 		return 0, nil
 	}
-	placeholders := make([]string, len(severitiesToResolve))
-	args := make([]any, 0, len(severitiesToResolve)+3)
-	args = append(args, resolvedAt.UTC())
-	for i, s := range severitiesToResolve {
-		placeholders[i] = "?"
-		args = append(args, s)
+	args := make([]any, 0, len(r.Detectors)+len(r.Severities)+3)
+	args = append(args, r.ResolvedAt.UTC(), r.JobID, r.RunID)
+	for _, det := range r.Detectors {
+		args = append(args, det)
 	}
-	args = append(args, runID)
+	for _, sev := range r.Severities {
+		args = append(args, sev)
+	}
 
 	res, err := d.Exec(
 		`UPDATE anomalies
 		 SET state='resolved', resolved_at=?
 		 WHERE state='open'
-		   AND severity IN (`+strings.Join(placeholders, ",")+`)
-		   AND job_run_id=?`,
+		   AND scope_kind='job' AND scope_id=?
+		   AND job_run_id < ?
+		   AND detector IN (`+sqlPlaceholders(len(r.Detectors))+`)
+		   AND severity IN (`+sqlPlaceholders(len(r.Severities))+`)`,
 		args...,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("resolve open anomalies for run %d: %w", runID, err)
+		return 0, fmt.Errorf("resolve anomalies after clean run %d of job %d: %w", r.RunID, r.JobID, err)
 	}
 	return res.RowsAffected()
 }
@@ -515,4 +544,9 @@ func (d *DB) PruneOldAnomalies(before time.Time) (int64, error) {
 		return 0, fmt.Errorf("prune old anomalies: %w", err)
 	}
 	return res.RowsAffected()
+}
+
+// sqlPlaceholders returns n comma-separated "?" bind markers for an IN list.
+func sqlPlaceholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
