@@ -60,6 +60,20 @@ it('keeps selected runs after a failed acknowledgement so the user can retry', a
   expect(api.acknowledgeRuns).toHaveBeenLastCalledWith([7], '')
 })
 
+it('moves focus to a visible control after acknowledging with Filters & trends closed', async () => {
+  api.getHistory.mockResolvedValueOnce([failed, completed]).mockResolvedValue([{ ...failed, acknowledged_at: '2026-10-01T12:01:00Z' }, completed])
+  api.acknowledgeRuns.mockResolvedValue({ acknowledged: 1, skipped: 0 })
+  render(History)
+  const filters = await screen.findByRole('button', { name: /Filters & trends/ })
+  expect(filters.getAttribute('aria-expanded')).toBe('false')
+  await fireEvent.click(await screen.findByRole('checkbox', { name: 'Select run 7 for acknowledgement' }))
+  const action = screen.getByRole('button', { name: 'Acknowledge selected' })
+  action.focus()
+  await fireEvent.click(action)
+  await waitFor(() => expect(action.isConnected).toBe(false))
+  await waitFor(() => expect(document.activeElement).toBe(filters))
+})
+
 describe('filters in the URL (#693)', () => {
   it('reads every filter from the hash on load', async () => {
     window.location.hash = '#/history?status=failed&job=1&kind=backup&q=VM'

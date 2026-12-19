@@ -131,6 +131,7 @@
     }, FILTER_DEFAULTS)
   })
   let reviewFilter = $state()
+  let filtersButton = $state()
   let selectedRunIds = new SvelteSet()
   let acknowledgeReason = $state('')
   let acknowledging = $state(false)
@@ -181,7 +182,8 @@
       await tick()
       if (trigger instanceof HTMLButtonElement && document.activeElement === document.body) {
         if (trigger.isConnected && !trigger.disabled) trigger.focus()
-        else reviewFilter?.focus()
+        // Needs review is hidden while Filters & trends is closed.
+        else (reviewFilter?.isConnected ? reviewFilter : filtersButton)?.focus()
       }
     }
   }
@@ -850,7 +852,7 @@
         </div>
       </div>
 
-      <button type="button" onclick={() => filtersOpen = !filtersOpen}
+      <button type="button" bind:this={filtersButton} onclick={() => filtersOpen = !filtersOpen}
         aria-expanded={filtersOpen} aria-controls={filtersOpen ? 'history-filters-trends' : undefined}
         class="min-h-8 max-lg:min-h-11 px-3 py-1.5 rounded-lg text-sm font-medium text-text-muted hover:text-text hover:bg-surface-3 transition-colors flex items-center gap-1.5">
         <svg aria-hidden="true" class="w-4 h-4 transition-transform {filtersOpen ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
