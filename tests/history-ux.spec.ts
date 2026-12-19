@@ -19,12 +19,18 @@ async function withTrend(page: Page) {
 
 const sizeChart = (page: Page) => page.locator('[data-chart="size"]');
 
+// Job, Needs review and the trend chart sit behind "Filters & trends" (#919).
+async function openFilters(page: Page) {
+  await page.getByRole('button', { name: /^Filters & trends/ }).click();
+}
+
 for (const width of [375, 1280]) {
   test(`chart axis labels are at least 11 px at ${width} px`, async ({ page }) => {
     await setupVaultMockApi(page);
     await withTrend(page);
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/#/history');
+    await openFilters(page);
     const labels = sizeChart(page).locator('[data-axis-label]');
     await expect(labels.first()).toBeVisible();
     const sizes = await labels.evaluateAll((els) => els.map((el) => parseFloat(getComputedStyle(el).fontSize)));
@@ -38,6 +44,7 @@ test('Tab reaches each size bar and shows its tooltip; a data table is exposed',
   await setupVaultMockApi(page);
   await withTrend(page);
   await page.goto('/#/history');
+  await openFilters(page);
   const bars = sizeChart(page).getByRole('img');
   await expect(bars).toHaveCount(4);
   await page.getByRole('button', { name: '1y' }).focus();
@@ -57,6 +64,7 @@ test('a period with fewer than two buckets says so', async ({ page }) => {
   await setupVaultMockApi(page);
   await page.route('**/api/v1/history/trend**', (route) => route.fulfill({ json: { ...TREND, points: TREND.points.slice(0, 1) } }));
   await page.goto('/#/history');
+  await openFilters(page);
   await expect(sizeChart(page)).toContainText('Not enough data for this period');
 });
 
@@ -67,6 +75,7 @@ test('a failed trend fetch shows an error with Retry in the chart area', async (
     ? route.fulfill({ status: 500, json: { error: 'trend unavailable' } })
     : route.fulfill({ json: TREND })));
   await page.goto('/#/history');
+  await openFilters(page);
   await expect(page.getByText("Couldn't load the size trend for 30d")).toBeVisible();
   await expect(sizeChart(page)).toHaveCount(0);
   fail = false;
@@ -93,6 +102,7 @@ test('filters live in the URL and survive reload and Back/Forward', async ({ pag
   const main = page.locator('main');
   await main.getByLabel('Filter by status').selectOption('failed');
   await main.getByRole('button', { name: 'Backups', exact: true }).click();
+  await openFilters(page);
   await page.getByRole('combobox', { name: 'Filter by job' }).selectOption({ label: 'VM Backups' });
   await page.getByRole('textbox', { name: 'Search runs' }).fill('VM');
   await expect(page).toHaveURL(/#\/history\?status=failed&job=2&kind=backup&q=VM$/);
@@ -184,11 +194,45 @@ test('a Docker socket error explains the fix and keeps the raw text under Detail
     }],
   });
   await page.goto('/#/history');
-  await expect(page.getByText("The Docker socket can't be backed up.")).toBeVisible();
+  await expect(page.locator('[data-error-scope="item"]').getByText("The Docker socket can't be backed up.")).toBeVisible();
   await expect(page.getByText(/Exclude \/var\/run\/docker\.sock/)).toBeVisible();
   await expect(page.getByRole('link', { name: 'Edit Docker & Appdata' })).toHaveAttribute('href', '#/jobs?edit=1&item=portainer');
   const raws = page.locator('details').getByText(raw);
   await expect(raws).toBeHidden();
   await page.getByText('Details', { exact: true }).click();
   await expect(raws).toBeVisible();
+});
+
+test('a Restore Run that failed because Docker was down says so once, in restore words (#919)', async ({ page }) => {
+  const raw = 'loading image: failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory';
+  await setupVaultMockApi(page, {
+    historyRuns: [{
+      id: 384, job_id: 1, status: 'failed', run_type: 'restore', started_at: '2026-10-03T02:00:00Z', completed_at: '2026-10-03T02:01:00Z',
+      items_total: 11, items_done: 0, items_failed: 11,
+      log: JSON.stringify(Array.from({ length: 11 }, (_, i) => ({ name: `app${i}`, type: 'container', status: 'failed', error: raw }))),
+    }],
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/#/history?status=failed');
+  const details = page.locator('#run-details-384');
+  await expect(details.getByText('11 of 11 containers failed for the same reason')).toBeVisible();
+  await expect(details.locator('[data-error-hint="docker-unavailable"]')).toHaveCount(1);
+  await expect(details.locator('[data-error-scope="item"]')).toHaveCount(0);
+  await expect(details).toContainText('Start Docker on the Unraid server (Settings → Docker), then run the restore again.');
+  await expect(page.locator('main')).not.toContainText("update the job's items");
+  await expect(page.locator('[data-run-failure]')).toHaveText("Docker wasn't running, so nothing was restored.");
+});
+
+test('Filters & trends opens from a job link and keeps the first run above the fold otherwise', async ({ page }) => {
+  await setupVaultMockApi(page);
+  await page.goto('/#/history?job=2');
+  const toggle = page.getByRole('button', { name: /^Filters & trends/ });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(toggle).toContainText('1 active');
+  await expect(page.getByRole('combobox', { name: 'Filter by job' })).toHaveValue('2');
+  await page.goto('/#/history');
+  await page.reload();
+  await expect(page.getByRole('button', { name: /^Filters & trends/ })).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('combobox', { name: 'Filter by job' })).toHaveCount(0);
+  await expect(page.locator('[data-chart="size"]')).toHaveCount(0);
 });

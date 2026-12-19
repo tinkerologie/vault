@@ -129,7 +129,12 @@ const SCENARIOS: Scenario[] = [
     hash: '#/history',
     heading: 'Backup & Restore History',
     options: { historyRuns: [run(1, 'completed'), run(2, 'failed'), run(3, 'failed', 2)] },
+    // Needs review lives behind "Filters & trends" (#919).
+    prepare: async (page) => {
+      await page.getByRole('button', { name: /^Filters & trends/ }).click();
+    },
     expected: [
+      { role: 'button', name: /^Filters & trends/ },
       { role: 'checkbox', name: 'Needs review' },
       { role: 'button', name: /^Select all needing review/ },
       { role: 'checkbox', name: 'Select run 2 for acknowledgement' },

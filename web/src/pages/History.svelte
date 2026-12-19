@@ -6,7 +6,7 @@
   import { runStatusLabel } from '../lib/statusLabels.js'
   import { readHashFilters, writeHashFilters } from '../lib/urlFilters.js'
   import { editLinkFor } from '../lib/jobForm.js'
-  import { errorHint } from '../lib/errorHint.js'
+  import { errorHint, summarizeItemFailures } from '../lib/errorHint.js'
   import LoadError from '../components/LoadError.svelte'
   import { onWsMessage } from '../lib/ws.svelte.js'
   import { getProgress, handleProgressMessage, restoreFromStatus } from '../lib/progress.svelte.js'
@@ -106,6 +106,10 @@
   let selectedStatus = $state(initialFilters.status)
   let needsReview = $state(initialFilters.review)
   let searchQuery = $state(initialFilters.q)
+  // Job, Needs review and the trend live behind "Filters & trends" so most
+  // visits reach the first run straight away; a link that sets one opens it (#919).
+  let filtersOpen = $state(initialFilters.job !== 0 || initialFilters.review)
+  const hiddenFiltersActive = $derived((selectedJob !== 0 ? 1 : 0) + (needsReview ? 1 : 0))
   const filtersActive = $derived(selectedJob !== 0 || selectedRunType !== 'all' || selectedStatus !== 'all' || needsReview || searchQuery.trim() !== '')
 
   function clearFilters() {
@@ -407,6 +411,7 @@
     selectedJob = next.job
     selectedRunType = next.kind
     searchQuery = next.q
+    if (next.job !== 0 || next.review) filtersOpen = true
     focusRunId = runFrom(params)
     revealFocusedRun()
   }
@@ -539,6 +544,26 @@
   // the ambiguous "3/3 items" (issue #334). Mixed-type runs keep "items".
   function runItemNoun(run, count) {
     return itemTypeNoun(commonItemType(tryParseJSON(run.log)), count)
+  }
+
+  function runKind(run) {
+    return run.run_type || 'backup'
+  }
+
+  // One failure cause shared by two or more failed items, said once at run
+  // level instead of once per item (#919).
+  function sharedFailure(summary) {
+    return summary && summary.failed > 1 && summary.groups.length === 1 ? summary.groups[0] : null
+  }
+
+  // The run header's failure line: plain words when every failed item has the
+  // same known cause, otherwise the first raw error as before.
+  function runFailureText(run) {
+    const reason = getFailureReason(run)
+    if (!reason) return null
+    const summary = summarizeItemFailures(tryParseJSON(run.log), runKind(run))
+    const hint = summary?.groups.length === 1 ? summary.groups[0].hint : null
+    return hint ? hint.cause : reason
   }
 
   // How many of a run's items the engine captured no changed content for
@@ -825,19 +850,15 @@
         </div>
       </div>
 
-      <select bind:value={selectedJob}
-        aria-label="Filter by job"
-        class="px-3 py-2 bg-surface-2 border border-border rounded-lg text-sm text-text max-lg:min-h-11">
-        <option value={0}>All Jobs</option>
-        {#each jobs as job (job.id)}
-          <option value={job.id}>{job.name}</option>
-        {/each}
-      </select>
-
-      <label class="flex items-center gap-2 min-h-8 text-sm text-text">
-        <input type="checkbox" bind:checked={needsReview} bind:this={reviewFilter} class="size-4 accent-vault" />
-        Needs review
-      </label>
+      <button type="button" onclick={() => filtersOpen = !filtersOpen}
+        aria-expanded={filtersOpen} aria-controls={filtersOpen ? 'history-filters-trends' : undefined}
+        class="min-h-8 max-lg:min-h-11 px-3 py-1.5 rounded-lg text-sm font-medium text-text-muted hover:text-text hover:bg-surface-3 transition-colors flex items-center gap-1.5">
+        <svg aria-hidden="true" class="w-4 h-4 transition-transform {filtersOpen ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+        Filters &amp; trends
+        {#if hiddenFiltersActive > 0}
+          <span class="px-1.5 py-0.5 rounded-full bg-vault/15 text-vault-text text-xs tabular-nums">{formatInt(hiddenFiltersActive)} active</span>
+        {/if}
+      </button>
 
       {#if filtersActive}
         <button type="button" onclick={clearFilters}
@@ -845,13 +866,71 @@
           Reset filters
         </button>
       {/if}
-
-      {#if !isReplicaMode() && reviewableRuns.length > 0 && selectedRunIds.size === 0}
-        <button type="button" class="text-sm font-medium text-vault-text hover:underline min-h-8 disabled:opacity-50" onclick={selectAllNeedingReview} disabled={acknowledging}>
-          Select all needing review ({formatInt(reviewableRuns.length)})
-        </button>
-      {/if}
     </div>
+
+    <!-- Secondary filters and the trend chart (#919): closed by default, open
+         on load when the URL sets one of these filters. -->
+    {#if filtersOpen}
+      <div id="history-filters-trends" class="mb-4">
+        <div role="group" aria-label="More filters" class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4">
+          <select bind:value={selectedJob}
+            aria-label="Filter by job"
+            class="px-3 py-2 bg-surface-2 border border-border rounded-lg text-sm text-text max-lg:min-h-11">
+            <option value={0}>All Jobs</option>
+            {#each jobs as job (job.id)}
+              <option value={job.id}>{job.name}</option>
+            {/each}
+          </select>
+
+          <label class="flex items-center gap-2 min-h-8 text-sm text-text">
+            <input type="checkbox" bind:checked={needsReview} bind:this={reviewFilter} class="size-4 accent-vault" />
+            Needs review
+          </label>
+
+          {#if !isReplicaMode() && reviewableRuns.length > 0 && selectedRunIds.size === 0}
+            <button type="button" class="text-sm font-medium text-vault-text hover:underline min-h-8 disabled:opacity-50" onclick={selectAllNeedingReview} disabled={acknowledging}>
+              Select all needing review ({formatInt(reviewableRuns.length)})
+            </button>
+          {/if}
+        </div>
+
+        <!-- Trend chart: covers every run, so it stays while filters narrow the list. -->
+        {#if allRuns.length > 0}
+          <div class="flex items-center justify-between mb-2 gap-3 flex-wrap">
+            <div class="relative">
+              <select value={trendMetric} onchange={(e) => selectTrendMetric(e.currentTarget.value)}
+                aria-label="Trend metric"
+                class="appearance-none pl-3 pr-9 py-2 bg-surface-2 border border-border rounded-lg text-sm text-text cursor-pointer max-lg:min-h-11">
+                <option value="size">Backup size</option>
+                <option value="duration">Job duration</option>
+              </select>
+              <svg aria-hidden="true" class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-text-dim"
+                fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronDown}/>
+              </svg>
+            </div>
+            <div role="group" aria-label="Trend period" class="flex items-center rounded-lg border border-border bg-surface-3 p-0.5 text-xs">
+              {#each TREND_PERIODS as [val, label] (val)}
+                <button type="button" onclick={() => selectTrendPeriod(val)}
+                  aria-pressed={trendPeriod === val}
+                  class="px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer {trendPeriod === val ? 'bg-vault text-on-vault' : 'text-text-muted hover:text-text'}">{label}</button>
+              {/each}
+            </div>
+          </div>
+          {#if trendError}
+            <div class="mb-6">
+              <LoadError title="Couldn't load the {trendMetric === 'duration' ? 'duration' : 'size'} trend for {trendPeriod}" message={trendError} onretry={loadTrend} retrying={trendLoading} />
+            </div>
+          {:else if trendLoading && !trendData.points?.length}
+            <div class="bg-surface-2 border border-border rounded-xl p-4 mb-6 text-sm text-text-muted text-center py-8" role="status">Loading trend…</div>
+          {:else if trendMetric === 'duration'}
+            <DurationChart buckets={trendData.points} bucket={trendData.bucket} />
+          {:else}
+            <SizeChart buckets={trendData.points} bucket={trendData.bucket} />
+          {/if}
+        {/if}
+      </div>
+    {/if}
 
     <!-- The bulk toolbar appears only once runs are selected (#699). -->
     {#if !isReplicaMode() && selectedRunIds.size > 0}
@@ -873,42 +952,6 @@
           Clear selection
         </button>
       </section>
-    {/if}
-
-    <!-- Trend chart: covers every run, so it stays while filters narrow the list. -->
-    {#if allRuns.length > 0}
-      <div class="flex items-center justify-between mb-2 gap-3 flex-wrap">
-        <div class="relative">
-          <select value={trendMetric} onchange={(e) => selectTrendMetric(e.currentTarget.value)}
-            aria-label="Trend metric"
-            class="appearance-none pl-3 pr-9 py-2 bg-surface-2 border border-border rounded-lg text-sm text-text cursor-pointer max-lg:min-h-11">
-            <option value="size">Backup size</option>
-            <option value="duration">Job duration</option>
-          </select>
-          <svg aria-hidden="true" class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-text-dim"
-            fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronDown}/>
-          </svg>
-        </div>
-        <div role="group" aria-label="Trend period" class="flex items-center rounded-lg border border-border bg-surface-3 p-0.5 text-xs">
-          {#each TREND_PERIODS as [val, label] (val)}
-            <button type="button" onclick={() => selectTrendPeriod(val)}
-              aria-pressed={trendPeriod === val}
-              class="px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer {trendPeriod === val ? 'bg-vault text-on-vault' : 'text-text-muted hover:text-text'}">{label}</button>
-          {/each}
-        </div>
-      </div>
-      {#if trendError}
-        <div class="mb-6">
-          <LoadError title="Couldn't load the {trendMetric === 'duration' ? 'duration' : 'size'} trend for {trendPeriod}" message={trendError} onretry={loadTrend} retrying={trendLoading} />
-        </div>
-      {:else if trendLoading && !trendData.points?.length}
-        <div class="bg-surface-2 border border-border rounded-xl p-4 mb-6 text-sm text-text-muted text-center py-8" role="status">Loading trend…</div>
-      {:else if trendMetric === 'duration'}
-        <DurationChart buckets={trendData.points} bucket={trendData.bucket} />
-      {:else}
-        <SizeChart buckets={trendData.points} bucket={trendData.bucket} />
-      {/if}
     {/if}
 
     {#if allRuns.length === 0}
@@ -954,6 +997,7 @@
                 {@const speed = runSpeed(run)}
                 {@const multiDest = hasMultiDestRunDetails(run)}
                 {@const expandable = hasLogDetails(run) || Boolean(run.acknowledged_at) || multiDest}
+                {@const failureText = runFailureText(run)}
                 <div id="run-{run.id}" class="bg-surface-2 border border-border rounded-xl p-4 hover:border-vault/30 transition-all">
                   <!-- With details to show, the run's name is the disclosure button and its
                        ::after stretches over this row, so the whole summary stays clickable
@@ -1054,8 +1098,8 @@
                             <span>{speed}</span>
                           {/if}
                         </div>
-                        {#if getFailureReason(run)}
-                          <p class="text-xs text-danger mt-1.5 max-w-xl whitespace-pre-wrap break-words line-clamp-3" title={getFailureReason(run)}>{getFailureReason(run)}</p>
+                        {#if failureText}
+                          <p data-run-failure class="text-xs text-danger mt-1.5 max-w-xl whitespace-pre-wrap break-words line-clamp-3" title={failureText}>{failureText}</p>
                         {/if}
                       </div>
                     </div>
@@ -1085,11 +1129,43 @@
                         <RunDestinationsList destinations={run.destinations} />
                       {/if}
                       {#if Array.isArray(items)}
+                        {@const failures = summarizeItemFailures(items, runKind(run))}
+                        {@const shared = sharedFailure(failures)}
+                        {#if failures && shared}
+                          {@const firstItem = shared.items[0]}
+                          <!-- Every failed item has the same cause: say it once (#919). -->
+                          <div class="mb-3 text-xs space-y-0.5" data-error-hint={shared.hint?.kind ?? 'unknown'} data-error-scope="run">
+                            <p class="flex items-center gap-1.5 text-sm font-medium text-text tabular-nums">
+                              <svg aria-hidden="true" class="w-4 h-4 text-danger shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.close}/></svg>
+                              {formatInt(failures.failed)} of {formatInt(failures.total)} {itemTypeNoun(commonItemType(items), failures.total)} failed for the same reason
+                            </p>
+                            {#if shared.hint}
+                              <p class="ml-6 font-medium text-danger">{shared.hint.cause}</p>
+                              <p class="ml-6 text-text-muted break-words">
+                                {shared.hint.action}
+                                {#if shared.hint.excludePath && !isReplicaMode() && runKind(run) === 'backup'}
+                                  <a href={'#' + editLinkFor(run.job_id, firstItem.item_name || firstItem.name || '')} class="font-medium text-vault-text hover:underline">Edit {run.jobName}</a>
+                                {/if}
+                              </p>
+                              {#if shared.errors.length > 0}
+                                <details class="ml-6">
+                                  <summary class="cursor-pointer text-text-muted hover:text-text w-fit">Details</summary>
+                                  {#each shared.errors.slice(0, 5) as raw (raw)}
+                                    <p class="mt-1 font-mono text-text-dim whitespace-pre-wrap break-words">{raw}</p>
+                                  {/each}
+                                </details>
+                              {/if}
+                            {:else if shared.errors.length > 0}
+                              <p class="ml-6 text-danger whitespace-pre-wrap break-words">{shared.errors[0]}</p>
+                            {/if}
+                          </div>
+                        {/if}
                         <p class="text-xs font-medium text-text-muted uppercase tracking-wider mb-2">Per-Item Results</p>
                         <div class="space-y-1.5">
                           {#each items as item, i (i)}
                             {@const dump = item.database_dump && typeof item.database_dump === 'object' ? item.database_dump : null}
                             {@const dumpWarnings = databaseDumpWarnings(dump)}
+                            {@const hint = item.error && !shared ? errorHint(item.error, { runType: runKind(run) }) : null}
                             <div class="flex flex-wrap items-center gap-2 text-sm">
                               {#if item.status === 'ok' && item.unchanged}
                                 <svg aria-hidden="true" class="w-4 h-4 text-text-dim shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.minus}/></svg>
@@ -1135,7 +1211,7 @@
                                   {databaseDumpLabel(dump)}
                                 </span>
                               {/if}
-                              {#if item.error && !errorHint(item.error)}
+                              {#if item.error && !shared && !hint}
                                 <span class="text-xs text-danger ml-auto min-w-0 break-words">{item.error}</span>
                               {/if}
                             </div>
@@ -1152,15 +1228,14 @@
                                 {/each}
                               </ul>
                             {/if}
-                            {#if item.error && errorHint(item.error)}
-                              {@const hint = errorHint(item.error)}
+                            {#if hint}
                               <!-- A known cause in plain words with a next step; the raw
                                    error chain stays one click away (#711). -->
-                              <div class="ml-6 text-xs space-y-0.5" data-error-hint={hint.kind}>
+                              <div class="ml-6 text-xs space-y-0.5" data-error-hint={hint.kind} data-error-scope="item">
                                 <p class="font-medium text-danger">{hint.cause}</p>
                                 <p class="text-text-muted break-words">
                                   {hint.action}
-                                  {#if hint.excludePath && !isReplicaMode() && (run.run_type || 'backup') === 'backup'}
+                                  {#if hint.excludePath && !isReplicaMode() && runKind(run) === 'backup'}
                                     <a href={'#' + editLinkFor(run.job_id, item.item_name || item.name || '')} class="font-medium text-vault-text hover:underline">Edit {run.jobName}</a>
                                   {/if}
                                 </p>
