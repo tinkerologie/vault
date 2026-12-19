@@ -39,37 +39,32 @@ func NewIconHandler() *IconHandler {
 	}
 }
 
+// IconLocator reports whether an item has an icon the icon endpoint would
+// serve. Item and discovery payloads carry its answer as has_icon so the UI
+// never requests an icon that doesn't exist (#939).
+type IconLocator interface {
+	HasIcon(itemType, name string) bool
+}
+
+// HasIcon reports whether GetIcon would serve an icon for the item. It reads
+// file metadata only, through the same confined lookup GetIcon uses, and
+// treats invalid input as no icon. A nil handler reports no icon.
+func (h *IconHandler) HasIcon(itemType, name string) bool {
+	if h == nil {
+		return false
+	}
+	dir, fileName, ok := h.locate(itemType, name)
+	return ok && confinedFileFits(dir, fileName, maxIconBytes)
+}
+
 // GetIcon serves a container or VM raster icon image if present on the host.
+// Invalid type or name input and a missing icon both return 404; the UI asks
+// only for icons that item payloads report through has_icon.
 //
 //	GET /api/v1/icons/{type}/{name}
 func (h *IconHandler) GetIcon(w http.ResponseWriter, r *http.Request) {
-	itemType := chi.URLParam(r, "type")
-	rawName := chi.URLParam(r, "name")
-
-	name, err := safepath.NormalizeComponent(rawName)
-	if err != nil || len(name) > 255 {
-		http.NotFound(w, r)
-		return
-	}
-
-	var dir, fileName string
-	switch itemType {
-	case "container":
-		dir, fileName = h.findContainerIcon(name)
-	case "vm":
-		dir, fileName = h.findVMIcon(name)
-	default:
-		http.NotFound(w, r)
-		return
-	}
-
-	if dir == "" || fileName == "" {
-		http.NotFound(w, r)
-		return
-	}
-
-	contentType := iconContentType(fileName)
-	if contentType == "" {
+	dir, fileName, ok := h.locate(chi.URLParam(r, "type"), chi.URLParam(r, "name"))
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -80,13 +75,37 @@ func (h *IconHandler) GetIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Type", iconContentType(fileName))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	// #nosec G705 -- binary raster image bytes read from confined Unraid icon dir with nosniff + sandbox CSP
 	_, _ = w.Write(data)
+}
+
+// locate validates the item type and name and finds the raster icon file for
+// it inside the fixed icon directories. ok is false for invalid input, an
+// unsupported type, or no raster icon.
+func (h *IconHandler) locate(itemType, rawName string) (dir, fileName string, ok bool) {
+	name, err := safepath.NormalizeComponent(rawName)
+	if err != nil || len(name) > 255 {
+		return "", "", false
+	}
+
+	switch itemType {
+	case "container":
+		dir, fileName = h.findContainerIcon(name)
+	case "vm":
+		dir, fileName = h.findVMIcon(name)
+	default:
+		return "", "", false
+	}
+
+	if dir == "" || fileName == "" || iconContentType(fileName) == "" {
+		return "", "", false
+	}
+	return dir, fileName, true
 }
 
 // iconContentType allows strictly raster image formats (never SVG) so a cached
@@ -136,6 +155,23 @@ func readConfinedFile(dir, fileName string, maxBytes int64) ([]byte, bool) {
 		return nil, false
 	}
 	return data, true
+}
+
+// confinedFileFits reports whether readConfinedFile would accept the file: a
+// regular, non-empty file no larger than maxBytes, found without following
+// symlinks. It reads metadata only.
+func confinedFileFits(dir, fileName string, maxBytes int64) bool {
+	cleanName, err := safepath.NormalizeComponent(fileName)
+	if err != nil {
+		return false
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(cleanName)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxBytes
 }
 
 func (h *IconHandler) findContainerIcon(name string) (string, string) {
