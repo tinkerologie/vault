@@ -454,14 +454,14 @@ describe('Problems filter (#534)', () => {
   const entries = () => makeEntries(4).map((e, i) => ({ ...e, level: ['info', 'warn', 'warning', 'error'][i] }))
   const toggle = () => screen.getByRole('button', { name: 'Problems' })
 
-  it('toggles the level filter on and off, in step with the select', async () => {
+  it('toggles the level filter on and off; the select, which has no Problems option, reads All (#931)', async () => {
     const { store } = await mountLogs({ entries: entries() })
     const select = screen.getByRole('combobox', { name: 'Level' })
     await fireEvent.click(toggle())
     await flush()
     expect(store.levelFilter).toBe('problems')
     expect(toggle().getAttribute('aria-pressed')).toBe('true')
-    expect(select.value).toBe('problems')
+    expect(select.value).toBe('')
     expect(rowCount()).toBe(3)
 
     await fireEvent.click(toggle())

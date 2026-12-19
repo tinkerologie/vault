@@ -14,6 +14,7 @@
   import { levelStyle, levelLabel } from '../lib/loglevel.js'
   import { formatLine, logLine, problemSummary, rowDetailsLabel, rowStamp } from '../lib/logline.js'
   import { createUnifiedLogStore } from '../lib/unifiedlog.svelte.js'
+  import { groupJobNames } from '../lib/logjobs.js'
   import { openLogSession } from '../lib/logsession.js'
   import Spinner from '../components/Spinner.svelte'
   import EmptyState from '../components/EmptyState.svelte'
@@ -152,8 +153,15 @@
     { value: 'error', label: 'Error' },
     { value: 'warn', label: 'Warn' },
     { value: 'info', label: 'Info' },
-    { value: 'problems', label: 'Problems' },
   ]
+  // Problems is the button beside the dropdown (#931); `level=problems` in the
+  // URL still selects it, and the dropdown then reads All.
+  const levelChoice = $derived(store.levelFilter === 'problems' ? '' : store.levelFilter)
+
+  // Names of the Jobs that exist now, so the Job filter can list deleted
+  // Jobs apart (#931). null until known: the list then stays flat.
+  let currentJobNames = $state.raw(null)
+  const jobGroups = $derived(groupJobNames(store.jobs, currentJobNames))
 
   onMount(() => {
     let destroyed = false
@@ -162,6 +170,13 @@
     // The page-level scroll's events arrive as visible-area updates.
     const unsubView = embedded ? onVisibleAreaChange(handleScroll) : null
     window.addEventListener('hashchange', applyUrlFilters)
+
+    // Once per visit, beside the log load: the groups only label the names
+    // the history already holds, so a failure just leaves one flat list.
+    Promise.resolve()
+      .then(() => api.listJobs())
+      .then((list) => { if (!destroyed && Array.isArray(list)) currentJobNames = list.map((j) => j.name) })
+      .catch(() => {})
 
     ;(async () => {
       if (reuse) await store.catchUp()
@@ -858,7 +873,7 @@
   {/if}
 
   <!-- Filter bar: secondary filters collapse behind Filters on <640px (#749) -->
-  <div class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4">
+  <div data-log-filters class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4">
     <button type="button" aria-pressed={store.levelFilter === 'problems'}
       onclick={() => handleLevel(store.levelFilter === 'problems' ? '' : 'problems')}
       class="px-2.5 max-sm:px-3 py-1 max-sm:py-2 min-h-6 max-sm:min-h-11 text-xs rounded-md max-sm:rounded-lg border transition-colors {store.levelFilter === 'problems' ? 'bg-vault border-vault text-on-vault font-medium' : 'bg-surface-3 border-border text-text-muted hover:text-text'}"
@@ -878,9 +893,9 @@
       <label class="flex items-center gap-1.5">
         <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Level</span>
         <select
-          value={store.levelFilter}
+          value={levelChoice}
           onchange={(e) => handleLevel(e.target.value)}
-          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.levelFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
+          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {levelChoice ? 'border-vault text-text' : ''} max-lg:min-h-11"
         >
           {#each levels as lev (lev.value)}
             <option value={lev.value}>{lev.label}</option>
@@ -901,17 +916,37 @@
         </select>
       </label>
       <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>
+      <!-- A fixed width: the Job names grow as older history loads, and a
+           dropdown sized to the longest one pushed the row sideways (#931). -->
       <label class="flex items-center gap-1.5">
         <span class="text-2xs font-semibold uppercase tracking-wide text-text-dim">Job</span>
         <select
           value={store.jobFilter}
           onchange={(e) => handleJob(e.target.value)}
-          class="px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.jobFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
+          title={store.jobFilter || undefined}
+          class="w-40 truncate px-2 py-1 text-xs rounded-md bg-surface-3 border border-border text-text-muted focus:outline-none focus:ring-1 focus:ring-vault/50 {store.jobFilter ? 'border-vault text-text' : ''} max-lg:min-h-11"
         >
           <option value="">All</option>
-          {#each store.jobs as jobName (jobName)}
-            <option value={jobName}>{jobName}</option>
-          {/each}
+          {#if jobGroups}
+            {#if jobGroups.current.length}
+              <optgroup label="Current Jobs">
+                {#each jobGroups.current as jobName (jobName)}
+                  <option value={jobName}>{jobName}</option>
+                {/each}
+              </optgroup>
+            {/if}
+            {#if jobGroups.deleted.length}
+              <optgroup label="Deleted Jobs">
+                {#each jobGroups.deleted as jobName (jobName)}
+                  <option value={jobName}>{jobName}</option>
+                {/each}
+              </optgroup>
+            {/if}
+          {:else}
+            {#each store.jobs as jobName (jobName)}
+              <option value={jobName}>{jobName}</option>
+            {/each}
+          {/if}
         </select>
       </label>
       <div class="hidden sm:block w-px h-4 bg-border" aria-hidden="true"></div>

@@ -77,7 +77,7 @@ describe('Settings Temporary Work Area and Restore Drills', () => {
   it('links to Drill settings on the Disaster Recovery page instead of holding the limits (#855)', async () => {
     await navigate('/settings/general')
     render(Settings)
-    const link = await screen.findByRole('link', { name: 'Open Drill settings' })
+    const link = await screen.findByRole('link', { name: 'Open Drill settings in Disaster Recovery' })
     expect(link.getAttribute('href')).toBe('#/recovery/drill-settings')
     expect(screen.queryByLabelText('Memory per container (MiB)')).toBeNull()
   })

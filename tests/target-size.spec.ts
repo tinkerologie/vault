@@ -207,7 +207,7 @@ const SCENARIOS: Scenario[] = [
     name: 'Settings',
     hash: '#/settings',
     heading: 'Settings',
-    expected: [{ role: 'link', name: 'Open Drill settings' }],
+    expected: [{ role: 'link', name: 'Open Drill settings in Disaster Recovery' }],
   },
 ];
 
