@@ -125,3 +125,11 @@ func TestLifecycleRefreshLegacyPeak(t *testing.T) {
 		t.Errorf("details = %q, want latest text", row.Details)
 	}
 }
+
+// TestWithPeak_NoReadingToKeep: details with no z-score, rule or k (another
+// detector's) are stored as the latest run's, unchanged.
+func TestWithPeak_NoReadingToKeep(t *testing.T) {
+	if got := withPeak(`{"streak":4}`, `{"streak":3}`); got != `{"streak":4}` {
+		t.Errorf("withPeak = %q, want the latest details unchanged", got)
+	}
+}
