@@ -3,7 +3,7 @@
   import { SvelteSet } from 'svelte/reactivity'
   import { api, isReplicaMode } from '../lib/api.js'
   import { formatBytes, formatDate, formatInt, relTime } from '../lib/utils.js'
-  import { classifyProtection, protectedPercent, protectionDot } from '../lib/protection.js'
+  import { classifyProtection, ignoredNotFoundNote, protectedPercent, protectionDot } from '../lib/protection.js'
   import { SERVER_KEY_HREF } from '../lib/backupStatus.js'
   import Spinner from '../components/Spinner.svelte'
   import LoadError from '../components/LoadError.svelte'
@@ -142,6 +142,9 @@
   const unprotectedItems = $derived(protection.items.filter(it => it.state === 'unprotected'))
   const pendingItems = $derived(protection.items.filter(it => it.state === 'pending'))
   const ignoredItems = $derived(protection.ignored)
+  // Ignored Items whose container or VM is gone are not counted, but Settings
+  // lists them, so the Ignored section names them (#929).
+  const ignoredNotFoundCount = $derived(protection.ignoredNotFound.length)
   let showIgnoredItems = $state(false)
   let unignoringKey = $state('')
   let unignoreError = $state('')
@@ -479,11 +482,14 @@
     {@render itemList('Pending first backup', 'In a backup job, but not in any restore point yet. They are backed up on the next run.', pendingItems, protectionDot('pending'), 'bg-surface-3')}
     {@render itemList('Unprotected Items', 'These items are not included in any backup job.', unprotectedItems, protectionDot('unprotected'), 'bg-surface-3')}
 
-    {#if ignoredItems.length > 0}
+    {#if ignoredItems.length > 0 || ignoredNotFoundCount > 0}
       <div class="bg-surface-2 border border-border rounded-xl mt-8 overflow-hidden" data-ignored-section>
         <div class="relative px-5 py-4 flex items-center justify-between gap-3">
           <div class="min-w-0">
             <h3 class="text-base font-semibold text-text">
+              {#if ignoredItems.length === 0}
+                Ignored
+              {:else}
               <button
                 type="button"
                 onclick={() => { showIgnoredItems = !showIgnoredItems }}
@@ -493,12 +499,21 @@
               >
                 Ignored <span class="text-sm font-normal text-text-dim tabular-nums">({formatInt(ignoredItems.length)})</span>
               </button>
+              {/if}
             </h3>
             <p class="text-xs text-text-muted mt-0.5">Excluded from backup protection tracking and automatic container inclusion.</p>
+            {#if ignoredNotFoundCount > 0}
+              <p class="relative z-10 text-xs text-text-muted mt-1">
+                {ignoredNotFoundNote(ignoredNotFoundCount)}
+                <a href="#/settings/general" class="hit-target text-vault-text hover:underline font-medium">Review in Settings → Ignored Items</a>
+              </p>
+            {/if}
           </div>
+          {#if ignoredItems.length > 0}
           <svg aria-hidden="true" class="w-4 h-4 text-text-muted transition-transform shrink-0 {showIgnoredItems ? 'rotate-180' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronDown}/></svg>
+          {/if}
         </div>
-        {#if showIgnoredItems}
+        {#if showIgnoredItems && ignoredItems.length > 0}
           <div id="recovery-ignored-items" class="px-5 pb-5 pt-3 border-t border-border">
             {#if unignoreError}
               <p class="text-xs text-danger mb-3" role="alert">{unignoreError}</p>

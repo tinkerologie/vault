@@ -22,6 +22,7 @@
   import { getSubpath, navigate, onBeforeLeave } from '../lib/router.svelte.js'
   import { snapshot, guardUnload } from '../lib/unsaved.js'
   import { ICONS, ITEM_TYPE_ICONS } from '../lib/icons.js'
+  import { splitIgnoredItems } from '../lib/protection.js'
   import Switch from '../components/Switch.svelte'
   import NotificationChannels from '../components/notifications/NotificationChannels.svelte'
   import GlobalDeadMansSwitch from '../components/deadMansSwitch/GlobalDeadMansSwitch.svelte'
@@ -159,6 +160,8 @@
   let ignoredItemsLoading = $state(false)
   let ignoredItemsError = $state('')
   let removingIgnoredKey = $state('')
+  // Keys of Ignored Items whose container or VM discovery no longer lists (#929).
+  let ignoredNotFound = $state(new Set())
 
   // About card state (merged into the existing "About Vault" card).
   /** @type {Array<{ version: string, date?: string, sections: Record<string, string[]> }>} */
@@ -307,11 +310,24 @@
     try {
       const list = await api.listIgnoredItems()
       ignoredItems = Array.isArray(list) ? list : []
+      if (ignoredItems.length > 0) checkIgnoredItemsPresent()
     } catch (e) {
       ignoredItemsError = e.message || 'Could not load ignored items'
     } finally {
       ignoredItemsLoading = false
     }
+  }
+
+  // Not awaited: the list shows at once and the labels follow. A failed or
+  // unavailable discovery labels nothing, since absence is then unknown.
+  async function checkIgnoredItemsPresent() {
+    const lookup = (fn) => Promise.resolve().then(() => fn()).catch(() => ({ items: [], available: false }))
+    const [cRes, vRes] = await Promise.all([lookup(api.listContainers), lookup(api.listVMs)])
+    const keys = ignoredItems.map((it) => `${it.item_type}:${it.item_name}`)
+    ignoredNotFound = new Set(splitIgnoredItems(keys, {
+      discovered: { containers: cRes?.items, vms: vRes?.items },
+      available: { containers: cRes?.available !== false, vms: vRes?.available !== false },
+    }).notFound)
   }
 
   async function removeIgnoredItem(item) {
@@ -1352,7 +1368,7 @@
             <h2 class="text-base font-semibold text-text">
               Ignored Items{#if ignoredItems.length > 0} <span class="text-sm font-normal text-text-dim tabular-nums">({ignoredItems.length})</span>{/if}
             </h2>
-            <p class="text-xs text-text-muted mt-0.5">Containers and VMs excluded from backup protection tracking and automatic container inclusion. Includes persisted entries for items no longer on this server.</p>
+            <p class="text-xs text-text-muted mt-0.5">Containers and VMs excluded from backup protection tracking and automatic container inclusion. The Dashboard and Disaster Recovery count only the ones on this server; un-ignore any marked Not found on this server to remove them.</p>
           </div>
         </div>
         <div class="p-5">
@@ -1377,6 +1393,9 @@
                     <span class="text-sm text-text font-medium break-words min-w-0">{item.item_name}</span>
                     {#if item.created_at}
                       <span class="text-2xs text-text-dim tabular-nums shrink-0">Ignored {formatDate(item.created_at)}</span>
+                    {/if}
+                    {#if ignoredNotFound.has(key)}
+                      <span class="text-2xs px-1.5 py-0.5 rounded border border-border text-text-muted shrink-0" data-ignored-not-found>Not found on this server</span>
                     {/if}
                   </div>
                   {#if !readOnly}
