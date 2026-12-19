@@ -35,6 +35,20 @@ function collapseKey(entry) {
   return `${entry.level || 'info'} ${entry.category || ''} ${message} ${problemFoldKey(entry)}`
 }
 
+// The rows are rebuilt every time the buffer changes, and a full-history load
+// changes it ~170 times over ~25,000 entries (#916). An entry never changes
+// once the store has made it, so its calendar day and collapse key are worked
+// out once and kept for as long as the entry itself lives.
+const derivedKeys = new WeakMap()
+function keysFor(entry) {
+  let keys = derivedKeys.get(entry)
+  if (!keys) {
+    keys = { day: dayKey(entry.ts), collapse: collapseKey(entry) }
+    derivedKeys.set(entry, keys)
+  }
+  return keys
+}
+
 // What to show when no row matches. "No problems" is a claim about the whole
 // history, so it waits for the whole history: while older pages load, or once
 // loading has stopped early, the buffer can't support it.
@@ -77,14 +91,13 @@ export function buildRows(entries, { collapse = true, now = new Date() } = {}) {
   // Walk newest-first without copying the array.
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i]
-    const day = dayKey(entry.ts)
+    const { day, collapse: key } = keysFor(entry)
     if (day !== currentDay) {
       currentDay = day
       dateRow = { kind: 'date', key: `day-${day}`, label: dayLabel(entry.ts, now), count: 0 }
       rows.push(dateRow)
     }
 
-    const key = collapseKey(entry)
     const prev = rows.length > 0 ? rows[rows.length - 1] : null
     if (collapse && prev && prev.kind === 'entry' && prevKey === key) {
       // Same line again. The row's representative stays the newest entry —
