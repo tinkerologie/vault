@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 )
 
@@ -26,6 +27,35 @@ func assertReason(t *testing.T, a Anomaly, wantRule string, wantSens Sensitivity
 	}
 	if d["k"] != wantSens.K() {
 		t.Errorf("k = %v, want %v", d["k"], wantSens.K())
+	}
+	if d["rule_severity"] != string(a.Severity) {
+		t.Errorf("rule_severity = %v, want the detector's %q", d["rule_severity"], a.Severity)
+	}
+}
+
+// TestDetails_RecordSeverityAtRoundedBoundary: z_score is rounded to two
+// places, so a reading just past a threshold can be stored on it. The
+// severity the rule gave is stored too, so the UI never infers it from the
+// rounded z_score (#924).
+func TestDetails_RecordSeverityAtRoundedBoundary(t *testing.T) {
+	k := SensBalanced.K()
+	// Sizes are whole bytes: with this MAD, z = (observed - median) / 1000.
+	const median, mad = 1_000_000.0, 0.6745 * 1000
+	for _, tc := range []struct {
+		z     float64
+		wantZ float64
+	}{
+		{k + 0.001, k},       // 3.501: a Warning stored as z 3.5
+		{2*k - 0.001, 2 * k}, // 6.999: a Warning stored as z 7
+	} {
+		out, _ := NewSizeDriftDetector().Evaluate(buildSizeEC(median+math.Round(tc.z*1000), median, mad, 10, string(SensBalanced)))
+		if len(out) != 1 || out[0].Severity != SeverityWarning {
+			t.Fatalf("z=%v: got %+v", tc.z, out)
+		}
+		d := decodeDetails(t, out[0])
+		if d["z_score"] != tc.wantZ || d["rule_severity"] != string(SeverityWarning) {
+			t.Errorf("z=%v: z_score %v rule_severity %v, want %v / warning", tc.z, d["z_score"], d["rule_severity"], tc.wantZ)
+		}
 	}
 }
 

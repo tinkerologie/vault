@@ -16,7 +16,7 @@ func reading(runID int64, sev Severity, observed, expected, z float64, summary s
 	a.Expected = &expected
 	a.Deviation = &z
 	a.Summary = summary
-	a.Details = buildDetails(detailFields{z, observed / expected, 10, RuleMADZ, SensBalanced})
+	a.Details = buildDetails(detailFields{z, observed / expected, 10, RuleMADZ, SensBalanced, sev})
 	return a
 }
 

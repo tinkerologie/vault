@@ -65,7 +65,35 @@ const times = (n) => `${trim(n, 1)}×`
 // A variation score is cut, not rounded, to 2 places so it never reads as
 // reaching a threshold it missed (6.97 must not show as "7×" next to
 // "Critical starts at 7×").
-const score = (z) => `${String(Math.floor(Math.abs(z) * 100 + 1e-9) / 100)}×`
+const cut = (z) => Math.floor(Math.abs(z) * 100 + 1e-9) / 100
+const score = (z) => `${String(cut(z))}×`
+
+/**
+ * The severity the rule gave the latest run: recorded by the detector
+ * (rule_severity), else derived from z_score for rows from before it was
+ * recorded. z_score is stored rounded, so derivation can be wrong at a
+ * threshold (3.501 is stored as 3.5); the recorded value never is (#924).
+ */
+function ruleSeverity(d) {
+  if (SEVERITY_RANK[d.rule_severity]) return d.rule_severity
+  return num(d.z_score) && num(d.k) ? zSeverity(d.z_score, d.k) : ''
+}
+
+/**
+ * A Warning's z-score shown beside its thresholds. Its stored, rounded value
+ * can sit on a threshold it didn't reach or cross; say which side it is on
+ * instead. `fmt` formats a threshold.
+ */
+function warningScore(z, k, fmt, shown) {
+  if (cut(z) <= k) return `just over ${fmt(k)}`
+  if (cut(z) >= 2 * k) return `just under ${fmt(2 * k)}`
+  return shown
+}
+
+// The latest run's score as said beside the thresholds.
+function latestScore(d) {
+  return ruleSeverity(d) === 'warning' && num(d.k) ? warningScore(d.z_score, d.k, times, score(d.z_score)) : score(d.z_score)
+}
 
 /** The severity a z-score earns against k on its own. */
 function zSeverity(z, k) {
@@ -110,8 +138,8 @@ export function anomalyReason(anomaly) {
       return `${sev}: more than ${GROWTH_MULTIPLIER}× the usual ${what} (this run ${what === 'size' ? 'was' : 'took'} ${times(d.growth_factor)}).`
     case 'mad_z': {
       if (!num(d.z_score) || !num(k)) break
-            if (SEVERITY_RANK[severity] > (SEVERITY_RANK[zSeverity(d.z_score, k)] ?? 0)) return heldReason(sev, severity, d)
-      return `${sev}: ${score(d.z_score)} the usual variation for this job ${thresholds(severity, k)}.`
+      if (SEVERITY_RANK[severity] > (SEVERITY_RANK[ruleSeverity(d)] ?? 0)) return heldReason(sev, severity, d)
+      return `${sev}: ${latestScore(d)} the usual variation for this job ${thresholds(severity, k)}.`
     }
   }
   return what === 'size' && anomaly.metric === 'total_bytes_low'
@@ -127,7 +155,7 @@ function heldReason(sev, severity, d) {
     return `${sev}: an earlier run reached ${score(d.peak_z)} the usual variation for this job ${thresholds(severity, d.peak_k)}.${tail}`
   }
   if (latest && num(d.k)) {
-    return `${sev}: set by an earlier run. Latest run: ${latest} the usual variation for this job ${thresholds(severity, d.k)}.`
+    return `${sev}: set by an earlier run. Latest run: ${latestScore(d)} the usual variation for this job ${thresholds(severity, d.k)}.`
   }
   return `${sev}: set by an earlier run.`
 }
@@ -165,7 +193,10 @@ export function anomalyFacts(anomaly) {
   if (num(d.growth_factor)) facts.push({ label: 'Change', value: formatChange(d.growth_factor) })
   if (num(d.z_score) && d.z_score !== 0) {
     const band = num(d.k) ? ` (Warning above ${trim(d.k, 2)}, Critical at ${trim(2 * d.k, 2)})` : ''
-    facts.push({ label: 'Variation score', value: `${trim(d.z_score, 2)}${band}` })
+    const value = num(d.k) && ruleSeverity(d) === 'warning'
+      ? warningScore(d.z_score, d.k, (n) => trim(n, 2), String(cut(d.z_score)))
+      : trim(d.z_score, 2)
+    facts.push({ label: 'Variation score', value: `${value}${band}` })
   }
   if (num(d.peak_z)) facts.push({ label: 'Highest variation score', value: `${trim(d.peak_z, 2)} (an earlier run)` })
   if (num(d.window_size)) facts.push({ label: 'Runs compared', value: String(d.window_size) })

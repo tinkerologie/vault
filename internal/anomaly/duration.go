@@ -105,7 +105,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 			zA = ModifiedZScore(observed, median, mad)
 			dev = zA
 		}
-		details := buildDetails(detailFields{zA, growthFactor, sampleCount, RuleStall, sens})
+		details := buildDetails(detailFields{zA, growthFactor, sampleCount, RuleStall, sens, SeverityCritical})
 		return []Anomaly{
 			{
 				Fingerprint: fp,
@@ -150,7 +150,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		dev = growthFactor
 	}
 
-	details := buildDetails(detailFields{zA, growthFactor, sampleCount, rule, sens})
+	details := buildDetails(detailFields{zA, growthFactor, sampleCount, rule, sens, severity})
 
 	return []Anomaly{
 		{

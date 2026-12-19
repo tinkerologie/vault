@@ -85,7 +85,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		} else {
 			dev = growthFactor
 		}
-		details := buildDetails(detailFields{z, growthFactor, sampleCount, RuleShrink, sens})
+		details := buildDetails(detailFields{z, growthFactor, sampleCount, RuleShrink, sens, SeverityCritical})
 		return []Anomaly{
 			{
 				Fingerprint: fpLow,
@@ -128,7 +128,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		dev = growthFactor
 	}
 
-	details := buildDetails(detailFields{zA, growthFactor, sampleCount, rule, sens})
+	details := buildDetails(detailFields{zA, growthFactor, sampleCount, rule, sens, severity})
 
 	return []Anomaly{
 		{
@@ -166,6 +166,10 @@ type detailFields struct {
 	WindowSize   int
 	Rule         string
 	Sensitivity  Sensitivity
+	// RuleSeverity is the severity Rule gave this run. The stored row may
+	// keep a higher one an earlier run set, and z_score is rounded, so the
+	// UI reads this rather than re-deriving it from z_score (#924).
+	RuleSeverity Severity
 }
 
 // buildDetails marshals the standard detail fields to a JSON string. z_score is
@@ -182,6 +186,7 @@ func buildDetails(f detailFields) string {
 		Rule         string  `json:"rule"`
 		K            float64 `json:"k"`
 		Sensitivity  string  `json:"sensitivity"`
+		RuleSeverity string  `json:"rule_severity"`
 	}
 	b, err := json.Marshal(detailsPayload{
 		ZScore:       roundTo(f.ZScore, 2),
@@ -190,6 +195,7 @@ func buildDetails(f detailFields) string {
 		Rule:         f.Rule,
 		K:            f.Sensitivity.K(),
 		Sensitivity:  string(f.Sensitivity),
+		RuleSeverity: string(f.RuleSeverity),
 	})
 	if err != nil {
 		log.Printf("WARN anomaly: buildDetails marshal: %v", err)

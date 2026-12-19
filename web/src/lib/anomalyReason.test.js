@@ -28,6 +28,38 @@ describe('anomalyReason', () => {
     expect(anomalyReason(a)).toBe('Warning: 6.99× the usual variation for this job (Warning starts above 3.5×, Critical at 7×).')
   })
 
+  // Readings as stored: the detector classifies the full-precision z, then
+  // rounds z_score to two places and records the severity it gave (#924).
+  describe('at a threshold after the server rounds z_score', () => {
+    const stored = (severity, z, ruleSeverity) => row({ severity }, { rule: 'mad_z', z_score: z, k: 3.5, rule_severity: ruleSeverity })
+
+    it('reads a first Warning at z 3.501 (stored as 3.5) as just over the Warning threshold, not held', () => {
+      expect(anomalyReason(stored('warning', 3.5, 'warning')))
+        .toBe('Warning: just over 3.5× the usual variation for this job (Warning starts above 3.5×, Critical at 7×).')
+    })
+
+    it('reads a Warning at z 6.999 (stored as 7) as just under the Critical threshold', () => {
+      expect(anomalyReason(stored('warning', 7, 'warning')))
+        .toBe('Warning: just under 7× the usual variation for this job (Warning starts above 3.5×, Critical at 7×).')
+    })
+
+    it('reads a Critical at exactly 7 as reaching it', () => {
+      expect(anomalyReason(stored('critical', 7, 'critical')))
+        .toBe('Critical: 7× the usual variation for this job (Critical starts at 7×).')
+    })
+
+    it('uses the recorded severity to tell a held Critical from a new one', () => {
+      expect(anomalyReason(stored('critical', 7, 'warning')))
+        .toBe('Critical: set by an earlier run. Latest run: just under 7× the usual variation for this job (Critical starts at 7×).')
+    })
+
+    it('labels the variation score the same way in the details', () => {
+      expect(anomalyFacts(stored('warning', 3.5, 'warning'))).toContainEqual({ label: 'Variation score', value: 'just over 3.5 (Warning above 3.5, Critical at 7)' })
+      expect(anomalyFacts(stored('warning', 7, 'warning'))).toContainEqual({ label: 'Variation score', value: 'just under 7 (Warning above 3.5, Critical at 7)' })
+      expect(anomalyFacts(stored('warning', 6.997, 'warning'))).toContainEqual({ label: 'Variation score', value: '6.99 (Warning above 3.5, Critical at 7)' })
+    })
+  })
+
   it('uses the recorded k, not a hard-coded one', () => {
     const a = row({ severity: 'critical' }, { rule: 'mad_z', z_score: 5.2, k: 2.5, sensitivity: 'strict' })
     expect(anomalyReason(a)).toBe('Critical: 5.2× the usual variation for this job (Critical starts at 5×).')
