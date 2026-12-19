@@ -301,6 +301,14 @@ test.describe('mobile navigation at 375 px (#530)', () => {
     await expect(sheet(page).locator('[aria-current="page"]')).toHaveText('Disaster Recovery');
   });
 
+  test('Migration counts as part of Storage (#938)', async ({ page }) => {
+    await setupVaultMockApi(page);
+    await waitForPage(page, '#/migration', 'AppData Backup Migration');
+    await expect(bar(page).locator('[aria-current="page"]')).toHaveAccessibleName('More');
+    await openSheet(page);
+    await expect(sheet(page).locator('[aria-current="page"]')).toHaveText('Storage');
+  });
+
   for (const style of ['default', '1bit', 'retro'] as const) {
     for (const { mode, replica } of MODES) {
       test(`bar fits the viewport: ${style} ${mode}`, async ({ page }) => {
