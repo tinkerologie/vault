@@ -233,14 +233,16 @@
             <!-- timeline node -->
             <span class="absolute -left-[1.30rem] top-4 w-2.5 h-2.5 rounded-full border-2 {dotClass(rp)}" data-backup-type-marker={(rp.backup_type || 'incremental').toLowerCase()} aria-hidden="true"></span>
 
-            <!-- The point is one pressed/not-pressed button; its actions sit beside it, never inside (#704). -->
-            <button
-              type="button"
-              aria-pressed={selected}
-              aria-label={pointLabel(rp)}
-              aria-describedby="{uid}-rp-{rp.id}"
-              onclick={() => onSelect?.(rp)}
-              class="flex-1 min-w-0 text-left p-3 rounded-lg cursor-pointer"
+            <!-- The point is one pressed/not-pressed button; its actions sit beside it, never inside (#704).
+                 Without onSelect (a Job's Restore Points list, #936) nothing is chosen, so it is plain content. -->
+            <svelte:element
+              this={onSelect ? 'button' : 'div'}
+              type={onSelect ? 'button' : undefined}
+              aria-pressed={onSelect ? selected : undefined}
+              aria-label={onSelect ? pointLabel(rp) : undefined}
+              aria-describedby={onSelect ? `${uid}-rp-${rp.id}` : undefined}
+              onclick={onSelect ? () => onSelect(rp) : undefined}
+              class="flex-1 min-w-0 text-left p-3 rounded-lg {onSelect ? 'cursor-pointer' : ''}"
             >
               <span id="{uid}-rp-{rp.id}" class="block">
                 <span class="flex items-center gap-2 min-w-0 flex-wrap">
@@ -351,7 +353,7 @@
                   </span>
                 {/if}
               </span>
-            </button>
+            </svelte:element>
 
             {#if drills?.canDrill(rp) || onDelete}
               <div class="shrink-0 flex items-start gap-1 p-2">

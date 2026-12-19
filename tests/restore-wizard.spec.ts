@@ -576,7 +576,7 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
     // Go back and pick another point while the first listing is in flight;
     // this resets the picker, so the late response must not repopulate it.
     await page.getByRole('button', { name: /Choose a restore point/ }).click();
-    await page.getByRole('button', { name: /Docker & Appdata/i }).nth(2).click();
+    await page.getByRole('button', { name: /^Restore point .*Docker & Appdata/ }).nth(1).click();
     await expect(summary).toContainText('Click to browse contents');
 
     release();

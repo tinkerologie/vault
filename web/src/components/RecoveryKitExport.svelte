@@ -74,7 +74,7 @@
     </p>
     <p class="text-xs text-success mt-1" role="status">{done}</p>
   </div>
-  <button type="button" onclick={show} class="btn btn-primary shrink-0 flex items-center justify-center gap-2">
+  <button type="button" onclick={show} class="btn btn-secondary shrink-0 flex items-center justify-center gap-2">
     <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.download} /></svg>
     Export Disaster Recovery Kit
   </button>

@@ -22,7 +22,7 @@ async function shortFields(page: Page, scope = 'main') {
 test.describe('phone layout (#697)', () => {
   test.use({ viewport: { width: 375, height: 812 } });
 
-  for (const hash of ['#/jobs', '#/restore', '#/history', '#/logs', '#/anomalies', '#/settings/general', '#/settings/security']) {
+  for (const hash of ['#/jobs', '#/restore', '#/history', '#/logs', '#/anomalies', '#/recovery', '#/settings/general', '#/settings/security']) {
     test(`${hash} fields are 44 px tall and the page does not scroll sideways`, async ({ page }) => {
       await setupVaultMockApi(page);
       await page.goto(`/${hash}`);
@@ -49,7 +49,7 @@ test.describe('shared components (#698, #710)', () => {
   test.beforeEach(async ({ page }) => setupVaultMockApi(page));
 
   test('no readable text renders below 12 px on the Dashboard and Logs', async ({ page }) => {
-    for (const hash of ['#/', '#/logs', '#/history']) {
+    for (const hash of ['#/', '#/logs', '#/history', '#/recovery']) {
       await page.goto(`/${hash}`);
       await page.waitForLoadState('networkidle');
       const tiny = await page.evaluate(() => {
