@@ -20,8 +20,8 @@ function specialFilePath(raw) {
 // to run the backup again or to change the job's items (#919).
 function runWords(runType) {
   return runType === 'restore'
-    ? { again: 'run the restore again', done: 'restored' }
-    : { again: 'run the backup again', done: 'backed up' }
+    ? { again: 'run the restore again' }
+    : { again: 'run the backup again' }
 }
 
 const RULES = [
@@ -34,7 +34,9 @@ const RULES = [
     kind: 'docker-unavailable',
     test: /failed to connect to the docker API|Cannot connect to the Docker daemon|Is the docker daemon running|dial unix [^:\s]*docker\.sock/i,
     hint: (raw, words) => ({
-      cause: `Docker wasn't running, so nothing was ${words.done}.`,
+      // Only the failed Docker call: other items, or this item's backup
+      // before a restart failed, may have succeeded.
+      cause: "Vault couldn't connect to Docker.",
       action: `Start Docker on the Unraid server (Settings → Docker), then ${words.again}.`,
     }),
   },

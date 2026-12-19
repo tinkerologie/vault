@@ -220,7 +220,7 @@ test('a Restore Run that failed because Docker was down says so once, in restore
   await expect(details.locator('[data-error-scope="item"]')).toHaveCount(0);
   await expect(details).toContainText('Start Docker on the Unraid server (Settings → Docker), then run the restore again.');
   await expect(page.locator('main')).not.toContainText("update the job's items");
-  await expect(page.locator('[data-run-failure]')).toHaveText("Docker wasn't running, so nothing was restored.");
+  await expect(page.locator('[data-run-failure]')).toHaveText("Vault couldn't connect to Docker.");
 });
 
 test('Filters & trends opens from a job link and keeps the first run above the fold otherwise', async ({ page }) => {

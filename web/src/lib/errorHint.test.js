@@ -60,16 +60,22 @@ describe('errorHint', () => {
   it('says Docker was down, not that the item is missing (#919)', () => {
     const hint = errorHint(DOCKER_DOWN, { runType: 'restore' })
     expect(hint?.kind).toBe('docker-unavailable')
-    expect(hint?.cause).toBe("Docker wasn't running, so nothing was restored.")
+    expect(hint?.cause).toBe("Vault couldn't connect to Docker.")
     expect(hint?.action).toBe('Start Docker on the Unraid server (Settings → Docker), then run the restore again.')
     expect(hint?.excludePath).toBeUndefined()
   })
 
+  it('describes the failed Docker connection without claiming the whole run did nothing', () => {
+    for (const runType of ['backup', 'restore']) {
+      expect(errorHint(DOCKER_DOWN, { runType })?.cause).not.toMatch(/nothing|no item/i)
+    }
+  })
+
   it('uses backup wording for a Docker outage on a Backup Run', () => {
     const hint = errorHint(DOCKER_DOWN, { runType: 'backup' })
-    expect(hint?.cause).toBe("Docker wasn't running, so nothing was backed up.")
+    expect(hint?.cause).toBe("Vault couldn't connect to Docker.")
     expect(hint?.action).toBe('Start Docker on the Unraid server (Settings → Docker), then run the backup again.')
-    expect(errorHint(DOCKER_DOWN)?.cause).toBe("Docker wasn't running, so nothing was backed up.")
+    expect(errorHint(DOCKER_DOWN)?.cause).toBe("Vault couldn't connect to Docker.")
   })
 
   it.each([
@@ -121,7 +127,7 @@ describe('summarizeItemFailures', () => {
     expect(summary?.groups).toHaveLength(1)
     expect(summary?.groups[0].count).toBe(11)
     expect(summary?.groups[0].hint?.kind).toBe('docker-unavailable')
-    expect(summary?.groups[0].hint?.cause).toBe("Docker wasn't running, so nothing was restored.")
+    expect(summary?.groups[0].hint?.cause).toBe("Vault couldn't connect to Docker.")
     expect(summary?.groups[0].errors).toEqual([DOCKER_DOWN])
   })
 

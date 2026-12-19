@@ -523,7 +523,7 @@ describe('one message for a shared cause (#919)', () => {
     expect(hints).toHaveLength(1)
     expect(hints[0].getAttribute('data-error-scope')).toBe('run')
     expect(details.querySelectorAll('[data-error-scope="item"]')).toHaveLength(0)
-    expect(within(/** @type {HTMLElement} */ (hints[0])).getByText("Docker wasn't running, so nothing was restored.")).toBeTruthy()
+    expect(within(/** @type {HTMLElement} */ (hints[0])).getByText("Vault couldn't connect to Docker.")).toBeTruthy()
     expect(within(/** @type {HTMLElement} */ (hints[0])).getByText(/Start Docker on the Unraid server \(Settings → Docker\), then run the restore again\./)).toBeTruthy()
     expect(container.textContent).not.toMatch(/update the job's items|no longer exists/)
     // One raw error under one Details, not eleven.
@@ -538,7 +538,7 @@ describe('one message for a shared cause (#919)', () => {
     const { container } = render(History)
     await screen.findByText('11 of 11 containers failed for the same reason')
     const header = /** @type {HTMLElement} */ (container.querySelector('[data-run-failure]'))
-    expect(header.textContent).toBe("Docker wasn't running, so nothing was restored.")
+    expect(header.textContent).toBe("Vault couldn't connect to Docker.")
     expect(header.textContent).not.toMatch(/more failed|dial unix/)
   })
 
@@ -549,7 +549,7 @@ describe('one message for a shared cause (#919)', () => {
     ])
     api.getHistory.mockResolvedValue([{ ...failed, log }])
     const { container } = render(History)
-    await screen.findByText("Docker wasn't running, so nothing was backed up.")
+    await screen.findByText("Vault couldn't connect to Docker.")
     expect(container.querySelectorAll('[data-error-scope="run"]')).toHaveLength(0)
     expect(container.querySelectorAll('[data-error-scope="item"]')).toHaveLength(2)
     expect(container.querySelector('[data-error-hint="permission"]')).toBeTruthy()
