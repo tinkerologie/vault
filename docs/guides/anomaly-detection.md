@@ -128,7 +128,7 @@ Notifications show the same sentence plus a short line of context (e.g. _Based o
 
 ## Lifecycle: resolve, acknowledge, mark-expected
 
-- Vault closes an info or warning anomaly when the job has a run without that anomaly.
+- Vault closes a job's info and warning anomalies when a later run of that job raises no anomaly at all. A run that raises any anomaly keeps the earlier ones open, and so does a detector that fails on that run. Destination anomalies, such as low space, are not closed by a job's run.
 - Vault keeps a critical anomaly open until you acknowledge it.
 - **Dismiss** clears this alert once. A later run with the same change can raise it again.
 - If you expect a change, select **Mark expected** (the row's **Expected** button). Vault learns that this level is normal and adjusts the threshold for that signal, so similar runs aren't flagged.

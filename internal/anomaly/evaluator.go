@@ -151,15 +151,21 @@ func (e *Evaluator) evaluateRun(runID int64) {
 	}
 
 	var raised int
+	var evaluated []string
 	for _, det := range e.reg.PerRun() {
-		raised += e.runDetector(det, ec)
+		n, ok := e.runDetector(det, ec)
+		raised += n
+		if ok {
+			evaluated = append(evaluated, det.Name())
+		}
 	}
 
 	// Auto-resolve stale info/warning anomalies only when this pass was clean
 	// (no detector raised a new anomaly). A run that fires detectors is not
-	// clean, so we preserve the newly-raised rows.
+	// clean, so we preserve the newly-raised rows. Only the detectors that
+	// evaluated this run without error or panic vouch for it (#942).
 	if raised == 0 {
-		e.resolveSoftAnomalies(runID)
+		e.resolveSoftAnomalies(ec, evaluated)
 	}
 
 	e.refreshBaseline(ec)
@@ -167,24 +173,26 @@ func (e *Evaluator) evaluateRun(runID int64) {
 
 // runDetector calls a single detector, recovering from panics so that one
 // broken detector cannot prevent the others from running.
-// Returns len(anomalies) as reported by Evaluate(); 0 on error or panic.
-func (e *Evaluator) runDetector(det Detector, ec EvalContext) (raised int) {
+// Returns len(anomalies) as reported by Evaluate() and ok=true when the
+// detector evaluated the run; 0 and ok=false on error or panic.
+func (e *Evaluator) runDetector(det Detector, ec EvalContext) (raised int, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("ERROR anomaly: detector %q panicked: %v\n%s",
 				det.Name(), r, debug.Stack())
+			raised, ok = 0, false
 		}
 	}()
 
 	anomalies, err := det.Evaluate(ec)
 	if err != nil {
 		log.Printf("WARN anomaly: detector %q: %v", det.Name(), err)
-		return 0
+		return 0, false
 	}
 	for _, a := range anomalies {
 		e.persist(a)
 	}
-	return len(anomalies)
+	return len(anomalies), true
 }
 
 // broadcastAnomaly broadcasts a single-anomaly event to the WebSocket hub.
