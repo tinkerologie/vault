@@ -160,8 +160,15 @@ test.describe("mock API matches the daemon shape contract", () => {
         message: `line ${i}`,
         data: "",
       }));
-    const logs = createMockLogs({ activity: [], runLogs: { 1: lines(1), 2: lines(2) } });
-    const res = serveRunLogsBatch(logs, new URLSearchParams("ids=1,2&tail=true"), 400);
+    const logs = createMockLogs({
+      activity: [],
+      runLogs: { 1: lines(1), 2: lines(2) },
+    });
+    const res = serveRunLogsBatch(
+      logs,
+      new URLSearchParams("ids=1,2&tail=true"),
+      400,
+    );
     const body = res.json as BatchRunLogs & { remaining_ids: number[] };
     expect(Object.keys(body.runs)).toEqual(["1"]);
     expect(body.remaining_ids).toEqual([2]);
