@@ -156,25 +156,6 @@ func sizeDriftSummary(jobName string, growthFactor float64) string {
 	return fmt.Sprintf("%q backup size %s.", jobName, humanizePercentChange(growthFactor))
 }
 
-// higherSeverity returns the more severe of two Severity values.
-// Empty string ("") is treated as "no signal" and is the lowest rank.
-func higherSeverity(a, b Severity) Severity {
-	rank := func(s Severity) int {
-		switch s {
-		case SeverityCritical:
-			return 2
-		case SeverityWarning:
-			return 1
-		default:
-			return 0
-		}
-	}
-	if rank(a) >= rank(b) {
-		return a
-	}
-	return b
-}
-
 // detailFields are the standard detail fields of a size or duration Anomaly.
 // Rule names the rule that set the severity and Sensitivity the level whose k
 // it was judged against, so the UI can say why without hard-coding k (#921).
