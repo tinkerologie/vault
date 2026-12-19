@@ -125,7 +125,8 @@ export function createUnifiedLogStore(initial = {}) {
   /**
    * resume() — the Logs page is open again (#915). Applies the page's filters
    * and says whether the buffer from the last visit can be reused: true when
-   * it loaded without an error for the same category. The caller then tops
+   * it loaded without an error for the same category, and is not a shortened
+   * buffer opened with a search. The caller then tops
    * it up with catchUp(); otherwise it loads from scratch with load().
    * @param {{ category?: string, level?: string, job?: string, search?: string }} [filters]
    */
@@ -136,7 +137,9 @@ export function createUnifiedLogStore(initial = {}) {
     _jobFilter = filters.job || ''
     _search = filters.search || ''
     const category = filters.category || ''
-    const reusable = _loaded && !_error && category === _category
+    // A buffer that dropped its oldest lines can't answer a search: start
+    // again so the search reaches the whole history (as setSearchFilter does).
+    const reusable = _loaded && !_error && category === _category && !(_search && _pruned)
     _category = category
     return reusable
   }

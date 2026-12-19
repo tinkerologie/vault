@@ -898,6 +898,21 @@ describe('the in-memory cap on a very large history (#916)', () => {
     expect(store.entries.at(-1).id).toBe('rl-550999')
   })
 
+  it('searches the dropped history when a return visit opens with a search', async () => {
+    const store = createUnifiedLogStore()
+    await store.load()
+    await store.loadAll()
+    expect(store.pruned).toBe(true)
+    store.dispose()
+
+    // The Logs page reuses the buffer only when resume() allows it.
+    const reuse = store.resume({ search: 'run 2 line 7' })
+    if (reuse) await store.catchUp()
+    else await store.load()
+    await store.loadAll()
+    expect(store.filtered.map(e => e.id)).toContain('rl-20007')
+  })
+
   it('keeps everything while a search is looking through the history', async () => {
     const store = createUnifiedLogStore({ search: 'line' })
     await store.load()
