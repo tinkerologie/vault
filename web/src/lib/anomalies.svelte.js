@@ -10,7 +10,9 @@ import { api } from './api.js'
 /** @type {any[]} */
 let openList = $state([])
 
-const TERMINAL_STATES = new Set(['resolved', 'expected'])
+// States that take an anomaly out of the open list. The server's open list
+// holds only state 'open', so a dismissed (acknowledged) row leaves it too.
+const CLOSED_STATES = new Set(['resolved', 'expected', 'acknowledged'])
 
 export function getAnomalies() {
   return {
@@ -57,7 +59,7 @@ function withRaised(list, anomaly) {
 
 /** @param {any[]} list @param {any} anomaly */
 function withUpdated(list, anomaly) {
-  if (TERMINAL_STATES.has(anomaly.state)) return list.filter(a => a.id !== anomaly.id)
+  if (CLOSED_STATES.has(anomaly.state)) return list.filter(a => a.id !== anomaly.id)
   return list.some(a => a.id === anomaly.id)
     ? list.map(a => (a.id === anomaly.id ? anomaly : a))
     : [anomaly, ...list]
@@ -88,7 +90,7 @@ export function handleAnomalyRaised(anomaly) {
   applyLive((list) => withRaised(list, anomaly))
 }
 
-/** Handle anomaly.updated – replace by id; remove if terminal. */
+/** Handle anomaly.updated – replace by id; remove once it is no longer open. */
 export function handleAnomalyUpdated(anomaly) {
   if (!anomaly) return
   applyLive((list) => withUpdated(list, anomaly))

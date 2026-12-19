@@ -252,6 +252,25 @@ describe('anomalies.svelte.js', () => {
       expect(list.find((a) => a.id === 2).severity).toBe('critical')
     })
 
+    it('a dismissal during a bulk refetch stays dismissed after the replay', async () => {
+      setOpenList([{ id: 1, severity: 'critical', state: 'open' }, { id: 2, severity: 'warning', state: 'open' }])
+      let release
+      const pending = new Promise((resolve) => { release = resolve })
+      const refetch = handleBulkResolved({ destination_id: 3, count: 1 }, { listAnomalies: () => pending })
+      handleAnomalyUpdated({ id: 1, severity: 'critical', state: 'acknowledged' })
+      // The server read its list after the dismissal, so it already excludes id 1.
+      release({ anomalies: [{ id: 2, severity: 'warning', state: 'open' }] })
+      await refetch
+
+      expect(getAnomalies().openList.map((a) => a.id)).toEqual([2])
+    })
+
+    it('anomaly.updated drops a row that is no longer open, such as an acknowledged one', () => {
+      setOpenList([{ id: 1, severity: 'critical', state: 'open' }])
+      handleAnomalyUpdated({ id: 1, severity: 'critical', state: 'acknowledged' })
+      expect(getAnomalies().openList).toEqual([])
+    })
+
     it('handles anomaly.updated when item was not previously in list', () => {
       handleAnomalyUpdated({ id: 999, severity: 'info', state: 'open' })
       expect(getAnomalies().openList).toHaveLength(1)
