@@ -343,7 +343,8 @@ test.describe('Problems filter (#534)', () => {
     await expect(toggle).toHaveAttribute('aria-pressed', 'false');
     await toggle.click();
     await expect(toggle).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByRole('combobox', { name: 'Level' })).toHaveValue('problems');
+    // Problems is the button only (#931): the Level dropdown reads All.
+    await expect(page.getByRole('combobox', { name: 'Level' })).toHaveValue('');
     await expect(entry(box, 10)).toHaveCount(0);
     await expect(entry(box, 2)).toHaveCount(0);
     await expect(entry(box, 8)).toBeVisible();
@@ -356,11 +357,11 @@ test.describe('Problems filter (#534)', () => {
     await expect(entry(box, 10)).toBeVisible();
   });
 
-  test('the select and Reset filters drive the same state', async ({ page }) => {
+  test('the toggle, the select and Reset filters drive the same state', async ({ page }) => {
     const { box } = await openLogs(page);
     const select = page.getByRole('combobox', { name: 'Level' });
     const toggle = page.getByRole('button', { name: 'Problems' });
-    await select.selectOption({ label: 'Problems' });
+    await toggle.click();
     await expect(toggle).toHaveAttribute('aria-pressed', 'true');
     await page.getByRole('button', { name: 'Reset filters' }).click();
     await expect(toggle).toHaveAttribute('aria-pressed', 'false');
@@ -369,8 +370,12 @@ test.describe('Problems filter (#534)', () => {
 
     await select.selectOption({ label: 'Error' });
     await toggle.click();
-    await expect(select).toHaveValue('problems');
+    await expect(select).toHaveValue('');
     await expect(entry(box, 8)).toBeVisible();
+    // Choosing a level replaces Problems.
+    await select.selectOption({ label: 'Error' });
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    await expect(entry(box, 8)).toHaveCount(0);
   });
 
   test('composes with Category, Job and Search', async ({ page }) => {
