@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ var contractMapPaths = map[string]map[string]bool{
 	"storage_capacity":       {},
 	"capacity_check":         {},
 	"health_summary":         {"item_last_backup_at": true},
+	"discovery_containers":   {},
 	"activity_list":          {},
 	"activity_count":         {},
 	"activity_run_details":   {},
@@ -221,6 +223,16 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 	}
 	detect := decodeAny(t, dw.Body.Bytes())
 
+	// Discovered containers carry has_icon so the UI requests only icons that
+	// exist (#939).
+	fakeContractDocker(t)
+	discoverH := NewDiscoverHandler(nil)
+	discoverH.SetIconLocator(stubIcons{"container:plex": true})
+	containers := get("discovery_containers", discoverH.ListContainers, "/api/v1/containers")
+	if items, _ := containers.(map[string]any)["items"].([]any); len(items) != 1 || items[0].(map[string]any)["has_icon"] != true {
+		t.Fatalf("discovery_containers: want the fake container with an icon, got %v", containers)
+	}
+
 	// Logs page: the newest activity page, its count, and a finished run's
 	// log tail (#914).
 	activity, _ := get("activity_list", NewActivityHandler(d).List, "/api/v1/activity?limit=30").([]any)
@@ -263,7 +275,29 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		"capacity_check":         shapeSkeleton(probe, "", contractMapPaths["capacity_check"]),
 		"health_summary":         shapeSkeleton(health, "", contractMapPaths["health_summary"]),
 		"storage_detect_dedup":   shapeSkeleton(detect, "", nil),
+		"discovery_containers":   shapeSkeleton(containers, "", contractMapPaths["discovery_containers"]),
 	}
+}
+
+// fakeContractDocker points the Docker client at a loopback server listing one
+// running container, as GET /containers sees it on a host.
+func fakeContractDocker(t *testing.T) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Api-Version", "1.47")
+		w.Header().Set("Ostype", "linux")
+		w.Header().Set("Content-Type", "application/json")
+		if dockerVersionPrefix458.ReplaceAllString(r.URL.Path, "") == "/containers/json" {
+			_, _ = w.Write([]byte(`[{"Id":"0123456789abcdef0123","Names":["/plex"],"Image":"lscr.io/linuxserver/plex","State":"running"}]`))
+			return
+		}
+		_, _ = w.Write([]byte(`OK`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	t.Setenv("DOCKER_CERT_PATH", "")
+	t.Setenv("DOCKER_API_VERSION", "")
 }
 
 func TestDaemonShapeContract(t *testing.T) {

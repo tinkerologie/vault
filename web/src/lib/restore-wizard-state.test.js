@@ -23,6 +23,15 @@ describe('gatherRestorableItems (#669)', () => {
     expect(plex.historicalJobIds).toEqual([2])
   })
 
+  it('carries has_icon so the icon is requested only when one exists (#939)', () => {
+    const items = gatherRestorableItems([
+      { id: 1, items: [{ item_name: 'plex', item_type: 'container', has_icon: false }, { item_name: 'radarr', item_type: 'container' }] },
+      { id: 2, items: [], historical_items: [{ item_name: 'plex', item_type: 'container', has_icon: true }, { item_name: 'gone', item_type: 'container', has_icon: false }] },
+    ])
+    const hasIcon = Object.fromEntries(items.map((i) => [i.name, i.has_icon]))
+    expect(hasIcon).toEqual({ plex: true, radarr: false, gone: false })
+  })
+
   it('handles jobs without details', () => {
     expect(gatherRestorableItems([null, { id: 3 }])).toEqual([])
   })

@@ -143,6 +143,9 @@ type JobHandler struct {
 	schedReload    ScheduleReloader
 	nextRun        NextRunResolver
 	onConfigChange ConfigChangeHook
+	// icons answers has_icon for listed job items (#939). Nil (a read-only
+	// replica, which serves no icons) reports no icon for every item.
+	icons IconLocator
 }
 
 // SetReadOnly marks the handler as serving a read-only replica.
@@ -168,6 +171,23 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 		}
 		respondWriteError(w, err, entity)
 	}
+}
+
+// SetIconLocator sets how listed job items report has_icon.
+func (h *JobHandler) SetIconLocator(icons IconLocator) {
+	h.icons = icons
+}
+
+// hasIcon reports whether the item has an icon the icon endpoint would serve.
+func (h *JobHandler) hasIcon(itemType, name string) bool {
+	return h.icons != nil && h.icons.HasIcon(itemType, name)
+}
+
+// listedJobItem is a job item plus whether it has an icon, so the UI never
+// requests one that doesn't exist (#939).
+type listedJobItem struct {
+	db.JobItem
+	HasIcon bool `json:"has_icon"`
 }
 
 // SetNextRunResolver sets the function used to look up the next scheduled run.
@@ -241,8 +261,8 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 	type detailedJob struct {
 		db.Job
-		Items    []db.JobItem   `json:"items"`
-		Baseline db.JobBaseline `json:"baseline"`
+		Items    []listedJobItem `json:"items"`
+		Baseline db.JobBaseline  `json:"baseline"`
 		// HistoricalItems is set only with history=true (#669).
 		HistoricalItems []historicalItem `json:"historical_items,omitempty"`
 	}
@@ -255,7 +275,11 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 		}
 		baseline := baselineByJob[job.ID]
 		baseline.JobID = job.ID
-		entry := detailedJob{Job: job, Items: jobItems, Baseline: baseline}
+		listed := make([]listedJobItem, len(jobItems))
+		for i, item := range jobItems {
+			listed[i] = listedJobItem{JobItem: item, HasIcon: h.hasIcon(item.ItemType, item.ItemName)}
+		}
+		entry := detailedJob{Job: job, Items: listed, Baseline: baseline}
 		if withHistory {
 			// One job's unreadable history shouldn't hide every job from the
 			// restore wizard; the health summary handles the same error this way.
@@ -264,6 +288,10 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 				log.Printf("jobs: listing restore points for job %d: %v", job.ID, err)
 			} else {
 				entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), points))
+				for i := range entry.HistoricalItems {
+					item := &entry.HistoricalItems[i]
+					item.HasIcon = h.hasIcon(item.ItemType, item.ItemName)
+				}
 			}
 		}
 		result = append(result, entry)
@@ -278,6 +306,7 @@ type historicalItem struct {
 	ItemType      string `json:"item_type"`
 	LastBackupAt  string `json:"last_backup_at"`
 	RestorePoints int    `json:"restore_points"`
+	HasIcon       bool   `json:"has_icon"`
 }
 
 // resolvedItemTypes returns each point's recorded item types, plus resolved

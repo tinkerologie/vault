@@ -1317,7 +1317,7 @@
   <div class="flex items-center gap-2.5 px-3 py-2 rounded-lg {it.state === 'protected' ? 'bg-success/5' : it.state === 'out_of_date' ? 'bg-warning/5' : 'bg-surface-3'} group" data-protection-state={it.state}>
     <div class="w-2 h-2 rounded-full shrink-0 {protectionDot(it.state)}"></div>
     {#if it.type === 'container' || it.type === 'vm'}
-      <ItemIcon type={it.type} name={it.name} size="xs" />
+      <ItemIcon type={it.type} name={it.name} hasIcon={it.source?.has_icon === true} size="xs" />
     {/if}
     <!-- The name wraps rather than truncating, and the USB badge drops below it
          when the row is narrow (#715). -->
