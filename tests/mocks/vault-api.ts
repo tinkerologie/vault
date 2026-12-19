@@ -367,6 +367,8 @@ export interface VaultMockOptions {
   activity?: MockActivityEntry[];
   /** Run-log lines by run id for GET /runs/{id}/logs; pairs with `activity`. */
   runLogs?: Record<number, MockRunLogEntry[]>;
+  /** More container names for GET /containers to discover, after the default three (#947). */
+  extraContainers?: string[];
   /**
    * Serve a generated history instead of the default Logs fixture, built on
    * first request: `{ runs: 250, linesPerRun: 120 }` is about 2,000 activity
@@ -824,6 +826,9 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
             { name: 'plex', type: 'container', settings: { id: 'c0ffee0001', image: 'linuxserver/plex:latest', state: 'running' }, has_icon: true },
             { name: 'nextcloud', type: 'container', settings: { id: 'c0ffee0002', image: 'nextcloud:apache', state: 'running' }, has_icon: false },
             { name: 'postgres', type: 'container', settings: { id: 'c0ffee0003', image: 'postgres:15', state: 'running', database_dump: true, database_kind: 'postgres' }, has_icon: false },
+            ...(options.extraContainers ?? []).map((name, i) => ({
+              name, type: 'container', settings: { id: `c0ffee1${String(i).padStart(3, '0')}`, image: `${name}:latest`, state: 'running' }, has_icon: false,
+            })),
           ],
         }),
       });

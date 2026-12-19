@@ -87,6 +87,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Re-pack the Dashboard cards whenever a card's content grows or shrinks, such as expanding **Protected items** in Protection status, data loading, or a theme or font change. The expanded content previously ran under the cards below it instead of pushing them down (#947).
 - Stop the Dashboard and Restore pages logging a 404 for every container or VM without an icon: container, VM and Job listings now say whether each item has an icon (`has_icon`), and the page asks only for icons that exist. Invalid icon requests still return 404 ([#939](https://github.com/tinkerologie/vault/issues/939)).
 - Leave the Vault version out of the Disaster Recovery summary line when it is unknown, instead of showing "Vault v?" (#933).
 - Resolve a Destination's open capacity Anomalies, including a critical low-space alert, when the 5-minute capacity check scores it and no longer raises them. They previously stayed open until dismissed after free space recovered. A check that cannot score the Destination (fewer than 14 capacity samples, for example after a disk resize) or a detector that fails resolves nothing (#943).
