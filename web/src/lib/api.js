@@ -474,8 +474,9 @@ export const api = {
   getRunLogs: (runId, { after = 0, limit = 500, tail = false, signal } = {}) =>
     request('GET', `/runs/${runId}/logs?after=${after}&limit=${limit}${tail ? '&tail=true' : ''}`, null, { signal }),
   // The tails of several runs in one request (#915): { runs: { "<id>": {
-  // entries, last_id } } }. Unknown runs are left out. The daemon takes at
-  // most RUN_LOG_BATCH_MAX_IDS ids per request.
+  // entries, last_id } }, remaining_ids }. Unknown runs are left out. The
+  // daemon takes at most RUN_LOG_BATCH_MAX_IDS ids per request and lists in
+  // remaining_ids the runs a response left out to stay within its line cap.
   getRunLogsBatch: (runIds, { limit = 1000, signal } = {}) =>
     request('GET', `/runs/logs?ids=${runIds.join(',')}&tail=true&limit=${limit}`, null, { signal }),
 

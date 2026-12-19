@@ -1,6 +1,7 @@
 package anomaly
 
 import (
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -300,8 +301,8 @@ func TestReliability458_VerifyQueryFailureIsNonFatal(t *testing.T) {
 	if err != nil || len(out) != 0 {
 		t.Fatalf("Evaluate = %v, %v", out, err)
 	}
-	if out, err := det.Evaluate(EvalContext{}); out != nil || err != nil {
-		t.Errorf("nil job = %v, %v", out, err)
+	if out, err := det.Evaluate(EvalContext{}); out != nil || !errors.Is(err, ErrNoSignal) {
+		t.Errorf("nil job = %v, %v, want ErrNoSignal", out, err)
 	}
 }
 
@@ -320,8 +321,8 @@ func TestDetectors458_IdentityAndNilGuards(t *testing.T) {
 		}
 	}
 	for _, det := range []Detector{NewDurationDriftDetector(), NewSizeDriftDetector()} {
-		if out, err := det.Evaluate(EvalContext{}); out != nil || err != nil {
-			t.Errorf("%T with empty context = %v, %v", det, out, err)
+		if out, err := det.Evaluate(EvalContext{}); out != nil || !errors.Is(err, ErrNoSignal) {
+			t.Errorf("%T with empty context = %v, %v, want ErrNoSignal", det, out, err)
 		}
 	}
 	// No recent runs: no failure streak.

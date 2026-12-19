@@ -31,6 +31,7 @@ const jobs = [{
     item('plex', { created_at: '2026-12-19T11:00:00Z', verified: true, out_of_date: false }),
     item('radarr', { created_at: '2026-12-19T10:00:00Z', verified: false, out_of_date: false }),
     item('sonarr', { created_at: '2026-12-10T12:00:00Z', verified: true, out_of_date: true }),
+    item('lidarr', { created_at: '2026-12-10T12:00:00Z', verified: false, out_of_date: true }),
     item('pending'),
   ],
   historical_items: [{ item_name: 'gone', item_type: 'container', last_backup_at: '2026-12-01T00:00:00Z', restore_points: 1 }],
@@ -63,14 +64,24 @@ describe('RestoreWizard step 1 shows how fresh each item is (#927)', () => {
     expect(line?.className).not.toMatch(/success/)
   })
 
-  it('warns with an icon and text when an item is out of date', async () => {
+  it('warns with an icon and text when an item is out of date, and still says it is Verified', async () => {
     render(RestoreWizard, { jobs })
     await screen.findByRole('button', { name: /^sonarr/i })
     const line = card('sonarr').querySelector('[data-freshness]')
-    expect(line?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Latest: 9d ago · older than its schedule')
+    expect(line?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Latest: 9d ago · older than its schedule · Verified')
     expect(line?.dataset.freshness).toBe('out-of-date')
-    expect(line?.className).toMatch(/text-warning/)
-    expect(line?.querySelector('svg')).not.toBeNull()
+    const warning = line?.querySelector('.text-warning')
+    expect(warning?.textContent).toContain('older than its schedule')
+    expect(warning?.querySelector('svg')).not.toBeNull()
+    expect(line?.querySelector('.text-success')?.textContent?.trim()).toBe('Verified')
+  })
+
+  it('says an out-of-date item without Verification is not verified', async () => {
+    render(RestoreWizard, { jobs })
+    await screen.findByRole('button', { name: /^lidarr/i })
+    const line = card('lidarr').querySelector('[data-freshness]')
+    expect(line?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Latest: 9d ago · older than its schedule · Not verified')
+    expect(line?.querySelector('.text-success')).toBeNull()
   })
 
   it('shows no freshness badge for a historical item or an item without a Restore Point', async () => {

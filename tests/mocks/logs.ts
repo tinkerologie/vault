@@ -279,13 +279,17 @@ export function serveRunLogs(logs: MockLogs, runId: number, params: URLSearchPar
 
 /** The daemon's cap on ids per GET /runs/logs request (handlers.MaxRunLogBatchIDs). */
 export const MAX_RUN_LOG_BATCH_IDS = 200;
+/** The daemon's cap on lines per GET /runs/logs response (handlers.MaxRunLogBatchLines). */
+export const MAX_RUN_LOG_BATCH_LINES = 50000;
 
 /**
  * GET /runs/logs?ids=…&tail=true&limit=N (#915): each known run's tail, keyed
  * by id; unknown ids are dropped. 400s match the daemon: missing, non-positive
  * or more than MAX_RUN_LOG_BATCH_IDS ids, a bad limit, or tail other than true.
+ * Like the daemon, runs are added whole in ascending id order while the lines
+ * fit in maxLines (never below one run's tail); the rest are in remaining_ids.
  */
-export function serveRunLogsBatch(logs: MockLogs, params: URLSearchParams): MockResponse {
+export function serveRunLogsBatch(logs: MockLogs, params: URLSearchParams, maxLines = MAX_RUN_LOG_BATCH_LINES): MockResponse {
   const raw = params.get('ids') ?? '';
   if (!raw) return { status: 400, json: { error: 'ids is required' } };
   const parts = raw.split(',');
@@ -296,9 +300,15 @@ export function serveRunLogsBatch(logs: MockLogs, params: URLSearchParams): Mock
   const tail = params.get('tail');
   if (tail && tail !== 'true') return { status: 400, json: { error: 'only tail=true is supported' } };
   const runs: Record<string, { entries: MockRunLogEntry[]; last_id: number }> = {};
-  for (const id of new Set(parts.map(Number))) {
+  const remaining_ids: number[] = [];
+  const cap = Math.max(maxLines, Math.min(limit, 1000));
+  let total = 0;
+  for (const id of [...new Set(parts.map(Number))].sort((a, b) => a - b)) {
     const window = runLogWindow(logs, id, { tail: true, limit });
-    if (window) runs[String(id)] = { entries: window.entries, last_id: window.last_id };
+    if (!window) continue;
+    total += window.entries.length;
+    if (total > cap) remaining_ids.push(id);
+    else runs[String(id)] = { entries: window.entries, last_id: window.last_id };
   }
-  return { status: 200, json: { runs } };
+  return { status: 200, json: { runs, remaining_ids } };
 }

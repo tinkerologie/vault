@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -159,7 +160,7 @@ func TestSizeDrift(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ec := buildSizeEC(tc.observed, tc.bMedian, tc.bMAD, tc.sampleCount, tc.sensitivity)
 			got, err := det.Evaluate(ec)
-			if err != nil {
+			if err != nil && !(tc.wantNil && errors.Is(err, ErrNoSignal)) {
 				t.Fatalf("Evaluate() error: %v", err)
 			}
 			if tc.wantNil {
@@ -260,8 +261,8 @@ func TestSizeDrift_FloorSuppression(t *testing.T) {
 	}
 
 	got, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("Evaluate() error: %v", err)
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("Evaluate() error: %v, want ErrNoSignal", err)
 	}
 	if len(got) != 0 {
 		t.Fatalf("expected nil (floor suppressed), got %+v", got)

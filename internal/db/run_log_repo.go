@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 )
 
 // MaxRunLogEntriesPerRun is the per-run entry cap AppendRunLog enforces
@@ -140,54 +139,78 @@ func (d *DB) TailRunLogEntries(ctx context.Context, runID int64, limit int) ([]R
 // can tell a deleted run from an empty one. limit is clamped to [1, 1000]
 // like TailRunLogEntries. Callers bound len(runIDs): every id is a bound
 // parameter, never interpolated.
-func (d *DB) TailRunLogEntriesForRuns(ctx context.Context, runIDs []int64, limit int) (map[int64][]RunLogEntry, error) {
+//
+// maxLines bounds the lines of the whole batch: runs are added whole, in
+// ascending id order, while their lines fit, and the rest are returned in
+// remaining (ascending) for the caller to ask for next. maxLines below limit
+// is raised to limit, so the first run always fits.
+func (d *DB) TailRunLogEntriesForRuns(ctx context.Context, runIDs []int64, limit, maxLines int) (out map[int64][]RunLogEntry, remaining []int64, err error) {
 	if limit < 1 {
 		limit = 1
 	}
 	if limit > 1000 {
 		limit = 1000
 	}
-	out := make(map[int64][]RunLogEntry, len(runIDs))
-	if len(runIDs) == 0 {
-		return out, nil
+	if maxLines < limit {
+		maxLines = limit
 	}
-	args := make([]any, 0, len(runIDs)+1)
+	out = make(map[int64][]RunLogEntry, len(runIDs))
+	if len(runIDs) == 0 {
+		return out, nil, nil
+	}
+	// Bind order: the per-run limit, the ids, maxLines, the per-run limit.
+	args := make([]any, 0, len(runIDs)+3)
+	args = append(args, limit)
 	for _, id := range runIDs {
 		args = append(args, id)
 	}
-	args = append(args, limit)
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(runIDs)), ",")
-	// wanted: the requested runs that exist. tail: their lines numbered
-	// newest-first per run (served by idx_run_log_entries_run). The LEFT JOIN
-	// keeps an existing run with no lines as one all-NULL row.
+	args = append(args, maxLines, limit)
+	// wanted: the requested runs that exist, each with its tail length and
+	// the running total of tail lines in id order. kept: those within
+	// maxLines. tail: the kept runs' lines numbered newest-first per run
+	// (served by idx_run_log_entries_run). The LEFT JOIN keeps a run with no
+	// lines, or one past the cap, as one all-NULL row.
 	rows, err := d.QueryContext(ctx,
 		`WITH wanted AS (
-			SELECT id FROM job_runs WHERE id IN (`+placeholders+`)
+			SELECT id, SUM(n) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS total
+			FROM (
+				SELECT r.id, MIN((SELECT COUNT(*) FROM run_log_entries e WHERE e.run_id = r.id), ?) AS n
+				FROM job_runs r WHERE r.id IN (`+sqlPlaceholders(len(runIDs))+`)
+			)
+		), kept AS (
+			SELECT id FROM wanted WHERE total <= ?
 		), tail AS (
 			SELECT e.id, e.run_id, e.ts, e.level, e.message, e.data,
 				ROW_NUMBER() OVER (PARTITION BY e.run_id ORDER BY e.id DESC) AS rn
-			FROM run_log_entries e JOIN wanted w ON e.run_id = w.id
+			FROM run_log_entries e JOIN kept k ON e.run_id = k.id
 		)
-		SELECT w.id, t.id, t.ts, t.level, t.message, t.data
-		FROM wanted w LEFT JOIN tail t ON t.run_id = w.id AND t.rn <= ?
+		SELECT w.id, k.id IS NOT NULL, t.id, t.ts, t.level, t.message, t.data
+		FROM wanted w
+		LEFT JOIN kept k ON k.id = w.id
+		LEFT JOIN tail t ON t.run_id = w.id AND t.rn <= ?
 		ORDER BY w.id, t.id`,
 		args...,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("tail run log entries for %d runs: %w", len(runIDs), err)
+		return nil, nil, fmt.Errorf("tail run log entries for %d runs: %w", len(runIDs), err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var (
 			runID   int64
+			fits    bool
 			id      sql.NullInt64
 			ts      sql.NullTime
 			level   sql.NullString
 			message sql.NullString
 			data    sql.NullString
 		)
-		if err := rows.Scan(&runID, &id, &ts, &level, &message, &data); err != nil {
-			return nil, fmt.Errorf("scan run log entry for run batch: %w", err)
+		if err := rows.Scan(&runID, &fits, &id, &ts, &level, &message, &data); err != nil {
+			return nil, nil, fmt.Errorf("scan run log entry for run batch: %w", err)
+		}
+		if !fits {
+			remaining = append(remaining, runID)
+			continue
 		}
 		if !id.Valid {
 			out[runID] = []RunLogEntry{}
@@ -199,9 +222,9 @@ func (d *DB) TailRunLogEntriesForRuns(ctx context.Context, runIDs []int64, limit
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate run log entries for run batch: %w", err)
+		return nil, nil, fmt.Errorf("iterate run log entries for run batch: %w", err)
 	}
-	return out, nil
+	return out, remaining, nil
 }
 
 // CapRunLogEntriesPerRun ensures no single run exceeds maxLines log

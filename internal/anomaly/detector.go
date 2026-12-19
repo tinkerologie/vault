@@ -1,13 +1,21 @@
 package anomaly
 
 import (
+	"errors"
 	"math"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 )
 
-// Detector is the interface every anomaly detector must implement.
+// ErrNoSignal is returned by a Detector's Evaluate when it could not score
+// the run (no baseline yet, no work done, no samples, or a level the user
+// marked expected). Only a detector that scored the run and raised nothing
+// vouches for it, so its earlier soft Anomalies resolve (#942).
+var ErrNoSignal = errors.New("anomaly: no signal")
+
+// Detector is the interface every anomaly detector must implement. Evaluate
+// returns ErrNoSignal, not nil, nil, when it skipped the run.
 type Detector interface {
 	Name() string
 	Kind() Kind

@@ -147,6 +147,16 @@ type JobHandler struct {
 	// icons answers has_icon for listed job items (#939). Nil (a read-only
 	// replica, which serves no icons) reports no icon for every item.
 	icons IconLocator
+	// now is the clock for Restore Point freshness; nil means time.Now.
+	now func() time.Time
+}
+
+// clock returns the current time from the injected clock, or time.Now.
+func (h *JobHandler) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
 }
 
 // SetReadOnly marks the handler as serving a read-only replica.
@@ -177,11 +187,6 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 // SetIconLocator sets how listed job items report has_icon.
 func (h *JobHandler) SetIconLocator(icons IconLocator) {
 	h.icons = icons
-}
-
-// hasIcon reports whether the item has an icon the icon endpoint would serve.
-func (h *JobHandler) hasIcon(itemType, name string) bool {
-	return h.icons != nil && h.icons.HasIcon(itemType, name)
 }
 
 // listedJobItem is a job item plus whether it has an icon, so the UI never
@@ -287,7 +292,7 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 	var classes *health.ProtectionClassifier
 	if withHistory {
 		pointsByJob = make(map[int64][]db.RestorePoint, len(jobs))
-		classes = health.NewProtectionClassifier(time.Now())
+		classes = health.NewProtectionClassifier(h.clock())
 		for _, job := range jobs {
 			// One job's unreadable history shouldn't hide every job from the
 			// restore wizard; the health summary handles the same error this way.
@@ -300,6 +305,7 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			classes.AddJob(job, itemsByJob[job.ID], points)
 		}
 	}
+	icons := requestIcons(h.icons)
 	result := make([]detailedJob, 0, len(jobs))
 	for _, job := range jobs {
 		jobItems := itemsByJob[job.ID]
@@ -311,16 +317,17 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 		points, havePoints := pointsByJob[job.ID]
 		var newest map[string]db.RestorePoint
 		if havePoints {
-			newest = newestRestorePointPerItem(jobItems, points)
+			newest = health.NewestRestorePoints(jobItems, points)
 		}
 		listed := make([]listedJobItem, len(jobItems))
 		for i, item := range jobItems {
-			listed[i] = listedJobItem{JobItem: item, HasIcon: h.hasIcon(item.ItemType, item.ItemName)}
-			if rp, ok := newest[item.ItemName]; ok {
+			listed[i] = listedJobItem{JobItem: item, HasIcon: hasIcon(icons, item.ItemType, item.ItemName)}
+			key := health.ItemKey(item.ItemType, item.ItemName)
+			if rp, ok := newest[key]; ok {
 				listed[i].LatestRestorePoint = &latestRestorePoint{
 					CreatedAt: rp.CreatedAt.UTC().Format(time.RFC3339),
 					Verified:  restorePointVerified(rp),
-					OutOfDate: classes.IsOutOfDate(item.ItemType + ":" + item.ItemName),
+					OutOfDate: classes.IsOutOfDate(key),
 				}
 			}
 		}
@@ -329,41 +336,12 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), points))
 			for i := range entry.HistoricalItems {
 				item := &entry.HistoricalItems[i]
-				item.HasIcon = h.hasIcon(item.ItemType, item.ItemName)
+				item.HasIcon = hasIcon(icons, item.ItemType, item.ItemName)
 			}
 		}
 		result = append(result, entry)
 	}
 	respondJSON(w, http.StatusOK, result)
-}
-
-// newestRestorePointPerItem maps each job item's name to the newest Restore
-// Point that holds it, by the protection summary's rule (see
-// health.ProtectionClassifier): legacy imported points are skipped, and a point
-// recorded before per-item membership counts for every item in the job.
-func newestRestorePointPerItem(items []db.JobItem, points []db.RestorePoint) map[string]db.RestorePoint {
-	inJob := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		inJob[item.ItemName] = struct{}{}
-	}
-	newest := make(map[string]db.RestorePoint, len(items))
-	note := func(name string, rp db.RestorePoint) {
-		if prev, ok := newest[name]; !ok || rp.CreatedAt.After(prev.CreatedAt) {
-			newest[name] = rp
-		}
-	}
-	for _, rp := range points {
-		if rp.IsLegacy() {
-			continue
-		}
-		members, known := rp.BackedUpItems()
-		for name := range inJob {
-			if _, member := members[name]; member || !known {
-				note(name, rp)
-			}
-		}
-	}
-	return newest
 }
 
 // restorePointVerified reports whether the backup that made rp passed

@@ -713,9 +713,18 @@ export function createUnifiedLogStore(initial = {}) {
     for (let i = 0; i < runIds.length; i += RUN_LOG_BATCH_MAX_IDS) chunks.push(runIds.slice(i, i + RUN_LOG_BATCH_MAX_IDS))
     await Promise.all(chunks.map(async chunk => {
       try {
-        const res = await api.getRunLogsBatch(chunk, { limit: 1000, ...signal() })
-        for (const [runId, run] of Object.entries(res?.runs || {})) {
-          if (run?.entries?.length) results[runId] = run.entries
+        // A response capped at the daemon's line limit names the runs it left
+        // out in remaining_ids; ask for those next, while each answer makes
+        // progress.
+        let ids = chunk
+        while (ids.length) {
+          const res = await api.getRunLogsBatch(ids, { limit: 1000, ...signal() })
+          const runs = Object.entries(res?.runs || {})
+          for (const [runId, run] of runs) {
+            if (run?.entries?.length) results[runId] = run.entries
+          }
+          const remaining = (res?.remaining_ids || []).map(String)
+          ids = runs.length && remaining.length < ids.length ? remaining : []
         }
       } catch { /* partial failure ok */ }
     }))
@@ -772,6 +781,18 @@ export function createUnifiedLogStore(initial = {}) {
       if (key && !seen[key]) seen[key] = true
     }
     return Object.keys(seen).sort()
+  })
+
+  // The Job ids each Job name's lines carry, so the Job filter can tell a
+  // renamed or deleted Job by id rather than by name (#931).
+  let jobIds = $derived.by(() => {
+    const byName = {}
+    for (const e of _entries) {
+      if (!e.jobName || e.jobId == null) continue
+      const ids = (byName[e.jobName] ??= [])
+      if (!ids.includes(e.jobId)) ids.push(e.jobId)
+    }
+    return byName
   })
 
   // ---- WS real-time ----
@@ -859,6 +880,7 @@ export function createUnifiedLogStore(initial = {}) {
     get hasMore() { return _hasMore },
     get pruned() { return _pruned },
     get jobs() { return jobs },
+    get jobIds() { return jobIds },
     get category() { return _category },
     get levelFilter() { return _levelFilter },
     get jobFilter() { return _jobFilter },

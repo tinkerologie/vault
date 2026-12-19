@@ -72,6 +72,23 @@ describe('Settings Ignored Items (#834)', () => {
     expect(screen.queryByText('Not found on this server')).toBeNull()
   })
 
+  it('does not label items of a type whose tracking is off, like the Dashboard (#929)', async () => {
+    vi.mocked(api.getSettings).mockResolvedValueOnce({ replication_enabled: 'false', retry_max_default: '2', container_backup_enabled: 'false' })
+    vi.mocked(api.listIgnoredItems).mockResolvedValueOnce([
+      { item_type: 'container', item_name: 'old-removed-container', created_at: '2026-12-01T10:00:00Z' },
+      { item_type: 'vm', item_name: 'scratch-vm', created_at: '2026-12-01T10:00:00Z' },
+    ])
+
+    await openGeneral()
+    const vm = (await screen.findByText('scratch-vm')).closest('li')
+    await waitFor(() => expect(vm.textContent).toContain('Not found on this server'))
+    expect(screen.getByText('old-removed-container').closest('li').textContent).not.toContain('Not found')
+
+    // Turning container tracking on checks the container too.
+    await fireEvent.click(screen.getByRole('switch', { name: 'Toggle container backup tracking' }))
+    await waitFor(() => expect(screen.getByText('old-removed-container').closest('li').textContent).toContain('Not found on this server'))
+  })
+
   it('displays persisted ignored items (including absent containers/VMs) and removes them on Un-ignore', async () => {
     vi.mocked(api.listIgnoredItems).mockResolvedValueOnce([
       { item_type: 'container', item_name: 'old-removed-container', created_at: '2026-12-01T10:00:00Z' },

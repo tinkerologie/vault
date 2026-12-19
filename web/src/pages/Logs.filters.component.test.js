@@ -35,9 +35,10 @@ afterEach(() => {
   window.location.hash = ''
 })
 
-/** Entries, oldest first, with the given levels and Job names cycled. */
+/** Entries, oldest first, with the given levels and Job names cycled. They
+ * carry no Job id, so the groups match them to current Jobs by name. */
 function entries({ levels = ['info', 'warn', 'error'], jobs = ['Nightly', 'Weekly'] } = {}) {
-  return makeEntries(12).map((e, i) => ({ ...e, level: levels[i % levels.length], jobName: jobs[i % jobs.length] }))
+  return makeEntries(12).map((e, i) => ({ ...e, level: levels[i % levels.length], jobName: jobs[i % jobs.length], jobId: null }))
 }
 
 async function mountLogs(list = entries()) {
@@ -108,6 +109,20 @@ describe('Job filter groups', () => {
     // All stays first, outside the groups.
     expect(jobSelect().options[0].textContent).toBe('All')
     expect(jobSelect().options[0].parentElement).toBe(jobSelect())
+  })
+
+  it('groups by Job id: a renamed Job stays current and a reused name stays deleted', async () => {
+    // Job 1 was "Old name" and is now "New name"; deleted Job 2 was "Photos",
+    // a name new Job 5 has taken but not run under yet.
+    current.listJobs = vi.fn(async () => [{ id: 1, name: 'New name' }, { id: 5, name: 'Photos' }])
+    const list = makeEntries(6).map((e, i) => ({ ...e, ...[
+      { jobName: 'Old name', jobId: 1 }, { jobName: 'New name', jobId: 1 }, { jobName: 'Photos', jobId: 2 },
+    ][i % 3] }))
+    await mountLogs(list)
+    const groups = jobSelect().querySelectorAll('optgroup')
+    expect([...groups].map((g) => g.label)).toEqual(['Current Jobs', 'Deleted Jobs'])
+    expect([...groups[0].querySelectorAll('option')].map((o) => o.textContent)).toEqual(['New name', 'Old name'])
+    expect([...groups[1].querySelectorAll('option')].map((o) => o.textContent)).toEqual(['Photos'])
   })
 
   it('filters by a deleted Job', async () => {

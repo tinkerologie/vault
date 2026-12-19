@@ -307,3 +307,32 @@ func TestIconHandler_HasIcon(t *testing.T) {
 		t.Error("a nil IconHandler must report no icon")
 	}
 }
+
+// A lookup made for one request reads each container icon directory's
+// listing at most once, however many items it is asked about (#939).
+func TestIconHandler_LookupReadsEachListingOnce(t *testing.T) {
+	dirA, dirB := t.TempDir(), t.TempDir()
+	png := []byte("\x89PNG\r\n\x1a\nfake-png")
+	if err := os.WriteFile(filepath.Join(dirB, "Plex-icon.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reads := map[string]int{}
+	h := &IconHandler{containerIconDirs: []string{dirA, dirB}}
+	h.readDir = func(dir string) ([]os.DirEntry, error) {
+		reads[dir]++
+		return os.ReadDir(dir)
+	}
+	lookup := h.Lookup()
+	for _, name := range []string{"plex", "sonarr", "radarr", "plex"} {
+		if got, want := lookup.HasIcon("container", name), name == "plex"; got != want {
+			t.Errorf("HasIcon(container, %q) = %v, want %v", name, got, want)
+		}
+	}
+	if reads[dirA] != 1 || reads[dirB] != 1 {
+		t.Errorf("listings read %v, want each directory once", reads)
+	}
+	var nilH *IconHandler
+	if nilH.Lookup().HasIcon("container", "plex") {
+		t.Error("a nil IconHandler's lookup must report no icon")
+	}
+}

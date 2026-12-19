@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte'
 
 vi.mock('../lib/ws.svelte.js', () => ({ onWsMessage: () => () => {} }))
@@ -150,22 +150,62 @@ describe('RestoreWizard exact host paths on entering step 3 (#926)', () => {
     expect(targets().textContent).not.toMatch(/Run the pre-flight|Checking the exact host paths/)
     expect(api.restoreWriteTargets).not.toHaveBeenCalled()
 
-    await fireEvent.input(screen.getByLabelText(/Passphrase/), { target: { value: 'secret' } })
+    const field = screen.getByLabelText(/Passphrase/)
+    await fireEvent.input(field, { target: { value: 'secret' } })
+    await fireEvent.blur(field)
     await waitFor(() => expect(targets().textContent).toContain('/mnt/user/appdata/plex'))
     expect(api.restoreWriteTargets).toHaveBeenCalledTimes(1)
     expect(api.restoreWriteTargets).toHaveBeenCalledWith(1, 7, { items: ['plex'], item_types: { plex: 'container' }, passphrase: 'secret' })
+  })
+
+  describe('with the clock under test control', () => {
+    beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }))
+    afterEach(() => vi.useRealTimers())
+
+    it('sends no passphrase while it is being typed, only once it is committed', async () => {
+      await openStep3(PLEX, { encryption: 'age' })
+      const field = screen.getByLabelText(/Passphrase/)
+      for (const value of ['s', 'se', 'sec', 'secret']) {
+        await fireEvent.input(field, { target: { value } })
+        await vi.advanceTimersByTimeAsync(1000)
+      }
+      expect(api.restoreWriteTargets).not.toHaveBeenCalled()
+
+      await fireEvent.keyDown(field, { key: 'Enter' })
+      await waitFor(() => expect(api.restoreWriteTargets).toHaveBeenCalledTimes(1))
+      expect(api.restoreWriteTargets).toHaveBeenCalledWith(1, 7, { items: ['plex'], item_types: { plex: 'container' }, passphrase: 'secret' })
+
+      // Editing it again sends nothing until the next commit.
+      await fireEvent.input(field, { target: { value: 'secret2' } })
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(api.restoreWriteTargets).toHaveBeenCalledTimes(1)
+      await fireEvent.blur(field)
+      await waitFor(() => expect(api.restoreWriteTargets).toHaveBeenCalledTimes(2))
+      expect(api.restoreWriteTargets).toHaveBeenLastCalledWith(1, 7, expect.objectContaining({ passphrase: 'secret2' }))
+    })
+
+    it('Run checks commits a typed passphrase for the paths too', async () => {
+      await openStep3(PLEX, { encryption: 'age' })
+      await fireEvent.input(screen.getByLabelText(/Passphrase/), { target: { value: 'secret' } })
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(api.restoreWriteTargets).not.toHaveBeenCalled()
+      await fireEvent.click(screen.getByRole('button', { name: /Run checks/ }))
+      await waitFor(() => expect(api.restoreWriteTargets).toHaveBeenCalledWith(1, 7, expect.objectContaining({ passphrase: 'secret' })))
+      expect(api.preflightRestore).toHaveBeenCalledWith(1, 7, expect.objectContaining({ passphrase: 'secret' }))
+    })
+
+    it('sends no lookup for a folder, whose location is already known', async () => {
+      await openStep3(DOCS)
+      expect(targets().textContent).toContain('/mnt/user/documents')
+      // Past any debounce: a pending lookup would have been sent by now.
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(api.restoreWriteTargets).not.toHaveBeenCalled()
+    })
   })
 
   it('says the same when the daemon reports the passphrase is needed', async () => {
     api.restoreWriteTargets.mockResolvedValue({ items: [{ name: 'plex', type: 'container', status: 'unavailable', reason: 'passphrase_required', write_targets: [] }] })
     await openStep3(PLEX)
     await waitFor(() => expect(targets().textContent).toContain('Enter the Backup Passphrase to see the exact host paths'))
-  })
-
-  it('sends no lookup for a folder, whose location is already known', async () => {
-    await openStep3(DOCS)
-    expect(targets().textContent).toContain('/mnt/user/documents')
-    await new Promise((r) => setTimeout(r, 50))
-    expect(api.restoreWriteTargets).not.toHaveBeenCalled()
   })
 })

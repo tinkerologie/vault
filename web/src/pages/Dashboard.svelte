@@ -975,7 +975,7 @@
   // tile's natural content height is measured with the grid in its measuring
   // state (every tile content-height), so a stretched tile never feeds its own
   // stretch back into the next measurement. Fine 4px row tracks with row-gap:0
-  // and the 12px gap as each tile's bottom padding give uniform spacing.
+  // and the spacing-3 gap as each tile's bottom padding give uniform spacing.
   const GRID_COLS = 12
   const CELL_PX = 4
   let tileEls = {}         // id -> wrapper element
@@ -2065,8 +2065,8 @@
     display: grid;
     grid-template-columns: repeat(12, minmax(0, 1fr));
     grid-auto-rows: 4px;  /* fine row unit — tiles span a measured number of them */
-    column-gap: 12px;
-    row-gap: 0;           /* vertical 12px gap is folded into each tile's row span */
+    column-gap: calc(var(--spacing) * 3);
+    row-gap: 0;           /* the vertical gap (spacing 3) is folded into each tile's row span */
     align-content: start;
     align-items: stretch; /* a tile fills its packed rows, so a short tile meets the one below */
   }
@@ -2079,7 +2079,7 @@
     grid-row: var(--row, auto) / span var(--span, 1);
     display: flex;
     flex-direction: column;
-    padding-bottom: 12px; /* the vertical gap, inside the tile's row span */
+    padding-bottom: calc(var(--spacing) * 3); /* the vertical gap, inside the tile's row span */
   }
   :global(.dash-tile-body) { flex: 1 1 auto; display: flex; flex-direction: column; }
   :global(.dash-tile-body > :only-child) { flex: 1 1 auto; }
@@ -2101,7 +2101,7 @@
      full width. Explicit positions are cleared by compact() below 720px; these
      rules override the var-driven grid placement regardless. */
   @media (max-width: 720px) {
-    :global(.dash-tile-grid) { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: auto; column-gap: 10px; row-gap: 10px; align-items: start; }
+    :global(.dash-tile-grid) { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: auto; column-gap: calc(var(--spacing) * 2.5); row-gap: calc(var(--spacing) * 2.5); align-items: start; }
     :global(.dash-tile-grid > .dash-tile) { grid-column: span 2 !important; grid-row: auto !important; padding-bottom: 0; }
     :global(.dash-tile-grid > .dash-tile[data-span="3"]),
     :global(.dash-tile-grid > .dash-tile[data-span="4"]) { grid-column: span 1 !important; }

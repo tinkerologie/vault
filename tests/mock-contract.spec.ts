@@ -13,9 +13,16 @@ import {
   shapeSkeleton,
   type Skeleton,
 } from "./helpers/shape-contract";
+import {
+  createMockLogs,
+  serveRunLogsBatch,
+  MAX_RUN_LOG_BATCH_IDS,
+  MAX_RUN_LOG_BATCH_LINES,
+} from "./mocks/logs";
 import contractJson from "./contracts/daemon-shapes.json";
 
 interface Contract {
+  limits: Record<string, number>;
   map_paths: Record<string, Record<string, boolean>>;
   optional_paths: Record<string, string[]>;
   shapes: Record<string, Skeleton>;
@@ -107,6 +114,40 @@ test.describe("mock API matches the daemon shape contract", () => {
       "storage_capacity",
       "storage_detect_dedup",
     ]);
+  });
+
+  test("mock batch limits match the daemon's (#915)", () => {
+    expect(MAX_RUN_LOG_BATCH_IDS).toBe(contract.limits.run_logs_batch_max_ids);
+    expect(MAX_RUN_LOG_BATCH_LINES).toBe(
+      contract.limits.run_logs_batch_max_lines,
+    );
+  });
+
+  test("mock batch names the runs past its line cap in remaining_ids (#915)", () => {
+    const line = (id: number, runId: number) => ({
+      id,
+      run_id: runId,
+      ts: "2026-12-19T00:00:00Z",
+      level: "info",
+      message: `line ${id}`,
+      data: "",
+    });
+    const logs = createMockLogs({
+      activity: [],
+      runLogs: {
+        1: [line(1, 1), line(2, 1)],
+        2: [line(3, 2), line(4, 2)],
+        3: [line(5, 3)],
+      },
+    });
+    const res = serveRunLogsBatch(
+      logs,
+      new URLSearchParams("ids=3,2,1,9&tail=true&limit=2"),
+      3,
+    );
+    const body = res.json as BatchRunLogs & { remaining_ids: number[] };
+    expect(Object.keys(body.runs)).toEqual(["1"]);
+    expect(body.remaining_ids).toEqual([2, 3]);
   });
 
   test("GET /history/trend (size)", async ({ page }) => {

@@ -111,9 +111,16 @@ describe('Settings save models (#935)', () => {
     }
   })
 
+  it('does not call Ignored Items saved automatically: it holds no setting, only Un-ignore actions', async () => {
+    const panel = await openTab('general')
+    const section = panel.querySelector('#set-ignored-items')
+    expect(section.getAttribute('data-save-model')).toBe('none')
+    expect(section.querySelector('[data-saved-automatically]')).toBeNull()
+  })
+
   it('places the label beside the section heading', async () => {
     const panel = await openTab('general')
-    const heading = within(panel).getByRole('heading', { name: 'Backup Targets' })
+    const heading = within(panel).getByRole('heading', { name: 'Protection Tracking' })
     const label = heading.parentElement.querySelector('[data-saved-automatically]')
     expect(label).toBeTruthy()
     // The label is not part of the heading's name.

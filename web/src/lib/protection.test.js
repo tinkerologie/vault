@@ -222,6 +222,15 @@ describe('splitIgnoredItems (#929)', () => {
     expect(result).toEqual({ present: [], notFound: ['vm:scratch'], unchecked: ['container:old-app'] })
   })
 
+  it('leaves a type whose tracking is off unchecked, as the protection counts do', () => {
+    const result = splitIgnoredItems(['container:old-app', 'vm:scratch'], {
+      discovered,
+      available: { containers: true, vms: true },
+      enabled: { containers: false },
+    })
+    expect(result).toEqual({ present: [], notFound: ['vm:scratch'], unchecked: ['container:old-app'] })
+  })
+
   it('leaves item types without discovery unchecked and tolerates missing input', () => {
     expect(splitIgnoredItems(['folder:/mnt/user/x', 'nocolon'], { available: { folders: true } })).toEqual({
       present: [],

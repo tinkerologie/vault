@@ -163,7 +163,16 @@
   let ignoredItemsError = $state('')
   let removingIgnoredKey = $state('')
   // Keys of Ignored Items whose container or VM discovery no longer lists (#929).
-  let ignoredNotFound = $state(new Set())
+  // Discovery results for labelling Ignored Items (#929); null until loaded.
+  let ignoredDiscovery = $state.raw(null)
+  // Labelled by the same rule as the Dashboard and Disaster Recovery, so a
+  // type whose tracking is off is never called not found.
+  let ignoredNotFound = $derived(ignoredDiscovery
+    ? new Set(splitIgnoredItems(ignoredItems.map((it) => `${it.item_type}:${it.item_name}`), {
+      ...ignoredDiscovery,
+      enabled: { containers: containerBackupOn, vms: vmBackupOn },
+    }).notFound)
+    : new Set())
 
   // About card state (merged into the existing "About Vault" card).
   /** @type {Array<{ version: string, date?: string, sections: Record<string, string[]> }>} */
@@ -325,11 +334,10 @@
   async function checkIgnoredItemsPresent() {
     const lookup = (fn) => Promise.resolve().then(() => fn()).catch(() => ({ items: [], available: false }))
     const [cRes, vRes] = await Promise.all([lookup(api.listContainers), lookup(api.listVMs)])
-    const keys = ignoredItems.map((it) => `${it.item_type}:${it.item_name}`)
-    ignoredNotFound = new Set(splitIgnoredItems(keys, {
+    ignoredDiscovery = {
       discovered: { containers: cRes?.items, vms: vRes?.items },
       available: { containers: cRes?.available !== false, vms: vRes?.available !== false },
-    }).notFound)
+    }
   }
 
   async function removeIgnoredItem(item) {
@@ -1304,11 +1312,11 @@
         </div>
       </div>
 
-      <!-- Backup Targets -->
-      <div id="set-targets" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <!-- Protection Tracking -->
+      <div id="set-tracking" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <h2 class="text-base font-semibold text-text">Backup Targets</h2>
+            <h2 class="text-base font-semibold text-text">Protection Tracking</h2>
             {#if !readOnly}<SavedAutomatically />{/if}
           </div>
           <p class="text-xs text-text-muted mt-0.5">Select what Vault should monitor. Disabled items won't show as unprotected on Dashboard or Recovery.</p>
@@ -1370,14 +1378,13 @@
       </div>
 
       <!-- Ignored Items (#834) -->
-      <div id="set-ignored-items" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden" data-ignored-items-settings>
+      <div id="set-ignored-items" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden" data-ignored-items-settings>
         <div class="px-5 py-4 border-b border-border flex items-center justify-between gap-2">
           <div>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
             <h2 class="text-base font-semibold text-text">
                 Ignored Items{#if ignoredItems.length > 0} <span class="text-sm font-normal text-text-dim tabular-nums">({ignoredItems.length})</span>{/if}
               </h2>
-              {#if !readOnly}<SavedAutomatically />{/if}
             </div>
             <p class="text-xs text-text-muted mt-0.5">Containers and VMs excluded from backup protection tracking and automatic container inclusion. The Dashboard and Disaster Recovery count only the ones on this server; un-ignore any marked Not found on this server to remove them.</p>
           </div>

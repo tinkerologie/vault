@@ -42,9 +42,10 @@ type discoveredItem struct {
 
 // withIconFlags adds has_icon to each item. icons may be nil.
 func withIconFlags(items []engine.BackupItem, icons IconLocator) []discoveredItem {
+	icons = requestIcons(icons)
 	out := make([]discoveredItem, len(items))
 	for i, item := range items {
-		out[i] = discoveredItem{BackupItem: item, HasIcon: icons != nil && icons.HasIcon(item.Type, item.Name)}
+		out[i] = discoveredItem{BackupItem: item, HasIcon: hasIcon(icons, item.Type, item.Name)}
 	}
 	return out
 }

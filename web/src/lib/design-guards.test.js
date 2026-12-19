@@ -217,6 +217,14 @@ describe('design-system source guards', () => {
     expect(hits, 'use formatTime or formatDateTime from lib/utils.js').toEqual([])
   })
 
+  it('calls a Restore Point a Restore Point, not a backup snapshot (#917)', () => {
+    expect(findAll(/backup snapshots?/gi), 'GLOSSARY.md: say Restore Point').toEqual([])
+  })
+
+  it('calls protection tracking by its name, not Backup Targets (#917)', () => {
+    expect(findAll(/Backup Targets/g), 'GLOSSARY.md: "target" is avoided for Destinations').toEqual([])
+  })
+
   it('keeps every busy ConfirmDialog worded with a busyLabel (#698)', () => {
     const missing = findAll(/<ConfirmDialog\b[\s\S]*?\/>|<ConfirmDialog\b[\s\S]*?<\/ConfirmDialog>/g, (block) => /\sbusy=/.test(block) && !/\sbusyLabel=/.test(block))
     expect(missing).toEqual([])
