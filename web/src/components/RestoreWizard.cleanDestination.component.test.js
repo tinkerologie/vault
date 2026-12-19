@@ -22,7 +22,7 @@ vi.mock('../lib/api.js', () => ({
 import { api } from '../lib/api.js'
 import RestoreWizard from './RestoreWizard.svelte'
 
-// Clearing the destination is off by default for every item type (#925).
+// Clearing the restore location is off by default for every item type (#925).
 // Clicking a file in the picker deselects it: every file starts selected.
 const ITEMS = {
   container: { item_name: 'plex', item_type: 'container', item_id: 'plex', settings: '{}' },
@@ -50,7 +50,7 @@ function pointFor(item, extra = {}) {
   }
 }
 
-const clearing = () => screen.getByRole('checkbox', { name: /Clear the destination first/ })
+const clearing = () => screen.getByRole('checkbox', { name: /Clear the restore location first/ })
 const startButton = () => screen.getAllByRole('button', { name: /Start Restore/ })[0]
 
 async function openStep3(item, props = {}, extra = {}) {

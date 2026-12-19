@@ -23,8 +23,8 @@ test.describe('Going back keeps chosen restore points and options (#702)', () =>
     await dockerPoint(page).click();
     await vmPoint(page).click();
     await page.getByRole('button', { name: /Continue/ }).click();
-    await page.getByRole('radio', { name: 'Custom destination' }).nth(1).check();
-    await page.getByLabel('Custom restore destination').fill('/mnt/cache/vm-copy');
+    await page.getByRole('radio', { name: 'Custom location' }).nth(1).check();
+    await page.getByLabel('Custom restore location').fill('/mnt/cache/vm-copy');
 
     // Step indicator back to step 1, then add another item from the Docker job.
     await page.getByRole('button', { name: 'Choose what to restore' }).click();
@@ -38,7 +38,7 @@ test.describe('Going back keeps chosen restore points and options (#702)', () =>
 
     await dockerPoint(page).click();
     await page.getByRole('button', { name: /Continue/ }).click();
-    await expect(page.getByLabel('Custom restore destination')).toHaveValue('/mnt/cache/vm-copy');
+    await expect(page.getByLabel('Custom restore location')).toHaveValue('/mnt/cache/vm-copy');
   });
 
   test('going back without changes keeps every choice', async ({ page }) => {
@@ -46,15 +46,15 @@ test.describe('Going back keeps chosen restore points and options (#702)', () =>
     await dockerPoint(page).click();
     await vmPoint(page).click();
     await page.getByRole('button', { name: /Continue/ }).click();
-    await page.getByRole('radio', { name: 'Custom destination' }).nth(1).check();
-    await page.getByLabel('Custom restore destination').fill('/mnt/cache/vm-copy');
+    await page.getByRole('radio', { name: 'Custom location' }).nth(1).check();
+    await page.getByLabel('Custom restore location').fill('/mnt/cache/vm-copy');
 
     await page.getByRole('button', { name: 'Choose what to restore' }).click();
     await page.getByRole('button', { name: 'Next', exact: true }).click();
     await expect(page.getByTestId('restore-state-notice')).toHaveCount(0);
     await expect(dockerPoint(page)).toHaveAttribute('aria-pressed', 'true');
     await page.getByRole('button', { name: /Continue/ }).click();
-    await expect(page.getByLabel('Custom restore destination')).toHaveValue('/mnt/cache/vm-copy');
+    await expect(page.getByLabel('Custom restore location')).toHaveValue('/mnt/cache/vm-copy');
   });
 
   test('re-picking the same restore point keeps the file selection', async ({ page }) => {
@@ -142,7 +142,7 @@ test.describe('Restore locations and clearing confirmation (#700)', () => {
     await pickItems(page, /plex/i);
     await dockerPoint(page).click();
     const targets = page.getByTestId('restore-targets');
-    const clearing = page.getByRole('checkbox', { name: /Clear the destination first/ });
+    const clearing = page.getByRole('checkbox', { name: /Clear the restore location first/ });
     // The exact host paths show on entering step 3, before any checks (#926).
     await expect(targets).toContainText('/mnt/user/appdata/plex');
     await expect(clearing).not.toBeChecked();
@@ -163,8 +163,8 @@ test.describe('Restore locations and clearing confirmation (#700)', () => {
 
     await clearing.uncheck();
     await expect(targets).toContainText('Files here that are not in the backup are kept');
-    await page.getByRole('radio', { name: 'Custom destination' }).check();
-    await page.getByLabel('Custom restore destination').fill('/mnt/user/restore-copy');
+    await page.getByRole('radio', { name: 'Custom location' }).check();
+    await page.getByLabel('Custom restore location').fill('/mnt/user/restore-copy');
     await expect(targets).toContainText('/mnt/user/restore-copy/plex');
     await page.getByLabel(/I understand the live container/).check();
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
@@ -301,8 +301,8 @@ test.describe('Items only restore points still hold (#669)', () => {
     await expect(page.getByText('1 restore point', { exact: true })).toBeVisible();
     await dockerPoint(page).click();
 
-    await page.getByRole('radio', { name: 'Custom destination' }).check();
-    await page.getByLabel('Custom restore destination').fill('/mnt/user/restored-app');
+    await page.getByRole('radio', { name: 'Custom location' }).check();
+    await page.getByLabel('Custom restore location').fill('/mnt/user/restored-app');
     const preflight = page.waitForRequest(req => req.url().endsWith('/preflight'));
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     expect((await preflight).postDataJSON()).toMatchObject({ items: ['app'], item_types: { app: 'folder' }, destination: '/mnt/user/restored-app' });

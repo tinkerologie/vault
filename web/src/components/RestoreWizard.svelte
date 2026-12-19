@@ -1108,7 +1108,7 @@
   }
 
   // Flash Drive Backups never go back onto the running boot drive (#797), so
-  // a unit holding one must restore to a custom destination.
+  // a unit holding one must restore to a custom location.
   function unitFlashItems(unit) {
     return (unit?.items || []).filter(isFlashItem)
   }
@@ -1208,7 +1208,8 @@
   function chainHealthTone(rp) {
     if (rp?.chain_status === 'broken') return 'text-danger'
     if (chainDependencies(rp) > 0) return 'text-info'
-    return 'text-success'
+    // Standalone is neutral: green means Verified only (#932).
+    return 'text-text'
   }
 
   function chainHealthLabel(rp) {
@@ -1756,7 +1757,7 @@
               </div>
               <div class="shrink-0 text-right">
                 {#if assignment}
-                  <span class="text-hue-emerald font-medium">
+                  <span class="text-text font-medium">
                     {assignment.point.jobName || `Job #${assignment.jobId}`} · {formatDate(assignment.point.created_at)}
                   </span>
                 {:else}
@@ -2063,9 +2064,9 @@
           />
         {/each}
 
-        <!-- Destination options -->
+        <!-- Where to restore. Destination means storage; this is the restore location (#932). -->
         <div>
-          <p class="text-sm font-medium text-text-muted mb-2">Restore destination</p>
+          <p class="text-sm font-medium text-text-muted mb-2">Where to restore</p>
           <div class="space-y-2">
             <label class="flex items-center gap-2 cursor-pointer text-sm text-text">
               <input type="radio" name="rw_dest_{unit.jobId}" class="accent-vault" checked={!s.showDestOverride} disabled={needsDest}
@@ -2076,18 +2077,18 @@
             <label class="flex items-center gap-2 cursor-pointer text-sm text-text">
               <input type="radio" name="rw_dest_{unit.jobId}" class="accent-vault" checked={s.showDestOverride}
                 onchange={() => updateUnitSetting(unit.jobId, { showDestOverride: true })} />
-              Custom destination
+              Custom location
             </label>
           </div>
           {#if flashItems.length > 0}
             <p id="rw_dest_note_{unit.jobId}" class="text-xs text-warning mt-2" data-flash-destination>
               {flashItems.map(i => i.name).join(', ')} cannot be restored to its original location, the running boot drive. Choose a staging or
-              custom destination under /mnt or /tmp, or download the ZIP above.
+              custom location under /mnt or /tmp, or download the ZIP above.
             </p>
           {:else if needsDest}
             <p id="rw_dest_note_{unit.jobId}" class="text-xs text-warning mt-2" data-needs-destination>
               {unit.items.filter(i => (i.type === 'folder' || i.type === 'zfs') && (i.historicalJobIds || []).includes(unit.jobId)).map(i => i.name).join(', ')}
-              is no longer in {unit.jobName}, so its original location isn't recorded. Choose a custom destination.
+              is no longer in {unit.jobName}, so its original location isn't recorded. Choose a custom location.
             </p>
           {/if}
           {#if s.showDestOverride}
@@ -2095,7 +2096,7 @@
               <PathBrowser
                 bind:value={() => s.restoreDestination, (v) => updateUnitSetting(unit.jobId, { restoreDestination: v })}
                 onselect={(v) => updateUnitSetting(unit.jobId, { restoreDestination: v })}
-                label="Custom restore destination"
+                label="Custom restore location"
               />
               <p class="text-xs text-text-dim mt-1">Files for {unit.jobName} will be written under this path instead of their original location.</p>
             </div>
@@ -2103,7 +2104,7 @@
               <div class="mt-3 bg-warning/10 border border-warning/30 rounded-xl p-4">
                 <p class="text-sm font-medium text-warning">This also changes the live container</p>
                 <p class="text-xs text-text-muted mt-1">
-                  Restoring a container to a custom destination stops it, removes it, and recreates it with its
+                  Restoring a container to a custom location stops it, removes it, and recreates it with its
                   volume mappings pointed at the new location. The Unraid template is rewritten to match.
                 </p>
                 <label class="flex items-start gap-2 cursor-pointer text-sm text-text mt-3">
@@ -2182,18 +2183,18 @@
 
         <!-- Replace vs merge -->
         <div>
-          <p class="text-sm font-medium text-text-muted mb-2">Existing files at destination</p>
+          <p class="text-sm font-medium text-text-muted mb-2">Existing files at the restore location</p>
           <label class="flex items-start gap-2 cursor-pointer text-sm text-text">
             <input type="checkbox" class="accent-vault mt-0.5" checked={s.cleanDestination}
               disabled={hasPartial}
               onchange={(e) => updateUnitSetting(unit.jobId, { cleanDestination: e.target.checked })} />
             <span>
-              Clear the destination first
+              Clear the restore location first
               <span class="block text-xs text-text-dim mt-0.5">
                 {#if hasPartial}
-                  Not available for a partial restore — clearing the destination would delete files you did not select.
+                  Not available for a partial restore — clearing the restore location would delete files you did not select.
                 {:else if s.cleanDestination}
-                  Anything at the destination not in this backup is deleted, so the restored result matches the backup exactly.
+                  Anything at the restore location not in this backup is deleted, so the restored result matches the backup exactly.
                 {:else}
                   The backup is written over existing files. Anything not in the backup stays, such as files the app created after the backup.
                 {/if}
@@ -2273,7 +2274,7 @@
                   <span class="text-xs text-text-muted">
                     {#if total > 0}
                       {#if sel === total}
-                        <span class="text-hue-emerald font-medium">All {total.toLocaleString()} files selected</span>
+                        <span class="text-text font-medium">All {total.toLocaleString()} files selected</span>
                       {:else if sel > 0}
                         <span class="text-hue-amber font-medium">{sel.toLocaleString()} of {total.toLocaleString()} files selected</span>
                       {:else}
