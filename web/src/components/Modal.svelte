@@ -11,6 +11,10 @@
   // form in the body: link a submit button with the native `form` attribute.
   // Content rendered inside the modal can supply the footer instead through
   // `modalFooter()` from lib/dialog.js; an explicit `footer` wins.
+  // The panel and its body are positioned, so absolutely positioned content
+  // (sr-only labels and inputs) stays inside the body's scroll box. Otherwise
+  // it overflows the dialog, and scrollIntoView scrolls the dialog itself,
+  // lifting the header and step tabs off screen (#948).
   /** @type {{
    *   show: boolean,
    *   title?: string,
@@ -67,9 +71,9 @@
     aria-labelledby={title ? titleId : labelledby}
     aria-describedby={describedby}
   >
-    <div class="bg-surface-2 border border-border shadow-2xl w-full {sizeClass[size]} max-h-[90vh] flex flex-col {instant ? '' : isSheet ? 'animate-sheet-up' : 'animate-panel-up'} {isSheet ? 'rounded-t-xl border-b-0 pb-[env(safe-area-inset-bottom)]' : 'rounded-xl mx-4'}" class:overflow-hidden={!title}>
+    <div class="vault-dialog-panel relative bg-surface-2 border border-border shadow-2xl w-full {sizeClass[size]} flex flex-col {instant ? '' : isSheet ? 'animate-sheet-up' : 'animate-panel-up'} {isSheet ? 'rounded-t-xl border-b-0 pb-[env(safe-area-inset-bottom)]' : 'rounded-xl mx-4'}" class:overflow-clip={!title}>
       {#if title}
-        <div class="flex items-center justify-between px-6 py-4 border-b border-border">
+        <div class="shrink-0 flex items-center justify-between px-6 py-4 border-b border-border">
           <h2 id={titleId} class="text-lg font-semibold text-text">{title}</h2>
           <button type="button" onclick={() => onclose()} class="text-text-muted hover:text-text transition-colors p-1 rounded-lg hover:bg-surface-3" aria-label="Close">
             <svg aria-hidden="true" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.close}/></svg>
@@ -77,11 +81,11 @@
         </div>
       {/if}
       {#if stepper}
-        <div class="px-6 py-3 border-b border-border">
+        <div class="shrink-0 px-6 py-3 border-b border-border">
           {@render stepper()}
         </div>
       {/if}
-      <div data-modal-body class={title ? 'px-6 py-4 overflow-y-auto overflow-x-hidden overscroll-contain flex-1' : 'flex flex-col min-h-0 flex-1 overscroll-contain'}>
+      <div data-modal-body class={title ? 'relative min-h-0 px-6 py-4 overflow-y-auto overflow-x-hidden overscroll-contain flex-1' : 'flex flex-col min-h-0 flex-1 overscroll-contain'}>
         {@render children?.()}
       </div>
       {#if activeFooter}
