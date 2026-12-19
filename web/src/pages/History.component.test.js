@@ -627,4 +627,3 @@ describe('Filters & trends disclosure (#919)', () => {
     expect(/** @type {HTMLInputElement} */ (await screen.findByRole('checkbox', { name: 'Needs review' })).checked).toBe(true)
   })
 })
-
