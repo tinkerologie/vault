@@ -90,9 +90,16 @@ function warningScore(z, k, fmt, shown) {
   return shown
 }
 
+// A Warning the variation score itself set. Only then does a score the
+// server rounded onto a threshold read as just over or under it; a growth
+// Warning keeps its real, lower score.
+function scoredWarning(d) {
+  return d.rule === 'mad_z' && ruleSeverity(d) === 'warning' && num(d.k)
+}
+
 // The latest run's score as said beside the thresholds.
 function latestScore(d) {
-  return ruleSeverity(d) === 'warning' && num(d.k) ? warningScore(d.z_score, d.k, times, score(d.z_score)) : score(d.z_score)
+  return scoredWarning(d) ? warningScore(d.z_score, d.k, times, score(d.z_score)) : score(d.z_score)
 }
 
 /** The severity a z-score earns against k on its own. */
@@ -193,7 +200,7 @@ export function anomalyFacts(anomaly) {
   if (num(d.growth_factor)) facts.push({ label: 'Change', value: formatChange(d.growth_factor) })
   if (num(d.z_score) && d.z_score !== 0) {
     const band = num(d.k) ? ` (Warning above ${trim(d.k, 2)}, Critical at ${trim(2 * d.k, 2)})` : ''
-    const value = num(d.k) && ruleSeverity(d) === 'warning'
+    const value = scoredWarning(d)
       ? warningScore(d.z_score, d.k, (n) => trim(n, 2), String(cut(d.z_score)))
       : trim(d.z_score, 2)
     facts.push({ label: 'Variation score', value: `${value}${band}` })

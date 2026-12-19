@@ -56,6 +56,12 @@ describe('anomalyReason', () => {
     it('labels the variation score the same way in the details', () => {
       expect(anomalyFacts(stored('warning', 3.5, 'warning'))).toContainEqual({ label: 'Variation score', value: 'just over 3.5 (Warning above 3.5, Critical at 7)' })
       expect(anomalyFacts(stored('warning', 7, 'warning'))).toContainEqual({ label: 'Variation score', value: 'just under 7 (Warning above 3.5, Critical at 7)' })
+    })
+
+    it('keeps the real score for a Warning another rule raised (growth, not the variation score)', () => {
+      const growth = row({ severity: 'warning' }, { rule: 'growth_multiplier', z_score: 2.82, k: 3.5, growth_factor: 5.05, rule_severity: 'warning' })
+      expect(anomalyFacts(growth)).toContainEqual({ label: 'Variation score', value: '2.82 (Warning above 3.5, Critical at 7)' })
+      expect(anomalyReason(growth)).not.toMatch(/just over|just under/)
       expect(anomalyFacts(stored('warning', 6.997, 'warning'))).toContainEqual({ label: 'Variation score', value: '6.99 (Warning above 3.5, Critical at 7)' })
     })
   })
