@@ -147,7 +147,17 @@ export function createUnifiedLogStore(initial = {}) {
   // falls back to a fresh load.
   async function catchUp() {
     if (_disposed) return
-    if ((await _loadNewest(false)) === 'gap') await load()
+    if ((await _loadNewest(false)) === 'gap') {
+      await load()
+      return
+    }
+    // A long run that finished while away has lines beyond the merge's
+    // budget. The reused history is complete, so loadAll() has nothing to
+    // fetch and would leave them to later polls: add them now.
+    while (!_disposed && _pendingRunLogs.length > 0) {
+      if ((await loadOlder({ silent: true, budget: FULL_LOAD_BUDGET })) !== 'advanced') break
+      await yieldToBrowser()
+    }
   }
 
   // Category is applied server-side via load(); the job and level filters are

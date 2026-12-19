@@ -258,6 +258,28 @@ describe('coming back to the Logs page (#915)', () => {
     expect(requestedIds().at(-1)).toEqual(['41'])
   })
 
+  it('brings in every line of a long run that finished while away', async () => {
+    const rows = history({ runs: 3 })
+    serve(rows)
+    const store = createUnifiedLogStore()
+    await store.load()
+    await store.loadAll()
+    store.dispose()
+
+    serve([...history({ runs: 4 }).slice(0, 2), ...rows])
+    const longRun = Array.from({ length: 400 }, (_, i) => ({
+      id: 40000 + i, run_id: 4, level: 'info', message: `run 4 line ${i}`, data: '',
+      ts: new Date(T0 + 6000 + i).toISOString(),
+    }))
+    api.getRunLogsBatch.mockImplementation(async (ids) => ({
+      runs: Object.fromEntries(ids.map((id) => [id, { entries: Number(id) === 4 ? longRun : [runLine(Number(id))], last_id: 1 }])),
+    }))
+    expect(store.resume({})).toBe(true)
+    await store.catchUp()
+    const lines = store.entries.filter((e) => e.runId === 4 && e.type === 'runlog')
+    expect(lines).toHaveLength(400)
+  })
+
   it('reloads when more happened while away than the newest page holds', async () => {
     const rows = history({ runs: 10 })
     serve(rows)
