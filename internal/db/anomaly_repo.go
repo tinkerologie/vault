@@ -93,15 +93,31 @@ func (d *DB) InsertOpenAnomaly(a Anomaly) (inserted bool, err error) {
 	return n == 1, nil
 }
 
-// RefreshOpenAnomaly updates the mutable observation fields on an open
-// anomaly row. Used when the detector fires on the same fingerprint again
-// before the previous open row has been resolved.
-func (d *DB) RefreshOpenAnomaly(id int64, observed float64, deviation *float64, lastSeen time.Time, severity string) error {
+// AnomalyRefresh is the latest run's reading of an open anomaly.
+type AnomalyRefresh struct {
+	Observed   float64
+	Expected   *float64
+	Deviation  *float64
+	JobRunID   *int64
+	Summary    string
+	Details    string
+	LastSeenAt time.Time
+	Severity   string
+}
+
+// RefreshOpenAnomaly replaces an open anomaly's per-run fields with the
+// latest run's reading, so its summary, expected, observed, deviation and
+// details all describe the same run (#921). Used when the detector fires on
+// the same fingerprint again before the open row has been resolved. The
+// caller decides the severity (it never goes down).
+func (d *DB) RefreshOpenAnomaly(id int64, r AnomalyRefresh) error {
 	_, err := d.Exec(
 		`UPDATE anomalies
-		 SET observed=?, deviation=?, last_seen_at=?, severity=?
+		 SET observed=?, expected=?, deviation=?, job_run_id=?,
+		     summary=?, details=?, last_seen_at=?, severity=?
 		 WHERE id=? AND state='open'`,
-		observed, deviation, lastSeen.UTC(), severity, id,
+		r.Observed, r.Expected, r.Deviation, r.JobRunID,
+		r.Summary, r.Details, r.LastSeenAt.UTC(), r.Severity, id,
 	)
 	if err != nil {
 		return fmt.Errorf("refresh open anomaly %d: %w", id, err)

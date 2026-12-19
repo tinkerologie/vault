@@ -406,9 +406,10 @@ test.describe('screen reader polish (#608)', () => {
       const panelId = await toggle.getAttribute('aria-controls');
       const panel = page.locator(`[id="${panelId}"]`);
       await expect(panel).toBeVisible();
-      await expect(panel).toContainText('Deviation');
-      await panel.getByText('Raw details').click();
-      await expect(panel.locator('pre')).toBeVisible();
+      // Labelled fields and a copy button replace the raw JSON (#921).
+      await expect(panel.locator('dt', { hasText: 'Observed' })).toBeVisible();
+      await expect(panel.getByRole('button', { name: 'Copy raw JSON' })).toBeVisible();
+      await expect(panel.locator('pre')).toHaveCount(0);
       await audit(page, `Anomalies expanded ${viewport.name}`);
     });
   }
