@@ -21,7 +21,7 @@ test('step 1 cards show the newest Restore Point age, Verified state and out-of-
 
   const nextcloud = page.getByRole('button', { name: /^nextcloud/i });
   const warning = nextcloud.locator('[data-freshness="out-of-date"]');
-  await expect(warning).toHaveText('Latest: 9d ago · older than its schedule');
+  await expect(warning).toHaveText(/Latest: 9d ago\s*·\s*older than its schedule\s*·\s*Verified/);
   await expect(warning.locator('svg')).toBeVisible();
 
   const sonarr = page.getByRole('button', { name: /^sonarr/i });
