@@ -220,7 +220,7 @@
 <div>
   <div class="mb-6">
     <h1 class="text-2xl font-bold text-text">Restore</h1>
-    <p class="text-sm text-text-muted mt-1">Browse and restore from backup snapshots</p>
+    <p class="text-sm text-text-muted mt-1">Choose what to restore and the Restore Point to restore it from.</p>
   </div>
 
   {#if requestId}

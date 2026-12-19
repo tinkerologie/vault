@@ -5,7 +5,7 @@ import { expectNoContrastViolations, seedTheme, settleMotion, type ThemeMode } f
 // Sections whose switches save on change say "Saved automatically" beside
 // their heading; sections with a Save or Apply button don't (#935).
 
-const AUTO = ['Appearance', 'Backup Targets', 'Dashboard'];
+const AUTO = ['Appearance', 'Protection Tracking', 'Dashboard'];
 const EXPLICIT = ['Docker Appdata Path', 'History Retention'];
 
 for (const mode of ['light', 'dark'] as ThemeMode[]) {
@@ -32,7 +32,7 @@ for (const mode of ['light', 'dark'] as ThemeMode[]) {
 
     await expectNoContrastViolations(page, `${mode} saved automatically`, { include: '[data-saved-automatically]' });
     const shot = testInfo.outputPath(`settings-save-model-${mode}.png`);
-    await page.locator('#set-targets').screenshot({ path: shot });
+    await page.locator('#set-tracking').screenshot({ path: shot });
     await testInfo.attach(`settings-save-model-${mode}`, { path: shot, contentType: 'image/png' });
   });
 }
@@ -42,7 +42,7 @@ test('the label stays on the heading line at 390 px', async ({ page }) => {
   await settleMotion(page);
   await setupVaultMockApi(page);
   await page.goto('/#/settings/general');
-  const heading = page.getByRole('heading', { name: 'Backup Targets', exact: true });
+  const heading = page.getByRole('heading', { name: 'Protection Tracking', exact: true });
   await expect(heading).toBeVisible();
   const label = heading.locator('xpath=..').locator('[data-saved-automatically]');
   const box = await label.boundingBox();

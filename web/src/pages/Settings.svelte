@@ -1304,11 +1304,11 @@
         </div>
       </div>
 
-      <!-- Backup Targets -->
-      <div id="set-targets" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+      <!-- Protection Tracking -->
+      <div id="set-tracking" data-save-model="auto" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <h2 class="text-base font-semibold text-text">Backup Targets</h2>
+            <h2 class="text-base font-semibold text-text">Protection Tracking</h2>
             {#if !readOnly}<SavedAutomatically />{/if}
           </div>
           <p class="text-xs text-text-muted mt-0.5">Select what Vault should monitor. Disabled items won't show as unprotected on Dashboard or Recovery.</p>

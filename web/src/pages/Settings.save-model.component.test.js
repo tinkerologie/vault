@@ -113,7 +113,7 @@ describe('Settings save models (#935)', () => {
 
   it('places the label beside the section heading', async () => {
     const panel = await openTab('general')
-    const heading = within(panel).getByRole('heading', { name: 'Backup Targets' })
+    const heading = within(panel).getByRole('heading', { name: 'Protection Tracking' })
     const label = heading.parentElement.querySelector('[data-saved-automatically]')
     expect(label).toBeTruthy()
     // The label is not part of the heading's name.
