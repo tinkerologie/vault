@@ -239,6 +239,28 @@ export function parseEditLink(rawHash) {
 }
 
 /**
+ * The hash path of a Job's Restore Points list on the Jobs page (#936).
+ * @param {number | string} jobId
+ */
+export function restorePointsLinkFor(jobId) {
+  return `/jobs?${new URLSearchParams({ 'restore-points': String(jobId) })}`
+}
+
+/**
+ * Reads a link written by restorePointsLinkFor. Returns null for anything
+ * that isn't a Jobs page link with a positive whole job id.
+ * @param {string | undefined} rawHash
+ * @returns {{ jobId: number } | null}
+ */
+export function parseRestorePointsLink(rawHash) {
+  if (!rawHash) return null
+  const [path, query = ''] = rawHash.split('?')
+  if (path !== '/jobs') return null
+  const id = new URLSearchParams(query).get('restore-points') || ''
+  return /^[1-9]\d*$/.test(id) ? { jobId: Number(id) } : null
+}
+
+/**
  * Classifies the Destinations selected on a Job form (Primary + Secondary) into
  * Classic vs Deduplicated so Classic-only container options (such as Digest-Only
  * Container Backups, #665 / #878) can appear only when relevant.

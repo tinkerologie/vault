@@ -40,9 +40,10 @@
   import StorageForm from '../components/StorageForm.svelte'
   import TypedConfirmField from '../components/TypedConfirmField.svelte'
   import { snapshot, isDirty, createDialogHistory, guardUnload } from '../lib/unsaved.js'
-  import { classifyJobDestinations, configuredSections, sectionSummaries, retentionSummary, retentionLimit, readFormMode, writeFormMode, nameFieldError, parseEditLink } from '../lib/jobForm.js'
+  import { classifyJobDestinations, configuredSections, sectionSummaries, retentionSummary, retentionLimit, readFormMode, writeFormMode, nameFieldError, parseEditLink, parseRestorePointsLink } from '../lib/jobForm.js'
   import { getRawHash } from '../lib/router.svelte.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
+  import JobRestorePoints from '../components/JobRestorePoints.svelte'
   import { ICONS, PAGE_ICONS } from '../lib/icons.js'
   import { isImportedHistoryJob, isReadOnlyLegacyDestination } from '../lib/imported-history.js'
   import Switch from '../components/Switch.svelte'
@@ -738,7 +739,7 @@
   }
 
   onMount(() => {
-    loadData().then(openEditFromLink)
+    loadData().then(openEditFromLink).then(openRestorePointsFromLink)
     // Feed the shared progress store so the per-row Cancel control knows
     // which job is running/queued even when Dashboard was never opened.
     api.getRunnerStatus().then(s => restoreFromStatus(s)).catch(() => {})
@@ -874,6 +875,28 @@
     if (section) section.open = true
     field.scrollIntoView({ block: 'center' })
     field.focus()
+  }
+
+  // Jobs whose Restore Points list is open (#936). A link such as
+  // #/jobs?restore-points=12, from restore wizard step 2, opens one.
+  let restorePointsOpen = $state(new SvelteSet())
+
+  function toggleRestorePoints(id) {
+    if (restorePointsOpen.has(id)) restorePointsOpen.delete(id)
+    else restorePointsOpen.add(id)
+  }
+
+  async function openRestorePointsFromLink() {
+    const link = parseRestorePointsLink(getRawHash())
+    if (!link) return
+    history.replaceState(history.state, '', '#/jobs')
+    if (!jobs.some((j) => j.id === link.jobId)) {
+      showToast('That job no longer exists', 'warning')
+      return
+    }
+    restorePointsOpen.add(link.jobId)
+    await tick()
+    document.getElementById(`${uid}-rp-${link.jobId}`)?.scrollIntoView({ block: 'start' })
   }
 
   async function openEdit(id) {
@@ -1839,6 +1862,14 @@
                   {/if}
                 </button>
               {/if}
+              <button type="button" onclick={() => toggleRestorePoints(job.id)}
+                aria-expanded={restorePointsOpen.has(job.id)}
+                aria-controls="{uid}-rp-{job.id}"
+                aria-label="Restore Points: {job.name}"
+                class="inline-flex items-center gap-1 px-2.5 py-1.5 max-lg:min-h-11 text-xs font-medium rounded-lg transition-colors whitespace-nowrap {restorePointsOpen.has(job.id) ? 'text-text bg-surface-3' : 'text-text-muted hover:text-text hover:bg-surface-3'}">
+                <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.clock}/></svg>
+                Restore Points
+              </button>
               <button onclick={() => duplicateJob(job)} class="inline-flex items-center justify-center p-2 max-lg:min-h-11 max-lg:min-w-11 text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Duplicate" aria-label="Duplicate job: {job.name}">
                 <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.copy}/></svg>
               </button>
@@ -1853,6 +1884,11 @@
               </button>
             </div>
           </div>
+          {#if restorePointsOpen.has(job.id)}
+            <section id="{uid}-rp-{job.id}" aria-label="Restore Points for {job.name}" class="mt-4 pt-4 border-t border-border scroll-mt-4">
+              <JobRestorePoints {job} {storageList} {jobs} />
+            </section>
+          {/if}
         </div>
       {/each}
     </div>

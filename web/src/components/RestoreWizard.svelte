@@ -26,7 +26,8 @@
   import Tooltip from './Tooltip.svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
   import { restoreAnywaySummary } from '../lib/risky-actions.js'
-  import { deleteRestorePointSummary, restoreTargetFor, clearingRestoreSummary } from '../lib/restore-confirm.js'
+  import { restoreTargetFor, clearingRestoreSummary } from '../lib/restore-confirm.js'
+  import { restorePointsLinkFor } from '../lib/jobForm.js'
   import FileTree from './FileTree.svelte'
   import PasswordInput from './PasswordInput.svelte'
   import InlineSpinner from './InlineSpinner.svelte'
@@ -58,13 +59,8 @@
   let restorePoints = $state([])
   let destinationFilter = $state(0) // 0 = all destinations, else storage_dest_id
   let typeFilter = $state('all')
-  let deletingRpId = $state(null)
   // Restore Drill badges and actions on the Restore Points list (#793).
   const drills = new DrillTracker()
-  // Deleting a restore point from step 2 asks for typed confirmation naming
-  // its date and job, and reports a failure in place (#704).
-  let confirmDeletePoint = $state(null)
-  let deleteError = $state('')
 
   // Per-unit settings keyed by job ID.
   let unitSettings = $state(new SvelteMap())
@@ -1451,41 +1447,6 @@
   function goBack() {
     if (step > 1) step -= 1
   }
-
-  function deleteRestorePoint(rp) {
-    deleteError = ''
-    confirmDeletePoint = rp
-  }
-
-  let deletePointContent = $derived(confirmDeletePoint
-    ? deleteRestorePointSummary(confirmDeletePoint, formatDate(confirmDeletePoint.created_at))
-    : { source: [], consequences: [] })
-
-  async function confirmDeletePointNow() {
-    const rp = confirmDeletePoint
-    if (!rp || deletingRpId) return
-    deletingRpId = rp.id
-    try {
-      await api.deleteRestorePoint(rp.job_id || rp.jobId, rp.id)
-      restorePoints = restorePoints.filter(p => p.id !== rp.id)
-      for (const [jid, status] of jobPointsStatus.entries()) {
-        jobPointsStatus.set(jid, {
-          ...status,
-          points: status.points.filter(p => p.id !== rp.id)
-        })
-      }
-      if (chosenPoints.get(rp.jobId)?.id === rp.id) {
-        chosenPoints.delete(rp.jobId)
-        recordedSignatures.delete(rp.jobId)
-      }
-      updateRestorePointsList()
-    } catch (e) {
-      deleteError = `Could not delete the restore point from ${formatDate(rp.created_at)} (${rp.jobName || `Job #${rp.jobId}`}): ${e?.message || 'request failed'}`
-    } finally {
-      deletingRpId = null
-      confirmDeletePoint = null
-    }
-  }
 </script>
 
 <div bind:this={wizardRoot}>
@@ -1757,16 +1718,6 @@
       </div>
     {/if}
 
-    {#if deleteError}
-      <div role="alert" class="bg-danger/10 border border-danger/30 rounded-xl p-3 mb-3 flex items-start justify-between gap-3 text-xs">
-        <span class="text-danger">{deleteError}</span>
-        <button type="button" onclick={() => { deleteError = '' }} aria-label="Dismiss error"
-          class="hit-target shrink-0 rounded text-text-dim hover:text-text cursor-pointer">
-          <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.close}/></svg>
-        </button>
-      </div>
-    {/if}
-
     {#if loadingPoints}
       <Spinner text="Loading restore points..." />
     {:else if restorePoints.length === 0}
@@ -1805,8 +1756,6 @@
         selectedId={selectedPoint?.id ?? null}
         recommendedId={recommendedRpId}
         onSelect={(rp) => handlePointSelect(rp)}
-        onDelete={deleteRestorePoint}
-        deletingId={deletingRpId}
         sizeFor={selectedRestoreSize}
         itemType={commonItemType(selectedItemsArray)}
         selectedItems={selectedItemsArray}
@@ -1815,6 +1764,16 @@
         {jobs}
       />
       <p class="text-xs text-text-dim mt-3 text-center">{filteredRestorePoints.length} restore point{filteredRestorePoints.length !== 1 ? 's' : ''}</p>
+      <!-- Deleting a Restore Point lives with its Job, not in the restore flow (#936). -->
+      <ul class="mt-2 flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs" aria-label="Manage Restore Points">
+        {#each relevantJobs as rj (rj.id)}
+          <li>
+            <a href={'#' + restorePointsLinkFor(rj.id)} class="inline-flex items-center min-h-6 text-vault-text hover:underline underline-offset-2">
+              Manage Restore Points for {jobNameFor(rj.id)}<span aria-hidden="true">&nbsp;→</span>
+            </a>
+          </li>
+        {/each}
+      </ul>
 
       <!-- Step 2 Continue: a single job advances on choosing a point, so the
            button only appears once a plan is complete or several jobs need choices (#705). -->
@@ -2684,20 +2643,6 @@
   consequences={restoreAnywayContent.consequences}
   onconfirm={confirmRestoreAnywayNow}
   oncancel={() => confirmRestoreAnyway = false}
-/>
-
-<ConfirmDialog
-  show={confirmDeletePoint != null}
-  title="Delete Restore Point"
-  message="Delete this restore point permanently?"
-  confirmLabel="Delete Restore Point"
-  confirmWord="DELETE"
-  busy={deletingRpId != null}
-  busyLabel="Deleting…"
-  source={deletePointContent.source}
-  consequences={deletePointContent.consequences}
-  onconfirm={confirmDeletePointNow}
-  oncancel={() => { confirmDeletePoint = null }}
 />
 
 <ConfirmDialog
