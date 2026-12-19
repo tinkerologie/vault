@@ -136,26 +136,32 @@ test.describe('Restore locations and clearing confirmation (#700)', () => {
     await setupVaultMockApi(page);
   });
 
-  test('step 3 lists each location; clearing needs typed RESTORE, merging stays one click', async ({ page }) => {
+  test('step 3 lists each location; merging is the one-click default, clearing needs typed RESTORE (#925)', async ({ page }) => {
     const restores: unknown[] = [];
     page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/jobs/1/restore')) restores.push(req.postDataJSON()); });
     await pickItems(page, /plex/i);
     await dockerPoint(page).click();
     const targets = page.getByTestId('restore-targets');
+    const clearing = page.getByRole('checkbox', { name: /Clear the destination first/ });
     await expect(targets).toContainText("Each volume's original host path");
+    await expect(clearing).not.toBeChecked();
+    await expect(targets).toContainText('Files here that are not in the backup are kept');
+    await expect(page.getByText(/will be deleted/)).toHaveCount(0);
+    await expect(page.getByTestId('restore-warning')).toContainText('Files that are not in the backup are kept');
+
+    await clearing.check();
     await expect(targets).toContainText('Files here that are not in the backup will be deleted');
     await expect(page.getByTestId('restore-warning')).toContainText('This will delete files that are not in the backup');
-
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Restore and Delete Extra Files' });
     await expect(dialog).toContainText('plex (Container), Docker & Appdata');
+    await expect(dialog).toContainText('/mnt/user/appdata/plex');
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     expect(restores).toHaveLength(0);
 
-    await page.getByRole('checkbox', { name: /Clear the destination first/ }).uncheck();
+    await clearing.uncheck();
     await expect(targets).toContainText('Files here that are not in the backup are kept');
-    await expect(page.getByTestId('restore-warning')).toContainText('Files that are not in the backup are kept');
     await page.getByRole('radio', { name: 'Custom destination' }).check();
     await page.getByLabel('Custom restore destination').fill('/mnt/user/restore-copy');
     await expect(targets).toContainText('/mnt/user/restore-copy');
@@ -190,7 +196,6 @@ test.describe('Stopping a restore and next steps (#701)', () => {
 
     await pickItems(page, /plex/i, /nextcloud/i);
     await dockerPoint(page).click();
-    await page.getByRole('checkbox', { name: /Clear the destination first/ }).uncheck();
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Start Restore', exact: true })).toBeEnabled();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).focus();
@@ -224,7 +229,6 @@ test.describe('Stopping a restore and next steps (#701)', () => {
     });
     await pickItems(page, /plex/i);
     await dockerPoint(page).click();
-    await page.getByRole('checkbox', { name: /Clear the destination first/ }).uncheck();
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).click();
     status = { active: true, job_id: 1, run_id: 7, run_type: 'restore', items_total: 1 };
@@ -260,9 +264,9 @@ test.describe('Items only restore points still hold (#669)', () => {
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     expect((await preflight).postDataJSON().items).toEqual(['sonarr']);
     const restore = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/jobs/1/restore'));
-    await page.getByRole('checkbox', { name: /Clear the destination first/ }).uncheck();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).click();
-    expect((await restore).postDataJSON()).toMatchObject({ restore_point_id: 1001, items: ['sonarr'], item_types: { sonarr: 'container' } });
+    // Clearing is off by default, so the request says so without any change (#925).
+    expect((await restore).postDataJSON()).toMatchObject({ restore_point_id: 1001, items: ['sonarr'], item_types: { sonarr: 'container' }, clean_destination: false });
   });
 
   test('same-name historical items of different types stay distinct and restore the chosen type (#843)', async ({ page }) => {
@@ -303,7 +307,6 @@ test.describe('Items only restore points still hold (#669)', () => {
     expect((await preflight).postDataJSON()).toMatchObject({ items: ['app'], item_types: { app: 'folder' }, destination: '/mnt/user/restored-app' });
 
     const restore = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/jobs/1/restore'));
-    await page.getByRole('checkbox', { name: /Clear the destination first/ }).uncheck();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).click();
     expect((await restore).postDataJSON()).toMatchObject({
       restore_point_id: 1001,

@@ -105,10 +105,6 @@ describe('RestoreWizard with Digest-Only Container Backups (#665 / #878)', () =>
     await waitFor(() => expect(startBtn.disabled).toBe(false))
     await fireEvent.click(startBtn)
 
-    const dialog = await screen.findByRole('dialog', { name: 'Restore and Delete Extra Files' })
-    await fireEvent.input(within(dialog).getByRole('textbox'), { target: { value: 'RESTORE' } })
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Start Restore' }))
-
     await waitFor(() => expect(onrestore).toHaveBeenCalledTimes(1))
     const [jobId, payload] = onrestore.mock.calls[0]
     expect(jobId).toBe(1)
@@ -129,10 +125,6 @@ describe('RestoreWizard with Digest-Only Container Backups (#665 / #878)', () =>
     const startBtn = screen.getAllByRole('button', { name: /Start Restore/ })[0]
     await waitFor(() => expect(startBtn.disabled).toBe(false))
     await fireEvent.click(startBtn)
-
-    const dialog = await screen.findByRole('dialog', { name: 'Restore and Delete Extra Files' })
-    await fireEvent.input(within(dialog).getByRole('textbox'), { target: { value: 'RESTORE' } })
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Start Restore' }))
 
     await waitFor(() => expect(onrestore).toHaveBeenCalledTimes(1))
     const [, payload] = onrestore.mock.calls[0]

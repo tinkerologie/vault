@@ -28,7 +28,7 @@
   import { createDashboardLayout, SPAN_OPTIONS } from '../lib/dashboardLayout.svelte.js'
   import { packTiles } from '../lib/dashboardPack.js'
   import { attentionCaption, attentionHref, backupFailures, countRunOutcomes, deriveBackupStatus, healthText, healthTone, isDiscoveryIncomplete, mergeRunCounts, unhealthyStorage } from '../lib/backupStatus.js'
-  import { classifyProtection, protectedPercent, protectionDot } from '../lib/protection.js'
+  import { classifyProtection, ignoredCountLabel, ignoredNotFoundNote, protectedPercent, protectionDot } from '../lib/protection.js'
   import { progressAnnouncement } from '../lib/progressAnnouncement.js'
   import { runStatusLabel } from '../lib/statusLabels.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
@@ -416,6 +416,9 @@
   const pendingCount = $derived(protectionCounts.pending)
   const ignoredItems = $derived(protection.ignored)
   const ignoredCount = $derived(protectionCounts.ignored)
+  // Ignored Items whose container or VM is gone: Settings lists them, so the
+  // pill and the Ignored section name them rather than disagree (#929).
+  const ignoredNotFoundCount = $derived(protection.ignoredNotFound.length)
   // Any unprotected item (not yet in a backup, of any type) → show the CTA.
   const hasUnprotectedItems = $derived(unprotectedCount > 0)
 
@@ -1314,7 +1317,7 @@
   <div class="flex items-center gap-2.5 px-3 py-2 rounded-lg {it.state === 'protected' ? 'bg-success/5' : it.state === 'out_of_date' ? 'bg-warning/5' : 'bg-surface-3'} group" data-protection-state={it.state}>
     <div class="w-2 h-2 rounded-full shrink-0 {protectionDot(it.state)}"></div>
     {#if it.type === 'container' || it.type === 'vm'}
-      <ItemIcon type={it.type} name={it.name} size="xs" />
+      <ItemIcon type={it.type} name={it.name} hasIcon={it.source?.has_icon === true} size="xs" />
     {/if}
     <!-- The name wraps rather than truncating, and the USB badge drops below it
          when the row is narrow (#715). -->
@@ -1404,7 +1407,7 @@
               </span>
               {#if outOfDateCount > 0}<span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 bg-warning/15 text-warning">{formatInt(outOfDateCount)} out of date</span>{/if}
             {/if}
-            {#if ignoredCount > 0}<span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 bg-surface-3 text-text-muted">{formatInt(ignoredCount)} ignored</span>{/if}
+            {#if ignoredCount > 0 || ignoredNotFoundCount > 0}<span class="text-xs px-2 py-0.5 rounded-full font-medium tabular-nums shrink-0 bg-surface-3 text-text-muted">{ignoredCountLabel(ignoredCount, ignoredNotFoundCount)}</span>{/if}
           {:else}
             <span class="text-xs px-2 py-0.5 rounded-full font-medium shrink-0 bg-surface-3 text-text-muted">Status unknown</span>
           {/if}
@@ -1464,8 +1467,9 @@
               {@render protGroup('Folders', 'text-text-muted', ICONS.folder, protection.groups.folder)}
               {@render protGroup('Flash Drive', 'text-text-muted', ITEM_TYPE_ICONS.flash, protection.groups.flash)}
             {/if}
-            {#if ignoredItems.length > 0}
+            {#if ignoredItems.length > 0 || ignoredNotFoundCount > 0}
               <div class="{totalItems > 0 ? 'pt-4 border-t border-border' : ''}" data-ignored-section>
+                {#if ignoredItems.length > 0}
                 <button
                   type="button"
                   onclick={() => { showIgnoredItems = !showIgnoredItems }}
@@ -1479,6 +1483,13 @@
                   <div class="prot-item-grid grid gap-1.5 mt-4" in:fly={{ y: prefersReducedMotion() ? 0 : -4, duration: prefersReducedMotion() ? 0 : 150, easing: cubicOut }} out:fade={{ duration: prefersReducedMotion() ? 0 : 100 }}>
                     {#each ignoredItems as it (it.key)}{@render protItemRow(it)}{/each}
                   </div>
+                {/if}
+                {/if}
+                {#if ignoredNotFoundCount > 0}
+                  <p class="text-xs text-text-muted {ignoredItems.length > 0 ? 'mt-2' : ''}">
+                    {ignoredNotFoundNote(ignoredNotFoundCount)}
+                    <a href="#/settings/general" class="hit-target text-vault-text hover:underline font-medium">Review in Settings → Ignored Items</a>
+                  </p>
                 {/if}
               </div>
             {/if}

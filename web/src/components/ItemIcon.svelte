@@ -10,10 +10,15 @@
   import { isReplicaMode } from '../lib/api.js'
   import { itemTypeIcon, itemTypeColor } from '../lib/utils.js'
 
-  /** @type {{ type: string, name?: string, size?: 'xs' | 'sm' | 'md', class?: string }} */
-  let { type = '', name = '', size = 'md', class: className = '' } = $props()
+  /**
+   * hasIcon is the item's has_icon from the daemon's item or discovery data.
+   * Only an item reported with an icon requests one, so a missing icon never
+   * costs a request or logs a 404 (#939).
+   * @type {{ type: string, name?: string, hasIcon?: boolean, size?: 'xs' | 'sm' | 'md', class?: string }}
+   */
+  let { type = '', name = '', hasIcon = false, size = 'md', class: className = '' } = $props()
 
-  let canFetch = $derived(!isReplicaMode() && (type === 'container' || type === 'vm') && Boolean(name))
+  let canFetch = $derived(hasIcon === true && !isReplicaMode() && (type === 'container' || type === 'vm') && Boolean(name))
   let req = $derived(canFetch ? buildApiRequest('GET', `/icons/${encodeURIComponent(type)}/${encodeURIComponent(name)}`) : null)
   let iconUrl = $derived(req?.url || '')
   let needsAuthFetch = $derived(Boolean(req && getApiKey() && req.options?.headers?.['X-API-Key']))

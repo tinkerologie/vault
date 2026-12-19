@@ -15,6 +15,14 @@ async function reachStep3(page: Page) {
   await page.getByRole('button', { name: /Continue/ }).click();
 }
 
+// Clearing is off by default (#925); these tests tick it to reach the typed
+// RESTORE confirmation that lists the paths.
+async function clearBothDestinations(page: Page) {
+  const clearing = page.getByRole('checkbox', { name: /Clear the destination first/ });
+  await clearing.first().check();
+  await clearing.nth(1).check();
+}
+
 test.describe('Exact container and VM restore paths (#716)', () => {
   test.beforeEach(async ({ page }) => {
     await setupVaultMockApi(page);
@@ -22,6 +30,7 @@ test.describe('Exact container and VM restore paths (#716)', () => {
 
   test('step 3 and the RESTORE confirmation list the server-resolved paths', async ({ page }) => {
     await reachStep3(page);
+    await clearBothDestinations(page);
     const targets = page.getByTestId('restore-targets');
     await expect(targets.first()).toContainText('Run the pre-flight checks to see the exact host paths.');
 
@@ -74,6 +83,7 @@ test.describe('Write targets never hold up the pre-flight (#716)', () => {
     await page.route('**/restore-points/*/write-targets', route =>
       route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom' }) }));
     await reachStep3(page);
+    await clearBothDestinations(page);
     const writeTargets = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/write-targets'));
     const preflight = page.waitForResponse(res => res.url().endsWith('/preflight'));
     await page.getByRole('button', { name: 'Run all pre-flight checks to enable Start Restore' }).click();

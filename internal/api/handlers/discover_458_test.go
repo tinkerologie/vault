@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/tinkerologie/vault/internal/engine"
 )
 
 var dockerVersionPrefix458 = regexp.MustCompile(`^/v[0-9.]+`)
@@ -145,5 +147,56 @@ func TestDiscover458_DockerClientConfigError(t *testing.T) {
 		if m := decodeMap458(t, w); m["available"] != false {
 			t.Errorf("%s: body %s", name, w.Body.String())
 		}
+	}
+}
+
+// stubIcons reports an icon for the listed "type:name" keys only.
+type stubIcons map[string]bool
+
+func (s stubIcons) HasIcon(itemType, name string) bool { return s[itemType+":"+name] }
+
+// Discovery tells the UI whether each item has an icon, so it never requests
+// a missing one (#939).
+func TestDiscover939_ContainersReportHasIcon(t *testing.T) {
+	fakeDocker458(t)
+
+	list := func(h *DiscoverHandler) map[string]bool {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ListContainers(w, httptest.NewRequest(http.MethodGet, "/containers", nil))
+		wantStatus458(t, w, http.StatusOK)
+		items, _ := decodeMap458(t, w)["items"].([]any)
+		got := map[string]bool{}
+		for _, raw := range items {
+			item, _ := raw.(map[string]any)
+			has, present := item["has_icon"].(bool)
+			if !present {
+				t.Fatalf("item without has_icon: %v", item)
+			}
+			name, _ := item["name"].(string)
+			got[name] = has
+		}
+		return got
+	}
+
+	h := NewDiscoverHandler(nil)
+	h.SetIconLocator(stubIcons{"container:web": true})
+	if got := list(h); !got["web"] || len(got) != 2 {
+		t.Fatalf("has_icon by name = %v, want web=true and the other false", got)
+	}
+
+	if got := list(NewDiscoverHandler(nil)); got["web"] {
+		t.Fatalf("without an icon locator every item reports no icon, got %v", got)
+	}
+}
+
+func TestWithIconFlags(t *testing.T) {
+	t.Parallel()
+	got := withIconFlags([]engine.BackupItem{{Name: "Fedora", Type: "vm"}, {Name: "Ubuntu", Type: "vm"}}, stubIcons{"vm:Fedora": true})
+	if len(got) != 2 || !got[0].HasIcon || got[1].HasIcon || got[0].Name != "Fedora" {
+		t.Fatalf("withIconFlags = %+v", got)
+	}
+	if got := withIconFlags(nil, nil); got == nil || len(got) != 0 {
+		t.Fatalf("withIconFlags(nil) = %#v, want an empty list that encodes as []", got)
 	}
 }

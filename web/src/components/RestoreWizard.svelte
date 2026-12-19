@@ -74,7 +74,8 @@
   const DEFAULT_UNIT_SETTINGS = Object.freeze({
     restoreDestination: '',
     showDestOverride: false,
-    cleanDestination: true,
+    // Off by default: clearing deletes files that are not in the backup (#925).
+    cleanDestination: false,
     allowHostPrivileges: false,
     allowUnpinnedImage: false,
     acknowledgeContainerRemap: false,
@@ -1582,7 +1583,7 @@
                     <svg aria-hidden="true" class="w-3 h-3 text-on-vault" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d={ICONS.check}/></svg>
                   {/if}
                 </div>
-                <ItemIcon type={item.type} name={item.name} size="md" class="group-hover:bg-vault/10 transition-colors" />
+                <ItemIcon type={item.type} name={item.name} hasIcon={item.has_icon} size="md" class="group-hover:bg-vault/10 transition-colors" />
                 <div class="min-w-0 flex-1">
                   <p class="text-sm font-medium text-text truncate" title={itemDisplayLabel(item)}>{itemDisplayLabel(item)}</p>
                 </div>
@@ -2131,7 +2132,7 @@
                 {:else if s.cleanDestination}
                   Anything at the destination not in this backup is deleted, so the restored result matches the backup exactly.
                 {:else}
-                  The backup is written over existing files. Anything not in the backup is left where it is.
+                  The backup is written over existing files. Anything not in the backup stays, such as files the app created after the backup.
                 {/if}
               </span>
             </span>

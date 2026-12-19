@@ -35,9 +35,12 @@ export function gatherRestorableItems(jobs) {
         historicalJobIds: [],
         historical: true,
         lastBackupAt: null,
+        has_icon: false,
       }
       byKey.set(key, entry)
     }
+    // Any listing that reports an icon means the daemon serves one (#939).
+    if (item.has_icon === true) entry.has_icon = true
     if (!entry.jobs.some((j) => j.id === job.id)) entry.jobs.push(job)
     if (historical) {
       entry.historicalJobIds.push(job.id)

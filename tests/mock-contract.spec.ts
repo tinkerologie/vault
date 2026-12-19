@@ -53,8 +53,8 @@ test.describe('mock API matches the daemon shape contract', () => {
 
   test('contract covers every checked endpoint', () => {
     expect(Object.keys(contract.shapes).sort()).toEqual(
-      ['activity_count', 'activity_list', 'activity_run_details', 'capacity_check', 'health_summary', 'history_trend',
-        'history_trend_duration', 'run_logs', 'run_logs_batch', 'storage_capacity', 'storage_detect_dedup'],
+      ['activity_count', 'activity_list', 'activity_run_details', 'capacity_check', 'discovery_containers', 'health_summary',
+        'history_trend', 'history_trend_duration', 'run_logs', 'run_logs_batch', 'storage_capacity', 'storage_detect_dedup'],
     );
   });
 
@@ -82,6 +82,24 @@ test.describe('mock API matches the daemon shape contract', () => {
 
   test('POST /storage/detect-dedup', async ({ page }) => {
     expect(diff('storage_detect_dedup', await call(page, 'POST', '/api/v1/storage/detect-dedup'))).toEqual([]);
+  });
+
+  test('GET /containers', async ({ page }) => {
+    expect(diff('discovery_containers', await call(page, 'GET', '/api/v1/containers'))).toEqual([]);
+  });
+
+  // has_icon is the only way the UI knows to ask for an icon (#939): the mock
+  // serves one exactly for the discovery and job items that report one.
+  test('GET /icons serves exactly the items reported with has_icon', async ({ page }) => {
+    type Flagged = { name?: string; item_name?: string; item_type?: string; type?: string; has_icon?: boolean };
+    const containers = (await call(page, 'GET', '/api/v1/containers') as { items: Flagged[] }).items;
+    const vms = (await call(page, 'GET', '/api/v1/vms') as { items: Flagged[] }).items;
+    const jobItems = (await call(page, 'GET', '/api/v1/jobs?details=true&history=true') as { items: Flagged[] }[]).flatMap((j) => j.items);
+    const all = [...containers, ...vms, ...jobItems].map((i) => ({ type: i.type ?? i.item_type, name: i.name ?? i.item_name, has: i.has_icon }));
+    expect(all.every((i) => typeof i.has === 'boolean')).toBe(true);
+    for (const item of all) {
+      expect(await status(page, `/api/v1/icons/${item.type}/${encodeURIComponent(item.name!)}`), `${item.type}:${item.name}`).toBe(item.has ? 200 : 404);
+    }
   });
 
   test('GET /health/summary', async ({ page }) => {
