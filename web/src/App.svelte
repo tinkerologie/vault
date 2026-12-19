@@ -6,7 +6,7 @@
   import { initTheme, getMode, setMode, getStyle, getIsThemed, getIsModeLocked } from './lib/theme.svelte.js'
   import { api, setReplicaMode } from './lib/api.js'
   import { shouldRedirectRoute } from './lib/route-guard.js'
-  import { groupBySection, isMobileNavActive, isMoreActive, moreNavItems } from './lib/mobile-nav.js'
+  import { groupBySection, isMoreActive, isNavActive, moreNavItems } from './lib/mobile-nav.js'
   import { loadFeatureFlags, getAnomalyEnabled, getReplicationEnabled, getFeatureFlagsLoaded } from './lib/settings.svelte.js'
   import { getHostThemeMode, isEmbedded } from './lib/runtime-config.js'
   import { isAuthRequired } from './lib/auth.svelte.js'
@@ -219,11 +219,9 @@
     return cur < latestTag
   })
 
-  function isActive(path) {
-    const route = getRoute()
-    if (path === '/') return route === '/'
-    return route.startsWith(path)
-  }
+  // Shared with the mobile nav, so a child flow such as Recover Vault or
+  // Migration highlights its parent entry here too (#938).
+  const isActive = (path) => isNavActive(path, getRoute())
 
   const iconFor = (path) => allNav.find(n => n.path === path)?.icon
   const moreIcon = 'M5 12h.01M12 12h.01M19 12h.01M6 12a1 1 0 11-2 0 1 1 0 012 0zm7 0a1 1 0 11-2 0 1 1 0 012 0zm7 0a1 1 0 11-2 0 1 1 0 012 0z'
@@ -455,7 +453,7 @@
       <span>{label}</span>
     {/snippet}
     {#each mobileNav as item (item.path)}
-      {@const active = isMobileNavActive(item.path, getRoute())}
+      {@const active = isNavActive(item.path, getRoute())}
       <a
         href="#{item.path}"
         aria-current={active ? 'page' : undefined}

@@ -2,16 +2,27 @@
 // derived from the sidebar's filtered inventory, so a page can't be missing from
 // both places, and feature flags and replica mode apply to it the same way.
 
-/** Routes that sit under a navigation entry but aren't entries themselves. */
-const CHILD_ROUTES = { '/recover': '/recovery' }
+// Flows started from a page, not destinations of their own (#938): Recover
+// Vault opens from Disaster Recovery, and Migration from Storage. One mapping,
+// so the sidebar and the mobile nav highlight the same entry.
+const CHILD_ROUTES = { '/recover': '/recovery', '/migration': '/storage' }
 
 /**
- * Whether a mobile navigation entry owns the route.
+ * The navigation entry's route that owns this route.
+ * @param {string} route
+ * @returns {string}
+ */
+export function navOwner(route) {
+  return Object.hasOwn(CHILD_ROUTES, route) ? CHILD_ROUTES[route] : route
+}
+
+/**
+ * Whether a navigation entry (sidebar, bottom bar or More sheet) owns the route.
  * @param {string} path
  * @param {string} route
  */
-export function isMobileNavActive(path, route) {
-  const owner = CHILD_ROUTES[route] ?? route
+export function isNavActive(path, route) {
+  const owner = navOwner(route)
   return path === '/' ? owner === '/' : owner.startsWith(path)
 }
 
@@ -32,7 +43,7 @@ export function moreNavItems(nav, barPaths) {
  * @param {string} route
  */
 export function isMoreActive(items, route) {
-  return items.some((item) => !item.external && isMobileNavActive(item.path, route))
+  return items.some((item) => !item.external && isNavActive(item.path, route))
 }
 
 /**
