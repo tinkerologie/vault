@@ -152,3 +152,62 @@ func TestRunLogHandlerListBatchDBError(t *testing.T) {
 		t.Errorf("closed db: status = %d, want 500", rec.Code)
 	}
 }
+
+// A batch whose lines would pass the handler's cap returns the runs that fit
+// and names the rest in remaining_ids; under the cap remaining_ids is [] (#915).
+func TestRunLogHandlerListBatchCapsTotalLines(t *testing.T) {
+	database, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	jobID, err := database.CreateJob(db.Job{Name: "runlog-cap"})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	var runs [2]int64
+	for i := range runs {
+		if runs[i], err = database.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"}); err != nil {
+			t.Fatalf("create run: %v", err)
+		}
+		for j := 1; j <= 3; j++ {
+			if _, err := database.AppendRunLog(context.Background(), db.RunLogEntry{RunID: runs[i], Level: "info", Message: fmt.Sprintf("line %d", j)}); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}
+	}
+	h := NewRunLogHandler(database)
+	type response struct {
+		Runs         map[string]batchRunLog `json:"runs"`
+		RemainingIDs []int64                `json:"remaining_ids"`
+	}
+	call := func() (response, string) {
+		rec := httptest.NewRecorder()
+		h.ListBatch(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/runs/logs?ids=%d,%d&tail=true&limit=3", runs[0], runs[1]), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d (body %s)", rec.Code, rec.Body.String())
+		}
+		var body response
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return body, rec.Body.String()
+	}
+
+	if h.maxBatchLines != MaxRunLogBatchLines {
+		t.Fatalf("default cap = %d, want MaxRunLogBatchLines", h.maxBatchLines)
+	}
+	body, raw := call()
+	if len(body.Runs) != 2 || !strings.Contains(raw, `"remaining_ids":[]`) {
+		t.Errorf("under the cap: %s, want both runs and remaining_ids []", raw)
+	}
+
+	h.maxBatchLines = 4
+	body, _ = call()
+	if _, ok := body.Runs[fmt.Sprint(runs[0])]; !ok || len(body.Runs) != 1 {
+		t.Errorf("runs = %v, want only run %d", body.Runs, runs[0])
+	}
+	if len(body.RemainingIDs) != 1 || body.RemainingIDs[0] != runs[1] {
+		t.Errorf("remaining_ids = %v, want [%d]", body.RemainingIDs, runs[1])
+	}
+}

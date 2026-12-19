@@ -106,6 +106,31 @@ describe('run logs in batches (#915)', () => {
     expect(store.entries.find((e) => e.type === 'summary')?.runId).toBe(2)
   })
 
+  it('asks for the runs a capped response left out until none remain', async () => {
+    serve(history({ runs: 5 }))
+    // The daemon returns at most two runs per response and names the rest.
+    api.getRunLogsBatch.mockImplementation(async (ids) => {
+      const sorted = [...ids].map(Number).sort((x, y) => x - y)
+      return {
+        runs: Object.fromEntries(sorted.slice(0, 2).map((id) => [id, { entries: [runLine(id)], last_id: id * 10 }])),
+        remaining_ids: sorted.slice(2),
+      }
+    })
+    const store = createUnifiedLogStore()
+    await store.load()
+    expect(requestedIds().map((ids) => ids.map(Number).sort((x, y) => x - y))).toEqual([[1, 2, 3, 4, 5], [3, 4, 5], [5]])
+    expect(store.entries.filter((e) => e.type === 'runlog')).toHaveLength(5)
+  })
+
+  it('stops asking when a capped response makes no progress', async () => {
+    serve(history({ runs: 2 }))
+    api.getRunLogsBatch.mockImplementation(async (ids) => ({ runs: {}, remaining_ids: ids.map(Number) }))
+    const store = createUnifiedLogStore()
+    await store.load()
+    expect(api.getRunLogsBatch).toHaveBeenCalledTimes(1)
+    expect(store.error).toBe('')
+  })
+
   it('keeps the rest of the page when the batch request fails', async () => {
     serve(history({ runs: 2 }))
     api.getRunLogsBatch.mockRejectedValue(new Error('daemon busy'))

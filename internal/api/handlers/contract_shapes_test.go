@@ -324,6 +324,12 @@ func TestDaemonShapeContract(t *testing.T) {
 		"map_paths":      contractMapPaths,
 		"optional_paths": contractOptionalPaths,
 		"shapes":         buildDaemonShapes(t),
+		// Request limits the web client must mirror (#915), checked by
+		// web/src/lib/runlog-batch-limits.test.js and the Playwright mock.
+		"limits": map[string]int{
+			"run_logs_batch_max_ids":   MaxRunLogBatchIDs,
+			"run_logs_batch_max_lines": MaxRunLogBatchLines,
+		},
 	}, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal: %v", err)

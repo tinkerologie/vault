@@ -41,12 +41,15 @@ func TestTailRunLogEntriesForRuns(t *testing.T) {
 	bIDs := appendLines(t, d, b, "b", 4)
 	aIDs = append(aIDs, appendLines(t, d, a, "a-late", 2)...)
 
-	got, err := d.TailRunLogEntriesForRuns(context.Background(), []int64{a, b, empty, 999999}, 3)
+	got, remaining, err := d.TailRunLogEntriesForRuns(context.Background(), []int64{a, b, empty, 999999}, 3, 1000)
 	if err != nil {
 		t.Fatalf("TailRunLogEntriesForRuns: %v", err)
 	}
 	if _, ok := got[999999]; ok {
 		t.Error("unknown run 999999 is in the result; want it dropped")
+	}
+	if len(remaining) != 0 {
+		t.Errorf("remaining = %v, want none under the line cap", remaining)
 	}
 	if e, ok := got[empty]; !ok || len(e) != 0 {
 		t.Errorf("run with no lines = %v (present %v), want present and empty", e, ok)
@@ -79,7 +82,7 @@ func TestTailRunLogEntriesForRunsClampsLimitAndEmptyInput(t *testing.T) {
 	run := seedRun(t, d, "clamp")
 	ids := appendLines(t, d, run, "line", 3)
 
-	got, err := d.TailRunLogEntriesForRuns(context.Background(), []int64{run}, 0)
+	got, _, err := d.TailRunLogEntriesForRuns(context.Background(), []int64{run}, 0, 1000)
 	if err != nil {
 		t.Fatalf("limit 0: %v", err)
 	}
@@ -87,7 +90,7 @@ func TestTailRunLogEntriesForRunsClampsLimitAndEmptyInput(t *testing.T) {
 		t.Errorf("limit 0 clamps to 1: ids = %v, want %v", entryIDs(got[run]), want)
 	}
 
-	got, err = d.TailRunLogEntriesForRuns(context.Background(), nil, 10)
+	got, _, err = d.TailRunLogEntriesForRuns(context.Background(), nil, 10, 1000)
 	if err != nil || len(got) != 0 {
 		t.Errorf("no ids = %v, %v; want empty map, nil", got, err)
 	}
@@ -99,7 +102,47 @@ func TestTailRunLogEntriesForRunsHonoursContext(t *testing.T) {
 	appendLines(t, d, run, "line", 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := d.TailRunLogEntriesForRuns(ctx, []int64{run}, 10); !errors.Is(err, context.Canceled) {
+	if _, _, err := d.TailRunLogEntriesForRuns(ctx, []int64{run}, 10, 1000); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled context: err = %v, want context.Canceled", err)
+	}
+}
+
+// The batch stops adding whole runs once their lines would pass maxLines and
+// names the runs left out, so the caller can ask for them next (#915).
+func TestTailRunLogEntriesForRunsCapsTotalLines(t *testing.T) {
+	d := openRunLogTestDB(t)
+	a := seedRun(t, d, "a")
+	empty := seedRun(t, d, "empty")
+	b := seedRun(t, d, "b")
+	c := seedRun(t, d, "c")
+	for _, run := range []int64{a, b, c} {
+		appendLines(t, d, run, "line", 4)
+	}
+
+	got, remaining, err := d.TailRunLogEntriesForRuns(context.Background(), []int64{c, b, empty, a, 999999}, 3, 7)
+	if err != nil {
+		t.Fatalf("TailRunLogEntriesForRuns: %v", err)
+	}
+	if len(got[a]) != 3 || len(got[b]) != 3 {
+		t.Errorf("runs a and b = %d and %d lines, want 3 each", len(got[a]), len(got[b]))
+	}
+	if e, ok := got[empty]; !ok || len(e) != 0 {
+		t.Errorf("empty run = %v (present %v), want present and empty", e, ok)
+	}
+	if _, ok := got[c]; ok {
+		t.Errorf("run c is in the result past the cap")
+	}
+	if !reflect.DeepEqual(remaining, []int64{c}) {
+		t.Errorf("remaining = %v, want [%d]", remaining, c)
+	}
+
+	// A cap below one run's tail still returns that run, so every request
+	// makes progress.
+	got, remaining, err = d.TailRunLogEntriesForRuns(context.Background(), []int64{a, b}, 3, 1)
+	if err != nil {
+		t.Fatalf("tiny cap: %v", err)
+	}
+	if len(got[a]) != 3 || !reflect.DeepEqual(remaining, []int64{b}) {
+		t.Errorf("tiny cap: a = %d lines, remaining %v; want 3 and [%d]", len(got[a]), remaining, b)
 	}
 }
