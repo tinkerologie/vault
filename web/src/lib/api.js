@@ -31,16 +31,30 @@ const TEST_TIMEOUT_MS = 60000
 // handlers.DedupRewrapWriteTimeout) < Unraid proxy 125 s
 // (VAULT_HTTP_TIMEOUT_CONTENTS in plugin/pages/include/api.php) < browser 130 s.
 export const LONG_REQUEST_TIMEOUT_MS = 130000
+// handlers.MaxRunLogBatchIDs: the most run ids one GET /runs/logs may name.
+export const RUN_LOG_BATCH_MAX_IDS = 200
 export const RESTORE_POINT_CONTENTS_TIMEOUT_MS = LONG_REQUEST_TIMEOUT_MS
+
+// The AbortError a cancelled request rejects with. signal.reason is missing in
+// older embedded webviews, so build one when it is.
+function abortReason(signal) {
+  return signal.reason ?? new DOMException('The request was aborted', 'AbortError')
+}
 
 /**
  * Send one API request with an abort timeout. Non-2xx responses throw an Error
- * carrying the server's message and the HTTP `status`.
+ * carrying the server's message and the HTTP `status`. A caller's `signal`
+ * cancels the request too (#915): it then rejects with an AbortError, which is
+ * the caller's own doing, so it is never reported as the daemon being
+ * unreachable.
  */
-async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_MS, buildRequest = buildApiRequest, acceptConflict = false } = {}) {
+async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_MS, buildRequest = buildApiRequest, acceptConflict = false, signal } = {}) {
+  if (signal?.aborted) throw abortReason(signal)
   const { url, options } = buildRequest(method, path, { body })
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const cancel = () => controller.abort()
+  signal?.addEventListener('abort', cancel, { once: true })
   let res
   let text
   try {
@@ -51,12 +65,14 @@ async function request(method, path, body = null, { timeoutMs = REQUEST_TIMEOUT_
     // upstream proxy) surface a clean HTTP status rather than a JSON parse error.
     text = await res.text()
   } catch (err) {
+    if (signal?.aborted) throw abortReason(signal)
     // Only the transport lands here: the request never got an answer from the
     // daemon, so the Dashboard may call it an outage (daemon-outage.js).
     if (err.name === 'AbortError') throw markUnreachable(new Error('Request timed out', { cause: err }))
     throw markUnreachable(err)
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', cancel)
   }
   let data = null
   if (text) {
@@ -445,8 +461,9 @@ export const api = {
   },
 
   // Activity Log
-  getActivity: (limit = 100, category = '', beforeId = 0) =>
-    request('GET', `/activity?limit=${limit}${category ? '&category=' + encodeURIComponent(category) : ''}${beforeId ? '&before_id=' + beforeId : ''}`),
+  // `signal` lets the Logs page cancel its history load when it is left (#915).
+  getActivity: (limit = 100, category = '', beforeId = 0, { signal } = {}) =>
+    request('GET', `/activity?limit=${limit}${category ? '&category=' + encodeURIComponent(category) : ''}${beforeId ? '&before_id=' + beforeId : ''}`, null, { signal }),
   countActivity: () => request('GET', '/activity/count'),
   purgeActivity: () => request('DELETE', '/activity'),
 
@@ -454,8 +471,13 @@ export const api = {
   // tail=true fetches the run's NEWEST `limit` lines (oldest-first within
   // that window) instead of the oldest, so the console always receives the
   // end-of-run summary line even for runs longer than the limit.
-  getRunLogs: (runId, { after = 0, limit = 500, tail = false } = {}) =>
-    request('GET', `/runs/${runId}/logs?after=${after}&limit=${limit}${tail ? '&tail=true' : ''}`),
+  getRunLogs: (runId, { after = 0, limit = 500, tail = false, signal } = {}) =>
+    request('GET', `/runs/${runId}/logs?after=${after}&limit=${limit}${tail ? '&tail=true' : ''}`, null, { signal }),
+  // The tails of several runs in one request (#915): { runs: { "<id>": {
+  // entries, last_id } } }. Unknown runs are left out. The daemon takes at
+  // most RUN_LOG_BATCH_MAX_IDS ids per request.
+  getRunLogsBatch: (runIds, { limit = 1000, signal } = {}) =>
+    request('GET', `/runs/logs?ids=${runIds.join(',')}&tail=true&limit=${limit}`, null, { signal }),
 
   // History
   acknowledgeRuns: (ids, reason) => request('POST', '/runs/ack', { ids, reason }),

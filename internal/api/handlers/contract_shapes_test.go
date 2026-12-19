@@ -40,6 +40,7 @@ var contractMapPaths = map[string]map[string]bool{
 	"activity_count":         {},
 	"activity_run_details":   {},
 	"run_logs":               {},
+	"run_logs_batch":         {"runs": true},
 }
 
 // contractOptionalPaths lists fields the daemon omits when empty (omitempty),
@@ -243,11 +244,19 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		t.Fatalf("run_logs: seeded run has no entries: %v", runLogs)
 	}
 
+	// The batch tail the Logs page asks for once per activity page (#915).
+	batch := get("run_logs_batch", NewRunLogHandler(d).ListBatch,
+		"/api/v1/runs/logs?ids="+idStr(runID)+"&tail=true&limit=1000")
+	if runs, _ := batch.(map[string]any)["runs"].(map[string]any); len(runs) != 1 {
+		t.Fatalf("run_logs_batch: want the seeded run, got %v", batch)
+	}
+
 	return map[string]any{
 		"activity_list":          shapeSkeleton(activity, "", contractMapPaths["activity_list"]),
 		"activity_count":         shapeSkeleton(count, "", contractMapPaths["activity_count"]),
 		"activity_run_details":   shapeSkeleton(runDetails, "", contractMapPaths["activity_run_details"]),
 		"run_logs":               shapeSkeleton(runLogs, "", contractMapPaths["run_logs"]),
+		"run_logs_batch":         shapeSkeleton(batch, "", contractMapPaths["run_logs_batch"]),
 		"history_trend":          shapeSkeleton(trend, "", contractMapPaths["history_trend"]),
 		"history_trend_duration": shapeSkeleton(duration, "", contractMapPaths["history_trend_duration"]),
 		"storage_capacity":       shapeSkeleton(capacity, "", contractMapPaths["storage_capacity"]),

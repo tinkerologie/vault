@@ -13,6 +13,9 @@
     },
     "history_trend_duration": {},
     "run_logs": {},
+    "run_logs_batch": {
+      "runs": true
+    },
     "storage_capacity": {}
   },
   "optional_paths": {
@@ -159,6 +162,23 @@
       ],
       "last_id": "number",
       "run_id": "number"
+    },
+    "run_logs_batch": {
+      "runs": {
+        "*": {
+          "entries": [
+            {
+              "data": "string",
+              "id": "number",
+              "level": "string",
+              "message": "string",
+              "run_id": "number",
+              "ts": "string"
+            }
+          ],
+          "last_id": "number"
+        }
+      }
     },
     "storage_capacity": {
       "error": "string",

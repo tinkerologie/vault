@@ -50,9 +50,11 @@ async function serveHistory(page: Page) {
     if (before && rows.length < limit) served.end = true;
     return route.fulfill({ json: rows });
   });
-  await page.route(/\/api\/v1\/runs\/\d+\/logs/, (route) => {
-    const runId = Number(new URL(route.request().url()).pathname.split('/').at(-2));
-    return route.fulfill({ json: { entries: runLogs[runId] || [] } });
+  // The page asks for each activity page's run logs in one request (#915).
+  await page.route('**/api/v1/runs/logs?**', (route) => {
+    const ids = (new URL(route.request().url()).searchParams.get('ids') || '').split(',').map(Number);
+    const runs = Object.fromEntries(ids.map((id) => [id, { entries: runLogs[id] || [], last_id: 0 }]));
+    return route.fulfill({ json: { runs } });
   });
   return served;
 }

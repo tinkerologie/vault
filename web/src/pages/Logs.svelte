@@ -15,6 +15,7 @@
   import { levelStyle, levelLabel } from '../lib/loglevel.js'
   import { formatLine, logLine, problemSummary, rowDetailsLabel, rowStamp } from '../lib/logline.js'
   import { createUnifiedLogStore } from '../lib/unifiedlog.svelte.js'
+  import { openLogSession } from '../lib/logsession.js'
   import Spinner from '../components/Spinner.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
@@ -42,7 +43,13 @@
     }
   }
 
-  const store = createUnifiedLogStore(urlFilters())
+  // The store outlives the page for the app session (#915): a return visit
+  // tops up the history it already loaded instead of downloading it again.
+  const { store, reuse } = openLogSession(createUnifiedLogStore, urlFilters())
+  // The background load is still bringing in older history (critique F2).
+  // "Oldest" waits for it: before then it would jump to a row that is not the
+  // oldest. A load that stopped (historyStopped) offers what it has.
+  const historyLoading = $derived(store.loaded && store.hasMore && !store.historyStopped && !store.error)
 
   // The console is not a live region (#686): live lines, and older rows the
   // window renders while the reader scrolls, would all be read out. This one
@@ -143,7 +150,8 @@
     window.addEventListener('hashchange', applyUrlFilters)
 
     ;(async () => {
-      await store.load()
+      if (reuse) await store.catchUp()
+      else await store.load()
       if (destroyed) return
       await fillViewport()
       if (destroyed) return
@@ -684,6 +692,9 @@
     <div class="shrink-0">
       <h1 class="text-2xl font-bold text-text">Logs</h1>
       <p class="text-sm text-text-muted mt-1">Unified activity and run-log output</p>
+      <!-- Always rendered, so the header keeps its height when the load ends.
+           Screen readers get this from the status at the end of the page. -->
+      <p class="min-h-4 mt-0.5 text-xs leading-4 text-text-muted" data-history-loading aria-hidden="true">{historyLoading ? 'Loading older history…' : ''}</p>
     </div>
     <div role="group" aria-label="Log actions" class="flex flex-wrap items-center gap-2 sm:justify-end">
       <div class="inline-flex rounded-lg border border-border overflow-hidden bg-surface-3">
@@ -882,9 +893,9 @@
       </button>
     {/snippet}
     {#snippet oldestButton()}
-      <button onclick={jumpToOldest}
-        class="absolute top-1 right-3 z-10 h-6 px-2 flex items-center gap-1 text-xs bg-surface-3 border border-border rounded-md text-text-muted hover:text-text shadow-lg transition-colors"
-        title="Jump to oldest log" aria-label="Jump to oldest log">
+      <button onclick={jumpToOldest} disabled={historyLoading}
+        class="absolute top-1 right-3 z-10 h-6 px-2 flex items-center gap-1 text-xs bg-surface-3 border border-border rounded-md text-text-muted hover:text-text shadow-lg transition-colors disabled:opacity-40 disabled:hover:text-text-muted disabled:cursor-not-allowed"
+        title={historyLoading ? 'Available once older history has loaded' : 'Jump to oldest log'} aria-label="Jump to oldest log">
         <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 14l7 7m0 0l7-7m-7 7V3"/></svg>
         Oldest
       </button>
@@ -1005,7 +1016,7 @@
   {/if}
 </div>
 
-<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-log-announcer>{arrivalAnnouncement}</p>
+<p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-log-announcer>{arrivalAnnouncement}{#if historyLoading}<span> Loading older history…</span>{/if}</p>
 
 <ConfirmDialog
   show={confirmPurge}

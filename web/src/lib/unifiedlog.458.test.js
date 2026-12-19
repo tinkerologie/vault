@@ -5,9 +5,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 // (poll) path. api.js and ws.svelte.js are mocked.
 
 vi.mock('./api.js', () => ({
+  RUN_LOG_BATCH_MAX_IDS: 200,
   api: {
     getActivity: vi.fn(),
     getRunLogs: vi.fn(),
+    getRunLogsBatch: vi.fn(),
   },
 }))
 
@@ -21,6 +23,7 @@ vi.mock('./ws.svelte.js', () => ({
 
 import { createUnifiedLogStore } from './unifiedlog.svelte.js'
 import { api } from './api.js'
+import { batchOverPerRun } from '../test-support/runlog-batch.js'
 
 const t = (sec) => new Date(Date.UTC(2026, 0, 1, 12, 0, sec)).toISOString()
 
@@ -37,6 +40,8 @@ beforeEach(() => {
   api.getActivity.mockReset()
   api.getRunLogs.mockReset()
   api.getRunLogs.mockResolvedValue({ entries: [] })
+  api.getRunLogsBatch.mockReset()
+  api.getRunLogsBatch.mockImplementation(batchOverPerRun((...a) => api.getRunLogs(...a)))
 })
 
 describe('live WebSocket updates', () => {
@@ -229,7 +234,7 @@ describe('reset, errors and category switching', () => {
     store.setJobFilter('gone')
     await store.setCategory('health')
     expect(store.category).toBe('health')
-    expect(api.getActivity).toHaveBeenCalledWith(30, 'health')
+    expect(api.getActivity).toHaveBeenCalledWith(30, 'health', 0, expect.anything())
     expect(store.jobFilter).toBe('')
     store.dispose()
   })
@@ -345,7 +350,7 @@ describe('initial filters', () => {
     expect(store.jobFilter).toBe('docker')
     expect(store.search).toBe('disk')
     await store.load()
-    expect(api.getActivity).toHaveBeenCalledWith(expect.anything(), 'health')
+    expect(api.getActivity).toHaveBeenCalledWith(expect.anything(), 'health', expect.anything(), expect.anything())
     store.dispose()
   })
 })

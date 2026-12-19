@@ -393,7 +393,12 @@ test.describe('Logs with history whose runs are gone', () => {
       runLogs: { 10: mockRunLogEntries(10, 1, '2026-10-20T12:00:00Z', [{ message: 'Live run line' }]) },
     });
     const asked: string[] = [];
-    page.on('request', (r) => { if (/\/runs\/\d+\/logs/.test(r.url())) asked.push(new URL(r.url()).pathname); });
+    // Run logs are asked for in batches (#915): record the run ids each names.
+    page.on('request', (r) => {
+      const url = new URL(r.url());
+      if (/\/runs\/logs$/.test(url.pathname)) asked.push(url.searchParams.get('ids') ?? '');
+      else if (/\/runs\/\d+\/logs$/.test(url.pathname)) asked.push(url.pathname);
+    });
     const failed: string[] = [];
     page.on('response', (r) => { if (r.status() >= 400) failed.push(`${r.status()} ${r.url()}`); });
     const consoleErrors: string[] = [];
@@ -408,6 +413,6 @@ test.describe('Logs with history whose runs are gone', () => {
 
     expect(failed).toEqual([]);
     expect(consoleErrors).toEqual([]);
-    expect(asked).toEqual(['/api/v1/runs/10/logs']);
+    expect(asked).toEqual(['10']);
   });
 });

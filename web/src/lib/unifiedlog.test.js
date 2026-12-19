@@ -50,9 +50,11 @@ const { defaultEntries, defaultRunLogs } = vi.hoisted(() => {
 })
 
 vi.mock('./api.js', () => ({
+  RUN_LOG_BATCH_MAX_IDS: 200,
   api: {
     getActivity: vi.fn(),
     getRunLogs: vi.fn(),
+    getRunLogsBatch: vi.fn(),
   },
 }))
 
@@ -63,6 +65,7 @@ vi.mock('./ws.svelte.js', () => ({
 
 import { createUnifiedLogStore } from './unifiedlog.svelte.js'
 import { api } from './api.js'
+import { batchOverPerRun } from '../test-support/runlog-batch.js'
 
 function bottomIds(store, n) {
   return store.entries.slice(-n).map(e => `${e.type}:${e.id}@${new Date(e.ts).toISOString().slice(11, 19)}`)
@@ -76,6 +79,12 @@ function deferred() {
   })
   return { promise, resolve, reject }
 }
+
+// Every suite serves the batch run-log request from its per-run fixture.
+beforeEach(() => {
+  api.getRunLogsBatch.mockReset()
+  api.getRunLogsBatch.mockImplementation(batchOverPerRun((...a) => api.getRunLogs(...a)))
+})
 
 describe('unified log store', () => {
   let store

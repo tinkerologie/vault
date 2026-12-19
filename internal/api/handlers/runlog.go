@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -89,6 +90,95 @@ func (h *RunLogHandler) List(w http.ResponseWriter, r *http.Request) {
 		"entries": entries,
 		"last_id": lastID,
 	})
+}
+
+// MaxRunLogBatchIDs caps the run ids one batch request may name (#915). With
+// the repo's 1000-line ceiling per run, it bounds one response to 200,000
+// lines; the Logs page splits a larger activity page into several requests.
+const MaxRunLogBatchIDs = 200
+
+// runLogBatchEntry is one run's tail in a batch response, shaped like the
+// single-run response so the client handles both the same way.
+type runLogBatchEntry struct {
+	Entries []db.RunLogEntry `json:"entries"`
+	LastID  int64            `json:"last_id"`
+}
+
+// ListBatch returns the tail of several runs' logs in one request (#915).
+//
+//	GET /api/v1/runs/logs?ids=1,2,3&tail=true&limit=1000
+//
+// The response is {"runs": {"<id>": {"entries": [...], "last_id": N}}}, each
+// run's newest `limit` lines oldest-first, exactly as List with tail=true.
+// Unknown ids are left out rather than failing the batch (the activity list
+// already flags them with run_gone); a run with no lines maps to empty
+// entries. `ids` must be 1 to MaxRunLogBatchIDs comma-separated positive
+// integers (duplicates fold); `limit` must be a positive integer and is
+// clamped to 1000. Only tail mode exists, so tail=false is a 400.
+func (h *RunLogHandler) ListBatch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ids, msg := parseRunLogBatchIDs(q.Get("ids"))
+	if msg != "" {
+		respondError(w, http.StatusBadRequest, msg)
+		return
+	}
+	limit := 500
+	if l := q.Get("limit"); l != "" {
+		parsed, err := strconv.Atoi(l)
+		if err != nil || parsed < 1 {
+			respondError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = parsed
+	}
+	if t := q.Get("tail"); t != "" && t != "true" {
+		respondError(w, http.StatusBadRequest, "only tail=true is supported")
+		return
+	}
+
+	byRun, err := h.db.TailRunLogEntriesForRuns(r.Context(), ids, limit)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	runs := make(map[string]runLogBatchEntry, len(byRun))
+	for runID, entries := range byRun {
+		var lastID int64
+		if n := len(entries); n > 0 {
+			lastID = entries[n-1].ID
+		}
+		runs[strconv.FormatInt(runID, 10)] = runLogBatchEntry{Entries: entries, LastID: lastID}
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+// parseRunLogBatchIDs validates the ids query value: 1 to MaxRunLogBatchIDs
+// positive integers, comma-separated. It returns them de-duplicated in first
+// seen order, or a message for a 400.
+func parseRunLogBatchIDs(raw string) ([]int64, string) {
+	if raw == "" {
+		return nil, "ids is required"
+	}
+	// Count before splitting so an oversized list is refused without
+	// allocating one string per element.
+	if strings.Count(raw, ",")+1 > MaxRunLogBatchIDs {
+		return nil, "at most " + strconv.Itoa(MaxRunLogBatchIDs) + " ids per request"
+	}
+	parts := strings.Split(raw, ",")
+	ids := make([]int64, 0, len(parts))
+	seen := make(map[int64]struct{}, len(parts))
+	for _, p := range parts {
+		id, err := strconv.ParseInt(p, 10, 64)
+		if err != nil || id < 1 {
+			return nil, "ids must be positive integers"
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids, ""
 }
 
 // Get returns one run, however old. A replicating peer uses it to read the

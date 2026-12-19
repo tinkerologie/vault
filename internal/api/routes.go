@@ -367,6 +367,9 @@ func (s *Server) setupRoutes() *chi.Mux {
 		})
 
 		runlogH := handlers.NewRunLogHandler(s.db)
+		// Static /runs/logs wins over /runs/{runId} in chi, so the batch
+		// tail (#915) never reads "logs" as a run id.
+		r.Get("/runs/logs", runlogH.ListBatch)
 		r.Get("/runs/{runId}", runlogH.Get)
 		r.Get("/runs/{runId}/logs", runlogH.List)
 		runAckH := handlers.NewRunAckHandler(s.db, s.runner)

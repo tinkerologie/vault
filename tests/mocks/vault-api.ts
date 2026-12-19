@@ -1,6 +1,6 @@
 import type { Page, Route, Request } from '@playwright/test';
 import {
-  createMockLogs, serveActivity, serveActivityCount, serveRunLogs,
+  createMockLogs, serveActivity, serveActivityCount, serveRunLogs, serveRunLogsBatch,
   type MockActivityEntry, type MockActivityHistory, type MockLogs, type MockRunLogEntry,
 } from './logs';
 
@@ -1272,6 +1272,10 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         return route.fulfill({ status: 204 });
       }
       const res = serveActivity(logs, url.searchParams);
+      return route.fulfill({ status: res.status, json: res.json });
+    }
+    if (/\/runs\/logs$/.test(path) && method === 'GET') {
+      const res = serveRunLogsBatch(logs, url.searchParams);
       return route.fulfill({ status: res.status, json: res.json });
     }
     const runLogsMatch = path.match(/\/runs\/(\d+)\/logs$/);

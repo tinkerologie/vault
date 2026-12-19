@@ -276,3 +276,29 @@ export function serveRunLogs(logs: MockLogs, runId: number, params: URLSearchPar
   const window = runLogWindow(logs, runId, { after, limit, tail: params.get('tail') === 'true' });
   return window ? { status: 200, json: window } : { status: 404, json: { error: 'run not found' } };
 }
+
+/** The daemon's cap on ids per GET /runs/logs request (handlers.MaxRunLogBatchIDs). */
+export const MAX_RUN_LOG_BATCH_IDS = 200;
+
+/**
+ * GET /runs/logs?ids=…&tail=true&limit=N (#915): each known run's tail, keyed
+ * by id; unknown ids are dropped. 400s match the daemon: missing, non-positive
+ * or more than MAX_RUN_LOG_BATCH_IDS ids, a bad limit, or tail other than true.
+ */
+export function serveRunLogsBatch(logs: MockLogs, params: URLSearchParams): MockResponse {
+  const raw = params.get('ids') ?? '';
+  if (!raw) return { status: 400, json: { error: 'ids is required' } };
+  const parts = raw.split(',');
+  if (parts.length > MAX_RUN_LOG_BATCH_IDS) return { status: 400, json: { error: `at most ${MAX_RUN_LOG_BATCH_IDS} ids per request` } };
+  if (!parts.every((p) => /^\d+$/.test(p) && Number(p) > 0)) return { status: 400, json: { error: 'ids must be positive integers' } };
+  const limit = positiveInt(params.get('limit'));
+  if (limit === null) return { status: 400, json: { error: 'limit must be a positive integer' } };
+  const tail = params.get('tail');
+  if (tail && tail !== 'true') return { status: 400, json: { error: 'only tail=true is supported' } };
+  const runs: Record<string, { entries: MockRunLogEntry[]; last_id: number }> = {};
+  for (const id of new Set(parts.map(Number))) {
+    const window = runLogWindow(logs, id, { tail: true, limit });
+    if (window) runs[String(id)] = { entries: window.entries, last_id: window.last_id };
+  }
+  return { status: 200, json: { runs } };
+}
