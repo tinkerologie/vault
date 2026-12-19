@@ -905,8 +905,6 @@
           {#if !atOldest || win.hiddenBelow}{@render oldestButton()}{/if}
         </div>
       {:else}
-        <!-- Jump to present / new-entries indicator (fixed, bottom-right whenever follow is off) -->
-        {#if !follow}{@render presentButton()}{/if}
         {#if !atOldest || win.hiddenBelow}{@render oldestButton()}{/if}
       {/if}
 
@@ -996,6 +994,12 @@
         <div class="sticky z-10 h-0" style="bottom: var(--vault-visible-bottom)">
           {#if !follow}{@render presentButton()}{/if}
         </div>
+      {:else if !follow}
+        <!-- Jump to present / new-entries indicator (bottom-right whenever follow
+             is off). After the console in the DOM: Tabbing into the rows scrolls
+             them and turns follow off, so the button must come later in the Tab
+             order to be reachable (#914). -->
+        {@render presentButton()}
       {/if}
     </div>
   {/if}
