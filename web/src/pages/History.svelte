@@ -1150,9 +1150,17 @@
                               {#if shared.errors.length > 0}
                                 <details class="ml-6">
                                   <summary class="cursor-pointer text-text-muted hover:text-text w-fit">Details</summary>
-                                  {#each shared.errors.slice(0, 5) as raw (raw)}
-                                    <p class="mt-1 font-mono text-text-dim whitespace-pre-wrap break-words">{raw}</p>
-                                  {/each}
+                                  {#if shared.errors.length === 1}
+                                    <p class="mt-1 font-mono text-text-dim whitespace-pre-wrap break-words">{shared.errors[0]}</p>
+                                  {:else}
+                                    <!-- The items hide their errors under a shared cause, so
+                                         every raw error stays here, beside its item. -->
+                                    <ul class="mt-1 space-y-1">
+                                      {#each shared.items as failedItem, j (j)}
+                                        <li class="break-words"><span class="font-medium text-text-muted">{itemDisplayLabel(failedItem)}</span>: <span class="font-mono text-text-dim whitespace-pre-wrap">{failedItem.error}</span></li>
+                                      {/each}
+                                    </ul>
+                                  {/if}
                                 </details>
                               {/if}
                             {:else if shared.errors.length > 0}

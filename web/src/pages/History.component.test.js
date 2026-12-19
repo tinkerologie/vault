@@ -533,6 +533,19 @@ describe('one message for a shared cause (#919)', () => {
     for (let i = 0; i < 11; i++) expect(within(details).getByText(`app${i}`)).toBeTruthy()
   })
 
+  it('keeps every distinct raw error, beside its item, under a shared cause', async () => {
+    const items = Array.from({ length: 7 }, (_, i) => ({ name: `share${i}`, type: 'folder', status: 'failed', error: `open /mnt/user/share${i}/file: permission denied` }))
+    api.getHistory.mockResolvedValue([{ ...dockerRestore, id: 385, run_type: 'backup', items_total: 7, items_failed: 7, log: JSON.stringify(items) }])
+    const { container } = render(History)
+    await screen.findByText(/7 of 7 .* failed for the same reason/)
+    const hint = /** @type {HTMLElement} */ (container.querySelector('#run-details-385 [data-error-scope="run"]'))
+    const disclosure = /** @type {HTMLElement} */ (hint.querySelector('details'))
+    for (let i = 0; i < 7; i++) {
+      const raw = within(disclosure).getByText(`open /mnt/user/share${i}/file: permission denied`)
+      expect(raw.closest('li')?.textContent).toContain(`share${i}`)
+    }
+  })
+
   it('puts the plain-words cause in the run header instead of the raw chain', async () => {
     api.getHistory.mockResolvedValue([{ ...dockerRestore, log: dockerRestore.log }])
     const { container } = render(History)
