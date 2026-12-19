@@ -59,6 +59,7 @@ func TestReplicaGuards(t *testing.T) {
 	for _, tt := range []struct{ method, path, body string }{
 		{http.MethodGet, "/api/v1/activity", ""},
 		{http.MethodGet, "/api/v1/activity/count", ""},
+		{http.MethodGet, "/api/v1/runs/logs?ids=1", ""},
 		{http.MethodGet, "/api/v1/history", ""},
 		{http.MethodGet, "/api/v1/anomalies", ""},
 		{http.MethodGet, "/api/v1/replication", ""},

@@ -13,7 +13,7 @@
 //     (backend logs both an activity entry and a run-log summary for
 //     backup/restore completions — only the run-log summary is kept).
 
-import { api } from './api.js'
+import { api, RUN_LOG_BATCH_MAX_IDS } from './api.js'
 import { onWsMessage } from './ws.svelte.js'
 import { planBatch } from './logbatch.js'
 import { matchesSearch } from './logsearch.js'
@@ -82,6 +82,10 @@ export function createUnifiedLogStore(initial = {}) {
   let _pendingRunLogs = [] // leftover run-log lines from a split terminal expansion (#328 r4 #5)
   let _fullHistoryLoaded = false // the buffer is (or is intended to become) the whole history (#328)
   let _disposed = false
+  // Cancels this visit's requests when the page is left (#915); resume()
+  // starts a new one.
+  let _abort = new AbortController()
+  const signal = () => ({ signal: _abort.signal })
 
   function reset() {
     _entries = []
@@ -102,8 +106,13 @@ export function createUnifiedLogStore(initial = {}) {
     _contextSeq++
   }
 
+  // dispose() — the page was left: abort every request in flight and stop the
+  // loops. Responses that still arrive are dropped by the sequence checks, so
+  // nothing is applied after unmount. The loaded buffer is kept: resume()
+  // reuses it on the next visit (#915).
   function dispose() {
     _disposed = true
+    _abort.abort()
     _contextSeq++
     _loadSeq++
     _loading = false
@@ -111,6 +120,34 @@ export function createUnifiedLogStore(initial = {}) {
     _olderPromise = null
     _olderCtx = -1
     _olderSilent = true
+  }
+
+  /**
+   * resume() — the Logs page is open again (#915). Applies the page's filters
+   * and says whether the buffer from the last visit can be reused: true when
+   * it loaded without an error for the same category. The caller then tops
+   * it up with catchUp(); otherwise it loads from scratch with load().
+   * @param {{ category?: string, level?: string, job?: string, search?: string }} [filters]
+   */
+  function resume(filters = {}) {
+    _disposed = false
+    _abort = new AbortController()
+    _levelFilter = filters.level || ''
+    _jobFilter = filters.job || ''
+    _search = filters.search || ''
+    const category = filters.category || ''
+    const reusable = _loaded && !_error && category === _category
+    _category = category
+    return reusable
+  }
+
+  // catchUp() — top up a reused buffer with what happened while the page was
+  // away: one newest-page request (#915). If that page is full and holds no
+  // row the buffer already has, rows may be missing between the two, so it
+  // falls back to a fresh load.
+  async function catchUp() {
+    if (_disposed) return
+    if ((await _loadNewest(false)) === 'gap') await load()
   }
 
   // Category is applied server-side via load(); the job and level filters are
@@ -272,10 +309,11 @@ export function createUnifiedLogStore(initial = {}) {
   async function _loadNewest(fresh) {
     if (_disposed) return
     const seq = ++_loadSeq
+    const knownNewest = newestSeenId()
     _loading = true
     _error = ''
     try {
-      const activityEntries = (await api.getActivity(BATCH_SIZE, _category)) || []
+      const activityEntries = (await api.getActivity(BATCH_SIZE, _category, 0, signal())) || []
       if (seq !== _loadSeq) return
 
       // Terminal entries (run_log flag) carry the run whose log expands.
@@ -439,6 +477,9 @@ export function createUnifiedLogStore(initial = {}) {
       }
 
       _loaded = true
+      // A full newest page that reaches no row fetched before may leave rows
+      // out between the two (catchUp reloads then, #915).
+      if (!fresh && knownNewest != null && activityEntries.length === BATCH_SIZE && oldestFetched > knownNewest) return 'gap'
     } catch (e) {
       if (seq === _loadSeq) _error = e.message || 'Failed to load logs'
     } finally {
@@ -479,7 +520,7 @@ export function createUnifiedLogStore(initial = {}) {
 
         if (!_hasMore || !_oldestActivityId) return 'no-progress'
         const prevOldestId = _oldestActivityId
-        const older = (await api.getActivity(limit, _category, prevOldestId)) || []
+        const older = (await api.getActivity(limit, _category, prevOldestId, signal())) || []
         if (_disposed || ctx !== _contextSeq) return 'superseded'
 
         if (older.length === 0) {
@@ -656,25 +697,36 @@ export function createUnifiedLogStore(initial = {}) {
     return true
   }
 
+  // One request per RUN_LOG_BATCH_MAX_IDS runs, so an activity page costs one
+  // run-log request rather than one per run (#915). Tail-first (limit 1000 =
+  // the repo's ceiling): the run's terminal summary is its NEWEST line, and a
+  // head-first fetch would never reach it for runs longer than the limit — the
+  // console would show the run as mid-flight forever (#328). A failed request
+  // leaves its runs to their activity summary rows; the next poll retries.
   async function fetchRunLogsForBatch(terminalActivityEntries) {
     // A run deleted since (retention, purge) has no log to ask for: its activity
-    // row stands in for it, and the request could only return 404.
+    // row stands in for it.
     const ids = terminalActivityEntries.filter(ae => !ae.run_gone).map(ae => tryParse(ae.details)?.run_id).filter(Boolean)
-    const runIds = Object.fromEntries(ids.map(id => [id, true]))
-    if (Object.keys(runIds).length === 0) return {}
+    const runIds = Object.keys(Object.fromEntries(ids.map(id => [id, true])))
     const results = {}
-    await Promise.all(Object.keys(runIds).map(async runId => {
+    const chunks = []
+    for (let i = 0; i < runIds.length; i += RUN_LOG_BATCH_MAX_IDS) chunks.push(runIds.slice(i, i + RUN_LOG_BATCH_MAX_IDS))
+    await Promise.all(chunks.map(async chunk => {
       try {
-        // Tail-first (limit 1000 = the repo's ceiling): the run's terminal
-        // summary is its NEWEST line, and a head-first fetch would never
-        // reach it for runs longer than the limit — the console would show
-        // the run as mid-flight forever. The tail window always ends with
-        // the summary line (status/size/duration) (#328).
-        const res = await api.getRunLogs(runId, { tail: true, limit: 1000 })
-        if (res?.entries?.length) results[runId] = res.entries
+        const res = await api.getRunLogsBatch(chunk, { limit: 1000, ...signal() })
+        for (const [runId, run] of Object.entries(res?.runs || {})) {
+          if (run?.entries?.length) results[runId] = run.entries
+        }
       } catch { /* partial failure ok */ }
     }))
     return results
+  }
+
+  // The newest activity id this buffer has fetched (integer keys iterate in
+  // ascending order), or null before the first load.
+  function newestSeenId() {
+    const keys = Object.keys(_seen)
+    return keys.length ? Number(keys[keys.length - 1]) : null
   }
 
   function prune(arr) {
@@ -813,6 +865,6 @@ export function createUnifiedLogStore(initial = {}) {
     get search() { return _search },
     get searching() { return _searching },
     reset, load, loadNewer, loadOlder, loadAll, setCategory, setLevelFilter, setJobFilter, setSearchFilter, setupWs,
-    dispose,
+    dispose, resume, catchUp,
   }
 }

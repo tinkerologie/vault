@@ -32,6 +32,7 @@ function diff(name: string, body: unknown): string[] {
 
 type ActivityRow = { id: number; level: string; category: string; created_at: string; details: string; run_gone?: boolean };
 type RunLogs = { run_id: number; entries: { id: number; message: string }[]; last_id: number };
+type BatchRunLogs = { runs: Record<string, { entries: { id: number; message: string }[]; last_id: number }> };
 
 // Every row of the shared mock's Logs fixture against the contract: the
 // skeleton keeps only an array's first element, so check rows one by one.
@@ -53,7 +54,7 @@ test.describe('mock API matches the daemon shape contract', () => {
   test('contract covers every checked endpoint', () => {
     expect(Object.keys(contract.shapes).sort()).toEqual(
       ['activity_count', 'activity_list', 'activity_run_details', 'capacity_check', 'health_summary', 'history_trend',
-        'history_trend_duration', 'run_logs', 'storage_capacity', 'storage_detect_dedup'],
+        'history_trend_duration', 'run_logs', 'run_logs_batch', 'storage_capacity', 'storage_detect_dedup'],
     );
   });
 
@@ -111,6 +112,15 @@ test.describe('mock API matches the daemon shape contract', () => {
       expect(diff('run_logs', body), `run ${runId}`).toEqual([]);
       expect(body.entries.length, `run ${runId}`).toBeGreaterThan(0);
     }
+  });
+
+  test('GET /runs/logs batches every finished run in the fixture (#915)', async ({ page }) => {
+    const rows = await call(page, 'GET', '/api/v1/activity?limit=1000') as ActivityRow[];
+    const runIds = rows.filter((r) => !r.run_gone && r.details && JSON.parse(r.details).run_log)
+      .map((r) => JSON.parse(r.details).run_id as number);
+    const body = await call(page, 'GET', `/api/v1/runs/logs?ids=${runIds.join(',')}&tail=true&limit=1000`) as BatchRunLogs;
+    expect(diff('run_logs_batch', body)).toEqual([]);
+    expect(Object.keys(body.runs).map(Number).sort()).toEqual([...new Set(runIds)].sort());
   });
 
   test('the large history serves the same shapes', async ({ page }) => {
@@ -172,6 +182,17 @@ test.describe('mock Logs endpoints behave like the daemon', () => {
     expect(await status(page, '/api/v1/runs/6/logs?tail=true')).toBe(404);
     expect(await status(page, '/api/v1/runs/5/logs?limit=0')).toBe(400);
     expect(await status(page, '/api/v1/runs/5/logs?after=-1')).toBe(400);
+  });
+
+  test('GET /runs/logs returns each run\'s tail, drops unknown runs and 400s bad ids (#915)', async ({ page }) => {
+    const body = await call(page, 'GET', '/api/v1/runs/logs?ids=5,6,5&tail=true&limit=3') as BatchRunLogs;
+    expect(Object.keys(body.runs)).toEqual(['5']);
+    expect(body.runs['5'].entries.map((e) => e.message)).toEqual(['Line 10', 'Line 11', 'Line 12']);
+    expect(body.runs['5'].last_id).toBe(body.runs['5'].entries[2].id);
+    const tooMany = Array.from({ length: 201 }, (_, i) => i + 1).join(',');
+    for (const query of ['', '?ids=', '?ids=5,abc', '?ids=0', '?ids=-1', `?ids=${tooMany}`, '?ids=5&limit=0', '?ids=5&tail=false']) {
+      expect(await status(page, `/api/v1/runs/logs${query}`), query).toBe(400);
+    }
   });
 
   test('a run in the history fixtures without log lines has an empty log', async ({ page }) => {

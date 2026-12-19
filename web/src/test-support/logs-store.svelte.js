@@ -91,6 +91,9 @@ export function createFixtureStore({ entries = [], hasMore = false } = {}) {
     setError: vi.fn((v) => { _error = v }),
     setupWs: vi.fn((cb) => { onArrive = cb ?? null; return unsubscribe }),
     dispose: vi.fn(),
+    // A return visit (#915): the history is reusable once it has loaded.
+    resume: vi.fn(() => _loaded),
+    catchUp: vi.fn(async () => {}),
   }
 
   const control = {
