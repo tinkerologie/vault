@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte'
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
 
 const routerState = vi.hoisted(() => ({ hash: '#/restore' }))
 
@@ -697,9 +697,6 @@ describe('Restore page — historical items sharing a name with different types 
     const startBtn = screen.getAllByRole('button', { name: /Start Restore/ })[0]
     await waitFor(() => expect(startBtn.disabled).toBe(false))
     await fireEvent.click(startBtn)
-    const dialog = await screen.findByRole('dialog', { name: 'Restore and Delete Extra Files' })
-    await fireEvent.input(within(dialog).getByRole('textbox'), { target: { value: 'RESTORE' } })
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Start Restore' }))
 
     await waitFor(() => {
       expect(api.restoreJob).toHaveBeenCalledWith(1, expect.objectContaining({
@@ -707,6 +704,7 @@ describe('Restore page — historical items sharing a name with different types 
         items: ['app'],
         item_types: { app: 'folder' },
         destination: '/mnt/user/restored-app',
+        clean_destination: false,
       }))
     })
   })
@@ -738,15 +736,13 @@ describe('Restore page — historical items sharing a name with different types 
     const startBtn = screen.getAllByRole('button', { name: /Start Restore/ })[0]
     await waitFor(() => expect(startBtn.disabled).toBe(false))
     await fireEvent.click(startBtn)
-    const dialog = await screen.findByRole('dialog', { name: 'Restore and Delete Extra Files' })
-    await fireEvent.input(within(dialog).getByRole('textbox'), { target: { value: 'RESTORE' } })
-    await fireEvent.click(within(dialog).getByRole('button', { name: 'Start Restore' }))
 
     await waitFor(() => {
       expect(api.restoreJob).toHaveBeenCalledWith(1, expect.objectContaining({
         restore_point_id: 102,
         items: ['app'],
         item_types: { app: 'container' },
+        clean_destination: false,
       }))
     })
   })

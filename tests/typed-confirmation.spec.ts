@@ -335,28 +335,29 @@ test.describe('Typed confirmation: RestoreWizard details (#525)', () => {
     const opener = await flow.opener(page, 'mouse');
     await opener.click();
     const dialog = page.getByRole('dialog', { name: flow.title });
-    await expect(dialog).toContainText('are removed for: Docker & Appdata, VM Backups');
-    await page.keyboard.press('Escape');
-
-    const clearing = page.getByRole('checkbox', { name: /clear/i });
-    await clearing.first().uncheck();
-    await clearing.nth(1).uncheck();
-    await opener.click();
     await expect(dialog).toBeVisible();
     await expect(dialog).not.toContainText('are removed for');
+    await page.keyboard.press('Escape');
+
+    // Clearing is off by default (#925); ticking it adds the warning.
+    const clearing = page.getByRole('checkbox', { name: /clear/i });
+    await clearing.first().check();
+    await clearing.nth(1).check();
+    await opener.click();
+    await expect(dialog).toContainText('are removed for: Docker & Appdata, VM Backups');
   });
 
   // #700 revisits #525: a restore that clears its destination now needs a
-  // typed RESTORE listing the locations; one that only merges stays one click.
+  // typed RESTORE listing the locations; one that only merges (the default
+  // since #925) stays one click.
   test('a merge-only restore keeps its one-click review step', async ({ page }) => {
     await setupVaultMockApi(page);
     const calls: Request[] = [];
     page.on('request', (r) => { if (flow.isAction(r)) calls.push(r); });
     await reachRestoreReview(page);
     await expect(page.getByLabel('passed').first()).toBeVisible();
-    const clearing = page.getByRole('checkbox', { name: /clear/i });
-    await clearing.first().uncheck();
-    await clearing.nth(1).uncheck();
+    await expect(page.getByRole('checkbox', { name: /clear/i })).toHaveCount(2);
+    for (const box of await page.getByRole('checkbox', { name: /clear/i }).all()) await expect(box).not.toBeChecked();
     await expect(page.getByText(/This will overwrite existing data/)).toBeVisible();
     expect(calls).toHaveLength(0);
     await expect(page.getByRole('button', { name: 'Restore anyway' })).toHaveCount(0);
@@ -371,6 +372,9 @@ test.describe('Typed confirmation: RestoreWizard details (#525)', () => {
     page.on('request', (r) => { if (flow.isAction(r)) calls.push(r); });
     await reachRestoreReview(page);
     await expect(page.getByLabel('passed').first()).toBeVisible();
+    const clearing = page.getByRole('checkbox', { name: /clear/i });
+    await clearing.first().check();
+    await clearing.nth(1).check();
     await expect(page.getByText(/This will delete files that are not in the backup/)).toBeVisible();
     await page.getByRole('button', { name: /^Start Restore/ }).click();
     const dialog = page.getByRole('dialog', { name: 'Restore and Delete Extra Files' });

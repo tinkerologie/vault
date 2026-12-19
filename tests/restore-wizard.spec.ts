@@ -1,14 +1,6 @@
 import { test, expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { setupVaultMockApi, type VaultMockOptions } from './mocks/vault-api';
 
-// Clearing the destination is on by default, so Start Restore asks for a
-// typed RESTORE that lists the affected locations (#700).
-async function confirmClearingRestore(page: Page) {
-  const dialog = page.getByRole('dialog', { name: 'Restore and Delete Extra Files' });
-  await dialog.getByRole('textbox').fill('RESTORE');
-  await dialog.getByRole('button', { name: 'Start Restore', exact: true }).click();
-}
-
 test.describe('Restore Run outcomes (#654)', () => {
   const idle = { active: false };
   const active = { active: true, job_id: 1, run_id: 7, run_type: 'restore', items_total: 1 };
@@ -21,7 +13,6 @@ test.describe('Restore Run outcomes (#654)', () => {
     await page.getByRole('button', { name: /Docker & Appdata/i }).first().click();
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).click();
-    await confirmClearingRestore(page);
   }
 
   async function startRestore(page: Page, runResult: NonNullable<VaultMockOptions['runResult']>) {
@@ -322,7 +313,6 @@ test.describe('Restore Wizard Multi-Job Flow (#438)', () => {
     await expect(startRestoreBtn).toBeVisible();
     await expect(startRestoreBtn).toBeEnabled();
     await startRestoreBtn.click();
-    await confirmClearingRestore(page);
 
     // Verify Job 1 was submitted first while Job 2 has not started yet
     await expect.poll(() => restoreRequests.length).toBe(1);
@@ -396,7 +386,6 @@ test.describe('Restore Wizard Multi-Job Flow (#438)', () => {
     const startRestoreBtn = page.getByRole('button', { name: /^Start Restore/i });
     await expect(startRestoreBtn).toBeEnabled();
     await startRestoreBtn.click();
-    await confirmClearingRestore(page);
 
     await expect.poll(() => restoreRequests.length).toBe(1);
     expect(restoreRequests[0].url).toContain('/jobs/1/restore');
@@ -547,7 +536,6 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
       }
     });
     await startRestoreBtn.click();
-    await confirmClearingRestore(page);
     await expect.poll(() => restoreRequests.length).toBe(1);
     expect(restoreRequests[0]).toMatchObject({ items: ['plex'] });
     expect(restoreRequests[0]).not.toHaveProperty('file_paths');

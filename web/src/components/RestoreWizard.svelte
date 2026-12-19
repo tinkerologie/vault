@@ -74,7 +74,8 @@
   const DEFAULT_UNIT_SETTINGS = Object.freeze({
     restoreDestination: '',
     showDestOverride: false,
-    cleanDestination: true,
+    // Off by default: clearing deletes files that are not in the backup (#925).
+    cleanDestination: false,
     allowHostPrivileges: false,
     allowUnpinnedImage: false,
     acknowledgeContainerRemap: false,
@@ -2131,7 +2132,7 @@
                 {:else if s.cleanDestination}
                   Anything at the destination not in this backup is deleted, so the restored result matches the backup exactly.
                 {:else}
-                  The backup is written over existing files. Anything not in the backup is left where it is.
+                  The backup is written over existing files. Anything not in the backup stays, such as files the app created after the backup.
                 {/if}
               </span>
             </span>
