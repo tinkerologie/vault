@@ -211,3 +211,66 @@ func (p *trendPanicDetector) Evaluate(_ EvalContext) ([]Anomaly, error) {
 func containsAnomaly(msg []byte, eventType string) bool {
 	return strings.Contains(string(msg), `"`+eventType+`"`)
 }
+
+func TestEvaluateTrendDetectors_ResolvesCapacityAnomalyOnRecovery(t *testing.T) {
+	t.Parallel()
+
+	d := openTestDB(t)
+	clk := NewFakeClock(time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC))
+	hub := &recordingBroadcaster{}
+
+	reg := &Registry{}
+	reg.Register(NewCapacityTrajectoryDetector(d))
+	ev := newEvaluatorWithBroadcaster(d, hub, reg, clk)
+
+	destID, err := d.CreateStorageDestination(db.StorageDestination{
+		Name:   "recover-dest",
+		Type:   "local",
+		Config: `{"path":"/tmp/recover"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateStorageDestination: %v", err)
+	}
+
+	t0 := clk.Now().AddDate(0, 0, -20)
+	const total = int64(1 << 40)
+	for i := range 20 {
+		sampledAt := t0.Add(time.Duration(i) * 24 * time.Hour)
+		freeBytes := max(int64(22e9)-int64(i)*int64(1e9), 0)
+		if err := d.InsertCapacitySample(db.CapacitySample{
+			DestID:     destID,
+			SampledAt:  sampledAt,
+			TotalBytes: total,
+			FreeBytes:  freeBytes,
+		}); err != nil {
+			t.Fatalf("InsertCapacitySample(i=%d): %v", i, err)
+		}
+	}
+
+	ev.EvaluateTrendDetectors()
+
+	fpLow := Fingerprint("capacity_trajectory", ScopeDestination, destID, "free_bytes_low")
+	if _, err := d.GetOpenAnomalyByFingerprint(fpLow); err != nil {
+		t.Fatalf("expected open free_bytes_low anomaly: %v", err)
+	}
+
+	// Simulate freeing space (disk resized / cleaned up > 10% total or high free space).
+	for i := range 15 {
+		sampledAt := clk.Now().Add(time.Duration(i+1) * 24 * time.Hour)
+		if err := d.InsertCapacitySample(db.CapacitySample{
+			DestID:     destID,
+			SampledAt:  sampledAt,
+			TotalBytes: total,
+			FreeBytes:  total / 2,
+		}); err != nil {
+			t.Fatalf("InsertCapacitySample(recovery i=%d): %v", i, err)
+		}
+	}
+	clk.Advance(16 * 24 * time.Hour)
+
+	ev.EvaluateTrendDetectors()
+
+	if _, err := d.GetOpenAnomalyByFingerprint(fpLow); err == nil {
+		t.Fatalf("expected free_bytes_low anomaly to be auto-resolved after free space recovered")
+	}
+}

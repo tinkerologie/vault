@@ -1,8 +1,11 @@
 package anomaly
 
 import (
+	"errors"
 	"log"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
 )
 
 // anomalyRetentionDays is the default retention window for terminal-state
@@ -61,7 +64,15 @@ func (e *Evaluator) EvaluateTrendDetectors() {
 		}
 
 		for _, det := range detectors {
-			e.runDetector(det, ec)
+			raised, ok := e.runTrendDetector(det, ec)
+			if ok && det.Name() == "capacity_trajectory" {
+				for _, metric := range capacityTrendMetrics {
+					fp := Fingerprint("capacity_trajectory", ScopeDestination, dest.ID, metric)
+					if !raised[fp] {
+						e.resolveDestinationFingerprint(fp)
+					}
+				}
+			}
 		}
 	}
 
@@ -83,4 +94,57 @@ func (e *Evaluator) PruneOldAnomalies() {
 		log.Printf("INFO anomaly: pruned %d old terminal anomaly(s) older than %s",
 			n, cutoff.Format(time.DateOnly))
 	}
+}
+
+var capacityTrendMetrics = []string{"free_bytes_eta_days", "free_bytes_low"}
+
+// runTrendDetector runs a single trend detector with panic recovery, persists
+// any raised anomalies, and returns the set of raised fingerprints along with
+// ok=true when evaluation completed without error or panic.
+func (e *Evaluator) runTrendDetector(det Detector, ec EvalContext) (raised map[string]bool, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ERROR anomaly: trend detector %q panicked: %v", det.Name(), r)
+			raised = nil
+			ok = false
+		}
+	}()
+
+	anomalies, err := det.Evaluate(ec)
+	if err != nil {
+		log.Printf("WARN anomaly: trend detector %q: %v", det.Name(), err)
+		return nil, false
+	}
+
+	raised = make(map[string]bool, len(anomalies))
+	for _, a := range anomalies {
+		raised[a.Fingerprint] = true
+		e.persist(a)
+	}
+	return raised, true
+}
+
+// resolveDestinationFingerprint auto-resolves an open destination trend
+// anomaly when the detector stops firing for it (e.g. free space recovered).
+func (e *Evaluator) resolveDestinationFingerprint(fp string) {
+	open, err := e.db.GetOpenAnomalyByFingerprint(fp)
+	if errors.Is(err, db.ErrNotFound) {
+		return
+	}
+	if err != nil {
+		log.Printf("WARN anomaly: reading open trend anomaly %q: %v", fp, err)
+		return
+	}
+	if ok, err := e.db.ResolveOpenAnomalyByFingerprint(fp, e.clock.Now()); err != nil || !ok {
+		if err != nil {
+			log.Printf("WARN anomaly: resolving trend anomaly %q: %v", fp, err)
+		}
+		return
+	}
+	resolved := FromDB(open)
+	if row, err := e.db.GetAnomaly(open.ID); err == nil {
+		resolved = FromDB(row)
+	}
+	e.broadcastAnomaly("anomaly.updated", resolved)
+	e.logActivity(resolved, "resolved")
 }
