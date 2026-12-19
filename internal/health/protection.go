@@ -45,14 +45,15 @@ func (c *ProtectionClassifier) AddJob(job db.Job, items []db.JobItem, rps []db.R
 	if job.IsLegacyHistory() {
 		return
 	}
-	newestByName := newestRestorePointPerItem(items, rps)
+	newest := NewestRestorePoints(items, rps)
 	for _, item := range items {
-		key := item.ItemType + ":" + item.ItemName
+		key := ItemKey(item.ItemType, item.ItemName)
 		c.all[key] = struct{}{}
-		at, ok := newestByName[item.ItemName]
+		rp, ok := newest[key]
 		if !ok {
 			continue
 		}
+		at := rp.CreatedAt
 		c.backed[key] = struct{}{}
 		if prev, seen := c.newest[key]; !seen || at.After(prev) {
 			c.newest[key] = at
@@ -64,29 +65,39 @@ func (c *ProtectionClassifier) AddJob(job db.Job, items []db.JobItem, rps []db.R
 	}
 }
 
-// newestRestorePointPerItem maps each item name to the creation time of the
-// newest Restore Point that contains it. A legacy Restore Point, recorded before
-// per-item membership was, counts for every item in the job.
-func newestRestorePointPerItem(items []db.JobItem, rps []db.RestorePoint) map[string]time.Time {
-	newest := map[string]time.Time{}
-	note := func(name string, at time.Time) {
-		if prev, ok := newest[name]; !ok || at.After(prev) {
-			newest[name] = at
-		}
-	}
+// ItemKey is the "type:name" key that identifies a Job Item across Jobs, so a
+// container and a folder with the same name stay apart.
+func ItemKey(itemType, name string) string { return itemType + ":" + name }
+
+// NewestRestorePoints maps the ItemKey of each of a Job's items to the newest
+// of the Job's Restore Points that holds it. Legacy imported points are
+// skipped. A point recorded before per-item membership counts for every item
+// in the Job, and a point that recorded a different type for the name does
+// not count for the item.
+func NewestRestorePoints(items []db.JobItem, rps []db.RestorePoint) map[string]db.RestorePoint {
+	newest := make(map[string]db.RestorePoint, len(items))
 	for _, rp := range rps {
 		if rp.IsLegacy() {
 			continue
 		}
 		members, known := rp.BackedUpItems()
-		if !known {
-			for _, item := range items {
-				note(item.ItemName, rp.CreatedAt)
-			}
-			continue
+		var types map[string]string
+		if known {
+			types = rp.RecordedItemTypes()
 		}
-		for name := range members {
-			note(name, rp.CreatedAt)
+		for _, item := range items {
+			if known {
+				if _, member := members[item.ItemName]; !member {
+					continue
+				}
+				if typ, recorded := types[item.ItemName]; recorded && typ != item.ItemType {
+					continue
+				}
+			}
+			key := ItemKey(item.ItemType, item.ItemName)
+			if prev, ok := newest[key]; !ok || rp.CreatedAt.After(prev.CreatedAt) {
+				newest[key] = rp
+			}
 		}
 	}
 	return newest

@@ -143,7 +143,7 @@ func (h *RecoveryHandler) GetPlan(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, item := range items {
-			key := item.ItemType + ":" + item.ItemName
+			key := health.ItemKey(item.ItemType, item.ItemName)
 			si := stepItem{
 				Name:            item.ItemName,
 				Type:            item.ItemType,

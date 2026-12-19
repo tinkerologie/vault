@@ -21,6 +21,7 @@ type freshness struct {
 
 type freshnessItem struct {
 	ItemName           string     `json:"item_name"`
+	ItemType           string     `json:"item_type"`
 	LatestRestorePoint *freshness `json:"latest_restore_point"`
 }
 
@@ -56,6 +57,14 @@ func listFreshness(t *testing.T, h *JobHandler, url string) map[int64]map[string
 	return out
 }
 
+// fixedNow pins the handler's clock, so freshness never depends on how long
+// the test takes, and returns the pinned time.
+func fixedNow(h *JobHandler) time.Time {
+	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return now }
+	return now
+}
+
 func agePoint(t *testing.T, d *db.DB, rpID int64, at time.Time) {
 	t.Helper()
 	if _, err := d.Exec(`UPDATE restore_points SET created_at = ? WHERE id = ?`, at.UTC(), rpID); err != nil {
@@ -66,7 +75,7 @@ func agePoint(t *testing.T, d *db.DB, rpID int64, at time.Time) {
 func TestJobList_ItemsReportNewestRestorePoint(t *testing.T) {
 	t.Parallel()
 	h, d := newJobHandlerDB(t)
-	now := time.Now().UTC().Truncate(time.Second)
+	now := fixedNow(h)
 
 	// Job A runs hourly.
 	jobA := seedJob(t, d)
@@ -122,7 +131,7 @@ func TestJobList_UnknownMembershipCountsForEveryItem(t *testing.T) {
 	h, d := newJobHandlerDB(t)
 	jobID := seedJob(t, d)
 	seedJobItem(t, d, jobID, "container", "plex")
-	now := time.Now().UTC().Truncate(time.Second)
+	now := fixedNow(h)
 	agePoint(t, d, seedHistoricalPoint(t, d, jobID, `{}`), now.Add(-time.Hour))
 	// An imported legacy point is skipped, as in the protection summary.
 	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"})
@@ -141,5 +150,42 @@ func TestJobList_UnknownMembershipCountsForEveryItem(t *testing.T) {
 	got := listFreshness(t, h, "/api/v1/jobs?details=true&history=true")
 	if g := got[jobID]["plex"]; g == nil || g.Verified || g.OutOfDate || g.CreatedAt != now.Add(-time.Hour).Format(time.RFC3339) {
 		t.Fatalf("plex latest_restore_point = %+v", g)
+	}
+}
+
+// A container and a folder with the same name in one Job each get the newest
+// Restore Point that recorded their own type.
+func TestJobList_SameNameItemsKeyedByType(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	now := fixedNow(h)
+	jobID := seedJob(t, d)
+	seedJobItem(t, d, jobID, "container", "plex")
+	seedJobItem(t, d, jobID, "folder", "plex")
+	container := seedHistoricalPoint(t, d, jobID, `{"item_sizes":{"plex":1},"item_types":{"plex":"container"},"verified":true}`)
+	agePoint(t, d, container, now.Add(-2*time.Hour))
+	folder := seedHistoricalPoint(t, d, jobID, `{"item_sizes":{"plex":1},"item_types":{"plex":"folder"}}`)
+	agePoint(t, d, folder, now.Add(-time.Hour))
+
+	w := httptest.NewRecorder()
+	h.List(w, newReq(http.MethodGet, "/api/v1/jobs?details=true&history=true", nil))
+	var jobs []freshnessJob
+	if err := json.Unmarshal(w.Body.Bytes(), &jobs); err != nil {
+		t.Fatalf("decode %s: %v", w.Body.String(), err)
+	}
+	got := map[string]*freshness{}
+	for _, job := range jobs {
+		for _, item := range job.Items {
+			got[item.ItemType] = item.LatestRestorePoint
+		}
+	}
+	want := map[string]freshness{
+		"container": {CreatedAt: now.Add(-2 * time.Hour).Format(time.RFC3339), Verified: true},
+		"folder":    {CreatedAt: now.Add(-time.Hour).Format(time.RFC3339)},
+	}
+	for typ, w := range want {
+		if g := got[typ]; g == nil || *g != w {
+			t.Errorf("%s plex latest_restore_point = %+v, want %+v", typ, g, w)
+		}
 	}
 }
