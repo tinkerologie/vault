@@ -31,20 +31,24 @@ export function shapeSkeleton(value: unknown, path = '', maps: Record<string, bo
  * Lists every difference between the daemon's skeleton and the mock's.
  * `null` on either side matches any type (the daemon sends null for an
  * absent timestamp), and an empty array on either side matches any element.
+ * `optional` names fields the daemon omits when empty (Go omitempty), as
+ * paths written like map_paths (`[].run_gone`, `points[].x`); the mock may
+ * leave them out.
  */
-export function diffSkeleton(daemon: Skeleton, mock: Skeleton, path = '$'): string[] {
+export function diffSkeleton(daemon: Skeleton, mock: Skeleton, path = '$', optional: string[] = []): string[] {
   if (daemon === 'null' || mock === 'null') return [];
   if (Array.isArray(daemon) || Array.isArray(mock)) {
     if (!Array.isArray(daemon) || !Array.isArray(mock)) return [`${path}: daemon ${kind(daemon)}, mock ${kind(mock)}`];
     if (!daemon.length || !mock.length) return [];
-    return diffSkeleton(daemon[0], mock[0], `${path}[]`);
+    return diffSkeleton(daemon[0], mock[0], `${path}[]`, optional);
   }
   if (typeof daemon === 'object' || typeof mock === 'object') {
     if (typeof daemon !== 'object' || typeof mock !== 'object') return [`${path}: daemon ${kind(daemon)}, mock ${kind(mock)}`];
     const out: string[] = [];
     for (const key of Object.keys(daemon)) {
-      if (!(key in mock)) out.push(`${path}.${key}: missing from mock`);
-      else out.push(...diffSkeleton(daemon[key], mock[key], `${path}.${key}`));
+      if (!(key in mock)) {
+        if (!optional.includes(`${path}.${key}`.replace(/^\$\.?/, ''))) out.push(`${path}.${key}: missing from mock`);
+      } else out.push(...diffSkeleton(daemon[key], mock[key], `${path}.${key}`, optional));
     }
     for (const key of Object.keys(mock)) {
       if (!(key in daemon)) out.push(`${path}.${key}: not sent by the daemon`);

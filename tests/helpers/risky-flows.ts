@@ -163,16 +163,16 @@ export const RISKY_FLOWS: RiskyFlow[] = [
     },
     isAction: (r) => r.method() === 'DELETE' && /\/activity$/.test(r.url()),
     calls: 1,
-    // The mock holds five activity entries, counted when the dialog opens (#888).
+    // The mock holds eight activity entries, counted when the dialog opens (#888).
     source: ['All categories: the entire activity log, not only the filtered rows', 'Log entries'],
-    loss: ['All 5 activity log entries are permanently deleted', 'run logs and restore points are not affected', 'cannot be undone'],
+    loss: ['All 8 activity log entries are permanently deleted', 'run logs and restore points are not affected', 'cannot be undone'],
     actionUrl: /\/activity$/,
     afterConfirm: async (page) => {
       await expect(page.getByRole('dialog')).toHaveCount(0);
       await expect(page.getByText('No logs', { exact: true })).toBeVisible();
     },    // Purge All stays disabled until GET /activity/count answers (#888).
     ready: async (dialog) => {
-      await expect(dialog.getByText('All 5 activity log entries are permanently deleted')).toBeVisible();
+      await expect(dialog.getByText('All 8 activity log entries are permanently deleted')).toBeVisible();
     },
   },
   {

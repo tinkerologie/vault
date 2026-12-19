@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"net/http"
@@ -35,6 +36,17 @@ var contractMapPaths = map[string]map[string]bool{
 	"storage_capacity":       {},
 	"capacity_check":         {},
 	"health_summary":         {"item_last_backup_at": true},
+	"activity_list":          {},
+	"activity_count":         {},
+	"activity_run_details":   {},
+	"run_logs":               {},
+}
+
+// contractOptionalPaths lists fields the daemon omits when empty (omitempty),
+// so a mock object without them still matches. The contract records them from
+// a response that has them.
+var contractOptionalPaths = map[string][]string{
+	"activity_list": {"[].run_gone"},
 }
 
 // shapeSkeleton replaces every scalar with its JSON type name, keeps the first
@@ -91,7 +103,7 @@ func decodeAny(t *testing.T, body []byte) any {
 // seedContractDB gives every contract field a non-empty value: a container
 // job with a completed, sized Backup Run and a Restore Point, and a probed
 // Destination.
-func seedContractDB(t *testing.T, d *db.DB) int64 {
+func seedContractDB(t *testing.T, d *db.DB) (destID, runID int64) {
 	t.Helper()
 	cfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
 	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "contract-dest", Type: "local", Config: string(cfg)})
@@ -108,7 +120,7 @@ func seedContractDB(t *testing.T, d *db.DB) int64 {
 		t.Fatalf("create job: %v", err)
 	}
 	seedProtectedItem(t, d, jobID, "plex", time.Hour)
-	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running", BackupType: "full"})
+	runID, err = d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running", BackupType: "full"})
 	if err != nil {
 		t.Fatalf("create run: %v", err)
 	}
@@ -119,14 +131,48 @@ func seedContractDB(t *testing.T, d *db.DB) int64 {
 	if _, err := d.Exec(`UPDATE job_runs SET started_at = ? WHERE id = ?`, time.Now().UTC().Add(-3*time.Minute).Format("2006-01-02 15:04:05"), runID); err != nil {
 		t.Fatalf("age run: %v", err)
 	}
-	return destID
+	return destID, runID
+}
+
+// contractRunDetails mirrors the details the runner writes on a finished
+// Backup Run's activity entry (terminalDetails in internal/runner/runner.go,
+// "Backup %s: %s"). The Logs page reads these keys to expand the run's log,
+// name its job and filter by job.
+func contractRunDetails(runID int64) string {
+	b, _ := json.Marshal(map[string]any{
+		"job_id": 1, "job_name": "contract-job", "run_id": runID, "backup_type": "full",
+		"destination": "contract-dest", "items_done": 1, "items_failed": 0,
+		"size_bytes": 1 << 30, "duration_seconds": 180, "failed_items": []string{"plex"},
+		"run_log": true,
+	})
+	return string(b)
+}
+
+// seedContractLogs gives the Logs endpoints a run with log lines, its finished
+// activity entry, and a newer entry whose run has since been deleted, so the
+// newest activity row carries run_gone.
+func seedContractLogs(t *testing.T, d *db.DB, runID int64) {
+	t.Helper()
+	if _, err := d.AppendRunLog(context.Background(), db.RunLogEntry{
+		RunID: runID, Level: "info", Message: "Backup completed: contract-job", Data: `{"status":"completed"}`,
+	}); err != nil {
+		t.Fatalf("append run log: %v", err)
+	}
+	for _, details := range []string{contractRunDetails(runID), contractRunDetails(runID + 1000)} {
+		if _, err := d.CreateActivityLog(db.ActivityLogEntry{
+			Level: "info", Category: "backup", Message: "Backup completed: contract-job", Details: details,
+		}); err != nil {
+			t.Fatalf("create activity: %v", err)
+		}
+	}
 }
 
 func buildDaemonShapes(t *testing.T) map[string]any {
 	t.Helper()
 	sh := newStorageHandlerForTest(t)
 	d := sh.db
-	destID := seedContractDB(t, d)
+	destID, runID := seedContractDB(t, d)
+	seedContractLogs(t, d, runID)
 
 	get := func(name string, serve func(w http.ResponseWriter, r *http.Request), url string) any {
 		w := httptest.NewRecorder()
@@ -174,7 +220,34 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 	}
 	detect := decodeAny(t, dw.Body.Bytes())
 
+	// Logs page: the newest activity page, its count, and a finished run's
+	// log tail (#914).
+	activity, _ := get("activity_list", NewActivityHandler(d).List, "/api/v1/activity?limit=30").([]any)
+	if len(activity) < 2 {
+		t.Fatalf("activity_list: want the seeded entries, got %v", activity)
+	}
+	newest := activity[0].(map[string]any)
+	if newest["run_gone"] != true {
+		t.Fatalf("activity_list: newest entry should mark its deleted run gone: %v", newest)
+	}
+	runDetails := decodeAny(t, []byte(activity[1].(map[string]any)["details"].(string)))
+	count := get("activity_count", NewActivityHandler(d).Count, "/api/v1/activity/count")
+
+	lw := httptest.NewRecorder()
+	NewRunLogHandler(d).List(lw, withURLParam(newReq(http.MethodGet, "/api/v1/runs/x/logs?tail=true&limit=1000", nil), "runId", idStr(runID)))
+	if lw.Code != http.StatusOK {
+		t.Fatalf("run_logs: status %d (%s)", lw.Code, lw.Body.String())
+	}
+	runLogs := decodeAny(t, lw.Body.Bytes())
+	if entries, _ := runLogs.(map[string]any)["entries"].([]any); len(entries) == 0 {
+		t.Fatalf("run_logs: seeded run has no entries: %v", runLogs)
+	}
+
 	return map[string]any{
+		"activity_list":          shapeSkeleton(activity, "", contractMapPaths["activity_list"]),
+		"activity_count":         shapeSkeleton(count, "", contractMapPaths["activity_count"]),
+		"activity_run_details":   shapeSkeleton(runDetails, "", contractMapPaths["activity_run_details"]),
+		"run_logs":               shapeSkeleton(runLogs, "", contractMapPaths["run_logs"]),
 		"history_trend":          shapeSkeleton(trend, "", contractMapPaths["history_trend"]),
 		"history_trend_duration": shapeSkeleton(duration, "", contractMapPaths["history_trend_duration"]),
 		"storage_capacity":       shapeSkeleton(capacity, "", contractMapPaths["storage_capacity"]),
@@ -186,9 +259,10 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 
 func TestDaemonShapeContract(t *testing.T) {
 	got, err := json.MarshalIndent(map[string]any{
-		"_about":    "Generated by TestDaemonShapeContract (internal/api/handlers/contract_shapes_test.go); checked against the Playwright mock by tests/mock-contract.spec.ts (#890). Do not edit by hand.",
-		"map_paths": contractMapPaths,
-		"shapes":    buildDaemonShapes(t),
+		"_about":         "Generated by TestDaemonShapeContract (internal/api/handlers/contract_shapes_test.go); checked against the Playwright mock by tests/mock-contract.spec.ts (#890). Do not edit by hand.",
+		"map_paths":      contractMapPaths,
+		"optional_paths": contractOptionalPaths,
+		"shapes":         buildDaemonShapes(t),
 	}, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
