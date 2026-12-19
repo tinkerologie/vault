@@ -10,6 +10,8 @@
 //   ignored      explicitly excluded by the operator from tracking (#834)
 //   unknown      the summary failed to load, so nothing is known (never green)
 
+import { formatInt } from './utils.js'
+
 /** @typedef {'protected'|'out_of_date'|'pending'|'unprotected'|'ignored'|'unknown'} ProtectionState */
 /** @typedef {{ key: string, type: string, name: string, group: 'container'|'vm'|'folder'|'flash', source: any, state: ProtectionState, lastBackupAt: string|null }} ProtectedItem */
 
@@ -33,6 +35,36 @@ export function protectionState(key, summary, ignoredKeys) {
 }
 
 const nameOf = (key) => key.slice(key.indexOf(':') + 1)
+
+// Ignored Items are containers or VMs (the API accepts no other type).
+const DISCOVERY_LIST = { container: 'containers', vm: 'vms' }
+
+/**
+ * Splits Ignored Item keys ("type:name") by whether the item is on this server
+ * (#929). An Ignored Item outlives its container or VM, so Settings lists every
+ * row while the protection counts only see discovered items. An item is "not
+ * found" only when its discovery succeeded and does not list it; when discovery
+ * failed, or the type has no discovery, it is unchecked.
+ * @param {string[] | undefined} keys
+ * @param {{ discovered?: { containers?: any[], vms?: any[] }, available?: { containers?: boolean, vms?: boolean } }} [input]
+ * @returns {{ present: string[], notFound: string[], unchecked: string[] }}
+ */
+export function splitIgnoredItems(keys, { discovered = {}, available = {} } = {}) {
+  /** @type {{ present: string[], notFound: string[], unchecked: string[] }} */
+  const out = { present: [], notFound: [], unchecked: [] }
+  const names = {}
+  for (const key of keys || []) {
+    const sep = key.indexOf(':')
+    const list = sep > 0 ? DISCOVERY_LIST[key.slice(0, sep)] : undefined
+    if (!list || !available[list]) {
+      out.unchecked.push(key)
+      continue
+    }
+    names[list] ??= new Set((discovered[list] || []).map((src) => src?.name))
+    ;(names[list].has(key.slice(sep + 1)) ? out.present : out.notFound).push(key)
+  }
+  return out
+}
 
 /**
  * @param {object} input
@@ -92,6 +124,13 @@ export function classifyProtection({ summary, discovered = {}, available = {}, e
   }
 
   const all = [...container, ...vm, ...folder, ...flash]
+  // Ignored Items whose container or VM is gone are not counted above; name
+  // them so a page can explain why Settings lists more (#929).
+  const trackedTypes = { container: on.containers, vm: on.vms }
+  const ignoredNotFound = summary
+    ? splitIgnoredItems(ignoredKeys ?? summary.ignored_keys, { discovered, available })
+      .notFound.filter((key) => trackedTypes[key.slice(0, key.indexOf(':'))])
+    : []
   const ignored = all.filter((it) => it.state === 'ignored')
   const tracked = (list) => list.filter((it) => it.state !== 'ignored')
   const trackedAll = tracked(all)
@@ -106,6 +145,7 @@ export function classifyProtection({ summary, discovered = {}, available = {}, e
     },
     items: all,
     ignored,
+    ignoredNotFound,
     counts: {
       total: trackedAll.length,
       protected: count('protected'),
@@ -115,6 +155,30 @@ export function classifyProtection({ summary, discovered = {}, available = {}, e
       ignored: ignored.length,
     },
   }
+}
+
+/**
+ * The Ignored Item count for a status pill (#929). It names the Ignored Items
+ * that are not on this server, so it adds up to the Settings list.
+ * @param {number} present Ignored Items counted on this server.
+ * @param {number} notFound Ignored Items whose container or VM is gone.
+ */
+export function ignoredCountLabel(present, notFound) {
+  if (present > 0 && notFound > 0) return `${formatInt(present)} ignored on this server · ${formatInt(notFound)} more not found`
+  if (present > 0) return `${formatInt(present)} ignored`
+  if (notFound > 0) return `${formatInt(notFound)} ignored, not found on this server`
+  return ''
+}
+
+/**
+ * One sentence about the Ignored Items not on this server (#929).
+ * @param {number} notFound
+ */
+export function ignoredNotFoundNote(notFound) {
+  if (notFound <= 0) return ''
+  return notFound === 1
+    ? '1 more Ignored Item is not found on this server.'
+    : `${formatInt(notFound)} more Ignored Items are not found on this server.`
 }
 
 /** Whole-number share of items that are protected and up to date. */

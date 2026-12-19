@@ -106,4 +106,37 @@ describe('Recovery Ignored Items (#834)', () => {
     expect(await screen.findByText('gluetun')).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Un-ignore gluetun' })).toBeNull()
   })
+
+  describe('Ignored Items not on this server (#929)', () => {
+    const summaryWith = (ignored_keys) => ({
+      total_items: 1,
+      protected_items: 1,
+      protected_keys: ['container:plex'],
+      pending_keys: [],
+      out_of_date_keys: [],
+      ignored_keys,
+    })
+
+    it('counts the discovered Ignored Item and names the one not found, with a link to Settings', async () => {
+      api.getHealthSummary.mockResolvedValue(summaryWith(['container:gluetun', 'container:old-removed-container']))
+
+      render(Recovery)
+
+      expect(await screen.findByRole('button', { name: /Ignored \(1\)/ })).toBeTruthy()
+      const section = document.querySelector('[data-ignored-section]')
+      expect(section.textContent).toContain('1 more Ignored Item is not found on this server.')
+      const link = screen.getByRole('link', { name: /Settings → Ignored Items/ })
+      expect(link.getAttribute('href')).toBe('#/settings/general')
+    })
+
+    it('shows the note without an empty toggle when every Ignored Item is gone', async () => {
+      api.getHealthSummary.mockResolvedValue(summaryWith(['container:old-a', 'container:old-b']))
+
+      render(Recovery)
+
+      expect(await screen.findByText('2 more Ignored Items are not found on this server.', { exact: false })).toBeTruthy()
+      expect(screen.queryByRole('button', { name: /Ignored/ })).toBeNull()
+      expect(screen.getByRole('heading', { name: 'Ignored' })).toBeTruthy()
+    })
+  })
 })
