@@ -4,7 +4,7 @@
   import { createStepFocus } from '../lib/dialog.js'
   import { navigate } from '../lib/router.svelte.js'
   import { recoverReplaceSummary, recoverReplacesExisting } from '../lib/risky-actions.js'
-  import { formatBytes } from '../lib/utils.js'
+  import { formatBytes, formatDateTime } from '../lib/utils.js'
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import StorageForm from '../components/StorageForm.svelte'
   import Toast from '../components/Toast.svelte'
@@ -206,7 +206,7 @@
     const d = new Date(ts)
     const days = Math.round((Date.now() - d.getTime()) / 86400000)
     const rel = days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`
-    return `${d.toLocaleString()} (${rel})`
+    return `${formatDateTime(d)} (${rel})`
   }
 </script>
 
@@ -329,7 +329,7 @@
           <p class="text-sm text-text mb-3">
             This replaces this Vault's current (empty) settings
             with the backup
-            {selected.is_latest ? 'from your most recent backup' : `from ${new Date(selected.timestamp).toLocaleString()}`}.
+            {selected.is_latest ? 'from your most recent backup' : `from ${formatDateTime(selected.timestamp)}`}.
             Your backed-up files on storage are not touched.
           </p>
           <div class="flex items-center gap-3">

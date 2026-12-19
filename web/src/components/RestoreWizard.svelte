@@ -17,7 +17,7 @@
     collectRestorePointDestinations,
   } from '../lib/multi-dest.js'
   import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint } from '../lib/restore-wizard-state.js'
-  import { formatDate, formatBytes, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
+  import { formatDate, formatTime, formatBytes, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
   import { createFileTreeModel } from '../lib/file-tree-model.js'
   import PathBrowser from './PathBrowser.svelte'
   import ItemProgress from './ItemProgress.svelte'
@@ -139,10 +139,9 @@
     }
   }
 
+  // The Unraid time format, as the rest of the interface shows it (#928).
   function timeOnly(ts) {
-    if (!ts) return ''
-    const d = new Date(ts)
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    return formatTime(ts, { seconds: true })
   }
 
   function resetWizard() {

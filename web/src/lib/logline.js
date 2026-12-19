@@ -12,6 +12,7 @@
 // renders twice.
 
 import { lineTimestamp } from './tsformat.js'
+import { formatDateTime } from './utils.js'
 import { normalizeLevel } from './loglevel.js'
 
 // Splits a log message at the first `, key=` boundary into its
@@ -151,10 +152,12 @@ export function problemFoldKey(entry) {
   return formatLine(entry).meta
 }
 
-// Prefix a row's time with its date, because the same time recurs across days.
-export function rowStamp(ts, time) {
-  const date = new Date(ts)
-  return Number.isNaN(date.getTime()) ? time : `${date.toLocaleDateString()} ${time}`.trim()
+// A row's date and time for its tooltip and accessible name. The date matters
+// because the same time recurs across days; the time reads exactly as the
+// row's visible time does (#928). Empty when the timestamp is unparseable.
+export function rowStamp(ts) {
+  const stamp = formatDateTime(ts, { seconds: true })
+  return stamp === '–' ? '' : stamp
 }
 
 // A row's expand button. Rows often share a message, so the item and time tell

@@ -1,7 +1,6 @@
 <script>
   import { onMount, tick, untrack } from 'svelte'
   import { api, isReplicaMode } from '../lib/api.js'
-  import { formatDate } from '../lib/utils.js'
   import { copyText } from '../lib/clipboard.js'
   import { createFollowMarker, countNewEntries } from '../lib/followmarker.js'
   import { anchoredScrollTop } from '../lib/scrollanchor.js'
@@ -540,13 +539,6 @@
     await snapToPresent()
   }
 
-  // ---- formatting ----
-
-  function fullTs(ts) {
-    const d = new Date(ts)
-    return Number.isNaN(d.getTime()) ? '' : formatDate(ts)
-  }
-
   // ---- actions ----
 
   // Single-line log text lives in the shared logline module (message and
@@ -1045,7 +1037,7 @@
                    controls set the row height: WCAG 2.5.8, on rows stacked tightly. -->
               {#if rowHasDetails(row, line.meta)}
                 <button type="button" onclick={() => toggleExpanded(row)} aria-expanded={open} aria-controls={open ? detailsId : undefined}
-                  aria-label={rowDetailsLabel(entry, rowStamp(entry.ts, rowTime(entry.ts)), row.repeat)} title={open ? 'Hide details' : 'Show details'}
+                  aria-label={rowDetailsLabel(entry, rowStamp(entry.ts), row.repeat)} title={open ? 'Hide details' : 'Show details'}
                   class="w-6 h-6 shrink-0 flex items-center justify-center text-text-muted hover:text-text cursor-pointer">
                   <svg aria-hidden="true" class="w-3 h-3 transition-transform {open ? 'rotate-90' : ''}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d={ICONS.chevronRight}/></svg>
                 </button>
@@ -1053,8 +1045,9 @@
                 <span class="w-6 h-6 shrink-0" aria-hidden="true"></span>
               {/if}
               <!-- Time only; the full date is on the day separator above and in
-                   the tooltip, which is most of the width this row used to spend. -->
-              <span class="shrink-0 text-text-muted tabular-nums" title={fullTs(entry.ts)}>{rowTime(entry.ts)}</span>
+                   the tooltip, which is most of the width this row used to spend.
+                   Text, tooltip and the button's name share one clock (#928). -->
+              <span class="shrink-0 text-text-muted tabular-nums" title={rowStamp(entry.ts)}>{rowTime(entry.ts)}</span>
               <!-- Level pill. Colour AND text, so the console still reads in
                    the monochrome themes where every hue collapses to one ink. The
                    highlighted row's tint is too strong for the level's own colour. -->

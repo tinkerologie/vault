@@ -1,5 +1,6 @@
 <script>
   import { ICONS } from '../../lib/icons.js'
+  import { formatDateTime } from '../../lib/utils.js'
   import InlineSpinner from '../InlineSpinner.svelte'
 
   let {
@@ -342,7 +343,7 @@
                   </div>
                   <div class="text-xs text-text-muted mt-0.5">
                     {#if set.original_timestamp}
-                      Original time: {new Date(set.original_timestamp).toLocaleString()} ·
+                      Original time: {formatDateTime(set.original_timestamp)} ·
                     {/if}
                     {set.artifacts?.length ?? 0} artifact(s) · {formatBytes(set.size_bytes)}
                   </div>

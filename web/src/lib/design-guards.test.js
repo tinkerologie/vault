@@ -136,6 +136,41 @@ describe('chartStatusFills (#937)', () => {
   })
 })
 
+// A time of day formatted outside the shared formatter (#928). Every visible,
+// tooltip and spoken time comes from formatTime/formatDateTime in utils.js, so
+// they all follow Unraid's time format. Flags any toLocaleTimeString call and a
+// bare toLocaleString() on a timestamp (a Date, or a name that reads as one);
+// toLocaleString() on a count is number formatting and is fine.
+const DATE_RECEIVER = /(?:\bnew Date\((?:[^()]|\([^()]*\))*\)|\b(?:d|dt|date|when|ts|timestamp|\w*(?:Time|_time|Date|_date|At|_at|Timestamp|_timestamp)))\)?$/
+
+/** [line, call] for every time-of-day formatting call in `source`. */
+export function localTimeCalls(source) {
+  const hits = []
+  for (const m of source.matchAll(/\.toLocaleTimeString\(|\.toLocaleString\(\s*\)/g)) {
+    const before = source.slice(Math.max(0, m.index - 200), m.index)
+    if (m[0].startsWith('.toLocaleString') && !DATE_RECEIVER.test(before)) continue
+    const line = source.slice(0, m.index).split('\n').length
+    hits.push(`${line}: ${source.slice(source.lastIndexOf('\n', m.index) + 1, m.index + m[0].length).trim()}`)
+  }
+  return hits
+}
+
+describe('localTimeCalls (#928)', () => {
+  it('flags time-of-day formatting on a timestamp', () => {
+    expect(localTimeCalls("d.toLocaleTimeString([], { hour: '2-digit' })")).toHaveLength(1)
+    expect(localTimeCalls('{new Date(entry.mod_time).toLocaleString()}')).toHaveLength(1)
+    expect(localTimeCalls('return `${d.toLocaleString()} (${rel})`')).toHaveLength(1)
+    expect(localTimeCalls('created_at.toLocaleString()')).toHaveLength(1)
+  })
+
+  it('accepts counts and date-only formatting', () => {
+    expect(localTimeCalls('{total.toLocaleString()} files')).toEqual([])
+    expect(localTimeCalls('{(rt.num_gc ?? 0).toLocaleString()}')).toEqual([])
+    expect(localTimeCalls('{model.leafCount(i).toLocaleString()}')).toEqual([])
+    expect(localTimeCalls("d.toLocaleDateString(undefined, { month: 'short' })")).toEqual([])
+  })
+})
+
 describe('design-system source guards', () => {
   it('uses only colour tokens app.css defines, in components and lib scripts (#881)', () => {
     const defined = definedColorTokens(readFileSync(join(SRC, 'app.css'), 'utf8'))
@@ -172,6 +207,14 @@ describe('design-system source guards', () => {
     expect(charts.map(({ name }) => name)).toEqual(expect.arrayContaining(['components/SizeChart.svelte', 'components/RestorePointTimeline.svelte']))
     const hits = charts.flatMap(({ name, text }) => chartStatusFills(text).map((hit) => `${name}:${hit}`))
     expect(hits, 'use a hue-* token for a series or marker and a neutral token for a density bar').toEqual([])
+  })
+
+  it('formats times of day only in the shared formatter in utils.js (#928)', () => {
+    const sources = [...FILES, ...scriptFiles(SRC).map((path) => ({ name: relative(SRC, path), text: readFileSync(path, 'utf8') }))]
+    const hits = sources
+      .filter(({ name }) => name !== 'lib/utils.js')
+      .flatMap(({ name, text }) => localTimeCalls(text).map((hit) => `${name}:${hit}`))
+    expect(hits, 'use formatTime or formatDateTime from lib/utils.js').toEqual([])
   })
 
   it('keeps every busy ConfirmDialog worded with a busyLabel (#698)', () => {

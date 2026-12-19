@@ -1,6 +1,7 @@
 <script>
   import { api } from '../../lib/api.js'
   import { ICONS } from '../../lib/icons.js'
+  import { formatDateTime } from '../../lib/utils.js'
   import Modal from '../Modal.svelte'
   import Spinner from '../Spinner.svelte'
 
@@ -210,7 +211,7 @@
                   </td>
                   <td class="py-2 pr-3 font-mono text-text-dim whitespace-nowrap hidden sm:table-cell">{entry.mode || '–'}</td>
                   <td class="py-2 text-text-dim whitespace-nowrap hidden md:table-cell">
-                    {entry.mod_time ? new Date(entry.mod_time).toLocaleString() : '–'}
+                    {formatDateTime(entry.mod_time)}
                   </td>
                 </tr>
               {/each}

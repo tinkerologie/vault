@@ -59,19 +59,67 @@ export function formatInt(n) {
   return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',')
 }
 
-export function formatDate(str) {
-  if (!str) return '–'
-  const d = new Date(str)
-  if (isNaN(d.getTime())) return '–'
+// ---- Time formatting (#928) ----
+// This is the one place a timestamp becomes a time of day. Every time the
+// interface shows (row text, tooltip, accessible name) comes from formatTime or
+// formatDateTime, so all three follow Unraid's display time format together.
+// The design guard in design-guards.test.js fails on toLocaleTimeString or a
+// bare toLocaleString() on a timestamp anywhere else.
+
+/** The hour12 option for the configured time format; absent in auto mode. */
+function hourCycle() {
   const hour12 = getHour12()
-  return d.toLocaleString(undefined, {
+  return hour12 === undefined ? {} : { hour12 }
+}
+
+function toDate(ts) {
+  if (ts == null || ts === '') return null
+  const d = new Date(ts)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+/**
+ * A time of day, such as "01:02 pm" or "13:02:24". The hour always has two
+ * digits, so a column of times keeps one width (pair it with tabular-nums).
+ * @param {string|number|Date|null|undefined} ts
+ * @param {{ seconds?: boolean, locale?: string }} [opts] locale defaults to the browser's
+ * @returns {string} '' when the time is missing or unparseable
+ */
+export function formatTime(ts, { seconds = false, locale } = {}) {
+  const d = toDate(ts)
+  if (!d) return ''
+  return d.toLocaleTimeString(locale, {
+    hour: '2-digit',
+    minute: '2-digit',
+    ...(seconds && { second: '2-digit' }),
+    ...hourCycle(),
+  })
+}
+
+/**
+ * A date and time, such as "19 Dec 2026, 01:02 pm". Its time part reads
+ * exactly as formatTime does for the same options.
+ * @param {string|number|Date|null|undefined} ts
+ * @param {{ seconds?: boolean, locale?: string }} [opts] locale defaults to the browser's
+ * @returns {string} '–' when the time is missing or unparseable
+ */
+export function formatDateTime(ts, { seconds = false, locale } = {}) {
+  const d = toDate(ts)
+  if (!d) return '–'
+  return d.toLocaleString(locale, {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
-    ...(hour12 !== undefined && { hour12 }),
+    ...(seconds && { second: '2-digit' }),
+    ...hourCycle(),
   })
+}
+
+export function formatDate(str) {
+  if (!str) return '–'
+  return formatDateTime(str)
 }
 
 /**
@@ -83,15 +131,14 @@ export function formatDate(str) {
  */
 export function formatDateCompact(str) {
   if (!str) return '–'
-  const d = new Date(str)
-  if (isNaN(d.getTime())) return '–'
-  const hour12 = getHour12()
+  const d = toDate(str)
+  if (!d) return '–'
   return d.toLocaleString(undefined, {
     month: 'short',
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
-    ...(hour12 !== undefined && { hour12 }),
+    ...hourCycle(),
   })
 }
 

@@ -109,6 +109,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Restore containers that a **Stop all containers** Job (or a Container Group) stopped before backing them up as running again. Their backups saved the stopped state, so a restore left them off; Vault now records that they were running before it stopped them (#800).
 - Restore a container's Database Dump from a classic differential or incremental chain. The chain merge left out the dump, its `database.meta.json` and its replay marker, so the restore used only the volume files; it now carries the newest step's dump, metadata and marker together, and the approved-restore review reports them (#792).
 - Fix a load-sensitive Dead Man's Switch test that cancelled the service before the recovered check-in was recorded, which could fail the build ([#911](https://github.com/tinkerologie/vault/issues/911))
+- Show every time in the Unraid time format setting: a Logs row's visible time, tooltip and screen-reader label now match, and Restore Point times in the Restore wizard, the Recover Vault wizard, the AppData Backup archive browser and migration inventory follow 12-hour or 24-hour like History does. Copied and exported log lines keep their 24-hour `YYYY-MM-DD HH:MM:SS` stamp ([#928](https://github.com/tinkerologie/vault/issues/928)).
 
 ### Security
 
