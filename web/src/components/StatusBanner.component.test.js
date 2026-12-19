@@ -22,7 +22,7 @@ describe('StatusBanner', () => {
   it('renders one real link per action, each with its own href', () => {
     render(StatusBanner, { status: deriveBackupStatus({ ...READY, failures: 1, unprotected: 2 }) })
     const links = screen.getAllByRole('link')
-    expect(links.map((a) => [a.textContent, a.getAttribute('href')])).toEqual([
+    expect(links.map((a) => [a.textContent.replace('→', '').trim(), a.getAttribute('href')])).toEqual([
       ['Review failures', '#/history?status=failed&review=outstanding'],
       ['Add to a backup job', '#/jobs'],
     ])
@@ -52,6 +52,64 @@ describe('StatusBanner', () => {
   it('keeps nothing truncated', () => {
     const { container } = render(StatusBanner, { status: deriveBackupStatus({ ...READY, failures: 1 }) })
     expect(container.querySelector('.truncate')).toBeNull()
+  })
+
+  describe('one row per issue (#920)', () => {
+    const FOUR = { ...READY, failures: 1, unprotected: 1, total: 26, criticalAnomalies: 4, summary: { ...SUMMARY, server_key_at_risk: true } }
+    const rows = () => within(screen.getByRole('list', { name: 'Issues' })).getAllByRole('listitem')
+
+    it('renders each issue as its own row with its summary and its link, danger first', () => {
+      render(StatusBanner, { status: deriveBackupStatus(FOUR) })
+      expect(rows().map((row) => [
+        row.dataset.severity,
+        row.querySelector('[data-issue-summary]').textContent,
+        within(row).getByRole('link').getAttribute('href'),
+      ])).toEqual([
+        ['danger', '1 recent failure', '#/history?status=failed&review=outstanding'],
+        ['danger', '4 critical anomalies open', '#/anomalies?severity=critical'],
+        ['warning', '1 of 26 items unprotected', '#/jobs'],
+        ['warning', 'vault.key is the only key to your deduplicated backups', '#/settings/security'],
+      ])
+      expect(within(rows()[1]).getByRole('link', { name: 'Review anomalies' })).toBeTruthy()
+    })
+
+    it('gives only the first danger issue the primary style', () => {
+      render(StatusBanner, { status: deriveBackupStatus(FOUR) })
+      const primary = screen.getAllByRole('link').filter((a) => a.classList.contains('btn-primary'))
+      expect(primary.map((a) => a.getAttribute('href'))).toEqual(['#/history?status=failed&review=outstanding'])
+    })
+
+    it('has no primary link when every issue is a warning', () => {
+      render(StatusBanner, { status: deriveBackupStatus({ ...READY, unprotected: 1, warnings: 1 }) })
+      expect(rows()).toHaveLength(2)
+      expect(screen.getAllByRole('link').some((a) => a.classList.contains('btn-primary'))).toBe(false)
+    })
+
+    it('marks each row with an icon as well as its colour', () => {
+      render(StatusBanner, { status: deriveBackupStatus(FOUR) })
+      for (const row of rows()) expect(row.querySelector('svg[aria-hidden="true"]')).toBeTruthy()
+    })
+
+    it('keeps every link at least 24px tall', () => {
+      render(StatusBanner, { status: deriveBackupStatus(FOUR) })
+      for (const link of screen.getAllByRole('link')) expect(link.className).toMatch(/hit-target|min-h-\[(2[4-9]|[3-9]\d)px\]/)
+    })
+
+    it('moves the joined sentence to the announcement only', async () => {
+      const { rerender } = render(StatusBanner, { status: deriveBackupStatus(READY) })
+      await tick()
+      await rerender({ status: deriveBackupStatus(FOUR) })
+      await tick()
+      expect(live().textContent).toBe('Needs attention. 1 recent failure · 1 of 26 items unprotected · vault.key is the only key to your deduplicated backups · 4 critical anomalies open')
+      expect(screen.queryByText(/ · /, { selector: 'h2 + p' })).toBeNull()
+    })
+
+    it('keeps the plain action for a verdict without listed issues', () => {
+      render(StatusBanner, { status: deriveBackupStatus({ ...READY, error: true }) })
+      expect(screen.queryByRole('list', { name: 'Issues' })).toBeNull()
+      expect(screen.getByText("Vault can't confirm your backups right now.")).toBeTruthy()
+      expect(screen.getByRole('link', { name: 'Open Logs' }).getAttribute('href')).toBe('#/logs')
+    })
   })
 
   describe('announcements', () => {

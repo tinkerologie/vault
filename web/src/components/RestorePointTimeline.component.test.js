@@ -57,6 +57,15 @@ describe('RestorePointTimeline points (#704)', () => {
     expect(onSelect).toHaveBeenCalledTimes(1)
   })
 
+  it('shows a point as plain content, not a pressable choice, when nothing can be chosen (#936)', () => {
+    const onDelete = vi.fn()
+    render(RestorePointTimeline, { points: [job(1, '2026-11-01T10:00:00Z')], onDelete })
+    expect(screen.queryByRole('button', { name: /^Restore point / })).toBeNull()
+    expect(document.querySelector('[aria-pressed]')).toBeNull()
+    expect(screen.getByText(/Docker & Appdata/).closest('li')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /^Delete restore point/ })).toBeTruthy()
+  })
+
   it('labels a day with h3 and names the backup types and count in the strip', () => {
     render(RestorePointTimeline, {
       points: [
@@ -99,7 +108,7 @@ describe('RestorePointTimeline Restore Drills (#793)', () => {
 
   it('shows Drilled and Drill Failed badges in words and a separate drill action', async () => {
     const drills = tracker()
-    render(RestorePointTimeline, { points: [rp(1), rp(2), rp(3)], drills })
+    render(RestorePointTimeline, { points: [rp(1), rp(2), rp(3)], drills, onSelect: vi.fn() })
     expect(screen.getByText('Drilled')).toBeTruthy()
     expect(screen.getByText('Drill Failed')).toBeTruthy()
     const actions = screen.getAllByRole('button', { name: /^Run Restore Drill on restore point/ })
