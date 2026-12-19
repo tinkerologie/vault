@@ -18,6 +18,16 @@ export interface MockJobItem {
   missing_since?: string;
   /** Whether GET /icons serves an icon for the item (#939). */
   has_icon?: boolean;
+  /** The item's newest Restore Point (GET /jobs?history=true, #927). */
+  latest_restore_point?: MockLatestRestorePoint;
+}
+
+export interface MockLatestRestorePoint {
+  created_at: string;
+  /** Passed Verification during the backup; never Proven Restorable. */
+  verified: boolean;
+  /** Older than its schedule allows in every job covering it. */
+  out_of_date: boolean;
 }
 
 export interface MockJob {
@@ -144,8 +154,11 @@ export const createInitialMockJobs = (): MockJob[] => [
     backup_type_chain: 'full',
     created_at: '2026-09-01T00:00:00Z',
     items: [
-      { id: 101, job_id: 1, item_type: 'container', type: 'container', item_name: 'plex', name: 'plex', settings: '{}', has_icon: true },
-      { id: 102, job_id: 1, item_type: 'container', type: 'container', item_name: 'nextcloud', name: 'nextcloud', settings: '{}', has_icon: false },
+      // latest_restore_point matches mockJob1Points (#927).
+      { id: 101, job_id: 1, item_type: 'container', type: 'container', item_name: 'plex', name: 'plex', settings: '{}', has_icon: true,
+        latest_restore_point: { created_at: '2026-10-01T02:00:00Z', verified: false, out_of_date: true } },
+      { id: 102, job_id: 1, item_type: 'container', type: 'container', item_name: 'nextcloud', name: 'nextcloud', settings: '{}', has_icon: false,
+        latest_restore_point: { created_at: '2026-10-01T02:00:00Z', verified: false, out_of_date: true } },
     ],
     baseline: { job_id: 1, sample_count: 5 },
   },
@@ -171,7 +184,8 @@ export const createInitialMockJobs = (): MockJob[] => [
     backup_type_chain: 'full',
     created_at: '2026-09-05T00:00:00Z',
     items: [
-      { id: 201, job_id: 2, item_type: 'vm', type: 'vm', item_name: 'home-assistant', name: 'home-assistant', settings: '{}', has_icon: true },
+      { id: 201, job_id: 2, item_type: 'vm', type: 'vm', item_name: 'home-assistant', name: 'home-assistant', settings: '{}', has_icon: true,
+        latest_restore_point: { created_at: '2026-10-01T03:00:00Z', verified: false, out_of_date: true } },
     ],
     baseline: { job_id: 2, sample_count: 3 },
   },

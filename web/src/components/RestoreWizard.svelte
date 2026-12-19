@@ -17,7 +17,7 @@
     collectRestorePointDestinations,
   } from '../lib/multi-dest.js'
   import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint } from '../lib/restore-wizard-state.js'
-  import { formatDate, formatTime, formatBytes, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
+  import { formatDate, formatTime, formatBytes, relTime, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
   import { createFileTreeModel } from '../lib/file-tree-model.js'
   import PathBrowser from './PathBrowser.svelte'
   import ItemProgress from './ItemProgress.svelte'
@@ -1639,6 +1639,25 @@
                 <p class="text-xs text-text-muted truncate pl-7">No longer in a job · restore points in {item.jobs.map(j => j.name).join(', ')}</p>
               {:else}
                 <p class="text-2xs text-text-dim truncate pl-7">In {item.jobs.length} job{item.jobs.length !== 1 ? 's' : ''}: {item.jobs.map(j => j.name).join(', ')}</p>
+                {#if item.latest}
+                  <!-- Freshness of the newest Restore Point (#927). "Verified" is Verification only, never Proven Restorable. -->
+                  {#if item.latest.out_of_date}
+                    <p data-freshness="out-of-date" class="mt-1 pl-7 flex items-center gap-1 text-xs text-warning">
+                      <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+                      <span class="truncate">Latest: {relTime(item.latest.created_at)} · older than its schedule</span>
+                    </p>
+                  {:else if item.latest.verified}
+                    <p data-freshness="verified" class="mt-1 pl-7 flex items-center gap-1 text-xs text-text-muted">
+                      <span class="truncate">Latest: {relTime(item.latest.created_at)} ·</span>
+                      <span class="inline-flex items-center gap-0.5 text-success font-medium shrink-0">
+                        <svg aria-hidden="true" class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d={ICONS.check}/></svg>
+                        Verified
+                      </span>
+                    </p>
+                  {:else}
+                    <p data-freshness="unverified" class="mt-1 pl-7 text-xs text-text-muted truncate">Latest: {relTime(item.latest.created_at)} · Not verified</p>
+                  {/if}
+                {/if}
               {/if}
             </button>
           {/each}

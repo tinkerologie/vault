@@ -13,6 +13,7 @@
       "points[].categories": true
     },
     "history_trend_duration": {},
+    "restore_item_latest": {},
     "run_logs": {},
     "run_logs_batch": {
       "runs": true
@@ -164,6 +165,11 @@
           "start": "string"
         }
       ]
+    },
+    "restore_item_latest": {
+      "created_at": "string",
+      "out_of_date": "boolean",
+      "verified": "boolean"
     },
     "run_logs": {
       "entries": [
