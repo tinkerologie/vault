@@ -1,5 +1,5 @@
 <script>
-  import { isMobileNavActive } from '../lib/mobile-nav.js'
+  import { isNavActive } from '../lib/mobile-nav.js'
 
   // The embedded view's only navigation (#526): it wraps, so every page stays
   // reachable at any width without scrolling sideways.
@@ -16,7 +16,7 @@
         aria-label="{item.label} (opens in a new tab)"
         class="{linkClass} text-text-muted hover:text-text hover:bg-surface-3">{item.label}</a>
     {:else}
-      {@const active = isMobileNavActive(item.path, route)}
+      {@const active = isNavActive(item.path, route)}
       <a href="#{item.path}"
         aria-current={active ? 'page' : undefined}
         class="{linkClass} {active ? 'bg-vault/10 text-vault-text' : 'text-text-muted hover:text-text hover:bg-surface-3'}">{item.label}</a>

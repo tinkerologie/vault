@@ -115,37 +115,19 @@ test.describe('Restore point timeline (#704)', () => {
     expect(violations.flatMap(v => v.nodes.map(n => `${v.id}: ${n.target.join(' ')}`))).toEqual([]);
   });
 
-  test('deleting a point needs typed confirmation naming the date and job', async ({ page }) => {
-    await pickItems(page, /plex/i);
+  test('step 2 has no Delete control and links to the Job\'s Restore Points (#936)', async ({ page }) => {
     const deletes: string[] = [];
     page.on('request', req => { if (req.method() === 'DELETE') deletes.push(req.url()); });
-    await page.getByRole('button', { name: /^Delete restore point/ }).first().click();
-    const dialog = page.getByRole('dialog', { name: 'Delete Restore Point' });
-    await expect(dialog).toContainText('Docker & Appdata');
-    await expect(dialog).toContainText('(full)');
-    // The click must not select the point (the old nested button did).
-    await expect(page.getByRole('heading', { name: /Step 2 of 3/ })).toBeVisible();
-    const confirm = dialog.getByRole('button', { name: 'Delete Restore Point' });
-    await expect(confirm).toBeDisabled();
-    await dialog.getByRole('textbox').fill('DELETE');
-    await page.route('**/jobs/1/restore-points/1001', route => route.fulfill({ status: 200, json: { message: 'deleted' } }));
-    await confirm.click();
-    await expect.poll(() => deletes.length).toBe(1);
-    expect(deletes[0]).toContain('/jobs/1/restore-points/1001');
-    await expect(page.getByText('No restore points found covering the selected items.')).toBeVisible();
-  });
-
-  test('a failed delete shows an error', async ({ page }) => {
-    await page.route('**/jobs/1/restore-points/1001', route => route.request().method() === 'DELETE'
-      ? route.fulfill({ status: 500, json: { error: 'storage offline' } })
-      : route.fallback());
     await pickItems(page, /plex/i);
-    await page.getByRole('button', { name: /^Delete restore point/ }).first().click();
-    const dialog = page.getByRole('dialog', { name: 'Delete Restore Point' });
-    await dialog.getByRole('textbox').fill('DELETE');
-    await dialog.getByRole('button', { name: 'Delete Restore Point' }).click();
-    await expect(page.getByRole('alert').filter({ hasText: /Could not delete the restore point .*storage offline/ })).toBeVisible();
     await expect(dockerPoint(page)).toBeVisible();
+    await expect(page.getByRole('button', { name: /^(Delete|Deleting) restore point/i })).toHaveCount(0);
+
+    await page.getByRole('link', { name: 'Manage Restore Points for Docker & Appdata' }).click();
+    await expect(page).toHaveURL(/#\/jobs$/);
+    await expect(page.getByRole('button', { name: 'Restore Points: Docker & Appdata' })).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.getByRole('region', { name: 'Restore Points for Docker & Appdata' })
+      .getByRole('button', { name: /^Delete restore point/ })).toHaveCount(1);
+    expect(deletes).toEqual([]);
   });
 });
 

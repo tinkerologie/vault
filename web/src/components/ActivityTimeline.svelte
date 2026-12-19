@@ -1,5 +1,5 @@
 <script>
-  import { statusBadge, relTime, formatBytes, runSpeed, formatDurationFromDates, getFailureReason, formatDate } from '../lib/utils.js'
+  import { statusBadge, formatBytes, runSpeed, formatDurationFromDates, getFailureReason, formatDate, formatClockTime } from '../lib/utils.js'
   import { runStatusLabel } from '../lib/statusLabels.js'
   import { ICONS } from '../lib/icons.js'
   import InlineSpinner from './InlineSpinner.svelte'
@@ -22,6 +22,11 @@
     }
     return Object.entries(groups)
   })
+
+  function clockTime(iso) {
+    const d = new Date(iso)
+    return isNaN(d.getTime()) ? '–' : formatClockTime(d.getHours(), d.getMinutes())
+  }
 
   function durationStr(run) {
     const d = formatDurationFromDates(run.started_at, run.completed_at)
@@ -99,18 +104,16 @@
               </div>
               <!-- Content -->
               <div class="flex-1 min-w-0">
-                <div class="flex items-center justify-between gap-2">
-                  <div class="flex items-center gap-2 min-w-0">
-                    {#if run.run_type === 'restore'}
-                      <svg aria-hidden="true" class="w-3.5 h-3.5 text-info shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6"/></svg>
-                    {/if}
-                    <span class="text-sm font-medium text-text truncate">{run.jobName || 'Job'}</span>
-                    <span class="inline-flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full font-medium shrink-0 {activityStatusClass(run)} {isRunning ? 'animate-pulse motion-reduce:animate-none' : ''}">
-                      {#if isRunning}<InlineSpinner size="xs" />{/if}
-                      {activityStatusLabel(run)}
-                    </span>
-                  </div>
-                  <span class="text-xs text-text-dim shrink-0 tabular-nums" title={relTime(run.started_at)}>{formatDate(run.started_at)}</span>
+                <!-- The name gets the whole first line (#920); the time is in the meta line. -->
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0" data-run-head>
+                  {#if run.run_type === 'restore'}
+                    <svg aria-hidden="true" class="w-3.5 h-3.5 text-info shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6"/></svg>
+                  {/if}
+                  <span class="text-sm font-medium text-text min-w-0 break-words" data-run-name>{run.jobName || 'Job'}</span>
+                  <span class="inline-flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full font-medium shrink-0 {activityStatusClass(run)} {isRunning ? 'animate-pulse motion-reduce:animate-none' : ''}">
+                    {#if isRunning}<InlineSpinner size="xs" />{/if}
+                    {activityStatusLabel(run)}
+                  </span>
                 </div>
                 <!-- Per-destination outcomes (#803) -->
                 {#if hasMultiDestRunDetails(run)}
@@ -140,7 +143,9 @@
                     {/each}
                   </div>
                 {/if}
-                <div class="flex items-center gap-3 mt-1 text-xs text-text-dim tabular-nums">
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1 text-xs text-text-dim tabular-nums" data-run-meta>
+                  <!-- The group header above names the day, so only the time shows here. -->
+                  <time datetime={run.started_at} title={formatDate(run.started_at)}>{clockTime(run.started_at)}</time>
                   {#if durationStr(run)}
                     <span>{durationStr(run)}</span>
                   {/if}

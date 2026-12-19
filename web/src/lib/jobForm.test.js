@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { MAX_STOP_TIMEOUT_SECONDS, classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink, retentionLimit, retentionSummary } from './jobForm.js'
+import { MAX_STOP_TIMEOUT_SECONDS, classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink, restorePointsLinkFor, parseRestorePointsLink, retentionLimit, retentionSummary } from './jobForm.js'
 
 const defaults = {
   retention_count: 5, retention_days: 30, keep_latest: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0,
@@ -215,6 +215,19 @@ describe('edit links to a job item (#711)', () => {
   it('ignores links that are not a valid job edit', () => {
     for (const raw of ['/jobs', '/jobs?edit=', '/jobs?edit=abc', '/jobs?edit=-4', '/jobs?edit=1.5', '/history?edit=3', '', undefined]) {
       expect(parseEditLink(raw)).toBeNull()
+    }
+  })
+})
+
+describe("links to a Job's Restore Points (#936)", () => {
+  it('round-trips a job through the hash', () => {
+    expect(restorePointsLinkFor(7)).toBe('/jobs?restore-points=7')
+    expect(parseRestorePointsLink('/jobs?restore-points=7')).toEqual({ jobId: 7 })
+  })
+
+  it('ignores links that are not a valid Restore Points link', () => {
+    for (const raw of ['/jobs', '/jobs?restore-points=', '/jobs?restore-points=0', '/jobs?restore-points=x', '/jobs?edit=3', '/restore?restore-points=3', '', undefined]) {
+      expect(parseRestorePointsLink(raw)).toBeNull()
     }
   })
 })

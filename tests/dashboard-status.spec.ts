@@ -71,8 +71,10 @@ test.describe('banner states', () => {
 
   test('mixed: every problem is named and has its own link', async ({ page }) => {
     await open(page, { healthSummary: summary(ALL_ITEM_KEYS.slice(0, 4), { recent_failed: 1 }), historyRuns: [run(1, 'failed'), run(2, 'partial')] });
-    await expect(banner(page)).toContainText('1 recent failure · 1 run finished with warnings · 3 of 7 items unprotected');
-    await expect(banner(page).getByRole('link')).toHaveText(['Review failures', 'Review warnings', 'Add to a backup job']);
+    // One row per problem, each with its own link, most urgent first (#920).
+    const rows = banner(page).getByRole('list', { name: 'Issues' }).getByRole('listitem');
+    await expect(rows).toHaveText([/^\s*1 recent failure\s*Review failures/, /^\s*1 run finished with warnings\s*Review warnings/, /^\s*3 of 7 items unprotected\s*Add to a backup job/]);
+    await expect(banner(page).getByRole('link')).toHaveText([/^Review failures/, /^Review warnings/, /^Add to a backup job/]);
   });
 
   // One <h1> and one setup prompt: the Welcome card, without a banner repeating it (#885).
@@ -196,7 +198,7 @@ test.describe('banner states', () => {
     await open(page, state.options);
     await expect(title(page)).toHaveText('Needs attention');
     await expect(banner(page)).toContainText('1 recent failure');
-    await expect(banner(page).getByRole('link')).toHaveText(['Review failures']);
+    await expect(banner(page).getByRole('link')).toHaveText([/^Review failures/]);
     await banner(page).getByRole('link', { name: 'Review failures' }).click();
     await expect(h1(page, 'Backup & Restore History')).toBeVisible();
   });
@@ -328,9 +330,10 @@ test.describe('banner actions', () => {
     await page.setViewportSize({ width: 375, height: 812 });
     await open(page, { healthSummary: summary(ALL_ITEM_KEYS.slice(0, 4), { recent_failed: 1 }), historyRuns: [run(1, 'failed'), run(2, 'partial')] });
     await expect(title(page)).toHaveText('Needs attention');
+    // Issue links are at least 24 px (#891, #920); on touch screens .hit-target-touch
+    // grows the text links' hit area to 44 px without making each row taller.
     for (const link of await banner(page).getByRole('link').all()) {
-      // Rounded: Linux CI lays out a 44 px min-height at 43.99998 px.
-      expect(Math.round((await link.boundingBox())!.height)).toBeGreaterThanOrEqual(44);
+      expect(Math.round((await link.boundingBox())!.height)).toBeGreaterThanOrEqual(24);
     }
     expect(await banner(page).evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
