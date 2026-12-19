@@ -47,6 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- An omitted `clean_destination` now means `false` in `POST /api/v1/jobs/{id}/restore`, the MCP `restore_item` tool and scripted restores, so a restore merges into its location unless the caller asks to clear it; a partial restore still never clears. Scripts and MCP clients that relied on the implicit clear must now send `clean_destination: true` (#944).
 - Settings sections whose switches and selects save as soon as they change now say "Saved automatically" beside their heading. Sections with a Save or Apply button keep the Unsaved changes note, and the Restore Drills link says it opens Disaster Recovery (#935).
 - On phones, the Logs page wraps long lines by default so the item each line names is no longer cut off, and remembers your **Wrap** choice on any screen width. **Copy all** and **Export** move into the **⋮** menu below 640 px (also on a read-only replica), so the actions take one row and the log starts higher on the screen ([#923](https://github.com/tinkerologie/vault/issues/923)).
 - The Logs **Job** filter lists current Jobs and deleted Jobs in two labelled groups, told apart by Job id so a renamed Job stays current and a deleted Job whose name was reused stays deleted, keeps a fixed width so the filter row no longer moves as older history loads, and **Problems** is now only the button beside the filters, not also a **Level** option. Older links with `level=problems` still filter ([#931](https://github.com/tinkerologie/vault/issues/931)).

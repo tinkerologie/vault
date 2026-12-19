@@ -77,7 +77,7 @@ func TestLegacyMCPRestorePreparesDockerContainerAndRefusesOverride(t *testing.T)
 					t.Fatalf("refused override stored a request: %d %s", w.Code, w.Body)
 				}
 			} else if toolError || !view.Eligible || view.ID == "" || view.Status != "pending" ||
-				view.WriteMode != "replace" || view.ReviewLink == "" || view.RunID != 0 || strings.Contains(body, "fixture/web:backup") {
+				view.WriteMode != "merge" || view.ReviewLink == "" || view.RunID != 0 || strings.Contains(body, "fixture/web:backup") {
 				t.Fatalf("restore_item container request: %s", body)
 			}
 			if server.Runner().Status().Active || len(calls()) != 0 {

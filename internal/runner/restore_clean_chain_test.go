@@ -71,7 +71,8 @@ func TestChainRestoreClearsDestinationOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := r.RestoreItem(inc, "src", "folder", restoreDir, ""); err != nil {
+	clean := true
+	if err := r.RestoreItem(inc, "src", "folder", restoreDir, "", RestoreItemOptions{CleanDestination: &clean}); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
 
@@ -85,20 +86,20 @@ func TestChainRestoreClearsDestinationOnce(t *testing.T) {
 	}
 }
 
-// TestRestoreItemHonoursCleanDestinationOption pins the scripted/MCP opt-out.
-// RestoreItem replaces the destination by default, matching the HTTP API, but
-// an automation that relied on the old additive merge must be able to ask for
-// it rather than discovering the change by losing files.
+// TestRestoreItemHonoursCleanDestinationOption pins the scripted/MCP choice.
+// RestoreItem merges into the destination by default, matching the HTTP API
+// (#944), and clears it only when the caller asks with an explicit true.
 func TestRestoreItemHonoursCleanDestinationOption(t *testing.T) {
-	merge := false
+	merge, replace := false, true
 	cases := []struct {
 		name          string
 		opts          []RestoreItemOptions
 		wantStrayGone bool
 	}{
-		{name: "no options replaces the destination", wantStrayGone: true},
-		{name: "a nil field keeps the default", opts: []RestoreItemOptions{{}}, wantStrayGone: true},
-		{name: "an explicit opt-out merges", opts: []RestoreItemOptions{{CleanDestination: &merge}}},
+		{name: "no options merges into the destination"},
+		{name: "a nil field keeps the default", opts: []RestoreItemOptions{{}}},
+		{name: "an explicit false merges", opts: []RestoreItemOptions{{CleanDestination: &merge}}},
+		{name: "an explicit true replaces the destination", opts: []RestoreItemOptions{{CleanDestination: &replace}}, wantStrayGone: true},
 	}
 
 	for _, tc := range cases {
@@ -156,7 +157,7 @@ func TestRestoreItemHonoursCleanDestinationOption(t *testing.T) {
 				t.Error("the destination should have been replaced, but the pre-existing file survived")
 			}
 			if !tc.wantStrayGone && strayErr != nil {
-				t.Errorf("the opt-out should have merged, but the pre-existing file was deleted: %v", strayErr)
+				t.Errorf("the restore should have merged, but the pre-existing file was deleted: %v", strayErr)
 			}
 		})
 	}

@@ -5102,9 +5102,8 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 // HTTP API exposes as request fields.
 type RestoreItemOptions struct {
 	// CleanDestination replaces the destination's contents rather than
-	// merging into them. Nil means the default — replace, matching the API's
-	// clean_destination — so an automation that wants the old additive
-	// behaviour has to ask for it, but can.
+	// merging into them. Nil means the default — merge, matching the API's
+	// clean_destination (#944) — so clearing always needs an explicit true.
 	CleanDestination *bool
 }
 
@@ -5113,7 +5112,7 @@ type RestoreItemOptions struct {
 // If passphrase is non-empty, .age files are decrypted before restoring.
 // For incremental/differential restore points, the full chain is restored
 // in order (base full → incremental/differential overlays).
-// The destination is replaced unless opts says otherwise (issue #321).
+// The destination is merged into unless opts asks to replace it (#321, #944).
 //
 // Like every untracked restore it refuses with ErrRunnerBusy while a backup,
 // restore or maintenance task holds the runner, rather than run alongside it
@@ -5200,7 +5199,7 @@ func (r *Runner) untrackedRestore(ctx context.Context, restorePoint db.RestorePo
 // approvals: an agent driving it must not be able to approve its own privileged
 // restore, so refusals point the person to the Vault UI.
 func (r *Runner) restoreItem(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, opts ...RestoreItemOptions) error {
-	cleanDestination := true
+	cleanDestination := false
 	for _, o := range opts {
 		if o.CleanDestination != nil {
 			cleanDestination = *o.CleanDestination

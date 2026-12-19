@@ -217,6 +217,14 @@ reason `boot_drive_target`. Deeper folders such as
 `vault recover extract` also checks each item's folder under `--to`, and
 refuses `/proc`, `/sys` and `/dev`.
 
+`POST /jobs/{id}/restore` accepts `clean_destination` (default `false`).
+Set it to `true` to clear each item's restore location before Vault writes
+the backup, which deletes files there that the backup does not hold. Omitted
+or `false`, the restore merges into the location. A partial restore, one with
+`file_paths` for the item, never clears it. Before #944 an omitted
+`clean_destination` meant `true`, so a script that relied on the clear must
+now send `"clean_destination": true`.
+
 `POST /jobs/{id}/restore` accepts `disable_autostart` (default `true`). While
 it is on, Vault sets `startArray="no"` in `config/disk.cfg` in the extracted
 copy after a Flash Drive restore, so the array does not start on its own with
