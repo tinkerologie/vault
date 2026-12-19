@@ -18,9 +18,12 @@ const WRITE_TARGET_LABELS = {
   nvram: () => 'NVRAM',
 }
 
+/** What step 3 says when reading the exact host paths needs the Backup Passphrase (#926). */
+export const PASSPHRASE_FOR_PATHS = 'Enter the Backup Passphrase to see the exact host paths.'
+
 const UNRESOLVED_REASONS = {
-  backup_metadata_locked: 'Enter the encryption passphrase to see the exact paths.',
-  passphrase_required: 'Enter the encryption passphrase to see the exact paths.',
+  backup_metadata_locked: PASSPHRASE_FOR_PATHS,
+  passphrase_required: PASSPHRASE_FOR_PATHS,
   vm_host_unavailable: 'Exact paths could not be checked: the VM host is unavailable.',
   storage_unavailable: 'Exact paths could not be checked: the backup storage is unavailable.',
 }

@@ -26,7 +26,7 @@
   import Tooltip from './Tooltip.svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
   import { restoreAnywaySummary } from '../lib/risky-actions.js'
-  import { restoreTargetFor, clearingRestoreSummary } from '../lib/restore-confirm.js'
+  import { restoreTargetFor, clearingRestoreSummary, PASSPHRASE_FOR_PATHS } from '../lib/restore-confirm.js'
   import { restorePointsLinkFor } from '../lib/jobForm.js'
   import FileTree from './FileTree.svelte'
   import PasswordInput from './PasswordInput.svelte'
@@ -85,8 +85,9 @@
     preflightResult: null,
     preflightRequestId: 0,
     preflightSig: '',
-    // The exact container and VM host paths (#716), fetched beside the
-    // pre-flight: { requestId, sig, status: 'loading' | 'done' | 'failed', items }.
+    // The exact container and VM host paths (#716), fetched on entering
+    // step 3 and whenever the request scope changes (#926):
+    // { requestId, key, status: 'loading' | 'done' | 'failed', items }.
     writeTargets: null,
   })
 
@@ -374,20 +375,54 @@
     return s.preflightRequestId !== 0 && s.preflightSig === getUnitRestoreSig(unit)
   }
 
+  // The scope the pre-flight, the write-targets lookup and the restore
+  // request all send, so the paths shown are the paths the restore writes.
+  function unitScopePayload(unit) {
+    const s = getUnitSettings(unit.jobId)
+    const payload = { items: unitItemNames(unit), item_types: unitItemTypes(unit) }
+    if (s.showDestOverride && s.restoreDestination.trim()) payload.destination = s.restoreDestination.trim()
+    if (s.passphrase) payload.passphrase = s.passphrase
+    return payload
+  }
+
+  function unitHasServerPaths(unit) {
+    return unit.items.some(item => item.type === 'container' || item.type === 'vm')
+  }
+
+  // An encrypted Restore Point needs the Backup Passphrase before its
+  // container and VM configuration can be read (#926).
+  function unitNeedsPassphraseForPaths(unit) {
+    return unit.point?.encryption === 'age' && !getUnitSettings(unit.jobId).passphrase
+  }
+
+  // The write-targets request for a unit, or null when none is needed or
+  // possible. `key` names the Restore Point and the exact body.
+  function writeTargetsRequest(unit) {
+    if (!unit?.point || !unitHasServerPaths(unit) || unitNeedsPassphraseForPaths(unit)) return null
+    const payload = unitScopePayload(unit)
+    return { payload, key: JSON.stringify([unit.point.id, payload]) }
+  }
+
+  // The unit's write targets when they answer its current request.
+  function currentWriteTargets(unit) {
+    const req = writeTargetsRequest(unit)
+    const wt = getUnitSettings(unit.jobId).writeTargets
+    return req && wt?.key === req.key ? wt : null
+  }
+
   async function runPreflight(unit) {
     if (!unit?.point || isUnitPreflightRunning(unit)) return
-    const s = getUnitSettings(unit.jobId)
     const requestId = ++preflightRequestSeq
     updateUnitSetting(unit.jobId, {
       preflightRequestId: requestId,
       preflightResult: null,
       preflightSig: getUnitRestoreSig(unit),
     })
-    const payload = { items: unitItemNames(unit), item_types: unitItemTypes(unit) }
-    if (s.showDestOverride && s.restoreDestination.trim()) payload.destination = s.restoreDestination.trim()
-    if (s.passphrase) payload.passphrase = s.passphrase
-    // Never awaited: a slow or failed path lookup must not hold up the checks.
-    void loadWriteTargets(unit, payload)
+    const payload = unitScopePayload(unit)
+    // A failed or missing path lookup is tried again beside the checks, never
+    // awaited: a slow lookup must not hold up the checks.
+    const wt = currentWriteTargets(unit)
+    if (!wt || wt.status === 'failed') void loadWriteTargets(unit)
     let result
     try {
       result = await api.preflightRestore(unit.jobId, unit.point.id, payload)
@@ -401,25 +436,41 @@
 
   // Fetches the exact host paths of a unit's containers and VMs (#716). A
   // failure only replaces them with the fallback sentence in step 3.
-  async function loadWriteTargets(unit, payload) {
-    if (!unit.items.some(item => item.type === 'container' || item.type === 'vm')) {
-      updateUnitSetting(unit.jobId, { writeTargets: null })
-      return
-    }
+  async function loadWriteTargets(unit) {
+    const req = writeTargetsRequest(unit)
+    if (!req) return
+    const { key, payload } = req
     const requestId = ++preflightRequestSeq
-    const sig = getUnitRestoreSig(unit)
-    updateUnitSetting(unit.jobId, { writeTargets: { requestId, sig, status: 'loading', items: [] } })
+    updateUnitSetting(unit.jobId, { writeTargets: { requestId, key, status: 'loading', items: [] } })
     let next
     try {
       const res = await api.restoreWriteTargets(unit.jobId, unit.point.id, payload)
-      next = { requestId, sig, status: 'done', items: Array.isArray(res?.items) ? res.items : [] }
+      next = { requestId, key, status: 'done', items: Array.isArray(res?.items) ? res.items : [] }
     } catch {
-      next = { requestId, sig, status: 'failed', items: [] }
+      next = { requestId, key, status: 'failed', items: [] }
     }
     if (!destroyed && unitSettings.get(unit.jobId)?.writeTargets?.requestId === requestId) {
       updateUnitSetting(unit.jobId, { writeTargets: next })
     }
   }
+
+  // Step 3 reads the exact host paths on its own as soon as it opens, and
+  // again when the restore location, Restore Point, items or passphrase
+  // change (#926). Typing is debounced; the first lookup of a unit is not.
+  const WRITE_TARGETS_DEBOUNCE_MS = 400
+  $effect(() => {
+    if (step !== 3) return
+    const pending = restoreUnits.filter(unit => {
+      const req = writeTargetsRequest(unit)
+      return req && getUnitSettings(unit.jobId).writeTargets?.key !== req.key
+    })
+    if (pending.length === 0) return
+    const delay = pending.some(unit => getUnitSettings(unit.jobId).writeTargets) ? WRITE_TARGETS_DEBOUNCE_MS : 0
+    const timer = setTimeout(() => {
+      for (const unit of pending) void loadWriteTargets(unit)
+    }, delay)
+    return () => clearTimeout(timer)
+  })
 
   async function runAllPreflights() {
     await Promise.all(restoreUnits.map(unit => runPreflight(unit)))
@@ -1212,15 +1263,8 @@
 
       const payload = {
         restore_point_id: unit.point.id,
-        items: unitItemNames(unit),
-        item_types: unitItemTypes(unit),
+        ...unitScopePayload(unit),
         clean_destination: s.cleanDestination && !unitHasPartialSelection(unit),
-      }
-      if (s.showDestOverride && s.restoreDestination.trim()) {
-        payload.destination = s.restoreDestination.trim()
-      }
-      if (s.passphrase) {
-        payload.passphrase = s.passphrase
       }
       if (s.allowHostPrivileges) payload.allow_host_privileges = true
       if (s.allowUnpinnedImage) payload.allow_unpinned_image = true
@@ -1370,12 +1414,13 @@
   let confirmRestoreAnyway = $state(false)
 
   // Where each item of a unit is restored, and whether clearing deletes files there (#700).
-  // A fresh pre-flight adds the exact container and VM host paths the server
-  // resolved (#716), from the write-targets request sent beside it.
+  // The exact container and VM host paths the server resolved (#716) are
+  // added once the write-targets lookup for the current scope answers (#926).
   function unitTargets(unit) {
     const s = getUnitSettings(unit.jobId)
     const custom = s.showDestOverride ? s.restoreDestination : ''
-    const wt = isUnitPreflightFresh(unit) && s.writeTargets?.sig === getUnitRestoreSig(unit) ? s.writeTargets : null
+    const wt = currentWriteTargets(unit)
+    const needsPassphrase = unitNeedsPassphraseForPaths(unit)
     return unit.items.map(item => {
       const pathsFromServer = item.type === 'container' || item.type === 'vm'
       let preview = null
@@ -1385,8 +1430,8 @@
         key: itemKey(item),
         name: itemDisplayLabel(item),
         typeLabel: itemTypeSingularLabel(item.type),
-        awaitingPaths: pathsFromServer && !wt,
-        loadingPaths: pathsFromServer && wt?.status === 'loading',
+        needsPassphrase: pathsFromServer && needsPassphrase,
+        loadingPaths: pathsFromServer && !needsPassphrase && (!wt || wt.status === 'loading'),
         ...restoreTargetFor(item, custom, preview),
       }
     })
@@ -2097,10 +2142,10 @@
                   {/if}
                   {#if t.unresolved}
                     <span class="block mt-1 text-text-muted">{t.unresolved}</span>
+                  {:else if t.needsPassphrase}
+                    <span class="block mt-1 text-text-muted">{PASSPHRASE_FOR_PATHS}</span>
                   {:else if t.loadingPaths}
                     <span class="block mt-1 text-text-dim">Checking the exact host paths...</span>
-                  {:else if t.awaitingPaths}
-                    <span class="block mt-1 text-text-dim">Run the pre-flight checks to see the exact host paths.</span>
                   {/if}
                   {#if clears}
                     <span class="mt-1 flex items-center gap-1 text-danger font-medium">

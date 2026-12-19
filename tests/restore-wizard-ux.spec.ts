@@ -143,7 +143,8 @@ test.describe('Restore locations and clearing confirmation (#700)', () => {
     await dockerPoint(page).click();
     const targets = page.getByTestId('restore-targets');
     const clearing = page.getByRole('checkbox', { name: /Clear the destination first/ });
-    await expect(targets).toContainText("Each volume's original host path");
+    // The exact host paths show on entering step 3, before any checks (#926).
+    await expect(targets).toContainText('/mnt/user/appdata/plex');
     await expect(clearing).not.toBeChecked();
     await expect(targets).toContainText('Files here that are not in the backup are kept');
     await expect(page.getByText(/will be deleted/)).toHaveCount(0);
@@ -164,7 +165,7 @@ test.describe('Restore locations and clearing confirmation (#700)', () => {
     await expect(targets).toContainText('Files here that are not in the backup are kept');
     await page.getByRole('radio', { name: 'Custom destination' }).check();
     await page.getByLabel('Custom restore destination').fill('/mnt/user/restore-copy');
-    await expect(targets).toContainText('/mnt/user/restore-copy');
+    await expect(targets).toContainText('/mnt/user/restore-copy/plex');
     await page.getByLabel(/I understand the live container/).check();
     await page.getByRole('button', { name: 'Run checks', exact: true }).click();
     await page.getByRole('button', { name: 'Start Restore', exact: true }).click();

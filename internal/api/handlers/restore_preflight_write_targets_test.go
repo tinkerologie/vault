@@ -180,7 +180,10 @@ func TestRestorePointWriteTargets(t *testing.T) {
 	})
 
 	t.Run("invalid requests are refused", func(t *testing.T) {
-		for _, body := range []string{`{`, `{"items":["missing"]}`, `{"items":["app"],"destination":"relative"}`} {
+		// The wizard sends the destination as the user types it (#926), so the
+		// daemon must refuse traversal and paths outside the restore roots.
+		for _, body := range []string{`{`, `{"items":["missing"]}`, `{"items":["app"],"destination":"relative"}`,
+			`{"items":["app"],"destination":"/mnt/user/../../etc"}`, `{"items":["app"],"destination":"/etc"}`} {
 			if w := f.call(f.h.RestorePointWriteTargets, "/write-targets", body); w.Code != http.StatusBadRequest {
 				t.Errorf("%s: status = %d, want 400", body, w.Code)
 			}
