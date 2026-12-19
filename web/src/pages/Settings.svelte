@@ -22,6 +22,7 @@
   import { getSubpath, navigate, onBeforeLeave } from '../lib/router.svelte.js'
   import { snapshot, guardUnload } from '../lib/unsaved.js'
   import { ICONS, ITEM_TYPE_ICONS } from '../lib/icons.js'
+  import InlineNotice from '../components/InlineNotice.svelte'
   import { splitIgnoredItems } from '../lib/protection.js'
   import Switch from '../components/Switch.svelte'
   import NotificationChannels from '../components/notifications/NotificationChannels.svelte'
@@ -1875,7 +1876,7 @@
               {:else}
                 <div class="space-y-3 max-w-sm">
                   <p class="text-sm font-medium text-text">Change encryption key</p>
-                  <p class="text-xs text-warning">Existing encrypted backups will still require the old passphrase to restore.</p>
+                  <InlineNotice tone="warning">Existing encrypted backups will still require the old passphrase to restore.</InlineNotice>
                   <div>
                     <label for="change-pass" class="block text-xs font-medium text-text-muted mb-1">New passphrase</label>
                     <PasswordInput id="change-pass" bind:value={changeNewPass} bind:show={showChangePassphrase} toggleLabel="Show passphrases" class="w-full px-3 py-2 max-lg:min-h-11 text-sm bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted" />
@@ -1958,9 +1959,9 @@
               Keep a copy somewhere other than this server. If the flash drive is lost, deduplicated backups open only with
               this file, or with the Backup Passphrase if one was set when they ran.
             </p>
-            <p class="text-xs text-warning mt-1">Anyone with this file and access to your backup storage can read your deduplicated backups.</p>
+            <InlineNotice tone="warning" class="mt-1">Anyone with this file and access to your backup storage can read your deduplicated backups.</InlineNotice>
             {#if !encryptionEnabled}
-              <p class="text-xs text-danger mt-1">No Backup Passphrase is set, so this file is the only way to open your deduplicated backups if this server is lost.</p>
+              <InlineNotice tone="danger" class="mt-1">No Backup Passphrase is set, so this file is the only way to open your deduplicated backups if this server is lost.</InlineNotice>
             {/if}
           </div>
           {#if !isRemoteKeyClient()}
@@ -2158,10 +2159,7 @@
             </div>
             {@render unsavedNote(dirty.staging, 'staging', 'mt-2')}
             {#if stagingInfo.drill_staging_warning}
-              <p class="mt-2 flex items-start gap-1.5 text-xs text-warning" role="status" data-drill-staging-warning>
-                <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
-                <span>{stagingInfo.drill_staging_warning}. Backups can still use this location.</span>
-              </p>
+              <InlineNotice tone="warning" class="mt-2" role="status" data-drill-staging-warning>{stagingInfo.drill_staging_warning}. Backups can still use this location.</InlineNotice>
             {/if}
             {#if stagingInfo.override && !readOnly}
               <button onclick={resetStagingOverride} disabled={stagingSaving} class="mt-2 text-xs text-vault-text hover:underline">
