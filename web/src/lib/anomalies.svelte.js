@@ -46,27 +46,52 @@ export function setOpenList(list) {
   openList = list || []
 }
 
+// Live events change the list through these pure steps, so a bulk refetch
+// can replay the ones that arrived while it was in flight (#943).
+
+/** @param {any[]} list @param {any} anomaly */
+function withRaised(list, anomaly) {
+  // Avoid duplicates (idempotent on reconnect).
+  return list.some(a => a.id === anomaly.id) ? list : [anomaly, ...list]
+}
+
+/** @param {any[]} list @param {any} anomaly */
+function withUpdated(list, anomaly) {
+  if (TERMINAL_STATES.has(anomaly.state)) return list.filter(a => a.id !== anomaly.id)
+  return list.some(a => a.id === anomaly.id)
+    ? list.map(a => (a.id === anomaly.id ? anomaly : a))
+    : [anomaly, ...list]
+}
+
+/** @param {any[]} list @param {any[]} ids */
+function withAcked(list, ids) {
+  const idSet = new Set(ids)
+  return list.filter(a => !idSet.has(a.id))
+}
+
+/**
+ * Live events seen by each refetch still in flight, oldest first.
+ * @type {Set<Array<(list: any[]) => any[]>>}
+ */
+// eslint-disable-next-line svelte/prefer-svelte-reactivity
+const refetchJournals = new Set()
+
+/** Apply a live event now, and record it for every refetch in flight. */
+function applyLive(step) {
+  openList = step(openList)
+  for (const journal of refetchJournals) journal.push(step)
+}
+
 /** Handle anomaly.raised – prepend to the open list. */
 export function handleAnomalyRaised(anomaly) {
   if (!anomaly) return
-  // Avoid duplicates (idempotent on reconnect).
-  if (openList.some(a => a.id === anomaly.id)) return
-  openList = [anomaly, ...openList]
+  applyLive((list) => withRaised(list, anomaly))
 }
 
 /** Handle anomaly.updated – replace by id; remove if terminal. */
 export function handleAnomalyUpdated(anomaly) {
   if (!anomaly) return
-  if (TERMINAL_STATES.has(anomaly.state)) {
-    openList = openList.filter(a => a.id !== anomaly.id)
-  } else {
-    const idx = openList.findIndex(a => a.id === anomaly.id)
-    if (idx >= 0) {
-      openList = openList.map(a => (a.id === anomaly.id ? anomaly : a))
-    } else {
-      openList = [anomaly, ...openList]
-    }
-  }
+  applyLive((list) => withUpdated(list, anomaly))
 }
 
 let bulkRefetchSeq = 0
@@ -75,28 +100,34 @@ let bulkRefetchSeq = 0
  * Handle anomaly.bulk_resolved – refetch the open list. The payload names a
  * scope and a count, not the ids, so the shared list (Dashboard count and
  * critical health warning, History badges) reloads to drop what resolved
- * (#943). A failed refetch keeps the current list; only the newest of
- * overlapping refetches is applied.
+ * (#943). Live events that arrive while the request is in flight are
+ * replayed on the fetched list, so a newly raised alert is never dropped. A
+ * failed refetch keeps the current list; only the newest of overlapping
+ * refetches is applied.
  * @param {any} _data
  * @param {{ listAnomalies: (filter: object) => Promise<any> }} [client]
  */
 export async function handleBulkResolved(_data, client = api) {
   const seq = ++bulkRefetchSeq
+  /** @type {Array<(list: any[]) => any[]>} */
+  const journal = []
+  refetchJournals.add(journal)
   let list
   try {
     list = await listAllOpenAnomalies(client)
   } catch {
     return
+  } finally {
+    refetchJournals.delete(journal)
   }
-  if (seq === bulkRefetchSeq) openList = list
+  if (seq === bulkRefetchSeq) openList = journal.reduce((acc, step) => step(acc), list)
 }
 
 /** Handle anomaly.bulk_acked – remove acknowledged ids from the open list. */
 export function handleBulkAcked(data) {
   if (!data?.ids?.length) return
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const idSet = new Set(data.ids)
-  openList = openList.filter(a => !idSet.has(a.id))
+  const ids = data.ids
+  applyLive((list) => withAcked(list, ids))
 }
 
 /** Handle baseline.updated – no structural change to anomaly list; callers

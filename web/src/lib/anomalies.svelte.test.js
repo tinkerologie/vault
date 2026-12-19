@@ -232,6 +232,26 @@ describe('anomalies.svelte.js', () => {
       expect(getAnomalies().openList).toEqual([])
     })
 
+    it('anomaly.bulk_resolved keeps live events that arrive while it refetches', async () => {
+      setOpenList([{ id: 1, severity: 'warning' }, { id: 2, severity: 'warning' }, { id: 3, severity: 'info' }])
+      let release
+      const pending = new Promise((resolve) => { release = resolve })
+      const client = { listAnomalies: () => pending }
+
+      const refetch = handleBulkResolved({ destination_id: 3, count: 1 }, client)
+      // The server read its list before these events happened.
+      handleAnomalyRaised({ id: 10, severity: 'critical', state: 'open' })
+      handleAnomalyUpdated({ id: 2, severity: 'critical', state: 'open' })
+      handleAnomalyUpdated({ id: 3, severity: 'info', state: 'resolved' })
+      handleBulkAcked({ ids: [1] })
+      release({ anomalies: [{ id: 1, severity: 'warning' }, { id: 2, severity: 'warning' }, { id: 3, severity: 'info' }] })
+      await refetch
+
+      const list = getAnomalies().openList
+      expect(list.map((a) => a.id).sort()).toEqual([10, 2])
+      expect(list.find((a) => a.id === 2).severity).toBe('critical')
+    })
+
     it('handles anomaly.updated when item was not previously in list', () => {
       handleAnomalyUpdated({ id: 999, severity: 'info', state: 'open' })
       expect(getAnomalies().openList).toHaveLength(1)
