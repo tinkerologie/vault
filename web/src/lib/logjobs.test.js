@@ -7,6 +7,13 @@ describe('groupJobNames (#931)', () => {
       .toEqual({ current: ['Docker', 'Photos'], deleted: ['Archive', 'Old VMs', 'Scratch'] })
   })
 
+  it('handles Job names that match built-in object keys', () => {
+    expect(groupJobNames(['constructor', '__proto__'], [{ id: 1, name: 'constructor' }]))
+      .toEqual({ current: ['constructor'], deleted: ['__proto__'] })
+    expect(groupJobNames(['toString'], [{ id: 1, name: 'toString' }], { toString: [1] }))
+      .toEqual({ current: ['toString'], deleted: [] })
+  })
+
   it('returns null while the current Jobs are unknown, so the list stays flat', () => {
     expect(groupJobNames(['Docker'], null)).toBeNull()
     expect(groupJobNames(['Docker'], undefined)).toBeNull()

@@ -148,6 +148,21 @@ describe('Job ids by name (#931)', () => {
     await store.load()
     expect(store.jobIds).toEqual({ Nightly: [1] })
   })
+
+  it('handles Job names that match built-in object keys', async () => {
+    const rows = ['constructor', '__proto__', 'toString'].map((name, i) => ({
+      id: i + 1, level: 'info', category: 'backup', message: `Backup started ${name}`,
+      details: JSON.stringify({ run_id: i + 1, job_id: i + 1, job_name: name }),
+      created_at: new Date(T0 + (i + 1) * 1000).toISOString(),
+    })).reverse()
+    serve(rows)
+    const store = createUnifiedLogStore()
+    await store.load()
+    expect(store.jobs).toEqual(['__proto__', 'constructor', 'toString'])
+    expect(store.jobIds.constructor).toEqual([1])
+    expect(store.jobIds.__proto__).toEqual([2])
+    expect(store.jobIds.toString).toEqual([3])
+  })
 })
 
 describe('leaving the Logs page (#915)', () => {

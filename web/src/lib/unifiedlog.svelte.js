@@ -774,8 +774,10 @@ export function createUnifiedLogStore(initial = {}) {
     _entries.filter(e => matchesLevel(e) && matchesJob(e) && matchesSearch(e, _search))
   )
 
+  // Keyed by Job name, so no inherited keys: a Job may be called
+  // "constructor" or "__proto__".
   let jobs = $derived.by(() => {
-    const seen = {}
+    const seen = Object.create(null)
     for (const e of _entries) {
       const key = e.jobName || ''
       if (key && !seen[key]) seen[key] = true
@@ -786,7 +788,7 @@ export function createUnifiedLogStore(initial = {}) {
   // The Job ids each Job name's lines carry, so the Job filter can tell a
   // renamed or deleted Job by id rather than by name (#931).
   let jobIds = $derived.by(() => {
-    const byName = {}
+    const byName = Object.create(null)
     for (const e of _entries) {
       if (!e.jobName || e.jobId == null) continue
       const ids = (byName[e.jobName] ??= [])

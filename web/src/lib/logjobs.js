@@ -22,7 +22,8 @@ export function groupJobNames(names, currentJobs, idsByName = {}) {
   const current = []
   const deleted = []
   for (const name of names) {
-    const ids = idsByName[name] || []
+    // Own keys only: a Job may be called "constructor" or "__proto__".
+    const ids = (Object.hasOwn(idsByName, name) && idsByName[name]) || []
     const live = ids.length ? ids.some((id) => liveIds.has(Number(id))) : liveNames.has(name)
     ;(live ? current : deleted).push(name)
   }
