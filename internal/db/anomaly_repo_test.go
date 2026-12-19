@@ -162,12 +162,15 @@ func TestAnomalyRepoGetAnomaly(t *testing.T) {
 	}
 }
 
-// TestAnomalyRepoRefreshOpenAnomaly verifies RefreshOpenAnomaly updates
-// last_seen_at, deviation, and severity, and leaves the rest unchanged.
+// TestAnomalyRepoRefreshOpenAnomaly verifies RefreshOpenAnomaly replaces every
+// per-run field with the latest run's values, so summary, expected, observed
+// and details describe the same run (#921), and leaves first_seen_at alone.
 func TestAnomalyRepoRefreshOpenAnomaly(t *testing.T) {
 	d := setupTestDB(t)
 
 	a := makeAnomaly("fp-refresh")
+	firstExpected := 80.0
+	a.Expected = &firstExpected
 	_, err := d.InsertOpenAnomaly(a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
@@ -179,7 +182,16 @@ func TestAnomalyRepoRefreshOpenAnomaly(t *testing.T) {
 
 	newSeen := open.LastSeenAt.Add(5 * time.Minute)
 	dev := 3.14
-	err = d.RefreshOpenAnomaly(open.ID, 200.0, &dev, newSeen, "critical")
+	expected := 150.0
+	err = d.RefreshOpenAnomaly(open.ID, AnomalyRefresh{
+		Observed:   200.0,
+		Expected:   &expected,
+		Deviation:  &dev,
+		Summary:    "latest summary",
+		Details:    `{"z_score":3.14}`,
+		LastSeenAt: newSeen,
+		Severity:   "critical",
+	})
 	if err != nil {
 		t.Fatalf("RefreshOpenAnomaly: %v", err)
 	}
@@ -190,6 +202,15 @@ func TestAnomalyRepoRefreshOpenAnomaly(t *testing.T) {
 	}
 	if refreshed.Observed != 200.0 {
 		t.Errorf("Observed = %v, want 200.0", refreshed.Observed)
+	}
+	if refreshed.Expected == nil || *refreshed.Expected != 150.0 {
+		t.Errorf("Expected = %v, want &150", refreshed.Expected)
+	}
+	if refreshed.Summary != "latest summary" {
+		t.Errorf("Summary = %q, want the latest run's", refreshed.Summary)
+	}
+	if refreshed.Details != `{"z_score":3.14}` {
+		t.Errorf("Details = %q, want the latest run's", refreshed.Details)
 	}
 	if refreshed.Severity != "critical" {
 		t.Errorf("Severity = %q, want critical", refreshed.Severity)
@@ -984,7 +1005,7 @@ func TestAnomalyRepoListOrder(t *testing.T) {
 		}
 		ids[i] = row.ID
 	}
-	if err := d.RefreshOpenAnomaly(ids[0], 1, nil, time.Now().UTC(), "critical"); err != nil {
+	if err := d.RefreshOpenAnomaly(ids[0], AnomalyRefresh{Observed: 1, LastSeenAt: time.Now().UTC(), Severity: "critical"}); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 

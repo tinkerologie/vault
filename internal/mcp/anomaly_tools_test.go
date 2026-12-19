@@ -206,7 +206,7 @@ func TestListAnomaliesRecentlySeenFirst(t *testing.T) {
 
 	old := seedAnomaly(t, database, "order-old")
 	seedAnomaly(t, database, "order-new")
-	if err := database.RefreshOpenAnomaly(old, 1, nil, time.Now().UTC().Add(time.Minute), "critical"); err != nil {
+	if err := database.RefreshOpenAnomaly(old, db.AnomalyRefresh{Observed: 1, LastSeenAt: time.Now().UTC().Add(time.Minute), Severity: "critical"}); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 

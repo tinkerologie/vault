@@ -474,7 +474,7 @@ func TestAnomalyList_RefreshDuringPagingKeepsRow(t *testing.T) {
 		t.Fatal("expected a next_cursor after the first page")
 	}
 	// want[0] is the oldest row, so it is not on the first page yet.
-	if err := d.RefreshOpenAnomaly(want[0], 1, nil, time.Now(), "info"); err != nil {
+	if err := d.RefreshOpenAnomaly(want[0], db.AnomalyRefresh{Observed: 1, LastSeenAt: time.Now(), Severity: "info"}); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 	for range 10 {
@@ -494,7 +494,7 @@ func TestAnomalyList_RefreshDuringPagingKeepsRow(t *testing.T) {
 func TestAnomalyList_RefreshBeforeFirstPageKeepsOrder(t *testing.T) {
 	h, d := newAnomalyHandler(t)
 	want := seedSameSecondAnomalies(t, d, 7)
-	if err := d.RefreshOpenAnomaly(want[0], 1, nil, time.Now(), "info"); err != nil {
+	if err := d.RefreshOpenAnomaly(want[0], db.AnomalyRefresh{Observed: 1, LastSeenAt: time.Now(), Severity: "info"}); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 
@@ -517,7 +517,7 @@ func TestAnomalyList_RefreshBeforeFirstPageKeepsOrder(t *testing.T) {
 func TestAnomalyList_SnapshotPutsRecentlySeenFirst(t *testing.T) {
 	h, d := newAnomalyHandler(t)
 	ids := seedSameSecondAnomalies(t, d, 3)
-	if err := d.RefreshOpenAnomaly(ids[0], 1, nil, time.Now(), "critical"); err != nil {
+	if err := d.RefreshOpenAnomaly(ids[0], db.AnomalyRefresh{Observed: 1, LastSeenAt: time.Now(), Severity: "critical"}); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 

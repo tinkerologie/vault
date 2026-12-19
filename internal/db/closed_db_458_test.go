@@ -36,11 +36,13 @@ func TestRepoMethodsReturnErrorsOnClosedDB_458(t *testing.T) {
 			_, err := d.CreateActivityLog(ActivityLogEntry{Level: "info", Category: "x", Message: "m"})
 			return err
 		},
-		"ListActivityLogs":         func() error { _, err := d.ListActivityLogs(10, "cat", 5); return err },
-		"DeleteOldActivityLogs":    func() error { return d.DeleteOldActivityLogs(1) },
-		"CapActivityLogs":          func() error { return d.CapActivityLogs(1) },
-		"InsertOpenAnomaly":        func() error { _, err := d.InsertOpenAnomaly(Anomaly{Fingerprint: "f"}); return err },
-		"RefreshOpenAnomaly":       func() error { return d.RefreshOpenAnomaly(id, 1, nil, now, "warning") },
+		"ListActivityLogs":      func() error { _, err := d.ListActivityLogs(10, "cat", 5); return err },
+		"DeleteOldActivityLogs": func() error { return d.DeleteOldActivityLogs(1) },
+		"CapActivityLogs":       func() error { return d.CapActivityLogs(1) },
+		"InsertOpenAnomaly":     func() error { _, err := d.InsertOpenAnomaly(Anomaly{Fingerprint: "f"}); return err },
+		"RefreshOpenAnomaly": func() error {
+			return d.RefreshOpenAnomaly(id, AnomalyRefresh{Observed: 1, LastSeenAt: now, Severity: "warning"})
+		},
 		"GetOpenAnomalyByFinger":   func() error { _, err := d.GetOpenAnomalyByFingerprint("f"); return err },
 		"ResolveOpenAnomalies":     func() error { _, err := d.ResolveOpenAnomaliesForRun(id, []string{"warning"}, now); return err },
 		"AckAnomaly":               func() error { _, err := d.AckAnomaly(id, "ack", "me", "r", now); return err },

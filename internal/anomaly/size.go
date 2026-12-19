@@ -65,7 +65,8 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	observed := float64(ec.JobRun.SizeBytes)
 	runID := ec.JobRun.ID
 
-	k := ec.Sensitivity().K()
+	sens := ec.Sensitivity()
+	k := sens.K()
 
 	// Pre-compute fingerprint and growth factor for all rules.
 	fp := Fingerprint("size_drift", ScopeJob, jobID, "total_bytes")
@@ -83,7 +84,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		} else {
 			dev = growthFactor
 		}
-		details := buildDetails(z, growthFactor, sampleCount)
+		details := buildDetails(detailFields{z, growthFactor, sampleCount, RuleShrink, sens})
 		return []Anomaly{
 			{
 				Fingerprint: fpLow,
@@ -106,7 +107,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// --- Rules A + B: high-side anomaly detection ---
 	// The high side fires ONLY on a real rule. The floor is a pure suppressor
 	// applied after a rule fires, never a trigger.
-	severity, zA := evaluateHighSide(observed, median, mad, k, sizeGrowthMultiplier)
+	severity, zA, rule := evaluateHighSide(observed, median, mad, k, sizeGrowthMultiplier)
 	if severity == "" {
 		return nil, nil
 	}
@@ -126,7 +127,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		dev = growthFactor
 	}
 
-	details := buildDetails(zA, growthFactor, sampleCount)
+	details := buildDetails(detailFields{zA, growthFactor, sampleCount, rule, sens})
 
 	return []Anomaly{
 		{
@@ -174,22 +175,39 @@ func higherSeverity(a, b Severity) Severity {
 	return b
 }
 
+// detailFields are the standard detail fields of a size or duration Anomaly.
+// Rule names the rule that set the severity and Sensitivity the level whose k
+// it was judged against, so the UI can say why without hard-coding k (#921).
+type detailFields struct {
+	ZScore       float64
+	GrowthFactor float64
+	WindowSize   int
+	Rule         string
+	Sensitivity  Sensitivity
+}
+
 // buildDetails marshals the standard detail fields to a JSON string. z_score is
 // 0 when mad == 0 (rule A was disabled). Callers must never pass a non-finite
 // z (Inf/NaN) — json.Marshal cannot encode those; if it ever errors we log a
 // WARN and fall back to "{}" so Details is always valid non-empty JSON.
 // Floats are rounded to 2 decimals so notifications and the UI show
 // human-friendly values (issue #134).
-func buildDetails(zScore, growthFactor float64, windowSize int) string {
+func buildDetails(f detailFields) string {
 	type detailsPayload struct {
 		ZScore       float64 `json:"z_score"`
 		GrowthFactor float64 `json:"growth_factor"`
 		WindowSize   int     `json:"window_size"`
+		Rule         string  `json:"rule"`
+		K            float64 `json:"k"`
+		Sensitivity  string  `json:"sensitivity"`
 	}
 	b, err := json.Marshal(detailsPayload{
-		ZScore:       roundTo(zScore, 2),
-		GrowthFactor: roundTo(growthFactor, 2),
-		WindowSize:   windowSize,
+		ZScore:       roundTo(f.ZScore, 2),
+		GrowthFactor: roundTo(f.GrowthFactor, 2),
+		WindowSize:   f.WindowSize,
+		Rule:         f.Rule,
+		K:            f.Sensitivity.K(),
+		Sensitivity:  string(f.Sensitivity),
 	})
 	if err != nil {
 		log.Printf("WARN anomaly: buildDetails marshal: %v", err)

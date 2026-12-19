@@ -80,7 +80,8 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	jobID := ec.Job.ID
 	observed := float64(*ec.JobRun.DurationSeconds)
 	runID := ec.JobRun.ID
-	k := ec.Sensitivity().K()
+	sens := ec.Sensitivity()
+	k := sens.K()
 
 	const metric = "duration_seconds"
 	fp := Fingerprint("duration_drift", ScopeJob, jobID, metric)
@@ -103,7 +104,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 			zA = ModifiedZScore(observed, median, mad)
 			dev = zA
 		}
-		details := buildDetails(zA, growthFactor, sampleCount)
+		details := buildDetails(detailFields{zA, growthFactor, sampleCount, RuleStall, sens})
 		return []Anomaly{
 			{
 				Fingerprint: fp,
@@ -128,7 +129,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// --- Rules A + B: high-side anomaly detection ---
 	// The high side fires ONLY on a real rule. The floor is a pure suppressor
 	// applied after a rule fires, never a trigger.
-	severity, zA := evaluateHighSide(observed, median, mad, k, durationGrowthMultiplier)
+	severity, zA, rule := evaluateHighSide(observed, median, mad, k, durationGrowthMultiplier)
 	if severity == "" {
 		return nil, nil
 	}
@@ -148,7 +149,7 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 		dev = growthFactor
 	}
 
-	details := buildDetails(zA, growthFactor, sampleCount)
+	details := buildDetails(detailFields{zA, growthFactor, sampleCount, rule, sens})
 
 	return []Anomaly{
 		{
