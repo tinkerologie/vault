@@ -158,10 +158,10 @@
   // URL still selects it, and the dropdown then reads All.
   const levelChoice = $derived(store.levelFilter === 'problems' ? '' : store.levelFilter)
 
-  // Names of the Jobs that exist now, so the Job filter can list deleted
-  // Jobs apart (#931). null until known: the list then stays flat.
-  let currentJobNames = $state.raw(null)
-  const jobGroups = $derived(groupJobNames(store.jobs, currentJobNames))
+  // The Jobs that exist now ({ id, name }), so the Job filter can list
+  // deleted Jobs apart by id (#931). null until known: the list then stays flat.
+  let currentJobs = $state.raw(null)
+  const jobGroups = $derived(groupJobNames(store.jobs, currentJobs, store.jobIds))
 
   onMount(() => {
     let destroyed = false
@@ -175,7 +175,7 @@
     // the history already holds, so a failure just leaves one flat list.
     Promise.resolve()
       .then(() => api.listJobs())
-      .then((list) => { if (!destroyed && Array.isArray(list)) currentJobNames = list.map((j) => j.name) })
+      .then((list) => { if (!destroyed && Array.isArray(list)) currentJobs = list.map((j) => ({ id: j.id, name: j.name })) })
       .catch(() => {})
 
     ;(async () => {

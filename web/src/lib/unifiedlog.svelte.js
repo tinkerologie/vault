@@ -783,6 +783,18 @@ export function createUnifiedLogStore(initial = {}) {
     return Object.keys(seen).sort()
   })
 
+  // The Job ids each Job name's lines carry, so the Job filter can tell a
+  // renamed or deleted Job by id rather than by name (#931).
+  let jobIds = $derived.by(() => {
+    const byName = {}
+    for (const e of _entries) {
+      if (!e.jobName || e.jobId == null) continue
+      const ids = (byName[e.jobName] ??= [])
+      if (!ids.includes(e.jobId)) ids.push(e.jobId)
+    }
+    return byName
+  })
+
   // ---- WS real-time ----
 
   // onArrive(count) hears how many live entries passing the filters each
@@ -868,6 +880,7 @@ export function createUnifiedLogStore(initial = {}) {
     get hasMore() { return _hasMore },
     get pruned() { return _pruned },
     get jobs() { return jobs },
+    get jobIds() { return jobIds },
     get category() { return _category },
     get levelFilter() { return _levelFilter },
     get jobFilter() { return _jobFilter },

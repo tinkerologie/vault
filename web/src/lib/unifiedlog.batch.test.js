@@ -141,6 +141,15 @@ describe('run logs in batches (#915)', () => {
   })
 })
 
+describe('Job ids by name (#931)', () => {
+  it('lists the Job ids each history name carries', async () => {
+    serve(history({ runs: 2 }))
+    const store = createUnifiedLogStore()
+    await store.load()
+    expect(store.jobIds).toEqual({ Nightly: [1] })
+  })
+})
+
 describe('leaving the Logs page (#915)', () => {
   it('aborts the in-flight activity request and ignores its late response', async () => {
     serve(history({ runs: 40 }))
