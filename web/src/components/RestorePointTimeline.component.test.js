@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/svelte'
 
 const embedded = vi.hoisted(() => ({ value: false }))
@@ -221,5 +221,29 @@ describe('RestorePointTimeline colours (#937)', () => {
     expect(markers.differential).toMatch(/\bbg-hue-purple-bg\b/)
     expect(markers.incremental).toMatch(/\bbg-transparent\b.*\bborder-hue-blue-bg\b/)
     for (const cls of Object.values(markers)) expect(cls).not.toMatch(/vault|warning|success/)
+  })
+})
+
+describe('RestorePointTimeline times follow the Unraid time format (#928)', () => {
+  // A local-time timestamp, so the expected hour is the same in every timezone.
+  const afternoon = new Date(2026, 10, 1, 13, 5, 0).toISOString()
+
+  afterEach(() => {
+    delete window.__VAULT_RUNTIME_CONFIG__
+  })
+
+  it('shows am/pm with 12h', () => {
+    window.__VAULT_RUNTIME_CONFIG__ = { timeFormat: '12h' }
+    render(RestorePointTimeline, { points: [point(1, afternoon)], onSelect: vi.fn() })
+    const time = screen.getByText(/^01:05\s(am|pm)$/i)
+    expect(time).toBeTruthy()
+    expect(screen.getByRole('button', { name: /01:05\s(am|pm)/i })).toBeTruthy()
+  })
+
+  it('shows a 24-hour clock with 24h', () => {
+    window.__VAULT_RUNTIME_CONFIG__ = { timeFormat: '24h' }
+    render(RestorePointTimeline, { points: [point(1, afternoon)] })
+    expect(screen.getByText('13:05')).toBeTruthy()
+    expect(screen.queryByText(/\b(am|pm)\b/i)).toBeNull()
   })
 })

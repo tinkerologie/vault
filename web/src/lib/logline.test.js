@@ -1,4 +1,6 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
+import { formatDateTime } from './utils.js'
+import { rowTime } from './tsformat.js'
 import { splitMessageMeta, formatLine, logLine, parseInlineMeta, problemFields, problemSummary, problemFoldKey, rowDetailsLabel, rowStamp } from './logline.js'
 
 describe('splitMessageMeta', () => {
@@ -185,11 +187,23 @@ describe('rowDetailsLabel', () => {
   })
 
   it('tells apart rows at the same time on different days', () => {
-    const first = rowStamp('2026-11-01T10:00:01', '10:00:01')
-    const second = rowStamp('2026-11-02T10:00:01', '10:00:01')
+    const first = rowStamp('2026-11-01T10:00:01')
+    const second = rowStamp('2026-11-02T10:00:01')
     expect(first).not.toBe(second)
-    expect(first).toContain('10:00:01')
-    expect(rowStamp('not a date', '10:00:01')).toBe('10:00:01')
+    expect(rowStamp('not a date')).toBe('')
+  })
+
+  it.each(['12h', '24h', 'auto'])('speaks the same time the row shows and its tooltip carries (%s, #928)', (fmt) => {
+    vi.stubGlobal('window', { __VAULT_RUNTIME_CONFIG__: { timeFormat: fmt } })
+    try {
+      const ts = new Date(2026, 11, 19, 13, 2, 24)
+      expect(rowStamp(ts)).toBe(formatDateTime(ts, { seconds: true }))
+      expect(rowStamp(ts)).toContain(rowTime(ts))
+      if (fmt === '12h') expect(rowStamp(ts)).toMatch(/01:02:24\s(am|pm)/i)
+      if (fmt === '24h') expect(rowStamp(ts)).toContain('13:02:24')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('counts a fold, and copes with no item or time', () => {

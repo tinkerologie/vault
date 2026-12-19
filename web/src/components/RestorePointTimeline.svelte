@@ -1,5 +1,5 @@
 <script>
-  import { formatBytes, formatDate, plural, relTime, itemTypeCountLabel } from '../lib/utils.js'
+  import { formatBytes, formatDate, formatTime, plural, relTime, itemTypeCountLabel } from '../lib/utils.js'
   import { getPointCoverage, getPointContainerImageInfo } from '../lib/restore-plan.js'
   import { resolveRestorePointDestName } from '../lib/multi-dest.js'
   import { isEmbedded } from '../lib/runtime-config.js'
@@ -76,8 +76,9 @@
     if (k === dayKey(new Date(today.getTime() - 86400000))) return 'Yesterday'
     return d.toLocaleDateString([], { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })
   }
+  // The Unraid time format, as History shows it (#928).
   function timeLabel(d) {
-    return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    return formatTime(d)
   }
   // Normalise metadata item count to a number, or null when absent/unknown.
   function itemCountOf(rp) {

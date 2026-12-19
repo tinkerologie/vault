@@ -1,7 +1,14 @@
-import { describe, it, expect } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 import { lineTimestamp, rowTime, dayKey, dayLabel } from './tsformat.js'
 
 describe('lineTimestamp', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('stays 24-hour for copied and exported lines whatever the display setting (#928)', () => {
+    timeFormat('12h')
+    expect(lineTimestamp(new Date(2026, 11, 19, 13, 2, 24))).toBe('2026-12-19 13:02:24')
+  })
+
   it('formats a Date as "YYYY-MM-DD HH:MM:SS" in 24h', () => {
     // Local constructor + local getters → timezone-independent.
     const d = new Date(2026, 7, 19, 14, 23, 1) // Aug 19 2026 14:23:01 local
@@ -18,13 +25,27 @@ describe('lineTimestamp', () => {
   })
 })
 
+function timeFormat(fmt) {
+  vi.stubGlobal('window', { __VAULT_RUNTIME_CONFIG__: { timeFormat: fmt } })
+}
+
 describe('rowTime', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
   it('drops the date — the console shows it once per day separator', () => {
+    timeFormat('24h')
     expect(rowTime('2026-08-25T09:05:03')).toBe('09:05:03')
   })
 
   it('zero-pads so the column stays fixed-width', () => {
+    timeFormat('24h')
     expect(rowTime(new Date(2026, 7, 5, 1, 2, 3))).toBe('01:02:03')
+  })
+
+  it('follows a 12-hour Unraid setting, with a two-digit hour (#928)', () => {
+    timeFormat('12h')
+    // am/pm case is the locale's, so match either.
+    expect(rowTime(new Date(2026, 11, 19, 13, 2, 24))).toMatch(/^01:02:24\s(am|pm)$/i)
   })
 
   it('degrades to a placeholder on an unparseable timestamp', () => {
