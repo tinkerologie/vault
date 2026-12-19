@@ -79,6 +79,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Stop the Dashboard and Restore pages logging a 404 for every container or VM without an icon: container, VM and Job listings now say whether each item has an icon (`has_icon`), and the page asks only for icons that exist. Invalid icon requests still return 404 ([#939](https://github.com/tinkerologie/vault/issues/939)).
 - Leave the Vault version out of the Disaster Recovery summary line when it is unknown, instead of showing "Vault v?" (#933).
 - Resolve open info and warning Anomalies of a Job when its next Backup Run passes every detector cleanly. They previously stayed open until dismissed, because the clean run looked only for Anomalies carrying its own run id. Critical Anomalies, destination Anomalies and Restore Drill Anomalies still stay open, and a detector that fails on the clean run keeps its own Anomalies open ([#942](https://github.com/tinkerologie/vault/issues/942)).
 - Keep the Logs page's **Jump to present** button reachable by keyboard: moving through log lines with Tab scrolls the console and shows the button, which now comes after the lines in the Tab order instead of before them (#914).

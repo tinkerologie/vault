@@ -5,6 +5,7 @@
     "activity_list": {},
     "activity_run_details": {},
     "capacity_check": {},
+    "discovery_containers": {},
     "health_summary": {
       "item_last_backup_at": true
     },
@@ -57,6 +58,21 @@
         "total_bytes": "number",
         "used_bytes": "number"
       }
+    },
+    "discovery_containers": {
+      "available": "boolean",
+      "items": [
+        {
+          "has_icon": "boolean",
+          "name": "string",
+          "settings": {
+            "id": "string",
+            "image": "string",
+            "state": "string"
+          },
+          "type": "string"
+        }
+      ]
     },
     "health_summary": {
       "dead_mans_switch": {
