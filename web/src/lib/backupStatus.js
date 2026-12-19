@@ -107,8 +107,10 @@ function staleSummary(jobs) {
   return `${label} last backed up ${String(last).slice(0, 10)}`
 }
 
-function verdict(state, tone, title, detail, issues = []) {
-  return { state, tone, title, detail, issues, announcement: detail ? `${title}. ${detail}` : title }
+// notes: what the banner still says beside its issue rows, since the rows
+// replace the detail sentence (#920).
+function verdict(state, tone, title, detail, issues = [], notes = []) {
+  return { state, tone, title, detail, issues, notes, announcement: detail ? `${title}. ${detail}` : title }
 }
 
 function setupVerdict({ hasStorage, replica }) {
@@ -221,9 +223,12 @@ export function deriveBackupStatus({
   const issues = attentionIssues({ failures, warnings, skipped, cancelled, unhealthy, stale, unprotected, outOfDate, total, summary, replica, criticalAnomalies })
   if (issues.length > 0) {
     const parts = issues.map((issue) => issue.summary)
+    const notes = []
+    if (waiting) notes.push(waiting)
+    if (unknown) notes.push('Some status data is unavailable')
     if (waiting) parts.push(waiting)
     if (unknown) parts.push('some status data is unavailable')
-    return verdict('attention', failures > 0 || unhealthy.length > 0 ? 'danger' : 'warning', 'Needs attention', parts.join(' · '), bySeverity(issues))
+    return verdict('attention', failures > 0 || unhealthy.length > 0 ? 'danger' : 'warning', 'Needs attention', parts.join(' · '), bySeverity(issues), notes)
   }
 
   if (unknown) {

@@ -104,6 +104,19 @@ describe('StatusBanner', () => {
       expect(screen.queryByText(/ · /, { selector: 'h2 + p' })).toBeNull()
     })
 
+    it('keeps the waiting items and the unknown-status caveat beside the rows', () => {
+      render(StatusBanner, { status: deriveBackupStatus({ ...READY, failures: 1, pending: 2, incomplete: true }) })
+      expect(rows()).toHaveLength(1)
+      const region = screen.getByRole('region', { name: 'Backup status' })
+      expect(within(region).getByText('2 items waiting for first backup')).toBeTruthy()
+      expect(within(region).getByText('Some status data is unavailable')).toBeTruthy()
+    })
+
+    it('adds no note when everything loaded and nothing is waiting', () => {
+      const { container } = render(StatusBanner, { status: deriveBackupStatus({ ...READY, failures: 1 }) })
+      expect(container.querySelector('[data-status-notes]')).toBeNull()
+    })
+
     it('keeps the plain action for a verdict without listed issues', () => {
       render(StatusBanner, { status: deriveBackupStatus({ ...READY, error: true }) })
       expect(screen.queryByRole('list', { name: 'Issues' })).toBeNull()

@@ -54,6 +54,11 @@
             </li>
           {/each}
         </ul>
+        {#if status.notes?.length}
+          <p data-status-notes class="text-sm text-text-muted mt-1.5">
+            {#each status.notes as note, i (note)}{#if i > 0}<span aria-hidden="true"> · </span>{/if}<span>{note}</span>{/each}
+          </p>
+        {/if}
       {:else if status.detail}<p class="text-sm text-text-muted mt-0.5">{status.detail}</p>{/if}
     </div>
   </div>
