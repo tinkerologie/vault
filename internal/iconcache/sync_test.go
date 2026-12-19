@@ -108,9 +108,6 @@ func TestSyncSkipsContainersThatNeedNoFetch(t *testing.T) {
 		_, _ = w.Write(pngIcon)
 	}))
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "cached-icon.gif"), []byte("GIF89a"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	f := New(dir, listOf(
 		Source{Name: "local", URL: srv.URL + "/l.png"},
 		Source{Name: "cached", URL: srv.URL + "/c.png"},
@@ -118,6 +115,10 @@ func TestSyncSkipsContainersThatNeedNoFetch(t *testing.T) {
 		Source{Name: "../escape", URL: srv.URL + "/e.png"},
 		Source{Name: "fresh", URL: srv.URL + "/f.png"},
 	), allowOnly(srv), trusting(srv), WithSkip(func(name string) bool { return name == "local" }))
+	if err := f.fetch(context.Background(), Source{Name: "cached", URL: srv.URL + "/c.png"}); err != nil {
+		t.Fatalf("seeding the cached icon: %v", err)
+	}
+	hits.Store(0)
 	f.Sync(context.Background())
 
 	if hits.Load() != 1 {
@@ -239,7 +240,81 @@ func TestSyncReportsAnUnusableCacheDirectory(t *testing.T) {
 	if hits.Load() != 0 {
 		t.Errorf("fetched %d icons with no usable cache directory", hits.Load())
 	}
-	if New(filepath.Join(file, "sub"), nil).cached("app") {
+	if New(filepath.Join(file, "sub"), nil).cachedFrom("app", "https://example/a.png") {
 		t.Error("cached reported an icon in a missing directory")
+	}
+}
+
+// gifIcon is a GIF, so a refetch from a new URL can be told apart from the
+// PNG it replaces.
+var gifIcon = append([]byte("GIF89a"), bytes.Repeat([]byte{1}, 32)...)
+
+// An edited icon URL, or a reused container name, replaces the cached icon:
+// the cache serves only an icon fetched from the container's current URL.
+func TestSyncRefetchesWhenTheCachedIconsURLChanges(t *testing.T) {
+	var hits atomic.Int32
+	srv := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/new.gif" {
+			_, _ = w.Write(gifIcon)
+			return
+		}
+		_, _ = w.Write(pngIcon)
+	}))
+	dir := t.TempDir()
+	src := Source{Name: "app", URL: srv.URL + "/old.png"}
+	f := New(dir, func(context.Context) ([]Source, error) { return []Source{src}, nil }, allowOnly(srv), trusting(srv))
+
+	f.Sync(context.Background())
+	f.Sync(context.Background())
+	if hits.Load() != 1 {
+		t.Fatalf("an unchanged URL was fetched %d times, want 1", hits.Load())
+	}
+
+	src.URL = srv.URL + "/new.gif"
+	f.Sync(context.Background())
+	if hits.Load() != 2 {
+		t.Fatalf("after the URL changed the server got %d requests in total, want 2", hits.Load())
+	}
+	if names := dirNames(t, dir); len(names) != 1 || names[0] != "app-icon.gif" {
+		t.Fatalf("cache holds %v, want only app-icon.gif from the new URL", names)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "app-icon.gif"))
+	if err != nil || !bytes.Equal(got, gifIcon) {
+		t.Fatalf("cached icon = %d bytes, %v; want the new URL's GIF", len(got), err)
+	}
+}
+
+// The icon of a container that no longer exists, or no longer has an icon
+// URL, leaves the cache, so a later container with the same name cannot
+// show it.
+func TestSyncPrunesIconsOfContainersThatAreGone(t *testing.T) {
+	var hits atomic.Int32
+	srv := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(pngIcon)
+	}))
+	dir := t.TempDir()
+	srcs := []Source{
+		{Name: "keep", URL: srv.URL + "/k.png"},
+		{Name: "gone", URL: srv.URL + "/g.png"},
+		{Name: "nourl", URL: srv.URL + "/n.png"},
+	}
+	f := New(dir, func(context.Context) ([]Source, error) { return srcs, nil }, allowOnly(srv), trusting(srv))
+	f.Sync(context.Background())
+	if got := len(dirNames(t, dir)); got != 3 {
+		t.Fatalf("cached %d icons, want 3", got)
+	}
+
+	srcs = []Source{srcs[0], {Name: "nourl", URL: ""}}
+	f.Sync(context.Background())
+	if names := dirNames(t, dir); len(names) != 1 || names[0] != "keep-icon.png" {
+		t.Fatalf("cache holds %v, want only keep-icon.png", names)
+	}
+	if hits.Load() != 3 {
+		t.Errorf("server got %d requests, want 3: the kept icon is not refetched", hits.Load())
+	}
+	if all, _ := os.ReadDir(dir); len(all) != 2 {
+		t.Errorf("cache dir holds %d entries, want the kept icon and its source record", len(all))
 	}
 }

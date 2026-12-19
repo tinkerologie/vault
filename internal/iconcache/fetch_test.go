@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -46,6 +47,8 @@ func newTLSServer(t *testing.T, h http.Handler) *httptest.Server {
 	return srv
 }
 
+// dirNames lists dir's files except the "-icon.src" source records the
+// cache keeps beside each icon.
 func dirNames(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -54,7 +57,9 @@ func dirNames(t *testing.T, dir string) []string {
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		names = append(names, e.Name())
+		if !strings.HasSuffix(e.Name(), "-icon"+sourceExt) {
+			names = append(names, e.Name())
+		}
 	}
 	return names
 }

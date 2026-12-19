@@ -167,7 +167,7 @@ func (f *Fetcher) fetch(ctx context.Context, src Source) error {
 	if !ok {
 		return fmt.Errorf("icon from %s is not PNG, JPEG, GIF or WebP", u.Host)
 	}
-	return f.store(name, data, ext)
+	return f.store(name, src.URL, data, ext)
 }
 
 // unwrapURLError drops *url.Error's wrapper, whose message repeats the full
@@ -180,32 +180,52 @@ func unwrapURLError(err error) error {
 	return err
 }
 
-// store writes data as "<name>-icon<ext>" through a temporary file and a
-// rename, so a reader never sees a partial icon. name has already passed
-// safepath.NormalizeComponent, and every path is resolved inside an
-// os.Root for the cache directory.
-func (f *Fetcher) store(name string, data []byte, ext string) error {
-	final := name + "-icon" + ext
-	tmp := ".tmp-" + rand.Text()
-
+// store writes data as "<name>-icon<ext>", drops the name's icon in any
+// other format, and records the source URL's tag beside it, each file
+// through a temporary file and a rename, so a reader never sees a partial
+// icon. The tag is written last: a crash before it leaves an icon that the
+// next sync prunes and fetches again. name has already passed
+// safepath.NormalizeComponent, and every path is resolved inside an os.Root
+// for the cache directory.
+func (f *Fetcher) store(name, rawURL string, data []byte, ext string) error {
 	root, err := os.OpenRoot(f.dir)
 	if err != nil {
 		return fmt.Errorf("opening icon cache: %w", err)
 	}
 	defer func() { _ = root.Close() }()
+	if err := writeAtomic(root, name+"-icon"+ext, data); err != nil {
+		return fmt.Errorf("publishing icon: %w", err)
+	}
+	for _, other := range rasterExts {
+		if other != ext {
+			if err := root.Remove(name + "-icon" + other); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("removing replaced icon: %w", err)
+			}
+		}
+	}
+	if err := writeAtomic(root, name+"-icon"+sourceExt, []byte(sourceTag(rawURL))); err != nil {
+		return fmt.Errorf("recording icon source: %w", err)
+	}
+	return nil
+}
+
+// writeAtomic writes data to final inside root through a temporary file and
+// a rename.
+func writeAtomic(root *os.Root, final string, data []byte) error {
+	tmp := ".tmp-" + rand.Text()
 	file, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("creating temp icon: %w", err)
+		return fmt.Errorf("creating temp file: %w", err)
 	}
 	_, werr := file.Write(data)
 	cerr := file.Close()
 	if err := errors.Join(werr, cerr); err != nil {
 		_ = root.Remove(tmp)
-		return fmt.Errorf("writing temp icon: %w", err)
+		return fmt.Errorf("writing temp file: %w", err)
 	}
 	if err := root.Rename(tmp, final); err != nil {
 		_ = root.Remove(tmp)
-		return fmt.Errorf("publishing icon: %w", err)
+		return fmt.Errorf("renaming temp file: %w", err)
 	}
 	return nil
 }
