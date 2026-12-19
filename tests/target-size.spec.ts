@@ -180,14 +180,14 @@ const SCENARIOS: Scenario[] = [
     ],
   },
   {
-    // The header view toggles (#888).
+    // The header view toggles (#888), with short labels on a phone (#923).
     name: 'Logs',
     hash: '#/logs',
     heading: 'Logs',
     expected: [
-      { role: 'button', name: 'Wrap: off' },
-      { role: 'button', name: 'Collapse: on' },
-      { role: 'button', name: 'Details: off' },
+      { role: 'button', name: 'Wrap' },
+      { role: 'button', name: 'Collapse' },
+      { role: 'button', name: 'Details' },
       { role: 'button', name: 'More log actions' },
     ],
   },

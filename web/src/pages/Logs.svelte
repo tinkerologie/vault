@@ -19,6 +19,7 @@
   import Spinner from '../components/Spinner.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
+  import Toast from '../components/Toast.svelte'
   import LogRowDetails from '../components/LogRowDetails.svelte'
   import LoadError from '../components/LoadError.svelte'
   import { createArrivalAnnouncer } from '../lib/logannounce.js'
@@ -32,6 +33,7 @@
   // Filters live in the hash query (#693): level, category, job and search
   // survive a reload, a shared link and Back.
   const ROUTE = '/logs'
+  const WRAP_KEY = 'vault-logs-wrap' // 'on' or 'off' once the user has toggled Wrap (#923)
   const FILTER_DEFAULTS = { level: '', category: '', job: '', q: '' }
   function urlFilters() {
     const params = readHashFilters(ROUTE)
@@ -83,7 +85,20 @@
   let moreButton = $state(null)
   let newCount = $state(0)
   let followOffMarker = null
-  let wrap = $state(false) // console-wide line wrapping for message text (#328 round 2)
+  // Phones are below Tailwind's `sm` (640 px), the breakpoint the page's
+  // classes use. There Wrap starts on, because the cut lines are the long ones
+  // that name the item, and Copy and Export move into the ⋮ menu (#923).
+  const phoneQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 639px)') : null
+  let phone = $state(phoneQuery?.matches ?? false)
+  $effect(() => {
+    if (!phoneQuery) return
+    const onChange = (e) => { phone = e.matches }
+    phoneQuery.addEventListener('change', onChange)
+    return () => phoneQuery.removeEventListener('change', onChange)
+  })
+  // Console-wide line wrapping for message text (#328 round 2). A choice the
+  // user made wins over the width default (#923).
+  let wrap = $state(readWrapChoice() ?? phone)
   let focusedId = $state(null) // row highlighted to mark the user's focus (#328 r3 #7)
   let copiedAll = $state(false) // transient confirmation for copy-all (#328 r3 #14)
   let expanded = $state.raw(new Set()) // entries whose row is open inline (#534)
@@ -442,7 +457,7 @@
     }
   }
 
-  const toggleWrap = () => anchoredReflow(() => { wrap = !wrap })
+  const toggleWrap = () => anchoredReflow(() => { wrap = !wrap; saveWrapChoice(wrap) })
   const toggleCollapse = () => anchoredReflow(() => { collapse = !collapse })
   const toggleMeta = () => anchoredReflow(() => { showMeta = !showMeta })
 
@@ -647,6 +662,28 @@
     }
   }
 
+  // From the ⋮ menu the button's own "Copied" would vanish with the menu, so
+  // the result is a toast once focus is back on ⋮ (#923).
+  let toast = $state({ message: '', type: 'info', key: 0 })
+  async function copyFromMenu() {
+    const lines = formatLogLines()
+    closeMore()
+    const ok = await copyText(lines.join('\n'))
+    toast = ok
+      ? { message: `Copied ${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`, type: 'success', key: toast.key + 1 }
+      : { message: 'Could not copy the logs', type: 'error', key: toast.key + 1 }
+  }
+
+  function exportFromMenu() {
+    closeMore()
+    exportLogs()
+  }
+
+  function closeMore() {
+    moreOpen = false
+    moreButton?.focus()
+  }
+
   function exportLogs() {
     const lines = formatLogLines()
     const blob = new Blob([lines.join('\n')], { type: 'text/plain' })
@@ -684,14 +721,35 @@
       purging = false
     }
   }
+
+  // Brave Shields, Safari private mode and sandboxed iframes can throw on any
+  // localStorage access (see theme.svelte.js): without storage the width
+  // default applies and the toggle still works for this visit.
+  function readWrapChoice() {
+    try {
+      const saved = localStorage.getItem(WRAP_KEY)
+      return saved === 'on' ? true : saved === 'off' ? false : null
+    } catch {
+      return null
+    }
+  }
+
+  function saveWrapChoice(on) {
+    try {
+      localStorage.setItem(WRAP_KEY, on ? 'on' : 'off')
+    } catch { /* storage blocked: keep the choice for this visit only */ }
+  }
 </script>
+
+<Toast message={toast.message} type={toast.type} key={toast.key} />
 
 <div>
   <!-- Header -->
   <div class="flex flex-col gap-3 mb-5 sm:flex-row sm:items-center sm:justify-between">
     <div class="shrink-0">
       <h1 class="text-2xl font-bold text-text">Logs</h1>
-      <p class="text-sm text-text-muted mt-1">Unified activity and run-log output</p>
+      <!-- On a phone the console needs the height more than the page needs a subtitle (#923). -->
+      <p class="text-sm text-text-muted mt-1 max-sm:hidden">Unified activity and run-log output</p>
       <!-- Always rendered, so the header keeps its height when the load ends.
            Screen readers get this from the status at the end of the page. -->
       <p class="min-h-4 mt-0.5 text-xs leading-4 text-text-muted" data-history-loading aria-hidden="true">{historyLoading ? 'Loading older history…' : ''}</p>
@@ -701,19 +759,23 @@
         <button onclick={toggleWrap} aria-pressed={wrap}
           class="px-3 py-2 text-sm transition-colors flex items-center gap-1.5 {toggleClass(wrap)}" title="Toggle line wrapping">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h10m-10 6h10M17 15l3-3-3-3"/></svg>
-          Wrap: {wrap ? 'on' : 'off'}
+          <!-- One flex item, so the accessible name stays "Wrap: on" from sm up. -->
+          <span>Wrap<span class="max-sm:hidden" data-toggle-state>: {wrap ? 'on' : 'off'}</span></span>
         </button>
         <button onclick={toggleCollapse} aria-pressed={collapse}
           class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {toggleClass(collapse)}" title="Fold consecutive repeats of the same line into one row (off while Details is on)">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
-          Collapse: {collapse ? 'on' : 'off'}
+          <!-- One flex item, so the accessible name stays "Collapse: on" from sm up. -->
+          <span>Collapse<span class="max-sm:hidden" data-toggle-state>: {collapse ? 'on' : 'off'}</span></span>
         </button>
         <button onclick={toggleMeta} aria-pressed={showMeta}
           class="px-3 py-2 border-l border-border text-sm transition-colors flex items-center gap-1.5 {toggleClass(showMeta)}" title="Show the key=value metadata tail on each line">
           <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg>
-          Details: {showMeta ? 'on' : 'off'}
+          <!-- One flex item, so the accessible name stays "Details: on" from sm up. -->
+          <span>Details<span class="max-sm:hidden" data-toggle-state>: {showMeta ? 'on' : 'off'}</span></span>
         </button>
       </div>
+      {#if !phone}
       <button onclick={copyAllLogs} disabled={store.filtered.length === 0}
         class="px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text-muted hover:text-text transition-colors flex items-center gap-1.5 disabled:opacity-40" title="Copy all filtered logs">
         {#if copiedAll}
@@ -729,7 +791,9 @@
         <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.fileDownload}/></svg>
         Export
       </button>
-      {#if !isReplicaMode()}
+      {/if}
+      <!-- A replica can't purge, so at sm and up it has nothing to put here. -->
+      {#if phone || !isReplicaMode()}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
           class="relative"
@@ -750,6 +814,32 @@
           </button>
           {#if moreOpen}
             <div role="menu" aria-label="More log actions" class="absolute right-0 mt-1.5 w-44 rounded-lg bg-surface-2 border border-border shadow-lg py-1 z-30">
+              {#if phone}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={copyFromMenu}
+                  disabled={store.filtered.length === 0}
+                  class="w-full px-3 py-2 min-h-11 text-left text-sm text-text hover:bg-surface-3 transition-colors flex items-center gap-2 disabled:opacity-40"
+                >
+                  <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.copy}/></svg>
+                  Copy all
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={exportFromMenu}
+                  disabled={store.filtered.length === 0}
+                  class="w-full px-3 py-2 min-h-11 text-left text-sm text-text hover:bg-surface-3 transition-colors flex items-center gap-2 disabled:opacity-40"
+                >
+                  <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.fileDownload}/></svg>
+                  Export
+                </button>
+              {/if}
+              {#if phone && !isReplicaMode()}
+                <div role="separator" class="my-1 h-px bg-border"></div>
+              {/if}
+              {#if !isReplicaMode()}
               <button
                 type="button"
                 role="menuitem"
@@ -760,6 +850,7 @@
                 <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.trash}/></svg>
                 Purge all logs…
               </button>
+              {/if}
             </div>
           {/if}
         </div>
@@ -971,7 +1062,7 @@
               <span class="shrink-0 w-[7ch] truncate text-text-muted" title={entry.category}>{entry.category}</span>
               <span class="min-w-0 flex-1 flex items-center gap-1.5 max-sm:order-last max-sm:basis-full max-sm:pl-8 max-sm:pb-1">
                 <!-- On a phone the cause is the reason the row exists, so it wraps there. -->
-                <span class={`${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-nowrap overflow-hidden text-ellipsis'} ${summary ? 'max-sm:whitespace-pre-wrap max-sm:break-words' : ''} shrink-0 max-w-full ${st.text} ${entry.type === 'summary' ? 'font-medium' : ''}`} title={text}>
+                <span data-log-message class={`${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-nowrap overflow-hidden text-ellipsis'} ${summary ? 'max-sm:whitespace-pre-wrap max-sm:break-words' : ''} shrink-0 max-w-full ${st.text} ${entry.type === 'summary' ? 'font-medium' : ''}`} title={text}>
                   {text}
                 </span>
                 {#if row.repeat > 1}
