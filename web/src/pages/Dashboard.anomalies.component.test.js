@@ -61,7 +61,7 @@ vi.mock('../lib/router.svelte.js', () => ({
 }))
 
 import Dashboard from './Dashboard.svelte'
-import { setOpenList } from '../lib/anomalies.svelte.js'
+import { handleBulkResolved, setOpenList } from '../lib/anomalies.svelte.js'
 
 const anomaly = (id, severity, lastSeen = '2025-10-01T00:00:00Z') => ({
   id, severity, state: 'open', detector: 'duration_drift', summary: `anomaly ${id}`,
@@ -125,5 +125,17 @@ describe('Dashboard open critical anomalies (#889)', () => {
     expect(await screen.findByText('Backups healthy')).toBeTruthy()
     expect(screen.queryByText(/critical anomal/)).toBeNull()
     expect(api.listAnomalies).not.toHaveBeenCalled()
+  })
+
+  it('drops a critical anomaly a trend pass resolved, live (#943)', async () => {
+    api.listAnomalies.mockResolvedValue({ anomalies: [anomaly(1, 'critical')], next_cursor: '' })
+    render(Dashboard)
+    expect(await screen.findByText(/1 critical anomaly open/)).toBeTruthy()
+
+    api.listAnomalies.mockResolvedValue({ anomalies: [], next_cursor: '' })
+    await handleBulkResolved({ destination_id: 1, count: 1 })
+
+    expect(await screen.findByText('Backups healthy')).toBeTruthy()
+    expect(screen.queryByText(/critical anomal/)).toBeNull()
   })
 })

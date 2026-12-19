@@ -5,6 +5,8 @@
  * and read reactive state via the returned getters.
  */
 
+import { api } from './api.js'
+
 /** @type {any[]} */
 let openList = $state([])
 
@@ -67,12 +69,26 @@ export function handleAnomalyUpdated(anomaly) {
   }
 }
 
-/** Handle anomaly.bulk_resolved – no-op on shared state. The bulk_resolved
- *  event is a server-side change whose precise effect on the open list is
- *  not fully described by the event payload, so components that care refetch
- *  via their own bulk_resolved WS listeners. */
-export function handleBulkResolved(/* _data */) {
-  // intentionally a no-op
+let bulkRefetchSeq = 0
+
+/**
+ * Handle anomaly.bulk_resolved – refetch the open list. The payload names a
+ * scope and a count, not the ids, so the shared list (Dashboard count and
+ * critical health warning, History badges) reloads to drop what resolved
+ * (#943). A failed refetch keeps the current list; only the newest of
+ * overlapping refetches is applied.
+ * @param {any} _data
+ * @param {{ listAnomalies: (filter: object) => Promise<any> }} [client]
+ */
+export async function handleBulkResolved(_data, client = api) {
+  const seq = ++bulkRefetchSeq
+  let list
+  try {
+    list = await listAllOpenAnomalies(client)
+  } catch {
+    return
+  }
+  if (seq === bulkRefetchSeq) openList = list
 }
 
 /** Handle anomaly.bulk_acked – remove acknowledged ids from the open list. */

@@ -195,8 +195,41 @@ describe('anomalies.svelte.js', () => {
       setOpenList([])
     })
 
-    it('handles anomaly.bulk_resolved without throwing', () => {
-      expect(() => handleBulkResolved()).not.toThrow()
+    it('anomaly.bulk_resolved refetches the open list so resolved rows drop out (#943)', async () => {
+      setOpenList([
+        { id: 1, severity: 'critical', scope_kind: 'destination', scope_id: 3 },
+        { id: 2, severity: 'warning', scope_kind: 'job', scope_id: 9 },
+      ])
+      const client = { listAnomalies: async () => ({ anomalies: [{ id: 2, severity: 'warning', scope_kind: 'job', scope_id: 9 }] }) }
+
+      await handleBulkResolved({ destination_id: 3, count: 1 }, client)
+
+      expect(getAnomalies().openList.map((a) => a.id)).toEqual([2])
+      expect(getAnomalyCounts().critical).toBe(0)
+    })
+
+    it('anomaly.bulk_resolved keeps the list when the refetch fails', async () => {
+      setOpenList([{ id: 1, severity: 'critical' }])
+      const client = { listAnomalies: async () => { throw new Error('down') } }
+
+      await handleBulkResolved({ destination_id: 3, count: 1 }, client)
+
+      expect(getAnomalies().openList.map((a) => a.id)).toEqual([1])
+    })
+
+    it('anomaly.bulk_resolved applies only the newest of overlapping refetches', async () => {
+      setOpenList([{ id: 1, severity: 'critical' }, { id: 2, severity: 'warning' }])
+      let releaseFirst
+      const first = new Promise((resolve) => { releaseFirst = resolve })
+      const slow = { listAnomalies: () => first }
+      const fast = { listAnomalies: async () => ({ anomalies: [] }) }
+
+      const a = handleBulkResolved({ destination_id: 3, count: 1 }, slow)
+      await handleBulkResolved({ destination_id: 3, count: 1 }, fast)
+      releaseFirst({ anomalies: [{ id: 1, severity: 'critical' }] })
+      await a
+
+      expect(getAnomalies().openList).toEqual([])
     })
 
     it('handles anomaly.updated when item was not previously in list', () => {

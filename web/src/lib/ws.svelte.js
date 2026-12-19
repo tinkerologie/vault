@@ -185,7 +185,7 @@ async function pollAnomalies() {
     if (goneAnomalies.length > ANOMALY_POLL_MAX_QUEUED) {
       // Too many to report one by one. bulk_acked makes the Anomalies page
       // reload and drops these ids from the shared list; bulk_resolved would
-      // also make the Dashboard card swap this complete list for one page.
+      // refetch the whole open list again for nothing.
       emitMessage({ type: 'anomaly.bulk_acked', data: { ids: goneAnomalies } })
       goneAnomalies = []
     }

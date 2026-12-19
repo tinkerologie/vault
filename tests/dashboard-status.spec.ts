@@ -763,3 +763,24 @@ test('an open Dashboard refreshes live when storage_health arrives over WebSocke
   await expect(title(page)).toHaveText('Backups healthy');
   await expect(banner(page)).not.toContainText('is unhealthy');
 });
+
+test('a critical anomaly a trend pass resolved leaves the banner live (#943)', async ({ page }) => {
+  const critical = {
+    id: 71, severity: 'critical', state: 'open', detector: 'capacity_trajectory', metric: 'free_bytes_eta_days',
+    summary: '"Local" is on track to run out of free space in about 2 days.', scope_kind: 'destination', scope_id: 1,
+    first_seen_at: '2026-12-01T00:00:00Z', last_seen_at: '2026-12-01T00:00:00Z',
+  };
+  let open: Record<string, unknown>[] = [critical];
+  let socket: WebSocketRoute | undefined;
+  await setupVaultMockApi(page, HEALTHY);
+  await page.routeWebSocket('**/api/v1/ws', (ws) => { socket = ws; });
+  await page.route((url) => url.pathname === '/api/v1/anomalies', (route) => route.fulfill(json({ anomalies: open, next_cursor: '' })));
+  await page.goto('/#/');
+  await expect(banner(page)).toContainText('1 critical anomaly open');
+  await expect.poll(() => socket).toBeDefined();
+
+  open = [];
+  socket!.send(JSON.stringify({ type: 'anomaly.bulk_resolved', data: { destination_id: 1, count: 1 } }));
+  await expect(title(page)).toHaveText('Backups healthy');
+  await expect(banner(page)).not.toContainText('critical anomal');
+});
