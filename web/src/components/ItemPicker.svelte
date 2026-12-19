@@ -616,7 +616,7 @@
                   >
                 {/if}
               </div>
-              <ItemIcon type="container" name={container.name} size="md" />
+              <ItemIcon type="container" name={container.name} hasIcon={container.has_icon === true} size="md" />
               <div class="flex-1 min-w-0">
                 <div class="text-sm font-medium text-text truncate">{container.name}</div>
                 <div class="text-xs text-text-muted truncate">
@@ -675,7 +675,7 @@
                   >
                 {/if}
               </div>
-              <ItemIcon type="vm" name={vm.name} size="md" />
+              <ItemIcon type="vm" name={vm.name} hasIcon={vm.has_icon === true} size="md" />
               <div class="flex-1 min-w-0">
                 <div class="text-sm font-medium text-text truncate">{vm.name}</div>
                 <div class="text-xs text-text-muted">Virtual Machine</div>
