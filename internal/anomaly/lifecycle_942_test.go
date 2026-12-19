@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -149,5 +150,85 @@ func TestEvaluateRun942_OtherJobUntouched(t *testing.T) {
 	}
 	if got := countEvents(t, hub, "anomaly.bulk_resolved"); got != 0 {
 		t.Errorf("anomaly.bulk_resolved events = %d, want 0", got)
+	}
+}
+
+// timedRun adds a run of jobID with the given status, completed items and
+// wall-clock duration, and returns its id.
+func timedRun(t *testing.T, d *db.DB, jobID int64, status string, itemsDone, seconds int) int64 {
+	t.Helper()
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running", BackupType: "full", RunType: "backup"})
+	if err != nil {
+		t.Fatalf("CreateJobRun: %v", err)
+	}
+	if _, err := d.Exec(
+		`UPDATE job_runs SET status=?, items_done=?, size_bytes=1024,
+		 started_at=datetime('now', ?), completed_at=datetime('now') WHERE id=?`,
+		status, itemsDone, fmt.Sprintf("-%d seconds", seconds), runID,
+	); err != nil {
+		t.Fatalf("update run: %v", err)
+	}
+	return runID
+}
+
+// durationWarningSetup registers only the real duration detector, seeds a
+// baseline of samples runs with a 100 s median, and opens a duration_drift
+// warning from an earlier run. It returns the evaluator, Job id and the
+// warning's fingerprint.
+func durationWarningSetup(t *testing.T, samples int) (*Evaluator, *db.DB, int64, string) {
+	t.Helper()
+	d := openTestDB(t)
+	reg := &Registry{}
+	reg.Register(NewDurationDriftDetector())
+	ev := newEvaluatorWithBroadcaster(d, &recordingBroadcaster{}, reg, NewFakeClock(time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)))
+
+	jobID, run1 := seedJobAndRun(t, d)
+	if err := d.UpsertJobBaseline(db.JobBaseline{
+		JobID: jobID, SampleCount: samples, BytesMedian: 1024, BytesMAD: 10,
+		DurationMedian: 100, DurationMAD: 10,
+	}); err != nil {
+		t.Fatalf("UpsertJobBaseline: %v", err)
+	}
+	warn := stubAnomaly("duration_drift", SeverityWarning, jobID, run1, "duration_seconds")
+	ev.persist(warn)
+	if !isOpen(t, d, warn.Fingerprint) {
+		t.Fatal("seeded duration_drift warning is not open")
+	}
+	return ev, d, jobID, warn.Fingerprint
+}
+
+// TestEvaluateRun942_SkippedDetectorDoesNotResolve: a duration detector that
+// had no signal for the run (no work done, a failed or cancelled run, or a
+// cold-start baseline) did not score it, so its earlier warning stays open.
+func TestEvaluateRun942_SkippedDetectorDoesNotResolve(t *testing.T) {
+	cases := []struct {
+		name      string
+		samples   int
+		status    string
+		itemsDone int
+	}{
+		{"failed run with no items done", 20, "failed", 0},
+		{"failed run with items done", 20, "failed", 1},
+		{"cancelled run", 20, "cancelled", 1},
+		{"cold-start baseline", 3, "completed", 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev, d, jobID, fp := durationWarningSetup(t, tc.samples)
+			ev.evaluateRun(timedRun(t, d, jobID, tc.status, tc.itemsDone, 100))
+			if !isOpen(t, d, fp) {
+				t.Error("duration_drift warning resolved by a run the detector did not score")
+			}
+		})
+	}
+}
+
+// TestEvaluateRun942_ScoredCleanRunResolves: a completed run the duration
+// detector scored inside its usual range resolves the earlier warning.
+func TestEvaluateRun942_ScoredCleanRunResolves(t *testing.T) {
+	ev, d, jobID, fp := durationWarningSetup(t, 20)
+	ev.evaluateRun(timedRun(t, d, jobID, "completed", 1, 100))
+	if isOpen(t, d, fp) {
+		t.Error("duration_drift warning still open after a scored clean run, want resolved")
 	}
 }

@@ -163,8 +163,9 @@ func (e *Evaluator) evaluateRun(runID int64) {
 	// Auto-resolve stale info/warning anomalies only when this pass was clean
 	// (no detector raised a new anomaly). A run that fires detectors is not
 	// clean, so we preserve the newly-raised rows. Only the detectors that
-	// evaluated this run without error or panic vouch for it (#942).
-	if raised == 0 {
+	// scored this run without error, panic or ErrNoSignal vouch for it, and a
+	// failed or cancelled run vouches for nothing (#942).
+	if raised == 0 && !isFailedRun(*ec.JobRun) && ec.JobRun.Status != "cancelled" {
 		e.resolveSoftAnomalies(ec, evaluated)
 	}
 
@@ -174,7 +175,7 @@ func (e *Evaluator) evaluateRun(runID int64) {
 // runDetector calls a single detector, recovering from panics so that one
 // broken detector cannot prevent the others from running.
 // Returns len(anomalies) as reported by Evaluate() and ok=true when the
-// detector evaluated the run; 0 and ok=false on error or panic.
+// detector scored the run; 0 and ok=false on ErrNoSignal, error or panic.
 func (e *Evaluator) runDetector(det Detector, ec EvalContext) (raised int, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -185,6 +186,9 @@ func (e *Evaluator) runDetector(det Detector, ec EvalContext) (raised int, ok bo
 	}()
 
 	anomalies, err := det.Evaluate(ec)
+	if errors.Is(err, ErrNoSignal) {
+		return 0, false
+	}
 	if err != nil {
 		log.Printf("WARN anomaly: detector %q: %v", det.Name(), err)
 		return 0, false

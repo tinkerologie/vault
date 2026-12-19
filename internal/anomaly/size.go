@@ -39,17 +39,18 @@ func (d *SizeDriftDetector) Name() string { return "size_drift" }
 func (d *SizeDriftDetector) Kind() Kind   { return KindPerRun }
 
 // Evaluate scores the run's size against the stored baseline using the three
-// rules described above.  Returns nil, nil (no signal) when the baseline is
-// absent, has fewer than 10 samples, or when the median is 0.
+// rules described above. Returns ErrNoSignal when the baseline is absent,
+// has fewer than 10 samples, the median is 0, or the user marked the level
+// expected.
 func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// Nil guard: EvalContext fields must be populated before dereferencing.
 	if ec.Job == nil || ec.JobRun == nil {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// Cold-start guard.
 	if ec.Baseline == nil || ec.Baseline.SampleCount < 10 {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	median := ec.Baseline.BytesMedian
@@ -58,7 +59,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 
 	// No signal possible without a positive median.
 	if median == 0 {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	jobID := ec.Job.ID
@@ -116,7 +117,7 @@ func (d *SizeDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	// (raising the floor), suppress re-firing while observed stays within
 	// floor + k*mad.
 	if floor := ec.ExpectedFloor(fp); floor > 0 && observed <= floor+k*mad {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 
 	// Use zA as the deviation; if mad==0 fall back to growthFactor.

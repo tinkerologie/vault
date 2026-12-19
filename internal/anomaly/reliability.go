@@ -51,7 +51,7 @@ func (r *ReliabilityDetector) Kind() Kind   { return KindPerRun }
 // Evaluate runs both sub-signals and returns any detected anomalies.
 func (r *ReliabilityDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	if ec.Job == nil {
-		return nil, nil
+		return nil, ErrNoSignal
 	}
 	jobID := ec.Job.ID
 

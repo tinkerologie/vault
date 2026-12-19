@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -51,12 +52,16 @@ func (f *dumpFixture790) record(t *testing.T, runID int64, item string, b int64)
 
 func (f *dumpFixture790) evaluate(t *testing.T) []Anomaly {
 	t.Helper()
-	run := db.JobRun{ID: f.runID, JobID: f.job.ID}
-	out, err := NewDBDumpSizeDropDetector(f.d).Evaluate(EvalContext{Job: &f.job, JobRun: &run, Clock: NewFakeClock(time.Now())})
-	if err != nil {
+	out, err := f.evaluateErr()
+	if err != nil && !errors.Is(err, ErrNoSignal) {
 		t.Fatal(err)
 	}
 	return out
+}
+
+func (f *dumpFixture790) evaluateErr() ([]Anomaly, error) {
+	run := db.JobRun{ID: f.runID, JobID: f.job.ID}
+	return NewDBDumpSizeDropDetector(f.d).Evaluate(EvalContext{Job: &f.job, JobRun: &run, Clock: NewFakeClock(time.Now())})
 }
 
 func repeat790(v int64, n int) []int64 {
@@ -72,8 +77,8 @@ func TestDBDumpSizeDropDetectorIdentity(t *testing.T) {
 	if d.Name() != "db_dump_size_drop" || d.Kind() != KindPerRun {
 		t.Errorf("name=%q kind=%v", d.Name(), d.Kind())
 	}
-	if out, err := d.Evaluate(EvalContext{}); out != nil || err != nil {
-		t.Errorf("empty context = %v, %v", out, err)
+	if out, err := d.Evaluate(EvalContext{}); out != nil || !errors.Is(err, ErrNoSignal) {
+		t.Errorf("empty context = %v, %v, want ErrNoSignal", out, err)
 	}
 }
 
@@ -172,11 +177,26 @@ func TestDBDumpSizeDropPerItem(t *testing.T) {
 }
 
 // A run with no recorded dumps (no database items, or every dump failed) is
-// not evaluated at all.
+// not evaluated at all: it reports ErrNoSignal (#942).
 func TestDBDumpSizeDropNoSamples(t *testing.T) {
 	f := newDumpFixture790(t, repeat790(1_000_000, 10)...)
-	if out := f.evaluate(t); len(out) != 0 {
-		t.Errorf("anomalies = %+v", out)
+	if out, err := f.evaluateErr(); len(out) != 0 || !errors.Is(err, ErrNoSignal) {
+		t.Errorf("anomalies = %+v, err = %v, want ErrNoSignal", out, err)
+	}
+}
+
+// A sample with no earlier sample to compare with is not scored either (#942);
+// a stable sample with history is scored clean (nil error).
+func TestDBDumpSizeDropScoredOnlyWithHistory(t *testing.T) {
+	f := newDumpFixture790(t)
+	f.record(t, f.runID, "pg", 1_000)
+	if _, err := f.evaluateErr(); !errors.Is(err, ErrNoSignal) {
+		t.Errorf("first sample err = %v, want ErrNoSignal", err)
+	}
+	g := newDumpFixture790(t, repeat790(1_000, 10)...)
+	g.record(t, g.runID, "pg", 1_000)
+	if out, err := g.evaluateErr(); len(out) != 0 || err != nil {
+		t.Errorf("stable sample = %+v, %v, want scored clean", out, err)
 	}
 }
 

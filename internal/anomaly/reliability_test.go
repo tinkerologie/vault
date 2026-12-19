@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -263,8 +264,8 @@ func TestReliability_StreakNilJob(t *testing.T) {
 		Clock:             NewFakeClock(time.Now()),
 	}
 	got, err := det.Evaluate(ec)
-	if err != nil {
-		t.Fatalf("Evaluate: %v", err)
+	if !errors.Is(err, ErrNoSignal) {
+		t.Fatalf("Evaluate: %v, want ErrNoSignal", err)
 	}
 	if len(got) != 0 {
 		t.Errorf("expected nil result for nil Job, got %+v", got)
