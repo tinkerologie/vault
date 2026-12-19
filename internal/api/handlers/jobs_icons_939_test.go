@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 )
 
@@ -59,4 +60,45 @@ func TestJobList_ItemsReportHasIcon(t *testing.T) {
 
 	h.SetIconLocator(stubIcons{"container:sonarr": true, "container:plex": true})
 	check(read(), map[string]bool{"sonarr": true, "radarr": false, "plex": true, "gone": false})
+}
+
+// countingIcons counts lookups per "type:name" key.
+type countingIcons struct {
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func (c *countingIcons) HasIcon(itemType, name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls[itemType+":"+name]++
+	return name == "plex"
+}
+
+// One GET /jobs asks about each (type, name) once, however many Jobs and
+// historical lists name it.
+func TestJobList_LooksUpEachIconOncePerRequest(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	for range 2 {
+		jobID := seedJob(t, d)
+		seedJobItem(t, d, jobID, "container", "plex")
+		seedHistoricalPoint(t, d, jobID, `{"item_sizes":{"plex":1,"gone":1},"item_types":{"plex":"container","gone":"container"}}`)
+	}
+	icons := &countingIcons{calls: map[string]int{}}
+	h.SetIconLocator(icons)
+	w := httptest.NewRecorder()
+	h.List(w, newReq(http.MethodGet, "/api/v1/jobs?details=true&history=true", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body: %s", w.Code, w.Body.String())
+	}
+	want := map[string]int{"container:plex": 1, "container:gone": 1}
+	if len(icons.calls) != len(want) {
+		t.Fatalf("lookups = %v, want %v", icons.calls, want)
+	}
+	for key, n := range want {
+		if icons.calls[key] != n {
+			t.Errorf("%s looked up %d times, want %d", key, icons.calls[key], n)
+		}
+	}
 }

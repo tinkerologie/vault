@@ -189,11 +189,6 @@ func (h *JobHandler) SetIconLocator(icons IconLocator) {
 	h.icons = icons
 }
 
-// hasIcon reports whether the item has an icon the icon endpoint would serve.
-func (h *JobHandler) hasIcon(itemType, name string) bool {
-	return h.icons != nil && h.icons.HasIcon(itemType, name)
-}
-
 // listedJobItem is a job item plus whether it has an icon, so the UI never
 // requests one that doesn't exist (#939).
 type listedJobItem struct {
@@ -310,6 +305,7 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			classes.AddJob(job, itemsByJob[job.ID], points)
 		}
 	}
+	icons := requestIcons(h.icons)
 	result := make([]detailedJob, 0, len(jobs))
 	for _, job := range jobs {
 		jobItems := itemsByJob[job.ID]
@@ -325,7 +321,7 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 		}
 		listed := make([]listedJobItem, len(jobItems))
 		for i, item := range jobItems {
-			listed[i] = listedJobItem{JobItem: item, HasIcon: h.hasIcon(item.ItemType, item.ItemName)}
+			listed[i] = listedJobItem{JobItem: item, HasIcon: hasIcon(icons, item.ItemType, item.ItemName)}
 			key := health.ItemKey(item.ItemType, item.ItemName)
 			if rp, ok := newest[key]; ok {
 				listed[i].LatestRestorePoint = &latestRestorePoint{
@@ -340,7 +336,7 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			entry.HistoricalItems = historicalItems(jobItems, points, h.resolvedItemTypes(r.Context(), points))
 			for i := range entry.HistoricalItems {
 				item := &entry.HistoricalItems[i]
-				item.HasIcon = h.hasIcon(item.ItemType, item.ItemName)
+				item.HasIcon = hasIcon(icons, item.ItemType, item.ItemName)
 			}
 		}
 		result = append(result, entry)
