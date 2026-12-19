@@ -5,6 +5,7 @@
   import { formatDate } from '../lib/utils.js'
   import ApiKeyLocalOnlyNotice from './ApiKeyLocalOnlyNotice.svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
+  import SavedAutomatically from './SavedAutomatically.svelte'
 
   let { remote, notify } = $props()
   const heading = $props.id()
@@ -91,9 +92,12 @@
   }
 </script>
 
-<section aria-labelledby={heading} class="bg-surface-2 border border-border rounded-xl overflow-hidden">
+<section data-save-model={remote ? 'none' : 'auto'} aria-labelledby={heading} class="bg-surface-2 border border-border rounded-xl overflow-hidden">
   <div class="px-5 py-4 border-b border-border">
-    <h2 id={heading} class="text-base font-semibold text-text">Assistant Keys</h2>
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <h2 id={heading} class="text-base font-semibold text-text">Assistant Keys</h2>
+      {#if !remote}<SavedAutomatically />{/if}
+    </div>
     <p class="mt-1 text-xs text-text-muted">Assistant Keys start with read-only recovery access. Grant Restore Request permission separately.</p>
   </div>
   <div class="px-5 py-4 space-y-4">
