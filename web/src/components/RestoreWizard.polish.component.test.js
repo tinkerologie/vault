@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
+import { formatDate } from '../lib/utils.js'
 
 vi.mock('../lib/ws.svelte.js', () => ({ onWsMessage: () => () => {} }))
 
@@ -201,7 +202,8 @@ describe('RestoreWizard step 2 colour (#932)', () => {
     const points = await screen.findAllByRole('button', { pressed: false })
     await fireEvent.click(points.find((b) => b.getAttribute('aria-describedby')?.includes('-rp-7')))
     await screen.findByText('Restore Plan Coverage')
-    const assigned = screen.getByText(/Test Job · 13 Dec 2026/)
+    // Build the expected text with the app's formatter so the test doesn't depend on the runner's locale.
+    const assigned = screen.getByText(`Test Job · ${formatDate('2026-12-13T02:00:00Z')}`)
     expect(assigned.className).not.toMatch(/success|emerald/)
     expect(assigned.className).toMatch(/\btext-text\b/)
     expect(screen.getByText('Not covered yet').className).toMatch(/\btext-hue-amber\b/)

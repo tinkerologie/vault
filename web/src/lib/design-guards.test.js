@@ -95,7 +95,7 @@ const DECORATIVE_PART = /<(?:rect|circle|ellipse|path|line|polyline|polygon)\b(?
 /** [line, token] for every status colour a chart source paints a series, bar or marker with. */
 export function chartStatusFills(source) {
   const regions = []
-  for (const m of source.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/g)) regions.push([m.index, m[0]])
+  for (const m of source.matchAll(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi)) regions.push([m.index, m[0]])
   for (const m of source.matchAll(DECORATIVE_PART)) regions.push([m.index, m[0]])
   const hits = []
   for (const [start, text] of regions) {
