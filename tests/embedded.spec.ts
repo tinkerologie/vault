@@ -349,7 +349,8 @@ for (const viewport of VIEWPORTS) {
     });
 
     test('Oldest reveals the end of a short console that starts low (#526)', async ({ page }) => {
-      const { frame, log } = await openEmbeddedLogs(page, { count: viewport.width >= 1024 ? 12 : 8 });
+      // Phones wrap lines by default (#923), so rows are taller there.
+      const { frame, log } = await openEmbeddedLogs(page, { count: viewport.width >= 1024 ? 12 : viewport.width >= 640 ? 8 : 6 });
       const end = frame.getByText('— End of logs —');
       const endBottom = async () => { const b = (await end.boundingBox())!; return b.y + b.height; };
       const visibleBottom = viewport.height - ARROW_CLEARANCE;
@@ -402,14 +403,25 @@ for (const viewport of VIEWPORTS) {
     test('Logs copy and export work in the frame (#526)', async ({ page, context }) => {
       await context.grantPermissions(['clipboard-read', 'clipboard-write']);
       const { frame } = await openEmbeddedLogs(page);
-      await frame.getByRole('button', { name: 'Copy', exact: true }).click();
-      await expect(frame.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
+      // Below sm, Copy and Export live in the ⋮ menu (#923).
+      const phone = viewport.width < 640;
+      const more = frame.getByRole('button', { name: 'More log actions' });
+      if (phone) {
+        await more.click();
+        await frame.getByRole('menuitem', { name: 'Copy all' }).click();
+        await expect(frame.getByText(`Copied ${LOG_COUNT} lines`)).toBeVisible();
+      } else {
+        await frame.getByRole('button', { name: 'Copy', exact: true }).click();
+        await expect(frame.getByRole('button', { name: 'Copied', exact: true })).toBeVisible();
+      }
       const copied = await childWindow(page).evaluate(() => navigator.clipboard.readText());
       expect(copied.split('\n')).toHaveLength(LOG_COUNT);
       expect(copied).toContain(`Embedded entry ${LOG_COUNT} | seq=${LOG_COUNT}`);
       const [download] = await Promise.all([
         page.waitForEvent('download'),
-        frame.getByRole('button', { name: 'Export', exact: true }).click(),
+        phone
+          ? more.click().then(() => frame.getByRole('menuitem', { name: 'Export' }).click())
+          : frame.getByRole('button', { name: 'Export', exact: true }).click(),
       ]);
       expect(download.suggestedFilename()).toMatch(/^vault-logs-\d{4}-\d{2}-\d{2}\.log$/);
     });
