@@ -150,6 +150,23 @@ test.describe("mock API matches the daemon shape contract", () => {
     expect(body.remaining_ids).toEqual([2, 3]);
   });
 
+  test("mock batch applies the daemon's default limit of 500 before its line cap", () => {
+    const lines = (runId: number) =>
+      Array.from({ length: 300 }, (_, i) => ({
+        id: runId * 1000 + i,
+        run_id: runId,
+        ts: "2026-12-19T00:00:00Z",
+        level: "info",
+        message: `line ${i}`,
+        data: "",
+      }));
+    const logs = createMockLogs({ activity: [], runLogs: { 1: lines(1), 2: lines(2) } });
+    const res = serveRunLogsBatch(logs, new URLSearchParams("ids=1,2&tail=true"), 400);
+    const body = res.json as BatchRunLogs & { remaining_ids: number[] };
+    expect(Object.keys(body.runs)).toEqual(["1"]);
+    expect(body.remaining_ids).toEqual([2]);
+  });
+
   test("GET /history/trend (size)", async ({ page }) => {
     expect(
       diff(

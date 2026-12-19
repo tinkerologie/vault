@@ -301,7 +301,8 @@ export function serveRunLogsBatch(logs: MockLogs, params: URLSearchParams, maxLi
   if (tail && tail !== 'true') return { status: 400, json: { error: 'only tail=true is supported' } };
   const runs: Record<string, { entries: MockRunLogEntry[]; last_id: number }> = {};
   const remaining_ids: number[] = [];
-  const cap = Math.max(maxLines, Math.min(limit, 1000));
+  // Like the daemon, an omitted limit means 500 (parseLogLimit).
+  const cap = Math.max(maxLines, Math.min(limit ?? 500, 1000));
   let total = 0;
   for (const id of [...new Set(parts.map(Number))].sort((a, b) => a - b)) {
     const window = runLogWindow(logs, id, { tail: true, limit });
