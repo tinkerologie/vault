@@ -76,6 +76,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Leave the Vault version out of the Disaster Recovery summary line when it is unknown, instead of showing "Vault v?" (#933).
 - Keep the Logs page's **Jump to present** button reachable by keyboard: moving through log lines with Tab scrolls the console and shows the button, which now comes after the lines in the Tab order instead of before them (#914).
 - Highlight **Disaster Recovery** in the sidebar while Recover Vault is open, and **Storage** in the sidebar and the mobile More sheet while AppData Backup Migration is open. Both navigations now share one mapping of flows to the page they start from, so they always mark the same entry as current ([#938](https://github.com/tinkerologie/vault/issues/938)).
 - Say "Docker wasn't running" in History when a Restore Run or Backup Run fails because the Docker daemon is unavailable, instead of telling you the items no longer exist and to update the Job's items. Plain-words hints now use restore wording on a Restore Run, a cause shared by every failed item is shown once for the run (and in its header) rather than once per item, and Job, Needs review and the trend chart move behind a **Filters & trends** disclosure that opens when a link sets one of them ([#919](https://github.com/tinkerologie/vault/issues/919)).
