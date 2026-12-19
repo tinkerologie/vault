@@ -1,4 +1,10 @@
 import type { Page, Route, Request } from '@playwright/test';
+import {
+  createMockLogs, serveActivity, serveActivityCount, serveRunLogs,
+  type MockActivityEntry, type MockActivityHistory, type MockLogs, type MockRunLogEntry,
+} from './logs';
+
+export * from './logs';
 
 export interface MockJobItem {
   id: number;
@@ -337,6 +343,21 @@ export interface VaultMockOptions {
    * to serve a malformed payload the daemon never sends (#882).
    */
   historyTrend?: (period: string, metric: string) => Record<string, unknown>;
+  /**
+   * Rows served by the Logs endpoints instead of createMockActivity()'s
+   * (GET /activity honours limit, before_id and category, newest first).
+   * Build them with mockActivityEntry() and mockRunDetails() (#914).
+   */
+  activity?: MockActivityEntry[];
+  /** Run-log lines by run id for GET /runs/{id}/logs; pairs with `activity`. */
+  runLogs?: Record<number, MockRunLogEntry[]>;
+  /**
+   * Serve a generated history instead of the default Logs fixture, built on
+   * first request: `{ runs: 250, linesPerRun: 120 }` is about 2,000 activity
+   * rows and 30,000 run-log lines, the size of a busy server's (#914).
+   * See createMockActivityHistory().
+   */
+  activityHistory?: MockActivityHistory;
 }
 
 const TREND_PERIOD_BUCKET: Record<string, string> = { '7d': 'run', '30d': 'day', '90d': 'day', '6m': 'week', '1y': 'week' };
@@ -451,13 +472,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
   let nextJobId = 3;
   let nextStorageId = 4;
 
-  let activityLogs = [
-    { id: 1, timestamp: '2026-10-06T12:00:00Z', level: 'info', category: 'backup', message: 'Job "Docker & Appdata" completed successfully', details: 'duration=15m bytes=10GB' },
-    { id: 2, timestamp: '2026-10-06T12:05:00Z', level: 'warn', category: 'health', message: 'Storage capacity above 75%', details: 'free=1TB' },
-    { id: 3, timestamp: '2026-10-06T12:10:00Z', level: 'error', category: 'system', message: 'Failed to reach remote endpoint', details: 'host=remote.example.com err=connection refused' },
-    { id: 4, timestamp: '2026-10-06T12:15:00Z', level: 'success', category: 'backup', message: 'Replication sync finished', details: 'items=2' },
-    { id: 5, timestamp: '2026-10-06T12:20:00Z', level: 'debug', category: 'system', message: 'Verbose scheduler tick', details: 'pending=0' },
-  ];
+  const logStore = createMockLogs(options);
 
   let healthSummary = options.healthSummary;
   let historyRuns: Record<string, unknown>[] = options.historyRuns ?? [
@@ -581,6 +596,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     resolved_path: '/mnt/user/recovery/merge', write_mode: 'merge', effective_write_mode: 'merge',
     effects: ['overwrite_matching_entries', 'keep_unrelated_entries'],
     eligible_for_approval: false, ineligibility_reasons: ['chain_unconfirmed'],
+  };
+  // A run the history fixtures know but the log fixture has no lines for has
+  // an empty log, as on the daemon; any other run is unknown and answers 404.
+  const logs: MockLogs = {
+    ...logStore,
+    runLog: (runId) => logStore.runLog(runId) ?? (historyRuns.some((run) => Number(run.id) === runId) ? [] : undefined),
   };
   await page.route('**/api/v1/**', async (route: Route, request: Request) => {
     const url = new URL(request.url());
@@ -1240,28 +1261,23 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
-    // Activity Log
+    // Activity Log and run logs (#914): daemon shapes, see tests/mocks/logs.ts.
     if (path.endsWith('/activity/count') && method === 'GET') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ count: activityLogs.length }),
-      });
+      const res = serveActivityCount(logs);
+      return route.fulfill({ status: res.status, json: res.json });
     }
-    if (path.includes('/activity')) {
+    if (/\/activity\/?$/.test(path)) {
       if (method === 'DELETE') {
-        activityLogs = [];
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ message: 'activity purged' }),
-        });
+        logs.purge();
+        return route.fulfill({ status: 204 });
       }
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(activityLogs),
-      });
+      const res = serveActivity(logs, url.searchParams);
+      return route.fulfill({ status: res.status, json: res.json });
+    }
+    const runLogsMatch = path.match(/\/runs\/(\d+)\/logs$/);
+    if (runLogsMatch && method === 'GET') {
+      const res = serveRunLogs(logs, Number(runLogsMatch[1]), url.searchParams);
+      return route.fulfill({ status: res.status, json: res.json });
     }
 
     if (path.endsWith('/runs/ack') && method === 'POST') {
@@ -1319,25 +1335,6 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(runs),
-      });
-    }
-
-    // Run specific logs
-    const runLogsMatch = path.match(/\/runs\/(\d+)\/logs/);
-    if (runLogsMatch) {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          lines: [
-            '[INFO] Job started at 2026-10-01 02:00:00',
-            '[INFO] Inspecting container plex...',
-            '[INFO] Snapshotting volumes',
-            '[INFO] Uploading tar archive to destination',
-            '[INFO] Backup complete in 900s',
-          ],
-          total: 5,
-        }),
       });
     }
 

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { setupVaultMockApi } from './mocks/vault-api';
+import { mockActivityEntry, mockRunDetails, mockRunLogEntries, setupVaultMockApi } from './mocks/vault-api';
 
 test.describe('Activity Logs & Run Log Viewer', () => {
   test.beforeEach(async ({ page }) => {
@@ -20,7 +20,8 @@ test.describe('Activity Logs & Run Log Viewer', () => {
     await expect(page.getByRole('heading', { name: 'Logs' })).toBeVisible();
 
     // Verify initial log messages from mock are rendered
-    await expect(page.getByText('Docker & Appdata').first()).toBeVisible();
+    const box = page.getByRole('region', { name: 'Log console' });
+    await expect(box.getByText('Docker & Appdata').first()).toBeVisible();
     await expect(page.getByText('Storage capacity above 75%').first()).toBeVisible();
 
     // Filter by Level: Error
@@ -40,10 +41,10 @@ test.describe('Activity Logs & Run Log Viewer', () => {
     const searchInput = page.getByPlaceholder(/filter logs/i);
     await searchInput.fill('remote endpoint');
     await expect(page.getByText('Failed to reach remote endpoint')).toBeVisible();
-    await expect(page.getByText('Docker & Appdata')).toHaveCount(0);
+    await expect(box.getByText('Docker & Appdata')).toHaveCount(0);
 
     await searchInput.fill('');
-    await expect(page.getByText('Docker & Appdata').first()).toBeVisible();
+    await expect(box.getByText('Docker & Appdata').first()).toBeVisible();
   });
 
   test('toggles line wrapping and metadata details', async ({ page }) => {
@@ -104,7 +105,7 @@ test.describe('Activity Logs & Run Log Viewer', () => {
     await expect(confirmModal).toBeVisible();
 
     // Typed confirmation with the entry count (#888)
-    await expect(confirmModal).toContainText('All 5 activity log entries are permanently deleted.');
+    await expect(confirmModal).toContainText('All 8 activity log entries are permanently deleted.');
     expect(activityReads).toEqual(['/api/v1/activity/count']);
     const confirmBtn = confirmModal.getByRole('button', { name: /purge all/i });
     await expect(confirmBtn).toBeDisabled();
@@ -195,10 +196,6 @@ test.describe('Activity Logs & Run Log Viewer', () => {
 });
 
 test.describe('Logs render window (#507)', () => {
-  test.beforeEach(async ({ page }) => {
-    await setupVaultMockApi(page);
-  });
-
   test('renders only the newest rows and grows the window on scroll', async ({ page }) => {
     // 1,500 distinct lines, so nothing collapses into one row.
     const all = Array.from({ length: 1500 }, (_, i) => {
@@ -208,18 +205,10 @@ test.describe('Logs render window (#507)', () => {
         level: 'info',
         category: 'backup',
         message: `Window entry ${id}`,
-        details: null,
         created_at: new Date(Date.UTC(2026, 7, 21, 15, 0, 0) + id * 1000).toISOString(),
       };
     });
-    await page.route('**/api/v1/activity*', async (route) => {
-      if (route.request().method() !== 'GET') return route.fallback();
-      const url = new URL(route.request().url());
-      const beforeId = parseInt(url.searchParams.get('before_id') || '0', 10);
-      const limit = parseInt(url.searchParams.get('limit') || '30', 10);
-      const rows = all.filter((r) => !beforeId || r.id < beforeId).slice(0, limit);
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
-    });
+    await setupVaultMockApi(page, { activity: all.map(mockActivityEntry) });
 
     await page.goto('/#/logs');
     const consoleBox = page.getByRole('region', { name: 'Log console' });
@@ -308,17 +297,10 @@ test.describe('Logs render window (#507)', () => {
   test('short history: Jump to oldest only scrolls, and the top returns to the live edge', async ({ page }) => {
     const all = Array.from({ length: 120 }, (_, i) => {
       const id = 120 - i;
-      return { id, level: 'info', category: 'backup', message: `Short entry ${id}`, details: null,
+      return { id, level: 'info', category: 'backup', message: `Short entry ${id}`,
         created_at: new Date(Date.UTC(2026, 7, 21, 15, 0, 0) + id * 1000).toISOString() };
     });
-    await page.route('**/api/v1/activity*', async (route) => {
-      if (route.request().method() !== 'GET') return route.fallback();
-      const url = new URL(route.request().url());
-      const beforeId = parseInt(url.searchParams.get('before_id') || '0', 10);
-      const limit = parseInt(url.searchParams.get('limit') || '30', 10);
-      const rows = all.filter((r) => !beforeId || r.id < beforeId).slice(0, limit);
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
-    });
+    await setupVaultMockApi(page, { activity: all.map(mockActivityEntry) });
     await page.goto('/#/logs');
     const consoleBox = page.getByRole('region', { name: 'Log console' });
     const rendered = () => consoleBox.locator('[data-entry-id]').count();
@@ -349,6 +331,7 @@ test.describe('Logs render window (#507)', () => {
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
     let backgroundPages = 0;
+    await setupVaultMockApi(page);
     await page.route('**/api/v1/activity*', async (route) => {
       if (route.request().method() !== 'GET') return route.fallback();
       const url = new URL(route.request().url());
@@ -379,28 +362,38 @@ test.describe('Logs render window (#507)', () => {
   });
 });
 
+test.describe('Logs on a busy server (#914)', () => {
+  test('loads a 2,000-row history with its run logs', async ({ page }) => {
+    // A regression check for the Logs freeze (#916, #915): it must finish at all.
+    test.setTimeout(60_000);
+    // 250 runs: about 2,050 activity rows and 30,000 run-log lines.
+    await setupVaultMockApi(page, { activityHistory: { runs: 250, linesPerRun: 120 } });
+    await page.goto('/#/logs');
+    const box = page.getByRole('region', { name: 'Log console' });
+    // The newest run's finish row, then its log lines expanded beneath it.
+    await expect(box.getByText('Backup completed: VM Backups').first()).toBeVisible();
+    await expect(box.getByText('Archived plex: chunk 1/120').first()).toBeAttached();
+    // Searching reaches the oldest run, 2,000 rows back.
+    await page.getByPlaceholder(/filter logs/i).fill('plex-1001.tar');
+    await expect(box.locator('[data-entry-id="2"]')).toBeVisible({ timeout: 20_000 });
+    await expect(box.locator('[data-entry-id]').filter({ hasText: 'Uploaded plex' })).toHaveCount(1);
+  });
+});
+
 test.describe('Logs with history whose runs are gone', () => {
-  const finished = (id: number, runId: number, extra: Record<string, unknown> = {}) => ({
+  const finished = (id: number, runId: number, extra: { run_gone?: boolean } = {}) => mockActivityEntry({
     id, level: 'info', category: 'backup', message: `Backup finished ${runId}`,
-    details: JSON.stringify({ run_id: runId, run_log: true, job_id: 1, job_name: 'Nightly' }),
+    details: mockRunDetails({ run_id: runId, job_id: 1, job_name: 'Nightly' }),
     created_at: new Date(Date.UTC(2026, 9, 20, 12, 0, id)).toISOString(), ...extra,
   });
 
   test('loads with no failed requests and keeps their summary rows', async ({ page }) => {
-    await setupVaultMockApi(page);
-    await page.route('**/api/v1/activity*', (route) => route.fulfill({
-      status: 200, contentType: 'application/json',
-      body: JSON.stringify([finished(3, 30, { run_gone: true }), finished(2, 20, { run_gone: true }), finished(1, 10)]),
-    }));
-    const asked: string[] = [];
-    await page.route(/\/api\/v1\/runs\/\d+\/logs/, (route) => {
-      asked.push(new URL(route.request().url()).pathname);
-      const live = route.request().url().includes('/runs/10/');
-      return route.fulfill({
-        status: live ? 200 : 404, contentType: 'application/json',
-        body: JSON.stringify(live ? { run_id: 10, entries: [{ id: 1, run_id: 10, level: 'info', message: 'Live run line', ts: '2026-10-20T12:00:01Z' }], last_id: 1 } : { error: 'run not found' }),
-      });
+    await setupVaultMockApi(page, {
+      activity: [finished(3, 30, { run_gone: true }), finished(2, 20, { run_gone: true }), finished(1, 10)],
+      runLogs: { 10: mockRunLogEntries(10, 1, '2026-10-20T12:00:00Z', [{ message: 'Live run line' }]) },
     });
+    const asked: string[] = [];
+    page.on('request', (r) => { if (/\/runs\/\d+\/logs/.test(r.url())) asked.push(new URL(r.url()).pathname); });
     const failed: string[] = [];
     page.on('response', (r) => { if (r.status() >= 400) failed.push(`${r.status()} ${r.url()}`); });
     const consoleErrors: string[] = [];

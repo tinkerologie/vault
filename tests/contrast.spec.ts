@@ -167,7 +167,8 @@ for (const { style, mode, label } of THEMES) {
     test('Logs levels and focused row', async ({ page }) => {
       await page.goto('/#/logs');
       await expect(page.getByText('Failed to reach remote endpoint').first()).toBeVisible();
-      await expect(page.getByText('debug', { exact: true }).first()).toBeVisible();
+      // The daemon sends info, warn and error (plus legacy warning, shown as warn); no debug (#914).
+      await expect(page.getByText('warn', { exact: true }).first()).toBeVisible();
       await expectNoContrastViolations(page, `${label} Logs levels`);
 
       for (const message of ['Failed to reach remote endpoint', 'Verbose scheduler tick']) {
