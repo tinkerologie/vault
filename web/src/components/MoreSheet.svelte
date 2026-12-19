@@ -1,6 +1,6 @@
 <script>
   import Modal from './Modal.svelte'
-  import { groupBySection, isMobileNavActive } from '../lib/mobile-nav.js'
+  import { groupBySection, isNavActive } from '../lib/mobile-nav.js'
 
   // The pages the mobile bottom bar has no room for (#530). Modal owns focus,
   // Escape and inertness; this only lists the links.
@@ -37,7 +37,7 @@
             {item.label}
           </a>
         {:else}
-          {@const active = isMobileNavActive(item.path, route)}
+          {@const active = isNavActive(item.path, route)}
           <a href="#{item.path}" onclick={() => onclose()}
             data-autofocus={item.path === firstPath ? '' : undefined}
             aria-current={active ? 'page' : undefined}

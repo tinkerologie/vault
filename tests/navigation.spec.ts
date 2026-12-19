@@ -98,6 +98,22 @@ test.describe('navigation groups and names (#531)', () => {
     await expect(page).toHaveTitle('Disaster Recovery – Vault');
   });
 
+  // Recover Vault and Migration are flows started from a page, so the sidebar
+  // highlights that page while they're open (#938).
+  for (const { hash, heading, owner } of [
+    { hash: '#/recover', heading: 'Recover Vault', owner: 'Disaster Recovery' },
+    { hash: '#/migration', heading: 'AppData Backup Migration', owner: 'Storage' },
+  ]) {
+    test(`the sidebar marks ${owner} as current on ${heading} (#938)`, async ({ page }) => {
+      await setupVaultMockApi(page);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(`/${hash}`);
+      await expect(page.getByRole('heading', { level: 1, name: heading, exact: true })).toBeVisible();
+      await expect(sidebar(page).locator('[aria-current="page"]')).toHaveCount(1);
+      await expect(sidebar(page).locator('[aria-current="page"]')).toHaveText(owner);
+    });
+  }
+
   test('replica sidebar keeps Replication under Protect without empty groups', async ({ page }) => {
     await setupVaultMockApi(page, { replica: true });
     await page.route('**/api/v1/settings', (route) => (route.request().method() === 'GET'
