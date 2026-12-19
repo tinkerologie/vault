@@ -39,13 +39,18 @@ func buildSamples(t0 time.Time, n int, totalBytes int64, freeFunc func(i int) in
 }
 
 // makeEC builds a minimal EvalContext with the given destination, samples, and
-// sensitivity.
+// sensitivity. Its clock reads the newest sample's time, so the history is
+// fresh.
 func makeEC(dest *db.StorageDestination, samples []db.CapacitySample, sens string) EvalContext {
+	now := time.Now()
+	if len(samples) > 0 {
+		now = samples[len(samples)-1].SampledAt
+	}
 	return EvalContext{
 		Destination:       dest,
 		CapacitySamples:   samples,
 		GlobalSensitivity: sens,
-		Clock:             NewFakeClock(time.Now()),
+		Clock:             NewFakeClock(now),
 	}
 }
 
@@ -613,5 +618,28 @@ func TestCapacity_SummaryNamesDestination(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCapacityTraj_StaleHistoryIsNoSignal: when the newest capacity sample is
+// older than capacitySampleMaxAge, the probes have stopped recording, so the
+// detector cannot vouch for the Destination's free space and skips it. A
+// sample within the bound still scores (#943).
+func TestCapacityTraj_StaleHistoryIsNoSignal(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	samples := buildSamples(t0, 20, 1<<40, func(int) int64 { return 1 << 39 })
+	newest := samples[len(samples)-1].SampledAt
+
+	stale := makeEC(makeDest(1), samples, "balanced")
+	stale.Clock = NewFakeClock(newest.Add(4 * 24 * time.Hour))
+	if out, err := detectorForTest().Evaluate(stale); !errors.Is(err, ErrNoSignal) || len(out) != 0 {
+		t.Fatalf("stale history: Evaluate = (%v, %v), want (nil, ErrNoSignal)", out, err)
+	}
+
+	fresh := makeEC(makeDest(1), samples, "balanced")
+	fresh.Clock = NewFakeClock(newest.Add(2 * 24 * time.Hour))
+	if _, err := detectorForTest().Evaluate(fresh); err != nil {
+		t.Fatalf("fresh history: Evaluate err = %v, want nil", err)
 	}
 }

@@ -321,3 +321,39 @@ func TestEvaluateTrend943_RefreshedWarningStaysOpen(t *testing.T) {
 		t.Errorf("anomaly.bulk_resolved events = %v, want none", got)
 	}
 }
+
+// TestEvaluateTrend943_StaleHistoryDoesNotResolve: when the capacity probes
+// stop recording, the 90-day window can still hold enough flat samples to fit
+// a line. A pass over that stale history is no measured recovery, so the
+// Destination's open free_bytes_eta_days Anomaly stays open (#943).
+func TestEvaluateTrend943_StaleHistoryDoesNotResolve(t *testing.T) {
+	d, ev, hub := newTrend943(t)
+	dest := createDest943(t, d, "dest-stale")
+	// 20 flat daily samples ending ten days ago.
+	t0 := trend943Now.AddDate(0, 0, -30)
+	for i := range 20 {
+		if err := d.InsertCapacitySample(db.CapacitySample{
+			DestID:     dest,
+			SampledAt:  t0.Add(time.Duration(i) * 24 * time.Hour),
+			TotalBytes: tib,
+			FreeBytes:  tib / 2,
+		}); err != nil {
+			t.Fatalf("InsertCapacitySample: %v", err)
+		}
+	}
+	fp := seedDestAnomaly(t, d, "capacity_trajectory", dest, "free_bytes_eta_days", SeverityWarning)
+	id := openID(t, d, fp)
+
+	ev.EvaluateTrendDetectors()
+
+	row, err := d.GetAnomaly(id)
+	if err != nil {
+		t.Fatalf("GetAnomaly: %v", err)
+	}
+	if row.State != string(StateOpen) {
+		t.Errorf("state = %q, want open: stale history must not resolve", row.State)
+	}
+	if got := bulkResolvedPayloads(t, hub); len(got) != 0 {
+		t.Errorf("bulk_resolved events = %v, want none", got)
+	}
+}
