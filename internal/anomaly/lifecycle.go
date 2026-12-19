@@ -131,24 +131,37 @@ func withPeak(latest, existing string) string {
 	return string(b)
 }
 
-// resolveSoftAnomalies flips open info/warning anomalies for the given run to
-// state='resolved'. Critical anomalies are never auto-resolved; they require
-// explicit acknowledgement. This is called after all detectors have run so
-// that a clean run clears stale soft signals.
-func (e *Evaluator) resolveSoftAnomalies(runID int64) {
-	n, err := e.db.ResolveOpenAnomaliesForRun(
-		runID,
-		[]string{string(SeverityInfo), string(SeverityWarning)},
-		e.clock.Now(),
-	)
+// resolveSoftAnomalies resolves, after a clean pass over run ec.JobRun, the
+// open info/warning Anomalies of the same Job that the detectors in
+// evaluated raised on earlier runs (#942). The clean run raised nothing, so
+// matching on its own id would never find them.
+//
+// Critical Anomalies are never auto-resolved; they require explicit
+// acknowledgement. Only job-scoped rows match: destination-scoped Anomalies
+// (capacity_trajectory) come from the trend pass and say nothing about this
+// run, and restore_drill_failed rows are resolved by a passing drill, not by
+// a backup run, so neither is in evaluated.
+func (e *Evaluator) resolveSoftAnomalies(ec EvalContext, evaluated []string) {
+	if ec.Job == nil || ec.JobRun == nil {
+		return
+	}
+	runID := ec.JobRun.ID
+	n, err := e.db.ResolveAnomaliesAfterCleanRun(db.CleanRunResolve{
+		JobID:      ec.Job.ID,
+		RunID:      runID,
+		Detectors:  evaluated,
+		Severities: []string{string(SeverityInfo), string(SeverityWarning)},
+		ResolvedAt: e.clock.Now(),
+	})
 	if err != nil {
 		log.Printf("WARN anomaly: resolveSoftAnomalies(run %d): %v", runID, err)
 		return
 	}
 	if n > 0 {
-		log.Printf("INFO anomaly: resolved %d soft anomaly(s) for run %d", n, runID)
+		log.Printf("INFO anomaly: resolved %d soft anomaly(s) after clean run %d of job %d", n, runID, ec.Job.ID)
 		e.broadcastData("anomaly.bulk_resolved", map[string]any{
 			"run_id": runID,
+			"job_id": ec.Job.ID,
 			"count":  n,
 		})
 	}

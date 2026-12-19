@@ -156,8 +156,9 @@ func TestLifecyclePersistDowngrade(t *testing.T) {
 
 // ── TestLifecycleResolveSoftAnomalies ────────────────────────────────────────
 
-// TestLifecycleResolveSoftAnomalies: open info + warning + critical for a run.
-// After resolveSoftAnomalies(runID) info+warning must be resolved; critical open.
+// TestLifecycleResolveSoftAnomalies: open info + warning + critical raised on
+// an earlier run. A clean pass over the next run resolves info+warning;
+// critical stays open (#942: the rows carry the earlier run's id).
 func TestLifecycleResolveSoftAnomalies(t *testing.T) {
 	d := openTestDB(t)
 	clk := NewFakeClock(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC))
@@ -166,7 +167,7 @@ func TestLifecycleResolveSoftAnomalies(t *testing.T) {
 
 	jobID, runID := seedJobAndRun(t, d)
 
-	// Insert three open anomalies for the same run.
+	// Insert three open anomalies raised by an earlier run.
 	infoFP := Fingerprint("det", ScopeJob, jobID, "metric_info")
 	warnFP := Fingerprint("det", ScopeJob, jobID, "metric_warn")
 	critFP := Fingerprint("det", ScopeJob, jobID, "metric_crit")
@@ -189,7 +190,8 @@ func TestLifecycleResolveSoftAnomalies(t *testing.T) {
 	insertOpen(warnFP, "warning")
 	insertOpen(critFP, "critical")
 
-	ev.resolveSoftAnomalies(runID)
+	cleanRunID := nextRun(t, d, jobID)
+	ev.resolveSoftAnomalies(buildTestContext(t, ev, cleanRunID), []string{"det"})
 
 	// info should be resolved.
 	infoRow, err := d.GetOpenAnomalyByFingerprint(infoFP)
@@ -217,8 +219,8 @@ func TestLifecycleResolveSoftAnomalies(t *testing.T) {
 	if rid, n, ok := findBulkResolved(t, hub); !ok {
 		t.Error("no anomaly.bulk_resolved event found")
 	} else {
-		if rid != runID {
-			t.Errorf("bulk_resolved run_id = %d, want %d", rid, runID)
+		if rid != cleanRunID {
+			t.Errorf("bulk_resolved run_id = %d, want %d", rid, cleanRunID)
 		}
 		if n != 2 {
 			t.Errorf("bulk_resolved count = %d, want 2", n)
@@ -631,4 +633,15 @@ func TestLifecycleActivityLogCategoryAndLevel(t *testing.T) {
 			t.Errorf("anomaly activity row level = %q, want %q (message %q)", l.Level, "warn", l.Message)
 		}
 	}
+}
+
+// buildTestContext builds the per-run EvalContext for runID, failing the test
+// on error.
+func buildTestContext(t *testing.T, ev *Evaluator, runID int64) EvalContext {
+	t.Helper()
+	ec, err := ev.buildContext(runID)
+	if err != nil {
+		t.Fatalf("buildContext(%d): %v", runID, err)
+	}
+	return ec
 }

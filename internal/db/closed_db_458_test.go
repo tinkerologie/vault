@@ -43,8 +43,13 @@ func TestRepoMethodsReturnErrorsOnClosedDB_458(t *testing.T) {
 		"RefreshOpenAnomaly": func() error {
 			return d.RefreshOpenAnomaly(id, AnomalyRefresh{Observed: 1, LastSeenAt: now, Severity: "warning"})
 		},
-		"GetOpenAnomalyByFinger":   func() error { _, err := d.GetOpenAnomalyByFingerprint("f"); return err },
-		"ResolveOpenAnomalies":     func() error { _, err := d.ResolveOpenAnomaliesForRun(id, []string{"warning"}, now); return err },
+		"GetOpenAnomalyByFinger": func() error { _, err := d.GetOpenAnomalyByFingerprint("f"); return err },
+		"ResolveOpenAnomalies": func() error {
+			_, err := d.ResolveAnomaliesAfterCleanRun(CleanRunResolve{
+				JobID: id, RunID: id, Detectors: []string{"d"}, Severities: []string{"warning"}, ResolvedAt: now,
+			})
+			return err
+		},
 		"AckAnomaly":               func() error { _, err := d.AckAnomaly(id, "ack", "me", "r", now); return err },
 		"BulkAckAnomalies":         func() error { _, _, err := d.BulkAckAnomalies([]int64{1, 2}, "ack", "me", "r", now); return err },
 		"ListAnomalies":            func() error { _, err := d.ListAnomalies(AnomalyFilter{}); return err },

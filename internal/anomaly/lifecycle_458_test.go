@@ -63,12 +63,17 @@ func TestLifecycle458_ResolveSoftAnomalies(t *testing.T) {
 	d, ev, hub, _ := newLifecycle458(t)
 	jobID, runID := seedJobAndRun(t, d)
 	ev.persist(makeTestAnomaly(jobID, runID, "size_bytes"))
-	ev.resolveSoftAnomalies(runID)
+	ec := buildTestContext(t, ev, nextRun(t, d, jobID))
+	ev.resolveSoftAnomalies(ec, []string{"stub_detector"})
 	if got := countEvents(t, hub, "anomaly.bulk_resolved"); got != 1 {
 		t.Fatalf("bulk_resolved events = %d, want 1", got)
 	}
+	ev.resolveSoftAnomalies(EvalContext{}, []string{"stub_detector"}) // no Job: nothing to scope
+	if got := countEvents(t, hub, "anomaly.bulk_resolved"); got != 1 {
+		t.Fatalf("bulk_resolved events after empty context = %d, want 1", got)
+	}
 	execSQL(t, d, `ALTER TABLE anomalies RENAME TO anomalies_hidden`)
-	ev.resolveSoftAnomalies(runID) // logged, no panic
+	ev.resolveSoftAnomalies(ec, []string{"stub_detector"}) // logged, no panic
 }
 
 func TestLifecycle458_AckAndBulkAck(t *testing.T) {
