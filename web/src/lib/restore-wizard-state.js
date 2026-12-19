@@ -13,6 +13,8 @@ import { effectiveItemType, itemDisplayLabel } from './utils.js'
  * Every item the wizard can restore: each job's current items plus the items
  * only its retained Restore Points still hold, such as a deleted container
  * (#669). One entry per type and name, linked to every job that has it.
+ * `latest` is the item's newest Restore Point across those jobs, from the
+ * daemon's latest_restore_point (#927): { created_at, verified, out_of_date }.
  *
  * @param {Array<any>} jobs detailed jobs, optionally with historical_items
  * @returns {Array<any>}
@@ -35,12 +37,15 @@ export function gatherRestorableItems(jobs) {
         historicalJobIds: [],
         historical: true,
         lastBackupAt: null,
+        latest: null,
         has_icon: false,
       }
       byKey.set(key, entry)
     }
     // Any listing that reports an icon means the daemon serves one (#939).
     if (item.has_icon === true) entry.has_icon = true
+    const latest = item.latest_restore_point
+    if (latest?.created_at && (!entry.latest || latest.created_at > entry.latest.created_at)) entry.latest = latest
     if (!entry.jobs.some((j) => j.id === job.id)) entry.jobs.push(job)
     if (historical) {
       entry.historicalJobIds.push(job.id)

@@ -101,6 +101,7 @@ test.describe("mock API matches the daemon shape contract", () => {
       "health_summary",
       "history_trend",
       "history_trend_duration",
+      "restore_item_latest",
       "run_logs",
       "run_logs_batch",
       "storage_capacity",
@@ -167,6 +168,25 @@ test.describe("mock API matches the daemon shape contract", () => {
         await call(page, "GET", "/api/v1/containers"),
       ),
     ).toEqual([]);
+  });
+
+  // Restore wizard step 1 reads each job item's newest Restore Point (#927).
+  test("GET /jobs?details=true&history=true latest_restore_point", async ({
+    page,
+  }) => {
+    const items = (
+      (await call(page, "GET", "/api/v1/jobs?details=true&history=true")) as {
+        items: { item_name: string; latest_restore_point?: unknown }[];
+      }[]
+    ).flatMap((j) => j.items);
+    expect(items.length).toBeGreaterThan(0);
+    for (const item of items) {
+      expect(item.latest_restore_point, item.item_name).toBeDefined();
+      expect(
+        diff("restore_item_latest", item.latest_restore_point),
+        item.item_name,
+      ).toEqual([]);
+    }
   });
 
   // has_icon is the only way the UI knows to ask for an icon (#939): the mock

@@ -38,6 +38,7 @@ var contractMapPaths = map[string]map[string]bool{
 	"capacity_check":         {},
 	"health_summary":         {"item_last_backup_at": true},
 	"discovery_containers":   {},
+	"restore_item_latest":    {},
 	"activity_list":          {},
 	"activity_count":         {},
 	"activity_run_details":   {},
@@ -233,6 +234,22 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		t.Fatalf("discovery_containers: want the fake container with an icon, got %v", containers)
 	}
 
+	// Restore wizard step 1's freshness line: a job item's newest Restore
+	// Point (#927). Only this object is pinned: the mock's job fixtures carry
+	// UI aliases (type, name) the daemon doesn't send.
+	jobs, _ := get("restore_item_latest", NewJobHandler(d, nil, nil, nil).List, "/api/v1/jobs?details=true&history=true").([]any)
+	var latest any
+	for _, job := range jobs {
+		for _, item := range job.(map[string]any)["items"].([]any) {
+			if l, ok := item.(map[string]any)["latest_restore_point"]; ok {
+				latest = l
+			}
+		}
+	}
+	if latest == nil {
+		t.Fatalf("restore_item_latest: seeded item has no latest_restore_point: %v", jobs)
+	}
+
 	// Logs page: the newest activity page, its count, and a finished run's
 	// log tail (#914).
 	activity, _ := get("activity_list", NewActivityHandler(d).List, "/api/v1/activity?limit=30").([]any)
@@ -275,6 +292,7 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		"capacity_check":         shapeSkeleton(probe, "", contractMapPaths["capacity_check"]),
 		"health_summary":         shapeSkeleton(health, "", contractMapPaths["health_summary"]),
 		"storage_detect_dedup":   shapeSkeleton(detect, "", nil),
+		"restore_item_latest":    shapeSkeleton(latest, "", contractMapPaths["restore_item_latest"]),
 		"discovery_containers":   shapeSkeleton(containers, "", contractMapPaths["discovery_containers"]),
 	}
 }
