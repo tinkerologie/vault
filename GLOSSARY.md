@@ -24,6 +24,10 @@ _Avoid_: stack, batch when referring to a subset of a Job's containers
 The order a Job stops and restarts its containers: the Unraid Docker-tab order, or the Job's own item order. Containers stop in the reverse of their start order.
 _Avoid_: priority, boot order when referring to a Job's container sequence
 
+**Stop Unit**:
+The containers a Backup Run stops and restarts together: one container in per-item mode, a Container Group, or every container of a Job that stops all containers. A Stop Unit restarts once its data is captured, before delivery to its Destinations.
+_Avoid_: batch, stop window
+
 **Coordinate stop/start only**:
 A grouped container that Vault stops and starts with its Container Group but does not back up (`skip_backup`).
 _Avoid_: stop-only, skip when referring to a group member left out of the backup
@@ -65,6 +69,10 @@ _Avoid_: restore run
 **Restore Run**:
 A recorded execution that attempts to recover backed-up data to a selected location.
 _Avoid_: backup run
+
+**Destination Outcome**:
+The result of a Backup Run for one of its Destinations: whether that Destination received a usable Restore Point. A Backup Run's outcome is derived from its Destination Outcomes.
+_Avoid_: destination status, target result
 
 **Partial Backup**:
 A backup outcome in which some requested data was not protected, even though usable recovery data may exist.

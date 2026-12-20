@@ -39,3 +39,5 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 - [0017: Container Snapshot-and-Resume and its orchestration](0017-container-snapshot-and-resume.md)
 
 - [0018: Opt-in Digest-Only Container Backups for classic Destinations](0018-classic-digest-only-container-images.md)
+
+- [0019: One Backup Run pipeline with Stop Unit capture](0019-one-backup-run-pipeline-with-stop-unit-capture.md) (amends 0014)
