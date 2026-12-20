@@ -63,6 +63,7 @@ const (
 	charObsTimeout                    = 10 * time.Second
 	charSentinelEventType             = "characterisation_sentinel"
 	charStagingDir                    = ".vault-stage"
+	charRunID                         = int64(1)
 )
 
 // charObs is what one Backup Run did, as the table compares it.
@@ -465,7 +466,22 @@ func runCharScenario(t *testing.T, sc charScenario, path string) charObs {
 		backup.cancel = func() { _ = r.CancelJob(jobID) }
 	}
 
+	// Hold the run's health-check group so the background checks a run may
+	// leave running (a cancelled run does not wait for them) are joined
+	// before the observation is read. Each scenario has a fresh database, so
+	// its only run is run 1.
+	healthGroup := r.healthGroup(charRunID)
 	r.RunJob(jobID)
+	healthDone := make(chan struct{})
+	go func() {
+		healthGroup.Wait()
+		close(healthDone)
+	}()
+	select {
+	case <-healthDone:
+	case <-time.After(charObsTimeout):
+		t.Fatalf("background health checks did not finish")
+	}
 	r.broadcast(map[string]any{"type": charSentinelEventType})
 	select {
 	case <-events.done:
@@ -478,6 +494,9 @@ func runCharScenario(t *testing.T, sc charScenario, path string) charObs {
 		t.Fatalf("GetJobRuns = %+v, %v; want one run", runs, err)
 	}
 	run := runs[0]
+	if run.ID != charRunID {
+		t.Fatalf("run ID = %d, want %d: the health-check wait joined the wrong run", run.ID, charRunID)
+	}
 	var outcomes []string
 	for _, rd := range run.Destinations {
 		outcomes = append(outcomes, rd.Status)
