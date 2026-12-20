@@ -605,11 +605,15 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 	case charCancelled:
 		// Container b cancels the run during its capture. Container a is
 		// already protected and keeps its Restore Point. In per-item mode
-		// only a was health-checked; a Stop Unit of both containers is
-		// checked when it restarts.
+		// only a was health-checked. A cancelled run skips the checks after
+		// a stop_all restart (#959); a Container Group is still checked
+		// when it restarts.
 		healthChecks := 2
-		if mode == charPerItem {
+		switch mode {
+		case charPerItem:
 			healthChecks = 1
+		case charStopAll:
+			healthChecks = 0
 		}
 		return charObs{Status: "cancelled", DestOutcomes: repeat("cancelled"), RestorePoints: repeat("1"),
 			Stops: 2, Starts: 2, Captures: 2, HealthChecks: healthChecks, DeliveredWhileStopped: streaming,
@@ -625,11 +629,6 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 // when its ticket lands.
 func charDiffs(mode charMode, dedupEnabled bool, outcome charOutcome) []charDiff {
 	var diffs []charDiff
-	// Fan-out runs no health check for per-item containers outside a
-	// Container Group, or after a stop_all restart.
-	if mode != charGroup && outcome != charAllFail {
-		diffs = append(diffs, charDiff{path: charPathFanout, field: "HealthChecks", got: 0, ticket: "#950"})
-	}
 	// The single path delivers to a Classic Destination while a stop_all
 	// batch or Container Group is still stopped.
 	if mode != charPerItem && !dedupEnabled && (outcome == charSuccess || outcome == charCancelled) {
