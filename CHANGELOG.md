@@ -47,6 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Add a characterisation test suite that runs every Backup Run scenario through both the single-Destination and the multi-Destination path, and record ADR 0019 (one Backup Run pipeline with Stop Unit capture), the first step towards running every Backup Run through one pipeline ([#952](https://github.com/tinkerologie/vault/issues/952), [#951](https://github.com/tinkerologie/vault/issues/951)).
 - An omitted `clean_destination` now means `false` in `POST /api/v1/jobs/{id}/restore`, the MCP `restore_item` tool and scripted restores, so a restore merges into its location unless the caller asks to clear it; a partial restore still never clears. Scripts and MCP clients that relied on the implicit clear must now send `clean_destination: true` (#944).
 - Settings sections whose switches and selects save as soon as they change now say "Saved automatically" beside their heading. Sections with a Save or Apply button keep the Unsaved changes note, and the Restore Drills link says it opens Disaster Recovery (#935).
 - On phones, the Logs page wraps long lines by default so the item each line names is no longer cut off, and remembers your **Wrap** choice on any screen width. **Copy all** and **Export** move into the **⋮** menu below 640 px (also on a read-only replica), so the actions take one row and the log starts higher on the screen ([#923](https://github.com/tinkerologie/vault/issues/923)).
