@@ -1923,45 +1923,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			// In per-item mode the engine handler restarts each container after backup.
 			// A Container Group member is checked when its group restarts.
 			if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
-				healthChecks := r.healthGroup(runID)
-				healthChecks.Add(1)
-				go func(itemID, itemName string) {
-					defer healthChecks.Done()
-					defer guardPanic("container health check")
-					result, err := r.verifyContainerHealth(itemID, itemName, 60*time.Second)
-					if err != nil {
-						log.Printf("runner: health check error for %s: %v", itemName, err)
-						return
-					}
-					result.Message = redactHealthMessage(result.Message)
-					r.broadcast(map[string]any{
-						"type":        "container_health_check",
-						"job_id":      jobID,
-						"name":        result.ContainerName,
-						"status":      result.Status,
-						"message":     result.Message,
-						"duration_ms": result.Duration.Milliseconds(),
-					})
-					// "running" means the container has no Docker HEALTHCHECK
-					// defined and is up — that is a passing check, not a warning.
-					hcLevel := "info"
-					if result.Status == "unhealthy" || result.Status == "failed" {
-						hcLevel = "warn"
-					}
-					hcMsg := fmt.Sprintf("Health check, container=%s, status=%s", result.ContainerName, result.Status)
-					if hcLevel == "warn" && result.Message != "" {
-						hcMsg = fmt.Sprintf("Health check, container=%s, status=%s, error=%s", result.ContainerName, result.Status, result.Message)
-					}
-					r.logActivity(hcLevel, "health", hcMsg,
-						structuredDetails(map[string]any{
-							"job_id":         jobID,
-							"run_id":         runID,
-							"container_name": result.ContainerName,
-							"status":         result.Status,
-							"message":        result.Message,
-							"duration_ms":    result.Duration.Milliseconds(),
-						}))
-				}(item.ItemID, item.ItemName)
+				r.startContainerHealthCheck(runID, jobID, containerHealthID(item, resolvedIDs), item.ItemName)
 			}
 		}
 
@@ -1993,74 +1955,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			fmt.Sprintf("Restarting %d container(s)", len(stoppedContainerIDs)), nil)
 		restartFailures = stopAll.restartRemaining(ctx)
 
-		// Verify container health after restarts (informational — does not affect status).
-		r.broadcast(map[string]any{
-			"type":    "phase_message",
-			"job_id":  jobID,
-			"message": fmt.Sprintf("Verifying health of %d containers...", len(stoppedContainerIDs)),
-		})
-
-		// Resolve names via both stored and re-resolved IDs: after a container
-		// recreate, stoppedContainerIDs holds the RE-RESOLVED ID, which never
-		// matches item.ItemID — exactly the case the resolution machinery
-		// exists for (issue #178). Raw ID remains the last-resort fallback.
-		nameByID := make(map[string]string, len(items))
-		for _, item := range items {
-			if item.ItemType == "container" && item.ItemID != "" {
-				nameByID[item.ItemID] = item.ItemName
-			}
-		}
-		for itemName, rid := range resolvedIDs {
-			nameByID[rid] = itemName
-		}
-
-		var healthResults []map[string]any
-		for _, id := range stoppedContainerIDs {
-			name := id
-			if n, ok := nameByID[id]; ok {
-				name = n
-			}
-			result, err := r.verifyContainerHealth(id, name, 60*time.Second)
-			if err != nil {
-				log.Printf("runner: health check error for %s: %v", name, err)
-				continue
-			}
-			result.Message = redactHealthMessage(result.Message)
-			healthResults = append(healthResults, map[string]any{
-				"name":        result.ContainerName,
-				"status":      result.Status,
-				"message":     result.Message,
-				"duration_ms": result.Duration.Milliseconds(),
-			})
-			r.broadcast(map[string]any{
-				"type":        "container_health_check",
-				"job_id":      jobID,
-				"name":        result.ContainerName,
-				"status":      result.Status,
-				"message":     result.Message,
-				"duration_ms": result.Duration.Milliseconds(),
-			})
-		}
-		if len(healthResults) > 0 {
-			healthy := 0
-			for _, hr := range healthResults {
-				if hr["status"] == "healthy" {
-					healthy++
-				}
-			}
-			r.logActivity("info", "health",
-				fmt.Sprintf("Health check, job=%s", job.Name),
-				structuredDetails(map[string]any{
-					"summary": map[string]any{
-						"job_id":               jobID,
-						"run_id":               runID,
-						"containers_checked":   len(healthResults),
-						"containers_healthy":   healthy,
-						"containers_unhealthy": len(healthResults) - healthy,
-					},
-					"results": healthResults,
-				}))
-		}
+		r.verifyRestartedContainers(ctx, runID, job, items, resolvedIDs, stoppedContainerIDs)
 	}
 
 	// Phase 2 of deferred mode: upload all staged items to remote storage.

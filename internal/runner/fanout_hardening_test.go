@@ -866,6 +866,9 @@ func TestFanoutStopAllFailuresPanicAndCancellation(t *testing.T) {
 	sec2 := createLocalDestWithMode(t, d2, "pan-sec", filepath.Join(t.TempDir(), "s"), false)
 	r2.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
 	r2.containerControl = func() (containerController, error) { return &fakeSingleCaptureContainerCtl{}, nil }
+	r2.containerHealth = func(_ string, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
+		return &engine.HealthCheckResult{ContainerName: name, Status: "running"}, nil
+	}
 	r2.containerBackupHandler = func() (engine.Handler, error) {
 		return &hookContainerBackupHandler{onBackup: func(context.Context, engine.BackupItem, string) (*engine.BackupResult, error) {
 			panic("simulated capture panic https://user:secret@host/path")
@@ -897,6 +900,9 @@ func TestFanoutStopAllFailuresPanicAndCancellation(t *testing.T) {
 	sec3 := createLocalDestWithMode(t, d3, "can-sec", filepath.Join(t.TempDir(), "s"), false)
 	r3.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
 	r3.containerControl = func() (containerController, error) { return &fakeSingleCaptureContainerCtl{}, nil }
+	r3.containerHealth = func(_ string, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
+		return &engine.HealthCheckResult{ContainerName: name, Status: "running"}, nil
+	}
 	canJobID, _ := d3.CreateJob(db.Job{Name: "cancel-mid", Enabled: true, BackupTypeChain: "full", ContainerMode: "stop_all", StorageDestID: prim3.ID})
 	r3.containerBackupHandler = func() (engine.Handler, error) {
 		return &hookContainerBackupHandler{onBackup: func(ctx context.Context, _ engine.BackupItem, _ string) (*engine.BackupResult, error) {
@@ -1267,6 +1273,9 @@ func TestFanoutEmitsItemBackupDonePerItem(t *testing.T) {
 
 	r.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
 	r.containerControl = func() (containerController, error) { return &fakeSingleCaptureContainerCtl{}, nil }
+	r.containerHealth = func(_ string, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
+		return &engine.HealthCheckResult{ContainerName: name, Status: "running"}, nil
+	}
 	r.containerBackupHandler = func() (engine.Handler, error) {
 		return &hookContainerBackupHandler{onBackup: func(_ context.Context, item engine.BackupItem, destDir string) (*engine.BackupResult, error) {
 			if item.Name == "cap-fail" {

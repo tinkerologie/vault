@@ -617,6 +617,13 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 			"item_type":   item.ItemType,
 			"items_total": itemsToBackUp,
 		})
+
+		// In per-item mode the engine handler restarted the container after
+		// its capture. A Container Group member is checked when its group
+		// restarts.
+		if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
+			r.startContainerHealthCheck(runID, jobID, containerHealthID(item, resolvedIDs), item.ItemName)
+		}
 	}
 
 	// Containers restart IMMEDIATELY after single capture, before fan-out starts!
@@ -636,6 +643,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		})
 		r.runLog(runID, runLogLevelInfo, fmt.Sprintf("Restarting %d container(s) before multi-destination fan-out", len(stoppedIDs)), nil)
 		restartFailures = stopAll.restartRemaining(ctx)
+		r.verifyRestartedContainers(ctx, runID, job, items, resolvedIDs, stoppedIDs)
 	}
 	if restartFailures == nil {
 		restartFailures = map[string]error{}

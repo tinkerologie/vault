@@ -171,10 +171,19 @@ func effectiveStopTimeout(job db.Job, settings map[string]any) int {
 
 // verifyContainerHealth checks a restarted container; tests replace it.
 func (r *Runner) verifyContainerHealth(id, name string, timeout time.Duration) (*engine.HealthCheckResult, error) {
+	return r.verifyContainerHealthContext(context.Background(), id, name, timeout)
+}
+
+// verifyContainerHealthContext is verifyContainerHealth that gives up, with
+// ctx's error, once ctx is cancelled.
+func (r *Runner) verifyContainerHealthContext(ctx context.Context, id, name string, timeout time.Duration) (*engine.HealthCheckResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if r.containerHealth != nil {
 		return r.containerHealth(id, name, timeout)
 	}
-	return engine.VerifyContainerHealth(id, name, timeout)
+	return engine.VerifyContainerHealthContext(ctx, id, name, timeout)
 }
 
 func (r *Runner) newContainerBackupHandler() (engine.Handler, error) {
