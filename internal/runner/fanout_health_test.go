@@ -164,3 +164,43 @@ func TestMultiDestStopAllContainersHealthChecked(t *testing.T) {
 	checks, evs := rec.waitFor(names, 5*time.Second)
 	assertCheckedOnce(t, names, checks, evs)
 }
+
+// The health check after a stop_all restart stops when the run is cancelled
+// instead of checking each remaining container (Greptile review on #959).
+func TestVerifyRestartedContainersStopsWhenRunCancelled(t *testing.T) {
+	r, _, _ := setupTestRunner(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var checked []string
+	r.containerHealth = func(_ string, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
+		checked = append(checked, name)
+		cancel() // the user cancels while the first container is checked
+		return &engine.HealthCheckResult{ContainerName: name, Status: "healthy"}, nil
+	}
+	items := []db.JobItem{
+		{ItemType: "container", ItemName: "plex", ItemID: "id-plex"},
+		{ItemType: "container", ItemName: "sonarr", ItemID: "id-sonarr"},
+		{ItemType: "container", ItemName: "radarr", ItemID: "id-radarr"},
+	}
+
+	r.verifyRestartedContainers(ctx, 0, db.Job{Name: "cancelled"}, items, nil, []string{"id-plex", "id-sonarr", "id-radarr"})
+
+	if len(checked) != 1 || checked[0] != "plex" {
+		t.Fatalf("checked %v after cancel; want only [plex]", checked)
+	}
+}
+
+// A container recreated since the Job saved it is health-checked by the ID
+// re-resolved for this run, not the removed one (Greptile review on #959).
+func TestContainerHealthIDPrefersReResolvedID(t *testing.T) {
+	item := db.JobItem{ItemType: "container", ItemName: "plex", ItemID: "old-id"}
+	if got := containerHealthID(item, map[string]string{"plex": "new-id"}); got != "new-id" {
+		t.Fatalf("containerHealthID with a re-resolved ID = %q, want new-id", got)
+	}
+	if got := containerHealthID(item, map[string]string{"sonarr": "other"}); got != "old-id" {
+		t.Fatalf("containerHealthID without a re-resolved ID = %q, want old-id", got)
+	}
+	if got := containerHealthID(item, nil); got != "old-id" {
+		t.Fatalf("containerHealthID with no resolutions = %q, want old-id", got)
+	}
+}

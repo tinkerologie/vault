@@ -622,7 +622,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		// its capture. A Container Group member is checked when its group
 		// restarts.
 		if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
-			r.startContainerHealthCheck(runID, jobID, item.ItemID, item.ItemName)
+			r.startContainerHealthCheck(runID, jobID, containerHealthID(item, resolvedIDs), item.ItemName)
 		}
 	}
 
@@ -643,7 +643,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		})
 		r.runLog(runID, runLogLevelInfo, fmt.Sprintf("Restarting %d container(s) before multi-destination fan-out", len(stoppedIDs)), nil)
 		restartFailures = stopAll.restartRemaining(ctx)
-		r.verifyRestartedContainers(runID, job, items, resolvedIDs, stoppedIDs)
+		r.verifyRestartedContainers(ctx, runID, job, items, resolvedIDs, stoppedIDs)
 	}
 	if restartFailures == nil {
 		restartFailures = map[string]error{}

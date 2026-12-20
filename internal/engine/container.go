@@ -4724,13 +4724,23 @@ type HealthCheckResult struct {
 // if it is healthy. It checks Docker HEALTHCHECK status, running state, and
 // optionally exposed port connectivity. Timeout is per-container.
 func VerifyContainerHealth(containerID, containerName string, timeout time.Duration) (*HealthCheckResult, error) {
+	return VerifyContainerHealthContext(context.Background(), containerID, containerName, timeout)
+}
+
+// VerifyContainerHealthContext is VerifyContainerHealth bounded by parent: when
+// parent is cancelled it stops polling and returns parent's error, so a
+// cancelled Backup Run does not wait out the health-check timeout.
+func VerifyContainerHealthContext(parent context.Context, containerID, containerName string, timeout time.Duration) (*HealthCheckResult, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
 	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
 	defer cli.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	start := time.Now()
@@ -4740,6 +4750,9 @@ func VerifyContainerHealth(containerID, containerName string, timeout time.Durat
 	for {
 		select {
 		case <-ctx.Done():
+			if err := parent.Err(); err != nil {
+				return nil, err
+			}
 			return &HealthCheckResult{
 				ContainerName: containerName,
 				Status:        "failed",

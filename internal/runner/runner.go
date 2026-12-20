@@ -1923,7 +1923,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			// In per-item mode the engine handler restarts each container after backup.
 			// A Container Group member is checked when its group restarts.
 			if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
-				r.startContainerHealthCheck(runID, jobID, item.ItemID, item.ItemName)
+				r.startContainerHealthCheck(runID, jobID, containerHealthID(item, resolvedIDs), item.ItemName)
 			}
 		}
 
@@ -1955,7 +1955,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			fmt.Sprintf("Restarting %d container(s)", len(stoppedContainerIDs)), nil)
 		restartFailures = stopAll.restartRemaining(ctx)
 
-		r.verifyRestartedContainers(runID, job, items, resolvedIDs, stoppedContainerIDs)
+		r.verifyRestartedContainers(ctx, runID, job, items, resolvedIDs, stoppedContainerIDs)
 	}
 
 	// Phase 2 of deferred mode: upload all staged items to remote storage.

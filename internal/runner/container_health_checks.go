@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -12,9 +14,21 @@ import (
 // fan-out Backup Run paths (#950). Health results are informational and never
 // change a run's status.
 
+// containerHealthID is the ID to health-check for a container item: the ID
+// re-resolved by name for this run when the container was recreated since
+// the Job saved it, otherwise the saved ID.
+func containerHealthID(item db.JobItem, resolvedIDs map[string]string) string {
+	if id := resolvedIDs[item.ItemName]; id != "" {
+		return id
+	}
+	return item.ItemID
+}
+
 // startContainerHealthCheck verifies the health of one per-item container in
 // the background once the engine handler has restarted it. The run's health
-// group tracks it so the auto-update phase can wait for it.
+// group tracks it so the auto-update phase can wait for it. It is not bound
+// to the run's context: the run may finish, and cancel that context, before
+// the check does.
 func (r *Runner) startContainerHealthCheck(runID, jobID int64, itemID, itemName string) {
 	healthChecks := r.healthGroup(runID)
 	healthChecks.Add(1)
@@ -59,7 +73,9 @@ func (r *Runner) startContainerHealthCheck(runID, jobID int64, itemID, itemName 
 
 // verifyRestartedContainers synchronously verifies the health of the
 // containers a stop_all batch just restarted and records a summary.
-func (r *Runner) verifyRestartedContainers(runID int64, job db.Job, items []db.JobItem, resolvedIDs map[string]string, stoppedContainerIDs []string) {
+// A cancelled run stops checking: the remaining containers are skipped
+// rather than each waiting out its timeout.
+func (r *Runner) verifyRestartedContainers(ctx context.Context, runID int64, job db.Job, items []db.JobItem, resolvedIDs map[string]string, stoppedContainerIDs []string) {
 	jobID := job.ID
 	r.broadcast(map[string]any{
 		"type":    "phase_message",
@@ -87,7 +103,11 @@ func (r *Runner) verifyRestartedContainers(runID int64, job db.Job, items []db.J
 		if n, ok := nameByID[id]; ok {
 			name = n
 		}
-		result, err := r.verifyContainerHealth(id, name, 60*time.Second)
+		result, err := r.verifyContainerHealthContext(ctx, id, name, 60*time.Second)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			r.runLog(runID, runLogLevelInfo, "Run cancelled: skipped the remaining container health checks", nil)
+			break
+		}
 		if err != nil {
 			log.Printf("runner: health check error for %s: %v", name, err)
 			continue
