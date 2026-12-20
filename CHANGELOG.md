@@ -87,6 +87,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Run the post-backup container health check on Jobs with a Secondary Destination. Containers backed up in **Sequential** mode outside a Container Group, and every container restarted at the end of a **Batch** mode run, now report their health (the `container_health_check` event and the Activity log entry) as they do on single-Destination Jobs ([#950](https://github.com/tinkerologie/vault/issues/950)).
 - Re-pack the Dashboard cards whenever a card's content grows or shrinks, such as expanding **Protected items** in Protection status, data loading, or a theme or font change. The expanded content previously ran under the cards below it instead of pushing them down (#947).
 - Keep the job editor's title, close button and section tabs on screen after jumping to Where & when and back. Hidden form labels no longer make the dialog scroll, and every dialog now fits the visible area, including in the embedded Unraid page (#948).
 - Show container icons that Unraid has not cached locally, and icons larger than 512 KiB: the icon limit is now 2 MiB, and the daemon downloads a missing icon from the container's `net.unraid.docker.icon` label or template `<Icon>` in the background (HTTPS only, public addresses only, 10 seconds, 2 MiB, PNG, JPEG, GIF or WebP) into a RAM cache, so `has_icon` turns true once it arrives. A cached icon is downloaded again when its URL changes and removed when its container is gone (#949).
