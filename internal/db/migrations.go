@@ -758,6 +758,9 @@ var alterMigrations = []string{
 	`CREATE TRIGGER IF NOT EXISTS drill_targets_not_backed_up BEFORE INSERT ON drill_targets
 		WHEN EXISTS (SELECT 1 FROM job_items WHERE item_type = 'container' AND item_name = NEW.container_name)
 		BEGIN SELECT RAISE(ABORT, '` + drillTargetBackedUpMarker + `'); END`,
+	// On-demand health checks (#961): 1 skips the periodic background health
+	// check of a Destination that is powered off between backup windows.
+	"ALTER TABLE storage_destinations ADD COLUMN health_check_on_demand INTEGER NOT NULL DEFAULT 0",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

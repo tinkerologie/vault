@@ -223,6 +223,7 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		DedupEnabled           *bool   `json:"dedup_enabled"`
 		BackupDatabaseEnabled  *bool   `json:"backup_database_enabled"`
 		StageBesideDestination *bool   `json:"stage_beside_destination"`
+		HealthCheckOnDemand    *bool   `json:"health_check_on_demand"`
 		// Raw so null (clear the override) differs from an omitted field.
 		CountsAsOffsite json.RawMessage `json:"counts_as_offsite"`
 	}
@@ -286,6 +287,11 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existing.CountsAsOffsite = override
+	}
+	if patch.HealthCheckOnDemand != nil {
+		// Switching it on also clears the periodic check's stale failure
+		// and breaker, atomically (#961).
+		existing.HealthCheckOnDemand = *patch.HealthCheckOnDemand
 	}
 	if err := h.db.UpdateStorageDestination(existing); err != nil {
 		respondWriteError(w, err, "storage destination")
@@ -1559,6 +1565,7 @@ func storageResponseWithCapacity(d db.StorageDestination) map[string]any {
 		"dedup_enabled":            d.DedupEnabled,
 		"stage_beside_destination": d.StageBesideDestination,
 		"counts_as_offsite":        d.CountsAsOffsite,
+		"health_check_on_demand":   d.HealthCheckOnDemand,
 		"offsite":                  d.IsOffsite(),
 		"read_only":                d.ReadOnly,
 		"migration_source":         d.MigrationSource,

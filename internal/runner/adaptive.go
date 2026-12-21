@@ -144,6 +144,12 @@ func (r *Runner) adaptivePostpone(jobID int64, jobName, reason string) bool {
 		}
 		r.logActivity("info", "backup", fmt.Sprintf("Backup of %q postponed: %s", jobName, reason),
 			structuredDetails(map[string]any{"job_id": jobID, "reason": reason}))
+	} else {
+		// A re-check records no new row, but the attempt was announced as
+		// started, so announce its end (#961).
+		r.broadcast(map[string]any{
+			"type": "job_run_completed", "job_id": jobID, "run_type": "backup", "status": "postponed",
+		})
 	}
 	log.Printf("runner: job %d (%s) postponed — %s (re-check in %s)", jobID, jobName, reason, recheck)
 	r.broadcast(map[string]any{
@@ -184,6 +190,32 @@ func (r *Runner) adaptivePostpone(jobID int64, jobName, reason string) bool {
 		})
 	}
 	return true
+}
+
+// adaptiveGate applies the adaptive backups gate (#240) to a run that has
+// not been recorded yet. It reports whether the run must stop, and whether
+// its end was announced. The probe follows the run's ctx, and a run
+// cancelled meanwhile stops without being postponed, so it leaves no
+// postponed run or re-check timer behind (#961).
+func (r *Runner) adaptiveGate(ctx context.Context, job db.Job, items []db.JobItem, opts runOptions) (stop, announced bool) {
+	if job.AdaptiveEnabled && !opts.manual {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 30*time.Second)
+		reason := r.adaptiveBusyReason(probeCtx, items)
+		probeCancel()
+		if ctx.Err() != nil {
+			return true, false
+		}
+		if reason != "" {
+			if !r.withdrawRunStartCancel(ctx) {
+				return true, false
+			}
+			if r.adaptivePostpone(job.ID, job.Name, reason) {
+				return true, true
+			}
+		}
+	}
+	r.adaptiveClearPostpone(job.ID)
+	return false, false
 }
 
 // adaptiveClearPostpone forgets a job's postpone window once it actually runs.

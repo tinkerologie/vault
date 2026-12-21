@@ -250,6 +250,10 @@ type Runner struct {
 	cancellingRunID          int64
 	cancellingRestoreRequest string
 	restoreStopRequested     bool
+	// startCheckJobID and startCheckCancel let CancelJob stop a Backup Run
+	// while it checks its Destinations, before it has a run ID (#961).
+	startCheckJobID  int64
+	startCheckCancel context.CancelFunc
 	// restoreStopFn cancels the active restore as an operator stop, so its
 	// outcome is recorded as cancelled rather than failed (#701).
 	restoreStopFn func()
@@ -470,6 +474,11 @@ func (r *Runner) CancelJob(jobID int64) error {
 		if r.cancelQueued(jobID) {
 			return nil
 		}
+	}
+	if r.cancelRunStartCheck(jobID) {
+		log.Printf("runner: cancelling job %d during its run-start destination checks", jobID)
+		r.broadcast(map[string]any{"type": "job_cancelling", "job_id": jobID})
+		return nil
 	}
 
 	if !active {

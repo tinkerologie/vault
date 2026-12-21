@@ -38,9 +38,14 @@ type fanoutTarget struct {
 	role         string             // db.JobRunDestRolePrimary or db.JobRunDestRoleSecondary
 	override     *db.JobDestination // nil for Primary
 	preflightErr error
-	breakerOpen  bool
-	bt           backupTypeResult
-	basePath     string
+	// breakerOpen records that the circuit breaker was open when the run
+	// started. It no longer skips the Destination (#961); it only stops a
+	// failed run from scheduling an automatic retry into it.
+	breakerOpen bool
+	// startCheckNote is the run-log line for a passed run-start check.
+	startCheckNote string
+	bt             backupTypeResult
+	basePath       string
 	// missingParents names the items whose parent manifest this
 	// Deduplicated Destination no longer holds; they are captured in full.
 	missingParents map[string]bool
@@ -68,7 +73,7 @@ type fanoutTarget struct {
 }
 
 func (t *fanoutTarget) healthy() bool {
-	return t.preflightErr == nil && !t.breakerOpen && t.dest.ID > 0
+	return t.preflightErr == nil && t.dest.ID > 0
 }
 
 type capturedItemEntry struct {
@@ -84,8 +89,9 @@ type capturedItemEntry struct {
 // runBackupPipeline executes every Backup Run: one pipeline for a Job's
 // Primary and any Secondary Destinations (#803 / ADR 0014, ADR 0019):
 //
-//  1. Preflight & circuit-breaker checks run per Destination so a broken
-//     Primary does not prevent healthy Secondaries from completing.
+//  1. A fresh, bounded connection test runs per Destination at run start
+//     (#961), never a cached health result, so a broken Primary does not
+//     prevent healthy Secondaries from completing.
 //  2. The run walks its Stop Units (#956): each unit is stopped and captured
 //     ONCE locally into a frozen staging capture, and its containers restart.
 //  3. Healthy Destinations receive the unit's capture concurrently (bounded
@@ -102,7 +108,27 @@ type capturedItemEntry struct {
 // Caller holds r.mu.
 func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptions) {
 	jobID := job.ID
-	targets := r.prepareFanoutTargets(job)
+	// The run's context: it bounds the run-start Destination checks and,
+	// once the run is recorded, everything else the run does.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The run shows as running while it checks its Destinations, and
+	// CancelJob can stop it then, before the run is recorded (#961).
+	finishUnrecorded := r.announceRunStartChecks(job)
+	recorded, endAnnounced := false, false
+	defer func() {
+		if !recorded {
+			finishUnrecorded(ctx.Err() != nil, endAnnounced)
+		}
+	}()
+	r.setRunStartCheck(jobID, cancel)
+	defer r.setRunStartCheck(0, nil) // early returns
+	targets := r.prepareFanoutTargets(ctx, job)
+	if ctx.Err() != nil {
+		// Like a run cancelled while queued, it records nothing.
+		log.Printf("runner: job %d was cancelled while checking its destinations — skipping run", jobID)
+		return
+	}
 
 	var healthy []*fanoutTarget
 	anyPreflightFailed := false
@@ -118,6 +144,8 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	// a retry only when at least one failed preflight rather than all having
 	// open breakers).
 	if len(healthy) == 0 {
+		// It records a skipped run and announces its end.
+		endAnnounced = true
 		r.recordAllDestinationsUnavailable(job, targets, opts, anyPreflightFailed)
 		return
 	}
@@ -128,15 +156,10 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}
 
 	// Adaptive backups gate (#240).
-	if job.AdaptiveEnabled && !opts.manual {
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		reason := r.adaptiveBusyReason(probeCtx, items)
-		probeCancel()
-		if reason != "" && r.adaptivePostpone(jobID, job.Name, reason) {
-			return
-		}
+	if stop, announced := r.adaptiveGate(ctx, job, items, opts); stop {
+		endAnnounced = announced
+		return
 	}
-	r.adaptiveClearPostpone(jobID)
 
 	// Resolve independent backup chain per healthy destination.
 	for _, t := range healthy {
@@ -147,10 +170,17 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		runBackupType = targets[0].bt.BackupType
 	}
 
-	// Stale-item detection (#119 / #138).
+	// Stale-item detection (#119 / #138). It can record a failed run, so
+	// a cancel that already landed stops the run first.
+	if !r.withdrawRunStartCancel(ctx) {
+		log.Printf("runner: job %d was cancelled before it started — skipping run", jobID)
+		return
+	}
 	var ok bool
 	items, ok = r.filterStaleItems(job, items, runBackupType, opts, targets)
 	if !ok {
+		// It recorded a failed run and announced its end.
+		endAnnounced = true
 		return
 	}
 
@@ -199,6 +229,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		return
 	}
 	run.ID = runID
+	recorded = true
 	jobStart := time.Now().UTC()
 	defer r.forgetHealthGroup(runID)
 	for _, note := range promotionNotes {
@@ -232,11 +263,13 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		} else {
 			t.status = "running"
 			r.persistFanoutDest(runID, t)
+			if t.startCheckNote != "" {
+				r.runLog(runID, runLogLevelInfo, t.startCheckNote,
+					map[string]any{"storage_dest_id": t.dest.ID, "destination": t.dest.Name, "role": t.role})
+			}
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	runDiag := r.newRunDiag(runID)
 	ctx = storage.WithDiagStats(ctx, runDiag)
 	ctx = r.withProgressReporter(ctx)
@@ -862,7 +895,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	})
 }
 
-func (r *Runner) prepareFanoutTargets(job db.Job) []fanoutTarget {
+func (r *Runner) prepareFanoutTargets(ctx context.Context, job db.Job) []fanoutTarget {
 	targets := make([]fanoutTarget, 0, 1+len(job.SecondaryDestinations))
 
 	// Primary Destination first.
@@ -872,7 +905,6 @@ func (r *Runner) prepareFanoutTargets(job db.Job) []fanoutTarget {
 		prim.preflightErr = fmt.Errorf("primary storage destination %d not found: %w", job.StorageDestID, err)
 	} else {
 		prim.dest = dest
-		r.checkFanoutTargetHealth(&prim)
 	}
 	targets = append(targets, prim)
 
@@ -889,28 +921,12 @@ func (r *Runner) prepareFanoutTargets(job db.Job) []fanoutTarget {
 			sec.preflightErr = fmt.Errorf("secondary storage destination %d not found: %w", sd.StorageDestID, err)
 		} else {
 			sec.dest = dest
-			r.checkFanoutTargetHealth(&sec)
 		}
 		targets = append(targets, sec)
 	}
 
+	r.checkFanoutTargetsAtRunStart(ctx, targets)
 	return targets
-}
-
-func (r *Runner) checkFanoutTargetHealth(t *fanoutTarget) {
-	if r.breaker.IsOpen(t.dest) {
-		openedAt := ""
-		if t.dest.BreakerOpenedAt != nil {
-			openedAt = t.dest.BreakerOpenedAt.Format(time.RFC3339)
-		}
-		t.breakerOpen = true
-		t.preflightErr = fmt.Errorf("breaker open for destination %q since %s", t.dest.Name, openedAt)
-		return
-	}
-	if err := preflight(context.Background(), t.dest, r.backgroundWork.Go); err != nil {
-		t.preflightErr = fmt.Errorf("pre-flight check failed: %w", err)
-		r.breaker.RecordFailure(r.db, t.dest)
-	}
 }
 
 func (r *Runner) recordAllDestinationsUnavailable(job db.Job, targets []fanoutTarget, opts runOptions, anyPreflightFailed bool) {

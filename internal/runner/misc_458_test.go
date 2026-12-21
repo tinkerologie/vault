@@ -102,7 +102,7 @@ func TestClosedDatabasePathsA458(t *testing.T) {
 
 	r.RunHealthChecks() // list error → early return
 
-	if status, _ := r.checkOneStorage(dest); status != "ok" {
+	if status, _ := r.checkOneStorage(dest, false); status != "ok" {
 		t.Fatalf("checkOneStorage status %q, want ok (only persistence fails)", status)
 	}
 	if _, err := r.probeCapacity(context.Background(), dest, storage.NewLocalAdapter(storageDir)); err == nil {

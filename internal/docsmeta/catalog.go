@@ -221,6 +221,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"StorageDestination.BreakerOpenedAt":        "Timestamp when the circuit breaker last opened.",
 	"StorageDestination.BackupDatabaseEnabled":  "If true, Vault sends a database backup here after jobs that use other destinations. Vault always sends a database backup to the destination for the job.",
 	"StorageDestination.StageBesideDestination": "If true, a Job whose Primary Destination is this local destination stages its captures next to it. The setting is not used when the destination is a Secondary Destination.",
+	"StorageDestination.HealthCheckOnDemand":    "If true, Vault skips the periodic background health check of this destination and checks it only when a Backup Run starts or you select Test on the Storage page. Use it for storage that is powered off between backup windows.",
 	"StorageDestination.CountsAsOffsite":        "Whether Restore Points on this destination count as an offsite copy. Null uses the default for the backend: local is not offsite; s3, sftp, webdav, smb, and nfs are offsite.",
 	"StorageDestination.CapacityTotalBytes":     "Total capacity of the destination in bytes, if probed.",
 	"StorageDestination.CapacityUsedBytes":      "Used capacity of the destination in bytes, if probed.",

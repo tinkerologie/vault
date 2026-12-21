@@ -130,6 +130,7 @@ const STORAGE_DEFAULTS = {
   backup_database_enabled: false,
   stage_beside_destination: false,
   counts_as_offsite: null as boolean | null,
+  health_check_on_demand: false,
   offsite: false,
   read_only: false,
   credentials_locked: false,

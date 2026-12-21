@@ -39,6 +39,9 @@ type DB struct {
 	skipDedupMigration bool
 	// credKey is the vault.key used to seal config secrets (credentials.go).
 	credKey atomic.Pointer[[]byte]
+	// storageHealthMu serialises a periodic health result with a switch to
+	// on-demand health checks (#961); see WithStorageHealthLock.
+	storageHealthMu sync.Mutex
 	// Tests can set this before starting a writer to pause it at commit.
 	beforeJobAggregateCommit func()
 	// Test seam invoked after each non-final or final online backup step.

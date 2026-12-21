@@ -220,6 +220,22 @@ If the test fails, correct the problem before you save. An S3 or SMB test can pa
 - **Reset breaker** — closes an open circuit breaker and immediately runs a persisted health check so a recovered destination clears both `Breaker open` and `Unhealthy` in one click.
 - **Completed Backup Runs** — a `completed` or `partial` backup run that backs up at least one item automatically clears a prior stale `Unhealthy` status for that destination.
 
+### Health checks and storage that sleeps
+
+Vault checks every destination once a day in the background and shows the result as a `Healthy` or `Unhealthy` badge. Repeated failures open the destination's circuit breaker.
+
+These results never stop a backup. When a Backup Run starts, Vault tests each of its destinations again. If a test fails, Vault tries twice more, after 2 and then 4 seconds, so a NAS that is still starting its file service is not missed. A backup fails a destination only if it is still offline after the last try. The run log records the result of each check. An open breaker only stops Vault from retrying a failed backup automatically. To stop a backup while it is still checking its destinations, cancel the Job; Vault then records no run.
+
+For storage that is powered off between backups, such as a NAS that wakes on a schedule just before its backup window, select **Check health only when a backup starts** on the destination. Vault then:
+
+- skips the daily background health check for it, so it is never marked `Unhealthy` while asleep;
+- shows an `On demand` badge instead of `Healthy` or `Unhealthy`. Each backup saves its run-start check as the last check, and you can hover the badge to see it;
+- does not count a failed check towards the Dashboard **Needs attention** banner or the Global Dead Man's Switch. An open breaker still counts;
+- clears any failure and open breaker left by earlier background checks when you turn the option on;
+- if a job no longer backs up to it but it still holds that job's old restore points, retention waits until it is reachable after a later run. The run log notes this once per run, without a warning.
+
+**Test** on the Storage card still checks the destination when you ask, and each Backup Run still checks it when it starts.
+
 ---
 
 ## Importing Existing Backups
