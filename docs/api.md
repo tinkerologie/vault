@@ -265,6 +265,16 @@ array when there is something to point out. Advisories never block a save
 or a run. `flash_unencrypted_destination` (severity `warning`) means the
 Job backs up the Flash Drive without age encryption to a Destination that is
 not deduplicated, so `/boot/config` secrets are stored unencrypted.
+`restore_points_on_former_destination` (severity `warning`, one per
+Destination) means Restore Points of the Job are still stored on a
+Destination that is no longer its Primary or a Secondary Destination; Vault
+keeps them there and restores them from there.
+
+`GET /jobs/{id}` also adds `restore_point_destinations` when the Job has
+Restore Points: one entry per Destination holding them, with
+`storage_dest_id`, `storage_dest_name` (empty when the Destination was
+deleted) and `restore_point_count`. The Job Editor uses it to warn before a
+Destination change leaves Restore Points behind.
 
 ```json
 {
