@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,24 +102,29 @@ func TestDialSFTP_SetupTimesOut(t *testing.T) {
 // Closing after a timeout must not wait out a stalled mount, and what that
 // mount leaves behind must still be unmounted.
 func TestNFSClose_DoesNotWaitForStalledMount(t *testing.T) {
-	origMount, origUnmount := mountExport, unmountExport
-	t.Cleanup(func() {
-		// Close starts the background unmount retry, which reads unmountExport.
-		waitNFSCleanupIdle(t)
-		mountExport, unmountExport = origMount, origUnmount
-	})
 	t.Setenv("TMPDIR", t.TempDir())
+	sys := newTestNFSSystem(t)
 	entered, release, unmounted := make(chan struct{}), make(chan struct{}), make(chan string, 1)
-	mountExport = func(...string) ([]byte, error) {
+	var remount atomic.Bool
+	sys.mount = func(...string) ([]byte, error) {
+		if remount.Load() {
+			return nil, nil
+		}
 		close(entered)
 		<-release
 		return nil, nil
 	}
-	unmountExport = func(dir string) error { unmounted <- dir; return nil }
+	sys.unmount = func(_ context.Context, dir string) error {
+		if !remount.Load() {
+			unmounted <- dir
+		}
+		return nil
+	}
 	n, err := NewNFSAdapter(NFSConfig{Host: "nas.invalid", Export: "/export", Version: "4"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.sys = sys
 	mounted := make(chan error, 1)
 	go func() { mounted <- n.mountContext(context.Background()) }()
 	<-entered
@@ -149,8 +155,7 @@ func TestNFSClose_DoesNotWaitForStalledMount(t *testing.T) {
 		t.Fatal("adapter still looks mounted")
 	}
 	// Only that mount was affected: the adapter can mount again.
-	mountExport = func(...string) ([]byte, error) { return nil, nil }
-	unmountExport = func(string) error { return nil }
+	remount.Store(true)
 	if err := n.mountContext(context.Background()); err != nil {
 		t.Fatalf("mount after close: %v", err)
 	}
@@ -160,18 +165,18 @@ func TestNFSClose_DoesNotWaitForStalledMount(t *testing.T) {
 }
 
 func TestRunNFSCommand(t *testing.T) {
-	if out, err := runNFSCommand(5*time.Second, "sh", "-c", "echo done"); err != nil || !strings.Contains(string(out), "done") {
+	if out, err := runNFSCommandContext(context.Background(), 5*time.Second, "sh", "-c", "echo done"); err != nil || !strings.Contains(string(out), "done") {
 		t.Fatalf("%q, %v", out, err)
 	}
 	start := time.Now()
-	_, err := runNFSCommand(100*time.Millisecond, "sleep", "30")
+	_, err := runNFSCommandContext(context.Background(), 100*time.Millisecond, "sleep", "30")
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("err = %v", err)
 	}
 	if time.Since(start) > 10*time.Second {
 		t.Fatal("helper was not stopped")
 	}
-	if _, err := runNFSCommand(5*time.Second, "sh", "-c", "exit 3"); err == nil {
+	if _, err := runNFSCommandContext(context.Background(), 5*time.Second, "sh", "-c", "exit 3"); err == nil {
 		t.Fatal("failure lost")
 	}
 }

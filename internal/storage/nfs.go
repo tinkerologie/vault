@@ -26,17 +26,6 @@ type NFSConfig struct {
 	Options  string `json:"options"`   // Extra mount options, e.g. "nolock,soft".
 }
 
-// mountExport, mountExportContext, and unmountExport run the system mount
-// commands. They are variables only so tests can stand in for a real NFS server.
-var (
-	mountExport        func(args ...string) ([]byte, error)
-	mountExportContext func(ctx context.Context, args ...string) ([]byte, error)
-	unmountExport      = func(dir string) error {
-		_, err := runNFSCommand(nfsUnmountTimeout, "umount", dir)
-		return err
-	}
-)
-
 // A server that stops answering must not leave mount helpers running from every
 // health check. mount.nfs gives up by itself after about two minutes by default,
 // so these only stop commands that were never going to finish.
@@ -48,57 +37,111 @@ var (
 // nfsWaitDelay bounds the wait for a helper's output after it was killed.
 const nfsWaitDelay = 5 * time.Second
 
-// Process-wide list of temporary NFS mount directories whose unmount failed on
-// Close, so a later adapter Close or explicit CleanupPendingNFSMounts call can
-// retry them asynchronously even after the original NFSAdapter instance is discarded.
-var (
-	pendingNFSMu       sync.Mutex
-	pendingNFSUnmounts []string
-	pendingNFSCleaning bool
-	pendingNFSRescan   bool
-)
+// nfsSystem runs the system mount commands for NFS adapters and keeps the
+// list of temporary mount directories whose unmount failed, so a later
+// adapter Close or CleanupPendingNFSMounts can retry them in the background
+// even after the original NFSAdapter instance is discarded.
+//
+// Every production adapter shares defaultNFSSystem. Tests give an adapter a
+// system of its own instead of swapping package globals: a background retry
+// started by one test then reads only that test's fakes, and the test stops
+// the retry before it ends (#981).
+type nfsSystem struct {
+	// mount, when set, is a mount that ignores its context; mountContext is
+	// used otherwise. Only tests set mount.
+	mount        func(args ...string) ([]byte, error)
+	mountContext func(ctx context.Context, args ...string) ([]byte, error)
+	unmount      func(ctx context.Context, dir string) error
 
-func recordPendingNFSUnmount(dir string) {
+	// ctx ends the background work: a retry stops between directories once
+	// it is done, and the unmount it runs is cancelled. It is never done for
+	// defaultNFSSystem.
+	ctx context.Context
+
+	mu       sync.Mutex
+	pending  []string
+	cleaning bool // a background retry runs
+	rescan   bool // a directory was queued while it ran
+	running  int  // background goroutines started by this system
+}
+
+var defaultNFSSystem = &nfsSystem{
+	mountContext: func(ctx context.Context, args ...string) ([]byte, error) {
+		return runNFSCommandContext(ctx, nfsMountTimeout, "mount", args...)
+	},
+	unmount: func(ctx context.Context, dir string) error {
+		_, err := runNFSCommandContext(ctx, nfsUnmountTimeout, "umount", dir)
+		return err
+	},
+	ctx: context.Background(),
+}
+
+// unmountDir runs the unmount command for dir.
+func (s *nfsSystem) unmountDir(dir string) error {
+	return s.unmount(s.ctx, dir)
+}
+
+// goTracked runs f in a goroutine counted in s.running.
+func (s *nfsSystem) goTracked(f func()) {
+	s.mu.Lock()
+	s.running++
+	s.mu.Unlock()
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.running--
+			s.mu.Unlock()
+		}()
+		f()
+	}()
+}
+
+func (s *nfsSystem) recordPending(dir string) {
 	if dir == "" {
 		return
 	}
-	pendingNFSMu.Lock()
-	if !slices.Contains(pendingNFSUnmounts, dir) {
-		pendingNFSUnmounts = append(pendingNFSUnmounts, dir)
-		if pendingNFSCleaning {
-			pendingNFSRescan = true
+	s.mu.Lock()
+	if !slices.Contains(s.pending, dir) {
+		s.pending = append(s.pending, dir)
+		if s.cleaning {
+			s.rescan = true
 		}
 	}
-	pendingNFSMu.Unlock()
+	s.mu.Unlock()
 }
 
 // CleanupPendingNFSMounts retries unmounting any temporary NFS mount points
 // whose unmount previously failed, removing their directories once unmounted.
 func CleanupPendingNFSMounts() {
-	cleanupPendingNFSMounts(nil)
+	defaultNFSSystem.cleanupPending(nil)
 }
 
-func cleanupPendingNFSMounts(skip map[string]struct{}) {
-	pendingNFSMu.Lock()
+func (s *nfsSystem) cleanupPending(skip map[string]struct{}) {
+	s.mu.Lock()
 	var dirs, deferred []string
-	for _, dir := range pendingNFSUnmounts {
+	for _, dir := range s.pending {
 		if _, seen := skip[dir]; seen {
 			deferred = append(deferred, dir)
 			continue
 		}
 		dirs = append(dirs, dir)
 	}
-	pendingNFSUnmounts = deferred
-	pendingNFSMu.Unlock()
+	s.pending = deferred
+	s.mu.Unlock()
 	if len(dirs) == 0 {
 		return
 	}
 	var still []string
-	for _, dir := range dirs {
+	for i, dir := range dirs {
+		if s.ctx.Err() != nil {
+			// Stopped: keep the rest queued untouched.
+			still = append(still, dirs[i:]...)
+			break
+		}
 		if skip != nil {
 			skip[dir] = struct{}{}
 		}
-		if err := unmountExport(dir); err != nil {
+		if err := s.unmountDir(dir); err != nil {
 			log.Printf("Warning: nfs unmount %s failed: %v", dir, err)
 			still = append(still, dir)
 			continue
@@ -106,46 +149,42 @@ func cleanupPendingNFSMounts(skip map[string]struct{}) {
 		_ = os.Remove(dir)
 	}
 	if len(still) > 0 {
-		pendingNFSMu.Lock()
+		s.mu.Lock()
 		for _, dir := range still {
-			if !slices.Contains(pendingNFSUnmounts, dir) {
-				pendingNFSUnmounts = append(pendingNFSUnmounts, dir)
+			if !slices.Contains(s.pending, dir) {
+				s.pending = append(s.pending, dir)
 			}
 		}
-		pendingNFSMu.Unlock()
+		s.mu.Unlock()
 	}
 }
 
-// triggerPendingNFSCleanup runs at most one background sweep of
-// pendingNFSUnmounts so an unrelated stalled NFS server cannot block a
-// healthy destination's Close() or 15s TestConnection() preflight.
-func triggerPendingNFSCleanup() {
-	pendingNFSMu.Lock()
-	if pendingNFSCleaning || len(pendingNFSUnmounts) == 0 {
-		pendingNFSMu.Unlock()
+// triggerCleanup runs at most one background sweep of the pending list so an
+// unrelated stalled NFS server cannot block a healthy destination's Close()
+// or 15s TestConnection() preflight. The sweep stops once s.ctx is done.
+func (s *nfsSystem) triggerCleanup() {
+	s.mu.Lock()
+	if s.cleaning || len(s.pending) == 0 || s.ctx.Err() != nil {
+		s.mu.Unlock()
 		return
 	}
-	pendingNFSCleaning = true
-	pendingNFSRescan = false
-	pendingNFSMu.Unlock()
-	go func() {
+	s.cleaning = true
+	s.rescan = false
+	s.mu.Unlock()
+	s.goTracked(func() {
 		seen := make(map[string]struct{})
 		for {
-			cleanupPendingNFSMounts(seen)
-			pendingNFSMu.Lock()
-			if !pendingNFSRescan {
-				pendingNFSCleaning = false
-				pendingNFSMu.Unlock()
+			s.cleanupPending(seen)
+			s.mu.Lock()
+			if !s.rescan || s.ctx.Err() != nil {
+				s.cleaning = false
+				s.mu.Unlock()
 				return
 			}
-			pendingNFSRescan = false
-			pendingNFSMu.Unlock()
+			s.rescan = false
+			s.mu.Unlock()
 		}
-	}()
-}
-
-func runNFSCommand(timeout time.Duration, name string, args ...string) ([]byte, error) {
-	return runNFSCommandContext(context.Background(), timeout, name, args...)
+	})
 }
 
 func runNFSCommandContext(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
@@ -198,6 +237,16 @@ type NFSAdapter struct {
 	// stale holds mount points a refused mount could not unmount; unmount
 	// (and so Close) retries them so a failed cleanup is never forgotten.
 	stale []string
+	// sys runs the mount commands; nil means defaultNFSSystem.
+	sys *nfsSystem
+}
+
+// system returns the nfsSystem the adapter mounts and unmounts with.
+func (n *NFSAdapter) system() *nfsSystem {
+	if n.sys != nil {
+		return n.sys
+	}
+	return defaultNFSSystem
 }
 
 // NewNFSAdapter creates a new NFS adapter. The share is not mounted until
@@ -295,63 +344,60 @@ func (n *NFSAdapter) mountLockedContext(ctx context.Context) error {
 	args = append(args, "-o", strings.Join(opts, ","))
 	args = append(args, source, dir)
 
+	sys := n.system()
 	var out []byte
 	var mountErr error
 	switch {
-	case mountExportContext != nil:
-		out, mountErr = mountExportContext(ctx, args...)
-	case mountExport != nil:
-		if ctx.Done() == nil {
-			out, mountErr = mountExport(args...)
-		} else {
-			type mountResult struct {
-				out []byte
-				err error
-			}
-			ch := make(chan mountResult, 1)
-			var abortMu sync.Mutex
-			aborted := false
-			go func() {
-				o, e := mountExport(args...)
-				abortMu.Lock()
-				wasAborted := aborted
-				abortMu.Unlock()
-				if wasAborted {
-					if e == nil {
-						if uerr := unmountExport(dir); uerr != nil {
-							recordPendingNFSUnmount(dir)
-						} else {
-							_ = os.Remove(dir)
-						}
+	case sys.mount == nil:
+		out, mountErr = sys.mountContext(ctx, args...)
+	case ctx.Done() == nil:
+		out, mountErr = sys.mount(args...)
+	default:
+		type mountResult struct {
+			out []byte
+			err error
+		}
+		ch := make(chan mountResult, 1)
+		var abortMu sync.Mutex
+		aborted := false
+		sys.goTracked(func() {
+			o, e := sys.mount(args...)
+			abortMu.Lock()
+			wasAborted := aborted
+			abortMu.Unlock()
+			if wasAborted {
+				if e == nil {
+					if uerr := sys.unmountDir(dir); uerr != nil {
+						sys.recordPending(dir)
 					} else {
 						_ = os.Remove(dir)
 					}
-					return
+				} else {
+					_ = os.Remove(dir)
 				}
-				ch <- mountResult{o, e}
-			}()
-			select {
-			case <-ctx.Done():
-				abortMu.Lock()
-				aborted = true
-				abortMu.Unlock()
-				return fmt.Errorf("nfs: mount %s failed: %w", source, ctx.Err())
-			case res := <-ch:
-				out, mountErr = res.out, res.err
+				return
 			}
+			ch <- mountResult{o, e}
+		})
+		select {
+		case <-ctx.Done():
+			abortMu.Lock()
+			aborted = true
+			abortMu.Unlock()
+			return fmt.Errorf("nfs: mount %s failed: %w", source, ctx.Err())
+		case res := <-ch:
+			out, mountErr = res.out, res.err
 		}
-	default:
-		out, mountErr = runNFSCommandContext(ctx, nfsMountTimeout, "mount", args...)
 	}
 	if mountErr != nil {
 		_ = os.Remove(dir)
 		return fmt.Errorf("nfs: mount %s failed: %w\n%s", source, mountErr, strings.TrimSpace(string(out)))
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		// Move unmount off the canceled caller's path; triggerPendingNFSCleanup
-		// tries once in the background and retains failed unmounts for retry.
-		recordPendingNFSUnmount(dir)
-		triggerPendingNFSCleanup()
+		// Move unmount off the canceled caller's path; triggerCleanup tries
+		// once in the background and retains failed unmounts for retry.
+		sys.recordPending(dir)
+		sys.triggerCleanup()
 		return fmt.Errorf("nfs: mount %s canceled: %w", source, ctxErr)
 	}
 
@@ -410,7 +456,7 @@ func (n *NFSAdapter) release() {
 	if !unmount {
 		return
 	}
-	triggerPendingNFSCleanup()
+	n.system().triggerCleanup()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.stateMu.Lock()
@@ -510,7 +556,7 @@ func checkBaseWithinMount(mountDir, basePath string) error {
 // the unmount itself fails, dir is kept in n.stale for unmount to retry and
 // the failure is added to cause. Called with n.mu held.
 func (n *NFSAdapter) abortMount(dir string, cause error) error {
-	if err := unmountExport(dir); err != nil {
+	if err := n.system().unmountDir(dir); err != nil {
 		n.stale = append(n.stale, dir)
 		return errors.Join(cause, fmt.Errorf("nfs: unmount %s after refused mount: %w", dir, err))
 	}
@@ -522,16 +568,17 @@ func (n *NFSAdapter) abortMount(dir string, cause error) error {
 // also schedules a background retry for earlier failed unmounts across adapter
 // lifetimes as well as retrying refused mounts on this adapter.
 func (n *NFSAdapter) unmount() {
-	triggerPendingNFSCleanup()
+	n.system().triggerCleanup()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.unmountLocked()
 }
 
 func (n *NFSAdapter) unmountLocked() {
+	sys := n.system()
 	var still []string
 	for _, dir := range n.stale {
-		if err := unmountExport(dir); err != nil {
+		if err := sys.unmountDir(dir); err != nil {
 			log.Printf("Warning: nfs unmount %s failed: %v", dir, err)
 			still = append(still, dir)
 			continue
@@ -542,9 +589,9 @@ func (n *NFSAdapter) unmountLocked() {
 	if !n.mounted {
 		return
 	}
-	if err := unmountExport(n.mountDir); err != nil {
+	if err := sys.unmountDir(n.mountDir); err != nil {
 		log.Printf("Warning: nfs unmount %s failed: %v", n.mountDir, err)
-		recordPendingNFSUnmount(n.mountDir)
+		sys.recordPending(n.mountDir)
 	} else if err := os.Remove(n.mountDir); err != nil && !os.IsNotExist(err) {
 		log.Printf("Warning: nfs cleanup %s failed: %v", n.mountDir, err)
 	}
