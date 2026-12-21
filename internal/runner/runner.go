@@ -1339,6 +1339,22 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		vaultRestarted = map[string]bool{}
 	)
 
+	// Hold a shared maintenance lock on the Destination while the run writes
+	// to it, as fan-out does (#955, ADR 0006), so garbage collection, orphan
+	// deletion and Destination cleanup cannot remove what it is writing.
+	// Exclusive maintenance already running makes the run wait before any
+	// container stops; a cancel while waiting ends the run with nothing
+	// written. Released before retention claims the Destination exclusively.
+	releaseDestHold := func() {}
+	if hold, holdErr := maintlock.HoldDestinationContext(ctx, r.db, dest.ID); holdErr != nil {
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Cancelled waiting for destination maintenance lock: %v", holdErr), nil)
+	} else {
+		var once sync.Once
+		releaseDestHold = func() { once.Do(hold) }
+		defer releaseDestHold()
+	}
+
 	// Resolve the container order once per run (#798): container items run,
 	// stop and start in this order; other items keep their positions.
 	var containerPlan containerOrderPlan
@@ -2411,6 +2427,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 	}
 
+	releaseDestHold()
 	ltr := ltrPolicyFromJob(job)
 	if ltr.IsActive() {
 		// Wrapped with a hard timeout (Fix #112).

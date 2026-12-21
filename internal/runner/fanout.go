@@ -368,15 +368,19 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		}
 	}
 
-	// Choose staging destination for local frozen capture: prefer healthy local
-	// primary (respecting StageBesideDestination), else first healthy local,
-	// else primary.
+	// Choose staging destination for local frozen capture (#955): beside the
+	// local Primary when it is set to stage beside, otherwise the tempdir
+	// order, which falls back to the first healthy local Destination. Only
+	// the Primary's stage-beside setting counts; a Secondary's never decides.
 	stageDest := healthy[0].dest
 	for _, t := range healthy {
 		if t.dest.Type == "local" {
 			stageDest = t.dest
 			break
 		}
+	}
+	if stageDest.ID != job.StorageDestID {
+		stageDest.StageBesideDestination = false
 	}
 
 	// Container orchestration setup (identical to single-dest: containers stop
