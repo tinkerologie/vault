@@ -14,11 +14,14 @@
    * }} */
   let { containers = [], readOnly = false } = $props()
 
+  /** @typedef {{ id: number, container_name: string, container_id: string, db_kind: string, confirmed_at: string, created_at: string }} DrillTarget */
+
+  /** @type {Record<string, string>} */
   const LABELS = { postgres: 'PostgreSQL', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB', redis: 'Redis', valkey: 'Valkey' }
   const KINDS = Object.keys(LABELS)
 
   const uid = $props.id()
-  let targets = $state([])
+  let targets = $state(/** @type {DrillTarget[]} */ ([]))
   let loadError = $state('')
   let name = $state('')
   let kind = $state('')
@@ -31,7 +34,7 @@
   const choices = $derived(
     containers
       .filter((c) => KINDS.includes(c?.settings?.database_kind) && !targets.some((t) => t.container_name === c.name))
-      .map((c) => ({ name: c.name, kind: c.settings.database_kind })),
+      .map((c) => ({ name: c.name, kind: String(c.settings?.database_kind) })),
   )
 
   async function load() {
@@ -40,11 +43,17 @@
       targets = res?.drill_targets || []
       loadError = ''
     } catch (e) {
-      loadError = `Could not load the drill targets: ${e?.message || 'request failed'}`
+      loadError = `Could not load the drill targets: ${errorText(e) || 'request failed'}`
     }
   }
   onMount(load)
 
+  /** @param {unknown} e */
+  function errorText(e) {
+    return e instanceof Error ? e.message : ''
+  }
+
+  /** @param {Event & { currentTarget: HTMLSelectElement }} e */
   function choose(e) {
     name = e.currentTarget.value
     kind = choices.find((c) => c.name === name)?.kind || ''
@@ -52,6 +61,7 @@
     error = ''
   }
 
+  /** @param {SubmitEvent} e */
   async function add(e) {
     e.preventDefault()
     if (!name || !kind || !confirmed) return
@@ -64,12 +74,13 @@
       confirmed = false
       await load()
     } catch (err) {
-      error = err?.message || 'Could not add the drill target'
+      error = errorText(err) || 'Could not add the drill target'
     } finally {
       saving = false
     }
   }
 
+  /** @param {DrillTarget} t */
   async function remove(t) {
     removing = t.id
     error = ''
@@ -77,7 +88,7 @@
       await api.deleteDrillTarget(t.id)
       await load()
     } catch (err) {
-      error = `Could not remove ${t.container_name}: ${err?.message || 'request failed'}`
+      error = `Could not remove ${t.container_name}: ${errorText(err) || 'request failed'}`
     } finally {
       removing = 0
     }

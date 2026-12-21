@@ -688,7 +688,7 @@
   })
 
   // Designated Drill Targets (#856), offered per database container item.
-  let drillTargets = $state([])
+  let drillTargets = $state(/** @type {Array<{ container_name: string, db_kind: string }>} */ ([]))
 
   function updateContainerOverrides(itemName, patch) {
     form = {

@@ -10,6 +10,7 @@
     "activity_run_details": {},
     "capacity_check": {},
     "discovery_containers": {},
+    "drill_target": {},
     "health_summary": {
       "item_last_backup_at": true
     },
@@ -17,6 +18,7 @@
       "points[].categories": true
     },
     "history_trend_duration": {},
+    "recovery_drills": {},
     "restore_item_latest": {},
     "run_logs": {},
     "run_logs_batch": {
@@ -25,7 +27,20 @@
     "storage_capacity": {}
   },
   "optional_paths": {
-    "activity_list": ["[].run_gone"]
+    "activity_list": ["[].run_gone"],
+    "recovery_drills": [
+      "items[].engines",
+      "items[].latest.image_ref",
+      "items[].latest.used_tag_fallback",
+      "items[].latest.oom_killed",
+      "items[].latest.custom_image",
+      "items[].latest.designated_container",
+      "items[].last_passed.image_ref",
+      "items[].last_passed.used_tag_fallback",
+      "items[].last_passed.oom_killed",
+      "items[].last_passed.custom_image",
+      "items[].last_passed.designated_container"
+    ]
   },
   "shapes": {
     "activity_count": {
@@ -78,6 +93,14 @@
           "type": "string"
         }
       ]
+    },
+    "drill_target": {
+      "confirmed_at": "string",
+      "container_id": "string",
+      "container_name": "string",
+      "created_at": "string",
+      "db_kind": "string",
+      "id": "number"
     },
     "health_summary": {
       "dead_mans_switch": {
@@ -167,6 +190,72 @@
           "avg_duration_seconds": "number",
           "run_count": "number",
           "start": "string"
+        }
+      ]
+    },
+    "recovery_drills": {
+      "active": "null",
+      "drill_targets": [
+        {
+          "confirmed_at": "string",
+          "container_id": "string",
+          "container_name": "string",
+          "created_at": "string",
+          "db_kind": "string",
+          "id": "number"
+        }
+      ],
+      "enabled": "boolean",
+      "items": [
+        {
+          "dump_kind": "string",
+          "engines": [
+            {
+              "db_engine": "string",
+              "status": "string"
+            }
+          ],
+          "item_name": "string",
+          "job_id": "number",
+          "job_name": "string",
+          "last_passed": {
+            "custom_image": "boolean",
+            "db_engine": "string",
+            "designated_container": "string",
+            "drill_run_id": "number",
+            "drilled_at": "string",
+            "error_summary": "string",
+            "image_ref": "string",
+            "oom_killed": "boolean",
+            "probe_detail": "string",
+            "restore_point_created_at": "null",
+            "restore_point_id": "number",
+            "status": "string",
+            "used_tag_fallback": "boolean"
+          },
+          "latest": {
+            "custom_image": "boolean",
+            "db_engine": "string",
+            "designated_container": "string",
+            "drill_run_id": "number",
+            "drilled_at": "string",
+            "error_summary": "string",
+            "image_ref": "string",
+            "oom_killed": "boolean",
+            "probe_detail": "string",
+            "restore_point_created_at": "null",
+            "restore_point_id": "number",
+            "status": "string",
+            "used_tag_fallback": "boolean"
+          }
+        }
+      ],
+      "jobs": [
+        {
+          "drill_schedule": "string",
+          "enabled": "boolean",
+          "job_id": "number",
+          "job_name": "string"
         }
       ]
     },

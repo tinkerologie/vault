@@ -1,0 +1,118 @@
+import { test, expect } from '@playwright/test';
+import {
+  createInitialMockJobs,
+  mockDrillTarget,
+  mockRecoveryDrillItem,
+  setupVaultMockApi,
+} from './mocks/vault-api';
+
+// Drill Targets (#856): designated with an explicit confirmation on the
+// Disaster Recovery page, chosen per container item in the Job editor, and
+// named in a drill's details.
+
+test.describe('Drill Targets (#856)', () => {
+  test('adds a drill target only after the confirmation, then removes it', async ({ page }) => {
+    await setupVaultMockApi(page);
+    await page.goto('/#/recovery/drill-settings');
+    const section = page.locator('[data-drill-targets]');
+    await expect(section.getByRole('heading', { name: 'Drill targets' })).toBeVisible();
+
+    await section.getByLabel('Container').selectOption('postgres');
+    const add = section.getByRole('button', { name: 'Add drill target' });
+    await expect(add).toBeDisabled();
+    await section.getByLabel(/every Restore Drill into postgres deletes its PostgreSQL data/).check();
+
+    const post = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/api/v1/recovery/drill-targets'));
+    await add.click();
+    expect((await post).postDataJSON()).toEqual({ container_name: 'postgres', db_kind: 'postgres', confirm: true });
+    const remove = section.getByRole('button', { name: 'Remove postgres as a drill target' });
+    await expect(remove).toBeVisible();
+
+    const del = page.waitForRequest((r) => r.method() === 'DELETE' && /\/api\/v1\/recovery\/drill-targets\/\d+$/.test(r.url()));
+    await remove.click();
+    await del;
+    await expect(remove).toHaveCount(0);
+  });
+
+  test('a replica refuses drill target changes', async ({ page }) => {
+    await setupVaultMockApi(page, { replica: true, drillTargets: [mockDrillTarget()] });
+    await page.goto('/#/');
+    const statuses = await page.evaluate(async () => {
+      const post = await fetch('/api/v1/recovery/drill-targets', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ container_name: 'postgres', db_kind: 'postgres', confirm: true }),
+      });
+      const del = await fetch('/api/v1/recovery/drill-targets/1', { method: 'DELETE' });
+      return [post.status, (await post.json()).error, del.status];
+    });
+    expect(statuses).toEqual([403, 'this is a read-only replica', 403]);
+  });
+
+  test('the mock refuses what the daemon refuses', async ({ page }) => {
+    const jobs = createInitialMockJobs();
+    await setupVaultMockApi(page, { jobs, drillTargets: [mockDrillTarget()] });
+    await page.goto('/#/');
+    const post = (body: unknown) => page.evaluate(async (b) => {
+      const res = await fetch('/api/v1/recovery/drill-targets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
+      return { status: res.status, error: (await res.json()).error as string };
+    }, body);
+    expect(await post({ container_name: 'postgres', db_kind: 'postgres' })).toEqual({
+      status: 400, error: "confirm that every Restore Drill replaces this container's data (confirm: true)",
+    });
+    expect(await post({ container_name: 'plex', db_kind: 'postgres', confirm: true })).toEqual({
+      status: 409, error: 'plex cannot be a drill target: a Job backs it up, and a drill would replace its data',
+    });
+    expect(await post({ container_name: 'nope', db_kind: 'postgres', confirm: true })).toEqual({
+      status: 422, error: 'nope cannot be a drill target: no container named nope exists',
+    });
+    expect(await post({ container_name: 'postgres', db_kind: 'redis', confirm: true })).toEqual({
+      status: 422, error: 'postgres cannot be a drill target: it does not run a Redis server (its image is postgres:15)',
+    });
+    const del = await page.evaluate(async () => (await fetch('/api/v1/recovery/drill-targets/99', { method: 'DELETE' })).status);
+    expect(del).toBe(404);
+
+    // A Job save refuses a Drill Target as a container item.
+    const put = await page.evaluate(async () => {
+      const res = await fetch('/api/v1/jobs/1', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: [{ item_type: 'container', item_name: 'pg-drill', settings: '{}' }] }),
+      });
+      return { status: res.status, error: (await res.json()).error as string };
+    });
+    expect(put.status).toBe(400);
+    expect(put.error).toContain('pg-drill is a drill target');
+  });
+
+  test('the Job editor saves a container item\'s drill target', async ({ page }) => {
+    const jobs = createInitialMockJobs();
+    jobs[0].items = [
+      ...(jobs[0].items ?? []),
+      {
+        id: 103, job_id: 1, item_type: 'container', type: 'container', item_name: 'postgres', name: 'postgres',
+        settings: JSON.stringify({ database_dump: true, database_kind: 'postgres', image: 'postgres:15' }), has_icon: false,
+      },
+    ];
+    await setupVaultMockApi(page, { jobs, drillTargets: [mockDrillTarget()] });
+    const put = page.waitForRequest((r) => r.method() === 'PUT' && /\/api\/v1\/jobs\/1$/.test(r.url()));
+    await page.goto('/#/jobs');
+    await page.getByRole('button', { name: 'Edit job: Docker & Appdata' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Edit Job' });
+    await dialog.locator('summary', { hasText: 'Container Settings, Mounts & Exclusions' }).click();
+    const select = dialog.getByLabel('Restore Drill target for postgres');
+    await select.selectOption('pg-drill');
+    await expect(dialog.getByText('Every Restore Drill of this item deletes the data in pg-drill')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Save Changes' }).click();
+    const items = (await put).postDataJSON().items as { item_name: string; settings: string }[];
+    const pg = items.find((i) => i.item_name === 'postgres');
+    expect(JSON.parse(pg!.settings)).toMatchObject({ drill_target: 'pg-drill' });
+    expect(JSON.parse(pg!.settings).drill_image ?? null).toBeNull();
+  });
+
+  test('drill details name the drill target', async ({ page }) => {
+    await setupVaultMockApi(page, { drillTargets: [mockDrillTarget()], recoveryDrillItems: [mockRecoveryDrillItem()] });
+    await page.goto('/#/recovery/drills');
+    const job = page.locator('[data-drill-job="1"]');
+    await job.getByRole('button', { name: 'Show details' }).click();
+    await expect(job.getByText(/Replayed into the drill target pg-drill/)).toBeVisible();
+  });
+});

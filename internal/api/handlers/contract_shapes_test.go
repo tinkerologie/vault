@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 )
 
 // The daemon shape contract (#890) pins the JSON shape of the responses the
@@ -44,6 +45,8 @@ var contractMapPaths = map[string]map[string]bool{
 	"activity_run_details":   {},
 	"run_logs":               {},
 	"run_logs_batch":         {"runs": true},
+	"recovery_drills":        {},
+	"drill_target":           {},
 }
 
 // contractOptionalPaths lists fields the daemon omits when empty (omitempty),
@@ -51,6 +54,14 @@ var contractMapPaths = map[string]map[string]bool{
 // a response that has them.
 var contractOptionalPaths = map[string][]string{
 	"activity_list": {"[].run_gone"},
+	// A drill outcome leaves out what does not apply to it (#794, #855, #856).
+	"recovery_drills": {
+		"items[].engines",
+		"items[].latest.image_ref", "items[].latest.used_tag_fallback", "items[].latest.oom_killed",
+		"items[].latest.custom_image", "items[].latest.designated_container",
+		"items[].last_passed.image_ref", "items[].last_passed.used_tag_fallback", "items[].last_passed.oom_killed",
+		"items[].last_passed.custom_image", "items[].last_passed.designated_container",
+	},
 }
 
 // shapeSkeleton replaces every scalar with its JSON type name, keeps the first
@@ -234,6 +245,8 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		t.Fatalf("discovery_containers: want the fake container with an icon, got %v", containers)
 	}
 
+	drills, target := drillContractShapes(t)
+
 	// Restore wizard step 1's freshness line: a job item's newest Restore
 	// Point (#927). Only this object is pinned: the mock's job fixtures carry
 	// UI aliases (type, name) the daemon doesn't send.
@@ -294,7 +307,60 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		"storage_detect_dedup":   shapeSkeleton(detect, "", nil),
 		"restore_item_latest":    shapeSkeleton(latest, "", contractMapPaths["restore_item_latest"]),
 		"discovery_containers":   shapeSkeleton(containers, "", contractMapPaths["discovery_containers"]),
+		"recovery_drills":        shapeSkeleton(drills, "", contractMapPaths["recovery_drills"]),
+		"drill_target":           shapeSkeleton(target, "", contractMapPaths["drill_target"]),
 	}
+}
+
+// drillContractShapes returns the Disaster Recovery page's Restore Drills
+// card (GET /recovery/drills) with a Drill Target and an item drilled into
+// it, and a Drill Target as POST /recovery/drill-targets answers (#856).
+func drillContractShapes(t *testing.T) (drills, target any) {
+	t.Helper()
+	e := newDrillEnv(t)
+	ctx := t.Context()
+	if _, err := e.db.AddJobItem(db.JobItem{JobID: e.jobID, ItemType: "container", ItemName: "pg", ItemID: "pg"}); err != nil {
+		t.Fatal(err)
+	}
+	rp := e.restorePoint(t, e.jobID, map[string]string{"pg": "postgres"})
+	if err := e.db.RecordDBDumpSample(db.DBDumpSample{JobID: e.jobID, RunID: rp.JobRunID, ItemName: "pg", Kind: "postgres", UncompressedBytes: 4096}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := e.db.CreateRestoreDrillRun(ctx, db.RestoreDrillRun{JobID: e.jobID, RestorePointID: &rp.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.AddRestoreDrillItem(ctx, db.RestoreDrillItem{DrillRunID: run, ItemName: "pg", DBEngine: "postgres", Status: db.DrillItemPassed,
+		ImageRef: "postgres:16 (image 0123456789ab)", UsedTagFallback: true, OOMKilled: true, CustomImage: true,
+		ProbeDetail: "PostgreSQL: dump replayed", DesignatedContainer: "pg-drill"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.FinishRestoreDrillRun(ctx, run, db.DrillStatusPassed, "1 of 1 passed", db.RestoreDrillCounts{Total: 1, Passed: 1}, time.Now(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	e.h.SetDrillTargetChecker(func(_ context.Context, name string, kind engine.DatabaseKind, _ []string) (engine.DrillTargetInfo, error) {
+		return engine.DrillTargetInfo{ID: "0123456789ab", Name: name, Kind: kind}, nil
+	})
+	w := httptest.NewRecorder()
+	e.h.AddDrillTarget(w, newReq(http.MethodPost, "/api/v1/recovery/drill-targets", []byte(`{"container_name":"pg-drill","db_kind":"postgres","confirm":true}`)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("drill_target: status %d (%s)", w.Code, w.Body.String())
+	}
+	target = decodeAny(t, w.Body.Bytes())
+
+	cw := e.call(e.h.RecoveryDrills, http.MethodGet, "/api/v1/recovery/drills")
+	if cw.Code != http.StatusOK {
+		t.Fatalf("recovery_drills: status %d (%s)", cw.Code, cw.Body.String())
+	}
+	drills = decodeAny(t, cw.Body.Bytes())
+	card := drills.(map[string]any)
+	items, _ := card["items"].([]any)
+	targets, _ := card["drill_targets"].([]any)
+	jobs, _ := card["jobs"].([]any)
+	if len(items) != 1 || len(targets) != 1 || len(jobs) != 1 || items[0].(map[string]any)["latest"] == nil {
+		t.Fatalf("recovery_drills: want the seeded item, job and target, got %v", drills)
+	}
+	return drills, target
 }
 
 // fakeContractDocker points the Docker client at a loopback server listing one

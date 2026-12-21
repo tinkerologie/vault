@@ -13,13 +13,16 @@
   let { name, kind = '', targets = [], value = '', onchange } = $props()
 
   // MySQL and MariaDB, and Redis and Valkey, replay each other's dumps.
+  /** @type {Record<string, string>} */
   const FAMILY = { mariadb: 'mysql', valkey: 'redis' }
+  /** @param {string} k */
   const family = (k) => FAMILY[k] || k
 
   const uid = $props.id()
   const usable = $derived(targets.filter((t) => !kind || family(t.db_kind) === family(kind)))
   const missing = $derived(value && !usable.some((t) => t.container_name === value))
 
+  /** @param {Event & { currentTarget: HTMLSelectElement }} e */
   function choose(e) {
     const next = e.currentTarget.value
     onchange(next === '' ? null : next)
