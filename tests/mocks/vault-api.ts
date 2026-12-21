@@ -1160,7 +1160,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ job_count: 1, jobs: ['Docker & Appdata'] }),
+        body: JSON.stringify({ job_count: 1, jobs: ['Docker & Appdata'], restore_point_count: 0 }),
       });
     }
 

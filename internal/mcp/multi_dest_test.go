@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/maintlock"
 )
 
 func TestMCPSecondaryDestinationsAndDeleteStorage(t *testing.T) {
@@ -104,5 +105,66 @@ func TestMCPSecondaryDestinationsAndDeleteStorage(t *testing.T) {
 	errRes := callToolRaw(t, session, ctx, "delete_storage", map[string]any{"id": primID})
 	if !errRes.IsError {
 		t.Fatalf("expected delete_storage on primary destination to fail, got %+v", errRes)
+	}
+
+	// delete_storage refuses a Destination no Job targets while it still
+	// holds Restore Points (#857).
+	runID, err := database.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, StorageDestID: sec2ID, BackupType: "full", StoragePath: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	if res := callToolRaw(t, session, ctx, "delete_storage", map[string]any{"id": sec2ID}); !res.IsError {
+		t.Fatalf("expected delete_storage on a Destination holding Restore Points to fail, got %+v", res)
+	}
+	if _, err := database.GetStorageDestination(sec2ID); err != nil {
+		t.Fatalf("refused delete removed the destination: %v", err)
+	}
+}
+
+func TestMCPDeleteStorageReportsRestorePointCountError(t *testing.T) {
+	session, database := setupTest(t)
+	ctx := context.Background()
+	destID, err := database.CreateStorageDestination(db.StorageDestination{Name: "unused", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`DROP TABLE restore_points`); err != nil {
+		t.Fatal(err)
+	}
+	if res := callToolRaw(t, session, ctx, "delete_storage", map[string]any{"id": destID}); !res.IsError {
+		t.Fatalf("expected delete_storage to fail when Restore Points cannot be counted, got %+v", res)
+	}
+}
+
+// delete_storage refuses a Destination that a Backup Run, import or sync
+// holds (ADR 0006), so nothing records a Restore Point on it as it goes away
+// (#857, Greptile review of #962).
+func TestMCPDeleteStorageRefusesHeldDestination(t *testing.T) {
+	session, database := setupTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	id, err := database.CreateStorageDestination(db.StorageDestination{
+		Name: "mcp-held", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := maintlock.HoldDestination(database, id)
+	res := callToolRaw(t, session, ctx, "delete_storage", map[string]any{"id": id})
+	release()
+	if !res.IsError {
+		t.Fatalf("delete_storage on a held Destination succeeded: %+v", res)
+	}
+	if _, err := database.GetStorageDestination(id); err != nil {
+		t.Fatalf("held Destination was deleted: %v", err)
+	}
+	// Once released, the delete goes through.
+	callTool(t, session, ctx, "delete_storage", map[string]any{"id": id})
+	if _, err := database.GetStorageDestination(id); err == nil {
+		t.Fatal("Destination still exists after the hold was released")
 	}
 }

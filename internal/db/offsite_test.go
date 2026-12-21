@@ -170,3 +170,76 @@ func TestCountRetainedRestorePointsByDestinationReportsQueryErrors(t *testing.T)
 		t.Fatal("expected an error when restore points cannot be read")
 	}
 }
+
+// Fan-out (ADR 0014, #838): each Restore Point counts on the Destination it is
+// stored on, not on the Job's Primary.
+func TestCountRetainedRestorePointsByDestinationFanOut(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (d *DB, jobID, runID, local, remote int64) {
+		t.Helper()
+		d = setupTestDB(t)
+		local, _ = d.CreateStorageDestination(StorageDestination{Name: "local", Type: "local", Config: "{}"})
+		remote, _ = d.CreateStorageDestination(StorageDestination{Name: "s3", Type: "s3", Config: "{}"})
+		var err error
+		jobID, err = d.CreateJob(Job{Name: "fan-out", StorageDestID: local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetJobDestinations(ctx, jobID, []JobDestination{{StorageDestID: remote, InheritRetention: true}}); err != nil {
+			t.Fatal(err)
+		}
+		runID, err = d.CreateJobRun(JobRun{JobID: jobID, Status: "success", BackupType: "full"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d, jobID, runID, local, remote
+	}
+	add := func(t *testing.T, d *DB, jobID, runID, destID int64) {
+		t.Helper()
+		if _, err := d.CreateRestorePoint(RestorePoint{JobID: jobID, JobRunID: runID, StorageDestID: destID, BackupType: "full", StoragePath: "/x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("a copy on the offsite Secondary counts there", func(t *testing.T) {
+		d, jobID, runID, local, remote := setup(t)
+		add(t, d, jobID, runID, local)
+		add(t, d, jobID, runID, remote)
+		got, err := d.CountRetainedRestorePointsByDestination(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[local] != 1 || got[remote] != 1 {
+			t.Fatalf("counts = %v, want {%d:1, %d:1}", got, local, remote)
+		}
+	})
+
+	t.Run("only local copies leave the offsite Secondary at zero", func(t *testing.T) {
+		d, jobID, runID, local, remote := setup(t)
+		add(t, d, jobID, runID, local)
+		add(t, d, jobID, runID, local)
+		got, err := d.CountRetainedRestorePointsByDestination(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[local] != 2 || got[remote] != 0 {
+			t.Fatalf("counts = %v, want {%d:2}", got, local)
+		}
+	})
+
+	t.Run("moving the Primary to an empty Destination keeps old points on the old one", func(t *testing.T) {
+		d, jobID, runID, local, _ := setup(t)
+		add(t, d, jobID, runID, local)
+		offsite, _ := d.CreateStorageDestination(StorageDestination{Name: "b2", Type: "s3", Config: "{}"})
+		if _, err := d.Exec(`UPDATE jobs SET storage_dest_id = ? WHERE id = ?`, offsite, jobID); err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.CountRetainedRestorePointsByDestination(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[local] != 1 || got[offsite] != 0 {
+			t.Fatalf("counts = %v, want {%d:1}", got, local)
+		}
+	})
+}
