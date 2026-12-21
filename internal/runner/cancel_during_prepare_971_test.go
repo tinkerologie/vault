@@ -206,3 +206,81 @@ func TestCancelRightAfterTheRunIsRecordedIsAnOperatorCancel(t *testing.T) {
 		})
 	}
 }
+
+// Stale-item detection changes nothing until the run commits to going
+// ahead: commit then prunes, marks, clears and announces. A database error
+// while committing is logged; the missing-items notice still goes out.
+func TestStaleItemChangesWaitForCommit(t *testing.T) {
+	for _, failDB := range []bool{false, true} {
+		t.Run(map[bool]string{false: "commit applies", true: "database error"}[failDB], func(t *testing.T) {
+			r, d := newTestRunner(t)
+			n := &recordingNotifier{}
+			r.SetNotifier(n)
+			longAgo := "2000-01-01T00:00:00Z"
+			jobID := d458Seed(t, d, "", d458Job{
+				job: db.Job{AutoIncludeContainers: true},
+				items: []db.JobItem{
+					{ItemType: "container", ItemName: "pruned", MissingSince: &longAgo},
+					{ItemType: "container", ItemName: "gone"},
+					{ItemType: "container", ItemName: "back"},
+				},
+			})
+			job, _ := d.GetJob(jobID)
+			if err := d.MarkJobItemsMissing([]int64{itemsByName(t, d, jobID)["back"].ID}, longAgo); err != nil {
+				t.Fatal(err)
+			}
+			items, _ := d.GetJobItems(jobID)
+			r.containerLister = func() ([]engine.BackupItem, error) {
+				return []engine.BackupItem{{Name: "back", Type: "container"}}, nil
+			}
+
+			kept, commit, ok := r.filterStaleItems(context.Background(), job, items, "full", runOptions{}, nil)
+
+			if !ok || len(kept) != 1 || kept[0].ItemName != "back" {
+				t.Fatalf("kept = %+v, ok = %v; want only \"back\"", kept, ok)
+			}
+			before := itemsByName(t, d, jobID)
+			if len(before) != 3 || before["gone"].MissingSince != nil || before["back"].MissingSince == nil {
+				t.Fatalf("items changed before commit: %+v", before)
+			}
+			if len(n.sent) != 0 {
+				t.Fatalf("notice sent before commit: %+v", n.sent)
+			}
+			if failDB {
+				_ = d.Close()
+			}
+
+			commit()
+
+			if len(n.sent) != 1 {
+				t.Fatalf("missing-items notices after commit = %d, want 1", len(n.sent))
+			}
+			if failDB {
+				return
+			}
+			got := itemsByName(t, d, jobID)
+			if _, still := got["pruned"]; still {
+				t.Fatal("expired item was not pruned on commit")
+			}
+			if got["gone"].MissingSince == nil {
+				t.Fatal("missing item was not marked on commit")
+			}
+			if got["back"].MissingSince != nil {
+				t.Fatal("reappeared item was not cleared on commit")
+			}
+		})
+	}
+}
+
+func itemsByName(t *testing.T, d *db.DB, jobID int64) map[string]db.JobItem {
+	t.Helper()
+	items, err := d.GetJobItems(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]db.JobItem, len(items))
+	for _, it := range items {
+		byName[it.ItemName] = it
+	}
+	return byName
+}
