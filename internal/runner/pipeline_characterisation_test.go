@@ -668,11 +668,5 @@ func charDiffs(mode charMode, dedupEnabled bool, outcome charOutcome) []charDiff
 	if mode != charPerItem && !dedupEnabled && outcome == charCancelled {
 		diffs = append(diffs, charDiff{path: charPathSingle, field: "RestorePoints", got: "1", ticket: "#957"})
 	}
-	// Fan-out delivers only after every item is captured, so a per-item
-	// run cancelled during container b's capture has delivered nothing yet.
-	// Stop Unit capture delivers container a before b is stopped.
-	if mode == charPerItem && outcome == charCancelled {
-		diffs = append(diffs, charDiff{path: charPathFanout, field: "RestorePoints", got: "0,0", ticket: "#956"})
-	}
 	return diffs
 }
