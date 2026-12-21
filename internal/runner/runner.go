@@ -6684,6 +6684,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		parentStoragePath string
 	}
 	seededJobs := map[int64]bool{}
+	// createdJobItems holds, per Job this import created, the items it has
+	// (by type and name).
+	createdJobItems := map[int64]map[[2]string]bool{}
 	pathToRP := map[importRPKey]int64{}
 	parentByRPID := map[int64]int64{}
 	var pendingLinks []pendingImportParent
@@ -6760,11 +6763,21 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 
 		// Recreate JobItems so the restore wizard can list items.
-		// Only populate for newly-created jobs; if the job already
-		// existed locally, trust the user's current configuration.
+		// Only populate jobs this import created; if the job already
+		// existed locally, trust the user's current configuration. Every
+		// manifest adds its items: a cancelled run's manifest lists only
+		// the items it delivered, so the oldest may not name them all.
 		if jobIsNew {
+			createdJobItems[job.ID] = map[[2]string]bool{}
+		}
+		if have, created := createdJobItems[job.ID]; created {
 			itemRows := buildImportJobItems(b)
 			for _, item := range itemRows {
+				key := [2]string{item.ItemType, item.ItemName}
+				if have[key] {
+					continue
+				}
+				have[key] = true
 				item.JobID = job.ID
 				if _, err := r.db.AddJobItem(item); err != nil {
 					log.Printf("runner: import: failed to add item %q for job %q: %v", item.ItemName, jobName, err)

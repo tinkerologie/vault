@@ -260,3 +260,40 @@ func TestFanoutItemProgressCountsIsNilSafe(t *testing.T) {
 		t.Errorf("nil progress counts = %d, %d; want 0, 0", done, failed)
 	}
 }
+
+// A Job created by an import takes its items from every imported manifest,
+// not only the oldest: a cancelled run's manifest lists only the items it
+// delivered, so a later Restore Point can hold an item the oldest one does
+// not (#951, PR #964).
+func TestImportBackupsCreatedJobTakesItemsFromEveryManifest(t *testing.T) {
+	r, d, storageDir := setupTestRunner(t)
+	dest := createLocalDest(t, d, storageDir)
+	item := func(name string) map[string]any {
+		return map[string]any{"name": name, "type": "folder", "settings": map[string]any{"path": "/mnt/user/" + name}}
+	}
+	backups := []map[string]any{
+		{"job_name": "cancelled-first", "storage_path": "cancelled-first/2026-12-01_020000", "backup_type": "full",
+			"created_at": "2026-12-01T02:00:00Z", "items": []any{item("a")}},
+		{"job_name": "cancelled-first", "storage_path": "cancelled-first/2026-12-02_020000", "backup_type": "full",
+			"created_at": "2026-12-02T02:00:00Z", "items": []any{item("a"), item("b")}},
+	}
+	seedImportManifests(t, storageDir, backups)
+	if n, err := r.ImportBackups(dest.ID, backups); err != nil || n != 2 {
+		t.Fatalf("ImportBackups = %d, %v; want 2", n, err)
+	}
+	job, err := d.GetJobByName("cancelled-first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := d.GetJobItems(job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, it := range items {
+		names = append(names, it.ItemName)
+	}
+	if len(names) != 2 || names[0] != "a" || names[1] != "b" {
+		t.Fatalf("imported Job items = %v; want [a b]", names)
+	}
+}
