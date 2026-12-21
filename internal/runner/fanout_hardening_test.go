@@ -1329,9 +1329,10 @@ func TestFanoutEmitsItemBackupDonePerItem(t *testing.T) {
 			t.Fatalf("expected exactly 1 item_backup_done for %q, got %d (%+v)", name, len(doneByName[name]), doneByName[name])
 		}
 	}
-	// docs is done as soon as both Destinations have it (#954): only the
-	// capture failure is known then, so items_failed is still 1.
-	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) || doneByName["docs"][0]["items_failed"] != float64(1) {
+	// docs is done as soon as both Destinations have it (#954). It is its
+	// own Stop Unit, delivered before the stop_all unit is captured (#956),
+	// so no failure is known yet and items_failed is 0.
+	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) || doneByName["docs"][0]["items_failed"] != float64(0) {
 		t.Errorf("docs item_backup_done = %+v", doneByName["docs"][0])
 	}
 	if doneByName["deliver-fail"][0]["status"] != "failed" || doneByName["deliver-fail"][0]["items_failed"] != float64(2) || doneByName["deliver-fail"][0]["error"] == "" {
