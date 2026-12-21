@@ -323,3 +323,49 @@ func TestRetriesOfOfflineDestinationStayBounded(t *testing.T) {
 		t.Fatalf("a retry into an open breaker scheduled another retry at %v", run.RetryNextAt)
 	}
 }
+
+// A former Destination that is on-demand and asleep when a run finishes is
+// skipped by stale-Destination retention quietly (#857, #961): one info line,
+// no warning, and no skip on a failed status left from before it slept.
+func TestStaleRetentionSkipsSleepingOnDemandDestinationQuietly(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 3)
+	asleep := filepath.Join(t.TempDir(), "asleep")
+	if _, err := f.d.Exec(`UPDATE storage_destinations SET health_check_on_demand = 1, config = ? WHERE id = ?`,
+		`{"path":"`+asleep+`"}`, f.destA.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	f.r.RunJobManual(f.jobID)
+
+	run := f.lastRun(t)
+	if run.Status != "completed" {
+		t.Fatalf("run status = %q, want completed", run.Status)
+	}
+	assertPointIDs(t, "sleeping Destination A", f.pointIDsOn(t, f.destA.ID), f.onA[2].ID, f.onA[1].ID, f.onA[0].ID)
+	entries, err := f.d.ListRunLogEntries(t.Context(), run.ID, 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet := 0
+	for _, e := range entries {
+		if e.Level == runLogLevelWarn || e.Level == runLogLevelError {
+			t.Fatalf("a sleeping on-demand Destination raised a %s line: %s", e.Level, e.Message)
+		}
+		if strings.Contains(e.Message, "Retention waits for") {
+			quiet++
+		}
+	}
+	if quiet != 1 {
+		t.Fatalf("info lines about the sleeping Destination = %d, want 1", quiet)
+	}
+
+	// Asleep with a failed status left behind, then awake: it is pruned.
+	if err := f.d.UpdateStorageDestinationHealth(f.destA.ID, "failed", "no route to host"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Exec(`UPDATE storage_destinations SET config = ? WHERE id = ?`, `{"path":"`+f.dirA+`"}`, f.destA.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.r.RunJobManual(f.jobID)
+	assertPointIDs(t, "woken Destination A", f.pointIDsOn(t, f.destA.ID), f.onA[2].ID)
+}

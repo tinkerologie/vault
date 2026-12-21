@@ -231,7 +231,8 @@ For storage that is powered off between backups, such as a NAS that wakes on a s
 - skips the daily background health check for it, so it is never marked `Unhealthy` while asleep;
 - shows an `On demand` badge instead of `Healthy` or `Unhealthy`. Each backup saves its run-start check as the last check, and you can hover the badge to see it;
 - does not count a failed check towards the Dashboard **Needs attention** banner or the Global Dead Man's Switch. An open breaker still counts;
-- clears any failure and open breaker left by earlier background checks when you turn the option on.
+- clears any failure and open breaker left by earlier background checks when you turn the option on;
+- if a job no longer backs up to it but it still holds that job's old restore points, retention waits until it is reachable after a later run. The run log notes this once per run, without a warning.
 
 **Test** on the Storage card still checks the destination when you ask, and each Backup Run still checks it when it starts.
 
