@@ -902,7 +902,7 @@ type deleteStorageInput struct {
 func (s *MCPServer) addDeleteStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "delete_storage",
-		Description: "Delete a storage destination. Fails if jobs still reference it.",
+		Description: "Delete a storage destination. Fails if jobs still use it as Primary or it still holds Restore Points.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input deleteStorageInput) (*mcp.CallToolResult, any, error) {
 		count, err := s.db.CountJobsByStorageDestID(input.ID)
 		if err != nil {
@@ -910,6 +910,13 @@ func (s *MCPServer) addDeleteStorageTool() {
 		}
 		if count > 0 {
 			return nil, nil, fmt.Errorf("cannot delete storage %d: %d jobs still reference it", input.ID, count)
+		}
+		points, err := s.db.CountRestorePointsByStorageDestID(input.ID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("checking restore points: %w", err)
+		}
+		if points > 0 {
+			return nil, nil, fmt.Errorf("cannot delete storage %d: it still holds %d restore points", input.ID, points)
 		}
 		secondaryCount, err := s.db.CountSecondaryJobsByStorageDestID(input.ID)
 		if err != nil {

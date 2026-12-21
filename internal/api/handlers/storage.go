@@ -328,12 +328,24 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
-	if jobCount > 0 && r.URL.Query().Get("force") != "true" {
+	// Restore Points stored here become unrestorable once the Destination is
+	// gone, even when no Job targets it any more (#857).
+	pointCount, err := h.db.CountRestorePointsByStorageDestID(id)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	if (jobCount > 0 || pointCount > 0) && r.URL.Query().Get("force") != "true" {
+		msg := "storage destination has dependent jobs"
+		if jobCount == 0 {
+			msg = "storage destination holds restore points"
+		}
 		respondJSON(w, http.StatusConflict, map[string]any{
-			"error":               "storage destination has dependent jobs",
+			"error":               msg,
 			"job_count":           jobCount,
 			"primary_job_count":   jobCount,
 			"secondary_job_count": secondaryCount,
+			"restore_point_count": pointCount,
 		})
 		return
 	}
@@ -386,8 +398,11 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
-	if disabled > 0 || secondaryCount > 0 || cleanupErr != nil {
+	if disabled > 0 || secondaryCount > 0 || pointCount > 0 || cleanupErr != nil {
 		body := map[string]any{"deleted": true}
+		if pointCount > 0 {
+			body["orphaned_restore_points"] = pointCount
+		}
 		if disabled > 0 {
 			log.Printf("storage: deleted destination %d and disabled %d dependent job(s)", id, disabled) // #nosec G706 //nolint:gosec // ids are ints, not request-controlled strings
 			body["disabled_jobs"] = disabled
@@ -1274,7 +1289,13 @@ func (h *StorageHandler) DependentJobs(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
+	pointCount, err := h.db.CountRestorePointsByStorageDestID(id)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
+		"restore_point_count": pointCount,
 		"jobs":                jobs,
 		"job_count":           len(jobs),
 		"primary_jobs":        jobs,

@@ -105,4 +105,35 @@ func TestMCPSecondaryDestinationsAndDeleteStorage(t *testing.T) {
 	if !errRes.IsError {
 		t.Fatalf("expected delete_storage on primary destination to fail, got %+v", errRes)
 	}
+
+	// delete_storage refuses a Destination no Job targets while it still
+	// holds Restore Points (#857).
+	runID, err := database.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, StorageDestID: sec2ID, BackupType: "full", StoragePath: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	if res := callToolRaw(t, session, ctx, "delete_storage", map[string]any{"id": sec2ID}); !res.IsError {
+		t.Fatalf("expected delete_storage on a Destination holding Restore Points to fail, got %+v", res)
+	}
+	if _, err := database.GetStorageDestination(sec2ID); err != nil {
+		t.Fatalf("refused delete removed the destination: %v", err)
+	}
+}
+
+func TestMCPDeleteStorageReportsRestorePointCountError(t *testing.T) {
+	session, database := setupTest(t)
+	ctx := context.Background()
+	destID, err := database.CreateStorageDestination(db.StorageDestination{Name: "unused", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`DROP TABLE restore_points`); err != nil {
+		t.Fatal(err)
+	}
+	if res := callToolRaw(t, session, ctx, "delete_storage", map[string]any{"id": destID}); !res.IsError {
+		t.Fatalf("expected delete_storage to fail when Restore Points cannot be counted, got %+v", res)
+	}
 }

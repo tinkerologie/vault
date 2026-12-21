@@ -127,7 +127,7 @@ Vault offers 37 tools to host-local and administrator clients. Assistant Keys ex
 | `get_storage`        | Get a storage destination                                                                                                                                         |
 | `create_storage`     | Create a storage destination. Optional `counts_as_offsite` overrides the offsite default                                                                          |
 | `update_storage`     | Update a storage destination. Optional `counts_as_offsite` sets the offsite override; set `reset_counts_as_offsite: true` to clear it back to the backend default |
-| `delete_storage`     | Delete a storage destination. Refuses when Primary jobs reference it; detaches Secondary-only references without disabling those jobs and reports `detached_jobs` |
+| `delete_storage`     | Delete a storage destination. Refuses when Primary jobs reference it or it still holds Restore Points; detaches Secondary-only references without disabling those jobs and reports `detached_jobs` |
 | `test_storage`       | Test a storage connection                                                                                                                                         |
 | `list_storage_files` | List files in storage                                                                                                                                             |
 
