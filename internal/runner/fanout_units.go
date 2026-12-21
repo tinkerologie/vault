@@ -222,15 +222,29 @@ func (p *fanoutRun) runUnits(ctx context.Context, units []stopUnit) {
 	}
 }
 
-// unitEstimate sums the previous sizes of the unit's captured items.
+// unitEstimate sums the previous sizes of the unit's captured items. A unit
+// that stops its containers together also stages their Database Dumps
+// before the stop, so it adds each dump's last recorded size.
 func (p *fanoutRun) unitEstimate(u stopUnit) int64 {
 	var total int64
 	for _, item := range u.items {
 		if !item.IsCoordinateOnly() {
 			total += p.itemSizes[item.ItemName]
 		}
+		if u.kind != unitItem && wantsPreStopDump(item) {
+			total += p.lastDumpBytes(item.ItemName)
+		}
 	}
 	return total
+}
+
+// lastDumpBytes returns the item's last recorded Database Dump size, or 0.
+func (p *fanoutRun) lastDumpBytes(itemName string) int64 {
+	samples, err := p.r.db.ListDBDumpSamplesBefore(p.job.ID, itemName, p.runID, 1)
+	if err != nil || len(samples) == 0 {
+		return 0
+	}
+	return samples[0].UncompressedBytes
 }
 
 // runUnit stages, restarts, delivers and frees one Stop Unit, or, when it

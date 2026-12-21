@@ -502,3 +502,48 @@ func TestNoteStagingShortfallWording(t *testing.T) {
 		t.Errorf("group warning = %q, want item by item while it stays stopped", entries[1].Message)
 	}
 }
+
+// A Stop Unit that stops its containers together (stop_all or a Container
+// Group) stages their Database Dumps before the stop, so its estimate adds
+// each wanted dump's last recorded size. A one-item unit dumps in its own
+// turn and adds nothing.
+func TestUnitEstimateIncludesPreStopDatabaseDumps(t *testing.T) {
+	r, d, _ := setupTestRunner(t)
+	jobID, err := d.CreateJob(db.Job{Name: "dumps-" + nextUniqueRunner(t), BackupTypeChain: "full", ContainerMode: "stop_all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumped := ctr(charContainerA, 0, `{"database_dump":true}`)
+	kept := ctr(charContainerB, 1, `{"database_dump":true,"no_stop":true}`)
+	for _, it := range []db.JobItem{dumped, kept} {
+		it.JobID = jobID
+		if _, err := d.AddJobItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prevRun, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "completed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{charContainerA, charContainerB} {
+		if err := d.RecordDBDumpSample(db.DBDumpSample{JobID: jobID, RunID: prevRun, ItemName: name, Kind: "postgres", UncompressedBytes: 500}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &fanoutRun{r: r, job: db.Job{ID: jobID}, runID: runID,
+		itemSizes: map[string]int64{charContainerA: 600, charContainerB: 600}}
+
+	if got := p.unitEstimate(stopUnit{kind: unitStopAll, items: []db.JobItem{dumped, kept}}); got != 1700 {
+		t.Errorf("stop_all estimate = %d, want 1700 (two items and a's dump; b keeps running)", got)
+	}
+	if got := p.unitEstimate(stopUnit{kind: unitGroup, group: "g", items: []db.JobItem{dumped}}); got != 1100 {
+		t.Errorf("group estimate = %d, want 1100", got)
+	}
+	if got := p.unitEstimate(stopUnit{kind: unitItem, items: []db.JobItem{dumped}}); got != 600 {
+		t.Errorf("one-item estimate = %d, want 600", got)
+	}
+}
