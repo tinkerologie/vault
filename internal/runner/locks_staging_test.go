@@ -262,6 +262,7 @@ func TestSingleDestinationBackupRunCancelledWhileWaitingForMaintenance(t *testin
 		h.r.RunJob(jobID)
 	}()
 	h.waitRunActive(t, jobID)
+	h.waitRunLog(t, jobID, "Waiting for maintenance on Destination")
 	if err := h.r.CancelJob(jobID); err != nil {
 		t.Fatalf("CancelJob: %v", err)
 	}
@@ -270,8 +271,12 @@ func TestSingleDestinationBackupRunCancelledWhileWaitingForMaintenance(t *testin
 	case <-time.After(charObsTimeout):
 		t.Fatal("cancelled run kept waiting for the maintenance lock")
 	}
-	if run := h.lastRun(t, jobID); run.Status != "cancelled" {
+	run := h.lastRun(t, jobID)
+	if run.Status != "cancelled" {
 		t.Fatalf("run status = %q, want cancelled", run.Status)
+	}
+	if len(run.Destinations) != 1 || run.Destinations[0].Status != "cancelled" {
+		t.Errorf("Destination Outcomes = %+v, want one cancelled, like the run", run.Destinations)
 	}
 	if n := h.captures(); n != 0 {
 		t.Fatalf("captures = %d, want 0: nothing is written without the lock", n)

@@ -501,7 +501,9 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	// has finished it.
 	releaseDestHolds := func() {}
 	if hold, holdErr := r.holdFanoutDestinations(ctx, runID, healthy); holdErr != nil {
-		r.failAllHealthyTargets(runID, healthy, fmt.Sprintf("cancelled waiting for destination maintenance lock: %v", holdErr))
+		// Only a cancel ends the wait (HoldDestinationContext returns ctx's
+		// error), so the Destinations end cancelled, like the run.
+		r.settleAllHealthyTargets(runID, healthy, "cancelled", fmt.Sprintf("cancelled waiting for destination maintenance lock: %v", holdErr))
 	} else {
 		var once sync.Once
 		releaseDestHolds = func() { once.Do(hold) }
@@ -1314,10 +1316,15 @@ func (r *Runner) holdFanoutDestinations(ctx context.Context, runID int64, health
 }
 
 func (r *Runner) failAllHealthyTargets(runID int64, healthy []*fanoutTarget, reason string) {
+	r.settleAllHealthyTargets(runID, healthy, "failed", reason)
+}
+
+// settleAllHealthyTargets ends every healthy target with status and reason.
+func (r *Runner) settleAllHealthyTargets(runID int64, healthy []*fanoutTarget, status, reason string) {
 	safeReason := redactStorageError(reason)
 	now := time.Now().UTC()
 	for _, t := range healthy {
-		t.status = "failed"
+		t.status = status
 		t.errMsg = safeReason
 		t.completedAt = now
 		r.persistFanoutDest(runID, t)
