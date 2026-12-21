@@ -893,20 +893,13 @@ func (s *MCPServer) addUpdateStorageTool() {
 				return nil, nil, fmt.Errorf("invalid storage config: %w", err)
 			}
 		}
-		turnedOnDemand := false
 		if input.HealthCheckOnDemand != nil {
-			turnedOnDemand = *input.HealthCheckOnDemand && !dest.HealthCheckOnDemand
+			// Switching it on also clears the periodic check's stale
+			// failure and breaker, atomically (#961).
 			dest.HealthCheckOnDemand = *input.HealthCheckOnDemand
 		}
 		if err := s.db.UpdateStorageDestination(dest); err != nil {
 			return nil, nil, fmt.Errorf("updating storage %d: %w", input.ID, err)
-		}
-		if turnedOnDemand {
-			// The periodic check no longer runs, so the failure and breaker
-			// it left would never clear on their own (#961).
-			if err := s.db.ClearStorageDestinationHealth(input.ID); err != nil {
-				return nil, nil, fmt.Errorf("clearing health of storage %d: %w", input.ID, err)
-			}
 		}
 		r, _ := textResult(map[string]any{"message": "storage updated", "id": input.ID})
 		return r, nil, nil

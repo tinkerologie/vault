@@ -288,22 +288,14 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		existing.CountsAsOffsite = override
 	}
-	turnedOnDemand := false
 	if patch.HealthCheckOnDemand != nil {
-		turnedOnDemand = *patch.HealthCheckOnDemand && !existing.HealthCheckOnDemand
+		// Switching it on also clears the periodic check's stale failure
+		// and breaker, atomically (#961).
 		existing.HealthCheckOnDemand = *patch.HealthCheckOnDemand
 	}
 	if err := h.db.UpdateStorageDestination(existing); err != nil {
 		respondWriteError(w, err, "storage destination")
 		return
-	}
-	if turnedOnDemand {
-		// The periodic check no longer runs, so the failure and breaker it
-		// left would never clear on their own (#961).
-		if err := h.db.ClearStorageDestinationHealth(id); err != nil {
-			respondInternalError(w, err)
-			return
-		}
 	}
 	saved, err := h.db.GetStorageDestination(id)
 	if err != nil {

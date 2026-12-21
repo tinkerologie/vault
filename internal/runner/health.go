@@ -132,19 +132,34 @@ func (r *Runner) clearStaleLegacyHealth(dest db.StorageDestination) bool {
 	return true
 }
 
-// periodicResultDropped reports whether a periodic check must discard its
-// result because the Destination was switched to on-demand checks while it
-// probed (#961): writing it would undo the reset that switch made.
-func (r *Runner) periodicResultDropped(dest db.StorageDestination, periodic bool) bool {
+// saveHealthResult records one health check's status and breaker outcome.
+// A periodic result is written under the storage health lock, and only if
+// the Destination still uses periodic checks: a switch to on-demand checks
+// made while the probe ran must not be undone by its result (#961). Test
+// (periodic false) always records. It reports whether the result was saved.
+func (r *Runner) saveHealthResult(dest db.StorageDestination, periodic bool, status, msg string) bool {
+	save := func() {
+		if err := r.db.UpdateStorageDestinationHealth(dest.ID, status, msg); err != nil {
+			log.Printf("runner: health check: persisting %s result for %q (id=%d): %v", status, dest.Name, dest.ID, err)
+		}
+		r.recordBreakerOutcome(dest.ID, status == "ok")
+	}
 	if !periodic {
-		return false
+		save()
+		return true
 	}
-	fresh, err := r.db.GetStorageDestination(dest.ID)
-	if err != nil || !fresh.HealthCheckOnDemand {
-		return false
+	saved := false
+	r.db.WithStorageHealthLock(func() {
+		if fresh, err := r.db.GetStorageDestination(dest.ID); err == nil && fresh.HealthCheckOnDemand {
+			return
+		}
+		save()
+		saved = true
+	})
+	if !saved {
+		log.Printf("runner: health check: dropped the periodic result for %q (id=%d): it now uses on-demand checks", dest.Name, dest.ID)
 	}
-	log.Printf("runner: health check: dropped the periodic result for %q (id=%d): it now uses on-demand checks", dest.Name, dest.ID)
-	return true
+	return saved
 }
 
 // checkOneStorage probes one Destination and records the outcome. periodic
@@ -152,52 +167,37 @@ func (r *Runner) periodicResultDropped(dest db.StorageDestination, periodic bool
 // on-demand meanwhile; Test (periodic false) always records it.
 func (r *Runner) checkOneStorage(dest db.StorageDestination, periodic bool) (string, string) {
 	started := time.Now()
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		msg := redactStorageError(err.Error())
-		_ = r.db.UpdateStorageDestinationHealth(dest.ID, "failed", msg)
-		r.recordBreakerOutcome(dest.ID, false)
+	fail := func(msg, logDetail string) (string, string) {
+		if !r.saveHealthResult(dest, periodic, "failed", msg) {
+			return "skipped", ""
+		}
 		r.broadcastStorageHealth(dest.ID, "failed", msg)
 		lv, ms, dt := healthCheckActivity(dest, "failed", msg, time.Since(started))
 		r.logActivity(lv, "health", ms, dt)
-		log.Printf("runner: health check FAILED for %q (id=%d): adapter construction: %s", dest.Name, dest.ID, msg)
+		log.Printf("runner: health check FAILED for %q (id=%d): %s", dest.Name, dest.ID, logDetail)
 		return "failed", msg
+	}
+	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	if err != nil {
+		msg := redactStorageError(err.Error())
+		return fail(msg, "adapter construction: "+msg)
 	}
 	// Bound the health check response while retaining ownership of any
 	// probe that is still running when the deadline expires.
 	checkErr, returned := probeConnection(context.Background(), adapter, healthCheckTimeout, r.backgroundWork.Go)
 	if !returned {
-		if r.periodicResultDropped(dest, periodic) {
-			return "skipped", ""
-		}
 		msg := "health check timed out after " + healthCheckTimeout.String()
-		_ = r.db.UpdateStorageDestinationHealth(dest.ID, "failed", msg)
-		r.recordBreakerOutcome(dest.ID, false)
-		r.broadcastStorageHealth(dest.ID, "failed", msg)
-		lv, ms, dt := healthCheckActivity(dest, "failed", msg, time.Since(started))
-		r.logActivity(lv, "health", ms, dt)
-		log.Printf("runner: health check TIMEOUT for %q (id=%d)", dest.Name, dest.ID)
-		return "failed", msg
+		return fail(msg, msg)
 	}
 	defer storage.CloseAdapter(adapter)
-	if r.periodicResultDropped(dest, periodic) {
-		return "skipped", ""
-	}
 	if checkErr != nil {
 		msg := redactStorageError(checkErr.Error())
-		_ = r.db.UpdateStorageDestinationHealth(dest.ID, "failed", msg)
-		r.recordBreakerOutcome(dest.ID, false)
-		r.broadcastStorageHealth(dest.ID, "failed", msg)
-		lv, ms, dt := healthCheckActivity(dest, "failed", msg, time.Since(started))
-		r.logActivity(lv, "health", ms, dt)
-		log.Printf("runner: health check FAILED for %q (id=%d): %s", dest.Name, dest.ID, msg)
-		return "failed", msg
+		return fail(msg, msg)
 	}
 
-	if err := r.db.UpdateStorageDestinationHealth(dest.ID, "ok", ""); err != nil {
-		log.Printf("runner: health check: persisting ok result for %q (id=%d): %v", dest.Name, dest.ID, err)
+	if !r.saveHealthResult(dest, periodic, "ok", "") {
+		return "skipped", ""
 	}
-	r.recordBreakerOutcome(dest.ID, true)
 	r.broadcastStorageHealth(dest.ID, "ok", "")
 	lv, ms, dt := healthCheckActivity(dest, "ok", "", time.Since(started))
 	r.logActivity(lv, "health", ms, dt)
