@@ -13,7 +13,7 @@ LDFLAGS := -s -w \
 
 ANSIBLE_CMD := cd ansible && ansible-playbook -i inventory.yml ansible.yml
 
-.PHONY: all build build-local build-windows build-web test test-third-party test-short test-coverage test-ansible clean lint security-check deploy verify redeploy deps pre-commit-install pre-commit-run package docker-build docker-push
+.PHONY: all build build-local build-windows build-web test test-third-party test-race-nfs test-short test-coverage test-ansible clean lint security-check deploy verify redeploy deps pre-commit-install pre-commit-run package docker-build docker-push
 
 all: test build-local
 
@@ -63,6 +63,12 @@ test: internal/release/CHANGELOG.md test-third-party
 # root ./... patterns never reach their tests (issue #498).
 test-third-party:
 	cd third_party/dnssd && go test ./... -count=1
+
+# The NFS adapter's mount, unmount, and background retry run concurrently, and
+# a single -count=1 run once hid a data race and a hang in them (#981). Repeat
+# their tests under the race detector, which needs cgo.
+test-race-nfs:
+	CGO_ENABLED=1 go test ./internal/storage/ -run 'NFS' -race -count=5
 
 test-short: internal/release/CHANGELOG.md
 	go test ./internal/... ./cmd/... -short

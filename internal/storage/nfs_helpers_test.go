@@ -68,6 +68,7 @@ func TestNFSClose_AfterFakeMountUnmounts(t *testing.T) {
 		mountDir: dir,
 		local:    NewLocalAdapter(dir),
 		mounted:  true,
+		sys:      newTestNFSSystem(t),
 	}
 	if err := a.Close(); err != nil {
 		t.Errorf("Close returned %v", err)
@@ -84,7 +85,8 @@ func TestNFSClose_AfterFakeMountUnmounts(t *testing.T) {
 // is forced on and whose `local` field points at a host TempDir. The
 // adapter's operations all call mount() first, which short-circuits
 // when mounted is already true; this lets the delegating I/O paths run
-// against a real filesystem without ever invoking mount(8).
+// against a real filesystem without ever invoking mount(8). It runs on a
+// test nfsSystem of its own, so it never invokes umount(8) either.
 func newPreMountedNFSAdapter(t *testing.T) (*NFSAdapter, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -92,6 +94,7 @@ func newPreMountedNFSAdapter(t *testing.T) (*NFSAdapter, string) {
 		mountDir: dir,
 		local:    NewLocalAdapter(dir),
 		mounted:  true,
+		sys:      newTestNFSSystem(t),
 	}
 	return a, dir
 }
@@ -146,9 +149,8 @@ func TestNFSDelegates_AllOperations(t *testing.T) {
 	if err := a.Delete("a.bin"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	// TestConnection: this calls unmount() at the end, which would
-	// try to umount(8) a temp dir — it'll log a warning but return
-	// nil for the adapter (the umount error is non-fatal).
+	// TestConnection: this calls unmount() at the end, which runs the
+	// test system's unmount.
 	a2, _ := newPreMountedNFSAdapter(t)
 	if err := a2.TestConnection(); err != nil {
 		t.Errorf("TestConnection: %v", err)
@@ -180,18 +182,7 @@ func TestNFSMount_BadHostReturnsError(t *testing.T) {
 }
 
 func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
-	origUnmount := unmountExport
-	t.Cleanup(func() {
-		unmountExport = origUnmount
-		pendingNFSMu.Lock()
-		pendingNFSUnmounts = nil
-		pendingNFSCleaning = false
-		pendingNFSMu.Unlock()
-	})
-	pendingNFSMu.Lock()
-	pendingNFSUnmounts = nil
-	pendingNFSCleaning = false
-	pendingNFSMu.Unlock()
+	sys := newTestNFSSystem(t)
 
 	tmpRoot := t.TempDir()
 	mountDirA := filepath.Join(tmpRoot, "vault-nfs-stale")
@@ -205,7 +196,7 @@ func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
 	var callsA atomic.Int32
 	retryStarted := make(chan struct{})
 	releaseRetry := make(chan struct{})
-	unmountExport = func(dir string) error {
+	sys.unmount = func(_ context.Context, dir string) error {
 		if dir == mountDirB {
 			return nil
 		}
@@ -225,6 +216,7 @@ func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
 		mountDir: mountDirA,
 		local:    NewLocalAdapter(mountDirA),
 		mounted:  true,
+		sys:      sys,
 	}
 
 	// First Close: umount fails, so mountDirA must remain queued and on disk.
@@ -246,6 +238,7 @@ func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
 		mountDir: mountDirB,
 		local:    NewLocalAdapter(mountDirB),
 		mounted:  true,
+		sys:      sys,
 	}
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- b.Close() }()
@@ -265,37 +258,21 @@ func TestNFSClose_FailedUnmountTrackedInStaleAndRetried(t *testing.T) {
 
 	<-retryStarted
 	// A duplicate trigger while the worker is already in flight must be a no-op.
-	triggerPendingNFSCleanup()
+	sys.triggerCleanup()
 	close(releaseRetry)
-
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		pendingNFSMu.Lock()
-		cleaning := pendingNFSCleaning
-		pendingNFSMu.Unlock()
-		if !cleaning {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for background pending NFS cleanup")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	sys.waitIdle(t)
 
 	if _, err := os.Stat(mountDirA); err != nil {
 		t.Fatalf("mountDirA should stay on disk when background retry fails: %v", err)
 	}
 
-	// Subsequent CleanupPendingNFSMounts succeeds, clears the queue, and removes dir.
-	CleanupPendingNFSMounts()
+	// A later cleanup succeeds, clears the queue, and removes dir.
+	sys.cleanupPending(nil)
 	if callsA.Load() != 3 {
-		t.Errorf("unmountExport(mountDirA) calls = %d, want 3", callsA.Load())
+		t.Errorf("unmount(mountDirA) calls = %d, want 3", callsA.Load())
 	}
-	pendingNFSMu.Lock()
-	remaining := len(pendingNFSUnmounts)
-	pendingNFSMu.Unlock()
-	if remaining != 0 {
-		t.Errorf("pendingNFSUnmounts = %d, want 0 after retry", remaining)
+	if remaining := sys.pendingDirs(); len(remaining) != 0 {
+		t.Errorf("pending unmounts = %v, want none after retry", remaining)
 	}
 	if _, err := os.Stat(mountDirA); !os.IsNotExist(err) {
 		t.Errorf("mountDirA %q should have been removed after unmount succeeded (err=%v)", mountDirA, err)

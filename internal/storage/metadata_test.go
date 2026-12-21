@@ -132,10 +132,9 @@ func TestBoundedMetadataWebDAVDoesNotReadSplitFile(t *testing.T) {
 }
 
 func TestBoundedMetadataNFSUsesReadOnlyMount(t *testing.T) {
-	originalMount, originalUnmount := mountExport, unmountExport
-	t.Cleanup(func() { mountExport, unmountExport = originalMount, originalUnmount })
+	sys := newTestNFSSystem(t)
 	var mounted, unmounted string
-	mountExport = func(args ...string) ([]byte, error) {
+	sys.mount = func(args ...string) ([]byte, error) {
 		index := slices.Index(args, "-o")
 		if index < 0 || index+1 >= len(args) || !strings.HasSuffix(args[index+1], ",ro") {
 			return nil, fmt.Errorf("metadata mount did not request final read-only mode: %v", args)
@@ -147,7 +146,7 @@ func TestBoundedMetadataNFSUsesReadOnlyMount(t *testing.T) {
 		}
 		return nil, os.WriteFile(filepath.Join(dir, "archive.tar"), []byte("fixture"), 0o600)
 	}
-	unmountExport = func(dir string) error {
+	sys.unmount = func(_ context.Context, dir string) error {
 		unmounted = dir
 		if err := os.Remove(filepath.Join(dir, "point", "archive.tar")); err != nil {
 			return err
@@ -158,6 +157,7 @@ func TestBoundedMetadataNFSUsesReadOnlyMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	probedNFSAdapter(t, a).sys = sys
 	t.Cleanup(func() { CloseAdapter(a) })
 	if list, err := a.List("point"); err != nil || len(list) != 1 || list[0].Size != 7 {
 		t.Fatalf("NFS metadata: %+v, %v", list, err)
@@ -166,6 +166,29 @@ func TestBoundedMetadataNFSUsesReadOnlyMount(t *testing.T) {
 	if mounted == "" || mounted != unmounted {
 		t.Fatalf("metadata mount was not closed: mounted %q, unmounted %q", mounted, unmounted)
 	}
+}
+
+// probedNFSAdapter returns the NFS adapter inside a metadata probe adapter
+// built by NewAdapterWithOptions.
+func probedNFSAdapter(t *testing.T, a Adapter) *NFSAdapter {
+	t.Helper()
+	logged, ok := a.(*loggingAdapter)
+	if !ok {
+		t.Fatalf("probe adapter is %T, want *loggingAdapter", a)
+	}
+	measured, ok := logged.inner.(*metricsAdapter)
+	if !ok {
+		t.Fatalf("logged adapter is %T, want *metricsAdapter", logged.inner)
+	}
+	probe, ok := measured.inner.(*metadataAdapter)
+	if !ok {
+		t.Fatalf("measured adapter is %T, want *metadataAdapter", measured.inner)
+	}
+	n, ok := probe.Adapter.(*NFSAdapter)
+	if !ok {
+		t.Fatalf("probe provider is %T, want *NFSAdapter", probe.Adapter)
+	}
+	return n
 }
 
 func TestBoundedMetadataKeepsMetricsAndLogging(t *testing.T) {

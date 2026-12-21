@@ -31,6 +31,7 @@ Common checks:
 ```bash
 make test
 make test-short
+make test-race-nfs
 make test-coverage
 npm --prefix web test
 (cd web && npx vitest run --project unit)
