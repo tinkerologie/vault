@@ -436,6 +436,8 @@ func TestMarkMissingDedupParentsCountsOnlyNotFound(t *testing.T) {
 func TestFanoutItemProgressCountsARestartFailureOnce(t *testing.T) {
 	key := fanoutItemKey{itemType: "container", itemName: "b"}
 	restartErr := errors.New("start b: no such container")
+	var none *fanoutItemProgress
+	none.restartFailed(key, restartErr) // a run that delivered nothing has no progress
 	for _, tc := range []struct {
 		name         string
 		deliverFirst bool
