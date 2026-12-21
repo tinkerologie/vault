@@ -552,13 +552,8 @@ var alterMigrations = []string{
 	// RecordDBDumpSample.
 	"CREATE TABLE IF NOT EXISTS db_dump_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, run_id INTEGER NOT NULL, item_name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', uncompressed_bytes INTEGER NOT NULL, recorded_at DATETIME NOT NULL, UNIQUE(run_id, item_name))",
 	"CREATE INDEX IF NOT EXISTS idx_db_dump_samples_job_item ON db_dump_samples(job_id, item_name, run_id DESC)",
-	// Each new sample bounds its item's history: a different database kind
-	// under the same item name is a different database, so older samples of
-	// another kind are dropped, and at most 30 samples are kept.
-	"CREATE TRIGGER IF NOT EXISTS db_dump_samples_bound AFTER INSERT ON db_dump_samples BEGIN " +
-		"DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND kind <> NEW.kind; " +
-		"DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND id NOT IN (" +
-		"SELECT id FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name ORDER BY run_id DESC LIMIT 30); END",
+	// Each new sample bounds its item's history: see dbDumpSamplesBoundSQL
+	// below, which replaced the db_dump_samples_bound trigger (#979).
 	// Notification Channels (#783 / ADR 0015). events is a JSON array of
 	// canonical event keys, so later milestones add events without a schema
 	// change. config holds provider settings with secrets sealed at rest.
@@ -768,7 +763,24 @@ var alterMigrations = []string{
 	`CREATE TRIGGER IF NOT EXISTS job_runs_mark_non_sample_dumps BEFORE DELETE ON job_runs
 		WHEN EXISTS (SELECT 1 FROM job_runs r WHERE r.id = OLD.id AND NOT (` + anomalySampleRunSQL + `))
 		BEGIN UPDATE db_dump_samples SET non_sample_run = 1 WHERE run_id = OLD.id; END`,
+	"DROP TRIGGER IF EXISTS db_dump_samples_bound",
+	dbDumpSamplesBoundSQL,
 }
+
+// dbDumpSamplesBoundSQL bounds an item's Database Dump history on each new
+// sample. A different database kind under the same item name is a different
+// database, so older samples of another kind are dropped. Then a sample is
+// kept while it is among the item's newest 30 (the staging estimate reads
+// the newest), or among its newest 30 from Anomaly Sample Runs, so a run of
+// cancelled or failed backups cannot erase the anomaly history (#979).
+var dbDumpSamplesBoundSQL = `CREATE TRIGGER IF NOT EXISTS db_dump_samples_bound_979 AFTER INSERT ON db_dump_samples BEGIN
+	DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name AND kind <> NEW.kind;
+	DELETE FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name
+	  AND id NOT IN (SELECT id FROM db_dump_samples WHERE job_id = NEW.job_id AND item_name = NEW.item_name ORDER BY run_id DESC LIMIT 30)
+	  AND id NOT IN (SELECT s.id FROM db_dump_samples s WHERE s.job_id = NEW.job_id AND s.item_name = NEW.item_name
+	    AND s.non_sample_run = 0 AND NOT ` + recordedByNonSampleRunSQL("s.run_id") + `
+	    ORDER BY s.run_id DESC LIMIT 30);
+	END`
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
 // migration has run.

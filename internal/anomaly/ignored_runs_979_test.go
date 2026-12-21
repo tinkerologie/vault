@@ -416,3 +416,26 @@ func TestIgnoredRun979_LaterRunsAreNotHistory(t *testing.T) {
 		t.Fatalf("run scored with a later run in its history: %d anomaly(s), first %q", len(rows), rows[0].Summary)
 	}
 }
+
+// TestIgnoredRun979_RealFindingStartsFresh: an anomaly a cancelled run raised
+// is resolved before the next real run is scored, so a real finding on the
+// same fingerprint opens a fresh row with its own severity instead of
+// inheriting the false one's.
+func TestIgnoredRun979_RealFindingStartsFresh(t *testing.T) {
+	f := newIgnoredRunFixture(t)
+	cancelled := seedFinishedRun(t, f.d, f.jobID, f.next, runSpec{status: "cancelled", durationSec: 6000})
+	f.next = f.next.Add(24 * time.Hour)
+	stall := stubAnomaly("duration_drift", SeverityCritical, f.jobID, cancelled, "duration_seconds")
+	f.ev.persist(stall)
+
+	// About 1.1× the usual 10 minutes: a real duration warning, not critical.
+	f.run(t, runSpec{status: "completed", sizeBytes: 1<<30 + 5<<20, durationSec: 700, itemsDone: 3})
+
+	row, err := f.d.GetOpenAnomalyByFingerprint(stall.Fingerprint)
+	if err != nil {
+		t.Fatalf("real duration finding not open: %v", err)
+	}
+	if row.Severity != string(SeverityWarning) || row.NotifiedAt != nil {
+		t.Errorf("real finding = severity %q, notified %v; want a fresh warning", row.Severity, row.NotifiedAt)
+	}
+}

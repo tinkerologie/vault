@@ -140,9 +140,9 @@ func (e *Evaluator) Drain(ctx context.Context) error {
 	}
 }
 
-// evaluateRun is the main per-run pipeline: build context, run detectors,
-// resolve anomalies whose evidence measured nothing, resolve stale soft
-// anomalies on a clean pass, then refresh baseline.
+// evaluateRun is the main per-run pipeline: build context, resolve
+// anomalies whose evidence measured nothing, run detectors, resolve stale
+// soft anomalies on a clean pass, then refresh baseline.
 // All errors are logged; none propagate to the caller.
 func (e *Evaluator) evaluateRun(runID int64) {
 	ec, err := e.buildContext(runID)
@@ -151,14 +151,24 @@ func (e *Evaluator) evaluateRun(runID int64) {
 		return
 	}
 
-	var raised int
-	var evaluated, measuring []string
-	for _, det := range e.reg.PerRun() {
+	// An anomaly whose evidence is a run that measured nothing, such as a
+	// cancelled one, was never real: resolve it, whatever its severity,
+	// before this run is scored, so a real finding on the same fingerprint
+	// opens a fresh row instead of inheriting its severity (#979).
+	perRun := e.reg.PerRun()
+	var measuring []string
+	for _, det := range perRun {
 		if _, measures := det.(sampleDetector); measures {
 			measuring = append(measuring, det.Name())
-			if !ec.sample {
-				continue
-			}
+		}
+	}
+	e.resolveNonSampleAnomalies(ec, measuring)
+
+	var raised int
+	var evaluated []string
+	for _, det := range perRun {
+		if _, measures := det.(sampleDetector); measures && !ec.sample {
+			continue
 		}
 		out, ok := e.runDetector(det, ec)
 		raised += len(out)
@@ -166,11 +176,6 @@ func (e *Evaluator) evaluateRun(runID int64) {
 			evaluated = append(evaluated, det.Name())
 		}
 	}
-
-	// An anomaly whose evidence is a run that measured nothing, such as a
-	// cancelled one, was never real: resolve it, whatever its severity. A
-	// detector that re-raised it on this run has moved its evidence here.
-	e.resolveNonSampleAnomalies(ec, measuring)
 
 	// Auto-resolve stale info/warning anomalies only when this pass was clean
 	// (no detector raised a new anomaly). A run that fires detectors is not

@@ -151,3 +151,50 @@ func TestDBDumpSampleHistoryOutlivesRunPurge_979(t *testing.T) {
 		t.Fatalf("history after purge = %+v, want only the completed run %d's dump", history, completed)
 	}
 }
+
+// TestDBDumpSampleHistorySurvivesNonSampleRuns_979: the per-item bound keeps
+// the newest 30 dumps for the staging estimate, and also the newest 30 from
+// sample runs, so 30 cancelled runs in a row do not erase the anomaly
+// history.
+func TestDBDumpSampleHistorySurvivesNonSampleRuns_979(t *testing.T) {
+	d := setupTestDB(t)
+	destID, err := d.CreateStorageDestination(StorageDestination{Name: "d", Type: "local", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(Job{Name: "j", StorageDestID: destID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(status string) int64 {
+		t.Helper()
+		id, err := d.CreateJobRun(JobRun{JobID: jobID, Status: "running", BackupType: "full", RunType: "backup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RecordDBDumpSample(DBDumpSample{JobID: jobID, RunID: id, ItemName: "db", Kind: "postgres", UncompressedBytes: 100}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.UpdateJobRun(JobRun{ID: id, Status: status, ItemsDone: 1}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	completed := run("completed")
+	for range 30 {
+		run("cancelled")
+	}
+	current := run("running")
+
+	history, err := d.ListDBDumpSampleHistory(jobID, "db", current, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 || history[0].RunID != completed {
+		t.Fatalf("history = %+v, want the completed run %d's dump", history, completed)
+	}
+	latest, err := d.ListDBDumpSamplesBefore(jobID, "db", current, 1)
+	if err != nil || len(latest) != 1 || latest[0].RunID != current-1 {
+		t.Errorf("latest dump for the staging estimate = %+v, %v; want run %d", latest, err, current-1)
+	}
+}

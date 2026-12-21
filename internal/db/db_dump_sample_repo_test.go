@@ -285,6 +285,6 @@ func TestDBDumpSamplesOrphansSweptOnOpen(t *testing.T) {
 	}
 }
 
-// samplesKept790 is the per-item history bound the db_dump_samples_bound
+// samplesKept790 is the per-item history bound the db_dump_samples_bound_979
 // trigger enforces (internal/db/migrations.go).
 const samplesKept790 = 30
