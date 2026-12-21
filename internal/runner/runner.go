@@ -5614,8 +5614,9 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 // protected under the Destination's exclusive maintenance lock (#850). When a
 // Restore Drill, import or replication sync holds the Destination, the sweep is
 // deferred to the next run rather than stalling the Backup Run or deleting a
-// point mid-drill.
-func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.StorageDestination, jobID int64, label string, allRestorePoints []db.RestorePoint, protected map[int64]struct{}) {
+// point mid-drill. It returns how many points it deleted and whether the sweep
+// was deferred.
+func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.StorageDestination, jobID int64, label string, allRestorePoints []db.RestorePoint, protected map[int64]struct{}) (deleted int, deferred bool) {
 	var expired []db.RestorePoint
 	for _, rp := range allRestorePoints {
 		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
@@ -5624,14 +5625,14 @@ func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.Storage
 		expired = append(expired, rp)
 	}
 	if len(expired) == 0 {
-		return
+		return 0, false
 	}
 
 	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
 	if !claimed {
 		log.Printf("runner: deferring %s sweep for job %d on destination %d (%q): destination is held by another operation (%d restore point(s) left for next sweep)",
 			label, jobID, dest.ID, dest.Name, len(expired))
-		return
+		return 0, true
 	}
 	defer releaseDest()
 
@@ -5646,7 +5647,7 @@ func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.Storage
 	for _, rp := range expired {
 		if ctx.Err() != nil {
 			log.Printf("runner: %s sweep for job %d cancelled; remaining restore points untouched until the next run", label, jobID)
-			return
+			return deleted, false
 		}
 		// Best-effort cleanup of libvirt checkpoints associated with VM
 		// items in this restore point. Failures are logged and ignored
@@ -5657,8 +5658,11 @@ func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.Storage
 		}
 		if err := r.db.DeleteRestorePoint(rp.ID); err != nil {
 			log.Printf("runner: failed to delete restore point %d for job %d: %v", rp.ID, jobID, err)
+			continue
 		}
+		deleted++
 	}
+	return deleted, false
 }
 
 // deleteVMCheckpointsForRP removes any libvirt checkpoints recorded in the
