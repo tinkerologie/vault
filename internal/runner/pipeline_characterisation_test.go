@@ -29,9 +29,9 @@ import (
 // Characterisation table for the one Backup Run pipeline (#952, spec #951,
 // ADR 0019). Every scenario runs a Job with only a Primary Destination (the
 // "single" path) and a Job with a Primary and one Secondary Destination (the
-// "fanout" path). Before #957 these were two pipelines; the table pinned
-// where they differed. Since #957 both run the one pipeline, so want is
-// the behaviour of each and charDiffs pins nothing.
+// "fanout" path). Before #957 these were two pipelines and the table
+// pinned where they differed; since #958 there is one pipeline, so want is
+// the behaviour of each with nothing pinned.
 //
 // VM and ZFS item metadata, staging disk peaks and Deduplicated parent
 // fallbacks need fakes this table does not build; their tickets (#954,
@@ -119,23 +119,13 @@ var charFields = []string{
 	"HealthChecks", "DeliveredWhileStopped", "RunCompletedEvent", "ItemDoneEvents",
 }
 
-// charDiff pins one field's current value on one path, and the ticket that
-// makes it match want.
-type charDiff struct {
-	path   string
-	field  string
-	got    any
-	ticket string
-}
-
 type charScenario struct {
 	mode    charMode
 	dedup   bool
 	outcome charOutcome
 	// want is per path because Destination counts differ: the single path
 	// has one Destination and fan-out two.
-	want  map[string]charObs
-	diffs []charDiff
+	want map[string]charObs
 }
 
 func (s charScenario) name() string {
@@ -544,23 +534,9 @@ func TestBackupRunPipelineCharacterisation(t *testing.T) {
 				if print {
 					t.Logf("OBS %s/%s: %#v", sc.name(), path, got)
 				}
-				pinned := map[string]charDiff{}
-				for _, d := range sc.diffs {
-					if d.path == path {
-						pinned[d.field] = d
-					}
-				}
 				var problems []string
 				for _, f := range charFields {
 					g := got.field(f)
-					if d, ok := pinned[f]; ok {
-						if g != d.got {
-							problems = append(problems, fmt.Sprintf(
-								"%s = %v, pinned %v for %s: if %s landed, delete this diff (want %v)",
-								f, g, d.got, d.ticket, d.ticket, want.field(f)))
-						}
-						continue
-					}
 					if w := want.field(f); g != w {
 						problems = append(problems, fmt.Sprintf("%s = %v, want %v", f, g, w))
 					}
@@ -574,8 +550,7 @@ func TestBackupRunPipelineCharacterisation(t *testing.T) {
 	}
 }
 
-// charScenarios is the table: the target behaviour of every scenario on
-// each path, and today's differences from it.
+// charScenarios is the table: the behaviour of every scenario on each path.
 func charScenarios() []charScenario {
 	var out []charScenario
 	for _, mode := range []charMode{charPerItem, charStopAll, charGroup} {
@@ -588,7 +563,6 @@ func charScenarios() []charScenario {
 					}
 					sc.want[path] = charWant(mode, dedupEnabled, outcome, path)
 				}
-				sc.diffs = charDiffs(mode, dedupEnabled, outcome)
 				out = append(out, sc)
 			}
 		}
@@ -648,11 +622,4 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 			Stops: 2, Starts: 2, Captures: 2, HealthChecks: 2, DeliveredWhileStopped: streaming,
 			RunCompletedEvent: true, ItemDoneEvents: 2}
 	}
-}
-
-// charDiffs pins where a path differs from charWant. Since #957 both paths
-// run the one Backup Run pipeline and nothing is pinned; keep the hook so a
-// future difference can be pinned with the ticket that removes it.
-func charDiffs(charMode, bool, charOutcome) []charDiff {
-	return nil
 }

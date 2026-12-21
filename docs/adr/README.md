@@ -30,7 +30,7 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 
 - [0013: Native AppData Backup Job conversion and DB-only Imported History retirement](0013-native-appdata-job-conversion-and-imported-history-retirement.md)
 
-- [0014: Primary plus Secondary Destination fan-out per Job](0014-multi-destination-job-fan-out.md)
+- [0014: Primary plus Secondary Destination fan-out per Job](0014-multi-destination-job-fan-out.md) (amended by 0019)
 
 - [0015: Multi-channel notifications and a shared outbound transport](0015-notification-channels-and-outbound-transport.md)
 

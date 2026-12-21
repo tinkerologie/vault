@@ -4,6 +4,8 @@ status: accepted
 
 # Primary plus Secondary Destination fan-out per Job
 
+Amended by [ADR 0019](0019-one-backup-run-pipeline-with-stop-unit-capture.md): one Backup Run pipeline with Stop Unit capture.
+
 Issue [#803](https://github.com/tinkerologie/vault/issues/803) asks for a single **Job** to back up to multiple **Destinations** so workloads (especially Docker containers) do not have to stop twice for two separate Jobs. We considered three architectures: (1) keeping a required **Primary Destination** with 0..N optional **Secondary Destinations** on one Job, (2) replacing `jobs.storage_dest_id` with equal peer Destinations, and (3) introducing a separate "Backup Copy Job" type.
 
 ## Decision
@@ -17,7 +19,7 @@ Issue [#803](https://github.com/tinkerologie/vault/issues/803) asks for a single
 ## Consequences
 
 - Every Restore Point, Backup Chain lookup, Restore Request, Verification, and Retention pass must scope by `restore_points.storage_dest_id` rather than assuming `jobs.storage_dest_id`.
-- Multi-destination Jobs require sufficient **Staging Area** (or local Primary) capacity to hold one frozen capture while containers are restarted and fan-out runs.
+- Multi-destination Jobs require sufficient **Staging Area** (or local Primary) capacity to hold one frozen capture while containers are restarted and fan-out runs. _Amended by [ADR 0019](0019-one-backup-run-pipeline-with-stop-unit-capture.md):_ every Backup Run, including single-Destination Jobs, now runs this pipeline one **Stop Unit** at a time, so staging must hold the largest Stop Unit rather than one frozen capture of the whole run.
 - Clarifies [ADR 0013](0013-native-appdata-job-conversion-and-imported-history-retirement.md): the single-Destination restriction continues to apply to read-only **Imported History Jobs** and **Replicated Jobs**, while standard Vault Jobs support Primary + Secondary fan-out.
 
 Sources: [GLOSSARY.md](../../GLOSSARY.md), [ADR 0004](0004-destination-owned-deduplication.md), [ADR 0007](0007-atomic-job-aggregate-mutation.md), [issue #803](https://github.com/tinkerologie/vault/issues/803).

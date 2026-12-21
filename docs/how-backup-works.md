@@ -70,7 +70,9 @@ Staging path selection follows a prioritized cascade:
 4. **Local storage destination** — local backup storage disks.
 5. **System temporary directory** — `/tmp` or OS default temp dir.
 
-Staged archives are automatically cleaned up when the run finishes or upon daemon startup if a previous run was abruptly interrupted.
+A Backup Run stages one **Stop Unit** at a time and frees its space once that unit reaches every Destination, so the staging area needs room for the largest Stop Unit, not the whole run. If a Stop Unit will not fit, Vault backs it up item by item while it stays stopped and warns about the shortfall. A Job whose only Destination is Deduplicated streams most items straight into it without staging. See [Stop Unit capture and staging space](guides/backup-jobs.md#stop-unit-capture-and-staging-space).
+
+Staged data is cleaned up when the run finishes, or when the daemon starts if a previous run was interrupted.
 
 ## Verification
 
