@@ -51,6 +51,11 @@ type ServerConfig struct {
 	// IconCacheDir is where the daemon's background icon fetcher caches
 	// remote container icons (#949). Empty on replicas and in tests.
 	IconCacheDir string
+	// DrillTargetJournalDir is the persistent directory for Drill Target
+	// recovery records (#856): beside the database the daemon restores
+	// from, never the RAM-backed working directory. Empty refuses drills
+	// into a Drill Target.
+	DrillTargetJournalDir string
 }
 
 type Server struct {
@@ -136,6 +141,7 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 		drill.AllKinds(openDumpDriller, database)...)
 	s.drills.SetContainerReaper(reapDrillContainers)
 	s.drills.SetDrillTargetRestorer(restoreInterruptedDrillTarget)
+	s.drills.SetDrillTargetJournalDir(cfg.DrillTargetJournalDir)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
 	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)
 	migOpts = append(migOpts,

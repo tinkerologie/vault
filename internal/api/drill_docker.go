@@ -47,11 +47,11 @@ func listDrillTargetCandidates(ctx context.Context, jobContainers []string) ([]e
 }
 
 // restoreInterruptedDrillTarget puts back a Drill Target a crash left
-// mid-drill (#856).
-func restoreInterruptedDrillTarget(ctx context.Context, rec engine.DrillTargetRecovery) error {
+// mid-drill (#856); it changes nothing unless the container is mid-drill.
+func restoreInterruptedDrillTarget(ctx context.Context, rec engine.DrillTargetRecovery) (bool, error) {
 	h, err := engine.NewContainerHandler()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = h.Close() }()
 	return h.RestoreInterruptedDrillTarget(ctx, rec)

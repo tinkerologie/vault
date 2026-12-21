@@ -633,23 +633,44 @@ func (h *ContainerHandler) restoreDrillTarget(ctx context.Context, p drillTarget
 // RestoreInterruptedDrillTarget puts back a Drill Target a crash left
 // mid-drill, from its recovery record: stopped if it runs (it may be the
 // drill's server, with no network), every saved network reconnected, and
-// started if it was running before. A container removed since needs
-// nothing.
-func (h *ContainerHandler) RestoreInterruptedDrillTarget(ctx context.Context, rec DrillTargetRecovery) error {
+// started if it was running before. It acts only when the container shows
+// it is mid-drill: it is the recorded container (same full ID) and none of
+// its saved networks is attached, which only a drill leaves it in. Anything
+// else, a removed container included, is a stale record: it reports false
+// and changes nothing, so a record alone never stops or restarts a
+// container.
+func (h *ContainerHandler) RestoreInterruptedDrillTarget(ctx context.Context, rec DrillTargetRecovery) (bool, error) {
 	res, err := h.cli.ContainerInspect(ctx, rec.ContainerID, client.ContainerInspectOptions{})
 	if cerrdefs.IsNotFound(err) {
-		log.Printf("engine: restore drill: drill target %s is gone; nothing to put back", rec.ContainerName)
-		return nil
+		log.Printf("engine: restore drill: drill target %s is gone; its recovery record is stale", rec.ContainerName)
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("inspecting drill target %s: %w", rec.ContainerName, err)
+		return false, fmt.Errorf("inspecting drill target %s: %w", rec.ContainerName, err)
 	}
-	running := res.Container.State != nil && res.Container.State.Running
+	c := res.Container
+	if c.ID != rec.ContainerID {
+		log.Printf("engine: restore drill: %s is not the container the recovery record names; leaving it alone", rec.ContainerName)
+		return false, nil
+	}
+	if len(rec.Networks) == 0 {
+		log.Printf("engine: restore drill: the recovery record of %s lists no networks, so Vault cannot tell it is mid-drill; leaving it alone", rec.ContainerName)
+		return false, nil
+	}
+	if c.NetworkSettings != nil {
+		for n := range c.NetworkSettings.Networks {
+			if _, ok := rec.Networks[n]; ok {
+				log.Printf("engine: restore drill: drill target %s is on its network %s, so it is not mid-drill; leaving it alone", rec.ContainerName, n)
+				return false, nil
+			}
+		}
+	}
+	running := c.State != nil && c.State.Running
 	st := &drillTargetState{wasRunning: rec.WasRunning, started: running, networks: rec.Networks}
-	if st.networks == nil {
-		st.networks = map[string]*network.EndpointSettings{}
+	if err := h.restoreDrillTarget(ctx, drillTargetPlan{id: rec.ContainerID, name: rec.ContainerName}, st); err != nil {
+		return false, err
 	}
-	return h.restoreDrillTarget(ctx, drillTargetPlan{id: rec.ContainerID, name: rec.ContainerName}, st)
+	return true, nil
 }
 
 func (h *ContainerHandler) stopDrillTarget(ctx context.Context, id string) error {
@@ -787,6 +808,10 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 	return h.runDrillServer(ctx, p.id, req, eng, limits, res, secrets, finish)
 }
 
+// mongoTargetKeptNamespaces are left out of a replay into a MongoDB Drill
+// Target: its admin users, roles and auth schema version stay its own.
+var mongoTargetKeptNamespaces = []string{"admin.system.users", "admin.system.roles", "admin.system.version"}
+
 // mongoPasswordEnv carries a Drill Target's MongoDB password to the shell
 // through the exec environment, never the command line.
 const mongoPasswordEnv = "VAULT_MONGO_PASSWORD"
@@ -890,7 +915,16 @@ func targetDrillEngine(p drillTargetPlan, label string) drillEngine {
 			return err
 		}
 		eng.replay = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets, dump io.Reader, oplog bool) error {
-			return h.ReplayMongoArchive(ctx, id, conn, dump, oplog)
+			// The target keeps its own users, roles and auth schema, so its
+			// own login still works after the replay (#856).
+			tool := []string{"mongorestore", "--archive", "--drop"}
+			for _, ns := range mongoTargetKeptNamespaces {
+				tool = append(tool, "--nsExclude="+ns)
+			}
+			if oplog {
+				tool = append(tool, "--oplogReplay")
+			}
+			return h.runMongoTool(ctx, id, conn, tool, dump, io.Discard)
 		}
 		eng.probe = func(ctx context.Context, h *ContainerHandler, id string, s drillSecrets) (string, error) {
 			js := `var r = db.adminCommand({listDatabases: 1}); if (!r.ok) { quit(1); } print("vault-dbs:" + r.databases.length);`
@@ -969,10 +1003,11 @@ func pgIdentForms(name string) []string {
 	return forms
 }
 
-// pgBootstrapFilter drops the two statements of a pg_dumpall script that
-// collide with what the target's entrypoint created on its empty data
-// directory: CREATE ROLE for the target's own user and CREATE DATABASE for
-// its bootstrap database. Every other line, COPY data included, passes
+// pgBootstrapFilter drops the statements of a pg_dumpall script that collide
+// with what the target's entrypoint created on its empty data directory:
+// CREATE ROLE for the target's own user, ALTER ROLE ... WITH for it (which
+// would give it the source's password and attributes), and CREATE DATABASE
+// for its bootstrap database. Every other line, COPY data included, passes
 // unchanged, so the replay still stops at the first real error.
 type pgBootstrapFilter struct {
 	src      *bufio.Reader
@@ -988,6 +1023,9 @@ func newPGBootstrapFilter(r io.Reader, user, database string) *pgBootstrapFilter
 	f := &pgBootstrapFilter{src: bufio.NewReaderSize(r, 64<<10)}
 	for _, u := range pgIdentForms(user) {
 		f.lines = append(f.lines, []byte("CREATE ROLE "+u+";"))
+		// The target's own role keeps its password and attributes, so its
+		// login is unchanged by the drill.
+		f.prefixes = append(f.prefixes, []byte("ALTER ROLE "+u+" WITH "))
 	}
 	if database != "" && database != "postgres" && database != "template0" && database != "template1" {
 		for _, d := range pgIdentForms(database) {

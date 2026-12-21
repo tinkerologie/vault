@@ -264,7 +264,7 @@ func TestDrillIntoTargetPostgresPassesWithoutNetworkAndRestores(t *testing.T) {
 	data := targetData(t)
 	d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
 	h := &ContainerHandler{cli: d}
-	dump := "CREATE ROLE app;\nALTER ROLE app WITH SUPERUSER;\nCREATE ROLE reader;\nCREATE DATABASE app WITH TEMPLATE = template0;\n" +
+	dump := "CREATE ROLE app;\nALTER ROLE app WITH SUPERUSER LOGIN PASSWORD 'SCRAM-SHA-256$4096:src';\nALTER ROLE app SET search_path = public;\nCREATE ROLE reader;\nCREATE DATABASE app WITH TEMPLATE = template0;\n" +
 		"COPY public.t (v) FROM stdin;\nCREATE ROLE app;\n\\.\nSELECT 1;\n"
 
 	res := h.DrillDatabaseDump(context.Background(), targetRequest(t, dump))
@@ -300,7 +300,8 @@ func TestDrillIntoTargetPostgresPassesWithoutNetworkAndRestores(t *testing.T) {
 	// The bootstrap role and database are dropped from the replay; a COPY
 	// row that looks like one is not.
 	replayed := d.stdinOf("ON_ERROR_STOP=1")
-	wantReplay := "ALTER ROLE app WITH SUPERUSER;\nCREATE ROLE reader;\nCOPY public.t (v) FROM stdin;\nCREATE ROLE app;\n\\.\nSELECT 1;\n"
+	// The target's own role keeps its password and attributes (#856).
+	wantReplay := "ALTER ROLE app SET search_path = public;\nCREATE ROLE reader;\nCOPY public.t (v) FROM stdin;\nCREATE ROLE app;\n\\.\nSELECT 1;\n"
 	if replayed != wantReplay {
 		t.Errorf("replayed %q; want %q", replayed, wantReplay)
 	}
@@ -995,29 +996,93 @@ func TestDrillIntoTargetHoldsAndJournals(t *testing.T) {
 
 // At start-up Vault puts back a target a crash left mid-drill (#856).
 func TestRestoreInterruptedDrillTarget(t *testing.T) {
-	d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
-	saved := map[string]*network.EndpointSettings{}
-	for n, ep := range d.nets {
-		saved[n] = savedEndpoint(targetID, ep)
+	setup := func(t *testing.T) (*targetDocker, *ContainerHandler, DrillTargetRecovery) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		saved := map[string]*network.EndpointSettings{}
+		for n, ep := range d.nets {
+			saved[n] = savedEndpoint(targetID, ep)
+		}
+		return d, &ContainerHandler{cli: d}, DrillTargetRecovery{ContainerID: targetID, ContainerName: "pg-drill", Networks: saved, WasRunning: true}
 	}
-	// The crash came while the drill's server ran with no network.
-	d.nets = map[string]*network.EndpointSettings{}
-	h := &ContainerHandler{cli: d}
-	if err := h.RestoreInterruptedDrillTarget(context.Background(), DrillTargetRecovery{ContainerID: targetID, ContainerName: "pg-drill", Networks: saved, WasRunning: true}); err != nil {
-		t.Fatal(err)
-	}
-	if got := d.stateChanges(); !slices.Equal(got, []string{"stop", "connect apps", "connect br0", "start"}) {
-		t.Errorf("calls = %v", got)
-	}
-	assertRestored(t, d, true)
+	t.Run("mid-drill: no saved network attached", func(t *testing.T) {
+		d, h, rec := setup(t)
+		d.nets = map[string]*network.EndpointSettings{}
+		restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec)
+		if err != nil || !restored {
+			t.Fatalf("restore = %v, %v", restored, err)
+		}
+		if got := d.stateChanges(); !slices.Equal(got, []string{"stop", "connect apps", "connect br0", "start"}) {
+			t.Errorf("calls = %v", got)
+		}
+		assertRestored(t, d, true)
+	})
+	// A stale record for a container that is not mid-drill is never acted
+	// on: Vault does not stop or restart it (#856).
+	t.Run("stale: a saved network is attached", func(t *testing.T) {
+		d, h, rec := setup(t)
+		restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec)
+		if err != nil || restored || len(d.stateChanges()) != 0 {
+			t.Fatalf("restore = %v, %v, calls %v", restored, err, d.stateChanges())
+		}
+	})
+	t.Run("stale: recreated under the same name", func(t *testing.T) {
+		d, h, rec := setup(t)
+		d.nets = map[string]*network.EndpointSettings{}
+		rec.ContainerID = "pg-drill"
+		restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec)
+		if err != nil || restored || len(d.stateChanges()) != 0 {
+			t.Fatalf("restore = %v, %v, calls %v", restored, err, d.stateChanges())
+		}
+	})
+	t.Run("no saved networks to tell by", func(t *testing.T) {
+		d, h, rec := setup(t)
+		d.nets = map[string]*network.EndpointSettings{}
+		rec.Networks = nil
+		restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec)
+		if err != nil || restored || len(d.stateChanges()) != 0 {
+			t.Fatalf("restore = %v, %v, calls %v", restored, err, d.stateChanges())
+		}
+	})
+	t.Run("gone", func(t *testing.T) {
+		_, h, rec := setup(t)
+		rec.ContainerID = "gone"
+		if restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec); err != nil || restored {
+			t.Errorf("gone target: %v %v", restored, err)
+		}
+	})
+	t.Run("inspect error", func(t *testing.T) {
+		d, h, rec := setup(t)
+		d.targetInspectErr = errors.New("daemon down")
+		if _, err := h.RestoreInterruptedDrillTarget(context.Background(), rec); err == nil {
+			t.Error("an inspect error was ignored")
+		}
+	})
+}
 
-	// A target removed since has nothing to put back.
-	if err := h.RestoreInterruptedDrillTarget(context.Background(), DrillTargetRecovery{ContainerID: "gone", ContainerName: "x"}); err != nil {
-		t.Errorf("gone target: %v", err)
+// A MongoDB target keeps its own admin users: the replay leaves out the
+// archive's users, roles and auth version, so the probe logs in with the
+// target's own password (#856).
+func TestDrillIntoTargetMongoKeepsItsOwnUsers(t *testing.T) {
+	d := newTargetDocker(t, "mongo:7", []string{"MONGO_INITDB_ROOT_USERNAME=root", "MONGO_INITDB_ROOT_PASSWORD=m0ngo-target"}, targetData(t), "/data/db")
+	req := drillRequest(t, DatabaseMongoDB, "archive")
+	req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID}
+	if res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req); res.Status != DumpDrillPassed {
+		t.Fatalf("result = %+v", res)
 	}
-	d.targetInspectErr = errors.New("daemon down")
-	if err := h.RestoreInterruptedDrillTarget(context.Background(), DrillTargetRecovery{ContainerID: targetID, ContainerName: "pg-drill"}); err == nil {
-		t.Error("an inspect error was ignored")
+	found := false
+	for _, c := range d.execs {
+		if !slices.Contains(c.Cmd, "mongorestore") {
+			continue
+		}
+		found = true
+		for _, ns := range []string{"admin.system.users", "admin.system.roles", "admin.system.version"} {
+			if !slices.Contains(c.Cmd, "--nsExclude="+ns) {
+				t.Errorf("replay %v does not leave out %s", c.Cmd, ns)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no mongorestore ran")
 	}
 }
 

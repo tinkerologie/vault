@@ -103,10 +103,8 @@ func TestDrillTargetMigrationIdempotent(t *testing.T) {
 	}
 }
 
-// A target is fetched by ID, and the recovery records a drill keeps while it
-// changes a target round-trip, refuse a second record and are listed for
-// start-up (#856).
-func TestDrillTargetByIDAndRecoveryRecords(t *testing.T) {
+// A target is fetched by ID (#856).
+func TestDrillTargetByID(t *testing.T) {
 	d := openDrillDB(t)
 	ctx := context.Background()
 	id, err := d.AddDrillTarget(ctx, DrillTarget{ContainerName: "pg-drill", ContainerID: "abc", DBKind: "postgres", ConfirmedAt: time.Now()})
@@ -118,31 +116,6 @@ func TestDrillTargetByIDAndRecoveryRecords(t *testing.T) {
 	}
 	if _, err := d.GetDrillTarget(ctx, id+1); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing = %v", err)
-	}
-
-	rec := DrillTargetRecoveryRecord{ContainerID: "abc", ContainerName: "pg-drill", Networks: `{"br0":{}}`, WasRunning: true}
-	if err := d.BeginDrillTargetRecovery(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.BeginDrillTargetRecovery(ctx, rec); !errors.Is(err, ErrDrillTargetRecoveryPending) {
-		t.Fatalf("second begin = %v", err)
-	}
-	rec.Networks = `{"br0":{},"apps":{}}`
-	if err := d.UpdateDrillTargetRecovery(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
-	list, err := d.ListDrillTargetRecoveries(ctx)
-	if err != nil || len(list) != 1 || list[0] != rec {
-		t.Fatalf("list = %+v, %v", list, err)
-	}
-	if err := d.EndDrillTargetRecovery(ctx, "abc"); err != nil {
-		t.Fatal(err)
-	}
-	if list, _ := d.ListDrillTargetRecoveries(ctx); len(list) != 0 {
-		t.Fatalf("after end = %+v", list)
-	}
-	if err := d.UpdateDrillTargetRecovery(ctx, rec); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("update without a record = %v", err)
 	}
 }
 
@@ -177,7 +150,6 @@ func TestDrillTargetRepoErrors(t *testing.T) {
 	d := openDrillDB(t)
 	ctx := context.Background()
 	_ = d.Close()
-	rec := DrillTargetRecoveryRecord{ContainerID: "abc", ContainerName: "pg", Networks: "{}"}
 	for name, err := range map[string]error{
 		"add": func() error {
 			_, err := d.AddDrillTarget(ctx, DrillTarget{ContainerName: "pg", ContainerID: "a", DBKind: "postgres", ConfirmedAt: time.Now()})
@@ -187,10 +159,6 @@ func TestDrillTargetRepoErrors(t *testing.T) {
 		"byName": func() error { _, err := d.GetDrillTargetByName(ctx, "pg"); return err }(),
 		"byID":   func() error { _, err := d.GetDrillTarget(ctx, 1); return err }(),
 		"delete": d.DeleteDrillTarget(ctx, 1),
-		"begin":  d.BeginDrillTargetRecovery(ctx, rec),
-		"update": d.UpdateDrillTargetRecovery(ctx, rec),
-		"end":    d.EndDrillTargetRecovery(ctx, "abc"),
-		"recs":   func() error { _, err := d.ListDrillTargetRecoveries(ctx); return err }(),
 	} {
 		if err == nil || errors.Is(err, ErrNotFound) {
 			t.Errorf("%s on a closed database = %v", name, err)

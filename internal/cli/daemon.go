@@ -566,6 +566,7 @@ var daemonCmd = &cobra.Command{
 		if hybridMode && snapshotMgr != nil {
 			cfg.RestoreRequestFlush = snapshotMgr.FlushToUSB
 		}
+		cfg.DrillTargetJournalDir = drillTargetJournalDir(hybridMode, snapshotPath, dbPath)
 		if nativeApproval, _ := cmd.Flags().GetBool("unraid-operator-approval"); nativeApproval {
 			proof, err := operatorproof.NewRuntime()
 			if err != nil {
@@ -1274,4 +1275,17 @@ func snapshotPathFromCfg(cfgPath, fallback string) string {
 	}
 	log.Printf("Using snapshot path from vault.cfg: %s", checked)
 	return checked
+}
+
+// drillTargetJournalDir is where Drill Target recovery records are kept
+// (#856): beside the database copy a start restores from, so a record
+// outlives a crash. In hybrid mode the working database is in RAM and is
+// restored from the pool snapshot, which may predate the drill, so the
+// records sit in the snapshot's directory (the pool's .vault); otherwise in
+// the flash config directory beside vault.db.
+func drillTargetJournalDir(hybridMode bool, snapshotPath, dbPath string) string {
+	if hybridMode && snapshotPath != "" {
+		return filepath.Dir(snapshotPath)
+	}
+	return filepath.Dir(dbPath)
 }

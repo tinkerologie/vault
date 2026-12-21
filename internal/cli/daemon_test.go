@@ -392,3 +392,14 @@ func TestMarkAutoCreatedEmpty(t *testing.T) {
 	_ = d.Close()
 	markAutoCreatedEmpty(d, true)
 }
+
+// Drill Target recovery records sit beside the database a start restores
+// from, never in the RAM-backed working directory (#856).
+func TestDrillTargetJournalDir(t *testing.T) {
+	if got := drillTargetJournalDir(true, "/mnt/cache/.vault/vault.db", "/boot/config/plugins/vault/vault.db"); got != "/mnt/cache/.vault" {
+		t.Errorf("hybrid = %q", got)
+	}
+	if got := drillTargetJournalDir(false, "", "/boot/config/plugins/vault/vault.db"); got != "/boot/config/plugins/vault" {
+		t.Errorf("USB-direct = %q", got)
+	}
+}

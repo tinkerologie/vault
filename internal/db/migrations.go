@@ -742,15 +742,7 @@ var alterMigrations = []string{
 		confirmed_at DATETIME NOT NULL,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
 	"ALTER TABLE restore_drill_items ADD COLUMN designated_container TEXT NOT NULL DEFAULT ''",
-	// How to put a Drill Target back, kept from before a drill changes it
-	// until it is back, so start-up can finish after a crash (#856); and
-	// whether a drill item changed its target's data.
-	`CREATE TABLE IF NOT EXISTS drill_target_recoveries (
-		container_id TEXT PRIMARY KEY,
-		container_name TEXT NOT NULL,
-		networks TEXT NOT NULL,
-		was_running INTEGER NOT NULL,
-		created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	// Whether a drill item changed its Drill Target's data (#856).
 	"ALTER TABLE restore_drill_items ADD COLUMN target_changed INTEGER NOT NULL DEFAULT 0",
 }
 
