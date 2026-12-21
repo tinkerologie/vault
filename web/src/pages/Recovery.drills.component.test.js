@@ -62,11 +62,12 @@ describe('Disaster Recovery page sections (#855)', () => {
     api.updateSettings.mockResolvedValue({ restore_drills_enabled: 'false' })
     render(Recovery)
     const toggle = await screen.findByRole('switch', { name: 'Restore Drills' })
-    await waitFor(() => expect(api.getRecoveryDrills).toHaveBeenCalledTimes(1))
+    // Loaded once by the Restore Drills card and once by Drill targets (#856).
+    await waitFor(() => expect(api.getRecoveryDrills).toHaveBeenCalledTimes(2))
     const summaries = api.getHealthSummary.mock.calls.length
     api.getRecoveryDrills.mockResolvedValue({ active: null, items: [], jobs: [], enabled: false })
     await fireEvent.click(toggle)
-    await waitFor(() => expect(api.getRecoveryDrills).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(api.getRecoveryDrills).toHaveBeenCalledTimes(3))
     expect(api.getHealthSummary.mock.calls.length).toBeGreaterThan(summaries)
     await waitFor(() => expect(screen.getByRole('switch', { name: 'Restore Drills' }).getAttribute('aria-checked')).toBe('false'))
   })
@@ -139,7 +140,8 @@ describe('Disaster Recovery schedule draft safety (#860)', () => {
       drill_container_memory_mib: '2048',
       drill_container_timeout_minutes: '10',
     }))
-    await waitFor(() => expect(api.getRecoveryDrills).toHaveBeenCalledTimes(2))
+    // The card reloads once; Drill targets (#856) loaded once at start.
+    await waitFor(() => expect(api.getRecoveryDrills).toHaveBeenCalledTimes(3))
     expect(screen.getByLabelText('Run Restore Drills on a schedule').checked).toBe(true)
     expect(screen.getByRole('button', { name: 'Save schedule' })).toBeTruthy()
   })

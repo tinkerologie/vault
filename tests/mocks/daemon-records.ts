@@ -262,7 +262,7 @@ export function mockDrillRun(overrides: Rec = {}): Rec {
     items: [{
       id: 1, drill_run_id: 1, item_name: 'postgres', db_engine: 'postgres', status: 'passed', image_ref: 'postgres:16',
       used_tag_fallback: false, custom_image: false, oom_killed: false, duration_ms: 55000, probe_detail: 'PostgreSQL: dump replayed',
-      error_summary: '',
+      error_summary: '', designated_container: '', target_changed: false,
     }],
     ...overrides,
   };

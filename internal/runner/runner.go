@@ -1137,6 +1137,16 @@ func (r *Runner) reconcileAutoIncludeContainers(job db.Job, items *[]db.JobItem)
 			ignoredContainers[ig.ItemName] = true
 		}
 	}
+	// Drill Targets (#856) have their data replaced by Restore Drills and are
+	// never backed up. Fail closed: no adoption when they cannot be read.
+	drillTargets, err := r.db.ListDrillTargets(context.Background())
+	if err != nil {
+		log.Printf("runner: job %d: auto-include failed to list drill targets: %v", job.ID, err)
+		return
+	}
+	for _, t := range drillTargets {
+		ignoredContainers[t.ContainerName] = true
+	}
 
 	tracked := make(map[string]bool, len(*items))
 	maxSortOrder := -1

@@ -215,15 +215,43 @@ func (k ContainerKind) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 	if err != nil {
 		return Result{Status: db.DrillItemSkipped, Error: "Docker is not available to run the drill: " + err.Error()}
 	}
-	res := d.DrillDatabaseDump(ctx, engine.DumpDrillRequest{
+	req := engine.DumpDrillRequest{
 		Kind: k.kind, DumpPath: ws.DumpPath, ServerDir: ws.ServerDir,
 		Image: ws.Dump.Image, Oplog: ws.Dump.Oplog, Limits: ContainerLimits(k.settings),
 		CustomImage: ws.Item.DrillImage,
-	})
+	}
+	if name := ws.Item.DrillTarget; name != "" {
+		if why := targetProblem(ws.Item, k.kind); why != "" {
+			return Result{Status: db.DrillItemSkipped, DesignatedContainer: name, Error: why}
+		}
+		id := ws.Item.target.ContainerID
+		req.Target = engine.DrillTargetRequest{Name: name, ID: id, JobContainers: ws.Item.jobContainers, Journal: ws.targetJournal}
+		if hold := ws.holdTarget; hold != nil {
+			req.Target.Hold = func(ctx context.Context) (engine.BackedUpContainers, func(), error) {
+				return hold(ctx, name, id, k.kind)
+			}
+		}
+	}
+	res := d.DrillDatabaseDump(ctx, req)
 	return Result{
 		Status: res.Status, ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage,
+		DesignatedContainer: res.DesignatedContainer, TargetChanged: res.TargetChanged, TargetCleanupFailed: res.TargetCleanupFailed,
 		OOMKilled: res.OOMKilled, ProbeDetail: res.ProbeDetail, Error: res.Error,
 	}
+}
+
+// targetProblem says why an item's Drill Target cannot be used for a dump
+// of kind before Docker is asked: it is no longer designated, or was
+// designated for another database.
+func targetProblem(c Candidate, kind engine.DatabaseKind) string {
+	t := c.target
+	switch {
+	case t.ContainerID == "":
+		return fmt.Sprintf("Not tested: %s is no longer a drill target; designate it again in Disaster Recovery, or clear the item's drill target", c.DrillTarget)
+	case !engine.SameDrillFamily(engine.DatabaseKind(t.DBKind), kind):
+		return fmt.Sprintf("Not tested: the drill target %s is designated for %s dumps, not %s", c.DrillTarget, t.DBKind, kind)
+	}
+	return ""
 }
 
 // checkDumpOnHost checks the restored artefact's structure before any

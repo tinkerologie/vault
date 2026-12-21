@@ -25,6 +25,7 @@
   let jobs = $state([])
   let drillsOn = $state(true)
   let active = $state(null)
+  let drillTargets = $state(/** @type {Array<{ container_name: string }>} */ ([]))
   // The Job whose drill schedule is being edited, and the edit.
   let editing = $state(null)
   let draft = $state('')
@@ -43,6 +44,7 @@
       jobs = res?.jobs || []
       drillsOn = res?.enabled !== false
       active = res?.active || null
+      drillTargets = res?.drill_targets || []
       loadError = ''
     } catch (e) {
       loadError = e?.message || 'Could not load Restore Drills'
@@ -175,7 +177,11 @@
     <div class="min-w-0">
       <h2 id="{uid}-title" class="text-base font-semibold text-text">Restore Drills</h2>
       <p class="text-xs text-text-muted mt-0.5">
-        A Restore Drill restores a backup's databases to temporary storage on this server and checks they open, without touching your apps. Server databases are replayed in a throwaway container with no network.
+        {#if drillTargets.length === 0}
+          A Restore Drill restores a backup's databases to temporary storage on this server and checks they open, without touching your apps. Server databases are replayed in a throwaway container with no network.
+        {:else}
+          A Restore Drill restores a backup's databases to temporary storage on this server and checks they open. Server databases are replayed in a throwaway container with no network, except for items that name a drill target: their dump is replayed into it instead, replacing its data: {drillTargets.map((t) => t.container_name).join(', ')}. Your other apps are not touched.
+        {/if}
       </p>
     </div>
     {#if active}

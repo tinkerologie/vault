@@ -15,6 +15,7 @@
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import RestoreDrillsCard from '../components/RestoreDrillsCard.svelte'
   import RestoreDrillSettings from '../components/RestoreDrillSettings.svelte'
+  import DrillTargets from '../components/DrillTargets.svelte'
   import { ICONS } from '../lib/icons.js'
 
   let loading = $state(true)
@@ -456,6 +457,8 @@
     <!-- Drill settings (#855): the switch and the container limits. -->
     <div id="drill-settings" class="scroll-mt-4">
       <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} ondirtychange={(d) => (limitsDirty = d)} />
+      <!-- Drill targets (#856): containers drills replay into. -->
+      <DrillTargets readOnly={isReplicaMode()} onchange={() => drillsVersion++} />
     </div>
 
     {#snippet itemList(title, description, items, dotClass, rowClass)}

@@ -352,4 +352,15 @@ describe('RestoreDrillsCard', () => {
       await waitFor(() => expect(ondirtychange).toHaveBeenLastCalledWith(false))
     })
   })
+
+  // With a Drill Target the card no longer promises your apps are untouched (#856).
+  it('names the drill targets a drill replaces the data of', async () => {
+    render(RestoreDrillsCard)
+    expect(await screen.findByText(/without touching your apps/)).toBeTruthy()
+    api.getRecoveryDrills.mockResolvedValue({ ...CARD, drill_targets: [{ id: 1, container_name: 'pg-drill', db_kind: 'postgres' }] })
+    document.body.innerHTML = ''
+    render(RestoreDrillsCard)
+    expect(await screen.findByText(/replayed into it instead, replacing its data: pg-drill/)).toBeTruthy()
+    expect(screen.queryByText(/without touching your apps/)).toBeNull()
+  })
 })

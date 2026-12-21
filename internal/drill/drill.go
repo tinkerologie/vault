@@ -43,6 +43,14 @@ type Candidate struct {
 	// DrillImage is the custom drill image the Job item names (#855), used
 	// instead of the recorded image; empty for the recorded one.
 	DrillImage string `json:"drill_image,omitempty"`
+	// DrillTarget names the Drill Target (#856) the Job item replays its
+	// Database Dump into, instead of a throwaway Drill Container.
+	DrillTarget string `json:"drill_target,omitempty"`
+	// target is DrillTarget's designation; its ID is empty when the
+	// container is no longer designated.
+	target db.DrillTarget
+	// jobContainers names every container any Job backs up.
+	jobContainers engine.BackedUpContainers
 }
 
 // Listing is what the backup recorded for one Backup Item: its files at the
@@ -149,6 +157,11 @@ type Workspace struct {
 	// ServerDir is an empty directory inside the drill's staging, for a
 	// throwaway database server's data.
 	ServerDir string
+
+	// holdTarget and targetJournal hold the item's Drill Target and keep
+	// its recovery record (#856); nil outside a Service run.
+	holdTarget    func(ctx context.Context, name, id string, kind engine.DatabaseKind) (engine.BackedUpContainers, func(), error)
+	targetJournal engine.DrillTargetJournal
 }
 
 // Result is one kind's outcome on one Backup Item. Status is one of the
@@ -166,6 +179,14 @@ type Result struct {
 	// Error is the reason for a failed, incomplete, skipped or cancelled
 	// result. The service strips the staging path and bounds it.
 	Error string
+	// DesignatedContainer names the Drill Target the kind ran, or tried to
+	// run, in (#856).
+	DesignatedContainer string
+	// TargetChanged: the drill emptied that Drill Target's data.
+	TargetChanged bool
+	// TargetCleanupFailed: the Drill Target was not put back; the result
+	// stays failed whatever else stops the drill.
+	TargetCleanupFailed bool
 }
 
 // Kind is a drill kind: how one database engine is proven restorable.

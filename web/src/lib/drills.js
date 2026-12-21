@@ -63,14 +63,18 @@ export function latestDrillByPoint(runs) {
 }
 
 /**
- * Notes about a Docker drill's throwaway container (#794): the image it ran,
+ * Notes about a Docker drill's container (#794): the image it ran, or the
+ * drill target it ran in (#856), and whether it replaced that target's data,
  * a local tag standing in for the recorded image, and an out-of-memory kill.
  * Each note has `text` and `warn` (shown with a warning tone).
  */
 export function containerNotes(outcome) {
   const out = []
   if (!outcome) return out
-  if (outcome.image_ref) {
+  if (outcome.designated_container) {
+    const target = `Drill target ${outcome.designated_container}${outcome.image_ref ? ` (${outcome.image_ref})` : ''}`
+    out.push({ text: `${target}: ${outcome.target_changed ? 'the drill replaced its data' : 'its data was not changed'}`, warn: false })
+  } else if (outcome.image_ref) {
     out.push({ text: outcome.custom_image ? `Drill image chosen for this item: ${outcome.image_ref}` : `Image: ${outcome.image_ref}`, warn: false })
   }
   if (outcome.used_tag_fallback) {

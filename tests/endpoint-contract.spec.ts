@@ -35,6 +35,7 @@ const PINNED_BY_DAEMON_SHAPES: Record<string, string> = {
   'GET /api/v1/containers': 'discovery_containers (tests/mock-contract.spec.ts)',
   'GET /api/v1/health/summary': 'health_summary (tests/mock-contract.spec.ts)',
   'GET /api/v1/history/trend': 'history_trend (tests/mock-contract.spec.ts)',
+  'GET /api/v1/recovery/drill-targets/candidates': 'drill_target_candidates (tests/mock-contract.spec.ts)',
   'GET /api/v1/runs/logs': 'run_logs_batch (tests/mock-contract.spec.ts)',
   'GET /api/v1/runs/{runId}/logs': 'run_logs (tests/mock-contract.spec.ts)',
 };

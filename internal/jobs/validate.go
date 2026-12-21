@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -368,6 +369,83 @@ func validateDrillImageSettings(items []db.JobItem) error {
 		}
 		if err := engine.ValidateDrillImageRef(ref); err != nil {
 			return invalid("drill_image", "drill_image for %s: %s", item.ItemName, err.Error())
+		}
+	}
+	return nil
+}
+
+// maxDrillTargetName bounds a drill_target container name.
+const maxDrillTargetName = 255
+
+// validDrillTargetName reports whether name is a Docker container name.
+func validDrillTargetName(name string) bool {
+	if name == "" || len(name) > maxDrillTargetName {
+		return false
+	}
+	for i, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || (i > 0 && strings.ContainsRune("_.-", r))
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// checkDrillTargets checks Drill Targets (#856) against the items: a
+// designated container is never a Job item, since drills replace its data;
+// and an item's drill_target names a designated container of the item's
+// database family, on a container item without a drill_image.
+func (i *Intake) checkDrillTargets(items []db.JobItem) error {
+	targets, err := i.db.ListDrillTargets(context.Background())
+	if err != nil {
+		return fmt.Errorf("reading the drill targets: %w", err)
+	}
+	byName := make(map[string]db.DrillTarget, len(targets))
+	for _, t := range targets {
+		byName[t.ContainerName] = t
+	}
+	for _, item := range items {
+		if _, ok := byName[item.ItemName]; ok && item.ItemType == "container" {
+			return invalid("items", "%s is a drill target: Restore Drills replace its data, so a Job cannot back it up; remove it as a drill target in Disaster Recovery first", item.ItemName)
+		}
+		settings, err := item.ParsedSettings()
+		if err != nil {
+			continue
+		}
+		v, ok := settings["drill_target"]
+		if !ok || v == nil {
+			continue
+		}
+		name, isStr := v.(string)
+		if !isStr {
+			return invalid("drill_target", "drill_target for %s must be a container name", item.ItemName)
+		}
+		if name == "" {
+			continue
+		}
+		if item.ItemType != "container" {
+			return invalid("drill_target", "drill_target for %s: only a container item has a drill target", item.ItemName)
+		}
+		if !validDrillTargetName(name) {
+			return invalid("drill_target", "drill_target for %s must be a container name", item.ItemName)
+		}
+		if img, _ := settings["drill_image"].(string); img != "" {
+			return invalid("drill_target", "%s has a drill image and a drill target; choose one", item.ItemName)
+		}
+		if name == item.ItemName {
+			return invalid("drill_target", "%s cannot be its own drill target", item.ItemName)
+		}
+		t, ok := byName[name]
+		if !ok {
+			return invalid("drill_target", "drill_target for %s: %s is not a drill target; add it in Disaster Recovery first", item.ItemName, name)
+		}
+		kind, _ := settings["database_kind"].(string)
+		if kind == "" {
+			image, _ := settings["image"].(string)
+			kind = string(engine.DetectDatabaseByImage(image))
+		}
+		if kind != "" && !engine.SameDrillFamily(engine.DatabaseKind(kind), engine.DatabaseKind(t.DBKind)) {
+			return invalid("drill_target", "drill_target for %s: %s is a drill target for %s dumps, not %s", item.ItemName, name, t.DBKind, kind)
 		}
 	}
 	return nil

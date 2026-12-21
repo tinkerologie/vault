@@ -33,6 +33,17 @@ describe('containerNotes', () => {
     const notes = containerNotes({ image_ref: 'postgres:17 (image 222222222222)', custom_image: true })
     expect(notes).toEqual([{ text: 'Drill image chosen for this item: postgres:17 (image 222222222222)', warn: false }])
   })
+
+  it('names the drill target, and says its data was replaced only when it was (#856)', () => {
+    expect(containerNotes({ image_ref: 'postgres:16', designated_container: 'pg-drill', target_changed: true })).toEqual([
+      { text: 'Drill target pg-drill (postgres:16): the drill replaced its data', warn: false },
+    ])
+    expect(containerNotes({ designated_container: 'pg-drill', target_changed: true })[0].text).toBe('Drill target pg-drill: the drill replaced its data')
+    expect(containerNotes({ designated_container: 'pg-drill' })[0].text).toBe('Drill target pg-drill: its data was not changed')
+    expect(containerNotes({ image_ref: 'postgres:16', designated_container: 'pg-drill', target_changed: false })[0].text).toBe(
+      'Drill target pg-drill (postgres:16): its data was not changed',
+    )
+  })
 })
 
 describe('provenText', () => {

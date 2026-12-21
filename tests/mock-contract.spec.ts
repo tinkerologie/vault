@@ -7,6 +7,8 @@ import {
   mockActivityEntry,
   mockRunDetails,
   mockRunLogEntries,
+  mockDrillTarget,
+  mockRecoveryDrillItem,
 } from "./mocks/vault-api";
 import {
   diffSkeleton,
@@ -106,9 +108,12 @@ test.describe("mock API matches the daemon shape contract", () => {
       "activity_run_details",
       "capacity_check",
       "discovery_containers",
+      "drill_target",
+      "drill_target_candidates",
       "health_summary",
       "history_trend",
       "history_trend_duration",
+      "recovery_drills",
       "restore_item_latest",
       "run_logs",
       "run_logs_batch",
@@ -225,6 +230,41 @@ test.describe("mock API matches the daemon shape contract", () => {
         await call(page, "POST", "/api/v1/storage/detect-dedup"),
       ),
     ).toEqual([]);
+  });
+
+  // Restore Drills card with a Drill Target and an item drilled into it (#856).
+  test("GET /recovery/drills", async ({ page }) => {
+    await page.unrouteAll();
+    await setupVaultMockApi(page, {
+      drillTargets: [mockDrillTarget()],
+      recoveryDrillItems: [mockRecoveryDrillItem()],
+    });
+    expect(
+      diff("recovery_drills", await call(page, "GET", "/api/v1/recovery/drills")),
+    ).toEqual([]);
+  });
+
+  test("GET /recovery/drill-targets/candidates", async ({ page }) => {
+    const body = (await call(
+      page,
+      "GET",
+      "/api/v1/recovery/drill-targets/candidates",
+    )) as { candidates: unknown[] };
+    expect(body.candidates.length).toBeGreaterThan(0);
+    expect(diff("drill_target_candidates", body)).toEqual([]);
+  });
+
+  test("POST /recovery/drill-targets", async ({ page }) => {
+    const body = await page.evaluate(async () => {
+      const res = await fetch("/api/v1/recovery/drill-targets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ container_name: "postgres", db_kind: "postgres", confirm: true }),
+      });
+      return { status: res.status, json: await res.json() };
+    });
+    expect(body.status).toBe(201);
+    expect(diff("drill_target", body.json)).toEqual([]);
   });
 
   // Every discovered container, not only the first (#963).

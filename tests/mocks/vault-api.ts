@@ -394,6 +394,105 @@ export interface VaultMockOptions {
    * See createMockActivityHistory().
    */
   activityHistory?: MockActivityHistory;
+  /** Drill Targets served in GET /recovery/drills (#856); defaults to none. */
+  drillTargets?: MockDrillTarget[];
+  /** Items served in GET /recovery/drills; defaults to none. */
+  recoveryDrillItems?: Record<string, unknown>[];
+  /**
+   * Drill Targets a running Restore Drill holds, by container name: DELETE
+   * answers 409 like internal/drill.ErrDrillTargetInUse (#856).
+   */
+  drillTargetsInUse?: string[];
+  /**
+   * Drill Targets an interrupted Restore Drill has not yet put back, by
+   * container name: DELETE answers 409 like
+   * internal/drill.ErrDrillTargetRecoveryPending (#856).
+   */
+  drillTargetsRecoveryPending?: string[];
+}
+
+/** A Drill Target as the daemon serves it (internal/db/drill_target_repo.go, #856). */
+export interface MockDrillTarget {
+  id: number;
+  container_name: string;
+  container_id: string;
+  db_kind: string;
+  confirmed_at: string;
+  created_at: string;
+}
+
+export function mockDrillTarget(overrides: Partial<MockDrillTarget> = {}): MockDrillTarget {
+  return {
+    id: 1, container_name: 'pg-drill', container_id: 'c0ffee9001', db_kind: 'postgres',
+    confirmed_at: '2026-12-20T01:00:00Z', created_at: '2026-12-20T01:00:00Z', ...overrides,
+  };
+}
+
+/**
+ * An item of GET /recovery/drills drilled into a Drill Target (#856), as
+ * internal/db.DrillItemStatus serves it. Pinned by
+ * tests/contracts/daemon-shapes.json.
+ */
+export function mockRecoveryDrillItem(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const outcome = {
+    drill_run_id: 4, restore_point_id: 9, restore_point_created_at: '2026-12-12T02:00:00Z', drilled_at: '2026-12-13T09:00:00Z',
+    status: 'passed', db_engine: 'postgres', probe_detail: 'PostgreSQL: dump replayed; 2 databases listed', error_summary: '',
+    image_ref: 'postgres:16 (image 0123456789ab)', designated_container: 'pg-drill', target_changed: true,
+  };
+  return { job_id: 1, job_name: 'Docker & Appdata', item_name: 'postgres', dump_kind: 'postgres', latest: outcome, last_passed: outcome, ...overrides };
+}
+
+const DRILL_KINDS = ['postgres', 'mysql', 'mariadb', 'mongodb', 'redis', 'valkey'];
+const DRILL_KIND_LABELS: Record<string, string> = {
+  postgres: 'PostgreSQL', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB', redis: 'Redis', valkey: 'Valkey',
+};
+const drillFamily = (k: string) => ({ mariadb: 'mysql', valkey: 'redis' } as Record<string, string>)[k] ?? k;
+
+/** validContainerName in internal/api/handlers/drill_targets.go. */
+function validDrillContainerName(name: string): boolean {
+  return name.length > 0 && name.length <= 255 && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name);
+}
+
+/** DetectDatabaseByImage's image rule, enough for the mock's fixtures. */
+function mockImageKind(image: string): string {
+  const repo = image.split('@')[0].replace(/:[^/:]*$/, '').split('/').pop() ?? '';
+  return DRILL_KINDS.find((k) => repo === k || repo === `${k}ql` || (k === 'postgres' && repo === 'postgresql')) ?? '';
+}
+
+/**
+ * jobs.Intake.checkDrillTargets (internal/jobs/validate.go, #856): a Drill
+ * Target is never a Job's container item, and an item's drill_target names a
+ * designated container of its database family. Returns the 400 message.
+ */
+export function checkMockDrillTargets(items: { item_type?: string; type?: string; item_name?: string; name?: string; settings?: unknown }[], targets: MockDrillTarget[]): string | null {
+  for (const item of items) {
+    const type = item.item_type ?? item.type ?? '';
+    const name = item.item_name ?? item.name ?? '';
+    if (type === 'container' && targets.some((t) => t.container_name === name)) {
+      return `${name} is a drill target: Restore Drills replace its data, so a Job cannot back it up; remove it as a drill target in Disaster Recovery first`;
+    }
+    let settings: Record<string, unknown> = {};
+    try {
+      settings = typeof item.settings === 'string' ? JSON.parse(item.settings || '{}') : (item.settings as Record<string, unknown>) ?? {};
+    } catch {
+      continue;
+    }
+    const v = settings?.drill_target;
+    if (v === undefined || v === null) continue;
+    if (typeof v !== 'string') return `drill_target for ${name} must be a container name`;
+    if (v === '') continue;
+    if (type !== 'container') return `drill_target for ${name}: only a container item has a drill target`;
+    if (v.length > 255 || !validDrillContainerName(v)) return `drill_target for ${name} must be a container name`;
+    if (typeof settings.drill_image === 'string' && settings.drill_image !== '') return `${name} has a drill image and a drill target; choose one`;
+    if (v === name) return `${name} cannot be its own drill target`;
+    const target = targets.find((t) => t.container_name === v);
+    if (!target) return `drill_target for ${name}: ${v} is not a drill target; add it in Disaster Recovery first`;
+    const kind = (typeof settings.database_kind === 'string' && settings.database_kind) || mockImageKind(String(settings.image ?? ''));
+    if (kind && drillFamily(kind) !== drillFamily(target.db_kind)) {
+      return `drill_target for ${name}: ${v} is a drill target for ${target.db_kind} dumps, not ${kind}`;
+    }
+  }
+  return null;
 }
 
 const TREND_PERIOD_BUCKET: Record<string, string> = { '7d': 'run', '30d': 'day', '90d': 'day', '6m': 'week', '1y': 'week' };
@@ -514,6 +613,14 @@ const MOCK_ICON_PNG = Buffer.from(
 export async function setupVaultMockApi(page: Page, options: VaultMockOptions = {}) {
   // Local state per page session
   let jobsList = options.jobs ?? createInitialMockJobs();
+  let drillTargets: MockDrillTarget[] = (options.drillTargets ?? []).map((t) => ({ ...t }));
+  let nextDrillTargetId = drillTargets.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+  // The containers GET /containers discovers, as Docker would describe them
+  // to the Drill Target checks (#856).
+  const mockDrillContainers = (): Record<string, { id: string; kind: string; image: string }> => ({
+    postgres: { id: 'c0ffee0003', kind: 'postgres', image: 'postgres:15' },
+    ...Object.fromEntries((options.extraContainers ?? []).map((n, i) => [n, { id: `c0ffee1${String(i).padStart(3, '0')}`, kind: mockImageKind(`${n}:latest`), image: `${n}:latest` }])),
+  });
   let storageList = options.storage ?? createInitialMockStorage();
   let nextJobId = 3;
   let nextStorageId = 4;
@@ -1115,6 +1222,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
 
       if (method === 'PUT') {
         const payload = request.postDataJSON();
+        const drillProblem = payload.items ? checkMockDrillTargets(payload.items, drillTargets) : null;
+        if (drillProblem) return route.fulfill({ status: 400, json: { error: drillProblem } });
         if (!existingJob) return route.fulfill({ status: 404, json: { error: 'job not found' } });
         Object.assign(existingJob, payload);
         if (payload.items) existingJob.items = payload.items;
@@ -1139,6 +1248,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         if (!String(payload.name ?? '').trim()) {
           return route.fulfill({ status: 400, json: { error: 'name is required' } });
         }
+        const drillProblem = checkMockDrillTargets(payload.items || [], drillTargets);
+        if (drillProblem) return route.fulfill({ status: 400, json: { error: drillProblem } });
         const createdJob: MockJob = {
           id: nextJobId++,
           name: payload.name,
@@ -1742,6 +1853,93 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    // Restore Drills (internal/api/handlers/drills.go, drill_targets.go)
+    if (path === '/api/v1/recovery/drill-targets/candidates' && method === 'GET') {
+      if (options.replica) return route.fulfill({ json: { available: false, candidates: [] } });
+      const backedUp = new Set(jobsList.flatMap((j) => (j.items ?? []).filter((it) => it.item_type === 'container').map((it) => it.item_name)));
+      const candidates = Object.entries(mockDrillContainers())
+        .filter(([, c]) => DRILL_KINDS.includes(c.kind))
+        .map(([name, c]) => {
+          let reason = '';
+          if (drillTargets.some((t) => t.container_name === name)) reason = 'it is already a drill target';
+          else if (backedUp.has(name)) reason = 'a Job backs it up; a drill would replace data that is being backed up';
+          return { container_name: name, db_kind: c.kind, eligible: reason === '', reason };
+        })
+        .sort((a, b) => a.container_name.localeCompare(b.container_name));
+      return route.fulfill({ json: { available: true, candidates } });
+    }
+    if (path === '/api/v1/recovery/drills' && method === 'GET') {
+      const items = options.recoveryDrillItems ?? [];
+      const jobIds = [...new Set(items.map((it) => Number(it.job_id)))];
+      return route.fulfill({
+        json: {
+          enabled: settingsState.restore_drills_enabled !== 'false',
+          active: null,
+          items,
+          jobs: jobIds.flatMap((id) => {
+            const job = jobsList.find((j) => j.id === id);
+            return job ? [{ job_id: job.id, job_name: job.name, enabled: job.enabled, drill_schedule: (job as { drill_schedule?: string }).drill_schedule ?? '' }] : [];
+          }),
+          drill_targets: [...drillTargets].sort((a, b) => a.container_name.localeCompare(b.container_name)),
+        },
+      });
+    }
+    if (path === '/api/v1/recovery/drill-targets' && method === 'POST') {
+      if (options.replica) return route.fulfill({ status: 403, json: { error: 'this is a read-only replica' } });
+      let body: { container_name?: unknown; db_kind?: unknown; confirm?: unknown };
+      try {
+        body = request.postDataJSON() ?? {};
+      } catch {
+        return route.fulfill({ status: 400, json: { error: 'invalid request body' } });
+      }
+      const name = String(body.container_name ?? '').trim();
+      const kind = String(body.db_kind ?? '').trim();
+      if (body.confirm !== true) {
+        return route.fulfill({ status: 400, json: { error: "confirm that every Restore Drill replaces this container's data (confirm: true)" } });
+      }
+      if (!validDrillContainerName(name)) return route.fulfill({ status: 400, json: { error: 'container_name must be a container name' } });
+      if (!DRILL_KINDS.includes(kind)) {
+        return route.fulfill({ status: 400, json: { error: 'db_kind must be one of postgres, mysql, mariadb, mongodb, redis, valkey' } });
+      }
+      const backedUp = jobsList.some((j) => (j.items ?? []).some((it) => it.item_type === 'container' && it.item_name === name));
+      if (backedUp) {
+        return route.fulfill({ status: 409, json: { error: `${name} cannot be a drill target: a Job backs it up, and a drill would replace its data` } });
+      }
+      // The daemon asks Docker here (engine.CheckDrillTarget); the mock knows
+      // only the discovered containers and their database_kind.
+      const found = mockDrillContainers()[name];
+      if (!found) return route.fulfill({ status: 422, json: { error: `${name} cannot be a drill target: no container named ${name} exists` } });
+      if (!found.kind || drillFamily(found.kind) !== drillFamily(kind)) {
+        return route.fulfill({ status: 422, json: { error: `${name} cannot be a drill target: it does not run a ${DRILL_KIND_LABELS[kind]} server (its image is ${found.image})` } });
+      }
+      if (drillTargets.some((t) => t.container_name === name)) {
+        return route.fulfill({ status: 409, json: { error: 'this container is already a drill target' } });
+      }
+      const now = new Date().toISOString();
+      const target: MockDrillTarget = { id: nextDrillTargetId++, container_name: name, container_id: found.id, db_kind: found.kind, confirmed_at: now, created_at: now };
+      drillTargets.push(target);
+      return route.fulfill({ status: 201, json: target });
+    }
+    const drillTargetMatch = path.match(/^\/api\/v1\/recovery\/drill-targets\/([^/]+)$/);
+    if (drillTargetMatch && method === 'DELETE') {
+      if (options.replica) return route.fulfill({ status: 403, json: { error: 'this is a read-only replica' } });
+      const id = Number(drillTargetMatch[1]);
+      if (!/^\d+$/.test(drillTargetMatch[1]) || id <= 0) return route.fulfill({ status: 400, json: { error: 'invalid id' } });
+      const held = drillTargets.find((t) => t.id === id);
+      if (!held) return route.fulfill({ status: 404, json: { error: 'drill target not found' } });
+      if (options.drillTargetsInUse?.includes(held.container_name)) {
+        return route.fulfill({ status: 409, json: { error: 'a Restore Drill is using this drill target; remove it once the drill finishes' } });
+      }
+      if (options.drillTargetsRecoveryPending?.includes(held.container_name)) {
+        return route.fulfill({
+          status: 409,
+          json: { error: 'an earlier Restore Drill did not finish putting this container back; Vault tries again when it starts' },
+        });
+      }
+      drillTargets = drillTargets.filter((t) => t.id !== id);
+      return route.fulfill({ status: 204, body: '' });
+    }
+
     // Recovery
     if (path.endsWith('/recovery/plan')) {
       return route.fulfill({
@@ -1919,9 +2117,6 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       if (!drillMatch[2]) return route.fulfill({ json: { drills: jobDrills.map(({ items: _items, ...run }) => run) } });
       const drill = jobDrills.find((d) => Number(d.id) === Number(drillMatch[2]));
       return drill ? route.fulfill({ json: drill }) : route.fulfill({ status: 404, json: { error: 'drill not found' } });
-    }
-    if (path === '/api/v1/recovery/drills') {
-      return route.fulfill({ json: { enabled: false, active: null, items: [], jobs: [] } });
     }
 
     // Flash Drive Backup scopes and the engine's safety exclusions (#796).
