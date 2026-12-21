@@ -18,13 +18,13 @@
     "@tailwindcss/vite": "^4.3.5",
     "@testing-library/svelte": "^5.4.2",
     "@vitest/coverage-v8": "^5.1.2",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-svelte": "^3.24.1",
     "globals": "^17.15.0",
-    "jsdom": "^31.2.0",
-    "svelte": "^5.60.2",
+    "jsdom": "^31.3.0",
+    "svelte": "^5.61.1",
     "tailwindcss": "^4.2.2",
-    "vite": "^8.4.2",
+    "vite": "^8.4.4",
     "vitest": "^5.0.2"
   },
   "overrides": {
