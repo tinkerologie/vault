@@ -354,6 +354,37 @@ const countRestorePointsByStorageDestSQL = `
 		  LEFT JOIN jobs j ON j.id = rp.job_id
 		 WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) = ?`
 
+// ListRestorePointDestIDsForJob returns, in ascending order, the distinct
+// Destinations that hold the Job's Restore Points, resolved the way
+// ListRestorePointsForDest resolves them (a point's own Destination, else
+// its Job's Primary). Retention uses it to find points left on a former
+// Primary or a detached Secondary (#857).
+func (d *DB) ListRestorePointDestIDsForJob(ctx context.Context, jobID int64) ([]int64, error) {
+	rows, err := d.QueryContext(ctx, `
+		SELECT DISTINCT COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) AS dest_id
+		  FROM restore_points rp
+		  LEFT JOIN jobs j ON j.id = rp.job_id
+		 WHERE rp.job_id = ?
+		   AND COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) > 0
+		 ORDER BY dest_id`, jobID)
+	if err != nil {
+		return nil, fmt.Errorf("list restore point destinations for job %d: %w", jobID, err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("list restore point destinations for job %d: scan: %w", jobID, err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list restore point destinations for job %d: %w", jobID, err)
+	}
+	return ids, nil
+}
+
 // ListRestorePointsForDest returns all Restore Points for a (Job, Destination)
 // pair, newest first.
 func (d *DB) ListRestorePointsForDest(ctx context.Context, jobID, destID int64) ([]RestorePoint, error) {
