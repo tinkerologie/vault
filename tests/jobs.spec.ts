@@ -201,12 +201,10 @@ test.describe('Jobs Management & Creation Wizard', () => {
       await expect(toggle).toHaveAccessibleDescription(describedBy(warningTitle));
     });
 
-    test('names the deferred-upload switch and the review-step enabled toggle', async ({ page }) => {
+    test('has no Deferred Remote Upload switch and names the review-step enabled toggle', async ({ page }) => {
       await openVerificationStep(page, 'Offsite S3 (s3)');
-      await page.locator('summary', { hasText: 'Deferred Remote Upload' }).click();
-      const deferred = page.getByRole('checkbox', { name: 'Defer remote upload until all backups complete' });
-      await expect(deferred).toBeEnabled();
-      await expect(deferred).toHaveAccessibleDescription(/Backs up every container to local staging first/);
+      await expect(page.locator('summary', { hasText: 'Deferred Remote Upload' })).toHaveCount(0);
+      await expect(page.getByRole('checkbox', { name: /Defer remote upload/ })).toHaveCount(0);
       await page.getByRole('button', { name: 'Next', exact: true }).click();
       await expect(page.getByRole('checkbox', { name: 'Enable scheduled execution' })).toBeChecked();
       await expect(page.getByLabel('Enable scheduled execution')).toBeAttached();

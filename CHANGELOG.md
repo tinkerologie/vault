@@ -128,6 +128,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Fix a load-sensitive Dead Man's Switch test that cancelled the service before the recovered check-in was recorded, which could fail the build ([#911](https://github.com/tinkerologie/vault/issues/911))
 - Show every time in the Unraid time format setting: a Logs row's visible time, tooltip and screen-reader label now match, and Restore Point times in the Restore wizard, the Recover Vault wizard, the AppData Backup archive browser and migration inventory follow 12-hour or 24-hour like History does. Copied and exported log lines keep their 24-hour `YYYY-MM-DD HH:MM:SS` stamp ([#928](https://github.com/tinkerologie/vault/issues/928)).
 
+### Removed
+
+- Remove the **Deferred Remote Upload** Job option (`defer_remote_upload`). Every Job, including one with only a Primary Destination, now backs up one Stop Unit at a time: each unit is captured, restarted and then uploaded, so containers are no longer stopped while a Classic Destination uploads. A Job whose only Destination is Deduplicated still streams straight into it while the unit is stopped, staging only Database Dumps. Existing Jobs keep their saved value, which is no longer used or returned by the API ([#957](https://github.com/tinkerologie/vault/issues/957)).
+
 ### Security
 
 - Resolve dangling, chained and `..`-following symlinks in `safepath.ResolveExistingPrefix` (sharing the component-by-component resolver with the Flash Drive `/boot` guard) so path-containment checks fail closed when a symlink points outside an approved root to a not-yet-created path, and open database snapshot targets with no-follow semantics (`O_NOFOLLOW` on Unix) ([#848](https://github.com/tinkerologie/vault/issues/848)).

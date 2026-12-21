@@ -806,9 +806,12 @@ func TestRunner_DigestOnlyImageOnlyChangesInChainRestoreDistinctDigests(t *testi
 	}
 	wantDigests := []string{digestA, digestB, digestC, digestC}
 	for i, rp := range rps {
-		if i == 0 {
+		// RP2 archived no volume (unchanged), so it holds no volume listing:
+		// Run 3 captures the volume in full, and a run whose every item is
+		// captured in full is recorded as a new chain boundary (#957).
+		if i == 0 || i == 2 {
 			if rp.BackupType != "full" || rp.ParentRestorePointID != 0 {
-				t.Fatalf("RP1 = %+v, want full parent=0", rp)
+				t.Fatalf("RP%d = %+v, want full parent=0", i+1, rp)
 			}
 		} else {
 			if rp.BackupType != "incremental" || rp.ParentRestorePointID != rps[i-1].ID {
@@ -1053,7 +1056,7 @@ func TestRunner_EncryptedDigestOnlyAndLegacyArchiveChains(t *testing.T) {
 //   - Adding a brand-new digest-only container to an archive-only chain promotes to Full Backup.
 //   - A partial-backup gap in the parent chain still catches an ancestor format mismatch.
 //   - Defense-in-depth TOCTOU guard refuses to link a cross-format Restore Point when a
-//     container mutates format between pre-flight and capture (both direct and deferred).
+//     container mutates format between pre-flight and capture (local and remote Destinations).
 func TestRunner_DigestOnlyEdgeCasesAndTOCTOUGuard(t *testing.T) {
 	t.Run("stale and coordinate-only containers do not spuriously promote", func(t *testing.T) {
 		webVol := t.TempDir()
@@ -1243,10 +1246,10 @@ func TestRunner_DigestOnlyEdgeCasesAndTOCTOUGuard(t *testing.T) {
 		}
 	})
 
-	for _, deferred := range []bool{false, true} {
-		name := "TOCTOU defense-in-depth direct"
-		if deferred {
-			name = "TOCTOU defense-in-depth deferred"
+	for _, remote := range []bool{false, true} {
+		name := "TOCTOU defense-in-depth local"
+		if remote {
+			name = "TOCTOU defense-in-depth remote"
 		}
 		t.Run(name, func(t *testing.T) {
 			volDir := t.TempDir()
@@ -1260,7 +1263,7 @@ func TestRunner_DigestOnlyEdgeCasesAndTOCTOUGuard(t *testing.T) {
 
 			r, d := newTestRunner(t)
 			var destID int64
-			if deferred {
+			if remote {
 				wdRoot := t.TempDir()
 				wdSrv := httptest.NewServer(&webdav.Handler{
 					FileSystem: webdav.Dir(wdRoot),
@@ -1287,7 +1290,6 @@ func TestRunner_DigestOnlyEdgeCasesAndTOCTOUGuard(t *testing.T) {
 				Compression:              "none",
 				Encryption:               "none",
 				ContainerMode:            "one_by_one",
-				DeferRemoteUpload:        deferred,
 				ContainerImageDigestOnly: true,
 			})
 			if err != nil {

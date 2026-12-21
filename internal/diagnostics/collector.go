@@ -150,7 +150,6 @@ func (c *Collector) Collect() (*DiagnosticBundle, error) {
 				VerifyBackup:             j.VerifyBackup,
 				VerifySchedule:           j.VerifySchedule,
 				VerifyMode:               j.VerifyMode,
-				DeferRemoteUpload:        j.DeferRemoteUpload,
 				RetentionCount:           j.RetentionCount,
 				RetentionDays:            j.RetentionDays,
 				KeepLatest:               j.KeepLatest,

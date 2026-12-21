@@ -26,20 +26,16 @@ import (
 	"github.com/tinkerologie/vault/internal/ws"
 )
 
-// Characterisation table for the two Backup Run pipelines (#952, spec #951,
-// ADR 0019). Every scenario runs through the single-Destination path (one
-// Destination) and the fan-out path (a Primary and one Secondary
-// Destination), and pins what each path does today.
-//
-// A scenario's want is the behaviour both paths should share once the
-// pipelines are merged. Where a path differs today, pathDiff pins the
-// current value and names the ticket that removes the difference. When a
-// ticket's change lands, this test fails on the pinned value: delete that
-// diff entry. When #957 lands, no diffs remain and the table runs one path.
+// Characterisation table for the one Backup Run pipeline (#952, spec #951,
+// ADR 0019). Every scenario runs a Job with only a Primary Destination (the
+// "single" path) and a Job with a Primary and one Secondary Destination (the
+// "fanout" path). Before #957 these were two pipelines; the table pinned
+// where they differed. Since #957 both run the one pipeline, so want is
+// the behaviour of each and charDiffs pins nothing.
 //
 // VM and ZFS item metadata, staging disk peaks and Deduplicated parent
 // fallbacks need fakes this table does not build; their tickets (#954,
-// #956) test them directly.
+// #956, #957) test them directly.
 
 type charMode string
 
@@ -654,19 +650,9 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 	}
 }
 
-// charDiffs pins where a path differs from charWant today. Delete an entry
-// when its ticket lands.
-func charDiffs(mode charMode, dedupEnabled bool, outcome charOutcome) []charDiff {
-	var diffs []charDiff
-	// The single path delivers to a Classic Destination while a stop_all
-	// batch or Container Group is still stopped.
-	if mode != charPerItem && !dedupEnabled && (outcome == charSuccess || outcome == charCancelled) {
-		diffs = append(diffs, charDiff{path: charPathSingle, field: "DeliveredWhileStopped", got: true, ticket: "#957"})
-	}
-	// Having uploaded container a while the Stop Unit was still stopped,
-	// the single path keeps a Restore Point for it on a cancel.
-	if mode != charPerItem && !dedupEnabled && outcome == charCancelled {
-		diffs = append(diffs, charDiff{path: charPathSingle, field: "RestorePoints", got: "1", ticket: "#957"})
-	}
-	return diffs
+// charDiffs pins where a path differs from charWant. Since #957 both paths
+// run the one Backup Run pipeline and nothing is pinned; keep the hook so a
+// future difference can be pinned with the ticket that removes it.
+func charDiffs(charMode, bool, charOutcome) []charDiff {
+	return nil
 }
