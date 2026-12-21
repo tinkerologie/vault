@@ -969,9 +969,10 @@ func (r *Runner) listLiveContainers() ([]engine.BackupItem, error) {
 
 // filterStaleItems skips missing targets, marks/clears missing_since flags,
 // auto-prunes absent containers past the grace period (#324), and records a
-// failed run when every configured item is missing (#138). Returns ok=false
-// when the run was terminated by the all-items-missing guard.
-func (r *Runner) filterStaleItems(job db.Job, items []db.JobItem, backupType string, opts runOptions) ([]db.JobItem, bool) {
+// failed run, with a failed Destination Outcome for each target, when every
+// configured item is missing (#138, #951). Returns ok=false when the run was
+// terminated by the all-items-missing guard.
+func (r *Runner) filterStaleItems(job db.Job, items []db.JobItem, backupType string, opts runOptions, targets []fanoutTarget) ([]db.JobItem, bool) {
 	jobID := job.ID
 	originalItemCount := len(items)
 	var staleNames []string
@@ -1055,6 +1056,15 @@ func (r *Runner) filterStaleItems(job db.Job, items []db.JobItem, backupType str
 		}
 		failed.ID = runID
 		failed.Log = errMsg
+		now := time.Now().UTC()
+		for _, t := range targets {
+			t.status, t.startedAt, t.completedAt = "failed", now, now
+			t.errMsg = "nothing was backed up: every configured backup target is missing"
+			if t.preflightErr != nil {
+				t.errMsg = t.preflightErr.Error()
+			}
+			r.persistFanoutDest(runID, &t)
+		}
 		r.runLog(runID, runLogLevelError, errMsg, map[string]any{"missing_items": staleNames})
 		if updErr := r.db.UpdateJobRun(failed); updErr != nil {
 			log.Printf("runner: failed to update all-stale failed run %d: %v", runID, updErr)

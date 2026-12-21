@@ -149,7 +149,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 
 	// Stale-item detection (#119 / #138).
 	var ok bool
-	items, ok = r.filterStaleItems(job, items, runBackupType, opts)
+	items, ok = r.filterStaleItems(job, items, runBackupType, opts, targets)
 	if !ok {
 		return
 	}

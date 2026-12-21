@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -89,5 +90,51 @@ func TestRunJob_AllItemsMissingFails(t *testing.T) {
 	}
 	if len(rps) != 0 {
 		t.Errorf("expected 0 restore points, got %d", len(rps))
+	}
+
+	// Every run records a Destination Outcome (#951), this one too.
+	if len(run.Destinations) != 1 {
+		t.Fatalf("Destination Outcomes = %+v, want one", run.Destinations)
+	}
+	if o := run.Destinations[0]; o.StorageDestID != destID || o.Status != "failed" || o.CompletedAt == nil ||
+		!strings.Contains(o.Error, "missing") {
+		t.Errorf("Destination Outcome = %+v, want failed on %d with the missing-targets error", o, destID)
+	}
+}
+
+// An all-missing run records a failed Destination Outcome for a Destination
+// that failed its pre-flight check too, with that check's error.
+func TestRunJob_AllItemsMissingRecordsEveryDestinationOutcome(t *testing.T) {
+	h := newLockStagingHarness(t)
+	primary, _ := h.localDest(t, "primary", false, false)
+	broken, _ := h.localDest(t, "broken", false, true)
+	jobID, err := h.database.CreateJob(db.Job{Name: "missing-both-" + nextUniqueRunner(t), StorageDestID: primary.ID,
+		BackupTypeChain: "full", Enabled: true, Compression: "none", Encryption: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.database.SetJobDestinations(context.Background(), jobID, []db.JobDestination{
+		{StorageDestID: broken.ID, InheritRetention: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := json.Marshal(map[string]any{"path": filepath.Join(t.TempDir(), "gone")})
+	if _, err := h.database.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "ghost", Settings: string(settings)}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.r.RunJob(jobID)
+
+	run := h.lastRun(t, jobID)
+	if run.Status != "failed" || len(run.Destinations) != 2 {
+		t.Fatalf("run = %s, outcomes %+v; want failed with two outcomes", run.Status, run.Destinations)
+	}
+	for _, o := range run.Destinations {
+		if o.Status != "failed" || o.Error == "" {
+			t.Errorf("Destination Outcome = %+v, want failed with an error", o)
+		}
+		if o.StorageDestID == broken.ID && strings.Contains(o.Error, "missing") {
+			t.Errorf("broken Destination's outcome = %q, want its pre-flight error", o.Error)
+		}
 	}
 }
