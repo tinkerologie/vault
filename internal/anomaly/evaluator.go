@@ -141,7 +141,8 @@ func (e *Evaluator) Drain(ctx context.Context) error {
 }
 
 // evaluateRun is the main per-run pipeline: build context, run detectors,
-// resolve stale soft anomalies on a clean pass, then refresh baseline.
+// resolve anomalies whose evidence measured nothing, resolve stale soft
+// anomalies on a clean pass, then refresh baseline.
 // All errors are logged; none propagate to the caller.
 func (e *Evaluator) evaluateRun(runID int64) {
 	ec, err := e.buildContext(runID)
@@ -151,14 +152,25 @@ func (e *Evaluator) evaluateRun(runID int64) {
 	}
 
 	var raised int
-	var evaluated []string
+	var evaluated, measuring []string
 	for _, det := range e.reg.PerRun() {
+		if _, measures := det.(sampleDetector); measures {
+			measuring = append(measuring, det.Name())
+			if !ec.sample {
+				continue
+			}
+		}
 		out, ok := e.runDetector(det, ec)
 		raised += len(out)
 		if ok {
 			evaluated = append(evaluated, det.Name())
 		}
 	}
+
+	// An anomaly whose evidence is a run that measured nothing, such as a
+	// cancelled one, was never real: resolve it, whatever its severity. A
+	// detector that re-raised it on this run has moved its evidence here.
+	e.resolveNonSampleAnomalies(ec, measuring)
 
 	// Auto-resolve stale info/warning anomalies only when this pass was clean
 	// (no detector raised a new anomaly). A run that fires detectors is not
@@ -268,6 +280,17 @@ func (e *Evaluator) buildContext(runID int64) (EvalContext, error) {
 		return EvalContext{}, fmt.Errorf("get job runs for job %d: %w", run.JobID, err)
 	}
 
+	// Anomaly Sample Runs: the run is scored, and the baseline refreshed,
+	// only when it measured the whole Job (#979).
+	sample, err := e.db.IsAnomalySampleRun(runID)
+	if err != nil {
+		return EvalContext{}, fmt.Errorf("check anomaly sample run %d: %w", runID, err)
+	}
+	sampleRuns, err := e.db.ListAnomalySampleRuns(run.JobID, recentRunsWindow)
+	if err != nil {
+		return EvalContext{}, fmt.Errorf("list anomaly sample runs for job %d: %w", run.JobID, err)
+	}
+
 	// Baseline — tolerate not-found (no baseline yet for this job).
 	baseline, err := e.db.GetJobBaseline(run.JobID)
 	var baselinePtr *db.JobBaseline
@@ -290,6 +313,8 @@ func (e *Evaluator) buildContext(runID int64) (EvalContext, error) {
 		GlobalSensitivity: sensitivity,
 		Clock:             e.clock,
 		floorLookup:       e.floorLookupFunc(),
+		sample:            sample,
+		sampleRuns:        sampleRuns,
 	}, nil
 }
 
@@ -303,51 +328,54 @@ func (e *Evaluator) floorLookupFunc() func(string) float64 {
 	}
 }
 
-// refreshBaseline recomputes and upserts the job baseline from recent runs.
-// Requires at least minBaselineSamples completed runs. Skips silently if there
-// are not enough samples.
+// refreshBaseline recomputes and upserts the job baseline from the Job's
+// newest Anomaly Sample Runs (#979). It runs only after a sample run, so a
+// cancelled, failed or restore run leaves the baseline untouched, and needs
+// at least minBaselineSamples of them; otherwise it skips silently.
 //
 // Fields used from db.JobRun:
 //   - SizeBytes       — bytes transferred (total archive size for this run)
-//   - DurationSeconds — wall-clock seconds (NULL for in-progress runs, skipped)
-//   - Status          — a run counts as failed when Status=="failed" OR
+//   - DurationSeconds — wall-clock seconds
+//   - Status          — FailureRate counts, over the finished runs in
+//     RecentRuns that were not cancelled, those with Status=="failed" OR
 //     ItemsFailed>0, matching the reliability detector. (The runner never
 //     writes "success"; successful runs are "completed" — issue #181.)
 func (e *Evaluator) refreshBaseline(ec EvalContext) {
-	if ec.Job == nil {
+	if ec.Job == nil || !ec.sample || len(ec.sampleRuns) < minBaselineSamples {
 		return
 	}
 
-	// Filter to completed runs only (DurationSeconds != nil means completed).
-	var completed []db.JobRun
-	for _, r := range ec.RecentRuns {
+	bytesVals := make([]float64, len(ec.sampleRuns))
+	durVals := make([]float64, len(ec.sampleRuns))
+	for i, r := range ec.sampleRuns {
+		bytesVals[i] = float64(r.SizeBytes)
 		if r.DurationSeconds != nil {
-			completed = append(completed, r)
+			durVals[i] = float64(*r.DurationSeconds)
 		}
 	}
-	if len(completed) < minBaselineSamples {
-		return
-	}
-
-	bytesVals := make([]float64, len(completed))
-	durVals := make([]float64, len(completed))
-	failCount := 0
-	for i, r := range completed {
-		bytesVals[i] = float64(r.SizeBytes)
-		durVals[i] = float64(*r.DurationSeconds)
+	finished, failCount := 0, 0
+	for _, r := range ec.RecentRuns {
+		if r.DurationSeconds == nil || r.Status == "cancelled" {
+			continue
+		}
+		finished++
 		if isFailedRun(r) {
 			failCount++
 		}
 	}
+	failureRate := 0.0
+	if finished > 0 {
+		failureRate = float64(failCount) / float64(finished)
+	}
 
 	baseline := db.JobBaseline{
 		JobID:          ec.Job.ID,
-		SampleCount:    len(completed),
+		SampleCount:    len(ec.sampleRuns),
 		BytesMedian:    Median(bytesVals),
 		BytesMAD:       MAD(bytesVals),
 		DurationMedian: Median(durVals),
 		DurationMAD:    MAD(durVals),
-		FailureRate:    float64(failCount) / float64(len(completed)),
+		FailureRate:    failureRate,
 		UpdatedAt:      e.clock.Now(),
 	}
 

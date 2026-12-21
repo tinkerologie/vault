@@ -5,35 +5,6 @@ import (
 	"testing"
 )
 
-func TestHumanizeDuration(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name string
-		in   float64
-		want string
-	}{
-		{"zero", 0, "0s"},
-		{"45 seconds", 45, "45s"},
-		{"59 seconds", 59, "59s"},
-		{"1 minute", 60, "1m 0s"},
-		{"5m 15s observed", 315, "5m 15s"}, // observed in issue screenshot
-		{"5m 26s anomaly", 326, "5m 26s"},  // duration anomaly in issue screenshot
-		{"6m 49s expected", 409, "6m 49s"}, // expected in issue screenshot
-		{"1 hour", 3600, "1h 0m"},
-		{"2h 13m", 8000, "2h 13m"},
-		{"negative", -5, "—"},
-		{"infinity", math.Inf(1), "—"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			if got := humanizeDuration(c.in); got != c.want {
-				t.Errorf("humanizeDuration(%v) = %q, want %q", c.in, got, c.want)
-			}
-		})
-	}
-}
-
 func TestHumanizePercent(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

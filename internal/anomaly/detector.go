@@ -42,6 +42,23 @@ type EvalContext struct {
 	// observed value across all "expected"-state rows for a fingerprint.
 	// Nil when not wired (e.g. in tests that construct EvalContext directly).
 	floorLookup func(fingerprint string) float64
+
+	// sample reports whether JobRun is an Anomaly Sample Run: a finished
+	// backup that recorded a Restore Point and measured the whole Job
+	// (db.ListAnomalySampleRuns, #979). sampleRuns are the Job's newest
+	// such runs, newest first, which the baseline is computed from. Both are
+	// set by evaluator.buildContext.
+	sample     bool
+	sampleRuns []db.JobRun
+}
+
+// sampleDetector is implemented by the per-run detectors that measure what a
+// run backed up (its size, duration or dumps). The evaluator runs them only
+// on Anomaly Sample Runs: a cancelled, failed or restore run measured nothing
+// (#979).
+type sampleDetector interface {
+	Detector
+	measuresSample()
 }
 
 // Now returns the current time from the injected clock.

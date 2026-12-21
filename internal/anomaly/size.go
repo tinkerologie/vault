@@ -35,8 +35,9 @@ type SizeDriftDetector struct{}
 // all data is consumed from the EvalContext.
 func NewSizeDriftDetector() *SizeDriftDetector { return &SizeDriftDetector{} }
 
-func (d *SizeDriftDetector) Name() string { return "size_drift" }
-func (d *SizeDriftDetector) Kind() Kind   { return KindPerRun }
+func (d *SizeDriftDetector) Name() string    { return "size_drift" }
+func (d *SizeDriftDetector) Kind() Kind      { return KindPerRun }
+func (d *SizeDriftDetector) measuresSample() {}
 
 // Evaluate scores the run's size against the stored baseline using the three
 // rules described above. Returns ErrNoSignal when the baseline is absent,

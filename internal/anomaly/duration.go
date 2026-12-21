@@ -17,14 +17,10 @@ const (
 //     ±Inf z-scores; in that case only Rule B applies.
 //   - Rule B (median multiplier, growth): fires when observed > 5 × median.
 //
-// Two additional guards apply before the standard rules:
-//
-//   - ItemsDone == 0: a run that performed no work carries no meaningful
-//     duration signal and is suppressed (nil).
-//   - Cancelled + over-baseline: a cancelled run whose duration is far above
-//     the historical median (observed > median + k*mad) is a strong signal that
-//     the job stalled or timed out, and is promoted to CRITICAL regardless of
-//     the standard z-score thresholds.
+// A run that performed no work (ItemsDone == 0) carries no meaningful
+// duration signal and is skipped. The evaluator runs this detector only on
+// Anomaly Sample Runs, so it never sees a cancelled run (#979); a
+// stall-watchdog cancel is reported by the run's "stalled" notification.
 //
 // There is intentionally no shrinkage rule: short runs are not suspicious.
 // The high side fires ONLY on a real rule (A or B); the user-acknowledged
@@ -35,8 +31,9 @@ type DurationDriftDetector struct{}
 // needed; all data is consumed from the EvalContext.
 func NewDurationDriftDetector() *DurationDriftDetector { return &DurationDriftDetector{} }
 
-func (d *DurationDriftDetector) Name() string { return "duration_drift" }
-func (d *DurationDriftDetector) Kind() Kind   { return KindPerRun }
+func (d *DurationDriftDetector) Name() string    { return "duration_drift" }
+func (d *DurationDriftDetector) Kind() Kind      { return KindPerRun }
+func (d *DurationDriftDetector) measuresSample() {}
 
 // Evaluate scores the run's duration against the stored baseline using the
 // rules described above. Returns ErrNoSignal when:
@@ -87,45 +84,6 @@ func (d *DurationDriftDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	const metric = "duration_seconds"
 	fp := Fingerprint("duration_drift", ScopeJob, jobID, metric)
 	growthFactor := observed / median
-
-	// --- Cancelled + stall/timeout guard ---
-	// A "cancelled" status can mean either an operator cancel (harmless) or a
-	// stall/timeout kill. We have no separate flag to distinguish them in the
-	// persisted run, so we use a conservative heuristic: if the run was
-	// cancelled AND its duration is meaningfully above the historical median
-	// (observed > median + k*mad), it almost certainly represents a stall or
-	// timeout — promote to CRITICAL regardless of the z-score band.
-	//
-	// When mad == 0 (perfectly stable baseline), any cancelled run with
-	// observed > median satisfies this condition (median + 0 = median).
-	if ec.JobRun.Status == "cancelled" && observed > median+k*mad {
-		dev := growthFactor // always finite
-		var zA float64
-		if mad != 0 {
-			zA = ModifiedZScore(observed, median, mad)
-			dev = zA
-		}
-		details := buildDetails(detailFields{zA, growthFactor, sampleCount, RuleStall, sens, SeverityCritical})
-		return []Anomaly{
-			{
-				Fingerprint: fp,
-				Detector:    "duration_drift",
-				Severity:    SeverityCritical,
-				ScopeKind:   ScopeJob,
-				ScopeID:     jobID,
-				Metric:      metric,
-				Observed:    observed,
-				Expected:    &median,
-				Deviation:   &dev,
-				JobRunID:    &runID,
-				Summary: fmt.Sprintf(
-					"%q backup stalled or timed out — cancelled after %s vs its usual %s.",
-					ec.Job.Name, humanizeDuration(observed), humanizeDuration(median),
-				),
-				Details: details,
-			},
-		}, nil
-	}
 
 	// --- Rules A + B: high-side anomaly detection ---
 	// The high side fires ONLY on a real rule. The floor is a pure suppressor

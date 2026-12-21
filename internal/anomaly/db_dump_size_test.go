@@ -40,6 +40,10 @@ func (f *dumpFixture790) newRun(t *testing.T) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Finish the run: only a finished backup's dumps form an item's history (#979).
+	if err := f.d.UpdateJobRun(db.JobRun{ID: id, Status: "completed", ItemsDone: 1}); err != nil {
+		t.Fatal(err)
+	}
 	return id
 }
 

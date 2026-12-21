@@ -18,7 +18,7 @@ Vault runs five detectors:
 | **Capacity trajectory** | Free space on each destination        | A destination projected to run out of space soon                                         |
 | **Database Dump size**  | Each container's Database Dump size   | A dump under half its usual size, or a dump of 64 KiB or more that falls below 1 KiB     |
 
-The **Database Dump size** detector (`db_dump_size_drop`) judges each container item against its own history. After 10 earlier dumps, it raises a critical anomaly when a dump is under half the median of the last 10. Without that history, it still raises one at once when the previous dump was at least 64 KiB and the new one is under 1 KiB. A failed dump is not a size sample: it makes the run a Partial Backup instead.
+The **Database Dump size** detector (`db_dump_size_drop`) judges each container item against its own history. After 10 earlier dumps, it raises a critical anomaly when a dump is under half the median of the last 10. Without that history, it still raises one at once when the previous dump was at least 64 KiB and the new one is under 1 KiB. A failed dump is not a size sample: it makes the run a Partial Backup instead. A dump from a run that does not count (see [What counts as a "run"?](#what-counts-as-a-run)), such as a cancelled run, is neither judged nor used as history.
 
 Vault uses the median, median absolute deviation, and Iglewicz–Hoaglin modified z-score for size and duration. One unusual run has little effect on the baseline. Vault also uses fixed rules. For example, a value more than five times the median can cause an anomaly.
 
@@ -26,13 +26,12 @@ Vault uses the median, median absolute deviation, and Iglewicz–Hoaglin modifie
 
 For size and duration, Vault compares each run with the median of the job's recent runs. The **variation score** (the modified z-score) says how far the run is from the median, measured in the job's usual run-to-run variation. The threshold **k** depends on the sensitivity: 2.5 for Strict, 3.5 for Balanced and 5 for Permissive.
 
-| Rule                  | Severity | When it fires                                                    |
-| --------------------- | -------- | ---------------------------------------------------------------- |
-| Variation score       | Critical | The score is at least 2k (7 at Balanced)                         |
-| Variation score       | Warning  | The score is above k (3.5 at Balanced)                           |
-| Growth                | Warning  | The size or duration is more than 5× the median; never Critical  |
-| Shrink (size only)    | Critical | The backup is under half the median, which can mean missing data |
-| Stall (duration only) | Critical | A cancelled run ran well past its usual duration                 |
+| Rule               | Severity | When it fires                                                    |
+| ------------------ | -------- | ---------------------------------------------------------------- |
+| Variation score    | Critical | The score is at least 2k (7 at Balanced)                         |
+| Variation score    | Warning  | The score is above k (3.5 at Balanced)                           |
+| Growth             | Warning  | The size or duration is more than 5× the median; never Critical  |
+| Shrink (size only) | Critical | The backup is under half the median, which can mean missing data |
 
 Severity follows the variation score, not the size of the change. A job whose runs barely vary can be Critical for an 11% change, while a job that varies a lot stays at Warning for a 10× jump.
 
@@ -69,7 +68,9 @@ You can speed this up by running the job manually with **Run Now** — each manu
 
 ### What counts as a "run"?
 
-Vault counts successful, partial, and failed runs if they have a duration. Vault does not count runs that it skips or does not start. The baseline uses the ten most recent finished runs. The baseline changes as the data changes.
+Vault counts a finished backup run that recorded a Restore Point and backed up every item: a successful run, or a partial run whose only problems were a failed secondary Destination or skipped files. The baseline uses the ten most recent such runs and changes as the data changes.
+
+Vault does not judge, or add to the baseline, a cancelled run, a failed run, a run in which an item failed, or a run that recorded no Restore Point. Such a run measured nothing about the job, so cancelling a run never raises a size, duration or Database Dump anomaly. Failed runs still count towards the consecutive-failure check. A stalled run that Vault cancels sends a stalled-backup notification instead.
 
 ### Two thresholds, explained
 
@@ -130,7 +131,7 @@ Notifications show the same sentence plus a short line of context (e.g. _Based o
 
 - Vault closes a job's info and warning anomalies when a later run of that job raises no anomaly at all. A run that raises any anomaly keeps the earlier ones open, and so does a detector that fails on that run. Destination anomalies, such as low space, are not closed by a job's run.
 - Vault closes a destination's anomalies, including a critical low-space alert, when the 5-minute capacity check scores that destination and no longer raises them, for example after free space recovers. A check that can't score the destination, such as one with fewer than 14 samples since its disk was resized, or a detector that fails, keeps them open. A job's run never closes destination anomalies.
-- Vault keeps a job's critical anomalies open until you acknowledge them.
+- Vault keeps a job's critical anomalies open until you acknowledge them. The exception is a size, duration or Database Dump anomaly whose evidence is a run that does not count, such as one an older Vault raised for a cancelled run: the job's next run closes it, whatever its severity.
 - **Dismiss** clears this alert once. A later run with the same change can raise it again.
 - If you expect a change, select **Mark expected** (the row's **Expected** button). Vault learns that this level is normal and adjusts the threshold for that signal, so similar runs aren't flagged.
 

@@ -139,35 +139,6 @@ func TestDurationDrift(t *testing.T) {
 			itemsDone:   0,
 			wantNil:     true,
 		},
-		// 6. Cancelled + over-timeout (observed > median + k*mad)
-		// median=100, mad=5, k=3.5 → threshold = 100 + 3.5*5 = 117.5
-		// observed=300 >> 117.5 → critical regardless of standard z-score band
-		{
-			name:        "cancelled_over_timeout_critical",
-			observed:    300,
-			bMedian:     100,
-			bMAD:        5,
-			sampleCount: 10,
-			sensitivity: "balanced",
-			status:      "cancelled",
-			itemsDone:   -1,
-			wantNil:     false,
-			wantSev:     SeverityCritical,
-			wantMetric:  "duration_seconds",
-		},
-		// 7. Cancelled but NOT over threshold (user quick-cancel) → falls through
-		// to normal rules; observed=105 → normal, z≈0.67 < k=3.5 → nil
-		{
-			name:        "cancelled_within_band_nil",
-			observed:    105,
-			bMedian:     100,
-			bMAD:        5,
-			sampleCount: 10,
-			sensitivity: "balanced",
-			status:      "cancelled",
-			itemsDone:   -1,
-			wantNil:     true,
-		},
 		// 8. mad == 0 + Rule B multiplier fires (observed > 5*median, mad=0 → Rule A disabled)
 		// Rule B: 600 > 5*100 = 500 → warning
 		{
@@ -345,14 +316,6 @@ func TestDurationDrift_SummaryNamesJob(t *testing.T) {
 			bMAD:         20, // z = 0.6745*700/20 ≈ 23.6 → critical
 			status:       "",
 			wantContains: []string{`"media-backup" backup duration increased by 233%.`},
-		},
-		{
-			name:         "cancelled stall names job",
-			observed:     1000, // > median + k*mad = 300 + 3.5*20 = 370 → stall branch
-			bMedian:      300,
-			bMAD:         20,
-			status:       "cancelled",
-			wantContains: []string{`"media-backup" backup stalled or timed out`},
 		},
 		{
 			// Rule A fires on |z|, so a high-side rule CAN fire on a

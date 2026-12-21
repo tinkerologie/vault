@@ -34,7 +34,8 @@ const dbDumpSizeDropName = "db_dump_size_drop"
 //
 // Each (job_id, item_name) is judged against its own history and has its own
 // fingerprint. Samples come from db_dump_samples, which the runner fills only
-// for dumps it captured — a failed dump is a Partial Backup instead.
+// for dumps it captured — a failed dump is a Partial Backup instead. Only
+// samples of Anomaly Sample Runs form the history (#979).
 type DBDumpSizeDropDetector struct {
 	d *db.DB
 }
@@ -44,8 +45,9 @@ func NewDBDumpSizeDropDetector(d *db.DB) *DBDumpSizeDropDetector {
 	return &DBDumpSizeDropDetector{d: d}
 }
 
-func (x *DBDumpSizeDropDetector) Name() string { return dbDumpSizeDropName }
-func (x *DBDumpSizeDropDetector) Kind() Kind   { return KindPerRun }
+func (x *DBDumpSizeDropDetector) Name() string    { return dbDumpSizeDropName }
+func (x *DBDumpSizeDropDetector) Kind() Kind      { return KindPerRun }
+func (x *DBDumpSizeDropDetector) measuresSample() {}
 
 // Evaluate checks every Database Dump sample recorded by the run. It returns
 // ErrNoSignal when the run recorded no sample with an earlier one to compare.
@@ -60,7 +62,7 @@ func (x *DBDumpSizeDropDetector) Evaluate(ec EvalContext) ([]Anomaly, error) {
 	var out []Anomaly
 	scored := false
 	for _, s := range samples {
-		prior, err := x.d.ListDBDumpSamplesBefore(ec.Job.ID, s.ItemName, ec.JobRun.ID, dbDumpWarmupSamples)
+		prior, err := x.d.ListDBDumpSampleHistory(ec.Job.ID, s.ItemName, ec.JobRun.ID, dbDumpWarmupSamples)
 		if err != nil {
 			return out, err
 		}

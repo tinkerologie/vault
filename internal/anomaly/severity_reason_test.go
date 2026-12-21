@@ -103,12 +103,6 @@ func TestDetails_RecordRuleKAndSensitivity(t *testing.T) {
 			}
 			assertReason(t, out[0], RuleGrowthMultiplier, sens)
 
-			// Duration, cancelled stall → Critical by stall.
-			out, _ = NewDurationDriftDetector().Evaluate(buildDurationEC(200, median, mad, 10, string(sens), "cancelled", 1))
-			if len(out) != 1 || out[0].Severity != SeverityCritical {
-				t.Fatalf("duration stall: got %+v", out)
-			}
-			assertReason(t, out[0], RuleStall, sens)
 		})
 	}
 }
