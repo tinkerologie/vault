@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,5 +158,67 @@ func TestCancelledRunRecoveryManifestListsOnlyDeliveredItems(t *testing.T) {
 	}
 	if len(names) != 1 || names[0] != "one" {
 		t.Fatalf("recovery manifest items = %v; want only the delivered item [one]", names)
+	}
+}
+
+// cancelledAfterFirstCheck is a cancelled context whose first Err call
+// still reports nil, so a delivery loop passes its cancel check and the
+// cancel then interrupts the item's upload.
+type cancelledAfterFirstCheck struct {
+	context.Context
+	checks atomic.Int32
+}
+
+func (c *cancelledAfterFirstCheck) Err() error {
+	if c.checks.Add(1) == 1 {
+		return nil
+	}
+	return c.Context.Err()
+}
+
+// An upload interrupted by a cancel is not a failed item: the Destination
+// does not tell live progress it failed, so no failed item_backup_done is
+// sent for an item the saved run does not count (#951, PR #964).
+func TestCancelInterruptingUploadSendsNoItemFailure(t *testing.T) {
+	r, d, _ := setupTestRunner(t)
+	dest := createLocalDestWithMode(t, d, "cancel-upload", filepath.Join(t.TempDir(), "p"), false)
+	jobID, err := d.CreateJob(db.Job{Name: "cancel-upload", Enabled: true, BackupTypeChain: "full", StorageDestID: dest.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stage, "data.tar"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	item := db.JobItem{JobID: jobID, ItemName: "one", ItemType: "folder"}
+	captured := []capturedItemEntry{{
+		engineItem: engine.BackupItem{Name: "one", Type: "folder"}, dbItem: item,
+		tmpDir: stage, fullCapture: true, result: &engine.BackupResult{Files: []engine.BackupFile{{Name: "data.tar", Size: 3}}},
+	}}
+	parent, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctx := &cancelledAfterFirstCheck{Context: parent}
+
+	var failures []string
+	target := &fanoutTarget{dest: dest, role: db.JobRunDestRolePrimary, basePath: "cancel-upload/run", bt: backupTypeResult{BackupType: "full"},
+		itemFinished: func(_ fanoutItemKey, _ int64, errMsg string) {
+			if errMsg != "" {
+				failures = append(failures, errMsg)
+			}
+		}}
+	r.deliverCapturedItemsToDest(ctx, db.Job{ID: jobID, Name: "cancel-upload"}, []db.JobItem{item}, runID, "2026-12-21_000000", "", nil, captured, 0, 0, 0, target, 1)
+
+	if ctx.checks.Load() < 2 {
+		t.Fatal("the cancel did not reach the upload")
+	}
+	if len(failures) != 0 {
+		t.Errorf("itemFinished reported failures %q; a cancelled upload is not a failed item", failures)
+	}
+	if target.itemsFailed != 0 || target.status != "cancelled" {
+		t.Errorf("target itemsFailed=%d status=%q; want 0 failed, cancelled", target.itemsFailed, target.status)
 	}
 }

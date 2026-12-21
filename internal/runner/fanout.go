@@ -1864,6 +1864,12 @@ func (r *Runner) deliverItemsToDest(
 		}
 
 		itemKey := fanoutItemKey{itemType: c.dbItem.ItemType, itemName: c.dbItem.ItemName}
+		if itemErr != nil && ctx.Err() != nil {
+			// A cancel interrupted the item: it is undelivered, not failed,
+			// so live progress is not told it failed.
+			d.errors = append(d.errors, ctx.Err().Error())
+			break
+		}
 		if itemErr != nil {
 			t.itemsFailed++
 			safeErr := redactStorageError(itemErr.Error())
