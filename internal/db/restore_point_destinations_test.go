@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // seedPointsOn records n Restore Points for jobID stored on destID.
@@ -78,5 +79,45 @@ func TestCountJobRestorePointsByDestination(t *testing.T) {
 	}
 	if _, err := d.CountJobRestorePointsByDestination(ctx, jobID); err == nil {
 		t.Fatal("expected an error when restore points cannot be read")
+	}
+}
+
+// Imported AppData Backup history records the Destination it was imported
+// from at once (#857), rather than waiting for the backfill on next open.
+func TestLegacyImportsRecordTheirDestination(t *testing.T) {
+	ctx := context.Background()
+	d := openMigrationTestDB(t)
+	destID, err := d.CreateStorageDestination(StorageDestination{Name: "legacy-src", Type: "local", Config: `{"path":"/tmp/legacy-dest"}`, ReadOnly: true, MigrationSource: "appdata.backup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(Job{Name: "Legacy", StorageDestID: destID, JobKind: JobKindLegacyHistory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := d.UpsertMigrationSession(ctx, MigrationSession{SourceIdentity: "appdata.backup:/tmp/legacy-dest", Status: "discovered"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := d.UpsertMigrationSet(ctx, MigrationSet{SessionID: sess.ID, ScheduleKey: "main", SetName: "ab_1", SetPath: "/tmp/legacy-dest/ab_1", Available: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 4, 1, 3, 0, 0, 0, time.UTC)
+	_, atomicID, _, err := d.ImportLegacySetAtomic(ctx, ms.ID, JobRun{JobID: jobID, Status: JobRunStatusImported, BackupType: "full"},
+		RestorePoint{JobID: jobID, StoragePath: "ab_1", LegacySource: "appdata.backup", LegacySetID: ms.ID, LegacyAvailable: true}, ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, legacyID, err := d.CreateLegacyRestorePoint(ctx, JobRun{JobID: jobID, Status: JobRunStatusImported, BackupType: "full"},
+		RestorePoint{JobID: jobID, StoragePath: "ab_2", LegacySource: "appdata.backup", LegacySetID: 4242, LegacyAvailable: true}, ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{atomicID, legacyID} {
+		var got int64
+		if err := d.QueryRow(`SELECT storage_dest_id FROM restore_points WHERE id = ?`, id).Scan(&got); err != nil || got != destID {
+			t.Errorf("restore point %d storage_dest_id = %d, %v; want %d", id, got, err, destID)
+		}
 	}
 }
