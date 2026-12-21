@@ -367,34 +367,38 @@ func (n *NFSAdapter) mountLockedContext(ctx context.Context) error {
 // resolves inside the export. The NFS server controls the export's contents and
 // can replace the base with a symlink after the first mount, so the mount-time
 // check alone does not hold for the adapter's lifetime.
-func (n *NFSAdapter) ready() error {
+func (n *NFSAdapter) ready() (*LocalAdapter, error) {
 	return n.readyContext(context.Background())
 }
 
-func (n *NFSAdapter) readyContext(ctx context.Context) error {
+// readyContext also returns the local adapter for the mount it checked, read
+// under n.mu: Close can clear n.local while an operation is in flight (a
+// cancel closes the adapter to unblock the run, #969), so an operation uses
+// this snapshot and never reads n.local itself.
+func (n *NFSAdapter) readyContext(ctx context.Context) (*LocalAdapter, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := n.mountContext(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	n.mu.Lock()
-	mountDir, basePath := n.mountDir, n.basePath
+	mountDir, basePath, local := n.mountDir, n.basePath, n.local
 	n.mu.Unlock()
-	if mountDir == "" {
-		return errors.New("nfs: share is not mounted")
+	if mountDir == "" || local == nil {
+		return nil, errors.New("nfs: share is not mounted")
 	}
 	if basePath == "" {
 		basePath = mountDir
 	}
 	if err := checkBaseWithinMount(mountDir, basePath); err != nil {
-		return fmt.Errorf("nfs: base path %q: %w", n.config.BasePath, err)
+		return nil, fmt.Errorf("nfs: base path %q: %w", n.config.BasePath, err)
 	}
-	return nil
+	return local, nil
 }
 
 // checkBaseWithinMount rejects a base path whose symlinks lead out of the mount.
@@ -468,10 +472,11 @@ func (n *NFSAdapter) unmountLocked() {
 }
 
 func (n *NFSAdapter) Write(path string, reader io.Reader) error {
-	if err := n.ready(); err != nil {
+	local, err := n.ready()
+	if err != nil {
 		return err
 	}
-	return n.local.Write(path, reader)
+	return local.Write(path, reader)
 }
 
 func (n *NFSAdapter) WriteFrom(path string, open func() (io.ReadCloser, error)) error {
@@ -487,24 +492,27 @@ func (n *NFSAdapter) ReadContext(ctx context.Context, path string) (io.ReadClose
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := n.readyContext(ctx); err != nil {
+	local, err := n.readyContext(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return n.local.ReadContext(ctx, path)
+	return local.ReadContext(ctx, path)
 }
 
 func (n *NFSAdapter) ReadRange(path string, offset, length int64) (io.ReadCloser, error) {
-	if err := n.ready(); err != nil {
+	local, err := n.ready()
+	if err != nil {
 		return nil, err
 	}
-	return n.local.ReadRange(path, offset, length)
+	return local.ReadRange(path, offset, length)
 }
 
 func (n *NFSAdapter) Delete(path string) error {
-	if err := n.ready(); err != nil {
+	local, err := n.ready()
+	if err != nil {
 		return err
 	}
-	return n.local.Delete(path)
+	return local.Delete(path)
 }
 
 func (n *NFSAdapter) List(prefix string) ([]FileInfo, error) {
@@ -516,25 +524,28 @@ func (n *NFSAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := n.readyContext(ctx); err != nil {
+	local, err := n.readyContext(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return n.local.ListContext(ctx, prefix)
+	return local.ListContext(ctx, prefix)
 }
 
 func (n *NFSAdapter) Stat(path string) (FileInfo, error) {
-	if err := n.ready(); err != nil {
+	local, err := n.ready()
+	if err != nil {
 		return FileInfo{}, err
 	}
-	return n.local.Stat(path)
+	return local.Stat(path)
 }
 
 func (n *NFSAdapter) TestConnection() error {
-	if err := n.ready(); err != nil {
+	local, err := n.ready()
+	if err != nil {
 		return err
 	}
 	defer n.unmount()
-	return n.local.TestConnection()
+	return local.TestConnection()
 }
 
 // Close unmounts the NFS share and cleans up the temporary mount point.
@@ -560,20 +571,22 @@ func (n *NFSAdapter) Close() error {
 // directly to the wrapped LocalAdapter, which calls unix.Statfs on
 // the mount point. The share is mounted on demand if it is not already.
 func (n *NFSAdapter) GetCapacity(ctx context.Context) (Capacity, error) {
-	if err := n.readyContext(ctx); err != nil {
+	local, err := n.readyContext(ctx)
+	if err != nil {
 		return Capacity{}, err
 	}
-	return n.local.GetCapacity(ctx)
+	return local.GetCapacity(ctx)
 }
 
 // RemoveEmptyDir removes dir if it is empty by delegating to the underlying
 // LocalAdapter. The NFS share is mounted on demand if not already mounted.
 // os.Remove fails on a non-empty directory, which is the desired guard.
 func (n *NFSAdapter) RemoveEmptyDir(dir string) error {
-	if err := n.ready(); err != nil {
+	local, err := n.ready()
+	if err != nil {
 		return err
 	}
-	return n.local.RemoveEmptyDir(dir)
+	return local.RemoveEmptyDir(dir)
 }
 
 var (
