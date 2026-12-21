@@ -2794,9 +2794,21 @@ func (r *Runner) removePartialUploads(ctx context.Context, open func() (storage.
 			fmt.Sprintf("Could not remove %d partial file(s) of %s: %s", left, itemName, firstErr), logData)
 		return
 	}
-	if removed > 0 {
+	// The item folder the partial files leave empty goes too, so a kept
+	// Restore Point folder holds no empty folder for an item its manifest
+	// leaves out (#973). Only an empty folder is removed, and a provider that
+	// cannot promise that is never asked.
+	var folder string
+	if ctx.Err() == nil && removeEmptyDir(adapter, storagePath) == nil {
+		folder = ", and its empty folder"
+	}
+	switch {
+	case removed > 0:
 		r.runLog(runID, runLogLevelInfo,
-			fmt.Sprintf("Removed %d partial file(s) of %s left by the interrupted upload", removed, itemName), logData)
+			fmt.Sprintf("Removed %d partial file(s) of %s left by the interrupted upload%s", removed, itemName, folder), logData)
+	case folder != "":
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Removed the empty folder of %s left by the interrupted upload", itemName), logData)
 	}
 }
 
