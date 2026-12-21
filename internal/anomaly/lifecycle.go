@@ -167,6 +167,27 @@ func (e *Evaluator) resolveSoftAnomalies(ec EvalContext, evaluated []string) {
 	}
 }
 
+// resolveNonSampleAnomalies resolves the open Anomalies of ec.Job that the
+// detectors in measuring raised on a run that is not an Anomaly Sample Run,
+// such as a cancelled run that delivered nothing (#979). Such a run measured
+// nothing, so even a critical it raised has no evidence behind it.
+// buildContext always sets ec.Job and ec.JobRun.
+func (e *Evaluator) resolveNonSampleAnomalies(ec EvalContext, measuring []string) {
+	n, err := e.db.ResolveAnomaliesFromNonSampleRuns(ec.Job.ID, measuring, e.clock.Now())
+	if err != nil {
+		log.Printf("WARN anomaly: resolveNonSampleAnomalies(job %d): %v", ec.Job.ID, err)
+		return
+	}
+	if n > 0 {
+		log.Printf("INFO anomaly: resolved %d anomaly(s) of job %d raised by runs that measured nothing", n, ec.Job.ID)
+		e.broadcastData("anomaly.bulk_resolved", map[string]any{
+			"run_id": ec.JobRun.ID,
+			"job_id": ec.Job.ID,
+			"count":  n,
+		})
+	}
+}
+
 // Ack acknowledges a single open anomaly by ID. The action determines the
 // resulting state: "mark_expected" → state='expected'; anything else (e.g.
 // "dismiss") → state='acknowledged'.

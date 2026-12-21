@@ -33,7 +33,9 @@ func TestRefreshBaselineFailureRate(t *testing.T) {
 
 	ev := newEvaluatorWithBroadcaster(d, nil, &Registry{}, RealClock{})
 	job, _ := d.GetJob(jobID)
-	ev.refreshBaseline(EvalContext{Job: &job, RecentRuns: runs, Clock: RealClock{}})
+	// The baseline is computed from the sample runs, the completed ones (#979).
+	samples := []db.JobRun{runs[0], runs[2], runs[3]}
+	ev.refreshBaseline(EvalContext{Job: &job, RecentRuns: runs, Clock: RealClock{}, sample: true, sampleRuns: samples})
 
 	baseline, err := d.GetJobBaseline(jobID)
 	if err != nil {

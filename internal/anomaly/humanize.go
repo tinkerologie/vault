@@ -57,24 +57,6 @@ func roundTo(v float64, decimals int) float64 {
 	return math.Round(v*multiplier) / multiplier
 }
 
-// humanizeDuration renders a duration in seconds as an adaptive, human-friendly
-// string, matching the web UI's formatDuration helper: "45s", "5m 26s",
-// "2h 13m". Used in anomaly summary strings so operators see "5m 26s" instead
-// of "326s".
-func humanizeDuration(seconds float64) string {
-	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
-		return "—"
-	}
-	s := int64(math.Round(seconds))
-	if s < 60 {
-		return fmt.Sprintf("%ds", s)
-	}
-	if s < 3600 {
-		return fmt.Sprintf("%dm %ds", s/60, s%60)
-	}
-	return fmt.Sprintf("%dh %dm", s/3600, (s%3600)/60)
-}
-
 // humanizePercent renders a fraction (0–1) as a whole-percent string
 // (e.g. 0.45 → "45%"). Used when a summary compares an observed value against
 // the usual one as a share rather than a multiple. A non-zero fraction that

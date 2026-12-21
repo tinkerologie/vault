@@ -171,18 +171,20 @@ func TestLifecycle458_BuildContextAndBaselineFailures(t *testing.T) {
 	_, runID := seedJobAndRun(t, d)
 
 	execSQL(t, d, `ALTER TABLE job_baselines RENAME TO jb_hidden`)
-	if _, err := ev.buildContext(runID); err == nil || !strings.Contains(err.Error(), "baseline") {
-		t.Errorf("baseline lookup failure: %v", err)
-	}
-
 	secs := 60
 	runs := make([]db.JobRun, minBaselineSamples)
 	for i := range runs {
 		runs[i] = db.JobRun{DurationSeconds: &secs, SizeBytes: 100, Status: "completed"}
 	}
-	ev.refreshBaseline(EvalContext{Job: &db.Job{ID: 1}, RecentRuns: runs})
+	logs := captureLog(t)
+	ev.refreshBaseline(EvalContext{Job: &db.Job{ID: 1}, RecentRuns: runs, sample: true, sampleRuns: runs})
 	if got := countEvents(t, hub, "baseline.updated"); got != 0 {
 		t.Errorf("baseline.updated emitted despite upsert failure")
+	}
+	// Too few sample runs drop the stored baseline (#979); a failure is logged.
+	ev.refreshBaseline(EvalContext{Job: &db.Job{ID: 1}, sample: true, sampleRuns: runs[:1]})
+	if !strings.Contains(logs.String(), "delete baseline for job 1") {
+		t.Errorf("log = %q, want the delete failure", logs.String())
 	}
 	execSQL(t, d, `ALTER TABLE jb_hidden RENAME TO job_baselines`)
 

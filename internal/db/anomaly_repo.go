@@ -493,6 +493,15 @@ func (d *DB) UpsertJobBaseline(b JobBaseline) error {
 	return nil
 }
 
+// DeleteJobBaseline removes jobID's baseline row; a missing row is not an
+// error.
+func (d *DB) DeleteJobBaseline(jobID int64) error {
+	if _, err := d.Exec(`DELETE FROM job_baselines WHERE job_id = ?`, jobID); err != nil {
+		return fmt.Errorf("delete job baseline %d: %w", jobID, err)
+	}
+	return nil
+}
+
 // GetJobBaseline returns the baseline row for a job.
 // Returns ErrNotFound if no baseline has been computed yet for this job.
 func (d *DB) GetJobBaseline(jobID int64) (JobBaseline, error) {

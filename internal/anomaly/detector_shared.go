@@ -11,8 +11,6 @@ const (
 	RuleGrowthMultiplier = "growth_multiplier"
 	// RuleShrink: the backup shrank below half the median (Critical).
 	RuleShrink = "shrink"
-	// RuleStall: a cancelled run ran well past its usual duration (Critical).
-	RuleStall = "stall"
 )
 
 // evaluateHighSide applies Rules A (MAD z-score) and B (median multiplier) to
