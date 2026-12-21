@@ -52,11 +52,11 @@ func TestNewHandlerUnknown(t *testing.T) {
 func TestResolveBackupTypeFull(t *testing.T) {
 	t.Parallel()
 	r, _, _ := setupTestRunner(t)
-	res := r.resolveBackupType(db.Job{BackupTypeChain: ""}, runOptions{})
+	res := r.resolveBackupTypeForDest(db.Job{BackupTypeChain: ""}, 0, runOptions{})
 	if res.BackupType != "full" || res.ParentRP != nil {
 		t.Errorf("empty chain → %+v, want full/no-parent", res)
 	}
-	res2 := r.resolveBackupType(db.Job{BackupTypeChain: "full"}, runOptions{})
+	res2 := r.resolveBackupTypeForDest(db.Job{BackupTypeChain: "full"}, 0, runOptions{})
 	if res2.BackupType != "full" || res2.ParentRP != nil {
 		t.Errorf("full chain → %+v, want full/no-parent", res2)
 	}
@@ -72,7 +72,7 @@ func TestResolveBackupTypeIncrementalFallsBackToFull(t *testing.T) {
 		Name: "inc-job", BackupTypeChain: "incremental", StorageDestID: dest.ID,
 	})
 	job, _ := database.GetJob(jobID)
-	res := r.resolveBackupType(job, runOptions{})
+	res := r.resolveBackupTypeForDest(job, job.StorageDestID, runOptions{})
 	if res.BackupType != "full" {
 		t.Errorf("incremental with no history → %q, want full", res.BackupType)
 	}
@@ -97,7 +97,7 @@ func TestResolveBackupTypeIncrementalWithHistory(t *testing.T) {
 		t.Fatalf("CreateRestorePoint: %v", err)
 	}
 	job, _ := database.GetJob(jobID)
-	res := r.resolveBackupType(job, runOptions{})
+	res := r.resolveBackupTypeForDest(job, job.StorageDestID, runOptions{})
 	if res.BackupType != "incremental" {
 		t.Errorf("incremental with history → %q, want incremental", res.BackupType)
 	}
@@ -116,7 +116,7 @@ func TestResolveBackupTypeDifferentialFallsBackToFull(t *testing.T) {
 		Name: "diff-job", BackupTypeChain: "differential", StorageDestID: dest.ID,
 	})
 	job, _ := database.GetJob(jobID)
-	res := r.resolveBackupType(job, runOptions{})
+	res := r.resolveBackupTypeForDest(job, job.StorageDestID, runOptions{})
 	if res.BackupType != "full" {
 		t.Errorf("differential with no history → %q, want full", res.BackupType)
 	}
@@ -127,7 +127,7 @@ func TestResolveBackupTypeDifferentialFallsBackToFull(t *testing.T) {
 func TestResolveBackupTypeUnknownChainFallsBackToFull(t *testing.T) {
 	t.Parallel()
 	r, _, _ := setupTestRunner(t)
-	res := r.resolveBackupType(db.Job{BackupTypeChain: "weird"}, runOptions{})
+	res := r.resolveBackupTypeForDest(db.Job{BackupTypeChain: "weird"}, 0, runOptions{})
 	if res.BackupType != "full" {
 		t.Errorf("unknown chain → %q, want full", res.BackupType)
 	}
@@ -528,11 +528,11 @@ func TestResolveBackupTypeForcedFull(t *testing.T) {
 	}
 
 	// Without the force, the chain attaches to the existing restore point.
-	if res := r.resolveBackupType(job, runOptions{}); res.BackupType != "incremental" || res.ParentRP == nil {
+	if res := r.resolveBackupTypeForDest(job, job.StorageDestID, runOptions{}); res.BackupType != "incremental" || res.ParentRP == nil {
 		t.Fatalf("unforced run = %+v, want incremental with a parent", res)
 	}
 
-	res := r.resolveBackupType(job, runOptions{forceType: "full"})
+	res := r.resolveBackupTypeForDest(job, job.StorageDestID, runOptions{forceType: "full"})
 	if res.BackupType != "full" {
 		t.Errorf("forced run type = %q, want full", res.BackupType)
 	}

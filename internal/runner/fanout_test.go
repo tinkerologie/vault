@@ -746,7 +746,7 @@ func TestMultiDestEdgeCasesScriptsEncryptionBreakerLTRAndLocks(t *testing.T) {
 	}
 
 	// 4. holdFanoutDestinations sorts ascending & respects context cancellation when dest is locked.
-	release, err := r.holdFanoutDestinations(ctx, []*fanoutTarget{
+	release, err := r.holdFanoutDestinations(ctx, 0, []*fanoutTarget{
 		{dest: sec},
 		{dest: prim},
 		{dest: sec}, // duplicate deduped safely

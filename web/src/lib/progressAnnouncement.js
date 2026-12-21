@@ -8,7 +8,7 @@
 const PHASES = [
   [/^staging/i, 'Staging backups locally'],
   [/^uploading/i, 'Uploading to remote storage'],
-  [/^stopping/i, 'Stopping containers'],
+  [/^(?:stopping|stopped)\b/i, 'Stopping containers'],
   [/^restarting/i, 'Restarting containers'],
 ]
 

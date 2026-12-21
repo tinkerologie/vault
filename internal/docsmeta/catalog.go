@@ -177,7 +177,6 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"Job.StorageDestID":             "Foreign key to the primary storage destination this job writes to.",
 	"Job.SecondaryDestinations":     "Optional list of Secondary Storage Destinations attached to this job for single-capture multi-destination fan-out, each with optional per-destination retention overrides.",
 	"Job.SourceID":                  "Foreign key to the replication source, when applicable.",
-	"Job.DeferRemoteUpload":         "If true, Vault puts the archive in local storage before it uploads the archive as a separate operation.",
 	"Job.KeepLatest":                "Number of the latest restore points to keep with Long-Term Retention.",
 	"Job.KeepDaily":                 "Number of daily restore points to keep with Long-Term Retention.",
 	"Job.KeepWeekly":                "Number of weekly restore points to keep with Long-Term Retention.",
@@ -221,7 +220,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"StorageDestination.BreakerState":           "Circuit-breaker state (closed, open, half-open).",
 	"StorageDestination.BreakerOpenedAt":        "Timestamp when the circuit breaker last opened.",
 	"StorageDestination.BackupDatabaseEnabled":  "If true, Vault sends a database backup here after jobs that use other destinations. Vault always sends a database backup to the destination for the job.",
-	"StorageDestination.StageBesideDestination": "If true, classic backups put temporary archives next to this local destination.",
+	"StorageDestination.StageBesideDestination": "If true, a Job whose Primary Destination is this local destination stages its captures next to it. The setting is not used when the destination is a Secondary Destination.",
 	"StorageDestination.CountsAsOffsite":        "Whether Restore Points on this destination count as an offsite copy. Null uses the default for the backend: local is not offsite; s3, sftp, webdav, smb, and nfs are offsite.",
 	"StorageDestination.CapacityTotalBytes":     "Total capacity of the destination in bytes, if probed.",
 	"StorageDestination.CapacityUsedBytes":      "Used capacity of the destination in bytes, if probed.",
@@ -301,6 +300,8 @@ var InternalFields = map[string]bool{
 	"Job.ScheduleLocked":     true,
 	"Job.CreatedAt":          true,
 	"Job.UpdatedAt":          true,
+	// Deferred Upload is retired (#957); the column stays for downgrades.
+	"Job.DeferRemoteUpload": true,
 
 	// db.StorageDestination
 	"StorageDestination.ID":                    true,

@@ -356,7 +356,13 @@ export function handleProgressMessage(msg, jobNameResolver) {
       return true
     }
     case 'containers_stopping_all': {
-      phaseMessage = `Stopping ${msg.count} containers...`
+      // The daemon counts only the containers it stopped, once the stop is
+      // done (containers_stopped_all).
+      phaseMessage = 'Stopping containers...'
+      return true
+    }
+    case 'containers_stopped_all': {
+      phaseMessage = `Stopped ${msg.count} container${msg.count === 1 ? '' : 's'}`
       return true
     }
     case 'containers_restarting_all': {
@@ -368,7 +374,7 @@ export function handleProgressMessage(msg, jobNameResolver) {
       return true
     }
     case 'backup_phase': {
-      // Deferred-mode phase transitions emitted by the runner (#77).
+      // Stop Unit staging and delivery phases emitted by the runner (#956).
       if (msg.phase === 'staging') {
         phaseMessage = msg.item_name
           ? `Staging ${msg.item_name} locally...`

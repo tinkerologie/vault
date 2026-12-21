@@ -264,7 +264,6 @@ type JobInfo struct {
 	VerifyBackup             bool          `json:"verify_backup"`
 	VerifySchedule           string        `json:"verify_schedule,omitempty"`
 	VerifyMode               string        `json:"verify_mode,omitempty"`
-	DeferRemoteUpload        bool          `json:"defer_remote_upload"`
 	RetentionCount           int           `json:"retention_count"`
 	RetentionDays            int           `json:"retention_days"`
 	KeepLatest               int           `json:"keep_latest,omitempty"`

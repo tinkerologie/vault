@@ -22,6 +22,7 @@ describe('progressAnnouncement', () => {
   it.each([
     ['Uploading 3 staged items to remote storage...', 'Uploading to remote storage'],
     ['Stopping 4 containers...', 'Stopping containers'],
+    ['Stopped 2 containers', 'Stopping containers'],
     ['Restarting 4 containers...', 'Restarting containers'],
     ['Verifying archive...', 'Verifying archive'],
   ])('names the phase of %s', (message, phase) => {

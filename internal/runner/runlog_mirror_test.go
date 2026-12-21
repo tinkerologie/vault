@@ -172,8 +172,12 @@ func TestBackupItem_FolderDedupPhaseAndStatsLog(t *testing.T) {
 		Settings:    map[string]any{"path": src}, // no preset: the flash preset would read the real /boot (#796)
 		Compression: "none",
 	}
-	if _, _, err := r.backupItem(context.Background(), runID, item, dest, "rp", false, "", "none", 1, nil); err != nil {
-		t.Fatalf("backupItem (dedup): %v", err)
+	h, err := engine.NewFolderHandler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.backupItemChunked(context.Background(), runID, item, dest, nil, h, false); err != nil {
+		t.Fatalf("backupItemChunked (dedup): %v", err)
 	}
 
 	entries, err := d.ListRunLogEntries(context.Background(), runID, 0, 200)

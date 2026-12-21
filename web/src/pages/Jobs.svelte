@@ -476,7 +476,6 @@
       notify_on: 'failure',
       notification_channel_ids: [],
       verify_backup: true,
-      defer_remote_upload: false,
       adaptive_enabled: false,
       auto_include_containers: false,
       // Container orchestration (#798): new Jobs follow the Unraid Docker tab.
@@ -966,7 +965,6 @@
         notify_on: data.job.notify_on || 'failure',
         notification_channel_ids: [...(data.job.notification_channel_ids || [])],
         verify_backup: data.job.verify_backup ?? true,
-        defer_remote_upload: data.job.defer_remote_upload ?? false,
         adaptive_enabled: data.job.adaptive_enabled ?? false,
         auto_include_containers: data.job.auto_include_containers ?? false,
         container_order: data.job.container_order || 'custom',
@@ -1136,7 +1134,6 @@
         notify_on: fullJob.notify_on || 'failure',
         notification_channel_ids: [...(fullJob.notification_channel_ids || [])],
         verify_backup: fullJob.verify_backup ?? true,
-        defer_remote_upload: fullJob.defer_remote_upload ?? false,
         adaptive_enabled: fullJob.adaptive_enabled ?? false,
         auto_include_containers: fullJob.auto_include_containers ?? false,
         container_order: fullJob.container_order || 'custom',
@@ -1646,16 +1643,6 @@
       updateIncludedMounts(itemName, getIncludedMounts(item).filter((d) => cleanMountPath(d) !== dest))
     }
   }
-
-  // Clear defer_remote_upload when the user switches to (or stays on) a local
-  // destination – deferring an upload that never leaves the box is a no-op.
-  $effect(() => {
-    const selected = storageList.find(s => s.id === form.storage_dest_id)
-    const isLocal = !selected || selected.type === 'local'
-    if (isLocal && form.defer_remote_upload) {
-      form.defer_remote_upload = false
-    }
-  })
 
   // describeSchedule and relTimeUntil imported from utils.js
 </script>
@@ -2932,36 +2919,6 @@
               </div>
             </details>
           </div>
-
-          <!-- Advanced: Deferred remote upload (#77) -->
-          {#if true}
-            {@const _selectedStorage = storageList.find(s => s.id === form.storage_dest_id)}
-            {@const _isLocalDest = !_selectedStorage || _selectedStorage.type === 'local'}
-            <div class="relative">
-              {@render summaryTip("Deferred Remote Upload", "Best for slow upload links. Stops, backs up, and restarts each container locally first, then uploads everything to the remote destination after all containers are running again. Requires sufficient local staging space.")}
-              <details class="group">
-                {@render sectionSummary('deferred', 'Deferred Remote Upload')}
-                <div class="mt-3 pl-6">
-                  <div class="flex items-start gap-3">
-                    <Switch
-                      native
-                      bind:checked={form.defer_remote_upload}
-                      disabled={_isLocalDest}
-                      id="job-defer-upload"
-                      aria-labelledby="defer-upload-label"
-                      aria-describedby="defer-upload-description"
-                      class="mt-0.5"
-                      title={_isLocalDest ? 'Only available when destination is remote' : ''}
-                    />
-                    <div>
-                      <label for="job-defer-upload" id="defer-upload-label" class="block text-sm text-text">Defer remote upload until all backups complete</label>
-                      <p id="defer-upload-description" class="text-xs text-text-dim mt-0.5">Backs up every container to local staging first and brings them all online before any data is sent to the remote destination. {_isLocalDest ? 'Only available when destination is remote (SFTP, SMB, NFS, S3, WebDAV).' : 'Per-file uploads are retried up to 3 times with exponential backoff (5s → 30s → 2m).'}</p>
-                    </div>
-                  </div>
-                </div>
-              </details>
-            </div>
-          {/if}
 
           <div class="relative">
             {@render summaryTip("Adaptive Backup", "Checks whether this job's containers, VMs, or folders are actively in use before each scheduled run. Busy workloads (e.g. Plex mid-stream, a folder still being written to) postpone the backup, re-checking every few minutes until idle — or until the max-postpone window elapses, when the backup runs anyway. Manual Run Now always runs immediately. Idle thresholds are configured in Settings.")}

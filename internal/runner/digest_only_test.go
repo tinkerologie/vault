@@ -722,9 +722,9 @@ func TestRunner_ImportBackupsPreservesContainerImageDigestOnly(t *testing.T) {
 	}
 }
 
-func TestRunner_DeferredUploadClassicDigestOnlyRecordsMetadata(t *testing.T) {
+func TestRunner_StagedClassicDigestOnlyRecordsMetadata(t *testing.T) {
 	volDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(volDir, "d.txt"), []byte("deferred-data"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(volDir, "d.txt"), []byte("staged-data"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	wantDigest := "docker.io/library/nginx@" + runnerTestDigestA
@@ -738,20 +738,19 @@ func TestRunner_DeferredUploadClassicDigestOnlyRecordsMetadata(t *testing.T) {
 	storageDir := t.TempDir()
 	cfg, _ := json.Marshal(map[string]string{"path": storageDir})
 	destID, err := d.CreateStorageDestination(db.StorageDestination{
-		Name: "classic-deferred", Type: "local", Config: string(cfg),
+		Name: "classic-staged", Type: "local", Config: string(cfg),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	jobID, err := d.CreateJob(db.Job{
-		Name:                     "digest-deferred",
+		Name:                     "digest-staged",
 		StorageDestID:            destID,
 		BackupTypeChain:          "full",
 		Enabled:                  true,
 		Compression:              "none",
 		Encryption:               "none",
 		ContainerMode:            "one_by_one",
-		DeferRemoteUpload:        true,
 		ContainerImageDigestOnly: true,
 	})
 	if err != nil {
@@ -768,16 +767,16 @@ func TestRunner_DeferredUploadClassicDigestOnlyRecordsMetadata(t *testing.T) {
 
 	runs, err := d.GetJobRuns(jobID, 1)
 	if err != nil || len(runs) != 1 || runs[0].Status != "completed" {
-		t.Fatalf("deferred runs = %+v, err = %v", runs, err)
+		t.Fatalf("staged runs = %+v, err = %v", runs, err)
 	}
 	rps, err := d.ListRestorePoints(jobID)
 	if err != nil || len(rps) != 1 {
 		t.Fatalf("rps = %+v, err = %v", rps, err)
 	}
 	if rps[0].ItemImageFormats()["defweb"] != db.ImageFormatDigest {
-		t.Fatalf("deferred ItemImageFormats = %v, want digest", rps[0].ItemImageFormats())
+		t.Fatalf("staged ItemImageFormats = %v, want digest", rps[0].ItemImageFormats())
 	}
 	if rps[0].ItemImageDigests()["defweb"] != wantDigest {
-		t.Fatalf("deferred ItemImageDigests = %v, want %s", rps[0].ItemImageDigests(), wantDigest)
+		t.Fatalf("staged ItemImageDigests = %v, want %s", rps[0].ItemImageDigests(), wantDigest)
 	}
 }

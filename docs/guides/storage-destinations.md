@@ -21,10 +21,10 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ## Local
 
-| Field                             | Description                                                                                                                                                                                                 |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Path**                          | Absolute path to a dedicated folder for Vault's backups (e.g. `/mnt/user/backups/vault`). The directory must exist and be writable by the `vault` process. See [Allowed local paths](#allowed-local-paths). |
-| **Stage beside this destination** | Stage temporary backup archives in a `.vault-stage` directory on this destination's disk rather than in cache pools or system temp.                                                                         |
+| Field                             | Description                                                                                                                                                                                                                |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Path**                          | Absolute path to a dedicated folder for Vault's backups (e.g. `/mnt/user/backups/vault`). The directory must exist and be writable by the `vault` process. See [Allowed local paths](#allowed-local-paths).                |
+| **Stage beside this destination** | Stage temporary backup archives in a `.vault-stage` directory on this destination's disk rather than in cache pools or system temp. For a Job with Secondary Destinations, only the Primary Destination's setting applies. |
 
 **Notes:**
 

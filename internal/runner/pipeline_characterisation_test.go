@@ -26,20 +26,16 @@ import (
 	"github.com/tinkerologie/vault/internal/ws"
 )
 
-// Characterisation table for the two Backup Run pipelines (#952, spec #951,
-// ADR 0019). Every scenario runs through the single-Destination path (one
-// Destination) and the fan-out path (a Primary and one Secondary
-// Destination), and pins what each path does today.
-//
-// A scenario's want is the behaviour both paths should share once the
-// pipelines are merged. Where a path differs today, pathDiff pins the
-// current value and names the ticket that removes the difference. When a
-// ticket's change lands, this test fails on the pinned value: delete that
-// diff entry. When #957 lands, no diffs remain and the table runs one path.
+// Characterisation table for the one Backup Run pipeline (#952, spec #951,
+// ADR 0019). Every scenario runs a Job with only a Primary Destination (the
+// "single" path) and a Job with a Primary and one Secondary Destination (the
+// "fanout" path). Before #957 these were two pipelines and the table
+// pinned where they differed; since #958 there is one pipeline, so want is
+// the behaviour of each with nothing pinned.
 //
 // VM and ZFS item metadata, staging disk peaks and Deduplicated parent
 // fallbacks need fakes this table does not build; their tickets (#954,
-// #956) test them directly.
+// #956, #957) test them directly.
 
 type charMode string
 
@@ -87,6 +83,13 @@ type charObs struct {
 	DeliveredWhileStopped bool
 	RunCompletedEvent     bool
 	ItemDoneEvents        int
+
+	// Not compared by the table; read by focused tests.
+	ItemsDone, ItemsFailed int
+	// FailedItemDoneEvents counts item_backup_done events with status failed.
+	FailedItemDoneEvents int
+	// RunLog is every run-log message, one per line.
+	RunLog string
 }
 
 // field returns one observation by name, for diff pinning.
@@ -123,23 +126,13 @@ var charFields = []string{
 	"HealthChecks", "DeliveredWhileStopped", "RunCompletedEvent", "ItemDoneEvents",
 }
 
-// charDiff pins one field's current value on one path, and the ticket that
-// makes it match want.
-type charDiff struct {
-	path   string
-	field  string
-	got    any
-	ticket string
-}
-
 type charScenario struct {
 	mode    charMode
 	dedup   bool
 	outcome charOutcome
-	// want is per path because Destination counts differ: the single path
-	// has one Destination and fan-out two.
-	want  map[string]charObs
-	diffs []charDiff
+	// want is per Job shape because Destination counts differ: the "single"
+	// Job has one Destination and the "fanout" Job two.
+	want map[string]charObs
 }
 
 func (s charScenario) name() string {
@@ -323,6 +316,18 @@ func (e *charEvents) count(typ string) int {
 	n := 0
 	for _, ev := range e.events {
 		if ev["type"] == typ {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *charEvents) countStatus(typ, status string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, ev := range e.events {
+		if ev["type"] == typ && ev["status"] == status {
 			n++
 		}
 	}
@@ -515,9 +520,21 @@ func runCharScenario(t *testing.T, sc charScenario, path string) charObs {
 		}
 		perDest = append(perDest, fmt.Sprint(n))
 	}
+	entries, err := database.ListRunLogEntries(context.Background(), run.ID, 0, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runLog strings.Builder
+	for _, e := range entries {
+		runLog.WriteString(e.Message + "\n")
+	}
 	docker.mu.Lock()
 	defer docker.mu.Unlock()
 	return charObs{
+		ItemsDone:             run.ItemsDone,
+		ItemsFailed:           run.ItemsFailed,
+		FailedItemDoneEvents:  events.countStatus("item_backup_done", "failed"),
+		RunLog:                runLog.String(),
 		Status:                run.Status,
 		DestOutcomes:          strings.Join(outcomes, ","),
 		RestorePoints:         strings.Join(perDest, ","),
@@ -548,23 +565,9 @@ func TestBackupRunPipelineCharacterisation(t *testing.T) {
 				if print {
 					t.Logf("OBS %s/%s: %#v", sc.name(), path, got)
 				}
-				pinned := map[string]charDiff{}
-				for _, d := range sc.diffs {
-					if d.path == path {
-						pinned[d.field] = d
-					}
-				}
 				var problems []string
 				for _, f := range charFields {
 					g := got.field(f)
-					if d, ok := pinned[f]; ok {
-						if g != d.got {
-							problems = append(problems, fmt.Sprintf(
-								"%s = %v, pinned %v for %s: if %s landed, delete this diff (want %v)",
-								f, g, d.got, d.ticket, d.ticket, want.field(f)))
-						}
-						continue
-					}
 					if w := want.field(f); g != w {
 						problems = append(problems, fmt.Sprintf("%s = %v, want %v", f, g, w))
 					}
@@ -578,8 +581,7 @@ func TestBackupRunPipelineCharacterisation(t *testing.T) {
 	}
 }
 
-// charScenarios is the table: the target behaviour of every scenario on
-// each path, and today's differences from it.
+// charScenarios is the table: the behaviour of every scenario on each path.
 func charScenarios() []charScenario {
 	var out []charScenario
 	for _, mode := range []charMode{charPerItem, charStopAll, charGroup} {
@@ -592,7 +594,6 @@ func charScenarios() []charScenario {
 					}
 					sc.want[path] = charWant(mode, dedupEnabled, outcome, path)
 				}
-				sc.diffs = charDiffs(mode, dedupEnabled, outcome)
 				out = append(out, sc)
 			}
 		}
@@ -622,8 +623,14 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 		return charObs{Status: "skipped", DestOutcomes: repeat("failed"), RestorePoints: repeat("0"),
 			Retry: true, RunCompletedEvent: true}
 	case charCancelled:
-		// Container b cancels the run during its capture. Container a is
-		// already protected and keeps its Restore Point. In per-item mode
+		// Container b cancels the run during its capture, and Cancel stops
+		// at once: nothing is uploaded after it. A Restore Point keeps only
+		// items that fully reached a Destination before the cancel. In
+		// per-item mode container a is its own Stop Unit and was delivered
+		// before b's capture. In stop_all and group modes a and b share one
+		// Stop Unit, which is delivered only after it is captured and
+		// restarted (ADR 0019), so nothing was delivered, unless a single
+		// Deduplicated Destination streamed a in. In per-item mode
 		// only a was health-checked. A cancelled run skips the checks after
 		// a stop_all restart (#959); a Container Group is still checked
 		// when it restarts.
@@ -634,32 +641,19 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 		case charStopAll:
 			healthChecks = 0
 		}
-		return charObs{Status: "cancelled", DestOutcomes: repeat("cancelled"), RestorePoints: repeat("1"),
+		// As on the old single-Destination path, an item the cancel kept
+		// from every Destination gets no item row, so only a delivered a
+		// is reported done.
+		restorePoints, itemDoneEvents := repeat("0"), 0
+		if mode == charPerItem || streaming {
+			restorePoints, itemDoneEvents = repeat("1"), 1
+		}
+		return charObs{Status: "cancelled", DestOutcomes: repeat("cancelled"), RestorePoints: restorePoints,
 			Stops: 2, Starts: 2, Captures: 2, HealthChecks: healthChecks, DeliveredWhileStopped: streaming,
-			RunCompletedEvent: true, ItemDoneEvents: 1}
+			RunCompletedEvent: true, ItemDoneEvents: itemDoneEvents}
 	default:
 		return charObs{Status: "completed", DestOutcomes: repeat("completed"), RestorePoints: repeat("1"),
 			Stops: 2, Starts: 2, Captures: 2, HealthChecks: 2, DeliveredWhileStopped: streaming,
 			RunCompletedEvent: true, ItemDoneEvents: 2}
 	}
-}
-
-// charDiffs pins where a path differs from charWant today. Delete an entry
-// when its ticket lands.
-func charDiffs(mode charMode, dedupEnabled bool, outcome charOutcome) []charDiff {
-	var diffs []charDiff
-	// The single path delivers to a Classic Destination while a stop_all
-	// batch or Container Group is still stopped.
-	if mode != charPerItem && !dedupEnabled && (outcome == charSuccess || outcome == charCancelled) {
-		diffs = append(diffs, charDiff{path: charPathSingle, field: "DeliveredWhileStopped", got: true, ticket: "#957"})
-	}
-	// The single path stores no Destination Outcome when its preflight fails.
-	if outcome == charAllFail {
-		diffs = append(diffs, charDiff{path: charPathSingle, field: "DestOutcomes", got: "", ticket: "#953"})
-	}
-	// Fan-out records no Restore Point for items protected before a cancel.
-	if outcome == charCancelled {
-		diffs = append(diffs, charDiff{path: charPathFanout, field: "RestorePoints", got: "0,0", ticket: "#954"})
-	}
-	return diffs
 }

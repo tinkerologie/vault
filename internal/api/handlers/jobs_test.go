@@ -804,6 +804,42 @@ func TestJobUpdate_ValidJob(t *testing.T) {
 	}
 }
 
+// TestJobUpdate_KeepsStoredDeferRemoteUpload pins #951: the retired
+// Deferred Upload column is kept for downgrades, so saving a Job from the
+// API, which no longer sends it, must not wipe a stored value.
+func TestJobUpdate_KeepsStoredDeferRemoteUpload(t *testing.T) {
+	h, d := newJobHandlerDB(t)
+	id := seedJob(t, d)
+	if _, err := d.Exec(`UPDATE jobs SET defer_remote_upload = 1 WHERE id = ?`, id); err != nil {
+		t.Fatalf("set defer_remote_upload: %v", err)
+	}
+	job, err := d.GetJob(id)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"name":                "kept-defer-" + nextUnique(),
+		"enabled":             true,
+		"storage_dest_id":     job.StorageDestID,
+		"defer_remote_upload": false,
+	})
+	w := httptest.NewRecorder()
+	r := withURLParam(newReq(http.MethodPut, "/api/v1/jobs/"+strconv.FormatInt(id, 10), body), "id", strconv.FormatInt(id, 10))
+	h.Update(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+
+	got, err := d.GetJob(id)
+	if err != nil {
+		t.Fatalf("get job after update: %v", err)
+	}
+	if !got.DeferRemoteUpload {
+		t.Error("saving the Job wiped the stored defer_remote_upload value")
+	}
+}
+
 func TestJobUpdate_WithItems(t *testing.T) {
 	h, d := newJobHandlerDB(t)
 	id := seedJob(t, d)

@@ -656,7 +656,7 @@ describe('Jobs page — grouped advanced options with summaries (#886)', () => {
     expect(groupTitles('Retention & verification')).toEqual(['Retention Policy', 'Long-Term Retention (LTR)', 'Backup Verification', 'Scheduled verification', 'Scheduled Restore Drills'])
     expect(groupTitles('Workload options')).toEqual(['Auto-Include New Containers', 'Container Settings, Mounts & Exclusions'])
     expect(groupTitles('Alerts & monitoring')).toEqual(['Notifications', 'Dead Man’s Switch'])
-    expect(groupTitles('Performance & automation')).toEqual(['Scripts', 'Override retry policy', 'Upload concurrency', 'Deferred Remote Upload', 'Adaptive Backup'])
+    expect(groupTitles('Performance & automation')).toEqual(['Scripts', 'Override retry policy', 'Upload concurrency', 'Adaptive Backup'])
     const open = [...advanced.querySelectorAll('details')].filter((d) => d.open)
     expect(open).toEqual([])
   })

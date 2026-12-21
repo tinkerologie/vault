@@ -5,7 +5,7 @@ const defaults = {
   retention_count: 5, retention_days: 30, keep_latest: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0,
   verify_schedule: '', full_backup_schedule: '', pre_script: '', post_script: '', notify_on: 'failure', verify_backup: true,
   retry_max_override: '', retry_delays_override: '', anomaly_sensitivity: '', max_parallel_uploads: 3,
-  defer_remote_upload: false, adaptive_enabled: false, auto_include_containers: false, items: [],
+  adaptive_enabled: false, auto_include_containers: false, items: [],
 }
 
 describe('configuredSections', () => {
@@ -18,7 +18,7 @@ describe('configuredSections', () => {
       ...defaults,
       retention_days: 14, keep_weekly: 4, verify_schedule: '0 4 * * 0', drill_schedule: '0 5 * * 0', full_backup_schedule: '0 4 1 * *',
       post_script: '/boot/x.sh', notify_on: 'always', verify_backup: false, retry_max_override: '2',
-      anomaly_sensitivity: 'strict', max_parallel_uploads: 1, defer_remote_upload: true, adaptive_enabled: true,
+      anomaly_sensitivity: 'strict', max_parallel_uploads: 1, adaptive_enabled: true,
       auto_include_containers: true, vm_shutdown_failure_policy: 'abort',
       items: [
         { item_type: 'vm', settings: '{"restore_verify_mode":"tcp"}' },
@@ -79,7 +79,6 @@ describe('sectionSummaries (#886)', () => {
       retry: 'Global default',
       anomaly: 'Global default',
       concurrency: '3 at once',
-      deferred: 'Off',
       adaptive: 'Off',
       autoInclude: 'Off',
       vmShutdown: '300 s · force off',
@@ -108,7 +107,7 @@ describe('sectionSummaries (#886)', () => {
       verify_schedule: '0 4 * * 0', verify_mode: 'deep', drill_schedule: '0 5 * * 0', full_backup_schedule: '0 4 1 * *',
       pre_script: '/boot/pre.sh', post_script: '/boot/post.sh', notify_on: 'always', notification_channel_ids: [1, 2],
       verify_backup: false, retry_max_override: '1', retry_delays_override: '[30,120]', anomaly_sensitivity: 'strict',
-      max_parallel_uploads: 8, defer_remote_upload: true, adaptive_enabled: true, auto_include_containers: true,
+      max_parallel_uploads: 8, adaptive_enabled: true, auto_include_containers: true,
       vm_shutdown_timeout_seconds: 600, vm_shutdown_failure_policy: 'abort',
       items: [
         { item_type: 'vm', settings: '{"restore_verify_mode":"tcp"}' },
@@ -131,7 +130,6 @@ describe('sectionSummaries (#886)', () => {
       retry: '1 retry · custom delays',
       anomaly: 'Strict',
       concurrency: '8 at once',
-      deferred: 'On',
       adaptive: 'On',
       autoInclude: 'On',
       vmShutdown: '600 s · abort',

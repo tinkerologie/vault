@@ -104,7 +104,7 @@ func TestJobAnomalySensitivityRoundTrip(t *testing.T) {
 	}
 }
 
-func TestJobDeferRemoteUploadRoundTrip(t *testing.T) {
+func TestJobDeferRemoteUploadKeptOnSave(t *testing.T) {
 	d := setupTestDB(t)
 	destID, _ := d.CreateStorageDestination(StorageDestination{Name: "test", Type: "local", Config: "{}"})
 
@@ -123,16 +123,20 @@ func TestJobDeferRemoteUploadRoundTrip(t *testing.T) {
 		t.Errorf("DeferRemoteUpload after create = false, want true")
 	}
 
+	// The column is retired (#951): saving the Job keeps the stored value.
 	got.DeferRemoteUpload = false
 	if err := d.UpdateJob(got); err != nil {
 		t.Fatalf("Update error = %v", err)
+	}
+	if _, _, err := d.UpdateJobWithItems(t.Context(), id, got, nil, nil); err != nil {
+		t.Fatalf("UpdateJobWithItems error = %v", err)
 	}
 	got2, err := d.GetJob(id)
 	if err != nil {
 		t.Fatalf("GetJob after update error = %v", err)
 	}
-	if got2.DeferRemoteUpload {
-		t.Errorf("DeferRemoteUpload after update to false = true, want false")
+	if !got2.DeferRemoteUpload {
+		t.Errorf("DeferRemoteUpload after a save = false, want the stored true kept")
 	}
 
 	// ListJobs round-trip
@@ -140,15 +144,12 @@ func TestJobDeferRemoteUploadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListJobs error = %v", err)
 	}
-	if len(jobs) == 0 {
-		t.Fatalf("ListJobs returned no jobs, want at least 1")
-	}
 	found := false
 	for _, j := range jobs {
 		if j.ID == id {
 			found = true
-			if j.DeferRemoteUpload {
-				t.Errorf("ListJobs returned DeferRemoteUpload=true after update to false")
+			if !j.DeferRemoteUpload {
+				t.Errorf("ListJobs returned DeferRemoteUpload=false after a save, want the stored true kept")
 			}
 		}
 	}

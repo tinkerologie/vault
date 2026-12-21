@@ -136,30 +136,6 @@ func TestStageItemLocallyErrorsC458(t *testing.T) {
 	}
 }
 
-func TestBackupItemErrorsC458(t *testing.T) {
-	r, d, storageDir := setupTestRunner(t)
-	if err := d.SetSetting("staging_dir_override", t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-
-	// Dedup destination with an unknown item type.
-	dd := makeDedupDest(t, d, storageDir)
-	if _, _, err := r.backupItem(context.Background(), 0, engine.BackupItem{Name: "x", Type: "bogus"}, dd, "p", false, "", "none", 1, nil); err == nil {
-		t.Fatal("unknown type on dedup dest should fail")
-	}
-
-	// Classic path: staging succeeds but the upload fails.
-	src := t.TempDir()
-	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("a"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	blocked := c458BlockedLocalDest(t, d)
-	item := engine.BackupItem{Name: "src", Type: "folder", Settings: map[string]any{"path": src}}
-	if _, _, err := r.backupItem(context.Background(), 0, item, blocked, "blocker/run/src", false, "", "none", 1, nil); err == nil {
-		t.Fatal("upload under a file should fail")
-	}
-}
-
 func TestBackupItemChunkedBranchesC458(t *testing.T) {
 	_, d, storageDir := setupTestRunner(t)
 	r := runnerWithKey(d, testServerKey())
