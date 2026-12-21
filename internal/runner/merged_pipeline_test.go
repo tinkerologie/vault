@@ -249,6 +249,11 @@ func TestSingleDestRunRecordsPrimaryOutcomeAtStart(t *testing.T) {
 				return
 			}
 			midRun, _ = h.database.ListJobRunDestinations(runs[0].ID)
+			// A scheduled Restore Drill on A must still wait for this run
+			// after the Primary moved to B (PR #962).
+			if n, err := h.database.CountActiveRunsOnDestination(context.Background(), destA.ID); err != nil || n != 1 {
+				t.Errorf("CountActiveRunsOnDestination(A) = %d, %v; want 1", n, err)
+			}
 		}}, nil
 	}
 
