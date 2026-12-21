@@ -899,6 +899,48 @@ func TestStorageDelete_RefusesHeldDestination(t *testing.T) {
 	}
 }
 
+// With deleteFiles=true, the claim is taken before the file cleanup and kept
+// through the record delete: a held Destination answers 409 before any file
+// is touched, never a 400 from the cleanup or a 409 after it (#857).
+func TestStorageDelete_DeleteFilesRefusesHeldDestinationBeforeCleanup(t *testing.T) {
+	t.Parallel()
+	h, destID := newDedupStorageHandler(t, false)
+	idStr := strconv.FormatInt(destID, 10)
+	dest, err := h.db.GetStorageDestination(destID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(dest.Config), &cfg); err != nil || cfg.Path == "" {
+		t.Fatalf("destination config %q: %v", dest.Config, err)
+	}
+	marker := filepath.Join(cfg.Path, "job", "run", "manifest.json")
+	if err := os.MkdirAll(filepath.Dir(marker), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	release := maintlock.HoldDestination(h.db, destID)
+	w := httptest.NewRecorder()
+	r := reqWithID(http.MethodDelete, "/api/v1/storage/"+idStr+"?deleteFiles=true&force=true", idStr, nil)
+	r.URL.RawQuery = "deleteFiles=true&force=true"
+	h.Delete(w, r)
+	release()
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "in use") {
+		t.Fatalf("status = %d, body %s; want 409 in use", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("files were cleaned up despite the 409: %v", err)
+	}
+	if _, err := h.db.GetStorageDestination(destID); err != nil {
+		t.Errorf("held Destination was deleted: %v", err)
+	}
+}
+
 func TestStorageDelete_Force(t *testing.T) {
 	t.Parallel()
 	h, destID := newDedupStorageHandler(t, false)

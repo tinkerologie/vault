@@ -7754,6 +7754,11 @@ func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.Stor
 // attempted (the adapter cannot be built or the root cannot be listed), and
 // a joined error describing every refusal or failed delete
 // otherwise (nil when the cleanup was complete).
+//
+// The caller must hold maintlock.TryExclusiveDestination for dest.ID from
+// before this call until the Destination record is deleted, so no import,
+// sync or Backup Run can use the Destination between the file cleanup and
+// the record delete (#857).
 func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 	if dest.IsReadOnlyLegacy() {
 		return fmt.Errorf("%w: read-only legacy storage destination %q cannot have its files deleted", ErrCleanupUnavailable, dest.Name)
@@ -7773,12 +7778,6 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 	if err != nil && !storage.IsNotExist(err) {
 		return fmt.Errorf("%w: list destination root: %w", ErrCleanupUnavailable, err)
 	}
-
-	release, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
-	if !claimed {
-		return fmt.Errorf("%w: %w", ErrCleanupUnavailable, errDestinationAdopting)
-	}
-	defer release()
 
 	var errs []error
 

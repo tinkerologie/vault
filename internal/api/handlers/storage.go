@@ -345,6 +345,16 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Claim the Destination exclusively (ADR 0006) for the whole delete, file
+	// cleanup included, so no Backup Run, import or replication sync can use
+	// it or record a Restore Point on it while it goes away (#857).
+	release, claimed := maintlock.TryExclusiveDestination(h.db, id)
+	if !claimed {
+		respondError(w, http.StatusConflict, "storage destination is in use by a backup, import or maintenance task; try again when it finishes")
+		return
+	}
+	defer release()
+
 	// Optionally delete backup files from storage. The cleanup removes only
 	// Vault-managed restore points (#514). When it cannot run at all (the
 	// destination is missing or its config is invalid, such as an unsafe
@@ -375,17 +385,6 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 			cleanupErr = err
 		}
 	}
-
-	// Claim the Destination exclusively (ADR 0006) for the record delete, so
-	// no Backup Run, import or replication sync holding it can record a
-	// Restore Point on it while it goes away. The file cleanup above takes
-	// the same claim itself, so it is taken only after the cleanup.
-	release, claimed := maintlock.TryExclusiveDestination(h.db, id)
-	if !claimed {
-		respondError(w, http.StatusConflict, "storage destination is in use by a backup, import or maintenance task; try again when it finishes")
-		return
-	}
-	defer release()
 
 	// Forced delete with dependents: disable them and clear the reference
 	// before the destination row disappears. Leaving them enabled pointed a
