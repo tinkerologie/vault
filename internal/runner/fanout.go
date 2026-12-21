@@ -1271,6 +1271,16 @@ func (p *fanoutItemProgress) restartFailed(key fanoutItemKey, err error) {
 	}
 }
 
+// counts returns the items done (delivered) and failed so far. Nil-safe.
+func (p *fanoutItemProgress) counts() (done, failed int) {
+	if p == nil {
+		return 0, 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.done, p.failed
+}
+
 // captureFailed counts an item that failed before delivery. Nil-safe.
 func (p *fanoutItemProgress) captureFailed() {
 	if p == nil {

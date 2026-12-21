@@ -459,15 +459,16 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 
 	p.configureBackupItem(&backupItem, item, itemID, settings)
 
+	done, failed := p.liveItems.counts()
 	r.broadcast(p.itemEvent("item_backup_start", item, map[string]any{
 		"items_total": p.itemsToBackUp,
-		"items_done":  len(p.captured),
+		"items_done":  done,
 	}))
 	chunked, streams := p.chunkedHandler(item.ItemType)
 	if !streams {
 		r.broadcast(p.itemEvent("backup_phase", item, map[string]any{"phase": "staging"}))
 	}
-	r.updateRunProgress(len(p.captured), p.captureFailedCount, item.ItemName)
+	r.updateRunProgress(done, failed, item.ItemName)
 	once := ""
 	if len(p.healthy) > 1 {
 		once = fmt.Sprintf(" once for %d destinations", len(p.healthy))
@@ -510,7 +511,7 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		p.recordCaptureFailure(item, stageErr, vmMeta)
 		r.broadcast(p.itemEvent("item_backup_failed", item, map[string]any{
 			"items_total": p.itemsToBackUp,
-			"items_done":  len(p.captured),
+			"items_done":  done,
 			"error":       stageErr.Error(),
 		}))
 		r.runLog(runID, runLogLevelError,

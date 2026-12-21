@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -220,5 +221,35 @@ func TestCancelInterruptingUploadSendsNoItemFailure(t *testing.T) {
 	}
 	if target.itemsFailed != 0 || target.status != "cancelled" {
 		t.Errorf("target itemsFailed=%d status=%q; want 0 failed, cancelled", target.itemsFailed, target.status)
+	}
+}
+
+// Starting the next item keeps live progress on delivered counts: an item
+// that was captured but failed delivery stays failed, not done (#951, PR
+// #964).
+func TestCaptureItemKeepsDeliveredCountsInLiveProgress(t *testing.T) {
+	r, d, _ := setupTestRunner(t)
+	stageDest := createLocalDestWithMode(t, d, "stage", filepath.Join(t.TempDir(), "p"), false)
+	r.currentRun = &RunStatus{Active: true, JobID: 1, RunID: 1}
+
+	captured := db.JobItem{ItemName: "a", ItemType: "folder"}
+	src := makeTestFolderSource(t, map[string]string{"b.txt": "b"})
+	next := db.JobItem{ItemName: "b", ItemType: "folder", ItemID: src, Settings: `{"path":"` + src + `"}`}
+	p := &fanoutRun{
+		r: r, job: db.Job{ID: 1, Compression: "none"}, runID: 1, items: []db.JobItem{captured, next}, itemsToBackUp: 2,
+		stageDest: stageDest, flashRuns: map[string]flash.Options{},
+		captured:  []capturedItemEntry{{dbItem: captured}},
+		liveItems: r.newFanoutItemProgress(1, 1, 2, false, 1, 0),
+	}
+	defer p.cleanupAll()
+	// Item a reached no Destination: live progress has it failed.
+	p.liveItems.finish(fanoutItemKey{itemType: "folder", itemName: "a"}, 0, "stage", "upload failed")
+
+	if _, ok := p.captureItem(context.Background(), next); !ok {
+		t.Fatal("item b was not staged")
+	}
+	st := r.Status()
+	if st.ItemsDone != 0 || st.ItemsFailed != 1 {
+		t.Errorf("live progress while b runs = %d done, %d failed; want 0 done, 1 failed", st.ItemsDone, st.ItemsFailed)
 	}
 }
