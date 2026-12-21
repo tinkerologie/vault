@@ -5626,13 +5626,7 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 // deferred to the next run rather than stalling the Backup Run or deleting a
 // point mid-drill.
 func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.StorageDestination, jobID int64, label string, allRestorePoints []db.RestorePoint, protected map[int64]struct{}) {
-	var expired []db.RestorePoint
-	for _, rp := range allRestorePoints {
-		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
-			continue
-		}
-		expired = append(expired, rp)
-	}
+	expired := expiredRestorePoints(allRestorePoints, protected)
 	if len(expired) == 0 {
 		return
 	}
@@ -5644,10 +5638,50 @@ func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.Storage
 		return
 	}
 	defer releaseDest()
+	r.deleteRestorePointsHeld(ctx, dest, jobID, label, expired, heldDeleteOptions{})
+}
 
+// expiredRestorePoints returns the non-legacy points outside protected.
+func expiredRestorePoints(all []db.RestorePoint, protected map[int64]struct{}) []db.RestorePoint {
+	var expired []db.RestorePoint
+	for _, rp := range all {
+		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
+			continue
+		}
+		expired = append(expired, rp)
+	}
+	return expired
+}
+
+// heldDeleteOptions tunes deleteRestorePointsHeld. The zero value is the
+// ordinary retention behaviour: file cleanup is best-effort and every record
+// is deleted.
+type heldDeleteOptions struct {
+	// proceed, when set, is asked before each point; false stops the sweep.
+	proceed func() bool
+	// keepRecordOnFileError keeps a point's record when its files could not
+	// be deleted (or no adapter could be built), so a later sweep can find
+	// and retry them.
+	keepRecordOnFileError bool
+}
+
+// heldDeleteResult reports what deleteRestorePointsHeld did.
+type heldDeleteResult struct {
+	deleted int  // records deleted
+	kept    int  // records kept because their files could not be deleted
+	stopped bool // proceed stopped the sweep
+}
+
+// deleteRestorePointsHeld deletes expired points, files first, while the
+// caller holds dest's exclusive maintenance lock.
+func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDestination, jobID int64, label string, expired []db.RestorePoint, opts heldDeleteOptions) (res heldDeleteResult) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for %s cleanup: %v", label, err)
+		if opts.keepRecordOnFileError {
+			res.kept = len(expired)
+			return res
+		}
 	}
 	defer storage.CloseAdapter(adapter)
 	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
@@ -5656,19 +5690,30 @@ func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.Storage
 	for _, rp := range expired {
 		if ctx.Err() != nil {
 			log.Printf("runner: %s sweep for job %d cancelled; remaining restore points untouched until the next run", label, jobID)
-			return
+			return res
+		}
+		if opts.proceed != nil && !opts.proceed() {
+			res.stopped = true
+			return res
 		}
 		// Best-effort cleanup of libvirt checkpoints associated with VM
 		// items in this restore point. Failures are logged and ignored
 		// so retention continues to delete storage and the DB row.
 		r.deleteVMCheckpointsForRP(rp)
 		if adapter != nil && rp.StoragePath != "" {
-			_ = r.deleteJobRestorePointDir(adapter, dest.ID, jobID, rp.StoragePath) // best-effort; errors are logged inside
+			// Errors are logged inside; ordinary retention is best-effort.
+			if err := r.deleteJobRestorePointDir(adapter, dest.ID, jobID, rp.StoragePath); err != nil && opts.keepRecordOnFileError {
+				res.kept++
+				continue
+			}
 		}
 		if err := r.db.DeleteRestorePoint(rp.ID); err != nil {
 			log.Printf("runner: failed to delete restore point %d for job %d: %v", rp.ID, jobID, err)
+			continue
 		}
+		res.deleted++
 	}
+	return res
 }
 
 // deleteVMCheckpointsForRP removes any libvirt checkpoints recorded in the

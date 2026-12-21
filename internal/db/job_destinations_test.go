@@ -394,3 +394,69 @@ func TestJobDestinationsAggregateAndQueries(t *testing.T) {
 		t.Errorf("expected error from ListRestorePointsForDest on closed DB")
 	}
 }
+
+// TestListRestorePointDestIDsForJob covers #857: the distinct Destinations
+// that hold a Job's Restore Points, including a former Primary and an
+// unbackfilled row that falls back to the Job's current Primary.
+func TestListRestorePointDestIDsForJob(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "vault.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	ctx := t.Context()
+
+	newDest := func(name string) int64 {
+		t.Helper()
+		id, err := d.CreateStorageDestination(StorageDestination{Name: name, Type: "local", Config: `{"path":"/tmp/` + name + `"}`})
+		if err != nil {
+			t.Fatalf("CreateStorageDestination(%s): %v", name, err)
+		}
+		return id
+	}
+	destA, destB, destC := newDest("a"), newDest("b"), newDest("c")
+	jobID, err := d.CreateJob(Job{Name: "job-dests", StorageDestID: destB})
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	otherJob, err := d.CreateJob(Job{Name: "other", StorageDestID: destC})
+	if err != nil {
+		t.Fatalf("CreateJob(other): %v", err)
+	}
+
+	if got, err := d.ListRestorePointDestIDsForJob(ctx, jobID); err != nil || len(got) != 0 {
+		t.Fatalf("no points: got %v, %v; want empty", got, err)
+	}
+
+	addRP := func(job, dest int64, path string) {
+		t.Helper()
+		runID, err := d.CreateJobRun(JobRun{JobID: job, Status: "completed", BackupType: "full"})
+		if err != nil {
+			t.Fatalf("CreateJobRun: %v", err)
+		}
+		if _, err := d.Exec(`INSERT INTO restore_points (job_run_id, job_id, storage_dest_id, backup_type, storage_path, metadata) VALUES (?, ?, ?, 'full', ?, '{}')`,
+			runID, job, dest, path); err != nil {
+			t.Fatalf("insert rp: %v", err)
+		}
+	}
+	addRP(jobID, destA, "job-dests/1")
+	addRP(jobID, destA, "job-dests/2")
+	addRP(jobID, 0, "job-dests/3") // unbackfilled: falls back to the Job's Primary (B)
+	addRP(otherJob, destC, "other/1")
+
+	got, err := d.ListRestorePointDestIDsForJob(ctx, jobID)
+	if err != nil {
+		t.Fatalf("ListRestorePointDestIDsForJob: %v", err)
+	}
+	want := []int64{destA, destB}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("ListRestorePointDestIDsForJob = %v, want %v", got, want)
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := d.ListRestorePointDestIDsForJob(ctx, jobID); err == nil {
+		t.Fatal("ListRestorePointDestIDsForJob on a closed database: want an error")
+	}
+}
