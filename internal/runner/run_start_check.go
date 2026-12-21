@@ -98,7 +98,7 @@ func (r *Runner) cancelRunStartCheck(jobID int64) bool {
 }
 
 // withdrawRunStartCancel stops CancelJob reaching the run through its
-// pre-run cancel, before the run takes a step it cannot take back. It
+// pre-run cancel, before the run records its end. It
 // reports false when a cancel already landed: the run must then stop
 // without recording anything.
 func (r *Runner) withdrawRunStartCancel(ctx context.Context) bool {
@@ -106,6 +106,42 @@ func (r *Runner) withdrawRunStartCancel(ctx context.Context) bool {
 	r.startCheckJobID, r.startCheckCancel = 0, nil
 	r.cancelMu.Unlock()
 	return ctx.Err() == nil
+}
+
+// recordRunHandingOverCancel records the run and, in the same critical
+// section, hands CancelJob over from the run's pre-run cancel to its
+// recorded-run cancel, so Cancel works at every point of the run (#971).
+// When a cancel already landed it records nothing and reports ok=false.
+func (r *Runner) recordRunHandingOverCancel(ctx context.Context, cancel context.CancelFunc, run db.JobRun) (runID int64, ok bool, err error) {
+	r.cancelMu.Lock()
+	defer r.cancelMu.Unlock()
+	r.startCheckJobID, r.startCheckCancel = 0, nil
+	if ctx.Err() != nil {
+		return 0, false, nil
+	}
+	runID, err = r.db.CreateJobRun(run)
+	if err != nil {
+		return 0, false, err
+	}
+	r.cancelFn, r.cancellingJobID, r.cancellingRunID = cancel, run.JobID, runID
+	r.statusMu.Lock()
+	if r.currentRun != nil && r.currentRun.JobID == run.JobID {
+		r.currentRun.RunID = runID
+	}
+	r.statusMu.Unlock()
+	return runID, true, nil
+}
+
+// showRecordedRun replaces the Status with the recorded run's, keeping an
+// operator cancel that already landed so the run ends as one (#971).
+func (r *Runner) showRecordedRun(s *RunStatus) {
+	r.statusMu.Lock()
+	if r.currentRun != nil && r.currentRun.Cancelling && r.currentRun.RunID == s.RunID {
+		s.Cancelling = true
+	}
+	r.currentRun = s
+	r.statusMu.Unlock()
+	r.progress.reset()
 }
 
 // announceRunStartChecks shows the run as running, in the

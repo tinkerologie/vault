@@ -170,15 +170,14 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		runBackupType = targets[0].bt.BackupType
 	}
 
-	// Stale-item detection (#119 / #138). It can record a failed run, so
-	// a cancel that already landed stops the run first.
-	if !r.withdrawRunStartCancel(ctx) {
-		log.Printf("runner: job %d was cancelled before it started — skipping run", jobID)
-		return
-	}
-	var ok bool
-	items, ok = r.filterStaleItems(job, items, runBackupType, opts, targets)
+	// Stale-item detection (#119 / #138). It follows the run's ctx: a
+	// cancel there records nothing (#971).
+	items, commitStaleItems, ok := r.filterStaleItems(ctx, job, items, runBackupType, opts, targets)
 	if !ok {
+		if ctx.Err() != nil {
+			log.Printf("runner: job %d was cancelled while it prepared — skipping run", jobID)
+			return
+		}
 		// It recorded a failed run and announced its end.
 		endAnnounced = true
 		return
@@ -196,7 +195,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		}
 	}
 	if needFormatPrecheck {
-		effectiveFormats := r.resolveEffectiveContainerImageFormats(context.Background(), job, items)
+		effectiveFormats := r.resolveEffectiveContainerImageFormats(ctx, job, items)
 		for _, t := range healthy {
 			if t.dest.DedupEnabled || t.bt.BackupType == "full" || t.bt.ParentRP == nil {
 				continue
@@ -223,13 +222,27 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		RetryAttempt: opts.retryAttempt,
 		RetryOfRunID: opts.retryOfRunIDPtr(),
 	}
-	runID, err := r.db.CreateJobRun(run)
+	// Recording the run hands CancelJob over to the recorded run without a
+	// gap; a cancel that already landed stops the run unrecorded (#971).
+	runID, ok, err := r.recordRunHandingOverCancel(ctx, cancel, run)
 	if err != nil {
 		log.Printf("runner: failed to create job run for job %d: %v", jobID, err)
 		return
 	}
+	if !ok {
+		log.Printf("runner: job %d was cancelled while it prepared — skipping run", jobID)
+		return
+	}
+	defer func() {
+		r.cancelMu.Lock()
+		r.cancelFn = nil
+		r.cancellingJobID = 0
+		r.cancellingRunID = 0
+		r.cancelMu.Unlock()
+	}()
 	run.ID = runID
 	recorded = true
+	commitStaleItems()
 	jobStart := time.Now().UTC()
 	defer r.forgetHealthGroup(runID)
 	for _, note := range promotionNotes {
@@ -273,19 +286,6 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	runDiag := r.newRunDiag(runID)
 	ctx = storage.WithDiagStats(ctx, runDiag)
 	ctx = r.withProgressReporter(ctx)
-
-	r.cancelMu.Lock()
-	r.cancelFn = cancel
-	r.cancellingJobID = jobID
-	r.cancellingRunID = runID
-	r.cancelMu.Unlock()
-	defer func() {
-		r.cancelMu.Lock()
-		r.cancelFn = nil
-		r.cancellingJobID = 0
-		r.cancellingRunID = 0
-		r.cancelMu.Unlock()
-	}()
 
 	defer func() {
 		r.setRunStatus(nil)
@@ -337,7 +337,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		"items_total":  itemsToBackUp,
 		"destinations": destNames,
 	})
-	r.setRunStatus(&RunStatus{
+	r.showRecordedRun(&RunStatus{
 		Active:     true,
 		JobID:      jobID,
 		RunID:      runID,
@@ -379,11 +379,13 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		t.basePath = uniqueRunPath(t.dest, fmt.Sprintf("%s/%s", job.Name, timestamp), runID)
 	}
 
-	// Resolve encryption passphrase if job has age encryption enabled.
+	// Resolve encryption passphrase if job has age encryption enabled. A run
+	// the operator already cancelled skips this failure and the pre-script:
+	// it captures nothing and ends as an operator cancel (#971).
 	var encryptPassphrase string
 	if job.Encryption == "age" {
 		encryptPassphrase = r.resolvePassphrase()
-		if encryptPassphrase == "" {
+		if encryptPassphrase == "" && ctx.Err() == nil {
 			r.failAllHealthyTargets(runID, healthy, "encryption enabled but no passphrase configured in settings")
 			run.Status = "failed"
 			run.Log = "Encryption enabled but no passphrase configured in settings\n"
@@ -398,7 +400,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}
 
 	// Execute pre-script if configured.
-	if job.PreScript != "" {
+	if job.PreScript != "" && ctx.Err() == nil {
 		output, err := runScript(job.PreScript, defaultScriptTimeout, scriptContextEnv(job, runID, "starting"))
 		if err != nil {
 			r.failAllHealthyTargets(runID, healthy, fmt.Sprintf("pre-script failed: %v", err))
