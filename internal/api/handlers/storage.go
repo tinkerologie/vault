@@ -376,7 +376,7 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusServiceUnavailable, "runner not configured")
 			return
 		}
-		if err := h.runner.CleanupStorageDestination(dest); err != nil {
+		if err := h.runner.CleanupStorageDestinationHeld(dest); err != nil {
 			if errors.Is(err, runner.ErrCleanupUnavailable) {
 				respondError(w, http.StatusBadRequest, fmt.Sprintf("cannot delete backup files: %v. Nothing was deleted; delete the destination with \"Keep backup files\" instead", err))
 				return

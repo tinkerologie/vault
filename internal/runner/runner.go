@@ -7755,11 +7755,25 @@ func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.Stor
 // a joined error describing every refusal or failed delete
 // otherwise (nil when the cleanup was complete).
 //
-// The caller must hold maintlock.TryExclusiveDestination for dest.ID from
-// before this call until the Destination record is deleted, so no import,
-// sync or Backup Run can use the Destination between the file cleanup and
-// the record delete (#857).
+// It claims the Destination exclusively (ADR 0006) for the cleanup and
+// returns ErrCleanupUnavailable while an import, sync or Backup Run holds it.
+// A caller that must keep the claim past the cleanup, such as a Destination
+// delete, holds it itself and calls CleanupStorageDestinationHeld.
 func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
+	release, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
+	if !claimed {
+		return fmt.Errorf("%w: %w", ErrCleanupUnavailable, errDestinationAdopting)
+	}
+	defer release()
+	return r.CleanupStorageDestinationHeld(dest)
+}
+
+// CleanupStorageDestinationHeld is CleanupStorageDestination for a caller
+// that already holds maintlock.TryExclusiveDestination for dest.ID, and keeps
+// holding it until the Destination record is deleted, so no import, sync or
+// Backup Run can use the Destination between the file cleanup and the record
+// delete (#857).
+func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error {
 	if dest.IsReadOnlyLegacy() {
 		return fmt.Errorf("%w: read-only legacy storage destination %q cannot have its files deleted", ErrCleanupUnavailable, dest.Name)
 	}
