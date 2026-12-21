@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // A Job with a Secondary Destination whose only healthy Destination is a
@@ -92,4 +94,68 @@ func newDedupTestRunner(t *testing.T) (*Runner, *db.DB) {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	return New(d, nil, bytes.Repeat([]byte{0xcd}, 32)), d
+}
+
+// A run cancelled after item one reached the Destination writes a
+// manifest.json that lists item one only. Standalone recovery (`vault
+// recover`, internal/recovery) lists a Restore Point's items from that
+// manifest through ScanManifests, so it must not offer item two, which this
+// Restore Point holds no data for (#951, PR #964).
+func TestCancelledRunRecoveryManifestListsOnlyDeliveredItems(t *testing.T) {
+	r, d, _ := setupTestRunner(t)
+	dir := filepath.Join(t.TempDir(), "p")
+	dest := createLocalDestWithMode(t, d, "cancel-manifest", dir, false)
+	jobID, err := d.CreateJob(db.Job{Name: "cancel-manifest", Enabled: true, BackupTypeChain: "full", StorageDestID: dest.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		allItems []db.JobItem
+		captured []capturedItemEntry
+	)
+	for _, name := range []string{"one", "two"} {
+		stage := t.TempDir()
+		if err := os.WriteFile(filepath.Join(stage, "data.tar"), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		item := db.JobItem{JobID: jobID, ItemName: name, ItemType: "folder", Settings: `{"path":"/mnt/user/` + name + `"}`}
+		allItems = append(allItems, item)
+		captured = append(captured, capturedItemEntry{
+			engineItem: engine.BackupItem{Name: name, Type: "folder"}, dbItem: item,
+			tmpDir: stage, fullCapture: true, result: &engine.BackupResult{Files: []engine.BackupFile{{Name: "data.tar", Size: int64(len(name))}}},
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target := &fanoutTarget{dest: dest, role: db.JobRunDestRolePrimary, basePath: "cancel-manifest/run", bt: backupTypeResult{BackupType: "full"},
+		itemFinished: func(fanoutItemKey, int64, string) { cancel() }}
+	r.deliverCapturedItemsToDest(ctx, db.Job{ID: jobID, Name: "cancel-manifest"}, allItems, runID, "2026-12-21_000000", "", nil, captured, 0, 0, 0, target, 1)
+	r.WaitForBackgroundWork()
+
+	if target.status != "cancelled" || target.restorePointID == 0 {
+		t.Fatalf("target status=%q restorePointID=%d; want cancelled with a Restore Point", target.status, target.restorePointID)
+	}
+	adapter, err := storage.NewAdapter("local", dest.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifests, err := ScanManifests(adapter, d, dest.ID, nil, "")
+	if err != nil || len(manifests) != 1 {
+		t.Fatalf("ScanManifests = %d manifests, %v; want 1", len(manifests), err)
+	}
+	var names []string
+	items, _ := manifests[0]["items"].([]any)
+	for _, raw := range items {
+		if it, ok := raw.(map[string]any); ok {
+			name, _ := it["name"].(string)
+			names = append(names, name)
+		}
+	}
+	if len(names) != 1 || names[0] != "one" {
+		t.Fatalf("recovery manifest items = %v; want only the delivered item [one]", names)
+	}
 }

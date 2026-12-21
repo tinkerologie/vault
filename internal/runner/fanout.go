@@ -2067,8 +2067,15 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			if localBT != "full" && parentID > 0 && t.bt.ParentRP != nil && t.bt.ParentRP.StoragePath != "" {
 				manifestImg.parentStoragePath = t.bt.ParentRP.StoragePath
 			}
+			manifestItems := allItems
+			if ctx.Err() != nil {
+				// A cancelled run's Restore Point holds only the items that
+				// reached this Destination; standalone recovery lists the
+				// manifest's items, so it must not name the others.
+				manifestItems = deliveredJobItems(allItems, t.deliveredItems)
+			}
 			r.runFinalizationStep(fmt.Sprintf("manifest-dest-%d", localDest.ID), job.ID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
-				r.writeManifest(stepCtx, localDest, localBase, job, allItems, runID, localBT, localDone, localFailed, localSize, d.itemChecksums, d.itemManifests, timestamp, encryptPassphrase, manifestImg)
+				r.writeManifest(stepCtx, localDest, localBase, job, manifestItems, runID, localBT, localDone, localFailed, localSize, d.itemChecksums, d.itemManifests, timestamp, encryptPassphrase, manifestImg)
 			})
 		}
 	}
@@ -2094,6 +2101,18 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			"size_bytes":       t.sizeBytes,
 			"error":            t.errMsg,
 		})
+}
+
+// deliveredJobItems returns the items of items that reached a Destination,
+// in Job order.
+func deliveredJobItems(items []db.JobItem, delivered map[fanoutItemKey]int64) []db.JobItem {
+	out := make([]db.JobItem, 0, len(delivered))
+	for _, it := range items {
+		if _, ok := delivered[fanoutItemKey{itemType: it.ItemType, itemName: it.ItemName}]; ok {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 // deliverStagedItemDedup streams a single frozen staged item into a
