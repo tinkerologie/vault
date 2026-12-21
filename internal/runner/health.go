@@ -49,7 +49,9 @@ func healthCheckActivity(dest db.StorageDestination, status, errMsg string, dura
 // Read-only legacy Destinations (e.g. imported AppData Backup folders) are
 // skipped so Vault never writes probe files into them and never records
 // health-check failures or trips circuit breakers if the old folder is
-// removed from disk.
+// removed from disk. On-demand Destinations (#961) are skipped too: they
+// may be powered off between backup windows, and each Backup Run checks
+// them afresh when it starts.
 // Suitable for scheduling daily; the runner's job mutex is NOT taken, so
 // health checks never block scheduled backups.
 //
@@ -70,6 +72,10 @@ func (r *Runner) RunHealthChecks() {
 			if r.clearStaleLegacyHealth(dest) {
 				clearedLegacy = true
 			}
+			continue
+		}
+		if dest.HealthCheckOnDemand {
+			// On demand (#961): checked only at run start or by Check now.
 			continue
 		}
 		checkable = append(checkable, dest)

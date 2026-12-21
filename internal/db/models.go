@@ -497,9 +497,14 @@ type StorageDestination struct {
 	MigrationSource string `json:"migration_source,omitempty"`
 	// CountsAsOffsite overrides whether Restore Points here count as an
 	// offsite copy (#785). nil uses the backend default; see IsOffsite.
-	CountsAsOffsite *bool     `json:"counts_as_offsite"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	CountsAsOffsite *bool `json:"counts_as_offsite"`
+	// HealthCheckOnDemand turns off the periodic background health check for
+	// this Destination (#961), for storage that is powered off between
+	// backup windows. Its health is then checked only when a run starts or
+	// the operator asks.
+	HealthCheckOnDemand bool      `json:"health_check_on_demand"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // offsiteBackendTypes are the backends that default to an offsite copy: they

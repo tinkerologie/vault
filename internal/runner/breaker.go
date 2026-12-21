@@ -11,7 +11,9 @@ import (
 // Breaker is a per-destination circuit breaker.
 //
 // Closed: requests pass.
-// Open:   runner.RunJob short-circuits with a "skipped" run.
+// Open: a failed run schedules no automatic retry into the Destination. A
+// Backup Run still checks it afresh when it starts and uses it if it
+// answers (#961).
 //
 // Closed -> Open transition fires when consecutive_failures (persisted on
 // storage_destinations) reaches failThreshold.

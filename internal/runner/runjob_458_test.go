@@ -130,6 +130,7 @@ func d458ActivityText(t *testing.T, d *db.DB) string {
 // retry and a breaker failure, without ever creating a running run.
 func TestRunJob458PreflightFailureRecordsSkippedRun(t *testing.T) {
 	r, d := newTestRunner(t)
+	r.sleep = func(context.Context, time.Duration) error { return nil } // skip the run-start backoff (#961)
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
 	jobID := d458Seed(t, d, missing, d458Job{
 		job:   db.Job{RetryMaxOverride: new(int64(3))},
@@ -142,7 +143,7 @@ func TestRunJob458PreflightFailureRecordsSkippedRun(t *testing.T) {
 	if run.Status != "skipped" {
 		t.Fatalf("status = %q, want skipped", run.Status)
 	}
-	if !strings.Contains(run.Log, "Destination unavailable:") || !strings.Contains(run.Log, "pre-flight check failed") {
+	if !strings.Contains(run.Log, "Destination unavailable:") || !strings.Contains(run.Log, "offline at run start") {
 		t.Errorf("log = %q, want pre-flight failure", run.Log)
 	}
 	if run.RetryNextAt == nil {

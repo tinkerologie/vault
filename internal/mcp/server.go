@@ -802,6 +802,8 @@ type createStorageInput struct {
 	Type            string `json:"type"`
 	Config          string `json:"config"`
 	CountsAsOffsite *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit for the backend default (local no, remote yes)"`
+	// HealthCheckOnDemand skips the periodic health check (#961).
+	HealthCheckOnDemand bool `json:"health_check_on_demand,omitempty" jsonschema:"true to skip the periodic background health check, for storage powered off between backup windows; each Backup Run still checks it when it starts"`
 }
 
 // addCreateStorageTool registers create_storage. The config is validated by
@@ -812,10 +814,11 @@ func (s *MCPServer) addCreateStorageTool() {
 		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp. Config is a JSON string with the backend-specific configuration.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input createStorageInput) (*mcp.CallToolResult, any, error) {
 		dest := db.StorageDestination{
-			Name:            input.Name,
-			Type:            input.Type,
-			Config:          input.Config,
-			CountsAsOffsite: input.CountsAsOffsite,
+			Name:                input.Name,
+			Type:                input.Type,
+			Config:              input.Config,
+			CountsAsOffsite:     input.CountsAsOffsite,
+			HealthCheckOnDemand: input.HealthCheckOnDemand,
 		}
 		// Validate like the REST API does, so an unsafe local root (#514)
 		// or a broken config is never persisted.
@@ -838,6 +841,7 @@ type updateStorageInput struct {
 	Config               string `json:"config,omitempty"`
 	CountsAsOffsite      *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit to keep the current setting"`
 	ResetCountsAsOffsite bool   `json:"reset_counts_as_offsite,omitempty" jsonschema:"set true to clear the counts_as_offsite override and use the backend default; cannot be combined with counts_as_offsite"`
+	HealthCheckOnDemand  *bool  `json:"health_check_on_demand,omitempty" jsonschema:"true to skip the periodic background health check (each Backup Run still checks the destination when it starts), false to check it periodically again; omit to keep the current setting"`
 }
 
 // addUpdateStorageTool registers update_storage. A changed type or config is
@@ -889,8 +893,20 @@ func (s *MCPServer) addUpdateStorageTool() {
 				return nil, nil, fmt.Errorf("invalid storage config: %w", err)
 			}
 		}
+		turnedOnDemand := false
+		if input.HealthCheckOnDemand != nil {
+			turnedOnDemand = *input.HealthCheckOnDemand && !dest.HealthCheckOnDemand
+			dest.HealthCheckOnDemand = *input.HealthCheckOnDemand
+		}
 		if err := s.db.UpdateStorageDestination(dest); err != nil {
 			return nil, nil, fmt.Errorf("updating storage %d: %w", input.ID, err)
+		}
+		if turnedOnDemand {
+			// The periodic check no longer runs, so the failure and breaker
+			// it left would never clear on their own (#961).
+			if err := s.db.ClearStorageDestinationHealth(input.ID); err != nil {
+				return nil, nil, fmt.Errorf("clearing health of storage %d: %w", input.ID, err)
+			}
 		}
 		r, _ := textResult(map[string]any{"message": "storage updated", "id": input.ID})
 		return r, nil, nil

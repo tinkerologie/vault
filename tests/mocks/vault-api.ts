@@ -103,12 +103,14 @@ export interface MockStorageDestination {
   backup_database_enabled?: boolean;
   stage_beside_destination?: boolean;
   counts_as_offsite?: boolean | null;
+  health_check_on_demand?: boolean;
   offsite?: boolean;
   last_health_check_at?: string;
   last_health_check_status?: string;
   last_health_check_error?: string;
   breaker_state?: string;
   breaker_opened_at?: string;
+  consecutive_failures?: number;
   capacity?: MockCapacity | null;
 }
 
@@ -1467,6 +1469,14 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       if (method === 'PUT') {
         const payload = request.postDataJSON();
         if (!existingStorage) return route.fulfill({ status: 404, json: { error: 'storage destination not found' } });
+        // Turning on on-demand health checks clears the periodic check's
+        // stale failure and breaker, as on the daemon (#961).
+        if (payload.health_check_on_demand === true && !existingStorage.health_check_on_demand) {
+          Object.assign(existingStorage, {
+            last_health_check_at: undefined, last_health_check_status: '', last_health_check_error: '',
+            consecutive_failures: 0, breaker_state: 'closed', breaker_opened_at: undefined,
+          });
+        }
         Object.assign(existingStorage, payload);
         return route.fulfill({ json: daemonStorage(existingStorage as unknown as Record<string, unknown>) });
       }
@@ -1507,6 +1517,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           backup_database_enabled: !!payload.backup_database_enabled,
           stage_beside_destination: !!payload.stage_beside_destination,
           counts_as_offsite: typeof payload.counts_as_offsite === 'boolean' ? payload.counts_as_offsite : null,
+          health_check_on_demand: !!payload.health_check_on_demand,
           offsite: typeof payload.counts_as_offsite === 'boolean'
             ? payload.counts_as_offsite
             : ['s3', 'sftp', 'webdav', 'smb', 'nfs'].includes(payload.type),

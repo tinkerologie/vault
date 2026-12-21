@@ -55,9 +55,15 @@ export function mergeRunCounts(sample, summary) {
   }
 }
 
-/** Names of destinations whose health check failed or whose breaker is open. */
+/**
+ * Names of destinations whose health check failed or whose breaker is open.
+ * An on-demand destination (#961) may be powered off between backups, so a
+ * failed check alone does not count for it; an open breaker still does.
+ */
 export function unhealthyStorage(storage) {
-  return (storage || []).filter((dest) => dest.last_health_check_status === 'failed' || dest.breaker_state === 'open').map((dest) => dest.name)
+  return (storage || [])
+    .filter((dest) => (dest.last_health_check_status === 'failed' && !dest.health_check_on_demand) || dest.breaker_state === 'open')
+    .map((dest) => dest.name)
 }
 
 /**

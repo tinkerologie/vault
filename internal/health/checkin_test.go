@@ -393,3 +393,32 @@ func TestCheckInIgnoresRestoreDrillFailedAnomalies(t *testing.T) {
 		t.Fatalf("failed drill counted against the check-in: %+v", p)
 	}
 }
+
+// An on-demand Destination (#961) is often powered off, so a failed health
+// check alone does not make the posture unhealthy; an open breaker, which
+// only repeated failed runs or checks can trip, still does.
+func TestCheckInOnDemandDestinationIgnoresFailedHealthCheck(t *testing.T) {
+	f := newCheckInFixture(t)
+	a := f.job("Appdata", nil)
+	f.run(a, "completed", time.Hour, nil)
+	dest, err := f.d.GetStorageDestination(f.dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest.HealthCheckOnDemand = true
+	if err := f.d.UpdateStorageDestination(dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.UpdateStorageDestinationHealth(f.dest, "failed", "no route to host"); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{}); !p.Healthy() {
+		t.Fatalf("on-demand destination's failed check counted: %+v", p)
+	}
+	if err := f.d.OpenBreaker(f.dest, 5); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.eval(CheckInOptions{}); p.Healthy() || !slices.Equal(p.UnhealthyDestinations, []string{"NAS"}) {
+		t.Fatalf("on-demand destination's open breaker not counted: %+v", p)
+	}
+}

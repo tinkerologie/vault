@@ -1,10 +1,13 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dms"
@@ -93,10 +96,14 @@ func TestAllItemsMissingIsAFinalFailure(t *testing.T) {
 }
 
 func TestBreakerSkipOfAFirstAttemptIsReportedAsSkipped(t *testing.T) {
-	r, database, storageDir := setupTestRunner(t)
+	r, database, _ := setupTestRunner(t)
+	r.sleep = func(context.Context, time.Duration) error { return nil }
 	sw := &recordingSwitch{}
 	r.SetDeadMansSwitch(sw)
-	jobID := d458Seed(t, database, storageDir, d458Job{
+	// An open breaker alone no longer skips a run (#961): the Destination
+	// must also be offline at run start.
+	offline := filepath.Join(t.TempDir(), "offline")
+	jobID := d458Seed(t, database, offline, d458Job{
 		job:   db.Job{Name: "skipped", Compression: "none", Encryption: "none"},
 		items: []db.JobItem{d458FolderItem(t, "skip-source")},
 	})
@@ -135,6 +142,11 @@ func TestBreakerSkippedRetryClosesTheChain(t *testing.T) {
 	if err := database.OpenBreaker(job.StorageDestID, 5); err != nil {
 		t.Fatal(err)
 	}
+	// The Destination is offline when the retry starts (#961).
+	r.sleep = func(context.Context, time.Duration) error { return nil }
+	if err := os.RemoveAll(storageDir); err != nil {
+		t.Fatal(err)
+	}
 	r.RunJobRetry(jobID, failedRun.ID, 1)
 	if len(sw.finished) != 2 {
 		t.Fatalf("finished = %+v", sw.finished)
@@ -146,6 +158,7 @@ func TestBreakerSkippedRetryClosesTheChain(t *testing.T) {
 
 func TestPreflightSkippedFinalRetryClosesTheChain(t *testing.T) {
 	r, d := newTestRunner(t)
+	r.sleep = func(context.Context, time.Duration) error { return nil } // skip the run-start backoff (#961)
 	sw := &recordingSwitch{}
 	r.SetDeadMansSwitch(sw)
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
