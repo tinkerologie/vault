@@ -657,9 +657,5 @@ func charDiffs(mode charMode, dedupEnabled bool, outcome charOutcome) []charDiff
 	if outcome == charAllFail {
 		diffs = append(diffs, charDiff{path: charPathSingle, field: "DestOutcomes", got: "", ticket: "#953"})
 	}
-	// Fan-out records no Restore Point for items protected before a cancel.
-	if outcome == charCancelled {
-		diffs = append(diffs, charDiff{path: charPathFanout, field: "RestorePoints", got: "0,0", ticket: "#954"})
-	}
 	return diffs
 }

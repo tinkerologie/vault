@@ -152,16 +152,16 @@ func TestFanoutDedupMissingParentManifestGuardsIncremental(t *testing.T) {
 		tmpDir:     stageDir,
 	}
 	// C1: ParentRP has no manifest ID -> explicit error.
-	if _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, tDedupNoManifest, false); err == nil || !strings.Contains(err.Error(), "requires parent manifest") {
+	if _, _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, tDedupNoManifest, false); err == nil || !strings.Contains(err.Error(), "requires parent manifest") {
 		t.Fatalf("expected explicit error when incremental dedup has no parent manifest, got %v", err)
 	}
 	// C2: ParentRP points to a manifest ID that does not exist in repo -> explicit load error.
-	if _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, tDedupEarliest, false); err == nil || !strings.Contains(err.Error(), "load parent manifest") {
+	if _, _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, tDedupEarliest, false); err == nil || !strings.Contains(err.Error(), "load parent manifest") {
 		t.Fatalf("expected explicit load error when parent manifest is missing from repo, got %v", err)
 	}
 	// C3: Adapter error (bad dest type) returns adapter error.
 	badDestTarget := &fanoutTarget{dest: db.StorageDestination{ID: 99, Name: "bad", Type: "unknown-driver", Config: "{}"}}
-	if _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, badDestTarget, false); err == nil || !strings.Contains(err.Error(), "adapter:") {
+	if _, _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, badDestTarget, false); err == nil || !strings.Contains(err.Error(), "adapter:") {
 		t.Fatalf("expected adapter error, got %v", err)
 	}
 	// C4: Corrupt staging dir triggers chunk staged item error.
@@ -170,7 +170,7 @@ func TestFanoutDedupMissingParentManifestGuardsIncremental(t *testing.T) {
 		dbItem:     item,
 		tmpDir:     t.TempDir(), // no data.tar
 	}
-	if _, _, _, err := r.deliverStagedItemDedup(ctx, 1, fullEntryBadStage, tDedupNoManifest, false); err == nil || !strings.Contains(err.Error(), "chunk staged item") {
+	if _, _, _, _, err := r.deliverStagedItemDedup(ctx, 1, fullEntryBadStage, tDedupNoManifest, false); err == nil || !strings.Contains(err.Error(), "chunk staged item") {
 		t.Fatalf("expected chunk staged item error, got %v", err)
 	}
 }
@@ -304,7 +304,7 @@ func TestFanoutVMAndZFSDivergedAndSharedChains(t *testing.T) {
 			fullCapture: true,
 		},
 	}
-	r.deliverCapturedItemsToDest(ctx, job, nil, runID, "2026-12-10_010000", "", map[string]flash.Options{"Unraid Flash": {Scope: flash.ScopeConfig}}, captured, 0, 0, 0, target, 1)
+	r.deliverCapturedItemsToDest(ctx, job, nil, runID, "2026-12-10_010000", "", map[string]flash.Options{"Unraid Flash": {Scope: flash.ScopeConfig}}, captured, 0, 0, 0, target, 1, false)
 
 	if target.status != "completed" || target.restorePointID == 0 {
 		t.Fatalf("target delivery = status=%q rpID=%d err=%q", target.status, target.restorePointID, target.errMsg)
@@ -650,7 +650,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	_ = os.WriteFile(filepath.Join(okStage, "a.txt"), []byte("hi"), 0o600)
 	r.deliverCapturedItemsToDest(ctx, db.Job{ID: jobID, Name: "x"}, nil, runs[0].ID, "2026-12-10_000000", "", nil, []capturedItemEntry{
 		{engineItem: engine.BackupItem{Name: "a", Type: "folder"}, dbItem: db.JobItem{ItemName: "a", ItemType: "folder"}, tmpDir: okStage, result: &engine.BackupResult{}},
-	}, 0, 0, 0, partTarget, 1)
+	}, 0, 0, 0, partTarget, 1, false)
 	if partTarget.status != "failed" || partTarget.itemsFailed != 1 {
 		t.Fatalf("expected failed delivery target, got status=%q itemsFailed=%d", partTarget.status, partTarget.itemsFailed)
 	}
@@ -658,7 +658,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	cancelTarget := &fanoutTarget{dest: prim, role: db.JobRunDestRolePrimary, startedAt: time.Now().UTC()}
 	r.deliverCapturedItemsToDest(cancelCtx, db.Job{ID: jobID, Name: "x"}, nil, runs[0].ID, "2026-12-10_000000", "", nil, []capturedItemEntry{
 		{engineItem: engine.BackupItem{Name: "a", Type: "folder"}, dbItem: db.JobItem{ItemName: "a", ItemType: "folder"}, tmpDir: okStage},
-	}, 0, 0, 0, cancelTarget, 1)
+	}, 0, 0, 0, cancelTarget, 1, false)
 	if cancelTarget.status != "cancelled" {
 		t.Fatalf("expected cancelled delivery target, got %q", cancelTarget.status)
 	}
@@ -997,7 +997,7 @@ func TestFanoutIncrementalClassicPlusDedupLoadsParentManifest(t *testing.T) {
 	// Also cover openDedupRepoContext error path (no serverKey & no passphrase).
 	rNoKey, _, _ := setupTestRunner(t)
 	rNoKey.serverKey = nil
-	if _, _, _, err := rNoKey.deliverStagedItemDedup(ctx, 1, capturedItemEntry{dbItem: db.JobItem{ItemName: "docs", ItemType: "folder"}}, &fanoutTarget{dest: dedupSec}, false); err == nil || !strings.Contains(err.Error(), "open dedup repo") {
+	if _, _, _, _, err := rNoKey.deliverStagedItemDedup(ctx, 1, capturedItemEntry{dbItem: db.JobItem{ItemName: "docs", ItemType: "folder"}}, &fanoutTarget{dest: dedupSec}, false); err == nil || !strings.Contains(err.Error(), "open dedup repo") {
 		t.Fatalf("expected open dedup repo error with missing key, got %v", err)
 	}
 }
@@ -1329,7 +1329,9 @@ func TestFanoutEmitsItemBackupDonePerItem(t *testing.T) {
 			t.Fatalf("expected exactly 1 item_backup_done for %q, got %d (%+v)", name, len(doneByName[name]), doneByName[name])
 		}
 	}
-	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) || doneByName["docs"][0]["items_failed"] != float64(2) {
+	// docs is done as soon as both Destinations have it (#954): only the
+	// capture failure is known then, so items_failed is still 1.
+	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) || doneByName["docs"][0]["items_failed"] != float64(1) {
 		t.Errorf("docs item_backup_done = %+v", doneByName["docs"][0])
 	}
 	if doneByName["deliver-fail"][0]["status"] != "failed" || doneByName["deliver-fail"][0]["items_failed"] != float64(2) || doneByName["deliver-fail"][0]["error"] == "" {
