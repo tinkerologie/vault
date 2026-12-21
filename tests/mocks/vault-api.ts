@@ -585,6 +585,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
   let jobsList = options.jobs ?? createInitialMockJobs();
   let drillTargets: MockDrillTarget[] = (options.drillTargets ?? []).map((t) => ({ ...t }));
   let nextDrillTargetId = drillTargets.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+  // The containers GET /containers discovers, as Docker would describe them
+  // to the Drill Target checks (#856).
+  const mockDrillContainers = (): Record<string, { id: string; kind: string; image: string }> => ({
+    postgres: { id: 'c0ffee0003', kind: 'postgres', image: 'postgres:15' },
+    ...Object.fromEntries((options.extraContainers ?? []).map((n, i) => [n, { id: `c0ffee1${String(i).padStart(3, '0')}`, kind: mockImageKind(`${n}:latest`), image: `${n}:latest` }])),
+  });
   let storageList = options.storage ?? createInitialMockStorage();
   let nextJobId = 3;
   let nextStorageId = 4;
@@ -1695,6 +1701,20 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     }
 
     // Restore Drills (internal/api/handlers/drills.go, drill_targets.go)
+    if (path === '/api/v1/recovery/drill-targets/candidates' && method === 'GET') {
+      if (options.replica) return route.fulfill({ json: { available: false, candidates: [] } });
+      const backedUp = new Set(jobsList.flatMap((j) => (j.items ?? []).filter((it) => it.item_type === 'container').map((it) => it.item_name)));
+      const candidates = Object.entries(mockDrillContainers())
+        .filter(([, c]) => DRILL_KINDS.includes(c.kind))
+        .map(([name, c]) => {
+          let reason = '';
+          if (drillTargets.some((t) => t.container_name === name)) reason = 'it is already a drill target';
+          else if (backedUp.has(name)) reason = 'a Job backs it up; a drill would replace data that is being backed up';
+          return { container_name: name, db_kind: c.kind, eligible: reason === '', reason };
+        })
+        .sort((a, b) => a.container_name.localeCompare(b.container_name));
+      return route.fulfill({ json: { available: true, candidates } });
+    }
     if (path === '/api/v1/recovery/drills' && method === 'GET') {
       const items = options.recoveryDrillItems ?? [];
       const jobIds = [...new Set(items.map((it) => Number(it.job_id)))];
@@ -1734,11 +1754,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       }
       // The daemon asks Docker here (engine.CheckDrillTarget); the mock knows
       // only the discovered containers and their database_kind.
-      const known: Record<string, { id: string; kind: string; image: string }> = {
-        postgres: { id: 'c0ffee0003', kind: 'postgres', image: 'postgres:15' },
-        ...Object.fromEntries((options.extraContainers ?? []).map((n, i) => [n, { id: `c0ffee1${String(i).padStart(3, '0')}`, kind: mockImageKind(`${n}:latest`), image: `${n}:latest` }])),
-      };
-      const found = known[name];
+      const found = mockDrillContainers()[name];
       if (!found) return route.fulfill({ status: 422, json: { error: `${name} cannot be a drill target: no container named ${name} exists` } });
       if (!found.kind || drillFamily(found.kind) !== drillFamily(kind)) {
         return route.fulfill({ status: 422, json: { error: `${name} cannot be a drill target: it does not run a ${DRILL_KIND_LABELS[kind]} server (its image is ${found.image})` } });

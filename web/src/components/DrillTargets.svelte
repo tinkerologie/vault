@@ -8,17 +8,14 @@
   // starting a throwaway container. Adding one needs an explicit
   // confirmation; the server refuses a container a Job backs up and any
   // container whose data it cannot safely replace.
-  /** @type {{
-   *   containers?: Array<{ name: string, settings?: Record<string, any> }>,
-   *   readOnly?: boolean,
-   * }} */
-  let { containers = [], readOnly = false } = $props()
+  /** @type {{ readOnly?: boolean }} */
+  let { readOnly = false } = $props()
 
   /** @typedef {{ id: number, container_name: string, container_id: string, db_kind: string, confirmed_at: string, created_at: string }} DrillTarget */
 
   /** @type {Record<string, string>} */
   const LABELS = { postgres: 'PostgreSQL', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB', redis: 'Redis', valkey: 'Valkey' }
-  const KINDS = Object.keys(LABELS)
+  /** @typedef {{ container_name: string, db_kind: string, eligible: boolean, reason: string }} Candidate */
 
   const uid = $props.id()
   let targets = $state(/** @type {DrillTarget[]} */ ([]))
@@ -29,12 +26,16 @@
   let saving = $state(false)
   let error = $state('')
   let removing = $state(0)
+  let candidates = $state(/** @type {Candidate[]} */ ([]))
+  let dockerAvailable = $state(true)
+  let candidatesError = $state('')
 
-  // Database containers that are not targets yet.
+  // The server's database containers that are not targets yet; the ones it
+  // would refuse are shown disabled with its reason (#856).
   const choices = $derived(
-    containers
-      .filter((c) => KINDS.includes(c?.settings?.database_kind) && !targets.some((t) => t.container_name === c.name))
-      .map((c) => ({ name: c.name, kind: String(c.settings?.database_kind) })),
+    candidates
+      .filter((c) => !targets.some((t) => t.container_name === c.container_name))
+      .map((c) => ({ name: c.container_name, kind: c.db_kind, eligible: c.eligible, reason: c.reason })),
   )
 
   async function load() {
@@ -46,7 +47,22 @@
       loadError = `Could not load the drill targets: ${errorText(e) || 'request failed'}`
     }
   }
-  onMount(load)
+
+  async function loadCandidates() {
+    if (readOnly) return
+    try {
+      const res = await api.getDrillTargetCandidates()
+      dockerAvailable = res?.available !== false
+      candidates = res?.candidates || []
+      candidatesError = ''
+    } catch (e) {
+      candidatesError = `Could not list the containers: ${errorText(e) || 'request failed'}`
+    }
+  }
+  onMount(() => {
+    load()
+    loadCandidates()
+  })
 
   /** @param {unknown} e */
   function errorText(e) {
@@ -56,7 +72,7 @@
   /** @param {Event & { currentTarget: HTMLSelectElement }} e */
   function choose(e) {
     name = e.currentTarget.value
-    kind = choices.find((c) => c.name === name)?.kind || ''
+    kind = choices.find((c) => c.name === name && c.eligible)?.kind || ''
     confirmed = false
     error = ''
   }
@@ -73,6 +89,7 @@
       kind = ''
       confirmed = false
       await load()
+      await loadCandidates()
     } catch (err) {
       error = errorText(err) || 'Could not add the drill target'
     } finally {
@@ -87,6 +104,7 @@
     try {
       await api.deleteDrillTarget(t.id)
       await load()
+      await loadCandidates()
     } catch (err) {
       error = `Could not remove ${t.container_name}: ${errorText(err) || 'request failed'}`
     } finally {
@@ -134,7 +152,11 @@
   {#if !readOnly}
     <form class="border-t border-border pt-4 space-y-3" onsubmit={add}>
       <h3 class="text-sm font-medium text-text">Add a drill target</h3>
-      {#if choices.length === 0}
+      {#if candidatesError}
+        <p class="text-xs text-danger" role="alert">{candidatesError}</p>
+      {:else if !dockerAvailable}
+        <p class="text-xs text-text-dim">Docker is not available on this server, so no container can be added.</p>
+      {:else if choices.length === 0}
         <p class="text-xs text-text-dim">No database container is available. Create a container of the database to drill into first; Vault never creates one.</p>
       {:else}
         <div>
@@ -147,15 +169,26 @@
           >
             <option value="">Choose a container</option>
             {#each choices as c (c.name)}
-              <option value={c.name}>{c.name} ({LABELS[c.kind]})</option>
+              <option value={c.name} disabled={!c.eligible}>{c.name} ({LABELS[c.kind] || c.kind}){c.eligible ? '' : `: ${c.reason}`}</option>
             {/each}
           </select>
+          <p class="text-xs text-text-dim mt-1">
+            Give a target its own data: a named volume, or its own folder such as <code>/mnt/user/appdata/pg-drill</code>.
+            Vault refuses data that another container also mounts, including through a parent folder: a container that
+            mounts all of <code>/mnt</code>, such as a file manager or code editor a Job backs up, blocks every target whose
+            data is under <code>/mnt</code>, so use a named volume there.
+          </p>
         </div>
         {#if name}
           <label class="flex items-start gap-2 text-sm text-text">
             <input type="checkbox" bind:checked={confirmed} class="mt-1" />
             <span>I understand that every Restore Drill into {name} deletes its {LABELS[kind]} data and replaces it with a backup's.</span>
           </label>
+          <p class="text-xs text-text-dim">
+            After a drill, {name} holds the backed-up databases, including their users and passwords, as a real restore
+            would: a MySQL or MariaDB target answers to the backup's root password and a PostgreSQL target's own user may
+            take the backup's password, until the next drill sets it up again.
+          </p>
         {/if}
         <button
           type="submit"

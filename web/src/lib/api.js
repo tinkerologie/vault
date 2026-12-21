@@ -502,6 +502,8 @@ export const api = {
   addDrillTarget: (containerName, dbKind) =>
     request('POST', '/recovery/drill-targets', { container_name: containerName, db_kind: dbKind, confirm: true }),
   deleteDrillTarget: (id) => request('DELETE', `/recovery/drill-targets/${id}`),
+  // Database containers with whether each can be a Drill Target, and why not.
+  getDrillTargetCandidates: () => request('GET', '/recovery/drill-targets/candidates'),
   // Disaster recovery: audit configured storage/job-item paths against this
   // server's filesystem, then remap the ones that no longer exist.
   pathAudit: () => request('GET', '/recovery/path-audit'),

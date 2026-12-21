@@ -41,7 +41,15 @@ type targetDocker struct {
 	startAttaches string
 	// stopErr, disconnectErr and targetInspectErr fail those calls.
 	stopErr, disconnectErr, targetInspectErr error
+	// raw is the inspect's raw JSON, for fields the typed API dropped.
+	raw string
+	// listErr fails ContainerList.
+	listErr error
 }
+
+// generatedMAC is the MAC the fake Docker gives an endpoint connected without
+// one, as Docker generates a random one.
+var generatedMAC = network.HardwareAddr{0x02, 0x42, 0xac, 0x11, 0xff, 0x01}
 
 const targetID = "4c1d0000000000000000000000000000000000000000000000000000000000aa"
 
@@ -97,10 +105,15 @@ func (d *targetDocker) ContainerInspect(_ context.Context, ref string, _ client.
 	nets := map[string]*network.EndpointSettings{}
 	for n, ep := range d.nets {
 		cp := *ep
+		if !d.running {
+			// Docker 29 reports no MAC address for a stopped container's
+			// endpoints, configured or not, though it keeps it (#856).
+			cp.MacAddress = nil
+		}
 		nets[n] = &cp
 	}
 	c.NetworkSettings = &container.NetworkSettings{Networks: nets}
-	return client.ContainerInspectResult{Container: c}, nil
+	return client.ContainerInspectResult{Container: c, Raw: []byte(d.raw)}, nil
 }
 
 func (d *targetDocker) ContainerStop(_ context.Context, id string, o client.ContainerStopOptions) (client.ContainerStopResult, error) {
@@ -171,11 +184,18 @@ func (d *targetDocker) NetworkConnect(_ context.Context, n string, o client.Netw
 	if o.Container != d.target.ID || o.EndpointConfig == nil {
 		d.t.Errorf("connect %+v", o)
 	}
-	d.nets[n] = o.EndpointConfig
+	ep := *o.EndpointConfig
+	if len(ep.MacAddress) == 0 {
+		ep.MacAddress = slices.Clone(generatedMAC)
+	}
+	d.nets[n] = &ep
 	return client.NetworkConnectResult{}, nil
 }
 
 func (d *targetDocker) ContainerList(context.Context, client.ContainerListOptions) (client.ContainerListResult, error) {
+	if d.listErr != nil {
+		return client.ContainerListResult{}, d.listErr
+	}
 	return client.ContainerListResult{Items: d.list}, nil
 }
 
@@ -292,7 +312,6 @@ func TestDrillIntoTargetRestoresOnEveryExitPath(t *testing.T) {
 		wantStatus string
 		wantErr    string
 	}{
-		{name: "passed, target was stopped", running: false, wantStatus: DumpDrillPassed},
 		{name: "probe failed", running: true, wantStatus: DumpDrillFailed, wantErr: "smoke probe",
 			setup: func(d *targetDocker, _ context.CancelFunc) {
 				d.exec = func(cmd, env []string) (string, string, int) {
@@ -639,5 +658,87 @@ func TestDrillIntoTargetValkeyTargetForARedisDump(t *testing.T) {
 		if !slices.Contains(c.Env, "REDISCLI_AUTH=v4lkey") && !strings.Contains(strings.Join(c.Cmd, " "), "check-rdb") {
 			t.Errorf("exec %v without the target's password", c.Cmd)
 		}
+	}
+}
+
+// A target that is already stopped shows no MAC address on Docker 29, so a
+// configured one could be lost on reconnect. Without static addresses
+// nothing is lost and the drill runs; the legacy Config.MacAddress still
+// counts; with a static address and no readable MAC it is refused before
+// anything changes.
+func TestDrillIntoTargetStoppedTargetMACs(t *testing.T) {
+	t.Run("no static address", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.running = false
+		d.nets = map[string]*network.EndpointSettings{"bridge": {Aliases: []string{"pg"}}}
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillPassed {
+			t.Fatalf("result = %q %q", res.Status, res.Error)
+		}
+		if d.running || len(d.nets) != 1 || !slices.Equal(d.nets["bridge"].Aliases, []string{"pg"}) {
+			t.Errorf("after the drill running %v nets %+v", d.running, d.nets)
+		}
+	})
+	t.Run("static address, MAC from the legacy config", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.running = false
+		delete(d.nets, "apps")
+		d.raw = `{"Config":{"MacAddress":"02:42:c0:a8:01:32"}}`
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillPassed {
+			t.Fatalf("result = %q %q", res.Status, res.Error)
+		}
+		if got := d.nets["br0"].MacAddress.String(); got != "02:42:c0:a8:01:32" {
+			t.Errorf("br0 MAC = %s", got)
+		}
+	})
+	t.Run("static address, MAC unknown", func(t *testing.T) {
+		data := targetData(t)
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
+		d.running = false
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillSkipped || !strings.Contains(res.Error, "start pg-drill") {
+			t.Fatalf("result = %q %q", res.Status, res.Error)
+		}
+		if got := d.stateChanges(); len(got) != 0 {
+			t.Errorf("state changes = %v", got)
+		}
+		if _, err := os.Stat(filepath.Join(data, "base", "1", "old")); err != nil {
+			t.Errorf("data removed: %v", err)
+		}
+		if d.nets["br0"].MacAddress.String() != "02:42:c0:a8:01:32" {
+			t.Errorf("br0 MAC changed: %s", d.nets["br0"].MacAddress)
+		}
+	})
+}
+
+// The Drill targets picker lists every database container with whether it
+// can be a target, and the reason it cannot (#856), by the drill's own rules.
+func TestDrillTargetCandidates(t *testing.T) {
+	data := targetData(t)
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
+	d.list = []container.Summary{
+		{ID: targetID, Names: []string{"/pg-drill"}, Mounts: []container.MountPoint{{Source: data}}},
+		{ID: "gone", Names: []string{"/web"}},
+		{ID: "drill", Names: []string{"/vault-drill-x"}, Labels: map[string]string{"vault.restore_drill": "true"}},
+	}
+	h := &ContainerHandler{cli: d}
+	got, err := h.DrillTargetCandidates(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "pg-drill" || got[0].Kind != DatabasePostgres || !got[0].Eligible || got[0].Reason != "" {
+		t.Fatalf("candidates = %+v", got)
+	}
+	got, err = h.DrillTargetCandidates(context.Background(), []string{"pg-drill"})
+	if err != nil || len(got) != 1 || got[0].Eligible || !strings.Contains(got[0].Reason, "a Job backs it up") {
+		t.Fatalf("candidates with the target backed up = %+v, %v", got, err)
+	}
+	if calls := d.stateChanges(); len(calls) != 0 {
+		t.Errorf("listing candidates changed state: %v", calls)
+	}
+	d.listErr = errors.New("daemon down")
+	if _, err := h.DrillTargetCandidates(context.Background(), nil); err == nil {
+		t.Fatal("a listing error was ignored")
 	}
 }

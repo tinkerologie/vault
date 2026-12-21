@@ -222,7 +222,7 @@ If the destination has a recovery copy of the key, anyone with its passphrase an
 
 ## Prove your database backups restore
 
-A backup you have never restored is a hope, not a plan. A **Restore Drill** restores the databases in a backup to temporary storage on this server and checks that they open cleanly, without touching your apps.
+A backup you have never restored is a hope, not a plan. A **Restore Drill** restores the databases in a backup to temporary storage on this server and checks that they open cleanly, without touching your apps (unless you choose a [drill target](#drill-into-a-container-you-choose), whose data a drill replaces).
 
 The **Restore Drills** card on the Disaster Recovery page lists every Backup Item with a Database Dump, such as a folder or container with SQLite Online Backup turned on, or a PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey container with a Database Dump. For each one it shows:
 
@@ -263,12 +263,18 @@ By default a drill uses the image your container ran when it was backed up. To p
 Instead of a throwaway container, a drill can replay a database backup into a container of yours that you keep for this, such as a second PostgreSQL container. This proves the dump restores into the exact setup you would recover with. **Every drill deletes that container's data**, so use one that holds nothing you need.
 
 1. Create the container yourself, from an image of the same database, with its data on its own folder (such as `/mnt/user/appdata/pg-drill`) or a named volume. Vault never creates or downloads one.
-2. Under **Drill targets** on the Disaster Recovery page, choose the container, tick the box confirming its data is replaced on every drill, and select **Add drill target**.
+2. Under **Drill targets** on the Disaster Recovery page, choose the container (containers Vault would refuse are listed but greyed out, with the reason), tick the box confirming its data is replaced on every drill, and select **Add drill target**.
 3. Edit the Job, open the database container, and under its Database Dump choose the target in **Restore Drill target**.
 
-Vault refuses a container a Job backs up, one using the `host` network or another container's network, one of another database, a MySQL or MariaDB container without a root password it can read, one whose data folder is a share or appdata root or is shared with another container, and a Redis or Valkey server with AOF on. Jobs that add new containers automatically never add a drill target, and a Job cannot back one up.
+Vault refuses a container a Job backs up, one using the `host` network or another container's network, one of another database, a MySQL or MariaDB container without a root password it can read, one whose data folder is a share or appdata root or is shared with another container, and a Redis or Valkey server with AOF on.
 
-During the drill Vault stops the container, disconnects it from all its networks, empties its data folder and replays the backup into it with no network attached. Afterwards, whether the drill passed, failed or was cancelled, it reconnects every network with the same static IP addresses, aliases and MAC address, and starts it again if it was running. **Show details** names the container. If Vault could not put a network or the run state back, the drill fails and says what to check. A PostgreSQL dump may change the password of the container's own user to the one from the backup; the next drill resets it.
+Vault also refuses data that another container mounts, even through a parent folder, because a backup or an app of that container would see the drill replace it. On Unraid, a file manager or code editor that mounts all of `/mnt` (and that a Job backs up) blocks every target whose data is anywhere under `/mnt`. Give the target a **named volume** (`-v pg-drill-data:/var/lib/postgresql/data`), or its own appdata subfolder that no other container mounts.
+
+Jobs that add new containers automatically never add a drill target, and a Job cannot back one up.
+
+During the drill Vault stops the container, disconnects it from all its networks, empties its data folder and replays the backup into it with no network attached. Afterwards, whether the drill passed, failed or was cancelled, it reconnects every network with the same static IP addresses, aliases and MAC address, and starts it again if it was running. **Show details** names the container. If Vault could not put a network or the run state back, the drill fails and says what to check. After a drill the target holds the backed-up databases with their users and passwords, as a real restore would: a MySQL or MariaDB target then answers to the backup's root password, and a PostgreSQL dump may give the container's own user the backup's password. The next drill sets the target up again from its own settings.
+
+Start a target that is on `br0` (or has another static IP address) before a drill if it is stopped: Docker does not report the MAC address of a stopped container, so Vault skips the drill rather than reconnect it with a new MAC. A running target keeps its MAC address.
 
 ### Scheduled drills and alerts
 

@@ -33,20 +33,21 @@ const contractFile = "../../../tests/contracts/daemon-shapes.json"
 // mapPaths lists object fields keyed by data (category names, item keys)
 // rather than by a fixed schema. Their skeleton keeps a single "*" entry.
 var contractMapPaths = map[string]map[string]bool{
-	"history_trend":          {"points[].categories": true},
-	"history_trend_duration": {},
-	"storage_capacity":       {},
-	"capacity_check":         {},
-	"health_summary":         {"item_last_backup_at": true},
-	"discovery_containers":   {},
-	"restore_item_latest":    {},
-	"activity_list":          {},
-	"activity_count":         {},
-	"activity_run_details":   {},
-	"run_logs":               {},
-	"run_logs_batch":         {"runs": true},
-	"recovery_drills":        {},
-	"drill_target":           {},
+	"history_trend":           {"points[].categories": true},
+	"history_trend_duration":  {},
+	"storage_capacity":        {},
+	"capacity_check":          {},
+	"health_summary":          {"item_last_backup_at": true},
+	"discovery_containers":    {},
+	"restore_item_latest":     {},
+	"activity_list":           {},
+	"activity_count":          {},
+	"activity_run_details":    {},
+	"run_logs":                {},
+	"run_logs_batch":          {"runs": true},
+	"recovery_drills":         {},
+	"drill_target":            {},
+	"drill_target_candidates": {},
 }
 
 // contractOptionalPaths lists fields the daemon omits when empty (omitempty),
@@ -245,7 +246,7 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		t.Fatalf("discovery_containers: want the fake container with an icon, got %v", containers)
 	}
 
-	drills, target := drillContractShapes(t)
+	drills, target, candidates := drillContractShapes(t)
 
 	// Restore wizard step 1's freshness line: a job item's newest Restore
 	// Point (#927). Only this object is pinned: the mock's job fixtures carry
@@ -294,28 +295,29 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 	}
 
 	return map[string]any{
-		"activity_list":          shapeSkeleton(activity, "", contractMapPaths["activity_list"]),
-		"activity_count":         shapeSkeleton(count, "", contractMapPaths["activity_count"]),
-		"activity_run_details":   shapeSkeleton(runDetails, "", contractMapPaths["activity_run_details"]),
-		"run_logs":               shapeSkeleton(runLogs, "", contractMapPaths["run_logs"]),
-		"run_logs_batch":         shapeSkeleton(batch, "", contractMapPaths["run_logs_batch"]),
-		"history_trend":          shapeSkeleton(trend, "", contractMapPaths["history_trend"]),
-		"history_trend_duration": shapeSkeleton(duration, "", contractMapPaths["history_trend_duration"]),
-		"storage_capacity":       shapeSkeleton(capacity, "", contractMapPaths["storage_capacity"]),
-		"capacity_check":         shapeSkeleton(probe, "", contractMapPaths["capacity_check"]),
-		"health_summary":         shapeSkeleton(health, "", contractMapPaths["health_summary"]),
-		"storage_detect_dedup":   shapeSkeleton(detect, "", nil),
-		"restore_item_latest":    shapeSkeleton(latest, "", contractMapPaths["restore_item_latest"]),
-		"discovery_containers":   shapeSkeleton(containers, "", contractMapPaths["discovery_containers"]),
-		"recovery_drills":        shapeSkeleton(drills, "", contractMapPaths["recovery_drills"]),
-		"drill_target":           shapeSkeleton(target, "", contractMapPaths["drill_target"]),
+		"activity_list":           shapeSkeleton(activity, "", contractMapPaths["activity_list"]),
+		"activity_count":          shapeSkeleton(count, "", contractMapPaths["activity_count"]),
+		"activity_run_details":    shapeSkeleton(runDetails, "", contractMapPaths["activity_run_details"]),
+		"run_logs":                shapeSkeleton(runLogs, "", contractMapPaths["run_logs"]),
+		"run_logs_batch":          shapeSkeleton(batch, "", contractMapPaths["run_logs_batch"]),
+		"history_trend":           shapeSkeleton(trend, "", contractMapPaths["history_trend"]),
+		"history_trend_duration":  shapeSkeleton(duration, "", contractMapPaths["history_trend_duration"]),
+		"storage_capacity":        shapeSkeleton(capacity, "", contractMapPaths["storage_capacity"]),
+		"capacity_check":          shapeSkeleton(probe, "", contractMapPaths["capacity_check"]),
+		"health_summary":          shapeSkeleton(health, "", contractMapPaths["health_summary"]),
+		"storage_detect_dedup":    shapeSkeleton(detect, "", nil),
+		"restore_item_latest":     shapeSkeleton(latest, "", contractMapPaths["restore_item_latest"]),
+		"discovery_containers":    shapeSkeleton(containers, "", contractMapPaths["discovery_containers"]),
+		"recovery_drills":         shapeSkeleton(drills, "", contractMapPaths["recovery_drills"]),
+		"drill_target":            shapeSkeleton(target, "", contractMapPaths["drill_target"]),
+		"drill_target_candidates": shapeSkeleton(candidates, "", contractMapPaths["drill_target_candidates"]),
 	}
 }
 
 // drillContractShapes returns the Disaster Recovery page's Restore Drills
 // card (GET /recovery/drills) with a Drill Target and an item drilled into
 // it, and a Drill Target as POST /recovery/drill-targets answers (#856).
-func drillContractShapes(t *testing.T) (drills, target any) {
+func drillContractShapes(t *testing.T) (drills, target, candidates any) {
 	t.Helper()
 	e := newDrillEnv(t)
 	ctx := t.Context()
@@ -353,6 +355,16 @@ func drillContractShapes(t *testing.T) (drills, target any) {
 		t.Fatalf("recovery_drills: status %d (%s)", cw.Code, cw.Body.String())
 	}
 	drills = decodeAny(t, cw.Body.Bytes())
+
+	// The Drill targets picker (#856): one refused candidate with its reason.
+	e.h.SetDrillTargetLister(func(context.Context, []string) ([]engine.DrillTargetCandidate, error) {
+		return []engine.DrillTargetCandidate{{Name: "pg-prod", Kind: engine.DatabasePostgres, Reason: "a Job backs it up"}}, nil
+	})
+	pw := e.call(e.h.DrillTargetCandidates, http.MethodGet, "/api/v1/recovery/drill-targets/candidates")
+	if pw.Code != http.StatusOK {
+		t.Fatalf("drill_target_candidates: status %d (%s)", pw.Code, pw.Body.String())
+	}
+	candidates = decodeAny(t, pw.Body.Bytes())
 	card := drills.(map[string]any)
 	items, _ := card["items"].([]any)
 	targets, _ := card["drill_targets"].([]any)
@@ -360,7 +372,7 @@ func drillContractShapes(t *testing.T) (drills, target any) {
 	if len(items) != 1 || len(targets) != 1 || len(jobs) != 1 || items[0].(map[string]any)["latest"] == nil {
 		t.Fatalf("recovery_drills: want the seeded item, job and target, got %v", drills)
 	}
-	return drills, target
+	return drills, target, candidates
 }
 
 // fakeContractDocker points the Docker client at a loopback server listing one

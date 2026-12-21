@@ -11,6 +11,7 @@
     "capacity_check": {},
     "discovery_containers": {},
     "drill_target": {},
+    "drill_target_candidates": {},
     "health_summary": {
       "item_last_backup_at": true
     },
@@ -101,6 +102,17 @@
       "created_at": "string",
       "db_kind": "string",
       "id": "number"
+    },
+    "drill_target_candidates": {
+      "available": "boolean",
+      "candidates": [
+        {
+          "container_name": "string",
+          "db_kind": "string",
+          "eligible": "boolean",
+          "reason": "string"
+        }
+      ]
     },
     "health_summary": {
       "dead_mans_switch": {

@@ -67,10 +67,16 @@ func TestDrillTargetRoutesGuards(t *testing.T) {
 			t.Errorf("replica %s %s = %d %s", req.method, req.path, w.Code, w.Body)
 		}
 	}
+	// A replica lists no candidates: it never designates a target.
+	if w := serve(replica, boundaryRequest(http.MethodGet, "/api/v1/recovery/drill-targets/candidates", loopbackPeer, daemonHost, nil)); w.Code != http.StatusOK ||
+		!strings.Contains(w.Body.String(), `"available":false`) {
+		t.Errorf("replica candidates = %d %s", w.Code, w.Body)
+	}
 	srv := NewServer(testDB(t), ServerConfig{Addr: ":0"})
 	key := issueAssistantKey(t, srv, "targets").Key
 	for _, req := range []struct{ method, path string }{
 		{http.MethodPost, "/api/v1/recovery/drill-targets"}, {http.MethodDelete, "/api/v1/recovery/drill-targets/1"},
+		{http.MethodGet, "/api/v1/recovery/drill-targets/candidates"},
 	} {
 		if w := serve(srv, boundaryRequest(req.method, req.path, loopbackPeer, daemonHost, map[string]string{"X-API-Key": key})); w.Code != http.StatusForbidden {
 			t.Errorf("Assistant Key %s %s = %d", req.method, req.path, w.Code)

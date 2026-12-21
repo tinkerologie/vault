@@ -34,3 +34,14 @@ func checkDrillTarget(ctx context.Context, name string, kind engine.DatabaseKind
 	defer func() { _ = h.Close() }()
 	return h.CheckDrillTarget(ctx, name, kind, jobContainers)
 }
+
+// listDrillTargetCandidates lists the database containers that could be
+// Drill Targets, each checked like checkDrillTarget (#856).
+func listDrillTargetCandidates(ctx context.Context, jobContainers []string) ([]engine.DrillTargetCandidate, error) {
+	h, err := engine.NewContainerHandler()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = h.Close() }()
+	return h.DrillTargetCandidates(ctx, jobContainers)
+}

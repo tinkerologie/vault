@@ -689,6 +689,11 @@
 
   // Designated Drill Targets (#856), offered per database container item.
   let drillTargets = $state(/** @type {Array<{ container_name: string, db_kind: string }>} */ ([]))
+  // A Drill Target cannot be a Job item: drills replace its data (#856).
+  const drillTargetBlocks = $derived(Object.fromEntries(drillTargets.map((t) => [
+    t.container_name,
+    'Drill target: Restore Drills replace its data, so a Job cannot back it up. Remove it as a drill target in Disaster Recovery first.',
+  ])))
 
   function updateContainerOverrides(itemName, patch) {
     form = {
@@ -2084,7 +2089,7 @@
     {#if expressMode || step === 1}
       <div class="space-y-4 mt-6">
         <p class="text-sm text-text-muted">Select the specific items to include in this backup job.</p>
-        <ItemPicker bind:items={form.items} allowedTypes={form.selectedTypes} />
+        <ItemPicker bind:items={form.items} allowedTypes={form.selectedTypes} blockedContainers={drillTargetBlocks} />
       </div>
     {/if}
 

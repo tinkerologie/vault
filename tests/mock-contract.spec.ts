@@ -108,6 +108,7 @@ test.describe("mock API matches the daemon shape contract", () => {
       "capacity_check",
       "discovery_containers",
       "drill_target",
+      "drill_target_candidates",
       "health_summary",
       "history_trend",
       "history_trend_duration",
@@ -240,6 +241,16 @@ test.describe("mock API matches the daemon shape contract", () => {
     expect(
       diff("recovery_drills", await call(page, "GET", "/api/v1/recovery/drills")),
     ).toEqual([]);
+  });
+
+  test("GET /recovery/drill-targets/candidates", async ({ page }) => {
+    const body = (await call(
+      page,
+      "GET",
+      "/api/v1/recovery/drill-targets/candidates",
+    )) as { candidates: unknown[] };
+    expect(body.candidates.length).toBeGreaterThan(0);
+    expect(diff("drill_target_candidates", body)).toEqual([]);
   });
 
   test("POST /recovery/drill-targets", async ({ page }) => {

@@ -115,4 +115,39 @@ test.describe('Drill Targets (#856)', () => {
     await job.getByRole('button', { name: 'Show details' }).click();
     await expect(job.getByText(/Replayed into the drill target pg-drill/)).toBeVisible();
   });
+
+  test('the Drill targets picker disables containers the server would refuse, with the reason', async ({ page }) => {
+    const jobs = createInitialMockJobs();
+    jobs[0].items = [
+      ...(jobs[0].items ?? []),
+      { id: 104, job_id: 1, item_type: 'container', type: 'container', item_name: 'redis', name: 'redis', settings: '{}', has_icon: false },
+    ];
+    await setupVaultMockApi(page, { jobs, extraContainers: ['redis'] });
+    await page.goto('/#/recovery/drill-settings');
+    const select = page.locator('[data-drill-targets]').getByLabel('Container');
+    const redis = select.locator('option[value="redis"]');
+    await expect(redis).toBeDisabled();
+    await expect(redis).toHaveText('redis (Redis): a Job backs it up; a drill would replace data that is being backed up');
+    await expect(select.locator('option[value="postgres"]')).toBeEnabled();
+  });
+
+  test('the Job editor will not add a drill target as an item', async ({ page }) => {
+    await setupVaultMockApi(page, { extraContainers: ['pg-drill'], drillTargets: [mockDrillTarget()] });
+    await page.goto('/#/jobs');
+    await page.getByRole('button', { name: /new job/i }).click();
+    const dialog = page.getByRole('dialog', { name: 'Create Backup Job' });
+    await dialog.getByRole('button', { name: /Containers/i }).first().click();
+    const target = dialog.getByRole('button', { name: /pg-drill/ });
+    await expect(target).toBeDisabled();
+    await expect(target).toHaveAccessibleDescription(/Drill target: Restore Drills replace its data/);
+    await expect(dialog.getByRole('button', { name: /plex/ }).first()).toBeEnabled();
+  });
+
+  test('the Restore Drills card says a drill target is not left untouched', async ({ page }) => {
+    await setupVaultMockApi(page, { drillTargets: [mockDrillTarget()], recoveryDrillItems: [mockRecoveryDrillItem()] });
+    await page.goto('/#/recovery/drills');
+    const card = page.locator('[data-restore-drills]');
+    await expect(card.getByText(/replacing its data: pg-drill/)).toBeVisible();
+    await expect(card.getByText(/without touching your apps/)).toHaveCount(0);
+  });
 });

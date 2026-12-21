@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"maps"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
 	mounttypes "github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
@@ -88,6 +91,13 @@ type drillTargetPlan struct {
 	kind     DatabaseKind
 	image    string
 	running  bool
+	// endpoints are the network endpoint settings to put back after the
+	// drill, read before the target is stopped: Docker 29 reports no MAC
+	// address for a stopped container, configured or not.
+	endpoints map[string]*network.EndpointSettings
+	// unknownMACs names networks of a stopped target with a static address
+	// whose MAC address Docker does not report.
+	unknownMACs []string
 	// dataDir is the server's data directory inside the container and
 	// hostDataDir its resolved host path, the only directory emptied.
 	dataDir     string
@@ -113,6 +123,57 @@ func (h *ContainerHandler) CheckDrillTarget(ctx context.Context, name string, ki
 		return DrillTargetInfo{}, err
 	}
 	return DrillTargetInfo{ID: p.id, Name: p.name, Kind: p.kind}, nil
+}
+
+// DrillTargetCandidate is a database container the Drill targets picker
+// offers, and whether it can be a Drill Target (#856).
+type DrillTargetCandidate struct {
+	Name     string
+	Kind     DatabaseKind
+	Eligible bool
+	// Reason says why it cannot be one; empty when Eligible.
+	Reason string
+}
+
+// maxDrillTargetCandidates bounds the containers inspected for the picker.
+const maxDrillTargetCandidates = 500
+
+// DrillTargetCandidates lists the database containers a drill can replay
+// into, each checked by the rules CheckDrillTarget applies, sorted by name.
+// It changes nothing.
+func (h *ContainerHandler) DrillTargetCandidates(ctx context.Context, jobContainers []string) ([]DrillTargetCandidate, error) {
+	list, err := h.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err != nil {
+		return nil, fmt.Errorf("listing containers: %w", err)
+	}
+	out := []DrillTargetCandidate{}
+	for i, c := range list.Items {
+		if i >= maxDrillTargetCandidates || ctx.Err() != nil {
+			break
+		}
+		if len(c.Names) == 0 || IsDrillContainer(c.Names, c.Labels) {
+			continue
+		}
+		name := strings.TrimPrefix(c.Names[0], "/")
+		res, err := h.cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
+		if err != nil || res.Container.Config == nil {
+			continue
+		}
+		kind := DetectDatabase(res.Container.Config.Image, res.Container.Config.Env)
+		if _, ok := drillEngines[kind]; !ok {
+			continue
+		}
+		cand := DrillTargetCandidate{Name: name, Kind: kind, Eligible: true}
+		if _, err := h.planDrillTarget(ctx, DrillTargetRequest{Name: name, JobContainers: jobContainers}, kind); err != nil {
+			cand.Eligible, cand.Reason = false, err.Error()
+			if errors.Is(err, errDrillTargetMissing) {
+				cand.Reason = "it was removed or recreated while Vault checked it"
+			}
+		}
+		out = append(out, cand)
+	}
+	slices.SortFunc(out, func(a, b DrillTargetCandidate) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
 }
 
 // drillFamily maps MySQL/MariaDB and Redis/Valkey to one family each: they
@@ -154,6 +215,7 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 		return drillTargetPlan{}, errDrillTargetMissing
 	}
 	p := drillTargetPlan{id: c.ID, name: name, image: c.Config.Image, running: c.State.Running}
+	p.endpoints, p.unknownMACs = drillTargetEndpoints(c.ID, c.NetworkSettings, c.HostConfig.NetworkMode.NetworkName(), res.Raw, c.State.Running)
 	if IsDrillContainer([]string{c.Name}, c.Config.Labels) {
 		return p, errors.New("it is a throwaway Drill Container")
 	}
@@ -353,6 +415,49 @@ func savedEndpoint(id string, ep *network.EndpointSettings) *network.EndpointSet
 	return out
 }
 
+// drillTargetEndpoints saves each network endpoint of the target for its
+// reconnect. A running container reports every endpoint's MAC address. A
+// stopped one does not on Docker 29, so the legacy Config.MacAddress (from
+// the raw inspect) stands in for the primary network's; an endpoint with a
+// static address whose MAC is still unknown is listed in unknown, since its
+// MAC may be configured and a reconnect without it would get a random one.
+func drillTargetEndpoints(id string, ns *container.NetworkSettings, primary string, raw []byte, running bool) (map[string]*network.EndpointSettings, []string) {
+	saved := map[string]*network.EndpointSettings{}
+	if ns == nil {
+		return saved, nil
+	}
+	var legacy network.HardwareAddr
+	if !running && len(raw) > 0 {
+		var cfg struct {
+			Config struct {
+				MacAddress string `json:"MacAddress"`
+			} `json:"Config"`
+		}
+		if json.Unmarshal(raw, &cfg) == nil && cfg.Config.MacAddress != "" {
+			if mac, err := net.ParseMAC(cfg.Config.MacAddress); err == nil {
+				legacy = network.HardwareAddr(mac)
+			}
+		}
+	}
+	var unknown []string
+	for n, ep := range ns.Networks {
+		if ep == nil {
+			continue
+		}
+		s := savedEndpoint(id, ep)
+		if len(s.MacAddress) == 0 && n == primary && legacy != nil {
+			s.MacAddress = slices.Clone(legacy)
+		}
+		static := s.IPAMConfig != nil && (s.IPAMConfig.IPv4Address.IsValid() || s.IPAMConfig.IPv6Address.IsValid())
+		if !running && static && len(s.MacAddress) == 0 {
+			unknown = append(unknown, n)
+		}
+		saved[n] = s
+	}
+	slices.Sort(unknown)
+	return saved, unknown
+}
+
 // drillTargetState is what the deferred cleanup restores.
 type drillTargetState struct {
 	wasRunning bool
@@ -427,6 +532,10 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 		}
 		return finish(DumpDrillSkipped, fmt.Sprintf("Not tested: the drill target %s cannot be used: %s", req.Target.Name, err.Error()))
 	}
+	if len(p.unknownMACs) > 0 {
+		return finish(DumpDrillSkipped, fmt.Sprintf("Not tested: the drill target %s is stopped, and Docker does not report the MAC address of its static address on %s, "+
+			"which reconnecting it after the drill could change; start %s before the drill so Vault can read it", p.name, strings.Join(p.unknownMACs, ", "), p.name))
+	}
 	eng := targetDrillEngine(p, drillEngines[p.kind].label)
 	res.ImageRef = p.image
 	switch p.kind {
@@ -464,10 +573,12 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 	if stopped.Container.State != nil && stopped.Container.State.Running {
 		return finish(DumpDrillFailed, "The drill target is still running after it was stopped")
 	}
-	saved := map[string]*network.EndpointSettings{}
+	// Put back the settings read before the stop (with their MAC addresses);
+	// a network attached since then is saved as it is now.
+	saved := maps.Clone(p.endpoints)
 	if ns := stopped.Container.NetworkSettings; ns != nil {
 		for n, ep := range ns.Networks {
-			if ep != nil {
+			if _, ok := saved[n]; !ok && ep != nil {
 				saved[n] = savedEndpoint(p.id, ep)
 			}
 		}

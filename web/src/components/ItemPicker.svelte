@@ -8,8 +8,15 @@
   import { ICONS } from '../lib/icons.js'
   import ItemIcon from './ItemIcon.svelte'
 
-  /** @type {{ items: Array<{item_type: string, item_name: string, item_id: string, settings: string, sort_order?: number}>, allowedTypes?: string[], onchange?: (items: any[]) => void }} */
-  let { items = $bindable([]), allowedTypes = null, onchange = () => {} } = $props()
+  /** @type {{ items: Array<{item_type: string, item_name: string, item_id: string, settings: string, sort_order?: number}>, allowedTypes?: string[], onchange?: (items: any[]) => void, blockedContainers?: Record<string, string> }} */
+  let { items = $bindable([]), allowedTypes = null, onchange = () => {}, blockedContainers = {} } = $props()
+
+  // Containers a Job cannot back up, with the reason shown in place of
+  // selecting them: Drill Targets, whose data every drill replaces (#856).
+  // One already selected stays deselectable.
+  function blockedReason(name) {
+    return Object.hasOwn(blockedContainers, name) ? blockedContainers[name] : ''
+  }
 
   let containers = $state([])
   let vms = $state([])
@@ -280,6 +287,7 @@
     } else {
       list = filteredFolders()
     }
+    if (itemType === 'container') list = list.filter((it) => !blockedReason(it.name) || selected.has(`container:${it.name}`))
     const allSelected = list.every((it) => selected.has(`${itemType}:${it.name}`))
     for (const it of list) {
       const key = `${itemType}:${it.name}`
@@ -592,11 +600,14 @@
         <div class="space-y-1 max-h-64 overflow-y-auto pr-1">
           {#each filtered as container (container.name)}
             {@const sel = isSelected('container', container.name)}
+            {@const blocked = sel ? '' : blockedReason(container.name)}
             <button
               type="button"
               aria-pressed={sel}
+              disabled={!!blocked}
+              aria-describedby={blocked ? `${uid}-blocked-${container.name}` : undefined}
               onclick={() => toggle('container', container)}
-              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left {sel
+              class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors text-left disabled:opacity-60 disabled:cursor-not-allowed {sel
                 ? 'border-vault/50 bg-vault/5'
                 : 'border-border hover:border-border-hover bg-surface-3/50'}"
             >
@@ -622,6 +633,9 @@
                 <div class="text-xs text-text-muted truncate">
                   {container.settings?.image || 'Unknown image'}
                 </div>
+                {#if blocked}
+                  <div id="{uid}-blocked-{container.name}" class="text-xs text-warning">{blocked}</div>
+                {/if}
               </div>
               <span
                 class="text-xs px-2 py-0.5 rounded-full shrink-0 {container.settings?.state === 'running'

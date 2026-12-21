@@ -6,9 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -59,7 +61,7 @@ func TestDrillTargetEndpoints(t *testing.T) {
 	}
 	w := post(`{"container_name":"pg-drill","db_kind":"postgres","confirm":true}`)
 	var got db.DrillTarget
-	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.ID == 0 || got.ContainerID != "id-pg-drill" || got.ConfirmedAt.IsZero() {
+	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.ID == 0 || got.ContainerID != "id-pg-drill" || got.ConfirmedAt.IsZero() || got.CreatedAt.IsZero() {
 		t.Fatalf("add = %d %s", w.Code, w.Body)
 	}
 	if checked[len(checked)-1] != "pg-drill/nextcloud-db" || changes != 1 {
@@ -90,5 +92,58 @@ func TestAddDrillTargetWithoutDocker(t *testing.T) {
 	e.h.AddDrillTarget(w, newReq("POST", "/", []byte(`{"container_name":"pg","db_kind":"postgres","confirm":true}`)))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("add = %d %s", w.Code, w.Body)
+	}
+}
+
+// The picker's candidates come from Docker, checked with the backed-up
+// containers, and an existing target is marked as one (#856).
+func TestDrillTargetCandidatesEndpoint(t *testing.T) {
+	e := newDrillEnv(t)
+	w := e.call(e.h.DrillTargetCandidates, "GET", "/")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"available":false`) || !strings.Contains(w.Body.String(), `"candidates":[]`) {
+		t.Fatalf("without Docker = %d %s", w.Code, w.Body)
+	}
+	if _, err := e.db.AddJobItem(db.JobItem{JobID: e.jobID, ItemType: "container", ItemName: "nextcloud-db", ItemID: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.AddDrillTarget(t.Context(), db.DrillTarget{ContainerName: "pg-drill", ContainerID: "id", DBKind: "postgres", ConfirmedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var gotJobs []string
+	e.h.SetDrillTargetLister(func(_ context.Context, jobContainers []string) ([]engine.DrillTargetCandidate, error) {
+		gotJobs = jobContainers
+		return []engine.DrillTargetCandidate{
+			{Name: "nextcloud-db", Kind: engine.DatabasePostgres, Reason: "a Job backs it up; a drill would replace data that is being backed up"},
+			{Name: "pg-drill", Kind: engine.DatabasePostgres, Eligible: true},
+			{Name: "pg-spare", Kind: engine.DatabasePostgres, Eligible: true},
+		}, nil
+	})
+	w = e.call(e.h.DrillTargetCandidates, "GET", "/")
+	var body struct {
+		Available  bool `json:"available"`
+		Candidates []struct {
+			ContainerName string `json:"container_name"`
+			DBKind        string `json:"db_kind"`
+			Eligible      bool   `json:"eligible"`
+			Reason        string `json:"reason"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || !body.Available || len(body.Candidates) != 3 {
+		t.Fatalf("candidates = %d %s", w.Code, w.Body)
+	}
+	if !slices.Equal(gotJobs, []string{"nextcloud-db"}) {
+		t.Errorf("job containers = %v", gotJobs)
+	}
+	if c := body.Candidates[1]; c.ContainerName != "pg-drill" || c.Eligible || c.Reason != "it is already a drill target" {
+		t.Errorf("existing target = %+v", c)
+	}
+	if c := body.Candidates[2]; !c.Eligible || c.Reason != "" || c.DBKind != "postgres" {
+		t.Errorf("eligible = %+v", c)
+	}
+	e.h.SetDrillTargetLister(func(context.Context, []string) ([]engine.DrillTargetCandidate, error) {
+		return nil, errors.New("Cannot connect to the Docker daemon")
+	})
+	if w := e.call(e.h.DrillTargetCandidates, "GET", "/"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Docker down = %d %s", w.Code, w.Body)
 	}
 }

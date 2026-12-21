@@ -620,10 +620,12 @@ describe('restore drills (#793)', () => {
 
     await api.addDrillTarget('pg-drill', 'postgres')
     await api.deleteDrillTarget(4)
+    await api.getDrillTargetCandidates()
 
     expect(fetch.mock.calls.map(([path, req]) => `${req.method} ${path}`)).toEqual([
       'POST /api/v1/recovery/drill-targets',
       'DELETE /api/v1/recovery/drill-targets/4',
+      'GET /api/v1/recovery/drill-targets/candidates',
     ])
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ container_name: 'pg-drill', db_kind: 'postgres', confirm: true })
   })

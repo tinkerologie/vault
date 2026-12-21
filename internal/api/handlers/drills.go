@@ -27,6 +27,8 @@ type DrillHandler struct {
 	// checkTarget checks a container before it becomes a Drill Target
 	// (#856); nil where Docker is not used.
 	checkTarget DrillTargetChecker
+	// listTargets lists the Drill targets picker's candidates (#856).
+	listTargets DrillTargetLister
 }
 
 // SetScheduleReload sets what reloads the scheduler after a drill schedule

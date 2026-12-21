@@ -22,6 +22,75 @@ type DrillTargetChecker func(ctx context.Context, name string, kind engine.Datab
 // Drill Target.
 func (h *DrillHandler) SetDrillTargetChecker(fn DrillTargetChecker) { h.checkTarget = fn }
 
+// DrillTargetLister lists the database containers that could be Drill
+// Targets, each with why it cannot be one (engine.ContainerHandler.
+// DrillTargetCandidates).
+type DrillTargetLister func(ctx context.Context, jobContainers []string) ([]engine.DrillTargetCandidate, error)
+
+// SetDrillTargetLister sets what lists the Drill targets picker's candidates.
+func (h *DrillHandler) SetDrillTargetLister(fn DrillTargetLister) { h.listTargets = fn }
+
+// drillTargetCandidate is one entry of the Drill targets picker.
+type drillTargetCandidate struct {
+	ContainerName string `json:"container_name"`
+	DBKind        string `json:"db_kind"`
+	Eligible      bool   `json:"eligible"`
+	Reason        string `json:"reason"`
+}
+
+// DrillTargetCandidates lists the database containers on this server with
+// whether each can be a Drill Target and, if not, why, so the picker offers
+// only what POST /recovery/drill-targets accepts. It changes nothing.
+//
+//	GET /api/v1/recovery/drill-targets/candidates
+func (h *DrillHandler) DrillTargetCandidates(w http.ResponseWriter, r *http.Request) {
+	out := []drillTargetCandidate{}
+	if h.listTargets == nil {
+		respondJSON(w, http.StatusOK, map[string]any{"available": false, "candidates": out})
+		return
+	}
+	jobContainers, err := h.jobContainers(r.Context())
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	targets, err := h.db.ListDrillTargets(r.Context())
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), drillTargetCheckTimeout)
+	defer cancel()
+	found, err := h.listTargets(ctx, jobContainers)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, "Docker is not available: "+err.Error())
+		return
+	}
+	for _, c := range found {
+		e := drillTargetCandidate{ContainerName: c.Name, DBKind: string(c.Kind), Eligible: c.Eligible, Reason: c.Reason}
+		if slices.ContainsFunc(targets, func(t db.DrillTarget) bool { return t.ContainerName == c.Name }) {
+			e.Eligible, e.Reason = false, "it is already a drill target"
+		}
+		out = append(out, e)
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"available": true, "candidates": out})
+}
+
+// jobContainers names every container a Job backs up.
+func (h *DrillHandler) jobContainers(ctx context.Context) ([]string, error) {
+	items, err := h.db.ListJobItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, it := range items {
+		if it.ItemType == "container" {
+			out = append(out, it.ItemName)
+		}
+	}
+	return out, nil
+}
+
 // maxDrillTargetBody bounds a Drill Target request.
 const maxDrillTargetBody = 4 << 10
 
@@ -60,16 +129,10 @@ func (h *DrillHandler) AddDrillTarget(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusServiceUnavailable, "Docker is not available on this server")
 		return
 	}
-	items, err := h.db.ListJobItems(r.Context())
+	jobContainers, err := h.jobContainers(r.Context())
 	if err != nil {
 		respondInternalError(w, err)
 		return
-	}
-	var jobContainers []string
-	for _, it := range items {
-		if it.ItemType == "container" {
-			jobContainers = append(jobContainers, it.ItemName)
-		}
 	}
 	if slices.Contains(jobContainers, name) {
 		respondError(w, http.StatusConflict, name+" cannot be a drill target: a Job backs it up, and a drill would replace its data")
@@ -93,6 +156,10 @@ func (h *DrillHandler) AddDrillTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target.ID = id
+	// Answer with the row as stored, created_at included.
+	if stored, err := h.db.GetDrillTargetByName(r.Context(), target.ContainerName); err == nil && stored.ID == id {
+		target = stored
+	}
 	log.Printf("api: %s designated as a %s drill target", target.ContainerName, target.DBKind)
 	if h.configChanged != nil {
 		h.configChanged()
