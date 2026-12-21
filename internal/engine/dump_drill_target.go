@@ -208,6 +208,10 @@ func (h *ContainerHandler) DrillTargetCandidates(ctx context.Context, jobContain
 		}
 		out = append(out, cand)
 	}
+	if err := ctx.Err(); err != nil {
+		// A shorter list would hide containers: the caller can retry.
+		return nil, fmt.Errorf("checking the containers: Docker did not answer in time: %w", err)
+	}
 	slices.SortFunc(out, func(a, b DrillTargetCandidate) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
 }
@@ -349,6 +353,11 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 		// would keep its old files through the wipe.
 		if d != dest && strings.HasPrefix(d, strings.TrimSuffix(p.dataDir, "/")+"/") {
 			return p, fmt.Errorf("%s is mounted separately inside its data directory %s; a drill empties only one mount, so use a single data mount", d, p.dataDir)
+		}
+		// The replay runs a stored dump's commands inside the container:
+		// nothing outside its data may be writable there.
+		if d != dest && m.RW && (m.Type == mounttypes.TypeBind || m.Type == mounttypes.TypeVolume) {
+			return p, fmt.Errorf("it has another writable mount (%s); a replayed dump runs commands inside it, so mount that read-only or remove it", d)
 		}
 	}
 	host, why := restoredHostPath(p.dataDir, nil, mounts)

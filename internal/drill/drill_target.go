@@ -290,7 +290,9 @@ func (s *Service) EndDrillTargetRecovery(_ context.Context, containerID string) 
 
 // readTargetRecords reads every record file, in every journal directory
 // (one per container, the current directory's first). A file that cannot be
-// read is removed and logged: nothing can be done from it.
+// read is logged and kept for the next start; one that cannot be parsed, or
+// names another container, is renamed to .bad (that file only), so a copy in
+// another directory is still used.
 func (s *Service) readTargetRecords() []targetRecord {
 	var out []targetRecord
 	seen := map[string]bool{}

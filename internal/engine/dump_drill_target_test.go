@@ -527,6 +527,12 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 		{"the host's /run mounted", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
 			d.target.Mounts = append(d.target.Mounts, container.MountPoint{Type: mounttypes.TypeBind, Source: "/run", Destination: "/host-run"})
 		}, DumpDrillSkipped, "control the host"},
+		{"another app's folder mounted writable", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Mounts = append(d.target.Mounts, container.MountPoint{Type: mounttypes.TypeBind, Source: t.TempDir(), Destination: "/other", RW: true})
+		}, DumpDrillSkipped, "another writable mount (/other)"},
+		{"a second writable volume", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Mounts = append(d.target.Mounts, container.MountPoint{Type: mounttypes.TypeVolume, Name: "shared", Source: t.TempDir(), Destination: "/backups", RW: true})
+		}, DumpDrillSkipped, "another writable mount (/backups)"},
 		{"privileged", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.HostConfig.Privileged = true }, DumpDrillSkipped, "privileged"},
 		{"host PID namespace", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.HostConfig.PidMode = "host" }, DumpDrillSkipped, "host's processes"},
 		{"SYS_ADMIN", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
@@ -1472,4 +1478,29 @@ func TestDrillIntoTargetUsesItsPort(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A lookup that runs out of time is an error, not a shorter list (#856).
+func TestDrillTargetCandidatesTimedOut(t *testing.T) {
+	data := targetData(t)
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
+	d.list = []container.Summary{{ID: targetID, Names: []string{"/pg-drill"}, Mounts: []container.MountPoint{{Source: data}}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got, err := (&ContainerHandler{cli: d}).DrillTargetCandidates(ctx, nil); err == nil || !strings.Contains(err.Error(), "did not answer in time") {
+		t.Fatalf("candidates = %+v, %v", got, err)
+	}
+}
+
+// Read-only and tmpfs mounts beside the data mount are allowed: a replay
+// cannot change anything through them (#856).
+func TestDrillIntoTargetAllowsReadOnlyExtraMounts(t *testing.T) {
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+	d.target.Mounts = append(d.target.Mounts,
+		container.MountPoint{Type: mounttypes.TypeBind, Source: t.TempDir(), Destination: "/docker-entrypoint-initdb.d", RW: false},
+		container.MountPoint{Type: mounttypes.TypeTmpfs, Destination: "/run/postgresql", RW: true})
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+	if res.Status != DumpDrillPassed {
+		t.Fatalf("result = %+v", res)
+	}
 }
