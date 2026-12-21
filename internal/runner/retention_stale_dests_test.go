@@ -70,8 +70,19 @@ func newStaleDestFixture(t *testing.T, job db.Job, n int) *staleDestFixture {
 // payload file under root.
 func (f *staleDestFixture) seedPoint(t *testing.T, destID int64, root string, ago time.Duration) db.RestorePoint {
 	t.Helper()
+	return f.seedChainPoint(t, destID, root, ago, 0)
+}
+
+// seedChainPoint is seedPoint for an incremental whose parent is parentID,
+// or a full point when parentID is 0.
+func (f *staleDestFixture) seedChainPoint(t *testing.T, destID int64, root string, ago time.Duration, parentID int64) db.RestorePoint {
+	t.Helper()
+	backupType := "full"
+	if parentID > 0 {
+		backupType = "incremental"
+	}
 	rel := "stale-job/seed_" + strings.ReplaceAll(time.Now().Add(-ago).UTC().Format("2006-01-02_150405.000000000"), ".", "_")
-	rpID := createRestorePointWithAge(t, f.d, f.jobID, "full", rel, 0, ago)
+	rpID := createRestorePointWithAge(t, f.d, f.jobID, backupType, rel, parentID, ago)
 	if _, err := f.d.Exec(`UPDATE restore_points SET storage_dest_id = ? WHERE id = ?`, destID, rpID); err != nil {
 		t.Fatalf("set storage_dest_id: %v", err)
 	}
@@ -359,4 +370,29 @@ func TestStaleDestinationRetentionNoOpCases(t *testing.T) {
 		f.r.enforceStaleDestinationRetention(t.Context(), f.jobID+100, 0, nil)
 		assertPointIDs(t, "A untouched", f.pointIDsOn(t, f.destA.ID), f.onA[2].ID, f.onA[1].ID, f.onA[0].ID)
 	})
+}
+
+// TestStaleDestinationRetentionKeepsChainParents: a kept incremental on the
+// stale Destination keeps its full parent, even outside the count, while an
+// unrelated expired full is removed.
+func TestStaleDestinationRetentionKeepsChainParents(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 0)
+	expired := f.seedPoint(t, f.destA.ID, f.dirA, 5*24*time.Hour)
+	parent := f.seedPoint(t, f.destA.ID, f.dirA, 3*24*time.Hour)
+	child := f.seedChainPoint(t, f.destA.ID, f.dirA, 1*24*time.Hour, parent.ID)
+
+	f.r.RunJobManual(f.jobID)
+
+	if run := f.lastRun(t); run.Status != "completed" {
+		t.Fatalf("run status = %q, want completed", run.Status)
+	}
+	assertPointIDs(t, "stale Destination A with a chain", f.pointIDsOn(t, f.destA.ID), child.ID, parent.ID)
+	for _, rp := range []db.RestorePoint{child, parent} {
+		if _, err := os.Stat(filepath.Join(f.dirA, rp.StoragePath, "data.tar")); err != nil {
+			t.Fatalf("kept chain point %d missing from A's storage: %v", rp.ID, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.dirA, expired.StoragePath)); !os.IsNotExist(err) {
+		t.Fatalf("expired full %d still on A's storage: stat err = %v", expired.ID, err)
+	}
 }
