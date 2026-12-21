@@ -25,7 +25,8 @@
     "storage_capacity": {}
   },
   "optional_paths": {
-    "activity_list": ["[].run_gone"]
+    "activity_list": ["[].run_gone"],
+    "discovery_containers": ["items[].settings.database_kind"]
   },
   "shapes": {
     "activity_count": {
@@ -71,6 +72,7 @@
           "has_icon": "boolean",
           "name": "string",
           "settings": {
+            "database_kind": "string",
             "id": "string",
             "image": "string",
             "state": "string"

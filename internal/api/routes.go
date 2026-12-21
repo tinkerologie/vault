@@ -471,6 +471,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			iconH := handlers.NewIconHandler(s.config.IconCacheDir)
 			discoverH := handlers.NewDiscoverHandler(s.db)
 			discoverH.SetIconLocator(iconH)
+			s.discoverHandler = discoverH
 			r.Get("/containers", discoverH.ListContainers)
 			r.Get("/containers/{name}/mounts", discoverH.ContainerMounts)
 			r.Get("/vms", discoverH.ListVMs)

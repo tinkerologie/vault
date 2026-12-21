@@ -10,6 +10,7 @@ import {
 } from "./mocks/vault-api";
 import {
   diffSkeleton,
+  diffValue,
   shapeSkeleton,
   type Skeleton,
 } from "./helpers/shape-contract";
@@ -226,11 +227,14 @@ test.describe("mock API matches the daemon shape contract", () => {
     ).toEqual([]);
   });
 
+  // Every discovered container, not only the first (#963).
   test("GET /containers", async ({ page }) => {
     expect(
-      diff(
-        "discovery_containers",
+      diffValue(
+        contract.shapes.discovery_containers,
         await call(page, "GET", "/api/v1/containers"),
+        contract.map_paths.discovery_containers,
+        contract.optional_paths.discovery_containers,
       ),
     ).toEqual([]);
   });

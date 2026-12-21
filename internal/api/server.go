@@ -74,6 +74,8 @@ type Server struct {
 	settingsHandler *handlers.SettingsHandler
 	browseHandler   *handlers.BrowseHandler
 	jobHandler      *handlers.JobHandler
+	// discoverHandler serves discovery; nil on a read-only replica.
+	discoverHandler *handlers.DiscoverHandler
 	// jobIntake is the Job Intake module shared by the REST and MCP
 	// adapters; held here so late-bound hooks reach it too.
 	jobIntake           *jobintake.Intake
@@ -257,6 +259,21 @@ func (s *Server) SetPreShutdownHook(fn func()) {
 // without parsing the daemon log (issue #108).
 func (s *Server) SetStartupDiagnostics(d *StartupDiagnostics) {
 	s.startupDiagnostics = d
+}
+
+// SetHost sets what discovery lists, the stale-item scan checks job items
+// against and the path audit offers as replacement paths, in place of the
+// machine Vault runs on.
+func (s *Server) SetHost(host handlers.Host) {
+	if s.discoverHandler != nil {
+		s.discoverHandler.SetHost(host)
+	}
+	if s.jobHandler != nil {
+		s.jobHandler.SetHost(host)
+	}
+	if s.recoveryHandler != nil {
+		s.recoveryHandler.SetHost(host)
+	}
 }
 
 // Hub returns the WebSocket hub for external use (e.g., scheduler).
