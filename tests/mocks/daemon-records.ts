@@ -168,8 +168,11 @@ const RUN_DEFAULTS = {
   acknowledge_reason: null as string | null,
 };
 
+/** Fields a Backup Run carries only when set (omitempty). */
+const RUN_OMITEMPTY = ['destinations', 'stop_requested_at', 'stopped_by'];
+
 export function daemonRun(run: Rec): Rec {
-  return pick(RUN_DEFAULTS, run);
+  return pick(RUN_DEFAULTS, run, RUN_OMITEMPTY);
 }
 
 /** Every field of a Restore Point as GET /jobs/{id}/restore-points lists it. */

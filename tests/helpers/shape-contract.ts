@@ -7,13 +7,15 @@ export type Skeleton = string | Skeleton[] | { [key: string]: Skeleton };
 export function shapeSkeleton(value: unknown, path = '', maps: Record<string, boolean> = {}): Skeleton {
   if (value === null || value === undefined) return 'null';
   if (Array.isArray(value)) {
-    return value.length ? [shapeSkeleton(value[0], `${path}[]`, maps)] : [];
+    if (!value.length) return [];
+    return [value.map((el) => shapeSkeleton(el, `${path}[]`, maps)).reduce((a, b) => mergeShape(a, b))];
   }
   if (typeof value === 'object') {
     const obj = value as Record<string, unknown>;
     if (maps[path]) {
       const keys = Object.keys(obj).sort();
-      return keys.length ? { '*': shapeSkeleton(obj[keys[0]], `${path}.*`, maps) } : {};
+      if (!keys.length) return {};
+      return { '*': keys.map((k) => shapeSkeleton(obj[k], `${path}.*`, maps)).reduce((a, b) => mergeShape(a, b)) };
     }
     const out: Record<string, Skeleton> = {};
     for (const [key, child] of Object.entries(obj)) {
@@ -25,6 +27,25 @@ export function shapeSkeleton(value: unknown, path = '', maps: Record<string, bo
   if (typeof value === 'number') return 'number';
   if (typeof value === 'boolean') return 'boolean';
   return 'null';
+}
+
+/**
+ * Merges skeleton b into a, as internal/testutil/shape.go does: objects take
+ * the union of their keys, arrays merge their elements, and 'null' or an
+ * empty array gives way to a recorded shape. Otherwise a wins.
+ */
+function mergeShape(a: Skeleton, b: Skeleton): Skeleton {
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || !b.length) return a;
+    return a.length ? [mergeShape(a[0], b[0])] : b;
+  }
+  if (a !== null && typeof a === 'object') {
+    if (b === null || typeof b !== 'object' || Array.isArray(b)) return a;
+    const out: Record<string, Skeleton> = { ...a };
+    for (const [k, v] of Object.entries(b)) out[k] = k in out ? mergeShape(out[k], v) : v;
+    return out;
+  }
+  return a === 'null' ? b : a;
 }
 
 /**
@@ -100,7 +121,12 @@ export function diffValue(
       } else out.push(...diffValue(daemon[key], obj[key], maps, optional, child(key)));
     }
     for (const key of Object.keys(obj)) {
-      if (!(key in daemon)) out.push(`${at}.${key}: not sent by the daemon`);
+      if (key in daemon) continue;
+      // An omitempty field the generator never saw populated has no shape to
+      // check against; say how to record one rather than call it unknown.
+      out.push(optional.includes(child(key))
+        ? `${at}.${key}: optional, but its shape is not recorded; seed it in internal/api/contract_endpoints_test.go`
+        : `${at}.${key}: not sent by the daemon`);
     }
     return out;
   }

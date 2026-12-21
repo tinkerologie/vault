@@ -36,6 +36,7 @@
             "job_run_id": "number",
             "last_seen_at": "string",
             "metric": "string",
+            "notified_at": "string",
             "observed": "number",
             "scope_id": "number",
             "scope_kind": "string",
@@ -72,6 +73,7 @@
         "job_run_id": "number",
         "last_seen_at": "string",
         "metric": "string",
+        "notified_at": "string",
         "observed": "number",
         "scope_id": "number",
         "scope_kind": "string",
@@ -142,9 +144,22 @@
       "url": "/api/v1/destinations/1/capacity-trajectory"
     },
     "GET /api/v1/folders": {
+      "optional_paths": ["items[].settings.recommended_exclusions", "error"],
       "shape": {
         "available": "boolean",
-        "items": []
+        "items": [
+          {
+            "name": "string",
+            "settings": {
+              "flash_scope": "string",
+              "include_logs": "boolean",
+              "path": "string",
+              "preset": "string",
+              "recommended_exclusions": ["string"]
+            },
+            "type": "string"
+          }
+        ]
       },
       "status": 200,
       "url": "/api/v1/folders"
@@ -182,7 +197,11 @@
       "optional_paths": [
         "[].stop_requested_at",
         "[].stopped_by",
-        "[].destinations"
+        "[].destinations",
+        "[].destinations[].error",
+        "[].destinations[].restore_point_id",
+        "[].destinations[].started_at",
+        "[].destinations[].completed_at"
       ],
       "shape": [
         {
@@ -190,8 +209,23 @@
           "acknowledged_at": "null",
           "acknowledged_by": "null",
           "backup_type": "string",
-          "completed_at": "null",
-          "duration_seconds": "null",
+          "completed_at": "string",
+          "destinations": [
+            {
+              "completed_at": "string",
+              "error": "string",
+              "id": "number",
+              "job_run_id": "number",
+              "restore_point_id": "number",
+              "role": "string",
+              "size_bytes": "number",
+              "started_at": "string",
+              "status": "string",
+              "storage_dest_id": "number",
+              "storage_dest_name": "string"
+            }
+          ],
+          "duration_seconds": "number",
           "id": "number",
           "items_done": "number",
           "items_failed": "number",
@@ -206,7 +240,9 @@
           "stall_reason": "string",
           "stalled_at": "null",
           "started_at": "string",
-          "status": "string"
+          "status": "string",
+          "stop_requested_at": "string",
+          "stopped_by": "string"
         }
       ],
       "status": 200,
@@ -259,7 +295,7 @@
           "max_parallel_uploads": "number",
           "migration_session_id": "number",
           "name": "string",
-          "notification_channel_ids": [],
+          "notification_channel_ids": ["number"],
           "notify_on": "string",
           "post_script": "string",
           "pre_script": "string",
@@ -270,6 +306,24 @@
           "retry_max_override": "null",
           "schedule": "string",
           "schedule_locked": "boolean",
+          "secondary_destinations": [
+            {
+              "created_at": "string",
+              "id": "number",
+              "inherit_retention": "boolean",
+              "job_id": "number",
+              "keep_daily": "number",
+              "keep_latest": "number",
+              "keep_monthly": "number",
+              "keep_weekly": "number",
+              "keep_yearly": "number",
+              "retention_count": "number",
+              "retention_days": "number",
+              "sort_order": "number",
+              "storage_dest_id": "number",
+              "storage_dest_name": "string"
+            }
+          ],
           "snapshot_resume": "boolean",
           "source_id": "number",
           "storage_dest_id": "number",
@@ -323,6 +377,15 @@
           "enabled": "boolean",
           "encryption": "string",
           "full_backup_schedule": "string",
+          "historical_items": [
+            {
+              "has_icon": "boolean",
+              "item_name": "string",
+              "item_type": "string",
+              "last_backup_at": "string",
+              "restore_points": "number"
+            }
+          ],
           "id": "number",
           "items": [
             {
@@ -350,7 +413,7 @@
           "max_parallel_uploads": "number",
           "migration_session_id": "number",
           "name": "string",
-          "notification_channel_ids": [],
+          "notification_channel_ids": ["number"],
           "notify_on": "string",
           "post_script": "string",
           "pre_script": "string",
@@ -361,6 +424,24 @@
           "retry_max_override": "null",
           "schedule": "string",
           "schedule_locked": "boolean",
+          "secondary_destinations": [
+            {
+              "created_at": "string",
+              "id": "number",
+              "inherit_retention": "boolean",
+              "job_id": "number",
+              "keep_daily": "number",
+              "keep_latest": "number",
+              "keep_monthly": "number",
+              "keep_weekly": "number",
+              "keep_yearly": "number",
+              "retention_count": "number",
+              "retention_days": "number",
+              "sort_order": "number",
+              "storage_dest_id": "number",
+              "storage_dest_name": "string"
+            }
+          ],
           "snapshot_resume": "boolean",
           "source_id": "number",
           "storage_dest_id": "number",
@@ -434,7 +515,7 @@
           "max_parallel_uploads": "number",
           "migration_session_id": "number",
           "name": "string",
-          "notification_channel_ids": [],
+          "notification_channel_ids": ["number"],
           "notify_on": "string",
           "post_script": "string",
           "pre_script": "string",
@@ -445,6 +526,24 @@
           "retry_max_override": "null",
           "schedule": "string",
           "schedule_locked": "boolean",
+          "secondary_destinations": [
+            {
+              "created_at": "string",
+              "id": "number",
+              "inherit_retention": "boolean",
+              "job_id": "number",
+              "keep_daily": "number",
+              "keep_latest": "number",
+              "keep_monthly": "number",
+              "keep_weekly": "number",
+              "keep_yearly": "number",
+              "retention_count": "number",
+              "retention_days": "number",
+              "sort_order": "number",
+              "storage_dest_id": "number",
+              "storage_dest_name": "string"
+            }
+          ],
           "snapshot_resume": "boolean",
           "source_id": "number",
           "storage_dest_id": "number",
@@ -537,6 +636,24 @@
           "retry_max_override": "null",
           "schedule": "string",
           "schedule_locked": "boolean",
+          "secondary_destinations": [
+            {
+              "created_at": "string",
+              "id": "number",
+              "inherit_retention": "boolean",
+              "job_id": "number",
+              "keep_daily": "number",
+              "keep_latest": "number",
+              "keep_monthly": "number",
+              "keep_weekly": "number",
+              "keep_yearly": "number",
+              "retention_count": "number",
+              "retention_days": "number",
+              "sort_order": "number",
+              "storage_dest_id": "number",
+              "storage_dest_name": "string"
+            }
+          ],
           "snapshot_resume": "boolean",
           "source_id": "number",
           "storage_dest_id": "number",
@@ -658,7 +775,11 @@
       "optional_paths": [
         "[].stop_requested_at",
         "[].stopped_by",
-        "[].destinations"
+        "[].destinations",
+        "[].destinations[].error",
+        "[].destinations[].restore_point_id",
+        "[].destinations[].started_at",
+        "[].destinations[].completed_at"
       ],
       "shape": [
         {
@@ -670,6 +791,7 @@
           "destinations": [
             {
               "completed_at": "string",
+              "error": "string",
               "id": "number",
               "job_run_id": "number",
               "restore_point_id": "number",
@@ -696,7 +818,9 @@
           "stall_reason": "string",
           "stalled_at": "null",
           "started_at": "string",
-          "status": "string"
+          "status": "string",
+          "stop_requested_at": "string",
+          "stopped_by": "string"
         }
       ],
       "status": 200,
@@ -895,7 +1019,8 @@
           {
             "group": "string",
             "key": "string",
-            "label": "string"
+            "label": "string",
+            "opt_in": "boolean"
           }
         ],
         "providers": [
@@ -920,8 +1045,19 @@
       "optional_paths": ["error"],
       "shape": {
         "available": "boolean",
-        "error": "string",
-        "items": []
+        "items": [
+          {
+            "name": "string",
+            "settings": {
+              "config_dir": "string",
+              "display_name": "string",
+              "has_config": "boolean",
+              "id": "string",
+              "plg_path": "string"
+            },
+            "type": "string"
+          }
+        ]
       },
       "status": 200,
       "url": "/api/v1/plugins"
@@ -966,12 +1102,14 @@
       "url": "/api/v1/recovery/drills"
     },
     "GET /api/v1/recovery/path-audit": {
+      "optional_paths": ["entries[].job_id"],
       "shape": {
         "candidates": [],
         "entries": [
           {
             "exists": "boolean",
             "id": "number",
+            "job_id": "number",
             "kind": "string",
             "name": "string",
             "path": "string"
@@ -993,9 +1131,21 @@
         "steps": [
           {
             "description": "string",
+            "items": [
+              {
+                "has_restore_point": "boolean",
+                "last_backup": "string",
+                "name": "string",
+                "out_of_date": "boolean",
+                "size_bytes": "number",
+                "storage_name": "string",
+                "type": "string"
+              }
+            ],
             "status": "string",
             "step": "number",
-            "title": "string"
+            "title": "string",
+            "total_size": "number"
           }
         ],
         "warnings": "null"
@@ -1229,7 +1379,15 @@
       "url": "/api/v1/runner/status"
     },
     "GET /api/v1/runs/{runId}": {
-      "optional_paths": ["stop_requested_at", "stopped_by", "destinations"],
+      "optional_paths": [
+        "stop_requested_at",
+        "stopped_by",
+        "destinations",
+        "destinations[].error",
+        "destinations[].restore_point_id",
+        "destinations[].started_at",
+        "destinations[].completed_at"
+      ],
       "shape": {
         "acknowledge_reason": "null",
         "acknowledged_at": "null",
@@ -1239,6 +1397,7 @@
         "destinations": [
           {
             "completed_at": "string",
+            "error": "string",
             "id": "number",
             "job_run_id": "number",
             "restore_point_id": "number",
@@ -1265,7 +1424,9 @@
         "stall_reason": "string",
         "stalled_at": "null",
         "started_at": "string",
-        "status": "string"
+        "status": "string",
+        "stop_requested_at": "string",
+        "stopped_by": "string"
       },
       "status": 200,
       "url": "/api/v1/runs/1"
@@ -1398,7 +1559,14 @@
           "backup_database_enabled": "boolean",
           "breaker_opened_at": "null",
           "breaker_state": "string",
-          "capacity": "null",
+          "capacity": {
+            "error": "string",
+            "free_bytes": "number",
+            "probed_at": "string",
+            "source": "string",
+            "total_bytes": "number",
+            "used_bytes": "number"
+          },
           "config": "string",
           "consecutive_failures": "number",
           "counts_as_offsite": "null",
@@ -1522,8 +1690,19 @@
       "optional_paths": ["error"],
       "shape": {
         "available": "boolean",
-        "error": "string",
-        "items": []
+        "items": [
+          {
+            "has_icon": "boolean",
+            "name": "string",
+            "settings": {
+              "disk_format": "string",
+              "state": "string",
+              "supports_incremental": "boolean",
+              "uuid": "string"
+            },
+            "type": "string"
+          }
+        ]
       },
       "status": 200,
       "url": "/api/v1/vms"
@@ -1532,8 +1711,21 @@
       "optional_paths": ["error"],
       "shape": {
         "available": "boolean",
-        "error": "string",
-        "items": []
+        "items": [
+          {
+            "name": "string",
+            "settings": {
+              "available": "number",
+              "dataset": "string",
+              "mounted": "boolean",
+              "mountpoint": "string",
+              "pool": "string",
+              "type": "string",
+              "used": "number"
+            },
+            "type": "string"
+          }
+        ]
       },
       "status": 200,
       "url": "/api/v1/zfs"
@@ -1569,6 +1761,7 @@
         "job_run_id": "number",
         "last_seen_at": "string",
         "metric": "string",
+        "notified_at": "string",
         "observed": "number",
         "scope_id": "number",
         "scope_kind": "string",
@@ -1757,7 +1950,11 @@
         "schedule": "0 2 * * *",
         "storage_dest_id": 1
       },
-      "optional_paths": ["notification_channel_ids", "secondary_destinations"],
+      "optional_paths": [
+        "items[].missing_since",
+        "notification_channel_ids",
+        "secondary_destinations"
+      ],
       "shape": {
         "adaptive_enabled": "boolean",
         "anomaly_sensitivity": "string",
@@ -1786,6 +1983,7 @@
             "item_name": "string",
             "item_type": "string",
             "job_id": "number",
+            "missing_since": "string",
             "settings": "string",
             "sort_order": "number"
           }
@@ -1810,6 +2008,24 @@
         "retry_max_override": "null",
         "schedule": "string",
         "schedule_locked": "boolean",
+        "secondary_destinations": [
+          {
+            "created_at": "string",
+            "id": "number",
+            "inherit_retention": "boolean",
+            "job_id": "number",
+            "keep_daily": "number",
+            "keep_latest": "number",
+            "keep_monthly": "number",
+            "keep_weekly": "number",
+            "keep_yearly": "number",
+            "retention_count": "number",
+            "retention_days": "number",
+            "sort_order": "number",
+            "storage_dest_id": "number",
+            "storage_dest_name": "string"
+          }
+        ],
         "snapshot_resume": "boolean",
         "source_id": "number",
         "storage_dest_id": "number",

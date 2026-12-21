@@ -15,6 +15,7 @@ import (
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/testutil"
 )
 
@@ -94,7 +95,7 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 	}
 
 	dedupCfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
-	_, err = d.CreateStorageDestination(db.StorageDestination{Name: "contract-dedup", Type: "local", Config: string(dedupCfg), DedupEnabled: true})
+	dedupID, err := d.CreateStorageDestination(db.StorageDestination{Name: "contract-dedup", Type: "local", Config: string(dedupCfg), DedupEnabled: true})
 	must("dedup destination", err)
 
 	jobID, err := d.CreateJob(db.Job{Name: "contract-job", Enabled: true, StorageDestID: destID, Schedule: "0 2 * * *"})
@@ -106,6 +107,8 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 	must("container item", err)
 	_, err = d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "contract-folder", Settings: `{"path":"/mnt/user/contract"}`})
 	must("folder item", err)
+	// A fan-out job: the dedup destination is a Secondary Destination.
+	must("secondary destination", d.SetJobDestinations(context.Background(), jobID, []db.JobDestination{{StorageDestID: dedupID, InheritRetention: true}}))
 
 	var lastRP int64
 	for i, status := range []string{"success", "failed"} {
@@ -116,7 +119,9 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 		must("age run", err)
 		rpID, err := d.CreateRestorePoint(db.RestorePoint{
 			JobRunID: runID, JobID: jobID, StorageDestID: destID, BackupType: "full", StoragePath: "contract-job/run",
-			Metadata: `{"item_sizes":{"plex":1024,"contract-folder":2048}}`, SizeBytes: 1 << 30,
+			// retired-app has left the job, so GET /jobs?history=true lists it in historical_items.
+			Metadata:  `{"item_sizes":{"plex":1024,"contract-folder":2048,"retired-app":512},"item_types":{"plex":"container","contract-folder":"folder","retired-app":"container"}}`,
+			SizeBytes: 1 << 30,
 		})
 		must("restore point", err)
 		lastRP = rpID
@@ -127,6 +132,14 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 		})
 		must("run destination", err)
 	}
+	// The Secondary Destination's copy of the newest run failed.
+	_, err = d.UpsertJobRunDestination(db.JobRunDestination{
+		JobRunID: 1, StorageDestID: dedupID, Role: "secondary", Status: "failed", Error: "destination unreachable", StartedAt: &now,
+	})
+	must("failed run destination", err)
+	// The newest run was stopped by hand, so run reads carry who stopped it.
+	_, err = d.Exec(`UPDATE job_runs SET stop_requested_at = ?, stopped_by = 'contract-user' WHERE id = 1`, now.Format(time.RFC3339))
+	must("stop run", err)
 	verifyID, err := d.CreateVerifyRun(lastRP, "quick")
 	must("verify run", err)
 	_ = verifyID
@@ -138,6 +151,7 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 		Details: `{"reason":"size"}`, State: "open", FirstSeenAt: now, LastSeenAt: now,
 	})
 	must("anomaly", err)
+	must("notify anomaly", d.MarkAnomalyNotified(1, now)) // the first anomaly
 	must("baseline", d.UpsertJobBaseline(db.JobBaseline{JobID: jobID, SampleCount: 5, BytesMedian: 1, BytesMAD: 0.1, DurationMedian: 60, DurationMAD: 5, UpdatedAt: now}))
 
 	drillID, err := d.CreateRestoreDrillRun(ctx, db.RestoreDrillRun{JobID: jobID, RestorePointID: &lastRP, Trigger: "manual", Status: "passed", StartedAt: now, Summary: "1 passed", ItemsTotal: 1, ItemsPassed: 1})
@@ -168,7 +182,10 @@ var (
 		"terminal_at", "terminal_reason", "review_digest", "configured_path", "run_id", "approval", "run", "resolved_path",
 		"persistence_warning", "reused",
 	}
-	runOptional = []string{"stop_requested_at", "stopped_by", "destinations"}
+	runOptional = []string{
+		"stop_requested_at", "stopped_by", "destinations",
+		"destinations[].error", "destinations[].restore_point_id", "destinations[].started_at", "destinations[].completed_at",
+	}
 	// Discovery reports error only when the host's service is unavailable.
 	discoveryOptional = []string{"error"}
 	anomalyOptional   = []string{"expected", "deviation", "job_run_id", "resolved_at", "acknowledged_at", "ack_action", "ack_by", "ack_reason", "notified_at"}
@@ -227,7 +244,8 @@ func endpointCases() []endpointCase {
 		// Only some steps list items and their total size.
 		{name: "GET /api/v1/recovery/plan", url: "/api/v1/recovery/plan", optional: []string{"steps[].items", "steps[].total_size"}},
 		{name: "GET /api/v1/recovery/drills", url: "/api/v1/recovery/drills"},
-		{name: "GET /api/v1/recovery/path-audit", url: "/api/v1/recovery/path-audit"},
+		// Only a job's own paths carry its job_id.
+		{name: "GET /api/v1/recovery/path-audit", url: "/api/v1/recovery/path-audit", optional: []string{"entries[].job_id"}},
 		{name: "GET /api/v1/replication/", url: "/api/v1/replication"},
 		{name: "GET /api/v1/replication/{id}", url: "/api/v1/replication/1"},
 		{name: "GET /api/v1/replication/{id}/jobs", url: "/api/v1/replication/1/jobs"},
@@ -257,7 +275,8 @@ func endpointCases() []endpointCase {
 		{name: "GET /api/v1/path-exists", url: "/api/v1/path-exists?path={tmp}"},
 		{name: "GET /api/v1/browse", url: "/api/v1/browse?path={tmp}"},
 		{name: "GET /api/v1/vms", url: "/api/v1/vms", optional: discoveryOptional},
-		{name: "GET /api/v1/folders", url: "/api/v1/folders"},
+		// The Flash Drive recommends excluding the Recycle Bin only when that plugin is installed.
+		{name: "GET /api/v1/folders", url: "/api/v1/folders", optional: append([]string{"items[].settings.recommended_exclusions"}, discoveryOptional...)},
 		{name: "GET /api/v1/plugins", url: "/api/v1/plugins", optional: discoveryOptional},
 		{name: "GET /api/v1/zfs", url: "/api/v1/zfs", optional: discoveryOptional},
 		{name: "GET /api/v1/anomalies/{id} [missing]", url: "/api/v1/anomalies/999", status: http.StatusNotFound},
@@ -273,7 +292,9 @@ func endpointCases() []endpointCase {
 		{name: "POST /api/v1/ignored-items/", url: "/api/v1/ignored-items", body: map[string]any{"item_type": "container", "item_name": "contract-new"}, status: http.StatusCreated},
 		{name: "POST /api/v1/jobs/ [invalid]", url: "/api/v1/jobs", body: map[string]any{"name": ""}, status: http.StatusBadRequest},
 		{name: "POST /api/v1/jobs/", url: "/api/v1/jobs", body: map[string]any{"name": "contract-new", "storage_dest_id": 1, "items": []map[string]any{{"item_type": "folder", "item_name": "contract-new", "settings": `{"path":"/mnt/user/contract-new"}`}}}, status: http.StatusCreated, optional: jobOptional},
-		{name: "PUT /api/v1/jobs/{id}", url: "/api/v1/jobs/1", body: map[string]any{"name": "contract-job", "storage_dest_id": 1, "schedule": "0 2 * * *", "enabled": true}, optional: jobOptional},
+		{name: "PUT /api/v1/jobs/{id}", url: "/api/v1/jobs/1", body: map[string]any{"name": "contract-job", "storage_dest_id": 1, "schedule": "0 2 * * *", "enabled": true},
+			// The earlier stale-item scan marked the folder missing; present items have no missing_since.
+			optional: append([]string{"items[].missing_since"}, jobOptional...)},
 		{name: "DELETE /api/v1/storage/{id} [in use]", url: "/api/v1/storage/1", status: http.StatusConflict},
 	}
 }
@@ -311,8 +332,54 @@ func (z contractZFS) ListZFSMountpoints() ([]handlers.ZFSMountInfo, error) {
 	return []handlers.ZFSMountInfo{{Name: "contract/pool", Mountpoint: z.root}}, nil
 }
 
+// contractHost stands in for the machine, so the contract is the same on
+// Linux, macOS and Windows: one VM, the Flash Drive preset, one plugin and
+// one ZFS dataset are discovered, plex is running and the seeded folder's
+// path is gone, so GET /jobs/{id}/stale-items reports it.
+type contractHost struct{}
+
+func (contractHost) VMs() ([]engine.BackupItem, error) {
+	return []engine.BackupItem{{Name: "contract-vm", Type: "vm", Settings: map[string]any{
+		"uuid": "00000000-0000-4000-8000-000000000001", "state": "running", "disk_format": "qcow2", "supports_incremental": true,
+	}}}, nil
+}
+
+func (contractHost) Folders() ([]engine.BackupItem, error) {
+	return []engine.BackupItem{{Name: "Flash Drive", Type: "folder", Settings: map[string]any{
+		"path": "/boot", "preset": "flash", "flash_scope": "full", "include_logs": false,
+		"recommended_exclusions": []string{"/boot/.Recycle.Bin"},
+	}}}, nil
+}
+
+func (contractHost) Plugins() ([]engine.BackupItem, error) {
+	return []engine.BackupItem{{Name: "contract.plugin", Type: "plugin", Settings: map[string]any{
+		"id": "contract.plugin", "display_name": "Contract Plugin", "plg_path": "/boot/config/plugins/contract.plugin.plg",
+		"config_dir": "/boot/config/plugins/contract.plugin", "has_config": true,
+	}}}, nil
+}
+
+func (contractHost) ZFSDatasets() ([]engine.BackupItem, error) {
+	return []engine.BackupItem{{Name: "contract/data", Type: "zfs", Settings: map[string]any{
+		"dataset": "contract/data", "mountpoint": "/mnt/contract/data", "pool": "contract",
+		"used": uint64(1 << 20), "available": uint64(1 << 30), "type": "filesystem", "mounted": true,
+	}}}, nil
+}
+
+func (contractHost) Inventory() engine.LiveInventory {
+	return engine.LiveInventory{
+		Containers: map[string]bool{"plex": true}, VMs: map[string]bool{"contract-vm": true}, ZFS: map[string]bool{"contract/data": true},
+		ContainersAvailable: true, VMsAvailable: true, ZFSAvailable: true,
+		StatExists: func(string) bool { return false },
+	}
+}
+
 func buildEndpointContract(t *testing.T) map[string]any {
 	t.Helper()
+	// Docker is unreachable everywhere, so a developer's or CI runner's
+	// Docker daemon can't change what the handlers see.
+	t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:1")
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	t.Setenv("DOCKER_CERT_PATH", "")
 	database := testDB(t)
 	seedEndpointDB(t, database)
 	srv := NewServer(database, ServerConfig{Addr: ":0"})
@@ -323,6 +390,7 @@ func buildEndpointContract(t *testing.T) map[string]any {
 		t.Fatal(err)
 	}
 	srv.browseHandler.SetZFSLister(contractZFS{root: tmp})
+	srv.SetHost(contractHost{})
 	snapshot := filepath.Join(tmp, "vault.db.snapshot")
 	if err := os.WriteFile(snapshot, []byte("contract"), 0o600); err != nil {
 		t.Fatal(err)

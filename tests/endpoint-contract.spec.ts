@@ -8,6 +8,7 @@ import {
   setupVaultMockApi, mockDrillRun, mockMountSession, mockReplicationSource, type VaultMockOptions,
 } from './mocks/vault-api';
 import { diffValue, type Skeleton } from './helpers/shape-contract';
+import { daemonJob, daemonRun } from './mocks/daemon-records';
 import { callId, matchRoute, scanFrontendCalls } from './helpers/route-contract';
 import endpointsJson from './contracts/daemon-endpoints.json';
 import routesJson from './contracts/daemon-routes.json';
@@ -145,4 +146,42 @@ test.describe('diffValue', () => {
     expect(diffValue({ a: { b: 'string' } }, { a: 'flat' })).toEqual(['$.a: daemon object, mock string']);
     expect(diffValue({ a: ['string'] }, { a: 'flat' })).toEqual(['$.a: daemon array, mock string']);
   });
+});
+
+test.describe('daemon records keep the fields a fixture sets', () => {
+  const endpoint = (name: string) => endpoints[name];
+
+  test('a run keeps its destinations and who stopped it', () => {
+    const run = daemonRun({
+      id: 7, job_id: 1, status: 'failed', stop_requested_at: '2026-10-01T02:05:00Z', stopped_by: 'admin',
+      destinations: [{
+        id: 1, job_run_id: 7, storage_dest_id: 2, storage_dest_name: 'Offsite', role: 'secondary', status: 'failed',
+        error: 'unreachable', restore_point_id: 3, size_bytes: 0, started_at: '2026-10-01T02:00:00Z', completed_at: '2026-10-01T02:05:00Z',
+      }],
+    });
+    expect(run).toMatchObject({ stop_requested_at: '2026-10-01T02:05:00Z', stopped_by: 'admin', destinations: [{ role: 'secondary' }] });
+    const ep = endpoint('GET /api/v1/runs/{runId}');
+    expect(diffValue(ep.shape, run, ep.map_paths ?? {}, ep.optional_paths ?? [])).toEqual([]);
+    expect(diffValue(ep.shape, daemonRun({ id: 8 }), ep.map_paths ?? {}, ep.optional_paths ?? [])).toEqual([]);
+  });
+
+  test('a fan-out job keeps its Secondary Destinations and historical items', () => {
+    const job = daemonJob({
+      id: 1, name: 'Fan-out', notification_channel_ids: [1],
+      secondary_destinations: [{
+        id: 1, job_id: 1, storage_dest_id: 2, storage_dest_name: 'Offsite', inherit_retention: true, retention_count: 0, retention_days: 0,
+        keep_latest: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0, sort_order: 0, created_at: '2026-10-01T00:00:00Z',
+      }],
+      historical_items: [{ item_name: 'retired-app', item_type: 'container', last_backup_at: '2026-10-01T02:00:00Z', restore_points: 1, has_icon: false }],
+    }, 'history');
+    expect(job).toMatchObject({ secondary_destinations: [{ storage_dest_id: 2 }], historical_items: [{ item_name: 'retired-app' }] });
+    const ep = endpoint('GET /api/v1/jobs/ [details history]');
+    expect(diffValue(ep.shape, [job], ep.map_paths ?? {}, ep.optional_paths ?? [])).toEqual([]);
+  });
+});
+
+test('an optional field without a recorded shape says how to record one', () => {
+  expect(diffValue({ a: 'string' }, { a: 'x', later: 1 }, {}, ['later'])).toEqual([
+    '$.later: optional, but its shape is not recorded; seed it in internal/api/contract_endpoints_test.go',
+  ]);
 });

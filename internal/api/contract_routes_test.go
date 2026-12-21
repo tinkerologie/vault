@@ -3,11 +3,13 @@ package api
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -74,10 +76,54 @@ func checkContract(t *testing.T, file string, contract map[string]any) {
 	if err := json.Unmarshal(want, &wantV); err != nil {
 		t.Fatalf("decode %s: %v", path, err)
 	}
+	// Compared as data, not bytes: Prettier reformats the committed file.
 	if !reflect.DeepEqual(gotV, wantV) {
 		t.Fatalf("%s is out of date; update the Playwright mock (tests/mocks/vault-api.ts) and the Web UI to match, then run\n"+
-			"  go test ./internal/api -run 'TestDaemon(Route|Endpoint)Contract' -update-contracts\n--- got ---\n%s", path, got)
+			"  go test ./internal/api -run 'TestDaemon(Route|Endpoint)Contract' -update-contracts\ndifferences (committed -> generated):\n%s",
+			path, strings.Join(jsonDiff("$", wantV, gotV), "\n"))
 	}
+}
+
+// jsonDiff lists the paths where two decoded JSON values differ.
+func jsonDiff(path string, want, got any) []string {
+	switch w := want.(type) {
+	case map[string]any:
+		g, ok := got.(map[string]any)
+		if !ok {
+			break
+		}
+		var out []string
+		keys := make([]string, 0, len(w)+len(g))
+		for k := range w {
+			keys = append(keys, k)
+		}
+		for k := range g {
+			if _, ok := w[k]; !ok {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = append(out, jsonDiff(path+"."+k, w[k], g[k])...)
+		}
+		return out
+	case []any:
+		g, ok := got.([]any)
+		if !ok || len(g) != len(w) {
+			break
+		}
+		var out []string
+		for i := range w {
+			out = append(out, jsonDiff(fmt.Sprintf("%s[%d]", path, i), w[i], g[i])...)
+		}
+		return out
+	}
+	if reflect.DeepEqual(want, got) {
+		return nil
+	}
+	wj, _ := json.Marshal(want)
+	gj, _ := json.Marshal(got)
+	return []string{fmt.Sprintf("  %s: %s -> %s", path, wj, gj)}
 }
 
 func TestDaemonRouteContract(t *testing.T) {
@@ -90,4 +136,22 @@ func TestDaemonRouteContract(t *testing.T) {
 			"checked against the Web UI and the Playwright mock by tests/route-contract.spec.ts (#963). Do not edit by hand.",
 		"routes": routes,
 	})
+}
+
+// TestJSONDiff checks the drift report names each differing path.
+func TestJSONDiff(t *testing.T) {
+	var want, got any
+	_ = json.Unmarshal([]byte(`{"a":{"x":1,"gone":true},"l":[1,2],"m":[1],"s":"same"}`), &want)
+	_ = json.Unmarshal([]byte(`{"a":{"x":2,"new":"v"},"l":[1,3],"m":[1,2],"s":"same"}`), &got)
+	diff := jsonDiff("$", want, got)
+	wantDiff := []string{
+		"  $.a.gone: true -> null",
+		"  $.a.new: null -> \"v\"",
+		"  $.a.x: 1 -> 2",
+		"  $.l[1]: 2 -> 3",
+		"  $.m: [1] -> [1,2]",
+	}
+	if !reflect.DeepEqual(diff, wantDiff) {
+		t.Fatalf("jsonDiff = %q, want %q", diff, wantDiff)
+	}
 }

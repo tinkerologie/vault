@@ -899,10 +899,9 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({
           available: true,
-          error: '',
           items: [
-            { name: 'home-assistant', type: 'vm', settings: { state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: true },
-            { name: 'ubuntu-vm', type: 'vm', settings: { state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: false },
+            { name: 'home-assistant', type: 'vm', settings: { uuid: '00000000-0000-4000-8000-000000000001', state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: true },
+            { name: 'ubuntu-vm', type: 'vm', settings: { uuid: '00000000-0000-4000-8000-000000000002', state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: false },
           ],
         }),
       });
@@ -915,8 +914,17 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         body: JSON.stringify({
           available: true,
           items: [
-            { name: 'Flash Drive', path: '/boot', settings: { preset: 'flash', path: '/boot' } },
-            { name: 'Appdata', path: '/mnt/user/appdata', settings: { path: '/mnt/user/appdata', recommended_exclusions: ['.Recycle.Bin'] } },
+            {
+              name: 'Flash Drive', type: 'folder',
+              settings: { path: '/boot', preset: 'flash', flash_scope: 'full', include_logs: false, recommended_exclusions: ['/boot/.Recycle.Bin'] },
+            },
+            // The daemon discovers only the Flash Drive; the Dashboard fixtures
+            // (tests/helpers/backup-status.ts) count a second folder, sent in
+            // the same shape.
+            {
+              name: 'Appdata', type: 'folder',
+              settings: { path: '/mnt/user/appdata', preset: '', flash_scope: '', include_logs: false, recommended_exclusions: ['.Recycle.Bin'] },
+            },
           ],
         }),
       });
@@ -928,9 +936,14 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({
           available: true,
-          error: '',
           items: [
-            { name: 'community.applications', path: '/boot/config/plugins/community.applications.plg' },
+            {
+              name: 'community.applications', type: 'plugin',
+              settings: {
+                id: 'community.applications', display_name: 'Community Applications', plg_path: '/boot/config/plugins/community.applications.plg',
+                config_dir: '/boot/config/plugins/community.applications', has_config: true,
+              },
+            },
           ],
         }),
       });
@@ -942,9 +955,11 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({
           available: true,
-          error: '',
           items: [
-            { name: 'tank/appdata', mountpoint: '/mnt/tank/appdata' },
+            {
+              name: 'tank/appdata', type: 'zfs',
+              settings: { dataset: 'tank/appdata', mountpoint: '/mnt/tank/appdata', pool: 'tank', used: 1073741824, available: 10737418240, type: 'filesystem', mounted: true },
+            },
           ],
         }),
       });
