@@ -112,7 +112,16 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	// once the run is recorded, everything else the run does.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// CancelJob can stop the run while it checks its Destinations, before
+	// the run is recorded (#961).
+	r.setRunStartCheck(jobID, cancel)
 	targets := r.prepareFanoutTargets(ctx, job)
+	r.setRunStartCheck(0, nil)
+	if ctx.Err() != nil {
+		// Like a run cancelled while queued, it records nothing.
+		log.Printf("runner: job %d was cancelled while checking its destinations — skipping run", jobID)
+		return
+	}
 
 	var healthy []*fanoutTarget
 	anyPreflightFailed := false

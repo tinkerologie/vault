@@ -3,10 +3,12 @@ package runner
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/ctxutil"
+	"github.com/tinkerologie/vault/internal/db"
 )
 
 // runStartCheckBackoff is the wait before each retry of the run-start
@@ -42,15 +44,57 @@ func (r *Runner) checkFanoutTargetHealth(ctx context.Context, t *fanoutTarget) {
 	t.breakerOpen = r.breaker.IsOpen(t.dest)
 	cachedUnhealthy := t.breakerOpen || t.dest.LastHealthCheckStatus == "failed"
 	attempt, err := r.probeAtRunStart(ctx, t)
+	if ctx.Err() != nil {
+		// The run was cancelled: that says nothing about the Destination.
+		t.preflightErr = fmt.Errorf("run cancelled while checking destination %q: %w", t.dest.Name, ctx.Err())
+		return
+	}
 	if err != nil {
 		t.preflightErr = fmt.Errorf("destination %q is offline at run start: no answer after %d attempt%s: %w", t.dest.Name, attempt, plural(attempt), err)
 		r.breaker.RecordFailure(r.db, t.dest)
+		r.saveRunStartHealth(t.dest, "failed", redactStorageError(err.Error()))
 		return
 	}
+	r.saveRunStartHealth(t.dest, "ok", "")
 	t.startCheckNote = fmt.Sprintf("Destination %q (%s) reachable at run start (attempt %d of %d)", t.dest.Name, t.role, attempt, runStartCheckAttempts)
 	if cachedUnhealthy {
 		t.startCheckNote += "; the earlier unhealthy health check result was ignored"
 	}
+}
+
+// saveRunStartHealth records a run-start check as the last health check of
+// an on-demand Destination, whose card otherwise has no recent result. Other
+// Destinations keep their periodic result, which only a delivered backup
+// clears (#729).
+func (r *Runner) saveRunStartHealth(dest db.StorageDestination, status, errMsg string) {
+	if !dest.HealthCheckOnDemand {
+		return
+	}
+	if err := r.db.UpdateStorageDestinationHealth(dest.ID, status, errMsg); err != nil {
+		log.Printf("runner: run-start check: saving the result for %q (id=%d): %v", dest.Name, dest.ID, err)
+		return
+	}
+	r.broadcastStorageHealth(dest.ID, status, errMsg)
+}
+
+// cancelRunStartCheck cancels jobID's run while it is still checking its
+// Destinations, before the run is recorded. It reports whether it did.
+func (r *Runner) cancelRunStartCheck(jobID int64) bool {
+	r.cancelMu.Lock()
+	defer r.cancelMu.Unlock()
+	if r.startCheckCancel == nil || r.startCheckJobID != jobID {
+		return false
+	}
+	r.startCheckCancel()
+	return true
+}
+
+// setRunStartCheck publishes (or, with a nil cancel, withdraws) the cancel
+// of a run that is checking its Destinations.
+func (r *Runner) setRunStartCheck(jobID int64, cancel context.CancelFunc) {
+	r.cancelMu.Lock()
+	r.startCheckJobID, r.startCheckCancel = jobID, cancel
+	r.cancelMu.Unlock()
 }
 
 // probeAtRunStart runs the bounded connection test up to

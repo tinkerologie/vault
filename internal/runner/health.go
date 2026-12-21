@@ -88,7 +88,7 @@ func (r *Runner) RunHealthChecks() {
 	}
 	log.Printf("runner: running health check across %d storage destination(s)", len(checkable))
 	for _, dest := range checkable {
-		r.checkOneStorage(dest)
+		r.checkOneStorage(dest, true)
 	}
 	r.scheduleSnapshotFlush()
 }
@@ -106,7 +106,7 @@ func (r *Runner) CheckStorageDestination(dest db.StorageDestination) (string, st
 		}
 		return "skipped", "read-only legacy destinations are exempt from write-probe health checks"
 	}
-	status, errMsg := r.checkOneStorage(dest)
+	status, errMsg := r.checkOneStorage(dest, false)
 	r.scheduleSnapshotFlush()
 	return status, errMsg
 }
@@ -132,7 +132,25 @@ func (r *Runner) clearStaleLegacyHealth(dest db.StorageDestination) bool {
 	return true
 }
 
-func (r *Runner) checkOneStorage(dest db.StorageDestination) (string, string) {
+// periodicResultDropped reports whether a periodic check must discard its
+// result because the Destination was switched to on-demand checks while it
+// probed (#961): writing it would undo the reset that switch made.
+func (r *Runner) periodicResultDropped(dest db.StorageDestination, periodic bool) bool {
+	if !periodic {
+		return false
+	}
+	fresh, err := r.db.GetStorageDestination(dest.ID)
+	if err != nil || !fresh.HealthCheckOnDemand {
+		return false
+	}
+	log.Printf("runner: health check: dropped the periodic result for %q (id=%d): it now uses on-demand checks", dest.Name, dest.ID)
+	return true
+}
+
+// checkOneStorage probes one Destination and records the outcome. periodic
+// marks the daily sweep, whose result is dropped if the Destination turned
+// on-demand meanwhile; Test (periodic false) always records it.
+func (r *Runner) checkOneStorage(dest db.StorageDestination, periodic bool) (string, string) {
 	started := time.Now()
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
@@ -149,6 +167,9 @@ func (r *Runner) checkOneStorage(dest db.StorageDestination) (string, string) {
 	// probe that is still running when the deadline expires.
 	checkErr, returned := probeConnection(context.Background(), adapter, healthCheckTimeout, r.backgroundWork.Go)
 	if !returned {
+		if r.periodicResultDropped(dest, periodic) {
+			return "skipped", ""
+		}
 		msg := "health check timed out after " + healthCheckTimeout.String()
 		_ = r.db.UpdateStorageDestinationHealth(dest.ID, "failed", msg)
 		r.recordBreakerOutcome(dest.ID, false)
@@ -159,6 +180,9 @@ func (r *Runner) checkOneStorage(dest db.StorageDestination) (string, string) {
 		return "failed", msg
 	}
 	defer storage.CloseAdapter(adapter)
+	if r.periodicResultDropped(dest, periodic) {
+		return "skipped", ""
+	}
 	if checkErr != nil {
 		msg := redactStorageError(checkErr.Error())
 		_ = r.db.UpdateStorageDestinationHealth(dest.ID, "failed", msg)

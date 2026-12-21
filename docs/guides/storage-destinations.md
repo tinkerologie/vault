@@ -224,12 +224,12 @@ If the test fails, correct the problem before you save. An S3 or SMB test can pa
 
 Vault checks every destination once a day in the background and shows the result as a `Healthy` or `Unhealthy` badge. Repeated failures open the destination's circuit breaker.
 
-These results never stop a backup. When a Backup Run starts, Vault tests each of its destinations again. If a test fails, Vault tries twice more, after 2 and then 4 seconds, so a NAS that is still starting its file service is not missed. A backup fails a destination only if it is still offline after the last try. The run log records the result of each check. An open breaker only stops Vault from retrying a failed backup automatically.
+These results never stop a backup. When a Backup Run starts, Vault tests each of its destinations again. If a test fails, Vault tries twice more, after 2 and then 4 seconds, so a NAS that is still starting its file service is not missed. A backup fails a destination only if it is still offline after the last try. The run log records the result of each check. An open breaker only stops Vault from retrying a failed backup automatically. To stop a backup while it is still checking its destinations, cancel the Job; Vault then records no run.
 
 For storage that is powered off between backups, such as a NAS that wakes on a schedule just before its backup window, select **Check health only when a backup starts** on the destination. Vault then:
 
 - skips the daily background health check for it, so it is never marked `Unhealthy` while asleep;
-- shows an `On demand` badge instead of `Healthy` or `Unhealthy` (hover it to see the last check);
+- shows an `On demand` badge instead of `Healthy` or `Unhealthy`. Each backup saves its run-start check as the last check, and you can hover the badge to see it;
 - does not count a failed check towards the Dashboard **Needs attention** banner or the Global Dead Man's Switch. An open breaker still counts;
 - clears any failure and open breaker left by earlier background checks when you turn the option on.
 

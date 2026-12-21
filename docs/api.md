@@ -412,7 +412,7 @@ Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for th
 
 Storage responses also include `health_check_on_demand` (default `false`). `POST /storage` and `PUT /storage/{id}` accept it. When it is `true`, the daily background health check skips the Destination, so a NAS that is powered off between backup windows is not marked unhealthy. Turning it on clears the `last_health_check_*` failure and closes the circuit breaker that earlier background checks left. A failed health check on such a Destination does not make the Global Dead Man's Switch unhealthy; an open breaker still does. `POST /storage/{id}/health-check` still probes it (#961).
 
-Every Backup Run tests each of its Destinations when it starts, whatever the last health check or the breaker says. A Destination that fails is tried twice more, after 2 and 4 seconds; if it is still unreachable, the run fails that Destination with an `offline at run start` error. An open breaker only stops automatic retries of the failed run.
+Every Backup Run tests each of its Destinations when it starts, whatever the last health check or the breaker says. A Destination that fails is tried twice more, after 2 and 4 seconds; if it is still unreachable, the run fails that Destination with an `offline at run start` error. For a Destination with `health_check_on_demand`, each check's result is saved as its `last_health_check_*` and broadcast as `storage_health`. An open breaker only stops automatic retries of the failed run. `POST /jobs/{id}/cancel` also stops a run that is still checking its Destinations; such a run records no history entry.
 
 ## Settings
 

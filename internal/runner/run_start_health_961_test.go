@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -113,8 +114,8 @@ func TestRunStartCheckStopsWhenTheRunContextEnds(t *testing.T) {
 	if sleeps != 1 {
 		t.Fatalf("sleeps = %d, want the retry to stop after the first cancelled backoff", sleeps)
 	}
-	if err := targets[0].preflightErr; !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "after 1 attempt:") {
-		t.Fatalf("preflightErr = %v, want a cancelled check after 1 attempt", err)
+	if err := targets[0].preflightErr; !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "run cancelled while checking") {
+		t.Fatalf("preflightErr = %v, want a cancelled check", err)
 	}
 }
 
@@ -146,5 +147,115 @@ func TestPeriodicHealthCheckSkipsOnDemandDestination(t *testing.T) {
 
 	if status, _ := r.CheckStorageDestination(got); status != "failed" {
 		t.Fatalf("Check now status = %q, want failed", status)
+	}
+}
+
+// For an on-demand Destination the run-start check saves its result as the
+// last health check, so the On demand tooltip shows what the latest backup
+// found (#961, Greptile round 1). Other Destinations keep the #729 rule:
+// only a delivered backup clears a failed status.
+func TestRunStartCheckSavesItsResultAsTheLastHealthCheck(t *testing.T) {
+	r, d := newTestRunner(t)
+	r.sleep = func(context.Context, time.Duration) error { return nil }
+	jobID := d458Seed(t, d, "", d458Job{items: []db.JobItem{d458FolderItem(t, "appdata")}})
+	job, _ := d.GetJob(jobID)
+	dest, _ := d.GetStorageDestination(job.StorageDestID)
+	dest.HealthCheckOnDemand = true
+	if err := d.UpdateStorageDestination(dest); err != nil {
+		t.Fatal(err)
+	}
+
+	r.RunJob(jobID)
+
+	got, _ := d.GetStorageDestination(job.StorageDestID)
+	if got.LastHealthCheckAt == nil || got.LastHealthCheckStatus != "ok" {
+		t.Fatalf("after a reachable run start: at=%v status=%q", got.LastHealthCheckAt, got.LastHealthCheckStatus)
+	}
+
+	offline := filepath.Join(t.TempDir(), "asleep")
+	offlineJob := d458Seed(t, d, offline, d458Job{items: []db.JobItem{d458FolderItem(t, "appdata")}})
+	oj, _ := d.GetJob(offlineJob)
+	od, _ := d.GetStorageDestination(oj.StorageDestID)
+	od.HealthCheckOnDemand = true
+	if err := d.UpdateStorageDestination(od); err != nil {
+		t.Fatal(err)
+	}
+	r.RunJob(offlineJob)
+	got, _ = d.GetStorageDestination(oj.StorageDestID)
+	if got.LastHealthCheckStatus != "failed" || !strings.Contains(got.LastHealthCheckError, "path not accessible") {
+		t.Fatalf("after an offline run start: status=%q error=%q", got.LastHealthCheckStatus, got.LastHealthCheckError)
+	}
+}
+
+// CancelJob reaches a run that is still checking its Destinations: the
+// checks stop, and no run is recorded, as for a run cancelled while queued
+// (#961, Greptile round 1).
+func TestCancelJobStopsRunStartChecks(t *testing.T) {
+	r, d := newTestRunner(t)
+	checking := make(chan struct{})
+	var once sync.Once
+	r.sleep = func(ctx context.Context, _ time.Duration) error {
+		once.Do(func() { close(checking) })
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	jobID := d458Seed(t, d, filepath.Join(t.TempDir(), "asleep"), d458Job{items: []db.JobItem{d458FolderItem(t, "appdata")}})
+	job, _ := d.GetJob(jobID)
+	done := make(chan struct{})
+	go func() { r.RunJob(jobID); close(done) }()
+
+	select {
+	case <-checking:
+	case <-time.After(10 * time.Second):
+		t.Fatal("run-start check never started its backoff")
+	}
+	if err := r.CancelJob(jobID); err != nil {
+		t.Fatalf("CancelJob during run-start checks: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not stop after CancelJob")
+	}
+	if runs, _ := d.GetJobRuns(jobID, 5); len(runs) != 0 {
+		t.Fatalf("a cancelled run-start check recorded runs: %+v", runs)
+	}
+	if got, _ := d.GetStorageDestination(job.StorageDestID); got.ConsecutiveFailures != 0 || got.LastHealthCheckStatus != "" {
+		t.Fatalf("a cancel counted against the Destination: failures=%d status=%q", got.ConsecutiveFailures, got.LastHealthCheckStatus)
+	}
+}
+
+// A periodic check that was already probing when the operator turned on
+// on-demand checks must not write its result afterwards: that would undo
+// the reset the toggle just made (#961, Greptile round 1).
+func TestPeriodicHealthResultIsDroppedWhenDestinationTurnedOnDemand(t *testing.T) {
+	r, d := newTestRunner(t)
+	asleep := filepath.Join(t.TempDir(), "nas-asleep")
+	id, err := d.CreateStorageDestination(db.StorageDestination{Name: "rtc-nas", Type: "local", Config: `{"path":"` + asleep + `"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.OpenBreaker(id, 2); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := d.GetStorageDestination(id) // what the sweep listed
+	// The operator turns on on-demand checks while the probe runs.
+	toggled := snapshot
+	toggled.HealthCheckOnDemand = true
+	if err := d.UpdateStorageDestination(toggled); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ClearStorageDestinationHealth(id); err != nil {
+		t.Fatal(err)
+	}
+
+	r.checkOneStorage(snapshot, true)
+
+	got, _ := d.GetStorageDestination(id)
+	if got.LastHealthCheckStatus != "" || got.ConsecutiveFailures != 0 || got.BreakerState == "open" {
+		t.Fatalf("stale periodic result was written: status=%q failures=%d breaker=%q", got.LastHealthCheckStatus, got.ConsecutiveFailures, got.BreakerState)
+	}
+	if status, _ := r.checkOneStorage(got, false); status != "failed" {
+		t.Fatalf("Test (manual) status = %q, want failed", status)
 	}
 }
