@@ -59,6 +59,7 @@
     normalizeSecondaryDestinations,
     jobUsesStorageDest,
     secondaryDestinationNames,
+    restorePointsLeftBehind,
   } from '../lib/multi-dest.js'
 
   let loading = $state(true)
@@ -345,6 +346,15 @@
   // Form state
   let form = $state(defaultForm())
   let canUseSecondaryDestinations = $derived(supportsSecondaryDestinations(editing))
+  // Where the edited Job's Restore Points are stored, and the Destinations it
+  // targeted when the form opened (#857): a change that drops one of those
+  // warns that its Restore Points stay behind.
+  let heldRestorePoints = $state({ jobId: 0, held: [], saved: [] })
+  let restorePointsLeft = $derived(
+    editing && editing.id === heldRestorePoints.jobId
+      ? restorePointsLeftBehind(heldRestorePoints.held, form.storage_dest_id, form.secondary_destinations, storageList, heldRestorePoints.saved)
+      : [],
+  )
 
   // If the user switches Primary Destination to one already listed as a
   // Secondary Destination, drop that duplicate Secondary automatically (#803).
@@ -921,6 +931,11 @@
     try {
       const data = await api.getJob(id)
       editing = data.job
+      heldRestorePoints = {
+        jobId: data.job.id,
+        held: data.restore_point_destinations || [],
+        saved: [data.job.storage_dest_id, ...(data.job.secondary_destinations || []).map((d) => d.storage_dest_id)],
+      }
       form = {
         name: data.job.name || '',
         description: data.job.description || '',
@@ -2154,6 +2169,17 @@
             bind:secondaryDestinations={form.secondary_destinations}
             jobRetentionDefaults={{ retention_count: form.retention_count, retention_days: form.retention_days }}
           />
+        {/if}
+
+        {#if restorePointsLeft.length > 0}
+          <div role="status" class="bg-warning/10 border border-warning/30 rounded-lg p-3" data-restore-points-left-warning>
+            <ul class="space-y-1">
+              {#each restorePointsLeft as left (left.id)}
+                <li class="text-sm text-warning font-medium flex items-center gap-1.5"><svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg> {left.count} Restore Point{left.count === 1 ? ' stays' : 's stay'} on {left.name}</li>
+              {/each}
+            </ul>
+            <p class="text-xs text-text-dim mt-1">This Job will no longer back up there. Vault keeps those Restore Points and can still restore them from there.</p>
+          </div>
         {/if}
       </div>
 

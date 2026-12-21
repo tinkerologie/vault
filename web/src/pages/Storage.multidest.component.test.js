@@ -141,4 +141,40 @@ describe('Storage delete dialog — Primary vs Secondary Destination (#803)', ()
       expect(secWarn.textContent).toContain('Restore Points on other destinations remain untouched')
     })
   })
+  it('warns about Restore Points still stored on the destination and deletes with force (#857)', async () => {
+    api.getDependentJobs.mockResolvedValue({
+      jobs: [],
+      job_count: 0,
+      primary_jobs: [],
+      primary_job_count: 0,
+      secondary_jobs: [],
+      secondary_job_count: 0,
+      restore_point_count: 3,
+    })
+    api.deleteStorage.mockResolvedValue({ deleted: true, orphaned_restore_points: 3 })
+
+    render(Storage)
+    await screen.findByRole('heading', { name: 'Offsite S3' })
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete storage: Offsite S3' }))
+
+    const dialog = await screen.findByRole('dialog')
+    const rpWarn = dialog.querySelector('[data-restore-points-warning]')
+    expect(rpWarn).not.toBeNull()
+    expect(rpWarn.textContent).toContain('3 Restore Points are stored on this destination')
+    expect(rpWarn.textContent).toContain('can no longer restore')
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete Storage' }))
+    await waitFor(() => {
+      expect(api.deleteStorage).toHaveBeenCalledWith(20, { deleteFiles: false, force: true })
+    })
+  })
+
+  it('shows no Restore Point warning when none are stored there', async () => {
+    api.getDependentJobs.mockResolvedValue({ jobs: [], job_count: 0, restore_point_count: 0 })
+    render(Storage)
+    await screen.findByRole('heading', { name: 'Offsite S3' })
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete storage: Offsite S3' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog.querySelector('[data-restore-points-warning]')).toBeNull()
+  })
 })

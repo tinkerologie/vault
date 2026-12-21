@@ -27,6 +27,38 @@ func seedLocalOnlyBackup(t *testing.T, d *db.DB) {
 	}
 }
 
+// seedFanOutBackup records one Restore Point for a Job fanning out from a
+// local Primary to an s3 Secondary (ADR 0014), on the Secondary when onOffsite.
+func seedFanOutBackup(t *testing.T, d *db.DB, onOffsite bool) {
+	t.Helper()
+	local, err := d.CreateStorageDestination(db.StorageDestination{Name: "local", Type: "local", Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := d.CreateStorageDestination(db.StorageDestination{Name: "s3", Type: "s3", Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "job", Enabled: true, StorageDestID: local, Schedule: "@daily"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetJobDestinations(context.Background(), jobID, []db.JobDestination{{StorageDestID: remote, InheritRetention: true}}); err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := local
+	if onOffsite {
+		dest = remote
+	}
+	if _, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, StorageDestID: dest, BackupType: "full", StoragePath: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func healthSummaryOverMCP(t *testing.T, call func() string) map[string]any {
 	t.Helper()
 	var out map[string]any
@@ -47,6 +79,27 @@ func TestMCPHealthSummaryNoOffsiteCopy(t *testing.T) {
 	offsite, _ := got["offsite_copy"].(map[string]any)
 	if offsite["retained_restore_points"] != float64(1) || offsite["read_only"] != false {
 		t.Fatalf("offsite_copy = %v", offsite)
+	}
+}
+
+func TestMCPHealthSummaryNoOffsiteCopyFanOut(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		onOffsite bool
+	}{
+		{"offsite Secondary copy satisfies the check", true},
+		{"local copy only warns", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session, d := setupTest(t)
+			seedFanOutBackup(t, d, tc.onOffsite)
+			got := healthSummaryOverMCP(t, func() string {
+				return callTool(t, session, context.Background(), "get_health_summary", map[string]any{})
+			})
+			if got["no_offsite_copy"] != !tc.onOffsite {
+				t.Fatalf("no_offsite_copy = %v, want %v", got["no_offsite_copy"], !tc.onOffsite)
+			}
+		})
 	}
 }
 

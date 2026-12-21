@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -68,6 +69,10 @@ type Job struct {
 	SecondaryDestinations []string      `json:"secondary_destinations,omitempty"`
 	Items                 []Item        `json:"items"`
 	LatestRestorePoint    *RestorePoint `json:"latest_restore_point"`
+	// RestorePointDestinations names every Destination still holding the
+	// Job's Restore Points, including ones the Job no longer backs up to
+	// (#857), sorted by name.
+	RestorePointDestinations []string `json:"restore_point_destinations,omitempty"`
 }
 
 // Item is one Backup Item of a Job.
@@ -81,6 +86,8 @@ type RestorePoint struct {
 	CreatedAt  time.Time `json:"created_at"`
 	SizeBytes  int64     `json:"size_bytes"`
 	BackupType string    `json:"backup_type"`
+	// Destination is the Destination the point is stored on (#857).
+	Destination string `json:"destination"`
 }
 
 // Options carries the facts Collect cannot read from the database.
@@ -189,8 +196,18 @@ func describeJob(ctx context.Context, database *db.DB, j db.Job, names map[int64
 		return Job{}, fmt.Errorf("reading the newest restore point of job %d: %w", j.ID, err)
 	}
 	if len(rps) > 0 {
-		job.LatestRestorePoint = &RestorePoint{CreatedAt: rps[0].CreatedAt.UTC(), SizeBytes: rps[0].SizeBytes, BackupType: rps[0].BackupType}
+		job.LatestRestorePoint = &RestorePoint{CreatedAt: rps[0].CreatedAt.UTC(), SizeBytes: rps[0].SizeBytes, BackupType: rps[0].BackupType, Destination: rps[0].StorageDestName}
 	}
+	held, err := database.CountJobRestorePointsByDestination(ctx, j.ID)
+	if err != nil {
+		return Job{}, fmt.Errorf("reading where the restore points of job %d are stored: %w", j.ID, err)
+	}
+	for destID := range held {
+		if name := names[destID]; name != "" {
+			job.RestorePointDestinations = append(job.RestorePointDestinations, name)
+		}
+	}
+	slices.Sort(job.RestorePointDestinations)
 	return job, nil
 }
 

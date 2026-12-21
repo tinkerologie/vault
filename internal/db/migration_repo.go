@@ -905,11 +905,11 @@ func (d *DB) CreateLegacyRestorePoint(ctx context.Context, run JobRun, rp Restor
 
 	rpRes, err := tx.ExecContext(ctx,
 		`INSERT INTO restore_points (
-			job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
+			job_run_id, job_id, storage_dest_id, backup_type, storage_path, metadata, size_bytes,
 			parent_restore_point_id, source_id, legacy_source, legacy_set_id,
 			legacy_available, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		runID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes,
+		) VALUES (?, ?, COALESCE((SELECT storage_dest_id FROM jobs WHERE id = ?), 0), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, rp.JobID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes,
 		rp.ParentRestorePointID, rp.SourceID, rp.LegacySource, rp.LegacySetID,
 		rp.LegacyAvailable, at,
 	)
@@ -1011,11 +1011,11 @@ func (d *DB) ImportLegacySetAtomic(ctx context.Context, setID int64, run JobRun,
 
 	rpRes, err := tx.ExecContext(ctx,
 		`INSERT INTO restore_points (
-			job_run_id, job_id, backup_type, storage_path, metadata, size_bytes,
+			job_run_id, job_id, storage_dest_id, backup_type, storage_path, metadata, size_bytes,
 			parent_restore_point_id, source_id, legacy_source, legacy_set_id,
 			legacy_available, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		runID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes,
+		) VALUES (?, ?, COALESCE((SELECT storage_dest_id FROM jobs WHERE id = ?), 0), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		runID, rp.JobID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes,
 		rp.ParentRestorePointID, rp.SourceID, rp.LegacySource, rp.LegacySetID,
 		rp.LegacyAvailable, at,
 	)
