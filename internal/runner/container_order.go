@@ -285,10 +285,11 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 	if len(targets) == 0 {
 		return nil, failures
 	}
+	// Which containers are running is known only once each is inspected,
+	// so the count follows the stop, as in the run log.
 	r.broadcast(map[string]any{
 		"type":   "containers_stopping_all",
 		"job_id": job.ID,
-		"count":  len(targets),
 	})
 	r.runLog(runID, runLogLevelInfo,
 		fmt.Sprintf("Stopping the running containers among the %d in this Stop Unit (stop_all mode)", len(targets)), nil)
@@ -302,6 +303,11 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 	defer closeContainerCtl(ctl)
 	res := ctl.StopContainersInOrder(ctx, targets)
 	maps.Copy(failures, res.Failed)
+	r.broadcast(map[string]any{
+		"type":   "containers_stopped_all",
+		"job_id": job.ID,
+		"count":  len(res.Stopped),
+	})
 	r.runLog(runID, runLogLevelInfo, stopAllStoppedMessage(targets, res, ctx.Err() != nil), nil)
 	return res.Stopped, failures
 }

@@ -624,7 +624,14 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	// destination are downgraded to "failed" (protecting post-backup container
 	// auto-update and run logs), then emit one terminal item_backup_done event
 	// per item so browser progress rows transition cleanly out of staged/running.
+	wasOK := make([]bool, len(baseItemResults))
+	for i, res := range baseItemResults {
+		wasOK[i] = res["status"] == "ok"
+	}
 	applyFanoutDeliveryResults(baseItemResults, targets)
+	if ctx.Err() != nil {
+		baseItemResults = dropUndeliveredItems(baseItemResults, wasOK)
+	}
 	r.broadcastFanoutItemsDone(jobID, runID, itemsToBackUp, job.VerifyBackup, baseItemResults, liveItems.sentStatuses())
 
 	// Compute overall run counters & status across all targets.
@@ -993,6 +1000,21 @@ func noteCapturedChainMeta(resEntry map[string]any, c capturedItemEntry) {
 			resEntry["vm_backup_type"] = bt
 		}
 	}
+}
+
+// dropUndeliveredItems removes the captured items (wasOK) that
+// applyFanoutDeliveryResults failed because no Destination kept them. On a
+// cancelled run they were not failed but never delivered, and, as on the old
+// single-Destination path, a cancel records no row for them.
+func dropUndeliveredItems(results []map[string]any, wasOK []bool) []map[string]any {
+	kept := results[:0]
+	for i, res := range results {
+		if wasOK[i] && res["status"] != "ok" {
+			continue
+		}
+		kept = append(kept, res)
+	}
+	return kept
 }
 
 // applyFanoutDeliveryResults downgrades any Phase-1 captured item in

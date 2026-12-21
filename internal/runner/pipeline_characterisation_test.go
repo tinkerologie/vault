@@ -86,6 +86,8 @@ type charObs struct {
 
 	// Not compared by the table; read by focused tests.
 	ItemsDone, ItemsFailed int
+	// FailedItemDoneEvents counts item_backup_done events with status failed.
+	FailedItemDoneEvents int
 	// RunLog is every run-log message, one per line.
 	RunLog string
 }
@@ -320,6 +322,18 @@ func (e *charEvents) count(typ string) int {
 	return n
 }
 
+func (e *charEvents) countStatus(typ, status string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, ev := range e.events {
+		if ev["type"] == typ && ev["status"] == status {
+			n++
+		}
+	}
+	return n
+}
+
 func charCaptureEvents(t *testing.T, hub *ws.Hub) *charEvents {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(hub.HandleWS))
@@ -519,6 +533,7 @@ func runCharScenario(t *testing.T, sc charScenario, path string) charObs {
 	return charObs{
 		ItemsDone:             run.ItemsDone,
 		ItemsFailed:           run.ItemsFailed,
+		FailedItemDoneEvents:  events.countStatus("item_backup_done", "failed"),
 		RunLog:                runLog.String(),
 		Status:                run.Status,
 		DestOutcomes:          strings.Join(outcomes, ","),
@@ -626,13 +641,16 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 		case charStopAll:
 			healthChecks = 0
 		}
-		restorePoints := repeat("0")
+		// As on the old single-Destination path, an item the cancel kept
+		// from every Destination gets no item row, so only a delivered a
+		// is reported done.
+		restorePoints, itemDoneEvents := repeat("0"), 0
 		if mode == charPerItem || streaming {
-			restorePoints = repeat("1")
+			restorePoints, itemDoneEvents = repeat("1"), 1
 		}
 		return charObs{Status: "cancelled", DestOutcomes: repeat("cancelled"), RestorePoints: restorePoints,
 			Stops: 2, Starts: 2, Captures: 2, HealthChecks: healthChecks, DeliveredWhileStopped: streaming,
-			RunCompletedEvent: true, ItemDoneEvents: 1}
+			RunCompletedEvent: true, ItemDoneEvents: itemDoneEvents}
 	default:
 		return charObs{Status: "completed", DestOutcomes: repeat("completed"), RestorePoints: repeat("1"),
 			Stops: 2, Starts: 2, Captures: 2, HealthChecks: 2, DeliveredWhileStopped: streaming,

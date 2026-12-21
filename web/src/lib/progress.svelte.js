@@ -356,7 +356,13 @@ export function handleProgressMessage(msg, jobNameResolver) {
       return true
     }
     case 'containers_stopping_all': {
-      phaseMessage = `Stopping ${msg.count} containers...`
+      // The daemon counts only the containers it stopped, once the stop is
+      // done (containers_stopped_all).
+      phaseMessage = 'Stopping containers...'
+      return true
+    }
+    case 'containers_stopped_all': {
+      phaseMessage = `Stopped ${msg.count} container${msg.count === 1 ? '' : 's'}`
       return true
     }
     case 'containers_restarting_all': {

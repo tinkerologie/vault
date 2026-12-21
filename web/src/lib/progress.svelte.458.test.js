@@ -34,8 +34,12 @@ function start(extra = {}) {
 describe('phase messages', () => {
   it('renders container stop/restart and explicit phase messages', () => {
     start()
-    expect(handleProgressMessage({ type: 'containers_stopping_all', count: 3 })).toBe(true)
-    expect(p.phaseMessage).toBe('Stopping 3 containers...')
+    expect(handleProgressMessage({ type: 'containers_stopping_all' })).toBe(true)
+    expect(p.phaseMessage).toBe('Stopping containers...')
+    expect(handleProgressMessage({ type: 'containers_stopped_all', count: 2 })).toBe(true)
+    expect(p.phaseMessage).toBe('Stopped 2 containers')
+    handleProgressMessage({ type: 'containers_stopped_all', count: 1 })
+    expect(p.phaseMessage).toBe('Stopped 1 container')
     handleProgressMessage({ type: 'containers_restarting_all', count: 2 })
     expect(p.phaseMessage).toBe('Restarting 2 containers...')
     handleProgressMessage({ type: 'phase_message', message: 'Verifying' })

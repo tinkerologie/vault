@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -62,14 +64,18 @@ func TestCancelledRunCountsNoUndeliveredItemAsFailed(t *testing.T) {
 				t.Errorf("run = %s, %d done, %d failed; want cancelled, %d done, 0 failed",
 					obs.Status, obs.ItemsDone, obs.ItemsFailed, tc.wantDone)
 			}
+			if obs.FailedItemDoneEvents != 0 {
+				t.Errorf("%d item rows were sent as failed; a cancel fails no undelivered item", obs.FailedItemDoneEvents)
+			}
 		})
 	}
 }
 
 // TestStopAllStopLineCountsOnlyContainersItStopped: a container that was not
-// running is not counted as stopped.
+// running is not counted as stopped, in the run log or in the Web UI's
+// phase events.
 func TestStopAllStopLineCountsOnlyContainersItStopped(t *testing.T) {
-	r, d := newTestRunner(t)
+	r, d, events := newTestRunnerWithHub(t)
 	cfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
 	destID, _ := d.CreateStorageDestination(db.StorageDestination{Name: "s-" + nextUniqueRunner(t), Type: "local", Config: string(cfg)})
 	jobID, err := d.CreateJob(db.Job{Name: "stopline-" + nextUniqueRunner(t), StorageDestID: destID, BackupTypeChain: "full",
@@ -99,6 +105,27 @@ func TestStopAllStopLineCountsOnlyContainersItStopped(t *testing.T) {
 	}
 	if want := "Stopped 2 of 3 container(s) in this Stop Unit (stop_all mode); 1 was not running\n"; !strings.Contains(log.String(), want) {
 		t.Errorf("run log missing %q:\n%s", want, log.String())
+	}
+
+	r.broadcast(map[string]any{"type": charSentinelEventType})
+	var got []string
+	for {
+		select {
+		case raw := <-events:
+			var ev map[string]any
+			_ = json.Unmarshal(raw, &ev)
+			switch ev["type"] {
+			case charSentinelEventType:
+				if want := "containers_stopping_all <nil>,containers_stopped_all 2"; strings.Join(got, ",") != want {
+					t.Errorf("events = %v, want %s", got, want)
+				}
+				return
+			case "containers_stopping_all", "containers_stopped_all":
+				got = append(got, fmt.Sprint(ev["type"], " ", ev["count"]))
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("sentinel never arrived; events so far %v", got)
+		}
 	}
 }
 
