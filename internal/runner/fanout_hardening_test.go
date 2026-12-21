@@ -304,7 +304,7 @@ func TestFanoutVMAndZFSDivergedAndSharedChains(t *testing.T) {
 			fullCapture: true,
 		},
 	}
-	r.deliverCapturedItemsToDest(ctx, job, nil, runID, "2026-12-10_010000", "", map[string]flash.Options{"Unraid Flash": {Scope: flash.ScopeConfig}}, captured, 0, 0, 0, target, 1, false)
+	r.deliverCapturedItemsToDest(ctx, job, nil, runID, "2026-12-10_010000", "", map[string]flash.Options{"Unraid Flash": {Scope: flash.ScopeConfig}}, captured, 0, 0, 0, target, 1)
 
 	if target.status != "completed" || target.restorePointID == 0 {
 		t.Fatalf("target delivery = status=%q rpID=%d err=%q", target.status, target.restorePointID, target.errMsg)
@@ -650,7 +650,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	_ = os.WriteFile(filepath.Join(okStage, "a.txt"), []byte("hi"), 0o600)
 	r.deliverCapturedItemsToDest(ctx, db.Job{ID: jobID, Name: "x"}, nil, runs[0].ID, "2026-12-10_000000", "", nil, []capturedItemEntry{
 		{engineItem: engine.BackupItem{Name: "a", Type: "folder"}, dbItem: db.JobItem{ItemName: "a", ItemType: "folder"}, tmpDir: okStage, result: &engine.BackupResult{}},
-	}, 0, 0, 0, partTarget, 1, false)
+	}, 0, 0, 0, partTarget, 1)
 	if partTarget.status != "failed" || partTarget.itemsFailed != 1 {
 		t.Fatalf("expected failed delivery target, got status=%q itemsFailed=%d", partTarget.status, partTarget.itemsFailed)
 	}
@@ -658,7 +658,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	cancelTarget := &fanoutTarget{dest: prim, role: db.JobRunDestRolePrimary, startedAt: time.Now().UTC()}
 	r.deliverCapturedItemsToDest(cancelCtx, db.Job{ID: jobID, Name: "x"}, nil, runs[0].ID, "2026-12-10_000000", "", nil, []capturedItemEntry{
 		{engineItem: engine.BackupItem{Name: "a", Type: "folder"}, dbItem: db.JobItem{ItemName: "a", ItemType: "folder"}, tmpDir: okStage},
-	}, 0, 0, 0, cancelTarget, 1, false)
+	}, 0, 0, 0, cancelTarget, 1)
 	if cancelTarget.status != "cancelled" {
 		t.Fatalf("expected cancelled delivery target, got %q", cancelTarget.status)
 	}

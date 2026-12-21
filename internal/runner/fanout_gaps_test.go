@@ -225,13 +225,14 @@ func TestApplyFanoutDeliveryResultsUnchangedNeedsEveryDestination(t *testing.T) 
 	}
 }
 
-// TestDeliverCapturedItemsToDestRecordsRestorePointForCancelledRun: a run
-// cancelled during capture delivers what it captured; the Destination keeps a
-// Restore Point for those items and its outcome stays cancelled.
-func TestDeliverCapturedItemsToDestRecordsRestorePointForCancelledRun(t *testing.T) {
+// TestDeliverCapturedItemsToDestKeepsItemsDeliveredBeforeCancel: a run
+// cancelled during delivery keeps a Restore Point holding the items that
+// fully reached the Destination before the cancel, and stops there: the
+// next item is not uploaded. Its outcome is cancelled.
+func TestDeliverCapturedItemsToDestKeepsItemsDeliveredBeforeCancel(t *testing.T) {
 	r, d, _ := setupTestRunner(t)
-	dest := createLocalDestWithMode(t, d, "salvage", filepath.Join(t.TempDir(), "p"), false)
-	jobID, err := d.CreateJob(db.Job{Name: "salvage", Enabled: true, BackupTypeChain: "full", StorageDestID: dest.ID})
+	dest := createLocalDestWithMode(t, d, "cancel-mid", filepath.Join(t.TempDir(), "p"), false)
+	jobID, err := d.CreateJob(db.Job{Name: "cancel-mid", Enabled: true, BackupTypeChain: "full", StorageDestID: dest.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,19 +240,33 @@ func TestDeliverCapturedItemsToDestRecordsRestorePointForCancelledRun(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage := t.TempDir()
-	if err := os.WriteFile(filepath.Join(stage, "data.tar"), []byte("payload"), 0o600); err != nil {
-		t.Fatal(err)
+	captured := make([]capturedItemEntry, 0, 2)
+	for _, name := range []string{"one", "two"} {
+		stage := t.TempDir()
+		if err := os.WriteFile(filepath.Join(stage, "data.tar"), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		captured = append(captured, capturedItemEntry{
+			engineItem: engine.BackupItem{Name: name, Type: "folder"}, dbItem: db.JobItem{ItemName: name, ItemType: "folder"},
+			tmpDir: stage, fullCapture: true, result: &engine.BackupResult{Files: []engine.BackupFile{{Name: "data.tar", Size: int64(len(name))}}},
+		})
 	}
-	target := &fanoutTarget{dest: dest, role: db.JobRunDestRolePrimary, basePath: "salvage/run", bt: backupTypeResult{BackupType: "full"}}
-	r.deliverCapturedItemsToDest(context.Background(), db.Job{ID: jobID, Name: "salvage"}, nil, runID, "2026-12-21_000000", "", nil,
-		[]capturedItemEntry{{
-			engineItem: engine.BackupItem{Name: "docs", Type: "folder"}, dbItem: db.JobItem{ItemName: "docs", ItemType: "folder"},
-			tmpDir: stage, fullCapture: true, result: &engine.BackupResult{Files: []engine.BackupFile{{Name: "data.tar", Size: 7}}},
-		}}, 0, 0, 0, target, 1, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target := &fanoutTarget{dest: dest, role: db.JobRunDestRolePrimary, basePath: "cancel-mid/run", bt: backupTypeResult{BackupType: "full"},
+		// The operator cancels as soon as item one has reached the Destination.
+		itemFinished: func(fanoutItemKey, int64, string) { cancel() }}
+	r.deliverCapturedItemsToDest(ctx, db.Job{ID: jobID, Name: "cancel-mid"}, nil, runID, "2026-12-21_000000", "", nil, captured, 0, 0, 0, target, 1)
 
 	if target.status != "cancelled" || target.restorePointID == 0 {
 		t.Fatalf("target status=%q restorePointID=%d; want cancelled with a Restore Point", target.status, target.restorePointID)
+	}
+	if _, one := target.deliveredItems[fanoutItemKey{"folder", "one"}]; !one || len(target.deliveredItems) != 1 {
+		t.Fatalf("delivered items = %v; want only item one", target.deliveredItems)
+	}
+	rp, err := d.GetRestorePoint(target.restorePointID)
+	if err != nil || !strings.Contains(rp.Metadata, `"one"`) || strings.Contains(rp.Metadata, `"two"`) {
+		t.Fatalf("Restore Point = %+v, %v; want it to hold item one only", rp, err)
 	}
 }
 

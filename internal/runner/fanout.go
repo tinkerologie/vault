@@ -308,8 +308,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	r.lastProgressMu.Unlock()
 
 	watchdogDone := make(chan struct{})
-	stopWatchdog := sync.OnceFunc(func() { close(watchdogDone) })
-	defer stopWatchdog()
+	defer close(watchdogDone)
 	r.startStallWatchdog(ctx, watchdogDone, cancel, jobID, runID, 5*time.Minute, stallWarnInterval, stallCancelTimeout)
 
 	startedDetails := map[string]any{
@@ -735,24 +734,10 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	//
 	// item_backup_done is sent for each item as soon as every Destination
 	// has finished it.
-	//
-	// A run cancelled during capture still delivers the items it captured
-	// before the cancel, so each Destination keeps a Restore Point for them,
-	// as the single-Destination path does (#954). The run stays cancelled.
 	var liveItems *fanoutItemProgress
-	if len(capturedItems) > 0 {
-		deliverCtx := ctx
-		salvage := ctx.Err() != nil
-		if salvage {
-			var stopSalvage func()
-			deliverCtx, stopSalvage = r.fanoutSalvageContext(ctx, jobID, runID, stopWatchdog)
-			defer stopSalvage()
-			r.runLog(runID, runLogLevelWarn,
-				fmt.Sprintf("Run cancelled: delivering the %d item(s) captured before the cancel", len(capturedItems)),
-				map[string]any{"items": len(capturedItems)})
-		}
+	if len(capturedItems) > 0 && ctx.Err() == nil {
 		liveItems = r.newFanoutItemProgress(jobID, runID, itemsToBackUp, job.VerifyBackup, len(healthy), captureFailedCount)
-		releaseDestHolds, holdErr := r.holdFanoutDestinations(deliverCtx, healthy)
+		releaseDestHolds, holdErr := r.holdFanoutDestinations(ctx, healthy)
 		if holdErr != nil {
 			r.failAllHealthyTargets(runID, healthy, fmt.Sprintf("cancelled waiting for destination maintenance lock: %v", holdErr))
 		} else {
@@ -793,14 +778,14 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 					select {
 					case sem <- struct{}{}:
 						defer func() { <-sem }()
-					case <-deliverCtx.Done():
+					case <-ctx.Done():
 						t.status = "cancelled"
-						t.errMsg = redactStorageError(deliverCtx.Err().Error())
+						t.errMsg = redactStorageError(ctx.Err().Error())
 						t.completedAt = time.Now().UTC()
 						r.persistFanoutDest(runID, t)
 						return
 					}
-					r.deliverCapturedItemsToDest(deliverCtx, job, items, runID, timestamp, encryptPassphrase, flashRuns, capturedItems, captureFailedCount, itemsWithSkips, itemsWithDumpFailures, t, perDestConc, salvage)
+					r.deliverCapturedItemsToDest(ctx, job, items, runID, timestamp, encryptPassphrase, flashRuns, capturedItems, captureFailedCount, itemsWithSkips, itemsWithDumpFailures, t, perDestConc)
 				}()
 			}
 			wg.Wait()
@@ -1037,28 +1022,6 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	r.runFinalizationStep("notify", jobID, runID, finalizeNotifyTimeout, func(context.Context) {
 		r.sendNotification(localJob, notificationStatus, itemsDone, itemsFailed, totalSize, runElapsed, failedNames, notifyNotes...)
 	})
-}
-
-// fanoutSalvageContext returns the context that delivers the items a
-// cancelled run captured before its cancel (#954). It replaces the run's
-// cancel function, so a second operator cancel stops the delivery, and moves
-// the stall watchdog onto it. The returned stop function releases both.
-func (r *Runner) fanoutSalvageContext(ctx context.Context, jobID, runID int64, stopRunWatchdog func()) (context.Context, func()) {
-	salvageCtx, salvageCancel := context.WithCancel(context.WithoutCancel(ctx))
-	r.cancelMu.Lock()
-	if r.cancellingRunID == runID {
-		r.cancelFn = salvageCancel
-	}
-	r.cancelMu.Unlock()
-	// The run's watchdog would report the cancelled run as failing to
-	// unwind while it delivers; watch the delivery for stalls instead.
-	stopRunWatchdog()
-	done := make(chan struct{})
-	r.startStallWatchdog(salvageCtx, done, salvageCancel, jobID, runID, 5*time.Minute, stallWarnInterval, stallCancelTimeout)
-	return salvageCtx, func() {
-		close(done)
-		salvageCancel()
-	}
 }
 
 func (r *Runner) prepareFanoutTargets(job db.Job) []fanoutTarget {
@@ -1851,7 +1814,6 @@ func (r *Runner) deliverCapturedItemsToDest(
 	itemsWithDumpFailures int,
 	t *fanoutTarget,
 	concurrency int,
-	runCancelled bool,
 ) {
 	r.broadcast(map[string]any{
 		"type":              "destination_backup_start",
@@ -2011,7 +1973,7 @@ func (r *Runner) deliverCapturedItemsToDest(
 	}
 
 	t.completedAt = time.Now().UTC()
-	if ctx.Err() != nil || runCancelled {
+	if ctx.Err() != nil {
 		t.status = "cancelled"
 	} else if t.itemsDone == 0 {
 		t.status = "failed"
@@ -2025,8 +1987,8 @@ func (r *Runner) deliverCapturedItemsToDest(
 	}
 
 	// Create independent RestorePoint and write manifest.json when at least one
-	// item landed on this Destination, also when the run was cancelled: the
-	// items delivered before the cancel stay restorable (#954).
+	// item landed on this Destination, also when the run was cancelled during
+	// delivery: the items delivered before the cancel stay restorable (#954).
 	if t.itemsDone > 0 {
 		effectiveBackupType := t.bt.BackupType
 		var parentID int64

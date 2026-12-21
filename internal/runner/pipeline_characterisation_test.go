@@ -622,8 +622,14 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 		return charObs{Status: "skipped", DestOutcomes: repeat("failed"), RestorePoints: repeat("0"),
 			Retry: true, RunCompletedEvent: true}
 	case charCancelled:
-		// Container b cancels the run during its capture. Container a is
-		// already protected and keeps its Restore Point. In per-item mode
+		// Container b cancels the run during its capture, and Cancel stops
+		// at once: nothing is uploaded after it. A Restore Point keeps only
+		// items that fully reached a Destination before the cancel. In
+		// per-item mode container a is its own Stop Unit and was delivered
+		// before b's capture. In stop_all and group modes a and b share one
+		// Stop Unit, which is delivered only after it is captured and
+		// restarted (ADR 0019), so nothing was delivered, unless a single
+		// Deduplicated Destination streamed a in. In per-item mode
 		// only a was health-checked. A cancelled run skips the checks after
 		// a stop_all restart (#959); a Container Group is still checked
 		// when it restarts.
@@ -634,7 +640,11 @@ func charWant(mode charMode, dedupEnabled bool, outcome charOutcome, path string
 		case charStopAll:
 			healthChecks = 0
 		}
-		return charObs{Status: "cancelled", DestOutcomes: repeat("cancelled"), RestorePoints: repeat("1"),
+		restorePoints := repeat("0")
+		if mode == charPerItem || streaming {
+			restorePoints = repeat("1")
+		}
+		return charObs{Status: "cancelled", DestOutcomes: repeat("cancelled"), RestorePoints: restorePoints,
 			Stops: 2, Starts: 2, Captures: 2, HealthChecks: healthChecks, DeliveredWhileStopped: streaming,
 			RunCompletedEvent: true, ItemDoneEvents: 1}
 	default:
@@ -652,6 +662,17 @@ func charDiffs(mode charMode, dedupEnabled bool, outcome charOutcome) []charDiff
 	// batch or Container Group is still stopped.
 	if mode != charPerItem && !dedupEnabled && (outcome == charSuccess || outcome == charCancelled) {
 		diffs = append(diffs, charDiff{path: charPathSingle, field: "DeliveredWhileStopped", got: true, ticket: "#957"})
+	}
+	// Having uploaded container a while the Stop Unit was still stopped,
+	// the single path keeps a Restore Point for it on a cancel.
+	if mode != charPerItem && !dedupEnabled && outcome == charCancelled {
+		diffs = append(diffs, charDiff{path: charPathSingle, field: "RestorePoints", got: "1", ticket: "#957"})
+	}
+	// Fan-out delivers only after every item is captured, so a per-item
+	// run cancelled during container b's capture has delivered nothing yet.
+	// Stop Unit capture delivers container a before b is stopped.
+	if mode == charPerItem && outcome == charCancelled {
+		diffs = append(diffs, charDiff{path: charPathFanout, field: "RestorePoints", got: "0,0", ticket: "#956"})
 	}
 	return diffs
 }
