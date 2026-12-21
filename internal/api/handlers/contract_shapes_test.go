@@ -59,9 +59,9 @@ var contractOptionalPaths = map[string][]string{
 	"recovery_drills": {
 		"items[].engines",
 		"items[].latest.image_ref", "items[].latest.used_tag_fallback", "items[].latest.oom_killed",
-		"items[].latest.custom_image", "items[].latest.designated_container",
+		"items[].latest.custom_image", "items[].latest.designated_container", "items[].latest.target_changed",
 		"items[].last_passed.image_ref", "items[].last_passed.used_tag_fallback", "items[].last_passed.oom_killed",
-		"items[].last_passed.custom_image", "items[].last_passed.designated_container",
+		"items[].last_passed.custom_image", "items[].last_passed.designated_container", "items[].last_passed.target_changed",
 	},
 }
 
@@ -334,7 +334,7 @@ func drillContractShapes(t *testing.T) (drills, target, candidates any) {
 	}
 	if _, err := e.db.AddRestoreDrillItem(ctx, db.RestoreDrillItem{DrillRunID: run, ItemName: "pg", DBEngine: "postgres", Status: db.DrillItemPassed,
 		ImageRef: "postgres:16 (image 0123456789ab)", UsedTagFallback: true, OOMKilled: true, CustomImage: true,
-		ProbeDetail: "PostgreSQL: dump replayed", DesignatedContainer: "pg-drill"}); err != nil {
+		ProbeDetail: "PostgreSQL: dump replayed", DesignatedContainer: "pg-drill", TargetChanged: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.db.FinishRestoreDrillRun(ctx, run, db.DrillStatusPassed, "1 of 1 passed", db.RestoreDrillCounts{Total: 1, Passed: 1}, time.Now(), time.Second); err != nil {

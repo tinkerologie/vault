@@ -46,7 +46,8 @@ describe('DrillTargets (#856)', () => {
 
   it('adds a target only after the data loss is confirmed', async () => {
     api.addDrillTarget.mockResolvedValue({ id: 5 })
-    render(DrillTargets)
+    const onchange = vi.fn()
+    render(DrillTargets, { onchange })
     await screen.findByText('redis-drill')
     const add = screen.getByRole('button', { name: 'Add drill target' })
     expect(add.disabled).toBe(true)
@@ -57,6 +58,7 @@ describe('DrillTargets (#856)', () => {
     await fireEvent.click(add)
     await waitFor(() => expect(api.addDrillTarget).toHaveBeenCalledWith('pg-drill', 'postgres'))
     await waitFor(() => expect(api.getRecoveryDrills).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(onchange).toHaveBeenCalledOnce())
   })
 
   it('shows why the server refused a target', async () => {
@@ -71,9 +73,20 @@ describe('DrillTargets (#856)', () => {
 
   it('removes a target', async () => {
     api.deleteDrillTarget.mockResolvedValue(null)
-    render(DrillTargets)
+    const onchange = vi.fn()
+    render(DrillTargets, { onchange })
     await fireEvent.click(await screen.findByRole('button', { name: 'Remove redis-drill as a drill target' }))
     expect(api.deleteDrillTarget).toHaveBeenCalledWith(4)
+    await waitFor(() => expect(onchange).toHaveBeenCalledOnce())
+  })
+
+  it('says a running drill holds the target it could not remove', async () => {
+    api.deleteDrillTarget.mockRejectedValue(new Error('a Restore Drill is using this drill target; remove it once the drill finishes'))
+    const onchange = vi.fn()
+    render(DrillTargets, { onchange })
+    await fireEvent.click(await screen.findByRole('button', { name: 'Remove redis-drill as a drill target' }))
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Could not remove redis-drill: a Restore Drill is using this drill target/)
+    expect(onchange).not.toHaveBeenCalled()
   })
 
   it('is read-only on a replica', async () => {

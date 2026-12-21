@@ -9,8 +9,11 @@
    * - targets: the designated drill targets ({ container_name, db_kind })
    * - value: the stored drill_target, or ''
    * - onchange(next): the chosen container name, or null for the default
+   * - loadError: why the targets could not be loaded, or ''; the stored
+   *   choice is then kept untouched rather than shown as removed
+   * - onretry(): loads the targets again
    */
-  let { name, kind = '', targets = [], value = '', onchange } = $props()
+  let { name, kind = '', targets = [], value = '', loadError = '', onretry = () => {}, onchange } = $props()
 
   // MySQL and MariaDB, and Redis and Valkey, replay each other's dumps.
   /** @type {Record<string, string>} */
@@ -29,7 +32,14 @@
   }
 </script>
 
-{#if usable.length > 0 || value}
+{#if loadError}
+  <div class="pl-6 space-y-1" role="alert">
+    <p class="text-xs text-danger">
+      The drill targets could not be loaded ({loadError}).{#if value} The drill target {value} is kept.{/if}
+      <button type="button" class="underline text-text hover:text-accent max-lg:min-h-11" aria-label="Retry loading drill targets" onclick={() => onretry()}>Retry</button>
+    </p>
+  </div>
+{:else if usable.length > 0 || value}
   <div class="pl-6 space-y-1">
     <label class="block text-xs text-text-muted" for="{uid}-target">Restore Drill target for {name}</label>
     <select

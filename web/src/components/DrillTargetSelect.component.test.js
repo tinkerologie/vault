@@ -33,6 +33,22 @@ describe('DrillTargetSelect (#856)', () => {
     expect(screen.getByText(/gone is no longer a drill target/).className).toMatch(/text-danger/)
   })
 
+  it('says the targets failed to load, keeps the stored choice, and retries', async () => {
+    const onretry = vi.fn()
+    render(DrillTargetSelect, { name: 'db', kind: 'postgres', targets: [], value: 'pg-drill', loadError: 'HTTP 500', onretry, onchange: vi.fn() })
+    expect(screen.queryByLabelText('Restore Drill target for db')).toBeNull()
+    expect(screen.getByRole('alert').textContent).toMatch(/drill targets could not be loaded \(HTTP 500\).*pg-drill is kept/)
+    expect(screen.queryByText(/no longer a drill target/)).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry loading drill targets' }))
+    expect(onretry).toHaveBeenCalledOnce()
+  })
+
+  it('shows the load error even with no stored target', () => {
+    render(DrillTargetSelect, { name: 'db', kind: 'postgres', targets: [], value: '', loadError: 'offline', onretry: vi.fn(), onchange: vi.fn() })
+    expect(screen.getByRole('alert').textContent).toMatch(/could not be loaded \(offline\)/)
+    expect(screen.getByRole('alert').textContent).not.toMatch(/is kept/)
+  })
+
   it('shows nothing when no target fits', () => {
     render(DrillTargetSelect, { name: 'db', kind: 'redis', targets: TARGETS, value: '', onchange: vi.fn() })
     expect(screen.queryByLabelText('Restore Drill target for db')).toBeNull()

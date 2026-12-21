@@ -380,6 +380,11 @@ export interface VaultMockOptions {
   drillTargets?: MockDrillTarget[];
   /** Items served in GET /recovery/drills; defaults to none. */
   recoveryDrillItems?: Record<string, unknown>[];
+  /**
+   * Drill Targets a running Restore Drill holds, by container name: DELETE
+   * answers 409 like internal/drill.ErrDrillTargetInUse (#856).
+   */
+  drillTargetsInUse?: string[];
 }
 
 /** A Drill Target as the daemon serves it (internal/db/drill_target_repo.go, #856). */
@@ -408,7 +413,7 @@ export function mockRecoveryDrillItem(overrides: Record<string, unknown> = {}): 
   const outcome = {
     drill_run_id: 4, restore_point_id: 9, restore_point_created_at: '2026-12-12T02:00:00Z', drilled_at: '2026-12-13T09:00:00Z',
     status: 'passed', db_engine: 'postgres', probe_detail: 'PostgreSQL: dump replayed; 2 databases listed', error_summary: '',
-    image_ref: 'postgres:16 (image 0123456789ab)', designated_container: 'pg-drill',
+    image_ref: 'postgres:16 (image 0123456789ab)', designated_container: 'pg-drill', target_changed: true,
   };
   return { job_id: 1, job_name: 'Docker & Appdata', item_name: 'postgres', dump_kind: 'postgres', latest: outcome, last_passed: outcome, ...overrides };
 }
@@ -1772,7 +1777,11 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       if (options.replica) return route.fulfill({ status: 403, json: { error: 'this is a read-only replica' } });
       const id = Number(drillTargetMatch[1]);
       if (!/^\d+$/.test(drillTargetMatch[1]) || id <= 0) return route.fulfill({ status: 400, json: { error: 'invalid id' } });
-      if (!drillTargets.some((t) => t.id === id)) return route.fulfill({ status: 404, json: { error: 'drill target not found' } });
+      const held = drillTargets.find((t) => t.id === id);
+      if (!held) return route.fulfill({ status: 404, json: { error: 'drill target not found' } });
+      if (options.drillTargetsInUse?.includes(held.container_name)) {
+        return route.fulfill({ status: 409, json: { error: 'a Restore Drill is using this drill target; remove it once the drill finishes' } });
+      }
       drillTargets = drillTargets.filter((t) => t.id !== id);
       return route.fulfill({ status: 204, body: '' });
     }

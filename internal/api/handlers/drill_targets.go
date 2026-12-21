@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/engine"
 )
 
@@ -176,7 +177,19 @@ func (h *DrillHandler) DeleteDrillTarget(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if err := h.db.DeleteDrillTarget(r.Context(), id); err != nil {
+	t, err := h.db.GetDrillTarget(r.Context(), id)
+	if err != nil {
+		respondLookupError(w, err, "drill target not found")
+		return
+	}
+	// A running drill holds its target: it stays designated until the
+	// drill has put it back.
+	err = h.drills.WithDrillTargetFree(t.ContainerName, func() error { return h.db.DeleteDrillTarget(r.Context(), id) })
+	if errors.Is(err, drill.ErrDrillTargetInUse) {
+		respondError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		respondLookupError(w, err, "drill target not found")
 		return
 	}

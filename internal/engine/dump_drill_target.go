@@ -65,6 +65,37 @@ type DrillTargetRequest struct {
 	// JobContainers names every container any Job backs up. None of them
 	// may be the target or share its data mount.
 	JobContainers []string
+	// Hold, when set, is called right before the drill looks at the
+	// target: it rechecks the target is still designated with ID and holds
+	// it, so it cannot be removed as a target (and so claimed by a Job)
+	// until release, which runs after the target is put back. It returns
+	// the containers the Jobs back up now, which replace JobContainers.
+	Hold func(ctx context.Context) (jobContainers []string, release func(), err error)
+	// Journal, when set, keeps a record of how to put the target back from
+	// before it changes until it is back, so start-up can finish the job
+	// after a crash.
+	Journal DrillTargetJournal
+}
+
+// DrillTargetRecovery is how to put a Drill Target back: the endpoint
+// settings of each network it was on, and whether it was running.
+type DrillTargetRecovery struct {
+	ContainerID   string
+	ContainerName string
+	Networks      map[string]*network.EndpointSettings
+	WasRunning    bool
+}
+
+// DrillTargetJournal persists DrillTargetRecovery records.
+type DrillTargetJournal interface {
+	// BeginDrillTargetRecovery records rec before the target changes. It
+	// fails if a record for the container is already kept: an earlier
+	// drill did not finish putting it back.
+	BeginDrillTargetRecovery(ctx context.Context, rec DrillTargetRecovery) error
+	// UpdateDrillTargetRecovery replaces the kept record.
+	UpdateDrillTargetRecovery(ctx context.Context, rec DrillTargetRecovery) error
+	// EndDrillTargetRecovery drops the record once the target is back.
+	EndDrillTargetRecovery(ctx context.Context, containerID string) error
 }
 
 // DrillTargetInfo is what CheckDrillTarget found.
@@ -247,10 +278,18 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 		if p.kind != DatabasePostgres && !p.sql.IsRoot {
 			return p, errors.New("it has no root password Vault can read (a random root password cannot be used)")
 		}
-		p.dataDir = drillDataDir(p.kind, env)
+		dir, why := targetDataDir(p.kind, env, args)
+		if why != "" {
+			return p, errors.New(why)
+		}
+		p.dataDir = dir
 	case DatabaseMongoDB:
 		p.mongo = MongoConnectionFor(env, args)
-		p.dataDir = drillDataDir(p.kind, env)
+		dir, why := targetDataDir(p.kind, env, args)
+		if why != "" {
+			return p, errors.New(why)
+		}
+		p.dataDir = dir
 	default:
 		p.redisConn = RedisConnectionFor(p.kind, env, args)
 		layout, why := redisPlacementLayout(dumpReplay{Kind: p.kind, Image: c.Config.Image, Env: env, Args: args, WorkingDir: c.Config.WorkingDir}, nil, mounts)
@@ -270,8 +309,14 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 		return p, fmt.Errorf("its data directory %s is not on a mount, so Vault cannot replace it", p.dataDir)
 	}
 	for _, m := range c.Mounts {
-		if path.Clean(m.Destination) == dest && !m.RW {
+		d := path.Clean(m.Destination)
+		if d == dest && !m.RW {
 			return p, fmt.Errorf("its data mount %s is read-only", dest)
+		}
+		// A second mount inside the data directory (a separate pg_wal, say)
+		// would keep its old files through the wipe.
+		if d != dest && strings.HasPrefix(d, strings.TrimSuffix(p.dataDir, "/")+"/") {
+			return p, fmt.Errorf("%s is mounted separately inside its data directory %s; a drill empties only one mount, so use a single data mount", d, p.dataDir)
 		}
 	}
 	host, why := restoredHostPath(p.dataDir, nil, mounts)
@@ -312,6 +357,81 @@ func drillTargetPathProblem(p string) string {
 	return ""
 }
 
+// unraidShareSpecial are the /mnt folders that are not user-share views:
+// Unassigned Devices, remote mounts, add-ons and the root share.
+var unraidShareSpecial = map[string]bool{"disks": true, "remotes": true, "addons": true, "rootshare": true}
+
+// unraidShareView maps an Unraid path onto the user-share view of the same
+// files: /mnt/user0/X, /mnt/diskN/X and a pool's /mnt/<pool>/X hold the same
+// share folder as /mnt/user/X, and a pool or disk root covers every share.
+// Other paths are returned cleaned.
+func unraidShareView(p string) string {
+	clean := path.Clean(filepath.ToSlash(p))
+	rest, ok := strings.CutPrefix(clean, "/mnt/")
+	if !ok {
+		return clean
+	}
+	first, tail, _ := strings.Cut(rest, "/")
+	if first == "" || first == "user" || unraidShareSpecial[first] {
+		return clean
+	}
+	if tail == "" {
+		return "/mnt/user"
+	}
+	return "/mnt/user/" + tail
+}
+
+// targetDataDir is the data directory a target's server uses: set on its
+// command line (PostgreSQL -D, --data_directory or -c data_directory=; MySQL
+// and MariaDB --datadir; MongoDB --dbpath) or in its environment (PGDATA),
+// else the image default. A server pointed at a config file is refused:
+// Vault does not read it, and it may move the data elsewhere.
+func targetDataDir(kind DatabaseKind, env, args []string) (string, string) {
+	dir := ""
+	var configFlags, dirFlags []string
+	switch kind {
+	case DatabasePostgres:
+		configFlags, dirFlags = []string{"--config-file", "--config_file", "config_file"}, []string{"-D", "--data-directory", "--data_directory", "data_directory"}
+	case DatabaseMongoDB:
+		configFlags, dirFlags = []string{"--config", "-f"}, []string{"--dbpath"}
+	default:
+		configFlags, dirFlags = []string{"--defaults-file", "--defaults-extra-file"}, []string{"--datadir"}
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if kind == DatabasePostgres && a == "-c" && i+1 < len(args) {
+			i++
+			a = args[i]
+		}
+		name, value, hasValue := strings.Cut(a, "=")
+		if !hasValue && kind == DatabasePostgres && strings.HasPrefix(a, "-D") && len(a) > 2 {
+			name, value, hasValue = "-D", a[2:], true
+		}
+		isConfig, isDir := slices.Contains(configFlags, name), slices.Contains(dirFlags, name)
+		if !isConfig && !isDir {
+			continue
+		}
+		if !hasValue {
+			if i+1 >= len(args) {
+				break
+			}
+			i++
+			value = args[i]
+		}
+		if isConfig {
+			return "", "its server reads a config file (" + value + ") that may set where its data is, which Vault does not check"
+		}
+		dir = value
+	}
+	if dir == "" {
+		return drillDataDir(kind, env), ""
+	}
+	if !path.IsAbs(dir) {
+		return "", fmt.Sprintf("its data directory %q is not an absolute path", dir)
+	}
+	return path.Clean(dir), ""
+}
+
 // pathOverlaps reports whether a and b are the same path or one contains the
 // other, and whether b is a or inside it.
 func pathOverlaps(a, b string) (overlap, inside bool) {
@@ -349,7 +469,7 @@ func (h *ContainerHandler) checkDrillTargetMountShared(ctx context.Context, id s
 			}
 			src := filepath.Clean(m.Source)
 			for _, s := range sources {
-				overlap, inside := pathOverlaps(s, src)
+				overlap, inside := pathOverlaps(unraidShareView(s), unraidShareView(src))
 				if !overlap {
 					continue
 				}
@@ -510,6 +630,28 @@ func (h *ContainerHandler) restoreDrillTarget(ctx context.Context, p drillTarget
 	return nil
 }
 
+// RestoreInterruptedDrillTarget puts back a Drill Target a crash left
+// mid-drill, from its recovery record: stopped if it runs (it may be the
+// drill's server, with no network), every saved network reconnected, and
+// started if it was running before. A container removed since needs
+// nothing.
+func (h *ContainerHandler) RestoreInterruptedDrillTarget(ctx context.Context, rec DrillTargetRecovery) error {
+	res, err := h.cli.ContainerInspect(ctx, rec.ContainerID, client.ContainerInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		log.Printf("engine: restore drill: drill target %s is gone; nothing to put back", rec.ContainerName)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspecting drill target %s: %w", rec.ContainerName, err)
+	}
+	running := res.Container.State != nil && res.Container.State.Running
+	st := &drillTargetState{wasRunning: rec.WasRunning, started: running, networks: rec.Networks}
+	if st.networks == nil {
+		st.networks = map[string]*network.EndpointSettings{}
+	}
+	return h.restoreDrillTarget(ctx, drillTargetPlan{id: rec.ContainerID, name: rec.ContainerName}, st)
+}
+
 func (h *ContainerHandler) stopDrillTarget(ctx context.Context, id string) error {
 	secs := int(drillTargetStopTimeout / time.Second)
 	_, err := h.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &secs})
@@ -522,6 +664,15 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 	secrets *drillSecrets, finish func(status, msg string) DumpDrillResult) (out DumpDrillResult) {
 	res.DesignatedContainer = req.Target.Name
 	label := drillEngines[req.Kind].label
+	if req.Target.Hold != nil {
+		jobContainers, release, err := req.Target.Hold(ctx)
+		if err != nil {
+			return finish(DumpDrillSkipped, fmt.Sprintf("Not tested: the drill target %s cannot be used: %s", req.Target.Name, err.Error()))
+		}
+		// Registered first, so it runs after the target is put back.
+		defer release()
+		req.Target.JobContainers = jobContainers
+	}
 	p, err := h.planDrillTarget(ctx, req.Target, req.Kind)
 	switch {
 	case errors.Is(err, errDrillTargetMissing):
@@ -548,16 +699,35 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 	}
 	secrets.DataDir = p.dataDir
 
+	journal := req.Target.Journal
+	rec := DrillTargetRecovery{ContainerID: p.id, ContainerName: p.name, Networks: p.endpoints, WasRunning: p.running}
+	if journal != nil {
+		if err := journal.BeginDrillTargetRecovery(ctx, rec); err != nil {
+			return finish(DumpDrillSkipped, fmt.Sprintf("Not tested: Vault could not record how to put the drill target %s back, so it was not changed: %s", p.name, err.Error()))
+		}
+	}
 	st := &drillTargetState{wasRunning: p.running}
 	defer func() {
-		if err := h.restoreDrillTarget(context.WithoutCancel(ctx), p, st); err != nil {
-			out.Status = DumpDrillFailed
-			msg := "Putting the drill target " + p.name + " back failed (" + err.Error() + "); check its networks and state"
-			if out.Error != "" {
-				msg = out.Error + ". " + msg
+		out.TargetChanged = res.TargetChanged
+		bg := context.WithoutCancel(ctx)
+		err := h.restoreDrillTarget(bg, p, st)
+		if err == nil {
+			if journal != nil {
+				if err := journal.EndDrillTargetRecovery(bg, p.id); err != nil {
+					log.Printf("engine: restore drill: clearing the recovery record of drill target %s: %v", p.name, err)
+				}
 			}
-			out.Error = summarizeDrillError(redactDrillSecret(msg, secrets.Password))
+			return
 		}
+		// The record stays, so start-up tries again. The warning leads, so
+		// shortening the message never drops it.
+		out.Status = DumpDrillFailed
+		out.TargetCleanupFailed = true
+		msg := "Putting the drill target " + p.name + " back failed (" + err.Error() + "); check its networks and state"
+		if out.Error != "" {
+			msg += ". " + out.Error
+		}
+		out.Error = summarizeDrillError(redactDrillSecret(msg, secrets.Password))
 	}()
 	log.Printf("engine: restore drill: replaying a %s dump into drill target %s", label, p.name)
 
@@ -584,11 +754,18 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 		}
 	}
 	st.networks = saved
+	if journal != nil && len(saved) != len(p.endpoints) {
+		rec.Networks = saved
+		if err := journal.UpdateDrillTargetRecovery(ctx, rec); err != nil {
+			return finish(DumpDrillFailed, "Recording the drill target's networks failed: "+err.Error())
+		}
+	}
 	for _, n := range slices.Sorted(maps.Keys(saved)) {
 		if _, err := h.cli.NetworkDisconnect(ctx, n, client.NetworkDisconnectOptions{Container: p.id}); err != nil {
 			return finish(DumpDrillFailed, fmt.Sprintf("Disconnecting the drill target from network %s failed: %v", n, err))
 		}
 	}
+	res.TargetChanged = true
 	if err := wipeDrillTargetData(p.hostDataDir); err != nil {
 		return finish(DumpDrillFailed, err.Error())
 	}
@@ -608,6 +785,26 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 	}
 	st.started = true
 	return h.runDrillServer(ctx, p.id, req, eng, limits, res, secrets, finish)
+}
+
+// mongoPasswordEnv carries a Drill Target's MongoDB password to the shell
+// through the exec environment, never the command line.
+const mongoPasswordEnv = "VAULT_MONGO_PASSWORD"
+
+// mongoShellLoginJS logs the shell in as c's user, reading the password from
+// mongoPasswordEnv: process.env in mongosh, _getEnv in the legacy shell. The
+// shell exits 2 when the login fails. JSON string literals are valid
+// JavaScript ones, so the names cannot break out of the script.
+func mongoShellLoginJS(c MongoConnection) string {
+	authDB := c.AuthDB
+	if authDB == "" {
+		authDB = "admin"
+	}
+	user, _ := json.Marshal(c.User) // a string always marshals
+	src, _ := json.Marshal(authDB)
+	return `var vaultPw = (typeof process !== "undefined" && process.env) ? process.env.` + mongoPasswordEnv +
+		` : (typeof _getEnv === "function" ? _getEnv("` + mongoPasswordEnv + `") : undefined);` +
+		` if (!vaultPw || !db.getSiblingDB(` + string(src) + `).auth(` + string(user) + `, vaultPw)) { quit(2); } `
 }
 
 // targetDrillEngine probes and replays into a Drill Target with its own
@@ -635,7 +832,10 @@ func targetDrillEngine(p drillTargetPlan, label string) drillEngine {
 			return h.execInContainer(ctx, id, []string{"sh", "-c", pgDrillReadyScript, "sh", creds.User}, env, nil, io.Discard)
 		}
 		eng.replay = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets, dump io.Reader, _ bool) error {
-			cmd := []string{"psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", creds.User, "-d", "postgres"}
+			// The local socket, like the probe: the dump's ALTER ROLE may give
+			// the target's own user the source's password mid-replay, and a
+			// later \connect over TCP would then be refused.
+			cmd := []string{"psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", creds.User, "-d", "postgres"}
 			return h.execInContainer(ctx, id, cmd, env, newPGBootstrapFilter(dump, creds.User, pgBootstrapDatabase(creds)), io.Discard)
 		}
 		eng.probe = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) (string, error) {
@@ -694,7 +894,11 @@ func targetDrillEngine(p drillTargetPlan, label string) drillEngine {
 		}
 		eng.probe = func(ctx context.Context, h *ContainerHandler, id string, s drillSecrets) (string, error) {
 			js := `var r = db.adminCommand({listDatabases: 1}); if (!r.ok) { quit(1); } print("vault-dbs:" + r.databases.length);`
-			out, err := h.execOutput(ctx, id, mongoShellCommand(conn, js), nil, nil, execProbeLimit)
+			var env []string
+			if conn.Authenticated() {
+				js, env = mongoShellLoginJS(conn)+js, []string{mongoPasswordEnv + "=" + conn.Password}
+			}
+			out, err := h.execOutput(ctx, id, mongoShellCommand(conn, js), env, nil, execProbeLimit)
 			if err != nil {
 				return "", fmt.Errorf("listDatabases: %w", err)
 			}

@@ -157,6 +157,12 @@ type DumpDrillResult struct {
 	// DesignatedContainer names the Drill Target the drill ran, or tried to
 	// run, in (#856).
 	DesignatedContainer string
+	// TargetChanged: the drill emptied the Drill Target's data (and
+	// replayed into it, unless it failed first).
+	TargetChanged bool
+	// TargetCleanupFailed: putting the Drill Target's networks or run state
+	// back failed; the result is failed whatever else happened.
+	TargetCleanupFailed bool
 }
 
 // errDrillImageMissing: no local copy of the recorded image exists.

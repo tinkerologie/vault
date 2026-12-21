@@ -157,6 +157,11 @@ type Workspace struct {
 	// ServerDir is an empty directory inside the drill's staging, for a
 	// throwaway database server's data.
 	ServerDir string
+
+	// holdTarget and targetJournal hold the item's Drill Target and keep
+	// its recovery record (#856); nil outside a Service run.
+	holdTarget    func(ctx context.Context, name, id string, kind engine.DatabaseKind) ([]string, func(), error)
+	targetJournal engine.DrillTargetJournal
 }
 
 // Result is one kind's outcome on one Backup Item. Status is one of the
@@ -177,6 +182,11 @@ type Result struct {
 	// DesignatedContainer names the Drill Target the kind ran, or tried to
 	// run, in (#856).
 	DesignatedContainer string
+	// TargetChanged: the drill emptied that Drill Target's data.
+	TargetChanged bool
+	// TargetCleanupFailed: the Drill Target was not put back; the result
+	// stays failed whatever else stops the drill.
+	TargetCleanupFailed bool
 }
 
 // Kind is a drill kind: how one database engine is proven restorable.

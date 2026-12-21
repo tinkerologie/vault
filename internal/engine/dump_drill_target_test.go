@@ -45,6 +45,11 @@ type targetDocker struct {
 	raw string
 	// listErr fails ContainerList.
 	listErr error
+	// stopAttaches attaches this network when the target stops;
+	// stopKeepsRunning leaves it running; startErr fails ContainerStart.
+	stopAttaches     string
+	stopKeepsRunning bool
+	startErr         error
 }
 
 // generatedMAC is the MAC the fake Docker gives an endpoint connected without
@@ -128,8 +133,11 @@ func (d *targetDocker) ContainerStop(_ context.Context, id string, o client.Cont
 	if d.stopErr != nil {
 		return client.ContainerStopResult{}, d.stopErr
 	}
-	d.running = false
+	d.running = d.stopKeepsRunning
 	d.calls = append(d.calls, "stop")
+	if d.stopAttaches != "" {
+		d.nets[d.stopAttaches] = &network.EndpointSettings{Aliases: []string{"late"}}
+	}
 	return client.ContainerStopResult{}, nil
 }
 
@@ -138,6 +146,9 @@ func (d *targetDocker) ContainerStart(_ context.Context, id string, _ client.Con
 	defer d.tmu.Unlock()
 	if id != d.target.ID {
 		d.t.Errorf("started %s, not the drill target", id)
+	}
+	if d.startErr != nil {
+		return client.ContainerStartResult{}, d.startErr
 	}
 	d.running = true
 	d.calls = append(d.calls, "start")
@@ -293,6 +304,13 @@ func TestDrillIntoTargetPostgresPassesWithoutNetworkAndRestores(t *testing.T) {
 	if replayed != wantReplay {
 		t.Errorf("replayed %q; want %q", replayed, wantReplay)
 	}
+	// Replay and probe use the local socket, which the dump's ALTER ROLE of
+	// the target's own user cannot lock out (#856).
+	for _, c := range d.execs {
+		if (slices.Contains(c.Cmd, "ON_ERROR_STOP=1") || strings.Contains(strings.Join(c.Cmd, " "), "pg_database")) && slices.Contains(c.Cmd, "-h") {
+			t.Errorf("replay or probe over TCP: %v", c.Cmd)
+		}
+	}
 	// The target's own credentials, through the environment only.
 	for _, c := range d.execs {
 		if strings.Contains(strings.Join(c.Cmd, " "), "s3cret-target") {
@@ -425,6 +443,44 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 			req.Target.Name = DrillContainerPrefix + "postgres-abc"
 		}, DumpDrillSkipped, "throwaway Drill Container"},
 		{"with a drill image too", func(_ *targetDocker, req *DumpDrillRequest, _ string) { req.CustomImage = "postgres:17" }, DumpDrillSkipped, "not both"},
+		// Unraid shares: /mnt/user/X, /mnt/user0/X, /mnt/diskN/X and a
+		// pool's /mnt/<pool>/X are the same files.
+		{"the same share folder through a pool", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Mounts[0].Source = "/mnt/cache/appdata/pg-drill"
+			d.list = []container.Summary{{ID: "x", Names: []string{"/adminer"}, Mounts: []container.MountPoint{{Source: "/mnt/user/appdata/pg-drill"}}}}
+		}, DumpDrillSkipped, "also mounted by the container adminer"},
+		{"a share parent through a disk, backed up", func(d *targetDocker, req *DumpDrillRequest, _ string) {
+			d.target.Mounts[0].Source = "/mnt/user/appdata/pg-drill"
+			d.list = []container.Summary{{ID: "x", Names: []string{"/code-server"}, Mounts: []container.MountPoint{{Source: "/mnt/disk1/appdata"}}}}
+			req.Target.JobContainers = []string{"code-server"}
+		}, DumpDrillSkipped, "backed-up container code-server"},
+		{"a folder inside it through user0", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Mounts[0].Source = "/mnt/ssd/appdata/pg-drill"
+			d.list = []container.Summary{{ID: "x", Names: []string{"/sidecar"}, Mounts: []container.MountPoint{{Source: "/mnt/user0/appdata/pg-drill/base"}}}}
+		}, DumpDrillSkipped, "also mounted by the container sidecar"},
+		{"another mount nested in the data directory", func(d *targetDocker, _ *DumpDrillRequest, data string) {
+			d.target.Mounts = append(d.target.Mounts, container.MountPoint{Type: mounttypes.TypeBind, Source: filepath.Join(data, "..", "wal"),
+				Destination: "/var/lib/postgresql/data/pg_wal", RW: true})
+		}, DumpDrillSkipped, "/var/lib/postgresql/data/pg_wal is mounted separately"},
+		{"a data directory set on the command line, off the mount", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Config.Cmd = []string{"postgres", "-D", "/srv/pg"}
+		}, DumpDrillSkipped, "its data directory /srv/pg is not on a mount"},
+		{"a MongoDB config file", func(d *targetDocker, req *DumpDrillRequest, _ string) {
+			d.target.Config.Image = "mongo:7"
+			d.target.Config.Cmd = []string{"mongod", "--config", "/etc/mongod.conf"}
+			req.Kind = DatabaseMongoDB
+		}, DumpDrillSkipped, "config file"},
+		{"a Redis snapshot with a path for a name", func(d *targetDocker, req *DumpDrillRequest, _ string) {
+			d.target.Config.Image = "redis:7"
+			d.target.Config.Cmd = []string{"redis-server", "--dir", "/var/lib/postgresql/data", "--dbfilename", ".."}
+			req.Kind = DatabaseRedis
+		}, DumpDrillSkipped, "is not a plain file name"},
+		{"an incomplete inspect", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.HostConfig = nil }, DumpDrillSkipped, "is incomplete"},
+		{"Docker cannot inspect it", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.targetInspectErr = errors.New("daemon down") }, DumpDrillSkipped, "daemon down"},
+		{"Docker cannot list containers", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.listErr = errors.New("daemon down") }, DumpDrillSkipped, "listing containers"},
+		{"a server config file", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Config.Cmd = []string{"postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"}
+		}, DumpDrillSkipped, "config file"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -517,6 +573,24 @@ func TestDrillIntoTargetMongoUsesTheTargetsCredentials(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 	assertRestored(t, d, true)
+	// The probe logs in as the target's root, the password through the
+	// exec environment only.
+	probed := false
+	for _, c := range d.execs {
+		line := strings.Join(c.Cmd, " ")
+		if strings.Contains(line, "m0ngo-target") {
+			t.Errorf("password on a command line: %v", c.Cmd)
+		}
+		if strings.Contains(line, "listDatabases") {
+			probed = true
+			if !strings.Contains(line, `auth("root"`) || !slices.Contains(c.Env, "VAULT_MONGO_PASSWORD=m0ngo-target") {
+				t.Errorf("probe without the target's login: %v %v", c.Cmd, c.Env)
+			}
+		}
+	}
+	if !probed {
+		t.Error("no listDatabases probe ran")
+	}
 }
 
 func TestCheckDrillTarget(t *testing.T) {
@@ -741,4 +815,336 @@ func TestDrillTargetCandidates(t *testing.T) {
 	if _, err := h.DrillTargetCandidates(context.Background(), nil); err == nil {
 		t.Fatal("a listing error was ignored")
 	}
+}
+
+// The data directory a target's server really uses: its command line and
+// environment, or a refusal when a config file Vault does not read may move
+// it (#856).
+func TestTargetDataDir(t *testing.T) {
+	cases := []struct {
+		kind DatabaseKind
+		env  []string
+		args []string
+		want string
+		why  string
+	}{
+		{DatabasePostgres, nil, []string{"docker-entrypoint.sh", "postgres"}, "/var/lib/postgresql/data", ""},
+		{DatabasePostgres, []string{"PGDATA=/pg"}, nil, "/pg", ""},
+		{DatabasePostgres, []string{"PGDATA=/pg"}, []string{"postgres", "-D", "/srv/pg"}, "/srv/pg", ""},
+		{DatabasePostgres, nil, []string{"postgres", "-D/srv/pg"}, "/srv/pg", ""},
+		{DatabasePostgres, nil, []string{"postgres", "-c", "data_directory=/srv/pg"}, "/srv/pg", ""},
+		{DatabasePostgres, nil, []string{"postgres", "--data_directory=/srv/pg"}, "/srv/pg", ""},
+		{DatabasePostgres, nil, []string{"postgres", "--config-file=/etc/pg.conf"}, "", "config file"},
+		{DatabasePostgres, nil, []string{"postgres", "-D", "pg"}, "", "not an absolute path"},
+		{DatabaseMySQL, nil, []string{"mysqld", "--datadir=/srv/my"}, "/srv/my", ""},
+		{DatabaseMariaDB, nil, []string{"mariadbd", "--datadir", "/srv/my"}, "/srv/my", ""},
+		{DatabaseMariaDB, nil, []string{"mariadbd", "--defaults-file=/etc/my.cnf"}, "", "config file"},
+		{DatabaseMySQL, nil, []string{"mysqld", "--defaults-extra-file=/x.cnf"}, "", "config file"},
+		{DatabaseMySQL, nil, nil, "/var/lib/mysql", ""},
+		{DatabaseMongoDB, nil, []string{"mongod", "--dbpath", "/srv/mongo"}, "/srv/mongo", ""},
+		{DatabaseMongoDB, nil, []string{"mongod", "--dbpath=/srv/mongo"}, "/srv/mongo", ""},
+		{DatabaseMongoDB, nil, []string{"mongod", "--config", "/etc/mongod.conf"}, "", "config file"},
+		{DatabaseMongoDB, nil, []string{"mongod", "-f", "/etc/mongod.conf"}, "", "config file"},
+		{DatabaseMongoDB, nil, nil, "/data/db", ""},
+	}
+	for _, tc := range cases {
+		got, why := targetDataDir(tc.kind, tc.env, tc.args)
+		if got != tc.want || !strings.Contains(why, tc.why) || (tc.why == "" && why != "") {
+			t.Errorf("%s %v %v = %q %q; want %q %q", tc.kind, tc.env, tc.args, got, why, tc.want, tc.why)
+		}
+	}
+}
+
+func TestUnraidShareView(t *testing.T) {
+	for in, want := range map[string]string{
+		"/mnt/user/appdata/pg":   "/mnt/user/appdata/pg",
+		"/mnt/user0/appdata/pg":  "/mnt/user/appdata/pg",
+		"/mnt/cache/appdata/pg":  "/mnt/user/appdata/pg",
+		"/mnt/disk12/appdata":    "/mnt/user/appdata",
+		"/mnt/nvme_pool/x/y":     "/mnt/user/x/y",
+		"/mnt/disks/ud1/pg":      "/mnt/disks/ud1/pg",
+		"/mnt/remotes/nas/pg":    "/mnt/remotes/nas/pg",
+		"/mnt/addons/x":          "/mnt/addons/x",
+		"/mnt/rootshare/x":       "/mnt/rootshare/x",
+		"/mnt":                   "/mnt",
+		"/mnt/cache":             "/mnt/user",
+		"/mnt/user0":             "/mnt/user",
+		"/var/lib/docker/vol/x":  "/var/lib/docker/vol/x",
+		"/mnt/cache/../user/a/b": "/mnt/user/a/b",
+	} {
+		if got := unraidShareView(in); got != want {
+			t.Errorf("unraidShareView(%q) = %q; want %q", in, got, want)
+		}
+	}
+}
+
+// fakeJournal records the drill target recovery records (#856).
+type fakeJournal struct {
+	d        *targetDocker
+	begun    []DrillTargetRecovery
+	updated  []DrillTargetRecovery
+	ended    []string
+	beginErr error
+	// changesAtBegin is how many state changes the target had seen when the
+	// record was written.
+	changesAtBegin int
+}
+
+func (j *fakeJournal) BeginDrillTargetRecovery(_ context.Context, rec DrillTargetRecovery) error {
+	j.changesAtBegin = len(j.d.stateChanges())
+	if j.beginErr != nil {
+		return j.beginErr
+	}
+	j.begun = append(j.begun, rec)
+	return nil
+}
+
+func (j *fakeJournal) UpdateDrillTargetRecovery(_ context.Context, rec DrillTargetRecovery) error {
+	j.updated = append(j.updated, rec)
+	return nil
+}
+
+func (j *fakeJournal) EndDrillTargetRecovery(_ context.Context, id string) error {
+	j.ended = append(j.ended, id)
+	return nil
+}
+
+// The drill holds the target and rechecks its approval and the Jobs right
+// before touching it, and records how to put it back first (#856).
+func TestDrillIntoTargetHoldsAndJournals(t *testing.T) {
+	t.Run("pass", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		j := &fakeJournal{d: d}
+		req := targetRequest(t, "SELECT 1;\n")
+		req.Target.JobContainers = nil
+		released, changesAtRelease := false, 0
+		req.Target.Hold = func(context.Context) ([]string, func(), error) {
+			return []string{"nextcloud"}, func() { released, changesAtRelease = true, len(d.stateChanges()) }, nil
+		}
+		req.Target.Journal = j
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+		if res.Status != DumpDrillPassed || !res.TargetChanged {
+			t.Fatalf("result = %+v", res)
+		}
+		if len(j.begun) != 1 || j.changesAtBegin != 0 || !j.begun[0].WasRunning || j.begun[0].ContainerID != targetID ||
+			j.begun[0].Networks["br0"].MacAddress.String() != "02:42:c0:a8:01:32" {
+			t.Fatalf("journal = %+v (changes at begin %d)", j.begun, j.changesAtBegin)
+		}
+		if !slices.Equal(j.ended, []string{targetID}) {
+			t.Errorf("ended = %v", j.ended)
+		}
+		if !released || changesAtRelease != len(d.stateChanges()) {
+			t.Errorf("released %v after %d of %d changes", released, changesAtRelease, len(d.stateChanges()))
+		}
+		assertRestored(t, d, true)
+	})
+	t.Run("hold refused", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		req := targetRequest(t, "SELECT 1;\n")
+		req.Target.Hold = func(context.Context) ([]string, func(), error) {
+			return nil, nil, errors.New("pg-drill is no longer a drill target")
+		}
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+		if res.Status != DumpDrillSkipped || !strings.Contains(res.Error, "no longer a drill target") || res.TargetChanged {
+			t.Fatalf("result = %+v", res)
+		}
+		if got := d.stateChanges(); len(got) != 0 {
+			t.Errorf("state changes = %v", got)
+		}
+	})
+	t.Run("a Job claimed it since the drill started", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		req := targetRequest(t, "SELECT 1;\n")
+		req.Target.JobContainers = nil
+		released := false
+		req.Target.Hold = func(context.Context) ([]string, func(), error) {
+			return []string{"pg-drill"}, func() { released = true }, nil
+		}
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+		if res.Status != DumpDrillSkipped || !strings.Contains(res.Error, "a Job backs it up") || !released {
+			t.Fatalf("result = %+v, released %v", res, released)
+		}
+		if got := d.stateChanges(); len(got) != 0 {
+			t.Errorf("state changes = %v", got)
+		}
+	})
+	t.Run("the record cannot be written", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		req := targetRequest(t, "SELECT 1;\n")
+		req.Target.Journal = &fakeJournal{d: d, beginErr: errors.New("an earlier drill did not finish putting it back")}
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+		if res.Status != DumpDrillSkipped || !strings.Contains(res.Error, "an earlier drill did not finish") {
+			t.Fatalf("result = %+v", res)
+		}
+		if got := d.stateChanges(); len(got) != 0 {
+			t.Errorf("state changes = %v", got)
+		}
+	})
+	t.Run("cleanup failed keeps the record", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.connectErr = errors.New("address already in use")
+		j := &fakeJournal{d: d}
+		req := targetRequest(t, "SELECT 1;\n")
+		req.Target.Journal = j
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+		if res.Status != DumpDrillFailed || !res.TargetCleanupFailed || len(j.ended) != 0 {
+			t.Fatalf("result = %+v, ended %v", res, j.ended)
+		}
+	})
+}
+
+// At start-up Vault puts back a target a crash left mid-drill (#856).
+func TestRestoreInterruptedDrillTarget(t *testing.T) {
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+	saved := map[string]*network.EndpointSettings{}
+	for n, ep := range d.nets {
+		saved[n] = savedEndpoint(targetID, ep)
+	}
+	// The crash came while the drill's server ran with no network.
+	d.nets = map[string]*network.EndpointSettings{}
+	h := &ContainerHandler{cli: d}
+	if err := h.RestoreInterruptedDrillTarget(context.Background(), DrillTargetRecovery{ContainerID: targetID, ContainerName: "pg-drill", Networks: saved, WasRunning: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.stateChanges(); !slices.Equal(got, []string{"stop", "connect apps", "connect br0", "start"}) {
+		t.Errorf("calls = %v", got)
+	}
+	assertRestored(t, d, true)
+
+	// A target removed since has nothing to put back.
+	if err := h.RestoreInterruptedDrillTarget(context.Background(), DrillTargetRecovery{ContainerID: "gone", ContainerName: "x"}); err != nil {
+		t.Errorf("gone target: %v", err)
+	}
+	d.targetInspectErr = errors.New("daemon down")
+	if err := h.RestoreInterruptedDrillTarget(context.Background(), DrillTargetRecovery{ContainerID: targetID, ContainerName: "pg-drill"}); err == nil {
+		t.Error("an inspect error was ignored")
+	}
+}
+
+// A cleanup failure leads the error, so truncation never drops it (#856).
+func TestDrillIntoTargetCleanupWarningComesFirst(t *testing.T) {
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+	d.connectErr = errors.New("address already in use")
+	d.exec = func(cmd, env []string) (string, string, int) {
+		if slices.Contains(cmd, "ON_ERROR_STOP=1") {
+			return "", strings.Repeat("ERROR: syntax error near x ", 200), 3
+		}
+		return healthyExec(cmd, env)
+	}
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+	if res.Status != DumpDrillFailed || !strings.HasPrefix(res.Error, "Putting the drill target pg-drill back failed") || !strings.Contains(res.Error, "Replaying the dump failed") {
+		t.Fatalf("error = %q", res.Error)
+	}
+}
+
+func TestMongoShellLoginJS(t *testing.T) {
+	js := mongoShellLoginJS(MongoConnection{User: `ad"min`})
+	if !strings.Contains(js, `getSiblingDB("admin").auth("ad\"min", vaultPw)`) || !strings.Contains(js, "process.env.VAULT_MONGO_PASSWORD") {
+		t.Fatalf("js = %s", js)
+	}
+}
+
+// Every engine's probe failure fails the drill and still puts the target
+// back (#856).
+func TestDrillIntoTargetProbeFailures(t *testing.T) {
+	rdb := string(rdbFixture("REDIS0011"))
+	mongoEnv := []string{"MONGO_INITDB_ROOT_USERNAME=root", "MONGO_INITDB_ROOT_PASSWORD=m0ngo-pw"}
+	cases := []struct {
+		name, image string
+		env         []string
+		dest        string
+		kind        DatabaseKind
+		body, match string
+		out         string
+		code        int
+		want        string
+	}{
+		{"postgres odd count", "postgres:16", pgTargetEnv, "/var/lib/postgresql/data", DatabasePostgres, "SELECT 1;\n", "pg_database", "many\n", 0, "unexpected reply"},
+		{"mysql probe error", "mariadb:11", []string{"MARIADB_ROOT_PASSWORD=r00t-pw"}, "/var/lib/mysql", DatabaseMariaDB, "SELECT 1;\n", "SHOW DATABASES", "", 1, "SHOW DATABASES"},
+		{"mysql no databases", "mariadb:11", []string{"MARIADB_ROOT_PASSWORD=r00t-pw"}, "/var/lib/mysql", DatabaseMariaDB, "SELECT 1;\n", "SHOW DATABASES", "\n", 0, "returned nothing"},
+		{"mongo probe error", "mongo:7", mongoEnv, "/data/db", DatabaseMongoDB, "archive", "listDatabases", "", 2, "listDatabases"},
+		{"mongo odd reply", "mongo:7", mongoEnv, "/data/db", DatabaseMongoDB, "archive", "listDatabases", "hello\n", 0, "unexpected reply"},
+		{"redis check failed", "redis:7", nil, "/data", DatabaseRedis, rdb, "check-rdb", "", 1, "redis-check-rdb"},
+		{"redis dbsize error", "redis:7", nil, "/data", DatabaseRedis, rdb, "DBSIZE", "", 1, "DBSIZE"},
+		{"redis dbsize odd", "redis:7", nil, "/data", DatabaseRedis, rdb, "DBSIZE", "lots\n", 0, "unexpected reply"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTargetDocker(t, tc.image, tc.env, targetData(t), tc.dest)
+			d.exec = func(cmd, env []string) (string, string, int) {
+				if strings.Contains(strings.Join(cmd, " "), tc.match) {
+					return tc.out, "boom", tc.code
+				}
+				return healthyExec(cmd, env)
+			}
+			req := drillRequest(t, tc.kind, tc.body)
+			req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID}
+			res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+			if res.Status != DumpDrillFailed || !strings.Contains(res.Error, tc.want) || !res.TargetChanged {
+				t.Fatalf("result = %+v", res)
+			}
+			assertRestored(t, d, true)
+		})
+	}
+}
+
+// A network attached between the first look and the stop is saved too, and
+// the record updated; a target that will not stop, or start again, fails
+// the drill (#856).
+func TestDrillIntoTargetStopEdges(t *testing.T) {
+	t.Run("network attached during the stop", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.stopAttaches = "late-net"
+		j := &fakeJournal{d: d}
+		req := targetRequest(t, "SELECT 1;\n")
+		req.Target.Journal = j
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+		if res.Status != DumpDrillPassed || len(j.updated) != 1 || j.updated[0].Networks["late-net"] == nil {
+			t.Fatalf("result = %+v, updated %+v", res, j.updated)
+		}
+		if _, ok := d.nets["late-net"]; !ok || !d.running {
+			t.Errorf("networks %v running %v", d.netNames(), d.running)
+		}
+	})
+	t.Run("still running after the stop", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.stopKeepsRunning = true
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "still running after it was stopped") || res.TargetChanged {
+			t.Fatalf("result = %+v", res)
+		}
+	})
+	t.Run("inspect fails after the stop", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.stopAttaches = "x"
+		inspects := 0
+		h := &ContainerHandler{cli: &inspectFailAfter{targetDocker: d, n: 1, count: &inspects}}
+		res := h.DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "Inspecting the stopped drill target failed") {
+			t.Fatalf("result = %+v", res)
+		}
+	})
+	t.Run("start fails", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.startErr = errors.New("port in use")
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillFailed || !res.TargetCleanupFailed || !strings.Contains(res.Error, "starting it again") {
+			t.Fatalf("result = %+v", res)
+		}
+	})
+}
+
+// inspectFailAfter fails every ContainerInspect after the first n.
+type inspectFailAfter struct {
+	*targetDocker
+	n     int
+	count *int
+}
+
+func (d *inspectFailAfter) ContainerInspect(ctx context.Context, ref string, o client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	*d.count++
+	if *d.count > d.n {
+		return client.ContainerInspectResult{}, errors.New("daemon hiccup")
+	}
+	return d.targetDocker.ContainerInspect(ctx, ref, o)
 }

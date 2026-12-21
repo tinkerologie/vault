@@ -458,7 +458,7 @@
     <div id="drill-settings" class="scroll-mt-4">
       <RestoreDrillSettings {settings} readOnly={isReplicaMode()} onsaved={afterDrillSettings} ondirtychange={(d) => (limitsDirty = d)} />
       <!-- Drill targets (#856): containers drills replay into. -->
-      <DrillTargets readOnly={isReplicaMode()} />
+      <DrillTargets readOnly={isReplicaMode()} onchange={() => drillsVersion++} />
     </div>
 
     {#snippet itemList(title, description, items, dotClass, rowClass)}

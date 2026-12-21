@@ -135,6 +135,7 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 	s.drills = drill.NewService(database, s.runner, drill.Limits{},
 		drill.AllKinds(openDumpDriller, database)...)
 	s.drills.SetContainerReaper(reapDrillContainers)
+	s.drills.SetDrillTargetRestorer(restoreInterruptedDrillTarget)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
 	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)
 	migOpts = append(migOpts,

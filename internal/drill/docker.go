@@ -224,12 +224,17 @@ func (k ContainerKind) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 		if why := targetProblem(ws.Item, k.kind); why != "" {
 			return Result{Status: db.DrillItemSkipped, DesignatedContainer: name, Error: why}
 		}
-		req.Target = engine.DrillTargetRequest{Name: name, ID: ws.Item.target.ContainerID, JobContainers: ws.Item.jobContainers}
+		id := ws.Item.target.ContainerID
+		req.Target = engine.DrillTargetRequest{Name: name, ID: id, JobContainers: ws.Item.jobContainers, Journal: ws.targetJournal}
+		if hold := ws.holdTarget; hold != nil {
+			req.Target.Hold = func(ctx context.Context) ([]string, func(), error) { return hold(ctx, name, id, k.kind) }
+		}
 	}
 	res := d.DrillDatabaseDump(ctx, req)
 	return Result{
 		Status: res.Status, ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage,
-		DesignatedContainer: res.DesignatedContainer, OOMKilled: res.OOMKilled, ProbeDetail: res.ProbeDetail, Error: res.Error,
+		DesignatedContainer: res.DesignatedContainer, TargetChanged: res.TargetChanged, TargetCleanupFailed: res.TargetCleanupFailed,
+		OOMKilled: res.OOMKilled, ProbeDetail: res.ProbeDetail, Error: res.Error,
 	}
 }
 

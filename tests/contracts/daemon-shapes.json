@@ -36,11 +36,13 @@
       "items[].latest.oom_killed",
       "items[].latest.custom_image",
       "items[].latest.designated_container",
+      "items[].latest.target_changed",
       "items[].last_passed.image_ref",
       "items[].last_passed.used_tag_fallback",
       "items[].last_passed.oom_killed",
       "items[].last_passed.custom_image",
-      "items[].last_passed.designated_container"
+      "items[].last_passed.designated_container",
+      "items[].last_passed.target_changed"
     ]
   },
   "shapes": {
@@ -243,6 +245,7 @@
             "restore_point_created_at": "null",
             "restore_point_id": "number",
             "status": "string",
+            "target_changed": "boolean",
             "used_tag_fallback": "boolean"
           },
           "latest": {
@@ -258,6 +261,7 @@
             "restore_point_created_at": "null",
             "restore_point_id": "number",
             "status": "string",
+            "target_changed": "boolean",
             "used_tag_fallback": "boolean"
           }
         }

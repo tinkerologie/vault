@@ -121,6 +121,14 @@ type Service struct {
 	// reapContainers removes throwaway drill containers a crash left
 	// behind (#794); nil when no container kind is wired.
 	reapContainers func(ctx context.Context) (int, error)
+	// restoreTarget puts back a Drill Target a crash left mid-drill (#856);
+	// nil when no container kind is wired.
+	restoreTarget func(ctx context.Context, rec engine.DrillTargetRecovery) error
+
+	// targetsMu guards heldTargets: the Drill Targets running drills hold,
+	// by name, with the number of holds.
+	targetsMu   sync.Mutex
+	heldTargets map[string]int
 
 	mu        sync.Mutex
 	active    *activeDrill
@@ -178,6 +186,7 @@ func (s *Service) Startup(ctx context.Context) {
 	} else if n > 0 {
 		log.Printf("drill: marked %d interrupted Restore Drill(s) cancelled", n)
 	}
+	s.restoreInterruptedTargets(ctx)
 	s.reapLeftoverContainers(ctx)
 	if n := s.reapStaging(s.stagingOverride()); n > 0 {
 		log.Printf("drill: removed %d leftover Restore Drill staging director(ies)", n)
@@ -808,30 +817,45 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 	// container (#794) must never do so while holding it.
 	releaseDest()
 
-	ws := Workspace{Dir: data, Item: c, RestorePoint: rp, DumpPath: dumpPath, Dump: listing.Dump, ServerDir: serverDir}
+	ws := Workspace{Dir: data, Item: c, RestorePoint: rp, DumpPath: dumpPath, Dump: listing.Dump, ServerDir: serverDir,
+		holdTarget: s.HoldDrillTarget, targetJournal: s}
 	var out []db.RestoreDrillItem
 	for _, p := range plans {
 		res := p.kind.Drill(itemCtx, ws, p.plan)
 		if res.Status == "" {
 			res = Result{Status: db.DrillItemFailed, Error: fmt.Sprintf("The %s drill reported no result", p.kind.Engine())}
 		}
-		// A guard stop overrides what the kind made of its cancelled ctx.
-		switch cause := context.Cause(itemCtx); {
-		case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
-			res = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage,
-				DesignatedContainer: res.DesignatedContainer}
-		case errors.Is(cause, errStagingMoved):
-			res = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted", ImageRef: res.ImageRef, CustomImage: res.CustomImage,
-				DesignatedContainer: res.DesignatedContainer}
-		}
+		res = guardOverride(context.Cause(itemCtx), res)
 		out = append(out, db.RestoreDrillItem{
 			ItemName: c.Name, DBEngine: p.kind.Engine(), Status: res.Status, ImageRef: res.ImageRef,
-			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, DesignatedContainer: res.DesignatedContainer, OOMKilled: res.OOMKilled,
+			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, DesignatedContainer: res.DesignatedContainer, TargetChanged: res.TargetChanged, OOMKilled: res.OOMKilled,
 			ProbeDetail: sanitize(res.ProbeDetail, stage), ErrorSummary: sanitize(res.Error, stage),
 			DurationMS: elapsedMS(s.now().Sub(start)),
 		})
 	}
 	return append(out, extra...)
+}
+
+// guardOverride replaces what a kind made of its cancelled ctx with the guard
+// stop that cancelled it. A Drill Target that was not put back stays failed,
+// its warning first: the stop never hides it (#856).
+func guardOverride(cause error, res Result) Result {
+	var out Result
+	switch {
+	case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
+		out = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), UsedTagFallback: res.UsedTagFallback}
+	case errors.Is(cause, errStagingMoved):
+		out = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted"}
+	default:
+		return res
+	}
+	out.ImageRef, out.CustomImage = res.ImageRef, res.CustomImage
+	out.DesignatedContainer, out.TargetChanged, out.TargetCleanupFailed = res.DesignatedContainer, res.TargetChanged, res.TargetCleanupFailed
+	if res.TargetCleanupFailed {
+		out.Status = db.DrillItemFailed
+		out.Error = res.Error + ". " + out.Error
+	}
+	return out
 }
 
 // planned is one applicable kind and its plan for an item.

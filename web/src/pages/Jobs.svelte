@@ -689,6 +689,14 @@
 
   // Designated Drill Targets (#856), offered per database container item.
   let drillTargets = $state(/** @type {Array<{ container_name: string, db_kind: string }>} */ ([]))
+  // Why the targets could not be loaded: a failed load is not "no targets".
+  let drillTargetsError = $state('')
+  function loadDrillTargets() {
+    drillTargetsError = ''
+    return api.getRecoveryDrills?.()
+      .then((r) => { drillTargets = r?.drill_targets || [] })
+      .catch((/** @type {any} */ e) => { drillTargetsError = e?.message || 'request failed' })
+  }
   // A Drill Target cannot be a Job item: drills replace its data (#856).
   const drillTargetBlocks = $derived(Object.fromEntries(drillTargets.map((t) => [
     t.container_name,
@@ -749,7 +757,7 @@
 
   onMount(() => {
     loadData().then(openEditFromLink).then(openRestorePointsFromLink)
-    api.getRecoveryDrills?.().then((r) => { drillTargets = r?.drill_targets || [] }).catch(() => {})
+    loadDrillTargets()
     // Feed the shared progress store so the per-row Cancel control knows
     // which job is running/queued even when Dashboard was never opened.
     api.getRunnerStatus().then(s => restoreFromStatus(s)).catch(() => {})
@@ -2614,6 +2622,8 @@
                             name={cItem.item_name}
                             kind={getDatabaseKind(cItem)}
                             targets={drillTargets}
+                            loadError={drillTargetsError}
+                            onretry={loadDrillTargets}
                             value={parseItemSettings(cItem).drill_target || ''}
                             onchange={(target) => updateContainerOverrides(cItem.item_name, target ? { drill_target: target, drill_image: null } : { drill_target: null })}
                           />

@@ -8,8 +8,10 @@
   // starting a throwaway container. Adding one needs an explicit
   // confirmation; the server refuses a container a Job backs up and any
   // container whose data it cannot safely replace.
-  /** @type {{ readOnly?: boolean }} */
-  let { readOnly = false } = $props()
+  // onchange runs after a target is added or removed, so the page can
+  // refresh what depends on the targets (the Restore Drills card).
+  /** @type {{ readOnly?: boolean, onchange?: () => void }} */
+  let { readOnly = false, onchange = () => {} } = $props()
 
   /** @typedef {{ id: number, container_name: string, container_id: string, db_kind: string, confirmed_at: string, created_at: string }} DrillTarget */
 
@@ -88,6 +90,7 @@
       name = ''
       kind = ''
       confirmed = false
+      onchange()
       await load()
       await loadCandidates()
     } catch (err) {
@@ -103,6 +106,7 @@
     error = ''
     try {
       await api.deleteDrillTarget(t.id)
+      onchange()
       await load()
       await loadCandidates()
     } catch (err) {

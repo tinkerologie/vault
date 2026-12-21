@@ -77,6 +77,15 @@ func TestDrillTargetEndpoints(t *testing.T) {
 		t.Fatalf("card = %s", w.Body)
 	}
 	id := strconv.FormatInt(got.ID, 10)
+	// A drill holding the target keeps it designated until it finishes.
+	_, release, err := e.svc.HoldDrillTarget(t.Context(), "pg-drill", "id-pg-drill", engine.DatabasePostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := e.call(e.h.DeleteDrillTarget, "DELETE", "/", "id", id); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "using this drill target") || changes != 1 {
+		t.Fatalf("delete while held = %d %s", w.Code, w.Body)
+	}
+	release()
 	if w := e.call(e.h.DeleteDrillTarget, "DELETE", "/", "id", id); w.Code != http.StatusNoContent || changes != 2 {
 		t.Fatalf("delete = %d %s", w.Code, w.Body)
 	}
@@ -145,5 +154,34 @@ func TestDrillTargetCandidatesEndpoint(t *testing.T) {
 	})
 	if w := e.call(e.h.DrillTargetCandidates, "GET", "/"); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("Docker down = %d %s", w.Code, w.Body)
+	}
+}
+
+// A database error answers 500 on every Drill Target endpoint, and a bad id
+// or container name is refused before anything is read (#856).
+func TestDrillTargetEndpointsErrors(t *testing.T) {
+	e := newDrillEnv(t)
+	e.h.SetDrillTargetChecker(func(context.Context, string, engine.DatabaseKind, []string) (engine.DrillTargetInfo, error) {
+		return engine.DrillTargetInfo{ID: "id"}, nil
+	})
+	e.h.SetDrillTargetLister(func(context.Context, []string) ([]engine.DrillTargetCandidate, error) { return nil, nil })
+	if w := e.call(e.h.DeleteDrillTarget, "DELETE", "/", "id", "x"); w.Code != http.StatusBadRequest {
+		t.Errorf("bad id = %d", w.Code)
+	}
+	if validContainerName(strings.Repeat("a", 256)) || validContainerName("") {
+		t.Error("an empty or over-long name was accepted")
+	}
+	_ = e.db.Close()
+	post := httptest.NewRecorder()
+	e.h.AddDrillTarget(post, newReq("POST", "/", []byte(`{"container_name":"pg-drill","db_kind":"postgres","confirm":true}`)))
+	for name, code := range map[string]int{
+		"add":        post.Code,
+		"candidates": e.call(e.h.DrillTargetCandidates, "GET", "/").Code,
+		"delete":     e.call(e.h.DeleteDrillTarget, "DELETE", "/", "id", "1").Code,
+		"card":       e.call(e.h.RecoveryDrills, "GET", "/").Code,
+	} {
+		if code != http.StatusInternalServerError {
+			t.Errorf("%s on a closed database = %d", name, code)
+		}
 	}
 }

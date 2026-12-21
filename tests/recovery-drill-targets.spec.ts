@@ -113,7 +113,7 @@ test.describe('Drill Targets (#856)', () => {
     await page.goto('/#/recovery/drills');
     const job = page.locator('[data-drill-job="1"]');
     await job.getByRole('button', { name: 'Show details' }).click();
-    await expect(job.getByText(/Replayed into the drill target pg-drill/)).toBeVisible();
+    await expect(job.getByText(/Drill target pg-drill.*: the drill replaced its data/)).toBeVisible();
   });
 
   test('the Drill targets picker disables containers the server would refuse, with the reason', async ({ page }) => {
@@ -141,6 +141,51 @@ test.describe('Drill Targets (#856)', () => {
     await expect(target).toBeDisabled();
     await expect(target).toHaveAccessibleDescription(/Drill target: Restore Drills replace its data/);
     await expect(dialog.getByRole('button', { name: /plex/ }).first()).toBeEnabled();
+  });
+
+  test('the Restore Drills card follows a removed drill target without a reload', async ({ page }) => {
+    await setupVaultMockApi(page, { drillTargets: [mockDrillTarget()], recoveryDrillItems: [mockRecoveryDrillItem()] });
+    await page.goto('/#/recovery/drill-settings');
+    const card = page.locator('[data-restore-drills]');
+    await expect(card.getByText(/replacing its data: pg-drill/)).toBeVisible();
+    await page.getByRole('button', { name: 'Remove pg-drill as a drill target' }).click();
+    await expect(card.getByText(/replacing its data: pg-drill/)).toHaveCount(0);
+  });
+
+  test('a drill target a running drill holds is not removed', async ({ page }) => {
+    await setupVaultMockApi(page, { drillTargets: [mockDrillTarget()], drillTargetsInUse: ['pg-drill'] });
+    await page.goto('/#/recovery/drill-settings');
+    const section = page.locator('[data-drill-targets]');
+    await section.getByRole('button', { name: 'Remove pg-drill as a drill target' }).click();
+    await expect(section.getByRole('alert')).toContainText('Could not remove pg-drill: a Restore Drill is using this drill target');
+    await expect(section.getByText('pg-drill', { exact: true })).toBeVisible();
+  });
+
+  test('the Job editor tells a failed drill target load from none, and retries', async ({ page }) => {
+    const jobs = createInitialMockJobs();
+    jobs[0].items = [
+      ...(jobs[0].items ?? []),
+      {
+        id: 103, job_id: 1, item_type: 'container', type: 'container', item_name: 'postgres', name: 'postgres',
+        settings: JSON.stringify({ database_dump: true, database_kind: 'postgres', image: 'postgres:15', drill_target: 'pg-drill' }), has_icon: false,
+      },
+    ];
+    await setupVaultMockApi(page, { jobs, drillTargets: [mockDrillTarget()] });
+    let fail = true;
+    await page.route('**/api/v1/recovery/drills', async (route) => {
+      if (fail) return route.fulfill({ status: 500, json: { error: 'database is locked' } });
+      return route.fallback();
+    });
+    await page.goto('/#/jobs');
+    await page.getByRole('button', { name: 'Edit job: Docker & Appdata' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Edit Job' });
+    await dialog.locator('summary', { hasText: 'Container Settings, Mounts & Exclusions' }).click();
+    const alert = dialog.getByRole('alert').filter({ hasText: 'drill targets could not be loaded' });
+    await expect(alert).toContainText('The drill target pg-drill is kept');
+    await expect(dialog.getByText('pg-drill is no longer a drill target')).toHaveCount(0);
+    fail = false;
+    await alert.getByRole('button', { name: 'Retry loading drill targets' }).click();
+    await expect(dialog.getByLabel('Restore Drill target for postgres')).toHaveValue('pg-drill');
   });
 
   test('the Restore Drills card says a drill target is not left untouched', async ({ page }) => {
