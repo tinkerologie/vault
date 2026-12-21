@@ -21,6 +21,9 @@ type DiscoverHandler struct {
 	// icons answers has_icon for container and VM items (#939). Nil reports
 	// no icon for every item.
 	icons IconLocator
+	// host lists VMs, folders, plugins and ZFS datasets. Nil reads the
+	// machine Vault runs on.
+	host Host
 }
 
 // NewDiscoverHandler creates a new DiscoverHandler.
@@ -31,6 +34,28 @@ func NewDiscoverHandler(database *db.DB) *DiscoverHandler {
 // SetIconLocator sets how discovered containers and VMs report has_icon.
 func (h *DiscoverHandler) SetIconLocator(icons IconLocator) {
 	h.icons = icons
+}
+
+// SetHost sets where VMs, folders, plugins and ZFS datasets are discovered.
+func (h *DiscoverHandler) SetHost(host Host) {
+	h.host = host
+}
+
+// respondDiscovered answers a discovery request: the items when listing
+// worked, otherwise an empty list with available false and the reason.
+func respondDiscovered(w http.ResponseWriter, items any, err error) {
+	if err != nil {
+		respondJSON(w, http.StatusOK, map[string]any{
+			"items":     []engine.BackupItem{},
+			"available": false,
+			"error":     err.Error(),
+		})
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"items":     items,
+		"available": true,
+	})
 }
 
 // discoveredItem is a discovered container or VM plus whether it has an icon,
@@ -150,121 +175,34 @@ func (h *DiscoverHandler) ContainerMounts(w http.ResponseWriter, r *http.Request
 //
 //	GET /api/v1/vms
 func (h *DiscoverHandler) ListVMs(w http.ResponseWriter, r *http.Request) {
-	handler, err := engine.NewVMHandler() //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-	if err != nil {                       //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-		// libvirt not available — return empty list gracefully.
-		respondJSON(w, http.StatusOK, map[string]any{
-			"items":     []engine.BackupItem{},
-			"available": false,
-			"error":     err.Error(),
-		})
+	items, err := hostOrLocal(h.host).VMs()
+	if err != nil {
+		respondDiscovered(w, nil, err)
 		return
 	}
-
-	items, err := handler.ListItems() //nolint:staticcheck // platform-dependent
-	if err != nil {                   //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-		respondJSON(w, http.StatusOK, map[string]any{
-			"items":     []engine.BackupItem{},
-			"available": false,
-			"error":     err.Error(),
-		})
-		return
-	}
-
-	respondJSON(w, http.StatusOK, map[string]any{
-		"items":     withIconFlags(items, h.icons),
-		"available": true,
-	})
+	respondDiscovered(w, withIconFlags(items, h.icons), nil)
 }
 
 // ListFolders returns folder presets (e.g. Flash Drive) discoverable by the engine.
 //
 //	GET /api/v1/folders
 func (h *DiscoverHandler) ListFolders(w http.ResponseWriter, r *http.Request) {
-	handler, err := engine.NewFolderHandler()
-	if err != nil {
-		respondJSON(w, http.StatusOK, map[string]any{
-			"items":     []engine.BackupItem{},
-			"available": false,
-			"error":     err.Error(),
-		})
-		return
-	}
-
-	items, err := handler.ListItems()
-	if err != nil {
-		respondJSON(w, http.StatusOK, map[string]any{
-			"items":     []engine.BackupItem{},
-			"available": false,
-			"error":     err.Error(),
-		})
-		return
-	}
-
-	respondJSON(w, http.StatusOK, map[string]any{
-		"items":     items,
-		"available": true,
-	})
+	items, err := hostOrLocal(h.host).Folders()
+	respondDiscovered(w, items, err)
 }
 
 // ListPlugins returns installed Unraid plugins discoverable by the engine.
 //
 //	GET /api/v1/plugins
 func (h *DiscoverHandler) ListPlugins(w http.ResponseWriter, r *http.Request) {
-	handler, err := engine.NewPluginHandler() //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-	if err != nil {                           //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-		// Plugin handler not available (non-Linux) — return empty list gracefully.
-		respondJSON(w, http.StatusOK, map[string]any{
-			"items":     []engine.BackupItem{},
-			"available": false,
-			"error":     err.Error(),
-		})
-		return
-	}
-
-	items, err := handler.ListItems() //nolint:staticcheck // platform-dependent
-	if err != nil {                   //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-		respondJSON(w, http.StatusOK, map[string]any{
-			"items":     []engine.BackupItem{},
-			"available": false,
-			"error":     err.Error(),
-		})
-		return
-	}
-
-	respondJSON(w, http.StatusOK, map[string]any{
-		"items":     items,
-		"available": true,
-	})
+	items, err := hostOrLocal(h.host).Plugins()
+	respondDiscovered(w, items, err)
 }
 
 // ListZFSDatasets returns all ZFS datasets discoverable by the engine.
 //
 //	GET /api/v1/zfs
 func (h *DiscoverHandler) ListZFSDatasets(w http.ResponseWriter, r *http.Request) {
-	handler, err := engine.NewZFSHandler() //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-	if err != nil {                        //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-		// ZFS not available — return empty list gracefully.
-		respondJSON(w, http.StatusOK, map[string]any{
-			"items":     []engine.BackupItem{},
-			"available": false,
-			"error":     err.Error(),
-		})
-		return
-	}
-
-	items, err := handler.ListItems() //nolint:staticcheck // platform-dependent
-	if err != nil {                   //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-		respondJSON(w, http.StatusOK, map[string]any{
-			"items":     []engine.BackupItem{},
-			"available": false,
-			"error":     err.Error(),
-		})
-		return
-	}
-
-	respondJSON(w, http.StatusOK, map[string]any{
-		"items":     items,
-		"available": true,
-	})
+	items, err := hostOrLocal(h.host).ZFSDatasets()
+	respondDiscovered(w, items, err)
 }

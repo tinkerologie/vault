@@ -143,6 +143,17 @@ The end-to-end layer runs against `tests/mocks/vault-api.ts`, not a real daemon,
 go test ./internal/api/handlers -run TestDaemonShapeContract -update-contracts
 ```
 
+Two more generated contracts keep the mock and the Web UI 1:1 with the daemon:
+
+- `tests/contracts/daemon-routes.json` lists every route, walked from the Chi router by `TestDaemonRouteContract` (`internal/api/contract_routes_test.go`). `tests/route-contract.spec.ts` fails when the Web UI calls a route the daemon doesn't serve, when the mock declares one, or when the Web UI calls a route the mock leaves unserved without a reason in that spec. The mock answers only the routes listed in `tests/mocks/mock-routes.ts`.
+- `tests/contracts/daemon-endpoints.json` records the status and shape of every response the Web UI reads, served through the real router from a seeded database by `TestDaemonEndpointContract` (`internal/api/contract_endpoints_test.go`). A stand-in host (`Server.SetHost`) answers discovery and the stale-item scan, and Docker is unreachable, so the file is the same on Linux, macOS and Windows. Each list's shape merges all of its elements, so seed an optional (omitempty) field on any element to record its shape; the mock may send it only once it is recorded. `tests/endpoint-contract.spec.ts` replays each request against the mock and checks every element of every list.
+
+Mock records go out through the helpers in `tests/mocks/daemon-records.ts`, which send exactly the daemon's fields. After adding a route or changing a response, update the mock, then regenerate both files:
+
+```bash
+go test ./internal/api -run 'TestDaemon(Route|Endpoint)Contract' -update-contracts
+```
+
 Serve a malformed payload, for example to test UI hardening, from a `page.route()` override or a mock option in that spec, never from the mock's defaults.
 
 ### Adding a Storage Backend

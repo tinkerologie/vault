@@ -140,9 +140,12 @@ type JobHandler struct {
 	readOnly bool
 	// intake owns every Job write. It is shared with the MCP adapter so both
 	// enforce the same policy by construction rather than by convention.
-	intake         *jobintake.Intake
-	schedReload    ScheduleReloader
-	nextRun        NextRunResolver
+	intake      *jobintake.Intake
+	schedReload ScheduleReloader
+	nextRun     NextRunResolver
+	// host is what the stale-item scan checks job items against. Nil reads
+	// the machine Vault runs on.
+	host           Host
 	onConfigChange ConfigChangeHook
 	// icons answers has_icon for listed job items (#939). Nil (a read-only
 	// replica, which serves no icons) reports no icon for every item.
@@ -214,6 +217,11 @@ type latestRestorePoint struct {
 // SetNextRunResolver sets the function used to look up the next scheduled run.
 func (h *JobHandler) SetNextRunResolver(fn NextRunResolver) {
 	h.nextRun = fn
+}
+
+// SetHost sets what the stale-item scan checks job items against.
+func (h *JobHandler) SetHost(host Host) {
+	h.host = host
 }
 
 // SetConfigChangeHook registers a function called after job mutations to flush
@@ -2137,7 +2145,7 @@ func (h *JobHandler) scanStale(jobID int64) ([]db.JobItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	inv := engine.GatherInventory()
+	inv := hostOrLocal(h.host).Inventory()
 	var stale []db.JobItem
 	var markIDs, clearIDs []int64
 	for _, item := range items {
