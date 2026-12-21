@@ -81,3 +81,35 @@ func TestKitNamesRestorePointDestinations(t *testing.T) {
 		t.Errorf("manifest does not list restore_point_destinations")
 	}
 }
+
+// A Restore Point whose Destination was deleted names no Destination.
+func TestKitRestorePointOnDeletedDestination(t *testing.T) {
+	d := openTestDB(t)
+	jobID, err := d.CreateJob(db.Job{Name: "Orphaned", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, StorageDestID: 9999, BackupType: "full", StoragePath: "/gone"}); err != nil {
+		t.Fatal(err)
+	}
+	kit, err := Collect(context.Background(), d, testOptions(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := kit.Jobs[0]
+	if job.LatestRestorePoint == nil || job.LatestRestorePoint.Destination != "" || len(job.RestorePointDestinations) != 0 {
+		t.Fatalf("job = %+v (latest %+v)", job, job.LatestRestorePoint)
+	}
+	var buf bytes.Buffer
+	if err := Write(&buf, kit, nil); err != nil {
+		t.Fatal(err)
+	}
+	readme := string(readZip(t, buf.Bytes())[ReadmeFile])
+	if strings.Contains(readme, "Restore Points stored on") || strings.Contains(readme, " on \n") {
+		t.Errorf("README:\n%s", readme)
+	}
+}
