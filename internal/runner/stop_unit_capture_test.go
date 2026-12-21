@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -377,4 +378,86 @@ func (r *Runner) deliverCapturedItemsToDest(
 	r.beginFanoutDelivery(job, runID, t, allCapturedFull)
 	r.deliverItemsToDest(ctx, job, runID, encryptPassphrase, captured, t, concurrency)
 	r.finishFanoutDelivery(ctx, job, allItems, runID, timestamp, encryptPassphrase, flashRuns, captureFailedCount, itemsWithSkips, itemsWithDumpFailures, t)
+}
+
+// restartFailingDocker is the table's Docker whose StartContainer fails for
+// one container.
+type restartFailingDocker struct {
+	*charDocker
+	failID string
+}
+
+func (d *restartFailingDocker) StartContainer(ctx context.Context, id string) error {
+	if id == d.failID {
+		return errors.New("start " + id + ": no such container")
+	}
+	return d.charDocker.StartContainer(ctx, id)
+}
+
+// A Container Group member Vault could not restart is one failed item in
+// the run's live progress, even though its capture is then delivered: the
+// next Stop Unit's capture sees 1 done and 1 failed, not 2 done and 1 failed.
+func TestFanoutRestartFailureCountedOnceInLiveProgress(t *testing.T) {
+	h := newLockStagingHarness(t)
+	h.r.dockerUserPrefsPath, h.r.dockerAutostartPath = writeDockerFiles(t, "0=\"a\"\n1=\"b\"\n2=\"c\"\n", "")
+	docker := h.backup.docker
+	docker.running["id-c"] = true
+	h.r.containerControl = func() (containerController, error) {
+		return &restartFailingDocker{charDocker: docker, failID: "id-b"}, nil
+	}
+	h.r.containerLister = func() ([]engine.BackupItem, error) {
+		return []engine.BackupItem{{Name: charContainerA}, {Name: charContainerB}, {Name: "c"}}, nil
+	}
+	primary, _ := h.localDest(t, "primary", false, false)
+	off := false
+	jobID, err := h.database.CreateJob(db.Job{Name: "restart-" + nextUniqueRunner(t), StorageDestID: primary.ID,
+		BackupTypeChain: "full", Enabled: true, Compression: "none", Encryption: "none", RetentionCount: 5,
+		ContainerOrder: db.ContainerOrderUnraid, SnapshotResume: &off})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, it := range []db.JobItem{
+		ctr(charContainerA, 0, `{"group":"stack"}`), ctr(charContainerB, 1, `{"group":"stack"}`), ctr("c", 2, ""),
+	} {
+		it.JobID = jobID
+		it.SortOrder = i
+		if _, err := h.database.AddJobItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var seenDone, seenFailed = -1, -1
+	h.r.containerBackupHandler = func() (engine.Handler, error) {
+		return &stagedHookItem{charBackup: h.backup.charBackup, hook: func(name string) {
+			if name != "c" {
+				return
+			}
+			runs, err := h.database.GetJobRuns(jobID, 1)
+			if err != nil || len(runs) != 1 {
+				t.Errorf("GetJobRuns = %v, %v", runs, err)
+				return
+			}
+			seenDone, seenFailed = runs[0].ItemsDone, runs[0].ItemsFailed
+		}}, nil
+	}
+
+	h.r.RunJob(jobID)
+
+	if seenDone != 1 || seenFailed != 1 {
+		t.Errorf("live progress before c = %d done, %d failed; want 1 done and 1 failed", seenDone, seenFailed)
+	}
+	if run := h.lastRun(t, jobID); run.ItemsDone != 2 || run.ItemsFailed != 1 {
+		t.Errorf("run = %s done=%d failed=%d, want 2 done and 1 failed", run.Status, run.ItemsDone, run.ItemsFailed)
+	}
+}
+
+// stagedHookItem is the table's container engine with a hook, given the
+// item name, at each staged capture.
+type stagedHookItem struct {
+	*charBackup
+	hook func(name string)
+}
+
+func (s *stagedHookItem) Backup(ctx context.Context, item engine.BackupItem, dest string, p engine.ProgressFunc) (*engine.BackupResult, error) {
+	s.hook(item.Name)
+	return s.charBackup.Backup(ctx, item, dest, p)
 }

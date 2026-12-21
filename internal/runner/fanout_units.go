@@ -311,9 +311,10 @@ func (p *fanoutRun) noteStagingShortfall(u stopUnit, estimate int64, free uint64
 }
 
 // restartUnit restarts what the unit stopped. A per-item container was
-// restarted by its engine handler after its capture.
+// restarted by its engine handler after its capture. Each container Vault
+// could not restart counts as one failed item.
 func (p *fanoutRun) restartUnit(ctx context.Context, u stopUnit) {
-	before := len(p.restartFailures) + p.groupRestartFailures()
+	before := p.restartFailuresByName()
 	switch u.kind {
 	case unitGroup:
 		p.groups.finishActive(ctx)
@@ -336,16 +337,22 @@ func (p *fanoutRun) restartUnit(ctx context.Context, u stopUnit) {
 		maps.Copy(p.restartFailures, p.stopAll.restartRemaining(ctx))
 		p.r.verifyRestartedContainers(ctx, p.runID, p.job, p.items, p.resolvedIDs, stoppedIDs)
 	}
-	for range len(p.restartFailures) + p.groupRestartFailures() - before {
-		p.liveItems.captureFailed()
+	for name, err := range p.restartFailuresByName() {
+		if _, known := before[name]; !known {
+			p.liveItems.restartFailed(fanoutItemKey{itemType: "container", itemName: name}, err)
+		}
 	}
 }
 
-func (p *fanoutRun) groupRestartFailures() int {
-	if p.groups == nil {
-		return 0
+// restartFailuresByName returns every container Vault could not restart so
+// far, by name.
+func (p *fanoutRun) restartFailuresByName() map[string]error {
+	all := make(map[string]error, len(p.restartFailures))
+	maps.Copy(all, p.restartFailures)
+	if p.groups != nil {
+		maps.Copy(all, p.groups.restartFailures)
 	}
-	return len(p.groups.restartFailures)
+	return all
 }
 
 // cleanup frees the staging space of the given captured items.

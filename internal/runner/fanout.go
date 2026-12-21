@@ -1119,8 +1119,11 @@ type fanoutItemProgress struct {
 	delivered map[fanoutItemKey]int64
 	errs      map[fanoutItemKey][]string
 	sent      map[fanoutItemKey]string
-	done      int
-	failed    int
+	// notRestarted holds the restart error of each container Vault could
+	// not restart; the item is counted failed once.
+	notRestarted map[fanoutItemKey]error
+	done         int
+	failed       int
 }
 
 // newFanoutItemProgress starts the item counters at the failures already
@@ -1134,6 +1137,8 @@ func (r *Runner) newFanoutItemProgress(jobID, runID int64, itemsToBackUp int, ve
 		errs:      make(map[fanoutItemKey][]string),
 		sent:      make(map[fanoutItemKey]string),
 		failed:    failed,
+
+		notRestarted: make(map[fanoutItemKey]error),
 	}
 }
 
@@ -1156,7 +1161,11 @@ func (p *fanoutItemProgress) finish(key fanoutItemKey, size int64, destName, err
 	size, ok := p.delivered[key]
 	status := "completed"
 	errStr := ""
-	if ok {
+	if restartErr, notRestarted := p.notRestarted[key]; notRestarted {
+		// Already counted failed by restartFailed.
+		status = "failed"
+		errStr = redactStorageError(fmt.Sprintf("restarting container after backup: %v", restartErr))
+	} else if ok {
 		p.done++
 		p.size += size
 	} else {
@@ -1214,6 +1223,29 @@ func (p *fanoutItemProgress) start(key fanoutItemKey) {
 	p.mu.Lock()
 	p.started[key] = time.Now()
 	p.mu.Unlock()
+}
+
+// restartFailed counts, once, an item whose container Vault could not
+// restart as failed: an item already delivered moves from done to failed,
+// and one not yet finished is finished as failed. Nil-safe.
+func (p *fanoutItemProgress) restartFailed(key fanoutItemKey, err error) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, seen := p.notRestarted[key]; seen {
+		return
+	}
+	p.notRestarted[key] = err
+	switch p.sent[key] {
+	case "completed":
+		p.done--
+		p.failed++
+	case "failed":
+	default:
+		p.failed++
+	}
 }
 
 // captureFailed counts an item that failed before delivery. Nil-safe.

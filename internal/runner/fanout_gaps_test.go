@@ -429,3 +429,37 @@ func TestMarkMissingDedupParentsCountsOnlyNotFound(t *testing.T) {
 		t.Error("a parent manifest the repository does not hold was not counted as missing")
 	}
 }
+
+// TestFanoutItemProgressCountsARestartFailureOnce: a container Vault could
+// not restart is one failed item in the live counters, whether its unit
+// restarts before delivery (staged) or after it (fallback, streaming).
+func TestFanoutItemProgressCountsARestartFailureOnce(t *testing.T) {
+	key := fanoutItemKey{itemType: "container", itemName: "b"}
+	restartErr := errors.New("start b: no such container")
+	for _, tc := range []struct {
+		name         string
+		deliverFirst bool
+	}{
+		{name: "restart before delivery"},
+		{name: "restart after delivery", deliverFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, _ := setupTestRunner(t)
+			p := r.newFanoutItemProgress(1, 1, 2, false, 1, 0)
+			if tc.deliverFirst {
+				p.finish(key, 10, "primary", "")
+				p.restartFailed(key, restartErr)
+			} else {
+				p.restartFailed(key, restartErr)
+				p.finish(key, 10, "primary", "")
+			}
+			p.restartFailed(key, restartErr) // a second report changes nothing
+			if p.done != 0 || p.failed != 1 {
+				t.Errorf("live counters done=%d failed=%d, want 0 done and 1 failed", p.done, p.failed)
+			}
+			if !tc.deliverFirst && p.sent[key] != "failed" {
+				t.Errorf("live status = %q, want failed", p.sent[key])
+			}
+		})
+	}
+}
