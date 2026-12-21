@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -143,5 +144,46 @@ func TestCleanupPartialUploadsEdges(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Errorf("run log = %q; want %q", logs, want)
 		}
+	}
+}
+
+// hangingDeleteAdapter is an SFTP server that accepts the connection and
+// then never answers a remove; closing the adapter is what ends the call.
+type hangingDeleteAdapter struct {
+	storage.Adapter
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (a *hangingDeleteAdapter) Delete(string) error {
+	<-a.closed
+	return errPoolClosed
+}
+
+func (a *hangingDeleteAdapter) Close() error {
+	a.once.Do(func() { close(a.closed) })
+	return nil
+}
+
+// The partial-upload cleanup stops at its deadline by closing its adapter,
+// so a Destination that stops answering cannot hold the run's locks.
+func TestPartialUploadCleanupStopsAtItsDeadline(t *testing.T) {
+	f := newRunFolderFixture(t, "hang-up")
+	hang := &hangingDeleteAdapter{closed: make(chan struct{})}
+	open := func() (storage.Adapter, error) { return hang, nil }
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.r.removePartialUploads(ctx, open, f.runID, "big", "hang-up/run/big", map[string]string{"a.tar": "", "b.tar": ""})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("partial-upload cleanup did not stop at its deadline")
+	}
+	if logs := f.runLogText(t); !strings.Contains(logs, "warn: Could not remove 2 partial file(s) of big") {
+		t.Fatalf("run log = %q; want the stopped cleanup logged", logs)
 	}
 }

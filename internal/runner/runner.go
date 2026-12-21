@@ -2730,6 +2730,20 @@ func (r *Runner) uploadOneStaged(ctx context.Context, adapter storage.Adapter, t
 // errors are logged, never surfaced: the original failure is what the caller
 // reports.
 func (r *Runner) cleanupPartialUploads(open func() (storage.Adapter, error), runID int64, itemName, storagePath string, written map[string]string) {
+	ctx, cancel := context.WithTimeout(context.Background(), partialUploadCleanupTimeout)
+	defer cancel()
+	r.removePartialUploads(ctx, open, runID, itemName, storagePath, written)
+}
+
+// partialUploadCleanupTimeout bounds cleanupPartialUploads, which runs while
+// the run still holds its Destination locks.
+const partialUploadCleanupTimeout = 2 * time.Minute
+
+// removePartialUploads is cleanupPartialUploads bounded by ctx: when ctx
+// ends, the adapter is closed, which ends a call an unresponsive Destination
+// never answers (an SFTP pool refuses work once closed), and the files not
+// yet removed are left and logged.
+func (r *Runner) removePartialUploads(ctx context.Context, open func() (storage.Adapter, error), runID int64, itemName, storagePath string, written map[string]string) {
 	if len(written) == 0 {
 		return
 	}
@@ -2741,23 +2755,34 @@ func (r *Runner) cleanupPartialUploads(open func() (storage.Adapter, error), run
 		return
 	}
 	defer storage.CloseAdapter(adapter)
-	var removed int
-	var failed []string
+	stopOnDeadline := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
+	defer stopOnDeadline()
+	var removed, gone int
+	var firstErr string
 	for name := range written {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if firstErr == "" {
+				firstErr = ctxErr.Error()
+			}
+			break
+		}
 		p := filepath.Join(storagePath, name)
 		if delErr := adapter.Delete(p); delErr != nil {
 			if storage.IsNotExist(delErr) {
+				gone++
 				continue
 			}
 			log.Printf("runner: cleanup: failed to delete orphaned %s: %v", p, delErr)
-			failed = append(failed, redactStorageError(delErr.Error()))
+			if firstErr == "" {
+				firstErr = redactStorageError(delErr.Error())
+			}
 			continue
 		}
 		removed++
 	}
-	if len(failed) > 0 {
+	if left := len(written) - removed - gone; left > 0 {
 		r.runLog(runID, runLogLevelWarn,
-			fmt.Sprintf("Could not remove %d partial file(s) of %s: %s", len(failed), itemName, failed[0]), logData)
+			fmt.Sprintf("Could not remove %d partial file(s) of %s: %s", left, itemName, firstErr), logData)
 		return
 	}
 	if removed > 0 {
