@@ -55,11 +55,9 @@ func (r *Runner) checkFanoutTargetHealth(ctx context.Context, t *fanoutTarget) {
 		r.saveRunStartHealth(t.dest, "failed", redactStorageError(err.Error()))
 		return
 	}
-	// A fresh answer is a success for the circuit breaker, as the periodic
-	// check's would be: it resets the failure count and, with the delivery
-	// that follows, closes a breaker the daily check opened while the
-	// Destination slept.
-	r.breaker.RecordSuccess(r.db, t.dest)
+	// An answer is not a delivered backup: a Destination can answer and
+	// still refuse uploads, so the breaker's failure count is left for the
+	// run's delivery outcome to settle.
 	r.saveRunStartHealth(t.dest, "ok", "")
 	t.startCheckNote = fmt.Sprintf("Destination %q (%s) reachable at run start (attempt %d of %d)", t.dest.Name, t.role, attempt, runStartCheckAttempts)
 	if cachedUnhealthy {
@@ -97,6 +95,17 @@ func (r *Runner) cancelRunStartCheck(jobID int64) bool {
 	r.statusMu.Unlock()
 	r.startCheckCancel()
 	return true
+}
+
+// withdrawRunStartCancel stops CancelJob reaching the run through its
+// pre-run cancel, before the run takes a step it cannot take back. It
+// reports false when a cancel already landed: the run must then stop
+// without recording anything.
+func (r *Runner) withdrawRunStartCancel(ctx context.Context) bool {
+	r.cancelMu.Lock()
+	r.startCheckJobID, r.startCheckCancel = 0, nil
+	r.cancelMu.Unlock()
+	return ctx.Err() == nil
 }
 
 // announceRunStartChecks shows the run as running, in the

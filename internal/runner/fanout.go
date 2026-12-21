@@ -156,15 +156,10 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}
 
 	// Adaptive backups gate (#240).
-	if job.AdaptiveEnabled && !opts.manual {
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		reason := r.adaptiveBusyReason(probeCtx, items)
-		probeCancel()
-		if reason != "" && r.adaptivePostpone(jobID, job.Name, reason) {
-			return
-		}
+	if stop, announced := r.adaptiveGate(ctx, job, items, opts); stop {
+		endAnnounced = announced
+		return
 	}
-	r.adaptiveClearPostpone(jobID)
 
 	// Resolve independent backup chain per healthy destination.
 	for _, t := range healthy {
@@ -175,10 +170,17 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		runBackupType = targets[0].bt.BackupType
 	}
 
-	// Stale-item detection (#119 / #138).
+	// Stale-item detection (#119 / #138). It can record a failed run, so
+	// a cancel that already landed stops the run first.
+	if !r.withdrawRunStartCancel(ctx) {
+		log.Printf("runner: job %d was cancelled before it started — skipping run", jobID)
+		return
+	}
 	var ok bool
 	items, ok = r.filterStaleItems(job, items, runBackupType, opts, targets)
 	if !ok {
+		// It recorded a failed run and announced its end.
+		endAnnounced = true
 		return
 	}
 
@@ -212,15 +214,6 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		}
 	}
 
-	// Withdraw the pre-run cancel; a cancel that already landed skips the
-	// run without recording it.
-	r.cancelMu.Lock()
-	r.startCheckJobID, r.startCheckCancel = 0, nil
-	r.cancelMu.Unlock()
-	if ctx.Err() != nil {
-		log.Printf("runner: job %d was cancelled before it started — skipping run", jobID)
-		return
-	}
 	itemsToBackUp := len(items) - countCoordinateOnly(items)
 	run := db.JobRun{
 		JobID:        job.ID,

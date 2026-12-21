@@ -148,20 +148,126 @@ func TestRetryRunPerformsFreshRunStartCheck(t *testing.T) {
 	}
 }
 
-// A passing run-start check counts as a success for the circuit breaker, so
-// with the delivery that follows a run closes a breaker the daily check
-// opened while the NAS slept.
-func TestPassingRunStartCheckClosesTheBreaker(t *testing.T) {
+// A passing run-start check proves only that the Destination answers, not
+// that it accepts backups, so it leaves the breaker's failure count alone:
+// repeated delivery failures still open the breaker (#961, Greptile).
+func TestPassingRunStartCheckKeepsTheFailureCount(t *testing.T) {
+	r, d := newTestRunner(t)
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "s3", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordDestinationFailure(destID, 2); err != nil {
+		t.Fatal(err)
+	}
+	dest, _ := d.GetStorageDestination(destID)
+	targets := []fanoutTarget{{dest: dest, role: db.JobRunDestRolePrimary}}
+
+	r.checkFanoutTargetsAtRunStart(context.Background(), targets)
+
+	if targets[0].preflightErr != nil {
+		t.Fatalf("reachable Destination failed its check: %v", targets[0].preflightErr)
+	}
+	if got, _ := d.GetStorageDestination(destID); got.ConsecutiveFailures != 2 {
+		t.Fatalf("failures = %d after a passing check, want 2 kept", got.ConsecutiveFailures)
+	}
+}
+
+// Delivered backups close a breaker the daily check opened while the NAS
+// slept, once the breaker's success threshold is met.
+func TestDeliveredRunsCloseTheBreaker(t *testing.T) {
 	r, d := newTestRunner(t)
 	jobID := d458Seed(t, d, "", d458Job{items: []db.JobItem{d458FolderItem(t, "appdata")}})
 	job, _ := d.GetJob(jobID)
 	markCachedUnhealthy(t, d, job.StorageDestID)
 
 	r.RunJob(jobID)
+	r.RunJob(jobID)
 
 	got, _ := d.GetStorageDestination(job.StorageDestID)
 	if got.BreakerState != "closed" || got.ConsecutiveFailures != 0 {
-		t.Fatalf("breaker after a reachable, delivered run: state=%q failures=%d, want closed/0", got.BreakerState, got.ConsecutiveFailures)
+		t.Fatalf("breaker after two delivered runs: state=%q failures=%d, want closed/0", got.BreakerState, got.ConsecutiveFailures)
+	}
+}
+
+// A run cancelled while the adaptive probe runs is not postponed: it leaves
+// no postponed run and no re-check timer that would start it later.
+func TestCancelledRunIsNotPostponed(t *testing.T) {
+	r, d := newTestRunner(t)
+	jobID := d458Seed(t, d, "", d458Job{
+		job:   db.Job{AdaptiveEnabled: true},
+		items: []db.JobItem{d458FolderItem(t, "busy")},
+	})
+	job, _ := d.GetJob(jobID)
+	items, _ := d.GetJobItems(jobID)
+	if reason := r.adaptiveBusyReason(context.Background(), items); reason == "" {
+		t.Skip("the fresh folder does not read as busy here")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.setRunStartCheck(jobID, cancel)
+	cancel()
+
+	stop, _ := r.adaptiveGate(ctx, job, items, runOptions{})
+
+	if !stop {
+		t.Fatal("a cancelled run went ahead")
+	}
+	if runs, _ := d.GetJobRuns(jobID, 5); len(runs) != 0 {
+		t.Fatalf("a cancelled run recorded runs: %+v", runs)
+	}
+	r.postponeMu.Lock()
+	pending := r.postponedSince[jobID]
+	r.postponeMu.Unlock()
+	if pending != nil {
+		t.Fatal("a cancelled run left a postpone window and re-check timer")
+	}
+}
+
+// A postponed run announces its end once, even on a later re-check that
+// records no new postponed row.
+func TestPostponedRunAnnouncesOneCompletion(t *testing.T) {
+	r, d, events := newOutcomeRunner(t)
+	jobID := d458Seed(t, d, "", d458Job{
+		job:   db.Job{AdaptiveEnabled: true},
+		items: []db.JobItem{d458FolderItem(t, "busy")},
+	})
+	items, _ := d.GetJobItems(jobID)
+	if reason := r.adaptiveBusyReason(context.Background(), items); reason == "" {
+		t.Skip("the fresh folder does not read as busy here")
+	}
+	if err := d.SetSetting("adaptive_max_postpone_minutes", "60"); err != nil {
+		t.Fatal(err)
+	}
+
+	r.RunJob(jobID)
+	r.RunJob(jobID) // re-check: still busy, no new row
+	settleEvents(t, r, events)
+
+	if n := events.count("job_run_completed"); n != 2 {
+		t.Fatalf("job_run_completed events = %d, want one per postponed attempt: %+v", n, events.events)
+	}
+	if n := events.countStatus("job_run_completed", "not_started"); n != 0 {
+		t.Fatalf("postponed runs also sent %d not_started completions", n)
+	}
+	if st := r.Status(); st.Active {
+		t.Fatalf("status = %+v, want inactive", st)
+	}
+}
+
+// A run whose items are all missing records its failed run and announces
+// that end only.
+func TestAllStaleRunAnnouncesOneCompletion(t *testing.T) {
+	r, d, events := newOutcomeRunner(t)
+	jobID := d458Seed(t, d, "", d458Job{items: []db.JobItem{{ItemType: "folder", ItemName: "gone", Settings: `{"path":"` + filepath.Join(t.TempDir(), "gone") + `"}`}}})
+
+	r.RunJob(jobID)
+	settleEvents(t, r, events)
+
+	if n := events.count("job_run_completed"); n != 1 {
+		t.Fatalf("job_run_completed events = %d, want 1: %+v", n, events.events)
+	}
+	if n := events.countStatus("job_run_completed", "not_started"); n != 0 {
+		t.Fatal("an all-stale run also sent a not_started completion")
 	}
 }
 
