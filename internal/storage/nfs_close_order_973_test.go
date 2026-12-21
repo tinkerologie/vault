@@ -247,3 +247,70 @@ func TestNFSFailedReadDoesNotHoldTheMount(t *testing.T) {
 	}
 	f.assertCleanUnmount(t, a)
 }
+
+// When the last operation ends after a Close, another operation can start on
+// the adapter before the deferred unmount runs (a cancelled run's next upload
+// worker). The unmount must not run under that operation's open file: it is
+// left to that operation, which unmounts when it ends.
+func TestNFSDeferredUnmountDoesNotRunUnderALateOperation(t *testing.T) {
+	f := installFakeNFSMount(t)
+	mountExport = func(...string) ([]byte, error) { return nil, nil }
+	for range 30 {
+		f.mu.Lock()
+		f.attempts = nil
+		f.mu.Unlock()
+		a, _ := newPreMountedNFSAdapter(t)
+
+		startWrite := func() (*io.PipeWriter, chan error) {
+			pr, pw := io.Pipe()
+			f.handles.Add(1)
+			src := &endNotifyingReader{Reader: pr, end: sync.OnceFunc(func() { f.handles.Add(-1) })}
+			done := make(chan error, 1)
+			go func() { done <- a.Write("item/data.tar", src) }()
+			return pw, done
+		}
+		waitState := func(ok func() bool) {
+			for {
+				a.stateMu.Lock()
+				done := ok()
+				a.stateMu.Unlock()
+				if done {
+					return
+				}
+				runtime.Gosched()
+			}
+		}
+
+		pwA, doneA := startWrite()
+		if _, err := pwA.Write([]byte("first bytes")); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		// Hold the mount lock so the deferred unmount waits after A ends,
+		// then let B start on the adapter.
+		a.mu.Lock()
+		_ = pwA.CloseWithError(errors.New("upload cancelled"))
+		waitState(func() bool { return a.inUse == 0 })
+		pwB, doneB := startWrite()
+		waitState(func() bool { return a.inUse == 1 && a.mounting == 1 })
+		a.mu.Unlock()
+		if _, err := pwB.Write([]byte("late bytes")); err != nil {
+			t.Fatal(err)
+		}
+		<-doneA
+		_ = pwB.CloseWithError(errors.New("upload cancelled"))
+		<-doneB
+		_ = a.Close()
+		waitNFSCleanupIdle(t)
+		for _, busy := range f.unmounts() {
+			if busy {
+				t.Fatalf("unmount attempts (true = refused as busy) = %v; want none while B writes", f.unmounts())
+			}
+		}
+	}
+	if logs := f.logs.String(); strings.Contains(logs, "nfs unmount") {
+		t.Fatalf("log = %q; want no unmount warning", logs)
+	}
+}

@@ -397,17 +397,30 @@ func (n *NFSAdapter) acquire(ctx context.Context) (*LocalAdapter, func(), error)
 }
 
 // release ends one use of the mount and unmounts when it was the last use
-// and Close asked for the unmount meanwhile.
+// and Close asked for the unmount meanwhile. Another operation can start
+// between the two, so the decision is taken again under n.mu, which an
+// operation needs to reach the mount: one that started first keeps the mount
+// and unmounts when it ends, and one that starts later waits for the unmount
+// and mounts again.
 func (n *NFSAdapter) release() {
 	n.stateMu.Lock()
 	n.inUse--
 	unmount := n.inUse == 0 && n.closeWhenIdle
+	n.stateMu.Unlock()
+	if !unmount {
+		return
+	}
+	triggerPendingNFSCleanup()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.stateMu.Lock()
+	unmount = n.inUse == 0 && n.closeWhenIdle
 	if unmount {
 		n.closeWhenIdle = false
 	}
 	n.stateMu.Unlock()
 	if unmount {
-		n.unmount()
+		n.unmountLocked()
 	}
 }
 
