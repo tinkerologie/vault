@@ -112,11 +112,18 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	// once the run is recorded, everything else the run does.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// CancelJob can stop the run while it checks its Destinations, before
-	// the run is recorded (#961).
+	// The run shows as running while it checks its Destinations, and
+	// CancelJob can stop it then, before the run is recorded (#961).
+	finishUnrecorded := r.announceRunStartChecks(job)
+	recorded, endAnnounced := false, false
+	defer func() {
+		if !recorded {
+			finishUnrecorded(ctx.Err() != nil, endAnnounced)
+		}
+	}()
 	r.setRunStartCheck(jobID, cancel)
+	defer r.setRunStartCheck(0, nil) // early returns
 	targets := r.prepareFanoutTargets(ctx, job)
-	r.setRunStartCheck(0, nil)
 	if ctx.Err() != nil {
 		// Like a run cancelled while queued, it records nothing.
 		log.Printf("runner: job %d was cancelled while checking its destinations — skipping run", jobID)
@@ -137,6 +144,8 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	// a retry only when at least one failed preflight rather than all having
 	// open breakers).
 	if len(healthy) == 0 {
+		// It records a skipped run and announces its end.
+		endAnnounced = true
 		r.recordAllDestinationsUnavailable(job, targets, opts, anyPreflightFailed)
 		return
 	}
@@ -203,6 +212,15 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		}
 	}
 
+	// Withdraw the pre-run cancel; a cancel that already landed skips the
+	// run without recording it.
+	r.cancelMu.Lock()
+	r.startCheckJobID, r.startCheckCancel = 0, nil
+	r.cancelMu.Unlock()
+	if ctx.Err() != nil {
+		log.Printf("runner: job %d was cancelled before it started — skipping run", jobID)
+		return
+	}
 	itemsToBackUp := len(items) - countCoordinateOnly(items)
 	run := db.JobRun{
 		JobID:        job.ID,
@@ -218,6 +236,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		return
 	}
 	run.ID = runID
+	recorded = true
 	jobStart := time.Now().UTC()
 	defer r.forgetHealthGroup(runID)
 	for _, note := range promotionNotes {

@@ -412,7 +412,9 @@ Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for th
 
 Storage responses also include `health_check_on_demand` (default `false`). `POST /storage` and `PUT /storage/{id}` accept it. When it is `true`, the daily background health check skips the Destination, so a NAS that is powered off between backup windows is not marked unhealthy. Turning it on clears the `last_health_check_*` failure and closes the circuit breaker that earlier background checks left. A failed health check on such a Destination does not make the Global Dead Man's Switch unhealthy; an open breaker still does. `POST /storage/{id}/health-check` still probes it (#961).
 
-Every Backup Run tests each of its Destinations when it starts, whatever the last health check or the breaker says. A Destination that fails is tried twice more, after 2 and 4 seconds; if it is still unreachable, the run fails that Destination with an `offline at run start` error. For a Destination with `health_check_on_demand`, each check's result is saved as its `last_health_check_*` and broadcast as `storage_health`. An open breaker only stops automatic retries of the failed run. `POST /jobs/{id}/cancel` also stops a run that is still checking its Destinations; such a run records no history entry.
+Every Backup Run tests each of its Destinations when it starts, whatever the last health check or the breaker says. A Destination that fails is tried twice more, after 2 and 4 seconds; if it is still unreachable, the run fails that Destination with an `offline at run start` error. For a Destination with `health_check_on_demand`, each check's result is saved as its `last_health_check_*` and broadcast as `storage_health`. A passing check counts as a success for the breaker, and a failing check counts as a failure. An open breaker only stops Vault from scheduling automatic retries of the failed run. An automatic retry is a run start too, so it checks its Destinations afresh, and retries never exceed the Job's retry policy.
+
+While the run checks its Destinations, `GET /runner/status` already reports it as `active`, with `phase` set to `checking_destinations` and no `run_id`. The WebSocket sends `job_run_started` with the same `phase`, also without `run_id`, then a second `job_run_started` with the `run_id` once the run is recorded. `POST /jobs/{id}/cancel` also stops a run that is still checking its Destinations. That run records no history entry, and Vault sends `job_run_completed` with `status` `cancelled` and no `run_id`.
 
 ## Settings
 
@@ -989,6 +991,8 @@ Connect to `/api/v1/ws` for real-time event streaming. Events include:
 | `rate_bytes_per_sec` / `rate_files_per_sec` | Smoothed rate, sampled at most once a second                                                                                |
 | `eta_seconds`                               | Estimated seconds to finish the phase. The value is `0` until at least 30 seconds and 1 percent of the work have elapsed    |
 | `last_progress_at`                          | Time of the last change in progress. An old value can show that the operation has stopped                                   |
+
+Before a Backup Run is recorded, while it checks its Destinations, `GET /runner/status` reports `phase` `checking_destinations` with no `run_id` and no current item.
 
 Counters do not decrease. If Vault retries an upload, it keeps the previous maximum until it makes more progress. If work exceeds the expected total, Vault increases the total. A phase shows at most 99% until the next phase starts.
 

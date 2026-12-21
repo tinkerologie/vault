@@ -55,6 +55,11 @@ func (r *Runner) checkFanoutTargetHealth(ctx context.Context, t *fanoutTarget) {
 		r.saveRunStartHealth(t.dest, "failed", redactStorageError(err.Error()))
 		return
 	}
+	// A fresh answer is a success for the circuit breaker, as the periodic
+	// check's would be: it resets the failure count and, with the delivery
+	// that follows, closes a breaker the daily check opened while the
+	// Destination slept.
+	r.breaker.RecordSuccess(r.db, t.dest)
 	r.saveRunStartHealth(t.dest, "ok", "")
 	t.startCheckNote = fmt.Sprintf("Destination %q (%s) reachable at run start (attempt %d of %d)", t.dest.Name, t.role, attempt, runStartCheckAttempts)
 	if cachedUnhealthy {
@@ -85,8 +90,56 @@ func (r *Runner) cancelRunStartCheck(jobID int64) bool {
 	if r.startCheckCancel == nil || r.startCheckJobID != jobID {
 		return false
 	}
+	r.statusMu.Lock()
+	if r.currentRun != nil && r.currentRun.JobID == jobID && r.currentRun.RunID == 0 {
+		r.currentRun.Cancelling = true
+	}
+	r.statusMu.Unlock()
 	r.startCheckCancel()
 	return true
+}
+
+// announceRunStartChecks shows the run as running, in the
+// checking_destinations phase, while it checks its Destinations and before
+// it is recorded (#961): the Status and a job_run_started event without a
+// run_id, so the UI shows the run and its Cancel button. The returned func
+// ends that state for a run that is never recorded; ended reports that the
+// caller already announced the run's end.
+func (r *Runner) announceRunStartChecks(job db.Job) (finish func(cancelled, ended bool)) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	r.setRunStatus(&RunStatus{
+		Active:         true,
+		JobID:          job.ID,
+		JobName:        job.Name,
+		RunType:        "backup",
+		StartedAt:      now,
+		Phase:          runPhaseCheckingDestinations,
+		PhaseStartedAt: now,
+	})
+	r.broadcast(map[string]any{
+		"type":       "job_run_started",
+		"job_id":     job.ID,
+		"job_name":   job.Name,
+		"run_type":   "backup",
+		"started_at": now,
+		"phase":      runPhaseCheckingDestinations,
+	})
+	return func(cancelled, ended bool) {
+		r.setRunStatus(nil)
+		if ended {
+			return
+		}
+		status := "not_started"
+		if cancelled {
+			status = "cancelled"
+		}
+		r.broadcast(map[string]any{
+			"type":     "job_run_completed",
+			"job_id":   job.ID,
+			"run_type": "backup",
+			"status":   status,
+		})
+	}
 }
 
 // setRunStartCheck publishes (or, with a nil cancel, withdraws) the cancel
@@ -117,3 +170,7 @@ func (r *Runner) probeAtRunStart(ctx context.Context, t *fanoutTarget) (int, err
 		attempt++
 	}
 }
+
+// runPhaseCheckingDestinations is the Status phase of a run that is checking
+// its Destinations, before the run is recorded (#961).
+const runPhaseCheckingDestinations = "checking_destinations"

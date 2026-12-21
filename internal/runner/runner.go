@@ -474,11 +474,11 @@ func (r *Runner) CancelJob(jobID int64) error {
 		if r.cancelQueued(jobID) {
 			return nil
 		}
-		if r.cancelRunStartCheck(jobID) {
-			log.Printf("runner: cancelling job %d during its run-start destination checks", jobID)
-			r.broadcast(map[string]any{"type": "job_cancelling", "job_id": jobID})
-			return nil
-		}
+	}
+	if r.cancelRunStartCheck(jobID) {
+		log.Printf("runner: cancelling job %d during its run-start destination checks", jobID)
+		r.broadcast(map[string]any{"type": "job_cancelling", "job_id": jobID})
+		return nil
 	}
 
 	if !active {
