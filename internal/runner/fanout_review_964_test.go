@@ -253,3 +253,10 @@ func TestCaptureItemKeepsDeliveredCountsInLiveProgress(t *testing.T) {
 		t.Errorf("live progress while b runs = %d done, %d failed; want 0 done, 1 failed", st.ItemsDone, st.ItemsFailed)
 	}
 }
+
+func TestFanoutItemProgressCountsIsNilSafe(t *testing.T) {
+	var p *fanoutItemProgress
+	if done, failed := p.counts(); done != 0 || failed != 0 {
+		t.Errorf("nil progress counts = %d, %d; want 0, 0", done, failed)
+	}
+}
