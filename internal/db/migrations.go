@@ -744,6 +744,8 @@ var alterMigrations = []string{
 	"ALTER TABLE restore_drill_items ADD COLUMN designated_container TEXT NOT NULL DEFAULT ''",
 	// Whether a drill item changed its Drill Target's data (#856).
 	"ALTER TABLE restore_drill_items ADD COLUMN target_changed INTEGER NOT NULL DEFAULT 0",
+	// Whether a drill item left its Drill Target not put back (#856).
+	"ALTER TABLE restore_drill_items ADD COLUMN target_cleanup_failed INTEGER NOT NULL DEFAULT 0",
 	// A container is a Drill Target or a Job's container item, never both
 	// (#856). The checks run inside each write, which SQLite serialises, so
 	// a designation and a Job save or auto-include cannot both win a race.

@@ -18,6 +18,12 @@
     return Object.hasOwn(blockedContainers, name) ? blockedContainers[name] : ''
   }
 
+  // The containers Select all acts on, counts and labels: not a blocked
+  // one, unless it is already selected (so it can be deselected).
+  function selectableContainers(list) {
+    return list.filter((it) => !blockedReason(it.name) || selected.has(`container:${it.name}`))
+  }
+
   let containers = $state([])
   let vms = $state([])
   let folders = $state([])
@@ -287,7 +293,7 @@
     } else {
       list = filteredFolders()
     }
-    if (itemType === 'container') list = list.filter((it) => !blockedReason(it.name) || selected.has(`container:${it.name}`))
+    if (itemType === 'container') list = selectableContainers(list)
     const allSelected = list.every((it) => selected.has(`${itemType}:${it.name}`))
     for (const it of list) {
       const key = `${itemType}:${it.name}`
@@ -588,6 +594,7 @@
     <!-- Item list -->
     {#if activeTab === 'containers' && containersAvailable}
       {@const filtered = filteredContainers()}
+      {@const selectable = selectableContainers(filtered)}
       {#if filtered.length > 0}
         <!-- Select all -->
         <button
@@ -595,7 +602,7 @@
           onclick={() => selectAll('container')}
           class="text-xs text-vault-text hover:underline transition-colors"
         >
-          {filtered.every((c) => isSelected('container', c.name)) ? 'Deselect all' : 'Select all'} ({filtered.length})
+          {selectable.length > 0 && selectable.every((c) => isSelected('container', c.name)) ? 'Deselect all' : 'Select all'} ({selectable.length})
         </button>
         <div class="space-y-1 max-h-64 overflow-y-auto pr-1">
           {#each filtered as container (container.name)}

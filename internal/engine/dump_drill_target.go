@@ -261,6 +261,9 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 	if mode := c.HostConfig.NetworkMode; mode.IsHost() || mode.IsContainer() {
 		return p, fmt.Errorf("it uses the %s network mode, which cannot be detached for a drill", string(mode))
 	}
+	if why := hostControlProblem(c.HostConfig, c.Mounts); why != "" {
+		return p, errors.New(why)
+	}
 	env := c.Config.Env
 	args := containerArgs(c.Config.Entrypoint, c.Config.Cmd)
 	p.kind = DetectDatabase(c.Config.Image, env)
@@ -322,6 +325,15 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 			return p, fmt.Errorf("its RDB file name %q is not a plain file name", layout.DBFilename)
 		}
 		p.redis, p.dataDir = layout, layout.Dir
+		// The drill empties the data directory: a config file the server
+		// is started with must not be in it. (A relative one was refused
+		// above: Vault cannot read it.)
+		files, _ := redisConfigFiles(p.kind, c.Config.Image, env, args)
+		for _, f := range files {
+			if _, inside := pathOverlaps(p.dataDir, path.Clean(f)); inside {
+				return p, fmt.Errorf("its configuration %s is inside its data directory %s, which a drill empties", path.Clean(f), p.dataDir)
+			}
+		}
 	}
 
 	_, source, dest, ok := matchContainerMount(p.dataDir, nil, mounts)
@@ -567,26 +579,135 @@ func targetServerPort(kind DatabaseKind, env, args []string) (int, string) {
 }
 
 // serverArgTokens splits a container's arguments into server options while
-// keeping Docker's boundaries for option values: an argument that is an
-// option ("-c", "--port=5433") or a setting ("listen_addresses=a, b") stays
-// whole, spaces in its value included; only a shell command line
-// ("exec postgres -c port=5433", from sh -c) is split at spaces.
+// keeping Docker's boundaries for option values: an argument that is a
+// value ("listen_addresses=a, b") stays whole, spaces included, and one
+// holding an option and its value ("-c port=5433") is split once. The
+// command a shell runs (sh -c '...', bash -ec '...') is split into words as
+// the shell would, quotes included, so an assignment or exec before the
+// server ("TZ=UTC exec postgres -p 5433") does not hide its options.
 func serverArgTokens(args []string) []string {
 	var out []string
-	for _, a := range args {
-		eq, sp := strings.IndexByte(a, '='), strings.IndexAny(a, " \t")
-		if sp < 0 || (eq >= 0 && eq < sp) {
-			out = append(out, a)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if isShell(a) && i+2 < len(args) && shellCommandFlag.MatchString(args[i+1]) {
+			out = append(out, a, args[i+1])
+			out = append(out, shellWords(args[i+2])...)
+			i += 2
 			continue
 		}
-		if strings.HasPrefix(a, "-") {
-			// "-c port=5433" in one argument: the option, then its value.
+		sp := strings.IndexAny(a, " \t")
+		if sp >= 0 && strings.HasPrefix(a, "-") && !strings.Contains(a[:sp], "=") {
 			out = append(out, a[:sp], strings.TrimSpace(a[sp+1:]))
 			continue
 		}
-		out = append(out, strings.Fields(a)...)
+		out = append(out, a)
 	}
 	return out
+}
+
+// shellCommandFlag matches a shell's option cluster that takes a command
+// string: -c, -ec, -xec and the like.
+var shellCommandFlag = regexp.MustCompile(`^-[A-Za-z]*c[A-Za-z]*$`)
+
+// isShell reports whether a program is a POSIX shell.
+func isShell(prog string) bool {
+	switch path.Base(prog) {
+	case "sh", "bash", "ash", "dash", "zsh":
+		return true
+	}
+	return false
+}
+
+// shellWords splits a shell command line into words: whitespace separates
+// them, single quotes keep text as it is, double quotes and a backslash
+// escape. Expansions stay as written ($PORT), so a port Vault cannot know is
+// refused rather than guessed. An unterminated quote falls back to fields.
+func shellWords(line string) []string {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+		case quote == '"':
+			switch {
+			case c == '"':
+				quote = 0
+			case c == '\\' && i+1 < len(line):
+				i++
+				cur.WriteByte(line[i])
+			default:
+				cur.WriteByte(c)
+			}
+		case c == '\'' || c == '"':
+			quote, inWord = c, true
+		case c == '\\' && i+1 < len(line):
+			i++
+			cur.WriteByte(line[i])
+			inWord = true
+		case c == ' ' || c == '\t' || c == '\n':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		default:
+			cur.WriteByte(c)
+			inWord = true
+		}
+	}
+	if quote != 0 {
+		return strings.Fields(line)
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
+// hostControlSockets are host paths whose mount lets a container drive the
+// host: Docker, containerd and libvirt.
+var hostControlSockets = []string{
+	"/var/run/docker.sock", "/run/docker.sock",
+	"/var/run/containerd", "/run/containerd",
+	"/var/run/libvirt", "/run/libvirt",
+}
+
+// hostControlProblem refuses a target that could control the host: a
+// replay runs the dump's commands through the database client inside it
+// (psql's \!, say), and a modified dump must not reach Docker or the host.
+func hostControlProblem(hc *container.HostConfig, mounts []container.MountPoint) string {
+	switch {
+	case hc.Privileged:
+		return "it runs privileged, so commands in a replayed dump could control the host"
+	case hc.PidMode.IsHost():
+		return "it shares the host's processes (pid: host), so commands in a replayed dump could reach them"
+	}
+	for _, c := range hc.CapAdd {
+		switch strings.TrimPrefix(strings.ToUpper(c), "CAP_") {
+		case "ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_RAWIO":
+			return "it is given " + strings.ToUpper(c) + ", so commands in a replayed dump could control the host"
+		}
+	}
+	for _, m := range mounts {
+		if !filepath.IsAbs(m.Source) {
+			continue
+		}
+		src := filepath.Clean(m.Source)
+		for _, sock := range hostControlSockets {
+			if _, inside := pathOverlaps(src, sock); inside {
+				return "it mounts " + src + ", which reaches " + sock + ", so commands in a replayed dump could control the host"
+			}
+		}
+	}
+	return ""
 }
 
 // listensOnLoopback reports whether a listen-address list includes loopback.

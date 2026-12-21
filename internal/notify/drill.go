@@ -20,6 +20,10 @@ type DrillOutcome struct {
 	// Failed names each failed Database Dump with its reason category
 	// (DrillFailureReason), never the drill's raw error text.
 	Failed []string
+	// TargetsNotPutBack names each Drill Target the drill did not put back
+	// (#856), with the item it was for. It is alerted whatever the drill's
+	// status, a cancelled one included: the target needs the operator.
+	TargetsNotPutBack []string
 }
 
 // DrillMessage renders a Restore Drill outcome. drill.failure is sent for a
@@ -30,6 +34,11 @@ type DrillOutcome struct {
 func DrillMessage(o DrillOutcome) (Message, bool) {
 	m := Message{Source: o.JobName, Time: time.Now().UTC()}
 	switch {
+	case len(o.TargetsNotPutBack) > 0:
+		m.Event, m.Severity, m.Title = EventDrillFailure, SeverityCritical, "❌ Restore Drill Left A Drill Target Changed"
+		m.Subject = fmt.Sprintf("Restore Drill of job %q did not put a drill target back", o.JobName)
+		m.Body = "A drill target was not put back as it was before the Restore Drill: it may be stopped or off its networks. " +
+			"Check the Restore Drills card on Disaster Recovery and put it back."
 	case o.Status == db.DrillStatusFailed || (o.Status == db.DrillStatusPartial && len(o.Failed) > 0):
 		m.Event, m.Severity, m.Title = EventDrillFailure, SeverityCritical, "❌ Restore Drill Failed"
 		m.Subject = fmt.Sprintf("Restore Drill of job %q failed", o.JobName)
@@ -47,6 +56,9 @@ func DrillMessage(o DrillOutcome) (Message, bool) {
 	}
 	if o.Summary != "" {
 		m.Fields = append(m.Fields, Field{Name: "Result", Value: o.Summary})
+	}
+	if len(o.TargetsNotPutBack) > 0 {
+		m.Fields = append(m.Fields, Field{Name: "Drill targets not put back", Value: truncate(strings.Join(o.TargetsNotPutBack, "\n"), 1000)})
 	}
 	if m.Event == EventDrillFailure && len(o.Failed) > 0 {
 		m.Fields = append(m.Fields, Field{Name: "Failed", Value: truncate(strings.Join(o.Failed, "\n"), 1000)})

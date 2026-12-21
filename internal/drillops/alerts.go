@@ -36,8 +36,11 @@ func Alerts(database *db.DB, dispatcher Dispatcher, anomalies AnomalyObserver) d
 			// Outbound alerts carry a reason category per item, never the
 			// drill's error text: it can name remote paths, hosts or
 			// buckets. The full text stays on the Restore Drills card.
-			var failed []string
+			var failed, targets []string
 			for _, it := range run.Items {
+				if it.TargetCleanupFailed {
+					targets = append(targets, diagnostics.RedactText(fmt.Sprintf("%s (for %s)", it.DesignatedContainer, it.ItemName)))
+				}
 				if it.Status != db.DrillItemFailed {
 					continue
 				}
@@ -46,7 +49,7 @@ func Alerts(database *db.DB, dispatcher Dispatcher, anomalies AnomalyObserver) d
 			}
 			if msg, ok := notify.DrillMessage(notify.DrillOutcome{
 				JobName: jobName, Status: run.Status, Summary: diagnostics.RedactText(run.Summary),
-				RestorePointAt: run.RestorePointCreatedAt, Failed: failed,
+				RestorePointAt: run.RestorePointCreatedAt, Failed: failed, TargetsNotPutBack: targets,
 			}); ok {
 				dispatcher.Dispatch(msg, notify.Route{JobID: run.JobID})
 			}

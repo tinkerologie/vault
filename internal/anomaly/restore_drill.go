@@ -42,14 +42,18 @@ type drillItemVerdict struct {
 // touches only its own fingerprints. A nil Evaluator (Anomaly detection
 // disabled) does nothing.
 func (e *Evaluator) ObserveRestoreDrill(run db.RestoreDrillRun) {
-	if e == nil || run.Status == db.DrillStatusCancelled {
-		// A cancelled drill proved nothing; it sends no drill.failure
-		// either.
+	if e == nil {
 		return
 	}
+	cancelled := run.Status == db.DrillStatusCancelled
 	verdicts := map[string]*drillItemVerdict{}
 	var order []string
 	for _, it := range run.Items {
+		// A cancelled drill proved nothing, except a Drill Target it did
+		// not put back (#856): that needs the operator either way.
+		if cancelled && !it.TargetCleanupFailed {
+			continue
+		}
 		v := verdicts[it.ItemName]
 		if v == nil {
 			v = &drillItemVerdict{allPassed: true}

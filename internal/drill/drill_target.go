@@ -213,6 +213,11 @@ func writeTargetRecord(path string, rec targetRecord) error {
 	return syncDir(dir)
 }
 
+// readRecordFile reads a record file (a seam for tests).
+var readRecordFile = func(path string) ([]byte, error) {
+	return os.ReadFile(path) // #nosec G304 -- a record file in the daemon's journal directory
+}
+
 // syncDir makes a rename or removal in dir durable (a seam for tests).
 var syncDir = syncDirEntries
 
@@ -304,16 +309,24 @@ func (s *Service) readTargetRecords() []targetRecord {
 				continue
 			}
 			var r targetRecord
-			data, err := os.ReadFile(filepath.Join(dir, e.Name())) // #nosec G304 -- a record file in the daemon's journal directory
-			if err == nil {
-				err = json.Unmarshal(data, &r)
+			file := filepath.Join(dir, e.Name())
+			data, err := readRecordFile(file)
+			if err != nil {
+				// Perhaps passing: kept for the next start.
+				log.Printf("drill: reading the drill target recovery record %s (kept for the next start): %v", file, err)
+				continue
 			}
+			err = json.Unmarshal(data, &r)
 			if err == nil && r.ContainerID != id {
 				err = errors.New("it names another container")
 			}
 			if err != nil {
-				log.Printf("drill: discarding the unreadable drill target recovery record %s: %v", filepath.Join(dir, e.Name()), err)
-				s.dropTargetRecord(id)
+				// Nothing can be done from it; it is set aside, not deleted,
+				// and a copy elsewhere is still used.
+				log.Printf("drill: setting aside the malformed drill target recovery record %s as .bad: %v", file, err)
+				if rerr := os.Rename(file, file+".bad"); rerr != nil {
+					log.Printf("drill: %v", rerr)
+				}
 				continue
 			}
 			seen[id] = true

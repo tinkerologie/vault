@@ -131,14 +131,14 @@ func TestRestoreDrillItemTargetChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := d.AddRestoreDrillItem(ctx, RestoreDrillItem{DrillRunID: run, ItemName: "pg", DBEngine: "postgres", Status: DrillItemPassed,
-		DesignatedContainer: "pg-drill", TargetChanged: true}); err != nil {
+		DesignatedContainer: "pg-drill", TargetChanged: true, TargetCleanupFailed: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.FinishRestoreDrillRun(ctx, run, DrillStatusPassed, "1 of 1 passed", RestoreDrillCounts{Total: 1, Passed: 1}, time.Now(), time.Second); err != nil {
 		t.Fatal(err)
 	}
 	got, err := d.GetRestoreDrillRun(ctx, run)
-	if err != nil || len(got.Items) != 1 || !got.Items[0].TargetChanged {
+	if err != nil || len(got.Items) != 1 || !got.Items[0].TargetChanged || !got.Items[0].TargetCleanupFailed {
 		t.Fatalf("run = %+v, %v", got, err)
 	}
 	st, err := d.ListDrillItemStatuses(ctx)

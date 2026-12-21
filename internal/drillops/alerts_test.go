@@ -1,6 +1,7 @@
 package drillops
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -74,4 +75,29 @@ func TestAlertsWithoutDispatcherOrAnomalies(t *testing.T) {
 	d := openDB(t)
 	observe := Alerts(d, nil, nil)
 	observe(db.RestoreDrillRun{JobID: 99, Status: db.DrillStatusFailed, Items: []db.RestoreDrillItem{{ItemName: "x", Status: db.DrillItemFailed}}})
+}
+
+// A drill target left changed is alerted even when the drill was cancelled
+// or timed out, which otherwise sends nothing (#856).
+func TestAlertsReportATargetLeftChanged(t *testing.T) {
+	d := openDB(t)
+	job, _ := scheduledJob(t, d, "Databases", true)
+	disp := &fakeDispatcher{}
+	Alerts(d, disp, nil)(db.RestoreDrillRun{ID: 7, JobID: job.ID, Status: db.DrillStatusCancelled, Items: []db.RestoreDrillItem{
+		{ItemName: "postgres", DBEngine: "postgres", Status: db.DrillItemFailed, DesignatedContainer: "pg-drill", TargetCleanupFailed: true,
+			ErrorSummary: "Putting the drill target pg-drill back failed (10.0.0.5 in use)"},
+		{ItemName: "plex", DBEngine: "sqlite", Status: db.DrillItemCancelled},
+	}})
+	if len(disp.sent) != 1 || disp.sent[0].msg.Event != notify.EventDrillFailure || !strings.Contains(disp.sent[0].msg.Subject, "drill target") {
+		t.Fatalf("sent = %+v", disp.sent)
+	}
+	var field string
+	for _, f := range disp.sent[0].msg.Fields {
+		if f.Name == "Drill targets not put back" {
+			field = f.Value
+		}
+	}
+	if field != "pg-drill (for postgres)" {
+		t.Fatalf("fields = %+v", disp.sent[0].msg.Fields)
+	}
 }

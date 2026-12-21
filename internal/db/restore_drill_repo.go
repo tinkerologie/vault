@@ -94,6 +94,10 @@ type RestoreDrillItem struct {
 	DesignatedContainer string `json:"designated_container"`
 	// TargetChanged: the drill emptied the Drill Target's data.
 	TargetChanged bool `json:"target_changed"`
+	// TargetCleanupFailed: the drill did not put the Drill Target back (its
+	// networks or run state). The item is failed and says so; this keeps the
+	// alert when the whole drill was cancelled or timed out.
+	TargetCleanupFailed bool `json:"-"`
 }
 
 // RestoreDrillCounts are a finished run's rolled-up item counts.
@@ -135,8 +139,8 @@ func (d *DB) AddRestoreDrillItem(ctx context.Context, item RestoreDrillItem) (in
 	}
 	res, err := d.ExecContext(ctx,
 		`INSERT INTO restore_drill_items (drill_run_id, item_name, db_engine, status, image_ref, used_tag_fallback,
-		 custom_image, designated_container, target_changed, oom_killed, duration_ms, probe_detail, error_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		item.DrillRunID, item.ItemName, item.DBEngine, item.Status, item.ImageRef, item.UsedTagFallback, item.CustomImage, item.DesignatedContainer, item.TargetChanged,
+		 custom_image, designated_container, target_changed, target_cleanup_failed, oom_killed, duration_ms, probe_detail, error_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.DrillRunID, item.ItemName, item.DBEngine, item.Status, item.ImageRef, item.UsedTagFallback, item.CustomImage, item.DesignatedContainer, item.TargetChanged, item.TargetCleanupFailed,
 		item.OOMKilled, item.DurationMS, format.Truncate(item.ProbeDetail, maxDrillDetailBytes, ""),
 		format.Truncate(item.ErrorSummary, maxDrillDetailBytes, ""))
 	if err != nil {
@@ -202,7 +206,7 @@ func (d *DB) GetRestoreDrillRun(ctx context.Context, id int64) (RestoreDrillRun,
 		return run, fmt.Errorf("get restore drill run %d: %w", id, err)
 	}
 	rows, err := d.QueryContext(ctx,
-		`SELECT id, drill_run_id, item_name, db_engine, status, image_ref, used_tag_fallback, custom_image, designated_container, target_changed, oom_killed,
+		`SELECT id, drill_run_id, item_name, db_engine, status, image_ref, used_tag_fallback, custom_image, designated_container, target_changed, target_cleanup_failed, oom_killed,
 		 duration_ms, probe_detail, error_summary FROM restore_drill_items WHERE drill_run_id = ? ORDER BY id`, id)
 	if err != nil {
 		return run, fmt.Errorf("list restore drill items of run %d: %w", id, err)
@@ -211,7 +215,7 @@ func (d *DB) GetRestoreDrillRun(ctx context.Context, id int64) (RestoreDrillRun,
 	for rows.Next() {
 		var it RestoreDrillItem
 		if err := rows.Scan(&it.ID, &it.DrillRunID, &it.ItemName, &it.DBEngine, &it.Status, &it.ImageRef,
-			&it.UsedTagFallback, &it.CustomImage, &it.DesignatedContainer, &it.TargetChanged, &it.OOMKilled, &it.DurationMS, &it.ProbeDetail, &it.ErrorSummary); err != nil {
+			&it.UsedTagFallback, &it.CustomImage, &it.DesignatedContainer, &it.TargetChanged, &it.TargetCleanupFailed, &it.OOMKilled, &it.DurationMS, &it.ProbeDetail, &it.ErrorSummary); err != nil {
 			return run, fmt.Errorf("scan restore drill item: %w", err)
 		}
 		run.Items = append(run.Items, it)

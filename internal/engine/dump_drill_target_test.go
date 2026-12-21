@@ -429,7 +429,7 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 		{"read-only data mount", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].RW = false }, DumpDrillSkipped, "read-only"},
 		{"share root", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/mnt/user/appdata" }, DumpDrillSkipped, "appdata root"},
 		{"pool root", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/mnt/cache" }, DumpDrillSkipped, "appdata root"},
-		{"filesystem root", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/" }, DumpDrillSkipped, "Vault does not write there"},
+		{"filesystem root", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/" }, DumpDrillSkipped, "control the host"},
 		{"system path", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/etc/pg" }, DumpDrillSkipped, "Vault does not write there"},
 		{"mount shared with another container", func(d *targetDocker, _ *DumpDrillRequest, data string) {
 			d.list = []container.Summary{{ID: "x", Names: []string{"/adminer"}, Mounts: []container.MountPoint{{Source: data}}}}
@@ -504,6 +504,34 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 			d.target.Config.Cmd = []string{"redis-server", "--dir", "/var/lib/postgresql/data", "--dbfilename", ".."}
 			req.Kind = DatabaseRedis
 		}, DumpDrillSkipped, "is not a plain file name"},
+		{"a Redis config inside its data", func(d *targetDocker, req *DumpDrillRequest, data string) {
+			if err := os.WriteFile(filepath.Join(data, "redis.conf"), []byte("dir /var/lib/postgresql/data\nappendonly no\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			d.target.Config.Image = "redis:7"
+			d.target.Config.Cmd = []string{"redis-server", "/var/lib/postgresql/data/redis.conf"}
+			req.Kind = DatabaseRedis
+		}, DumpDrillSkipped, "inside its data directory"},
+		{"a relative Redis config inside its data", func(d *targetDocker, req *DumpDrillRequest, data string) {
+			if err := os.WriteFile(filepath.Join(data, "redis.conf"), []byte("dir /var/lib/postgresql/data\nappendonly no\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			d.target.Config.Image = "redis:7"
+			d.target.Config.WorkingDir = "/var/lib/postgresql/data"
+			d.target.Config.Cmd = []string{"redis-server", "redis.conf"}
+			req.Kind = DatabaseRedis
+		}, DumpDrillSkipped, "which Vault cannot read"},
+		{"the Docker socket mounted", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Mounts = append(d.target.Mounts, container.MountPoint{Type: mounttypes.TypeBind, Source: "/var/run/docker.sock", Destination: "/var/run/docker.sock"})
+		}, DumpDrillSkipped, "control the host"},
+		{"the host's /run mounted", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Mounts = append(d.target.Mounts, container.MountPoint{Type: mounttypes.TypeBind, Source: "/run", Destination: "/host-run"})
+		}, DumpDrillSkipped, "control the host"},
+		{"privileged", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.HostConfig.Privileged = true }, DumpDrillSkipped, "privileged"},
+		{"host PID namespace", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.HostConfig.PidMode = "host" }, DumpDrillSkipped, "host's processes"},
+		{"SYS_ADMIN", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.HostConfig.CapAdd = []string{"CAP_SYS_ADMIN"}
+		}, DumpDrillSkipped, "SYS_ADMIN"},
 		{"an incomplete inspect", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.HostConfig = nil }, DumpDrillSkipped, "is incomplete"},
 		{"Docker cannot inspect it", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.targetInspectErr = errors.New("daemon down") }, DumpDrillSkipped, "daemon down"},
 		{"Docker cannot list containers", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.listErr = errors.New("daemon down") }, DumpDrillSkipped, "listing containers"},
@@ -1367,6 +1395,10 @@ func TestTargetServerPort(t *testing.T) {
 		{"pg -pN", DatabasePostgres, nil, []string{"postgres", "-p5435"}, 5435, ""},
 		{"pg --port=", DatabasePostgres, nil, []string{"postgres", "--port=5436"}, 5436, ""},
 		{"pg shell form", DatabasePostgres, nil, []string{"sh", "-c", "exec postgres -c port=5437"}, 5437, ""},
+		{"pg shell with an assignment", DatabasePostgres, nil, []string{"sh", "-c", "TZ=UTC exec docker-entrypoint.sh postgres -p 5433"}, 5433, ""},
+		{"pg bash -ec", DatabasePostgres, nil, []string{"/bin/bash", "-ec", "postgres -c port=5444"}, 5444, ""},
+		{"pg shell quoted value", DatabasePostgres, nil, []string{"sh", "-c", "postgres -c 'listen_addresses=10.0.0.5, 127.0.0.1' -p 5445"}, 5445, ""},
+		{"pg shell variable port", DatabasePostgres, nil, []string{"sh", "-c", "postgres -p $PORT"}, 0, "port"},
 		{"pg PGPORT", DatabasePostgres, []string{"PGPORT=5438"}, nil, 5438, ""},
 		{"pg flag beats env", DatabasePostgres, []string{"PGPORT=5438"}, []string{"postgres", "-c", "port=5439"}, 5439, ""},
 		{"pg bitnami", DatabasePostgres, []string{"POSTGRESQL_PORT_NUMBER=5440"}, nil, 5440, ""},

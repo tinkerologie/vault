@@ -833,7 +833,7 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 		res = guardOverride(context.Cause(itemCtx), res)
 		out = append(out, db.RestoreDrillItem{
 			ItemName: c.Name, DBEngine: p.kind.Engine(), Status: res.Status, ImageRef: res.ImageRef,
-			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, DesignatedContainer: res.DesignatedContainer, TargetChanged: res.TargetChanged, OOMKilled: res.OOMKilled,
+			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, DesignatedContainer: res.DesignatedContainer, TargetChanged: res.TargetChanged, TargetCleanupFailed: res.TargetCleanupFailed, OOMKilled: res.OOMKilled,
 			ProbeDetail: sanitize(res.ProbeDetail, stage), ErrorSummary: sanitize(res.Error, stage),
 			DurationMS: elapsedMS(s.now().Sub(start)),
 		})

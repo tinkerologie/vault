@@ -303,7 +303,46 @@ func TestDrillTargetRecoveryAtStartup(t *testing.T) {
 			t.Fatalf("called %v, left %d", called, left)
 		}
 	})
-	t.Run("unreadable: dropped", func(t *testing.T) {
+	// A read error may pass: the record is kept for the next start (#856).
+	t.Run("read error: kept", func(t *testing.T) {
+		old := readRecordFile
+		readRecordFile = func(string) ([]byte, error) { return nil, errors.New("input/output error") }
+		t.Cleanup(func() { readRecordFile = old })
+		called, left := run(t, func(f *fixture) engine.DrillTargetRecovery {
+			rec := recoveryFor(recID)
+			writeRecord(t, f.svc, rec, 0)
+			return rec
+		}, putBack)
+		if len(called) != 0 || left != 1 {
+			t.Fatalf("called %v, left %d", called, left)
+		}
+	})
+	// A malformed record is set aside, never deleted, and a good copy in an
+	// earlier directory is still used (#856).
+	t.Run("malformed: set aside", func(t *testing.T) {
+		f := newFixture(t)
+		cur, old := t.TempDir(), t.TempDir()
+		f.svc.SetDrillTargetJournalDir(old)
+		writeRecord(t, f.svc, recoveryFor(recID), 0)
+		f.svc.SetDrillTargetJournalDir(cur, old)
+		d := filepath.Join(cur, targetJournalDirName)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, recID+".json"), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		called := 0
+		f.svc.SetDrillTargetRestorer(func(context.Context, engine.DrillTargetRecovery) error { called++; return nil })
+		f.svc.Startup(context.Background())
+		if called != 1 {
+			t.Fatalf("restorer called %d times", called)
+		}
+		if _, err := os.Stat(filepath.Join(d, recID+".json.bad")); err != nil {
+			t.Fatalf("malformed record not set aside: %v", err)
+		}
+	})
+	t.Run("unreadable: set aside", func(t *testing.T) {
 		called, left := run(t, func(f *fixture) engine.DrillTargetRecovery {
 			d := filepath.Join(f.svc.journalDir, targetJournalDirName)
 			if err := os.MkdirAll(d, 0o700); err != nil {
@@ -317,8 +356,8 @@ func TestDrillTargetRecoveryAtStartup(t *testing.T) {
 			}
 			return engine.DrillTargetRecovery{}
 		}, putBack)
-		if len(called) != 0 || left != 1 {
-			t.Fatalf("called %v, left %d (only the unrelated file stays)", called, left)
+		if len(called) != 0 || left != 2 {
+			t.Fatalf("called %v, left %d (the unrelated file and the set-aside record)", called, left)
 		}
 	})
 }
@@ -347,7 +386,7 @@ func TestDockerDrillGuardKeepsATargetCleanupFailure(t *testing.T) {
 	run := f.drill(f.restorePoint(item{"nextcloud-db", "container", "postgres", 1}))
 	it := run.Items[0]
 	if it.Status != db.DrillItemFailed || !strings.HasPrefix(it.ErrorSummary, "Putting the drill target pg-drill back failed") ||
-		!strings.Contains(it.ErrorSummary, "more than the backup") || !it.TargetChanged || it.DesignatedContainer != "pg-drill" {
+		!strings.Contains(it.ErrorSummary, "more than the backup") || !it.TargetChanged || !it.TargetCleanupFailed || it.DesignatedContainer != "pg-drill" {
 		t.Fatalf("item = %+v", it)
 	}
 }
