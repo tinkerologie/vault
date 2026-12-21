@@ -62,3 +62,48 @@ function kind(s: Skeleton): string {
   if (Array.isArray(s)) return 'array';
   return typeof s === 'object' ? 'object' : s;
 }
+
+function valueKind(v: unknown): string {
+  if (Array.isArray(v)) return 'array';
+  if (v === null || v === undefined) return 'null';
+  return typeof v === 'object' ? 'object' : typeof v;
+}
+
+/**
+ * Like diffSkeleton, but walks the mock's value itself, so every element of
+ * an array is checked against the daemon's element shape, not just the first
+ * (#963). `maps` and `optional` are written like map_paths and
+ * optional_paths.
+ */
+export function diffValue(
+  daemon: Skeleton, value: unknown, maps: Record<string, boolean> = {}, optional: string[] = [], path = '',
+): string[] {
+  const at = path ? `$${path.startsWith('[') ? '' : '.'}${path}` : '$';
+  if (daemon === 'null' || value === null || value === undefined) return [];
+  if (Array.isArray(daemon) || Array.isArray(value)) {
+    if (!Array.isArray(daemon) || !Array.isArray(value)) return [`${at}: daemon ${kind(daemon)}, mock ${valueKind(value)}`];
+    if (!daemon.length) return [];
+    return [...new Set(value.flatMap((v) => diffValue(daemon[0], v, maps, optional, `${path}[]`)))];
+  }
+  if (typeof daemon === 'object' || (typeof value === 'object' && value !== null)) {
+    if (typeof daemon !== 'object' || typeof value !== 'object') return [`${at}: daemon ${kind(daemon)}, mock ${valueKind(value)}`];
+    const obj = value as Record<string, unknown>;
+    const child = (k: string) => (path ? `${path}.${k}` : k);
+    if (maps[path]) {
+      if (!('*' in daemon)) return [];
+      return [...new Set(Object.values(obj).flatMap((v) => diffValue(daemon['*'], v, maps, optional, child('*'))))];
+    }
+    const out: string[] = [];
+    for (const key of Object.keys(daemon)) {
+      if (!(key in obj)) {
+        if (!optional.includes(child(key))) out.push(`${at}.${key}: missing from mock`);
+      } else out.push(...diffValue(daemon[key], obj[key], maps, optional, child(key)));
+    }
+    for (const key of Object.keys(obj)) {
+      if (!(key in daemon)) out.push(`${at}.${key}: not sent by the daemon`);
+    }
+    return out;
+  }
+  const t = valueKind(value);
+  return daemon === t ? [] : [`${at}: daemon ${daemon}, mock ${t}`];
+}
