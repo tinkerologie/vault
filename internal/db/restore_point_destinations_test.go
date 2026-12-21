@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -118,6 +119,69 @@ func TestLegacyImportsRecordTheirDestination(t *testing.T) {
 		var got int64
 		if err := d.QueryRow(`SELECT storage_dest_id FROM restore_points WHERE id = ?`, id).Scan(&got); err != nil || got != destID {
 			t.Errorf("restore point %d storage_dest_id = %d, %v; want %d", id, got, err, destID)
+		}
+	}
+}
+
+// DeleteStorageDestinationUnlessInUse counts inside its write transaction, so a
+// Restore Point recorded after a caller's own count still blocks the delete
+// (#857, Greptile review of #962).
+func TestDeleteStorageDestinationUnlessInUse(t *testing.T) {
+	d := setupTestDB(t)
+	a, _ := d.CreateStorageDestination(StorageDestination{Name: "A", Type: "local", Config: "{}"})
+	b, _ := d.CreateStorageDestination(StorageDestination{Name: "B", Type: "local", Config: "{}"})
+	free, _ := d.CreateStorageDestination(StorageDestination{Name: "free", Type: "local", Config: "{}"})
+	jobID, _ := d.CreateJob(Job{Name: "j", StorageDestID: a})
+
+	// A caller counted A's points (none yet), then a backup records one.
+	if got, _ := d.CountRestorePointsByStorageDestID(a); got != 0 {
+		t.Fatalf("precondition: %d points on A", got)
+	}
+	seedPointsOn(t, d, jobID, a, 1)
+	if _, err := d.Exec(`UPDATE jobs SET storage_dest_id = ? WHERE id = ?`, b, jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name              string
+		dest              int64
+		wantJobs, wantRPs int
+		wantDeleted       bool
+	}{
+		{"restore points only", a, 0, 1, false},
+		{"primary job", b, 1, 0, false},
+		{"unused", free, 0, 0, true},
+	}
+	for _, tc := range cases {
+		err := d.DeleteStorageDestinationUnlessInUse(tc.dest)
+		var inUse *StorageDestinationInUseError
+		switch {
+		case tc.wantDeleted && err != nil:
+			t.Errorf("%s: unexpected error %v", tc.name, err)
+		case !tc.wantDeleted && !errors.As(err, &inUse):
+			t.Errorf("%s: err = %v, want *StorageDestinationInUseError", tc.name, err)
+		case !tc.wantDeleted && (inUse.PrimaryJobs != tc.wantJobs || inUse.RestorePoints != tc.wantRPs):
+			t.Errorf("%s: in use = %+v, want %d jobs, %d points", tc.name, *inUse, tc.wantJobs, tc.wantRPs)
+		case !tc.wantDeleted && inUse.Error() == "":
+			t.Errorf("%s: empty error message", tc.name)
+		}
+		_, getErr := d.GetStorageDestination(tc.dest)
+		if deleted := errors.Is(getErr, ErrNotFound); deleted != tc.wantDeleted {
+			t.Errorf("%s: deleted = %v, want %v (get err %v)", tc.name, deleted, tc.wantDeleted, getErr)
+		}
+	}
+}
+
+func TestDeleteStorageDestinationUnlessInUseReportsCountErrors(t *testing.T) {
+	for _, table := range []string{"restore_points", "jobs"} {
+		d := setupTestDB(t)
+		id, _ := d.CreateStorageDestination(StorageDestination{Name: "A", Type: "local", Config: "{}"})
+		if _, err := d.Exec(`PRAGMA foreign_keys = OFF; DROP TABLE ` + table); err != nil {
+			t.Fatal(err)
+		}
+		var inUse *StorageDestinationInUseError
+		if err := d.DeleteStorageDestinationUnlessInUse(id); err == nil || errors.As(err, &inUse) {
+			t.Errorf("drop %s: err = %v, want a count error", table, err)
 		}
 	}
 }

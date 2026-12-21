@@ -335,18 +335,12 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
-	if (jobCount > 0 || pointCount > 0) && r.URL.Query().Get("force") != "true" {
-		msg := "storage destination has dependent jobs"
-		if jobCount == 0 {
-			msg = "storage destination holds restore points"
-		}
-		respondJSON(w, http.StatusConflict, map[string]any{
-			"error":               msg,
-			"job_count":           jobCount,
-			"primary_job_count":   jobCount,
-			"secondary_job_count": secondaryCount,
-			"restore_point_count": pointCount,
-		})
+	// Refuse before the destructive file cleanup below; the delete re-checks
+	// inside its own transaction in any case.
+	force := r.URL.Query().Get("force") == "true"
+	deleteFiles := r.URL.Query().Get("deleteFiles") == "true"
+	if (jobCount > 0 || pointCount > 0) && !force && deleteFiles {
+		respondStorageInUse(w, jobCount, secondaryCount, pointCount)
 		return
 	}
 
@@ -357,7 +351,7 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	// user can retry with "Keep backup files". A partial cleanup still
 	// deletes the record and reports cleanup_error instead of success.
 	var cleanupErr error
-	if r.URL.Query().Get("deleteFiles") == "true" {
+	if deleteFiles {
 		dest, err := h.db.GetStorageDestination(id)
 		if err != nil {
 			if errors.Is(err, db.ErrNotFound) {
@@ -386,7 +380,7 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	// scheduled job at a destination that no longer exists — the UI showed
 	// "Unknown" and the scheduler kept firing runs that could never write.
 	disabled := 0
-	if jobCount > 0 {
+	if force && jobCount > 0 {
 		var disableErr error
 		if disabled, disableErr = h.db.DisableJobsByStorageDestID(id); disableErr != nil {
 			respondInternalError(w, disableErr)
@@ -394,7 +388,18 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := h.db.DeleteStorageDestination(id); err != nil {
+	// Without force, re-check inside the delete's write transaction: a backup
+	// or import may have recorded a Restore Point here since the count above.
+	deleteDest := h.db.DeleteStorageDestinationUnlessInUse
+	if force {
+		deleteDest = h.db.DeleteStorageDestination
+	}
+	if err := deleteDest(id); err != nil {
+		var inUse *db.StorageDestinationInUseError
+		if errors.As(err, &inUse) {
+			respondStorageInUse(w, inUse.PrimaryJobs, secondaryCount, inUse.RestorePoints)
+			return
+		}
 		respondInternalError(w, err)
 		return
 	}
@@ -1643,4 +1648,20 @@ func (h *StorageHandler) RefreshCapacity(w http.ResponseWriter, r *http.Request)
 		h.runner.BroadcastStorageCapacity(id, cap)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"capacity": cap})
+}
+
+// respondStorageInUse answers 409 for a Destination delete refused because
+// Primary Jobs use it or Restore Points are still stored on it.
+func respondStorageInUse(w http.ResponseWriter, primaryJobs, secondaryJobs, restorePoints int) {
+	msg := "storage destination has dependent jobs"
+	if primaryJobs == 0 {
+		msg = "storage destination holds restore points"
+	}
+	respondJSON(w, http.StatusConflict, map[string]any{
+		"error":               msg,
+		"job_count":           primaryJobs,
+		"primary_job_count":   primaryJobs,
+		"secondary_job_count": secondaryJobs,
+		"restore_point_count": restorePoints,
+	})
 }

@@ -851,6 +851,31 @@ func TestStorageDelete_WithDependentJobs_Blocked(t *testing.T) {
 	}
 }
 
+// With deleteFiles=true and no force, a Destination still in use is refused
+// before any backup files are touched, and the record survives (#857).
+func TestStorageDelete_DeleteFilesInUseRefusedBeforeCleanup(t *testing.T) {
+	t.Parallel()
+	h, destID := newDedupStorageHandler(t, false)
+	idStr := strconv.FormatInt(destID, 10)
+	if _, err := h.db.CreateJob(db.Job{Name: "dep-job", StorageDestID: destID}); err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	r := reqWithID(http.MethodDelete, "/api/v1/storage/"+idStr+"?deleteFiles=true", idStr, nil)
+	r.URL.RawQuery = "deleteFiles=true"
+	h.Delete(w, r)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"primary_job_count":1`) {
+		t.Errorf("body = %s, want primary_job_count 1", w.Body.String())
+	}
+	if _, err := h.db.GetStorageDestination(destID); err != nil {
+		t.Errorf("destination deleted despite 409: %v", err)
+	}
+}
+
 func TestStorageDelete_Force(t *testing.T) {
 	t.Parallel()
 	h, destID := newDedupStorageHandler(t, false)

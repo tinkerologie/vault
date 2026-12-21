@@ -5,6 +5,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -904,25 +905,20 @@ func (s *MCPServer) addDeleteStorageTool() {
 		Name:        "delete_storage",
 		Description: "Delete a storage destination. Fails if jobs still use it as Primary or it still holds Restore Points.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input deleteStorageInput) (*mcp.CallToolResult, any, error) {
-		count, err := s.db.CountJobsByStorageDestID(input.ID)
-		if err != nil {
-			return nil, nil, fmt.Errorf("checking dependent jobs: %w", err)
-		}
-		if count > 0 {
-			return nil, nil, fmt.Errorf("cannot delete storage %d: %d jobs still reference it", input.ID, count)
-		}
-		points, err := s.db.CountRestorePointsByStorageDestID(input.ID)
-		if err != nil {
-			return nil, nil, fmt.Errorf("checking restore points: %w", err)
-		}
-		if points > 0 {
-			return nil, nil, fmt.Errorf("cannot delete storage %d: it still holds %d restore points", input.ID, points)
-		}
 		secondaryCount, err := s.db.CountSecondaryJobsByStorageDestID(input.ID)
 		if err != nil {
 			return nil, nil, fmt.Errorf("checking secondary dependent jobs: %w", err)
 		}
-		if err := s.db.DeleteStorageDestination(input.ID); err != nil {
+		// Checked inside the delete transaction, so a Restore Point recorded
+		// concurrently still blocks the delete (#857).
+		if err := s.db.DeleteStorageDestinationUnlessInUse(input.ID); err != nil {
+			var inUse *db.StorageDestinationInUseError
+			if errors.As(err, &inUse) {
+				if inUse.PrimaryJobs > 0 {
+					return nil, nil, fmt.Errorf("cannot delete storage %d: %d jobs still reference it", input.ID, inUse.PrimaryJobs)
+				}
+				return nil, nil, fmt.Errorf("cannot delete storage %d: it still holds %d restore points", input.ID, inUse.RestorePoints)
+			}
 			return nil, nil, fmt.Errorf("deleting storage %d: %w", input.ID, err)
 		}
 		resp := map[string]any{"message": "storage deleted"}
