@@ -1271,7 +1271,7 @@ func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
 	// Pre-cancelled context does not invoke mount at all.
 	preCtx, preCancel := context.WithCancel(t.Context())
 	preCancel()
-	if err := a.readyContext(preCtx); !errors.Is(err, context.Canceled) {
+	if _, err := a.readyContext(preCtx); !errors.Is(err, context.Canceled) {
 		t.Errorf("readyContext(pre-cancelled) = %v, want context.Canceled", err)
 	}
 	if err := a.mountContext(preCtx); !errors.Is(err, context.Canceled) {
@@ -1345,7 +1345,7 @@ func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
 	}
 	legCtx, legCancel := context.WithCancel(t.Context())
 	defer legCancel()
-	if err := a.readyContext(legCtx); err == nil {
+	if _, err := a.readyContext(legCtx); err == nil {
 		t.Error("expected refused mount error from legacy mountExport")
 	}
 	blockEntered := make(chan struct{})
@@ -1357,7 +1357,7 @@ func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
 	}
 	bCtx, bCancel := context.WithCancel(t.Context())
 	bDone := make(chan error, 1)
-	go func() { bDone <- a.readyContext(bCtx) }()
+	go func() { _, err := a.readyContext(bCtx); bDone <- err }()
 	<-blockEntered
 	bCancel()
 	if err := <-bDone; !errors.Is(err, context.Canceled) {
