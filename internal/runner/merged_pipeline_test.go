@@ -343,3 +343,21 @@ func TestSingleDedupJobStagesItemsWithoutChunkedCapture(t *testing.T) {
 		t.Errorf("restore point item sizes = %v, want win11 delivered", sizes)
 	}
 }
+
+// Once the streaming target has failed (a staged item's delivery panicked),
+// later items are no longer streamed into it: they are staged, and delivery
+// finishes them as failed on that Destination.
+func TestChunkedHandlerStopsStreamingIntoFailedTarget(t *testing.T) {
+	h := newLockStagingHarness(t)
+	newStreamProbe(t, h)
+	target := &fanoutTarget{dest: db.StorageDestination{ID: 1, DedupEnabled: true}, status: "running"}
+	p := &fanoutRun{r: h.r, streamTo: target}
+
+	if _, streams := p.chunkedHandler("container"); !streams {
+		t.Fatal("a running Deduplicated target should be streamed into")
+	}
+	target.status = "failed"
+	if _, streams := p.chunkedHandler("container"); streams {
+		t.Error("a failed target is still streamed into")
+	}
+}

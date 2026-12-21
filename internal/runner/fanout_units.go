@@ -528,9 +528,11 @@ func (p *fanoutRun) itemEvent(typ string, item db.JobItem, extra map[string]any)
 }
 
 // chunkedHandler returns the item type's chunked capture when the run
-// streams into a Deduplicated Destination and the type has one.
+// streams into a Deduplicated Destination and the type has one. Once that
+// Destination has failed, items are staged instead, and delivery finishes
+// them as failed there.
 func (p *fanoutRun) chunkedHandler(itemType string) (engine.ChunkedHandler, bool) {
-	if p.streamTo == nil {
+	if p.streamTo == nil || p.streamTo.status != "running" {
 		return nil, false
 	}
 	handler, err := newHandler(itemType)
