@@ -114,9 +114,8 @@ type targetRecord struct {
 }
 
 // SetDrillTargetJournalDir sets the persistent directory for Drill Target
-// recovery records: beside the database the daemon restores from (the
-// pool's .vault directory in hybrid mode, the flash config directory
-// otherwise), never the RAM-backed working directory. A hybrid-mode start
+// recovery records: the flash config directory beside vault.db in every
+// mode, never the RAM-backed working directory. A hybrid-mode start
 // restores the database from a snapshot that may predate a drill, so the
 // record cannot live in the database (#856). Without it, drills into a
 // Drill Target are refused.

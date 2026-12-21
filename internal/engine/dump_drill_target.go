@@ -460,7 +460,7 @@ func targetDataDir(kind DatabaseKind, env, args []string) (string, string) {
 // directory the drill empties (the entrypoint writes a fresh one), and a
 // MySQL, MariaDB or MongoDB server pointed at a config file is refused.
 func targetServerPort(kind DatabaseKind, env, args []string) (int, string) {
-	tokens := argTokens(args)
+	tokens := serverArgTokens(args)
 	var portText, listen string
 	var hasPort, hasListen bool
 	envNames := []string{"MONGODB_PORT_NUMBER"}
@@ -515,7 +515,12 @@ func targetServerPort(kind DatabaseKind, env, args []string) (int, string) {
 			}
 			switch {
 			case name == "--skip-networking":
-				return 0, "its server does not listen on TCP (--skip-networking), so Vault cannot reach it"
+				switch strings.ToUpper(value) {
+				case "0", "OFF", "FALSE":
+					// Networking stays on.
+				default:
+					return 0, "its server does not listen on TCP (--skip-networking), so Vault cannot reach it"
+				}
 			case name == "-P" || name == "--port" || name == "--bind-address":
 				if !hasValue {
 					if i+1 >= len(tokens) {
@@ -559,6 +564,29 @@ func targetServerPort(kind DatabaseKind, env, args []string) (int, string) {
 		return 0, fmt.Sprintf("Vault cannot tell which port its server listens on (%q)", portText)
 	}
 	return port, ""
+}
+
+// serverArgTokens splits a container's arguments into server options while
+// keeping Docker's boundaries for option values: an argument that is an
+// option ("-c", "--port=5433") or a setting ("listen_addresses=a, b") stays
+// whole, spaces in its value included; only a shell command line
+// ("exec postgres -c port=5433", from sh -c) is split at spaces.
+func serverArgTokens(args []string) []string {
+	var out []string
+	for _, a := range args {
+		eq, sp := strings.IndexByte(a, '='), strings.IndexAny(a, " \t")
+		if sp < 0 || (eq >= 0 && eq < sp) {
+			out = append(out, a)
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			// "-c port=5433" in one argument: the option, then its value.
+			out = append(out, a[:sp], strings.TrimSpace(a[sp+1:]))
+			continue
+		}
+		out = append(out, strings.Fields(a)...)
+	}
+	return out
 }
 
 // listensOnLoopback reports whether a listen-address list includes loopback.
