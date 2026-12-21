@@ -315,6 +315,9 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 	if t.JobContainers.Has(name) {
 		return p, errors.New("a Job backs it up; a drill would replace data that is being backed up")
 	}
+	if c.HostConfig.AutoRemove {
+		return p, errors.New("it was created with --rm: Docker removes it when it stops, and a drill stops it")
+	}
 	if mode := c.HostConfig.NetworkMode; mode.IsHost() || mode.IsContainer() {
 		return p, fmt.Errorf("it uses the %s network mode, which cannot be detached for a drill", string(mode))
 	}
@@ -628,7 +631,7 @@ func targetServerPort(kind DatabaseKind, env, args []string) (int, string) {
 		}
 	}
 	if hasListen && !listensOnLoopback(listen) {
-		return 0, "its server listens only on " + listen + ", not on loopback, so Vault cannot reach it"
+		return 0, "its server listens only on " + listen + ", not on 127.0.0.1, so Vault cannot reach it"
 	}
 	if !hasPort {
 		return 0, ""
@@ -772,11 +775,13 @@ func hostControlProblem(hc *container.HostConfig, mounts []container.MountPoint)
 	return ""
 }
 
-// listensOnLoopback reports whether a listen-address list includes loopback.
+// listensOnLoopback reports whether a listen-address list includes 127.0.0.1.
 func listensOnLoopback(list string) bool {
 	for _, a := range strings.Split(list, ",") {
 		switch strings.Trim(strings.TrimSpace(a), `'"`) {
-		case "*", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1":
+		// Vault reaches the server on 127.0.0.1, so an IPv6-only listener
+		// (::1, or :: with IPV6_V6ONLY, as PostgreSQL sets) does not count.
+		case "*", "0.0.0.0", "localhost", "127.0.0.1":
 			return true
 		}
 	}

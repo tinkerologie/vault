@@ -474,6 +474,9 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 			d.list = []container.Summary{{ID: "x", Names: []string{"/glances"}, Mounts: []container.MountPoint{{Source: "/", Destination: "/rootfs", RW: true}}}}
 			req.Target.JobContainers = backedUp("glances")
 		}, DumpDrillSkipped, "backed-up container glances mounts writable"},
+		{"a container Docker removes when it stops", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.HostConfig.AutoRemove = true
+		}, DumpDrillSkipped, "Docker removes it when it stops"},
 		{"a replica-set MongoDB dump", func(d *targetDocker, req *DumpDrillRequest, _ string) {
 			d.target.Config.Image = "mongo:7"
 			d.target.Config.Env = []string{"MONGO_INITDB_ROOT_USERNAME=root", "MONGO_INITDB_ROOT_PASSWORD=m0ngo-pw"}
@@ -1415,7 +1418,11 @@ func TestTargetServerPort(t *testing.T) {
 		{"pg listen all", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=*"}, 0, ""},
 		{"pg option and value in one argument", DatabasePostgres, nil, []string{"postgres", "-c port=5442"}, 5442, ""},
 		{"pg listen list with a space", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=192.168.1.50, 127.0.0.1"}, 0, ""},
-		{"pg -c with a spaced value", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=10.0.0.5, ::1", "-c", "port=5441"}, 5441, ""},
+		{"pg -c with a spaced value", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=::1, 127.0.0.1", "-c", "port=5441"}, 5441, ""},
+		{"pg IPv6 loopback only", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=::1"}, 0, "not on 127.0.0.1"},
+		{"pg IPv6 any only", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=::"}, 0, "not on 127.0.0.1"},
+		{"mysql IPv6 loopback only", DatabaseMySQL, nil, []string{"mysqld", "--bind-address=::1"}, 0, "not on 127.0.0.1"},
+		{"mongo IPv6 loopback only", DatabaseMongoDB, nil, []string{"mongod", "--ipv6", "--bind_ip", "::1"}, 0, "not on 127.0.0.1"},
 		{"pg listen elsewhere", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=10.0.0.5"}, 0, "listens"},
 		{"pg -h elsewhere", DatabasePostgres, nil, []string{"postgres", "-h", "10.0.0.5"}, 0, "listens"},
 		{"pg socket moved", DatabasePostgres, nil, []string{"postgres", "-c", "unix_socket_directories=/tmp/x"}, 0, "socket"},

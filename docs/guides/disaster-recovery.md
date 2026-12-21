@@ -266,7 +266,7 @@ Instead of a throwaway container, a drill can replay a database backup into a co
 2. Under **Drill targets** on the Disaster Recovery page, choose the container (containers Vault would refuse are listed but greyed out, with the reason), tick the box confirming its data is replaced on every drill, and select **Add drill target**.
 3. Edit the Job, open the database container, and under its Database Dump choose the target in **Restore Drill target**.
 
-Vault refuses a container a Job backs up, one using the `host` network or another container's network, one of another database, a MySQL or MariaDB container without a root password it can read, one whose data folder is a share or appdata root or is shared with another container, and a Redis or Valkey server with AOF on.
+Vault refuses a container a Job backs up, one created with `--rm` (stopping it for the drill would delete it), one whose server does not listen on 127.0.0.1 (IPv6-only listeners included), one using the `host` network or another container's network, one of another database, a MySQL or MariaDB container without a root password it can read, one whose data folder is a share or appdata root or is shared with another container, and a Redis or Valkey server with AOF on.
 
 Vault also refuses data that another container mounts, because an app of that container would see the drill replace it. For a container a Job backs up, the rule is:
 
