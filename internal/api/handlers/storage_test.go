@@ -20,6 +20,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/ws"
@@ -873,6 +874,28 @@ func TestStorageDelete_DeleteFilesInUseRefusedBeforeCleanup(t *testing.T) {
 	}
 	if _, err := h.db.GetStorageDestination(destID); err != nil {
 		t.Errorf("destination deleted despite 409: %v", err)
+	}
+}
+
+// A Destination held by a Backup Run, import or sync (ADR 0006) is not
+// deleted, even when forced, so nothing records a Restore Point on it as it
+// goes away (#857, Greptile review of #962).
+func TestStorageDelete_RefusesHeldDestination(t *testing.T) {
+	t.Parallel()
+	h, destID := newDedupStorageHandler(t, false)
+	idStr := strconv.FormatInt(destID, 10)
+
+	release := maintlock.HoldDestination(h.db, destID)
+	w := httptest.NewRecorder()
+	r := reqWithID(http.MethodDelete, "/api/v1/storage/"+idStr+"?force=true", idStr, nil)
+	r.URL.RawQuery = "force=true"
+	h.Delete(w, r)
+	release()
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "in use") {
+		t.Fatalf("status = %d, body %s; want 409 in use", w.Code, w.Body.String())
+	}
+	if _, err := h.db.GetStorageDestination(destID); err != nil {
+		t.Fatalf("held Destination was deleted: %v", err)
 	}
 }
 

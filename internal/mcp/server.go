@@ -20,6 +20,7 @@ import (
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
+	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/notify"
 	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -909,8 +910,14 @@ func (s *MCPServer) addDeleteStorageTool() {
 		if err != nil {
 			return nil, nil, fmt.Errorf("checking secondary dependent jobs: %w", err)
 		}
-		// Checked inside the delete transaction, so a Restore Point recorded
-		// concurrently still blocks the delete (#857).
+		// Claim the Destination (ADR 0006) so no run, import or sync holding it
+		// records a Restore Point while it goes away, and count inside the delete
+		// transaction so a point recorded just before still blocks it (#857).
+		release, claimed := maintlock.TryExclusiveDestination(s.db, input.ID)
+		if !claimed {
+			return nil, nil, fmt.Errorf("cannot delete storage %d: it is in use by a backup, import or maintenance task; try again when it finishes", input.ID)
+		}
+		defer release()
 		if err := s.db.DeleteStorageDestinationUnlessInUse(input.ID); err != nil {
 			var inUse *db.StorageDestinationInUseError
 			if errors.As(err, &inUse) {

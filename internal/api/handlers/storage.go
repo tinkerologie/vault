@@ -22,6 +22,7 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -374,6 +375,17 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 			cleanupErr = err
 		}
 	}
+
+	// Claim the Destination exclusively (ADR 0006) for the record delete, so
+	// no Backup Run, import or replication sync holding it can record a
+	// Restore Point on it while it goes away. The file cleanup above takes
+	// the same claim itself, so it is taken only after the cleanup.
+	release, claimed := maintlock.TryExclusiveDestination(h.db, id)
+	if !claimed {
+		respondError(w, http.StatusConflict, "storage destination is in use by a backup, import or maintenance task; try again when it finishes")
+		return
+	}
+	defer release()
 
 	// Forced delete with dependents: disable them and clear the reference
 	// before the destination row disappears. Leaving them enabled pointed a

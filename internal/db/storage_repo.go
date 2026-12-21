@@ -370,10 +370,10 @@ func (e *StorageDestinationInUseError) Error() string {
 // DeleteStorageDestinationUnlessInUse deletes the destination only when no Job
 // uses it as Primary and it holds no Restore Points. The check runs inside the
 // delete's write transaction (the writer DSN uses _txlock=immediate), so a
-// backup or import that records its first Restore Point concurrently either
-// commits before the check and is counted, or waits until the delete is done
-// and then fails on the missing Destination. It never leaves a point behind on
-// a deleted Destination. Returns *StorageDestinationInUseError when refused.
+// Restore Point committed before the delete is always counted. Callers also
+// hold maintlock.TryExclusiveDestination, so no Backup Run, import or sync
+// holding the Destination can record one while it is deleted.
+// Returns *StorageDestinationInUseError when refused.
 func (d *DB) DeleteStorageDestinationUnlessInUse(id int64) error {
 	return d.deleteStorageDestination(id, true)
 }
