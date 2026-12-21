@@ -16,11 +16,11 @@ import (
 	"github.com/tinkerologie/vault/internal/ws"
 )
 
-// Fan-out Backup Run gaps from the single-Destination path (#954, spec #951).
+// Fan-out Backup Run gaps closed against the old single-Destination path (#954, spec #951).
 
 // TestMultiDestMissingDedupParentManifestFallsBackToFull: when a Deduplicated
-// Destination's parent manifest for an item is gone, the single path chunks
-// the item fully. Fan-out must do the same instead of failing the item.
+// Destination's parent manifest for an item is gone, the item is chunked
+// fully instead of failing it.
 func TestMultiDestMissingDedupParentManifestFallsBackToFull(t *testing.T) {
 	r, d, _ := setupTestRunner(t)
 	r.serverKey = bytes.Repeat([]byte{0x42}, 32)
@@ -126,7 +126,7 @@ func TestMultiDestVMItemResultCarriesChainMetadata(t *testing.T) {
 }
 
 // TestNoteCapturedChainMetaZFS: a ZFS item result records its dataset,
-// snapshot and backup type, as the single path's captureZFSResult does.
+// snapshot and backup type.
 func TestNoteCapturedChainMetaZFS(t *testing.T) {
 	c := capturedItemEntry{
 		engineItem: engine.BackupItem{Name: "tank", Type: "zfs", Settings: map[string]any{"dataset": "pool/tank"}},
@@ -153,8 +153,8 @@ func TestNoteCapturedChainMetaZFS(t *testing.T) {
 }
 
 // TestMultiDestDedupUnchangedItemFromManifests: on Deduplicated Destinations
-// an item is unchanged when its new manifest matches the parent's, as the
-// single path decides with chunkedItemUnchanged.
+// an item is unchanged when its new manifest matches the parent's
+// (chunkedItemUnchanged).
 func TestMultiDestDedupUnchangedItemFromManifests(t *testing.T) {
 	r, d, _ := setupTestRunner(t)
 	r.serverKey = bytes.Repeat([]byte{0x42}, 32)

@@ -123,8 +123,8 @@ type charScenario struct {
 	mode    charMode
 	dedup   bool
 	outcome charOutcome
-	// want is per path because Destination counts differ: the single path
-	// has one Destination and fan-out two.
+	// want is per Job shape because Destination counts differ: the "single"
+	// Job has one Destination and the "fanout" Job two.
 	want map[string]charObs
 }
 

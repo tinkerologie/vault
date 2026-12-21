@@ -81,8 +81,8 @@ type capturedItemEntry struct {
 	fullCapture bool
 }
 
-// runMultiDestJob executes a Backup Run for a Job with one or more Secondary
-// Destinations (#803 / ADR 0014):
+// runBackupPipeline executes every Backup Run: one pipeline for a Job's
+// Primary and any Secondary Destinations (#803 / ADR 0014, ADR 0019):
 //
 //  1. Preflight & circuit-breaker checks run per Destination so a broken
 //     Primary does not prevent healthy Secondaries from completing.
@@ -100,7 +100,7 @@ type capturedItemEntry struct {
 //     auto-retry fires only when all Destinations fail.
 //
 // Caller holds r.mu.
-func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions) {
+func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptions) {
 	jobID := job.ID
 	targets := r.prepareFanoutTargets(job)
 
@@ -258,7 +258,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		r.setRunStatus(nil)
 		if rec := recover(); rec != nil {
 			panicMsg := redactStorageError(fmt.Sprintf("Internal error (panic): %v", rec))
-			log.Printf("runner: PANIC during multi-dest job %d run %d: %s", jobID, runID, panicMsg)
+			log.Printf("runner: PANIC during job %d run %d: %s", jobID, runID, panicMsg)
 			doneAt := time.Now().UTC()
 			for i := range targets {
 				t := &targets[i]
@@ -402,9 +402,9 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		stageDest.StageBesideDestination = false
 	}
 
-	// Container orchestration setup (identical to single-dest: containers stop
-	// ONCE per item / group / stop_all batch and restart immediately after
-	// capture before remote fan-out begins).
+	// Container orchestration setup: containers stop ONCE per item / group /
+	// stop_all batch and restart immediately after capture, before delivery
+	// begins.
 	var containerPlan containerOrderPlan
 	if hasContainerItems(items) {
 		containerPlan = r.resolveContainerOrder(job, items)
@@ -684,10 +684,10 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		}
 	}
 	if err := r.db.UpdateJobRun(run); err != nil {
-		log.Printf("runner: failed to update multi-dest job run %d: %v", runID, err)
+		log.Printf("runner: failed to update job run %d: %v", runID, err)
 	}
 
-	log.Printf("runner: multi-dest job %d run %d logically complete (%s, dests=%d ok / %d failed); finalizing",
+	log.Printf("runner: job %d run %d logically complete (%s, dests=%d ok / %d failed); finalizing",
 		jobID, runID, status, destSucceeded, destFailed)
 	r.setRunStatus(nil)
 
@@ -913,7 +913,7 @@ func (r *Runner) recordAllDestinationsUnavailable(job db.Job, targets []fanoutTa
 	}
 	runID, err := r.db.CreateJobRun(skipped)
 	if err != nil {
-		log.Printf("runner: failed to create multi-dest skipped run for job %d: %v", job.ID, err)
+		log.Printf("runner: failed to create skipped run for job %d: %v", job.ID, err)
 		return
 	}
 	now := time.Now().UTC()

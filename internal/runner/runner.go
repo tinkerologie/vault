@@ -951,7 +951,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 
 	// One Backup Run pipeline (#957, ADR 0019): a Job with only a Primary
 	// Destination is a fan-out run with one target.
-	r.runMultiDestJob(job, items, opts)
+	r.runBackupPipeline(job, items, opts)
 }
 
 // listLiveContainers returns the list of containers currently present on the system.

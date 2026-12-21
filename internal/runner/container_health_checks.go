@@ -10,9 +10,8 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 )
 
-// Post-backup container health checks, shared by the single-Destination and
-// fan-out Backup Run paths (#950). Health results are informational and never
-// change a run's status.
+// Post-backup container health checks of the Backup Run pipeline (#950).
+// Health results are informational and never change a run's status.
 
 // containerHealthID is the ID to health-check for a container item: the ID
 // re-resolved by name for this run when the container was recreated since
