@@ -653,10 +653,6 @@ func charDiffs(mode charMode, dedupEnabled bool, outcome charOutcome) []charDiff
 	if mode != charPerItem && !dedupEnabled && (outcome == charSuccess || outcome == charCancelled) {
 		diffs = append(diffs, charDiff{path: charPathSingle, field: "DeliveredWhileStopped", got: true, ticket: "#957"})
 	}
-	// The single path stores no Destination Outcome when its preflight fails.
-	if outcome == charAllFail {
-		diffs = append(diffs, charDiff{path: charPathSingle, field: "DestOutcomes", got: "", ticket: "#953"})
-	}
 	// Fan-out records no Restore Point for items protected before a cancel.
 	if outcome == charCancelled {
 		diffs = append(diffs, charDiff{path: charPathFanout, field: "RestorePoints", got: "0,0", ticket: "#954"})
