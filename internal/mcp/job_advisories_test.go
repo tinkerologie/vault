@@ -176,3 +176,32 @@ func TestMCPJobAdvisoriesMatchREST(t *testing.T) {
 		t.Fatalf("missing destination advisories = %+v, want nil", adv)
 	}
 }
+
+// get_job shares the REST advisory for Restore Points left on a Destination
+// the Job no longer backs up to (#857).
+func TestMCPGetJobAdvisesRestorePointsOnFormerDestination(t *testing.T) {
+	session, d := setupTest(t)
+	ctx := context.Background()
+	oldID, _ := d.CreateStorageDestination(db.StorageDestination{Name: "old-nas", Type: "local", Config: `{"path":"/tmp/old"}`})
+	newID, _ := d.CreateStorageDestination(db.StorageDestination{Name: "new-nas", Type: "local", Config: `{"path":"/tmp/new"}`})
+	jobID, err := d.CreateJob(db.Job{Name: "moved", StorageDestID: oldID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, _ := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"})
+	if _, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, BackupType: "full", StoragePath: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE jobs SET storage_dest_id = ? WHERE id = ?`, newID, jobID); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Advisories []handlers.JobAdvisory `json:"advisories"`
+	}
+	if err := json.Unmarshal([]byte(callTool(t, session, ctx, "get_job", map[string]any{"id": jobID})), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Advisories) != 1 || got.Advisories[0].Code != "restore_points_on_former_destination" {
+		t.Fatalf("advisories = %+v", got.Advisories)
+	}
+}

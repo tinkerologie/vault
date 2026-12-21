@@ -99,13 +99,19 @@ func TestJobsAndStorageMultiDestREST(t *testing.T) {
 	}
 
 	// 5. Seed a Restore Point on Secondary, then DELETE /api/v1/storage/{secID}:
-	//    detaches without disabling the Job AND preserves the Restore Point!
+	//    refused while it holds the Restore Point (#857); forced, it detaches
+	//    without disabling the Job AND preserves the Restore Point!
 	runID, _ := d.CreateJobRun(db.JobRun{JobID: created.ID, Status: "completed", BackupType: "full"})
 	secRPID, _ := d.CreateRestorePoint(db.RestorePoint{
 		JobRunID: runID, JobID: created.ID, StorageDestID: secID, BackupType: "full", StoragePath: "rest-multi-job/r1",
 	})
+	wDelSecRefused := httptest.NewRecorder()
+	sh.Delete(wDelSecRefused, withURLParam(httptest.NewRequest(http.MethodDelete, "/api/v1/storage/x", nil), "id", idStr(secID)))
+	if wDelSecRefused.Code != http.StatusConflict {
+		t.Fatalf("DELETE secondary dest holding a Restore Point without force = %d, want 409", wDelSecRefused.Code)
+	}
 	wDelSec := httptest.NewRecorder()
-	sh.Delete(wDelSec, withURLParam(httptest.NewRequest(http.MethodDelete, "/api/v1/storage/x", nil), "id", idStr(secID)))
+	sh.Delete(wDelSec, withURLParam(httptest.NewRequest(http.MethodDelete, "/api/v1/storage/x?force=true", nil), "id", idStr(secID)))
 	if wDelSec.Code != http.StatusOK {
 		t.Fatalf("DELETE secondary-only dest status = %d, body = %s", wDelSec.Code, wDelSec.Body.String())
 	}

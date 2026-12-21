@@ -342,13 +342,17 @@ func (d *DB) CountAllJobsByStorageDestID(storageDestID int64) (int, error) {
 // detached Secondary Restore Points).
 func (d *DB) CountRestorePointsByStorageDestID(storageDestID int64) (int, error) {
 	var count int
-	err := d.QueryRow(`
+	err := d.QueryRow(countRestorePointsByStorageDestSQL, storageDestID).Scan(&count)
+	return count, err
+}
+
+// countRestorePointsByStorageDestSQL counts the Restore Points whose effective
+// Destination (their own, or their Job's for unbackfilled rows) is the bound id.
+const countRestorePointsByStorageDestSQL = `
 		SELECT COUNT(*)
 		  FROM restore_points rp
 		  LEFT JOIN jobs j ON j.id = rp.job_id
-		 WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) = ?`, storageDestID).Scan(&count)
-	return count, err
-}
+		 WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) = ?`
 
 // ListRestorePointsForDest returns all Restore Points for a (Job, Destination)
 // pair, newest first.

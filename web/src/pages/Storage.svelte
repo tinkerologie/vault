@@ -40,6 +40,7 @@
     primaryJobs: [],
     secondaryJobCount: 0,
     secondaryJobs: [],
+    restorePointCount: 0,
   })
   let confirmDelete = $state(emptyConfirmDelete())
   // Deleting the backup files too needs the typed word (#689).
@@ -394,6 +395,7 @@
     let primaryJobs = []
     let secondaryJobCount = 0
     let secondaryJobs = []
+    let restorePointCount = 0
     try {
       const result = await api.getDependentJobs(id)
       primaryJobs = Array.isArray(result?.primary_jobs)
@@ -402,6 +404,7 @@
       primaryJobCount = result?.primary_job_count ?? result?.job_count ?? primaryJobs.length
       secondaryJobs = Array.isArray(result?.secondary_jobs) ? result.secondary_jobs : []
       secondaryJobCount = result?.secondary_job_count ?? secondaryJobs.length
+      restorePointCount = result?.restore_point_count ?? 0
     } catch { /* ignore */ }
     deleteWord = ''
     confirmDelete = {
@@ -413,15 +416,16 @@
       primaryJobs,
       secondaryJobCount,
       secondaryJobs,
+      restorePointCount,
     }
   }
 
   async function doDeleteStorage() {
-    const { id, deleteFiles, primaryJobCount } = confirmDelete
+    const { id, deleteFiles, primaryJobCount, restorePointCount } = confirmDelete
     if (deleteFiles && deleteWord !== 'DELETE') return
     confirmDelete = emptyConfirmDelete()
     try {
-      const res = await api.deleteStorage(id, { deleteFiles, force: primaryJobCount > 0 })
+      const res = await api.deleteStorage(id, { deleteFiles, force: primaryJobCount > 0 || restorePointCount > 0 })
       if (res?.cleanup_error) {
         // The record is gone but some backup files could not be removed
         // (or were refused as not Vault-managed, #514).
@@ -1030,6 +1034,12 @@
         {#if confirmDelete.secondaryJobs.length > 0}
           <p class="text-xs text-text-muted mt-1">Affected jobs: {confirmDelete.secondaryJobs.map((j) => j.name).join(', ')}</p>
         {/if}
+      </div>
+    {/if}
+    {#if confirmDelete.restorePointCount > 0}
+      <div class="mt-3 p-3 bg-warning/10 border border-warning/30 rounded-lg" data-restore-points-warning>
+        <p class="text-sm text-warning font-medium flex items-center gap-1.5"><svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg> {confirmDelete.restorePointCount} Restore Point{confirmDelete.restorePointCount !== 1 ? 's are' : ' is'} stored on this destination</p>
+        <p class="text-xs text-text-dim mt-1">Without this destination, Vault can no longer restore, verify or prune {confirmDelete.restorePointCount !== 1 ? 'them' : 'it'}, even for jobs that now back up elsewhere.</p>
       </div>
     {/if}
 

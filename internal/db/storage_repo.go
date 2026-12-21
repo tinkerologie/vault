@@ -352,11 +352,51 @@ func (d *DB) CloseBreaker(destID int64) error {
 // reference the destination with ON DELETE CASCADE (dedup_*, capacity samples)
 // are cleaned up automatically.
 func (d *DB) DeleteStorageDestination(id int64) error {
+	return d.deleteStorageDestination(id, false)
+}
+
+// StorageDestinationInUseError reports why DeleteStorageDestinationUnlessInUse
+// refused: Primary Jobs still use the Destination, or Restore Points are still
+// stored on it (#857).
+type StorageDestinationInUseError struct {
+	PrimaryJobs   int
+	RestorePoints int
+}
+
+func (e *StorageDestinationInUseError) Error() string {
+	return fmt.Sprintf("storage destination in use: %d primary jobs, %d restore points", e.PrimaryJobs, e.RestorePoints)
+}
+
+// DeleteStorageDestinationUnlessInUse deletes the destination only when no Job
+// uses it as Primary and it holds no Restore Points. The check runs inside the
+// delete's write transaction (the writer DSN uses _txlock=immediate), so a
+// Restore Point committed before the delete is always counted. Callers also
+// hold maintlock.TryExclusiveDestination, so no Backup Run, import or sync
+// holding the Destination can record one while it is deleted.
+// Returns *StorageDestinationInUseError when refused.
+func (d *DB) DeleteStorageDestinationUnlessInUse(id int64) error {
+	return d.deleteStorageDestination(id, true)
+}
+
+func (d *DB) deleteStorageDestination(id int64, refuseInUse bool) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return fmt.Errorf("delete storage destination: begin transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
+
+	if refuseInUse {
+		var inUse StorageDestinationInUseError
+		if err := tx.QueryRow("SELECT COUNT(*) FROM jobs WHERE storage_dest_id = ?", id).Scan(&inUse.PrimaryJobs); err != nil {
+			return fmt.Errorf("delete storage destination: count primary jobs: %w", err)
+		}
+		if err := tx.QueryRow(countRestorePointsByStorageDestSQL, id).Scan(&inUse.RestorePoints); err != nil {
+			return fmt.Errorf("delete storage destination: count restore points: %w", err)
+		}
+		if inUse.PrimaryJobs > 0 || inUse.RestorePoints > 0 {
+			return &inUse
+		}
+	}
 
 	if _, err := tx.Exec("DELETE FROM job_destinations WHERE storage_dest_id = ?", id); err != nil {
 		return fmt.Errorf("delete storage destination: detach secondary job destinations: %w", err)

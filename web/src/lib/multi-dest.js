@@ -405,3 +405,32 @@ export function collectRestorePointDestinations(points, storageList = [], jobs =
     return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
   })
 }
+
+/**
+ * Lists the Destinations that would keep a Job's Restore Points after the
+ * edit (#857): those the Job targeted when the form opened (`savedDestIds`)
+ * that are neither the edited Primary nor an edited Secondary. Destinations
+ * the Job had already left are not news to this edit and are skipped.
+ *
+ * @param {Array<{storage_dest_id: number, storage_dest_name?: string, restore_point_count: number}> | null | undefined} held
+ *   `restore_point_destinations` from `GET /jobs/{id}`
+ * @param {number} primaryId edited Primary Destination
+ * @param {Array<{storage_dest_id: number}> | null | undefined} secondaries edited Secondary Destinations
+ * @param {Array<{id: number, name: string}> | null | undefined} storageList
+ * @param {number[] | null | undefined} savedDestIds the Job's saved Primary and Secondary ids
+ * @returns {Array<{id: number, name: string, count: number}>}
+ */
+export function restorePointsLeftBehind(held, primaryId, secondaries, storageList, savedDestIds) {
+  if (!Array.isArray(held) || !Array.isArray(savedDestIds)) return []
+  const saved = new Set(savedDestIds.map(Number))
+  const kept = new Set([Number(primaryId) || 0, ...(secondaries || []).map((s) => Number(s?.storage_dest_id) || 0)])
+  const out = []
+  for (const h of held) {
+    const id = Number(h?.storage_dest_id) || 0
+    const count = Number(h?.restore_point_count) || 0
+    if (id <= 0 || count <= 0 || !saved.has(id) || kept.has(id)) continue
+    const name = h.storage_dest_name || (storageList || []).find((s) => s.id === id)?.name || `Destination ${id}`
+    out.push({ id, name, count })
+  }
+  return out
+}

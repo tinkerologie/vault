@@ -234,4 +234,44 @@ describe('Jobs page — Multi-Destination Fan-Out (#803)', () => {
     const [, payload] = api.updateJob.mock.calls[0]
     expect('secondary_destinations' in payload).toBe(false)
   })
+
+  it('warns when a Destination change leaves Restore Points behind and still saves (#857)', async () => {
+    api.getJob.mockResolvedValueOnce({
+      job: standardJob,
+      items: standardJob.items,
+      restore_point_destinations: [
+        { storage_dest_id: 10, storage_dest_name: 'Local Pool', restore_point_count: 3 },
+        { storage_dest_id: 20, storage_dest_name: 'Offsite S3', restore_point_count: 1 },
+      ],
+    })
+
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Nightly Docker' }))
+    await screen.findByRole('button', { name: 'Remove secondary destination: Offsite S3' })
+    expect(document.querySelector('[data-restore-points-left-warning]')).toBeNull()
+
+    await fireEvent.change(screen.getByLabelText('Storage Destination'), { target: { value: '30' } })
+    const warn = await waitFor(() => {
+      const el = document.querySelector('[data-restore-points-left-warning]')
+      expect(el).not.toBeNull()
+      return el
+    })
+    expect(warn.getAttribute('role')).toBe('status')
+    expect(warn.textContent).toContain('3 Restore Points stay on Local Pool')
+    expect(warn.textContent).not.toContain('Offsite S3')
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Remove secondary destination: Offsite S3' }))
+    await waitFor(() => {
+      expect(warn.textContent).toContain('1 Restore Point stays on Offsite S3')
+    })
+    expect(warn.textContent).toContain('restore them from there')
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Save Changes$/i }))
+    await waitFor(() => {
+      expect(api.updateJob).toHaveBeenCalledTimes(1)
+    })
+    const [, payload] = api.updateJob.mock.calls[0]
+    expect(payload.storage_dest_id).toBe(30)
+    expect('restore_point_destinations' in payload).toBe(false)
+  })
 })
