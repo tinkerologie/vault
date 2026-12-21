@@ -633,7 +633,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	}
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := r.holdFanoutDestinations(cancelCtx, []*fanoutTarget{{dest: db.StorageDestination{ID: 0}}, {dest: prim}}); err == nil {
+	if _, err := r.holdFanoutDestinations(cancelCtx, 0, []*fanoutTarget{{dest: db.StorageDestination{ID: 0}}, {dest: prim}}); err == nil {
 		t.Fatalf("expected holdFanoutDestinations to fail on cancelled ctx with held exclusive lock")
 	}
 	releaseExcl()

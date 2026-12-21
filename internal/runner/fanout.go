@@ -500,7 +500,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	// item_backup_done is sent for each item as soon as every Destination
 	// has finished it.
 	releaseDestHolds := func() {}
-	if hold, holdErr := r.holdFanoutDestinations(ctx, healthy); holdErr != nil {
+	if hold, holdErr := r.holdFanoutDestinations(ctx, runID, healthy); holdErr != nil {
 		r.failAllHealthyTargets(runID, healthy, fmt.Sprintf("cancelled waiting for destination maintenance lock: %v", holdErr))
 	} else {
 		var once sync.Once
@@ -1269,9 +1269,12 @@ func (p *fanoutItemProgress) sentStatuses() map[fanoutItemKey]string {
 	return maps.Clone(p.sent)
 }
 
-func (r *Runner) holdFanoutDestinations(ctx context.Context, healthy []*fanoutTarget) (func(), error) {
+// holdFanoutDestinations holds every healthy Destination's shared
+// maintenance lock in ascending ID order. When maintenance (garbage
+// collection or a deletion) holds one, the run logs that it is waiting.
+func (r *Runner) holdFanoutDestinations(ctx context.Context, runID int64, healthy []*fanoutTarget) (func(), error) {
 	seen := make(map[int64]struct{}, len(healthy))
-	ids := make([]int64, 0, len(healthy))
+	targets := make([]*fanoutTarget, 0, len(healthy))
 	for _, t := range healthy {
 		if t.dest.ID <= 0 {
 			continue
@@ -1280,17 +1283,27 @@ func (r *Runner) holdFanoutDestinations(ctx context.Context, healthy []*fanoutTa
 			continue
 		}
 		seen[t.dest.ID] = struct{}{}
-		ids = append(ids, t.dest.ID)
+		targets = append(targets, t)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	releases := make([]func(), 0, len(ids))
+	sort.Slice(targets, func(i, j int) bool { return targets[i].dest.ID < targets[j].dest.ID })
+	releases := make([]func(), 0, len(targets))
 	releaseAll := func() {
 		for i := len(releases) - 1; i >= 0; i-- {
 			releases[i]()
 		}
 	}
-	for _, id := range ids {
-		rel, err := maintlock.HoldDestinationContext(ctx, r.db, id)
+	// A context that is already done makes HoldDestinationContext a single
+	// try, so the wait is logged only when there is one.
+	tryCtx, cancelTry := context.WithCancel(ctx)
+	cancelTry()
+	for _, t := range targets {
+		rel, err := maintlock.HoldDestinationContext(tryCtx, r.db, t.dest.ID)
+		if err != nil && ctx.Err() == nil {
+			r.runLog(runID, runLogLevelInfo,
+				fmt.Sprintf("Waiting for maintenance on Destination %q to finish", t.dest.Name),
+				map[string]any{"storage_dest_id": t.dest.ID, "destination": t.dest.Name})
+			rel, err = maintlock.HoldDestinationContext(ctx, r.db, t.dest.ID)
+		}
 		if err != nil {
 			releaseAll()
 			return nil, err

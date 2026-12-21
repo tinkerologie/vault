@@ -152,6 +152,25 @@ func (h *lockStagingHarness) waitRunActive(t *testing.T, jobID int64) {
 	t.Fatalf("job %d did not start", jobID)
 }
 
+// waitRunLog waits until the Job's latest run has logged a line containing
+// text.
+func (h *lockStagingHarness) waitRunLog(t *testing.T, jobID int64, text string) {
+	t.Helper()
+	deadline := time.Now().Add(charObsTimeout)
+	for time.Now().Before(deadline) {
+		if runs, err := h.database.GetJobRuns(jobID, 1); err == nil && len(runs) == 1 {
+			entries, _ := h.database.ListRunLogEntries(context.Background(), runs[0].ID, 0, 1000)
+			for _, e := range entries {
+				if strings.Contains(e.Message, text) {
+					return
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("job %d never logged %q", jobID, text)
+}
+
 func (h *lockStagingHarness) captures() int { return int(h.backup.captures.Load()) }
 
 func TestSingleDestinationBackupRunHoldsMaintenanceLock(t *testing.T) {
@@ -207,7 +226,7 @@ func TestSingleDestinationBackupRunWaitsForExclusiveMaintenance(t *testing.T) {
 		h.r.RunJob(jobID)
 	}()
 	h.waitRunActive(t, jobID)
-	time.Sleep(300 * time.Millisecond) // several maintlock polls
+	h.waitRunLog(t, jobID, "Waiting for maintenance on Destination")
 	if n := h.captures(); n != 0 {
 		release()
 		<-done
