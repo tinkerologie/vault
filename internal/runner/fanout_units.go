@@ -289,12 +289,17 @@ func (p *fanoutRun) runUnit(ctx context.Context, u stopUnit, override string) {
 
 // noteStagingShortfall records the fallback on the Backup Run: a run-log
 // warning and a notification note naming the estimate, the free space and
-// the shortfall.
+// the shortfall. A one-item unit is captured and delivered as it would be
+// anyway, so its notice says only that it may not fit.
 func (p *fanoutRun) noteStagingShortfall(u stopUnit, estimate int64, free uint64, shortfall int64) {
 	est, freeStr, short := format.Bytes(float64(estimate)), format.Bytes(float64(free)), format.Bytes(float64(shortfall))
-	how := "capturing and delivering it item by item"
+	how := "the capture may run out of space"
+	note := fmt.Sprintf("Stop Unit %s may not fit in staging: it needed about %s, %s was free (short by %s)",
+		u.label(), est, freeStr, short)
 	if len(u.items) > 1 {
-		how += " while it stays stopped"
+		how = "capturing and delivering it item by item while it stays stopped"
+		note = fmt.Sprintf("Stop Unit %s was delivered item by item: staging needed about %s, %s was free (short by %s)",
+			u.label(), est, freeStr, short)
 	}
 	p.r.runLog(p.runID, runLogLevelWarn,
 		fmt.Sprintf("Staging space is short for Stop Unit %s: it needs about %s but %s is free (short by %s); %s",
@@ -305,9 +310,7 @@ func (p *fanoutRun) noteStagingShortfall(u stopUnit, estimate int64, free uint64
 			"free_bytes":      free,
 			"shortfall_bytes": shortfall,
 		})
-	p.stagingNotes = append(p.stagingNotes,
-		fmt.Sprintf("Stop Unit %s was delivered item by item: staging needed about %s, %s was free (short by %s)",
-			u.label(), est, freeStr, short))
+	p.stagingNotes = append(p.stagingNotes, note)
 }
 
 // restartUnit restarts what the unit stopped. A per-item container was

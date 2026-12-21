@@ -461,3 +461,44 @@ func (s *stagedHookItem) Backup(ctx context.Context, item engine.BackupItem, des
 	s.hook(item.Name)
 	return s.charBackup.Backup(ctx, item, dest, p)
 }
+
+// A one-item Stop Unit gains nothing from the fallback, so its staging
+// notice says the item may not fit instead of claiming it was delivered
+// item by item. A multi-item unit's notice is unchanged.
+func TestNoteStagingShortfallWording(t *testing.T) {
+	r, d, _ := setupTestRunner(t)
+	jobID, err := d.CreateJob(db.Job{Name: "short-" + nextUniqueRunner(t), BackupTypeChain: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &fanoutRun{r: r, runID: runID}
+	single := stopUnit{kind: unitItem, items: []db.JobItem{ctr(charContainerA, 0, "")}}
+	group := stopUnit{kind: unitGroup, group: "stack", items: []db.JobItem{ctr(charContainerA, 0, ""), ctr(charContainerB, 1, "")}}
+
+	p.noteStagingShortfall(single, 1200, 1000, 200)
+	p.noteStagingShortfall(group, 1200, 1000, 200)
+
+	if len(p.stagingNotes) != 2 {
+		t.Fatalf("staging notes = %q, want 2", p.stagingNotes)
+	}
+	if strings.Contains(p.stagingNotes[0], "item by item") || !strings.Contains(p.stagingNotes[0], "may not fit") {
+		t.Errorf("one-item note = %q, want it to say the item may not fit", p.stagingNotes[0])
+	}
+	if !strings.Contains(p.stagingNotes[1], "delivered item by item") {
+		t.Errorf("group note = %q, want item by item", p.stagingNotes[1])
+	}
+	entries, err := d.ListRunLogEntries(context.Background(), runID, 0, 100)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("run log = %+v, %v; want 2 entries", entries, err)
+	}
+	if strings.Contains(entries[0].Message, "item by item") {
+		t.Errorf("one-item warning = %q, want no item-by-item claim", entries[0].Message)
+	}
+	if !strings.Contains(entries[1].Message, "item by item while it stays stopped") {
+		t.Errorf("group warning = %q, want item by item while it stays stopped", entries[1].Message)
+	}
+}
