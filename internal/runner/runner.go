@@ -490,10 +490,12 @@ func (r *Runner) CancelJob(jobID int64) error {
 
 	// Recheck the exact owner because a later run of the same Job may
 	// have started after the queue/status decision.
+	// A run seen before it was recorded (RunID 0) may have been recorded
+	// since: its cancel then passes to the recorded run (#971).
 	r.cancelMu.Lock()
 	r.statusMu.Lock()
-	if r.cancelFn == nil || r.cancellingJobID != jobID ||
-		r.currentRun == nil || r.currentRun.RunID != runningRunID || r.cancellingRunID != runningRunID {
+	if r.cancelFn == nil || r.cancellingJobID != jobID || r.currentRun == nil ||
+		r.currentRun.RunID != r.cancellingRunID || (runningRunID != 0 && r.cancellingRunID != runningRunID) {
 		r.statusMu.Unlock()
 		r.cancelMu.Unlock()
 		return fmt.Errorf("job %d cannot be cancelled", jobID)
@@ -503,6 +505,7 @@ func (r *Runner) CancelJob(jobID int64) error {
 		r.cancelMu.Unlock()
 		return errors.New("a Restore Request run requires the signed-in Unraid operator action")
 	}
+	runningRunID = r.cancellingRunID
 	// Mark the operator cancel before waking the worker so it classifies
 	// this as an operator cancel instead of scheduling a stall retry.
 	r.currentRun.Cancelling = true
@@ -980,12 +983,17 @@ func (r *Runner) listLiveContainers() ([]engine.BackupItem, error) {
 // auto-prunes absent containers past the grace period (#324), and records a
 // failed run, with a failed Destination Outcome for each target, when every
 // configured item is missing (#138, #951). Returns ok=false when the run was
-// terminated by the all-items-missing guard.
-func (r *Runner) filterStaleItems(job db.Job, items []db.JobItem, backupType string, opts runOptions, targets []fanoutTarget) ([]db.JobItem, bool) {
+// terminated by the all-items-missing guard, or when ctx was cancelled first,
+// in which case it records nothing (#971).
+func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.JobItem, backupType string, opts runOptions, targets []fanoutTarget) ([]db.JobItem, bool) {
 	jobID := job.ID
 	originalItemCount := len(items)
 	var staleNames []string
 	inv := r.gatherInventory()
+	if ctx.Err() != nil {
+		// Cancelled while reading the inventory: record nothing (#971).
+		return nil, false
+	}
 	var staleIDs, reappearedIDs []int64
 	var staleInfo []map[string]any
 	kept := items[:0]
@@ -1049,6 +1057,11 @@ func (r *Runner) filterStaleItems(job db.Job, items []db.JobItem, backupType str
 			"All %d configured backup target(s) are missing from this server and were skipped: %s. Nothing was backed up.",
 			originalItemCount, strings.Join(staleNames, ", "))
 		log.Printf("runner: job %d: %s", jobID, errMsg)
+		// The failed run ends the run: from here CancelJob no longer
+		// reaches it, and a cancel that already landed records nothing.
+		if !r.withdrawRunStartCancel(ctx) {
+			return nil, false
+		}
 		failed := db.JobRun{
 			JobID:        job.ID,
 			Status:       "failed",
