@@ -3,7 +3,9 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -162,6 +164,57 @@ func TestDrillTargetRepoErrors(t *testing.T) {
 	} {
 		if err == nil || errors.Is(err, ErrNotFound) {
 			t.Errorf("%s on a closed database = %v", name, err)
+		}
+	}
+}
+
+// Designating a Drill Target and a Job claiming the same container are
+// mutually exclusive whatever the path, and concurrently exactly one wins
+// (#856).
+func TestDrillTargetAndJobItemAreExclusive(t *testing.T) {
+	ctx := context.Background()
+	target := func(name string) DrillTarget {
+		return DrillTarget{ContainerName: name, ContainerID: "id-" + name, DBKind: "postgres", ConfirmedAt: time.Now()}
+	}
+	item := func(jobID int64, name string) JobItem {
+		return JobItem{JobID: jobID, ItemType: "container", ItemName: name, ItemID: "id-" + name}
+	}
+	d := openDrillDB(t)
+	jobID, _, _ := seedDrillJob(t, d, "apps")
+
+	if _, err := d.AddDrillTarget(ctx, target("pg-drill")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddJobItem(item(jobID, "pg-drill")); !errors.Is(err, ErrContainerIsDrillTarget) {
+		t.Fatalf("job item for a target = %v", err)
+	}
+	if _, _, err := d.UpdateJobWithItems(ctx, jobID, Job{Name: "apps", BackupTypeChain: "full"}, []JobItem{item(jobID, "pg-drill")}, nil); !errors.Is(err, ErrContainerIsDrillTarget) {
+		t.Fatalf("job save with a target = %v", err)
+	}
+	// A folder item of the same name is not a claim on the container.
+	if _, err := d.AddJobItem(JobItem{JobID: jobID, ItemType: "folder", ItemName: "pg-drill", ItemID: "/mnt/x"}); err != nil {
+		t.Fatalf("folder item = %v", err)
+	}
+	if _, err := d.AddJobItem(item(jobID, "postgres")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddDrillTarget(ctx, target("postgres")); !errors.Is(err, ErrDrillTargetBackedUp) {
+		t.Fatalf("target for a backed-up container = %v", err)
+	}
+
+	for i := range 20 {
+		name := fmt.Sprintf("race-%d", i)
+		var wg sync.WaitGroup
+		var targetErr, itemErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); _, targetErr = d.AddDrillTarget(ctx, target(name)) }()
+		go func() { defer wg.Done(); _, itemErr = d.AddJobItem(item(jobID, name)) }()
+		wg.Wait()
+		if (targetErr == nil) == (itemErr == nil) {
+			t.Fatalf("round %d: target %v, item %v; want exactly one to succeed", i, targetErr, itemErr)
+		}
+		if targetErr != nil && !errors.Is(targetErr, ErrDrillTargetBackedUp) || itemErr != nil && !errors.Is(itemErr, ErrContainerIsDrillTarget) {
+			t.Fatalf("round %d: target %v, item %v", i, targetErr, itemErr)
 		}
 	}
 }

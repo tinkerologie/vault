@@ -484,6 +484,16 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 		{"free space unknown", func(_ *targetDocker, _ *DumpDrillRequest, _ string) {
 			setTargetFreeSpace(func(string) (uint64, error) { return 0, errors.New("statfs failed") })
 		}, DumpDrillSkipped, "free space"},
+		{"a port Vault cannot read", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Config.Cmd = []string{"postgres", "-c", "port=${PORT}"}
+		}, DumpDrillSkipped, "port"},
+		{"a MySQL config folder", func(d *targetDocker, req *DumpDrillRequest, _ string) {
+			d.target.Config.Image = "mariadb:11"
+			d.target.Config.Env = []string{"MARIADB_ROOT_PASSWORD=r00t-pw"}
+			d.target.Mounts[0].Destination = "/var/lib/mysql"
+			d.target.Mounts = append(d.target.Mounts, container.MountPoint{Type: mounttypes.TypeBind, Source: t.TempDir(), Destination: "/etc/mysql/conf.d"})
+			req.Kind = DatabaseMariaDB
+		}, DumpDrillSkipped, "/etc/mysql/conf.d"},
 		{"a MongoDB config file", func(d *targetDocker, req *DumpDrillRequest, _ string) {
 			d.target.Config.Image = "mongo:7"
 			d.target.Config.Cmd = []string{"mongod", "--config", "/etc/mongod.conf"}
@@ -1338,4 +1348,90 @@ func setTargetFreeSpace(fn func(string) (uint64, error)) {
 		fn = defaultTargetFreeSpace
 	}
 	targetFreeSpace = fn
+}
+
+// The port a target's server listens on is read from its command line and
+// environment, and anything Vault cannot be sure of is refused (#856).
+func TestTargetServerPort(t *testing.T) {
+	cases := []struct {
+		name string
+		kind DatabaseKind
+		env  []string
+		args []string
+		port int
+		why  string
+	}{
+		{"pg default", DatabasePostgres, nil, []string{"docker-entrypoint.sh", "postgres"}, 0, ""},
+		{"pg -c port=", DatabasePostgres, nil, []string{"postgres", "-c", "port=5433"}, 5433, ""},
+		{"pg -p", DatabasePostgres, nil, []string{"postgres", "-p", "5434"}, 5434, ""},
+		{"pg -pN", DatabasePostgres, nil, []string{"postgres", "-p5435"}, 5435, ""},
+		{"pg --port=", DatabasePostgres, nil, []string{"postgres", "--port=5436"}, 5436, ""},
+		{"pg shell form", DatabasePostgres, nil, []string{"sh", "-c", "exec postgres -c port=5437"}, 5437, ""},
+		{"pg PGPORT", DatabasePostgres, []string{"PGPORT=5438"}, nil, 5438, ""},
+		{"pg flag beats env", DatabasePostgres, []string{"PGPORT=5438"}, []string{"postgres", "-c", "port=5439"}, 5439, ""},
+		{"pg bitnami", DatabasePostgres, []string{"POSTGRESQL_PORT_NUMBER=5440"}, nil, 5440, ""},
+		{"pg bad port", DatabasePostgres, nil, []string{"postgres", "-c", "port=abc"}, 0, "port"},
+		{"pg bad env port", DatabasePostgres, []string{"PGPORT=0"}, nil, 0, "port"},
+		{"pg listen all", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=*"}, 0, ""},
+		{"pg listen elsewhere", DatabasePostgres, nil, []string{"postgres", "-c", "listen_addresses=10.0.0.5"}, 0, "listens"},
+		{"pg -h elsewhere", DatabasePostgres, nil, []string{"postgres", "-h", "10.0.0.5"}, 0, "listens"},
+		{"pg socket moved", DatabasePostgres, nil, []string{"postgres", "-c", "unix_socket_directories=/tmp/x"}, 0, "socket"},
+		{"pg -k", DatabasePostgres, nil, []string{"postgres", "-k", "/tmp/x"}, 0, "socket"},
+		{"mysql default", DatabaseMySQL, nil, []string{"mysqld"}, 0, ""},
+		{"mysql --port=", DatabaseMySQL, nil, []string{"mysqld", "--port=3307"}, 3307, ""},
+		{"mysql --port N", DatabaseMariaDB, nil, []string{"mariadbd", "--port", "3308"}, 3308, ""},
+		{"mysql -P", DatabaseMariaDB, nil, []string{"mariadbd", "-P", "3309"}, 3309, ""},
+		{"mysql -PN", DatabaseMariaDB, nil, []string{"mariadbd", "-P3310"}, 3310, ""},
+		{"mysql env", DatabaseMySQL, []string{"MYSQL_TCP_PORT=3311"}, nil, 3311, ""},
+		{"mariadb bitnami", DatabaseMariaDB, []string{"MARIADB_PORT_NUMBER=3312"}, nil, 3312, ""},
+		{"mysql bad", DatabaseMySQL, nil, []string{"mysqld", "--port=99999"}, 0, "port"},
+		{"mysql no networking", DatabaseMySQL, nil, []string{"mysqld", "--skip-networking"}, 0, "TCP"},
+		{"mysql bind all", DatabaseMySQL, nil, []string{"mysqld", "--bind-address=0.0.0.0"}, 0, ""},
+		{"mysql bind elsewhere", DatabaseMySQL, nil, []string{"mysqld", "--bind_address=10.0.0.5"}, 0, "listens"},
+		{"mongo --port", DatabaseMongoDB, nil, []string{"mongod", "--port", "27018"}, 27018, ""},
+		{"mongo bad", DatabaseMongoDB, nil, []string{"mongod", "--port=x"}, 0, "port"},
+		{"mongo bind elsewhere", DatabaseMongoDB, nil, []string{"mongod", "--bind_ip", "10.0.0.5"}, 0, "listens"},
+		{"mongo bind localhost too", DatabaseMongoDB, nil, []string{"mongod", "--bind_ip", "localhost,10.0.0.5"}, 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			port, why := targetServerPort(tc.kind, tc.env, tc.args)
+			if port != tc.port || (tc.why == "") != (why == "") || !strings.Contains(why, tc.why) {
+				t.Fatalf("port = %d, %q; want %d, %q", port, why, tc.port, tc.why)
+			}
+		})
+	}
+}
+
+// A target on another port is reached on it: PostgreSQL through PGPORT
+// (socket and TCP alike), MySQL and MariaDB through --port (#856).
+func TestDrillIntoTargetUsesItsPort(t *testing.T) {
+	t.Run("postgres", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.target.Config.Cmd = []string{"postgres", "-c", "port=5433"}
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillPassed {
+			t.Fatalf("result = %+v", res)
+		}
+		for _, c := range d.execs {
+			if !slices.Contains(c.Env, "PGPORT=5433") {
+				t.Errorf("exec %v without PGPORT", c.Cmd)
+			}
+		}
+	})
+	t.Run("mariadb", func(t *testing.T) {
+		d := newTargetDocker(t, "mariadb:11", []string{"MARIADB_ROOT_PASSWORD=r00t-target"}, targetData(t), "/var/lib/mysql")
+		d.target.Config.Cmd = []string{"mariadbd", "--port=3307"}
+		req := targetRequest(t, "SELECT 1;\n")
+		req.Kind = DatabaseMariaDB
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+		if res.Status != DumpDrillPassed {
+			t.Fatalf("result = %+v", res)
+		}
+		for _, c := range d.execs {
+			if !slices.Contains(c.Cmd, "--port=3307") {
+				t.Errorf("exec %v without the port", c.Cmd)
+			}
+		}
+	})
 }

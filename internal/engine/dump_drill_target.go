@@ -122,8 +122,11 @@ var errDrillTargetMissing = errors.New("drill target missing")
 type drillTargetPlan struct {
 	id, name string
 	kind     DatabaseKind
-	image    string
-	running  bool
+	// port is the SQL or MongoDB server's port when it is not the default
+	// (0): the drill's clients are pointed at it.
+	port    int
+	image   string
+	running bool
 	// endpoints are the network endpoint settings to put back after the
 	// drill, read before the target is stopped: Docker 29 reports no MAC
 	// address for a stopped container, configured or not.
@@ -285,6 +288,14 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 			return p, errors.New(why)
 		}
 		p.dataDir = dir
+		if p.kind != DatabasePostgres {
+			if why := mysqlConfigMount(c.Mounts); why != "" {
+				return p, errors.New(why)
+			}
+		}
+		if p.port, why = targetServerPort(p.kind, env, args); why != "" {
+			return p, errors.New(why)
+		}
 	case DatabaseMongoDB:
 		p.mongo = MongoConnectionFor(env, args)
 		dir, why := targetDataDir(p.kind, env, args)
@@ -292,6 +303,13 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 			return p, errors.New(why)
 		}
 		p.dataDir = dir
+		port, why := targetServerPort(p.kind, env, args)
+		if why != "" {
+			return p, errors.New(why)
+		}
+		if port != 0 {
+			p.mongo.Port = port
+		}
 	default:
 		p.redisConn = RedisConnectionFor(p.kind, env, args)
 		layout, why := redisPlacementLayout(dumpReplay{Kind: p.kind, Image: c.Config.Image, Env: env, Args: args, WorkingDir: c.Config.WorkingDir}, nil, mounts)
@@ -432,6 +450,139 @@ func targetDataDir(kind DatabaseKind, env, args []string) (string, string) {
 		return "", fmt.Sprintf("its data directory %q is not an absolute path", dir)
 	}
 	return path.Clean(dir), ""
+}
+
+// targetServerPort returns the port a target's database server listens on
+// (0 for the image default), read from its command line, which wins, and its
+// environment, or why Vault cannot be sure how to reach it: a port it cannot
+// parse, a server that does not listen on loopback, or (PostgreSQL) a moved
+// socket. Ports in a config file need no reading: PostgreSQL's is in the data
+// directory the drill empties (the entrypoint writes a fresh one), and a
+// MySQL, MariaDB or MongoDB server pointed at a config file is refused.
+func targetServerPort(kind DatabaseKind, env, args []string) (int, string) {
+	tokens := argTokens(args)
+	var portText, listen string
+	var hasPort, hasListen bool
+	envNames := []string{"MONGODB_PORT_NUMBER"}
+	switch kind {
+	case DatabasePostgres:
+		envNames = []string{"PGPORT", "POSTGRESQL_PORT_NUMBER"}
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			var setting string
+			switch {
+			case tok == "-c" || tok == "-p" || tok == "-h" || tok == "-k":
+				if i+1 >= len(tokens) {
+					continue
+				}
+				i++
+				if tok == "-c" {
+					setting = tokens[i]
+				} else {
+					setting = map[string]string{"-p": "port", "-h": "listen_addresses", "-k": "unix_socket_directories"}[tok] + "=" + tokens[i]
+				}
+			case strings.HasPrefix(tok, "-c") && len(tok) > 2:
+				setting = tok[2:]
+			case strings.HasPrefix(tok, "-p") && len(tok) > 2:
+				setting = "port=" + tok[2:]
+			case strings.HasPrefix(tok, "-h") && len(tok) > 2:
+				setting = "listen_addresses=" + tok[2:]
+			case strings.HasPrefix(tok, "-k") && len(tok) > 2:
+				setting = "unix_socket_directories=" + tok[2:]
+			case strings.HasPrefix(tok, "--"):
+				setting = tok[2:]
+			default:
+				continue
+			}
+			name, value, _ := strings.Cut(setting, "=")
+			value = strings.Trim(value, `'"`)
+			switch strings.ReplaceAll(strings.ToLower(name), "-", "_") {
+			case "port":
+				portText, hasPort = value, true
+			case "listen_addresses":
+				listen, hasListen = value, true
+			case "unix_socket_directories":
+				return 0, "its server's socket is moved (" + value + "), so Vault cannot reach it"
+			}
+		}
+	case DatabaseMySQL, DatabaseMariaDB:
+		envNames = []string{"MYSQL_TCP_PORT", "MARIADB_PORT_NUMBER", "MYSQL_PORT_NUMBER"}
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			name, value, hasValue := strings.Cut(tok, "=")
+			if strings.HasPrefix(name, "--") {
+				name = "--" + strings.ReplaceAll(name[2:], "_", "-")
+			}
+			switch {
+			case name == "--skip-networking":
+				return 0, "its server does not listen on TCP (--skip-networking), so Vault cannot reach it"
+			case name == "-P" || name == "--port" || name == "--bind-address":
+				if !hasValue {
+					if i+1 >= len(tokens) {
+						continue
+					}
+					i++
+					value = tokens[i]
+				}
+				if name == "--bind-address" {
+					listen, hasListen = value, true
+				} else {
+					portText, hasPort = value, true
+				}
+			case strings.HasPrefix(tok, "-P") && len(tok) > 2:
+				portText, hasPort = tok[2:], true
+			}
+		}
+	default:
+		portText, hasPort = flagValue(tokens, "--port")
+		listen, hasListen = flagValue(tokens, "--bind_ip")
+		if slices.Contains(tokens, "--bind_ip_all") {
+			hasListen = false
+		}
+	}
+	if !hasPort {
+		for _, n := range envNames {
+			if v := envValue(env, n); v != "" {
+				portText, hasPort = v, true
+				break
+			}
+		}
+	}
+	if hasListen && !listensOnLoopback(listen) {
+		return 0, "its server listens only on " + listen + ", not on loopback, so Vault cannot reach it"
+	}
+	if !hasPort {
+		return 0, ""
+	}
+	port := portValue(strings.Trim(portText, `'"`))
+	if port == 0 {
+		return 0, fmt.Sprintf("Vault cannot tell which port its server listens on (%q)", portText)
+	}
+	return port, ""
+}
+
+// listensOnLoopback reports whether a listen-address list includes loopback.
+func listensOnLoopback(list string) bool {
+	for _, a := range strings.Split(list, ",") {
+		switch strings.Trim(strings.TrimSpace(a), `'"`) {
+		case "*", "0.0.0.0", "::", "localhost", "127.0.0.1", "::1":
+			return true
+		}
+	}
+	return false
+}
+
+// mysqlConfigMount refuses a MySQL or MariaDB target with configuration
+// mounted in: its port or data directory may be set there, which Vault does
+// not read.
+func mysqlConfigMount(mounts []container.MountPoint) string {
+	for _, m := range mounts {
+		d := path.Clean(m.Destination)
+		if d == "/etc/mysql" || strings.HasPrefix(d, "/etc/mysql/") || strings.HasPrefix(d, "/etc/my.cnf") {
+			return "it has configuration mounted at " + d + ", which may set its port or where its data is, and Vault does not read it"
+		}
+	}
+	return ""
 }
 
 // pathOverlaps reports whether a and b are the same path or one contains the
@@ -959,6 +1110,10 @@ func targetDrillEngine(p drillTargetPlan, label string) drillEngine {
 		if creds.Password != "" {
 			env = append(env, "PGPASSWORD="+creds.Password)
 		}
+		if p.port != 0 {
+			// psql and pg_isready use it for the socket and TCP alike.
+			env = append(env, "PGPORT="+strconv.Itoa(p.port))
+		}
 		eng.ready = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) error {
 			return h.execInContainer(ctx, id, []string{"sh", "-c", pgDrillReadyScript, "sh", creds.User}, env, nil, io.Discard)
 		}
@@ -988,6 +1143,9 @@ func targetDrillEngine(p drillTargetPlan, label string) drillEngine {
 		creds := p.sql
 		env := []string{"MYSQL_PWD=" + creds.Password}
 		tcp := []string{"-h", "127.0.0.1", "--protocol=tcp", "-u", creds.User}
+		if p.port != 0 {
+			tcp = append(tcp, "--port="+strconv.Itoa(p.port))
+		}
 		eng.ready = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) error {
 			return h.execInContainer(ctx, id, append([]string{"sh", "-c", mysqlAdminScript, "sh", "ping"}, tcp...), env, nil, io.Discard)
 		}

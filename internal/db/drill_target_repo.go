@@ -26,6 +26,20 @@ type DrillTarget struct {
 // Target.
 var ErrDrillTargetExists = errors.New("this container is already a drill target")
 
+// ErrDrillTargetBackedUp is returned when a Job backs the container up: a
+// drill would replace the data it backs up.
+var ErrDrillTargetBackedUp = errors.New("a Job backs this container up, and a drill would replace its data")
+
+// ErrContainerIsDrillTarget is returned when a Job item names a container
+// that is a Drill Target.
+var ErrContainerIsDrillTarget = errors.New("this container is a drill target: Restore Drills replace its data, so a Job cannot back it up")
+
+// Messages the exclusivity triggers raise (migrations.go).
+const (
+	drillTargetClaimedMarker  = "vault: container is a drill target"
+	drillTargetBackedUpMarker = "vault: container is backed up by a job"
+)
+
 // AddDrillTarget records a Drill Target. A target without a confirmation
 // time is refused.
 func (d *DB) AddDrillTarget(ctx context.Context, t DrillTarget) (int64, error) {
@@ -38,6 +52,9 @@ func (d *DB) AddDrillTarget(ctx context.Context, t DrillTarget) (int64, error) {
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return 0, ErrDrillTargetExists
+		}
+		if strings.Contains(err.Error(), drillTargetBackedUpMarker) {
+			return 0, fmt.Errorf("add drill target %q: %w", t.ContainerName, ErrDrillTargetBackedUp)
 		}
 		return 0, fmt.Errorf("add drill target %q: %w", t.ContainerName, err)
 	}

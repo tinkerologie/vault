@@ -152,7 +152,13 @@ func (h *DrillHandler) AddDrillTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := db.DrillTarget{ContainerName: info.Name, ContainerID: info.ID, DBKind: string(info.Kind), ConfirmedAt: time.Now().UTC()}
+	// The database refuses the row if a Job adopted the container while
+	// Docker was checked (auto-include or a Job save).
 	id, err := h.db.AddDrillTarget(r.Context(), target)
+	if errors.Is(err, db.ErrDrillTargetBackedUp) {
+		respondError(w, http.StatusConflict, name+" cannot be a drill target: a Job backs it up, and a drill would replace its data")
+		return
+	}
 	if errors.Is(err, db.ErrDrillTargetExists) {
 		respondError(w, http.StatusConflict, err.Error())
 		return

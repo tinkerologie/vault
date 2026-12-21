@@ -744,6 +744,18 @@ var alterMigrations = []string{
 	"ALTER TABLE restore_drill_items ADD COLUMN designated_container TEXT NOT NULL DEFAULT ''",
 	// Whether a drill item changed its Drill Target's data (#856).
 	"ALTER TABLE restore_drill_items ADD COLUMN target_changed INTEGER NOT NULL DEFAULT 0",
+	// A container is a Drill Target or a Job's container item, never both
+	// (#856). The checks run inside each write, which SQLite serialises, so
+	// a designation and a Job save or auto-include cannot both win a race.
+	`CREATE TRIGGER IF NOT EXISTS job_items_not_drill_target BEFORE INSERT ON job_items
+		WHEN NEW.item_type = 'container' AND EXISTS (SELECT 1 FROM drill_targets WHERE container_name = NEW.item_name)
+		BEGIN SELECT RAISE(ABORT, '` + drillTargetClaimedMarker + `'); END`,
+	`CREATE TRIGGER IF NOT EXISTS job_items_rename_not_drill_target BEFORE UPDATE OF item_type, item_name ON job_items
+		WHEN NEW.item_type = 'container' AND EXISTS (SELECT 1 FROM drill_targets WHERE container_name = NEW.item_name)
+		BEGIN SELECT RAISE(ABORT, '` + drillTargetClaimedMarker + `'); END`,
+	`CREATE TRIGGER IF NOT EXISTS drill_targets_not_backed_up BEFORE INSERT ON drill_targets
+		WHEN EXISTS (SELECT 1 FROM job_items WHERE item_type = 'container' AND item_name = NEW.container_name)
+		BEGIN SELECT RAISE(ABORT, '` + drillTargetBackedUpMarker + `'); END`,
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -58,5 +59,18 @@ func TestDrillTargetValidation(t *testing.T) {
 	}
 	if _, _, err := i.Create(validJob(), items); err != nil {
 		t.Fatalf("valid values rejected: %v", err)
+	}
+}
+
+// A designation that lands between the check and the write is refused by
+// the database and still reported as a validation error (#856).
+func TestSaveErrorReportsALateDrillTarget(t *testing.T) {
+	err := saveError(fmt.Errorf("insert job item: %w", fmt.Errorf("pg-drill: %w", db.ErrContainerIsDrillTarget)))
+	var ve *ValidationError
+	if !errors.As(err, &ve) || ve.Field != "items" || !errors.Is(err, db.ErrContainerIsDrillTarget) || !strings.Contains(err.Error(), "pg-drill") {
+		t.Fatalf("err = %v", err)
+	}
+	if other := errors.New("disk I/O error"); saveError(other) != other {
+		t.Fatal("an unrelated error was rewritten")
 	}
 }

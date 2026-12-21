@@ -217,3 +217,23 @@ func TestDrillTargetWriteTimeoutCoversTheDockerCheck(t *testing.T) {
 		t.Fatalf("write timeout %v does not cover the %v check", DrillTargetWriteTimeout, drillTargetCheckTimeout)
 	}
 }
+
+// A Job that adopts the container while Docker is checked wins: the
+// designation is refused with 409, not recorded beside it (#856).
+func TestAddDrillTargetLosesToAJobDuringTheCheck(t *testing.T) {
+	e := newDrillEnv(t)
+	e.h.SetDrillTargetChecker(func(_ context.Context, name string, kind engine.DatabaseKind, _ []string) (engine.DrillTargetInfo, error) {
+		if _, err := e.db.AddJobItem(db.JobItem{JobID: e.jobID, ItemType: "container", ItemName: name, ItemID: "x"}); err != nil {
+			t.Error(err)
+		}
+		return engine.DrillTargetInfo{ID: "id-" + name, Name: name, Kind: kind}, nil
+	})
+	w := httptest.NewRecorder()
+	e.h.AddDrillTarget(w, newReq("POST", "/", []byte(`{"container_name":"pg-drill","db_kind":"postgres","confirm":true}`)))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "a Job backs it up") {
+		t.Fatalf("add = %d %s", w.Code, w.Body)
+	}
+	if targets, _ := e.db.ListDrillTargets(t.Context()); len(targets) != 0 {
+		t.Fatalf("recorded %+v", targets)
+	}
+}
