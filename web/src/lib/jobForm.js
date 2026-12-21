@@ -48,7 +48,6 @@ export function configuredSections(form) {
     retry: !blank(form.retry_max_override) || !blank(form.retry_delays_override),
     anomaly: !blank(form.anomaly_sensitivity),
     concurrency: Number(form.max_parallel_uploads || 3) !== 3,
-    deferred: !!form.defer_remote_upload,
     adaptive: !!form.adaptive_enabled,
     autoInclude: !!form.auto_include_containers,
     vmShutdown:
@@ -156,7 +155,6 @@ export function sectionSummaries(form) {
     retry: retry.length ? retry.join(' · ') : 'Global default',
     anomaly: anomaly ? anomaly[0].toUpperCase() + anomaly.slice(1) : 'Global default',
     concurrency: `${Number(form.max_parallel_uploads || 3)} at once`,
-    deferred: onOff(done.deferred),
     adaptive: onOff(done.adaptive),
     autoInclude: onOff(done.autoInclude),
     vmShutdown: `${Number(form.vm_shutdown_timeout_seconds || 300)} s · ${form.vm_shutdown_failure_policy === 'abort' ? 'abort' : 'force off'}`,

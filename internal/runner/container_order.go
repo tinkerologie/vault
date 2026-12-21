@@ -285,13 +285,14 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 	if len(targets) == 0 {
 		return nil, failures
 	}
+	// Which containers are running is known only once each is inspected,
+	// so the count follows the stop, as in the run log.
 	r.broadcast(map[string]any{
 		"type":   "containers_stopping_all",
 		"job_id": job.ID,
-		"count":  len(targets),
 	})
 	r.runLog(runID, runLogLevelInfo,
-		fmt.Sprintf("Stopping %d container(s) (stop_all mode)", len(targets)), nil)
+		fmt.Sprintf("Stopping the running containers among the %d in this Stop Unit (stop_all mode)", len(targets)), nil)
 	ctl, err := r.containerCtl()
 	if err != nil {
 		for _, t := range targets {
@@ -302,7 +303,42 @@ func (r *Runner) stopAllContainers(ctx context.Context, runID int64, job db.Job,
 	defer closeContainerCtl(ctl)
 	res := ctl.StopContainersInOrder(ctx, targets)
 	maps.Copy(failures, res.Failed)
+	r.broadcast(map[string]any{
+		"type":   "containers_stopped_all",
+		"job_id": job.ID,
+		"count":  len(res.Stopped),
+	})
+	r.runLog(runID, runLogLevelInfo, stopAllStoppedMessage(targets, res, ctx.Err() != nil), nil)
 	return res.Stopped, failures
+}
+
+// stopAllStoppedMessage says how many containers a stop_all stop took down,
+// and how many it found not running. A container whose stop failed is
+// reported on its own item. After a cancel the batch stops early, so the
+// containers it never reached are not counted as not running.
+func stopAllStoppedMessage(targets []engine.ContainerStopTarget, res engine.BatchStopResult, cancelled bool) string {
+	msg := fmt.Sprintf("Stopped %d of %d container(s) in this Stop Unit (stop_all mode)", len(res.Stopped), len(targets))
+	if cancelled {
+		return msg
+	}
+	down := make(map[string]bool, len(res.Stopped))
+	for _, t := range res.Stopped {
+		down[t.Name] = true
+	}
+	notRunning := 0
+	for _, t := range targets {
+		if !down[t.Name] && res.Failed[t.Name] == nil {
+			notRunning++
+		}
+	}
+	switch notRunning {
+	case 0:
+		return msg
+	case 1:
+		return msg + "; 1 was not running"
+	default:
+		return fmt.Sprintf("%s; %d were not running", msg, notRunning)
+	}
 }
 
 // startStoppedTargets restarts targets (given in stop order) in start order,
@@ -411,21 +447,5 @@ func (r *Runner) noteContainerImageCapture(runID int64, itemName string, resEntr
 		r.runLog(runID, runLogLevelWarn,
 			fmt.Sprintf("Container %s fell back to saving image archive: %s", itemName, warn),
 			map[string]any{"item_name": itemName, "image_fallback_warning": warn})
-	}
-}
-
-// recordContainerImageResult records classic container image metadata onto the
-// run's Restore Point maps (skipped for Deduplicated Destinations, which store
-// image metadata inside chunked manifests) and logs any archive-fallback warning.
-func (r *Runner) recordContainerImageResult(runID int64, itemName string, dedupDest bool, resEntry map[string]any, result *engine.BackupResult, itemImageFormats, itemImageDigests map[string]string) {
-	if dedupDest || result == nil {
-		return
-	}
-	r.noteContainerImageCapture(runID, itemName, resEntry, result)
-	if fmtStr, ok := result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" && itemImageFormats != nil {
-		itemImageFormats[itemName] = fmtStr
-	}
-	if digestStr, ok := result.Meta[engine.MetaContainerImageDigest].(string); ok && digestStr != "" && itemImageDigests != nil {
-		itemImageDigests[itemName] = digestStr
 	}
 }

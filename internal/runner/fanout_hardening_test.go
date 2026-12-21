@@ -70,7 +70,7 @@ func TestFanoutFlashScopeChangedOnSecondaryForcesFullCapture(t *testing.T) {
 	bi := engine.BackupItem{Name: item.ItemName, Type: item.ItemType, Settings: map[string]any{}}
 	flashRuns := map[string]flash.Options{}
 
-	r.configureFanoutBackupItem(&bi, db.Job{ID: 1}, 1, item, item.ItemID, settings, []*fanoutTarget{tPrim, tSec}, nil, "", flashRuns)
+	(&fanoutRun{r: r, job: db.Job{ID: 1}, runID: 1, healthy: []*fanoutTarget{tPrim, tSec}, flashRuns: flashRuns}).configureBackupItem(&bi, item, item.ItemID, settings)
 	if _, hasChangedSince := bi.Settings["changed_since"]; hasChangedSince {
 		t.Fatalf("expected changed_since to be omitted when Secondary flash scope changed, got %v", bi.Settings["changed_since"])
 	}
@@ -120,7 +120,7 @@ func TestFanoutDedupMissingParentManifestGuardsIncremental(t *testing.T) {
 	}
 
 	// Case B: Dedup target IS earliest (even with valid manifest ID):
-	// configureFanoutBackupItem deletes changed_since (full capture), and probeParent returns nil (Fix 4).
+	// configureBackupItem deletes changed_since (full capture), and probeParent returns nil (Fix 4).
 	tDedupEarliest := &fanoutTarget{
 		dest: dedupDest,
 		bt:   backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 3, CreatedAt: now.Add(-3 * time.Hour), Metadata: string(metaWithManifest)}},
@@ -130,7 +130,7 @@ func TestFanoutDedupMissingParentManifestGuardsIncremental(t *testing.T) {
 		t.Fatalf("expected tDedupEarliest, got earliest=%v needFull=%v", earliest, needFull)
 	}
 	bi := engine.BackupItem{Name: "docs", Type: "folder", Settings: map[string]any{}}
-	r.configureFanoutBackupItem(&bi, db.Job{ID: 1}, 1, item, "/tmp", map[string]any{"path": "/tmp", "exclude_paths": []any{"*.tmp"}}, []*fanoutTarget{tClassic, tDedupEarliest}, []string{"/cache"}, "", map[string]flash.Options{})
+	(&fanoutRun{r: r, job: db.Job{ID: 1}, runID: 1, healthy: []*fanoutTarget{tClassic, tDedupEarliest}, globalExcludes: []string{"/cache"}, flashRuns: map[string]flash.Options{}}).configureBackupItem(&bi, item, "/tmp", map[string]any{"path": "/tmp", "exclude_paths": []any{"*.tmp"}})
 	if _, hasCS := bi.Settings["changed_since"]; hasCS {
 		t.Fatalf("expected changed_since deleted when earliest target is Dedup")
 	}
@@ -152,16 +152,16 @@ func TestFanoutDedupMissingParentManifestGuardsIncremental(t *testing.T) {
 		tmpDir:     stageDir,
 	}
 	// C1: ParentRP has no manifest ID -> explicit error.
-	if _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, tDedupNoManifest, false); err == nil || !strings.Contains(err.Error(), "requires parent manifest") {
+	if _, _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, tDedupNoManifest, false); err == nil || !strings.Contains(err.Error(), "requires parent manifest") {
 		t.Fatalf("expected explicit error when incremental dedup has no parent manifest, got %v", err)
 	}
 	// C2: ParentRP points to a manifest ID that does not exist in repo -> explicit load error.
-	if _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, tDedupEarliest, false); err == nil || !strings.Contains(err.Error(), "load parent manifest") {
+	if _, _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, tDedupEarliest, false); err == nil || !strings.Contains(err.Error(), "load parent manifest") {
 		t.Fatalf("expected explicit load error when parent manifest is missing from repo, got %v", err)
 	}
 	// C3: Adapter error (bad dest type) returns adapter error.
 	badDestTarget := &fanoutTarget{dest: db.StorageDestination{ID: 99, Name: "bad", Type: "unknown-driver", Config: "{}"}}
-	if _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, badDestTarget, false); err == nil || !strings.Contains(err.Error(), "adapter:") {
+	if _, _, _, _, err := r.deliverStagedItemDedup(ctx, 1, incEntry, badDestTarget, false); err == nil || !strings.Contains(err.Error(), "adapter:") {
 		t.Fatalf("expected adapter error, got %v", err)
 	}
 	// C4: Corrupt staging dir triggers chunk staged item error.
@@ -170,7 +170,7 @@ func TestFanoutDedupMissingParentManifestGuardsIncremental(t *testing.T) {
 		dbItem:     item,
 		tmpDir:     t.TempDir(), // no data.tar
 	}
-	if _, _, _, err := r.deliverStagedItemDedup(ctx, 1, fullEntryBadStage, tDedupNoManifest, false); err == nil || !strings.Contains(err.Error(), "chunk staged item") {
+	if _, _, _, _, err := r.deliverStagedItemDedup(ctx, 1, fullEntryBadStage, tDedupNoManifest, false); err == nil || !strings.Contains(err.Error(), "chunk staged item") {
 		t.Fatalf("expected chunk staged item error, got %v", err)
 	}
 }
@@ -209,7 +209,7 @@ func TestFanoutVMAndZFSDivergedAndSharedChains(t *testing.T) {
 	t1 := &fanoutTarget{dest: db.StorageDestination{ID: 1}, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 1, CreatedAt: now.Add(-2 * time.Hour), Metadata: metaVM("cp-100")}}}
 	t2 := &fanoutTarget{dest: db.StorageDestination{ID: 2}, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 2, CreatedAt: now.Add(-1 * time.Hour), Metadata: metaVM("cp-100")}}}
 	biVM := engine.BackupItem{Name: "win11", Type: "vm", Settings: map[string]any{}}
-	r.configureFanoutBackupItem(&biVM, db.Job{ID: 1, VMMode: "snapshot"}, 1, vmItem, "vm-uuid-1", map[string]any{}, []*fanoutTarget{t1, t2}, nil, "", map[string]flash.Options{})
+	(&fanoutRun{r: r, job: db.Job{ID: 1, VMMode: "snapshot"}, runID: 1, healthy: []*fanoutTarget{t1, t2}, flashRuns: map[string]flash.Options{}}).configureBackupItem(&biVM, vmItem, "vm-uuid-1", map[string]any{})
 	if biVM.Settings["backup_type"] != "incremental" || biVM.Settings["parent_checkpoint"] != "cp-100" {
 		t.Fatalf("VM shared checkpoint settings = %+v", biVM.Settings)
 	}
@@ -220,7 +220,7 @@ func TestFanoutVMAndZFSDivergedAndSharedChains(t *testing.T) {
 	// 2. VM diverged checkpoint -> forced full, no parent_checkpoint!
 	t2Diverged := &fanoutTarget{dest: db.StorageDestination{ID: 2}, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 2, CreatedAt: now.Add(-1 * time.Hour), Metadata: metaVM("cp-200")}}}
 	biVMDiv := engine.BackupItem{Name: "win11", Type: "vm", Settings: map[string]any{}}
-	r.configureFanoutBackupItem(&biVMDiv, db.Job{ID: 1, VMMode: "snapshot"}, 1, vmItem, "vm-uuid-1", map[string]any{}, []*fanoutTarget{t1, t2Diverged}, nil, "", map[string]flash.Options{})
+	(&fanoutRun{r: r, job: db.Job{ID: 1, VMMode: "snapshot"}, runID: 1, healthy: []*fanoutTarget{t1, t2Diverged}, flashRuns: map[string]flash.Options{}}).configureBackupItem(&biVMDiv, vmItem, "vm-uuid-1", map[string]any{})
 	if biVMDiv.Settings["backup_type"] != "full" || biVMDiv.Settings["parent_checkpoint"] != nil {
 		t.Fatalf("VM diverged checkpoint must force full, got %+v", biVMDiv.Settings)
 	}
@@ -232,7 +232,7 @@ func TestFanoutVMAndZFSDivergedAndSharedChains(t *testing.T) {
 	z1 := &fanoutTarget{dest: db.StorageDestination{ID: 1}, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 3, CreatedAt: now.Add(-2 * time.Hour), Metadata: metaZFS("tank/data@vault-1")}}}
 	z2 := &fanoutTarget{dest: db.StorageDestination{ID: 2}, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 4, CreatedAt: now.Add(-1 * time.Hour), Metadata: metaZFS("tank/data@vault-1")}}}
 	biZFS := engine.BackupItem{Name: "tank/data", Type: "zfs", Settings: map[string]any{}}
-	r.configureFanoutBackupItem(&biZFS, db.Job{ID: 1}, 1, zfsItem, "tank/data", map[string]any{"dataset": "tank/data"}, []*fanoutTarget{z1, z2}, nil, "", map[string]flash.Options{})
+	(&fanoutRun{r: r, job: db.Job{ID: 1}, runID: 1, healthy: []*fanoutTarget{z1, z2}, flashRuns: map[string]flash.Options{}}).configureBackupItem(&biZFS, zfsItem, "tank/data", map[string]any{"dataset": "tank/data"})
 	if biZFS.Settings["backup_type"] != "incremental" || biZFS.Settings["parent_snapshot"] != "tank/data@vault-1" {
 		t.Fatalf("ZFS shared snapshot settings = %+v", biZFS.Settings)
 	}
@@ -240,7 +240,7 @@ func TestFanoutVMAndZFSDivergedAndSharedChains(t *testing.T) {
 	// 4. ZFS diverged / missing snapshot -> forced full, no parent_snapshot!
 	z2Missing := &fanoutTarget{dest: db.StorageDestination{ID: 2}, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 4, CreatedAt: now.Add(-1 * time.Hour), Metadata: metaZFS("")}}}
 	biZFSDiv := engine.BackupItem{Name: "tank/data", Type: "zfs", Settings: map[string]any{}}
-	r.configureFanoutBackupItem(&biZFSDiv, db.Job{ID: 1}, 1, zfsItem, "tank/data", map[string]any{"dataset": "tank/data"}, []*fanoutTarget{z1, z2Missing}, nil, "", map[string]flash.Options{})
+	(&fanoutRun{r: r, job: db.Job{ID: 1}, runID: 1, healthy: []*fanoutTarget{z1, z2Missing}, flashRuns: map[string]flash.Options{}}).configureBackupItem(&biZFSDiv, zfsItem, "tank/data", map[string]any{"dataset": "tank/data"})
 	if biZFSDiv.Settings["backup_type"] != "full" || biZFSDiv.Settings["parent_snapshot"] != nil {
 		t.Fatalf("ZFS missing snapshot must force full, got %+v", biZFSDiv.Settings)
 	}
@@ -633,13 +633,13 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	}
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := r.holdFanoutDestinations(cancelCtx, []*fanoutTarget{{dest: db.StorageDestination{ID: 0}}, {dest: prim}}); err == nil {
+	if _, err := r.holdFanoutDestinations(cancelCtx, 0, []*fanoutTarget{{dest: db.StorageDestination{ID: 0}}, {dest: prim}}); err == nil {
 		t.Fatalf("expected holdFanoutDestinations to fail on cancelled ctx with held exclusive lock")
 	}
 	releaseExcl()
 
 	// deliverCapturedItemsToDest error paths: cancelled ctx, delivery failure on one item (partial),
-	// and plugin item with exclusions in configureFanoutBackupItem.
+	// and plugin item with exclusions in configureBackupItem.
 	partTarget := &fanoutTarget{
 		dest:      db.StorageDestination{ID: 777, Name: "bad-upload", Type: "unknown-driver", Config: "{}"},
 		role:      db.JobRunDestRoleSecondary,
@@ -664,7 +664,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	}
 
 	plugBI := engine.BackupItem{Name: "myplug", Type: "plugin", Settings: map[string]any{}}
-	r.configureFanoutBackupItem(&plugBI, db.Job{ID: 1}, 1, db.JobItem{ItemName: "myplug", ItemType: "plugin"}, "myplug", map[string]any{"exclude_paths": []any{"*.log"}}, []*fanoutTarget{{dest: prim, bt: backupTypeResult{BackupType: "full"}}}, []string{"/tmp"}, "", map[string]flash.Options{})
+	(&fanoutRun{r: r, job: db.Job{ID: 1}, runID: 1, healthy: []*fanoutTarget{{dest: prim, bt: backupTypeResult{BackupType: "full"}}}, globalExcludes: []string{"/tmp"}, flashRuns: map[string]flash.Options{}}).configureBackupItem(&plugBI, db.JobItem{ItemName: "myplug", ItemType: "plugin"}, "myplug", map[string]any{"exclude_paths": []any{"*.log"}})
 	if plugBI.Settings["exclude_paths"] == nil {
 		t.Fatalf("expected plugin exclude_paths merged")
 	}
@@ -846,16 +846,11 @@ func TestFanoutStopAllFailuresPanicAndCancellation(t *testing.T) {
 		t.Fatalf("group restart failure run = %+v, want partial", runs)
 	}
 
-	// Cover configureFanoutBackupItem for incremental container with Classic earliest (loadParentVolumeListingPaths).
+	// Cover configureBackupItem for incremental container with Classic earliest (loadParentVolumeListingPaths).
 	now := time.Now().UTC()
 	metaCont, _ := json.Marshal(map[string]any{"item_types": map[string]string{"nginx": "container"}})
 	contBI := engine.BackupItem{Name: "nginx", Type: "container", Settings: map[string]any{}}
-	r1.configureFanoutBackupItem(
-		&contBI, db.Job{ID: job1ID}, 1,
-		db.JobItem{ItemName: "nginx", ItemType: "container"}, "cid-nginx", map[string]any{},
-		[]*fanoutTarget{{dest: prim1, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 1, CreatedAt: now.Add(-time.Hour), StoragePath: "missing/rp", Metadata: string(metaCont)}}}},
-		nil, "", map[string]flash.Options{},
-	)
+	(&fanoutRun{r: r1, job: db.Job{ID: job1ID}, runID: 1, healthy: []*fanoutTarget{{dest: prim1, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 1, CreatedAt: now.Add(-time.Hour), StoragePath: "missing/rp", Metadata: string(metaCont)}}}}, flashRuns: map[string]flash.Options{}}).configureBackupItem(&contBI, db.JobItem{ItemName: "nginx", ItemType: "container"}, "cid-nginx", map[string]any{})
 	if _, hasCS := contBI.Settings["changed_since"]; hasCS {
 		t.Fatalf("expected changed_since cleared when container parent volume listing is missing")
 	}
@@ -997,7 +992,7 @@ func TestFanoutIncrementalClassicPlusDedupLoadsParentManifest(t *testing.T) {
 	// Also cover openDedupRepoContext error path (no serverKey & no passphrase).
 	rNoKey, _, _ := setupTestRunner(t)
 	rNoKey.serverKey = nil
-	if _, _, _, err := rNoKey.deliverStagedItemDedup(ctx, 1, capturedItemEntry{dbItem: db.JobItem{ItemName: "docs", ItemType: "folder"}}, &fanoutTarget{dest: dedupSec}, false); err == nil || !strings.Contains(err.Error(), "open dedup repo") {
+	if _, _, _, _, err := rNoKey.deliverStagedItemDedup(ctx, 1, capturedItemEntry{dbItem: db.JobItem{ItemName: "docs", ItemType: "folder"}}, &fanoutTarget{dest: dedupSec}, false); err == nil || !strings.Contains(err.Error(), "open dedup repo") {
 		t.Fatalf("expected open dedup repo error with missing key, got %v", err)
 	}
 }
@@ -1329,7 +1324,10 @@ func TestFanoutEmitsItemBackupDonePerItem(t *testing.T) {
 			t.Fatalf("expected exactly 1 item_backup_done for %q, got %d (%+v)", name, len(doneByName[name]), doneByName[name])
 		}
 	}
-	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) || doneByName["docs"][0]["items_failed"] != float64(2) {
+	// docs is done as soon as both Destinations have it (#954). It is its
+	// own Stop Unit, delivered before the stop_all unit is captured (#956),
+	// so no failure is known yet and items_failed is 0.
+	if doneByName["docs"][0]["status"] != "completed" || doneByName["docs"][0]["items_done"] != float64(1) || doneByName["docs"][0]["items_total"] != float64(3) || doneByName["docs"][0]["items_failed"] != float64(0) {
 		t.Errorf("docs item_backup_done = %+v", doneByName["docs"][0])
 	}
 	if doneByName["deliver-fail"][0]["status"] != "failed" || doneByName["deliver-fail"][0]["items_failed"] != float64(2) || doneByName["deliver-fail"][0]["error"] == "" {

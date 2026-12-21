@@ -11,63 +11,43 @@ import (
 	"github.com/tinkerologie/vault/internal/engine"
 )
 
-// TestBackupItem_UnknownType drives the early error branch when
+// TestStageItem_UnknownType drives the early error branch when
 // stageItemLocally is asked to handle a type it doesn't know.
-func TestBackupItem_UnknownType(t *testing.T) {
+func TestStageItem_UnknownType(t *testing.T) {
 	t.Parallel()
 	r, _ := newTestRunner(t)
 
 	cfg, _ := json.Marshal(map[string]string{"path": filepath.Join(t.TempDir(), "store")})
 	dest := db.StorageDestination{Type: "local", Config: string(cfg)}
 
-	_, _, err := r.backupItem(
-		context.Background(),
-		0,
-		engine.BackupItem{Name: "x", Type: "garbage-type"},
-		dest,
-		"sp",
-		false,
-		"",
-		"none",
-		1,
-		nil,
-	)
+	_, _, cleanup, err := r.stageItemLocally(context.Background(), 0, engine.BackupItem{Name: "x", Type: "garbage-type"}, dest)
+	cleanup()
 	if err == nil {
 		t.Fatal("expected unknown-type error")
 	}
 }
 
-// TestBackupItem_VMHandlerError exercises the stageItemLocally error
+// TestStageItem_VMHandlerError exercises the stageItemLocally error
 // branch on non-Linux hosts where NewVMHandler always errors.
-func TestBackupItem_VMHandlerError(t *testing.T) {
+func TestStageItem_VMHandlerError(t *testing.T) {
 	t.Parallel()
 	r, _ := newTestRunner(t)
 
 	cfg, _ := json.Marshal(map[string]string{"path": filepath.Join(t.TempDir(), "store")})
 	dest := db.StorageDestination{Type: "local", Config: string(cfg)}
 
-	_, _, err := r.backupItem(
-		context.Background(),
-		0,
-		engine.BackupItem{Name: "x", Type: "vm"},
-		dest,
-		"sp",
-		false,
-		"",
-		"none",
-		1,
-		nil,
-	)
+	_, _, cleanup, err := r.stageItemLocally(context.Background(), 0, engine.BackupItem{Name: "x", Type: "vm"}, dest)
+	cleanup()
 	if err == nil {
 		t.Fatal("expected VMHandler init error on non-Linux")
 	}
 }
 
-// TestBackupItem_FolderHappyPath drives the full happy path:
+// TestStageItem_FolderHappyPath drives the full happy path:
 // stageItemLocally creates a tmpDir, NewFolderHandler succeeds, the
 // engine writes a tar archive, uploadStagedFiles streams it to storage.
 // Requires a real source directory and a destination directory.
-func TestBackupItem_FolderHappyPath(t *testing.T) {
+func TestStageItem_FolderHappyPath(t *testing.T) {
 	t.Parallel()
 	r, _ := newTestRunner(t)
 
@@ -90,9 +70,14 @@ func TestBackupItem_FolderHappyPath(t *testing.T) {
 		},
 	}
 
-	_, checksums, err := r.backupItem(context.Background(), 0, item, dest, "rp-test", false, "", "none", 1, nil)
+	tmpDir, _, cleanup, err := r.stageItemLocally(context.Background(), 0, item, dest)
 	if err != nil {
-		t.Fatalf("backupItem: %v", err)
+		t.Fatalf("stageItemLocally: %v", err)
+	}
+	defer cleanup()
+	checksums, err := r.uploadStagedFilesN(context.Background(), 0, tmpDir, dest, "rp-test", false, "", "none", item.Type, item.Name, 1)
+	if err != nil {
+		t.Fatalf("uploadStagedFilesN: %v", err)
 	}
 	// At least one upload should have been recorded.
 	if len(checksums) == 0 {

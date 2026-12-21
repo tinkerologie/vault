@@ -235,15 +235,31 @@ The restore uses the local values for `mountpoint`, `canmount`, and `overlay`, o
 
 Select the **Primary** storage destination this job will write to. If you have not added one yet, use **Add storage** right inside the wizard or go to **Storage** first — see [Storage Destinations](storage-destinations.md). This step also sets the schedule.
 
+#### Stop Unit capture and staging space
+
+Every Backup Run, whether the Job has one Destination or several, works through the Job one **Stop Unit** at a time. A Stop Unit is one container in per-item mode, a Container Group, every container of a **Stop all** Job, or any other single item.
+
+1. Vault stops the unit once and captures each of its items to a local staging copy, beside your local Primary Destination or in the Staging Area.
+2. It restarts the unit's containers.
+3. It delivers the unit to every Destination.
+4. It frees the unit's staging space before it moves on to the next unit.
+
+Staging therefore needs room for the largest Stop Unit, not the whole run. Containers stay stopped only while they are captured, not while uploads run. In **Stop all** mode, items that are not containers are captured before or after the containers, never while they are down.
+
+- **Short staging space.** Before stopping a Stop Unit, Vault estimates its size from the last Restore Points, plus the last size of each Database Dump it takes before stopping a Container Group or **Stop all** containers, and compares it with the free staging space. If it will not fit, Vault captures and delivers that unit item by item while it stays stopped. Its containers are down for longer, and the run log and the notification get a warning that names the estimate, the free space and the shortfall. A Stop Unit of one item is already captured and delivered on its own, so its warning says only that it may not fit. Items backed up for the first time have no estimate.
+- **One Deduplicated Destination.** When a Job's only Destination is Deduplicated, Vault streams each item's chunks straight into it while the unit is stopped, so the item needs no staging space. Database Dumps, VMs and ZFS datasets are still staged first.
+- **Deferred Upload is gone.** The Job setting that kept every capture local until the end of the run was removed: Stop Unit capture already restarts containers before uploading.
+
 #### Multiple Storage Destinations (Primary + Secondary)
 
 Any standard Backup Job can attach zero or more **Additional Destinations** alongside its required **Primary Destination** so you can write local and offsite copies in one run without stopping containers twice.
 
-- **Single-capture fan-out.** During a Backup Run, Vault stops containers only once per item or Container Group, captures each item once to a frozen local capture (your local Primary Destination or the Staging Area), restarts containers immediately, and then delivers concurrently (bounded by the Job's upload concurrency) to the Primary and every Secondary Destination.
+- **Single-capture fan-out.** Each Stop Unit is stopped and captured once, then delivered concurrently (bounded by the Job's upload concurrency) to the Primary and every Secondary Destination. See [Stop Unit capture and staging space](#stop-unit-capture-and-staging-space).
 - **Any mix of Classic and Deduplicated Destinations.** You can combine Classic and Deduplicated Destinations freely (Classic + Classic, Dedup + Dedup, or Classic + Dedup). Each Deduplicated Destination streams into its own chunk repository with its own keys and chunk index.
 - **Independent Backup Chains.** Every Destination that succeeds creates its own Restore Point and maintains an independent Backup Chain (`parent_restore_point_id` scoped per `(Job, Destination)`). When a newly attached or lagging Destination has no baseline for an incremental or differential Job, Vault takes one shared full capture on that run (so containers still stop only once) and records a self-contained Full Backup on each Destination — with Deduplicated Destinations automatically deduplicating unchanged chunks — before subsequent runs resume incremental or differential backups across all Destinations.
 - **Optional per-Destination retention.** Each Secondary Destination inherits the Job's Retention Policy by default (**Inherit Job retention**). Uncheck it to set an independent simple retention (`Keep Last` / `Keep For`) or Long-Term Retention (LTR) policy for that Destination; pruning runs independently per `(Job, Destination)`.
 - **Partial failures, retries, and Verification.** If the Primary Destination fails, Vault still delivers to healthy Secondary Destinations. When at least one Destination succeeds and one or more fail, the Backup Run finishes as a **Partial Backup** (keeping succeeded Restore Points usable), records per-Destination status and errors in **History**, and skips automatic full-Job retries so healthy containers are not stopped again. Automatic retries still fire when every Destination fails. Post-backup and scheduled Verification check all Destinations on the Job.
+- **Cancelling a run.** Cancel stops the run at once; nothing is uploaded after it. A Destination keeps a Restore Point only for the items that had fully reached it before the cancel, and the run stays **cancelled**.
 - **Restoring from a Secondary copy.** On the **Restore** page, Restore Points display their Destination badge. When a Backup Run produced copies on multiple Destinations, Vault recommends the Primary Destination copy by default and provides a Destination filter so you can explicitly choose and restore from any Secondary copy.
 - **Lifecycle.** Removing a Secondary Destination from a Job keeps its existing Restore Points available for recovery. Deleting a Storage Destination that is only used as a Secondary detaches it from those Jobs with a confirmation notice without disabling them, whereas deleting a Primary Destination keeps the existing Primary guard. Secondary Destinations are not available on Replicated Jobs or Imported History Jobs.
 
@@ -338,7 +354,7 @@ Good for "always keep my last 7 backups" type policies.
 | **Keep monthly** | Number of distinct _months_ (one restore point per month)                            |
 | **Keep yearly**  | Number of distinct _years_ (one restore point per year)                              |
 
-Long-Term Retention (LTR) can keep restore points for different time intervals. For example, keep points for 7 days, 4 weeks, 6 months, and 3 years. Before you save, the retention preview shows which restore points Vault will remove on the next run.
+Long-Term Retention (LTR) can keep restore points for different time intervals. For example, keep points for 7 days, 4 weeks, 6 months, and 3 years. Before you save, the retention preview shows which restore points Vault will remove after the next run that makes a restore point.
 
 If you leave all LTR counters at 0, classic simple retention applies. If any LTR counter is greater than 0, Vault uses LTR for that job and ignores the simple settings (_Keep last N_ and _keep-for-N-days_).
 

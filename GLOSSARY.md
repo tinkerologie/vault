@@ -25,7 +25,7 @@ The order a Job stops and restarts its containers: the Unraid Docker-tab order, 
 _Avoid_: priority, boot order when referring to a Job's container sequence
 
 **Stop Unit**:
-The containers a Backup Run stops and restarts together: one container in per-item mode, a Container Group, or every container of a Job that stops all containers. A Stop Unit restarts once its data is captured, before delivery to its Destinations.
+The containers a Backup Run stops and restarts together: one container in per-item mode, a Container Group, or every container of a Job that stops all containers. A Stop Unit restarts once its data is captured, before delivery to its Destinations, except when a Job's only Destination is Deduplicated: then its data streams into that Destination while it is stopped.
 _Avoid_: batch, stop window
 
 **Coordinate stop/start only**:
@@ -152,10 +152,6 @@ _Avoid_: one repository per job
 Temporary local space used while preparing, transferring or restoring backup data.
 _Avoid_: destination
 
-**Deferred Upload**:
-A backup option that postpones remote transfer until local backup preparation has completed.
-_Avoid_: replication
-
 **Snapshot-and-Resume**:
 A container backup strategy that briefly stops a running container, creates a read-only filesystem snapshot of its storage, resumes the container immediately, and archives from the snapshot before destroying it.
 _Avoid_: snapshot when referring to a Restore Point or Configuration Snapshot
@@ -264,7 +260,6 @@ _Avoid_: locally scheduled job
 
 **Replica**:
 A copy of backup data maintained from a Replication Source.
-_Avoid_: deferred upload
 
 **Restore**:
 Recovery of backed-up workload data from a Restore Point.

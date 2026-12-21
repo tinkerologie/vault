@@ -401,7 +401,7 @@
       <span class="flex-1">
         <span id="{uid}-stage-title" class="block font-medium text-text">Stage temporary backups beside this destination</span>
         <span id="{uid}-stage-desc" class="block text-xs text-text-muted mt-0.5">
-          Prefers a hidden <code>.vault-stage</code> folder on the destination disk instead of the cache pool (falling back to the normal staging cascade if unavailable). Useful for large backups that might fill up smaller cache drives during compression.
+          Prefers a hidden <code>.vault-stage</code> folder on the destination disk instead of the cache pool (falling back to the normal staging cascade if unavailable). Applies only to Jobs that use this destination as their Primary; Secondary Destinations never stage. Staging must hold the largest Stop Unit (one container, or all containers in Stop all mode). Useful for large backups that might fill up smaller cache drives.
         </span>
       </span>
     </label>

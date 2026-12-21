@@ -38,7 +38,6 @@ const JOB_DEFAULTS = {
   full_backup_schedule: '',
   drill_schedule: '',
   storage_dest_id: 0,
-  defer_remote_upload: false,
   max_parallel_uploads: 0,
   adaptive_enabled: false,
   anomaly_sensitivity: '',

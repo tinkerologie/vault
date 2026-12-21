@@ -58,7 +58,7 @@ func writeVMBackup(t *testing.T, dest string) *engine.BackupResult {
 		Meta: map[string]any{"vm_backup_type": "full"}}
 }
 
-func runVMJob(t *testing.T, job db.Job, deferred bool) (*Runner, *db.DB, *recordingNotifier, int64, string) {
+func runVMJob(t *testing.T, job db.Job, remote bool) (*Runner, *db.DB, *recordingNotifier, int64, string) {
 	t.Helper()
 	r, d := newTestRunner(t)
 	r.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("inventory pinned") }
@@ -69,14 +69,13 @@ func runVMJob(t *testing.T, job db.Job, deferred bool) (*Runner, *db.DB, *record
 	job.VMMode = "cold"
 	job.NotifyOn = "failure"
 	job.Compression, job.Encryption = "none", "none"
-	job.DeferRemoteUpload = deferred
 	items := []db.JobItem{{ItemType: "vm", ItemName: "win11", ItemID: "win11", Settings: "{}"}}
 	var jobID int64
-	if !deferred {
+	if !remote {
 		jobID = d458Seed(t, d, destPath, d458Job{job: job, items: items})
 	} else {
-		// Deferred upload needs a remote Destination: an in-memory WebDAV
-		// server backed by destPath.
+		// A remote Destination: an in-memory WebDAV server backed by
+		// destPath.
 		server := httptest.NewServer(&webdav.Handler{FileSystem: webdav.Dir(destPath), LockSystem: webdav.NewMemLS()})
 		t.Cleanup(server.Close)
 		cfg, _ := json.Marshal(map[string]any{"url": server.URL})
@@ -167,34 +166,34 @@ func TestVMJobPassesShutdownPolicyAndGracefulShutdownIsQuiet(t *testing.T) {
 // warning, item metadata and a vm.forced_poweroff notification on the
 // Job's route.
 func TestVMJobForcedPoweroffIsWarnedRecordedAndNotified(t *testing.T) {
-	for _, deferred := range []bool{false, true} {
+	for _, remote := range []bool{false, true} {
 		h := &fakeVMHandler{}
 		h.backup = func(ctx context.Context, item engine.BackupItem, dest string) (*engine.BackupResult, error) {
 			engine.ReportVMForcedPoweroff(ctx, engine.VMForcedPoweroff{VM: item.Name, Timeout: 5 * time.Minute, Reason: "did not shut down within 5m0s"})
 			return writeVMBackup(t, dest), nil
 		}
 		withFakeVMHandler(t, h)
-		_, d, n, jobID, _ := runVMJob(t, db.Job{}, deferred)
+		_, d, n, jobID, _ := runVMJob(t, db.Job{}, remote)
 
 		run := d458LatestRun(t, d, jobID)
 		if run.Status != "completed" {
-			t.Fatalf("deferred=%v: status = %q", deferred, run.Status)
+			t.Fatalf("remote=%v: status = %q", remote, run.Status)
 		}
 		forced, ok := itemResult(t, run)["vm_forced_poweroff"].(map[string]any)
 		if !ok || forced["timeout_seconds"] != float64(300) || forced["reason"] != "did not shut down within 5m0s" {
-			t.Fatalf("deferred=%v: item metadata = %v", deferred, itemResult(t, run))
+			t.Fatalf("remote=%v: item metadata = %v", remote, itemResult(t, run))
 		}
 		if logs := runLogMessages(t, d, run.ID); !strings.Contains(logs, "warn Forced power-off: VM win11 did not shut down within 5m0s") {
-			t.Fatalf("deferred=%v: run log = %s", deferred, logs)
+			t.Fatalf("remote=%v: run log = %s", remote, logs)
 		}
 		sent := sentEvents(n, notify.EventVMForcedPoweroff)
 		if len(sent) != 1 || sent[0].route.JobID != jobID || !strings.Contains(sent[0].msg.Subject, `"win11"`) {
-			t.Fatalf("deferred=%v: notifications = %+v", deferred, sent)
+			t.Fatalf("remote=%v: notifications = %+v", remote, sent)
 		}
 		// The route carries no Notify On: the warning is sent even though
 		// this Job notifies on failures only and the run succeeded.
 		if sent[0].route.NotifyOn != "" {
-			t.Fatalf("deferred=%v: route = %+v", deferred, sent[0].route)
+			t.Fatalf("remote=%v: route = %+v", remote, sent[0].route)
 		}
 	}
 }
@@ -247,12 +246,12 @@ func TestVMJobShutdownAbortIsNotRetried(t *testing.T) {
 // run fails, and the failure notification explains it, including a failed
 // return to running.
 func TestVMJobAbortFailsTheItemAndNotifies(t *testing.T) {
-	for _, deferred := range []bool{false, true} {
-		t.Run(map[bool]string{false: "inline", true: "deferred"}[deferred], func(t *testing.T) { testVMJobAbort(t, deferred) })
+	for _, remote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "remote"}[remote], func(t *testing.T) { testVMJobAbort(t, remote) })
 	}
 }
 
-func testVMJobAbort(t *testing.T, deferred bool) {
+func testVMJobAbort(t *testing.T, remote bool) {
 	h := &fakeVMHandler{}
 	h.backup = func(_ context.Context, item engine.BackupItem, dest string) (*engine.BackupResult, error) {
 		// The engine wrote its XML before shutting down; the runner must
@@ -264,7 +263,7 @@ func testVMJobAbort(t *testing.T, deferred bool) {
 			RestoreErr: errors.New("restarting VM: denied")}
 	}
 	withFakeVMHandler(t, h)
-	_, d, n, jobID, destPath := runVMJob(t, db.Job{VMShutdownFailurePolicy: db.VMShutdownPolicyAbort}, deferred)
+	_, d, n, jobID, destPath := runVMJob(t, db.Job{VMShutdownFailurePolicy: db.VMShutdownPolicyAbort}, remote)
 
 	run := d458LatestRun(t, d, jobID)
 	if run.Status != "failed" || run.ItemsFailed != 1 {

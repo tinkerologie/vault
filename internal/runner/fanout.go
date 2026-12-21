@@ -2,9 +2,12 @@ package runner
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"maps"
 	"path/filepath"
@@ -38,6 +41,9 @@ type fanoutTarget struct {
 	breakerOpen  bool
 	bt           backupTypeResult
 	basePath     string
+	// missingParents names the items whose parent manifest this
+	// Deduplicated Destination no longer holds; they are captured in full.
+	missingParents map[string]bool
 
 	// Populated during fan-out.
 	status         string
@@ -47,9 +53,18 @@ type fanoutTarget struct {
 	itemsDone      int
 	itemsFailed    int
 	deliveredItems map[fanoutItemKey]int64
+	unchangedItems map[fanoutItemKey]bool
 	itemErrors     map[fanoutItemKey]string
 	startedAt      time.Time
 	completedAt    time.Time
+
+	// itemFinished, when set, is told each time this Destination finishes
+	// an item: errMsg is empty when the item was delivered.
+	itemFinished func(key fanoutItemKey, size int64, errMsg string)
+
+	// delivery is what this Destination has received so far; nil until
+	// its first delivery (#956).
+	delivery *fanoutDelivery
 }
 
 func (t *fanoutTarget) healthy() bool {
@@ -66,16 +81,18 @@ type capturedItemEntry struct {
 	fullCapture bool
 }
 
-// runMultiDestJob executes a Backup Run for a Job with one or more Secondary
-// Destinations (#803 / ADR 0014):
+// runBackupPipeline executes every Backup Run: one pipeline for a Job's
+// Primary and any Secondary Destinations (#803 / ADR 0014, ADR 0019):
 //
 //  1. Preflight & circuit-breaker checks run per Destination so a broken
 //     Primary does not prevent healthy Secondaries from completing.
-//  2. Workloads (including Docker containers) are stopped and captured ONCE
-//     locally into a frozen staging capture, then containers restart at once.
-//  3. Healthy Destinations receive the frozen capture concurrently (bounded by
-//     job.EffectiveUploadConcurrency()), supporting any mix of Classic and
-//     Deduplicated Destinations.
+//  2. The run walks its Stop Units (#956): each unit is stopped and captured
+//     ONCE locally into a frozen staging capture, and its containers restart.
+//  3. Healthy Destinations receive the unit's capture concurrently (bounded
+//     by job.EffectiveUploadConcurrency()), supporting any mix of Classic and
+//     Deduplicated Destinations; its staging space is then freed. A unit
+//     larger than the free staging space is delivered item by item while it
+//     stays stopped.
 //  4. Each succeeded Destination records its own RestorePoint (with
 //     storage_dest_id and independent Backup Chain), JobRunDestination row,
 //     post-backup verification, and independent per-Destination retention.
@@ -83,7 +100,7 @@ type capturedItemEntry struct {
 //     auto-retry fires only when all Destinations fail.
 //
 // Caller holds r.mu.
-func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions) {
+func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptions) {
 	jobID := job.ID
 	targets := r.prepareFanoutTargets(job)
 
@@ -97,9 +114,9 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		}
 	}
 
-	// If every destination is down/open, record a skipped run just like the
-	// single-destination path (and schedule a retry only when at least one
-	// failed preflight rather than all having open breakers).
+	// If every destination is down/open, record a skipped run (and schedule
+	// a retry only when at least one failed preflight rather than all having
+	// open breakers).
 	if len(healthy) == 0 {
 		r.recordAllDestinationsUnavailable(job, targets, opts, anyPreflightFailed)
 		return
@@ -132,7 +149,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 
 	// Stale-item detection (#119 / #138).
 	var ok bool
-	items, ok = r.filterStaleItems(job, items, runBackupType, opts)
+	items, ok = r.filterStaleItems(job, items, runBackupType, opts, targets)
 	if !ok {
 		return
 	}
@@ -241,7 +258,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		r.setRunStatus(nil)
 		if rec := recover(); rec != nil {
 			panicMsg := redactStorageError(fmt.Sprintf("Internal error (panic): %v", rec))
-			log.Printf("runner: PANIC during multi-dest job %d run %d: %s", jobID, runID, panicMsg)
+			log.Printf("runner: PANIC during job %d run %d: %s", jobID, runID, panicMsg)
 			doneAt := time.Now().UTC()
 			for i := range targets {
 				t := &targets[i]
@@ -273,8 +290,10 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	}()
 
 	destNames := make([]string, 0, len(targets))
+	destLabels := make([]string, 0, len(targets))
 	for _, t := range targets {
 		destNames = append(destNames, t.dest.Name)
+		destLabels = append(destLabels, fmt.Sprintf("%q (%s)", t.dest.Name, t.dest.Type))
 	}
 	r.broadcast(map[string]any{
 		"type":         "job_run_started",
@@ -319,7 +338,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	r.logActivity("info", "backup", fmt.Sprintf("Backup started, job=%q", job.Name), structuredDetails(startedDetails))
 	r.runLog(runID, runLogLevelInfo,
 		fmt.Sprintf("Run details: job=%q, job_id=%d, run_id=%d, destinations=%s, items=%d, backup_type=%s",
-			job.Name, jobID, runID, strings.Join(destNames, ", "), len(items), runBackupType),
+			job.Name, jobID, runID, strings.Join(destLabels, ", "), len(items), runBackupType),
 		startedDetails)
 
 	timestamp := time.Now().Format("2006-01-02_150405")
@@ -368,9 +387,10 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		}
 	}
 
-	// Choose staging destination for local frozen capture: prefer healthy local
-	// primary (respecting StageBesideDestination), else first healthy local,
-	// else primary.
+	// Choose staging destination for local frozen capture (#955): beside the
+	// local Primary when it is set to stage beside, otherwise the tempdir
+	// order, which falls back to the first healthy local Destination. Only
+	// the Primary's stage-beside setting counts; a Secondary's never decides.
 	stageDest := healthy[0].dest
 	for _, t := range healthy {
 		if t.dest.Type == "local" {
@@ -378,10 +398,13 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 			break
 		}
 	}
+	if stageDest.ID != job.StorageDestID {
+		stageDest.StageBesideDestination = false
+	}
 
-	// Container orchestration setup (identical to single-dest: containers stop
-	// ONCE per item / group / stop_all batch and restart immediately after
-	// capture before remote fan-out begins).
+	// Container orchestration setup: containers stop ONCE per item / group /
+	// stop_all batch and restart immediately after capture, before delivery
+	// begins.
 	var containerPlan containerOrderPlan
 	if hasContainerItems(items) {
 		containerPlan = r.resolveContainerOrder(job, items)
@@ -418,6 +441,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	if anySnapshotResume(job, items) {
 		r.reapSnapshots(ctx, runID)
 	}
+	r.markMissingDedupParents(ctx, runID, healthy, items)
 
 	globalExcludes := r.globalExcludePaths()
 	labelExclusions, _ := r.db.GetSettingBool("label_exclusions_enabled", docsmeta.DefaultBool("label_exclusions_enabled"))
@@ -433,227 +457,79 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		defer groups.abandon()
 	}
 
-	if job.ContainerMode == "stop_all" {
-		var cleanupDumps func()
-		ctx, cleanupDumps = r.preStopDatabaseDumps(ctx, runID, items, resolvedIDs, stageDest)
-		defer cleanupDumps()
-	}
-
-	stopFailures := map[string]error{}
 	var stopAll *stopAllBatch
 	if job.ContainerMode == "stop_all" && hasContainerItems(items) {
 		stopAll = r.newStopAllBatch(runID, job, containerPlan, probeItem)
 		defer stopAll.abandon()
-		stopFailures = stopAll.begin(ctx, items, resolvedIDs)
 	}
 
-	// Phase 1: Single-capture every Backup Item locally into a frozen staging dir.
-	var (
-		capturedItems         []capturedItemEntry
-		captureFailedCount    int
-		captureFailedNames    []string
-		captureFailedResults  []map[string]any
-		itemsWithSkips        int
-		itemsWithDumpFailures int
-		vmShutdownNotes       []string
-		vmShutdownAborts      int
-		vaultRestarted        = map[string]bool{}
-		flashRuns             = map[string]flash.Options{}
-	)
-	defer func() {
-		for _, c := range capturedItems {
-			if c.cleanup != nil {
-				c.cleanup()
+	maxConc := job.EffectiveUploadConcurrency()
+	destWorkers := max(1, min(len(healthy), maxConc))
+	p := &fanoutRun{
+		r:                 r,
+		job:               job,
+		runID:             runID,
+		items:             items,
+		itemsToBackUp:     itemsToBackUp,
+		healthy:           healthy,
+		stageDest:         stageDest,
+		resolvedIDs:       resolvedIDs,
+		globalExcludes:    globalExcludes,
+		appdataPath:       appdataPath,
+		labelExclusions:   labelExclusions,
+		encryptPassphrase: encryptPassphrase,
+		groups:            groups,
+		stopAll:           stopAll,
+		allCapturedFull:   fanoutCapturesAllFull(healthy, items),
+		destWorkers:       destWorkers,
+		perDestConc:       max(1, maxConc/destWorkers),
+		itemSizes:         r.previousItemSizes(jobID, healthy),
+		streamTo:          streamingTarget(job, healthy),
+		stopFailures:      map[string]error{},
+		restartFailures:   map[string]error{},
+		flashRuns:         map[string]flash.Options{},
+	}
+	defer p.cleanupAll()
+
+	// Stop Unit capture (#956, ADR 0019): each Stop Unit is staged,
+	// restarted, delivered to every healthy Destination and freed before
+	// the next is stopped. Every Destination's shared maintenance lock is
+	// held, in ascending ID order, from before the first stop until the
+	// Restore Points are recorded, so garbage collection and Destination
+	// deletion cannot race the writes; it is released before retention.
+	// item_backup_done is sent for each item as soon as every Destination
+	// has finished it.
+	releaseDestHolds := func() {}
+	if hold, holdErr := r.holdFanoutDestinations(ctx, runID, healthy); holdErr != nil {
+		// Only a cancel ends the wait (HoldDestinationContext returns ctx's
+		// error), so the Destinations end cancelled, like the run.
+		r.settleAllHealthyTargets(runID, healthy, "cancelled", fmt.Sprintf("cancelled waiting for destination maintenance lock: %v", holdErr))
+	} else {
+		var once sync.Once
+		releaseDestHolds = func() { once.Do(hold) }
+		defer releaseDestHolds()
+		r.failDeletedTargets(jobID, runID, healthy)
+		p.liveItems = r.newFanoutItemProgress(jobID, runID, itemsToBackUp, job.VerifyBackup, len(healthy), 0)
+		for _, t := range healthy {
+			name := t.dest.Name
+			t.itemFinished = func(key fanoutItemKey, size int64, errMsg string) {
+				p.liveItems.finish(key, size, name, errMsg)
 			}
 		}
-	}()
-
-	for itemIdx, item := range items {
-		if ctx.Err() != nil {
-			break
-		}
-		groups.step(ctx, item, stopFailures)
-		stopAll.step(item.ItemName)
-
-		var settings map[string]any
-		if err := json.Unmarshal([]byte(item.Settings), &settings); err != nil {
-			settings = make(map[string]any)
-		}
-		itemID := item.ItemID
-		if resolved, ok := resolvedIDs[item.ItemName]; ok {
-			itemID = resolved
-		}
-
-		backupItem := engine.BackupItem{
-			Name: item.ItemName,
-			Type: item.ItemType,
-			Settings: map[string]any{
-				"id":    itemID,
-				"image": settings["image"],
-				"state": settings["state"],
-			},
-			Compression: engine.JoinCompression(job.Compression, job.CompressionLevel),
-		}
-
-		if db.CoordinateOnly(settings) && item.ItemType == "container" {
-			if stopErr := stopFailures[item.ItemName]; stopErr != nil {
-				r.runLog(runID, runLogLevelWarn,
-					fmt.Sprintf("%s (Coordinate stop/start only, Container Group %q) did not stop: %v", item.ItemName, db.ContainerGroupName(settings), stopErr),
-					map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "error": stopErr.Error()})
-			}
-			continue
-		}
-
-		if item.ItemType == "container" && stopFailures[item.ItemName] != nil {
-			stopErr := stopFailures[item.ItemName]
-			captureFailedCount++
-			captureFailedNames = append(captureFailedNames, item.ItemName)
-			captureFailedResults = append(captureFailedResults, map[string]any{
-				"name":     item.ItemName,
-				"type":     item.ItemType,
-				"item_id":  item.ItemID,
-				"settings": item.Settings,
-				"status":   "failed",
-				"error":    stopErr.Error(),
-			})
-			r.runLog(runID, runLogLevelError,
-				fmt.Sprintf("Failed: %s (%s): %v", item.ItemName, item.ItemType, stopErr),
-				map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": stopErr.Error()})
-			continue
-		}
-
-		itemCtx := ctx
-		if item.ItemType == "container" {
-			maps.Copy(backupItem.Settings, containerItemSettings(job, settings, globalExcludes, appdataPath, labelExclusions))
-			if job.ContainerMode == "stop_all" {
-				backupItem.Settings["no_stop"] = true
-				itemCtx = stopAll.prepare(ctx, item.ItemName, backupItem.Settings)
-			} else {
-				itemCtx = groups.prepare(ctx, item.ItemName, backupItem.Settings)
-			}
-		}
-
-		r.configureFanoutBackupItem(
-			&backupItem, job, runID, item, itemID, settings,
-			healthy, globalExcludes, encryptPassphrase, flashRuns,
-		)
-
-		r.broadcast(map[string]any{
-			"type":        "item_backup_start",
-			"job_id":      jobID,
-			"run_id":      runID,
-			"item_name":   item.ItemName,
-			"item_type":   item.ItemType,
-			"items_total": itemsToBackUp,
-			"items_done":  len(capturedItems),
-		})
-		r.broadcast(map[string]any{
-			"type":      "backup_phase",
-			"job_id":    jobID,
-			"run_id":    runID,
-			"phase":     "staging",
-			"item_name": item.ItemName,
-			"item_type": item.ItemType,
-		})
-		r.updateRunProgress(len(capturedItems), captureFailedCount, item.ItemName)
-		r.runLog(runID, runLogLevelInfo,
-			fmt.Sprintf("Capturing %s (%s) once for %d destination(s) — item %d of %d",
-				item.ItemName, item.ItemType, len(healthy), itemIdx+1, len(items)),
-			map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "destinations": len(healthy)})
-
-		stageCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)
-		tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(stageCtx, runID, backupItem, stageDest)
-		vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, stageErr)
-		if vmNote != "" {
-			vmShutdownNotes = append(vmShutdownNotes, vmNote)
-			vmShutdownAborts++
-		}
-		if stageErr != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			captureFailedCount++
-			captureFailedNames = append(captureFailedNames, item.ItemName)
-			failedEntry := map[string]any{
-				"name":     item.ItemName,
-				"type":     item.ItemType,
-				"item_id":  item.ItemID,
-				"settings": item.Settings,
-				"status":   "failed",
-				"error":    stageErr.Error(),
-			}
-			maps.Copy(failedEntry, vmMeta)
-			captureFailedResults = append(captureFailedResults, failedEntry)
-			r.broadcast(map[string]any{
-				"type":        "item_backup_failed",
-				"job_id":      jobID,
-				"run_id":      runID,
-				"item_name":   item.ItemName,
-				"item_type":   item.ItemType,
-				"items_total": itemsToBackUp,
-				"items_done":  len(capturedItems),
-				"error":       stageErr.Error(),
-			})
-			r.runLog(runID, runLogLevelError,
-				fmt.Sprintf("Capture failed: %s (%s): %v", item.ItemName, item.ItemType, stageErr),
-				map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": stageErr.Error()})
-			continue
-		}
-
-		capturedItems = append(capturedItems, capturedItemEntry{
-			engineItem:  backupItem,
-			dbItem:      item,
-			tmpDir:      tmpDir,
-			cleanup:     cleanup,
-			result:      stageResult,
-			vmMeta:      vmMeta,
-			fullCapture: capturedItemIsFull(item.ItemType, backupItem.Settings),
-		})
-		r.broadcast(map[string]any{
-			"type":        "item_staged",
-			"job_id":      jobID,
-			"run_id":      runID,
-			"item_name":   item.ItemName,
-			"item_type":   item.ItemType,
-			"items_total": itemsToBackUp,
-		})
-
-		// In per-item mode the engine handler restarted the container after
-		// its capture. A Container Group member is checked when its group
-		// restarts.
-		if item.ItemType == "container" && job.ContainerMode != "stop_all" && !groups.manages(item.ItemName) {
-			r.startContainerHealthCheck(runID, jobID, containerHealthID(item, resolvedIDs), item.ItemName)
+		if anyRunningTarget(healthy) {
+			p.runUnits(ctx, planStopUnits(job, items))
 		}
 	}
-
-	// Containers restart IMMEDIATELY after single capture, before fan-out starts!
 	groups.finishActive(ctx)
-	stopAll.release()
 
-	var restartFailures map[string]error
-	if remaining := stopAll.remainingDown(); len(remaining) > 0 {
-		stoppedIDs := make([]string, len(remaining))
-		for i, c := range remaining {
-			stoppedIDs[i] = c.ID
-		}
-		r.broadcast(map[string]any{
-			"type":   "containers_restarting_all",
-			"job_id": jobID,
-			"count":  len(stoppedIDs),
-		})
-		r.runLog(runID, runLogLevelInfo, fmt.Sprintf("Restarting %d container(s) before multi-destination fan-out", len(stoppedIDs)), nil)
-		restartFailures = stopAll.restartRemaining(ctx)
-		r.verifyRestartedContainers(ctx, runID, job, items, resolvedIDs, stoppedIDs)
-	}
-	if restartFailures == nil {
-		restartFailures = map[string]error{}
-	}
+	restartFailures := p.restartFailures
 	if groups != nil {
 		maps.Copy(restartFailures, groups.restartFailures)
 	}
 	if stopAll != nil {
 		maps.Copy(restartFailures, stopAll.restartFailures)
 	}
+	vaultRestarted := map[string]bool{}
 	if groups != nil {
 		markBatchRestarted(vaultRestarted, groups.outcomes, restartFailures)
 	}
@@ -661,9 +537,16 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		markBatchRestarted(vaultRestarted, stopAll.outcomes, restartFailures)
 	}
 
+	capturedItems := p.captured
+	captureFailedCount := p.captureFailedCount
+	captureFailedNames := p.captureFailedNames
+	captureNotes := append(p.vmShutdownNotes, p.stagingNotes...)
+	vmShutdownAborts := p.vmShutdownAborts
+	var itemsWithSkips, itemsWithDumpFailures int
+
 	// Record item-level capture notes (skips, database dumps, snapshot-resume).
-	baseItemResults := make([]map[string]any, 0, len(capturedItems)+len(captureFailedResults))
-	baseItemResults = append(baseItemResults, captureFailedResults...)
+	baseItemResults := make([]map[string]any, 0, len(capturedItems)+len(p.captureFailedResults))
+	baseItemResults = append(baseItemResults, p.captureFailedResults...)
 	for _, c := range capturedItems {
 		var itemSize int64
 		if c.result != nil {
@@ -682,7 +565,6 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		if job.VerifyBackup {
 			resEntry["verified"] = true
 		}
-		markUnchanged(resEntry, c.result)
 		if skipped := markSkippedFiles(resEntry, c.result); len(skipped) > 0 {
 			itemsWithSkips++
 			r.runLog(runID, runLogLevelWarn,
@@ -697,6 +579,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 			r.noteContainerImageCapture(runID, c.dbItem.ItemName, resEntry, c.result)
 		}
 		markVaultRestarted(vaultRestarted, c.dbItem.ItemName, c.result)
+		noteCapturedChainMeta(resEntry, c)
 		maps.Copy(resEntry, c.vmMeta)
 		baseItemResults = append(baseItemResults, resEntry)
 	}
@@ -714,63 +597,12 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		captureFailedNames = append(captureFailedNames, name)
 	}
 
-	// Phase 2: Bounded concurrent fan-out from frozen capture to all healthy destinations.
-	// Hold destination shared maintenance locks in deterministic ascending ID
-	// order across delivery so concurrent GC / orphan deletion cannot race with
-	// writes (released before retention pruning acquires exclusive locks).
-	if len(capturedItems) > 0 && ctx.Err() == nil {
-		releaseDestHolds, holdErr := r.holdFanoutDestinations(ctx, healthy)
-		if holdErr != nil {
-			r.failAllHealthyTargets(runID, healthy, fmt.Sprintf("cancelled waiting for destination maintenance lock: %v", holdErr))
-		} else {
-			r.broadcast(map[string]any{
-				"type":         "backup_phase",
-				"job_id":       jobID,
-				"run_id":       runID,
-				"phase":        "uploading",
-				"count":        len(capturedItems),
-				"destinations": len(healthy),
-			})
-			r.runLog(runID, runLogLevelInfo,
-				fmt.Sprintf("Fan-out phase: delivering %d captured item(s) to %d destination(s)", len(capturedItems), len(healthy)),
-				map[string]any{"items": len(capturedItems), "destinations": len(healthy)})
-
-			maxConc := job.EffectiveUploadConcurrency()
-			destWorkers := max(1, min(len(healthy), maxConc))
-			perDestConc := max(1, maxConc/destWorkers)
-
-			sem := make(chan struct{}, destWorkers)
-			var wg sync.WaitGroup
-			for _, target := range healthy {
-				t := target
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					defer func() {
-						if rec := recover(); rec != nil {
-							r.recoverFanoutWorkerPanic(jobID, runID, t, rec)
-						}
-					}()
-					select {
-					case sem <- struct{}{}:
-						defer func() { <-sem }()
-					case <-ctx.Done():
-						t.status = "cancelled"
-						t.errMsg = redactStorageError(ctx.Err().Error())
-						t.completedAt = time.Now().UTC()
-						r.persistFanoutDest(runID, t)
-						return
-					}
-					r.deliverCapturedItemsToDest(ctx, job, items, runID, timestamp, encryptPassphrase, flashRuns, capturedItems, captureFailedCount, itemsWithSkips, itemsWithDumpFailures, t, perDestConc)
-				}()
-			}
-			wg.Wait()
-			releaseDestHolds()
-		}
-	} else {
-		// Nothing captured (or cancelled during capture): finalize healthy targets.
-		doneAt := time.Now().UTC()
-		for _, t := range healthy {
+	// Settle each Destination once its last Stop Unit is delivered.
+	for _, t := range healthy {
+		switch {
+		case t.status != "running":
+			// Already failed (lock wait, deleted Destination, delivery panic).
+		case t.delivery == nil:
 			if ctx.Err() != nil {
 				t.status = "cancelled"
 				t.errMsg = "cancelled before delivery"
@@ -778,18 +610,29 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 				t.status = "failed"
 				t.errMsg = "no items were captured for delivery"
 			}
-			t.completedAt = doneAt
+			t.completedAt = time.Now().UTC()
 			r.persistFanoutDest(runID, t)
+		default:
+			p.finishDelivery(ctx, t, timestamp, captureFailedCount, itemsWithSkips, itemsWithDumpFailures)
 		}
 	}
+	releaseDestHolds()
+	liveItems := p.liveItems
 
 	// Reconcile per-item delivery results against actual persisted Restore
 	// Points so items that captured cleanly but failed delivery on every
 	// destination are downgraded to "failed" (protecting post-backup container
 	// auto-update and run logs), then emit one terminal item_backup_done event
 	// per item so browser progress rows transition cleanly out of staged/running.
+	wasOK := make([]bool, len(baseItemResults))
+	for i, res := range baseItemResults {
+		wasOK[i] = res["status"] == "ok"
+	}
 	applyFanoutDeliveryResults(baseItemResults, targets)
-	r.broadcastFanoutItemsDone(jobID, runID, itemsToBackUp, job.VerifyBackup, baseItemResults)
+	if ctx.Err() != nil {
+		baseItemResults = dropUndeliveredItems(baseItemResults, wasOK)
+	}
+	r.broadcastFanoutItemsDone(jobID, runID, itemsToBackUp, job.VerifyBackup, baseItemResults, liveItems.sentStatuses())
 
 	// Compute overall run counters & status across all targets.
 	cancelled := ctx.Err() != nil
@@ -805,6 +648,14 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		captureFailedCount, itemsWithSkips, itemsWithDumpFailures,
 		cancelled, userCancelled, baseItemResults,
 	)
+	// A container Vault could not restart moves its item from done to
+	// failed (applyRestartFailures).
+	if n := len(restartFailedNames); n > 0 && !cancelled {
+		outcome.itemsDone = max(0, outcome.itemsDone-n)
+		if outcome.itemsDone == 0 && outcome.status == "partial" {
+			outcome.status = "failed"
+		}
+	}
 	destSucceeded := outcome.destSucceeded
 	destFailed := outcome.destFailed
 	totalSize := outcome.totalSize
@@ -840,10 +691,10 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		}
 	}
 	if err := r.db.UpdateJobRun(run); err != nil {
-		log.Printf("runner: failed to update multi-dest job run %d: %v", runID, err)
+		log.Printf("runner: failed to update job run %d: %v", runID, err)
 	}
 
-	log.Printf("runner: multi-dest job %d run %d logically complete (%s, dests=%d ok / %d failed); finalizing",
+	log.Printf("runner: job %d run %d logically complete (%s, dests=%d ok / %d failed); finalizing",
 		jobID, runID, status, destSucceeded, destFailed)
 	r.setRunStatus(nil)
 
@@ -984,7 +835,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 
 	// Add destination failure notes to notification payload so operators see
 	// which destinations failed on a Partial Backup.
-	notifyNotes := append([]string(nil), vmShutdownNotes...)
+	notifyNotes := append([]string(nil), captureNotes...)
 	for i := range targets {
 		if targets[i].status == "failed" {
 			notifyNotes = append(notifyNotes, fmt.Sprintf("Destination %q (%s) failed: %s", targets[i].dest.Name, targets[i].role, targets[i].errMsg))
@@ -1069,7 +920,7 @@ func (r *Runner) recordAllDestinationsUnavailable(job db.Job, targets []fanoutTa
 	}
 	runID, err := r.db.CreateJobRun(skipped)
 	if err != nil {
-		log.Printf("runner: failed to create multi-dest skipped run for job %d: %v", job.ID, err)
+		log.Printf("runner: failed to create skipped run for job %d: %v", job.ID, err)
 		return
 	}
 	now := time.Now().UTC()
@@ -1085,6 +936,9 @@ func (r *Runner) recordAllDestinationsUnavailable(job db.Job, targets []fanoutTa
 	}
 	skipped.ID = runID
 	skipped.Log = "All destinations unavailable: " + strings.Join(reasons, "; ")
+	if len(targets) == 1 {
+		skipped.Log = "Destination unavailable: " + reasons[0]
+	}
 	r.runLog(runID, runLogLevelWarn, skipped.Log, nil)
 	if anyPreflightFailed {
 		if retryDest, ok := r.retryEligibleDest(targets); ok {
@@ -1128,9 +982,45 @@ func (r *Runner) retryEligibleDest(targets []fanoutTarget) (db.StorageDestinatio
 	return targets[0].dest, true
 }
 
+// noteCapturedChainMeta records on an item result the chain metadata the
+// engine reported: the ZFS dataset, snapshot and backup type, and the VM
+// checkpoint and backup type (#954).
+func noteCapturedChainMeta(resEntry map[string]any, c capturedItemEntry) {
+	switch c.dbItem.ItemType {
+	case "zfs":
+		captureZFSResult(c.engineItem.Settings, c.result, c.dbItem.ItemName, map[string]string{}, resEntry)
+	case "vm":
+		if c.result == nil {
+			return
+		}
+		if cp, ok := c.result.Meta["vm_checkpoint"].(string); ok && cp != "" {
+			resEntry["vm_checkpoint"] = cp
+		}
+		if bt, ok := c.result.Meta["vm_backup_type"].(string); ok && bt != "" {
+			resEntry["vm_backup_type"] = bt
+		}
+	}
+}
+
+// dropUndeliveredItems removes the captured items (wasOK) that
+// applyFanoutDeliveryResults failed because no Destination kept them. On a
+// cancelled run they were not failed but never delivered, and, as on the old
+// single-Destination path, a cancel records no row for them.
+func dropUndeliveredItems(results []map[string]any, wasOK []bool) []map[string]any {
+	kept := results[:0]
+	for i, res := range results {
+		if wasOK[i] && res["status"] != "ok" {
+			continue
+		}
+		kept = append(kept, res)
+	}
+	return kept
+}
+
 // applyFanoutDeliveryResults downgrades any Phase-1 captured item in
 // baseItemResults to "failed" unless at least one Destination actually
-// delivered that item AND persisted a usable Restore Point containing it.
+// delivered that item AND persisted a usable Restore Point containing it, and
+// marks a delivered item unchanged when every Destination holding it says so.
 func applyFanoutDeliveryResults(baseItemResults []map[string]any, targets []fanoutTarget) {
 	for _, res := range baseItemResults {
 		if res["status"] != "ok" {
@@ -1142,6 +1032,7 @@ func applyFanoutDeliveryResults(baseItemResults []map[string]any, targets []fano
 
 		var (
 			delivered   bool
+			unchanged   = true
 			maxSize     int64
 			deliveryErr []string
 		)
@@ -1150,6 +1041,7 @@ func applyFanoutDeliveryResults(baseItemResults []map[string]any, targets []fano
 			if t.restorePointID > 0 {
 				if sz, ok := t.deliveredItems[key]; ok {
 					delivered = true
+					unchanged = unchanged && t.unchangedItems[key]
 					if sz > maxSize {
 						maxSize = sz
 					}
@@ -1163,6 +1055,11 @@ func applyFanoutDeliveryResults(baseItemResults []map[string]any, targets []fano
 			}
 		}
 		if delivered {
+			// An item is unchanged only when every Destination that holds it
+			// says so; over-reporting a change is the safe direction (#326).
+			if unchanged {
+				res["unchanged"] = true
+			}
 			if existingSize, _ := res["size_bytes"].(int64); existingSize == 0 && maxSize > 0 {
 				res["size_bytes"] = maxSize
 			}
@@ -1179,8 +1076,9 @@ func applyFanoutDeliveryResults(baseItemResults []map[string]any, targets []fano
 
 // broadcastFanoutItemsDone emits one combined terminal item_backup_done event
 // per item in baseItemResults so live UI progress transitions cleanly out of
-// staged/running and overallDone reflects final delivery outcomes.
-func (r *Runner) broadcastFanoutItemsDone(jobID, runID int64, itemsToBackUp int, verifyBackup bool, baseItemResults []map[string]any) {
+// staged/running and overallDone reflects final delivery outcomes. An item
+// whose live event (sent) already carried its final status is not sent again.
+func (r *Runner) broadcastFanoutItemsDone(jobID, runID int64, itemsToBackUp int, verifyBackup bool, baseItemResults []map[string]any, sent map[fanoutItemKey]string) {
 	var totalFailed int
 	for _, res := range baseItemResults {
 		if res["status"] != "ok" {
@@ -1219,14 +1117,197 @@ func (r *Runner) broadcastFanoutItemsDone(jobID, runID int64, itemsToBackUp int,
 		if errStr != "" {
 			ev["error"] = errStr
 		}
+		if sent[fanoutItemKey{itemType: itemType, itemName: name}] == itemStatus {
+			continue
+		}
 		r.broadcast(ev)
 	}
 	r.updateRunProgress(doneCount, failedCount, "")
 }
 
-func (r *Runner) holdFanoutDestinations(ctx context.Context, healthy []*fanoutTarget) (func(), error) {
+// fanoutItemProgress sends item_backup_done for an item as soon as every
+// delivering Destination has finished it, instead of after the whole fan-out
+// (#954). broadcastFanoutItemsDone later sends only what this did not.
+type fanoutItemProgress struct {
+	r             *Runner
+	jobID, runID  int64
+	itemsToBackUp int
+	verify        bool
+	targets       int
+
+	mu        sync.Mutex
+	started   map[fanoutItemKey]time.Time
+	size      int64
+	finished  map[fanoutItemKey]int
+	delivered map[fanoutItemKey]int64
+	errs      map[fanoutItemKey][]string
+	sent      map[fanoutItemKey]string
+	// notRestarted holds the restart error of each container Vault could
+	// not restart; the item is counted failed once.
+	notRestarted map[fanoutItemKey]error
+	done         int
+	failed       int
+}
+
+// newFanoutItemProgress starts the item counters at the failures already
+// known when delivery begins (capture and restart failures).
+func (r *Runner) newFanoutItemProgress(jobID, runID int64, itemsToBackUp int, verify bool, targets, failed int) *fanoutItemProgress {
+	return &fanoutItemProgress{
+		r: r, jobID: jobID, runID: runID, itemsToBackUp: itemsToBackUp, verify: verify, targets: targets,
+		started:   make(map[fanoutItemKey]time.Time),
+		finished:  make(map[fanoutItemKey]int),
+		delivered: make(map[fanoutItemKey]int64),
+		errs:      make(map[fanoutItemKey][]string),
+		sent:      make(map[fanoutItemKey]string),
+		failed:    failed,
+
+		notRestarted: make(map[fanoutItemKey]error),
+	}
+}
+
+// finish records that one Destination finished an item; errMsg is empty
+// when it delivered the item. The item is done, and its event sent, when the
+// last Destination finishes it: completed if any Destination delivered it,
+// failed otherwise.
+func (p *fanoutItemProgress) finish(key fanoutItemKey, size int64, destName, errMsg string) {
+	p.mu.Lock()
+	p.finished[key]++
+	if errMsg == "" {
+		p.delivered[key] = max(p.delivered[key], size)
+	} else {
+		p.errs[key] = append(p.errs[key], fmt.Sprintf("%s: %s", destName, errMsg))
+	}
+	if p.finished[key] < p.targets {
+		p.mu.Unlock()
+		return
+	}
+	size, ok := p.delivered[key]
+	status := "completed"
+	errStr := ""
+	if restartErr, notRestarted := p.notRestarted[key]; notRestarted {
+		// Already counted failed by restartFailed.
+		status = "failed"
+		errStr = redactStorageError(fmt.Sprintf("restarting container after backup: %v", restartErr))
+	} else if ok {
+		p.done++
+		p.size += size
+	} else {
+		p.failed++
+		status = "failed"
+		errStr = redactStorageError(strings.Join(p.errs[key], "; "))
+	}
+	p.sent[key] = status
+	ev := map[string]any{
+		"type":         "item_backup_done",
+		"job_id":       p.jobID,
+		"run_id":       p.runID,
+		"item_name":    key.itemName,
+		"item_type":    key.itemType,
+		"items_total":  p.itemsToBackUp,
+		"items_done":   p.done,
+		"items_failed": p.failed,
+		"size_bytes":   size,
+		"verified":     p.verify,
+		"status":       status,
+	}
+	if errStr != "" {
+		ev["error"] = errStr
+	}
+	done, failed, total := p.done, p.failed, p.size
+	elapsed := time.Since(p.started[key])
+	p.mu.Unlock()
+	p.r.broadcast(ev)
+	if err := p.r.db.UpdateJobRunProgress(p.runID, done, failed, total); err != nil {
+		log.Printf("runner: run %d progress: %v", p.runID, err)
+	}
+	p.r.updateRunProgress(done, failed, "")
+	// A single-item run's summary already says this (#328 QA).
+	if status == "completed" && p.itemsToBackUp > 1 {
+		p.r.runLog(p.runID, runLogLevelInfo,
+			fmt.Sprintf("Backed up %s (%s), size=%s, duration=%s, item=%d/%d",
+				key.itemName, key.itemType, format.Bytes(float64(size)), format.Duration(elapsed), done+failed, p.itemsToBackUp),
+			map[string]any{
+				"item_name":        key.itemName,
+				"item_type":        key.itemType,
+				"size_bytes":       size,
+				"items_total":      p.itemsToBackUp,
+				"items_done":       done,
+				"duration_seconds": int(elapsed.Seconds()),
+				"duration_ms":      elapsed.Milliseconds(),
+			})
+	}
+}
+
+// start records when an item's capture began. Nil-safe.
+func (p *fanoutItemProgress) start(key fanoutItemKey) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.started[key] = time.Now()
+	p.mu.Unlock()
+}
+
+// restartFailed counts, once, an item whose container Vault could not
+// restart as failed: an item already delivered moves from done to failed,
+// and one not yet finished is finished as failed. Nil-safe.
+func (p *fanoutItemProgress) restartFailed(key fanoutItemKey, err error) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, seen := p.notRestarted[key]; seen {
+		return
+	}
+	p.notRestarted[key] = err
+	switch p.sent[key] {
+	case "completed":
+		p.done--
+		p.failed++
+	case "failed":
+	default:
+		p.failed++
+	}
+}
+
+// counts returns the items done (delivered) and failed so far. Nil-safe.
+func (p *fanoutItemProgress) counts() (done, failed int) {
+	if p == nil {
+		return 0, 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.done, p.failed
+}
+
+// captureFailed counts an item that failed before delivery. Nil-safe.
+func (p *fanoutItemProgress) captureFailed() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.failed++
+	p.mu.Unlock()
+}
+
+// sentStatuses returns the status each live event carried, by item. It is
+// nil-safe for runs that delivered nothing.
+func (p *fanoutItemProgress) sentStatuses() map[fanoutItemKey]string {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return maps.Clone(p.sent)
+}
+
+// holdFanoutDestinations holds every healthy Destination's shared
+// maintenance lock in ascending ID order. When maintenance (garbage
+// collection or a deletion) holds one, the run logs that it is waiting.
+func (r *Runner) holdFanoutDestinations(ctx context.Context, runID int64, healthy []*fanoutTarget) (func(), error) {
 	seen := make(map[int64]struct{}, len(healthy))
-	ids := make([]int64, 0, len(healthy))
+	targets := make([]*fanoutTarget, 0, len(healthy))
 	for _, t := range healthy {
 		if t.dest.ID <= 0 {
 			continue
@@ -1235,17 +1316,27 @@ func (r *Runner) holdFanoutDestinations(ctx context.Context, healthy []*fanoutTa
 			continue
 		}
 		seen[t.dest.ID] = struct{}{}
-		ids = append(ids, t.dest.ID)
+		targets = append(targets, t)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	releases := make([]func(), 0, len(ids))
+	sort.Slice(targets, func(i, j int) bool { return targets[i].dest.ID < targets[j].dest.ID })
+	releases := make([]func(), 0, len(targets))
 	releaseAll := func() {
 		for i := len(releases) - 1; i >= 0; i-- {
 			releases[i]()
 		}
 	}
-	for _, id := range ids {
-		rel, err := maintlock.HoldDestinationContext(ctx, r.db, id)
+	// A context that is already done makes HoldDestinationContext a single
+	// try, so the wait is logged only when there is one.
+	tryCtx, cancelTry := context.WithCancel(ctx)
+	cancelTry()
+	for _, t := range targets {
+		rel, err := maintlock.HoldDestinationContext(tryCtx, r.db, t.dest.ID)
+		if err != nil && ctx.Err() == nil {
+			r.runLog(runID, runLogLevelInfo,
+				fmt.Sprintf("Waiting for maintenance on Destination %q to finish", t.dest.Name),
+				map[string]any{"storage_dest_id": t.dest.ID, "destination": t.dest.Name})
+			rel, err = maintlock.HoldDestinationContext(ctx, r.db, t.dest.ID)
+		}
 		if err != nil {
 			releaseAll()
 			return nil, err
@@ -1256,10 +1347,15 @@ func (r *Runner) holdFanoutDestinations(ctx context.Context, healthy []*fanoutTa
 }
 
 func (r *Runner) failAllHealthyTargets(runID int64, healthy []*fanoutTarget, reason string) {
+	r.settleAllHealthyTargets(runID, healthy, "failed", reason)
+}
+
+// settleAllHealthyTargets ends every healthy target with status and reason.
+func (r *Runner) settleAllHealthyTargets(runID int64, healthy []*fanoutTarget, status, reason string) {
 	safeReason := redactStorageError(reason)
 	now := time.Now().UTC()
 	for _, t := range healthy {
-		t.status = "failed"
+		t.status = status
 		t.errMsg = safeReason
 		t.completedAt = now
 		r.persistFanoutDest(runID, t)
@@ -1324,7 +1420,7 @@ func selectFanoutEarliestParent(healthy []*fanoutTarget, item db.JobItem) (*fano
 			return nil, true
 		}
 		if t.dest.DedupEnabled && engine.SupportsStagedChunking(item.ItemType) {
-			if _, ok := resolveManifestID(*t.bt.ParentRP, item.ItemName); !ok {
+			if _, ok := resolveManifestID(*t.bt.ParentRP, item.ItemName); !ok || t.missingParents[item.ItemName] {
 				return nil, true
 			}
 		}
@@ -1338,9 +1434,57 @@ func selectFanoutEarliestParent(healthy []*fanoutTarget, item db.JobItem) (*fano
 	return earliest, false
 }
 
+// markMissingDedupParents records, for each Deduplicated target with a parent
+// Restore Point, the items whose parent manifest its repository no longer
+// holds. Those items are captured in full instead of failing delivery (#954).
+func (r *Runner) markMissingDedupParents(ctx context.Context, runID int64, healthy []*fanoutTarget, items []db.JobItem) {
+	for _, t := range healthy {
+		if !t.dest.DedupEnabled || t.bt.BackupType == "full" || t.bt.ParentRP == nil {
+			continue
+		}
+		ids := make(map[string]dedup.ID)
+		for _, item := range items {
+			if !engine.SupportsStagedChunking(item.ItemType) {
+				continue
+			}
+			if id, ok := resolveManifestID(*t.bt.ParentRP, item.ItemName); ok {
+				ids[item.ItemName] = id
+			}
+		}
+		if len(ids) > 0 {
+			r.markMissingDedupParentsOn(ctx, runID, t, ids)
+		}
+	}
+}
+
+// markMissingDedupParentsOn checks one target's parent manifests. Only a
+// manifest the repository does not hold is missing; any other read error is
+// left to delivery, which opens the repository again and reports it.
+func (r *Runner) markMissingDedupParentsOn(ctx context.Context, runID int64, t *fanoutTarget, ids map[string]dedup.ID) {
+	getManifest, closeRepo, err := r.OpenDedupManifestsContext(ctx, t.dest)
+	if err != nil {
+		return
+	}
+	defer closeRepo()
+	for name, id := range ids {
+		_, gErr := getManifest(id)
+		if gErr == nil || (!errors.Is(gErr, sql.ErrNoRows) && !errors.Is(gErr, fs.ErrNotExist)) {
+			continue
+		}
+		if t.missingParents == nil {
+			t.missingParents = make(map[string]bool)
+		}
+		t.missingParents[name] = true
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Parent manifest for %s is missing on %q; capturing it in full", name, t.dest.Name),
+			map[string]any{"item_name": name, "destination": t.dest.Name, "error": redactStorageError(gErr.Error())})
+	}
+}
+
 // buildFanoutProbeItem constructs the BackupItem passed to container stop/skip
 // probes. When the earliest healthy destination is deduplicated, changed_since
-// is omitted because Phase 1 takes a full capture for classic+dedup fan-out.
+// is omitted because Phase 1 takes a full capture for classic+dedup fan-out,
+// unless that Destination is the only one, which carries forward (#957).
 func buildFanoutProbeItem(
 	job db.Job,
 	item db.JobItem,
@@ -1360,7 +1504,7 @@ func buildFanoutProbeItem(
 	if resolved, ok := resolvedIDs[item.ItemName]; ok {
 		bi.Settings["id"] = resolved
 	}
-	if earliest, needFull := selectFanoutEarliestParent(healthy, item); !needFull && earliest != nil && !earliest.dest.DedupEnabled {
+	if earliest, needFull := selectFanoutEarliestParent(healthy, item); !needFull && earliest != nil && (!earliest.dest.DedupEnabled || len(healthy) == 1) {
 		bi.Settings["changed_since"] = earliest.bt.ParentRP.CreatedAt.Format(time.RFC3339)
 	}
 	return bi
@@ -1399,18 +1543,12 @@ func capturedItemIsFull(itemType string, settings map[string]any) bool {
 	}
 }
 
-func (r *Runner) configureFanoutBackupItem(
-	backupItem *engine.BackupItem,
-	job db.Job,
-	runID int64,
-	item db.JobItem,
-	itemID string,
-	settings map[string]any,
-	healthy []*fanoutTarget,
-	globalExcludes []string,
-	encryptPassphrase string,
-	flashRuns map[string]flash.Options,
-) {
+// configureBackupItem sets the capture settings of one item of the run:
+// its parent chain against the earliest healthy Destination, excludes and
+// the type-specific settings.
+func (p *fanoutRun) configureBackupItem(backupItem *engine.BackupItem, item db.JobItem, itemID string, settings map[string]any) {
+	r, job, runID, healthy := p.r, p.job, p.runID, p.healthy
+	globalExcludes, encryptPassphrase, flashRuns := p.globalExcludes, p.encryptPassphrase, p.flashRuns
 	earliestTarget, needFullCapture := selectFanoutEarliestParent(healthy, item)
 
 	flashOpts, isFlash := forwardFlashSettings(backupItem.Settings, item.ItemType, settings)
@@ -1465,10 +1603,13 @@ func (r *Runner) configureFanoutBackupItem(
 				volumeListingPaths, volumeResolvedSources = r.loadParentVolumeListingPaths(earliestTarget.bt.ParentRP, earliestTarget.dest, item.ItemName, encryptPassphrase)
 			}
 			applyClassicDiffListing(backupItem.Settings, item.ItemType, listingPaths, volumeListingPaths, volumeResolvedSources)
-		} else {
+		} else if _, streams := p.chunkedHandler(item.ItemType); !streams {
 			// Dedup-backed earliest parent has no classic tar listing sidecar;
-			// take a full local capture so classic destinations and dedup
-			// chunking both have complete data.
+			// a staged capture takes a full local copy so classic destinations
+			// and dedup chunking both have complete data, including new files
+			// with old modification times. Only an item streamed into a lone
+			// Deduplicated Destination carries forward from its parent
+			// manifest (#957).
 			delete(backupItem.Settings, "changed_since")
 		}
 	}
@@ -1534,8 +1675,10 @@ func summarizeFanoutOutcome(
 		destSummaries: make([]map[string]any, 0, len(targets)),
 	}
 	var maxTargetItemsFailed int
+	anyRestorePoint := false
 	for i := range targets {
 		t := &targets[i]
+		anyRestorePoint = anyRestorePoint || t.restorePointID > 0
 		if t.itemsDone > out.itemsDone {
 			out.itemsDone = t.itemsDone
 		}
@@ -1564,9 +1707,15 @@ func summarizeFanoutOutcome(
 			"size_bytes":        t.sizeBytes,
 		})
 	}
-	if out.destSucceeded == 0 && capturedCount > 0 {
+	// A cancelled run's Destinations are not succeeded, but the Restore
+	// Points they kept still hold the items delivered before the cancel.
+	// A cancel, as on the old single-Destination path, counts neither the
+	// item it interrupted nor the captured items it never delivered as failed.
+	if out.destSucceeded == 0 && !anyRestorePoint && capturedCount > 0 {
 		out.itemsDone = 0
-		out.itemsFailed = itemsToBackUp
+		if !cancelled {
+			out.itemsFailed = itemsToBackUp
+		}
 	} else if out.destPartial > 0 && out.itemsFailed == 0 {
 		out.itemsFailed = max(out.itemsFailed, maxTargetItemsFailed)
 	}
@@ -1587,7 +1736,10 @@ func summarizeFanoutOutcome(
 		out.status = "completed"
 	}
 
-	out.zeroItemsProcessed = out.status == "completed" && out.itemsDone == 0 && out.itemsFailed == 0 && configuredItems > 0
+	// Nothing backed up and nothing failed (#138): every item was skipped,
+	// or every remaining container is Coordinate stop/start only.
+	out.zeroItemsProcessed = (out.status == "completed" || out.status == "failed") &&
+		out.itemsDone == 0 && out.itemsFailed == 0 && configuredItems > 0
 	if out.zeroItemsProcessed {
 		out.status = "failed"
 	}
@@ -1603,25 +1755,44 @@ func summarizeFanoutOutcome(
 	return out
 }
 
-// deliverCapturedItemsToDest fans out every frozen captured item to one
-// Destination (either via Classic staged upload or via Dedup stream-chunking),
-// verifies per job.VerifyBackup, records the Destination's RestorePoint and
-// manifest.json, and persists its JobRunDestination outcome.
-func (r *Runner) deliverCapturedItemsToDest(
-	ctx context.Context,
-	job db.Job,
-	allItems []db.JobItem,
-	runID int64,
-	timestamp string,
-	encryptPassphrase string,
-	flashRuns map[string]flash.Options,
-	captured []capturedItemEntry,
-	captureFailedCount int,
-	itemsWithSkips int,
-	itemsWithDumpFailures int,
-	t *fanoutTarget,
-	concurrency int,
-) {
+// fanoutDelivery is what one Destination has received so far in a fan-out
+// Backup Run. Each Stop Unit adds to it, and the Destination's Restore Point
+// is recorded from it once, at the end of the run (#956).
+type fanoutDelivery struct {
+	itemSizes        map[string]int64
+	itemTypes        map[string]string
+	itemChecksums    map[string]map[string]string
+	itemManifests    map[string]string
+	itemImageFormats map[string]string
+	itemImageDigests map[string]string
+	vmCheckpoints    map[string]string
+	zfsSnapshots     map[string]string
+	dedupVerified    bool
+	allDeliveredFull bool
+	// allCapturedFull: every item of the run is captured in full, so a
+	// container's image format is not checked against its parent.
+	allCapturedFull bool
+	errors          []string
+}
+
+// beginFanoutDelivery announces a Destination's delivery once, before its
+// first item.
+func (r *Runner) beginFanoutDelivery(job db.Job, runID int64, t *fanoutTarget, allCapturedFull bool) {
+	if t.delivery != nil {
+		return
+	}
+	t.delivery = &fanoutDelivery{
+		itemSizes:        make(map[string]int64),
+		itemTypes:        make(map[string]string),
+		itemChecksums:    make(map[string]map[string]string),
+		itemManifests:    make(map[string]string),
+		itemImageFormats: make(map[string]string),
+		itemImageDigests: make(map[string]string),
+		vmCheckpoints:    make(map[string]string),
+		zfsSnapshots:     make(map[string]string),
+		allDeliveredFull: true,
+		allCapturedFull:  allCapturedFull,
+	}
 	r.broadcast(map[string]any{
 		"type":              "destination_backup_start",
 		"job_id":            job.ID,
@@ -1643,31 +1814,23 @@ func (r *Runner) deliverCapturedItemsToDest(
 			"backup_type":     t.bt.BackupType,
 		})
 
-	var (
-		itemSizes        = make(map[string]int64, len(captured))
-		itemTypes        = make(map[string]string, len(captured))
-		itemChecksums    = make(map[string]map[string]string)
-		itemManifests    = make(map[string]string)
-		itemImageFormats = make(map[string]string)
-		itemImageDigests = make(map[string]string)
-		vmCheckpoints    = make(map[string]string)
-		zfsSnapshots     = make(map[string]string)
-		dedupVerified    bool
-		allDeliveredFull = true
-		destErrors       []string
-	)
+}
 
-	allCapturedFull := true
-	for _, c := range captured {
-		if !c.fullCapture {
-			allCapturedFull = false
-			break
-		}
-	}
-
+// deliverItemsToDest delivers captured items to one Destination, after
+// beginFanoutDelivery. It stops at a cancel.
+func (r *Runner) deliverItemsToDest(
+	ctx context.Context,
+	job db.Job,
+	runID int64,
+	encryptPassphrase string,
+	captured []capturedItemEntry,
+	t *fanoutTarget,
+	concurrency int,
+) {
+	d := t.delivery
 	for _, c := range captured {
 		if ctx.Err() != nil {
-			destErrors = append(destErrors, ctx.Err().Error())
+			d.errors = append(d.errors, ctx.Err().Error())
 			break
 		}
 
@@ -1675,22 +1838,23 @@ func (r *Runner) deliverCapturedItemsToDest(
 			itemSize  int64
 			checksums map[string]string
 			itemErr   error
+			unchanged bool
 		)
 
 		if t.dest.DedupEnabled && engine.SupportsStagedChunking(c.dbItem.ItemType) {
 			var manifestID []byte
 			var verified bool
-			itemSize, manifestID, verified, itemErr = r.deliverStagedItemDedup(ctx, runID, c, t, job.VerifyBackup)
+			itemSize, manifestID, verified, unchanged, itemErr = r.deliverStagedItemDedup(ctx, runID, c, t, job.VerifyBackup)
 			if itemErr == nil {
 				if len(manifestID) == 32 {
-					itemManifests[c.dbItem.ItemName] = hex.EncodeToString(manifestID)
+					d.itemManifests[c.dbItem.ItemName] = hex.EncodeToString(manifestID)
 				}
 				if verified {
-					dedupVerified = true
+					d.dedupVerified = true
 				}
 			}
 		} else {
-			if c.dbItem.ItemType == "container" && !allCapturedFull {
+			if c.dbItem.ItemType == "container" && !d.allCapturedFull {
 				itemErr = r.checkCapturedContainerFormatAgainstParent(c.dbItem.ItemName, t.bt.BackupType, t.dest.DedupEnabled, t.bt.ParentRP, c.result)
 			}
 			if itemErr == nil {
@@ -1704,11 +1868,18 @@ func (r *Runner) deliverCapturedItemsToDest(
 					for _, f := range c.result.Files {
 						itemSize += f.Size
 					}
+					unchanged, _ = c.result.Meta[engine.MetaUnchanged].(bool)
 				}
 			}
 		}
 
 		itemKey := fanoutItemKey{itemType: c.dbItem.ItemType, itemName: c.dbItem.ItemName}
+		if itemErr != nil && ctx.Err() != nil {
+			// A cancel interrupted the item: it is undelivered, not failed,
+			// so live progress is not told it failed.
+			d.errors = append(d.errors, ctx.Err().Error())
+			break
+		}
 		if itemErr != nil {
 			t.itemsFailed++
 			safeErr := redactStorageError(itemErr.Error())
@@ -1716,7 +1887,10 @@ func (r *Runner) deliverCapturedItemsToDest(
 				t.itemErrors = make(map[fanoutItemKey]string)
 			}
 			t.itemErrors[itemKey] = safeErr
-			destErrors = append(destErrors, fmt.Sprintf("%s: %s", c.dbItem.ItemName, safeErr))
+			d.errors = append(d.errors, fmt.Sprintf("%s: %s", c.dbItem.ItemName, safeErr))
+			if t.itemFinished != nil {
+				t.itemFinished(itemKey, 0, safeErr)
+			}
 			r.runLog(runID, runLogLevelError,
 				fmt.Sprintf("Delivery to %q (%s) failed for %s: %s", t.dest.Name, t.role, c.dbItem.ItemName, safeErr),
 				map[string]any{
@@ -1729,42 +1903,70 @@ func (r *Runner) deliverCapturedItemsToDest(
 			continue
 		}
 
-		t.itemsDone++
-		if t.deliveredItems == nil {
-			t.deliveredItems = make(map[fanoutItemKey]int64, len(captured))
+		noteItemDelivered(t, c, itemSize, checksums, unchanged)
+	}
+}
+
+// noteItemDelivered records one item that reached Destination t, after
+// beginFanoutDelivery.
+func noteItemDelivered(t *fanoutTarget, c capturedItemEntry, itemSize int64, checksums map[string]string, unchanged bool) {
+	d := t.delivery
+	itemKey := fanoutItemKey{itemType: c.dbItem.ItemType, itemName: c.dbItem.ItemName}
+	t.itemsDone++
+	if t.deliveredItems == nil {
+		t.deliveredItems = make(map[fanoutItemKey]int64)
+	}
+	t.deliveredItems[itemKey] = itemSize
+	if t.itemFinished != nil {
+		t.itemFinished(itemKey, itemSize, "")
+	}
+	if unchanged {
+		if t.unchangedItems == nil {
+			t.unchangedItems = make(map[fanoutItemKey]bool)
 		}
-		t.deliveredItems[itemKey] = itemSize
-		if !c.fullCapture {
-			allDeliveredFull = false
-		}
-		t.sizeBytes += itemSize
-		itemSizes[c.dbItem.ItemName] = itemSize
-		if prior, found := itemTypes[c.dbItem.ItemName]; found && prior != c.dbItem.ItemType {
-			itemTypes[c.dbItem.ItemName] = ""
-		} else {
-			itemTypes[c.dbItem.ItemName] = c.dbItem.ItemType
-		}
-		if len(checksums) > 0 {
-			itemChecksums[c.dbItem.ItemName] = checksums
-		}
-		if c.dbItem.ItemType == "zfs" && c.result != nil {
-			captureZFSResult(c.engineItem.Settings, c.result, c.dbItem.ItemName, zfsSnapshots, map[string]any{})
-		}
-		if c.dbItem.ItemType == "vm" && c.result != nil {
-			if cp, ok := c.result.Meta["vm_checkpoint"].(string); ok && cp != "" {
-				vmCheckpoints[c.dbItem.ItemName] = cp
-			}
-		}
-		if c.dbItem.ItemType == "container" && !t.dest.DedupEnabled && c.result != nil {
-			if fmtStr, ok := c.result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" {
-				itemImageFormats[c.dbItem.ItemName] = fmtStr
-			}
-			if digestStr, ok := c.result.Meta[engine.MetaContainerImageDigest].(string); ok && digestStr != "" {
-				itemImageDigests[c.dbItem.ItemName] = digestStr
-			}
+		t.unchangedItems[itemKey] = true
+	}
+	if !c.fullCapture {
+		d.allDeliveredFull = false
+	}
+	t.sizeBytes += itemSize
+	d.itemSizes[c.dbItem.ItemName] = itemSize
+	if prior, found := d.itemTypes[c.dbItem.ItemName]; found && prior != c.dbItem.ItemType {
+		d.itemTypes[c.dbItem.ItemName] = ""
+	} else {
+		d.itemTypes[c.dbItem.ItemName] = c.dbItem.ItemType
+	}
+	if len(checksums) > 0 {
+		d.itemChecksums[c.dbItem.ItemName] = checksums
+	}
+	if c.dbItem.ItemType == "zfs" && c.result != nil {
+		captureZFSResult(c.engineItem.Settings, c.result, c.dbItem.ItemName, d.zfsSnapshots, map[string]any{})
+	}
+	if c.dbItem.ItemType == "vm" && c.result != nil {
+		if cp, ok := c.result.Meta["vm_checkpoint"].(string); ok && cp != "" {
+			d.vmCheckpoints[c.dbItem.ItemName] = cp
 		}
 	}
+	if c.dbItem.ItemType == "container" && !t.dest.DedupEnabled && c.result != nil {
+		if fmtStr, ok := c.result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" {
+			d.itemImageFormats[c.dbItem.ItemName] = fmtStr
+		}
+		if digestStr, ok := c.result.Meta[engine.MetaContainerImageDigest].(string); ok && digestStr != "" {
+			d.itemImageDigests[c.dbItem.ItemName] = digestStr
+		}
+	}
+}
 
+// finishDelivery settles a Destination's outcome after its last Stop
+// Unit: it records the Restore Point when at least one item landed, writes
+// manifest.json, and persists and announces the outcome.
+func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timestamp string, captureFailedCount, itemsWithSkips, itemsWithDumpFailures int) {
+	r, job, allItems, runID := p.r, p.job, p.items, p.runID
+	encryptPassphrase, flashRuns := p.encryptPassphrase, p.flashRuns
+	d := t.delivery
+	if ctx.Err() != nil && len(d.errors) == 0 {
+		d.errors = append(d.errors, ctx.Err().Error())
+	}
 	t.completedAt = time.Now().UTC()
 	if ctx.Err() != nil {
 		t.status = "cancelled"
@@ -1775,19 +1977,20 @@ func (r *Runner) deliverCapturedItemsToDest(
 	} else {
 		t.status = "completed"
 	}
-	if len(destErrors) > 0 {
-		t.errMsg = redactStorageError(strings.Join(destErrors, "; "))
+	if len(d.errors) > 0 {
+		t.errMsg = redactStorageError(strings.Join(d.errors, "; "))
 	}
 
 	// Create independent RestorePoint and write manifest.json when at least one
-	// item landed on this Destination.
-	if t.itemsDone > 0 && ctx.Err() == nil {
+	// item landed on this Destination, also when the run was cancelled during
+	// delivery: the items delivered before the cancel stay restorable (#954).
+	if t.itemsDone > 0 {
 		effectiveBackupType := t.bt.BackupType
 		var parentID int64
 		if t.bt.ParentRP != nil {
 			parentID = t.bt.ParentRP.ID
 		}
-		if allDeliveredFull && effectiveBackupType != "full" {
+		if d.allDeliveredFull && effectiveBackupType != "full" {
 			effectiveBackupType = "full"
 			parentID = 0
 		}
@@ -1798,40 +2001,40 @@ func (r *Runner) deliverCapturedItemsToDest(
 			"job_name":     job.Name,
 			"backup_type":  effectiveBackupType,
 		}
-		if len(itemSizes) > 0 {
-			rpMeta["item_sizes"] = itemSizes
+		if len(d.itemSizes) > 0 {
+			rpMeta["item_sizes"] = d.itemSizes
 		}
-		if len(itemTypes) > 0 {
-			rpMeta["item_types"] = itemTypes
+		if len(d.itemTypes) > 0 {
+			rpMeta["item_types"] = d.itemTypes
 		}
-		if fi := flashItemsMeta(flashRuns, itemTypes); len(fi) > 0 {
+		if fi := flashItemsMeta(flashRuns, d.itemTypes); len(fi) > 0 {
 			rpMeta[flash.MetadataKey] = fi
 		}
-		if job.VerifyBackup && len(itemChecksums) > 0 {
-			rpMeta["checksums"] = itemChecksums
+		if job.VerifyBackup && len(d.itemChecksums) > 0 {
+			rpMeta["checksums"] = d.itemChecksums
 		}
-		if job.VerifyBackup && (len(itemChecksums) > 0 || dedupVerified) {
+		if job.VerifyBackup && (len(d.itemChecksums) > 0 || d.dedupVerified) {
 			rpMeta["verified"] = true
 		}
 		if parentID > 0 {
 			rpMeta["parent_restore_point_id"] = parentID
 		}
-		if len(vmCheckpoints) > 0 {
-			rpMeta["vm_checkpoints"] = vmCheckpoints
+		if len(d.vmCheckpoints) > 0 {
+			rpMeta["vm_checkpoints"] = d.vmCheckpoints
 		}
-		if len(zfsSnapshots) > 0 {
-			rpMeta["zfs_snapshots"] = zfsSnapshots
+		if len(d.zfsSnapshots) > 0 {
+			rpMeta["zfs_snapshots"] = d.zfsSnapshots
 		}
 		if !t.dest.DedupEnabled {
-			if len(itemImageFormats) > 0 {
-				rpMeta["item_image_formats"] = itemImageFormats
+			if len(d.itemImageFormats) > 0 {
+				rpMeta["item_image_formats"] = d.itemImageFormats
 			}
-			if len(itemImageDigests) > 0 {
-				rpMeta["item_image_digests"] = itemImageDigests
+			if len(d.itemImageDigests) > 0 {
+				rpMeta["item_image_digests"] = d.itemImageDigests
 			}
 		}
-		if len(itemManifests) > 0 {
-			rpMeta["item_manifests"] = itemManifests
+		if len(d.itemManifests) > 0 {
+			rpMeta["item_manifests"] = d.itemManifests
 		}
 		metadata, _ := json.Marshal(rpMeta)
 
@@ -1845,8 +2048,8 @@ func (r *Runner) deliverCapturedItemsToDest(
 			SizeBytes:            t.sizeBytes,
 			ParentRestorePointID: parentID,
 		}
-		if len(itemManifests) == 1 {
-			for _, hexID := range itemManifests {
+		if len(d.itemManifests) == 1 {
+			for _, hexID := range d.itemManifests {
 				if decoded, err := hex.DecodeString(hexID); err == nil && len(decoded) == 32 {
 					rp.ManifestID = decoded
 				}
@@ -1873,15 +2076,22 @@ func (r *Runner) deliverCapturedItemsToDest(
 			var manifestImg manifestImageMeta
 			if !localDest.DedupEnabled {
 				manifestImg = manifestImageMeta{
-					formats: itemImageFormats,
-					digests: itemImageDigests,
+					formats: d.itemImageFormats,
+					digests: d.itemImageDigests,
 				}
 			}
 			if localBT != "full" && parentID > 0 && t.bt.ParentRP != nil && t.bt.ParentRP.StoragePath != "" {
 				manifestImg.parentStoragePath = t.bt.ParentRP.StoragePath
 			}
+			manifestItems := allItems
+			if ctx.Err() != nil {
+				// A cancelled run's Restore Point holds only the items that
+				// reached this Destination; standalone recovery lists the
+				// manifest's items, so it must not name the others.
+				manifestItems = deliveredJobItems(allItems, t.deliveredItems)
+			}
 			r.runFinalizationStep(fmt.Sprintf("manifest-dest-%d", localDest.ID), job.ID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
-				r.writeManifest(stepCtx, localDest, localBase, job, allItems, runID, localBT, localDone, localFailed, localSize, itemChecksums, itemManifests, timestamp, encryptPassphrase, manifestImg)
+				r.writeManifest(stepCtx, localDest, localBase, job, manifestItems, runID, localBT, localDone, localFailed, localSize, d.itemChecksums, d.itemManifests, timestamp, encryptPassphrase, manifestImg)
 			})
 		}
 	}
@@ -1909,19 +2119,32 @@ func (r *Runner) deliverCapturedItemsToDest(
 		})
 }
 
+// deliveredJobItems returns the items of items that reached a Destination,
+// in Job order.
+func deliveredJobItems(items []db.JobItem, delivered map[fanoutItemKey]int64) []db.JobItem {
+	out := make([]db.JobItem, 0, len(delivered))
+	for _, it := range items {
+		if _, ok := delivered[fanoutItemKey{itemType: it.ItemType, itemName: it.ItemName}]; ok {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 // deliverStagedItemDedup streams a single frozen staged item into a
 // Deduplicated Destination's own dedup.Repo with file-level CDC, flushes packs,
-// and runs post-backup chunk verification when verify is enabled.
+// and runs post-backup chunk verification when verify is enabled. unchanged
+// reports whether the new manifest matches the parent's (chunkedItemUnchanged).
 func (r *Runner) deliverStagedItemDedup(
 	ctx context.Context,
 	runID int64,
 	c capturedItemEntry,
 	t *fanoutTarget,
 	verify bool,
-) (logicalBytes int64, manifestID []byte, verified bool, err error) {
+) (logicalBytes int64, manifestID []byte, verified, unchanged bool, err error) {
 	adapter, err := newRunAdapter(ctx, t.dest)
 	if err != nil {
-		return 0, nil, false, fmt.Errorf("adapter: %w", err)
+		return 0, nil, false, false, fmt.Errorf("adapter: %w", err)
 	}
 	defer storage.CloseAdapter(adapter)
 
@@ -1933,7 +2156,7 @@ func (r *Runner) deliverStagedItemDedup(
 
 	repo, err := r.openDedupRepoContext(ctx, heartbeat, t.dest)
 	if err != nil {
-		return 0, nil, false, fmt.Errorf("open dedup repo: %w", err)
+		return 0, nil, false, false, fmt.Errorf("open dedup repo: %w", err)
 	}
 	if repo.UnlockedByPassphrase() {
 		r.runLog(runID, runLogLevelWarn, fmt.Sprintf(
@@ -1951,7 +2174,7 @@ func (r *Runner) deliverStagedItemDedup(
 			pm, gErr := repo.GetManifest(pid)
 			if gErr != nil {
 				if isIncremental {
-					return 0, nil, false, fmt.Errorf("load parent manifest for incremental capture: %w", gErr)
+					return 0, nil, false, false, fmt.Errorf("load parent manifest for incremental capture: %w", gErr)
 				}
 			} else {
 				parent = &pm
@@ -1959,7 +2182,7 @@ func (r *Runner) deliverStagedItemDedup(
 		}
 	}
 	if isIncremental && parent == nil {
-		return 0, nil, false, fmt.Errorf("incremental capture requires parent manifest for item %q on destination %q", c.dbItem.ItemName, t.dest.Name)
+		return 0, nil, false, false, fmt.Errorf("incremental capture requires parent manifest for item %q on destination %q", c.dbItem.ItemName, t.dest.Name)
 	}
 
 	progress := func(_ string, _ int, _ string) {
@@ -1970,15 +2193,15 @@ func (r *Runner) deliverStagedItemDedup(
 
 	mid, err := engine.ChunkStagedItem(ctx, c.engineItem, c.tmpDir, repo, parent, engine.StagedChunkOptions{Incremental: isIncremental}, progress)
 	if err != nil {
-		return 0, nil, false, fmt.Errorf("chunk staged item: %w", err)
+		return 0, nil, false, false, fmt.Errorf("chunk staged item: %w", err)
 	}
 	if err := repo.Flush(); err != nil {
-		return 0, nil, false, fmt.Errorf("repo flush: %w", err)
+		return 0, nil, false, false, fmt.Errorf("repo flush: %w", err)
 	}
 
 	if verify {
 		if vErr := r.verifyChunkedItem(ctx, runID, c.engineItem, repo, mid, progress); vErr != nil {
-			return 0, nil, false, vErr
+			return 0, nil, false, false, vErr
 		}
 		verified = true
 	}
@@ -2003,5 +2226,6 @@ func (r *Runner) deliverStagedItemDedup(
 			"dedup_ratio":    dedupRatio,
 		})
 
-	return logical, append([]byte(nil), mid[:]...), verified, nil
+	unchanged = chunkedItemUnchanged(repo, mid, parent, c.dbItem.ItemName)
+	return logical, append([]byte(nil), mid[:]...), verified, unchanged, nil
 }

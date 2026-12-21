@@ -142,7 +142,7 @@ func TestRunJob458PreflightFailureRecordsSkippedRun(t *testing.T) {
 	if run.Status != "skipped" {
 		t.Fatalf("status = %q, want skipped", run.Status)
 	}
-	if !strings.Contains(run.Log, "Pre-flight check failed") {
+	if !strings.Contains(run.Log, "Destination unavailable:") || !strings.Contains(run.Log, "pre-flight check failed") {
 		t.Errorf("log = %q, want pre-flight failure", run.Log)
 	}
 	if run.RetryNextAt == nil {

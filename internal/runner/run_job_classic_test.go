@@ -150,9 +150,10 @@ func TestRunJob_ItemFailure(t *testing.T) {
 	}
 }
 
-// TestRunJob_DeferredStagingAndUploadPaths verifies deferred upload staging failure,
-// deferred upload success, and deferred upload failure branches record item metadata.
-func TestRunJob_DeferredStagingAndUploadPaths(t *testing.T) {
+// TestRunJob_RemoteStagingAndUploadPaths verifies that a staging failure, a
+// successful upload and a failed upload to a remote Classic Destination each
+// record item metadata.
+func TestRunJob_RemoteStagingAndUploadPaths(t *testing.T) {
 	t.Parallel()
 	r, d := newTestRunner(t)
 
@@ -167,7 +168,7 @@ func TestRunJob_DeferredStagingAndUploadPaths(t *testing.T) {
 		"url": server.URL,
 	})
 	destID, err := d.CreateStorageDestination(db.StorageDestination{
-		Name:   "webdav-deferred-" + nextUniqueRunner(t),
+		Name:   "webdav-remote-" + nextUniqueRunner(t),
 		Type:   "webdav",
 		Config: string(wdCfg),
 	})
@@ -175,12 +176,11 @@ func TestRunJob_DeferredStagingAndUploadPaths(t *testing.T) {
 		t.Fatalf("create dest: %v", err)
 	}
 
-	// 1. Deferred staging failure (empty folder path)
+	// 1. Staging failure (empty folder path)
 	jobID, err := d.CreateJob(db.Job{
-		Name:               "deferred-fail-job-" + nextUniqueRunner(t),
+		Name:               "remote-fail-job-" + nextUniqueRunner(t),
 		StorageDestID:      destID,
 		BackupTypeChain:    "full",
-		DeferRemoteUpload:  true,
 		MaxParallelUploads: 2,
 		Enabled:            true,
 	})
@@ -217,15 +217,14 @@ func TestRunJob_DeferredStagingAndUploadPaths(t *testing.T) {
 		t.Errorf("unexpected staging fail result: %+v", res[0])
 	}
 
-	// 2. Deferred upload success (staging succeeds, concurrent upload to WebDAV succeeds)
+	// 2. Upload success (staging succeeds, upload to WebDAV succeeds)
 	sourceDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(sourceDir, "file.txt"), []byte("data"), 0o644)
 
 	jobID2, err := d.CreateJob(db.Job{
-		Name:               "deferred-upload-ok-" + nextUniqueRunner(t),
+		Name:               "remote-upload-ok-" + nextUniqueRunner(t),
 		StorageDestID:      destID,
 		BackupTypeChain:    "full",
-		DeferRemoteUpload:  true,
 		MaxParallelUploads: 2,
 		Enabled:            true,
 	})
@@ -262,7 +261,7 @@ func TestRunJob_DeferredStagingAndUploadPaths(t *testing.T) {
 		t.Errorf("unexpected upload ok result: %+v", res2[0])
 	}
 
-	// 3. Deferred upload failure (staging succeeds, server fails on PUT upload)
+	// 3. Upload failure (staging succeeds, server fails on PUT upload)
 	wdRootFail := t.TempDir()
 	wdHandler := &webdav.Handler{
 		FileSystem: webdav.Dir(wdRootFail),
@@ -290,10 +289,9 @@ func TestRunJob_DeferredStagingAndUploadPaths(t *testing.T) {
 	}
 
 	jobID3, err := d.CreateJob(db.Job{
-		Name:               "deferred-upload-fail-" + nextUniqueRunner(t),
+		Name:               "remote-upload-fail-" + nextUniqueRunner(t),
 		StorageDestID:      failDestID,
 		BackupTypeChain:    "full",
-		DeferRemoteUpload:  true,
 		MaxParallelUploads: 2,
 		Enabled:            true,
 	})

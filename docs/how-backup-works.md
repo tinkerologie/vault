@@ -34,6 +34,8 @@ Retention decides how many backups to keep and which to prune. Vault offers two 
 - **Simple count** — keep the most recent N backups and prune the rest.
 - **Long-Term Retention (LTR)** keeps backups for different intervals. Use `keep_latest` for the newest runs. Use the daily, weekly, monthly, and yearly settings to keep backups for those intervals.
 
+Vault prunes a Destination only after a Backup Run that made a new Restore Point there. A failed, skipped or cancelled run that made none prunes nothing, so failing backups never delete the Restore Points that are still good.
+
 For the exact retention fields on a job, see the [Job Configuration reference](reference/job-config.md).
 
 ## Encryption
@@ -68,7 +70,9 @@ Staging path selection follows a prioritized cascade:
 4. **Local storage destination** — local backup storage disks.
 5. **System temporary directory** — `/tmp` or OS default temp dir.
 
-Staged archives are automatically cleaned up when the run finishes or upon daemon startup if a previous run was abruptly interrupted.
+A Backup Run stages one **Stop Unit** at a time and frees its space once that unit reaches every Destination, so the staging area needs room for the largest Stop Unit, not the whole run. If a Stop Unit will not fit, Vault backs it up item by item while it stays stopped and warns about the shortfall. A Job whose only Destination is Deduplicated streams most items straight into it without staging. See [Stop Unit capture and staging space](guides/backup-jobs.md#stop-unit-capture-and-staging-space).
+
+Staged data is cleaned up when the run finishes, or when the daemon starts if a previous run was interrupted.
 
 ## Verification
 

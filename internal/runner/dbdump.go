@@ -84,20 +84,6 @@ func captureDatabaseDumpReport(ctx context.Context) (context.Context, func(*engi
 	}
 }
 
-// backupRunStatus classifies a Backup Run that was not cancelled. Items that
-// succeeded but skipped unreadable files (#393) or whose Database Dump failed
-// (#790) make the run a Partial Backup, never a clean success.
-func backupRunStatus(itemsDone, itemsFailed, itemsWithSkips, itemsWithDumpFailures int) string {
-	switch {
-	case itemsFailed > 0 && itemsDone == 0:
-		return "failed"
-	case itemsFailed > 0, itemsWithSkips > 0, itemsWithDumpFailures > 0:
-		return "partial"
-	default:
-		return "completed"
-	}
-}
-
 // preStopDumper is the engine seam for the pre-stop live-dump hook.
 type preStopDumper interface {
 	PreStopDatabaseDumpFor(ctx context.Context, containerID, itemName, stageDir string, progress engine.ProgressFunc) *engine.LiveDatabaseDump
@@ -121,6 +107,20 @@ func (r *Runner) dumpStagingDir(dest db.StorageDestination) (string, func(), err
 	return dir, cleanup, nil
 }
 
+// wantsPreStopDump reports whether a batch stop dumps item's database
+// before it stops: a container that asked for a Database Dump, is stopped
+// (not Keep running) and is archived (not Coordinate stop/start only, #800).
+func wantsPreStopDump(item db.JobItem) bool {
+	if item.ItemType != "container" {
+		return false
+	}
+	settings, _ := item.ParsedSettings()
+	if dump, _ := settings["database_dump"].(bool); !dump {
+		return false
+	}
+	return !db.KeepRunning(settings) && !db.CoordinateOnly(settings)
+}
+
 // preStopDatabaseDumps runs the pre-stop live-dump hook for every container
 // item that asked for a Database Dump and that a batch (stop_all or a
 // Container Group, #800) will stop (Keep
@@ -133,21 +133,9 @@ func (r *Runner) preStopDatabaseDumps(ctx context.Context, runID int64, items []
 	noop := func() {}
 	var wanted []db.JobItem
 	for _, item := range items {
-		if item.ItemType != "container" {
-			continue
+		if wantsPreStopDump(item) {
+			wanted = append(wanted, item)
 		}
-		settings, _ := item.ParsedSettings()
-		if dump, _ := settings["database_dump"].(bool); !dump {
-			continue
-		}
-		if db.KeepRunning(settings) {
-			continue
-		}
-		// Coordinate stop/start only (#800): never archived, so no dump.
-		if db.CoordinateOnly(settings) {
-			continue
-		}
-		wanted = append(wanted, item)
 	}
 	if len(wanted) == 0 {
 		return ctx, noop

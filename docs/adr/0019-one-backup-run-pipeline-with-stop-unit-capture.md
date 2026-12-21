@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # One Backup Run pipeline with Stop Unit capture
@@ -31,5 +31,6 @@ ADR 0014 added fan-out as a second Backup Run pipeline beside the single-Destina
 - ADR 0014's consequence "hold one frozen capture" becomes "hold the largest Stop Unit". A stop_all Job now needs staging space for all of its containers unless the fallback applies.
 - In the fallback, containers stay stopped for longer. The run warning is the only signal.
 - Proof that behaviour is preserved is a characterisation table that runs both old paths, not a feature flag ([#952](https://github.com/tinkerologie/vault/issues/952)).
+- The old single-Destination pipeline is deleted ([#958](https://github.com/tinkerologie/vault/issues/958)). The characterisation table still runs every scenario for a one-Destination Job and a two-Destination Job.
 
 Sources: [GLOSSARY.md](../../GLOSSARY.md), [internal/runner/runner.go](../../internal/runner/runner.go), [internal/runner/fanout.go](../../internal/runner/fanout.go).
