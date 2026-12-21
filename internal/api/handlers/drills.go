@@ -24,6 +24,9 @@ type DrillHandler struct {
 	// configChanged marks persistent configuration changed (#855).
 	reloadSchedule func() error
 	configChanged  ConfigChangeHook
+	// checkTarget checks a container before it becomes a Drill Target
+	// (#856); nil where Docker is not used.
+	checkTarget DrillTargetChecker
 }
 
 // SetScheduleReload sets what reloads the scheduler after a drill schedule
@@ -213,8 +216,13 @@ func (h *DrillHandler) RecoveryDrills(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
+	targets, err := h.db.ListDrillTargets(r.Context())
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
 	respondJSON(w, http.StatusOK, map[string]any{
-		"enabled": drill.Enabled(h.db), "active": active, "items": items, "jobs": jobs,
+		"enabled": drill.Enabled(h.db), "active": active, "items": items, "jobs": jobs, "drill_targets": targets,
 	})
 }
 

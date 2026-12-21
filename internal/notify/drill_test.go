@@ -149,6 +149,10 @@ func TestDrillFailureReason(t *testing.T) {
 		{db.RestoreDrillItem{ErrorSummary: "The Database Dump is damaged: the dump is empty"}, DrillReasonCheckFailed},
 		{db.RestoreDrillItem{ErrorSummary: "The Backup Run could not capture this Database Dump, so there is nothing to replay"}, DrillReasonMissingDatabase},
 		{db.RestoreDrillItem{ErrorSummary: "The Restore Point's Database Dump is mysql, not postgres"}, DrillReasonMissingDatabase},
+		// Drill Targets (#856).
+		{db.RestoreDrillItem{ErrorSummary: "Starting the drill target's PostgreSQL server failed: conflict"}, DrillReasonTarget},
+		{db.RestoreDrillItem{ErrorSummary: "Replaying the dump failed: ERROR. Putting the drill target pg back failed (reconnecting network br0: busy)"}, DrillReasonTarget},
+		{db.RestoreDrillItem{Status: db.DrillItemSkipped, ErrorSummary: "Not tested: the drill target pg cannot be used: a Job backs it up"}, DrillReasonTarget},
 	} {
 		if got := DrillFailureReason(tc.item); got != tc.want {
 			t.Errorf("DrillFailureReason(%q) = %q, want %q", tc.item.ErrorSummary, got, tc.want)

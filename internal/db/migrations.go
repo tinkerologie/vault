@@ -730,6 +730,18 @@ var alterMigrations = []string{
 	// Persist non-fatal verification warnings (e.g. locked encrypted image_ref.json.age
 	// whose ciphertext integrity verified under a different passphrase, #665).
 	"ALTER TABLE verify_runs ADD COLUMN warnings TEXT NOT NULL DEFAULT ''",
+	// Drill Targets (#856): containers an operator designated, with an
+	// explicit confirmation, to have their data replaced by Restore Drills;
+	// and the designated container a drill item ran in ('' for a Drill
+	// Container).
+	`CREATE TABLE IF NOT EXISTS drill_targets (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		container_name TEXT NOT NULL UNIQUE,
+		container_id TEXT NOT NULL,
+		db_kind TEXT NOT NULL,
+		confirmed_at DATETIME NOT NULL,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+	"ALTER TABLE restore_drill_items ADD COLUMN designated_container TEXT NOT NULL DEFAULT ''",
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker

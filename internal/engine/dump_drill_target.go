@@ -1,0 +1,754 @@
+package engine
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"maps"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
+	mounttypes "github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+
+	"github.com/tinkerologie/vault/internal/safepath"
+)
+
+// Restore Drills into a Drill Target (#856, ADR 0016).
+//
+// A Drill Target is an existing container the operator designated, with an
+// explicit confirmation, to have its data replaced on every drill. Instead of
+// a throwaway Drill Container, the drill:
+//
+//  1. inspects the target and refuses anything ambiguous before touching it:
+//     a container any Job backs up, a host or container: network mode, a
+//     different database, unknown credentials, data not on exactly one
+//     writable mount, a data directory at a share or appdata root or outside
+//     the places a restore may write, or one another container also mounts;
+//  2. stops it if it runs;
+//  3. saves every network's configured endpoint settings (static IPv4/IPv6,
+//     aliases, links, driver options, MAC, gateway priority) and disconnects
+//     it from each;
+//  4. empties the data directory and replays the dump with the target's own
+//     credentials (a Redis/Valkey snapshot is placed before it starts);
+//  5. starts it with no network, checks that none is attached, and runs the
+//     same probe as a Drill Container.
+//
+// A deferred cleanup with a context detached from the drill's own runs on
+// success, failure, cancellation and the time limit: it stops the target if
+// the drill started it, reconnects every saved network with its saved
+// settings and starts it again if it was running before.
+
+// DrillTargetRequest names the Drill Target a drill replays into.
+type DrillTargetRequest struct {
+	// Name is the container's name.
+	Name string
+	// ID is the container ID recorded when it was designated; a container
+	// recreated since is refused.
+	ID string
+	// JobContainers names every container any Job backs up. None of them
+	// may be the target or share its data mount.
+	JobContainers []string
+}
+
+// DrillTargetInfo is what CheckDrillTarget found.
+type DrillTargetInfo struct {
+	ID   string
+	Name string
+	// Kind is the database the container runs.
+	Kind DatabaseKind
+}
+
+// drillTargetStopTimeout is how long a target's server is given to stop.
+var drillTargetStopTimeout = 60 * time.Second
+
+// drillTargetCleanupTimeout bounds restoring the target's networks and run
+// state once the drill ends, cancelled or not.
+var drillTargetCleanupTimeout = 3 * time.Minute
+
+// errDrillTargetMissing: the designated container is gone or was recreated.
+var errDrillTargetMissing = errors.New("drill target missing")
+
+// drillTargetPlan is everything the drill needs about a checked target.
+type drillTargetPlan struct {
+	id, name string
+	kind     DatabaseKind
+	image    string
+	running  bool
+	// dataDir is the server's data directory inside the container and
+	// hostDataDir its resolved host path, the only directory emptied.
+	dataDir     string
+	hostDataDir string
+	redis       RedisDataLayout
+	sql         dbCredentials
+	mongo       MongoConnection
+	redisConn   RedisConnection
+}
+
+// CheckDrillTarget checks that the container name can be a Drill Target for
+// a dump of kind, by the same rules a drill applies before it touches the
+// container. It changes nothing.
+func (h *ContainerHandler) CheckDrillTarget(ctx context.Context, name string, kind DatabaseKind, jobContainers []string) (DrillTargetInfo, error) {
+	if _, ok := drillEngines[kind]; !ok {
+		return DrillTargetInfo{}, fmt.Errorf("Restore Drills for %s Database Dumps are not available", kind)
+	}
+	p, err := h.planDrillTarget(ctx, DrillTargetRequest{Name: name, JobContainers: jobContainers}, kind)
+	if errors.Is(err, errDrillTargetMissing) {
+		return DrillTargetInfo{}, fmt.Errorf("no container named %s exists", name)
+	}
+	if err != nil {
+		return DrillTargetInfo{}, err
+	}
+	return DrillTargetInfo{ID: p.id, Name: p.name, Kind: p.kind}, nil
+}
+
+// drillFamily maps MySQL/MariaDB and Redis/Valkey to one family each: they
+// read each other's dumps.
+func drillFamily(k DatabaseKind) DatabaseKind {
+	switch k {
+	case DatabaseMariaDB:
+		return DatabaseMySQL
+	case DatabaseValkey:
+		return DatabaseRedis
+	}
+	return k
+}
+
+// SameDrillFamily reports whether dumps of a replay into servers of b: the
+// same engine, or MySQL and MariaDB, or Redis and Valkey.
+func SameDrillFamily(a, b DatabaseKind) bool { return drillFamily(a) == drillFamily(b) }
+
+// planDrillTarget inspects the target and applies every rule that must hold
+// before the drill touches it. It fails closed: anything it cannot confirm
+// is refused.
+func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetRequest, kind DatabaseKind) (drillTargetPlan, error) {
+	if t.Name == "" {
+		return drillTargetPlan{}, errDrillTargetMissing
+	}
+	res, err := h.cli.ContainerInspect(ctx, t.Name, client.ContainerInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return drillTargetPlan{}, errDrillTargetMissing
+	}
+	if err != nil {
+		return drillTargetPlan{}, fmt.Errorf("inspecting %s: %w", t.Name, err)
+	}
+	c := res.Container
+	if c.Config == nil || c.HostConfig == nil || c.State == nil {
+		return drillTargetPlan{}, fmt.Errorf("the description Docker returned of %s is incomplete", t.Name)
+	}
+	name := strings.TrimPrefix(c.Name, "/")
+	if name != t.Name || (t.ID != "" && c.ID != t.ID) {
+		return drillTargetPlan{}, errDrillTargetMissing
+	}
+	p := drillTargetPlan{id: c.ID, name: name, image: c.Config.Image, running: c.State.Running}
+	if IsDrillContainer([]string{c.Name}, c.Config.Labels) {
+		return p, errors.New("it is a throwaway Drill Container")
+	}
+	if slices.Contains(t.JobContainers, name) {
+		return p, errors.New("a Job backs it up; a drill would replace data that is being backed up")
+	}
+	if mode := c.HostConfig.NetworkMode; mode.IsHost() || mode.IsContainer() {
+		return p, fmt.Errorf("it uses the %s network mode, which cannot be detached for a drill", string(mode))
+	}
+	env := c.Config.Env
+	args := containerArgs(c.Config.Entrypoint, c.Config.Cmd)
+	p.kind = DetectDatabase(c.Config.Image, env)
+	if _, ok := drillEngines[p.kind]; !ok || drillFamily(p.kind) != drillFamily(kind) {
+		return p, fmt.Errorf("it does not run a %s server (its image is %s)", drillEngines[kind].label, c.Config.Image)
+	}
+
+	var mounts []hostMount
+	for _, m := range c.Mounts {
+		if (m.Type == mounttypes.TypeBind || m.Type == mounttypes.TypeVolume) && filepath.IsAbs(m.Source) && m.Destination != "" {
+			mounts = append(mounts, hostMount{Source: m.Source, Target: m.Destination})
+		}
+	}
+	switch p.kind {
+	case DatabasePostgres, DatabaseMySQL, DatabaseMariaDB:
+		p.sql = databaseCredentials(p.kind, env)
+		if p.sql.User == "" {
+			return p, errors.New("its environment does not name a database user")
+		}
+		if p.kind != DatabasePostgres && !p.sql.IsRoot {
+			return p, errors.New("it has no root password Vault can read (a random root password cannot be used)")
+		}
+		p.dataDir = drillDataDir(p.kind, env)
+	case DatabaseMongoDB:
+		p.mongo = MongoConnectionFor(env, args)
+		p.dataDir = drillDataDir(p.kind, env)
+	default:
+		p.redisConn = RedisConnectionFor(p.kind, env, args)
+		layout, why := redisPlacementLayout(dumpReplay{Kind: p.kind, Image: c.Config.Image, Env: env, Args: args, WorkingDir: c.Config.WorkingDir}, nil, mounts)
+		switch {
+		case why != "":
+			return p, errors.New(why)
+		case layout.AppendOnly:
+			return p, errors.New("it runs with AOF persistence (appendonly yes) and would ignore the replayed snapshot")
+		case !validRedisFileName(layout.DBFilename):
+			return p, fmt.Errorf("its RDB file name %q is not a plain file name", layout.DBFilename)
+		}
+		p.redis, p.dataDir = layout, layout.Dir
+	}
+
+	_, source, dest, ok := matchContainerMount(p.dataDir, nil, mounts)
+	if !ok {
+		return p, fmt.Errorf("its data directory %s is not on a mount, so Vault cannot replace it", p.dataDir)
+	}
+	for _, m := range c.Mounts {
+		if path.Clean(m.Destination) == dest && !m.RW {
+			return p, fmt.Errorf("its data mount %s is read-only", dest)
+		}
+	}
+	host, why := restoredHostPath(p.dataDir, nil, mounts)
+	if why != "" {
+		return p, fmt.Errorf("its data directory %s: %s", p.dataDir, why)
+	}
+	resolvedSource, err := evalExistingPrefix(source)
+	if err != nil {
+		return p, fmt.Errorf("resolving its data mount %s: %w", source, err)
+	}
+	for _, q := range []string{source, resolvedSource, host} {
+		if why := drillTargetPathProblem(q); why != "" {
+			return p, fmt.Errorf("its data mount %s %s", q, why)
+		}
+	}
+	p.hostDataDir = host
+	if err := h.checkDrillTargetMountShared(ctx, p.id, []string{filepath.Clean(source), resolvedSource}, t.JobContainers); err != nil {
+		return p, err
+	}
+	return p, nil
+}
+
+// drillTargetPathProblem refuses a data path that is a share, pool or disk
+// root, or a folder directly in one (such as /mnt/user/appdata): a drill
+// empties only a container's own data directory, never a whole share.
+func drillTargetPathProblem(p string) string {
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return "is the filesystem root"
+	}
+	parts := strings.Split(strings.TrimPrefix(filepath.ToSlash(clean), "/"), "/")
+	if parts[0] == "mnt" && len(parts) < 4 {
+		return "is a share, pool or appdata root; a Drill Target needs its own data folder, such as /mnt/user/appdata/<name>"
+	}
+	if len(parts) < 3 {
+		return "is too close to the filesystem root"
+	}
+	return ""
+}
+
+// pathOverlaps reports whether a and b are the same path or one contains the
+// other, and whether b is a or inside it.
+func pathOverlaps(a, b string) (overlap, inside bool) {
+	switch {
+	case a == b:
+		return true, true
+	case strings.HasPrefix(b, a+string(filepath.Separator)):
+		return true, true
+	case strings.HasPrefix(a, b+string(filepath.Separator)):
+		return true, false
+	}
+	return false, false
+}
+
+// checkDrillTargetMountShared refuses a data mount another container also
+// mounts, or mounts something inside, and one a backed-up container mounts
+// any part of, a parent folder included.
+func (h *ContainerHandler) checkDrillTargetMountShared(ctx context.Context, id string, sources, jobContainers []string) error {
+	list, err := h.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err != nil {
+		return fmt.Errorf("listing containers to check its data mount is not shared: %w", err)
+	}
+	for _, other := range list.Items {
+		if other.ID == id {
+			continue
+		}
+		name := ""
+		if len(other.Names) > 0 {
+			name = strings.TrimPrefix(other.Names[0], "/")
+		}
+		backedUp := slices.ContainsFunc(other.Names, func(n string) bool { return slices.Contains(jobContainers, strings.TrimPrefix(n, "/")) })
+		for _, m := range other.Mounts {
+			if !filepath.IsAbs(m.Source) {
+				continue
+			}
+			src := filepath.Clean(m.Source)
+			for _, s := range sources {
+				overlap, inside := pathOverlaps(s, src)
+				if !overlap {
+					continue
+				}
+				if inside {
+					return fmt.Errorf("its data mount %s is also mounted by the container %s", s, name)
+				}
+				if backedUp {
+					return fmt.Errorf("its data mount %s is inside %s, which the backed-up container %s mounts", s, src, name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// wipeDrillTargetData empties dir, the target's resolved data directory,
+// through a root pinned on it, so a link inside cannot lead the removal
+// elsewhere. The directory itself is kept with its owner and mode.
+func wipeDrillTargetData(dir string) error {
+	if why := drillTargetPathProblem(dir); why != "" {
+		return fmt.Errorf("refusing to empty %s: it %s", dir, why)
+	}
+	root, err := safepath.OpenPinnedDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("opening the data directory: %w", err)
+	}
+	defer root.Close()
+	f, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("reading the data directory: %w", err)
+	}
+	names, err := f.Readdirnames(-1)
+	_ = f.Close()
+	if err != nil {
+		return fmt.Errorf("reading the data directory: %w", err)
+	}
+	for _, n := range names {
+		if err := root.RemoveAll(n); err != nil {
+			return fmt.Errorf("emptying the data directory: %w", err)
+		}
+	}
+	return nil
+}
+
+// savedEndpoint keeps only the configured endpoint settings of a stopped
+// container: Docker clears the operational ones (and any address it
+// assigned) when a container stops, so what remains is what was set.
+func savedEndpoint(id string, ep *network.EndpointSettings) *network.EndpointSettings {
+	out := &network.EndpointSettings{GwPriority: ep.GwPriority, MacAddress: slices.Clone(ep.MacAddress)}
+	if ep.IPAMConfig != nil {
+		ipam := *ep.IPAMConfig
+		ipam.LinkLocalIPs = slices.Clone(ep.IPAMConfig.LinkLocalIPs)
+		out.IPAMConfig = &ipam
+	}
+	out.Aliases = slices.DeleteFunc(slices.Clone(ep.Aliases), func(a string) bool { return a == id || a == ShortID(id) })
+	out.Links = slices.Clone(ep.Links)
+	if len(ep.DriverOpts) > 0 {
+		out.DriverOpts = maps.Clone(ep.DriverOpts)
+	}
+	return out
+}
+
+// drillTargetState is what the deferred cleanup restores.
+type drillTargetState struct {
+	wasRunning bool
+	// started: the drill started the target, so cleanup stops it first.
+	started bool
+	// networks are the saved endpoint settings, nil until saved.
+	networks map[string]*network.EndpointSettings
+}
+
+// restoreDrillTarget puts the target back: stopped if the drill started it,
+// every saved network reconnected with its saved settings, and running
+// again if it was before. It tries every step and reports every failure.
+func (h *ContainerHandler) restoreDrillTarget(ctx context.Context, p drillTargetPlan, st *drillTargetState) error {
+	ctx, cancel := context.WithTimeout(ctx, drillTargetCleanupTimeout)
+	defer cancel()
+	var errs []error
+	if st.started {
+		if err := h.stopDrillTarget(ctx, p.id); err != nil {
+			errs = append(errs, fmt.Errorf("stopping it after the drill: %w", err))
+		}
+	}
+	if st.networks != nil {
+		attached := map[string]bool{}
+		if res, err := h.cli.ContainerInspect(ctx, p.id, client.ContainerInspectOptions{}); err == nil && res.Container.NetworkSettings != nil {
+			for n := range res.Container.NetworkSettings.Networks {
+				attached[n] = true
+			}
+		}
+		for _, n := range slices.Sorted(maps.Keys(st.networks)) {
+			if attached[n] {
+				continue
+			}
+			if _, err := h.cli.NetworkConnect(ctx, n, client.NetworkConnectOptions{Container: p.id, EndpointConfig: st.networks[n]}); err != nil {
+				errs = append(errs, fmt.Errorf("reconnecting network %s: %w", n, err))
+			}
+		}
+	}
+	if st.wasRunning {
+		if res, err := h.cli.ContainerInspect(ctx, p.id, client.ContainerInspectOptions{}); err != nil || res.Container.State == nil || !res.Container.State.Running {
+			if _, err := h.cli.ContainerStart(ctx, p.id, client.ContainerStartOptions{}); err != nil {
+				errs = append(errs, fmt.Errorf("starting it again: %w", err))
+			}
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		log.Printf("engine: restore drill: restoring drill target %s: %v", p.name, err)
+		return err
+	}
+	log.Printf("engine: restore drill: drill target %s restored (networks %d, running %t)", p.name, len(st.networks), st.wasRunning)
+	return nil
+}
+
+func (h *ContainerHandler) stopDrillTarget(ctx context.Context, id string) error {
+	secs := int(drillTargetStopTimeout / time.Second)
+	_, err := h.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &secs})
+	return err
+}
+
+// drillIntoTarget runs the drill in the designated container req.Target
+// (see the comment at the top of this file).
+func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillRequest, limits DumpDrillLimits, res *DumpDrillResult,
+	secrets *drillSecrets, finish func(status, msg string) DumpDrillResult) (out DumpDrillResult) {
+	res.DesignatedContainer = req.Target.Name
+	label := drillEngines[req.Kind].label
+	p, err := h.planDrillTarget(ctx, req.Target, req.Kind)
+	switch {
+	case errors.Is(err, errDrillTargetMissing):
+		return finish(DumpDrillSkipped, fmt.Sprintf("The drill target %s is gone or was recreated since it was designated; designate it again in Disaster Recovery", req.Target.Name))
+	case err != nil:
+		if ctx.Err() != nil {
+			return finish(DumpDrillFailed, "Checking the drill target timed out: "+err.Error())
+		}
+		return finish(DumpDrillSkipped, fmt.Sprintf("Not tested: the drill target %s cannot be used: %s", req.Target.Name, err.Error()))
+	}
+	eng := targetDrillEngine(p, drillEngines[p.kind].label)
+	res.ImageRef = p.image
+	switch p.kind {
+	case DatabasePostgres, DatabaseMySQL, DatabaseMariaDB:
+		secrets.Password = p.sql.Password
+	case DatabaseMongoDB:
+		secrets.Password = p.mongo.Password
+	default:
+		secrets.Password = p.redisConn.Password
+	}
+	secrets.DataDir = p.dataDir
+
+	st := &drillTargetState{wasRunning: p.running}
+	defer func() {
+		if err := h.restoreDrillTarget(context.WithoutCancel(ctx), p, st); err != nil {
+			out.Status = DumpDrillFailed
+			msg := "Putting the drill target " + p.name + " back failed (" + err.Error() + "); check its networks and state"
+			if out.Error != "" {
+				msg = out.Error + ". " + msg
+			}
+			out.Error = summarizeDrillError(redactDrillSecret(msg, secrets.Password))
+		}
+	}()
+	log.Printf("engine: restore drill: replaying a %s dump into drill target %s", label, p.name)
+
+	if p.running {
+		if err := h.stopDrillTarget(ctx, p.id); err != nil {
+			return finish(DumpDrillFailed, "Stopping the drill target failed: "+err.Error())
+		}
+	}
+	stopped, err := h.cli.ContainerInspect(ctx, p.id, client.ContainerInspectOptions{})
+	if err != nil {
+		return finish(DumpDrillFailed, "Inspecting the stopped drill target failed: "+err.Error())
+	}
+	if stopped.Container.State != nil && stopped.Container.State.Running {
+		return finish(DumpDrillFailed, "The drill target is still running after it was stopped")
+	}
+	saved := map[string]*network.EndpointSettings{}
+	if ns := stopped.Container.NetworkSettings; ns != nil {
+		for n, ep := range ns.Networks {
+			if ep != nil {
+				saved[n] = savedEndpoint(p.id, ep)
+			}
+		}
+	}
+	st.networks = saved
+	for _, n := range slices.Sorted(maps.Keys(saved)) {
+		if _, err := h.cli.NetworkDisconnect(ctx, n, client.NetworkDisconnectOptions{Container: p.id}); err != nil {
+			return finish(DumpDrillFailed, fmt.Sprintf("Disconnecting the drill target from network %s failed: %v", n, err))
+		}
+	}
+	if err := wipeDrillTargetData(p.hostDataDir); err != nil {
+		return finish(DumpDrillFailed, err.Error())
+	}
+	if eng.placeDump {
+		f, err := os.Open(req.DumpPath) // #nosec G304 -- the dump the drill restored into its own staging
+		if err != nil {
+			return finish(DumpDrillFailed, "Opening the restored dump failed: "+err.Error())
+		}
+		placed, err := PlaceRedisRDB(p.hostDataDir, p.redis, ctxReader{ctx: ctx, r: f})
+		_ = f.Close()
+		switch {
+		case err != nil:
+			return finish(DumpDrillFailed, "Placing the snapshot in the drill target failed: "+err.Error())
+		case !placed.Placed:
+			return finish(DumpDrillFailed, "Placing the snapshot in the drill target failed: "+placed.Reason)
+		}
+	}
+	st.started = true
+	return h.runDrillServer(ctx, p.id, req, eng, limits, res, secrets, finish)
+}
+
+// targetDrillEngine probes and replays into a Drill Target with its own
+// credentials.
+func targetDrillEngine(p drillTargetPlan, label string) drillEngine {
+	eng := drillEngine{label: label, server: "drill target's " + label}
+	eng.afterStart = func(ctx context.Context, h *ContainerHandler, id string) error {
+		names, err := h.drillTargetNetworks(ctx, id)
+		if err != nil {
+			return fmt.Errorf("checking it has no network: %w", err)
+		}
+		if len(names) > 0 {
+			return fmt.Errorf("it started with a network attached (%s), so the drill stopped", strings.Join(names, ", "))
+		}
+		return nil
+	}
+	switch p.kind {
+	case DatabasePostgres:
+		creds := p.sql
+		env := []string{}
+		if creds.Password != "" {
+			env = append(env, "PGPASSWORD="+creds.Password)
+		}
+		eng.ready = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) error {
+			return h.execInContainer(ctx, id, []string{"sh", "-c", pgDrillReadyScript, "sh", creds.User}, env, nil, io.Discard)
+		}
+		eng.replay = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets, dump io.Reader, _ bool) error {
+			cmd := []string{"psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", creds.User, "-d", "postgres"}
+			return h.execInContainer(ctx, id, cmd, env, newPGBootstrapFilter(dump, creds.User, pgBootstrapDatabase(creds)), io.Discard)
+		}
+		eng.probe = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) (string, error) {
+			// The local socket: the dump's ALTER ROLE may have given the
+			// target's own user the source's password.
+			cmd := []string{"psql", "-X", "-A", "-t", "-U", creds.User, "-d", "postgres",
+				"-c", "SELECT count(*) FROM pg_database WHERE NOT datistemplate"}
+			out, err := h.execOutput(ctx, id, cmd, env, nil, execProbeLimit)
+			if err != nil {
+				return "", fmt.Errorf("counting databases: %w", err)
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(out))
+			if err != nil || n < 1 {
+				return "", fmt.Errorf("counting databases: unexpected reply %q", firstLine(out))
+			}
+			return fmt.Sprintf("pg_database lists %d databases (postgres included)", n), nil
+		}
+	case DatabaseMySQL, DatabaseMariaDB:
+		creds := p.sql
+		env := []string{"MYSQL_PWD=" + creds.Password}
+		tcp := []string{"-h", "127.0.0.1", "--protocol=tcp", "-u", creds.User}
+		eng.ready = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) error {
+			return h.execInContainer(ctx, id, append([]string{"sh", "-c", mysqlAdminScript, "sh", "ping"}, tcp...), env, nil, io.Discard)
+		}
+		eng.replay = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets, dump io.Reader, _ bool) error {
+			return h.execInContainer(ctx, id, append([]string{"sh", "-c", mysqlClientScript, "sh"}, tcp...), env, dump, io.Discard)
+		}
+		eng.probe = func(ctx context.Context, h *ContainerHandler, id string, s drillSecrets) (string, error) {
+			cmd := append(append([]string{"sh", "-c", mysqlClientScript, "sh"}, tcp...), "-N", "-B", "-e", "SHOW DATABASES")
+			out, err := h.execOutput(ctx, id, cmd, env, nil, execProbeLimit)
+			if err != nil {
+				return "", fmt.Errorf("SHOW DATABASES: %w", err)
+			}
+			n := 0
+			for _, line := range strings.Split(out, "\n") {
+				if strings.TrimSpace(line) != "" {
+					n++
+				}
+			}
+			if n == 0 {
+				return "", errors.New("SHOW DATABASES returned nothing")
+			}
+			return fmt.Sprintf("SHOW DATABASES lists %d databases", n), nil
+		}
+	case DatabaseMongoDB:
+		conn := p.mongo
+		eng.ready = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) error {
+			out, err := h.execOutput(ctx, id, mongoShellCommand(conn, mongoReadyJS), nil, nil, execProbeLimit)
+			if err == nil && !strings.Contains(out, "vault-ready") {
+				err = errors.New("the server did not report ready")
+			}
+			return err
+		}
+		eng.replay = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets, dump io.Reader, oplog bool) error {
+			return h.ReplayMongoArchive(ctx, id, conn, dump, oplog)
+		}
+		eng.probe = func(ctx context.Context, h *ContainerHandler, id string, s drillSecrets) (string, error) {
+			js := `var r = db.adminCommand({listDatabases: 1}); if (!r.ok) { quit(1); } print("vault-dbs:" + r.databases.length);`
+			out, err := h.execOutput(ctx, id, mongoShellCommand(conn, js), nil, nil, execProbeLimit)
+			if err != nil {
+				return "", fmt.Errorf("listDatabases: %w", err)
+			}
+			for _, line := range strings.Split(out, "\n") {
+				if v, ok := strings.CutPrefix(strings.TrimSpace(line), "vault-dbs:"); ok {
+					if n, err := strconv.Atoi(v); err == nil {
+						return fmt.Sprintf("listDatabases lists %d databases", n), nil
+					}
+				}
+			}
+			return "", fmt.Errorf("listDatabases: unexpected reply %q", firstLine(out))
+		}
+	default:
+		conn := p.redisConn
+		checker, alt := "redis-check-rdb", "valkey-check-rdb"
+		if p.kind == DatabaseValkey {
+			checker, alt = alt, checker
+		}
+		rdb := path.Join(p.redis.Dir, p.redis.DBFilename)
+		eng.placeDump = true
+		eng.ready = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) error {
+			out, err := h.redisReply(ctx, id, conn, "PING")
+			if err == nil && strings.TrimSpace(out) != "PONG" {
+				err = fmt.Errorf("PING answered %q", firstLine(out))
+			}
+			return err
+		}
+		eng.check = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) (string, error) {
+			if _, err := h.execOutput(ctx, id, []string{"sh", "-c", redisCheckScript, "sh", checker, alt, rdb}, nil, nil, execProbeLimit); err != nil {
+				return "", fmt.Errorf("%s: %w", checker, err)
+			}
+			return checker + " passed", nil
+		}
+		eng.probe = func(ctx context.Context, h *ContainerHandler, id string, _ drillSecrets) (string, error) {
+			out, err := h.redisReply(ctx, id, conn, "DBSIZE")
+			if err != nil {
+				return "", fmt.Errorf("DBSIZE: %w", err)
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+			if err != nil || n < 0 {
+				return "", fmt.Errorf("DBSIZE: unexpected reply %q", firstLine(out))
+			}
+			return fmt.Sprintf("PING answered PONG; DBSIZE %d keys", n), nil
+		}
+	}
+	return eng
+}
+
+// pgBootstrapDatabase is the database the postgres image's entrypoint
+// creates on an empty data directory: POSTGRES_DB, else the user's name.
+func pgBootstrapDatabase(c dbCredentials) string {
+	if c.Database != "" {
+		return c.Database
+	}
+	return c.User
+}
+
+// pgSimpleIdent is an identifier pg_dump writes without quotes.
+var pgSimpleIdent = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+// pgIdentForms are the ways pg_dumpall may write name: quoted, and bare
+// when it needs no quotes.
+func pgIdentForms(name string) []string {
+	forms := []string{`"` + strings.ReplaceAll(name, `"`, `""`) + `"`}
+	if pgSimpleIdent.MatchString(name) {
+		forms = append(forms, name)
+	}
+	return forms
+}
+
+// pgBootstrapFilter drops the two statements of a pg_dumpall script that
+// collide with what the target's entrypoint created on its empty data
+// directory: CREATE ROLE for the target's own user and CREATE DATABASE for
+// its bootstrap database. Every other line, COPY data included, passes
+// unchanged, so the replay still stops at the first real error.
+type pgBootstrapFilter struct {
+	src      *bufio.Reader
+	lines    [][]byte // whole lines dropped
+	prefixes [][]byte // line prefixes dropped
+	pending  []byte
+	midLine  bool
+	inCopy   bool
+	err      error
+}
+
+func newPGBootstrapFilter(r io.Reader, user, database string) *pgBootstrapFilter {
+	f := &pgBootstrapFilter{src: bufio.NewReaderSize(r, 64<<10)}
+	for _, u := range pgIdentForms(user) {
+		f.lines = append(f.lines, []byte("CREATE ROLE "+u+";"))
+	}
+	if database != "" && database != "postgres" && database != "template0" && database != "template1" {
+		for _, d := range pgIdentForms(database) {
+			f.prefixes = append(f.prefixes, []byte("CREATE DATABASE "+d+" "), []byte("CREATE DATABASE "+d+";"))
+		}
+	}
+	return f
+}
+
+func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
+	for len(f.pending) == 0 {
+		if f.err != nil {
+			return 0, f.err
+		}
+		chunk, err := f.src.ReadSlice('\n')
+		lineStart := !f.midLine
+		if errors.Is(err, bufio.ErrBufferFull) {
+			// A line longer than the buffer is never one of the short
+			// statements dropped; it passes in pieces.
+			f.midLine = true
+			f.pending = append(f.pending[:0], chunk...)
+			continue
+		}
+		f.midLine = false
+		if err != nil {
+			f.err = err
+		}
+		if lineStart && f.drop(chunk) {
+			continue
+		}
+		f.pending = append(f.pending[:0], chunk...)
+	}
+	n := copy(p, f.pending)
+	f.pending = f.pending[n:]
+	return n, nil
+}
+
+// drop reports whether a whole line is dropped, tracking COPY data blocks,
+// whose rows are never statements.
+func (f *pgBootstrapFilter) drop(chunk []byte) bool {
+	line := bytes.TrimRight(chunk, "\r\n")
+	if f.inCopy {
+		if bytes.Equal(line, []byte(`\.`)) {
+			f.inCopy = false
+		}
+		return false
+	}
+	if bytes.HasPrefix(line, []byte("COPY ")) && bytes.HasSuffix(line, []byte(" FROM stdin;")) {
+		f.inCopy = true
+		return false
+	}
+	for _, l := range f.lines {
+		if bytes.Equal(line, l) {
+			return true
+		}
+	}
+	for _, pre := range f.prefixes {
+		if bytes.HasPrefix(line, pre) || bytes.Equal(line, bytes.TrimSuffix(pre, []byte(" "))) {
+			return true
+		}
+	}
+	return false
+}
+
+// drillTargetNetworks lists the networks attached to the container.
+func (h *ContainerHandler) drillTargetNetworks(ctx context.Context, id string) ([]string, error) {
+	res, err := h.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	if ns := res.Container.NetworkSettings; ns != nil {
+		for n := range ns.Networks {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}

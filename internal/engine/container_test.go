@@ -671,6 +671,13 @@ func (m *mockDockerClient) ImagePull(ctx context.Context, _ string, _ client.Ima
 
 // Compile-time guard so a missed method on dockerClient breaks the test
 // build rather than triggering at runtime.
+func (m *mockDockerClient) NetworkConnect(context.Context, string, client.NetworkConnectOptions) (client.NetworkConnectResult, error) {
+	return client.NetworkConnectResult{}, errors.New("mockDockerClient: NetworkConnect not implemented")
+}
+func (m *mockDockerClient) NetworkDisconnect(context.Context, string, client.NetworkDisconnectOptions) (client.NetworkDisconnectResult, error) {
+	return client.NetworkDisconnectResult{}, errors.New("mockDockerClient: NetworkDisconnect not implemented")
+}
+
 var _ dockerClient = (*mockDockerClient)(nil)
 
 // TestContainerChunkedBackupCapturesVolumesAndMeta exercises BackupChunked

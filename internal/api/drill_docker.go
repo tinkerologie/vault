@@ -23,3 +23,14 @@ func reapDrillContainers(ctx context.Context) (int, error) {
 	defer func() { _ = h.Close() }()
 	return h.ReapDrillContainers(ctx)
 }
+
+// checkDrillTarget checks a container can be a Drill Target (#856), changing
+// nothing.
+func checkDrillTarget(ctx context.Context, name string, kind engine.DatabaseKind, jobContainers []string) (engine.DrillTargetInfo, error) {
+	h, err := engine.NewContainerHandler()
+	if err != nil {
+		return engine.DrillTargetInfo{}, err
+	}
+	defer func() { _ = h.Close() }()
+	return h.CheckDrillTarget(ctx, name, kind, jobContainers)
+}

@@ -137,6 +137,10 @@ type DumpDrillRequest struct {
 	// server and be an image of the dump's engine; it runs with the same
 	// isolation as any drill container.
 	CustomImage string
+	// Target, when its Name is set, replays the dump into the operator's
+	// Drill Target (#856) instead of a throwaway Drill Container. It is
+	// exclusive with CustomImage.
+	Target DrillTargetRequest
 }
 
 // DumpDrillResult is the outcome of one drill.
@@ -150,6 +154,9 @@ type DumpDrillResult struct {
 	OOMKilled   bool
 	ProbeDetail string
 	Error       string
+	// DesignatedContainer names the Drill Target the drill ran, or tried to
+	// run, in (#856).
+	DesignatedContainer string
 }
 
 // errDrillImageMissing: no local copy of the recorded image exists.
@@ -216,6 +223,13 @@ type drillEngine struct {
 	// placeDump puts the dump where the server reads it at start-up;
 	// false for an engine replayed over exec.
 	placeDump bool
+	// afterStart, when set, runs once the server container has started and
+	// before it is probed; a Drill Target (#856) checks there that no
+	// network is attached.
+	afterStart func(ctx context.Context, h *ContainerHandler, id string) error
+	// server names the server in errors: "throwaway PostgreSQL" for a Drill
+	// Container; empty means "throwaway " + label.
+	server string
 }
 
 // drillSecrets are generated for one drill and never leave it.
@@ -705,6 +719,12 @@ func (h *ContainerHandler) DrillDatabaseDump(ctx context.Context, req DumpDrillR
 		}
 		return finish(DumpDrillSkipped, "Docker is not available to run the drill: "+err.Error())
 	}
+	if req.Target.Name != "" {
+		if req.CustomImage != "" {
+			return finish(DumpDrillSkipped, "Not tested: an item has either a drill image or a drill target, not both")
+		}
+		return h.drillIntoTarget(ctx, req, limits, &res, &secrets, finish)
+	}
 	if req.CustomImage != "" {
 		res.CustomImage = true
 		imageID, ref, imageKind, err := h.resolveCustomDrillImage(ctx, req.Kind, req.CustomImage)
@@ -818,6 +838,15 @@ func (h *ContainerHandler) drillWithImage(ctx context.Context, req DumpDrillRequ
 	defer h.removeDrillContainer(context.WithoutCancel(ctx), id)
 	log.Printf("engine: restore drill: started throwaway %s container %s from %s", eng.label, name, res.ImageRef)
 
+	return h.runDrillServer(ctx, id, req, eng, limits, res, secrets, finish)
+}
+
+// runDrillServer starts the drill's server container id, waits for it,
+// then runs the engine's snapshot check, replay and smoke probe. A failure
+// reads the container's exit state and log for the error. Both the
+// throwaway Drill Container and a Drill Target (#856) run through it.
+func (h *ContainerHandler) runDrillServer(ctx context.Context, id string, req DumpDrillRequest, eng drillEngine, limits DumpDrillLimits,
+	res *DumpDrillResult, secrets *drillSecrets, finish func(status, msg string) DumpDrillResult) DumpDrillResult {
 	fail := func(stage string, err error) DumpDrillResult {
 		st := h.drillContainerState(context.WithoutCancel(ctx), id)
 		res.OOMKilled = st.OOMKilled
@@ -833,8 +862,17 @@ func (h *ContainerHandler) drillWithImage(ctx context.Context, req DumpDrillRequ
 		return finish(DumpDrillFailed, redactDrillSecret(msg, secrets.Password))
 	}
 
+	server := eng.server
+	if server == "" {
+		server = "throwaway " + eng.label
+	}
 	if _, err := h.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
-		return fail("Starting the throwaway "+eng.label+" server failed", err)
+		return fail("Starting the "+server+" server failed", err)
+	}
+	if eng.afterStart != nil {
+		if err := eng.afterStart(ctx, h, id); err != nil {
+			return fail("The "+server+" server was stopped", err)
+		}
 	}
 	if err := h.waitDrillReady(ctx, id, eng, *secrets); err != nil {
 		return fail("The "+eng.label+" server did not start", err)

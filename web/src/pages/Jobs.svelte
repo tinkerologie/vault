@@ -27,6 +27,7 @@
   import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
   import DrillScheduleOptions from '../components/DrillScheduleOptions.svelte'
   import DrillImageInput from '../components/DrillImageInput.svelte'
+  import DrillTargetSelect from '../components/DrillTargetSelect.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
   import SQLiteBackupToggle from '../components/SQLiteBackupToggle.svelte'
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
@@ -686,6 +687,9 @@
     return bad ? `Fix the Restore Drill image for ${bad.item_name}: use an image name such as postgres:16, or an image ID` : ''
   })
 
+  // Designated Drill Targets (#856), offered per database container item.
+  let drillTargets = $state([])
+
   function updateContainerOverrides(itemName, patch) {
     form = {
       ...form,
@@ -740,6 +744,7 @@
 
   onMount(() => {
     loadData().then(openEditFromLink).then(openRestorePointsFromLink)
+    api.getRecoveryDrills?.().then((r) => { drillTargets = r?.drill_targets || [] }).catch(() => {})
     // Feed the shared progress store so the per-row Cancel control knows
     // which job is running/queued even when Dashboard was never opened.
     api.getRunnerStatus().then(s => restoreFromStatus(s)).catch(() => {})
@@ -2599,14 +2604,23 @@
                           onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
                         />
                         {#if getDatabaseDump(cItem)}
-                          <!-- Custom Restore Drill image (#855). -->
-                          <DrillImageInput
+                          <!-- Drill Target (#856), or a custom Restore Drill image (#855). -->
+                          <DrillTargetSelect
                             name={cItem.item_name}
                             kind={getDatabaseKind(cItem)}
-                            value={parseItemSettings(cItem).drill_image || ''}
-                            onchange={(image) => updateContainerOverrides(cItem.item_name, { drill_image: image })}
-                            onvalidity={(valid) => setDrillImageValidity(cItem.item_name, valid)}
+                            targets={drillTargets}
+                            value={parseItemSettings(cItem).drill_target || ''}
+                            onchange={(target) => updateContainerOverrides(cItem.item_name, target ? { drill_target: target, drill_image: null } : { drill_target: null })}
                           />
+                          {#if !parseItemSettings(cItem).drill_target}
+                            <DrillImageInput
+                              name={cItem.item_name}
+                              kind={getDatabaseKind(cItem)}
+                              value={parseItemSettings(cItem).drill_image || ''}
+                              onchange={(image) => updateContainerOverrides(cItem.item_name, { drill_image: image })}
+                              onvalidity={(valid) => setDrillImageValidity(cItem.item_name, valid)}
+                            />
+                          {/if}
                         {/if}
                       {/if}
 

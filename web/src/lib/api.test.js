@@ -614,6 +614,20 @@ describe('restore drills (#793)', () => {
     expect(JSON.parse(fetch.mock.calls.at(-1)[1].body)).toEqual({ drill_schedule: '0 5 * * 0' })
   })
 
+  it('pins the Drill Target requests (#856), always confirmed', async () => {
+    const fetch = vi.fn(async () => Response.json({}))
+    vi.stubGlobal('fetch', fetch)
+
+    await api.addDrillTarget('pg-drill', 'postgres')
+    await api.deleteDrillTarget(4)
+
+    expect(fetch.mock.calls.map(([path, req]) => `${req.method} ${path}`)).toEqual([
+      'POST /api/v1/recovery/drill-targets',
+      'DELETE /api/v1/recovery/drill-targets/4',
+    ])
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ container_name: 'pg-drill', db_kind: 'postgres', confirm: true })
+  })
+
   it('keeps the code of a refused start, so turned off is not read as busy (#855)', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Restore Drills are turned off', code: 'restore_drills_disabled' }, { status: 409 })))
     await expect(api.startJobDrill(3)).rejects.toMatchObject({ status: 409, code: 'restore_drills_disabled', message: 'Restore Drills are turned off' })

@@ -1,0 +1,134 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
+)
+
+// DrillTargetChecker checks that a container can be a Drill Target (#856)
+// without changing it (engine.ContainerHandler.CheckDrillTarget).
+type DrillTargetChecker func(ctx context.Context, name string, kind engine.DatabaseKind, jobContainers []string) (engine.DrillTargetInfo, error)
+
+// SetDrillTargetChecker sets what checks a container before it becomes a
+// Drill Target.
+func (h *DrillHandler) SetDrillTargetChecker(fn DrillTargetChecker) { h.checkTarget = fn }
+
+// maxDrillTargetBody bounds a Drill Target request.
+const maxDrillTargetBody = 4 << 10
+
+// drillTargetCheckTimeout bounds asking Docker about the container.
+const drillTargetCheckTimeout = 30 * time.Second
+
+// AddDrillTarget designates a container as a Drill Target: its data is
+// replaced on every Restore Drill that names it. It needs an explicit
+// confirmation and is refused for a container any Job backs up, a host or
+// container: network mode, another database, and data Vault cannot safely
+// replace.
+//
+//	POST /api/v1/recovery/drill-targets  {"container_name": "pg-drill", "db_kind": "postgres", "confirm": true}
+func (h *DrillHandler) AddDrillTarget(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ContainerName string `json:"container_name"`
+		DBKind        string `json:"db_kind"`
+		Confirm       bool   `json:"confirm"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxDrillTargetBody)).Decode(&body); err != nil {
+		respondError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	name, kind := strings.TrimSpace(body.ContainerName), engine.DatabaseKind(strings.TrimSpace(body.DBKind))
+	switch {
+	case !body.Confirm:
+		respondError(w, http.StatusBadRequest, "confirm that every Restore Drill replaces this container's data (confirm: true)")
+		return
+	case !validContainerName(name):
+		respondError(w, http.StatusBadRequest, "container_name must be a container name")
+		return
+	case !engine.DrillsDatabaseKind(kind):
+		respondError(w, http.StatusBadRequest, "db_kind must be one of postgres, mysql, mariadb, mongodb, redis, valkey")
+		return
+	case h.checkTarget == nil:
+		respondError(w, http.StatusServiceUnavailable, "Docker is not available on this server")
+		return
+	}
+	items, err := h.db.ListJobItems(r.Context())
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	var jobContainers []string
+	for _, it := range items {
+		if it.ItemType == "container" {
+			jobContainers = append(jobContainers, it.ItemName)
+		}
+	}
+	if slices.Contains(jobContainers, name) {
+		respondError(w, http.StatusConflict, name+" cannot be a drill target: a Job backs it up, and a drill would replace its data")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), drillTargetCheckTimeout)
+	defer cancel()
+	info, err := h.checkTarget(ctx, name, kind, jobContainers)
+	if err != nil {
+		respondError(w, http.StatusUnprocessableEntity, name+" cannot be a drill target: "+err.Error())
+		return
+	}
+	target := db.DrillTarget{ContainerName: info.Name, ContainerID: info.ID, DBKind: string(info.Kind), ConfirmedAt: time.Now().UTC()}
+	id, err := h.db.AddDrillTarget(r.Context(), target)
+	if errors.Is(err, db.ErrDrillTargetExists) {
+		respondError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
+	target.ID = id
+	log.Printf("api: %s designated as a %s drill target", target.ContainerName, target.DBKind)
+	if h.configChanged != nil {
+		h.configChanged()
+	}
+	respondJSON(w, http.StatusCreated, target)
+}
+
+// DeleteDrillTarget removes a Drill Target. Job items that name it are
+// skipped by later drills until it is designated again or cleared.
+//
+//	DELETE /api/v1/recovery/drill-targets/{id}
+func (h *DrillHandler) DeleteDrillTarget(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	if err := h.db.DeleteDrillTarget(r.Context(), id); err != nil {
+		respondLookupError(w, err, "drill target not found")
+		return
+	}
+	if h.configChanged != nil {
+		h.configChanged()
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// validContainerName reports whether name is a Docker container name.
+func validContainerName(name string) bool {
+	if name == "" || len(name) > 255 {
+		return false
+	}
+	for i, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || (i > 0 && strings.ContainsRune("_.-", r))
+		if !ok {
+			return false
+		}
+	}
+	return true
+}

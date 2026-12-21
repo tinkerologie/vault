@@ -66,6 +66,8 @@ const (
 	DrillReasonTimedOut     = "did not finish in time"
 	DrillReasonImageMissing = "the database image is not on this server"
 	DrillReasonDocker       = "Docker could not run the drill container"
+	// Drill Targets (#856).
+	DrillReasonTarget = "the drill target could not be used or put back"
 )
 
 // DrillFailureReason classifies a failed Restore Drill result.
@@ -78,6 +80,8 @@ func DrillFailureReason(it db.RestoreDrillItem) string {
 		return DrillReasonImageMissing
 	case strings.Contains(e, " drill did not finish within "):
 		return DrillReasonTimedOut
+	case strings.Contains(e, "drill target"):
+		return DrillReasonTarget
 	case strings.HasPrefix(e, "Docker is not available"),
 		strings.HasPrefix(e, "Could not create the throwaway"),
 		strings.HasPrefix(e, "Starting the throwaway"):

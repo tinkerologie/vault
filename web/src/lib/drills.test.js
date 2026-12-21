@@ -33,6 +33,13 @@ describe('containerNotes', () => {
     const notes = containerNotes({ image_ref: 'postgres:17 (image 222222222222)', custom_image: true })
     expect(notes).toEqual([{ text: 'Drill image chosen for this item: postgres:17 (image 222222222222)', warn: false }])
   })
+
+  it('names the drill target the dump was replayed into (#856)', () => {
+    expect(containerNotes({ image_ref: 'postgres:16', designated_container: 'pg-drill' })).toEqual([
+      { text: 'Replayed into the drill target pg-drill (postgres:16), whose data the drill replaced', warn: false },
+    ])
+    expect(containerNotes({ designated_container: 'pg-drill' })[0].text).toBe('Replayed into the drill target pg-drill, whose data the drill replaced')
+  })
 })
 
 describe('provenText', () => {

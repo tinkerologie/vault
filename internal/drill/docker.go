@@ -215,15 +215,36 @@ func (k ContainerKind) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 	if err != nil {
 		return Result{Status: db.DrillItemSkipped, Error: "Docker is not available to run the drill: " + err.Error()}
 	}
-	res := d.DrillDatabaseDump(ctx, engine.DumpDrillRequest{
+	req := engine.DumpDrillRequest{
 		Kind: k.kind, DumpPath: ws.DumpPath, ServerDir: ws.ServerDir,
 		Image: ws.Dump.Image, Oplog: ws.Dump.Oplog, Limits: ContainerLimits(k.settings),
 		CustomImage: ws.Item.DrillImage,
-	})
+	}
+	if name := ws.Item.DrillTarget; name != "" {
+		if why := targetProblem(ws.Item, k.kind); why != "" {
+			return Result{Status: db.DrillItemSkipped, DesignatedContainer: name, Error: why}
+		}
+		req.Target = engine.DrillTargetRequest{Name: name, ID: ws.Item.target.ContainerID, JobContainers: ws.Item.jobContainers}
+	}
+	res := d.DrillDatabaseDump(ctx, req)
 	return Result{
 		Status: res.Status, ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage,
-		OOMKilled: res.OOMKilled, ProbeDetail: res.ProbeDetail, Error: res.Error,
+		DesignatedContainer: res.DesignatedContainer, OOMKilled: res.OOMKilled, ProbeDetail: res.ProbeDetail, Error: res.Error,
 	}
+}
+
+// targetProblem says why an item's Drill Target cannot be used for a dump
+// of kind before Docker is asked: it is no longer designated, or was
+// designated for another database.
+func targetProblem(c Candidate, kind engine.DatabaseKind) string {
+	t := c.target
+	switch {
+	case t.ContainerID == "":
+		return fmt.Sprintf("Not tested: %s is no longer a drill target; designate it again in Disaster Recovery, or clear the item's drill target", c.DrillTarget)
+	case !engine.SameDrillFamily(engine.DatabaseKind(t.DBKind), kind):
+		return fmt.Sprintf("Not tested: the drill target %s is designated for %s dumps, not %s", c.DrillTarget, t.DBKind, kind)
+	}
+	return ""
 }
 
 // checkDumpOnHost checks the restored artefact's structure before any

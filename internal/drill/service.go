@@ -265,30 +265,72 @@ func (s *Service) Candidates(ctx context.Context, rp db.RestorePoint) ([]Candida
 		return nil, fmt.Errorf("reading the Backup Run of Restore Point %d: %w", rp.ID, err)
 	}
 	candidates := CandidatesFromRunLog(runLog, rp)
-	images := s.drillImages(ctx, rp.JobID)
+	images, targets := s.drillImages(ctx, rp.JobID)
+	var designated map[string]db.DrillTarget
+	var jobContainers []string
+	if len(targets) > 0 {
+		designated, jobContainers = s.drillTargetFacts(ctx)
+	}
 	for i, c := range candidates {
-		if c.Type == "container" {
-			candidates[i].DrillImage = images[c.Name]
+		if c.Type != "container" {
+			continue
+		}
+		candidates[i].DrillImage = images[c.Name]
+		if name := targets[c.Name]; name != "" {
+			candidates[i].DrillTarget = name
+			candidates[i].target = designated[name]
+			candidates[i].jobContainers = jobContainers
 		}
 	}
 	return candidates, nil
+}
+
+// SettingDrillTarget is the Job item setting that names the Drill Target a
+// container's Database Dump is replayed into (#856).
+const SettingDrillTarget = "drill_target"
+
+// drillTargetFacts returns the designated Drill Targets by container name
+// and the name of every container any Job backs up. A read failure leaves
+// both empty, so a drill into a target is refused rather than run unchecked.
+func (s *Service) drillTargetFacts(ctx context.Context) (map[string]db.DrillTarget, []string) {
+	targets, err := s.db.ListDrillTargets(ctx)
+	if err != nil {
+		log.Printf("drill: reading the drill targets: %v", err)
+		return nil, nil
+	}
+	items, err := s.db.ListJobItems(ctx)
+	if err != nil {
+		log.Printf("drill: reading the Job items: %v", err)
+		return nil, nil
+	}
+	byName := make(map[string]db.DrillTarget, len(targets))
+	for _, t := range targets {
+		byName[t.ContainerName] = t
+	}
+	var names []string
+	for _, it := range items {
+		if it.ItemType == "container" {
+			names = append(names, it.ItemName)
+		}
+	}
+	return byName, names
 }
 
 // SettingDrillImage is the Job item setting that names a container's custom
 // drill image (#855).
 const SettingDrillImage = "drill_image"
 
-// drillImages returns the custom drill images the Job's container items
-// name, by item name. A setting that is not a valid image reference is
-// ignored: Job validation refuses one, so it can only come from an older
-// row.
-func (s *Service) drillImages(ctx context.Context, jobID int64) map[string]string {
+// drillImages returns the custom drill images and Drill Targets (#856) the
+// Job's container items name, by item name. A setting that is not a valid
+// image reference or container name is ignored: Job validation refuses one,
+// so it can only come from an older row.
+func (s *Service) drillImages(ctx context.Context, jobID int64) (images, targets map[string]string) {
 	items, err := s.db.GetJobItemsContext(ctx, jobID)
 	if err != nil {
 		log.Printf("drill: reading the items of job %d: %v", jobID, err)
-		return nil
+		return nil, nil
 	}
-	out := map[string]string{}
+	images, targets = map[string]string{}, map[string]string{}
 	for _, it := range items {
 		if it.ItemType != "container" {
 			continue
@@ -297,13 +339,14 @@ func (s *Service) drillImages(ctx context.Context, jobID int64) map[string]strin
 		if err != nil {
 			continue
 		}
-		ref, _ := settings[SettingDrillImage].(string)
-		if ref == "" || engine.ValidateDrillImageRef(ref) != nil {
-			continue
+		if ref, _ := settings[SettingDrillImage].(string); ref != "" && engine.ValidateDrillImageRef(ref) == nil {
+			images[it.ItemName] = ref
 		}
-		out[it.ItemName] = ref
+		if name, _ := settings[SettingDrillTarget].(string); name != "" {
+			targets[it.ItemName] = name
+		}
 	}
-	return out
+	return images, targets
 }
 
 // Start begins a drill in the background and returns its running record. It
@@ -775,13 +818,15 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 		// A guard stop overrides what the kind made of its cancelled ctx.
 		switch cause := context.Cause(itemCtx); {
 		case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
-			res = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage}
+			res = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage,
+				DesignatedContainer: res.DesignatedContainer}
 		case errors.Is(cause, errStagingMoved):
-			res = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted", ImageRef: res.ImageRef, CustomImage: res.CustomImage}
+			res = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted", ImageRef: res.ImageRef, CustomImage: res.CustomImage,
+				DesignatedContainer: res.DesignatedContainer}
 		}
 		out = append(out, db.RestoreDrillItem{
 			ItemName: c.Name, DBEngine: p.kind.Engine(), Status: res.Status, ImageRef: res.ImageRef,
-			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, OOMKilled: res.OOMKilled,
+			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, DesignatedContainer: res.DesignatedContainer, OOMKilled: res.OOMKilled,
 			ProbeDetail: sanitize(res.ProbeDetail, stage), ErrorSummary: sanitize(res.Error, stage),
 			DurationMS: elapsedMS(s.now().Sub(start)),
 		})

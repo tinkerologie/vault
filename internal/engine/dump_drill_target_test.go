@@ -1,0 +1,643 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
+	mounttypes "github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+)
+
+// targetDocker fakes the Docker Engine for a drill into a Drill Target
+// (#856): one designated container whose run state and networks the drill
+// changes, and other containers that only appear in listings. It never
+// creates a container.
+type targetDocker struct {
+	drillDocker
+
+	tmu     sync.Mutex
+	target  container.InspectResponse
+	running bool
+	nets    map[string]*network.EndpointSettings
+	// calls records every state change, in order.
+	calls []string
+	// netsDuringExec are the networks attached at each exec.
+	netsDuringExec [][]string
+	// connectErr makes every NetworkConnect fail.
+	connectErr error
+	// startAttaches attaches this network when the target starts.
+	startAttaches string
+	// stopErr, disconnectErr and targetInspectErr fail those calls.
+	stopErr, disconnectErr, targetInspectErr error
+}
+
+const targetID = "4c1d0000000000000000000000000000000000000000000000000000000000aa"
+
+func newTargetDocker(t *testing.T, image string, env []string, dataSource, dataDest string) *targetDocker {
+	d := &targetDocker{drillDocker: *newDrillDocker(t), running: true}
+	d.target = container.InspectResponse{
+		ID: targetID, Name: "/pg-drill",
+		Config:     &container.Config{Image: image, Env: env},
+		HostConfig: &container.HostConfig{NetworkMode: "br0"},
+		Mounts:     []container.MountPoint{{Type: mounttypes.TypeBind, Source: dataSource, Destination: dataDest, RW: true}},
+	}
+	d.nets = map[string]*network.EndpointSettings{
+		"br0": {
+			IPAMConfig: &network.EndpointIPAMConfig{IPv4Address: netip.MustParseAddr("192.168.1.50")},
+			Aliases:    []string{"pg", ShortID(targetID)},
+			MacAddress: network.HardwareAddr{0x02, 0x42, 0xc0, 0xa8, 0x01, 0x32},
+		},
+		"apps": {Aliases: []string{"db"}, IPAMConfig: &network.EndpointIPAMConfig{IPv6Address: netip.MustParseAddr("fd00::50")}},
+	}
+	d.exec = func(cmd, env []string) (string, string, int) {
+		d.tmu.Lock()
+		d.netsDuringExec = append(d.netsDuringExec, d.netNames())
+		d.tmu.Unlock()
+		return healthyExec(cmd, env)
+	}
+	return d
+}
+
+func (d *targetDocker) netNames() []string {
+	var out []string
+	for n := range d.nets {
+		out = append(out, n)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (d *targetDocker) ContainerInspect(_ context.Context, ref string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	d.tmu.Lock()
+	defer d.tmu.Unlock()
+	if d.targetInspectErr != nil {
+		return client.ContainerInspectResult{}, d.targetInspectErr
+	}
+	if ref != d.target.ID && ref != strings.TrimPrefix(d.target.Name, "/") {
+		return client.ContainerInspectResult{}, cerrdefs.ErrNotFound.WithMessage("No such container: " + ref)
+	}
+	c := d.target
+	st := container.State{Running: d.running, Status: container.StateExited}
+	if d.running {
+		st.Status = container.StateRunning
+	}
+	c.State = &st
+	nets := map[string]*network.EndpointSettings{}
+	for n, ep := range d.nets {
+		cp := *ep
+		nets[n] = &cp
+	}
+	c.NetworkSettings = &container.NetworkSettings{Networks: nets}
+	return client.ContainerInspectResult{Container: c}, nil
+}
+
+func (d *targetDocker) ContainerStop(_ context.Context, id string, o client.ContainerStopOptions) (client.ContainerStopResult, error) {
+	d.tmu.Lock()
+	defer d.tmu.Unlock()
+	if id != d.target.ID {
+		d.t.Errorf("stopped %s, not the drill target", id)
+	}
+	if o.Timeout == nil || *o.Timeout <= 0 {
+		d.t.Errorf("stop without a grace period")
+	}
+	if d.stopErr != nil {
+		return client.ContainerStopResult{}, d.stopErr
+	}
+	d.running = false
+	d.calls = append(d.calls, "stop")
+	return client.ContainerStopResult{}, nil
+}
+
+func (d *targetDocker) ContainerStart(_ context.Context, id string, _ client.ContainerStartOptions) (client.ContainerStartResult, error) {
+	d.tmu.Lock()
+	defer d.tmu.Unlock()
+	if id != d.target.ID {
+		d.t.Errorf("started %s, not the drill target", id)
+	}
+	d.running = true
+	d.calls = append(d.calls, "start")
+	if d.startAttaches != "" {
+		d.nets[d.startAttaches] = &network.EndpointSettings{}
+	}
+	return client.ContainerStartResult{}, nil
+}
+
+func (d *targetDocker) ContainerCreate(context.Context, client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	d.t.Errorf("a drill into a Drill Target created a container")
+	return client.ContainerCreateResult{}, errors.New("create refused")
+}
+
+func (d *targetDocker) ContainerRemove(context.Context, string, client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
+	d.t.Errorf("a drill into a Drill Target removed a container")
+	return client.ContainerRemoveResult{}, errors.New("remove refused")
+}
+
+func (d *targetDocker) NetworkDisconnect(_ context.Context, n string, o client.NetworkDisconnectOptions) (client.NetworkDisconnectResult, error) {
+	d.tmu.Lock()
+	defer d.tmu.Unlock()
+	if o.Container != d.target.ID || o.Force {
+		d.t.Errorf("disconnect %+v", o)
+	}
+	if d.running {
+		d.t.Errorf("disconnected %s while the target ran", n)
+	}
+	if d.disconnectErr != nil {
+		return client.NetworkDisconnectResult{}, d.disconnectErr
+	}
+	delete(d.nets, n)
+	d.calls = append(d.calls, "disconnect "+n)
+	return client.NetworkDisconnectResult{}, nil
+}
+
+func (d *targetDocker) NetworkConnect(_ context.Context, n string, o client.NetworkConnectOptions) (client.NetworkConnectResult, error) {
+	d.tmu.Lock()
+	defer d.tmu.Unlock()
+	d.calls = append(d.calls, "connect "+n)
+	if d.connectErr != nil {
+		return client.NetworkConnectResult{}, d.connectErr
+	}
+	if o.Container != d.target.ID || o.EndpointConfig == nil {
+		d.t.Errorf("connect %+v", o)
+	}
+	d.nets[n] = o.EndpointConfig
+	return client.NetworkConnectResult{}, nil
+}
+
+func (d *targetDocker) ContainerList(context.Context, client.ContainerListOptions) (client.ContainerListResult, error) {
+	return client.ContainerListResult{Items: d.list}, nil
+}
+
+func (d *targetDocker) stateChanges() []string {
+	d.tmu.Lock()
+	defer d.tmu.Unlock()
+	return slices.Clone(d.calls)
+}
+
+// targetData is a target's data directory with a file in it the drill must
+// remove.
+func targetData(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "appdata", "pg-drill")
+	if err := os.MkdirAll(filepath.Join(dir, "base", "1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "base", "1", "old"), []byte("production data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+var pgTargetEnv = []string{"POSTGRES_PASSWORD=s3cret-target", "POSTGRES_USER=app", "PGDATA=/var/lib/postgresql/data"}
+
+func targetRequest(t *testing.T, body string) DumpDrillRequest {
+	req := drillRequest(t, DatabasePostgres, body)
+	req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID, JobContainers: []string{"nextcloud", "postgres"}}
+	return req
+}
+
+// assertRestored checks the target is back on its saved networks, with its
+// static addresses, aliases and MAC, and in its prior run state.
+func assertRestored(t *testing.T, d *targetDocker, running bool) {
+	t.Helper()
+	d.tmu.Lock()
+	defer d.tmu.Unlock()
+	if d.running != running {
+		t.Errorf("running = %v after the drill; want %v (calls %v)", d.running, running, d.calls)
+	}
+	br0, apps := d.nets["br0"], d.nets["apps"]
+	if br0 == nil || apps == nil || len(d.nets) != 2 {
+		t.Fatalf("networks after the drill = %v; want br0 and apps", d.netNames())
+	}
+	if br0.IPAMConfig == nil || br0.IPAMConfig.IPv4Address != netip.MustParseAddr("192.168.1.50") ||
+		!slices.Equal(br0.Aliases, []string{"pg"}) || br0.MacAddress.String() != "02:42:c0:a8:01:32" {
+		t.Errorf("br0 reconnected with %+v", br0)
+	}
+	if apps.IPAMConfig == nil || apps.IPAMConfig.IPv6Address != netip.MustParseAddr("fd00::50") || !slices.Equal(apps.Aliases, []string{"db"}) {
+		t.Errorf("apps reconnected with %+v", apps)
+	}
+}
+
+func TestDrillIntoTargetPostgresPassesWithoutNetworkAndRestores(t *testing.T) {
+	data := targetData(t)
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
+	h := &ContainerHandler{cli: d}
+	dump := "CREATE ROLE app;\nALTER ROLE app WITH SUPERUSER;\nCREATE ROLE reader;\nCREATE DATABASE app WITH TEMPLATE = template0;\n" +
+		"COPY public.t (v) FROM stdin;\nCREATE ROLE app;\n\\.\nSELECT 1;\n"
+
+	res := h.DrillDatabaseDump(context.Background(), targetRequest(t, dump))
+	if res.Status != DumpDrillPassed {
+		t.Fatalf("status = %q (%s); want passed", res.Status, res.Error)
+	}
+	if res.DesignatedContainer != "pg-drill" || res.CustomImage || res.ImageRef != "postgres:16" {
+		t.Errorf("result = %+v", res)
+	}
+	if !strings.Contains(res.ProbeDetail, "3 databases") {
+		t.Errorf("probe = %q", res.ProbeDetail)
+	}
+	for i, nets := range d.netsDuringExec {
+		if len(nets) != 0 {
+			t.Errorf("exec %d ran with networks %v attached", i, nets)
+		}
+	}
+	if len(d.netsDuringExec) == 0 {
+		t.Fatal("no command ran in the target")
+	}
+	entries, _ := os.ReadDir(data)
+	if len(entries) != 0 {
+		t.Errorf("data directory still holds %v", entries)
+	}
+	if _, err := os.Stat(data); err != nil {
+		t.Errorf("the data directory itself was removed: %v", err)
+	}
+	want := []string{"stop", "disconnect apps", "disconnect br0", "start", "stop", "connect apps", "connect br0", "start"}
+	if got := d.stateChanges(); !slices.Equal(got, want) {
+		t.Errorf("state changes = %v; want %v", got, want)
+	}
+	assertRestored(t, d, true)
+	// The bootstrap role and database are dropped from the replay; a COPY
+	// row that looks like one is not.
+	replayed := d.stdinOf("ON_ERROR_STOP=1")
+	wantReplay := "ALTER ROLE app WITH SUPERUSER;\nCREATE ROLE reader;\nCOPY public.t (v) FROM stdin;\nCREATE ROLE app;\n\\.\nSELECT 1;\n"
+	if replayed != wantReplay {
+		t.Errorf("replayed %q; want %q", replayed, wantReplay)
+	}
+	// The target's own credentials, through the environment only.
+	for _, c := range d.execs {
+		if strings.Contains(strings.Join(c.Cmd, " "), "s3cret-target") {
+			t.Errorf("password on a command line: %v", c.Cmd)
+		}
+		if !slices.Contains(c.Env, "PGPASSWORD=s3cret-target") {
+			t.Errorf("exec %v without the target's password", c.Cmd)
+		}
+	}
+}
+
+func TestDrillIntoTargetRestoresOnEveryExitPath(t *testing.T) {
+	cases := []struct {
+		name       string
+		running    bool
+		setup      func(d *targetDocker, cancel context.CancelFunc)
+		wantStatus string
+		wantErr    string
+	}{
+		{name: "passed, target was stopped", running: false, wantStatus: DumpDrillPassed},
+		{name: "probe failed", running: true, wantStatus: DumpDrillFailed, wantErr: "smoke probe",
+			setup: func(d *targetDocker, _ context.CancelFunc) {
+				d.exec = func(cmd, env []string) (string, string, int) {
+					if strings.Contains(strings.Join(cmd, " "), "pg_database") {
+						return "", "FATAL: broken s3cret-target", 2
+					}
+					return healthyExec(cmd, env)
+				}
+			}},
+		{name: "replay failed", running: true, wantStatus: DumpDrillFailed, wantErr: "Replaying the dump failed",
+			setup: func(d *targetDocker, _ context.CancelFunc) {
+				d.exec = func(cmd, env []string) (string, string, int) {
+					if slices.Contains(cmd, "ON_ERROR_STOP=1") {
+						return "", "ERROR: syntax error", 3
+					}
+					return healthyExec(cmd, env)
+				}
+			}},
+		{name: "cancelled during replay", running: true, wantStatus: DumpDrillCancelled,
+			setup: func(d *targetDocker, cancel context.CancelFunc) {
+				d.exec = func(cmd, env []string) (string, string, int) {
+					if slices.Contains(cmd, "ON_ERROR_STOP=1") {
+						cancel()
+						return "", "terminated", 1
+					}
+					return healthyExec(cmd, env)
+				}
+			}},
+		{name: "a network attached at start", running: true, wantStatus: DumpDrillFailed, wantErr: "network attached",
+			setup: func(d *targetDocker, _ context.CancelFunc) { d.startAttaches = "bridge" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+			d.running = tc.running
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.setup != nil {
+				tc.setup(d, cancel)
+			}
+			res := (&ContainerHandler{cli: d}).DrillDatabaseDump(ctx, targetRequest(t, "SELECT 1;\n"))
+			if res.Status != tc.wantStatus || !strings.Contains(res.Error, tc.wantErr) {
+				t.Fatalf("result = %q %q; want %q containing %q", res.Status, res.Error, tc.wantStatus, tc.wantErr)
+			}
+			if strings.Contains(res.Error, "s3cret-target") {
+				t.Errorf("error leaks the password: %q", res.Error)
+			}
+			d.tmu.Lock()
+			delete(d.nets, "bridge") // attached by the fake at start, not saved
+			d.tmu.Unlock()
+			assertRestored(t, d, tc.running)
+		})
+	}
+}
+
+func TestDrillIntoTargetReportsAFailedCleanup(t *testing.T) {
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+	d.connectErr = errors.New("address already in use")
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+	if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "Putting the drill target pg-drill back failed") ||
+		!strings.Contains(res.Error, "address already in use") {
+		t.Fatalf("result = %q %q", res.Status, res.Error)
+	}
+	// Cleanup tried every network and still restored the run state.
+	got := d.stateChanges()
+	if !slices.Contains(got, "connect apps") || !slices.Contains(got, "connect br0") || got[len(got)-1] != "start" {
+		t.Errorf("state changes = %v", got)
+	}
+}
+
+// Every refusal happens before the target is touched: no stop, no network
+// change, nothing removed.
+func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(d *targetDocker, req *DumpDrillRequest, data string)
+		status  string
+		wantErr string
+	}{
+		{"backed up by a Job", func(_ *targetDocker, req *DumpDrillRequest, _ string) {
+			req.Target.JobContainers = append(req.Target.JobContainers, "pg-drill")
+		}, DumpDrillSkipped, "a Job backs it up"},
+		{"host network", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.HostConfig.NetworkMode = "host" }, DumpDrillSkipped, "host network mode"},
+		{"container network", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.HostConfig.NetworkMode = "container:vpn"
+		}, DumpDrillSkipped, "container:vpn network mode"},
+		{"another database", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
+			d.target.Config.Image = "mariadb:11"
+			d.target.Config.Env = []string{"MARIADB_ROOT_PASSWORD=x"}
+		}, DumpDrillSkipped, "does not run a PostgreSQL server"},
+		{"recreated", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.ID = "other" }, DumpDrillSkipped, "gone or was recreated"},
+		{"gone", func(_ *targetDocker, req *DumpDrillRequest, _ string) { req.Target.Name = "nope" }, DumpDrillSkipped, "gone or was recreated"},
+		{"no data mount", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts = nil }, DumpDrillSkipped, "not on a mount"},
+		{"read-only data mount", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].RW = false }, DumpDrillSkipped, "read-only"},
+		{"share root", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/mnt/user/appdata" }, DumpDrillSkipped, "appdata root"},
+		{"pool root", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/mnt/cache" }, DumpDrillSkipped, "appdata root"},
+		{"filesystem root", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/" }, DumpDrillSkipped, "Vault does not write there"},
+		{"system path", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.Mounts[0].Source = "/etc/pg" }, DumpDrillSkipped, "Vault does not write there"},
+		{"mount shared with another container", func(d *targetDocker, _ *DumpDrillRequest, data string) {
+			d.list = []container.Summary{{ID: "x", Names: []string{"/adminer"}, Mounts: []container.MountPoint{{Source: data}}}}
+		}, DumpDrillSkipped, "also mounted by the container adminer"},
+		{"a folder inside it mounted elsewhere", func(d *targetDocker, _ *DumpDrillRequest, data string) {
+			d.list = []container.Summary{{ID: "x", Names: []string{"/sidecar"}, Mounts: []container.MountPoint{{Source: filepath.Join(data, "base")}}}}
+		}, DumpDrillSkipped, "also mounted by the container sidecar"},
+		{"parent mounted by a backed-up container", func(d *targetDocker, _ *DumpDrillRequest, data string) {
+			d.list = []container.Summary{{ID: "x", Names: []string{"/nextcloud"}, Mounts: []container.MountPoint{{Source: filepath.Dir(data)}}}}
+		}, DumpDrillSkipped, "backed-up container nextcloud"},
+		{"a throwaway Drill Container", func(d *targetDocker, req *DumpDrillRequest, _ string) {
+			d.target.Name = "/" + DrillContainerPrefix + "postgres-abc"
+			d.target.Config.Labels = map[string]string{DrillLabel: "true", drillLabelKind: "postgres"}
+			req.Target.Name = DrillContainerPrefix + "postgres-abc"
+		}, DumpDrillSkipped, "throwaway Drill Container"},
+		{"with a drill image too", func(_ *targetDocker, req *DumpDrillRequest, _ string) { req.CustomImage = "postgres:17" }, DumpDrillSkipped, "not both"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := targetData(t)
+			d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
+			req := targetRequest(t, "SELECT 1;\n")
+			tc.mutate(d, &req, data)
+			res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+			if res.Status != tc.status || !strings.Contains(res.Error, tc.wantErr) {
+				t.Fatalf("result = %q %q; want %q containing %q", res.Status, res.Error, tc.status, tc.wantErr)
+			}
+			if got := d.stateChanges(); len(got) != 0 {
+				t.Errorf("the target was touched: %v", got)
+			}
+			if _, err := os.Stat(filepath.Join(data, "base", "1", "old")); err != nil {
+				t.Errorf("data removed by a refused drill: %v", err)
+			}
+			if len(d.netsDuringExec) != 0 {
+				t.Errorf("commands ran in a refused target")
+			}
+		})
+	}
+}
+
+func TestDrillIntoTargetMySQLNeedsAKnownRootPassword(t *testing.T) {
+	d := newTargetDocker(t, "mariadb:11", []string{"MARIADB_RANDOM_ROOT_PASSWORD=1", "MARIADB_USER=app", "MARIADB_PASSWORD=x"}, targetData(t), "/var/lib/mysql")
+	req := targetRequest(t, "SELECT 1;\n")
+	req.Kind = DatabaseMariaDB
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+	if res.Status != DumpDrillSkipped || !strings.Contains(res.Error, "no root password") {
+		t.Fatalf("result = %q %q", res.Status, res.Error)
+	}
+}
+
+func TestDrillIntoTargetMariaDBUsesTheTargetsRoot(t *testing.T) {
+	d := newTargetDocker(t, "mariadb:11", []string{"MARIADB_ROOT_PASSWORD=r00t-target"}, targetData(t), "/var/lib/mysql")
+	req := targetRequest(t, "CREATE DATABASE app;\n")
+	req.Kind = DatabaseMySQL // a MySQL dump replays into the MariaDB target
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+	if res.Status != DumpDrillPassed || !strings.HasPrefix(res.ProbeDetail, "MariaDB: ") {
+		t.Fatalf("result = %+v", res)
+	}
+	if d.stdinOf(mysqlClientScript) != "CREATE DATABASE app;\n" {
+		t.Errorf("replayed %q", d.stdinOf(mysqlClientScript))
+	}
+	for _, c := range d.execs {
+		if !slices.Contains(c.Env, "MYSQL_PWD=r00t-target") {
+			t.Errorf("exec %v without the target's root password", c.Cmd)
+		}
+	}
+	assertRestored(t, d, true)
+}
+
+func TestDrillIntoTargetRedisPlacesTheSnapshotBeforeStart(t *testing.T) {
+	data := targetData(t)
+	d := newTargetDocker(t, "redis:7", nil, data, "/data")
+	req := drillRequest(t, DatabaseRedis, string(rdbFixture("REDIS0011")))
+	req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID}
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+	if res.Status != DumpDrillPassed || !strings.Contains(res.ProbeDetail, "redis-check-rdb passed") {
+		t.Fatalf("result = %+v", res)
+	}
+	got, err := os.ReadFile(filepath.Join(data, "dump.rdb"))
+	if err != nil || !bytes.Equal(got, rdbFixture("REDIS0011")) {
+		t.Fatalf("placed snapshot = %d bytes, %v", len(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(data, "base")); !os.IsNotExist(err) {
+		t.Errorf("old data kept: %v", err)
+	}
+	assertRestored(t, d, true)
+}
+
+func TestDrillIntoTargetRedisWithAOFIsRefused(t *testing.T) {
+	d := newTargetDocker(t, "redis:7", nil, targetData(t), "/data")
+	d.target.Config.Cmd = []string{"redis-server", "--appendonly", "yes"}
+	req := drillRequest(t, DatabaseRedis, string(rdbFixture("REDIS0011")))
+	req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID}
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+	if res.Status != DumpDrillSkipped || !strings.Contains(res.Error, "AOF") {
+		t.Fatalf("result = %q %q", res.Status, res.Error)
+	}
+}
+
+func TestDrillIntoTargetMongoUsesTheTargetsCredentials(t *testing.T) {
+	d := newTargetDocker(t, "mongo:7", []string{"MONGO_INITDB_ROOT_USERNAME=root", "MONGO_INITDB_ROOT_PASSWORD=m0ngo-target"}, targetData(t), "/data/db")
+	req := drillRequest(t, DatabaseMongoDB, "archive")
+	req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID}
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+	if res.Status != DumpDrillPassed || !strings.Contains(res.ProbeDetail, "listDatabases lists 4") {
+		t.Fatalf("result = %+v", res)
+	}
+	assertRestored(t, d, true)
+}
+
+func TestCheckDrillTarget(t *testing.T) {
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+	h := &ContainerHandler{cli: d}
+	info, err := h.CheckDrillTarget(context.Background(), "pg-drill", DatabasePostgres, nil)
+	if err != nil || info.ID != targetID || info.Kind != DatabasePostgres || info.Name != "pg-drill" {
+		t.Fatalf("check = %+v, %v", info, err)
+	}
+	if _, err := h.CheckDrillTarget(context.Background(), "nope", DatabasePostgres, nil); err == nil || !strings.Contains(err.Error(), "no container named nope") {
+		t.Fatalf("missing = %v", err)
+	}
+	if _, err := h.CheckDrillTarget(context.Background(), "pg-drill", DatabaseMongoDB, nil); err == nil {
+		t.Fatal("a kind mismatch was accepted")
+	}
+	if _, err := h.CheckDrillTarget(context.Background(), "pg-drill", "sqlite", nil); err == nil {
+		t.Fatal("a kind without container drills was accepted")
+	}
+	if got := d.stateChanges(); len(got) != 0 {
+		t.Errorf("checking changed the target: %v", got)
+	}
+}
+
+func TestPGBootstrapFilterPassesLongLines(t *testing.T) {
+	long := strings.Repeat("x", 200<<10)
+	in := "CREATE ROLE \"App\";\n" + long + "\nCREATE DATABASE \"App\";\nCREATE ROLE other;"
+	got, err := io.ReadAll(newPGBootstrapFilter(strings.NewReader(in), "App", "App"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != long+"\nCREATE ROLE other;" {
+		t.Fatalf("filtered %d bytes: %.80q…", len(got), got)
+	}
+	// The postgres database is never dropped: the entrypoint creates none.
+	got, _ = io.ReadAll(newPGBootstrapFilter(strings.NewReader("CREATE DATABASE postgres WITH x;\n"), "postgres", "postgres"))
+	if string(got) != "CREATE DATABASE postgres WITH x;\n" {
+		t.Fatalf("filtered %q", got)
+	}
+}
+
+func TestDrillTargetPathProblem(t *testing.T) {
+	for p, bad := range map[string]bool{
+		"/": true, "/mnt": true, "/mnt/user": true, "/mnt/user/appdata": true, "/mnt/cache/appdata": true, "/mnt/disk1/x": true,
+		"/mnt/user/appdata/pg": false, "/mnt/cache/appdata/pg/data": false, "/var/lib/docker/volumes/pg/_data": false, "/srv": true,
+	} {
+		if got := drillTargetPathProblem(p) != ""; got != bad {
+			t.Errorf("%s refused = %v; want %v", p, got, bad)
+		}
+	}
+}
+
+// A Docker failure before the data is touched leaves the target in its
+// prior state, and the error says which step failed.
+func TestDrillIntoTargetDockerFailures(t *testing.T) {
+	t.Run("stop fails", func(t *testing.T) {
+		data := targetData(t)
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
+		d.stopErr = errors.New("timeout")
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "Stopping the drill target failed") {
+			t.Fatalf("result = %q %q", res.Status, res.Error)
+		}
+		if _, err := os.Stat(filepath.Join(data, "base", "1", "old")); err != nil {
+			t.Errorf("data removed: %v", err)
+		}
+		if got := d.stateChanges(); len(got) != 0 {
+			t.Errorf("state changes = %v", got)
+		}
+	})
+	t.Run("disconnect fails", func(t *testing.T) {
+		data := targetData(t)
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
+		d.disconnectErr = errors.New("busy")
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "Disconnecting the drill target from network apps failed") {
+			t.Fatalf("result = %q %q", res.Status, res.Error)
+		}
+		if _, err := os.Stat(filepath.Join(data, "base", "1", "old")); err != nil {
+			t.Errorf("data removed: %v", err)
+		}
+		// apps was never detached; br0 was, and is back; it runs again.
+		if len(d.nets) != 2 || !d.running {
+			t.Errorf("networks %v running %v", d.netNames(), d.running)
+		}
+	})
+	t.Run("Docker unavailable", func(t *testing.T) {
+		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+		d.targetInspectErr = errors.New("Cannot connect to the Docker daemon")
+		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+		if res.Status != DumpDrillSkipped || !strings.Contains(res.Error, "Cannot connect") || res.DesignatedContainer != "pg-drill" {
+			t.Fatalf("result = %+v", res)
+		}
+	})
+}
+
+func TestWipeDrillTargetData(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wipeDrillTargetData(filepath.Join(tmp, "a", "missing")); err != nil {
+		t.Fatalf("missing directory: %v", err)
+	}
+	if err := wipeDrillTargetData("/mnt/user/appdata"); err == nil {
+		t.Fatal("a share root was emptied")
+	}
+	dir, err := filepath.EvalSymlinks(targetData(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(tmp, "outside")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := wipeDrillTargetData(dir); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("left %v", entries)
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Errorf("a link target outside was removed: %v", err)
+	}
+}
+
+func TestDrillIntoTargetValkeyTargetForARedisDump(t *testing.T) {
+	data := targetData(t)
+	d := newTargetDocker(t, "valkey/valkey:8", []string{"VALKEY_PASSWORD=v4lkey"}, data, "/data")
+	req := drillRequest(t, DatabaseRedis, string(rdbFixture("REDIS0011")))
+	req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID}
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+	if res.Status != DumpDrillPassed || !strings.HasPrefix(res.ProbeDetail, "Valkey: valkey-check-rdb passed") {
+		t.Fatalf("result = %+v", res)
+	}
+	for _, c := range d.execs {
+		if !slices.Contains(c.Env, "REDISCLI_AUTH=v4lkey") && !strings.Contains(strings.Join(c.Cmd, " "), "check-rdb") {
+			t.Errorf("exec %v without the target's password", c.Cmd)
+		}
+	}
+}
