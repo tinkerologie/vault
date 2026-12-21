@@ -800,6 +800,17 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 			})
 		}
 	}
+	// Destinations that still hold the Job's points but are no longer its
+	// targets (#857), only after a completed run.
+	if status == "completed" && !cancelled {
+		currentDestIDs := make([]int64, 0, len(targets))
+		for _, t := range targets {
+			currentDestIDs = append(currentDestIDs, t.dest.ID)
+		}
+		r.runFinalizationStep("retention-stale-destinations", jobID, runID, finalizeRetentionTimeout, func(stepCtx context.Context) {
+			r.enforceStaleDestinationRetention(stepCtx, jobID, runID, currentDestIDs)
+		})
+	}
 
 	// Post-backup container auto-update (#801) when at least one Restore Point was recorded.
 	if destSucceeded > 0 && ctx.Err() == nil && !zeroItemsProcessed && hasContainerItems(items) {
