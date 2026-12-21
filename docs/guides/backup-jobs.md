@@ -339,7 +339,7 @@ Good for "always keep my last 7 backups" type policies.
 | **Keep monthly** | Number of distinct _months_ (one restore point per month)                            |
 | **Keep yearly**  | Number of distinct _years_ (one restore point per year)                              |
 
-Long-Term Retention (LTR) can keep restore points for different time intervals. For example, keep points for 7 days, 4 weeks, 6 months, and 3 years. Before you save, the retention preview shows which restore points Vault will remove on the next run.
+Long-Term Retention (LTR) can keep restore points for different time intervals. For example, keep points for 7 days, 4 weeks, 6 months, and 3 years. Before you save, the retention preview shows which restore points Vault will remove after the next run that makes a restore point.
 
 If you leave all LTR counters at 0, classic simple retention applies. If any LTR counter is greater than 0, Vault uses LTR for that job and ignores the simple settings (_Keep last N_ and _keep-for-N-days_).
 

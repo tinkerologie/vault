@@ -986,6 +986,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			openedAt = dest.BreakerOpenedAt.Format(time.RFC3339)
 		}
 		skipped.Log = fmt.Sprintf("Breaker open for destination %q since %s", dest.Name, openedAt)
+		r.recordSingleDestOutcome(runID, dest, "failed", fmt.Sprintf("breaker open for destination %q since %s", dest.Name, openedAt), db.JobRunDestination{})
 		r.runLog(runID, runLogLevelWarn, skipped.Log, nil)
 		// Breaker-open skip: do NOT schedule retry. The breaker exists
 		// precisely to avoid hammering an unhealthy destination.
@@ -1025,6 +1026,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		}
 		skippedRun.ID = runID
 		skippedRun.Log = fmt.Sprintf("Pre-flight check failed: %v", pfErr)
+		r.recordSingleDestOutcome(runID, dest, "failed", "pre-flight check failed: "+pfErr.Error(), db.JobRunDestination{})
 		r.runLog(runID, runLogLevelWarn, skippedRun.Log, nil)
 		// Preflight failure is potentially transient (DNS blip, mount
 		// remount, etc.) — schedule a retry per policy.
@@ -1167,6 +1169,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		r.cancelMu.Unlock()
 	}()
 
+	// outcomeStored is set once the run's Destination Outcome is written, so
+	// a later panic keeps it, as fan-out does.
+	outcomeStored := false
+
 	// Recover from panics so the run is marked failed instead of staying "running" forever.
 	defer func() {
 		r.setRunStatus(nil)
@@ -1174,6 +1180,9 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			log.Printf("runner: PANIC during job %d run %d: %v", jobID, runID, rec)
 			run.Status = "failed"
 			run.Log = fmt.Sprintf("Internal error (panic): %v", rec)
+			if !outcomeStored {
+				r.recordSingleDestOutcome(runID, dest, "failed", run.Log, db.JobRunDestination{})
+			}
 			r.runLog(runID, runLogLevelError, fmt.Sprintf("Internal error (panic): %v", rec), nil)
 			// Panic is potentially transient; schedule a retry. The
 			// breaker check inside scheduleRetryIfDue prevents storms
@@ -1270,8 +1279,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			run.Status = "failed"
 			run.Log = "Encryption enabled but no passphrase configured in settings\n"
 			r.runLog(runID, runLogLevelError, "Encryption enabled but no passphrase configured in settings", nil)
+			r.recordSingleDestOutcome(runID, dest, "failed", "encryption enabled but no passphrase configured in settings", db.JobRunDestination{})
 			r.scheduleRetryIfDue(&run, job, dest, opts)
 			_ = r.db.UpdateJobRun(run)
+			r.broadcast(map[string]any{"type": "job_run_completed", "job_id": jobID, "run_id": runID, "status": "failed"})
 			return
 		}
 	}
@@ -1289,6 +1300,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 			run.Log = fmt.Sprintf("Pre-script failed: %v\nOutput: %s", err, output)
 			r.runLog(runID, runLogLevelError, fmt.Sprintf("Pre-script failed: %v", err),
 				map[string]any{"output": strings.TrimSpace(output)})
+			r.recordSingleDestOutcome(runID, dest, "failed", fmt.Sprintf("pre-script failed: %v", err), db.JobRunDestination{})
 			r.scheduleRetryIfDue(&run, job, dest, opts)
 			_ = r.db.UpdateJobRun(run)
 			r.logActivity("error", "backup",
@@ -1296,6 +1308,7 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				terminalDetails(map[string]any{
 					"job_id": jobID, "run_id": runID, "script": job.PreScript, "error": err.Error(),
 				}))
+			r.broadcast(map[string]any{"type": "job_run_completed", "job_id": jobID, "run_id": runID, "status": "failed"})
 			return
 		}
 	}
@@ -1338,6 +1351,22 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		// again in this run: the only ones auto-update may touch (#801).
 		vaultRestarted = map[string]bool{}
 	)
+
+	// Hold a shared maintenance lock on the Destination while the run writes
+	// to it, as fan-out does (#955, ADR 0006), so garbage collection, orphan
+	// deletion and Destination cleanup cannot remove what it is writing.
+	// Exclusive maintenance already running makes the run wait before any
+	// container stops; a cancel while waiting ends the run with nothing
+	// written. Released before retention claims the Destination exclusively.
+	releaseDestHold := func() {}
+	if hold, holdErr := maintlock.HoldDestinationContext(ctx, r.db, dest.ID); holdErr != nil {
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Cancelled waiting for destination maintenance lock: %v", holdErr), nil)
+	} else {
+		var once sync.Once
+		releaseDestHold = func() { once.Do(hold) }
+		defer releaseDestHold()
+	}
 
 	// Resolve the container order once per run (#798): container items run,
 	// stop and start in this order; other items keep their positions.
@@ -2353,20 +2382,10 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				log.Printf("runner: failed to persist manifest_id for rp %d: %v", rpID, err)
 			}
 		}
-		doneAt := time.Now().UTC()
-		if _, rdErr := r.db.UpsertJobRunDestination(db.JobRunDestination{
-			JobRunID:        runID,
-			StorageDestID:   dest.ID,
-			StorageDestName: dest.Name,
-			Role:            db.JobRunDestRolePrimary,
-			Status:          status,
-			RestorePointID:  rpID,
-			SizeBytes:       totalSize,
-			StartedAt:       &jobStart,
-			CompletedAt:     &doneAt,
-		}); rdErr != nil {
-			log.Printf("runner: failed to record primary run destination for run %d: %v", runID, rdErr)
-		}
+		r.recordSingleDestOutcome(runID, dest, status, "", db.JobRunDestination{
+			RestorePointID: rpID, SizeBytes: totalSize, StartedAt: &jobStart,
+		})
+		outcomeStored = true
 
 		// Write manifest.json to storage for out-of-band recovery. For dedup
 		// destinations we include itemManifests so a re-import on another
@@ -2409,17 +2428,24 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 				}
 			})
 		}
+	} else {
+		r.recordSingleDestOutcome(runID, dest, status, "", db.JobRunDestination{StartedAt: &jobStart})
+		outcomeStored = true
 	}
 
+	releaseDestHold()
+	// Retention runs only when this run made a Restore Point, as fan-out
+	// prunes only a Destination that received one (#953): pruning while
+	// backups keep failing would delete the points that are still good.
 	ltr := ltrPolicyFromJob(job)
-	if ltr.IsActive() {
+	if restorePointRecorded && ltr.IsActive() {
 		// Wrapped with a hard timeout (Fix #112).
 		localDest := dest
 		localLTR := ltr
 		r.runFinalizationStep("retention-ltr", jobID, runID, finalizeRetentionTimeout, func(stepCtx context.Context) {
 			r.enforceRetentionLTR(stepCtx, localDest, jobID, localLTR)
 		})
-	} else if job.RetentionCount > 0 || job.RetentionDays > 0 {
+	} else if restorePointRecorded && (job.RetentionCount > 0 || job.RetentionDays > 0) {
 		// Wrapped with a hard timeout (Fix #112).
 		localDest := dest
 		keepCount := job.RetentionCount
@@ -2538,6 +2564,27 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 	r.runFinalizationStep("notify", jobID, runID, finalizeNotifyTimeout, func(context.Context) {
 		r.sendNotification(localJob, notificationStatus, localDone, localFailed, localSize, localDuration, localFailedNames, localNotes...)
 	})
+}
+
+// recordSingleDestOutcome stores the Destination Outcome of a
+// single-Destination Backup Run, as persistFanoutDest does for each fan-out
+// Destination, so every run has one (#953). rec carries the optional
+// Restore Point, size and start time.
+func (r *Runner) recordSingleDestOutcome(runID int64, dest db.StorageDestination, status, errMsg string, rec db.JobRunDestination) {
+	now := time.Now().UTC()
+	rec.JobRunID = runID
+	rec.StorageDestID = dest.ID
+	rec.StorageDestName = dest.Name
+	rec.Role = db.JobRunDestRolePrimary
+	rec.Status = status
+	rec.Error = redactStorageError(errMsg)
+	if rec.StartedAt == nil {
+		rec.StartedAt = &now
+	}
+	rec.CompletedAt = &now
+	if _, err := r.db.UpsertJobRunDestination(rec); err != nil {
+		log.Printf("runner: failed to record run destination for run %d dest %d: %v", runID, dest.ID, err)
+	}
 }
 
 // listLiveContainers returns the list of containers currently present on the system.

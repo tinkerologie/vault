@@ -34,6 +34,8 @@ Retention decides how many backups to keep and which to prune. Vault offers two 
 - **Simple count** — keep the most recent N backups and prune the rest.
 - **Long-Term Retention (LTR)** keeps backups for different intervals. Use `keep_latest` for the newest runs. Use the daily, weekly, monthly, and yearly settings to keep backups for those intervals.
 
+Vault prunes a Destination only after a Backup Run that made a new Restore Point there. A failed, skipped or cancelled run that made none prunes nothing, so failing backups never delete the Restore Points that are still good.
+
 For the exact retention fields on a job, see the [Job Configuration reference](reference/job-config.md).
 
 ## Encryption
