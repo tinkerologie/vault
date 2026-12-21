@@ -6,6 +6,7 @@
         "error": "string",
         "job_count": "number",
         "primary_job_count": "number",
+        "restore_point_count": "number",
         "secondary_job_count": "number"
       },
       "status": 409,
@@ -580,10 +581,19 @@
     },
     "GET /api/v1/jobs/{id}": {
       "optional_paths": [
+        "restore_point_destinations",
+        "advisories",
         "job.notification_channel_ids",
         "job.secondary_destinations"
       ],
       "shape": {
+        "advisories": [
+          {
+            "code": "string",
+            "message": "string",
+            "severity": "string"
+          }
+        ],
         "items": [
           {
             "id": "number",
@@ -664,7 +674,14 @@
           "vm_mode": "string",
           "vm_shutdown_failure_policy": "string",
           "vm_shutdown_timeout_seconds": "number"
-        }
+        },
+        "restore_point_destinations": [
+          {
+            "restore_point_count": "number",
+            "storage_dest_id": "number",
+            "storage_dest_name": "string"
+          }
+        ]
       },
       "status": 200,
       "url": "/api/v1/jobs/1"
@@ -1668,6 +1685,7 @@
             "name": "string"
           }
         ],
+        "restore_point_count": "number",
         "secondary_job_count": "number",
         "secondary_jobs": []
       },
@@ -1952,11 +1970,19 @@
       },
       "optional_paths": [
         "items[].missing_since",
+        "advisories",
         "notification_channel_ids",
         "secondary_destinations"
       ],
       "shape": {
         "adaptive_enabled": "boolean",
+        "advisories": [
+          {
+            "code": "string",
+            "message": "string",
+            "severity": "string"
+          }
+        ],
         "anomaly_sensitivity": "string",
         "auto_include_containers": "boolean",
         "auto_update_containers": "boolean",

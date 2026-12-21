@@ -83,6 +83,10 @@ export interface MockJob {
   historical_items?: { item_name: string; item_type: string; last_backup_at?: string; restore_points?: number; has_icon?: boolean }[];
   /** The job's explicit Notification Channel selection; absent when it notifies every enabled channel. */
   notification_channel_ids?: number[];
+  /** GET /jobs/{id}: Destinations holding the job's Restore Points; defaults to its mock Restore Points' (#857). */
+  restore_point_destinations?: { storage_dest_id: number; storage_dest_name: string; restore_point_count: number }[];
+  /** GET /jobs/{id}: non-blocking advisories, such as restore_points_on_former_destination (#857). */
+  advisories?: { code: string; severity: string; message: string }[];
   /** Secondary Destinations of a fan-out job (#803). */
   secondary_destinations?: { storage_dest_id: number; [key: string]: unknown }[];
 }
@@ -669,7 +673,21 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       job_count: primary.length + secondary.length, jobs: [...primary, ...secondary],
       primary_job_count: primary.length, primary_jobs: primary,
       secondary_job_count: secondary.length, secondary_jobs: secondary,
+      // The mock's Restore Points belong to no Destination it tracks.
+      restore_point_count: 0,
     };
+  };
+  // GET /jobs/{id} counts the job's Restore Points by Destination (#857).
+  const heldRestorePoints = (job: MockJob) => {
+    const points: Record<string, unknown>[] = job.id === 1 ? mockJob1Points : job.id === 2 ? mockJob2Points : [];
+    const counts = new Map<number, number>();
+    for (const p of points) {
+      const dest = Number(p.storage_dest_id ?? job.storage_dest_id ?? 0);
+      counts.set(dest, (counts.get(dest) ?? 0) + 1);
+    }
+    return [...counts].sort(([a], [b]) => a - b).map(([id, n]) => ({
+      storage_dest_id: id, storage_dest_name: String(storageList.find((d) => d.id === id)?.name ?? ''), restore_point_count: n,
+    }));
   };
   // POST /jobs and PUT /jobs/{id} answer with the saved job and its items.
   const savedJob = (job: MockJob) => ({
@@ -1089,7 +1107,10 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         return route.fulfill({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify(daemonJobDetail(existingJob as unknown as Record<string, unknown>)),
+          body: JSON.stringify(daemonJobDetail(existingJob as unknown as Record<string, unknown>, {
+            restore_point_destinations: existingJob.restore_point_destinations ?? heldRestorePoints(existingJob),
+            advisories: existingJob.advisories,
+          })),
         });
       }
 
@@ -1343,12 +1364,15 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       if (method === 'DELETE') {
         // A destination a job still uses is refused, as on the daemon.
         const deps = dependentJobs(storageId);
-        if (deps.job_count > 0 && url.searchParams.get('force') !== 'true') {
+        // Primary jobs or Restore Points keep a Destination unless forced;
+        // Secondary-only jobs are detached (#857).
+        if ((deps.primary_job_count > 0 || deps.restore_point_count > 0) && url.searchParams.get('force') !== 'true') {
           return route.fulfill({
             status: 409,
             json: {
-              error: 'storage destination has dependent jobs',
-              job_count: deps.job_count, primary_job_count: deps.primary_job_count, secondary_job_count: deps.secondary_job_count,
+              error: deps.primary_job_count > 0 ? 'storage destination has dependent jobs' : 'storage destination holds restore points',
+              job_count: deps.primary_job_count, primary_job_count: deps.primary_job_count,
+              secondary_job_count: deps.secondary_job_count, restore_point_count: deps.restore_point_count,
             },
           });
         }

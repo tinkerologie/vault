@@ -487,6 +487,9 @@ func (h *JobHandler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 	items, _ := h.db.GetJobItems(id)
 	resp := map[string]any{"job": job, "items": items}
+	if rpd := restorePointDestinations(h.db, job); len(rpd) > 0 {
+		resp["restore_point_destinations"] = rpd
+	}
 	if adv := h.jobAdvisories(job, items); len(adv) > 0 {
 		resp["advisories"] = adv
 	}

@@ -140,6 +140,21 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 	// The newest run was stopped by hand, so run reads carry who stopped it.
 	_, err = d.Exec(`UPDATE job_runs SET stop_requested_at = ?, stopped_by = 'contract-user' WHERE id = 1`, now.Format(time.RFC3339))
 	must("stop run", err)
+	// An older Restore Point stayed on a Destination the job no longer uses,
+	// so GET /jobs/{id} lists it and warns (#857).
+	formerCfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	formerID, err := d.CreateStorageDestination(db.StorageDestination{Name: "contract-former", Type: "local", Config: string(formerCfg)})
+	must("former destination", err)
+	formerRun, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "running", BackupType: "full", RunType: "backup"})
+	must("former run", err)
+	must("finish former run", d.UpdateJobRun(db.JobRun{ID: formerRun, Status: "success", ItemsDone: 1, SizeBytes: 1 << 20}))
+	_, err = d.Exec(`UPDATE job_runs SET started_at = ? WHERE id = ?`, now.Add(-72*time.Hour).Format("2006-01-02 15:04:05"), formerRun)
+	must("age former run", err)
+	_, err = d.CreateRestorePoint(db.RestorePoint{
+		JobRunID: formerRun, JobID: jobID, StorageDestID: formerID, BackupType: "full", StoragePath: "contract-job/former",
+		Metadata: `{"item_sizes":{"plex":1024}}`, SizeBytes: 1 << 20,
+	})
+	must("former restore point", err)
 	verifyID, err := d.CreateVerifyRun(lastRP, "quick")
 	must("verify run", err)
 	_ = verifyID
@@ -214,7 +229,9 @@ func endpointCases() []endpointCase {
 		// Keyed by job id.
 		{name: "GET /api/v1/jobs/next-runs", url: "/api/v1/jobs/next-runs", maps: map[string]bool{"": true}},
 		{name: "GET /api/v1/jobs/schedule-preview", url: "/api/v1/jobs/schedule-preview?schedule=0+2+*+*+*&count=3"},
-		{name: "GET /api/v1/jobs/{id}", url: "/api/v1/jobs/1", optional: prefixed("job.", jobOptional)},
+		// Restore Point Destinations and advisories are sent only when there are some (#857).
+		{name: "GET /api/v1/jobs/{id}", url: "/api/v1/jobs/1",
+			optional: append([]string{"restore_point_destinations", "advisories"}, prefixed("job.", jobOptional)...)},
 		{name: "GET /api/v1/jobs/{id} [missing]", url: "/api/v1/jobs/999", status: http.StatusNotFound},
 		{name: "GET /api/v1/jobs/{id}/baseline", url: "/api/v1/jobs/1/baseline"},
 		{name: "GET /api/v1/jobs/{id}/dead-mans-switch", url: "/api/v1/jobs/1/dead-mans-switch"},
@@ -294,7 +311,7 @@ func endpointCases() []endpointCase {
 		{name: "POST /api/v1/jobs/", url: "/api/v1/jobs", body: map[string]any{"name": "contract-new", "storage_dest_id": 1, "items": []map[string]any{{"item_type": "folder", "item_name": "contract-new", "settings": `{"path":"/mnt/user/contract-new"}`}}}, status: http.StatusCreated, optional: jobOptional},
 		{name: "PUT /api/v1/jobs/{id}", url: "/api/v1/jobs/1", body: map[string]any{"name": "contract-job", "storage_dest_id": 1, "schedule": "0 2 * * *", "enabled": true},
 			// The earlier stale-item scan marked the folder missing; present items have no missing_since.
-			optional: append([]string{"items[].missing_since"}, jobOptional...)},
+			optional: append([]string{"items[].missing_since", "advisories"}, jobOptional...)},
 		{name: "DELETE /api/v1/storage/{id} [in use]", url: "/api/v1/storage/1", status: http.StatusConflict},
 	}
 }

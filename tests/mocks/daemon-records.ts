@@ -106,12 +106,19 @@ export function daemonJob(job: Rec, view: JobView): Rec {
   return out;
 }
 
-/** GET /jobs/{id}: the job and its items, without the list's extras. */
-export function daemonJobDetail(job: Rec): Rec {
-  return {
+/**
+ * GET /jobs/{id}: the job and its items, without the list's extras, plus the
+ * Destinations holding its Restore Points and its advisories, each sent only
+ * when there are some (#857).
+ */
+export function daemonJobDetail(job: Rec, extras: { restore_point_destinations?: Rec[]; advisories?: Rec[] } = {}): Rec {
+  const out: Rec = {
     job: pick(JOB_DEFAULTS, job, JOB_OMITEMPTY),
     items: ((job.items as Rec[] | undefined) ?? []).map((i) => daemonJobItem(i, 'single')),
   };
+  if (extras.restore_point_destinations?.length) out.restore_point_destinations = extras.restore_point_destinations;
+  if (extras.advisories?.length) out.advisories = extras.advisories;
+  return out;
 }
 
 /** Every field of a Storage Destination as GET /storage lists it. */

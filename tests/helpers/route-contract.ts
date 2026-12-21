@@ -156,7 +156,7 @@ function routeRegExp(pattern: string): RegExp {
  * {} placeholders in path stand for any one segment. As on Chi, a static
  * segment wins over a parameter.
  */
-export function matchRoute(routes: string[], method: string, path: string): string | undefined {
+export function matchRoute(routes: readonly string[], method: string, path: string): string | undefined {
   const concrete = path.replace(/\{\}/g, '1');
   const hits = routes.filter((r) => {
     const [m, p] = r.split(' ');

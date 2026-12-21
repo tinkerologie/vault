@@ -20,6 +20,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/ws"
@@ -848,6 +849,95 @@ func TestStorageDelete_WithDependentJobs_Blocked(t *testing.T) {
 	}
 	if resp["job_count"] == nil {
 		t.Error("response missing job_count field")
+	}
+}
+
+// With deleteFiles=true and no force, a Destination still in use is refused
+// before any backup files are touched, and the record survives (#857).
+func TestStorageDelete_DeleteFilesInUseRefusedBeforeCleanup(t *testing.T) {
+	t.Parallel()
+	h, destID := newDedupStorageHandler(t, false)
+	idStr := strconv.FormatInt(destID, 10)
+	if _, err := h.db.CreateJob(db.Job{Name: "dep-job", StorageDestID: destID}); err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	r := reqWithID(http.MethodDelete, "/api/v1/storage/"+idStr+"?deleteFiles=true", idStr, nil)
+	r.URL.RawQuery = "deleteFiles=true"
+	h.Delete(w, r)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"primary_job_count":1`) {
+		t.Errorf("body = %s, want primary_job_count 1", w.Body.String())
+	}
+	if _, err := h.db.GetStorageDestination(destID); err != nil {
+		t.Errorf("destination deleted despite 409: %v", err)
+	}
+}
+
+// A Destination held by a Backup Run, import or sync (ADR 0006) is not
+// deleted, even when forced, so nothing records a Restore Point on it as it
+// goes away (#857, Greptile review of #962).
+func TestStorageDelete_RefusesHeldDestination(t *testing.T) {
+	t.Parallel()
+	h, destID := newDedupStorageHandler(t, false)
+	idStr := strconv.FormatInt(destID, 10)
+
+	release := maintlock.HoldDestination(h.db, destID)
+	w := httptest.NewRecorder()
+	r := reqWithID(http.MethodDelete, "/api/v1/storage/"+idStr+"?force=true", idStr, nil)
+	r.URL.RawQuery = "force=true"
+	h.Delete(w, r)
+	release()
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "in use") {
+		t.Fatalf("status = %d, body %s; want 409 in use", w.Code, w.Body.String())
+	}
+	if _, err := h.db.GetStorageDestination(destID); err != nil {
+		t.Fatalf("held Destination was deleted: %v", err)
+	}
+}
+
+// With deleteFiles=true, the claim is taken before the file cleanup and kept
+// through the record delete: a held Destination answers 409 before any file
+// is touched, never a 400 from the cleanup or a 409 after it (#857).
+func TestStorageDelete_DeleteFilesRefusesHeldDestinationBeforeCleanup(t *testing.T) {
+	t.Parallel()
+	h, destID := newDedupStorageHandler(t, false)
+	idStr := strconv.FormatInt(destID, 10)
+	dest, err := h.db.GetStorageDestination(destID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(dest.Config), &cfg); err != nil || cfg.Path == "" {
+		t.Fatalf("destination config %q: %v", dest.Config, err)
+	}
+	marker := filepath.Join(cfg.Path, "job", "run", "manifest.json")
+	if err := os.MkdirAll(filepath.Dir(marker), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	release := maintlock.HoldDestination(h.db, destID)
+	w := httptest.NewRecorder()
+	r := reqWithID(http.MethodDelete, "/api/v1/storage/"+idStr+"?deleteFiles=true&force=true", idStr, nil)
+	r.URL.RawQuery = "deleteFiles=true&force=true"
+	h.Delete(w, r)
+	release()
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "in use") {
+		t.Fatalf("status = %d, body %s; want 409 in use", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("files were cleaned up despite the 409: %v", err)
+	}
+	if _, err := h.db.GetStorageDestination(destID); err != nil {
+		t.Errorf("held Destination was deleted: %v", err)
 	}
 }
 

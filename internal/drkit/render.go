@@ -191,9 +191,12 @@ func readme(kit Kit) string {
 	for _, j := range kit.Jobs {
 		line("  %s -> %s (schedule: %s, %s)", t(j.Name), t(orNone(j.Destination)), t(orNone(j.Schedule)), enabled(j.Enabled))
 		if j.LatestRestorePoint != nil {
-			line("    Latest Restore Point: %s, %s", j.LatestRestorePoint.CreatedAt.Format(time.RFC3339), format.Bytes(float64(j.LatestRestorePoint.SizeBytes)))
+			line("    Latest Restore Point: %s, %s%s", j.LatestRestorePoint.CreatedAt.Format(time.RFC3339), format.Bytes(float64(j.LatestRestorePoint.SizeBytes)), onDestination(t(j.LatestRestorePoint.Destination)))
 		} else {
 			line("    Latest Restore Point: none")
+		}
+		if len(j.RestorePointDestinations) > 0 {
+			line("    Restore Points stored on: %s", t(strings.Join(j.RestorePointDestinations, ", ")))
 		}
 		for _, it := range j.Items {
 			line("    - %s (%s)", t(it.Name), t(it.Type))
@@ -266,6 +269,14 @@ func orNone(s string) string {
 	return s
 }
 
+// onDestination names the Destination a Restore Point is stored on, if known.
+func onDestination(name string) string {
+	if name == "" {
+		return ""
+	}
+	return " on " + name
+}
+
 func yesNo(v bool) string {
 	if v {
 		return "yes"
@@ -294,6 +305,7 @@ var guideTemplate = template.Must(template.New("guide").Funcs(template.FuncMap{
 	"yesNo":      yesNo,
 	"enabled":    enabled,
 	"orNone":     orNone,
+	"join":       strings.Join,
 	"keys":       sortedKeys,
 	"stringKeys": sortedStringKeys,
 	"inc":        func(i int) int { return i + 1 },
@@ -375,7 +387,8 @@ const guideHTML = `<!DOCTYPE html>
 <table>
 <tr><th scope="row">Destination</th><td>{{orNone .Destination}}</td></tr>
 <tr><th scope="row">Schedule</th><td><code>{{orNone .Schedule}}</code> ({{enabled .Enabled}})</td></tr>
-<tr><th scope="row">Latest Restore Point</th><td>{{with .LatestRestorePoint}}{{rfc3339 .CreatedAt}}, {{bytes .SizeBytes}} ({{.BackupType}}){{else}}none{{end}}</td></tr>
+<tr><th scope="row">Latest Restore Point</th><td>{{with .LatestRestorePoint}}{{rfc3339 .CreatedAt}}, {{bytes .SizeBytes}} ({{.BackupType}}){{with .Destination}} on {{.}}{{end}}{{else}}none{{end}}</td></tr>
+{{with .RestorePointDestinations}}<tr><th scope="row">Restore Points stored on</th><td>{{join . ", "}}</td></tr>{{end}}
 <tr><th scope="row">Backup Items</th><td>{{if .Items}}<ul>{{range .Items}}<li>{{.Name}} ({{.Type}})</li>{{end}}</ul>{{else}}none{{end}}</td></tr>
 </table>
 </section>

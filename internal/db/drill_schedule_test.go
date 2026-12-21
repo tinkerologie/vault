@@ -155,3 +155,48 @@ func TestResolveOpenAnomalyByFingerprint(t *testing.T) {
 		t.Fatalf("second resolve = %v, %v", ok, err)
 	}
 }
+
+// After a Job leaves a Destination (#857), a running Backup Run still counts
+// on every Destination it records an outcome for, and a running Restore Run
+// counts on every Destination that still holds the Job's Restore Points.
+func TestCountActiveRunsOnDestinationFollowsRestorePointDestinations(t *testing.T) {
+	d := setupTestDB(t)
+	ctx := context.Background()
+	destA, _ := d.CreateStorageDestination(StorageDestination{Name: "A", Type: "local", Config: `{"path":"/tmp/a"}`})
+	destB, _ := d.CreateStorageDestination(StorageDestination{Name: "B", Type: "local", Config: `{"path":"/tmp/b"}`})
+	destC, _ := d.CreateStorageDestination(StorageDestination{Name: "C", Type: "local", Config: `{"path":"/tmp/c"}`})
+	jobID, _ := d.CreateJob(Job{Name: "a", BackupTypeChain: "full", StorageDestID: destA})
+	doneRun, _ := d.CreateJobRun(JobRun{JobID: jobID, Status: "completed", RunType: "backup"})
+	if _, err := d.CreateRestorePoint(RestorePoint{JobID: jobID, JobRunID: doneRun, BackupType: "full", StoragePath: "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	// The Job moves its Primary from A to B; its old point stays on A.
+	if _, err := d.Exec(`UPDATE jobs SET storage_dest_id = ? WHERE id = ?`, destB, jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	restoreRun, _ := d.CreateJobRun(JobRun{JobID: jobID, Status: "running", RunType: "restore"})
+	if n, err := d.CountActiveRunsOnDestination(ctx, destA); err != nil || n != 1 {
+		t.Fatalf("restore run on A (old point) = %d, %v; want 1", n, err)
+	}
+	if n, err := d.CountActiveRunsOnDestination(ctx, destC); err != nil || n != 0 {
+		t.Fatalf("restore run on C = %d, %v; want 0", n, err)
+	}
+	if err := d.UpdateJobRun(JobRun{ID: restoreRun, Status: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A running Backup Run that records an outcome row for C counts on C even
+	// though C is no longer one of the Job's Destinations.
+	backupRun, _ := d.CreateJobRun(JobRun{JobID: jobID, Status: "running", RunType: "backup"})
+	if _, err := d.UpsertJobRunDestination(JobRunDestination{JobRunID: backupRun, StorageDestID: destC, Role: "secondary", Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := d.CountActiveRunsOnDestination(ctx, destC); err != nil || n != 1 {
+		t.Fatalf("backup run on C = %d, %v; want 1", n, err)
+	}
+	// A backup does not read the Job's old points, so A stays free.
+	if n, err := d.CountActiveRunsOnDestination(ctx, destA); err != nil || n != 0 {
+		t.Fatalf("backup run on A = %d, %v; want 0", n, err)
+	}
+}

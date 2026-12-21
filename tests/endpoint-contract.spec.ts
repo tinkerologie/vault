@@ -8,7 +8,7 @@ import {
   setupVaultMockApi, mockDrillRun, mockMountSession, mockReplicationSource, type VaultMockOptions,
 } from './mocks/vault-api';
 import { diffValue, type Skeleton } from './helpers/shape-contract';
-import { daemonJob, daemonRun } from './mocks/daemon-records';
+import { daemonJob, daemonJobDetail, daemonRun } from './mocks/daemon-records';
 import { callId, matchRoute, scanFrontendCalls } from './helpers/route-contract';
 import endpointsJson from './contracts/daemon-endpoints.json';
 import routesJson from './contracts/daemon-routes.json';
@@ -184,4 +184,14 @@ test('an optional field without a recorded shape says how to record one', () => 
   expect(diffValue({ a: 'string' }, { a: 'x', later: 1 }, {}, ['later'])).toEqual([
     '$.later: optional, but its shape is not recorded; seed it in internal/api/contract_endpoints_test.go',
   ]);
+});
+
+test('a job keeps the Destinations holding its Restore Points and its advisories (#857)', () => {
+  const held = [{ storage_dest_id: 3, storage_dest_name: 'Old NAS', restore_point_count: 2 }];
+  const advisories = [{ code: 'restore_points_on_former_destination', severity: 'warning', message: '2 Restore Points are still stored on Old NAS.' }];
+  const detail = daemonJobDetail({ id: 1, name: 'Moved', items: [] }, { restore_point_destinations: held, advisories });
+  expect(detail).toMatchObject({ restore_point_destinations: held, advisories });
+  const ep = endpoints['GET /api/v1/jobs/{id}'];
+  expect(diffValue(ep.shape, detail, ep.map_paths ?? {}, ep.optional_paths ?? [])).toEqual([]);
+  expect(daemonJobDetail({ id: 1, name: 'Fresh', items: [] }, { restore_point_destinations: [], advisories: [] })).not.toHaveProperty('advisories');
 });

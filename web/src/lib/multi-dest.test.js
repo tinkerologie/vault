@@ -17,6 +17,7 @@ import {
   isPrimaryRestorePoint,
   sortRestorePointsForDisplay,
   collectRestorePointDestinations,
+  restorePointsLeftBehind,
 } from './multi-dest.js'
 
 describe('multi-dest helpers (#803)', () => {
@@ -256,5 +257,33 @@ describe('multi-dest helpers (#803)', () => {
     for (const input of perms) {
       expect(sortRestorePointsForDisplay(input, jobs).map((p) => p.id)).toEqual([301, 303, 302])
     }
+  })
+
+  it('lists Destinations that would keep Restore Points after a Destination change (#857)', () => {
+    const held = [
+      { storage_dest_id: 10, storage_dest_name: 'Local Pool', restore_point_count: 4 },
+      { storage_dest_id: 20, storage_dest_name: 'Offsite S3', restore_point_count: 1 },
+      { storage_dest_id: 99, storage_dest_name: '', restore_point_count: 2 },
+    ]
+    const storage = [{ id: 10, name: 'Local Pool' }, { id: 20, name: 'Offsite S3' }]
+    // Nothing changed: Primary 10 and Secondary 20 still hold theirs; 99 is
+    // already a former Destination and is not news to this edit.
+    expect(restorePointsLeftBehind(held, 10, [{ storage_dest_id: 20 }], storage, [10, 20])).toEqual([])
+    // Primary moved to 30 and the Secondary detached.
+    expect(restorePointsLeftBehind(held, 30, [], storage, [10, 20])).toEqual([
+      { id: 10, name: 'Local Pool', count: 4 },
+      { id: 20, name: 'Offsite S3', count: 1 },
+    ])
+    // Promoting the Secondary to Primary keeps its points in use.
+    expect(restorePointsLeftBehind(held, 20, [], storage, [10, 20])).toEqual([
+      { id: 10, name: 'Local Pool', count: 4 },
+    ])
+    // Name falls back to the storage list, then to the id.
+    expect(restorePointsLeftBehind([{ storage_dest_id: 20, restore_point_count: 3 }, { storage_dest_id: 77, restore_point_count: 1 }], 10, [], storage, [20, 77])).toEqual([
+      { id: 20, name: 'Offsite S3', count: 3 },
+      { id: 77, name: 'Destination 77', count: 1 },
+    ])
+    expect(restorePointsLeftBehind(undefined, 10, undefined, storage, [10])).toEqual([])
+    expect(restorePointsLeftBehind(held, 30, [], storage, undefined)).toEqual([])
   })
 })
