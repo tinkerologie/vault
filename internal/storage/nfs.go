@@ -172,13 +172,21 @@ func runNFSCommandContext(ctx context.Context, timeout time.Duration, name strin
 
 // NFSAdapter implements Adapter for NFS shares.
 // It mounts the export to a temporary directory on first use and delegates
-// file operations to a LocalAdapter. The mount is reference-counted and
-// unmounted when the adapter is garbage-collected or explicitly closed.
+// file operations to a LocalAdapter. Every operation, and every reader it
+// hands out, holds the mount until it ends, and Close unmounts once the last
+// of them has: umount refuses a mount with a file still open on it (#973).
 type NFSAdapter struct {
-	// stateMu guards the two fields below. It is never held across a command.
+	// stateMu guards the fields below up to config. It is never held across
+	// a command.
 	stateMu  sync.Mutex
 	mounting int  // mount calls waiting for or holding mu
 	closing  bool // Close ran while a mount was in flight
+	// inUse counts the operations and open readers using the mount, and
+	// closeWhenIdle is set when Close ran while inUse was not zero: the last
+	// of them to end unmounts.
+	inUse         int
+	closeWhenIdle bool
+
 	config   NFSConfig
 	mountDir string
 	local    *LocalAdapter
@@ -239,8 +247,18 @@ func (n *NFSAdapter) mountContext(ctx context.Context) error {
 	n.stateMu.Unlock()
 	// The caller's Close has already returned, so this call owns the cleanup,
 	// and its caller must not go on to use an adapter that is being torn down.
+	// When another operation still uses the mount, the last one to end
+	// unmounts instead: unmounting under it would fail as busy.
 	if abandoned {
-		n.unmountLocked()
+		n.stateMu.Lock()
+		shared := n.inUse > 1
+		if shared {
+			n.closeWhenIdle = true
+		}
+		n.stateMu.Unlock()
+		if !shared {
+			n.unmountLocked()
+		}
 		return errNFSClosed
 	}
 	return err
@@ -363,15 +381,79 @@ func (n *NFSAdapter) mountLockedContext(ctx context.Context) error {
 	return nil
 }
 
-// ready mounts the share if needed and re-checks that the base path still
-// resolves inside the export. The NFS server controls the export's contents and
-// can replace the base with a symlink after the first mount, so the mount-time
-// check alone does not hold for the adapter's lifetime.
-func (n *NFSAdapter) ready() (*LocalAdapter, error) {
-	return n.readyContext(context.Background())
+// acquire is readyContext for one operation: the mount stays until the
+// returned release is called, even when Close runs in between. release is
+// safe to call more than once.
+func (n *NFSAdapter) acquire(ctx context.Context) (*LocalAdapter, func(), error) {
+	n.stateMu.Lock()
+	n.inUse++
+	n.stateMu.Unlock()
+	local, err := n.readyContext(ctx)
+	if err != nil {
+		n.release()
+		return nil, nil, err
+	}
+	return local, sync.OnceFunc(n.release), nil
 }
 
-// readyContext also returns the local adapter for the mount it checked, read
+// release ends one use of the mount and unmounts when it was the last use
+// and Close asked for the unmount meanwhile. Another operation can start
+// between the two, so the decision is taken again under n.mu, which an
+// operation needs to reach the mount: one that started first keeps the mount
+// and unmounts when it ends, and one that starts later waits for the unmount
+// and mounts again.
+func (n *NFSAdapter) release() {
+	n.stateMu.Lock()
+	n.inUse--
+	unmount := n.inUse == 0 && n.closeWhenIdle
+	n.stateMu.Unlock()
+	if !unmount {
+		return
+	}
+	triggerPendingNFSCleanup()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.stateMu.Lock()
+	unmount = n.inUse == 0 && n.closeWhenIdle
+	if unmount {
+		n.closeWhenIdle = false
+	}
+	n.stateMu.Unlock()
+	if unmount {
+		n.unmountLocked()
+	}
+}
+
+// releasingReader holds the mount for an open reader until it is closed.
+type releasingReader struct {
+	io.ReadCloser
+	release func()
+}
+
+func (r *releasingReader) Close() error {
+	err := r.ReadCloser.Close()
+	r.release()
+	return err
+}
+
+// holdOpen returns rc, holding the mount until rc is closed; on err it
+// releases at once.
+func holdOpen(rc io.ReadCloser, err error, release func()) (io.ReadCloser, error) {
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return &releasingReader{ReadCloser: rc, release: release}, nil
+}
+
+// readyContext mounts the share if needed and re-checks that the base path
+// still resolves inside the export. The NFS server controls the export's
+// contents and can replace the base with a symlink after the first mount, so
+// the mount-time check alone does not hold for the adapter's lifetime.
+// Operations call it through acquire.
+//
+
+// It also returns the local adapter for the mount it checked, read
 // under n.mu: Close can clear n.local while an operation is in flight (a
 // cancel closes the adapter to unblock the run, #969), so an operation uses
 // this snapshot and never reads n.local itself.
@@ -472,10 +554,11 @@ func (n *NFSAdapter) unmountLocked() {
 }
 
 func (n *NFSAdapter) Write(path string, reader io.Reader) error {
-	local, err := n.ready()
+	local, release, err := n.acquire(context.Background())
 	if err != nil {
 		return err
 	}
+	defer release()
 	return local.Write(path, reader)
 }
 
@@ -492,26 +575,29 @@ func (n *NFSAdapter) ReadContext(ctx context.Context, path string) (io.ReadClose
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	local, err := n.readyContext(ctx)
+	local, release, err := n.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return local.ReadContext(ctx, path)
+	rc, err := local.ReadContext(ctx, path)
+	return holdOpen(rc, err, release)
 }
 
 func (n *NFSAdapter) ReadRange(path string, offset, length int64) (io.ReadCloser, error) {
-	local, err := n.ready()
+	local, release, err := n.acquire(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	return local.ReadRange(path, offset, length)
+	rc, err := local.ReadRange(path, offset, length)
+	return holdOpen(rc, err, release)
 }
 
 func (n *NFSAdapter) Delete(path string) error {
-	local, err := n.ready()
+	local, release, err := n.acquire(context.Background())
 	if err != nil {
 		return err
 	}
+	defer release()
 	return local.Delete(path)
 }
 
@@ -524,32 +610,39 @@ func (n *NFSAdapter) ListContext(ctx context.Context, prefix string) ([]FileInfo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	local, err := n.readyContext(ctx)
+	local, release, err := n.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 	return local.ListContext(ctx, prefix)
 }
 
 func (n *NFSAdapter) Stat(path string) (FileInfo, error) {
-	local, err := n.ready()
+	local, release, err := n.acquire(context.Background())
 	if err != nil {
 		return FileInfo{}, err
 	}
+	defer release()
 	return local.Stat(path)
 }
 
 func (n *NFSAdapter) TestConnection() error {
-	local, err := n.ready()
+	local, release, err := n.acquire(context.Background())
 	if err != nil {
 		return err
 	}
 	defer n.unmount()
+	defer release()
 	return local.TestConnection()
 }
 
 // Close unmounts the NFS share and cleans up the temporary mount point.
-// It is safe to call if the share is not currently mounted.
+// It is safe to call if the share is not currently mounted. While an
+// operation or an open reader still uses the mount, Close returns at once and
+// the last of them unmounts when it ends: a cancel closes an adapter whose
+// upload is still writing, and unmounting under that write fails as busy
+// (#973).
 func (n *NFSAdapter) Close() error {
 	// A timed-out caller must not wait out a stalled mount. That mount cleans up
 	// after itself when it returns, so nothing stays mounted.
@@ -558,8 +651,12 @@ func (n *NFSAdapter) Close() error {
 	if inFlight {
 		n.closing = true
 	}
+	busy := !inFlight && n.inUse > 0
+	if busy {
+		n.closeWhenIdle = true
+	}
 	n.stateMu.Unlock()
-	if inFlight {
+	if inFlight || busy {
 		return nil
 	}
 	n.unmount()
@@ -571,10 +668,11 @@ func (n *NFSAdapter) Close() error {
 // directly to the wrapped LocalAdapter, which calls unix.Statfs on
 // the mount point. The share is mounted on demand if it is not already.
 func (n *NFSAdapter) GetCapacity(ctx context.Context) (Capacity, error) {
-	local, err := n.readyContext(ctx)
+	local, release, err := n.acquire(ctx)
 	if err != nil {
 		return Capacity{}, err
 	}
+	defer release()
 	return local.GetCapacity(ctx)
 }
 
@@ -582,10 +680,11 @@ func (n *NFSAdapter) GetCapacity(ctx context.Context) (Capacity, error) {
 // LocalAdapter. The NFS share is mounted on demand if not already mounted.
 // os.Remove fails on a non-empty directory, which is the desired guard.
 func (n *NFSAdapter) RemoveEmptyDir(dir string) error {
-	local, err := n.ready()
+	local, release, err := n.acquire(context.Background())
 	if err != nil {
 		return err
 	}
+	defer release()
 	return local.RemoveEmptyDir(dir)
 }
 
