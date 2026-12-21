@@ -34,15 +34,29 @@ func recordedByNonSampleRunSQL(runIDColumn string) string {
 // ListAnomalySampleRuns returns jobID's newest Anomaly Sample Runs (see
 // anomalySampleRunSQL), newest first, with the fields anomaly baselines use.
 func (d *DB) ListAnomalySampleRuns(jobID int64, limit int) ([]JobRun, error) {
+	return d.queryAnomalySampleRuns(`r.job_id = ?`, []any{jobID}, limit)
+}
+
+// ListAnomalySampleRunsBefore returns up to limit Anomaly Sample Runs of
+// runID's Job that started before runID, newest first: the history runID is
+// scored against, even when later runs have already finished.
+func (d *DB) ListAnomalySampleRunsBefore(runID int64, limit int) ([]JobRun, error) {
+	return d.queryAnomalySampleRuns(
+		`r.job_id = (SELECT job_id FROM job_runs WHERE id = ?)
+		 AND (r.started_at, r.id) < (SELECT started_at, id FROM job_runs WHERE id = ?)`,
+		[]any{runID, runID}, limit)
+}
+
+func (d *DB) queryAnomalySampleRuns(scope string, scopeArgs []any, limit int) ([]JobRun, error) {
 	rows, err := d.Query(
 		`SELECT r.id, r.job_id, r.status, r.started_at, r.completed_at,
 		        r.items_done, r.items_failed, r.size_bytes,
 		        CAST((julianday(r.completed_at) - julianday(r.started_at)) * 86400 AS INTEGER)
 		 FROM job_runs r
-		 WHERE r.job_id = ? AND `+anomalySampleRunSQL+`
-		 ORDER BY r.started_at DESC, r.id DESC LIMIT ?`, jobID, limit)
+		 WHERE `+scope+` AND `+anomalySampleRunSQL+`
+		 ORDER BY r.started_at DESC, r.id DESC LIMIT ?`, append(scopeArgs, limit)...)
 	if err != nil {
-		return nil, fmt.Errorf("list anomaly sample runs for job %d: %w", jobID, err)
+		return nil, fmt.Errorf("list anomaly sample runs: %w", err)
 	}
 	defer rows.Close()
 	var runs []JobRun
@@ -50,7 +64,7 @@ func (d *DB) ListAnomalySampleRuns(jobID int64, limit int) ([]JobRun, error) {
 		var run JobRun
 		if err := rows.Scan(&run.ID, &run.JobID, &run.Status, &run.StartedAt, &run.CompletedAt,
 			&run.ItemsDone, &run.ItemsFailed, &run.SizeBytes, &run.DurationSeconds); err != nil {
-			return nil, fmt.Errorf("scan anomaly sample run for job %d: %w", jobID, err)
+			return nil, fmt.Errorf("scan anomaly sample run: %w", err)
 		}
 		runs = append(runs, run)
 	}

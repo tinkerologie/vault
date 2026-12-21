@@ -376,3 +376,43 @@ func TestIgnoredRun979_BaselineStoredBeforeUpgradeIsNotUsed(t *testing.T) {
 		t.Errorf("baseline = %+v, want rebuilt from the 4 real runs", b)
 	}
 }
+
+// TestIgnoredRun979_LaterRunsAreNotHistory: when evaluation lags behind and a
+// later run has already finished, that later run is not part of the history
+// the earlier run is scored against. Nine earlier sample runs are still too
+// few, so the earlier run's shrink is not scored.
+func TestIgnoredRun979_LaterRunsAreNotHistory(t *testing.T) {
+	d := openTestDB(t)
+	reg := &Registry{}
+	reg.Register(NewSizeDriftDetector())
+	ev := newEvaluatorWithBroadcaster(d, &recordingBroadcaster{}, reg, NewFakeClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)))
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "d", Type: "local", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "lagging", Enabled: true, StorageDestID: destID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+	next := func(size int64) int64 {
+		id := seedFinishedRun(t, d, jobID, start, runSpec{status: "completed", sizeBytes: size, durationSec: 600, itemsDone: 3})
+		start = start.Add(24 * time.Hour)
+		return id
+	}
+	for range 9 {
+		next(1 << 30)
+	}
+	shrunk := next(100 << 20)
+	next(1 << 30) // finished before the shrunk run was evaluated
+
+	ev.evaluateRun(shrunk)
+
+	rows, err := d.ListAnomalies(db.AnomalyFilter{States: []string{"open"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("run scored with a later run in its history: %d anomaly(s), first %q", len(rows), rows[0].Summary)
+	}
+}

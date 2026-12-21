@@ -286,19 +286,18 @@ func (e *Evaluator) buildContext(runID int64) (EvalContext, error) {
 	if err != nil {
 		return EvalContext{}, fmt.Errorf("check anomaly sample run %d: %w", runID, err)
 	}
-	window, err := e.db.ListAnomalySampleRuns(run.JobID, recentRunsWindow+1)
+	sampleRuns, err := e.db.ListAnomalySampleRuns(run.JobID, recentRunsWindow)
 	if err != nil {
 		return EvalContext{}, fmt.Errorf("list anomaly sample runs for job %d: %w", run.JobID, err)
 	}
 
-	// The run is scored against a baseline of the sample runs before it,
-	// computed here rather than read back, so a baseline stored by an older
-	// Vault from cancelled or failed runs never scores a run (#979).
-	var prior []db.JobRun
-	for _, r := range window {
-		if r.ID != runID && len(prior) < recentRunsWindow {
-			prior = append(prior, r)
-		}
+	// The run is scored against a baseline of the sample runs that started
+	// before it, computed here rather than read back, so a baseline stored by
+	// an older Vault from cancelled or failed runs never scores a run, and a
+	// later run that already finished is not part of its history (#979).
+	prior, err := e.db.ListAnomalySampleRunsBefore(runID, recentRunsWindow)
+	if err != nil {
+		return EvalContext{}, fmt.Errorf("list anomaly sample runs before run %d: %w", runID, err)
 	}
 	var baselinePtr *db.JobBaseline
 	if len(prior) >= minBaselineSamples {
@@ -320,7 +319,7 @@ func (e *Evaluator) buildContext(runID int64) (EvalContext, error) {
 		Clock:             e.clock,
 		floorLookup:       e.floorLookupFunc(),
 		sample:            sample,
-		sampleRuns:        window[:min(len(window), recentRunsWindow)],
+		sampleRuns:        sampleRuns,
 	}, nil
 }
 

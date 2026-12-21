@@ -66,6 +66,13 @@ func TestListAnomalySampleRuns_979(t *testing.T) {
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("sample runs = %v, want %v", got, want)
 	}
+	before, err := d.ListAnomalySampleRunsBefore(completed, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 2 || before[0].ID != partial || before[1].ID != legacy {
+		t.Errorf("sample runs before %d = %+v, want %d then %d", completed, before, partial, legacy)
+	}
 	for _, id := range want {
 		if ok, err := d.IsAnomalySampleRun(id); err != nil || !ok {
 			t.Errorf("IsAnomalySampleRun(%d) = %v, %v; want true", id, ok, err)
@@ -85,6 +92,9 @@ func TestAnomalySampleRunQueriesSurfaceErrors_979(t *testing.T) {
 	d := closedTestDB(t)
 	if _, err := d.ListAnomalySampleRuns(1, 10); err == nil {
 		t.Error("ListAnomalySampleRuns on a closed DB: want error")
+	}
+	if _, err := d.ListAnomalySampleRunsBefore(1, 10); err == nil {
+		t.Error("ListAnomalySampleRunsBefore on a closed DB: want error")
 	}
 	if _, err := d.IsAnomalySampleRun(1); err == nil {
 		t.Error("IsAnomalySampleRun on a closed DB: want error")
