@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -161,7 +163,7 @@ func TestRunFolderOnObjectStoreGoesThroughTheAdapter(t *testing.T) {
 	if err := adapter.Write("s3-job/run-a/one/part.tar", bytes.NewReader([]byte("x"))); err != nil {
 		t.Fatal(err)
 	}
-	f.r.removeEmptyRunFolder(adapter, job, f.runID, f.dest, "s3-job/run-a")
+	f.r.removeEmptyRunFolder(context.Background(), adapter, job, f.runID, f.dest, "s3-job/run-a")
 	if _, err := adapter.Stat("s3-job/run-a/one/part.tar"); err != nil {
 		t.Fatalf("object under the run prefix: %v; want it kept", err)
 	}
@@ -170,7 +172,7 @@ func TestRunFolderOnObjectStoreGoesThroughTheAdapter(t *testing.T) {
 	}
 
 	empty := &deleteCountingAdapter{Adapter: dedup.NewFakeAdapter()}
-	f.r.removeEmptyRunFolder(empty, job, f.runID, f.dest, "s3-job/run-b")
+	f.r.removeEmptyRunFolder(context.Background(), empty, job, f.runID, f.dest, "s3-job/run-b")
 	if empty.deletes != 0 {
 		t.Fatalf("deletes on an empty prefix = %d; want 0", empty.deletes)
 	}
@@ -194,20 +196,37 @@ func (a *deleteCountingAdapter) Delete(p string) error {
 	return a.Adapter.Delete(p)
 }
 
-// Without RemoveEmptyDir (WebDAV), the folder listed as empty is deleted
-// with the adapter's Delete, children first.
-func TestEmptyRunFolderRemovedWithoutDirRemover(t *testing.T) {
+// davLikeAdapter is a storage chain whose provider has no "remove if
+// empty" primitive (WebDAV): its middleware reports the removal unsupported.
+type davLikeAdapter struct {
+	*deleteCountingAdapter
+	removeErr error
+}
+
+func (a davLikeAdapter) RemoveEmptyDir(dir string) error {
+	if a.removeErr != nil {
+		return a.removeErr
+	}
+	return storage.ErrDirRemovalUnsupported
+}
+
+// A provider that can only delete recursively (WebDAV, whose List hides
+// chunk folders) is never sent a delete: the folder is kept and logged.
+func TestRunFolderWithoutEmptyFolderRemovalIsNeverDeleted(t *testing.T) {
 	f := newRunFolderFixture(t, "dav-job")
 	if err := os.MkdirAll(filepath.Join(f.root, "dav-job", "run", "one", "nested"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	a := &deleteCountingAdapter{Adapter: noDirRemover{localAdapter514(t, f.root)}}
-	f.r.removeEmptyRunFolder(a, db.Job{ID: f.jobID, Name: f.jobName}, f.runID, f.dest, "dav-job/run")
-	if _, err := os.Stat(filepath.Join(f.root, "dav-job", "run")); !os.IsNotExist(err) {
-		t.Fatalf("run folder: stat err=%v; want it removed", err)
+	a := davLikeAdapter{deleteCountingAdapter: &deleteCountingAdapter{Adapter: localAdapter514(t, f.root)}}
+	f.r.removeEmptyRunFolder(context.Background(), a, db.Job{ID: f.jobID, Name: f.jobName}, f.runID, f.dest, "dav-job/run")
+	if a.deletes != 0 {
+		t.Fatalf("deletes = %d; want none on a provider without empty-folder removal", a.deletes)
 	}
-	if a.deletes != 3 {
-		t.Fatalf("deletes = %d; want 3 (nested, one, run)", a.deletes)
+	if _, err := os.Stat(filepath.Join(f.root, "dav-job", "run", "one", "nested")); err != nil {
+		t.Fatalf("run folder: %v; want it kept", err)
+	}
+	if logs := f.runLogText(t); !strings.Contains(logs, "Left empty run folder") {
+		t.Fatalf("run log = %q; want the folder left in place logged", logs)
 	}
 }
 
@@ -216,10 +235,47 @@ func TestRunFolderKeptWhenItCannotBeRemoved(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(f.root, "stuck-job", "run"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	a := &deleteCountingAdapter{Adapter: noDirRemover{localAdapter514(t, f.root)}, deleteErr: errors.New("permission denied")}
-	f.r.removeEmptyRunFolder(a, db.Job{ID: f.jobID, Name: f.jobName}, f.runID, f.dest, "stuck-job/run")
+	a := davLikeAdapter{deleteCountingAdapter: &deleteCountingAdapter{Adapter: localAdapter514(t, f.root)}, removeErr: errors.New("permission denied")}
+	f.r.removeEmptyRunFolder(context.Background(), a, db.Job{ID: f.jobID, Name: f.jobName}, f.runID, f.dest, "stuck-job/run")
 	if logs := f.runLogText(t); !strings.Contains(logs, "warn: Could not remove empty run folder") {
 		t.Fatalf("run log = %q; want a warning about the failed removal", logs)
+	}
+}
+
+// hangingListAdapter never answers a listing until its context ends, like
+// an SFTP server that stops replying.
+type hangingListAdapter struct{ storage.Adapter }
+
+func (hangingListAdapter) List(string) ([]storage.FileInfo, error) {
+	select {} // a List without a context would hang the run
+}
+
+func (hangingListAdapter) ReadContext(context.Context, string) (io.ReadCloser, error) {
+	return nil, errors.New("unused")
+}
+
+func (hangingListAdapter) ListContext(ctx context.Context, _ string) ([]storage.FileInfo, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// The cleanup's deadline stops a listing that never returns.
+func TestRunFolderCleanupStopsAtItsDeadline(t *testing.T) {
+	f := newRunFolderFixture(t, "hang-job")
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.r.removeEmptyRunFolder(ctx, hangingListAdapter{}, db.Job{ID: f.jobID, Name: f.jobName}, f.runID, f.dest, "hang-job/run")
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cleanup did not stop at its deadline")
+	}
+	if logs := f.runLogText(t); !strings.Contains(logs, "warn: Could not check run folder") {
+		t.Fatalf("run log = %q; want a warning that the folder could not be checked", logs)
 	}
 }
 
@@ -232,7 +288,7 @@ func (listFailAdapter) List(string) ([]storage.FileInfo, error) {
 
 func TestRunFolderKeptWhenItCannotBeListed(t *testing.T) {
 	f := newRunFolderFixture(t, "list-job")
-	f.r.removeEmptyRunFolder(listFailAdapter{}, db.Job{ID: f.jobID, Name: f.jobName}, f.runID, f.dest, "list-job/run")
+	f.r.removeEmptyRunFolder(context.Background(), listFailAdapter{}, db.Job{ID: f.jobID, Name: f.jobName}, f.runID, f.dest, "list-job/run")
 	if logs := f.runLogText(t); !strings.Contains(logs, "warn: Could not check run folder") {
 		t.Fatalf("run log = %q; want a warning that the folder could not be checked", logs)
 	}
@@ -259,7 +315,7 @@ func TestRunFolderOutsideTheJobOrHeldByARestorePointIsKept(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(f.root, filepath.FromSlash(rel)), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		f.r.removeEmptyRunFolder(localAdapter514(t, f.root), job, f.runID, f.dest, rel)
+		f.r.removeEmptyRunFolder(context.Background(), localAdapter514(t, f.root), job, f.runID, f.dest, rel)
 		if _, err := os.Stat(filepath.Join(f.root, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("%s: %v; want it kept", rel, err)
 		}
@@ -292,12 +348,12 @@ func TestWalkRunFolder(t *testing.T) {
 	dir := func(p string) storage.FileInfo { return storage.FileInfo{Path: p, IsDir: true} }
 	// A subfolder that vanished while walking counts as empty.
 	gone := scriptedListAdapter{tree: map[string][]storage.FileInfo{"j/run": {dir("j/run/gone")}}}
-	if dirs, files, err := walkRunFolder(gone, "j/run"); err != nil || files != 0 || len(dirs) != 2 {
+	if dirs, files, err := walkRunFolder(context.Background(), gone, "j/run"); err != nil || files != 0 || len(dirs) != 2 {
 		t.Fatalf("vanished subfolder: dirs=%v files=%d err=%v; want 2 dirs, no files", dirs, files, err)
 	}
 	// An entry the adapter places outside the run folder is kept as content.
 	escape := scriptedListAdapter{tree: map[string][]storage.FileInfo{"j/run": {dir("j/other")}}}
-	if _, files, err := walkRunFolder(escape, "j/run"); err != nil || files == 0 {
+	if _, files, err := walkRunFolder(context.Background(), escape, "j/run"); err != nil || files == 0 {
 		t.Fatalf("entry outside the run folder: files=%d err=%v; want it counted as content", files, err)
 	}
 	// A tree too big to walk is kept.
@@ -306,7 +362,7 @@ func TestWalkRunFolder(t *testing.T) {
 		big = append(big, dir(fmt.Sprintf("j/run/d%d", i)))
 	}
 	huge := scriptedListAdapter{tree: map[string][]storage.FileInfo{"j/run": big}}
-	if _, files, err := walkRunFolder(huge, "j/run"); err != nil || files == 0 {
+	if _, files, err := walkRunFolder(context.Background(), huge, "j/run"); err != nil || files == 0 {
 		t.Fatalf("oversized tree: files=%d err=%v; want it kept", files, err)
 	}
 }
@@ -318,5 +374,37 @@ func TestRunFolderCleanupWithUnusableDestinationIsLogged(t *testing.T) {
 	f.r.removeUndeliveredRunFolder(db.Job{ID: f.jobID, Name: f.jobName}, f.runID, target)
 	if logs := f.runLogText(t); !strings.Contains(logs, "warn: Could not check run folder") {
 		t.Fatalf("run log = %q; want a warning", logs)
+	}
+}
+
+// expiringListAdapter lists an empty folder, and the cleanup's deadline
+// passes as the listing returns.
+type expiringListAdapter struct {
+	*deleteCountingAdapter
+	expire context.CancelFunc
+}
+
+func (a expiringListAdapter) RemoveEmptyDir(string) error {
+	a.deletes++
+	return nil
+}
+
+func (a expiringListAdapter) List(string) ([]storage.FileInfo, error) {
+	a.expire()
+	return nil, nil
+}
+
+// A deadline that passes after the check stops the removal before it starts.
+func TestRunFolderCleanupDeadlineStopsRemoval(t *testing.T) {
+	f := newRunFolderFixture(t, "late-job")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := expiringListAdapter{deleteCountingAdapter: &deleteCountingAdapter{}, expire: cancel}
+	f.r.removeEmptyRunFolder(ctx, a, db.Job{ID: f.jobID, Name: f.jobName}, f.runID, f.dest, "late-job/run")
+	if a.deletes != 0 {
+		t.Fatalf("removals = %d; want none after the deadline", a.deletes)
+	}
+	if logs := f.runLogText(t); !strings.Contains(logs, "warn: Could not remove empty run folder") {
+		t.Fatalf("run log = %q; want a warning that the removal stopped", logs)
 	}
 }
