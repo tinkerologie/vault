@@ -7,9 +7,15 @@ import (
 )
 
 // CountActiveRunsOnDestination returns how many Backup Runs and Restore Runs
-// are running for Jobs that target the Destination. A scheduled Restore Drill
-// defers while any is (#795): it would compete for the same disk and network,
-// and a Restore Run may be replacing what the drill reads.
+// are running on the Destination. A scheduled Restore Drill defers while any
+// is (#795): it would compete for the same disk and network, and a Restore
+// Run may be replacing what the drill reads.
+//
+// A run counts when its Job targets the Destination as Primary or Secondary.
+// After a Job leaves a Destination (#857), a Backup Run also counts on each
+// Destination it records an outcome for, and a Restore Run on each
+// Destination still holding the Job's Restore Points: the run does not record
+// which point it restores, so every Destination it may read counts.
 func (d *DB) CountActiveRunsOnDestination(ctx context.Context, storageDestID int64) (int, error) {
 	var count int
 	err := d.QueryRowContext(ctx,
@@ -18,8 +24,12 @@ func (d *DB) CountActiveRunsOnDestination(ctx context.Context, storageDestID int
 		 WHERE r.status = 'running'
 		   AND COALESCE(r.run_type, 'backup') IN ('backup', 'restore')
 		   AND (j.storage_dest_id = ?
-		        OR EXISTS (SELECT 1 FROM job_destinations jd WHERE jd.job_id = j.id AND jd.storage_dest_id = ?))`,
-		storageDestID, storageDestID,
+		        OR EXISTS (SELECT 1 FROM job_destinations jd WHERE jd.job_id = j.id AND jd.storage_dest_id = ?)
+		        OR (COALESCE(r.run_type, 'backup') = 'backup'
+		            AND EXISTS (SELECT 1 FROM job_run_destinations jrd WHERE jrd.job_run_id = r.id AND jrd.storage_dest_id = ?))
+		        OR (r.run_type = 'restore'
+		            AND EXISTS (SELECT 1 FROM restore_points rp WHERE rp.job_id = j.id AND rp.storage_dest_id = ?)))`,
+		storageDestID, storageDestID, storageDestID, storageDestID,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("counting active runs on destination %d: %w", storageDestID, err)
