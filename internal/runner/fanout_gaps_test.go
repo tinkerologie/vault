@@ -344,3 +344,22 @@ func TestSummarizeFanoutOutcomeCancelledRunKeepsDeliveredItems(t *testing.T) {
 		t.Fatalf("outcome = status %q, done %d, failed %d; want cancelled, 1, 0", out.status, out.itemsDone, out.itemsFailed)
 	}
 }
+
+// TestMarkMissingDedupParentsSkipsWhatItCannotCheck: items that are not
+// chunked from staging, parents with no manifest for the item, and a
+// repository that cannot be opened mark nothing; delivery reports the latter.
+func TestMarkMissingDedupParentsSkipsWhatItCannotCheck(t *testing.T) {
+	r, _, _ := setupTestRunner(t)
+	parent := &db.RestorePoint{ID: 1, Metadata: `{"item_manifests":{"docs":"` + strings.Repeat("ab", 32) + `"}}`}
+	noRepo := db.StorageDestination{ID: 9, Name: "no-repo", Type: "local", DedupEnabled: true,
+		Config: `{"path":"` + filepath.Join(t.TempDir(), "absent") + `"}`}
+	noManifest := &fanoutTarget{dest: noRepo, bt: backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 2, Metadata: `{}`}}}
+	unopenable := &fanoutTarget{dest: noRepo, bt: backupTypeResult{BackupType: "incremental", ParentRP: parent}}
+	items := []db.JobItem{{ItemType: "vm", ItemName: "win11"}, {ItemType: "folder", ItemName: "docs"}}
+
+	r.markMissingDedupParents(context.Background(), 1, []*fanoutTarget{noManifest, unopenable}, items)
+
+	if noManifest.missingParents != nil || unopenable.missingParents != nil {
+		t.Fatalf("missingParents = %v, %v; want none", noManifest.missingParents, unopenable.missingParents)
+	}
+}
