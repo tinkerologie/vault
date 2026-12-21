@@ -1121,7 +1121,7 @@
     "GET /api/v1/recovery/path-audit": {
       "optional_paths": ["entries[].job_id"],
       "shape": {
-        "candidates": [],
+        "candidates": ["string"],
         "entries": [
           {
             "exists": "boolean",

@@ -261,14 +261,18 @@ func (s *Server) SetStartupDiagnostics(d *StartupDiagnostics) {
 	s.startupDiagnostics = d
 }
 
-// SetHost sets what discovery lists and the stale-item scan checks job items
-// against, in place of the machine Vault runs on.
+// SetHost sets what discovery lists, the stale-item scan checks job items
+// against and the path audit offers as replacement paths, in place of the
+// machine Vault runs on.
 func (s *Server) SetHost(host handlers.Host) {
 	if s.discoverHandler != nil {
 		s.discoverHandler.SetHost(host)
 	}
 	if s.jobHandler != nil {
 		s.jobHandler.SetHost(host)
+	}
+	if s.recoveryHandler != nil {
+		s.recoveryHandler.SetHost(host)
 	}
 }
 

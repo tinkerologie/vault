@@ -16,6 +16,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/migration"
 	"github.com/tinkerologie/vault/internal/testutil"
 )
 
@@ -351,8 +352,9 @@ func (z contractZFS) ListZFSMountpoints() ([]handlers.ZFSMountInfo, error) {
 
 // contractHost stands in for the machine, so the contract is the same on
 // Linux, macOS and Windows: one VM, the Flash Drive preset, one plugin and
-// one ZFS dataset are discovered, plex is running and the seeded folder's
-// path is gone, so GET /jobs/{id}/stale-items reports it.
+// one ZFS dataset are discovered, plex is running, the seeded folder's path
+// is gone, so GET /jobs/{id}/stale-items reports it, and the path audit
+// offers a pool and a share.
 type contractHost struct{}
 
 func (contractHost) VMs() ([]engine.BackupItem, error) {
@@ -390,6 +392,10 @@ func (contractHost) Inventory() engine.LiveInventory {
 	}
 }
 
+func (contractHost) PathCandidates() []string {
+	return []string{"/mnt/cache", "/mnt/user/appdata"}
+}
+
 func buildEndpointContract(t *testing.T) map[string]any {
 	t.Helper()
 	// Docker is unreachable everywhere, so a developer's or CI runner's
@@ -399,7 +405,8 @@ func buildEndpointContract(t *testing.T) map[string]any {
 	t.Setenv("DOCKER_CERT_PATH", "")
 	database := testDB(t)
 	seedEndpointDB(t, database)
-	srv := NewServer(database, ServerConfig{Addr: ":0"})
+	// No Appdata Backup plugin config is looked for on the machine.
+	srv := NewServer(database, ServerConfig{Addr: ":0", MigrationOptions: []migration.Option{migration.WithPluginCandidates(nil)}})
 	// The daemon wires these after building the router (cmd/vault).
 	srv.settingsHandler.SetDiagnosticsCollector(diagnostics.NewCollector(database, func() diagnostics.RunnerStatus { return diagnostics.RunnerStatus{} }, "contract", nil))
 	tmp := t.TempDir()

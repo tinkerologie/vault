@@ -1765,7 +1765,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           entries: [
             { kind: 'folder', id: 1, name: 'Appdata', path: '/mnt/user/appdata', exists: true },
           ],
-          candidates: [],
+          // The pools and user shares a missing path could move to.
+          candidates: ['/mnt/cache', '/mnt/user/appdata'],
         }),
       });
     }

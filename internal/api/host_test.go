@@ -32,6 +32,11 @@ func (h *recordingHost) ZFSDatasets() ([]engine.BackupItem, error) {
 	return h.list("zfs", "zfs")
 }
 
+func (h *recordingHost) PathCandidates() []string {
+	h.asked["paths"] = true
+	return []string{"/mnt/from-host"}
+}
+
 func (h *recordingHost) Inventory() engine.LiveInventory {
 	h.asked["inventory"] = true
 	return engine.LiveInventory{ContainersAvailable: true, Containers: map[string]bool{}}
@@ -72,7 +77,14 @@ func TestSetHostReplacesTheMachine(t *testing.T) {
 			t.Errorf("GET /%s = %s, want the host's item", what, w.Body)
 		}
 	}
-	w := serve(srv, asLocal(httptest.NewRequest(http.MethodGet, "/api/v1/jobs/1/stale-items", nil)))
+	w := serve(srv, asLocal(httptest.NewRequest(http.MethodGet, "/api/v1/recovery/path-audit", nil)))
+	var audit struct {
+		Candidates []string `json:"candidates"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &audit); err != nil || len(audit.Candidates) != 1 || audit.Candidates[0] != "/mnt/from-host" {
+		t.Errorf("GET path-audit = %d %s, want the host's candidates", w.Code, w.Body)
+	}
+	w = serve(srv, asLocal(httptest.NewRequest(http.MethodGet, "/api/v1/jobs/1/stale-items", nil)))
 	if w.Code != http.StatusOK || !host.asked["inventory"] {
 		t.Fatalf("GET stale-items: %d %s, inventory asked: %v", w.Code, w.Body, host.asked["inventory"])
 	}
