@@ -542,7 +542,6 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 	captureFailedNames := p.captureFailedNames
 	captureNotes := append(p.vmShutdownNotes, p.stagingNotes...)
 	vmShutdownAborts := p.vmShutdownAborts
-	flashRuns := p.flashRuns
 	var itemsWithSkips, itemsWithDumpFailures int
 
 	// Record item-level capture notes (skips, database dumps, snapshot-resume).
@@ -614,7 +613,7 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 			t.completedAt = time.Now().UTC()
 			r.persistFanoutDest(runID, t)
 		default:
-			r.finishFanoutDelivery(ctx, job, items, runID, timestamp, encryptPassphrase, flashRuns, captureFailedCount, itemsWithSkips, itemsWithDumpFailures, t)
+			p.finishDelivery(ctx, t, timestamp, captureFailedCount, itemsWithSkips, itemsWithDumpFailures)
 		}
 	}
 	releaseDestHolds()
@@ -1512,18 +1511,12 @@ func capturedItemIsFull(itemType string, settings map[string]any) bool {
 	}
 }
 
-func (r *Runner) configureFanoutBackupItem(
-	backupItem *engine.BackupItem,
-	job db.Job,
-	runID int64,
-	item db.JobItem,
-	itemID string,
-	settings map[string]any,
-	healthy []*fanoutTarget,
-	globalExcludes []string,
-	encryptPassphrase string,
-	flashRuns map[string]flash.Options,
-) {
+// configureBackupItem sets the capture settings of one item of the run:
+// its parent chain against the earliest healthy Destination, excludes and
+// the type-specific settings.
+func (p *fanoutRun) configureBackupItem(backupItem *engine.BackupItem, item db.JobItem, itemID string, settings map[string]any) {
+	r, job, runID, healthy := p.r, p.job, p.runID, p.healthy
+	globalExcludes, encryptPassphrase, flashRuns := p.globalExcludes, p.encryptPassphrase, p.flashRuns
 	earliestTarget, needFullCapture := selectFanoutEarliestParent(healthy, item)
 
 	flashOpts, isFlash := forwardFlashSettings(backupItem.Settings, item.ItemType, settings)
@@ -1920,22 +1913,12 @@ func noteItemDelivered(t *fanoutTarget, c capturedItemEntry, itemSize int64, che
 	}
 }
 
-// finishFanoutDelivery settles a Destination's outcome after its last Stop
+// finishDelivery settles a Destination's outcome after its last Stop
 // Unit: it records the Restore Point when at least one item landed, writes
 // manifest.json, and persists and announces the outcome.
-func (r *Runner) finishFanoutDelivery(
-	ctx context.Context,
-	job db.Job,
-	allItems []db.JobItem,
-	runID int64,
-	timestamp string,
-	encryptPassphrase string,
-	flashRuns map[string]flash.Options,
-	captureFailedCount int,
-	itemsWithSkips int,
-	itemsWithDumpFailures int,
-	t *fanoutTarget,
-) {
+func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timestamp string, captureFailedCount, itemsWithSkips, itemsWithDumpFailures int) {
+	r, job, allItems, runID := p.r, p.job, p.items, p.runID
+	encryptPassphrase, flashRuns := p.encryptPassphrase, p.flashRuns
 	d := t.delivery
 	if ctx.Err() != nil && len(d.errors) == 0 {
 		d.errors = append(d.errors, ctx.Err().Error())

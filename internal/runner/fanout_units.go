@@ -448,10 +448,7 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		}
 	}
 
-	r.configureFanoutBackupItem(
-		&backupItem, job, runID, item, itemID, settings,
-		p.healthy, p.globalExcludes, p.encryptPassphrase, p.flashRuns,
-	)
+	p.configureBackupItem(&backupItem, item, itemID, settings)
 
 	r.broadcast(p.itemEvent("item_backup_start", item, map[string]any{
 		"items_total": p.itemsToBackUp,

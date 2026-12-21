@@ -377,7 +377,8 @@ func (r *Runner) deliverCapturedItemsToDest(
 	}
 	r.beginFanoutDelivery(job, runID, t, allCapturedFull)
 	r.deliverItemsToDest(ctx, job, runID, encryptPassphrase, captured, t, concurrency)
-	r.finishFanoutDelivery(ctx, job, allItems, runID, timestamp, encryptPassphrase, flashRuns, captureFailedCount, itemsWithSkips, itemsWithDumpFailures, t)
+	p := &fanoutRun{r: r, job: job, items: allItems, runID: runID, encryptPassphrase: encryptPassphrase, flashRuns: flashRuns}
+	p.finishDelivery(ctx, t, timestamp, captureFailedCount, itemsWithSkips, itemsWithDumpFailures)
 }
 
 // restartFailingDocker is the table's Docker whose StartContainer fails for
