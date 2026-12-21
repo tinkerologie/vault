@@ -1593,11 +1593,13 @@ func (p *fanoutRun) configureBackupItem(backupItem *engine.BackupItem, item db.J
 				volumeListingPaths, volumeResolvedSources = r.loadParentVolumeListingPaths(earliestTarget.bt.ParentRP, earliestTarget.dest, item.ItemName, encryptPassphrase)
 			}
 			applyClassicDiffListing(backupItem.Settings, item.ItemType, listingPaths, volumeListingPaths, volumeResolvedSources)
-		} else if len(healthy) > 1 {
+		} else if _, streams := p.chunkedHandler(item.ItemType); !streams {
 			// Dedup-backed earliest parent has no classic tar listing sidecar;
-			// take a full local capture so classic destinations and dedup
-			// chunking both have complete data. A lone Deduplicated
-			// Destination carries forward from its parent manifest (#957).
+			// a staged capture takes a full local copy so classic destinations
+			// and dedup chunking both have complete data, including new files
+			// with old modification times. Only an item streamed into a lone
+			// Deduplicated Destination carries forward from its parent
+			// manifest (#957).
 			delete(backupItem.Settings, "changed_since")
 		}
 	}
