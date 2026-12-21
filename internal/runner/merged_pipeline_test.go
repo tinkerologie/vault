@@ -27,6 +27,7 @@ type streamProbeBackup struct {
 	*charBackup
 	stageRoot string
 	failOn    string
+	failErr   error
 	during    func(item string)
 
 	staged     atomic.Int32
@@ -49,6 +50,9 @@ func (b *streamProbeBackup) BackupChunked(ctx context.Context, item engine.Backu
 	}
 	if item.Name == b.failOn {
 		b.captures.Add(1)
+		if b.failErr != nil {
+			return dedup.ID{}, b.failErr
+		}
 		return dedup.ID{}, errors.New("chunk store unavailable")
 	}
 	return b.charBackup.BackupChunked(ctx, item, repo, parent, p)
@@ -212,6 +216,39 @@ func TestSingleDedupJobStreamFailureIsPartial(t *testing.T) {
 	}
 	if len(run.Destinations) != 1 || run.Destinations[0].Status != "partial" {
 		t.Errorf("Destination Outcomes = %+v, want one partial", run.Destinations)
+	}
+}
+
+// A streamed capture can fail inside the storage layer (opening the
+// Destination's adapter or repository), so its error is redacted before it
+// reaches the run log and the item's result like any storage error.
+func TestSingleDedupJobStreamFailureIsRedacted(t *testing.T) {
+	h := newLockStagingHarness(t)
+	probe := newStreamProbe(t, h)
+	probe.failOn = charContainerB
+	probe.failErr = errors.New("open sftp://backup:hunter2@nas.example/vault: auth failed")
+	jobID, _ := singleDedupJob(t, h, "full", [2]string{"", ""})
+
+	h.r.RunJob(jobID)
+
+	run := h.lastRun(t, jobID)
+	if run.ItemsFailed != 1 {
+		t.Fatalf("run = %s failed=%d, want 1 failed item", run.Status, run.ItemsFailed)
+	}
+	if strings.Contains(run.Log, "hunter2") {
+		t.Errorf("run details leak the storage credential: %s", run.Log)
+	}
+	if !strings.Contains(run.Log, "[redacted]@nas.example") {
+		t.Errorf("run details = %s, want the redacted storage error", run.Log)
+	}
+	entries, err := h.database.ListRunLogEntries(context.Background(), run.ID, 0, 1000)
+	if err != nil {
+		t.Fatalf("ListRunLogEntries: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Message, "hunter2") || strings.Contains(e.Data, "hunter2") {
+			t.Errorf("run log leaks the storage credential: %s %s", e.Message, e.Data)
+		}
 	}
 }
 

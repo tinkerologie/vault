@@ -429,25 +429,13 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		p.healthy, p.globalExcludes, p.encryptPassphrase, p.flashRuns,
 	)
 
-	r.broadcast(map[string]any{
-		"type":        "item_backup_start",
-		"job_id":      job.ID,
-		"run_id":      runID,
-		"item_name":   item.ItemName,
-		"item_type":   item.ItemType,
+	r.broadcast(p.itemEvent("item_backup_start", item, map[string]any{
 		"items_total": p.itemsToBackUp,
 		"items_done":  len(p.captured),
-	})
+	}))
 	chunked, streams := p.chunkedHandler(item.ItemType)
 	if !streams {
-		r.broadcast(map[string]any{
-			"type":      "backup_phase",
-			"job_id":    job.ID,
-			"run_id":    runID,
-			"phase":     "staging",
-			"item_name": item.ItemName,
-			"item_type": item.ItemType,
-		})
+		r.broadcast(p.itemEvent("backup_phase", item, map[string]any{"phase": "staging"}))
 	}
 	r.updateRunProgress(len(p.captured), p.captureFailedCount, item.ItemName)
 	once := ""
@@ -484,17 +472,17 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		if ctx.Err() != nil {
 			return 0, false
 		}
+		if streams {
+			// A streamed capture opens the Destination's adapter and
+			// repository, so its error can quote storage credentials.
+			stageErr = errors.New(redactStorageError(stageErr.Error()))
+		}
 		p.recordCaptureFailure(item, stageErr, vmMeta)
-		r.broadcast(map[string]any{
-			"type":        "item_backup_failed",
-			"job_id":      job.ID,
-			"run_id":      runID,
-			"item_name":   item.ItemName,
-			"item_type":   item.ItemType,
+		r.broadcast(p.itemEvent("item_backup_failed", item, map[string]any{
 			"items_total": p.itemsToBackUp,
 			"items_done":  len(p.captured),
 			"error":       stageErr.Error(),
-		})
+		}))
 		r.runLog(runID, runLogLevelError,
 			fmt.Sprintf("Capture failed: %s (%s): %v", item.ItemName, item.ItemType, stageErr),
 			map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": stageErr.Error()})
@@ -513,14 +501,7 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 	if streams {
 		p.noteStreamed(p.captured[len(p.captured)-1])
 	} else {
-		r.broadcast(map[string]any{
-			"type":        "item_staged",
-			"job_id":      job.ID,
-			"run_id":      runID,
-			"item_name":   item.ItemName,
-			"item_type":   item.ItemType,
-			"items_total": p.itemsToBackUp,
-		})
+		r.broadcast(p.itemEvent("item_staged", item, map[string]any{"items_total": p.itemsToBackUp}))
 	}
 
 	// In per-item mode the engine handler restarted the container after
@@ -530,6 +511,20 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		r.startContainerHealthCheck(runID, job.ID, containerHealthID(item, p.resolvedIDs), item.ItemName)
 	}
 	return len(p.captured) - 1, !streams
+}
+
+// itemEvent is the WebSocket event typ for one item of the run, with extra
+// fields.
+func (p *fanoutRun) itemEvent(typ string, item db.JobItem, extra map[string]any) map[string]any {
+	ev := map[string]any{
+		"type":      typ,
+		"job_id":    p.job.ID,
+		"run_id":    p.runID,
+		"item_name": item.ItemName,
+		"item_type": item.ItemType,
+	}
+	maps.Copy(ev, extra)
+	return ev
 }
 
 // chunkedHandler returns the item type's chunked capture when the run
