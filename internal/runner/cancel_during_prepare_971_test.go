@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"io/fs"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -74,7 +76,8 @@ func TestCancelDuringStaleItemDetectionRecordsNothing(t *testing.T) {
 	r.SetNotifier(n)
 	// Every item is missing, so stale-item detection would record a failed
 	// run if it went on after the cancel.
-	jobID := d458Seed(t, d, "", d458Job{items: []db.JobItem{{ItemType: "container", ItemName: "gone"}}})
+	dest := t.TempDir()
+	jobID := d458Seed(t, d, dest, d458Job{items: []db.JobItem{{ItemType: "container", ItemName: "gone"}}})
 	var once sync.Once
 	var cancelErr error
 	r.containerLister = func() ([]engine.BackupItem, error) {
@@ -86,13 +89,15 @@ func TestCancelDuringStaleItemDetectionRecordsNothing(t *testing.T) {
 
 	assertCancelledBeforeRecording(t, r, d, events, n, jobID, 0, cancelErr)
 	assertNoItemMarkedMissing(t, d, jobID)
+	assertDestinationEmpty(t, dest)
 }
 
 func TestCancelDuringImageFormatCheckRecordsNothing(t *testing.T) {
 	r, d, events := newOutcomeRunner(t)
 	n := &recordingNotifier{}
 	r.SetNotifier(n)
-	jobID := d458Seed(t, d, "", d458Job{
+	dest := t.TempDir()
+	jobID := d458Seed(t, d, dest, d458Job{
 		job: db.Job{BackupTypeChain: "incremental", ContainerImageDigestOnly: true},
 		// "gone" is missing: a cancelled run must not mark it or report it.
 		items: []db.JobItem{{ItemType: "container", ItemName: "web", ItemID: "web-id"}, {ItemType: "container", ItemName: "gone"}},
@@ -120,6 +125,23 @@ func TestCancelDuringImageFormatCheckRecordsNothing(t *testing.T) {
 	}
 	assertCancelledBeforeRecording(t, r, d, events, n, jobID, 1, resolver.cancelErr)
 	assertNoItemMarkedMissing(t, d, jobID)
+	assertDestinationEmpty(t, dest)
+}
+
+// assertDestinationEmpty checks a run cancelled before any upload left
+// nothing on its local Destination (#969).
+func assertDestinationEmpty(t *testing.T, dest string) {
+	t.Helper()
+	var left []string
+	_ = filepath.WalkDir(dest, func(path string, _ fs.DirEntry, err error) error {
+		if err == nil && path != dest {
+			left = append(left, path)
+		}
+		return nil
+	})
+	if len(left) != 0 {
+		t.Fatalf("a run cancelled before any upload left files on its Destination: %v", left)
+	}
 }
 
 func assertNoItemMarkedMissing(t *testing.T, d *db.DB, jobID int64) {
@@ -151,7 +173,8 @@ func TestCancelRightAfterTheRunIsRecordedIsAnOperatorCancel(t *testing.T) {
 			r, d, events := newOutcomeRunner(t)
 			n := &recordingNotifier{}
 			r.SetNotifier(n)
-			jobID := d458Seed(t, d, "", d458Job{job: tc.job, items: []db.JobItem{d458FolderItem(t, "appdata")}})
+			dest := t.TempDir()
+			jobID := d458Seed(t, d, dest, d458Job{job: tc.job, items: []db.JobItem{d458FolderItem(t, "appdata")}})
 			sw := &cancellingSwitch{cancel: func() error { return r.CancelJob(jobID) }}
 			r.SetDeadMansSwitch(sw)
 
@@ -168,6 +191,7 @@ func TestCancelRightAfterTheRunIsRecordedIsAnOperatorCancel(t *testing.T) {
 			if run.RetryNextAt != nil {
 				t.Fatalf("an operator cancel scheduled a retry at %s", *run.RetryNextAt)
 			}
+			assertDestinationEmpty(t, dest)
 			sw.mu.Lock()
 			finished := append([]dms.JobOutcome(nil), sw.finished...)
 			sw.mu.Unlock()
