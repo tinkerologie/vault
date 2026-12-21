@@ -368,7 +368,7 @@ export function handleProgressMessage(msg, jobNameResolver) {
       return true
     }
     case 'backup_phase': {
-      // Deferred-mode phase transitions emitted by the runner (#77).
+      // Stop Unit staging and delivery phases emitted by the runner (#956).
       if (msg.phase === 'staging') {
         phaseMessage = msg.item_name
           ? `Staging ${msg.item_name} locally...`

@@ -949,15 +949,17 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 		return
 	}
 
-	// Multi-Destination fan-out (#803 / ADR 0014): when a Job has one or more
-	// Secondary Destinations attached, capture workloads once locally and fan
-	// out concurrently to Primary + Secondary Destinations. Single-Destination
-	// Jobs stay on the existing fast path below.
-	if len(job.SecondaryDestinations) > 0 {
-		r.runMultiDestJob(job, items, opts)
-		return
-	}
+	// One Backup Run pipeline (#957, ADR 0019): a Job with only a Primary
+	// Destination is a fan-out run with one target.
+	r.runMultiDestJob(job, items, opts)
+}
 
+// runSingleDestJob is the old single-Destination pipeline. Nothing calls it
+// since #957; #958 deletes it.
+//
+//nolint:unused // dead since #957, deleted by #958
+func (r *Runner) runSingleDestJob(job db.Job, items []db.JobItem, opts runOptions) {
+	jobID := job.ID
 	dest, err := r.db.GetStorageDestination(job.StorageDestID)
 	if err != nil {
 		log.Printf("runner: failed to get storage for job %d: %v", jobID, err)
@@ -2570,6 +2572,8 @@ func (r *Runner) runAdmittedJob(jobID int64, opts runOptions) {
 // single-Destination Backup Run, as persistFanoutDest does for each fan-out
 // Destination, so every run has one (#953). rec carries the optional
 // Restore Point, size and start time.
+//
+//nolint:unused // only the old single-Destination pipeline uses it since #957; #958 deletes it
 func (r *Runner) recordSingleDestOutcome(runID int64, dest db.StorageDestination, status, errMsg string, rec db.JobRunDestination) {
 	now := time.Now().UTC()
 	rec.JobRunID = runID
@@ -3155,6 +3159,8 @@ func (r *Runner) OpenDedupManifestsContext(ctx context.Context, dest db.StorageD
 // distinguishable from one whose size was never reported, or restoring only
 // that item falls back to the whole restore point's size. Only a missing,
 // non-numeric, or negative size_bytes counts as unknown and is dropped.
+//
+//nolint:unused // only the old single-Destination pipeline uses it since #957; #958 deletes it
 func collectItemSizes(itemResults []map[string]any) map[string]int64 {
 	sizes := make(map[string]int64, len(itemResults))
 	for _, res := range itemResults {
@@ -3200,6 +3206,8 @@ func chunkedItemUnchanged(repo *dedup.Repo, manifestID dedup.ID, parent *dedup.M
 // so every consumer that reads status keeps its existing meaning, while the
 // history and dashboard can tell "backed up again" apart from "nothing had
 // changed" (issue #326).
+//
+//nolint:unused // only the old single-Destination pipeline uses it since #957; #958 deletes it
 func markUnchanged(resEntry map[string]any, result *engine.BackupResult) {
 	if result == nil {
 		return
@@ -3564,6 +3572,8 @@ func itemManifestIDs(metadata string) ([]dedup.ID, error) {
 // engine.ChunkedHandler, the call is routed to backupItemChunked instead of
 // the classic tar pipeline. Handlers that don't support chunking (vm, zfs)
 // transparently fall through to the classic path even on dedup destinations.
+//
+//nolint:unused // only the old single-Destination pipeline uses it since #957; #958 deletes it
 func (r *Runner) backupItem(ctx context.Context, runID int64, item engine.BackupItem, dest db.StorageDestination, storagePath string, verify bool, passphrase string, compression string, concurrency int, parentRP *db.RestorePoint) (*engine.BackupResult, map[string]string, error) {
 	if dest.DedupEnabled {
 		handler, err := newHandler(item.Type)
@@ -8944,6 +8954,8 @@ type backupTypeResult struct {
 //
 // opts.forceType == "full" short-circuits all of it: the run was requested as
 // a full regardless of the chain.
+//
+//nolint:unused // only the old single-Destination pipeline uses it since #957; #958 deletes it
 func (r *Runner) resolveBackupType(job db.Job, opts runOptions) backupTypeResult {
 	return r.resolveBackupTypeForDest(job, job.StorageDestID, opts)
 }

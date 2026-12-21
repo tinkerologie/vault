@@ -177,7 +177,6 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"Job.StorageDestID":             "Foreign key to the primary storage destination this job writes to.",
 	"Job.SecondaryDestinations":     "Optional list of Secondary Storage Destinations attached to this job for single-capture multi-destination fan-out, each with optional per-destination retention overrides.",
 	"Job.SourceID":                  "Foreign key to the replication source, when applicable.",
-	"Job.DeferRemoteUpload":         "If true, Vault puts the archive in local storage before it uploads the archive as a separate operation.",
 	"Job.KeepLatest":                "Number of the latest restore points to keep with Long-Term Retention.",
 	"Job.KeepDaily":                 "Number of daily restore points to keep with Long-Term Retention.",
 	"Job.KeepWeekly":                "Number of weekly restore points to keep with Long-Term Retention.",
@@ -301,6 +300,8 @@ var InternalFields = map[string]bool{
 	"Job.ScheduleLocked":     true,
 	"Job.CreatedAt":          true,
 	"Job.UpdatedAt":          true,
+	// Deferred Upload is retired (#957); the column stays for downgrades.
+	"Job.DeferRemoteUpload": true,
 
 	// db.StorageDestination
 	"StorageDestination.ID":                    true,

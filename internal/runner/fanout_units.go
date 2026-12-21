@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,6 +93,11 @@ const (
 	// captureFallback captures and delivers item by item while the unit
 	// stays stopped, because the unit does not fit in the staging space.
 	captureFallback
+	// captureStreaming chunks each item straight into the Job's only
+	// Destination, a Deduplicated one, while its unit is stopped: nothing is
+	// staged except Database Dumps (#957). Items with no chunked capture
+	// (VMs, ZFS) are staged and delivered as captureStaged does.
+	captureStreaming
 )
 
 // chooseCaptureStrategy picks the fallback only when the unit's estimate is
@@ -102,6 +108,15 @@ func chooseCaptureStrategy(estimate int64, free uint64) (captureStrategy, int64)
 		return captureStaged, 0
 	}
 	return captureFallback, estimate - int64(free)
+}
+
+// streamingTarget returns the target a run streams into: the Primary, when
+// it is the Job's only Destination and it is Deduplicated (#957).
+func streamingTarget(job db.Job, healthy []*fanoutTarget) *fanoutTarget {
+	if len(job.SecondaryDestinations) == 0 && len(healthy) == 1 && healthy[0].dest.DedupEnabled {
+		return healthy[0]
+	}
+	return nil
 }
 
 // stagingFreeBytes returns the free bytes where the next staging directory
@@ -157,6 +172,9 @@ type fanoutRun struct {
 	destWorkers       int
 	perDestConc       int
 	itemSizes         map[string]int64
+	// streamTo is the Deduplicated Destination the run streams into, or
+	// nil when it stages (#957).
+	streamTo *fanoutTarget
 
 	position             int
 	stopFailures         map[string]error
@@ -219,14 +237,18 @@ func (p *fanoutRun) unitEstimate(u stopUnit) int64 {
 // does not fit in the staging space, captures and delivers it item by item
 // while it stays stopped.
 func (p *fanoutRun) runUnit(ctx context.Context, u stopUnit, override string) {
-	estimate := p.unitEstimate(u)
-	free := uint64(0)
-	if estimate > 0 {
-		free = stagingFreeBytes(p.stageDest, override)
-	}
-	strategy, shortfall := chooseCaptureStrategy(estimate, free)
-	if strategy == captureFallback {
-		p.noteStagingShortfall(u, estimate, free, shortfall)
+	strategy := captureStreaming
+	if p.streamTo == nil {
+		estimate := p.unitEstimate(u)
+		free := uint64(0)
+		if estimate > 0 {
+			free = stagingFreeBytes(p.stageDest, override)
+		}
+		var shortfall int64
+		strategy, shortfall = chooseCaptureStrategy(estimate, free)
+		if strategy == captureFallback {
+			p.noteStagingShortfall(u, estimate, free, shortfall)
+		}
 	}
 
 	unitCtx := ctx
@@ -343,9 +365,10 @@ func (p *fanoutRun) cleanupAll() {
 	}
 }
 
-// captureItem stages one item. It returns the item's index in p.captured,
-// or false when the item was not captured (a Coordinate stop/start only
-// member, a stop failure, a capture failure, or a cancel).
+// captureItem stages one item, or streams it into p.streamTo. It returns
+// the item's index in p.captured, or false when there is nothing left to
+// deliver: the item was streamed, or not captured (a Coordinate stop/start
+// only member, a stop failure, a capture failure, or a cancel).
 func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool) {
 	r, job, runID := p.r, p.job, p.runID
 	p.position++
@@ -375,6 +398,9 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 				fmt.Sprintf("%s (Coordinate stop/start only, Container Group %q) did not stop: %v", item.ItemName, db.ContainerGroupName(settings), stopErr),
 				map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "error": stopErr.Error()})
 		}
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Not backing up %s: only stopped and started with Container Group %q (Coordinate stop/start only)", item.ItemName, db.ContainerGroupName(settings)),
+			map[string]any{"item_name": item.ItemName, "container_group": db.ContainerGroupName(settings), "skip_backup": true})
 		return 0, false
 	}
 
@@ -412,22 +438,43 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		"items_total": p.itemsToBackUp,
 		"items_done":  len(p.captured),
 	})
-	r.broadcast(map[string]any{
-		"type":      "backup_phase",
-		"job_id":    job.ID,
-		"run_id":    runID,
-		"phase":     "staging",
-		"item_name": item.ItemName,
-		"item_type": item.ItemType,
-	})
+	chunked, streams := p.chunkedHandler(item.ItemType)
+	if !streams {
+		r.broadcast(map[string]any{
+			"type":      "backup_phase",
+			"job_id":    job.ID,
+			"run_id":    runID,
+			"phase":     "staging",
+			"item_name": item.ItemName,
+			"item_type": item.ItemType,
+		})
+	}
 	r.updateRunProgress(len(p.captured), p.captureFailedCount, item.ItemName)
+	once := ""
+	if len(p.healthy) > 1 {
+		once = fmt.Sprintf(" once for %d destinations", len(p.healthy))
+	}
 	r.runLog(runID, runLogLevelInfo,
-		fmt.Sprintf("Capturing %s (%s) once for %d destination(s) — item %d of %d",
-			item.ItemName, item.ItemType, len(p.healthy), p.position, len(p.items)),
+		fmt.Sprintf("Backing up %s (%s)%s — item %d of %d",
+			item.ItemName, item.ItemType, once, p.position, len(p.items)),
 		map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "destinations": len(p.healthy)})
+	p.liveItems.start(fanoutItemKey{itemType: item.ItemType, itemName: item.ItemName})
 
 	stageCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)
-	tmpDir, stageResult, cleanup, stageErr := r.stageItemLocally(stageCtx, runID, backupItem, p.stageDest)
+	var (
+		tmpDir      string
+		stageResult *engine.BackupResult
+		cleanup     func()
+		stageErr    error
+	)
+	if streams {
+		r.beginFanoutDelivery(job, runID, p.streamTo, p.allCapturedFull)
+		stageResult, _, stageErr = r.backupItemChunked(stageCtx, runID, backupItem, p.streamTo.dest, p.streamTo.bt.ParentRP, chunked, job.VerifyBackup)
+	} else {
+		stage := r.beginPhase(runID, item.ItemName, "stage")
+		tmpDir, stageResult, cleanup, stageErr = r.stageItemLocally(stageCtx, runID, backupItem, p.stageDest)
+		stage.end(stageErr, nil)
+	}
 	vmMeta, vmNote := r.noteVMShutdown(runID, job, item.ItemName, vmCapture, stageErr)
 	if vmNote != "" {
 		p.vmShutdownNotes = append(p.vmShutdownNotes, vmNote)
@@ -463,14 +510,18 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		vmMeta:      vmMeta,
 		fullCapture: capturedItemIsFull(item.ItemType, backupItem.Settings),
 	})
-	r.broadcast(map[string]any{
-		"type":        "item_staged",
-		"job_id":      job.ID,
-		"run_id":      runID,
-		"item_name":   item.ItemName,
-		"item_type":   item.ItemType,
-		"items_total": p.itemsToBackUp,
-	})
+	if streams {
+		p.noteStreamed(p.captured[len(p.captured)-1])
+	} else {
+		r.broadcast(map[string]any{
+			"type":        "item_staged",
+			"job_id":      job.ID,
+			"run_id":      runID,
+			"item_name":   item.ItemName,
+			"item_type":   item.ItemType,
+			"items_total": p.itemsToBackUp,
+		})
+	}
 
 	// In per-item mode the engine handler restarted the container after
 	// its capture. A Container Group member is checked when its group
@@ -478,7 +529,41 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 	if item.ItemType == "container" && job.ContainerMode != "stop_all" && !p.groups.manages(item.ItemName) {
 		r.startContainerHealthCheck(runID, job.ID, containerHealthID(item, p.resolvedIDs), item.ItemName)
 	}
-	return len(p.captured) - 1, true
+	return len(p.captured) - 1, !streams
+}
+
+// chunkedHandler returns the item type's chunked capture when the run
+// streams into a Deduplicated Destination and the type has one.
+func (p *fanoutRun) chunkedHandler(itemType string) (engine.ChunkedHandler, bool) {
+	if p.streamTo == nil {
+		return nil, false
+	}
+	handler, err := newHandler(itemType)
+	if itemType == "container" {
+		handler, err = p.r.newContainerBackupHandler()
+	}
+	if err != nil {
+		return nil, false
+	}
+	chunked, ok := handler.(engine.ChunkedHandler)
+	return chunked, ok
+}
+
+// noteStreamed records a streamed item as delivered to p.streamTo.
+func (p *fanoutRun) noteStreamed(c capturedItemEntry) {
+	d := p.streamTo.delivery
+	if mid, ok := c.result.Meta["manifest_id"].([]byte); ok && len(mid) == 32 {
+		d.itemManifests[c.dbItem.ItemName] = hex.EncodeToString(mid)
+	}
+	if verified, _ := c.result.Meta[metaDedupVerified].(bool); verified {
+		d.dedupVerified = true
+	}
+	var size int64
+	for _, f := range c.result.Files {
+		size += f.Size
+	}
+	unchanged, _ := c.result.Meta[engine.MetaUnchanged].(bool)
+	noteItemDelivered(p.streamTo, c, size, nil, unchanged)
 }
 
 func (p *fanoutRun) recordCaptureFailure(item db.JobItem, err error, extra map[string]any) {

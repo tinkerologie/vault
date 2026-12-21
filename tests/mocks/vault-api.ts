@@ -59,7 +59,6 @@ export interface MockJob {
   post_script?: string;
   notify_on?: string;
   verify_backup?: boolean;
-  defer_remote_upload?: boolean;
   adaptive_enabled?: boolean;
   auto_include_containers?: boolean;
   container_image_digest_only?: boolean;

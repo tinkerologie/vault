@@ -87,6 +87,8 @@ func captureDatabaseDumpReport(ctx context.Context) (context.Context, func(*engi
 // backupRunStatus classifies a Backup Run that was not cancelled. Items that
 // succeeded but skipped unreadable files (#393) or whose Database Dump failed
 // (#790) make the run a Partial Backup, never a clean success.
+//
+//nolint:unused // only the old single-Destination pipeline uses it since #957; #958 deletes it
 func backupRunStatus(itemsDone, itemsFailed, itemsWithSkips, itemsWithDumpFailures int) string {
 	switch {
 	case itemsFailed > 0 && itemsDone == 0:

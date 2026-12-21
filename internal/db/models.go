@@ -44,7 +44,9 @@ type Job struct {
 	// and a non-nil slice (including empty) replaces them.
 	SecondaryDestinations []JobDestination `json:"secondary_destinations,omitempty"`
 	SourceID              int64            `json:"source_id"`
-	DeferRemoteUpload     bool             `json:"defer_remote_upload"`
+	// DeferRemoteUpload is the retired Deferred Upload setting (#957). The
+	// column stays for downgrades; the API no longer reads or returns it.
+	DeferRemoteUpload bool `json:"-"`
 	// Long-Term Retention (LTR) buckets. Each defaults to 0 (disabled).
 	// If any of the five is > 0 the runner uses LTR classification and
 	// ignores RetentionCount / RetentionDays.
