@@ -136,3 +136,23 @@ func TestSettingsSetupChecklistCompletionIsProtected(t *testing.T) {
 		t.Fatalf("protected setting written: %q", v)
 	}
 }
+
+// The offsite step follows the Destination each Restore Point is stored on
+// (#838): a fan-out copy on the offsite Secondary completes it.
+func TestHealthSummarySetupChecklistOffsiteStepFanOut(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		onOffsite bool
+	}{
+		{"offsite Secondary copy", true},
+		{"local Primary copy only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDB(t)
+			fanOutBackup(t, d, tc.onOffsite)
+			if got := checklistStepStates(t, checklistFromSummary(t, NewHealthHandler(d))); got["offsite_copy"] != tc.onOffsite {
+				t.Fatalf("offsite_copy step = %v, want %v", got["offsite_copy"], tc.onOffsite)
+			}
+		})
+	}
+}

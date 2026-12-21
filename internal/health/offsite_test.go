@@ -37,6 +37,32 @@ func backUpTo(t *testing.T, d *db.DB, name string, destID int64, n int) {
 	}
 }
 
+// backUpFanOut records Restore Points for a new fan-out Job (ADR 0014) whose
+// Primary is primary and whose one Secondary is secondary: onPrimary copies on
+// the Primary and onSecondary copies on the Secondary. It returns the Job id.
+func backUpFanOut(t *testing.T, d *db.DB, name string, primary, secondary int64, onPrimary, onSecondary int) int64 {
+	t.Helper()
+	jobID, err := d.CreateJob(db.Job{Name: name, Enabled: true, StorageDestID: primary, Schedule: "@daily"})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if err := d.SetJobDestinations(context.Background(), jobID, []db.JobDestination{{StorageDestID: secondary, InheritRetention: true}}); err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "success", BackupType: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for dest, n := range map[int64]int{primary: onPrimary, secondary: onSecondary} {
+		for i := 0; i < n; i++ {
+			if _, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, StorageDestID: dest, BackupType: "full", StoragePath: "/x"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return jobID
+}
+
 func newDest(t *testing.T, d *db.DB, name, typ string, override *bool) int64 {
 	t.Helper()
 	id, err := d.CreateStorageDestination(db.StorageDestination{Name: name, Type: typ, Config: "{}", CountsAsOffsite: override})
@@ -120,6 +146,36 @@ func TestEvaluateOffsite(t *testing.T) {
 				}
 			},
 			wantWarning: true, wantRP: 1,
+		},
+		{
+			name: "fan-out: a copy on the offsite Secondary satisfies it",
+			setup: func(t *testing.T, d *db.DB) {
+				backUpFanOut(t, d, "a", newDest(t, d, "local", "local", nil), newDest(t, d, "s3", "s3", nil), 1, 1)
+			},
+			wantMet: true, wantRP: 2, wantOffRP: 1,
+		},
+		{
+			name: "fan-out: only local copies retained still warns",
+			setup: func(t *testing.T, d *db.DB) {
+				backUpFanOut(t, d, "a", newDest(t, d, "local", "local", nil), newDest(t, d, "s3", "s3", nil), 2, 0)
+			},
+			wantWarning: true, wantRP: 2,
+		},
+		{
+			name: "moving the Primary to an empty offsite Destination still warns",
+			setup: func(t *testing.T, d *db.DB) {
+				local := newDest(t, d, "local", "local", nil)
+				backUpTo(t, d, "a", local, 2)
+				job, err := d.GetJobByName("a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				job.StorageDestID = newDest(t, d, "b2", "s3", nil)
+				if err := d.UpdateJob(job); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantWarning: true, wantRP: 2,
 		},
 		{
 			name: "a read-only replica never warns",
