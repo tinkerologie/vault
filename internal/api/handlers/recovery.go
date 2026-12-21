@@ -14,7 +14,6 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/safepath"
-	"github.com/tinkerologie/vault/internal/unraid"
 )
 
 // RecoveryHandler serves the disaster recovery plan.
@@ -27,6 +26,14 @@ type RecoveryHandler struct {
 	// (a remap committing mid-swap would be silently lost). Defaults to an
 	// own lock; production shares StorageHandler's via SetMaintenanceLock.
 	maintMu *sync.Mutex
+	// host offers the replacement paths for the path audit. Nil reads the
+	// machine Vault runs on.
+	host Host
+}
+
+// SetHost sets where the path audit finds replacement paths.
+func (h *RecoveryHandler) SetHost(host Host) {
+	h.host = host
 }
 
 // NewRecoveryHandler creates a RecoveryHandler.
@@ -379,16 +386,7 @@ func (h *RecoveryHandler) PathAudit(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 
-	// Candidate mounts to pick a replacement path from. Empty off-Unraid.
-	candidates := append([]string{}, unraid.DiscoverPools()...)
-	if shares, rerr := os.ReadDir("/mnt/user"); rerr == nil {
-		for _, sh := range shares {
-			if sh.IsDir() {
-				candidates = append(candidates, "/mnt/user/"+sh.Name())
-			}
-		}
-	}
-
+	candidates := hostOrLocal(h.host).PathCandidates()
 	respondJSON(w, http.StatusOK, map[string]any{"entries": entries, "candidates": candidates})
 }
 

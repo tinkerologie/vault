@@ -3,8 +3,15 @@ import {
   createMockLogs, serveActivity, serveActivityCount, serveRunLogs, serveRunLogsBatch,
   type MockActivityEntry, type MockActivityHistory, type MockLogs, type MockRunLogEntry,
 } from './logs';
+import {
+  daemonAnomaly, daemonJob, daemonJobDetail, daemonJobItem, daemonRestorePoint, daemonRun, daemonStorage, type JobView,
+} from './daemon-records';
+import { MOCK_ROUTES } from './mock-routes';
+import { matchRoute } from '../helpers/route-contract';
 
 export * from './logs';
+export { mockDrillRun, mockMountSession, mockReplicationSource } from './daemon-records';
+export { MOCK_ROUTES } from './mock-routes';
 
 export interface MockJobItem {
   id: number;
@@ -74,6 +81,14 @@ export interface MockJob {
   baseline?: { job_id: number; sample_count: number };
   /** Items only retained restore points still hold (GET /jobs?history=true, #669). */
   historical_items?: { item_name: string; item_type: string; last_backup_at?: string; restore_points?: number; has_icon?: boolean }[];
+  /** The job's explicit Notification Channel selection; absent when it notifies every enabled channel. */
+  notification_channel_ids?: number[];
+  /** GET /jobs/{id}: Destinations holding the job's Restore Points; defaults to its mock Restore Points' (#857). */
+  restore_point_destinations?: { storage_dest_id: number; storage_dest_name: string; restore_point_count: number }[];
+  /** GET /jobs/{id}: non-blocking advisories, such as restore_points_on_former_destination (#857). */
+  advisories?: { code: string; severity: string; message: string }[];
+  /** Secondary Destinations of a fan-out job (#803). */
+  secondary_destinations?: { storage_dest_id: number; [key: string]: unknown }[];
 }
 
 export interface MockStorageDestination {
@@ -367,6 +382,10 @@ export interface VaultMockOptions {
   activity?: MockActivityEntry[];
   /** Run-log lines by run id for GET /runs/{id}/logs; pairs with `activity`. */
   runLogs?: Record<number, MockRunLogEntry[]>;
+  /** Mount sessions served by GET /mounts and GET /mounts/{id}; defaults to none. */
+  mounts?: Record<string, unknown>[];
+  /** Restore Drill runs served by GET /jobs/{id}/drills and GET /jobs/{id}/drills/{drid}; defaults to none. */
+  drills?: Record<string, unknown>[];
   /** More container names for GET /containers to discover, after the default three (#947). */
   extraContainers?: string[];
   /**
@@ -578,7 +597,8 @@ export function mockUnraidChannel(overrides: Record<string, unknown> = {}): Reco
     id: 1, name: 'Unraid', type: 'unraid', enabled: true, builtin: true,
     events: ['backup.partial', 'backup.failure', 'restore.failure', 'anomaly'],
     min_anomaly_severity: '', config: {}, credentials_locked: false, warnings: [], job_count: 0,
-    last_sent_at: null, last_error: '', last_error_at: null, ...overrides,
+    last_sent_at: null, last_error: '', last_error_at: null,
+    created_at: '2026-09-01T00:00:00Z', updated_at: '2026-09-01T00:00:00Z', ...overrides,
   };
 }
 
@@ -613,60 +633,62 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     {
       id: 901,
       job_id: 1,
-      job_name: 'Docker & Appdata',
+      run_type: 'backup',
       status: 'completed',
       backup_type: 'full',
       started_at: '2026-10-01T02:00:00Z',
       completed_at: '2026-10-01T02:15:00Z',
-      bytes_written: 10737418240,
+      items_total: 2,
+      items_done: 2,
+      size_bytes: 10737418240,
       duration_seconds: 900,
-      dedup_ratio: '1.8x',
-      error_message: null,
       log: '[INFO] Backup completed successfully\n[INFO] 120 files scanned\n[INFO] Deduplication savings 53%',
     },
     {
       id: 902,
       job_id: 2,
-      job_name: 'VM Backups',
+      run_type: 'backup',
       status: 'failed',
       backup_type: 'full',
       started_at: '2026-10-02T03:00:00Z',
       completed_at: '2026-10-02T03:05:00Z',
-      bytes_written: 0,
+      items_total: 1,
+      items_failed: 1,
+      size_bytes: 0,
       duration_seconds: 300,
-      dedup_ratio: '1.0x',
-      error_message: 'libvirt domain suspended during snapshot',
     },
     {
       id: 903,
       job_id: 1,
-      job_name: 'Docker & Appdata',
       run_type: 'restore',
       status: 'completed',
       backup_type: 'full',
       started_at: '2026-09-30T04:00:00Z',
       completed_at: '2026-09-30T04:02:00Z',
-      bytes_written: 1048576,
+      items_total: 1,
+      items_done: 1,
+      size_bytes: 1048576,
       duration_seconds: 120,
-      dedup_ratio: '1.0x',
-      error_message: null,
     },
   ];
 
   let anomaliesList: Record<string, unknown>[] = options.anomalies ?? [
     {
       id: 1,
+      fingerprint: 'size_spike:job:1',
+      detector: 'size_spike',
       scope_kind: 'job',
       scope_id: 1,
-      title: 'Unusual Backup Size Spike',
       summary: 'Backup size spike above baseline',
-      description: 'Docker & Appdata backup size increased significantly above baseline',
+      details: '{}',
       severity: 'warning',
       state: 'open',
-      metric_name: 'size_bytes',
-      expected_value: 5368709120,
-      observed_value: 10737418240,
-      detected_at: '2026-10-05T02:00:00Z',
+      metric: 'size_bytes',
+      expected: 5368709120,
+      observed: 10737418240,
+      deviation: 4.2,
+      first_seen_at: '2026-10-05T02:00:00Z',
+      last_seen_at: '2026-10-05T02:00:00Z',
     },
   ];
 
@@ -689,6 +711,14 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     treat_partial_unhealthy: false, withhold_unhealthy: false, partial_healthy: false, credentials_locked: false,
     plaintext_http: false, last_ping_at: null, last_status: '', last_error: '', last_error_at: null,
     modes: ['healthchecks', 'uptime_kuma', 'generic'], intervals: ['5m', '15m', '30m', '1h', '6h', '24h'],
+  };
+  // Per-job switches carry no interval: they ping when the job's run finishes.
+  const jobSwitches = new Map<number, Record<string, any>>();
+  const jobSwitch = (jobId: number): Record<string, any> => jobSwitches.get(jobId) ?? {
+    job_id: jobId, configured: false, enabled: false, mode: 'healthchecks', push_url: '',
+    treat_partial_unhealthy: false, withhold_unhealthy: false, partial_healthy: false, credentials_locked: false,
+    plaintext_http: false, last_ping_at: null, last_status: '', last_error: '', last_error_at: null,
+    modes: deadMansSwitch.modes,
   };
 
   let settingsState: Record<string, string> = {
@@ -715,18 +745,20 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
   const review = {
     id: 'review-replace', status: 'pending', requester_name: 'Recovery assistant', job_name: 'Folder backups',
     item: { item_name: 'replace fixture', item_type: 'folder' },
-    restore_point: { id: 42, job_id: 5, created_at: '2026-11-10T12:00:00Z' },
+    restore_point: { id: 42, job_id: 5, created_at: '2026-11-10T12:00:00Z', backup_type: 'full' },
+    review_link: '/plugins/vault/include/app.php#/restore?request=review-replace',
     created_at: '2026-11-11T12:00:00Z', expires_at: '2026-11-12T12:00:00Z',
     chain: { status: 'confirmed', steps: [
-      { restore_point_id: 42, backup_type: 'full', membership: 'confirmed', artifacts: 'confirmed', data_required: true },
+      { restore_point_id: 42, backup_type: 'full', membership: 'confirmed', item_type_evidence: 'confirmed', artifacts: 'confirmed', data_required: true },
     ] },
-    membership: 'confirmed', item_type_evidence: 'confirmed', verification: { status: 'none' },
+    membership: 'confirmed', item_type_evidence: 'confirmed', verification: { status: 'none', verified_during_backup: null },
     target_choice: 'alternate', resolved_path: '/mnt/user/recovery/fixture', write_mode: 'replace', effective_write_mode: 'replace',
     effects: ['clear_target_contents', 'write_backed_up_entries'], warnings: ['unverified_backup'],
     eligible_for_approval: true, ineligibility_reasons: [],
   };
   const merge = {
     ...review, id: 'review-merge', item: { item_name: 'merge fixture', item_type: 'folder' },
+    review_link: '/plugins/vault/include/app.php#/restore?request=review-merge',
     resolved_path: '/mnt/user/recovery/merge', write_mode: 'merge', effective_write_mode: 'merge',
     effects: ['overwrite_matching_entries', 'keep_unrelated_entries'],
     eligible_for_approval: false, ineligibility_reasons: ['chain_unconfirmed'],
@@ -737,15 +769,60 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     ...logStore,
     runLog: (runId) => logStore.runLog(runId) ?? (historyRuns.some((run) => Number(run.id) === runId) ? [] : undefined),
   };
+  // The jobs that use a destination, as GET /storage/{id}/jobs lists them.
+  const dependentJobs = (destId: number) => {
+    const ref = (j: MockJob) => ({ id: j.id, name: j.name });
+    const primary = jobsList.filter((j) => j.storage_dest_id === destId).map(ref);
+    const secondary = jobsList
+      .filter((j) => (j.secondary_destinations ?? []).some((d) => Number(d.storage_dest_id) === destId))
+      .map(ref);
+    return {
+      job_count: primary.length + secondary.length, jobs: [...primary, ...secondary],
+      primary_job_count: primary.length, primary_jobs: primary,
+      secondary_job_count: secondary.length, secondary_jobs: secondary,
+      // The mock's Restore Points belong to no Destination it tracks.
+      restore_point_count: 0,
+    };
+  };
+  // GET /jobs/{id} counts the job's Restore Points by Destination (#857).
+  const heldRestorePoints = (job: MockJob) => {
+    const points: Record<string, unknown>[] = job.id === 1 ? mockJob1Points : job.id === 2 ? mockJob2Points : [];
+    const counts = new Map<number, number>();
+    for (const p of points) {
+      const dest = Number(p.storage_dest_id ?? job.storage_dest_id ?? 0);
+      counts.set(dest, (counts.get(dest) ?? 0) + 1);
+    }
+    return [...counts].sort(([a], [b]) => a - b).map(([id, n]) => ({
+      storage_dest_id: id, storage_dest_name: String(storageList.find((d) => d.id === id)?.name ?? ''), restore_point_count: n,
+    }));
+  };
+  // POST /jobs and PUT /jobs/{id} answer with the saved job and its items.
+  const savedJob = (job: MockJob) => ({
+    ...daemonJob(job as unknown as Record<string, unknown>, 'list'),
+    items: job.items.map((i) => daemonJobItem(i as unknown as Record<string, unknown>, 'single')),
+  });
+
   await page.route('**/api/v1/**', async (route: Route, request: Request) => {
     const url = new URL(request.url());
     const path = url.pathname;
     const method = request.method();
 
+    // Only the daemon's routes the mock declares are served (#963).
+    if (!matchRoute(MOCK_ROUTES, method, path)) {
+      const knownPath = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].some((m) => matchRoute(MOCK_ROUTES, m, path));
+      return knownPath
+        ? route.fulfill({ status: 405, body: '' })
+        : route.fulfill({ status: 404, json: { error: `Mock endpoint not found: ${method} ${path}` } });
+    }
+
     const requestUrl = new URL(request.url());
     const requestPath = requestUrl.pathname.replace('/api/v1/restore-requests', '');
     if (requestUrl.pathname.startsWith('/api/v1/restore-requests') && request.method() === 'GET') {
-      if (!options.restoreRequestFixtures) return route.fulfill({ json: { requests: [] } });
+      if (!options.restoreRequestFixtures) {
+        return requestPath === ''
+          ? route.fulfill({ json: { requests: [] } })
+          : route.fulfill({ status: 404, json: { error: 'restore request not found' } });
+      }
       if (requestPath === '') {
         const status = requestUrl.searchParams.get('status');
         const before = requestUrl.searchParams.get('before');
@@ -778,7 +855,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ status: 'ok', version: '2026.09.01', ...(options.replica ? { mode: 'replica' } : {}) }),
+        body: JSON.stringify({ status: 'ok', version: '2026.09.01', mode: options.replica ? 'replica' : 'daemon' }),
       });
     }
 
@@ -789,7 +866,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify(typeof options.runnerStatus === 'function'
           ? options.runnerStatus()
-          : options.runnerStatus ?? { active: false, queue: [] }),
+          : options.runnerStatus ?? { active: false }),
       });
     }
 
@@ -804,7 +881,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     if (runResultMatch && method === 'GET') {
       const run = historyRuns.find((r) => Number(r.id) === Number(runResultMatch[1]));
       return run
-        ? route.fulfill({ json: run })
+        ? route.fulfill({ json: daemonRun(run) })
         : route.fulfill({ status: 404, json: { error: 'run not found' } });
     }
 
@@ -874,7 +951,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(mockJob1Points),
+        body: JSON.stringify(mockJob1Points.map(daemonRestorePoint)),
       });
     }
 
@@ -882,7 +959,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(mockJob2Points),
+        body: JSON.stringify(mockJob2Points.map(daemonRestorePoint)),
       });
     }
 
@@ -932,7 +1009,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           items: [
             { name: 'plex', type: 'container', settings: { id: 'c0ffee0001', image: 'linuxserver/plex:latest', state: 'running' }, has_icon: true },
             { name: 'nextcloud', type: 'container', settings: { id: 'c0ffee0002', image: 'nextcloud:apache', state: 'running' }, has_icon: false },
-            { name: 'postgres', type: 'container', settings: { id: 'c0ffee0003', image: 'postgres:15', state: 'running', database_dump: true, database_kind: 'postgres' }, has_icon: false },
+            { name: 'postgres', type: 'container', settings: { id: 'c0ffee0003', image: 'postgres:15', state: 'running', database_kind: 'postgres' }, has_icon: false },
             ...(options.extraContainers ?? []).map((name, i) => ({
               name, type: 'container', settings: { id: `c0ffee1${String(i).padStart(3, '0')}`, image: `${name}:latest`, state: 'running' }, has_icon: false,
             })),
@@ -948,8 +1025,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         body: JSON.stringify({
           available: true,
           items: [
-            { name: 'home-assistant', type: 'vm', settings: { state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: true },
-            { name: 'ubuntu-vm', type: 'vm', settings: { state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: false },
+            { name: 'home-assistant', type: 'vm', settings: { uuid: '00000000-0000-4000-8000-000000000001', state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: true },
+            { name: 'ubuntu-vm', type: 'vm', settings: { uuid: '00000000-0000-4000-8000-000000000002', state: 'running', disk_format: 'qcow2', supports_incremental: true }, has_icon: false },
           ],
         }),
       });
@@ -962,8 +1039,17 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         body: JSON.stringify({
           available: true,
           items: [
-            { name: 'Flash Drive', path: '/boot', settings: { preset: 'flash', path: '/boot' } },
-            { name: 'Appdata', path: '/mnt/user/appdata', settings: { path: '/mnt/user/appdata', recommended_exclusions: ['.Recycle.Bin'] } },
+            {
+              name: 'Flash Drive', type: 'folder',
+              settings: { path: '/boot', preset: 'flash', flash_scope: 'full', include_logs: false, recommended_exclusions: ['/boot/.Recycle.Bin'] },
+            },
+            // The daemon discovers only the Flash Drive; the Dashboard fixtures
+            // (tests/helpers/backup-status.ts) count a second folder, sent in
+            // the same shape.
+            {
+              name: 'Appdata', type: 'folder',
+              settings: { path: '/mnt/user/appdata', preset: '', flash_scope: '', include_logs: false, recommended_exclusions: ['.Recycle.Bin'] },
+            },
           ],
         }),
       });
@@ -976,7 +1062,13 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         body: JSON.stringify({
           available: true,
           items: [
-            { name: 'community.applications', path: '/boot/config/plugins/community.applications.plg' },
+            {
+              name: 'community.applications', type: 'plugin',
+              settings: {
+                id: 'community.applications', display_name: 'Community Applications', plg_path: '/boot/config/plugins/community.applications.plg',
+                config_dir: '/boot/config/plugins/community.applications', has_config: true,
+              },
+            },
           ],
         }),
       });
@@ -989,7 +1081,10 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         body: JSON.stringify({
           available: true,
           items: [
-            { name: 'tank/appdata', mountpoint: '/mnt/tank/appdata' },
+            {
+              name: 'tank/appdata', type: 'zfs',
+              settings: { dataset: 'tank/appdata', mountpoint: '/mnt/tank/appdata', pool: 'tank', used: 1073741824, available: 10737418240, type: 'filesystem', mounted: true },
+            },
           ],
         }),
       });
@@ -1008,10 +1103,10 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          current_path: '/mnt/user',
+          path: url.searchParams.get('path') || '/mnt',
           entries: [
-            { name: 'appdata', path: '/mnt/user/appdata', is_dir: true, size: 4096 },
-            { name: 'backups', path: '/mnt/user/backups', is_dir: true, size: 4096 },
+            { name: 'appdata', path: '/mnt/user/appdata', is_dir: true },
+            { name: 'backups', path: '/mnt/user/backups', is_dir: true },
           ],
         }),
       });
@@ -1049,7 +1144,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ next_run: '2026-10-07T02:00:00Z' }),
+        body: JSON.stringify({ scheduled: true, next_run: '2026-10-07T02:00:00Z' }),
       });
     }
 
@@ -1059,10 +1154,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          total_points: 10,
-          keep_points: 5,
-          prune_points: 5,
-          // The fields GET /jobs/{id}/retention-preview really returns.
+          policy_active: true,
           total_restore_points: 10,
           kept_directly: [1, 2, 3, 4],
           kept_with_ancestors: [1, 2, 3, 4, 5],
@@ -1083,7 +1175,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ items: [] }),
+        body: JSON.stringify({ count: 0, stale_items: [] }),
       });
     }
 
@@ -1122,7 +1214,10 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         return route.fulfill({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ job: existingJob, items: existingJob.items || [] }),
+          body: JSON.stringify(daemonJobDetail(existingJob as unknown as Record<string, unknown>, {
+            restore_point_destinations: existingJob.restore_point_destinations ?? heldRestorePoints(existingJob),
+            advisories: existingJob.advisories,
+          })),
         });
       }
 
@@ -1130,15 +1225,11 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         const payload = request.postDataJSON();
         const drillProblem = payload.items ? checkMockDrillTargets(payload.items, drillTargets) : null;
         if (drillProblem) return route.fulfill({ status: 400, json: { error: drillProblem } });
-        if (existingJob) {
-          Object.assign(existingJob, payload);
-          if (payload.items) existingJob.items = payload.items;
-        }
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ id: jobId, message: 'Job updated successfully' }),
-        });
+        if (!existingJob) return route.fulfill({ status: 404, json: { error: 'job not found' } });
+        Object.assign(existingJob, payload);
+        if (payload.items) existingJob.items = payload.items;
+        // The daemon answers with the saved job and its items.
+        return route.fulfill({ json: savedJob(existingJob) });
       }
 
       if (method === 'DELETE') {
@@ -1154,18 +1245,19 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     // Jobs Collection (List / Create)
     if (path === '/api/v1/jobs') {
       if (method === 'POST') {
-        const payload = request.postDataJSON();
+        const payload = request.postDataJSON() ?? {};
+        if (!String(payload.name ?? '').trim()) {
+          return route.fulfill({ status: 400, json: { error: 'name is required' } });
+        }
         const drillProblem = checkMockDrillTargets(payload.items || [], drillTargets);
         if (drillProblem) return route.fulfill({ status: 400, json: { error: drillProblem } });
         const createdJob: MockJob = {
           id: nextJobId++,
-          name: payload.name || 'New Backup Job',
+          name: payload.name,
           description: payload.description || '',
           storage_dest_id: payload.storage_dest_id || 1,
           schedule: payload.schedule || '0 2 * * *',
-          status: 'idle',
           enabled: payload.enabled ?? true,
-          item_count: (payload.items || []).length,
           retention_count: payload.retention_count ?? 0,
           retention_days: payload.retention_days ?? 0,
           compression: payload.compression || 'zstd',
@@ -1175,26 +1267,27 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           baseline: { job_id: nextJobId - 1, sample_count: 0 },
         };
         jobsList.push(createdJob);
-        return route.fulfill({
-          status: 201,
-          contentType: 'application/json',
-          body: JSON.stringify({ id: createdJob.id, message: 'Job created successfully' }),
-        });
+        return route.fulfill({ status: 201, json: savedJob(createdJob) });
       }
 
+      const view: JobView = url.searchParams.get('history') === 'true'
+        ? 'history'
+        : url.searchParams.get('details') === 'true' ? 'details' : 'list';
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(jobsList),
+        body: JSON.stringify(jobsList.map((job) => daemonJob(job as unknown as Record<string, unknown>, view))),
       });
     }
 
     // Storage CRUD & Operations
+    // An unsaved destination's connection test: a local path that doesn't
+    // exist fails, as on the daemon.
     if (path.endsWith('/storage/test') && method === 'POST') {
+      let config = '';
+      try { config = String(request.postDataJSON()?.config ?? ''); } catch { /* empty body */ }
       return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ success: true }),
+        json: config.includes('/nonexistent') ? { success: false, error: 'storage path does not exist' } : { success: true },
       });
     }
 
@@ -1272,7 +1365,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ job_count: 1, jobs: ['Docker & Appdata'], restore_point_count: 0 }),
+        body: JSON.stringify(dependentJobs(Number(storageJobsMatch[1]))),
       });
     }
 
@@ -1282,10 +1375,15 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          chunk_count: 1500,
-          total_bytes: 15000000000,
-          dedup_bytes: 8000000000,
-          savings_pct: 53.3,
+          enabled: true,
+          total_chunks: 1500,
+          total_packs: 12,
+          logical_bytes: 15000000000,
+          physical_bytes: 7000000000,
+          wasted_bytes_estimate: 0,
+          last_gc_at: '2026-10-05T00:00:00Z',
+          last_gc_freed_bytes: 0,
+          dedup_ratio: 15000000000 / 7000000000,
         }),
       });
     }
@@ -1296,9 +1394,9 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify([
-          { name: 'vault-manifest.json', path: 'vault-manifest.json', size: 1024, is_dir: false, mod_time: '2026-10-01T02:00:00Z' },
-          { name: 'backups', path: 'backups', size: 4096, is_dir: true, mod_time: '2026-10-01T02:00:00Z' },
-          { name: 'backup-snapshot.tar.gz', path: 'backups/backup-snapshot.tar.gz', size: 1073741824, is_dir: false, mod_time: '2026-10-01T02:15:00Z' },
+          { path: 'vault-manifest.json', size: 1024, is_dir: false, mod_time: '2026-10-01T02:00:00Z' },
+          { path: 'backups', size: 4096, is_dir: true, mod_time: '2026-10-01T02:00:00Z' },
+          { path: 'backups/backup-snapshot.tar.gz', size: 1073741824, is_dir: false, mod_time: '2026-10-01T02:15:00Z' },
         ]),
       });
     }
@@ -1347,8 +1445,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({
           samples: [
-            { date: '2026-09-01', free_bytes: 1200000000000, total_bytes: 4000000000000 },
-            { date: '2026-10-01', free_bytes: 1000000000000, total_bytes: 4000000000000 },
+            { id: 1, dest_id: Number(trajectoryMatch[1]), sampled_at: '2026-09-01T00:00:00Z', free_bytes: 1200000000000, total_bytes: 4000000000000 },
+            { id: 2, dest_id: Number(trajectoryMatch[1]), sampled_at: '2026-10-01T00:00:00Z', free_bytes: 1000000000000, total_bytes: 4000000000000 },
           ],
         }),
       });
@@ -1364,16 +1462,31 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         if (!existingStorage) {
           return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'Storage not found' }) });
         }
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(existingStorage) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(daemonStorage(existingStorage as unknown as Record<string, unknown>)) });
       }
 
       if (method === 'PUT') {
         const payload = request.postDataJSON();
-        if (existingStorage) Object.assign(existingStorage, payload);
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ id: storageId, message: 'Storage updated' }) });
+        if (!existingStorage) return route.fulfill({ status: 404, json: { error: 'storage destination not found' } });
+        Object.assign(existingStorage, payload);
+        return route.fulfill({ json: daemonStorage(existingStorage as unknown as Record<string, unknown>) });
       }
 
       if (method === 'DELETE') {
+        // A destination a job still uses is refused, as on the daemon.
+        const deps = dependentJobs(storageId);
+        // Primary jobs or Restore Points keep a Destination unless forced;
+        // Secondary-only jobs are detached (#857).
+        if ((deps.primary_job_count > 0 || deps.restore_point_count > 0) && url.searchParams.get('force') !== 'true') {
+          return route.fulfill({
+            status: 409,
+            json: {
+              error: deps.primary_job_count > 0 ? 'storage destination has dependent jobs' : 'storage destination holds restore points',
+              job_count: deps.primary_job_count, primary_job_count: deps.primary_job_count,
+              secondary_job_count: deps.secondary_job_count, restore_point_count: deps.restore_point_count,
+            },
+          });
+        }
         storageList = storageList.filter(s => s.id !== storageId);
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ message: 'Storage deleted' }) });
       }
@@ -1404,14 +1517,14 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         return route.fulfill({
           status: 201,
           contentType: 'application/json',
-          body: JSON.stringify(createdStorage),
+          body: JSON.stringify(daemonStorage(createdStorage as unknown as Record<string, unknown>)),
         });
       }
 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(storageList),
+        body: JSON.stringify(storageList.map((d) => daemonStorage(d as unknown as Record<string, unknown>))),
       });
     }
 
@@ -1492,7 +1605,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(runs),
+        body: JSON.stringify(runs.map(daemonRun)),
       });
     }
 
@@ -1506,22 +1619,36 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    // Acknowledging answers with the updated anomaly, which leaves the open list.
     const anomalyAckMatch = path.match(/\/anomalies\/(\d+)\/ack/);
     if (anomalyAckMatch && method === 'POST') {
       const anomalyId = Number.parseInt(anomalyAckMatch[1], 10);
+      const anomaly = anomaliesList.find((a) => a.id === anomalyId);
+      if (!anomaly) return route.fulfill({ status: 404, json: { error: 'anomaly not found' } });
+      let body: Record<string, unknown> = {};
+      try { body = request.postDataJSON() ?? {}; } catch { /* empty body */ }
       anomaliesList = anomaliesList.filter(a => a.id !== anomalyId);
       return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ message: 'Anomaly acknowledged' }),
+        json: daemonAnomaly({
+          ...anomaly, state: 'acknowledged', acknowledged_at: '2026-10-07T12:00:00Z',
+          ack_action: body.action ?? 'dismiss', ack_by: body.by ?? '', ack_reason: body.reason ?? '',
+        }),
       });
+    }
+
+    const anomalyMatch = path.match(/\/anomalies\/(\d+)$/);
+    if (anomalyMatch) {
+      const anomaly = anomaliesList.find((a) => a.id === Number(anomalyMatch[1]));
+      return anomaly
+        ? route.fulfill({ json: daemonAnomaly(anomaly) })
+        : route.fulfill({ status: 404, json: { error: 'anomaly not found' } });
     }
 
     if (path.includes('/anomalies')) {
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ anomalies: anomaliesList }),
+        body: JSON.stringify({ anomalies: anomaliesList.map(daemonAnomaly), next_cursor: '' }),
       });
     }
 
@@ -1538,7 +1665,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ enabled: false }),
+        body: JSON.stringify({ encryption_enabled: false }),
       });
     }
 
@@ -1562,7 +1689,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ has_key: true, created_at: '2026-09-01T00:00:00Z' }),
+        body: JSON.stringify({ enabled: true }),
       });
     }
 
@@ -1579,10 +1706,15 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          path: '/mnt/cache/staging',
-          is_override: false,
-          free_bytes: 500000000000,
-          total_bytes: 1000000000000,
+          resolved_path: '/mnt/cache/.vault-staging',
+          source: 'cache',
+          override: '',
+          disk_free_bytes: 500000000000,
+          disk_total_bytes: 1000000000000,
+          cascade: [
+            { source: 'cache', path: '/mnt/cache/.vault-staging', available: true },
+            { source: 'array', path: '/mnt/user/.vault-staging', available: true },
+          ],
         }),
       });
     }
@@ -1591,11 +1723,17 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
+        // Hybrid mode, as the daemon runs on Unraid.
         body: JSON.stringify({
-          path: '/boot/config/plugins/vault/vault.db',
-          size_bytes: 1048576,
+          mode: 'hybrid',
+          working_path: '/var/local/vault/vault.db',
+          snapshot_path: '/mnt/cache/appdata/vault/vault.db',
+          snapshot_path_override: '',
+          snapshot_size_bytes: 1048576,
           last_snapshot: '2026-10-05T00:00:00Z',
-          snapshot_path: '/boot/config/plugins/vault/backups',
+          usb_backup_enabled: false,
+          restoration_source: 'primary',
+          restoration_reason: 'restored from the saved copy',
         }),
       });
     }
@@ -1604,15 +1742,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ path: '/mnt/user/appdata' }),
-      });
-    }
-
-    if (path.endsWith('/settings/discord/test') && method === 'POST') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ success: true }),
+        body: JSON.stringify({ path: '/mnt/user/appdata', default: '/mnt/user/appdata', snapshot_filesystem: '' }),
       });
     }
 
@@ -1628,13 +1758,26 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({
           runtime: {
+            uptime_seconds: 86400,
+            num_cpu: 8,
             num_goroutine: 42,
             num_gc: 1234,
+            gogc_percent: 100,
+            heap_alloc_bytes: 40 * 1024 * 1024,
+            heap_sys_bytes: 64 * 1024 * 1024,
+            heap_objects: 250000,
             heap_live_bytes: 48 * 1024 * 1024,
+            stack_in_use_bytes: 2 * 1024 * 1024,
             go_total_bytes: 96 * 1024 * 1024,
             rss_bytes: 120 * 1024 * 1024,
             peak_rss_bytes: 410 * 1024 * 1024,
             gc_cpu_fraction: 0.012,
+            gc_cpu_seconds: 12.5,
+            user_cpu_seconds: 300,
+            process_cpu_seconds: 420,
+            total_cpu_seconds: 691200,
+            memory_limit_bytes: limitBytes,
+            memory_limit_source: limitMb > 0 ? 'setting' : 'off',
             host_mem_total_bytes: 32 * 1024 * 1024 * 1024,
           },
           memory_limit: {
@@ -1803,7 +1946,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ can_recover: true, steps: [] }),
+        body: JSON.stringify({
+          steps: [{ step: 1, title: 'Install Vault', description: 'Install the Vault plugin on the new server.', status: 'ready' }],
+          warnings: null,
+          server_info: { vault_version: '2026.09.01', total_protected_items: 3, total_unprotected_items: 0 },
+          last_updated: '2026-10-05T00:00:00Z',
+        }),
       });
     }
 
@@ -1813,8 +1961,10 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify({
           entries: [
-            { kind: 'folder', id: 1, name: 'Appdata', original_path: '/mnt/user/appdata', current_path: '/mnt/user/appdata', exists: true },
+            { kind: 'folder', id: 1, name: 'Appdata', path: '/mnt/user/appdata', exists: true },
           ],
+          // The pools and user shares a missing path could move to.
+          candidates: ['/mnt/cache', '/mnt/user/appdata'],
         }),
       });
     }
@@ -1845,15 +1995,25 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     }
 
     // Mounts
+    const mountMatch = path.match(/\/mounts\/(\d+)$/);
+    if (mountMatch && method === 'GET') {
+      const mount = (options.mounts ?? []).find((m) => Number(m.id) === Number(mountMatch[1]));
+      return mount ? route.fulfill({ json: mount }) : route.fulfill({ status: 404, json: { error: 'mount not found' } });
+    }
     if (path.includes('/mounts')) {
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify([]),
+        body: JSON.stringify(options.mounts ?? []),
       });
     }
 
     // Replication
+    const replicationMatch = path.match(/\/replication\/(\d+)$/);
+    if (replicationMatch && method === 'GET') {
+      const source = (options.replicationSources ?? []).find((r) => Number(r.id) === Number(replicationMatch[1]));
+      return source ? route.fulfill({ json: source }) : route.fulfill({ status: 404, json: { error: 'replication source not found' } });
+    }
     if (path.includes('/replication')) {
       return route.fulfill({
         status: 200,
@@ -1924,6 +2084,63 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     }
     if (path === '/api/v1/dead-mans-switch/test' && method === 'POST') {
       return route.fulfill({ json: { status_code: 200, latency_ms: 42 } });
+    }
+
+    // A job's anomaly baseline (#963).
+    const baselineMatch = path.match(/^\/api\/v1\/jobs\/(\d+)\/baseline$/);
+    if (baselineMatch) {
+      const job = jobsList.find((j) => j.id === Number(baselineMatch[1]));
+      if (!job) return route.fulfill({ status: 404, json: { error: 'job not found' } });
+      return route.fulfill({ json: (daemonJob(job as unknown as Record<string, unknown>, 'details') as { baseline: unknown }).baseline });
+    }
+
+    // A job's own Dead Man's Switch (#788): not configured until saved.
+    const jobSwitchMatch = path.match(/^\/api\/v1\/jobs\/(\d+)\/dead-mans-switch(\/test)?$/);
+    if (jobSwitchMatch) {
+      const jobId = Number(jobSwitchMatch[1]);
+      if (jobSwitchMatch[2]) return route.fulfill({ json: { status_code: 200, latency_ms: 42 } });
+      if (method === 'PUT') {
+        const body = request.postDataJSON() ?? {};
+        const pushUrl = body.push_url === MASKED_SECRET ? jobSwitches.get(jobId)?.push_url : body.push_url;
+        jobSwitches.set(jobId, { ...jobSwitch(jobId), ...body, push_url: pushUrl ?? '', configured: true });
+      }
+      if (method === 'DELETE') jobSwitches.delete(jobId);
+      const current = jobSwitch(jobId);
+      return route.fulfill({ json: { ...current, push_url: current.push_url ? MASKED_SECRET : '' } });
+    }
+
+    // Restore Drills (#793): none run by default. Starting one needs a
+    // Database Dump item, which the default jobs don't have.
+    const drillMatch = path.match(/^\/api\/v1\/jobs\/(\d+)\/drills(?:\/(\d+))?$/);
+    if (drillMatch) {
+      const jobDrills = (options.drills ?? []).filter((d) => Number(d.job_id) === Number(drillMatch[1]));
+      if (method === 'POST') return route.fulfill({ status: 422, json: { error: 'no Database Dump items to drill' } });
+      if (!drillMatch[2]) return route.fulfill({ json: { drills: jobDrills.map(({ items: _items, ...run }) => run) } });
+      const drill = jobDrills.find((d) => Number(d.id) === Number(drillMatch[2]));
+      return drill ? route.fulfill({ json: drill }) : route.fulfill({ status: 404, json: { error: 'drill not found' } });
+    }
+
+    // Flash Drive Backup scopes and the engine's safety exclusions (#796).
+    if (path === '/api/v1/presets/flash') {
+      return route.fulfill({
+        json: {
+          default_scope: 'config',
+          scopes: [{ id: 'config', path: '/boot/config' }, { id: 'full', path: '/boot' }],
+          safety_exclusions: [{ pattern: 'config/plugins/vault/vault.db*', reason: 'Vault backs up its own database' }],
+          logs_pattern: 'logs/**',
+        },
+      });
+    }
+    // Recommended exclusions for a container's appdata.
+    if (path === '/api/v1/presets/exclusions') {
+      return route.fulfill({
+        json: { image: url.searchParams.get('image') ?? '', container: url.searchParams.get('container') ?? '', paths: [] },
+      });
+    }
+
+    // Assistant Keys (#771): none issued by default.
+    if (path === '/api/v1/settings/assistant-keys' && method === 'GET') {
+      return route.fulfill({ json: [] });
     }
 
     return route.fulfill({

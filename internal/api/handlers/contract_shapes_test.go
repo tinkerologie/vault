@@ -9,13 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 // The daemon shape contract (#890) pins the JSON shape of the responses the
@@ -63,49 +63,13 @@ var contractOptionalPaths = map[string][]string{
 		"items[].last_passed.image_ref", "items[].last_passed.used_tag_fallback", "items[].last_passed.oom_killed",
 		"items[].last_passed.custom_image", "items[].last_passed.designated_container", "items[].last_passed.target_changed",
 	},
+	// Only containers recognised as a database server carry database_kind.
+	"discovery_containers": {"items[].settings.database_kind"},
 }
 
-// shapeSkeleton replaces every scalar with its JSON type name, keeps the first
-// element of each array and collapses data-keyed maps, so the result only
-// changes when a field is added, removed, renamed or changes type.
-func shapeSkeleton(v any, path string, maps map[string]bool) any {
-	switch t := v.(type) {
-	case map[string]any:
-		if maps[path] {
-			if len(t) == 0 {
-				return map[string]any{}
-			}
-			keys := make([]string, 0, len(t))
-			for k := range t {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			return map[string]any{"*": shapeSkeleton(t[keys[0]], path+".*", maps)}
-		}
-		out := make(map[string]any, len(t))
-		for k, val := range t {
-			child := k
-			if path != "" {
-				child = path + "." + k
-			}
-			out[k] = shapeSkeleton(val, child, maps)
-		}
-		return out
-	case []any:
-		if len(t) == 0 {
-			return []any{}
-		}
-		return []any{shapeSkeleton(t[0], path+"[]", maps)}
-	case string:
-		return "string"
-	case float64:
-		return "number"
-	case bool:
-		return "boolean"
-	default:
-		return "null"
-	}
-}
+// shapeSkeleton is testutil.ShapeSkeleton, shared with the route-level
+// endpoint contract in internal/api (#963).
+var shapeSkeleton = testutil.ShapeSkeleton
 
 func decodeAny(t *testing.T, body []byte) any {
 	t.Helper()
@@ -242,8 +206,9 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 	discoverH := NewDiscoverHandler(nil)
 	discoverH.SetIconLocator(stubIcons{"container:plex": true})
 	containers := get("discovery_containers", discoverH.ListContainers, "/api/v1/containers")
-	if items, _ := containers.(map[string]any)["items"].([]any); len(items) != 1 || items[0].(map[string]any)["has_icon"] != true {
-		t.Fatalf("discovery_containers: want the fake container with an icon, got %v", containers)
+	items, _ := containers.(map[string]any)["items"].([]any)
+	if len(items) != 2 || items[0].(map[string]any)["name"] != "db" || items[1].(map[string]any)["has_icon"] != true {
+		t.Fatalf("discovery_containers: want the database container, then plex with an icon, got %v", containers)
 	}
 
 	drills, target, candidates := drillContractShapes(t)
@@ -377,6 +342,9 @@ func drillContractShapes(t *testing.T) (drills, target, candidates any) {
 
 // fakeContractDocker points the Docker client at a loopback server listing one
 // running container, as GET /containers sees it on a host.
+// fakeContractDocker points the Docker client at a loopback server listing two
+// running containers, a database server and plex, as GET /containers sees
+// them on a host.
 func fakeContractDocker(t *testing.T) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -384,7 +352,9 @@ func fakeContractDocker(t *testing.T) {
 		w.Header().Set("Ostype", "linux")
 		w.Header().Set("Content-Type", "application/json")
 		if dockerVersionPrefix458.ReplaceAllString(r.URL.Path, "") == "/containers/json" {
-			_, _ = w.Write([]byte(`[{"Id":"0123456789abcdef0123","Names":["/plex"],"Image":"lscr.io/linuxserver/plex","State":"running"}]`))
+			// A database server first, so the recorded shape carries database_kind.
+			_, _ = w.Write([]byte(`[{"Id":"0123456789abcdef0124","Names":["/db"],"Image":"postgres:16","State":"running"},` +
+				`{"Id":"0123456789abcdef0123","Names":["/plex"],"Image":"lscr.io/linuxserver/plex","State":"running"}]`))
 			return
 		}
 		_, _ = w.Write([]byte(`OK`))
@@ -440,22 +410,5 @@ func TestDaemonShapeContract(t *testing.T) {
 	if !reflect.DeepEqual(gotV, wantV) {
 		t.Fatalf("daemon response shapes changed; update the Playwright mock defaults in tests/mocks/vault-api.ts, then run\n"+
 			"  go test ./internal/api/handlers -run TestDaemonShapeContract -update-contracts\n--- got ---\n%s\n--- want ---\n%s", got, want)
-	}
-}
-
-func TestShapeSkeleton(t *testing.T) {
-	t.Parallel()
-	in := map[string]any{
-		"s": "x", "n": 1.5, "b": true, "z": nil, "empty": []any{},
-		"list": []any{map[string]any{"k": "v"}, map[string]any{"other": 1.0}},
-		"cats": map[string]any{"vms": 2.0, "containers": 1.0},
-	}
-	got, _ := json.Marshal(shapeSkeleton(in, "", map[string]bool{"cats": true}))
-	want := `{"b":"boolean","cats":{"*":"number"},"empty":[],"list":[{"k":"string"}],"n":"number","s":"string","z":"null"}`
-	if string(got) != want {
-		t.Fatalf("skeleton = %s, want %s", got, want)
-	}
-	if got, _ := json.Marshal(shapeSkeleton(map[string]any{}, "", map[string]bool{"": true})); string(got) != `{}` {
-		t.Fatalf("empty map skeleton = %s", got)
 	}
 }
