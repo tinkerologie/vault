@@ -102,7 +102,11 @@ func TestDialSFTP_SetupTimesOut(t *testing.T) {
 // mount leaves behind must still be unmounted.
 func TestNFSClose_DoesNotWaitForStalledMount(t *testing.T) {
 	origMount, origUnmount := mountExport, unmountExport
-	t.Cleanup(func() { mountExport, unmountExport = origMount, origUnmount })
+	t.Cleanup(func() {
+		// Close starts the background unmount retry, which reads unmountExport.
+		waitNFSCleanupIdle(t)
+		mountExport, unmountExport = origMount, origUnmount
+	})
 	t.Setenv("TMPDIR", t.TempDir())
 	entered, release, unmounted := make(chan struct{}), make(chan struct{}), make(chan string, 1)
 	mountExport = func(...string) ([]byte, error) {

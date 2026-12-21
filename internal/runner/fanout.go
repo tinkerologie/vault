@@ -645,6 +645,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 			}
 			t.completedAt = time.Now().UTC()
 			r.persistFanoutDest(runID, t)
+			r.removeUndeliveredRunFolder(job, runID, t)
 		default:
 			p.finishDelivery(ctx, t, timestamp, captureFailedCount, itemsWithSkips, itemsWithDumpFailures)
 		}
@@ -1986,7 +1987,8 @@ func noteItemDelivered(t *fanoutTarget, c capturedItemEntry, itemSize int64, che
 
 // finishDelivery settles a Destination's outcome after its last Stop
 // Unit: it records the Restore Point when at least one item landed, writes
-// manifest.json, and persists and announces the outcome.
+// manifest.json, and persists and announces the outcome. Without a Restore
+// Point, it removes the run folder when nothing is left in it (#969).
 func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timestamp string, captureFailedCount, itemsWithSkips, itemsWithDumpFailures int) {
 	r, job, allItems, runID := p.r, p.job, p.items, p.runID
 	encryptPassphrase, flashRuns := p.encryptPassphrase, p.flashRuns
@@ -2144,6 +2146,7 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			"size_bytes":       t.sizeBytes,
 			"error":            t.errMsg,
 		})
+	r.removeUndeliveredRunFolder(job, runID, t)
 }
 
 // deliveredJobItems returns the items of items that reached a Destination,
