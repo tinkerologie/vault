@@ -27,6 +27,7 @@
   import VMShutdownOptions from '../components/VMShutdownOptions.svelte'
   import DrillScheduleOptions from '../components/DrillScheduleOptions.svelte'
   import DrillImageInput from '../components/DrillImageInput.svelte'
+  import DrillTargetSelect from '../components/DrillTargetSelect.svelte'
   import ContainerItemOverrides from '../components/ContainerItemOverrides.svelte'
   import SQLiteBackupToggle from '../components/SQLiteBackupToggle.svelte'
   import DatabaseDumpToggle from '../components/DatabaseDumpToggle.svelte'
@@ -695,6 +696,22 @@
     return bad ? `Fix the Restore Drill image for ${bad.item_name}: use an image name such as postgres:16, or an image ID` : ''
   })
 
+  // Designated Drill Targets (#856), offered per database container item.
+  let drillTargets = $state(/** @type {Array<{ container_name: string, db_kind: string }>} */ ([]))
+  // Why the targets could not be loaded: a failed load is not "no targets".
+  let drillTargetsError = $state('')
+  function loadDrillTargets() {
+    drillTargetsError = ''
+    return api.getRecoveryDrills?.()
+      .then((r) => { drillTargets = r?.drill_targets || [] })
+      .catch((/** @type {any} */ e) => { drillTargetsError = e?.message || 'request failed' })
+  }
+  // A Drill Target cannot be a Job item: drills replace its data (#856).
+  const drillTargetBlocks = $derived(Object.fromEntries(drillTargets.map((t) => [
+    t.container_name,
+    'Drill target: Restore Drills replace its data, so a Job cannot back it up. Remove it as a drill target in Disaster Recovery first.',
+  ])))
+
   function updateContainerOverrides(itemName, patch) {
     form = {
       ...form,
@@ -749,6 +766,7 @@
 
   onMount(() => {
     loadData().then(openEditFromLink).then(openRestorePointsFromLink)
+    loadDrillTargets()
     // Feed the shared progress store so the per-row Cancel control knows
     // which job is running/queued even when Dashboard was never opened.
     api.getRunnerStatus().then(s => restoreFromStatus(s)).catch(() => {})
@@ -2081,7 +2099,7 @@
     {#if expressMode || step === 1}
       <div class="space-y-4 mt-6">
         <p class="text-sm text-text-muted">Select the specific items to include in this backup job.</p>
-        <ItemPicker bind:items={form.items} allowedTypes={form.selectedTypes} />
+        <ItemPicker bind:items={form.items} allowedTypes={form.selectedTypes} blockedContainers={drillTargetBlocks} />
       </div>
     {/if}
 
@@ -2612,14 +2630,25 @@
                           onchange={(enabled) => updateDatabaseDump(cItem.item_type, cItem.item_name, enabled)}
                         />
                         {#if getDatabaseDump(cItem)}
-                          <!-- Custom Restore Drill image (#855). -->
-                          <DrillImageInput
+                          <!-- Drill Target (#856), or a custom Restore Drill image (#855). -->
+                          <DrillTargetSelect
                             name={cItem.item_name}
                             kind={getDatabaseKind(cItem)}
-                            value={parseItemSettings(cItem).drill_image || ''}
-                            onchange={(image) => updateContainerOverrides(cItem.item_name, { drill_image: image })}
-                            onvalidity={(valid) => setDrillImageValidity(cItem.item_name, valid)}
+                            targets={drillTargets}
+                            loadError={drillTargetsError}
+                            onretry={loadDrillTargets}
+                            value={parseItemSettings(cItem).drill_target || ''}
+                            onchange={(target) => updateContainerOverrides(cItem.item_name, target ? { drill_target: target, drill_image: null } : { drill_target: null })}
                           />
+                          {#if !parseItemSettings(cItem).drill_target}
+                            <DrillImageInput
+                              name={cItem.item_name}
+                              kind={getDatabaseKind(cItem)}
+                              value={parseItemSettings(cItem).drill_image || ''}
+                              onchange={(image) => updateContainerOverrides(cItem.item_name, { drill_image: image })}
+                              onvalidity={(valid) => setDrillImageValidity(cItem.item_name, valid)}
+                            />
+                          {/if}
                         {/if}
                       {/if}
 

@@ -117,7 +117,7 @@ func TestCustomDrillImageOnlyFromAValidContainerSetting(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got := f.svc.drillImages(context.Background(), f.jobID)
+	got, _ := f.svc.drillImages(context.Background(), f.jobID)
 	if len(got) != 0 {
 		t.Fatalf("images = %v", got)
 	}

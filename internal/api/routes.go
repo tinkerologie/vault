@@ -525,6 +525,15 @@ func (s *Server) setupRoutes() *chi.Mux {
 		recoveryH.SetMaintenanceLock(storageH.MaintenanceLock())
 		r.Get("/recovery/plan", recoveryH.GetPlan)
 		r.Get("/recovery/drills", drillH.RecoveryDrills)
+		// Drill Targets (#856): replicas refuse changes; Assistant Keys are
+		// refused by default (assistantRouteGuard).
+		if !s.config.ReadOnly {
+			drillH.SetDrillTargetChecker(checkDrillTarget)
+			drillH.SetDrillTargetLister(listDrillTargetCandidates)
+		}
+		r.With(ExtendWriteDeadline(handlers.DrillTargetWriteTimeout)).Get("/recovery/drill-targets/candidates", drillH.DrillTargetCandidates)
+		r.With(guardReplica(s.config.ReadOnly), ExtendWriteDeadline(handlers.DrillTargetWriteTimeout)).Post("/recovery/drill-targets", drillH.AddDrillTarget)
+		r.With(guardReplica(s.config.ReadOnly)).Delete("/recovery/drill-targets/{id}", drillH.DeleteDrillTarget)
 		// Disaster Recovery Kit (#784): vault.key only from the host, within
 		// the Server Key budget. Replicas don't record exports.
 		kitH := handlers.NewRecoveryKitHandler(s.db, s.config.Version, s.config.ServerKey)

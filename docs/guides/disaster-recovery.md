@@ -222,7 +222,7 @@ If the destination has a recovery copy of the key, anyone with its passphrase an
 
 ## Prove your database backups restore
 
-A backup you have never restored is a hope, not a plan. A **Restore Drill** restores the databases in a backup to temporary storage on this server and checks that they open cleanly, without touching your apps.
+A backup you have never restored is a hope, not a plan. A **Restore Drill** restores the databases in a backup to temporary storage on this server and checks that they open cleanly, without touching your apps (unless you choose a [drill target](#drill-into-a-container-you-choose), whose data a drill replaces).
 
 The **Restore Drills** card on the Disaster Recovery page lists every Backup Item with a Database Dump, such as a folder or container with SQLite Online Backup turned on, or a PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey container with a Database Dump. For each one it shows:
 
@@ -238,7 +238,7 @@ What a drill does, and what it never does:
 
 - It reads the list of files your backup recorded and restores only the databases on it, into a private folder that Vault creates in your staging directory (**Settings → Temporary Work Area**) or on a cache pool, never in RAM and never over your appdata, shares, VMs or flash drive. Drills do not stage on the flash drive or under `/mnt/user` or `/mnt/user0`; if your staging directory is there, Settings warns you and drills use a cache pool instead. If there is nowhere suitable, the item is skipped and the drill says why.
 - It checks each SQLite database read-only with `PRAGMA integrity_check` (`quick_check` for databases over 1 GiB, at most 5 minutes each). An item passes only when every database the backup recorded was restored and passed. An item with more than 128 databases is checked up to that limit and shown as **Incomplete**, never as passed.
-- For PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey it restores only the Database Dump, then replays it into a throwaway container started from the same image your container used, and checks that the database answers and lists its databases (or keys). The container has no network, no published ports, no extra privileges, only the drill's own folder mounted and a password made up for that drill. It is removed with its volumes when the check ends, and Vault removes any left by a crash when it starts and once a day. Your own database container and its data are never touched.
+- For PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey it restores only the Database Dump, then replays it into a throwaway container started from the same image your container used, and checks that the database answers and lists its databases (or keys). The container has no network, no published ports, no extra privileges, only the drill's own folder mounted and a password made up for that drill. It is removed with its volumes when the check ends, and Vault removes any left by a crash when it starts and once a day. Your own database container and its data are never touched, unless you choose a drill target (below).
 - Drills never download images. If the image your backup recorded has been removed, the drill uses the local image with the same tag and says so in **Show details**, because it may be a newer version. If there is no such image, the item shows **Skipped: image missing** as a warning; pull the image again to drill it.
 - Each throwaway container gets 1 GiB of memory and no swap, 1 CPU, 256 processes and 10 minutes per database. If a large database runs out of memory, the drill fails and says so; raise the limits under **Drill settings** on the Disaster Recovery page (256 to 8192 MiB, 2 to 60 minutes).
 - It reads from your backup storage and never writes to it, never starts, stops or recreates your own containers or VMs, and never connects to the network.
@@ -257,6 +257,35 @@ A drill that finds a problem means that backup would not restore cleanly. Run a 
 ### Choose the image a drill uses
 
 By default a drill uses the image your container ran when it was backed up. To prove a dump against another image, for example a newer PostgreSQL release, edit the Job, open the container, and enter **Restore Drill image** under its Database Dump, such as `postgres:17`. The image must already be on this server, because Vault never downloads one, and it must be an image of the same database. If it is missing or of another database, the drill shows **Skipped: image missing** and says why. The drill container has the same isolation as always, and **Show details** names the image you chose.
+
+### Drill into a container you choose
+
+Instead of a throwaway container, a drill can replay a database backup into a container of yours that you keep for this, such as a second PostgreSQL container. This proves the dump restores into the exact setup you would recover with. **Every drill deletes that container's data**, so use one that holds nothing you need.
+
+1. Create the container yourself, from an image of the same database, with its data on its own folder (such as `/mnt/user/appdata/pg-drill`) or a named volume. Vault never creates or downloads one.
+2. Under **Drill targets** on the Disaster Recovery page, choose the container (containers Vault would refuse are listed but greyed out, with the reason), tick the box confirming its data is replaced on every drill, and select **Add drill target**.
+3. Edit the Job, open the database container, and under its Database Dump choose the target in **Restore Drill target**.
+
+Vault refuses a container a Job backs up, one created with `--rm` (stopping it for the drill would delete it), one whose server does not listen on 127.0.0.1 (IPv6-only listeners included), one using the `host` network or another container's network, one of another database, a MySQL or MariaDB container without a root password it can read, one whose data folder is a share or appdata root or is shared with another container, and a Redis or Valkey server with AOF on.
+
+Vault also refuses data that another container mounts, because an app of that container would see the drill replace it. For a container a Job backs up, the rule is:
+
+- It blocks the target when it mounts the data, or a folder inside it, either read-only or writable.
+- It also blocks the target when it mounts a folder holding the data **writable**, such as a file manager or code editor that mounts all of `/mnt` read-write. That covers every target under `/mnt`.
+- A **read-only** mount of a folder holding the data does not block the target. For example, a monitor such as telegraf, glances or netdata that mounts `/` read-only owns nothing in the data.
+- A read-only mount that the Jobs exclude from that container's backup is ignored. A writable one still blocks, because the container can still write through it.
+
+The refusal names the mount and says whether it is writable. Give the target a **named volume** (`-v pg-drill-data:/var/lib/postgresql/data`), or its own appdata subfolder that no other container mounts.
+
+On Unraid Vault compares paths as the same share: `/mnt/cache/appdata/pg-drill`, `/mnt/disk1/appdata/pg-drill` and `/mnt/user/appdata/pg-drill` are one folder. It also refuses a target whose server is pointed at a config file Vault does not read (such as `--defaults-file` or `-c config_file=`), or whose data folder has another mount inside it.
+
+Jobs that add new containers automatically never add a drill target, and a Job cannot back one up. While a drill uses a target, it cannot be removed as a drill target.
+
+During the drill Vault stops the container, disconnects it from all its networks, empties its data folder and replays the backup into it with no network attached. Afterwards, whether the drill passed, failed or was cancelled, it reconnects every network with the same static IP addresses, aliases and MAC address, and starts it again if it was running. **Show details** names the container. If Vault could not put a network or the run state back, the drill fails and says what to check, and the alert says the drill target could not be put back. Before it changes anything, Vault writes how to put the target back to a small file in its folder on the flash drive. If Vault or the server stops mid-drill, Vault puts the target back when it starts again: it reconnects any network the target is missing and starts it if it was running. A target that is already back is left alone. Until the target is back, you cannot remove it as a drill target. If the target will not stop after a drill, Vault leaves it disconnected and the drill says so.
+
+The target needs free space for the replay: about twice the dump plus 1 GiB on the filesystem that holds its data, counting what it holds now. Vault skips the drill if there is less, and stops it if free space falls below 512 MiB. A MongoDB dump from a replica set (taken with its oplog) cannot be replayed into a drill target. Vault skips it, so drill that item in the default throwaway container. **Show details** says whether the drill replaced the target's data. After a drill the target holds the backed-up databases. A PostgreSQL or MongoDB target keeps its own admin login: the user and password in its own settings still work. Its PostgreSQL user keeps its password and attributes. A MongoDB target keeps all of its own users, and the backup's users are not restored into it. A MySQL or MariaDB target takes the backup's users and passwords, as a real restore would, so it then answers to the backup's root password. The next drill sets the target up again from its own settings.
+
+Start a target that is on `br0` (or has another static IP address) before a drill if it is stopped: Docker does not report the MAC address of a stopped container, so Vault skips the drill rather than reconnect it with a new MAC. A running target keeps its MAC address.
 
 ### Scheduled drills and alerts
 

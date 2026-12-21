@@ -497,6 +497,14 @@ export const api = {
   cancelJobDrill: (jobId, drillId) => request('POST', `/jobs/${jobId}/drills/${drillId}/cancel`, {}),
   // A Job's drill schedule alone, from the Disaster Recovery page (#855).
   updateJobDrillSchedule: (jobId, schedule) => request('PUT', `/jobs/${jobId}/drill-schedule`, { drill_schedule: schedule }),
+  // Drill Targets (#856): containers whose data every drill into them
+  // replaces. Listed by getRecoveryDrills as drill_targets.
+  addDrillTarget: (containerName, dbKind) =>
+    request('POST', '/recovery/drill-targets', { container_name: containerName, db_kind: dbKind, confirm: true }, { timeoutMs: TEST_TIMEOUT_MS }),
+  deleteDrillTarget: (id) => request('DELETE', `/recovery/drill-targets/${id}`),
+  // Database containers with whether each can be a Drill Target, and why not.
+  // Both ask Docker (up to 30 s; the server allows 45 s), so they wait 60 s.
+  getDrillTargetCandidates: () => request('GET', '/recovery/drill-targets/candidates', null, { timeoutMs: TEST_TIMEOUT_MS }),
   // Disaster recovery: audit configured storage/job-item paths against this
   // server's filesystem, then remap the ones that no longer exist.
   pathAudit: () => request('GET', '/recovery/path-audit'),

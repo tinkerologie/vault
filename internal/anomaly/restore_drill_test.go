@@ -199,3 +199,24 @@ func TestReconcileRestoreDrillsResolvesRemovedItems(t *testing.T) {
 	var nilEv *Evaluator
 	nilEv.ReconcileRestoreDrills()
 }
+
+// A drill target left changed raises the Anomaly even when the drill was
+// cancelled: the target needs the operator either way (#856).
+func TestCancelledDrillStillRaisesATargetLeftChanged(t *testing.T) {
+	d := openTestDB(t)
+	rec := &recordingNotifier{}
+	ev := newNotifyEvaluator(t, d, rec)
+	jobID, _ := seedJobAndRun(t, d)
+	failed := drillItem("postgres", "postgres", db.DrillItemFailed)
+	failed.DesignatedContainer, failed.TargetCleanupFailed = "pg-drill", true
+	failed.ErrorSummary = "Putting the drill target pg-drill back failed"
+	run := drillRun(jobID, failed, drillItem("mysql", "mysql", db.DrillItemFailed))
+	run.Status = db.DrillStatusCancelled
+	ev.ObserveRestoreDrill(run)
+	if _, ok := openDrillAnomaly(t, d, jobID, "postgres"); !ok {
+		t.Fatal("a target left changed raised no Anomaly")
+	}
+	if _, ok := openDrillAnomaly(t, d, jobID, "mysql"); ok {
+		t.Fatal("a cancelled drill raised an Anomaly for an ordinary failure")
+	}
+}

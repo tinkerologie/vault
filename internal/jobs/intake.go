@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -94,7 +95,7 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 	}
 	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, checkMutation(job, items))
 	if err != nil {
-		return db.Job{}, nil, channelSelectionError(err)
+		return db.Job{}, nil, saveError(err)
 	}
 	i.applyEffects()
 	return saved, savedItems, nil
@@ -159,17 +160,21 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 		return db.Job{}, nil, ErrJobNotFound
 	}
 	if err != nil {
-		return db.Job{}, nil, channelSelectionError(err)
+		return db.Job{}, nil, saveError(err)
 	}
 	i.applyEffects()
 	return saved, savedItems, nil
 }
 
-// channelSelectionError reports a Notification Channel selection naming a
-// missing channel as a validation error.
-func channelSelectionError(err error) error {
+// saveError reports a Notification Channel selection naming a
+// missing channel as a validation error, and so a container designated a
+// Drill Target after checkDrillTargets ran (the database refuses the item).
+func saveError(err error) error {
 	if errors.Is(err, db.ErrUnknownNotificationChannel) || errors.Is(err, db.ErrTooManyNotificationChannels) {
 		return invalidCause("notification_channel_ids", err, "%s", err.Error())
+	}
+	if errors.Is(err, db.ErrContainerIsDrillTarget) {
+		return invalidCause("items", err, "%s; remove it as a drill target in Disaster Recovery first", strings.TrimPrefix(err.Error(), "insert job item: "))
 	}
 	return err
 }
@@ -308,6 +313,9 @@ func (i *Intake) checkRequest(job *db.Job, items []db.JobItem) error {
 		return err
 	}
 	if err := validateDrillImageSettings(items); err != nil {
+		return err
+	}
+	if err := i.checkDrillTargets(items); err != nil {
 		return err
 	}
 	return i.checkFolderPaths(items)

@@ -757,6 +757,7 @@
           {
             "custom_image": "boolean",
             "db_engine": "string",
+            "designated_container": "string",
             "drill_run_id": "number",
             "duration_ms": "number",
             "error_summary": "string",
@@ -766,6 +767,7 @@
             "oom_killed": "boolean",
             "probe_detail": "string",
             "status": "string",
+            "target_changed": "boolean",
             "used_tag_fallback": "boolean"
           }
         ],
@@ -1107,6 +1109,7 @@
     "GET /api/v1/recovery/drills": {
       "shape": {
         "active": "null",
+        "drill_targets": [],
         "enabled": "boolean",
         "items": [],
         "jobs": []

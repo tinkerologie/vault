@@ -121,6 +121,19 @@ type Service struct {
 	// reapContainers removes throwaway drill containers a crash left
 	// behind (#794); nil when no container kind is wired.
 	reapContainers func(ctx context.Context) (int, error)
+	// restoreTarget puts back a Drill Target a crash left mid-drill (#856);
+	// nil when no container kind is wired.
+	restoreTarget func(ctx context.Context, rec engine.DrillTargetRecovery) error
+	// journalDir is the persistent directory for Drill Target recovery
+	// records ("" refuses drills into a Drill Target); journalEarlier are
+	// directories earlier records may be in.
+	journalDir     string
+	journalEarlier []string
+
+	// targetsMu guards heldTargets: the Drill Targets running drills hold,
+	// by name, with the number of holds.
+	targetsMu   sync.Mutex
+	heldTargets map[string]int
 
 	mu        sync.Mutex
 	active    *activeDrill
@@ -173,6 +186,7 @@ func (s *Service) stagingOverride() string {
 // cancelled, their staging is removed, and history past retention is pruned.
 // Call it once, before the API serves.
 func (s *Service) Startup(ctx context.Context) {
+	s.restoreInterruptedTargets(ctx)
 	if n, err := s.db.CleanupStaleRestoreDrillRuns(ctx); err != nil {
 		log.Printf("drill: marking interrupted Restore Drills: %v", err)
 	} else if n > 0 {
@@ -265,30 +279,66 @@ func (s *Service) Candidates(ctx context.Context, rp db.RestorePoint) ([]Candida
 		return nil, fmt.Errorf("reading the Backup Run of Restore Point %d: %w", rp.ID, err)
 	}
 	candidates := CandidatesFromRunLog(runLog, rp)
-	images := s.drillImages(ctx, rp.JobID)
+	images, targets := s.drillImages(ctx, rp.JobID)
+	var designated map[string]db.DrillTarget
+	var jobContainers engine.BackedUpContainers
+	if len(targets) > 0 {
+		designated, jobContainers = s.drillTargetFacts(ctx)
+	}
 	for i, c := range candidates {
-		if c.Type == "container" {
-			candidates[i].DrillImage = images[c.Name]
+		if c.Type != "container" {
+			continue
+		}
+		candidates[i].DrillImage = images[c.Name]
+		if name := targets[c.Name]; name != "" {
+			candidates[i].DrillTarget = name
+			candidates[i].target = designated[name]
+			candidates[i].jobContainers = jobContainers
 		}
 	}
 	return candidates, nil
+}
+
+// SettingDrillTarget is the Job item setting that names the Drill Target a
+// container's Database Dump is replayed into (#856).
+const SettingDrillTarget = "drill_target"
+
+// drillTargetFacts returns the designated Drill Targets by container name
+// and the name of every container any Job backs up. A read failure leaves
+// both empty, so a drill into a target is refused rather than run unchecked.
+func (s *Service) drillTargetFacts(ctx context.Context) (map[string]db.DrillTarget, engine.BackedUpContainers) {
+	targets, err := s.db.ListDrillTargets(ctx)
+	if err != nil {
+		log.Printf("drill: reading the drill targets: %v", err)
+		return nil, nil
+	}
+	items, err := s.db.ListJobItems(ctx)
+	if err != nil {
+		log.Printf("drill: reading the Job items: %v", err)
+		return nil, nil
+	}
+	byName := make(map[string]db.DrillTarget, len(targets))
+	for _, t := range targets {
+		byName[t.ContainerName] = t
+	}
+	return byName, engine.BackedUpContainersFromItems(items)
 }
 
 // SettingDrillImage is the Job item setting that names a container's custom
 // drill image (#855).
 const SettingDrillImage = "drill_image"
 
-// drillImages returns the custom drill images the Job's container items
-// name, by item name. A setting that is not a valid image reference is
-// ignored: Job validation refuses one, so it can only come from an older
-// row.
-func (s *Service) drillImages(ctx context.Context, jobID int64) map[string]string {
+// drillImages returns the custom drill images and Drill Targets (#856) the
+// Job's container items name, by item name. A setting that is not a valid
+// image reference or container name is ignored: Job validation refuses one,
+// so it can only come from an older row.
+func (s *Service) drillImages(ctx context.Context, jobID int64) (images, targets map[string]string) {
 	items, err := s.db.GetJobItemsContext(ctx, jobID)
 	if err != nil {
 		log.Printf("drill: reading the items of job %d: %v", jobID, err)
-		return nil
+		return nil, nil
 	}
-	out := map[string]string{}
+	images, targets = map[string]string{}, map[string]string{}
 	for _, it := range items {
 		if it.ItemType != "container" {
 			continue
@@ -297,13 +347,14 @@ func (s *Service) drillImages(ctx context.Context, jobID int64) map[string]strin
 		if err != nil {
 			continue
 		}
-		ref, _ := settings[SettingDrillImage].(string)
-		if ref == "" || engine.ValidateDrillImageRef(ref) != nil {
-			continue
+		if ref, _ := settings[SettingDrillImage].(string); ref != "" && engine.ValidateDrillImageRef(ref) == nil {
+			images[it.ItemName] = ref
 		}
-		out[it.ItemName] = ref
+		if name, _ := settings[SettingDrillTarget].(string); name != "" {
+			targets[it.ItemName] = name
+		}
 	}
-	return out
+	return images, targets
 }
 
 // Start begins a drill in the background and returns its running record. It
@@ -765,28 +816,45 @@ func (s *Service) drillItem(ctx context.Context, override string, rp db.RestoreP
 	// container (#794) must never do so while holding it.
 	releaseDest()
 
-	ws := Workspace{Dir: data, Item: c, RestorePoint: rp, DumpPath: dumpPath, Dump: listing.Dump, ServerDir: serverDir}
+	ws := Workspace{Dir: data, Item: c, RestorePoint: rp, DumpPath: dumpPath, Dump: listing.Dump, ServerDir: serverDir,
+		holdTarget: s.HoldDrillTarget, targetJournal: s}
 	var out []db.RestoreDrillItem
 	for _, p := range plans {
 		res := p.kind.Drill(itemCtx, ws, p.plan)
 		if res.Status == "" {
 			res = Result{Status: db.DrillItemFailed, Error: fmt.Sprintf("The %s drill reported no result", p.kind.Engine())}
 		}
-		// A guard stop overrides what the kind made of its cancelled ctx.
-		switch cause := context.Cause(itemCtx); {
-		case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
-			res = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), ImageRef: res.ImageRef, UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage}
-		case errors.Is(cause, errStagingMoved):
-			res = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted", ImageRef: res.ImageRef, CustomImage: res.CustomImage}
-		}
+		res = guardOverride(context.Cause(itemCtx), res)
 		out = append(out, db.RestoreDrillItem{
 			ItemName: c.Name, DBEngine: p.kind.Engine(), Status: res.Status, ImageRef: res.ImageRef,
-			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, OOMKilled: res.OOMKilled,
+			UsedTagFallback: res.UsedTagFallback, CustomImage: res.CustomImage, DesignatedContainer: res.DesignatedContainer, TargetChanged: res.TargetChanged, TargetCleanupFailed: res.TargetCleanupFailed, OOMKilled: res.OOMKilled,
 			ProbeDetail: sanitize(res.ProbeDetail, stage), ErrorSummary: sanitize(res.Error, stage),
 			DurationMS: elapsedMS(s.now().Sub(start)),
 		})
 	}
 	return append(out, extra...)
+}
+
+// guardOverride replaces what a kind made of its cancelled ctx with the guard
+// stop that cancelled it. A Drill Target that was not put back stays failed,
+// its warning first: the stop never hides it (#856).
+func guardOverride(cause error, res Result) Result {
+	var out Result
+	switch {
+	case errors.Is(cause, errLowSpace), errors.Is(cause, errSpaceUnknown), errors.Is(cause, errOverBudget):
+		out = Result{Status: db.DrillItemSkipped, Error: "Stopped: " + cause.Error(), UsedTagFallback: res.UsedTagFallback}
+	case errors.Is(cause, errStagingMoved):
+		out = Result{Status: db.DrillItemFailed, Error: "Stopped: " + errStagingMoved.Error() + "; the result was not trusted"}
+	default:
+		return res
+	}
+	out.ImageRef, out.CustomImage = res.ImageRef, res.CustomImage
+	out.DesignatedContainer, out.TargetChanged, out.TargetCleanupFailed = res.DesignatedContainer, res.TargetChanged, res.TargetCleanupFailed
+	if res.TargetCleanupFailed {
+		out.Status = db.DrillItemFailed
+		out.Error = res.Error + ". " + out.Error
+	}
+	return out
 }
 
 // planned is one applicable kind and its plan for an item.

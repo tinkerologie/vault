@@ -349,6 +349,9 @@ func insertJobItem(ctx context.Context, q jobSQL, item JobItem) (int64, error) {
 		item.JobID, item.ItemType, item.ItemName, item.ItemID, normalizeItemSettings(item.Settings), item.SortOrder, item.MissingSince,
 	)
 	if err != nil {
+		if strings.Contains(err.Error(), drillTargetClaimedMarker) {
+			return 0, fmt.Errorf("%s: %w", item.ItemName, ErrContainerIsDrillTarget)
+		}
 		return 0, err
 	}
 	return res.LastInsertId()

@@ -392,3 +392,17 @@ func TestMarkAutoCreatedEmpty(t *testing.T) {
 	_ = d.Close()
 	markAutoCreatedEmpty(d, true)
 }
+
+// Drill Target recovery records sit in the flash config directory, which
+// never moves while the daemon runs; the pool snapshot directory an earlier
+// build used is still scanned (#856).
+func TestDrillTargetJournalDirs(t *testing.T) {
+	dir, earlier := drillTargetJournalDirs("/mnt/cache/.vault/vault.db", "/boot/config/plugins/vault/vault.db")
+	if dir != "/boot/config/plugins/vault" || len(earlier) != 1 || earlier[0] != "/mnt/cache/.vault" {
+		t.Errorf("hybrid = %q %v", dir, earlier)
+	}
+	dir, earlier = drillTargetJournalDirs("", "/boot/config/plugins/vault/vault.db")
+	if dir != "/boot/config/plugins/vault" || len(earlier) != 0 {
+		t.Errorf("USB-direct = %q %v", dir, earlier)
+	}
+}
