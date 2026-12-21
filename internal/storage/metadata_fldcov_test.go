@@ -44,13 +44,13 @@ func TestBoundedMetadataRefusesEscapingS3Keys(t *testing.T) {
 }
 
 func TestBoundedMetadataNFSMountFailure(t *testing.T) {
-	originalMount := mountExport
-	t.Cleanup(func() { mountExport = originalMount })
-	mountExport = func(...string) ([]byte, error) { return nil, errors.New("fixture mount refused") }
+	sys := newTestNFSSystem(t)
+	sys.mount = func(...string) ([]byte, error) { return nil, errors.New("fixture mount refused") }
 	a, err := NewAdapterWithOptions("nfs", `{"host":"fixture","export":"/exports"}`, Options{MetadataProbeLimit: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
+	probedNFSAdapter(t, a).sys = sys
 	t.Cleanup(func() { CloseAdapter(a) })
 	if _, err := a.List("point"); err == nil {
 		t.Fatal("listing succeeded without a mounted export")

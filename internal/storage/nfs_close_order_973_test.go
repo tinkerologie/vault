@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -35,6 +36,7 @@ func (b *syncBuffer) String() string {
 // attempt and answers EBUSY, as umount does, while the test holds a file
 // handle open on the mount.
 type fakeNFSMount struct {
+	sys      *nfsSystem
 	handles  atomic.Int32
 	mu       sync.Mutex
 	attempts []bool // one per unmount attempt: true when it was refused as busy
@@ -43,20 +45,12 @@ type fakeNFSMount struct {
 
 func installFakeNFSMount(t *testing.T) *fakeNFSMount {
 	t.Helper()
-	waitNFSCleanupIdle(t)
 	f := &fakeNFSMount{logs: &syncBuffer{}}
-	origMount, origUnmount := mountExport, unmountExport
 	log.SetOutput(f.logs)
-	t.Cleanup(func() {
-		waitNFSCleanupIdle(t)
-		mountExport, unmountExport = origMount, origUnmount
-		log.SetOutput(os.Stderr)
-		pendingNFSMu.Lock()
-		pendingNFSUnmounts = nil
-		pendingNFSMu.Unlock()
-	})
-	mountExport = func(...string) ([]byte, error) { return nil, errors.New("mount refused in test") }
-	unmountExport = func(string) error {
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	// Registered after the log reset, so it stops the system first.
+	f.sys = newTestNFSSystem(t)
+	f.sys.unmount = func(context.Context, string) error {
 		busy := f.handles.Load() > 0
 		f.mu.Lock()
 		f.attempts = append(f.attempts, busy)
@@ -69,6 +63,14 @@ func installFakeNFSMount(t *testing.T) *fakeNFSMount {
 	return f
 }
 
+// newAdapter returns a pre-mounted adapter that runs on the fake.
+func (f *fakeNFSMount) newAdapter(t *testing.T) (*NFSAdapter, string) {
+	t.Helper()
+	a, dir := newPreMountedNFSAdapter(t)
+	a.sys = f.sys
+	return a, dir
+}
+
 func (f *fakeNFSMount) unmounts() []bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -79,7 +81,7 @@ func (f *fakeNFSMount) unmounts() []bool {
 // busy, and that no unmount warning was logged.
 func (f *fakeNFSMount) assertCleanUnmount(t *testing.T, a *NFSAdapter) {
 	t.Helper()
-	waitNFSCleanupIdle(t)
+	f.sys.waitIdle(t)
 	if got := f.unmounts(); len(got) != 1 || got[0] {
 		t.Errorf("unmount attempts (true = refused as busy) = %v; want one that succeeded", got)
 	}
@@ -98,7 +100,7 @@ func (f *fakeNFSMount) assertCleanUnmount(t *testing.T, a *NFSAdapter) {
 // failing as busy and logging a warning.
 func TestNFSCloseDuringWriteUnmountsOnceTheWriteEnds(t *testing.T) {
 	f := installFakeNFSMount(t)
-	a, _ := newPreMountedNFSAdapter(t)
+	a, _ := f.newAdapter(t)
 
 	pr, pw := io.Pipe()
 	// The write's file handle is open until its source ends: the local
@@ -140,7 +142,7 @@ func (r *endNotifyingReader) Read(p []byte) (int, error) {
 // A reader the adapter handed out holds the mount until it is closed.
 func TestNFSCloseWithAnOpenReaderUnmountsWhenItCloses(t *testing.T) {
 	f := installFakeNFSMount(t)
-	a, dir := newPreMountedNFSAdapter(t)
+	a, dir := f.newAdapter(t)
 	if err := os.WriteFile(dir+"/data.tar", []byte("payload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +170,7 @@ func TestNFSCloseWithAnOpenReaderUnmountsWhenItCloses(t *testing.T) {
 		f.mu.Lock()
 		f.attempts = nil
 		f.mu.Unlock()
-		a, dir = newPreMountedNFSAdapter(t)
+		a, dir = f.newAdapter(t)
 		if err := os.WriteFile(dir+"/data.tar", []byte("payload"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -178,7 +180,7 @@ func TestNFSCloseWithAnOpenReaderUnmountsWhenItCloses(t *testing.T) {
 // An unmount that genuinely fails, with nothing of Vault's open, still warns.
 func TestNFSCloseStillWarnsWhenTheUnmountFails(t *testing.T) {
 	f := installFakeNFSMount(t)
-	a, _ := newPreMountedNFSAdapter(t)
+	a, _ := f.newAdapter(t)
 	f.handles.Add(1) // held by something outside the adapter
 	if err := a.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -194,7 +196,7 @@ func TestNFSCloseStillWarnsWhenTheUnmountFails(t *testing.T) {
 // write ends rather than being unmounted under it.
 func TestNFSCloseOvertakingAMountCallWaitsForTheWrite(t *testing.T) {
 	f := installFakeNFSMount(t)
-	a, _ := newPreMountedNFSAdapter(t)
+	a, _ := f.newAdapter(t)
 
 	pr, pw := io.Pipe()
 	f.handles.Add(1)
@@ -238,7 +240,7 @@ func TestNFSCloseOvertakingAMountCallWaitsForTheWrite(t *testing.T) {
 // Close right after it unmounts at once.
 func TestNFSFailedReadDoesNotHoldTheMount(t *testing.T) {
 	f := installFakeNFSMount(t)
-	a, _ := newPreMountedNFSAdapter(t)
+	a, _ := f.newAdapter(t)
 	if _, err := a.Read("missing.tar"); err == nil {
 		t.Fatal("Read of a missing file succeeded")
 	}
@@ -254,12 +256,12 @@ func TestNFSFailedReadDoesNotHoldTheMount(t *testing.T) {
 // left to that operation, which unmounts when it ends.
 func TestNFSDeferredUnmountDoesNotRunUnderALateOperation(t *testing.T) {
 	f := installFakeNFSMount(t)
-	mountExport = func(...string) ([]byte, error) { return nil, nil }
+	f.sys.mountContext = func(context.Context, ...string) ([]byte, error) { return nil, nil }
 	for range 30 {
 		f.mu.Lock()
 		f.attempts = nil
 		f.mu.Unlock()
-		a, _ := newPreMountedNFSAdapter(t)
+		a, _ := f.newAdapter(t)
 
 		startWrite := func() (*io.PipeWriter, chan error) {
 			pr, pw := io.Pipe()
@@ -303,7 +305,7 @@ func TestNFSDeferredUnmountDoesNotRunUnderALateOperation(t *testing.T) {
 		_ = pwB.CloseWithError(errors.New("upload cancelled"))
 		<-doneB
 		_ = a.Close()
-		waitNFSCleanupIdle(t)
+		f.sys.waitIdle(t)
 		for _, busy := range f.unmounts() {
 			if busy {
 				t.Fatalf("unmount attempts (true = refused as busy) = %v; want none while B writes", f.unmounts())

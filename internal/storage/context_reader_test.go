@@ -1251,12 +1251,10 @@ func TestWebDAVAdapter_MergedContextPreservesNonCancelError(t *testing.T) {
 }
 
 func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
-	origMountCtx := mountExportContext
-	t.Cleanup(func() { mountExportContext = origMountCtx })
-
+	sys := newTestNFSSystem(t)
 	var calls atomic.Int32
 	entered := make(chan struct{}, 2)
-	mountExportContext = func(ctx context.Context, args ...string) ([]byte, error) {
+	sys.mountContext = func(ctx context.Context, args ...string) ([]byte, error) {
 		calls.Add(1)
 		entered <- struct{}{}
 		<-ctx.Done()
@@ -1267,6 +1265,7 @@ func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.sys = sys
 
 	// Pre-cancelled context does not invoke mount at all.
 	preCtx, preCancel := context.WithCancel(t.Context())
@@ -1284,7 +1283,7 @@ func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
 		t.Errorf("runNFSCommandContext(pre-cancelled) = %v, want context.Canceled", err)
 	}
 	if calls.Load() != 0 {
-		t.Errorf("mountExportContext calls on pre-cancelled ctx = %d, want 0", calls.Load())
+		t.Errorf("mountContext calls on pre-cancelled ctx = %d, want 0", calls.Load())
 	}
 
 	// runNFSCommandContext aborts a slow subprocess on ctx cancellation.
@@ -1329,13 +1328,12 @@ func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
 		}
 	}
 
-	// Legacy mountExport seam also honors cancellable contexts (both success and cancel).
-	mountExportContext = nil
-	origMount := mountExport
-	t.Cleanup(func() { mountExport = origMount })
+	// A mount that ignores its context also honors cancellable contexts
+	// (both success and cancel). The adapter is idle again, so the fake can
+	// be swapped.
 	t.Setenv("TMPDIR", t.TempDir())
 	legacyDir := make(chan string, 1)
-	mountExport = func(args ...string) ([]byte, error) {
+	sys.mount = func(args ...string) ([]byte, error) {
 		dir := args[len(args)-1]
 		select {
 		case legacyDir <- dir:
@@ -1346,11 +1344,11 @@ func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
 	legCtx, legCancel := context.WithCancel(t.Context())
 	defer legCancel()
 	if _, err := a.readyContext(legCtx); err == nil {
-		t.Error("expected refused mount error from legacy mountExport")
+		t.Error("expected refused mount error from the context-less mount")
 	}
 	blockEntered := make(chan struct{})
 	blockRelease := make(chan struct{})
-	mountExport = func(args ...string) ([]byte, error) {
+	sys.mount = func(args ...string) ([]byte, error) {
 		close(blockEntered)
 		<-blockRelease
 		return nil, errors.New("late")
@@ -1361,7 +1359,7 @@ func TestNFSAdapter_ReadyContextCancelAbortsMount(t *testing.T) {
 	<-blockEntered
 	bCancel()
 	if err := <-bDone; !errors.Is(err, context.Canceled) {
-		t.Errorf("legacy mountExport cancel = %v, want context.Canceled", err)
+		t.Errorf("context-less mount cancel = %v, want context.Canceled", err)
 	}
 	close(blockRelease)
 }
@@ -1510,36 +1508,20 @@ func TestMiddleware_AdditionalContextBranches(t *testing.T) {
 }
 
 func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
-	origCtxMount := mountExportContext
-	origMount := mountExport
-	origUnmount := unmountExport
-	pendingNFSMu.Lock()
-	origPending := append([]string(nil), pendingNFSUnmounts...)
-	pendingNFSUnmounts = nil
-	pendingNFSMu.Unlock()
-	t.Cleanup(func() {
-		mountExportContext = origCtxMount
-		mountExport = origMount
-		unmountExport = origUnmount
-		pendingNFSMu.Lock()
-		pendingNFSUnmounts = origPending
-		pendingNFSMu.Unlock()
-	})
-
-	// Case 1: ctx cancels right as mountExportContext succeeds (nil err): caller returns
+	// Case 1: ctx cancels right as the mount succeeds (nil err): caller returns
 	// immediately without waiting on slow unmount, while background cleanup retries failures.
-	t.Run("mountExportContext completes as ctx cancels", func(t *testing.T) {
+	t.Run("mount completes as ctx cancels", func(t *testing.T) {
+		sys := newTestNFSSystem(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		unmountStarted := make(chan struct{})
 		releaseUnmount := make(chan struct{})
 		unmounted := make(chan string, 2)
 		unmountAttempts := 0
-		mountExport = nil
-		mountExportContext = func(context.Context, ...string) ([]byte, error) {
+		sys.mountContext = func(context.Context, ...string) ([]byte, error) {
 			cancel()
 			return nil, nil
 		}
-		unmountExport = func(dir string) error {
+		sys.unmount = func(_ context.Context, dir string) error {
 			unmountAttempts++
 			if unmountAttempts == 1 {
 				close(unmountStarted)
@@ -1554,6 +1536,7 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		a.sys = sys
 		defer func() { _ = a.Close() }()
 		if _, err := a.ListContext(ctx, ""); !errors.Is(err, context.Canceled) {
 			t.Fatalf("ListContext err = %v, want context.Canceled", err)
@@ -1562,43 +1545,36 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 		<-unmountStarted
 		close(releaseUnmount)
 
-		// Wait until failed unmount is retained in pendingNFSUnmounts, then retry via CleanupPendingNFSMounts.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			pendingNFSMu.Lock()
-			n := len(pendingNFSUnmounts)
-			cleaning := pendingNFSCleaning
-			pendingNFSMu.Unlock()
-			if n > 0 && !cleaning {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
+		// Wait until the failed unmount is retained as pending, then retry it.
+		sys.waitIdle(t)
+		if len(sys.pendingDirs()) == 0 {
+			t.Fatal("the failed unmount was not kept for retry")
 		}
-		CleanupPendingNFSMounts()
+		sys.cleanupPending(nil)
 		select {
 		case dir := <-unmounted:
 			if dir == "" {
 				t.Fatal("expected non-empty dir")
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for CleanupPendingNFSMounts retry")
+			t.Fatal("timed out waiting for the pending unmount retry")
 		}
 	})
 
-	// Case 2: legacy mountExport finishes nil AFTER <-ctx.Done() -> cleaned asynchronously via unmountExport/pendingNFSUnmounts.
-	t.Run("late mountExport completion after cancel is unmounted", func(t *testing.T) {
+	// Case 2: a context-less mount finishes nil AFTER <-ctx.Done() -> cleaned asynchronously via unmount and the pending list.
+	t.Run("late mount completion after cancel is unmounted", func(t *testing.T) {
+		sys := newTestNFSSystem(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		started := make(chan struct{})
 		release := make(chan struct{})
 		doneCleanup := make(chan string, 1)
-		mountExportContext = nil
-		mountExport = func(args ...string) ([]byte, error) {
+		sys.mount = func(args ...string) ([]byte, error) {
 			close(started)
 			<-release
 			return nil, nil
 		}
 		unmountAttempts := 0
-		unmountExport = func(dir string) error {
+		sys.unmount = func(_ context.Context, dir string) error {
 			unmountAttempts++
 			if unmountAttempts == 1 {
 				doneCleanup <- dir
@@ -1612,6 +1588,7 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		a.sys = sys
 		defer func() { _ = a.Close() }()
 
 		errCh := make(chan error, 1)
@@ -1630,33 +1607,28 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 		if dir1 == "" {
 			t.Fatal("expected late unmount attempt on dir")
 		}
-		// Poll briefly until recordPendingNFSUnmount runs, then CleanupPendingNFSMounts retries it.
+		// Poll briefly until recordPending runs, then a cleanup retries it.
 		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			pendingNFSMu.Lock()
-			n := len(pendingNFSUnmounts)
-			pendingNFSMu.Unlock()
-			if n > 0 {
-				break
-			}
+		for time.Now().Before(deadline) && len(sys.pendingDirs()) == 0 {
 			time.Sleep(5 * time.Millisecond)
 		}
-		CleanupPendingNFSMounts()
+		sys.cleanupPending(nil)
 		dir2 := <-doneCleanup
 		if dir2 != dir1 {
-			t.Fatalf("CleanupPendingNFSMounts dir = %q, want %q", dir2, dir1)
+			t.Fatalf("pending retry dir = %q, want %q", dir2, dir1)
 		}
 	})
 
 	// Case 3: a mount queued while a cleanup sweep is already in flight is picked up in a follow-up pass without retrying failed ones.
 	t.Run("mid-sweep queued mount triggers single follow-up pass", func(t *testing.T) {
+		sys := newTestNFSSystem(t)
 		first := t.TempDir()
 		second := t.TempDir()
 		firstStarted := make(chan struct{})
 		releaseFirst := make(chan struct{})
 		secondDone := make(chan string, 1)
 		var firstCalls int
-		unmountExport = func(dir string) error {
+		sys.unmount = func(_ context.Context, dir string) error {
 			if dir == first {
 				firstCalls++
 				if firstCalls == 1 {
@@ -1669,12 +1641,12 @@ func TestNFSAdapter_CancelCleansCompletedOrLateMount(t *testing.T) {
 			return nil
 		}
 
-		recordPendingNFSUnmount(first)
-		triggerPendingNFSCleanup()
+		sys.recordPending(first)
+		sys.triggerCleanup()
 		<-firstStarted
 		// Queue second while first's sweep is active.
-		recordPendingNFSUnmount(second)
-		triggerPendingNFSCleanup()
+		sys.recordPending(second)
+		sys.triggerCleanup()
 		close(releaseFirst)
 
 		select {

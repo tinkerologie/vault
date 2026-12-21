@@ -182,22 +182,22 @@ func TestNFSMountRejectsProtectedTempDir514(t *testing.T) {
 // A base path that names a symlink inside the export to a protected host
 // directory is refused, and the export is unmounted again. The fake mount
 // only plants the symlink: nothing is written through it. Not parallel: it
-// swaps the mount seams.
+// sets TMPDIR.
 func TestNFSMountRejectsSymlinkedBasePath514(t *testing.T) {
-	origMount, origUnmount := mountExport, unmountExport
-	t.Cleanup(func() { mountExport, unmountExport = origMount, origUnmount })
+	sys := newTestNFSSystem(t)
 	t.Setenv("TMPDIR", t.TempDir())
 	unmounted := ""
-	mountExport = func(args ...string) ([]byte, error) {
+	sys.mount = func(args ...string) ([]byte, error) {
 		target := args[len(args)-1]
 		return nil, os.Symlink("/usr", filepath.Join(target, "link"))
 	}
-	unmountExport = func(dir string) error { unmounted = dir; return nil }
+	sys.unmount = func(_ context.Context, dir string) error { unmounted = dir; return nil }
 
 	n, err := NewNFSAdapter(NFSConfig{Host: "nas.invalid", Export: "/export", Version: "4", BasePath: "link/local/emhttp"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.sys = sys
 	if err := n.mountContext(context.Background()); err == nil || !strings.Contains(err.Error(), "protected") {
 		t.Fatalf("mount = %v, want a protected-path refusal", err)
 	}
@@ -206,10 +206,11 @@ func TestNFSMountRejectsSymlinkedBasePath514(t *testing.T) {
 	}
 
 	// A safe base path inside the export mounts normally.
-	mountExport = func(args ...string) ([]byte, error) {
+	sys.mount = func(args ...string) ([]byte, error) {
 		return nil, os.Mkdir(filepath.Join(args[len(args)-1], "vault"), 0o755)
 	}
 	ok, _ := NewNFSAdapter(NFSConfig{Host: "nas.invalid", Export: "/export", Version: "4", BasePath: "vault"})
+	ok.sys = sys
 	if err := ok.mountContext(context.Background()); err != nil || !ok.mounted {
 		t.Fatalf("safe mount = %v (mounted %v)", err, ok.mounted)
 	}
@@ -218,17 +219,16 @@ func TestNFSMountRejectsSymlinkedBasePath514(t *testing.T) {
 
 // When the cleanup of a refused mount cannot unmount, the error says so and
 // Close retries the unmount later instead of forgetting the mount point.
-// Not parallel: it swaps the mount seams.
+// Not parallel: it sets TMPDIR.
 func TestNFSRefusedMountUnmountFailureIsRetried514(t *testing.T) {
-	origMount, origUnmount := mountExport, unmountExport
-	t.Cleanup(func() { mountExport, unmountExport = origMount, origUnmount })
+	sys := newTestNFSSystem(t)
 	t.Setenv("TMPDIR", t.TempDir())
-	mountExport = func(args ...string) ([]byte, error) {
+	sys.mount = func(args ...string) ([]byte, error) {
 		return nil, os.Symlink("/usr", filepath.Join(args[len(args)-1], "link"))
 	}
 	var unmounts []string
 	fail := true
-	unmountExport = func(dir string) error {
+	sys.unmount = func(_ context.Context, dir string) error {
 		unmounts = append(unmounts, dir)
 		if fail {
 			return os.ErrPermission
@@ -240,6 +240,7 @@ func TestNFSRefusedMountUnmountFailureIsRetried514(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.sys = sys
 	err = n.mountContext(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "protected") || !strings.Contains(err.Error(), "after refused mount") {
 		t.Fatalf("mount = %v, want the refusal and the unmount failure", err)
@@ -268,11 +269,10 @@ func TestNFSRefusedMountUnmountFailureIsRetried514(t *testing.T) {
 // A symlink in the export must not make any other host directory the root, even
 // one that is not a protected system tree.
 func TestNFSMountRejectsBaseEscapingExport(t *testing.T) {
-	origMount, origUnmount := mountExport, unmountExport
-	t.Cleanup(func() { mountExport, unmountExport = origMount, origUnmount })
+	sys := newTestNFSSystem(t)
 	t.Setenv("TMPDIR", t.TempDir())
 	outside := t.TempDir()
-	mountExport = func(args ...string) ([]byte, error) {
+	sys.mount = func(args ...string) ([]byte, error) {
 		target := args[len(args)-1]
 		if err := os.Mkdir(filepath.Join(target, "inside"), 0o750); err != nil {
 			return nil, err
@@ -280,13 +280,14 @@ func TestNFSMountRejectsBaseEscapingExport(t *testing.T) {
 		return nil, os.Symlink(outside, filepath.Join(target, "link"))
 	}
 	unmounted := ""
-	unmountExport = func(dir string) error { unmounted = dir; return nil }
+	sys.unmount = func(_ context.Context, dir string) error { unmounted = dir; return nil }
 
 	for _, base := range []string{"link", "link/new/sub"} {
 		n, err := NewNFSAdapter(NFSConfig{Host: "nas.invalid", Export: "/e", BasePath: base})
 		if err != nil {
 			t.Fatal(err)
 		}
+		n.sys = sys
 		if err := n.mountContext(context.Background()); err == nil || !strings.Contains(err.Error(), "outside the mounted export") {
 			t.Fatalf("%s: mount = %v", base, err)
 		}
@@ -299,6 +300,7 @@ func TestNFSMountRejectsBaseEscapingExport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		n.sys = sys
 		if err := n.mountContext(context.Background()); err != nil {
 			t.Fatalf("%q: legitimate base refused: %v", base, err)
 		}
@@ -323,20 +325,20 @@ func TestCheckBaseWithinMountErrors(t *testing.T) {
 // An NFS server can replace the base with a symlink after the first mount. Every
 // operation re-checks containment, so the swap cannot reach host files.
 func TestNFSOperationsRecheckBaseAfterMount(t *testing.T) {
-	origMount, origUnmount := mountExport, unmountExport
-	t.Cleanup(func() { mountExport, unmountExport = origMount, origUnmount })
+	sys := newTestNFSSystem(t)
 	t.Setenv("TMPDIR", t.TempDir())
 	var exportDir string
-	mountExport = func(args ...string) ([]byte, error) {
+	sys.mount = func(args ...string) ([]byte, error) {
 		exportDir = args[len(args)-1]
 		return nil, os.MkdirAll(filepath.Join(exportDir, "base"), 0o750)
 	}
-	unmountExport = func(string) error { return nil }
+	sys.unmount = func(context.Context, string) error { return nil }
 
 	n, err := NewNFSAdapter(NFSConfig{Host: "nas.invalid", Export: "/e", BasePath: "base"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.sys = sys
 	t.Cleanup(func() { _ = n.Close() })
 	if err := n.Write("ok.txt", strings.NewReader("x")); err != nil {
 		t.Fatalf("write before the swap: %v", err)

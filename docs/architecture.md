@@ -163,6 +163,7 @@ make deps                # Download and tidy Go modules
 make build-local         # Build Linux/amd64 by default; GOOS/GOARCH can override
 make test                # Run all unit tests
 make test-short          # Run short tests only
+make test-race-nfs       # Repeat the NFS adapter tests under the race detector
 make test-coverage       # Generate coverage.out and coverage.html
 make lint                # Run golangci-lint
 make security-check      # Run gosec, govulncheck, and go mod verify
