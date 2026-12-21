@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -376,5 +377,55 @@ func TestMarkMissingDedupParentsSkipsWhatItCannotCheck(t *testing.T) {
 
 	if noManifest.missingParents != nil || unopenable.missingParents != nil {
 		t.Fatalf("missingParents = %v, %v; want none", noManifest.missingParents, unopenable.missingParents)
+	}
+}
+
+// TestMarkMissingDedupParentsCountsOnlyNotFound: only a parent manifest the
+// repository does not hold is missing. A manifest that cannot be read for
+// another reason (here a chunk that is not a manifest) is left to delivery,
+// which reports it, instead of silently forcing a full capture.
+func TestMarkMissingDedupParentsCountsOnlyNotFound(t *testing.T) {
+	r, d, _ := setupTestRunner(t)
+	r.serverKey = bytes.Repeat([]byte{0x42}, 32)
+	dest := createLocalDestWithMode(t, d, "mark-dedup", filepath.Join(t.TempDir(), "d"), true)
+	srcDir := makeTestFolderSource(t, map[string]string{"a.txt": "v1"})
+	jobID, err := d.CreateJob(db.Job{Name: "mark-parent", Enabled: true, BackupTypeChain: "full",
+		Compression: "none", RetentionCount: 10, StorageDestID: dest.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "data", ItemID: srcDir,
+		Settings: `{"path":"` + srcDir + `"}`}); err != nil {
+		t.Fatal(err)
+	}
+	r.RunJobManual(jobID)
+	rp, err := d.GetLastRestorePointForDest(jobID, dest.ID)
+	if err != nil {
+		t.Fatalf("GetLastRestorePointForDest: %v", err)
+	}
+	manifest, ok := resolveManifestID(rp, "data")
+	if !ok {
+		t.Fatalf("restore point has no manifest: %s", rp.Metadata)
+	}
+	var dataChunk []byte
+	if err := d.QueryRowDedup(context.Background(), `SELECT chunk_id FROM dedup_chunks WHERE storage_id = ? AND chunk_id != ? LIMIT 1`,
+		[]any{dest.ID, manifest[:]}, &dataChunk); err != nil {
+		t.Fatalf("find a data chunk: %v", err)
+	}
+	parentOn := func(id string) *fanoutTarget {
+		return &fanoutTarget{dest: dest, bt: backupTypeResult{BackupType: "incremental",
+			ParentRP: &db.RestorePoint{ID: rp.ID, Metadata: `{"item_manifests":{"data":"` + id + `"}}`}}}
+	}
+	unreadable := parentOn(hex.EncodeToString(dataChunk))
+	missing := parentOn(strings.Repeat("ab", 32))
+	items := []db.JobItem{{ItemType: "folder", ItemName: "data"}}
+
+	r.markMissingDedupParents(context.Background(), 1, []*fanoutTarget{unreadable, missing}, items)
+
+	if unreadable.missingParents["data"] {
+		t.Error("a parent manifest that cannot be decoded was counted as missing")
+	}
+	if !missing.missingParents["data"] {
+		t.Error("a parent manifest the repository does not hold was not counted as missing")
 	}
 }

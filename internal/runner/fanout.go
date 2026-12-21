@@ -2,9 +2,12 @@ package runner
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"maps"
 	"path/filepath"
@@ -1365,26 +1368,33 @@ func (r *Runner) markMissingDedupParents(ctx context.Context, runID int64, healt
 				ids[item.ItemName] = id
 			}
 		}
-		if len(ids) == 0 {
+		if len(ids) > 0 {
+			r.markMissingDedupParentsOn(ctx, runID, t, ids)
+		}
+	}
+}
+
+// markMissingDedupParentsOn checks one target's parent manifests. Only a
+// manifest the repository does not hold is missing; any other read error is
+// left to delivery, which opens the repository again and reports it.
+func (r *Runner) markMissingDedupParentsOn(ctx context.Context, runID int64, t *fanoutTarget, ids map[string]dedup.ID) {
+	getManifest, closeRepo, err := r.OpenDedupManifestsContext(ctx, t.dest)
+	if err != nil {
+		return
+	}
+	defer closeRepo()
+	for name, id := range ids {
+		_, gErr := getManifest(id)
+		if gErr == nil || (!errors.Is(gErr, sql.ErrNoRows) && !errors.Is(gErr, fs.ErrNotExist)) {
 			continue
 		}
-		getManifest, closeRepo, err := r.OpenDedupManifestsContext(ctx, t.dest)
-		if err != nil {
-			// Delivery opens the repository again and reports the failure.
-			continue
+		if t.missingParents == nil {
+			t.missingParents = make(map[string]bool)
 		}
-		for name, id := range ids {
-			if _, gErr := getManifest(id); gErr != nil {
-				if t.missingParents == nil {
-					t.missingParents = make(map[string]bool)
-				}
-				t.missingParents[name] = true
-				r.runLog(runID, runLogLevelWarn,
-					fmt.Sprintf("Parent manifest for %s is missing on %q; capturing it in full", name, t.dest.Name),
-					map[string]any{"item_name": name, "destination": t.dest.Name, "error": redactStorageError(gErr.Error())})
-			}
-		}
-		closeRepo()
+		t.missingParents[name] = true
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Parent manifest for %s is missing on %q; capturing it in full", name, t.dest.Name),
+			map[string]any{"item_name": name, "destination": t.dest.Name, "error": redactStorageError(gErr.Error())})
 	}
 }
 
