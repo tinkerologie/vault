@@ -4,10 +4,16 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/maintlock"
 )
+
+// probeStaleDestination checks that a stale Destination is reachable before
+// its lock is taken. A variable only so tests can change state mid-probe.
+var probeStaleDestination = preflight
 
 // enforceStaleDestinationRetention applies the Job's retention policy to each
 // Destination that still holds the Job's Restore Points but is no longer one
@@ -24,61 +30,169 @@ import (
 // holds it. A Destination that is deleted, read-only, unhealthy or unreachable
 // is skipped with a run-log line; nothing here can fail the run.
 //
-// currentDestIDs are the run's targets. The Job is re-read so a Destination
-// attached during the run counts as current too.
+// currentDestIDs are the run's targets; the Job's own Destinations, re-read
+// from the database, count as current too.
 func (r *Runner) enforceStaleDestinationRetention(ctx context.Context, jobID, runID int64, currentDestIDs []int64) {
 	job, err := r.db.GetJobContext(ctx, jobID)
 	if err != nil {
 		log.Printf("runner: stale-destination retention for job %d: read job: %v", jobID, err)
 		return
 	}
-	if job.IsLegacyHistory() {
+	if !staleRetentionApplies(job) {
 		return
 	}
-	ltr := ltrPolicyFromJob(job)
-	keepCount, keepDays := job.RetentionCount, job.RetentionDays
-	if !ltr.IsActive() && keepCount <= 0 && keepDays <= 0 {
-		return
-	}
-
-	current := make(map[int64]struct{}, len(currentDestIDs)+1+len(job.SecondaryDestinations))
-	for _, id := range currentDestIDs {
-		current[id] = struct{}{}
-	}
-	current[job.StorageDestID] = struct{}{}
-	for _, sd := range job.SecondaryDestinations {
-		current[sd.StorageDestID] = struct{}{}
-	}
-
 	holding, err := r.db.ListRestorePointDestIDsForJob(ctx, jobID)
 	if err != nil {
 		log.Printf("runner: stale-destination retention for job %d: %v", jobID, err)
 		return
 	}
-	var stale []int64
-	for _, id := range holding {
-		if _, ok := current[id]; !ok {
-			stale = append(stale, id)
+	for _, destID := range holding {
+		if ctx.Err() != nil {
+			return
+		}
+		if !isCurrentDestination(job, currentDestIDs, destID) {
+			r.pruneStaleDestination(ctx, jobID, runID, destID, currentDestIDs)
 		}
 	}
-	if len(stale) == 0 {
+}
+
+// staleRetentionApplies reports whether the Job has a retention policy that
+// stale-Destination retention may enforce.
+func staleRetentionApplies(job db.Job) bool {
+	return !job.IsLegacyHistory() &&
+		(ltrPolicyFromJob(job).IsActive() || job.RetentionCount > 0 || job.RetentionDays > 0)
+}
+
+// isCurrentDestination reports whether destID is one of the run's targets or
+// one of the Job's Destinations.
+func isCurrentDestination(job db.Job, currentDestIDs []int64, destID int64) bool {
+	if destID == job.StorageDestID || slices.Contains(currentDestIDs, destID) {
+		return true
+	}
+	for _, sd := range job.SecondaryDestinations {
+		if sd.StorageDestID == destID {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneStaleDestination prunes one stale Destination's points for the Job.
+//
+// The Destination is chosen and probed before its lock is taken, and the Job
+// can be edited or the Destination deleted meanwhile. So once the lock is
+// held, the Job and the Destination are read again, the policy and the points
+// come from that read, and the same check runs again before each point is
+// deleted, all under the one lock.
+func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID int64, currentDestIDs []int64) {
+	skip := func(name, reason string) {
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Retention skipped %s, which still holds Restore Points of this Job but is no longer one of its Destinations: %s", name, reason),
+			map[string]any{"storage_dest_id": destID, "reason": reason})
+	}
+	const gone = "the Destination no longer exists"
+
+	probed, err := r.db.GetStorageDestination(destID)
+	if err != nil {
+		skip(fmt.Sprintf("Destination #%d", destID), gone)
+		return
+	}
+	name := fmt.Sprintf("%q", probed.Name)
+	switch {
+	case probed.IsReadOnlyLegacy():
+		skip(name, "the Destination is read-only")
+		return
+	case r.breaker.IsOpen(probed) || probed.LastHealthCheckStatus == "failed":
+		skip(name, "the Destination is unhealthy")
+		return
+	}
+	if err := probeStaleDestination(ctx, probed, r.backgroundWork.Go); err != nil {
+		skip(name, "the Destination is unreachable: "+redactStorageError(err.Error()))
 		return
 	}
 
+	release, claimed := maintlock.TryExclusiveDestination(r.db, destID)
+	if !claimed {
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Retention deferred on %s: another operation holds the Destination; its old Restore Points are pruned after a later run", name),
+			map[string]any{"storage_dest_id": destID})
+		return
+	}
+	defer release()
+
+	// recheck reads the Job and the Destination again and returns why the
+	// Destination may no longer be pruned, or "" with the fresh Job.
+	recheck := func() (db.Job, string) {
+		dest, err := r.db.GetStorageDestination(destID)
+		if err != nil {
+			return db.Job{}, gone
+		}
+		if dest.Type != probed.Type || dest.Config != probed.Config || dest.IsReadOnlyLegacy() {
+			return db.Job{}, "the Destination changed while retention checked it"
+		}
+		job, err := r.db.GetJobContext(ctx, jobID)
+		if err != nil {
+			return db.Job{}, "the Job could not be read again"
+		}
+		if isCurrentDestination(job, currentDestIDs, destID) {
+			return db.Job{}, "the Destination was attached to this Job again"
+		}
+		return job, ""
+	}
+
+	job, reason := recheck()
+	if reason != "" {
+		skip(name, reason)
+		return
+	}
+	if !staleRetentionApplies(job) {
+		return
+	}
+	expired, err := r.staleExpiredRestorePoints(ctx, job, destID)
+	if err != nil {
+		log.Printf("runner: stale-destination retention for job %d dest %d: %v", jobID, destID, err)
+		return
+	}
+	if len(expired) == 0 {
+		return
+	}
+
+	first := true
+	deleted, stopped := r.deleteRestorePointsHeld(ctx, probed, jobID, "stale-destination retention", expired, func() bool {
+		if first {
+			first = false
+			return true
+		}
+		_, reason = recheck()
+		return reason == ""
+	})
+	if stopped {
+		skip(name, reason)
+	}
+	if deleted > 0 {
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Retention pruned %d Restore Point(s) from %s, which is no longer one of this Job's Destinations", deleted, name),
+			map[string]any{"storage_dest_id": destID, "deleted": deleted})
+	}
+}
+
+// staleExpiredRestorePoints returns the Job's points on destID that its
+// retention policy expires. Counting per Destination must never delete the
+// only copy of a point the Job still needs, so points the policy keeps
+// across all of the Job's Restore Points, and the Job's newest point, are
+// kept wherever they are.
+func (r *Runner) staleExpiredRestorePoints(ctx context.Context, job db.Job, destID int64) ([]db.RestorePoint, error) {
+	ltr := ltrPolicyFromJob(job)
 	protect := func(points []db.RestorePoint) map[int64]struct{} {
 		if ltr.IsActive() {
 			return ltrProtectedRestorePointIDs(points, ltr, time.Local)
 		}
-		return protectedRestorePointIDs(points, keepCount, keepDays, time.Now())
+		return protectedRestorePointIDs(points, job.RetentionCount, job.RetentionDays, time.Now())
 	}
 
-	// Counting per Destination must never delete the only copy of a point
-	// the Job still needs. Points the policy keeps across all of the Job's
-	// Restore Points, and the Job's newest point, are kept wherever they are.
-	all, err := r.db.ListRestorePointsContext(ctx, jobID)
+	all, err := r.db.ListRestorePointsContext(ctx, job.ID)
 	if err != nil {
-		log.Printf("runner: stale-destination retention for job %d: list restore points: %v", jobID, err)
-		return
+		return nil, fmt.Errorf("list restore points: %w", err)
 	}
 	all = sortRestorePointsNewest(all)
 	jobKeeps := protect(all)
@@ -86,62 +200,13 @@ func (r *Runner) enforceStaleDestinationRetention(ctx context.Context, jobID, ru
 		jobKeeps[all[0].ID] = struct{}{}
 	}
 
-	for _, destID := range stale {
-		if ctx.Err() != nil {
-			return
-		}
-		r.pruneStaleDestination(ctx, jobID, runID, destID, protect, jobKeeps)
-	}
-}
-
-// pruneStaleDestination prunes one stale Destination's points for the Job.
-func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID int64, protect func([]db.RestorePoint) map[int64]struct{}, jobKeeps map[int64]struct{}) {
-	skip := func(name, reason string) {
-		r.runLog(runID, runLogLevelWarn,
-			fmt.Sprintf("Retention skipped %s, which still holds Restore Points of this Job but is no longer one of its Destinations: %s", name, reason),
-			map[string]any{"storage_dest_id": destID, "reason": reason})
-	}
-
-	dest, err := r.db.GetStorageDestination(destID)
+	points, err := r.db.ListRestorePointsForDest(ctx, job.ID, destID)
 	if err != nil {
-		skip(fmt.Sprintf("Destination #%d", destID), "the Destination no longer exists")
-		return
-	}
-	name := fmt.Sprintf("%q", dest.Name)
-	switch {
-	case dest.IsReadOnlyLegacy():
-		skip(name, "the Destination is read-only")
-		return
-	case r.breaker.IsOpen(dest) || dest.LastHealthCheckStatus == "failed":
-		skip(name, "the Destination is unhealthy")
-		return
-	}
-	if err := preflight(ctx, dest, r.backgroundWork.Go); err != nil {
-		skip(name, "the Destination is unreachable: "+redactStorageError(err.Error()))
-		return
-	}
-
-	points, err := r.db.ListRestorePointsForDest(ctx, jobID, destID)
-	if err != nil {
-		log.Printf("runner: stale-destination retention for job %d dest %d: %v", jobID, destID, err)
-		return
+		return nil, fmt.Errorf("list restore points on destination: %w", err)
 	}
 	protected := protect(points)
-	for _, rp := range points {
-		if _, ok := jobKeeps[rp.ID]; ok {
-			protected[rp.ID] = struct{}{}
-		}
+	for id := range jobKeeps {
+		protected[id] = struct{}{}
 	}
-
-	deleted, deferred := r.deleteExpiredRestorePoints(ctx, dest, jobID, "stale-destination retention", points, protected)
-	switch {
-	case deferred:
-		r.runLog(runID, runLogLevelInfo,
-			fmt.Sprintf("Retention deferred on %s: another operation holds the Destination; its old Restore Points are pruned after a later run", name),
-			map[string]any{"storage_dest_id": destID})
-	case deleted > 0:
-		r.runLog(runID, runLogLevelInfo,
-			fmt.Sprintf("Retention pruned %d Restore Point(s) from %s, which is no longer one of this Job's Destinations", deleted, name),
-			map[string]any{"storage_dest_id": destID, "deleted": deleted})
-	}
+	return expiredRestorePoints(points, protected), nil
 }

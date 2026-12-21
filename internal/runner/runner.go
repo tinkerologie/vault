@@ -5624,28 +5624,40 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 // protected under the Destination's exclusive maintenance lock (#850). When a
 // Restore Drill, import or replication sync holds the Destination, the sweep is
 // deferred to the next run rather than stalling the Backup Run or deleting a
-// point mid-drill. It returns how many points it deleted and whether the sweep
-// was deferred.
-func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.StorageDestination, jobID int64, label string, allRestorePoints []db.RestorePoint, protected map[int64]struct{}) (deleted int, deferred bool) {
-	var expired []db.RestorePoint
-	for _, rp := range allRestorePoints {
-		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
-			continue
-		}
-		expired = append(expired, rp)
-	}
+// point mid-drill.
+func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.StorageDestination, jobID int64, label string, allRestorePoints []db.RestorePoint, protected map[int64]struct{}) {
+	expired := expiredRestorePoints(allRestorePoints, protected)
 	if len(expired) == 0 {
-		return 0, false
+		return
 	}
 
 	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
 	if !claimed {
 		log.Printf("runner: deferring %s sweep for job %d on destination %d (%q): destination is held by another operation (%d restore point(s) left for next sweep)",
 			label, jobID, dest.ID, dest.Name, len(expired))
-		return 0, true
+		return
 	}
 	defer releaseDest()
+	r.deleteRestorePointsHeld(ctx, dest, jobID, label, expired, nil)
+}
 
+// expiredRestorePoints returns the non-legacy points outside protected.
+func expiredRestorePoints(all []db.RestorePoint, protected map[int64]struct{}) []db.RestorePoint {
+	var expired []db.RestorePoint
+	for _, rp := range all {
+		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
+			continue
+		}
+		expired = append(expired, rp)
+	}
+	return expired
+}
+
+// deleteRestorePointsHeld deletes expired points, files first, while the
+// caller holds dest's exclusive maintenance lock. A non-nil proceed is asked
+// before each point; false stops the sweep. It returns how many points it
+// deleted and whether proceed stopped it.
+func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDestination, jobID int64, label string, expired []db.RestorePoint, proceed func() bool) (deleted int, stopped bool) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for %s cleanup: %v", label, err)
@@ -5658,6 +5670,9 @@ func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.Storage
 		if ctx.Err() != nil {
 			log.Printf("runner: %s sweep for job %d cancelled; remaining restore points untouched until the next run", label, jobID)
 			return deleted, false
+		}
+		if proceed != nil && !proceed() {
+			return deleted, true
 		}
 		// Best-effort cleanup of libvirt checkpoints associated with VM
 		// items in this restore point. Failures are logged and ignored

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -395,4 +396,95 @@ func TestStaleDestinationRetentionKeepsChainParents(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.dirA, expired.StoragePath)); !os.IsNotExist(err) {
 		t.Fatalf("expired full %d still on A's storage: stat err = %v", expired.ID, err)
 	}
+}
+
+// TestStaleDestinationRetentionRechecksUnderLock: the sweep picks stale
+// Destinations before probing them, so a change made during the probe must
+// be seen again once the Destination's lock is held, and nothing is pruned.
+func TestStaleDestinationRetentionRechecksUnderLock(t *testing.T) {
+	cases := []struct {
+		name    string
+		change  func(t *testing.T, f *staleDestFixture)
+		wantLog string
+	}{
+		{
+			name: "reattached as a Secondary",
+			change: func(t *testing.T, f *staleDestFixture) {
+				if err := f.d.SetJobDestinations(t.Context(), f.jobID, []db.JobDestination{
+					{StorageDestID: f.destA.ID, InheritRetention: false, RetentionCount: 10},
+				}); err != nil {
+					t.Fatalf("SetJobDestinations: %v", err)
+				}
+			},
+			wantLog: "attached to this Job again",
+		},
+		{
+			name: "deleted keeping its files",
+			change: func(t *testing.T, f *staleDestFixture) {
+				if err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
+					t.Fatalf("DeleteStorageDestination: %v", err)
+				}
+			},
+			wantLog: "no longer exists",
+		},
+		{
+			name: "storage settings changed",
+			change: func(t *testing.T, f *staleDestFixture) {
+				moved := filepath.Join(t.TempDir(), "moved")
+				if err := os.MkdirAll(moved, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.d.Exec(`UPDATE storage_destinations SET config = ? WHERE id = ?`, `{"path":"`+moved+`"}`, f.destA.ID); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLog: "changed while",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 3)
+			probe := probeStaleDestination
+			t.Cleanup(func() { probeStaleDestination = probe })
+			probeStaleDestination = func(ctx context.Context, dest db.StorageDestination, launch func(func())) error {
+				err := probe(ctx, dest, launch)
+				tc.change(t, f)
+				return err
+			}
+
+			f.r.RunJobManual(f.jobID)
+
+			run := f.lastRun(t)
+			if run.Status != "completed" {
+				t.Fatalf("run status = %q, want completed", run.Status)
+			}
+			assertPointIDs(t, "A changed during the probe", f.pointIDsOn(t, f.destA.ID), f.onA[2].ID, f.onA[1].ID, f.onA[0].ID)
+			for _, rp := range f.onA {
+				if _, err := os.Stat(filepath.Join(f.dirA, rp.StoragePath, "data.tar")); err != nil {
+					t.Fatalf("point %d's files were removed: %v", rp.ID, err)
+				}
+			}
+			if !f.runLogContains(t, run.ID, tc.wantLog) {
+				t.Fatalf("run log has no skip line mentioning %q", tc.wantLog)
+			}
+		})
+	}
+}
+
+// TestStaleDestinationRetentionUsesPolicyReadUnderLock: a longer policy saved
+// during the probe is the one applied.
+func TestStaleDestinationRetentionUsesPolicyReadUnderLock(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 3)
+	probe := probeStaleDestination
+	t.Cleanup(func() { probeStaleDestination = probe })
+	probeStaleDestination = func(ctx context.Context, dest db.StorageDestination, launch func(func())) error {
+		if _, err := f.d.Exec(`UPDATE jobs SET retention_count = 2 WHERE id = ?`, f.jobID); err != nil {
+			t.Fatal(err)
+		}
+		return probe(ctx, dest, launch)
+	}
+
+	f.r.RunJobManual(f.jobID)
+
+	assertPointIDs(t, "A under the policy saved during the probe", f.pointIDsOn(t, f.destA.ID), f.onA[2].ID, f.onA[1].ID)
 }
