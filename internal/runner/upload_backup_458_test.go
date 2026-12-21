@@ -104,8 +104,9 @@ func TestUploadStagedFilesNBranchesC458(t *testing.T) {
 
 func TestCleanupPartialUploadsDeleteFailureC458(t *testing.T) {
 	r, _, _ := setupTestRunner(t)
-	r.cleanupPartialUploads(c458DeleteFailAdapter{}, "rp", nil)
-	r.cleanupPartialUploads(c458DeleteFailAdapter{}, "rp", map[string]string{"a": "", "b": "x"})
+	open := func() (storage.Adapter, error) { return c458DeleteFailAdapter{}, nil }
+	r.cleanupPartialUploads(open, 0, "item", "rp", nil)
+	r.cleanupPartialUploads(open, 0, "item", "rp", map[string]string{"a": "", "b": "x"})
 }
 
 func TestStageItemLocallyErrorsC458(t *testing.T) {

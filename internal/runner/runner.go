@@ -2299,6 +2299,23 @@ func (r *Runner) warnUploadBudget(runID int64, dest db.StorageDestination, concu
 // decompressStoredReader, the same mechanism used for legacy double-wrapped
 // backups.
 func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir string, dest db.StorageDestination, storagePath string, verify bool, passphrase string, compression string, itemType string, itemName string, concurrency int) (map[string]string, error) {
+	verbose, vErr := r.db.GetSettingBool("storage_verbose_logging", docsmeta.DefaultBool("storage_verbose_logging"))
+	if vErr != nil {
+		log.Printf("runner: reading storage_verbose_logging setting: %v", vErr)
+	}
+	open := func() (storage.Adapter, error) {
+		return storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+			VerboseLogging: verbose,
+			DestLabel:      dest.Name,
+			Diag:           storage.DiagStatsFrom(ctx),
+		})
+	}
+	return r.uploadStagedFilesTo(ctx, open, runID, tmpDir, dest, storagePath, verify, passphrase, compression, itemType, itemName, concurrency)
+}
+
+// uploadStagedFilesTo is uploadStagedFilesN with the Destination's adapter
+// opened by open, which may be called again for a fresh adapter.
+func (r *Runner) uploadStagedFilesTo(ctx context.Context, open func() (storage.Adapter, error), runID int64, tmpDir string, dest db.StorageDestination, storagePath string, verify bool, passphrase string, compression string, itemType string, itemName string, concurrency int) (map[string]string, error) {
 	transportCompression := "none"
 	if itemType == "vm" || itemType == "zfs" {
 		transportCompression = compression
@@ -2319,15 +2336,7 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 		})
 	}
 
-	verbose, vErr := r.db.GetSettingBool("storage_verbose_logging", docsmeta.DefaultBool("storage_verbose_logging"))
-	if vErr != nil {
-		log.Printf("runner: reading storage_verbose_logging setting: %v", vErr)
-	}
-	adapter, err := storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
-		VerboseLogging: verbose,
-		DestLabel:      dest.Name,
-		Diag:           storage.DiagStatsFrom(ctx),
-	})
+	adapter, err := open()
 	if err != nil {
 		return nil, fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -2452,12 +2461,12 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 	wg.Wait()
 	if firstErr != nil {
 		uploadPhase.end(firstErr, uploadTotals())
-		r.cleanupPartialUploads(adapter, storagePath, checksums)
+		r.cleanupPartialUploads(open, runID, itemName, storagePath, checksums)
 		return nil, firstErr
 	}
 	if ctx.Err() != nil {
 		uploadPhase.end(ctx.Err(), uploadTotals())
-		r.cleanupPartialUploads(adapter, storagePath, checksums)
+		r.cleanupPartialUploads(open, runID, itemName, storagePath, checksums)
 		return nil, fmt.Errorf("upload cancelled: %w", ctx.Err())
 	}
 
@@ -2481,7 +2490,7 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 		reportVerify()
 		failVerify := func(err error) error {
 			verifyPhase.end(err, map[string]any{"bytes_read": verifiedBytes})
-			r.cleanupPartialUploads(adapter, storagePath, checksums)
+			r.cleanupPartialUploads(open, runID, itemName, storagePath, checksums)
 			return err
 		}
 		for fileName, expectedHash := range checksums {
@@ -2708,21 +2717,52 @@ func (r *Runner) uploadOneStaged(ctx context.Context, adapter storage.Adapter, t
 	return storageName, hex.EncodeToString(hasher.Sum(nil)), sent, nil
 }
 
-// cleanupPartialUploads best-effort deletes the files named in checksums under
-// storagePath after an overall upload/verify failure. Leaving partials behind
-// wastes remote storage quota and makes the next run look "half done". Delete
-// errors are logged but not surfaced — the original failure is what the caller
-// cares about (see issue #83 follow-up).
-func (r *Runner) cleanupPartialUploads(adapter storage.Adapter, storagePath string, checksums map[string]string) {
-	if len(checksums) == 0 {
+// cleanupPartialUploads best-effort deletes the files named in written under
+// storagePath after an overall upload/verify failure or a cancel: exactly
+// the files this item's upload wrote, the interrupted one included, each with
+// the adapter's single-file Delete (never a recursive delete). Leaving
+// partials behind wastes remote storage quota and makes the next run look
+// "half done" (#83), and kept a cancelled run's folder alive (#969).
+//
+// The deletes go through a fresh adapter from open: a cancel closes the
+// upload's own adapter (stopOnCancel), and an SFTP adapter closed that way
+// refuses every call, which left the partial file behind (#969). Delete
+// errors are logged, never surfaced: the original failure is what the caller
+// reports.
+func (r *Runner) cleanupPartialUploads(open func() (storage.Adapter, error), runID int64, itemName, storagePath string, written map[string]string) {
+	if len(written) == 0 {
 		return
 	}
-	log.Printf("runner: cleaning up %d partial upload(s) under %s after failure", len(checksums), storagePath)
-	for name := range checksums {
+	logData := map[string]any{"item_name": itemName, "path": storagePath, "files": len(written)}
+	adapter, err := open()
+	if err != nil {
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Could not remove the partial upload of %s: %s", itemName, redactStorageError(err.Error())), logData)
+		return
+	}
+	defer storage.CloseAdapter(adapter)
+	var removed int
+	var failed []string
+	for name := range written {
 		p := filepath.Join(storagePath, name)
 		if delErr := adapter.Delete(p); delErr != nil {
+			if storage.IsNotExist(delErr) {
+				continue
+			}
 			log.Printf("runner: cleanup: failed to delete orphaned %s: %v", p, delErr)
+			failed = append(failed, redactStorageError(delErr.Error()))
+			continue
 		}
+		removed++
+	}
+	if len(failed) > 0 {
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Could not remove %d partial file(s) of %s: %s", len(failed), itemName, failed[0]), logData)
+		return
+	}
+	if removed > 0 {
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Removed %d partial file(s) of %s left by the interrupted upload", removed, itemName), logData)
 	}
 }
 

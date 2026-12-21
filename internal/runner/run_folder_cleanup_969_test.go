@@ -123,6 +123,17 @@ func TestCancelAfterPartialDeliveryKeepsRestorePointFolder(t *testing.T) {
 			t.Errorf("%s: %v; want the Restore Point's folder kept whole", rel, err)
 		}
 	}
+	// The Restore Point and its manifest name only the delivered item (#964).
+	manifest, err := os.ReadFile(filepath.Join(f.root, base, "manifest.json"))
+	if err != nil || !strings.Contains(string(manifest), `"one"`) || strings.Contains(string(manifest), `"two"`) {
+		t.Errorf("manifest = %s, %v; want item one only", manifest, err)
+	}
+	if rp, err := f.d.GetRestorePoint(target.restorePointID); err != nil || strings.Contains(rp.Metadata, `"two"`) {
+		t.Errorf("Restore Point metadata = %+v, %v; want no item two", rp.Metadata, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, base, "two")); !os.IsNotExist(err) {
+		t.Errorf("item two folder: stat err=%v; want nothing of the undelivered item", err)
+	}
 	if logs := f.runLogText(t); strings.Contains(logs, "run folder") {
 		t.Fatalf("run log = %q; want no run-folder cleanup line for a Destination with a Restore Point", logs)
 	}
