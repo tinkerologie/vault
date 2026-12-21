@@ -121,15 +121,15 @@ Vault offers 37 tools to host-local and administrator clients. Assistant Keys ex
 
 ### Storage
 
-| Tool                 | Description                                                                                                                                                                                        |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_storage`       | List storage destinations                                                                                                                                                                          |
-| `get_storage`        | Get a storage destination                                                                                                                                                                          |
-| `create_storage`     | Create a storage destination. Optional `counts_as_offsite` overrides the offsite default                                                                                                           |
-| `update_storage`     | Update a storage destination. Optional `counts_as_offsite` sets the offsite override; set `reset_counts_as_offsite: true` to clear it back to the backend default                                  |
-| `delete_storage`     | Delete a storage destination. Refuses when Primary jobs reference it or it still holds Restore Points; detaches Secondary-only references without disabling those jobs and reports `detached_jobs` |
-| `test_storage`       | Test a storage connection                                                                                                                                                                          |
-| `list_storage_files` | List files in storage                                                                                                                                                                              |
+| Tool                 | Description                                                                                                                                                                                                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `list_storage`       | List storage destinations                                                                                                                                                                                                                                                      |
+| `get_storage`        | Get a storage destination                                                                                                                                                                                                                                                      |
+| `create_storage`     | Create a storage destination. Optional `counts_as_offsite` overrides the offsite default; `health_check_on_demand: true` skips the daily background health check                                                                                                               |
+| `update_storage`     | Update a storage destination. Optional `counts_as_offsite` sets the offsite override; set `reset_counts_as_offsite: true` to clear it back to the backend default. Optional `health_check_on_demand` turns the daily background health check off (`true`) or back on (`false`) |
+| `delete_storage`     | Delete a storage destination. Refuses when Primary jobs reference it or it still holds Restore Points; detaches Secondary-only references without disabling those jobs and reports `detached_jobs`                                                                             |
+| `test_storage`       | Test a storage connection                                                                                                                                                                                                                                                      |
+| `list_storage_files` | List files in storage                                                                                                                                                                                                                                                          |
 
 ### Discovery
 

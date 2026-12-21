@@ -58,6 +58,7 @@
       dedup_enabled: false,
       stage_beside_destination: false,
       offsite: 'auto',
+      health_check_on_demand: false,
     }
   }
 
@@ -96,6 +97,7 @@
       backup_database_enabled: !!dest.backup_database_enabled,
       stage_beside_destination: !!dest.stage_beside_destination,
       offsite: offsiteChoice(dest.counts_as_offsite),
+      health_check_on_demand: !!dest.health_check_on_demand,
     }
   }
 
@@ -223,6 +225,7 @@
         backup_database_enabled: !!form.backup_database_enabled,
         stage_beside_destination: !neutral && type === 'local' ? !!form.stage_beside_destination : false,
         counts_as_offsite: neutral ? null : offsiteValue(form.offsite),
+        health_check_on_demand: !neutral && !!form.health_check_on_demand,
       }
       let result
       if (init) {
@@ -739,6 +742,19 @@
       <option value="no">No, it's on site</option>
     </select>
   </div>
+
+  <!-- Universal: on-demand health checks for storage that sleeps between
+       backup windows (#961). -->
+  <label class="flex items-start gap-2 text-sm text-text-muted">
+    <input type="checkbox" bind:checked={form.health_check_on_demand} class="accent-vault mt-1"
+      aria-labelledby="{uid}-ondemand-title" aria-describedby="{uid}-ondemand-desc" />
+    <span class="flex-1">
+      <span id="{uid}-ondemand-title" class="block font-medium text-text">Check health only when a backup starts</span>
+      <span id="{uid}-ondemand-desc" class="block text-xs text-text-muted mt-0.5">
+        For storage that is powered off between backups, such as a NAS that wakes on a schedule. Vault stops its daily background health check, so a sleeping NAS is not marked Unhealthy and raises no alerts. Each backup checks it when it starts and retries for a few seconds, so a NAS that is still waking up is not missed. A backup fails this destination only if it is offline then.
+      </span>
+    </span>
+  </label>
 
   <!-- Universal: deduplication. Top-level column on storage_destinations.
        Immutable after creation – backend ignores any update attempt and

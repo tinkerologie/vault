@@ -615,7 +615,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 	}
 
 	// prepareFanoutTargets with missing Primary and missing Secondary destination IDs.
-	missingTargets := r.prepareFanoutTargets(db.Job{
+	missingTargets := r.prepareFanoutTargets(context.Background(), db.Job{
 		ID:            999,
 		StorageDestID: 88881,
 		SecondaryDestinations: []db.JobDestination{
@@ -1124,9 +1124,15 @@ func TestFanoutRetryScheduledWhenPrimaryBreakerOpenAndSecondaryTransient(t *test
 	r, d, _ := setupTestRunner(t)
 	ctx := context.Background()
 
-	// Primary: open breaker.
-	prim := createLocalDestWithMode(t, d, "br-prim", filepath.Join(t.TempDir(), "p"), false)
+	r.sleep = func(context.Context, time.Duration) error { return nil }
+	// Primary: open breaker, and offline at run start (an open breaker
+	// alone no longer skips a Destination, #961).
+	primPath := filepath.Join(t.TempDir(), "p")
+	prim := createLocalDestWithMode(t, d, "br-prim", primPath, false)
 	if err := d.OpenBreaker(prim.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(primPath); err != nil {
 		t.Fatal(err)
 	}
 

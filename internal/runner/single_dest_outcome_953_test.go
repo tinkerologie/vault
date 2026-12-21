@@ -53,9 +53,12 @@ func onlyOutcome(t *testing.T, run db.JobRun) db.JobRunDestination {
 	return run.Destinations[0]
 }
 
-func TestSingleDestBreakerOpenRunStoresFailedOutcome(t *testing.T) {
+func TestSingleDestOfflineWithOpenBreakerStoresFailedOutcome(t *testing.T) {
 	r, d, events := newOutcomeRunner(t)
-	jobID := d458Seed(t, d, "", d458Job{
+	r.sleep = func(context.Context, time.Duration) error { return nil }
+	// An open breaker alone no longer skips a run (#961): the Destination
+	// is also offline at run start.
+	jobID := d458Seed(t, d, filepath.Join(t.TempDir(), "offline"), d458Job{
 		job:   db.Job{Compression: "none", Encryption: "none"},
 		items: []db.JobItem{d458FolderItem(t, "src")},
 	})
@@ -75,8 +78,8 @@ func TestSingleDestBreakerOpenRunStoresFailedOutcome(t *testing.T) {
 	if out.Status != "failed" || out.StorageDestID != job.StorageDestID || out.Role != db.JobRunDestRolePrimary {
 		t.Fatalf("outcome = %+v, want failed Primary on dest %d", out, job.StorageDestID)
 	}
-	if !strings.Contains(out.Error, "breaker open") {
-		t.Fatalf("outcome error = %q, want the breaker reason", out.Error)
+	if !strings.Contains(out.Error, "offline at run start") {
+		t.Fatalf("outcome error = %q, want the run-start check reason", out.Error)
 	}
 	if events.count("job_run_completed") != 1 {
 		t.Fatalf("job_run_completed events = %d, want 1", events.count("job_run_completed"))

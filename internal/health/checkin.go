@@ -170,7 +170,10 @@ func EvaluateCheckIn(ctx context.Context, database *db.DB, now time.Time, opts C
 		return p, fmt.Errorf("listing destinations: %w", err)
 	}
 	for _, dest := range dests {
-		if usedDests[dest.ID] && (dest.BreakerState == "open" || dest.LastHealthCheckStatus == "failed") {
+		// An on-demand Destination (#961) may be powered off between backup
+		// windows, so only its breaker, not one failed check, counts.
+		failedCheck := dest.LastHealthCheckStatus == "failed" && !dest.HealthCheckOnDemand
+		if usedDests[dest.ID] && (dest.BreakerState == "open" || failedCheck) {
 			p.UnhealthyDestinations = append(p.UnhealthyDestinations, dest.Name)
 		}
 	}

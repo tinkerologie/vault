@@ -32,6 +32,24 @@ function withDetail(detail) {
   return detail ? { detail } : {}
 }
 
+/** Phase of a Backup Run that is checking its Destinations before it is
+ *  recorded (#961), and the message the progress card shows for it. */
+export const CHECKING_DESTINATIONS_PHASE = 'checking_destinations'
+export const CHECKING_DESTINATIONS_MESSAGE = 'Checking destinations…'
+
+/** The phase message for a run start or status snapshot: the checking
+ *  message while the run checks its Destinations; otherwise the current
+ *  message, minus a checking message left from before the run was recorded. */
+function startPhaseMessage(src, current) {
+  if (src?.phase === CHECKING_DESTINATIONS_PHASE) return CHECKING_DESTINATIONS_MESSAGE
+  return current === CHECKING_DESTINATIONS_MESSAGE ? null : current
+}
+
+/** `{ phase }` only for a run still checking its Destinations. */
+function checkingPhase(src) {
+  return src?.phase === CHECKING_DESTINATIONS_PHASE ? { phase: CHECKING_DESTINATIONS_PHASE } : {}
+}
+
 function defaultProgressMessage(runType) {
   return runType === 'restore' ? 'Preparing restore...' : 'In progress...'
 }
@@ -70,8 +88,10 @@ export function restoreFromStatus(status) {
     job_name: status.job_name || `Job #${status.job_id}`,
     started_at: status.started_at ? Date.parse(status.started_at) : Date.now(),
     run_type: status.run_type || 'backup',
+    ...checkingPhase(status),
   }
   running = true
+  phaseMessage = startPhaseMessage(status, phaseMessage)
   overallDone = status.items_done || 0
   overallFailed = status.items_failed || 0
   overallTotal = status.items_total || 0
@@ -342,7 +362,9 @@ export function handleProgressMessage(msg, jobNameResolver) {
         job_name: jName,
         started_at: Date.now(),
         run_type: msg.run_type || 'backup',
+        ...checkingPhase(msg),
       }
+      phaseMessage = startPhaseMessage(msg, phaseMessage)
       currentItem = null
       itemProgress = {}
       destinationProgress = {}

@@ -103,6 +103,24 @@ describe('reconcileRunnerStatus', () => {
   })
 })
 
+describe('a run checking its Destinations (#961)', () => {
+  const checking = { active: true, job_id: 5, job_name: 'Nightly', run_type: 'backup', phase: 'checking_destinations', started_at: '2026-12-21T03:30:00Z' }
+
+  it('stays quiet while the same run is still checking', () => {
+    expect(types(reconcileRunnerStatus(checking, { ...checking }))).toEqual(['runner_status_snapshot'])
+  })
+
+  it('stays quiet when the baseline came from the live checking event', () => {
+    const baseline = trackRunState({ active: false }, { type: 'job_run_started', job_id: 5, job_name: 'Nightly', run_type: 'backup', phase: 'checking_destinations', started_at: '2026-12-21T03:30:00Z' })
+    expect(types(reconcileRunnerStatus(baseline, { ...checking }))).toEqual(['runner_status_snapshot'])
+  })
+
+  it('treats a later run of the same job as a new run', () => {
+    const later = { ...checking, started_at: '2026-12-22T03:30:00Z' }
+    expect(types(reconcileRunnerStatus(checking, later))).toEqual(['job_run_completed', 'job_run_started', 'runner_status_snapshot'])
+  })
+})
+
 describe('trackRunState', () => {
   it('records an active run so a later reconnect can detect its completion', () => {
     // Without this the baseline is only maintained by the polling path, and a

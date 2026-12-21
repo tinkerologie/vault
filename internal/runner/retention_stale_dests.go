@@ -102,11 +102,21 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 	case probed.IsReadOnlyLegacy():
 		skip(name, "the Destination is read-only")
 		return
-	case r.breaker.IsOpen(probed) || probed.LastHealthCheckStatus == "failed":
+	case !probed.HealthCheckOnDemand && (r.breaker.IsOpen(probed) || probed.LastHealthCheckStatus == "failed"):
+		// An on-demand Destination's last check is from whenever it was
+		// last awake (#961), so only the probe below decides.
 		skip(name, "the Destination is unhealthy")
 		return
 	}
 	if err := probeStaleDestination(ctx, probed, r.backgroundWork.Go); err != nil {
+		if probed.HealthCheckOnDemand {
+			// Storage that sleeps between backups is expected to be away:
+			// note it once, without a warning (#961).
+			r.runLog(runID, runLogLevelInfo,
+				fmt.Sprintf("Retention waits for %s, which is not reachable now (it checks health only when a backup starts); its old Restore Points are pruned after a later run", name),
+				map[string]any{"storage_dest_id": destID})
+			return
+		}
 		skip(name, "the Destination is unreachable: "+redactStorageError(err.Error()))
 		return
 	}

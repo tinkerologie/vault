@@ -307,7 +307,8 @@ func TestMultiDestIndependentBackupChains(t *testing.T) {
 	ctx := context.Background()
 
 	prim := createLocalDestWithMode(t, d, "chain-prim", filepath.Join(t.TempDir(), "p"), false)
-	sec := createLocalDestWithMode(t, d, "chain-sec", filepath.Join(t.TempDir(), "s"), false)
+	secDir := filepath.Join(t.TempDir(), "s")
+	sec := createLocalDestWithMode(t, d, "chain-sec", secDir, false)
 	srcDir := makeTestFolderSource(t, map[string]string{"a.txt": "v1"})
 
 	jobID, err := d.CreateJob(db.Job{
@@ -373,8 +374,10 @@ func TestMultiDestIndependentBackupChains(t *testing.T) {
 		t.Fatalf("Run 3 Secondary RP = type=%q parent=%d, want incremental parent=%d", secRP2.BackupType, secRP2.ParentRestorePointID, secRP1.ID)
 	}
 
-	// Run 4: Open breaker on Secondary so only Primary advances its incremental chain.
-	if err := d.OpenBreaker(sec.ID, 5); err != nil {
+	// Run 4: Secondary is offline at run start so only Primary advances its
+	// incremental chain.
+	r.sleep = func(context.Context, time.Duration) error { return nil }
+	if err := os.Rename(secDir, secDir+".offline"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(srcDir, "d.txt"), []byte("v4"), 0o600); err != nil {
@@ -386,8 +389,11 @@ func TestMultiDestIndependentBackupChains(t *testing.T) {
 		t.Fatalf("Run 4 Primary RP = type=%q parent=%d, want incremental parent=%d", primRP4.BackupType, primRP4.ParentRestorePointID, primRP3.ID)
 	}
 
-	// Run 5: Close Secondary breaker; BOTH destinations take incremental using
+	// Run 5: Secondary is back; BOTH destinations take incremental using
 	// earliest parent (secRP2) while each chains to its own independent parent!
+	if err := os.Rename(secDir+".offline", secDir); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.CloseBreaker(sec.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -459,6 +465,7 @@ func TestMultiDestPerDestinationRetentionOverrides(t *testing.T) {
 
 func TestMultiDestPartialFailureAndRetrySemantics(t *testing.T) {
 	r, d, _ := setupTestRunner(t)
+	r.sleep = func(context.Context, time.Duration) error { return nil } // skip the run-start backoff (#961)
 	ctx := context.Background()
 
 	// Primary has an unreachable/invalid local path (file blocking directory creation -> fails preflight).
@@ -711,8 +718,15 @@ func TestMultiDestEdgeCasesScriptsEncryptionBreakerLTRAndLocks(t *testing.T) {
 	}
 
 	// 3. LTR retention override + post-script + open breaker on a third secondary!
-	breakerSec := createLocalDestWithMode(t, d, "edge-breaker", filepath.Join(t.TempDir(), "b"), false)
+	// Open breaker and offline at run start: an open breaker alone no
+	// longer skips a Destination (#961).
+	r.sleep = func(context.Context, time.Duration) error { return nil }
+	breakerDir := filepath.Join(t.TempDir(), "b")
+	breakerSec := createLocalDestWithMode(t, d, "edge-breaker", breakerDir, false)
 	if err := d.OpenBreaker(breakerSec.ID, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(breakerDir); err != nil {
 		t.Fatal(err)
 	}
 	postMarker := filepath.Join(t.TempDir(), "post.ran")

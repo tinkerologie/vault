@@ -14,9 +14,9 @@ func (d *DB) CreateStorageDestination(dest StorageDestination) (int64, error) {
 		return 0, err
 	}
 	res, err := d.Exec(
-		`INSERT INTO storage_destinations (name, type, config, dedup_enabled, anomaly_sensitivity, stage_beside_destination, read_only, migration_source, counts_as_offsite)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		dest.Name, dest.Type, config, dest.DedupEnabled, dest.AnomalySensitivity, dest.StageBesideDestination, dest.ReadOnly, dest.MigrationSource, dest.CountsAsOffsite,
+		`INSERT INTO storage_destinations (name, type, config, dedup_enabled, anomaly_sensitivity, stage_beside_destination, read_only, migration_source, counts_as_offsite, health_check_on_demand)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		dest.Name, dest.Type, config, dest.DedupEnabled, dest.AnomalySensitivity, dest.StageBesideDestination, dest.ReadOnly, dest.MigrationSource, dest.CountsAsOffsite, dest.HealthCheckOnDemand,
 	)
 	if err != nil {
 		return 0, err
@@ -50,6 +50,7 @@ func (d *DB) getStorageDestination(ctx context.Context, q jobSQL, id int64) (Sto
 		COALESCE(read_only, 0),
 		COALESCE(migration_source, ''),
 		counts_as_offsite,
+		COALESCE(health_check_on_demand, 0),
 		created_at, updated_at
 		FROM storage_destinations WHERE id = ?`, id,
 	).Scan(&dest.ID, &dest.Name, &dest.Type, &dest.Config, &dest.DedupEnabled,
@@ -63,6 +64,7 @@ func (d *DB) getStorageDestination(ctx context.Context, q jobSQL, id int64) (Sto
 		&dest.ReadOnly,
 		&dest.MigrationSource,
 		&dest.CountsAsOffsite,
+		&dest.HealthCheckOnDemand,
 		&dest.CreatedAt, &dest.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return dest, ErrNotFound
@@ -89,6 +91,7 @@ func (d *DB) GetStorageDestinationByName(ctx context.Context, name string) (Stor
 		COALESCE(read_only, 0),
 		COALESCE(migration_source, ''),
 		counts_as_offsite,
+		COALESCE(health_check_on_demand, 0),
 		created_at, updated_at
 		FROM storage_destinations WHERE name = ?`, name,
 	).Scan(&dest.ID, &dest.Name, &dest.Type, &dest.Config, &dest.DedupEnabled,
@@ -102,6 +105,7 @@ func (d *DB) GetStorageDestinationByName(ctx context.Context, name string) (Stor
 		&dest.ReadOnly,
 		&dest.MigrationSource,
 		&dest.CountsAsOffsite,
+		&dest.HealthCheckOnDemand,
 		&dest.CreatedAt, &dest.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return dest, ErrNotFound
@@ -125,6 +129,7 @@ func (d *DB) ListStorageDestinations() ([]StorageDestination, error) {
 		COALESCE(read_only, 0),
 		COALESCE(migration_source, ''),
 		counts_as_offsite,
+		COALESCE(health_check_on_demand, 0),
 		created_at, updated_at
 		FROM storage_destinations ORDER BY name`)
 	if err != nil {
@@ -145,6 +150,7 @@ func (d *DB) ListStorageDestinations() ([]StorageDestination, error) {
 			&dest.ReadOnly,
 			&dest.MigrationSource,
 			&dest.CountsAsOffsite,
+			&dest.HealthCheckOnDemand,
 			&dest.CreatedAt, &dest.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -279,20 +285,51 @@ func nullableInt64(v int64) any {
 	return v
 }
 
+// UpdateStorageDestination saves dest. Switching HealthCheckOnDemand on
+// also clears, in the same statement, the failed health check and circuit
+// breaker the periodic check left (#961): that check no longer runs, so they
+// would never clear on their own. It waits for WithStorageHealthLock, so a
+// periodic result in flight is written before the switch, never after.
 func (d *DB) UpdateStorageDestination(dest StorageDestination) error {
 	config, err := d.sealForUpdate(dest.Config, selectStorageConfig, dest.ID)
 	if err != nil {
 		return err
 	}
+	d.storageHealthMu.Lock()
+	defer d.storageHealthMu.Unlock()
+	// SET expressions see the row as it was, so switchOn is true only when
+	// this update turns on-demand checks on.
+	const switchOn = `(? = 1 AND COALESCE(health_check_on_demand, 0) = 0)`
 	_, err = d.Exec(
 		`UPDATE storage_destinations
 		 SET name=?, type=?, config=?, dedup_enabled=?, backup_database_enabled=?,
-		     anomaly_sensitivity=?, stage_beside_destination=?, read_only=?, migration_source=?, counts_as_offsite=?, updated_at=CURRENT_TIMESTAMP
+		     anomaly_sensitivity=?, stage_beside_destination=?, read_only=?, migration_source=?, counts_as_offsite=?,
+		     last_health_check_at = CASE WHEN `+switchOn+` THEN NULL ELSE last_health_check_at END,
+		     last_health_check_status = CASE WHEN `+switchOn+` THEN '' ELSE last_health_check_status END,
+		     last_health_check_error = CASE WHEN `+switchOn+` THEN '' ELSE last_health_check_error END,
+		     consecutive_failures = CASE WHEN `+switchOn+` THEN 0 ELSE consecutive_failures END,
+		     breaker_state = CASE WHEN `+switchOn+` THEN 'closed' ELSE breaker_state END,
+		     breaker_opened_at = CASE WHEN `+switchOn+` THEN NULL ELSE breaker_opened_at END,
+		     health_check_on_demand=?, updated_at=CURRENT_TIMESTAMP
 		 WHERE id=?`,
 		dest.Name, dest.Type, config, dest.DedupEnabled, dest.BackupDatabaseEnabled,
-		dest.AnomalySensitivity, dest.StageBesideDestination, dest.ReadOnly, dest.MigrationSource, dest.CountsAsOffsite, dest.ID,
+		dest.AnomalySensitivity, dest.StageBesideDestination, dest.ReadOnly, dest.MigrationSource, dest.CountsAsOffsite,
+		dest.HealthCheckOnDemand, dest.HealthCheckOnDemand, dest.HealthCheckOnDemand,
+		dest.HealthCheckOnDemand, dest.HealthCheckOnDemand, dest.HealthCheckOnDemand,
+		dest.HealthCheckOnDemand, dest.ID,
 	)
 	return err
+}
+
+// WithStorageHealthLock runs fn while no Destination can switch to on-demand
+// health checks. The periodic health check reads the setting and writes its
+// result, breaker outcome included, inside fn, so a switch made meanwhile
+// waits and then clears that result (#961). fn must not call
+// UpdateStorageDestination.
+func (d *DB) WithStorageHealthLock(fn func()) {
+	d.storageHealthMu.Lock()
+	defer d.storageHealthMu.Unlock()
+	fn()
 }
 
 // RecordDestinationFailure increments consecutive_failures and clears

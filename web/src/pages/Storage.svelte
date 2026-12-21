@@ -265,6 +265,15 @@
     }
   }
 
+  // An on-demand destination (#961) has no background check, so its badge
+  // says when it is checked and what the last check found.
+  function onDemandHealthTitle(dest) {
+    const base = 'No background health check: checked when a backup starts or you select Test.'
+    if (!dest.last_health_check_at) return base
+    const result = dest.last_health_check_status === 'failed' ? `failed (${dest.last_health_check_error || 'health check failed'})` : dest.last_health_check_status || 'unknown'
+    return `${base} Last check ${formatDate(dest.last_health_check_at)}: ${result}.`
+  }
+
   async function resetBreaker(id) {
     if (breakerBusy.has(id)) return
     const next = new SvelteSet(breakerBusy)
@@ -925,7 +934,9 @@
             {:else}
               <span class="text-xs text-text-dim whitespace-nowrap">No jobs</span>
             {/if}
-            {#if dest.last_health_check_at}
+            {#if dest.health_check_on_demand}
+              <span class="text-xs px-2.5 py-1 rounded-full bg-surface-3 text-text-muted font-medium whitespace-nowrap" title={onDemandHealthTitle(dest)}>On demand</span>
+            {:else if dest.last_health_check_at}
               {#if dest.last_health_check_status === 'ok'}
                 <span class="text-xs px-2.5 py-1 rounded-full bg-success/10 text-success font-medium whitespace-nowrap" title={`Last health check: ${formatDate(dest.last_health_check_at)}`}>Healthy</span>
               {:else if dest.last_health_check_status === 'failed'}
@@ -938,7 +949,7 @@
             {#if dest.breaker_state === 'open'}
               <span
                 class="text-xs px-2.5 py-1 rounded-full bg-danger/10 text-danger font-medium whitespace-nowrap"
-                title={dest.breaker_opened_at ? `Breaker open since ${formatDate(dest.breaker_opened_at)}` : 'Circuit breaker is open – scheduled runs skip this destination'}
+                title={dest.breaker_opened_at ? `Breaker open since ${formatDate(dest.breaker_opened_at)}. Backups still check it when they start, but failed backups are not retried automatically.` : 'Circuit breaker is open. Backups still check this destination when they start, but failed backups are not retried automatically.'}
               >
                 Breaker open
               </span>

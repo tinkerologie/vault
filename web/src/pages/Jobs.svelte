@@ -7,7 +7,7 @@
   import { api } from '../lib/api.js'
   import { buildApiRequest } from '../lib/runtime-config.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
-  import { getProgress, handleProgressMessage, restoreFromStatus, markJobActiveOptimistically } from '../lib/progress.svelte.js'
+  import { getProgress, handleProgressMessage, restoreFromStatus, markJobActiveOptimistically, CHECKING_DESTINATIONS_PHASE } from '../lib/progress.svelte.js'
   import { isJobRunningOrQueued } from '../lib/job-active.js'
   import { verifyCostWarning } from '../lib/verify-cost.js'
   import VerifyCostWarning from '../components/VerifyCostWarning.svelte'
@@ -1853,7 +1853,7 @@
                 {@const isActive = progress.activeRun?.job_id === job.id}
                 <span class="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 max-lg:min-h-11 rounded-lg font-medium bg-info/15 text-info whitespace-nowrap mr-1">
                   <InlineSpinner size="xs" />
-                  <span>{isActive ? 'Running' : 'Queued'}</span>
+                  <span>{isActive ? (progress.activeRun?.phase === CHECKING_DESTINATIONS_PHASE ? 'Checking destinations' : 'Running') : 'Queued'}</span>
                 </span>
                 <button
                   onclick={() => cancelRun(job)}

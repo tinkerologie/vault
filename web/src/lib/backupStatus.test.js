@@ -520,6 +520,11 @@ describe('unhealthyStorage (#729)', () => {
   it('flags ok health with open breaker as unhealthy', () => {
     expect(unhealthyStorage([{ name: 'NAS', last_health_check_status: 'ok', breaker_state: 'open' }])).toEqual(['NAS'])
   })
+
+  it('ignores a failed check on an on-demand destination but not its open breaker (#961)', () => {
+    expect(unhealthyStorage([{ name: 'NAS', last_health_check_status: 'failed', breaker_state: 'closed', health_check_on_demand: true }])).toEqual([])
+    expect(unhealthyStorage([{ name: 'NAS', last_health_check_status: 'failed', breaker_state: 'open', health_check_on_demand: true }])).toEqual(['NAS'])
+  })
 })
 
 describe('issue severity (#920)', () => {

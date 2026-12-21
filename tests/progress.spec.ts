@@ -70,4 +70,17 @@ test.describe('Structured backup progress on the dashboard (#456)', () => {
     await expect(bar).not.toHaveAttribute('aria-valuenow');
     await expect(page.getByText(/No progress for 10m/)).toBeVisible();
   });
+
+  test('shows a run that is checking its destinations before it is recorded (#961)', async ({ page }) => {
+    const { run_id: _runId, current_item: _item, current_item_type: _type, current_item_message: _msg, ...unrecorded } = base;
+    await setupVaultMockApi(page, {
+      runnerStatus: { ...unrecorded, items_total: 0, phase: 'checking_destinations', started_at: new Date().toISOString() },
+    });
+    await page.goto('/#/');
+    await expect(page.getByText('Checking destinations…')).toBeVisible();
+
+    await page.goto('/#/jobs');
+    await expect(page.getByText('Checking destinations', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Cancel backup: Docker & Appdata' })).toBeVisible();
+  });
 });

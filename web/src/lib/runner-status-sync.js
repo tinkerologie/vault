@@ -35,11 +35,18 @@ export function reconcileRunnerStatus(previous, snapshot) {
   // active is true, undefined === undefined would make every consecutive run
   // look like the same one and emit no transition at all — precisely the
   // failure this identity check exists to prevent.
+  // A run checking its Destinations has no run_id yet (#961); it is the
+  // same run while job and start time agree.
+  const sameUnrecordedRun =
+    previous?.run_id == null &&
+    snapshot?.run_id == null &&
+    previous?.started_at != null &&
+    previous.job_id === snapshot?.job_id &&
+    previous.started_at === snapshot?.started_at
   const sameRun =
     prevActive &&
     nextActive &&
-    previous.run_id != null &&
-    previous.run_id === snapshot.run_id
+    ((previous.run_id != null && previous.run_id === snapshot.run_id) || sameUnrecordedRun)
 
   if (prevActive && !sameRun) {
     messages.push({
@@ -63,6 +70,8 @@ export function reconcileRunnerStatus(previous, snapshot) {
       job_name: snapshot.job_name,
       run_type: snapshot.run_type,
       items_total: snapshot.items_total,
+      started_at: snapshot.started_at,
+      phase: snapshot.phase,
     })
   }
 
@@ -103,6 +112,7 @@ export function trackRunState(previous, msg) {
         job_name: msg.job_name,
         run_type: msg.run_type,
         items_total: msg.items_total,
+        started_at: msg.started_at,
         queue: previous?.queue || [],
       }
     case 'job_run_completed':
