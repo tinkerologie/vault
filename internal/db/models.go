@@ -45,7 +45,8 @@ type Job struct {
 	SecondaryDestinations []JobDestination `json:"secondary_destinations,omitempty"`
 	SourceID              int64            `json:"source_id"`
 	// DeferRemoteUpload is the retired Deferred Upload setting (#957). The
-	// column stays for downgrades; the API no longer reads or returns it.
+	// column stays for downgrades; the API no longer reads or returns it,
+	// and saving a Job keeps the stored value.
 	DeferRemoteUpload bool `json:"-"`
 	// Long-Term Retention (LTR) buckets. Each defaults to 0 (disabled).
 	// If any of the five is > 0 the runner uses LTR classification and
