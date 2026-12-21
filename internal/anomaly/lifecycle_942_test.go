@@ -171,8 +171,8 @@ func timedRun(t *testing.T, d *db.DB, jobID int64, status string, itemsDone, sec
 	return runID
 }
 
-// durationWarningSetup registers only the real duration detector, seeds a
-// baseline of samples runs with a 100 s median, and opens a duration_drift
+// durationWarningSetup registers only the real duration detector, seeds
+// samples completed 100 s runs as the baseline, and opens a duration_drift
 // warning from an earlier run. It returns the evaluator, Job id and the
 // warning's fingerprint.
 func durationWarningSetup(t *testing.T, samples int) (*Evaluator, *db.DB, int64, string) {
@@ -183,11 +183,9 @@ func durationWarningSetup(t *testing.T, samples int) (*Evaluator, *db.DB, int64,
 	ev := newEvaluatorWithBroadcaster(d, &recordingBroadcaster{}, reg, NewFakeClock(time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)))
 
 	jobID, run1 := seedJobAndRun(t, d)
-	if err := d.UpsertJobBaseline(db.JobBaseline{
-		JobID: jobID, SampleCount: samples, BytesMedian: 1024, BytesMAD: 10,
-		DurationMedian: 100, DurationMAD: 10,
-	}); err != nil {
-		t.Fatalf("UpsertJobBaseline: %v", err)
+	// The baseline comes from the Job's earlier sample runs (#979).
+	for range samples {
+		timedRun(t, d, jobID, "completed", 1, 100)
 	}
 	warn := stubAnomaly("duration_drift", SeverityWarning, jobID, run1, "duration_seconds")
 	ev.persist(warn)

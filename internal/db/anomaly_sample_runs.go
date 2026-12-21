@@ -71,12 +71,13 @@ func (d *DB) IsAnomalySampleRun(runID int64) (bool, error) {
 // (jobID, itemName) recorded by runs older than beforeRunID, newest first,
 // leaving out samples recorded by a run that is not an Anomaly Sample Run,
 // such as a cancelled one: its dump is not part of the item's history for
-// anomaly detection (#979). ListDBDumpSamplesBefore keeps every sample.
+// anomaly detection (#979). A purged run's samples keep that verdict in
+// non_sample_run. ListDBDumpSamplesBefore keeps every sample.
 func (d *DB) ListDBDumpSampleHistory(jobID int64, itemName string, beforeRunID int64, limit int) ([]DBDumpSample, error) {
 	return d.queryDBDumpSamples(
 		`SELECT job_id, run_id, item_name, kind, uncompressed_bytes, recorded_at
 		 FROM db_dump_samples s WHERE job_id = ? AND item_name = ? AND run_id < ?
-		   AND NOT `+recordedByNonSampleRunSQL("s.run_id")+`
+		   AND s.non_sample_run = 0 AND NOT `+recordedByNonSampleRunSQL("s.run_id")+`
 		 ORDER BY run_id DESC LIMIT ?`, jobID, itemName, beforeRunID, limit)
 }
 

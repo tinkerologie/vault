@@ -1,6 +1,7 @@
 package anomaly
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -316,5 +317,62 @@ func TestIgnoredRun979_ResolveFailureIsLogged(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "resolveNonSampleAnomalies") {
 		t.Errorf("log = %q, want the resolve failure", logs.String())
+	}
+}
+
+// TestIgnoredRun979_BaselineStoredBeforeUpgradeIsNotUsed: a baseline stored
+// by an older Vault was built from cancelled and failed runs too. A run is
+// scored only against a baseline of sample runs, so a Job with too few of
+// them raises nothing, and its stored baseline is rebuilt or dropped.
+func TestIgnoredRun979_BaselineStoredBeforeUpgradeIsNotUsed(t *testing.T) {
+	d := openTestDB(t)
+	reg := &Registry{}
+	reg.Register(NewSizeDriftDetector())
+	reg.Register(NewDurationDriftDetector())
+	ev := newEvaluatorWithBroadcaster(d, &recordingBroadcaster{}, reg, NewFakeClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)))
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "d", Type: "local", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "upgraded", Enabled: true, StorageDestID: destID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Ten cancelled 0 B, 5 s runs made the old baseline; then real backups.
+	start := time.Date(2026, 11, 1, 1, 0, 0, 0, time.UTC)
+	for range 10 {
+		seedFinishedRun(t, d, jobID, start, runSpec{status: "cancelled", durationSec: 5})
+		start = start.Add(time.Hour)
+	}
+	if err := d.UpsertJobBaseline(db.JobBaseline{
+		JobID: jobID, SampleCount: 10, BytesMedian: 1, BytesMAD: 1, DurationMedian: 5, DurationMAD: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	real := runSpec{status: "completed", sizeBytes: 1 << 30, durationSec: 600, itemsDone: 3}
+	first := seedFinishedRun(t, d, jobID, start, real)
+	ev.evaluateRun(first)
+	if _, err := d.GetJobBaseline(jobID); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("stale baseline after 1 sample run: err = %v, want it dropped", err)
+	}
+	for range 3 {
+		start = start.Add(time.Hour)
+		ev.evaluateRun(seedFinishedRun(t, d, jobID, start, real))
+	}
+
+	rows, err := d.ListAnomalies(db.AnomalyFilter{States: []string{"open"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("real runs scored against the stale baseline raised %d anomaly(s), first %q", len(rows), rows[0].Summary)
+	}
+	b, err := d.GetJobBaseline(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.SampleCount != 4 || b.BytesMedian != 1<<30 {
+		t.Errorf("baseline = %+v, want rebuilt from the 4 real runs", b)
 	}
 }

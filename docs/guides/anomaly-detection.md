@@ -68,7 +68,7 @@ You can speed this up by running the job manually with **Run Now** — each manu
 
 ### What counts as a "run"?
 
-Vault counts a finished backup run that recorded a Restore Point and backed up every item: a successful run, or a partial run whose only problems were a failed secondary Destination or skipped files. The baseline uses the ten most recent such runs and changes as the data changes.
+Vault counts a finished backup run that recorded a Restore Point and backed up every item: a successful run, or a partial run whose only problems were a failed secondary Destination or skipped files. Each run is judged against the ten most recent such runs before it, and the baseline changes as the data changes. After an upgrade from a version that also counted cancelled and failed runs, Vault rebuilds the baseline from the runs that count, so a job can briefly show **Learning baseline** again.
 
 Vault does not judge, or add to the baseline, a cancelled run, a failed run, a run in which an item failed, or a run that recorded no Restore Point. Such a run measured nothing about the job, so cancelling a run never raises a size, duration or Database Dump anomaly. Failed runs still count towards the consecutive-failure check. A stalled run that Vault cancels sends a stalled-backup notification instead.
 

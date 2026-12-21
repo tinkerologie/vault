@@ -286,18 +286,24 @@ func (e *Evaluator) buildContext(runID int64) (EvalContext, error) {
 	if err != nil {
 		return EvalContext{}, fmt.Errorf("check anomaly sample run %d: %w", runID, err)
 	}
-	sampleRuns, err := e.db.ListAnomalySampleRuns(run.JobID, recentRunsWindow)
+	window, err := e.db.ListAnomalySampleRuns(run.JobID, recentRunsWindow+1)
 	if err != nil {
 		return EvalContext{}, fmt.Errorf("list anomaly sample runs for job %d: %w", run.JobID, err)
 	}
 
-	// Baseline — tolerate not-found (no baseline yet for this job).
-	baseline, err := e.db.GetJobBaseline(run.JobID)
+	// The run is scored against a baseline of the sample runs before it,
+	// computed here rather than read back, so a baseline stored by an older
+	// Vault from cancelled or failed runs never scores a run (#979).
+	var prior []db.JobRun
+	for _, r := range window {
+		if r.ID != runID && len(prior) < recentRunsWindow {
+			prior = append(prior, r)
+		}
+	}
 	var baselinePtr *db.JobBaseline
-	if err == nil {
-		baselinePtr = &baseline
-	} else if !errors.Is(err, db.ErrNotFound) {
-		return EvalContext{}, fmt.Errorf("get job baseline for job %d: %w", run.JobID, err)
+	if len(prior) >= minBaselineSamples {
+		b := sampleBaseline(job.ID, prior)
+		baselinePtr = &b
 	}
 
 	// Global sensitivity setting (default sourced from docsmeta).
@@ -314,7 +320,7 @@ func (e *Evaluator) buildContext(runID int64) (EvalContext, error) {
 		Clock:             e.clock,
 		floorLookup:       e.floorLookupFunc(),
 		sample:            sample,
-		sampleRuns:        sampleRuns,
+		sampleRuns:        window[:min(len(window), recentRunsWindow)],
 	}, nil
 }
 
@@ -330,8 +336,9 @@ func (e *Evaluator) floorLookupFunc() func(string) float64 {
 
 // refreshBaseline recomputes and upserts the job baseline from the Job's
 // newest Anomaly Sample Runs (#979). It runs only after a sample run, so a
-// cancelled, failed or restore run leaves the baseline untouched, and needs
-// at least minBaselineSamples of them; otherwise it skips silently.
+// cancelled, failed or restore run leaves the baseline untouched. With fewer
+// than minBaselineSamples sample runs it drops any stored baseline, such as
+// one an older Vault built from cancelled or failed runs.
 //
 // Fields used from db.JobRun:
 //   - SizeBytes       — bytes transferred (total archive size for this run)
@@ -341,18 +348,16 @@ func (e *Evaluator) floorLookupFunc() func(string) float64 {
 //     ItemsFailed>0, matching the reliability detector. (The runner never
 //     writes "success"; successful runs are "completed" — issue #181.)
 func (e *Evaluator) refreshBaseline(ec EvalContext) {
-	if ec.Job == nil || !ec.sample || len(ec.sampleRuns) < minBaselineSamples {
+	if ec.Job == nil || !ec.sample {
+		return
+	}
+	if len(ec.sampleRuns) < minBaselineSamples {
+		if err := e.db.DeleteJobBaseline(ec.Job.ID); err != nil {
+			log.Printf("WARN anomaly: delete baseline for job %d: %v", ec.Job.ID, err)
+		}
 		return
 	}
 
-	bytesVals := make([]float64, len(ec.sampleRuns))
-	durVals := make([]float64, len(ec.sampleRuns))
-	for i, r := range ec.sampleRuns {
-		bytesVals[i] = float64(r.SizeBytes)
-		if r.DurationSeconds != nil {
-			durVals[i] = float64(*r.DurationSeconds)
-		}
-	}
 	finished, failCount := 0, 0
 	for _, r := range ec.RecentRuns {
 		if r.DurationSeconds == nil || r.Status == "cancelled" {
@@ -368,16 +373,9 @@ func (e *Evaluator) refreshBaseline(ec EvalContext) {
 		failureRate = float64(failCount) / float64(finished)
 	}
 
-	baseline := db.JobBaseline{
-		JobID:          ec.Job.ID,
-		SampleCount:    len(ec.sampleRuns),
-		BytesMedian:    Median(bytesVals),
-		BytesMAD:       MAD(bytesVals),
-		DurationMedian: Median(durVals),
-		DurationMAD:    MAD(durVals),
-		FailureRate:    failureRate,
-		UpdatedAt:      e.clock.Now(),
-	}
+	baseline := sampleBaseline(ec.Job.ID, ec.sampleRuns)
+	baseline.FailureRate = failureRate
+	baseline.UpdatedAt = e.clock.Now()
 
 	if err := e.db.UpsertJobBaseline(baseline); err != nil {
 		log.Printf("WARN anomaly: upsert baseline for job %d: %v", ec.Job.ID, err)
@@ -387,6 +385,26 @@ func (e *Evaluator) refreshBaseline(ec EvalContext) {
 		"job_id":   ec.Job.ID,
 		"baseline": baseline,
 	})
+}
+
+// sampleBaseline summarises the size and duration of jobID's sample runs.
+func sampleBaseline(jobID int64, runs []db.JobRun) db.JobBaseline {
+	bytesVals := make([]float64, len(runs))
+	durVals := make([]float64, len(runs))
+	for i, r := range runs {
+		bytesVals[i] = float64(r.SizeBytes)
+		if r.DurationSeconds != nil {
+			durVals[i] = float64(*r.DurationSeconds)
+		}
+	}
+	return db.JobBaseline{
+		JobID:          jobID,
+		SampleCount:    len(runs),
+		BytesMedian:    Median(bytesVals),
+		BytesMAD:       MAD(bytesVals),
+		DurationMedian: Median(durVals),
+		DurationMAD:    MAD(durVals),
+	}
 }
 
 // isFailedRun reports whether a run should be counted as failed: explicit

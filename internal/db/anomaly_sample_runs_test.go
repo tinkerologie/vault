@@ -96,3 +96,48 @@ func TestAnomalySampleRunQueriesSurfaceErrors_979(t *testing.T) {
 		t.Error("ResolveAnomaliesFromNonSampleRuns on a closed DB: want error")
 	}
 }
+
+// TestDBDumpSampleHistoryOutlivesRunPurge_979: Database Dump history outlives
+// run history, so a dump recorded by a cancelled or failed run stays out of
+// the history after that run's row is purged; a completed run's dump stays in.
+func TestDBDumpSampleHistoryOutlivesRunPurge_979(t *testing.T) {
+	d := setupTestDB(t)
+	destID, err := d.CreateStorageDestination(StorageDestination{Name: "d", Type: "local", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(Job{Name: "j", StorageDestID: destID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(status string, itemsFailed int, dump int64) int64 {
+		t.Helper()
+		id, err := d.CreateJobRun(JobRun{JobID: jobID, Status: "running", BackupType: "full", RunType: "backup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.UpdateJobRun(JobRun{ID: id, Status: status, ItemsDone: 1, ItemsFailed: itemsFailed}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RecordDBDumpSample(DBDumpSample{JobID: jobID, RunID: id, ItemName: "db", Kind: "postgres", UncompressedBytes: dump}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	completed := run("completed", 0, 100)
+	cancelled := run("cancelled", 0, 1<<20)
+	failed := run("failed", 1, 2<<20)
+	current := run("running", 0, 50)
+
+	if _, err := d.Exec(`DELETE FROM job_runs WHERE id IN (?, ?, ?)`, completed, cancelled, failed); err != nil {
+		t.Fatal(err)
+	}
+
+	history, err := d.ListDBDumpSampleHistory(jobID, "db", current, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 || history[0].RunID != completed {
+		t.Fatalf("history after purge = %+v, want only the completed run %d's dump", history, completed)
+	}
+}

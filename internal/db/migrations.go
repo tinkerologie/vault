@@ -761,6 +761,13 @@ var alterMigrations = []string{
 	// On-demand health checks (#961): 1 skips the periodic background health
 	// check of a Destination that is powered off between backup windows.
 	"ALTER TABLE storage_destinations ADD COLUMN health_check_on_demand INTEGER NOT NULL DEFAULT 0",
+	// Database Dump history outlives run history (#979): before a run row is
+	// purged, its dumps are marked when the run was not an Anomaly Sample
+	// Run, so a cancelled or failed run's dump never rejoins the history.
+	"ALTER TABLE db_dump_samples ADD COLUMN non_sample_run INTEGER NOT NULL DEFAULT 0",
+	`CREATE TRIGGER IF NOT EXISTS job_runs_mark_non_sample_dumps BEFORE DELETE ON job_runs
+		WHEN EXISTS (SELECT 1 FROM job_runs r WHERE r.id = OLD.id AND NOT (` + anomalySampleRunSQL + `))
+		BEGIN UPDATE db_dump_samples SET non_sample_run = 1 WHERE run_id = OLD.id; END`,
 }
 
 // settingZFSImportMarkerDone records that the one-time ZFS import marker
