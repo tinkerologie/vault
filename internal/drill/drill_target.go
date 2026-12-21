@@ -29,7 +29,7 @@ var ErrDrillTargetInUse = errors.New("a Restore Drill is using this drill target
 // Jobs back up now. While any hold is kept, WithDrillTargetFree refuses, so
 // the target cannot be removed (and then claimed by a Job, whose validation
 // refuses a designated target) mid-drill. release is safe to call twice.
-func (s *Service) HoldDrillTarget(ctx context.Context, name, id string, kind engine.DatabaseKind) ([]string, func(), error) {
+func (s *Service) HoldDrillTarget(ctx context.Context, name, id string, kind engine.DatabaseKind) (engine.BackedUpContainers, func(), error) {
 	s.targetsMu.Lock()
 	defer s.targetsMu.Unlock()
 	t, err := s.db.GetDrillTargetByName(ctx, name)
@@ -47,12 +47,7 @@ func (s *Service) HoldDrillTarget(ctx context.Context, name, id string, kind eng
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading the Job items: %w", err)
 	}
-	var jobs []string
-	for _, it := range items {
-		if it.ItemType == "container" {
-			jobs = append(jobs, it.ItemName)
-		}
-	}
+	jobs := engine.BackedUpContainersFromItems(items)
 	if s.heldTargets == nil {
 		s.heldTargets = map[string]int{}
 	}

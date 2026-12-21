@@ -268,7 +268,14 @@ Instead of a throwaway container, a drill can replay a database backup into a co
 
 Vault refuses a container a Job backs up, one using the `host` network or another container's network, one of another database, a MySQL or MariaDB container without a root password it can read, one whose data folder is a share or appdata root or is shared with another container, and a Redis or Valkey server with AOF on.
 
-Vault also refuses data that another container mounts, even through a parent folder, because a backup or an app of that container would see the drill replace it. On Unraid, a file manager or code editor that mounts all of `/mnt` (and that a Job backs up) blocks every target whose data is anywhere under `/mnt`. Give the target a **named volume** (`-v pg-drill-data:/var/lib/postgresql/data`), or its own appdata subfolder that no other container mounts.
+Vault also refuses data that another container mounts, because an app of that container would see the drill replace it. For a container a Job backs up, the rule is:
+
+- It blocks the target when it mounts the data, or a folder inside it, either read-only or writable.
+- It also blocks the target when it mounts a folder holding the data **writable**, such as a file manager or code editor that mounts all of `/mnt` read-write. That covers every target under `/mnt`.
+- A **read-only** mount of a folder holding the data does not block the target. For example, a monitor such as telegraf, glances or netdata that mounts `/` read-only owns nothing in the data.
+- A read-only mount that the Jobs exclude from that container's backup is ignored. A writable one still blocks, because the container can still write through it.
+
+The refusal names the mount and says whether it is writable. Give the target a **named volume** (`-v pg-drill-data:/var/lib/postgresql/data`), or its own appdata subfolder that no other container mounts.
 
 On Unraid Vault compares paths as the same share: `/mnt/cache/appdata/pg-drill`, `/mnt/disk1/appdata/pg-drill` and `/mnt/user/appdata/pg-drill` are one folder. It also refuses a target whose server is pointed at a config file Vault does not read (such as `--defaults-file` or `-c config_file=`), or whose data folder has another mount inside it.
 

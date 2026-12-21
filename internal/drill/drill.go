@@ -50,7 +50,7 @@ type Candidate struct {
 	// container is no longer designated.
 	target db.DrillTarget
 	// jobContainers names every container any Job backs up.
-	jobContainers []string
+	jobContainers engine.BackedUpContainers
 }
 
 // Listing is what the backup recorded for one Backup Item: its files at the
@@ -160,7 +160,7 @@ type Workspace struct {
 
 	// holdTarget and targetJournal hold the item's Drill Target and keep
 	// its recovery record (#856); nil outside a Service run.
-	holdTarget    func(ctx context.Context, name, id string, kind engine.DatabaseKind) ([]string, func(), error)
+	holdTarget    func(ctx context.Context, name, id string, kind engine.DatabaseKind) (engine.BackedUpContainers, func(), error)
 	targetJournal engine.DrillTargetJournal
 }
 

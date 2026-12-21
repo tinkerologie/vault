@@ -26,7 +26,7 @@ func reapDrillContainers(ctx context.Context) (int, error) {
 
 // checkDrillTarget checks a container can be a Drill Target (#856), changing
 // nothing.
-func checkDrillTarget(ctx context.Context, name string, kind engine.DatabaseKind, jobContainers []string) (engine.DrillTargetInfo, error) {
+func checkDrillTarget(ctx context.Context, name string, kind engine.DatabaseKind, jobContainers engine.BackedUpContainers) (engine.DrillTargetInfo, error) {
 	h, err := engine.NewContainerHandler()
 	if err != nil {
 		return engine.DrillTargetInfo{}, err
@@ -37,7 +37,7 @@ func checkDrillTarget(ctx context.Context, name string, kind engine.DatabaseKind
 
 // listDrillTargetCandidates lists the database containers that could be
 // Drill Targets, each checked like checkDrillTarget (#856).
-func listDrillTargetCandidates(ctx context.Context, jobContainers []string) ([]engine.DrillTargetCandidate, error) {
+func listDrillTargetCandidates(ctx context.Context, jobContainers engine.BackedUpContainers) ([]engine.DrillTargetCandidate, error) {
 	h, err := engine.NewContainerHandler()
 	if err != nil {
 		return nil, err

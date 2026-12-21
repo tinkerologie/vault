@@ -36,7 +36,7 @@ func TestDockerDrillReplaysIntoTheItemsDrillTarget(t *testing.T) {
 		t.Fatalf("run = %+v", run)
 	}
 	got := d.reqs[0].Target
-	if got.Name != "pg-drill" || got.ID != "abc" || !slices.Contains(got.JobContainers, "nextcloud-db") {
+	if got.Name != "pg-drill" || got.ID != "abc" || !got.JobContainers.Has("nextcloud-db") {
 		t.Fatalf("target = %+v", got)
 	}
 }
@@ -91,7 +91,7 @@ func designatePG(t *testing.T, f *fixture) {
 func TestDockerDrillHoldsItsTarget(t *testing.T) {
 	var f *fixture
 	var inUse, holdErr error
-	var jobs []string
+	var jobs engine.BackedUpContainers
 	d := &fakeDriller{run: func(ctx context.Context, req engine.DumpDrillRequest) engine.DumpDrillResult {
 		if req.Target.Hold == nil || req.Target.Journal == nil {
 			t.Error("no hold or journal on the request")
@@ -108,7 +108,7 @@ func TestDockerDrillHoldsItsTarget(t *testing.T) {
 	f = dockerFixture(t, d, "postgres", []byte("CREATE DATABASE app;\n"))
 	designatePG(t, f)
 	run := f.drill(f.restorePoint(item{"nextcloud-db", "container", "postgres", 1 << 20}))
-	if holdErr != nil || !slices.Contains(jobs, "nextcloud-db") || !errors.Is(inUse, ErrDrillTargetInUse) {
+	if holdErr != nil || !jobs.Has("nextcloud-db") || !errors.Is(inUse, ErrDrillTargetInUse) {
 		t.Fatalf("hold = %v %v, removal while held = %v", jobs, holdErr, inUse)
 	}
 	if run.Status != db.DrillStatusPassed || !run.Items[0].TargetChanged {

@@ -28,6 +28,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/fsstat"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
@@ -57,6 +58,58 @@ import (
 // the drill started it, reconnects every saved network with its saved
 // settings and starts it again if it was running before.
 
+// BackedUpContainers names every container a Job backs up, with the
+// exclusions of each Job item that backs it up (one list per item).
+type BackedUpContainers map[string][][]string
+
+// BackedUpContainersFromItems collects the container items of the Jobs. An
+// item whose settings cannot be read counts as excluding nothing.
+func BackedUpContainersFromItems(items []db.JobItem) BackedUpContainers {
+	b := BackedUpContainers{}
+	for _, it := range items {
+		if it.ItemType != "container" {
+			continue
+		}
+		settings, err := it.ParsedSettings()
+		if err != nil {
+			settings = nil
+		}
+		b.Add(it.ItemName, settings)
+	}
+	return b
+}
+
+// Add records a Job item that backs up the container name.
+func (b BackedUpContainers) Add(name string, settings map[string]any) {
+	b[name] = append(b[name], containerExclusions(settings))
+}
+
+// Has reports whether a Job backs up the container name.
+func (b BackedUpContainers) Has(name string) bool {
+	_, ok := b[name]
+	return ok
+}
+
+// Names lists the backed-up containers, sorted.
+func (b BackedUpContainers) Names() []string {
+	return slices.Sorted(maps.Keys(b))
+}
+
+// Excludes reports whether every Job item backing up name excludes the
+// container-side path dest, so no Job backs up what is mounted there.
+func (b BackedUpContainers) Excludes(name, dest string) bool {
+	lists := b[name]
+	if len(lists) == 0 {
+		return false
+	}
+	for _, l := range lists {
+		if !shouldExcludeMount(l, dest) {
+			return false
+		}
+	}
+	return true
+}
+
 // DrillTargetRequest names the Drill Target a drill replays into.
 type DrillTargetRequest struct {
 	// Name is the container's name.
@@ -64,15 +117,15 @@ type DrillTargetRequest struct {
 	// ID is the container ID recorded when it was designated; a container
 	// recreated since is refused.
 	ID string
-	// JobContainers names every container any Job backs up. None of them
-	// may be the target or share its data mount.
-	JobContainers []string
+	// JobContainers are the containers the Jobs back up. None of them may
+	// be the target or share its data (checkDrillTargetMountShared).
+	JobContainers BackedUpContainers
 	// Hold, when set, is called right before the drill looks at the
 	// target: it rechecks the target is still designated with ID and holds
 	// it, so it cannot be removed as a target (and so claimed by a Job)
 	// until release, which runs after the target is put back. It returns
 	// the containers the Jobs back up now, which replace JobContainers.
-	Hold func(ctx context.Context) (jobContainers []string, release func(), err error)
+	Hold func(ctx context.Context) (jobContainers BackedUpContainers, release func(), err error)
 	// Journal, when set, keeps a record of how to put the target back from
 	// before it changes until it is back, so start-up can finish the job
 	// after a crash.
@@ -147,7 +200,7 @@ type drillTargetPlan struct {
 // CheckDrillTarget checks that the container name can be a Drill Target for
 // a dump of kind, by the same rules a drill applies before it touches the
 // container. It changes nothing.
-func (h *ContainerHandler) CheckDrillTarget(ctx context.Context, name string, kind DatabaseKind, jobContainers []string) (DrillTargetInfo, error) {
+func (h *ContainerHandler) CheckDrillTarget(ctx context.Context, name string, kind DatabaseKind, jobContainers BackedUpContainers) (DrillTargetInfo, error) {
 	if _, ok := drillEngines[kind]; !ok {
 		return DrillTargetInfo{}, fmt.Errorf("Restore Drills for %s Database Dumps are not available", kind)
 	}
@@ -177,7 +230,7 @@ const maxDrillTargetCandidates = 500
 // DrillTargetCandidates lists the database containers a drill can replay
 // into, each checked by the rules CheckDrillTarget applies, sorted by name.
 // It changes nothing.
-func (h *ContainerHandler) DrillTargetCandidates(ctx context.Context, jobContainers []string) ([]DrillTargetCandidate, error) {
+func (h *ContainerHandler) DrillTargetCandidates(ctx context.Context, jobContainers BackedUpContainers) ([]DrillTargetCandidate, error) {
 	list, err := h.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		return nil, fmt.Errorf("listing containers: %w", err)
@@ -259,7 +312,7 @@ func (h *ContainerHandler) planDrillTarget(ctx context.Context, t DrillTargetReq
 	if IsDrillContainer([]string{c.Name}, c.Config.Labels) {
 		return p, errors.New("it is a throwaway Drill Container")
 	}
-	if slices.Contains(t.JobContainers, name) {
+	if t.JobContainers.Has(name) {
 		return p, errors.New("a Job backs it up; a drill would replace data that is being backed up")
 	}
 	if mode := c.HostConfig.NetworkMode; mode.IsHost() || mode.IsContainer() {
@@ -763,10 +816,16 @@ func pathOverlaps(a, b string) (overlap, inside bool) {
 	return false, false
 }
 
-// checkDrillTargetMountShared refuses a data mount another container also
-// mounts, or mounts something inside, and one a backed-up container mounts
-// any part of, a parent folder included.
-func (h *ContainerHandler) checkDrillTargetMountShared(ctx context.Context, id string, sources, jobContainers []string) error {
+// checkDrillTargetMountShared refuses a target whose data another container
+// shares (#856). Any container mounting the data, or a folder inside it,
+// blocks it. A container a Job backs up also blocks it when it mounts a
+// folder holding the data writable: it could change the data, and its backup
+// would take in what the drill writes. A read-only mount of a folder holding
+// the data (a monitor's ro "/", say) owns nothing there and does not block.
+// A read-only mount every Job backing that container up excludes is ignored;
+// a writable one never is, since the container can still write through it.
+// Paths are compared through their Unraid share view, / included.
+func (h *ContainerHandler) checkDrillTargetMountShared(ctx context.Context, id string, sources []string, jobContainers BackedUpContainers) error {
 	list, err := h.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		return fmt.Errorf("listing containers to check its data mount is not shared: %w", err)
@@ -775,26 +834,42 @@ func (h *ContainerHandler) checkDrillTargetMountShared(ctx context.Context, id s
 		if other.ID == id {
 			continue
 		}
-		name := ""
+		name, backedUpAs := "", ""
 		if len(other.Names) > 0 {
 			name = strings.TrimPrefix(other.Names[0], "/")
 		}
-		backedUp := slices.ContainsFunc(other.Names, func(n string) bool { return slices.Contains(jobContainers, strings.TrimPrefix(n, "/")) })
+		for _, n := range other.Names {
+			if jobContainers.Has(strings.TrimPrefix(n, "/")) {
+				backedUpAs = strings.TrimPrefix(n, "/")
+			}
+		}
+		labelExcludes := parseLabelExclusions(other.Labels)
 		for _, m := range other.Mounts {
 			if !filepath.IsAbs(m.Source) {
 				continue
 			}
 			src := filepath.Clean(m.Source)
+			access := "read-only"
+			if m.RW {
+				access = "writable"
+			}
+			excluded := !m.RW && backedUpAs != "" && m.Destination != "" &&
+				(jobContainers.Excludes(backedUpAs, m.Destination) || shouldExcludeMount(labelExcludes, m.Destination))
 			for _, s := range sources {
 				overlap, inside := pathOverlaps(unraidShareView(s), unraidShareView(src))
-				if !overlap {
+				switch {
+				case !overlap || excluded:
 					continue
-				}
-				if inside {
+				case backedUpAs == "" && inside:
 					return fmt.Errorf("its data mount %s is also mounted by the container %s", s, name)
-				}
-				if backedUp {
-					return fmt.Errorf("its data mount %s is inside %s, which the backed-up container %s mounts", s, src, name)
+				case backedUpAs == "":
+					continue
+				case inside && src == s:
+					return fmt.Errorf("its data mount %s is shared: the backed-up container %s mounts it %s at %s", s, name, access, m.Destination)
+				case inside:
+					return fmt.Errorf("its data mount %s is shared: the backed-up container %s mounts %s %s at %s", s, name, src, access, m.Destination)
+				case m.RW:
+					return fmt.Errorf("its data mount %s is inside %s, which the backed-up container %s mounts writable at %s", s, src, name, m.Destination)
 				}
 			}
 		}

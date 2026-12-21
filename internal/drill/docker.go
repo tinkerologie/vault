@@ -227,7 +227,9 @@ func (k ContainerKind) Drill(ctx context.Context, ws Workspace, p Plan) Result {
 		id := ws.Item.target.ContainerID
 		req.Target = engine.DrillTargetRequest{Name: name, ID: id, JobContainers: ws.Item.jobContainers, Journal: ws.targetJournal}
 		if hold := ws.holdTarget; hold != nil {
-			req.Target.Hold = func(ctx context.Context) ([]string, func(), error) { return hold(ctx, name, id, k.kind) }
+			req.Target.Hold = func(ctx context.Context) (engine.BackedUpContainers, func(), error) {
+				return hold(ctx, name, id, k.kind)
+			}
 		}
 	}
 	res := d.DrillDatabaseDump(ctx, req)

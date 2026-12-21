@@ -305,7 +305,7 @@ func drillContractShapes(t *testing.T) (drills, target, candidates any) {
 	if err := e.db.FinishRestoreDrillRun(ctx, run, db.DrillStatusPassed, "1 of 1 passed", db.RestoreDrillCounts{Total: 1, Passed: 1}, time.Now(), time.Second); err != nil {
 		t.Fatal(err)
 	}
-	e.h.SetDrillTargetChecker(func(_ context.Context, name string, kind engine.DatabaseKind, _ []string) (engine.DrillTargetInfo, error) {
+	e.h.SetDrillTargetChecker(func(_ context.Context, name string, kind engine.DatabaseKind, _ engine.BackedUpContainers) (engine.DrillTargetInfo, error) {
 		return engine.DrillTargetInfo{ID: "0123456789ab", Name: name, Kind: kind}, nil
 	})
 	w := httptest.NewRecorder()
@@ -322,7 +322,7 @@ func drillContractShapes(t *testing.T) (drills, target, candidates any) {
 	drills = decodeAny(t, cw.Body.Bytes())
 
 	// The Drill targets picker (#856): one refused candidate with its reason.
-	e.h.SetDrillTargetLister(func(context.Context, []string) ([]engine.DrillTargetCandidate, error) {
+	e.h.SetDrillTargetLister(func(context.Context, engine.BackedUpContainers) ([]engine.DrillTargetCandidate, error) {
 		return []engine.DrillTargetCandidate{{Name: "pg-prod", Kind: engine.DatabasePostgres, Reason: "a Job backs it up"}}, nil
 	})
 	pw := e.call(e.h.DrillTargetCandidates, http.MethodGet, "/api/v1/recovery/drill-targets/candidates")

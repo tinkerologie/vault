@@ -20,6 +20,8 @@ import (
 	mounttypes "github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+
+	"github.com/tinkerologie/vault/internal/db"
 )
 
 // targetDocker fakes the Docker Engine for a drill into a Drill Target
@@ -236,7 +238,7 @@ var pgTargetEnv = []string{"POSTGRES_PASSWORD=s3cret-target", "POSTGRES_USER=app
 
 func targetRequest(t *testing.T, body string) DumpDrillRequest {
 	req := drillRequest(t, DatabasePostgres, body)
-	req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID, JobContainers: []string{"nextcloud", "postgres"}}
+	req.Target = DrillTargetRequest{Name: "pg-drill", ID: targetID, JobContainers: backedUp("nextcloud", "postgres")}
 	return req
 }
 
@@ -413,7 +415,7 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 		wantErr string
 	}{
 		{"backed up by a Job", func(_ *targetDocker, req *DumpDrillRequest, _ string) {
-			req.Target.JobContainers = append(req.Target.JobContainers, "pg-drill")
+			req.Target.JobContainers.Add("pg-drill", nil)
 		}, DumpDrillSkipped, "a Job backs it up"},
 		{"host network", func(d *targetDocker, _ *DumpDrillRequest, _ string) { d.target.HostConfig.NetworkMode = "host" }, DumpDrillSkipped, "host network mode"},
 		{"container network", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
@@ -438,7 +440,7 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 			d.list = []container.Summary{{ID: "x", Names: []string{"/sidecar"}, Mounts: []container.MountPoint{{Source: filepath.Join(data, "base")}}}}
 		}, DumpDrillSkipped, "also mounted by the container sidecar"},
 		{"parent mounted by a backed-up container", func(d *targetDocker, _ *DumpDrillRequest, data string) {
-			d.list = []container.Summary{{ID: "x", Names: []string{"/nextcloud"}, Mounts: []container.MountPoint{{Source: filepath.Dir(data)}}}}
+			d.list = []container.Summary{{ID: "x", Names: []string{"/nextcloud"}, Mounts: []container.MountPoint{{Source: filepath.Dir(data), RW: true}}}}
 		}, DumpDrillSkipped, "backed-up container nextcloud"},
 		{"a throwaway Drill Container", func(d *targetDocker, req *DumpDrillRequest, _ string) {
 			d.target.Name = "/" + DrillContainerPrefix + "postgres-abc"
@@ -454,8 +456,8 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 		}, DumpDrillSkipped, "also mounted by the container adminer"},
 		{"a share parent through a disk, backed up", func(d *targetDocker, req *DumpDrillRequest, _ string) {
 			d.target.Mounts[0].Source = "/mnt/user/appdata/pg-drill"
-			d.list = []container.Summary{{ID: "x", Names: []string{"/code-server"}, Mounts: []container.MountPoint{{Source: "/mnt/disk1/appdata"}}}}
-			req.Target.JobContainers = []string{"code-server"}
+			d.list = []container.Summary{{ID: "x", Names: []string{"/code-server"}, Mounts: []container.MountPoint{{Source: "/mnt/disk1/appdata", RW: true}}}}
+			req.Target.JobContainers = backedUp("code-server")
 		}, DumpDrillSkipped, "backed-up container code-server"},
 		{"a folder inside it through user0", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
 			d.target.Mounts[0].Source = "/mnt/ssd/appdata/pg-drill"
@@ -468,10 +470,10 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 		{"a data directory set on the command line, off the mount", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
 			d.target.Config.Cmd = []string{"postgres", "-D", "/srv/pg"}
 		}, DumpDrillSkipped, "its data directory /srv/pg is not on a mount"},
-		{"a backed-up container mounts the host root", func(d *targetDocker, req *DumpDrillRequest, _ string) {
-			d.list = []container.Summary{{ID: "x", Names: []string{"/glances"}, Mounts: []container.MountPoint{{Source: "/"}}}}
-			req.Target.JobContainers = []string{"glances"}
-		}, DumpDrillSkipped, "backed-up container glances"},
+		{"a backed-up container mounts the host root writable", func(d *targetDocker, req *DumpDrillRequest, _ string) {
+			d.list = []container.Summary{{ID: "x", Names: []string{"/glances"}, Mounts: []container.MountPoint{{Source: "/", Destination: "/rootfs", RW: true}}}}
+			req.Target.JobContainers = backedUp("glances")
+		}, DumpDrillSkipped, "backed-up container glances mounts writable"},
 		{"a replica-set MongoDB dump", func(d *targetDocker, req *DumpDrillRequest, _ string) {
 			d.target.Config.Image = "mongo:7"
 			d.target.Config.Env = []string{"MONGO_INITDB_ROOT_USERNAME=root", "MONGO_INITDB_ROOT_PASSWORD=m0ngo-pw"}
@@ -868,7 +870,7 @@ func TestDrillTargetCandidates(t *testing.T) {
 	if len(got) != 1 || got[0].Name != "pg-drill" || got[0].Kind != DatabasePostgres || !got[0].Eligible || got[0].Reason != "" {
 		t.Fatalf("candidates = %+v", got)
 	}
-	got, err = h.DrillTargetCandidates(context.Background(), []string{"pg-drill"})
+	got, err = h.DrillTargetCandidates(context.Background(), backedUp("pg-drill"))
 	if err != nil || len(got) != 1 || got[0].Eligible || !strings.Contains(got[0].Reason, "a Job backs it up") {
 		t.Fatalf("candidates with the target backed up = %+v, %v", got, err)
 	}
@@ -982,8 +984,8 @@ func TestDrillIntoTargetHoldsAndJournals(t *testing.T) {
 		req := targetRequest(t, "SELECT 1;\n")
 		req.Target.JobContainers = nil
 		released, changesAtRelease := false, 0
-		req.Target.Hold = func(context.Context) ([]string, func(), error) {
-			return []string{"nextcloud"}, func() { released, changesAtRelease = true, len(d.stateChanges()) }, nil
+		req.Target.Hold = func(context.Context) (BackedUpContainers, func(), error) {
+			return backedUp("nextcloud"), func() { released, changesAtRelease = true, len(d.stateChanges()) }, nil
 		}
 		req.Target.Journal = j
 		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
@@ -1005,7 +1007,7 @@ func TestDrillIntoTargetHoldsAndJournals(t *testing.T) {
 	t.Run("hold refused", func(t *testing.T) {
 		d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
 		req := targetRequest(t, "SELECT 1;\n")
-		req.Target.Hold = func(context.Context) ([]string, func(), error) {
+		req.Target.Hold = func(context.Context) (BackedUpContainers, func(), error) {
 			return nil, nil, errors.New("pg-drill is no longer a drill target")
 		}
 		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
@@ -1021,8 +1023,8 @@ func TestDrillIntoTargetHoldsAndJournals(t *testing.T) {
 		req := targetRequest(t, "SELECT 1;\n")
 		req.Target.JobContainers = nil
 		released := false
-		req.Target.Hold = func(context.Context) ([]string, func(), error) {
-			return []string{"pg-drill"}, func() { released = true }, nil
+		req.Target.Hold = func(context.Context) (BackedUpContainers, func(), error) {
+			return backedUp("pg-drill"), func() { released = true }, nil
 		}
 		res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
 		if res.Status != DumpDrillSkipped || !strings.Contains(res.Error, "a Job backs it up") || !released {
@@ -1502,5 +1504,92 @@ func TestDrillIntoTargetAllowsReadOnlyExtraMounts(t *testing.T) {
 	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
 	if res.Status != DumpDrillPassed {
 		t.Fatalf("result = %+v", res)
+	}
+}
+
+// backedUp names containers Jobs back up with no exclusions.
+func backedUp(names ...string) BackedUpContainers {
+	b := BackedUpContainers{}
+	for _, n := range names {
+		b.Add(n, nil)
+	}
+	return b
+}
+
+// The shared-data guard (#856): a backed-up container's writable mount
+// blocks a target when it overlaps the data either way, a read-only one
+// only when it is the data or inside it; a read-only mount the Jobs exclude
+// is ignored, a writable one never is.
+func TestDrillTargetSharedMounts(t *testing.T) {
+	excludeRootfs := map[string]any{"exclude_paths": []any{"/rootfs"}}
+	cases := []struct {
+		name     string
+		mount    func(data string) container.MountPoint
+		settings map[string]any
+		backedUp bool
+		want     string
+	}{
+		{"telegraf: read-only /", func(string) container.MountPoint { return container.MountPoint{Source: "/", Destination: "/rootfs"} }, nil, true, ""},
+		{"writable /", func(string) container.MountPoint {
+			return container.MountPoint{Source: "/", Destination: "/rootfs", RW: true}
+		}, nil, true,
+			"inside /, which the backed-up container telegraf mounts writable at /rootfs"},
+		{"read-only, the data itself", func(d string) container.MountPoint { return container.MountPoint{Source: d, Destination: "/pg"} }, nil, true,
+			"the backed-up container telegraf mounts it read-only at /pg"},
+		{"read-only, inside the data", func(d string) container.MountPoint {
+			return container.MountPoint{Source: filepath.Join(d, "base"), Destination: "/pg-base"}
+		}, nil, true, "the backed-up container telegraf mounts " + "%DATA%/base read-only at /pg-base"},
+		{"writable ancestor", func(d string) container.MountPoint {
+			return container.MountPoint{Source: filepath.Dir(d), Destination: "/appdata", RW: true}
+		}, nil, true, "which the backed-up container telegraf mounts writable at /appdata"},
+		{"read-only ancestor", func(d string) container.MountPoint {
+			return container.MountPoint{Source: filepath.Dir(d), Destination: "/appdata"}
+		}, nil, true, ""},
+		{"excluded, read-only, inside the data", func(d string) container.MountPoint {
+			return container.MountPoint{Source: filepath.Join(d, "base"), Destination: "/rootfs"}
+		}, excludeRootfs, true, ""},
+		{"excluded, writable /", func(string) container.MountPoint {
+			return container.MountPoint{Source: "/", Destination: "/rootfs", RW: true}
+		},
+			excludeRootfs, true, "mounts writable at /rootfs"},
+		{"not backed up: read-only, the data itself", func(d string) container.MountPoint { return container.MountPoint{Source: d, Destination: "/pg"} }, nil, false,
+			"also mounted by the container telegraf"},
+		{"not backed up: writable /", func(string) container.MountPoint {
+			return container.MountPoint{Source: "/", Destination: "/rootfs", RW: true}
+		}, nil, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := targetData(t)
+			d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
+			d.list = []container.Summary{{ID: "x", Names: []string{"/telegraf"}, Mounts: []container.MountPoint{tc.mount(data)}}}
+			jobs := BackedUpContainers{}
+			if tc.backedUp {
+				jobs.Add("telegraf", tc.settings)
+			}
+			_, err := (&ContainerHandler{cli: d}).CheckDrillTarget(context.Background(), "pg-drill", DatabasePostgres, jobs)
+			want := strings.ReplaceAll(tc.want, "%DATA%", filepath.Clean(data))
+			if (want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), want)) {
+				t.Fatalf("check = %v; want %q", err, want)
+			}
+		})
+	}
+}
+
+// Two Jobs back up a container: a mount counts as excluded only when both
+// exclude it (#856).
+func TestBackedUpContainersExcludes(t *testing.T) {
+	b := BackedUpContainersFromItems([]db.JobItem{
+		{ItemType: "container", ItemName: "telegraf", Settings: `{"exclude_paths":["/rootfs"]}`},
+		{ItemType: "container", ItemName: "glances", Settings: `{"excluded_mounts":["/rootfs"]}`},
+		{ItemType: "container", ItemName: "glances", Settings: `{}`},
+		{ItemType: "folder", ItemName: "/mnt/user/x"},
+		{ItemType: "container", ItemName: "bad", Settings: `{`},
+	})
+	if !b.Has("telegraf") || !b.Has("bad") || b.Has("/mnt/user/x") || !slices.Equal(b.Names(), []string{"bad", "glances", "telegraf"}) {
+		t.Fatalf("names = %v", b.Names())
+	}
+	if !b.Excludes("telegraf", "/rootfs/etc") || b.Excludes("glances", "/rootfs") || b.Excludes("bad", "/rootfs") || b.Excludes("nobody", "/rootfs") {
+		t.Fatal("exclusions misread")
 	}
 }

@@ -281,7 +281,7 @@ func (s *Service) Candidates(ctx context.Context, rp db.RestorePoint) ([]Candida
 	candidates := CandidatesFromRunLog(runLog, rp)
 	images, targets := s.drillImages(ctx, rp.JobID)
 	var designated map[string]db.DrillTarget
-	var jobContainers []string
+	var jobContainers engine.BackedUpContainers
 	if len(targets) > 0 {
 		designated, jobContainers = s.drillTargetFacts(ctx)
 	}
@@ -306,7 +306,7 @@ const SettingDrillTarget = "drill_target"
 // drillTargetFacts returns the designated Drill Targets by container name
 // and the name of every container any Job backs up. A read failure leaves
 // both empty, so a drill into a target is refused rather than run unchecked.
-func (s *Service) drillTargetFacts(ctx context.Context) (map[string]db.DrillTarget, []string) {
+func (s *Service) drillTargetFacts(ctx context.Context) (map[string]db.DrillTarget, engine.BackedUpContainers) {
 	targets, err := s.db.ListDrillTargets(ctx)
 	if err != nil {
 		log.Printf("drill: reading the drill targets: %v", err)
@@ -321,13 +321,7 @@ func (s *Service) drillTargetFacts(ctx context.Context) (map[string]db.DrillTarg
 	for _, t := range targets {
 		byName[t.ContainerName] = t
 	}
-	var names []string
-	for _, it := range items {
-		if it.ItemType == "container" {
-			names = append(names, it.ItemName)
-		}
-	}
-	return byName, names
+	return byName, engine.BackedUpContainersFromItems(items)
 }
 
 // SettingDrillImage is the Job item setting that names a container's custom

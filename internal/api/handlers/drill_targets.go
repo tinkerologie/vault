@@ -17,7 +17,7 @@ import (
 
 // DrillTargetChecker checks that a container can be a Drill Target (#856)
 // without changing it (engine.ContainerHandler.CheckDrillTarget).
-type DrillTargetChecker func(ctx context.Context, name string, kind engine.DatabaseKind, jobContainers []string) (engine.DrillTargetInfo, error)
+type DrillTargetChecker func(ctx context.Context, name string, kind engine.DatabaseKind, jobContainers engine.BackedUpContainers) (engine.DrillTargetInfo, error)
 
 // SetDrillTargetChecker sets what checks a container before it becomes a
 // Drill Target.
@@ -26,7 +26,7 @@ func (h *DrillHandler) SetDrillTargetChecker(fn DrillTargetChecker) { h.checkTar
 // DrillTargetLister lists the database containers that could be Drill
 // Targets, each with why it cannot be one (engine.ContainerHandler.
 // DrillTargetCandidates).
-type DrillTargetLister func(ctx context.Context, jobContainers []string) ([]engine.DrillTargetCandidate, error)
+type DrillTargetLister func(ctx context.Context, jobContainers engine.BackedUpContainers) ([]engine.DrillTargetCandidate, error)
 
 // SetDrillTargetLister sets what lists the Drill targets picker's candidates.
 func (h *DrillHandler) SetDrillTargetLister(fn DrillTargetLister) { h.listTargets = fn }
@@ -77,19 +77,13 @@ func (h *DrillHandler) DrillTargetCandidates(w http.ResponseWriter, r *http.Requ
 	respondJSON(w, http.StatusOK, map[string]any{"available": true, "candidates": out})
 }
 
-// jobContainers names every container a Job backs up.
-func (h *DrillHandler) jobContainers(ctx context.Context) ([]string, error) {
+// jobContainers are the containers the Jobs back up, with their exclusions.
+func (h *DrillHandler) jobContainers(ctx context.Context) (engine.BackedUpContainers, error) {
 	items, err := h.db.ListJobItems(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var out []string
-	for _, it := range items {
-		if it.ItemType == "container" {
-			out = append(out, it.ItemName)
-		}
-	}
-	return out, nil
+	return engine.BackedUpContainersFromItems(items), nil
 }
 
 // maxDrillTargetBody bounds a Drill Target request.
@@ -140,7 +134,7 @@ func (h *DrillHandler) AddDrillTarget(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
-	if slices.Contains(jobContainers, name) {
+	if jobContainers.Has(name) {
 		respondError(w, http.StatusConflict, name+" cannot be a drill target: a Job backs it up, and a drill would replace its data")
 		return
 	}

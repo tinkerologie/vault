@@ -25,8 +25,8 @@ func TestDrillTargetEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	var checked []string
-	e.h.SetDrillTargetChecker(func(_ context.Context, name string, kind engine.DatabaseKind, jobContainers []string) (engine.DrillTargetInfo, error) {
-		checked = append(checked, name+"/"+strings.Join(jobContainers, ","))
+	e.h.SetDrillTargetChecker(func(_ context.Context, name string, kind engine.DatabaseKind, jobContainers engine.BackedUpContainers) (engine.DrillTargetInfo, error) {
+		checked = append(checked, name+"/"+strings.Join(jobContainers.Names(), ","))
 		if name == "host-pg" {
 			return engine.DrillTargetInfo{}, errors.New("it uses the host network mode")
 		}
@@ -119,8 +119,8 @@ func TestDrillTargetCandidatesEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gotJobs []string
-	e.h.SetDrillTargetLister(func(_ context.Context, jobContainers []string) ([]engine.DrillTargetCandidate, error) {
-		gotJobs = jobContainers
+	e.h.SetDrillTargetLister(func(_ context.Context, jobContainers engine.BackedUpContainers) ([]engine.DrillTargetCandidate, error) {
+		gotJobs = jobContainers.Names()
 		return []engine.DrillTargetCandidate{
 			{Name: "nextcloud-db", Kind: engine.DatabasePostgres, Reason: "a Job backs it up; a drill would replace data that is being backed up"},
 			{Name: "pg-drill", Kind: engine.DatabasePostgres, Eligible: true},
@@ -149,7 +149,7 @@ func TestDrillTargetCandidatesEndpoint(t *testing.T) {
 	if c := body.Candidates[2]; !c.Eligible || c.Reason != "" || c.DBKind != "postgres" {
 		t.Errorf("eligible = %+v", c)
 	}
-	e.h.SetDrillTargetLister(func(context.Context, []string) ([]engine.DrillTargetCandidate, error) {
+	e.h.SetDrillTargetLister(func(context.Context, engine.BackedUpContainers) ([]engine.DrillTargetCandidate, error) {
 		return nil, errors.New("Cannot connect to the Docker daemon")
 	})
 	if w := e.call(e.h.DrillTargetCandidates, "GET", "/"); w.Code != http.StatusServiceUnavailable {
@@ -161,10 +161,12 @@ func TestDrillTargetCandidatesEndpoint(t *testing.T) {
 // or container name is refused before anything is read (#856).
 func TestDrillTargetEndpointsErrors(t *testing.T) {
 	e := newDrillEnv(t)
-	e.h.SetDrillTargetChecker(func(context.Context, string, engine.DatabaseKind, []string) (engine.DrillTargetInfo, error) {
+	e.h.SetDrillTargetChecker(func(context.Context, string, engine.DatabaseKind, engine.BackedUpContainers) (engine.DrillTargetInfo, error) {
 		return engine.DrillTargetInfo{ID: "id"}, nil
 	})
-	e.h.SetDrillTargetLister(func(context.Context, []string) ([]engine.DrillTargetCandidate, error) { return nil, nil })
+	e.h.SetDrillTargetLister(func(context.Context, engine.BackedUpContainers) ([]engine.DrillTargetCandidate, error) {
+		return nil, nil
+	})
 	if w := e.call(e.h.DeleteDrillTarget, "DELETE", "/", "id", "x"); w.Code != http.StatusBadRequest {
 		t.Errorf("bad id = %d", w.Code)
 	}
@@ -222,7 +224,7 @@ func TestDrillTargetWriteTimeoutCoversTheDockerCheck(t *testing.T) {
 // designation is refused with 409, not recorded beside it (#856).
 func TestAddDrillTargetLosesToAJobDuringTheCheck(t *testing.T) {
 	e := newDrillEnv(t)
-	e.h.SetDrillTargetChecker(func(_ context.Context, name string, kind engine.DatabaseKind, _ []string) (engine.DrillTargetInfo, error) {
+	e.h.SetDrillTargetChecker(func(_ context.Context, name string, kind engine.DatabaseKind, _ engine.BackedUpContainers) (engine.DrillTargetInfo, error) {
 		if _, err := e.db.AddJobItem(db.JobItem{JobID: e.jobID, ItemType: "container", ItemName: name, ItemID: "x"}); err != nil {
 			t.Error(err)
 		}
