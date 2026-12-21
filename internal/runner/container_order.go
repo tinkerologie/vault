@@ -413,21 +413,3 @@ func (r *Runner) noteContainerImageCapture(runID int64, itemName string, resEntr
 			map[string]any{"item_name": itemName, "image_fallback_warning": warn})
 	}
 }
-
-// recordContainerImageResult records classic container image metadata onto the
-// run's Restore Point maps (skipped for Deduplicated Destinations, which store
-// image metadata inside chunked manifests) and logs any archive-fallback warning.
-//
-//nolint:unused // only the old single-Destination pipeline uses it since #957; #958 deletes it
-func (r *Runner) recordContainerImageResult(runID int64, itemName string, dedupDest bool, resEntry map[string]any, result *engine.BackupResult, itemImageFormats, itemImageDigests map[string]string) {
-	if dedupDest || result == nil {
-		return
-	}
-	r.noteContainerImageCapture(runID, itemName, resEntry, result)
-	if fmtStr, ok := result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" && itemImageFormats != nil {
-		itemImageFormats[itemName] = fmtStr
-	}
-	if digestStr, ok := result.Meta[engine.MetaContainerImageDigest].(string); ok && digestStr != "" && itemImageDigests != nil {
-		itemImageDigests[itemName] = digestStr
-	}
-}

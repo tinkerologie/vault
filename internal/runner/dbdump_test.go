@@ -131,26 +131,6 @@ func TestCaptureDatabaseDumpReport(t *testing.T) {
 	}
 }
 
-// Any Database Dump failure makes an otherwise clean run a Partial Backup.
-func TestBackupRunStatus(t *testing.T) {
-	tests := []struct {
-		name                         string
-		done, failed, skips, dumpErr int
-		want                         string
-	}{
-		{name: "clean", done: 2, want: "completed"},
-		{name: "all failed", failed: 2, want: "failed"},
-		{name: "some failed", done: 1, failed: 1, want: "partial"},
-		{name: "skipped files", done: 2, skips: 1, want: "partial"},
-		{name: "dump failed", done: 2, dumpErr: 1, want: "partial"},
-	}
-	for _, tt := range tests {
-		if got := backupRunStatus(tt.done, tt.failed, tt.skips, tt.dumpErr); got != tt.want {
-			t.Errorf("%s: status = %q, want %q", tt.name, got, tt.want)
-		}
-	}
-}
-
 type fakePreStopDumper790 struct {
 	mu        sync.Mutex
 	calls     []string

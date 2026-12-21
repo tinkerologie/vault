@@ -111,9 +111,9 @@ func (r *Runner) runMultiDestJob(job db.Job, items []db.JobItem, opts runOptions
 		}
 	}
 
-	// If every destination is down/open, record a skipped run just like the
-	// single-destination path (and schedule a retry only when at least one
-	// failed preflight rather than all having open breakers).
+	// If every destination is down/open, record a skipped run (and schedule
+	// a retry only when at least one failed preflight rather than all having
+	// open breakers).
 	if len(healthy) == 0 {
 		r.recordAllDestinationsUnavailable(job, targets, opts, anyPreflightFailed)
 		return
@@ -973,7 +973,7 @@ func (r *Runner) retryEligibleDest(targets []fanoutTarget) (db.StorageDestinatio
 
 // noteCapturedChainMeta records on an item result the chain metadata the
 // engine reported: the ZFS dataset, snapshot and backup type, and the VM
-// checkpoint and backup type, as the single-Destination path does (#954).
+// checkpoint and backup type (#954).
 func noteCapturedChainMeta(resEntry map[string]any, c capturedItemEntry) {
 	switch c.dbItem.ItemType {
 	case "zfs":
@@ -1350,8 +1350,7 @@ func selectFanoutEarliestParent(healthy []*fanoutTarget, item db.JobItem) (*fano
 
 // markMissingDedupParents records, for each Deduplicated target with a parent
 // Restore Point, the items whose parent manifest its repository no longer
-// holds. Those items are captured in full, as the single-Destination path
-// chunks them fully, instead of failing delivery (#954).
+// holds. Those items are captured in full instead of failing delivery (#954).
 func (r *Runner) markMissingDedupParents(ctx context.Context, runID int64, healthy []*fanoutTarget, items []db.JobItem) {
 	for _, t := range healthy {
 		if !t.dest.DedupEnabled || t.bt.BackupType == "full" || t.bt.ParentRP == nil {

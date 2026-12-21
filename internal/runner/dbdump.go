@@ -84,22 +84,6 @@ func captureDatabaseDumpReport(ctx context.Context) (context.Context, func(*engi
 	}
 }
 
-// backupRunStatus classifies a Backup Run that was not cancelled. Items that
-// succeeded but skipped unreadable files (#393) or whose Database Dump failed
-// (#790) make the run a Partial Backup, never a clean success.
-//
-//nolint:unused // only the old single-Destination pipeline uses it since #957; #958 deletes it
-func backupRunStatus(itemsDone, itemsFailed, itemsWithSkips, itemsWithDumpFailures int) string {
-	switch {
-	case itemsFailed > 0 && itemsDone == 0:
-		return "failed"
-	case itemsFailed > 0, itemsWithSkips > 0, itemsWithDumpFailures > 0:
-		return "partial"
-	default:
-		return "completed"
-	}
-}
-
 // preStopDumper is the engine seam for the pre-stop live-dump hook.
 type preStopDumper interface {
 	PreStopDatabaseDumpFor(ctx context.Context, containerID, itemName, stageDir string, progress engine.ProgressFunc) *engine.LiveDatabaseDump
