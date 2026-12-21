@@ -1675,9 +1675,13 @@ func summarizeFanoutOutcome(
 	}
 	// A cancelled run's Destinations are not succeeded, but the Restore
 	// Points they kept still hold the items delivered before the cancel.
+	// A cancel, as on the old single-Destination path, counts neither the
+	// item it interrupted nor the captured items it never delivered as failed.
 	if out.destSucceeded == 0 && !anyRestorePoint && capturedCount > 0 {
 		out.itemsDone = 0
-		out.itemsFailed = itemsToBackUp
+		if !cancelled {
+			out.itemsFailed = itemsToBackUp
+		}
 	} else if out.destPartial > 0 && out.itemsFailed == 0 {
 		out.itemsFailed = max(out.itemsFailed, maxTargetItemsFailed)
 	}

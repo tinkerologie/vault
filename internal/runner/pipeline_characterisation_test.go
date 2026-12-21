@@ -83,6 +83,11 @@ type charObs struct {
 	DeliveredWhileStopped bool
 	RunCompletedEvent     bool
 	ItemDoneEvents        int
+
+	// Not compared by the table; read by focused tests.
+	ItemsDone, ItemsFailed int
+	// RunLog is every run-log message, one per line.
+	RunLog string
 }
 
 // field returns one observation by name, for diff pinning.
@@ -501,9 +506,20 @@ func runCharScenario(t *testing.T, sc charScenario, path string) charObs {
 		}
 		perDest = append(perDest, fmt.Sprint(n))
 	}
+	entries, err := database.ListRunLogEntries(context.Background(), run.ID, 0, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runLog strings.Builder
+	for _, e := range entries {
+		runLog.WriteString(e.Message + "\n")
+	}
 	docker.mu.Lock()
 	defer docker.mu.Unlock()
 	return charObs{
+		ItemsDone:             run.ItemsDone,
+		ItemsFailed:           run.ItemsFailed,
+		RunLog:                runLog.String(),
 		Status:                run.Status,
 		DestOutcomes:          strings.Join(outcomes, ","),
 		RestorePoints:         strings.Join(perDest, ","),

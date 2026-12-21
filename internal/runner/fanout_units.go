@@ -295,7 +295,14 @@ func (p *fanoutRun) runUnit(ctx context.Context, u stopUnit, override string) {
 		staged = append(staged, idx)
 	}
 
-	p.restartUnit(ctx, u)
+	when := "after capture"
+	switch {
+	case ctx.Err() != nil:
+		when = "after cancel"
+	case strategy == captureStaged:
+		when = "before delivery"
+	}
+	p.restartUnit(ctx, u, when)
 	if len(staged) > 0 && ctx.Err() == nil {
 		p.deliver(ctx, staged)
 	}
@@ -329,8 +336,10 @@ func (p *fanoutRun) noteStagingShortfall(u stopUnit, estimate int64, free uint64
 
 // restartUnit restarts what the unit stopped. A per-item container was
 // restarted by its engine handler after its capture. Each container Vault
-// could not restart counts as one failed item.
-func (p *fanoutRun) restartUnit(ctx context.Context, u stopUnit) {
+// could not restart counts as one failed item. when says, for the run log,
+// when the restart happens: "before delivery" (staged), "after capture"
+// (streamed or delivered item by item) or "after cancel".
+func (p *fanoutRun) restartUnit(ctx context.Context, u stopUnit, when string) {
 	before := p.restartFailuresByName()
 	switch u.kind {
 	case unitGroup:
@@ -350,7 +359,7 @@ func (p *fanoutRun) restartUnit(ctx context.Context, u stopUnit) {
 			"job_id": p.job.ID,
 			"count":  len(stoppedIDs),
 		})
-		p.r.runLog(p.runID, runLogLevelInfo, fmt.Sprintf("Restarting %d container(s) before delivery", len(stoppedIDs)), nil)
+		p.r.runLog(p.runID, runLogLevelInfo, fmt.Sprintf("Restarting %d container(s) %s", len(stoppedIDs), when), nil)
 		maps.Copy(p.restartFailures, p.stopAll.restartRemaining(ctx))
 		p.r.verifyRestartedContainers(ctx, p.runID, p.job, p.items, p.resolvedIDs, stoppedIDs)
 	}
