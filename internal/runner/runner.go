@@ -985,18 +985,19 @@ func (r *Runner) listLiveContainers() ([]engine.BackupItem, error) {
 // configured item is missing (#138, #951). Returns ok=false when the run was
 // terminated by the all-items-missing guard, or when ctx was cancelled first,
 // in which case it records nothing (#971).
-func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.JobItem, backupType string, opts runOptions, targets []fanoutTarget) ([]db.JobItem, bool) {
+//
+// It changes nothing until the run commits to going ahead (#971): the item
+// changes and the missing-items notice are applied by commit, which the
+// caller runs once the run is recorded.
+func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.JobItem, backupType string, opts runOptions, targets []fanoutTarget) (kept []db.JobItem, commit func(), ok bool) {
 	jobID := job.ID
 	originalItemCount := len(items)
 	var staleNames []string
 	inv := r.gatherInventory()
-	if ctx.Err() != nil {
-		// Cancelled while reading the inventory: record nothing (#971).
-		return nil, false
-	}
 	var staleIDs, reappearedIDs []int64
+	var pruned []db.JobItem
 	var staleInfo []map[string]any
-	kept := items[:0]
+	kept = items[:0]
 	for _, item := range items {
 		settings, err := item.ParsedSettings()
 		if err != nil {
@@ -1007,12 +1008,8 @@ func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.Jo
 			if job.AutoIncludeContainers && inv.ContainersAvailable && item.ItemType == "container" {
 				if item.MissingSince != nil {
 					if missingTime, err := time.Parse(time.RFC3339, *item.MissingSince); err == nil && time.Since(missingTime) >= r.pruneGracePeriod() {
-						if err := r.db.DeleteJobItem(item.ID); err != nil {
-							log.Printf("runner: job %d: auto-remove deleted container %q (id %d): %v", jobID, item.ItemName, item.ID, err)
-						} else {
-							log.Printf("runner: job %d: auto-removed container %q absent since %s (exceeded grace period)", jobID, item.ItemName, *item.MissingSince)
-							continue
-						}
+						pruned = append(pruned, item)
+						continue
 					}
 				}
 			}
@@ -1031,28 +1028,36 @@ func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.Jo
 		}
 		kept = append(kept, item)
 	}
-	items = kept
-	if len(staleIDs) > 0 {
-		if err := r.db.MarkJobItemsMissing(staleIDs, time.Now().UTC().Format(time.RFC3339)); err != nil {
-			log.Printf("runner: job %d: mark stale items: %v", jobID, err)
+	commit = func() {
+		for _, item := range pruned {
+			if err := r.db.DeleteJobItem(item.ID); err != nil {
+				log.Printf("runner: job %d: auto-remove deleted container %q (id %d): %v", jobID, item.ItemName, item.ID, err)
+				continue
+			}
+			log.Printf("runner: job %d: auto-removed container %q absent since %s (exceeded grace period)", jobID, item.ItemName, *item.MissingSince)
 		}
-		if r.notifier != nil {
-			r.notifier.Dispatch(notify.ItemsMissingMessage(job.Name, len(staleIDs)), notify.Route{JobID: jobID})
+		if len(staleIDs) > 0 {
+			if err := r.db.MarkJobItemsMissing(staleIDs, time.Now().UTC().Format(time.RFC3339)); err != nil {
+				log.Printf("runner: job %d: mark stale items: %v", jobID, err)
+			}
+			if r.notifier != nil {
+				r.notifier.Dispatch(notify.ItemsMissingMessage(job.Name, len(staleIDs)), notify.Route{JobID: jobID})
+			}
+			r.broadcast(map[string]any{
+				"type":   "stale_items_detected",
+				"job_id": jobID,
+				"count":  len(staleIDs),
+				"items":  staleInfo,
+			})
 		}
-		r.broadcast(map[string]any{
-			"type":   "stale_items_detected",
-			"job_id": jobID,
-			"count":  len(staleIDs),
-			"items":  staleInfo,
-		})
-	}
-	if len(reappearedIDs) > 0 {
-		if err := r.db.ClearJobItemsMissing(reappearedIDs); err != nil {
-			log.Printf("runner: job %d: clear stale flags: %v", jobID, err)
+		if len(reappearedIDs) > 0 {
+			if err := r.db.ClearJobItemsMissing(reappearedIDs); err != nil {
+				log.Printf("runner: job %d: clear stale flags: %v", jobID, err)
+			}
 		}
 	}
 
-	if len(items) == 0 && len(staleNames) > 0 {
+	if len(kept) == 0 && len(staleNames) > 0 {
 		errMsg := fmt.Sprintf(
 			"All %d configured backup target(s) are missing from this server and were skipped: %s. Nothing was backed up.",
 			originalItemCount, strings.Join(staleNames, ", "))
@@ -1060,8 +1065,9 @@ func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.Jo
 		// The failed run ends the run: from here CancelJob no longer
 		// reaches it, and a cancel that already landed records nothing.
 		if !r.withdrawRunStartCancel(ctx) {
-			return nil, false
+			return nil, nil, false
 		}
+		commit()
 		failed := db.JobRun{
 			JobID:        job.ID,
 			Status:       "failed",
@@ -1074,7 +1080,7 @@ func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.Jo
 		runID, createErr := r.db.CreateJobRun(failed)
 		if createErr != nil {
 			log.Printf("runner: failed to create all-stale failed run for job %d: %v", jobID, createErr)
-			return nil, false
+			return nil, nil, false
 		}
 		failed.ID = runID
 		failed.Log = errMsg
@@ -1107,9 +1113,9 @@ func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.Jo
 			r.evaluator.EnqueueRun(runID)
 		}
 		r.reportDeadMansSwitch(job, failed, opts, false)
-		return nil, false
+		return nil, nil, false
 	}
-	return items, true
+	return kept, commit, true
 }
 
 // gatherInventory returns a live system inventory snapshot, using containerLister when injected.

@@ -8,7 +8,6 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/engine"
-	"github.com/tinkerologie/vault/internal/notify"
 )
 
 // Cancel works at every step of a Backup Run's preparation, after its
@@ -86,15 +85,7 @@ func TestCancelDuringStaleItemDetectionRecordsNothing(t *testing.T) {
 	r.RunJob(jobID)
 
 	assertCancelledBeforeRecording(t, r, d, events, n, jobID, 0, cancelErr)
-	items, err := d.GetJobItems(jobID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, it := range items {
-		if it.MissingSince != nil {
-			t.Fatalf("a cancelled run marked item %q missing", it.ItemName)
-		}
-	}
+	assertNoItemMarkedMissing(t, d, jobID)
 }
 
 func TestCancelDuringImageFormatCheckRecordsNothing(t *testing.T) {
@@ -102,8 +93,9 @@ func TestCancelDuringImageFormatCheckRecordsNothing(t *testing.T) {
 	n := &recordingNotifier{}
 	r.SetNotifier(n)
 	jobID := d458Seed(t, d, "", d458Job{
-		job:   db.Job{BackupTypeChain: "incremental", ContainerImageDigestOnly: true},
-		items: []db.JobItem{{ItemType: "container", ItemName: "web", ItemID: "web-id"}},
+		job: db.Job{BackupTypeChain: "incremental", ContainerImageDigestOnly: true},
+		// "gone" is missing: a cancelled run must not mark it or report it.
+		items: []db.JobItem{{ItemType: "container", ItemName: "web", ItemID: "web-id"}, {ItemType: "container", ItemName: "gone"}},
 	})
 	job, _ := d.GetJob(jobID)
 	// A parent Restore Point makes the run incremental, which needs the
@@ -127,74 +119,66 @@ func TestCancelDuringImageFormatCheckRecordsNothing(t *testing.T) {
 		t.Fatal("the image-format check never ran")
 	}
 	assertCancelledBeforeRecording(t, r, d, events, n, jobID, 1, resolver.cancelErr)
+	assertNoItemMarkedMissing(t, d, jobID)
 }
 
+func assertNoItemMarkedMissing(t *testing.T, d *db.DB, jobID int64) {
+	t.Helper()
+	items, err := d.GetJobItems(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		if it.MissingSince != nil {
+			t.Fatalf("a cancelled run marked item %q missing", it.ItemName)
+		}
+	}
+}
+
+// A cancel right after the run is recorded ends it as an operator cancel,
+// even when the run would otherwise fail before its first Stop Unit: its
+// pre-script would fail, or it encrypts without a Backup Passphrase.
 func TestCancelRightAfterTheRunIsRecordedIsAnOperatorCancel(t *testing.T) {
-	r, d, events := newOutcomeRunner(t)
-	n := &recordingNotifier{}
-	r.SetNotifier(n)
-	jobID := d458Seed(t, d, "", d458Job{items: []db.JobItem{d458FolderItem(t, "appdata")}})
-	sw := &cancellingSwitch{cancel: func() error { return r.CancelJob(jobID) }}
-	r.SetDeadMansSwitch(sw)
+	for _, tc := range []struct {
+		name string
+		job  db.Job
+	}{
+		{"plain run", db.Job{}},
+		{"failing pre-script", db.Job{PreScript: "/nonexistent/vault-971-pre-script.sh"}},
+		{"encryption without passphrase", db.Job{Encryption: "age"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, d, events := newOutcomeRunner(t)
+			n := &recordingNotifier{}
+			r.SetNotifier(n)
+			jobID := d458Seed(t, d, "", d458Job{job: tc.job, items: []db.JobItem{d458FolderItem(t, "appdata")}})
+			sw := &cancellingSwitch{cancel: func() error { return r.CancelJob(jobID) }}
+			r.SetDeadMansSwitch(sw)
 
-	r.RunJob(jobID)
-	settleEvents(t, r, events)
+			r.RunJob(jobID)
+			settleEvents(t, r, events)
 
-	if sw.cancelErr != nil {
-		t.Fatalf("CancelJob right after the run was recorded: %v", sw.cancelErr)
-	}
-	run := d458LatestRun(t, d, jobID)
-	if run.Status != "cancelled" {
-		t.Fatalf("run status = %q, want cancelled", run.Status)
-	}
-	if run.RetryNextAt != nil {
-		t.Fatalf("an operator cancel scheduled a retry at %s", *run.RetryNextAt)
-	}
-	sw.mu.Lock()
-	finished := append([]dms.JobOutcome(nil), sw.finished...)
-	sw.mu.Unlock()
-	if len(finished) != 1 || !finished[0].UserCancelled || finished[0].Status != "cancelled" {
-		t.Fatalf("dead man's switch outcomes = %+v, want one operator cancel", finished)
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if len(n.sent) != 0 {
-		t.Fatalf("an operator cancel sent notifications: %+v", n.sent)
-	}
-}
-
-// cancellingNotifier cancels the run when it is first asked to send.
-type cancellingNotifier struct {
-	recordingNotifier
-	cancel    func() error
-	cancelErr error
-	once      sync.Once
-}
-
-func (n *cancellingNotifier) Dispatch(msg notify.Message, route notify.Route) {
-	n.recordingNotifier.Dispatch(msg, route)
-	n.once.Do(func() { n.cancelErr = n.cancel() })
-}
-
-// A cancel that lands after the inventory was read, while the missing items
-// are reported, still stops the run before it records a failed run.
-func TestCancelAfterItemsAreFoundMissingRecordsNoFailedRun(t *testing.T) {
-	r, d, events := newOutcomeRunner(t)
-	jobID := d458Seed(t, d, "", d458Job{items: []db.JobItem{{ItemType: "container", ItemName: "gone"}}})
-	r.containerLister = func() ([]engine.BackupItem, error) { return nil, nil }
-	n := &cancellingNotifier{cancel: func() error { return r.CancelJob(jobID) }}
-	r.SetNotifier(n)
-
-	r.RunJob(jobID)
-	settleEvents(t, r, events)
-
-	if n.cancelErr != nil {
-		t.Fatalf("CancelJob: %v", n.cancelErr)
-	}
-	if runs, _ := d.GetJobRuns(jobID, 5); len(runs) != 0 {
-		t.Fatalf("a cancelled run recorded runs: %+v", runs)
-	}
-	if events.countStatus("job_run_completed", "cancelled") != 1 || events.count("job_run_completed") != 1 {
-		t.Fatalf("want exactly one job_run_completed{status: cancelled}, events: %+v", events.events)
+			if sw.cancelErr != nil {
+				t.Fatalf("CancelJob right after the run was recorded: %v", sw.cancelErr)
+			}
+			run := d458LatestRun(t, d, jobID)
+			if run.Status != "cancelled" {
+				t.Fatalf("run status = %q, want cancelled (log: %s)", run.Status, run.Log)
+			}
+			if run.RetryNextAt != nil {
+				t.Fatalf("an operator cancel scheduled a retry at %s", *run.RetryNextAt)
+			}
+			sw.mu.Lock()
+			finished := append([]dms.JobOutcome(nil), sw.finished...)
+			sw.mu.Unlock()
+			if len(finished) != 1 || !finished[0].UserCancelled || finished[0].Status != "cancelled" {
+				t.Fatalf("dead man's switch outcomes = %+v, want one operator cancel", finished)
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if len(n.sent) != 0 {
+				t.Fatalf("an operator cancel sent notifications: %+v", n.sent)
+			}
+		})
 	}
 }

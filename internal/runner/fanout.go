@@ -172,8 +172,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 
 	// Stale-item detection (#119 / #138). It follows the run's ctx: a
 	// cancel there records nothing (#971).
-	var ok bool
-	items, ok = r.filterStaleItems(ctx, job, items, runBackupType, opts, targets)
+	items, commitStaleItems, ok := r.filterStaleItems(ctx, job, items, runBackupType, opts, targets)
 	if !ok {
 		if ctx.Err() != nil {
 			log.Printf("runner: job %d was cancelled while it prepared — skipping run", jobID)
@@ -243,6 +242,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}()
 	run.ID = runID
 	recorded = true
+	commitStaleItems()
 	jobStart := time.Now().UTC()
 	defer r.forgetHealthGroup(runID)
 	for _, note := range promotionNotes {
@@ -379,11 +379,13 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		t.basePath = uniqueRunPath(t.dest, fmt.Sprintf("%s/%s", job.Name, timestamp), runID)
 	}
 
-	// Resolve encryption passphrase if job has age encryption enabled.
+	// Resolve encryption passphrase if job has age encryption enabled. A run
+	// the operator already cancelled skips this failure and the pre-script:
+	// it captures nothing and ends as an operator cancel (#971).
 	var encryptPassphrase string
 	if job.Encryption == "age" {
 		encryptPassphrase = r.resolvePassphrase()
-		if encryptPassphrase == "" {
+		if encryptPassphrase == "" && ctx.Err() == nil {
 			r.failAllHealthyTargets(runID, healthy, "encryption enabled but no passphrase configured in settings")
 			run.Status = "failed"
 			run.Log = "Encryption enabled but no passphrase configured in settings\n"
@@ -398,7 +400,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}
 
 	// Execute pre-script if configured.
-	if job.PreScript != "" {
+	if job.PreScript != "" && ctx.Err() == nil {
 		output, err := runScript(job.PreScript, defaultScriptTimeout, scriptContextEnv(job, runID, "starting"))
 		if err != nil {
 			r.failAllHealthyTargets(runID, healthy, fmt.Sprintf("pre-script failed: %v", err))
