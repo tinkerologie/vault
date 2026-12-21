@@ -566,7 +566,7 @@ var daemonCmd = &cobra.Command{
 		if hybridMode && snapshotMgr != nil {
 			cfg.RestoreRequestFlush = snapshotMgr.FlushToUSB
 		}
-		cfg.DrillTargetJournalDir = drillTargetJournalDir(hybridMode, snapshotPath, dbPath)
+		cfg.DrillTargetJournalDir, cfg.DrillTargetJournalEarlier = drillTargetJournalDirs(snapshotPath, dbPath)
 		if nativeApproval, _ := cmd.Flags().GetBool("unraid-operator-approval"); nativeApproval {
 			proof, err := operatorproof.NewRuntime()
 			if err != nil {
@@ -1277,15 +1277,19 @@ func snapshotPathFromCfg(cfgPath, fallback string) string {
 	return checked
 }
 
-// drillTargetJournalDir is where Drill Target recovery records are kept
-// (#856): beside the database copy a start restores from, so a record
-// outlives a crash. In hybrid mode the working database is in RAM and is
-// restored from the pool snapshot, which may predate the drill, so the
-// records sit in the snapshot's directory (the pool's .vault); otherwise in
-// the flash config directory beside vault.db.
-func drillTargetJournalDir(hybridMode bool, snapshotPath, dbPath string) string {
-	if hybridMode && snapshotPath != "" {
-		return filepath.Dir(snapshotPath)
+// drillTargetJournalDirs is where Drill Target recovery records are kept
+// (#856): the flash config directory beside vault.db, in every mode. It is
+// persistent and, unlike the pool snapshot path, never moves while the
+// daemon runs, so a record outlives a crash and is found at the next start.
+// The hybrid working database is in RAM and is restored from a snapshot that
+// may predate the drill, so the records are never kept in it. A record is a
+// few hundred bytes written twice per drill, so the flash wear is
+// negligible. earlier is where an earlier build kept them (beside the pool
+// snapshot), still scanned at start-up.
+func drillTargetJournalDirs(snapshotPath, dbPath string) (dir string, earlier []string) {
+	dir = filepath.Dir(dbPath)
+	if snapshotPath != "" && filepath.Dir(snapshotPath) != dir {
+		earlier = append(earlier, filepath.Dir(snapshotPath))
 	}
-	return filepath.Dir(dbPath)
+	return dir, earlier
 }

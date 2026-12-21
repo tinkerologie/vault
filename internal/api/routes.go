@@ -530,8 +530,8 @@ func (s *Server) setupRoutes() *chi.Mux {
 			drillH.SetDrillTargetChecker(checkDrillTarget)
 			drillH.SetDrillTargetLister(listDrillTargetCandidates)
 		}
-		r.Get("/recovery/drill-targets/candidates", drillH.DrillTargetCandidates)
-		r.With(guardReplica(s.config.ReadOnly)).Post("/recovery/drill-targets", drillH.AddDrillTarget)
+		r.With(ExtendWriteDeadline(handlers.DrillTargetWriteTimeout)).Get("/recovery/drill-targets/candidates", drillH.DrillTargetCandidates)
+		r.With(guardReplica(s.config.ReadOnly), ExtendWriteDeadline(handlers.DrillTargetWriteTimeout)).Post("/recovery/drill-targets", drillH.AddDrillTarget)
 		r.With(guardReplica(s.config.ReadOnly)).Delete("/recovery/drill-targets/{id}", drillH.DeleteDrillTarget)
 		// Disaster Recovery Kit (#784): vault.key only from the host, within
 		// the Server Key budget. Replicas don't record exports.

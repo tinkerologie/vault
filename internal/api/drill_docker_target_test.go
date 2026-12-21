@@ -64,10 +64,10 @@ func TestDrillTargetDockerWiring(t *testing.T) {
 	}
 	// A stopped target with no saved networks is already back; a removed
 	// one needs nothing.
-	if _, err := restoreInterruptedDrillTarget(ctx, engine.DrillTargetRecovery{ContainerID: "abc", ContainerName: "pg-drill"}); err != nil {
+	if err := restoreInterruptedDrillTarget(ctx, engine.DrillTargetRecovery{ContainerID: "abc", ContainerName: "pg-drill"}); err != nil {
 		t.Fatalf("restore = %v", err)
 	}
-	if _, err := restoreInterruptedDrillTarget(ctx, engine.DrillTargetRecovery{ContainerID: "gone", ContainerName: "x"}); err != nil {
+	if err := restoreInterruptedDrillTarget(ctx, engine.DrillTargetRecovery{ContainerID: "gone", ContainerName: "x"}); err != nil {
 		t.Fatalf("restore gone = %v", err)
 	}
 	for _, c := range *calls {
@@ -88,7 +88,7 @@ func TestDrillTargetDockerWiringWithoutDocker(t *testing.T) {
 	if _, err := listDrillTargetCandidates(ctx, nil); err == nil {
 		t.Error("list without Docker")
 	}
-	if _, err := restoreInterruptedDrillTarget(ctx, engine.DrillTargetRecovery{ContainerID: "abc"}); err == nil {
+	if err := restoreInterruptedDrillTarget(ctx, engine.DrillTargetRecovery{ContainerID: "abc"}); err == nil {
 		t.Error("restore without Docker")
 	}
 }

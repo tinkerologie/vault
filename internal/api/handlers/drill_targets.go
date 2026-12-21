@@ -98,6 +98,11 @@ const maxDrillTargetBody = 4 << 10
 // drillTargetCheckTimeout bounds asking Docker about the container.
 const drillTargetCheckTimeout = 30 * time.Second
 
+// DrillTargetWriteTimeout is the write deadline of the routes that ask
+// Docker (adding a target, listing candidates): longer than the check, so
+// its error still reaches the caller. The web client waits longer still.
+const DrillTargetWriteTimeout = 45 * time.Second
+
 // AddDrillTarget designates a container as a Drill Target: its data is
 // replaced on every Restore Drill that names it. It needs an explicit
 // confirmation and is refused for a container any Job backs up, a host or
@@ -184,8 +189,8 @@ func (h *DrillHandler) DeleteDrillTarget(w http.ResponseWriter, r *http.Request)
 	}
 	// A running drill holds its target: it stays designated until the
 	// drill has put it back.
-	err = h.drills.WithDrillTargetFree(t.ContainerName, func() error { return h.db.DeleteDrillTarget(r.Context(), id) })
-	if errors.Is(err, drill.ErrDrillTargetInUse) {
+	err = h.drills.WithDrillTargetFree(t.ContainerName, t.ContainerID, func() error { return h.db.DeleteDrillTarget(r.Context(), id) })
+	if errors.Is(err, drill.ErrDrillTargetInUse) || errors.Is(err, drill.ErrDrillTargetRecoveryPending) {
 		respondError(w, http.StatusConflict, err.Error())
 		return
 	}

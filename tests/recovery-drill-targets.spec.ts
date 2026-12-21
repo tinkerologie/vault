@@ -161,6 +161,15 @@ test.describe('Drill Targets (#856)', () => {
     await expect(section.getByText('pg-drill', { exact: true })).toBeVisible();
   });
 
+  test('a drill target an interrupted drill has not put back is not removed', async ({ page }) => {
+    await setupVaultMockApi(page, { drillTargets: [mockDrillTarget()], drillTargetsRecoveryPending: ['pg-drill'] });
+    await page.goto('/#/recovery/drill-settings');
+    const section = page.locator('[data-drill-targets]');
+    await section.getByRole('button', { name: 'Remove pg-drill as a drill target' }).click();
+    await expect(section.getByRole('alert')).toContainText('did not finish putting this container back');
+    await expect(section.getByText('pg-drill', { exact: true })).toBeVisible();
+  });
+
   test('the Job editor tells a failed drill target load from none, and retries', async ({ page }) => {
     const jobs = createInitialMockJobs();
     jobs[0].items = [

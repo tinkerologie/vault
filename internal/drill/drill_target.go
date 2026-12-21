@@ -74,11 +74,18 @@ func (s *Service) HoldDrillTarget(ctx context.Context, name, id string, kind eng
 // WithDrillTargetFree runs fn, such as removing the Drill Target name, only
 // while no Restore Drill holds it, and keeps drills from taking it until fn
 // returns. It returns ErrDrillTargetInUse when a drill holds it.
-func (s *Service) WithDrillTargetFree(name string, fn func() error) error {
+//
+// It also refuses, with ErrDrillTargetRecoveryPending, while a recovery
+// record for containerID is kept: start-up would still put the container
+// back from it, even once it is no longer a target.
+func (s *Service) WithDrillTargetFree(name, containerID string, fn func() error) error {
 	s.targetsMu.Lock()
 	defer s.targetsMu.Unlock()
 	if s.heldTargets[name] > 0 {
 		return ErrDrillTargetInUse
+	}
+	if s.recordPending(containerID) {
+		return ErrDrillTargetRecoveryPending
 	}
 	return fn()
 }
@@ -113,7 +120,27 @@ type targetRecord struct {
 // restores the database from a snapshot that may predate a drill, so the
 // record cannot live in the database (#856). Without it, drills into a
 // Drill Target are refused.
-func (s *Service) SetDrillTargetJournalDir(dir string) { s.journalDir = dir }
+//
+// earlier names directories records may have been written to before (an
+// earlier Vault kept them beside the pool snapshot): start-up still acts on
+// them, and a pending one there still blocks a drill and a removal.
+func (s *Service) SetDrillTargetJournalDir(dir string, earlier ...string) {
+	s.journalDir = dir
+	s.journalEarlier = nil
+	for _, d := range earlier {
+		if d != "" && filepath.Clean(d) != filepath.Clean(dir) {
+			s.journalEarlier = append(s.journalEarlier, d)
+		}
+	}
+}
+
+// journalDirs are the record directories to look in, current first.
+func (s *Service) journalDirs() []string {
+	if s.journalDir == "" {
+		return nil
+	}
+	return append([]string{s.journalDir}, s.journalEarlier...)
+}
 
 func (s *Service) targetJournalPath(containerID string) (string, error) {
 	if s.journalDir == "" {
@@ -125,6 +152,29 @@ func (s *Service) targetJournalPath(containerID string) (string, error) {
 	return filepath.Join(s.journalDir, targetJournalDirName, containerID+".json"), nil
 }
 
+// recordPaths are where a record for containerID may be, in every journal
+// directory.
+func (s *Service) recordPaths(containerID string) []string {
+	if !containerIDPattern.MatchString(containerID) {
+		return nil
+	}
+	var out []string
+	for _, d := range s.journalDirs() {
+		out = append(out, filepath.Join(d, targetJournalDirName, containerID+".json"))
+	}
+	return out
+}
+
+// recordPending reports whether a record for containerID is kept anywhere.
+func (s *Service) recordPending(containerID string) bool {
+	for _, p := range s.recordPaths(containerID) {
+		if _, err := os.Lstat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // writeTargetRecord writes rec to path durably: a temporary file in the same
 // directory, synced, renamed over path, and the directory synced, so after
 // a crash or power loss the record is either whole or absent.
@@ -134,8 +184,14 @@ func writeTargetRecord(path string, rec targetRecord) error {
 		return fmt.Errorf("encoding the drill target recovery record: %w", err)
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("creating the drill target recovery directory: %w", err)
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return fmt.Errorf("creating the drill target recovery directory: %w", err)
+		}
+		// The new folder's entry must survive a power loss too.
+		if err := syncDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
 	}
 	tmp, err := os.CreateTemp(dir, ".record-*")
 	if err != nil {
@@ -158,8 +214,10 @@ func writeTargetRecord(path string, rec targetRecord) error {
 	return syncDir(dir)
 }
 
-// syncDir makes a rename or removal in dir durable.
-func syncDir(dir string) error {
+// syncDir makes a rename or removal in dir durable (a seam for tests).
+var syncDir = syncDirEntries
+
+func syncDirEntries(dir string) error {
 	d, err := os.Open(dir) // #nosec G304 -- the daemon's own journal directory
 	if err == nil {
 		err = d.Sync()
@@ -189,7 +247,7 @@ func (s *Service) BeginDrillTargetRecovery(_ context.Context, rec engine.DrillTa
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(path); err == nil {
+	if s.recordPending(rec.ContainerID) {
 		return ErrDrillTargetRecoveryPending
 	}
 	return writeTargetRecord(path, s.newTargetRecord(rec))
@@ -209,56 +267,61 @@ func (s *Service) UpdateDrillTargetRecovery(_ context.Context, rec engine.DrillT
 
 // EndDrillTargetRecovery drops the record once the target is back.
 func (s *Service) EndDrillTargetRecovery(_ context.Context, containerID string) error {
-	path, err := s.targetJournalPath(containerID)
-	if err != nil {
+	if _, err := s.targetJournalPath(containerID); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
+	for _, path := range s.recordPaths(containerID) {
+		if err := os.Remove(path); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("clearing the drill target recovery record: %w", err)
 		}
-		return fmt.Errorf("clearing the drill target recovery record: %w", err)
+		if err := syncDir(filepath.Dir(path)); err != nil {
+			return err
+		}
 	}
-	return syncDir(filepath.Dir(path))
+	return nil
 }
 
-// readTargetRecords reads every record file. A file that cannot be read is
-// removed and logged: nothing is done from it.
-func (s *Service) readTargetRecords() ([]targetRecord, error) {
-	if s.journalDir == "" {
-		return nil, nil
-	}
-	dir := filepath.Join(s.journalDir, targetJournalDirName)
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("reading the drill target recovery records: %w", err)
-	}
+// readTargetRecords reads every record file, in every journal directory
+// (one per container, the current directory's first). A file that cannot be
+// read is removed and logged: nothing can be done from it.
+func (s *Service) readTargetRecords() []targetRecord {
 	var out []targetRecord
-	for _, e := range entries {
-		id, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || !e.Type().IsRegular() || !containerIDPattern.MatchString(id) {
-			continue
-		}
-		path := filepath.Join(dir, e.Name())
-		var r targetRecord
-		data, err := os.ReadFile(path) // #nosec G304 -- a record file in the daemon's journal directory
-		if err == nil {
-			err = json.Unmarshal(data, &r)
-		}
-		if err == nil && r.ContainerID != id {
-			err = errors.New("it names another container")
-		}
+	seen := map[string]bool{}
+	for _, jd := range s.journalDirs() {
+		dir := filepath.Join(jd, targetJournalDirName)
+		entries, err := os.ReadDir(dir)
 		if err != nil {
-			log.Printf("drill: discarding the unreadable drill target recovery record %s: %v", e.Name(), err)
-			s.dropTargetRecord(id)
+			if !errors.Is(err, fs.ErrNotExist) {
+				log.Printf("drill: reading the drill target recovery records in %s: %v", dir, err)
+			}
 			continue
 		}
-		out = append(out, r)
+		for _, e := range entries {
+			id, ok := strings.CutSuffix(e.Name(), ".json")
+			if !ok || !e.Type().IsRegular() || !containerIDPattern.MatchString(id) || seen[id] {
+				continue
+			}
+			var r targetRecord
+			data, err := os.ReadFile(filepath.Join(dir, e.Name())) // #nosec G304 -- a record file in the daemon's journal directory
+			if err == nil {
+				err = json.Unmarshal(data, &r)
+			}
+			if err == nil && r.ContainerID != id {
+				err = errors.New("it names another container")
+			}
+			if err != nil {
+				log.Printf("drill: discarding the unreadable drill target recovery record %s: %v", filepath.Join(dir, e.Name()), err)
+				s.dropTargetRecord(id)
+				continue
+			}
+			seen[id] = true
+			out = append(out, r)
+		}
 	}
-	return out, nil
+	return out
 }
 
 func (s *Service) dropTargetRecord(containerID string) {
@@ -268,55 +331,35 @@ func (s *Service) dropTargetRecord(containerID string) {
 }
 
 // SetDrillTargetRestorer installs what puts back a Drill Target a crash left
-// mid-drill (engine.ContainerHandler.RestoreInterruptedDrillTarget). It
-// reports false, changing nothing, when the container is not mid-drill.
-// Call it during start-up, before Startup.
-func (s *Service) SetDrillTargetRestorer(fn func(ctx context.Context, rec engine.DrillTargetRecovery) (bool, error)) {
+// mid-drill (engine.ContainerHandler.RestoreInterruptedDrillTarget). Call it
+// during start-up, before Startup.
+func (s *Service) SetDrillTargetRestorer(fn func(ctx context.Context, rec engine.DrillTargetRecovery) error) {
 	s.restoreTarget = fn
 }
 
 // targetRestoreTimeout bounds putting back the targets at start-up.
 const targetRestoreTimeout = 5 * time.Minute
 
-// restoreInterruptedTargets acts on the recovery records a previous daemon
-// left. Run it before interrupted drills are marked cancelled: a record is
-// stale, and dropped untouched, when the drill history shows its drill
-// finished. Otherwise the restorer decides from the container itself and
-// changes nothing unless it is mid-drill; a lost or older database (a
-// hybrid-mode restore) is judged by the container alone. A record is
-// cleared after a successful put-back or when found stale, and kept, to try
-// at the next start, when Docker fails.
+// restoreInterruptedTargets puts back every Drill Target with a recovery
+// record, and clears each record only once its target is back. How the
+// drill ended says nothing about the target (a failed cleanup ends it
+// failed, a start without Docker marks it cancelled), so the record alone
+// decides; the restorer works from the container's own state. A record it
+// cannot finish is kept, and tried again at the next start.
 func (s *Service) restoreInterruptedTargets(ctx context.Context) {
 	if s.restoreTarget == nil {
 		return
 	}
-	recs, err := s.readTargetRecords()
-	if err != nil {
-		log.Printf("drill: %v", err)
-		return
-	}
+	recs := s.readTargetRecords()
 	ctx, cancel := context.WithTimeout(ctx, targetRestoreTimeout)
 	defer cancel()
 	for _, r := range recs {
-		if r.DrillRunID != 0 {
-			run, err := s.db.GetRestoreDrillRun(ctx, r.DrillRunID)
-			if err == nil && run.Status != db.DrillStatusRunning {
-				log.Printf("drill: discarding the recovery record of drill target %s: its Restore Drill %d finished", r.ContainerName, r.DrillRunID)
-				s.dropTargetRecord(r.ContainerID)
-				continue
-			}
-		}
 		rec := engine.DrillTargetRecovery{ContainerID: r.ContainerID, ContainerName: r.ContainerName, Networks: r.Networks, WasRunning: r.WasRunning}
-		restored, err := s.restoreTarget(ctx, rec)
-		switch {
-		case err != nil:
-			log.Printf("drill: putting back drill target %s, which a Restore Drill was using when Vault stopped (tried again at the next start): %v", r.ContainerName, err)
+		if err := s.restoreTarget(ctx, rec); err != nil {
+			log.Printf("drill: putting back drill target %s, which a Restore Drill left changed (tried again at the next start): %v", r.ContainerName, err)
 			continue
-		case restored:
-			log.Printf("drill: put back drill target %s, which a Restore Drill was using when Vault stopped", r.ContainerName)
-		default:
-			log.Printf("drill: discarding the stale recovery record of drill target %s: the container is not mid-drill", r.ContainerName)
 		}
+		log.Printf("drill: drill target %s is back as it was before its Restore Drill", r.ContainerName)
 		s.dropTargetRecord(r.ContainerID)
 	}
 }

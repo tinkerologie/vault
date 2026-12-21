@@ -56,6 +56,9 @@ type ServerConfig struct {
 	// from, never the RAM-backed working directory. Empty refuses drills
 	// into a Drill Target.
 	DrillTargetJournalDir string
+	// DrillTargetJournalEarlier are directories earlier builds kept the
+	// records in, still scanned at start-up.
+	DrillTargetJournalEarlier []string
 }
 
 type Server struct {
@@ -141,7 +144,7 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 		drill.AllKinds(openDumpDriller, database)...)
 	s.drills.SetContainerReaper(reapDrillContainers)
 	s.drills.SetDrillTargetRestorer(restoreInterruptedDrillTarget)
-	s.drills.SetDrillTargetJournalDir(cfg.DrillTargetJournalDir)
+	s.drills.SetDrillTargetJournalDir(cfg.DrillTargetJournalDir, cfg.DrillTargetJournalEarlier...)
 	s.mountMgr = mount.NewManager(database, s.hub, cfg.ServerKey)
 	migOpts := make([]migration.Option, 0, len(cfg.MigrationOptions)+5)
 	migOpts = append(migOpts,

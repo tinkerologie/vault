@@ -123,10 +123,12 @@ type Service struct {
 	reapContainers func(ctx context.Context) (int, error)
 	// restoreTarget puts back a Drill Target a crash left mid-drill (#856);
 	// nil when no container kind is wired.
-	restoreTarget func(ctx context.Context, rec engine.DrillTargetRecovery) (bool, error)
+	restoreTarget func(ctx context.Context, rec engine.DrillTargetRecovery) error
 	// journalDir is the persistent directory for Drill Target recovery
-	// records; "" refuses drills into a Drill Target.
-	journalDir string
+	// records ("" refuses drills into a Drill Target); journalEarlier are
+	// directories earlier records may be in.
+	journalDir     string
+	journalEarlier []string
 
 	// targetsMu guards heldTargets: the Drill Targets running drills hold,
 	// by name, with the number of holds.
@@ -184,8 +186,6 @@ func (s *Service) stagingOverride() string {
 // cancelled, their staging is removed, and history past retention is pruned.
 // Call it once, before the API serves.
 func (s *Service) Startup(ctx context.Context) {
-	// Before interrupted drills are marked cancelled: a record whose drill
-	// the history shows finished is stale.
 	s.restoreInterruptedTargets(ctx)
 	if n, err := s.db.CleanupStaleRestoreDrillRuns(ctx); err != nil {
 		log.Printf("drill: marking interrupted Restore Drills: %v", err)

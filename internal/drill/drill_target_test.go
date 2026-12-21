@@ -100,7 +100,7 @@ func TestDockerDrillHoldsItsTarget(t *testing.T) {
 		var release func()
 		jobs, release, holdErr = req.Target.Hold(ctx)
 		if holdErr == nil {
-			inUse = f.svc.WithDrillTargetFree("pg-drill", func() error { return nil })
+			inUse = f.svc.WithDrillTargetFree("pg-drill", "", func() error { return nil })
 			release()
 		}
 		return engine.DumpDrillResult{Status: engine.DumpDrillPassed, DesignatedContainer: "pg-drill", TargetChanged: true}
@@ -115,7 +115,7 @@ func TestDockerDrillHoldsItsTarget(t *testing.T) {
 		t.Fatalf("run = %+v", run)
 	}
 	removed := false
-	if err := f.svc.WithDrillTargetFree("pg-drill", func() error { removed = true; return nil }); err != nil || !removed {
+	if err := f.svc.WithDrillTargetFree("pg-drill", "", func() error { removed = true; return nil }); err != nil || !removed {
 		t.Fatalf("removal after release = %v, ran %v", err, removed)
 	}
 }
@@ -151,12 +151,12 @@ func TestHoldDrillTargetRechecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	release()
-	if err := f.svc.WithDrillTargetFree("pg-drill", func() error { return nil }); !errors.Is(err, ErrDrillTargetInUse) {
+	if err := f.svc.WithDrillTargetFree("pg-drill", "", func() error { return nil }); !errors.Is(err, ErrDrillTargetInUse) {
 		t.Fatalf("free while one hold remains = %v", err)
 	}
 	release2()
 	release2() // a second release is harmless
-	if err := f.svc.WithDrillTargetFree("pg-drill", func() error { return errors.New("boom") }); err == nil || err.Error() != "boom" {
+	if err := f.svc.WithDrillTargetFree("pg-drill", "", func() error { return errors.New("boom") }); err == nil || err.Error() != "boom" {
 		t.Fatalf("fn error = %v", err)
 	}
 }
@@ -194,9 +194,9 @@ func TestDrillTargetJournalFile(t *testing.T) {
 	if err := f.svc.UpdateDrillTargetRecovery(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
-	got, err := f.svc.readTargetRecords()
-	if err != nil || len(got) != 1 || got[0].WasRunning || got[0].Networks["br0"].MacAddress.String() != "02:42:c0:a8:01:32" {
-		t.Fatalf("records = %+v, %v", got, err)
+	got := f.svc.readTargetRecords()
+	if len(got) != 1 || got[0].WasRunning || got[0].Networks["br0"].MacAddress.String() != "02:42:c0:a8:01:32" {
+		t.Fatalf("records = %+v", got)
 	}
 	if err := f.svc.EndDrillTargetRecovery(ctx, recID); err != nil {
 		t.Fatal(err)
@@ -228,18 +228,17 @@ func writeRecord(t *testing.T, svc *Service, rec engine.DrillTargetRecovery, run
 	svc.mu.Unlock()
 }
 
-// Start-up puts a target back only from a live record: one whose drill the
-// database does not show finished, for a container still mid-drill. A
-// stale record is dropped without touching the container (#856).
+// Start-up puts back every target with a record, whatever the database
+// says of its drill, and keeps the record until the target is back (#856).
 func TestDrillTargetRecoveryAtStartup(t *testing.T) {
 	ctx := context.Background()
-	run := func(t *testing.T, setup func(f *fixture) engine.DrillTargetRecovery, restorer func(engine.DrillTargetRecovery) (bool, error)) (called []string, left int) {
+	run := func(t *testing.T, setup func(f *fixture) engine.DrillTargetRecovery, restorer func(engine.DrillTargetRecovery) error) (called []string, left int) {
 		t.Helper()
 		f := newFixture(t)
 		dir := t.TempDir()
 		f.svc.SetDrillTargetJournalDir(dir)
 		setup(f)
-		f.svc.SetDrillTargetRestorer(func(_ context.Context, r engine.DrillTargetRecovery) (bool, error) {
+		f.svc.SetDrillTargetRestorer(func(_ context.Context, r engine.DrillTargetRecovery) error {
 			called = append(called, r.ContainerID)
 			return restorer(r)
 		})
@@ -247,7 +246,7 @@ func TestDrillTargetRecoveryAtStartup(t *testing.T) {
 		entries, _ := os.ReadDir(filepath.Join(dir, targetJournalDirName))
 		return called, len(entries)
 	}
-	putBack := func(engine.DrillTargetRecovery) (bool, error) { return true, nil }
+	putBack := func(engine.DrillTargetRecovery) error { return nil }
 
 	t.Run("lost database: the record outlives it", func(t *testing.T) {
 		called, left := run(t, func(f *fixture) engine.DrillTargetRecovery {
@@ -274,29 +273,22 @@ func TestDrillTargetRecoveryAtStartup(t *testing.T) {
 			t.Fatalf("called %v, left %d", called, left)
 		}
 	})
-	t.Run("stale: its drill finished", func(t *testing.T) {
+	// Whether the drill ended says nothing about the target: a failed
+	// cleanup ends it as failed, and a start without Docker marks it
+	// cancelled. The record goes only once the target is back (#856).
+	t.Run("its drill finished: still put back", func(t *testing.T) {
 		called, left := run(t, func(f *fixture) engine.DrillTargetRecovery {
 			runID, err := f.db.CreateRestoreDrillRun(ctx, db.RestoreDrillRun{JobID: f.jobID})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := f.db.FinishRestoreDrillRun(ctx, runID, db.DrillStatusPassed, "ok", db.RestoreDrillCounts{}, time.Now(), time.Second); err != nil {
+			if err := f.db.FinishRestoreDrillRun(ctx, runID, db.DrillStatusFailed, "cleanup failed", db.RestoreDrillCounts{}, time.Now(), time.Second); err != nil {
 				t.Fatal(err)
 			}
 			rec := recoveryFor(recID)
 			writeRecord(t, f.svc, rec, runID)
 			return rec
 		}, putBack)
-		if len(called) != 0 || left != 0 {
-			t.Fatalf("called %v, left %d", called, left)
-		}
-	})
-	t.Run("stale: the container is not mid-drill", func(t *testing.T) {
-		called, left := run(t, func(f *fixture) engine.DrillTargetRecovery {
-			rec := recoveryFor(recID)
-			writeRecord(t, f.svc, rec, 0)
-			return rec
-		}, func(engine.DrillTargetRecovery) (bool, error) { return false, nil })
 		if len(called) != 1 || left != 0 {
 			t.Fatalf("called %v, left %d", called, left)
 		}
@@ -306,7 +298,7 @@ func TestDrillTargetRecoveryAtStartup(t *testing.T) {
 			rec := recoveryFor(recID)
 			writeRecord(t, f.svc, rec, 0)
 			return rec
-		}, func(engine.DrillTargetRecovery) (bool, error) { return false, errors.New("docker down") })
+		}, func(engine.DrillTargetRecovery) error { return errors.New("docker down") })
 		if len(called) != 1 || left != 1 {
 			t.Fatalf("called %v, left %d", called, left)
 		}
@@ -387,7 +379,7 @@ func TestDrillTargetFactsReadErrors(t *testing.T) {
 	f.svc.SetDrillTargetJournalDir(t.TempDir())
 	writeRecord(t, f.svc, recoveryFor(recID), 7)
 	called := 0
-	f.svc.SetDrillTargetRestorer(func(context.Context, engine.DrillTargetRecovery) (bool, error) { called++; return true, nil })
+	f.svc.SetDrillTargetRestorer(func(context.Context, engine.DrillTargetRecovery) error { called++; return nil })
 	f.svc.restoreInterruptedTargets(context.Background())
 	if called != 1 {
 		t.Fatalf("restorer called %d times", called)
@@ -408,7 +400,7 @@ func TestDrillTargetJournalFailures(t *testing.T) {
 		t.Fatal("a record was written under a file")
 	}
 	called := 0
-	f.svc.SetDrillTargetRestorer(func(context.Context, engine.DrillTargetRecovery) (bool, error) { called++; return true, nil })
+	f.svc.SetDrillTargetRestorer(func(context.Context, engine.DrillTargetRecovery) error { called++; return nil })
 	f.svc.restoreInterruptedTargets(ctx)
 
 	dir := t.TempDir()
@@ -436,5 +428,65 @@ func TestDrillTargetJournalFailures(t *testing.T) {
 		if err := f.svc.BeginDrillTargetRecovery(ctx, recoveryFor(recID)); err == nil {
 			t.Fatal("a record was written into a read-only directory")
 		}
+	}
+}
+
+// A target whose recovery record is pending cannot be removed: start-up
+// would still act on it (#856).
+func TestWithDrillTargetFreeRefusesAPendingRecovery(t *testing.T) {
+	f := newFixture(t)
+	f.svc.SetDrillTargetJournalDir(t.TempDir())
+	writeRecord(t, f.svc, recoveryFor(recID), 0)
+	ran := false
+	if err := f.svc.WithDrillTargetFree("pg-drill", recID, func() error { ran = true; return nil }); !errors.Is(err, ErrDrillTargetRecoveryPending) || ran {
+		t.Fatalf("free = %v, ran %v", err, ran)
+	}
+	if err := f.svc.EndDrillTargetRecovery(context.Background(), recID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.WithDrillTargetFree("pg-drill", recID, func() error { ran = true; return nil }); err != nil || !ran {
+		t.Fatalf("free = %v, ran %v", err, ran)
+	}
+	// An ID that is not a full container ID has no record to check.
+	if err := f.svc.WithDrillTargetFree("pg-drill", "short", func() error { return nil }); err != nil {
+		t.Fatalf("free = %v", err)
+	}
+}
+
+// Records written before the journal moved are still found (#856).
+func TestDrillTargetJournalScansEarlierDirectories(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	old := t.TempDir()
+	f.svc.SetDrillTargetJournalDir(old)
+	writeRecord(t, f.svc, recoveryFor(recID), 0)
+	f.svc.SetDrillTargetJournalDir(t.TempDir(), old)
+	if err := f.svc.BeginDrillTargetRecovery(ctx, recoveryFor(recID)); !errors.Is(err, ErrDrillTargetRecoveryPending) {
+		t.Fatalf("begin over an earlier record = %v", err)
+	}
+	called := 0
+	f.svc.SetDrillTargetRestorer(func(context.Context, engine.DrillTargetRecovery) error { called++; return nil })
+	f.svc.Startup(ctx)
+	if called != 1 {
+		t.Fatalf("restorer called %d times", called)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(old, targetJournalDirName)); len(entries) != 0 {
+		t.Fatalf("earlier record left: %v", entries)
+	}
+}
+
+// The journal folder's own entry is synced when it is created, so a power
+// loss cannot drop the folder with the record (#856).
+func TestDrillTargetJournalSyncsANewFolder(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	f.svc.SetDrillTargetJournalDir(dir)
+	var synced []string
+	old := syncDir
+	syncDir = func(d string) error { synced = append(synced, d); return old(d) }
+	t.Cleanup(func() { syncDir = old })
+	writeRecord(t, f.svc, recoveryFor(recID), 0)
+	if !slices.Contains(synced, dir) || !slices.Contains(synced, filepath.Join(dir, targetJournalDirName)) {
+		t.Fatalf("synced %v", synced)
 	}
 }

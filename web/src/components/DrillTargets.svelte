@@ -189,9 +189,15 @@
             <span>I understand that every Restore Drill into {name} deletes its {LABELS[kind]} data and replaces it with a backup's.</span>
           </label>
           <p class="text-xs text-text-dim">
-            After a drill, {name} holds the backed-up databases, including their users and passwords, as a real restore
-            would: a MySQL or MariaDB target answers to the backup's root password and a PostgreSQL target's own user may
-            take the backup's password, until the next drill sets it up again.
+            {#if kind === 'mysql' || kind === 'mariadb'}
+              After a drill, {name} holds the backed-up databases with their users and passwords, as a real restore would:
+              it answers to the backup's root password until the next drill sets it up again.
+            {:else if kind === 'postgres' || kind === 'mongodb'}
+              After a drill, {name} holds the backed-up databases and keeps its own admin login: the user and password in
+              its own settings still work.
+            {:else}
+              After a drill, {name} holds the backed-up data and keeps its own password.
+            {/if}
           </p>
         {/if}
         <button

@@ -61,6 +61,14 @@ describe('DrillTargets (#856)', () => {
     await waitFor(() => expect(onchange).toHaveBeenCalledOnce())
   })
 
+  it('says which login works after a drill, by database (#856)', async () => {
+    render(DrillTargets)
+    await screen.findByText('redis-drill')
+    await fireEvent.change(screen.getByLabelText('Container'), { target: { value: 'pg-drill' } })
+    expect(screen.getByText(/pg-drill holds the backed-up databases and keeps its own admin login/)).toBeTruthy()
+    expect(screen.queryByText(/backup's root password/)).toBeNull()
+  })
+
   it('shows why the server refused a target', async () => {
     api.addDrillTarget.mockRejectedValue(new Error('pg-drill cannot be a drill target: it uses the host network mode'))
     render(DrillTargets)

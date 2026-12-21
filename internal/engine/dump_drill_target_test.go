@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -466,6 +468,22 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 		{"a data directory set on the command line, off the mount", func(d *targetDocker, _ *DumpDrillRequest, _ string) {
 			d.target.Config.Cmd = []string{"postgres", "-D", "/srv/pg"}
 		}, DumpDrillSkipped, "its data directory /srv/pg is not on a mount"},
+		{"a backed-up container mounts the host root", func(d *targetDocker, req *DumpDrillRequest, _ string) {
+			d.list = []container.Summary{{ID: "x", Names: []string{"/glances"}, Mounts: []container.MountPoint{{Source: "/"}}}}
+			req.Target.JobContainers = []string{"glances"}
+		}, DumpDrillSkipped, "backed-up container glances"},
+		{"a replica-set MongoDB dump", func(d *targetDocker, req *DumpDrillRequest, _ string) {
+			d.target.Config.Image = "mongo:7"
+			d.target.Config.Env = []string{"MONGO_INITDB_ROOT_USERNAME=root", "MONGO_INITDB_ROOT_PASSWORD=m0ngo-pw"}
+			d.target.Mounts[0].Destination = "/data/db"
+			req.Kind, req.Oplog = DatabaseMongoDB, true
+		}, DumpDrillSkipped, "oplog"},
+		{"too little space for the replay", func(_ *targetDocker, _ *DumpDrillRequest, _ string) {
+			setTargetFreeSpace(func(string) (uint64, error) { return 1 << 20, nil })
+		}, DumpDrillSkipped, "free space"},
+		{"free space unknown", func(_ *targetDocker, _ *DumpDrillRequest, _ string) {
+			setTargetFreeSpace(func(string) (uint64, error) { return 0, errors.New("statfs failed") })
+		}, DumpDrillSkipped, "free space"},
 		{"a MongoDB config file", func(d *targetDocker, req *DumpDrillRequest, _ string) {
 			d.target.Config.Image = "mongo:7"
 			d.target.Config.Cmd = []string{"mongod", "--config", "/etc/mongod.conf"}
@@ -488,6 +506,7 @@ func TestDrillIntoTargetGuardrailsRefuseBeforeTouching(t *testing.T) {
 			data := targetData(t)
 			d := newTargetDocker(t, "postgres:16", pgTargetEnv, data, "/var/lib/postgresql/data")
 			req := targetRequest(t, "SELECT 1;\n")
+			t.Cleanup(func() { setTargetFreeSpace(nil) })
 			tc.mutate(d, &req, data)
 			res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
 			if res.Status != tc.status || !strings.Contains(res.Error, tc.wantErr) {
@@ -1004,59 +1023,158 @@ func TestRestoreInterruptedDrillTarget(t *testing.T) {
 		}
 		return d, &ContainerHandler{cli: d}, DrillTargetRecovery{ContainerID: targetID, ContainerName: "pg-drill", Networks: saved, WasRunning: true}
 	}
-	t.Run("mid-drill: no saved network attached", func(t *testing.T) {
+	ctx := context.Background()
+	t.Run("mid-replay: running with no network", func(t *testing.T) {
 		d, h, rec := setup(t)
 		d.nets = map[string]*network.EndpointSettings{}
-		restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec)
-		if err != nil || !restored {
-			t.Fatalf("restore = %v, %v", restored, err)
+		if err := h.RestoreInterruptedDrillTarget(ctx, rec); err != nil {
+			t.Fatal(err)
 		}
 		if got := d.stateChanges(); !slices.Equal(got, []string{"stop", "connect apps", "connect br0", "start"}) {
 			t.Errorf("calls = %v", got)
 		}
 		assertRestored(t, d, true)
 	})
-	// A stale record for a container that is not mid-drill is never acted
-	// on: Vault does not stop or restart it (#856).
-	t.Run("stale: a saved network is attached", func(t *testing.T) {
+	// A crash between two disconnects or reconnects leaves some networks
+	// attached: the rest and the run state are put back (#856).
+	t.Run("partial: stopped with one network", func(t *testing.T) {
 		d, h, rec := setup(t)
-		restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec)
-		if err != nil || restored || len(d.stateChanges()) != 0 {
-			t.Fatalf("restore = %v, %v, calls %v", restored, err, d.stateChanges())
+		delete(d.nets, "apps")
+		d.running = false
+		if err := h.RestoreInterruptedDrillTarget(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		if got := d.stateChanges(); !slices.Equal(got, []string{"connect apps", "start"}) {
+			t.Errorf("calls = %v", got)
+		}
+		if d.nets["apps"] == nil || !d.running {
+			t.Errorf("networks %v running %v", d.netNames(), d.running)
 		}
 	})
-	t.Run("stale: recreated under the same name", func(t *testing.T) {
+	t.Run("stopped before the disconnect", func(t *testing.T) {
+		d, h, rec := setup(t)
+		d.running = false
+		if err := h.RestoreInterruptedDrillTarget(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		if got := d.stateChanges(); !slices.Equal(got, []string{"start"}) {
+			t.Errorf("calls = %v", got)
+		}
+	})
+	t.Run("already back", func(t *testing.T) {
+		d, h, rec := setup(t)
+		if err := h.RestoreInterruptedDrillTarget(ctx, rec); err != nil || len(d.stateChanges()) != 0 {
+			t.Fatalf("restore = %v, calls %v", err, d.stateChanges())
+		}
+	})
+	t.Run("recreated under the same name", func(t *testing.T) {
 		d, h, rec := setup(t)
 		d.nets = map[string]*network.EndpointSettings{}
 		rec.ContainerID = "pg-drill"
-		restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec)
-		if err != nil || restored || len(d.stateChanges()) != 0 {
-			t.Fatalf("restore = %v, %v, calls %v", restored, err, d.stateChanges())
-		}
-	})
-	t.Run("no saved networks to tell by", func(t *testing.T) {
-		d, h, rec := setup(t)
-		d.nets = map[string]*network.EndpointSettings{}
-		rec.Networks = nil
-		restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec)
-		if err != nil || restored || len(d.stateChanges()) != 0 {
-			t.Fatalf("restore = %v, %v, calls %v", restored, err, d.stateChanges())
+		if err := h.RestoreInterruptedDrillTarget(ctx, rec); err != nil || len(d.stateChanges()) != 0 {
+			t.Fatalf("restore = %v, calls %v", err, d.stateChanges())
 		}
 	})
 	t.Run("gone", func(t *testing.T) {
 		_, h, rec := setup(t)
 		rec.ContainerID = "gone"
-		if restored, err := h.RestoreInterruptedDrillTarget(context.Background(), rec); err != nil || restored {
-			t.Errorf("gone target: %v %v", restored, err)
+		if err := h.RestoreInterruptedDrillTarget(ctx, rec); err != nil {
+			t.Errorf("gone target: %v", err)
 		}
 	})
 	t.Run("inspect error", func(t *testing.T) {
 		d, h, rec := setup(t)
 		d.targetInspectErr = errors.New("daemon down")
-		if _, err := h.RestoreInterruptedDrillTarget(context.Background(), rec); err == nil {
+		if err := h.RestoreInterruptedDrillTarget(ctx, rec); err == nil {
 			t.Error("an inspect error was ignored")
 		}
 	})
+	// A target that will not stop stays isolated: a replay still running in
+	// it must not get its networks back (#856).
+	t.Run("will not stop: left disconnected", func(t *testing.T) {
+		d, h, rec := setup(t)
+		d.nets = map[string]*network.EndpointSettings{}
+		d.stopErr = errors.New("timeout")
+		err := h.RestoreInterruptedDrillTarget(ctx, rec)
+		if err == nil || !strings.Contains(err.Error(), "left it disconnected") {
+			t.Fatalf("restore = %v", err)
+		}
+		if len(d.nets) != 0 {
+			t.Errorf("networks reconnected while it runs: %v", d.netNames())
+		}
+	})
+}
+
+// The drill's own cleanup never reconnects a target that did not stop.
+func TestDrillIntoTargetCleanupKeepsARunningTargetIsolated(t *testing.T) {
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+	d.exec = func(cmd, env []string) (string, string, int) {
+		if slices.Contains(cmd, "ON_ERROR_STOP=1") {
+			d.stopErr = errors.New("timeout") // the stop after the drill fails
+			return "", "ERROR: boom", 3
+		}
+		return healthyExec(cmd, env)
+	}
+	j := &fakeJournal{d: d}
+	req := targetRequest(t, "SELECT 1;\n")
+	req.Target.Journal = j
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), req)
+	if res.Status != DumpDrillFailed || !res.TargetCleanupFailed || !strings.Contains(res.Error, "left it disconnected") || len(j.ended) != 0 {
+		t.Fatalf("result = %+v, ended %v", res, j.ended)
+	}
+	if len(d.nets) != 0 {
+		t.Errorf("networks reconnected while it runs: %v", d.netNames())
+	}
+}
+
+// The replay stops when the target's filesystem runs low (#856).
+func TestDrillIntoTargetStopsWhenItsFilesystemRunsLow(t *testing.T) {
+	d := newTargetDocker(t, "postgres:16", pgTargetEnv, targetData(t), "/var/lib/postgresql/data")
+	var low atomic.Bool
+	lowSeen := make(chan struct{})
+	var once sync.Once
+	setTargetFreeSpace(func(string) (uint64, error) {
+		if low.Load() {
+			once.Do(func() { close(lowSeen) })
+			return 1 << 20, nil
+		}
+		return 1 << 40, nil
+	})
+	oldPoll := targetSpacePoll
+	targetSpacePoll = time.Millisecond
+	t.Cleanup(func() { setTargetFreeSpace(nil); targetSpacePoll = oldPoll })
+	d.exec = func(cmd, env []string) (string, string, int) {
+		if slices.Contains(cmd, "ON_ERROR_STOP=1") {
+			low.Store(true)
+			<-lowSeen
+			time.Sleep(20 * time.Millisecond)
+			return "", "ERROR: could not extend file: No space left on device", 3
+		}
+		return healthyExec(cmd, env)
+	}
+	res := (&ContainerHandler{cli: d}).DrillDatabaseDump(context.Background(), targetRequest(t, "SELECT 1;\n"))
+	if res.Status != DumpDrillFailed || !strings.Contains(res.Error, "ran low on free space") {
+		t.Fatalf("result = %+v", res)
+	}
+	assertRestored(t, d, true)
+}
+
+// Dollar-quoted bodies and string literals are never filtered: only
+// top-level bootstrap statements are (#856).
+func TestPGBootstrapFilterLeavesQuotedBodies(t *testing.T) {
+	in := "CREATE ROLE app;\n" +
+		"CREATE FUNCTION f() RETURNS void AS $fn$\nCREATE ROLE app;\nALTER ROLE app WITH LOGIN;\n$fn$ LANGUAGE sql;\n" +
+		"CREATE FUNCTION g() RETURNS void AS $$\nCREATE ROLE app;\n$$ LANGUAGE sql;\n" +
+		"COMMENT ON TABLE t IS 'it costs $$\nCREATE ROLE app;\n';\n" +
+		"SELECT $1; -- $x$ in a comment\nALTER ROLE app WITH SUPERUSER;\n"
+	want := "CREATE FUNCTION f() RETURNS void AS $fn$\nCREATE ROLE app;\nALTER ROLE app WITH LOGIN;\n$fn$ LANGUAGE sql;\n" +
+		"CREATE FUNCTION g() RETURNS void AS $$\nCREATE ROLE app;\n$$ LANGUAGE sql;\n" +
+		"COMMENT ON TABLE t IS 'it costs $$\nCREATE ROLE app;\n';\n" +
+		"SELECT $1; -- $x$ in a comment\n"
+	got, err := io.ReadAll(newPGBootstrapFilter(strings.NewReader(in), "app", "app"))
+	if err != nil || string(got) != want {
+		t.Fatalf("filtered = %q, %v\nwant %q", got, err, want)
+	}
 }
 
 // A MongoDB target keeps its own admin users: the replay leaves out the
@@ -1212,4 +1330,12 @@ func (d *inspectFailAfter) ContainerInspect(ctx context.Context, ref string, o c
 		return client.ContainerInspectResult{}, errors.New("daemon hiccup")
 	}
 	return d.targetDocker.ContainerInspect(ctx, ref, o)
+}
+
+// setTargetFreeSpace replaces the free-space reader; nil restores it.
+func setTargetFreeSpace(fn func(string) (uint64, error)) {
+	if fn == nil {
+		fn = defaultTargetFreeSpace
+	}
+	targetFreeSpace = fn
 }

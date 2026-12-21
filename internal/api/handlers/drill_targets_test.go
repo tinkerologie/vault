@@ -185,3 +185,35 @@ func TestDrillTargetEndpointsErrors(t *testing.T) {
 		}
 	}
 }
+
+// A target with a pending recovery record is not removed: start-up would
+// still put the container back from it (#856).
+func TestDeleteDrillTargetWithPendingRecovery(t *testing.T) {
+	e := newDrillEnv(t)
+	cid := strings.Repeat("a", 64)
+	id, err := e.db.AddDrillTarget(t.Context(), db.DrillTarget{ContainerName: "pg-drill", ContainerID: cid, DBKind: "postgres", ConfirmedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.svc.SetDrillTargetJournalDir(t.TempDir())
+	if err := e.svc.BeginDrillTargetRecovery(t.Context(), engine.DrillTargetRecovery{ContainerID: cid, ContainerName: "pg-drill"}); err != nil {
+		t.Fatal(err)
+	}
+	w := e.call(e.h.DeleteDrillTarget, "DELETE", "/", "id", strconv.FormatInt(id, 10))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "did not finish putting this container back") {
+		t.Fatalf("delete = %d %s", w.Code, w.Body)
+	}
+	if err := e.svc.EndDrillTargetRecovery(t.Context(), cid); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.call(e.h.DeleteDrillTarget, "DELETE", "/", "id", strconv.FormatInt(id, 10)); w.Code != http.StatusNoContent {
+		t.Fatalf("delete after recovery = %d %s", w.Code, w.Body)
+	}
+}
+
+// The Docker checks finish inside the routes' write deadline (#856).
+func TestDrillTargetWriteTimeoutCoversTheDockerCheck(t *testing.T) {
+	if DrillTargetWriteTimeout <= drillTargetCheckTimeout+5*time.Second {
+		t.Fatalf("write timeout %v does not cover the %v check", DrillTargetWriteTimeout, drillTargetCheckTimeout)
+	}
+}

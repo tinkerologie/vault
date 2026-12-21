@@ -630,6 +630,24 @@ describe('restore drills (#793)', () => {
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ container_name: 'pg-drill', db_kind: 'postgres', confirm: true })
   })
 
+  it('waits past the server\'s 45 s Docker check on the Drill Target requests (#856)', async () => {
+    vi.useFakeTimers()
+    try {
+      const fetch = vi.fn((_url, { signal }) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError')))
+      }))
+      vi.stubGlobal('fetch', fetch)
+      const add = api.addDrillTarget('pg-drill', 'postgres')
+      const list = api.getDrillTargetCandidates()
+      add.catch(() => {})
+      list.catch(() => {})
+      await vi.advanceTimersByTimeAsync(46000)
+      expect(fetch.mock.calls.map(([, req]) => req.signal.aborted)).toEqual([false, false])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps the code of a refused start, so turned off is not read as busy (#855)', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Restore Drills are turned off', code: 'restore_drills_disabled' }, { status: 409 })))
     await expect(api.startJobDrill(3)).rejects.toMatchObject({ status: 409, code: 'restore_drills_disabled', message: 'Restore Drills are turned off' })

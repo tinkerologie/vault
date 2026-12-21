@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -27,6 +28,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/tinkerologie/vault/internal/fsstat"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
 
@@ -435,9 +437,15 @@ func targetDataDir(kind DatabaseKind, env, args []string) (string, string) {
 // pathOverlaps reports whether a and b are the same path or one contains the
 // other, and whether b is a or inside it.
 func pathOverlaps(a, b string) (overlap, inside bool) {
+	sep := string(filepath.Separator)
 	switch {
 	case a == b:
 		return true, true
+	case a == sep:
+		// The host root contains every absolute path.
+		return true, true
+	case b == sep:
+		return true, false
 	case strings.HasPrefix(b, a+string(filepath.Separator)):
 		return true, true
 	case strings.HasPrefix(a, b+string(filepath.Separator)):
@@ -597,6 +605,13 @@ func (h *ContainerHandler) restoreDrillTarget(ctx context.Context, p drillTarget
 	if st.started {
 		if err := h.stopDrillTarget(ctx, p.id); err != nil {
 			errs = append(errs, fmt.Errorf("stopping it after the drill: %w", err))
+			// A replay may still run inside it: it must not get its
+			// networks back until it has stopped.
+			if res, ierr := h.cli.ContainerInspect(ctx, p.id, client.ContainerInspectOptions{}); ierr != nil || res.Container.State == nil || res.Container.State.Running {
+				err := fmt.Errorf("%w; it may still be running the drill, so Vault left it disconnected", errors.Join(errs...))
+				log.Printf("engine: restore drill: restoring drill target %s: %v", p.name, err)
+				return err
+			}
 		}
 	}
 	if st.networks != nil {
@@ -631,46 +646,39 @@ func (h *ContainerHandler) restoreDrillTarget(ctx context.Context, p drillTarget
 }
 
 // RestoreInterruptedDrillTarget puts back a Drill Target a crash left
-// mid-drill, from its recovery record: stopped if it runs (it may be the
-// drill's server, with no network), every saved network reconnected, and
-// started if it was running before. It acts only when the container shows
-// it is mid-drill: it is the recorded container (same full ID) and none of
-// its saved networks is attached, which only a drill leaves it in. Anything
-// else, a removed container included, is a stale record: it reports false
-// and changes nothing, so a record alone never stops or restarts a
-// container.
-func (h *ContainerHandler) RestoreInterruptedDrillTarget(ctx context.Context, rec DrillTargetRecovery) (bool, error) {
+// mid-drill, from its recovery record, so the record can be cleared when it
+// returns nil. A container removed or recreated since needs nothing. For
+// the recorded container (same full ID): if it runs with none of its saved
+// networks attached it may be the drill's server, so it is stopped first;
+// every saved network not attached is reconnected (a crash between two
+// disconnects or reconnects leaves only some); and it is started if it was
+// running before. A container already back is left as it is. A target that
+// will not stop stays disconnected and the error keeps the record.
+func (h *ContainerHandler) RestoreInterruptedDrillTarget(ctx context.Context, rec DrillTargetRecovery) error {
 	res, err := h.cli.ContainerInspect(ctx, rec.ContainerID, client.ContainerInspectOptions{})
 	if cerrdefs.IsNotFound(err) {
-		log.Printf("engine: restore drill: drill target %s is gone; its recovery record is stale", rec.ContainerName)
-		return false, nil
+		log.Printf("engine: restore drill: drill target %s is gone; nothing to put back", rec.ContainerName)
+		return nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("inspecting drill target %s: %w", rec.ContainerName, err)
+		return fmt.Errorf("inspecting drill target %s: %w", rec.ContainerName, err)
 	}
 	c := res.Container
 	if c.ID != rec.ContainerID {
-		log.Printf("engine: restore drill: %s is not the container the recovery record names; leaving it alone", rec.ContainerName)
-		return false, nil
+		log.Printf("engine: restore drill: %s was recreated since its drill; nothing to put back", rec.ContainerName)
+		return nil
 	}
-	if len(rec.Networks) == 0 {
-		log.Printf("engine: restore drill: the recovery record of %s lists no networks, so Vault cannot tell it is mid-drill; leaving it alone", rec.ContainerName)
-		return false, nil
-	}
+	attached := 0
 	if c.NetworkSettings != nil {
 		for n := range c.NetworkSettings.Networks {
 			if _, ok := rec.Networks[n]; ok {
-				log.Printf("engine: restore drill: drill target %s is on its network %s, so it is not mid-drill; leaving it alone", rec.ContainerName, n)
-				return false, nil
+				attached++
 			}
 		}
 	}
 	running := c.State != nil && c.State.Running
-	st := &drillTargetState{wasRunning: rec.WasRunning, started: running, networks: rec.Networks}
-	if err := h.restoreDrillTarget(ctx, drillTargetPlan{id: rec.ContainerID, name: rec.ContainerName}, st); err != nil {
-		return false, err
-	}
-	return true, nil
+	st := &drillTargetState{wasRunning: rec.WasRunning, started: running && attached == 0 && len(rec.Networks) > 0, networks: rec.Networks}
+	return h.restoreDrillTarget(ctx, drillTargetPlan{id: rec.ContainerID, name: rec.ContainerName}, st)
 }
 
 func (h *ContainerHandler) stopDrillTarget(ctx context.Context, id string) error {
@@ -707,6 +715,16 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 	if len(p.unknownMACs) > 0 {
 		return finish(DumpDrillSkipped, fmt.Sprintf("Not tested: the drill target %s is stopped, and Docker does not report the MAC address of its static address on %s, "+
 			"which reconnecting it after the drill could change; start %s before the drill so Vault can read it", p.name, strings.Join(p.unknownMACs, ", "), p.name))
+	}
+	if p.kind == DatabaseMongoDB && req.Oplog {
+		// mongorestore refuses --oplogReplay with the namespace filters that
+		// keep the target's own users, and without them its login would be
+		// the source's, which Vault does not know.
+		return finish(DumpDrillSkipped, fmt.Sprintf("Not tested: this MongoDB dump was taken from a replica set with its oplog, which cannot be replayed into the drill target %s while it keeps its own users; "+
+			"clear the item's drill target to drill it in a throwaway container", p.name))
+	}
+	if why := targetSpaceProblem(p.hostDataDir, req.DumpPath); why != "" {
+		return finish(DumpDrillSkipped, fmt.Sprintf("Not tested: the drill target %s %s", p.name, why))
 	}
 	eng := targetDrillEngine(p, drillEngines[p.kind].label)
 	res.ImageRef = p.image
@@ -805,8 +823,96 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 		}
 	}
 	st.started = true
-	return h.runDrillServer(ctx, p.id, req, eng, limits, res, secrets, finish)
+	guarded, stopGuard := watchTargetSpace(ctx, p.hostDataDir)
+	out = h.runDrillServer(guarded, p.id, req, eng, limits, res, secrets, finish)
+	if stopGuard() {
+		return finish(DumpDrillFailed, "Stopped: the drill target's filesystem ran low on free space; "+targetSpaceAdvice)
+	}
+	return out
 }
+
+// Free space on a Drill Target's filesystem (#856). A replay writes there,
+// outside the drill's staging and its guard: the target must have room for
+// twice the dump plus headroom (what it holds now is freed first), and the
+// drill stops if the free space falls below targetSpaceFloor.
+const (
+	targetSpaceHeadroom = 1 << 30
+	targetSpaceFloor    = 512 << 20
+	targetSpaceAdvice   = "free space on the filesystem holding its data, or give it a data folder on a larger one"
+)
+
+// Seams for tests.
+var (
+	targetFreeSpace = defaultTargetFreeSpace
+	targetSpacePoll = 5 * time.Second
+)
+
+func defaultTargetFreeSpace(path string) (uint64, error) {
+	u, err := fsstat.Stat(path)
+	return u.Free, err
+}
+
+// targetSpaceProblem says why the target's filesystem lacks room for the
+// replay, or "".
+func targetSpaceProblem(dataDir, dumpPath string) string {
+	free, err := targetFreeSpace(dataDir)
+	if err != nil {
+		return "was not changed: Vault could not read the free space on its filesystem (" + err.Error() + ")"
+	}
+	var dump int64
+	if fi, err := os.Stat(dumpPath); err == nil {
+		dump = fi.Size()
+	}
+	var held int64
+	_ = filepath.WalkDir(dataDir, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if fi, ierr := d.Info(); ierr == nil {
+				held += fi.Size()
+			}
+		}
+		return nil
+	})
+	need := uint64(2*max(dump, 0)) + targetSpaceHeadroom
+	if free+uint64(max(held, 0)) < need {
+		return fmt.Sprintf("was not changed: its filesystem has %s free (%s more once its data is emptied), and the replay needs about %s; %s",
+			humanizeBytes(float64(free)), humanizeBytes(float64(held)), humanizeBytes(float64(need)), targetSpaceAdvice)
+	}
+	return ""
+}
+
+// watchTargetSpace cancels the returned context when the free space on the
+// target's filesystem falls below targetSpaceFloor. stop ends the watch
+// and reports whether it cancelled.
+func watchTargetSpace(ctx context.Context, dataDir string) (context.Context, func() bool) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	var low atomic.Bool
+	go func() {
+		t := time.NewTicker(targetSpacePoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if free, err := targetFreeSpace(dataDir); err == nil && free < targetSpaceFloor {
+					low.Store(true)
+					cancel(errTargetLowSpace)
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() bool {
+		close(done)
+		cancel(nil)
+		return low.Load()
+	}
+}
+
+var errTargetLowSpace = errors.New("the drill target's filesystem ran low on free space")
 
 // mongoTargetKeptNamespaces are left out of a replay into a MongoDB Drill
 // Target: its admin users, roles and auth schema version stay its own.
@@ -1016,7 +1122,58 @@ type pgBootstrapFilter struct {
 	pending  []byte
 	midLine  bool
 	inCopy   bool
+	// SQL quoting carried across lines: a dollar-quoted body (its tag) or
+	// a single-quoted string. A line that starts inside one is data, never
+	// a statement.
+	inDollar bool
+	tag      string
+	inSingle bool
 	err      error
+}
+
+// pgDollarTag matches a dollar-quote delimiter: $$ or $tag$.
+var pgDollarTag = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)?\$`)
+
+// scan tracks the quoting state through one line of SQL.
+func (f *pgBootstrapFilter) scan(line []byte) {
+	inDouble := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case f.inDollar:
+			if end := "$" + f.tag + "$"; bytes.HasPrefix(line[i:], []byte(end)) {
+				f.inDollar = false
+				i += len(end) - 1
+			}
+		case f.inSingle:
+			if c == '\'' {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+				} else {
+					f.inSingle = false
+				}
+			}
+		case inDouble:
+			if c == '"' {
+				inDouble = false
+			}
+		case c == '-' && i+1 < len(line) && line[i+1] == '-':
+			return
+		case c == '\'':
+			f.inSingle = true
+		case c == '"':
+			inDouble = true
+		case c == '$' && (i == 0 || !isPGIdentByte(line[i-1])):
+			if m := pgDollarTag.FindSubmatch(line[i:]); m != nil {
+				f.inDollar, f.tag = true, string(m[1])
+				i += len(m[0]) - 1
+			}
+		}
+	}
+}
+
+func isPGIdentByte(c byte) bool {
+	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 func newPGBootstrapFilter(r io.Reader, user, database string) *pgBootstrapFilter {
@@ -1046,6 +1203,9 @@ func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
 			// A line longer than the buffer is never one of the short
 			// statements dropped; it passes in pieces.
 			f.midLine = true
+			if !f.inCopy {
+				f.scan(chunk)
+			}
 			f.pending = append(f.pending[:0], chunk...)
 			continue
 		}
@@ -1073,6 +1233,10 @@ func (f *pgBootstrapFilter) drop(chunk []byte) bool {
 		}
 		return false
 	}
+	if f.inDollar || f.inSingle {
+		f.scan(line)
+		return false
+	}
 	if bytes.HasPrefix(line, []byte("COPY ")) && bytes.HasSuffix(line, []byte(" FROM stdin;")) {
 		f.inCopy = true
 		return false
@@ -1087,6 +1251,7 @@ func (f *pgBootstrapFilter) drop(chunk []byte) bool {
 			return true
 		}
 	}
+	f.scan(line)
 	return false
 }
 

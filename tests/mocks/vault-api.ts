@@ -385,6 +385,12 @@ export interface VaultMockOptions {
    * answers 409 like internal/drill.ErrDrillTargetInUse (#856).
    */
   drillTargetsInUse?: string[];
+  /**
+   * Drill Targets an interrupted Restore Drill has not yet put back, by
+   * container name: DELETE answers 409 like
+   * internal/drill.ErrDrillTargetRecoveryPending (#856).
+   */
+  drillTargetsRecoveryPending?: string[];
 }
 
 /** A Drill Target as the daemon serves it (internal/db/drill_target_repo.go, #856). */
@@ -1781,6 +1787,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       if (!held) return route.fulfill({ status: 404, json: { error: 'drill target not found' } });
       if (options.drillTargetsInUse?.includes(held.container_name)) {
         return route.fulfill({ status: 409, json: { error: 'a Restore Drill is using this drill target; remove it once the drill finishes' } });
+      }
+      if (options.drillTargetsRecoveryPending?.includes(held.container_name)) {
+        return route.fulfill({
+          status: 409,
+          json: { error: 'an earlier Restore Drill did not finish putting this container back; Vault tries again when it starts' },
+        });
       }
       drillTargets = drillTargets.filter((t) => t.id !== id);
       return route.fulfill({ status: 204, body: '' });
