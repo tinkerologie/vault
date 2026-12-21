@@ -158,21 +158,29 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 	}
 
 	first := true
-	deleted, stopped := r.deleteRestorePointsHeld(ctx, probed, jobID, "stale-destination retention", expired, func() bool {
-		if first {
-			first = false
-			return true
-		}
-		_, reason = recheck()
-		return reason == ""
+	res := r.deleteRestorePointsHeld(ctx, probed, jobID, "stale-destination retention", expired, heldDeleteOptions{
+		keepRecordOnFileError: true,
+		proceed: func() bool {
+			if first {
+				first = false
+				return true
+			}
+			_, reason = recheck()
+			return reason == ""
+		},
 	})
-	if stopped {
+	if res.stopped {
 		skip(name, reason)
 	}
-	if deleted > 0 {
+	if res.kept > 0 {
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("Retention kept %d Restore Point(s) on %s because their files could not be deleted; a later run tries again", res.kept, name),
+			map[string]any{"storage_dest_id": destID, "kept": res.kept})
+	}
+	if res.deleted > 0 {
 		r.runLog(runID, runLogLevelInfo,
-			fmt.Sprintf("Retention pruned %d Restore Point(s) from %s, which is no longer one of this Job's Destinations", deleted, name),
-			map[string]any{"storage_dest_id": destID, "deleted": deleted})
+			fmt.Sprintf("Retention pruned %d Restore Point(s) from %s, which is no longer one of this Job's Destinations", res.deleted, name),
+			map[string]any{"storage_dest_id": destID, "deleted": res.deleted})
 	}
 }
 

@@ -428,6 +428,18 @@ func TestStaleDestinationRetentionRechecksUnderLock(t *testing.T) {
 			wantLog: "no longer exists",
 		},
 		{
+			name: "Job deleted",
+			change: func(t *testing.T, f *staleDestFixture) {
+				if _, err := f.d.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.d.Exec(`DELETE FROM jobs WHERE id = ?`, f.jobID); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLog: "could not be read again",
+		},
+		{
 			name: "storage settings changed",
 			change: func(t *testing.T, f *staleDestFixture) {
 				moved := filepath.Join(t.TempDir(), "moved")
@@ -487,4 +499,56 @@ func TestStaleDestinationRetentionUsesPolicyReadUnderLock(t *testing.T) {
 	f.r.RunJobManual(f.jobID)
 
 	assertPointIDs(t, "A under the policy saved during the probe", f.pointIDsOn(t, f.destA.ID), f.onA[2].ID, f.onA[1].ID)
+}
+
+// TestStaleDestinationRetentionPolicyLoosenedUnderLock: a policy removed or
+// widened during the probe prunes nothing.
+func TestStaleDestinationRetentionPolicyLoosenedUnderLock(t *testing.T) {
+	for name, update := range map[string]string{
+		"policy removed": `UPDATE jobs SET retention_count = 0 WHERE id = ?`,
+		"policy widened": `UPDATE jobs SET retention_count = 10 WHERE id = ?`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 3)
+			probe := probeStaleDestination
+			t.Cleanup(func() { probeStaleDestination = probe })
+			probeStaleDestination = func(ctx context.Context, dest db.StorageDestination, launch func(func())) error {
+				if _, err := f.d.Exec(update, f.jobID); err != nil {
+					t.Fatal(err)
+				}
+				return probe(ctx, dest, launch)
+			}
+
+			f.r.RunJobManual(f.jobID)
+
+			assertPointIDs(t, name, f.pointIDsOn(t, f.destA.ID), f.onA[2].ID, f.onA[1].ID, f.onA[0].ID)
+		})
+	}
+}
+
+func TestDeleteRestorePointsHeldKeepsRecordsWithoutAdapter(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 2)
+	broken := f.destA
+	broken.Type = "no-such-backend"
+
+	res := f.r.deleteRestorePointsHeld(t.Context(), broken, f.jobID, "test", f.onA, heldDeleteOptions{keepRecordOnFileError: true})
+
+	if res.kept != 2 || res.deleted != 0 {
+		t.Fatalf("result = %+v, want 2 kept and none deleted", res)
+	}
+	assertPointIDs(t, "A without an adapter", f.pointIDsOn(t, f.destA.ID), f.onA[1].ID, f.onA[0].ID)
+}
+
+func TestDeleteRestorePointsHeldStopsWhenProceedRefuses(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 2)
+	calls := 0
+
+	res := f.r.deleteRestorePointsHeld(t.Context(), f.destA, f.jobID, "test", f.onA, heldDeleteOptions{
+		proceed: func() bool { calls++; return calls == 1 },
+	})
+
+	if !res.stopped || res.deleted != 1 {
+		t.Fatalf("result = %+v, want stopped after 1 deleted", res)
+	}
+	assertPointIDs(t, "A after a stopped sweep", f.pointIDsOn(t, f.destA.ID), f.onA[1].ID)
 }

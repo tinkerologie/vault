@@ -4,6 +4,7 @@ package runner
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -43,4 +44,34 @@ func TestStaleDestinationRetentionSkippedWhenRunFails(t *testing.T) {
 		t.Fatalf("run status = %q, want failed (log=%s)", run.Status, run.Log)
 	}
 	assertPointIDs(t, "former Primary A after a failed run", f.pointIDsOn(t, f.destA.ID), f.onA[2].ID, f.onA[1].ID, f.onA[0].ID)
+}
+
+// TestStaleDestinationRetentionKeepsRecordWhenFilesCannotBeDeleted: a stale
+// Destination that is reachable but refuses deletes keeps the Restore Point
+// record, so the files stay findable and a later sweep retries them.
+func TestStaleDestinationRetentionKeepsRecordWhenFilesCannotBeDeleted(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 3)
+	locked := filepath.Join(f.dirA, f.onA[0].StoragePath)
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o750) })
+
+	f.r.RunJobManual(f.jobID)
+
+	run := f.lastRun(t)
+	if run.Status != "completed" {
+		t.Fatalf("run status = %q, want completed", run.Status)
+	}
+	// onA[1] is pruned; onA[0]'s files could not be deleted, so its record stays.
+	assertPointIDs(t, "A with an undeletable point", f.pointIDsOn(t, f.destA.ID), f.onA[2].ID, f.onA[0].ID)
+	if _, err := os.Stat(filepath.Join(locked, "data.tar")); err != nil {
+		t.Fatalf("undeletable point's file: %v", err)
+	}
+	if !f.runLogContains(t, run.ID, "could not be deleted") {
+		t.Fatal("run log has no warning about the kept point")
+	}
 }
