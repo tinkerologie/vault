@@ -1630,7 +1630,7 @@ func copyTemplateToPinnedTargetRoots(ctx context.Context, src io.Reader, artifac
 	if err != nil {
 		return 0, 0, err
 	}
-	_ = parentRoot.Chmod(baseName, 0o644)
+	_ = parentRoot.Chmod(baseName, 0o644) // #nosec G302 -- Unraid's Docker page reads templates; they are 0644 there
 	return 1, n, nil
 }
 

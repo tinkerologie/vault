@@ -462,7 +462,7 @@ func columnExistsInSQLDB(ctx context.Context, db *sql.DB, table, column string) 
 
 func countTableRows(ctx context.Context, db *sql.DB, table string) (int64, error) {
 	var n int64
-	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n)
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n) // #nosec G202 -- both callers pass a constant table name
 	return n, err
 }
 
