@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -131,6 +132,27 @@ func TestCILintVersionIsPinned(t *testing.T) {
 	lintSteps := regexp.MustCompile(`(?m)golangci-lint-action@[0-9a-f]{40}[^\n]*\n(?:[^\n]*\n){0,3}[ \t]+install-mode: none$`)
 	if got := strings.Count(job, "golangci-lint-action@"); got != 2 || len(lintSteps.FindAllString(job, -1)) != got {
 		t.Fatal("both pinned lint actions must reuse the installed binary without downloading another copy")
+	}
+}
+
+// A timeout panic in a slow package must come from Go, which names the test
+// that hung, and not from the job limit. make test-pkg promises the same limit
+// as CI (#986).
+func TestGoTestTimeoutIsExplicitAndShared(t *testing.T) {
+	job := workflowJob(t, readRepoFile(t, ".github/workflows/ci.yml"), "test")
+	step := regexp.MustCompile(`go test \./internal/\.\.\. \./cmd/\.\.\. .*-timeout (\d+)m`).FindStringSubmatch(job)
+	limit := regexp.MustCompile(`(?m)^    timeout-minutes: (\d+)$`).FindStringSubmatch(job)
+	local := regexp.MustCompile(`(?m)^GO_TEST_TIMEOUT := (\d+)m$`).FindStringSubmatch(readRepoFile(t, "Makefile"))
+	if step == nil || limit == nil || local == nil {
+		t.Fatalf("missing a timeout: CI step %v, CI job %v, Makefile %v", step, limit, local)
+	}
+	if step[1] != local[1] {
+		t.Errorf("CI allows %sm per package, the Makefile %sm", step[1], local[1])
+	}
+	stepMinutes, _ := strconv.Atoi(step[1])
+	jobMinutes, _ := strconv.Atoi(limit[1])
+	if stepMinutes >= jobMinutes {
+		t.Errorf("test timeout %dm must be below the job's %dm", stepMinutes, jobMinutes)
 	}
 }
 

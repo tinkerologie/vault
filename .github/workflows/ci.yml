@@ -90,7 +90,9 @@ jobs:
           args: --config .golangci.yml --max-issues-per-linter 0 --max-same-issues 0
 
       - name: Run Go tests with coverage
-        run: go test ./internal/... ./cmd/... -v -coverprofile=coverage.txt -covermode=atomic -coverpkg=./internal/...,./cmd/...
+        # internal/runner needs most of Go's default 10m. Keep this below the
+        # job's timeout-minutes, and the same as GO_TEST_TIMEOUT in the Makefile.
+        run: go test ./internal/... ./cmd/... -v -timeout 20m -coverprofile=coverage.txt -covermode=atomic -coverpkg=./internal/...,./cmd/...
 
       - name: Repeat the NFS adapter tests under the race detector
         # A single run hid a data race and a hang in the NFS background
