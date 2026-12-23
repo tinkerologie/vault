@@ -53,3 +53,28 @@ operation still safe?
 **Why:** #962 moved a storage cleanup's lock to the caller. The cleanup itself
 was then unprotected. `TestDestructiveOperationsRefuseDuringAdoption` failed in
 CI.
+
+## Writers that are still running
+
+When a change deletes a record, or cleans up what belongs to it, check the work
+that is already in progress. Examples are evaluations, Backup Runs and
+connections that are still opening.
+
+**Ask:** Can a writer that started before the delete add something after it? The
+write must check that its parent still exists, in the same transaction. Outside
+the database, the cleanup and the writer must take the same lock.
+
+**Why:** #991 resolved the open Anomalies of a deleted Job. An evaluation that
+was still running could then open a new one. `unraid-ssh --close` skipped the
+lock that opening a connection takes, and could leave a connection behind.
+
+## Failed refresh
+
+When a view reloads data that it already shows, check what a failed reload
+leaves on the screen.
+
+**Ask:** Does the user see the error and a way to retry? Old figures must be
+cleared or marked as old.
+
+**Why:** #991 reloaded optional Dashboard tiles. After a failed request, a tile
+still showed its old figures, which hid the error and the Retry button.

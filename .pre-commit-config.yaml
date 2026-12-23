@@ -1,7 +1,14 @@
 ---
 # Pre-commit hooks configuration
-# Install: pip install pre-commit && pre-commit install
-# Run manually: pre-commit run --all-files
+# Install: pip install pre-commit && make pre-commit-install
+# Run every hook manually: make pre-commit-run
+#
+# Formatting and file checks run on commit. Checks that load the whole Go
+# module run on push, so that a commit stays fast (#996).
+
+default_install_hook_types: [pre-commit, pre-push]
+# A hook whose own manifest sets stages ignores this default and needs its own.
+default_stages: [pre-commit]
 
 default_language_version:
   python: python3
@@ -15,14 +22,17 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
+        stages: [pre-commit]
         exclude: '^(.*\.md|.*\.txt)$'
       - id: end-of-file-fixer
+        stages: [pre-commit]
         exclude: '^(.*\.txt)$'
       - id: check-yaml
         args: ["--unsafe"]
       - id: check-json
       - id: check-toml
       - id: check-added-large-files
+        stages: [pre-commit]
         args: ["--maxkb=1000"]
       - id: check-merge-conflict
       - id: check-case-conflict
@@ -41,14 +51,15 @@ repos:
         files: '\.go$'
         exclude: "^vendor/"
 
-  # Go imports and vet as local hooks (better PATH handling)
+  # Go imports (the version pinned in the Makefile) and vet
   - repo: local
     hooks:
       - id: go-imports
         name: Go Imports (goimports)
         description: Run goimports to organize imports
-        entry: bash -c 'export PATH="$HOME/go/bin:$PATH" && goimports -w "$@"' --
+        entry: bash -c 'goimports=$(make -s goimports-path) && "$goimports" -w "$@"' --
         language: system
+        require_serial: true
         files: '\.go$'
         exclude: "^vendor/"
 
@@ -57,6 +68,7 @@ repos:
         description: Run go vet for static analysis (Unraid target platform)
         entry: env GOOS=linux GOARCH=amd64 go vet ./...
         language: system
+        stages: [pre-push]
         pass_filenames: false
         files: '\.go$'
 
@@ -68,6 +80,7 @@ repos:
         description: Verify code compiles for target platform
         entry: bash -c 'CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/vault/'
         language: system
+        stages: [pre-push]
         pass_filenames: false
         files: '\.go$'
 
@@ -79,41 +92,26 @@ repos:
         name: Go Mod Tidy
         description: Ensure go.mod and go.sum are up to date
 
-  # golangci-lint - comprehensive linting with zero tolerance
+  # The same commands as CI, with the tool versions pinned in the Makefile
   - repo: local
     hooks:
       - id: golangci-lint
         name: golangci-lint (Zero Tolerance)
         description: Run golangci-lint with strict configuration
-        entry: >-
-          bash -c 'export PATH="$HOME/go/bin:$PATH";
-          if command -v golangci-lint >/dev/null 2>&1;
-          then GOOS=linux GOARCH=amd64 golangci-lint run --timeout=5m --config=.golangci.yml
-          --max-issues-per-linter=0 --max-same-issues=0 --issues-exit-code=1 ./...;
-          else echo "golangci-lint not installed. Run go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest";
-          exit 1; fi'
+        entry: make lint
         types: [go]
         language: system
         pass_filenames: false
+        stages: [pre-push]
 
-  # gosec - Security scanning
-  - repo: local
-    hooks:
-      - id: gosec
-        name: GoSec Security Scanner
-        description: Security scanner for Go code
-        entry: >-
-          bash -c 'export PATH="$HOME/go/bin:$PATH";
-          if command -v gosec >/dev/null 2>&1;
-          then gosec -fmt=text -exclude-dir=vendor -exclude-dir=build
-          -exclude-dir=third_party
-          -exclude=G104,G106,G110,G115,G117,G204,G301,G304,G305,G306,G703,G704
-          -severity=medium -confidence=medium ./...;
-          else echo "gosec not installed. Run go install github.com/securego/gosec/v2/cmd/gosec@latest";
-          exit 1; fi'
+      - id: security-check
+        name: Security Check (gosec, govulncheck, go mod verify)
+        description: Scan the Go code and its dependencies
+        entry: make -j3 security-check
         language: system
         pass_filenames: false
-        files: '\.go$'
+        files: '(\.go$|go\.(mod|sum)$)'
+        stages: [pre-push]
 
   # Prettier - format Markdown, YAML, JSON, XML
   - repo: https://github.com/pre-commit/mirrors-prettier
@@ -170,33 +168,6 @@ repos:
           - --ignore-words-list=crate,nd,sav,fo,ue,numer,unexpect,aNULL,hax,hass,BLoC,MapPin,LOD,hda,ans,unparseable,pasttime,mounth
           - "--skip=*.sum,*.lock,*.json,*.mod,coverage.html,docs/plans/*"
           - --quiet-level=2
-
-  # Go vulnerability check
-  - repo: local
-    hooks:
-      - id: govulncheck
-        name: Go Vulnerability Check
-        description: Check for known vulnerabilities in Go dependencies
-        entry: >-
-          bash -c 'export PATH="$HOME/go/bin:$PATH";
-          if command -v govulncheck >/dev/null 2>&1;
-          then govulncheck ./...;
-          else echo "govulncheck not installed. Run go install golang.org/x/vuln/cmd/govulncheck@latest";
-          exit 1; fi'
-        language: system
-        pass_filenames: false
-        files: '(\.go$|go\.mod$)'
-
-  # Go mod verify
-  - repo: local
-    hooks:
-      - id: go-mod-verify
-        name: Go Mod Verify
-        description: Verify dependencies have expected content
-        entry: go mod verify
-        language: system
-        pass_filenames: false
-        files: '^go\.(mod|sum)$'
 
   # Custom: Check VERSION file format
   - repo: local

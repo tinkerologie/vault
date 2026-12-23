@@ -1,19 +1,30 @@
 # AGENTS.md — Vault Agent Instructions
 
-## Mandatory Development Workflow for AI Agents
+## Mandatory Development Workflow
 
-All AI coding assistants (Claude Code, Gemini, GitHub Copilot, Cursor, Roo, Devin, etc.) MUST strictly adhere to the following workflow when working on this repository:
+1. **Issue first.** Open a GitHub Issue from the Bug report or Enhancement
+   request form before you write code.
+2. **Branch.** Work on `feat/<issue-id>-<description>` or
+   `fix/<issue-id>-<description>`. NEVER commit directly to `main`.
+3. **Changelog.** Update `CHANGELOG.md` for user-facing or architectural changes.
+4. **Local checks.** Run the tests and `make pre-commit-run`. When Go or web
+   source changed, also run `make coverage-patch`; when `web/` changed, also run
+   `make lint-web`. All must pass with zero errors and zero warnings.
+5. **Rebase, then open a DRAFT PR** (`gh pr create --draft`). Complete every
+   field and governance box of `.github/pull_request_template.md` with real
+   terminal output. Write `Closes #<id>` when the PR fully resolves the issue,
+   or `Part of #<id>` for partial work.
+6. **Mark it ready** (`gh pr ready`) when the local checks pass and the PR text
+   is complete. Do not wait for CI on the draft: marking the PR ready restarts
+   CI, and Greptile reviews only ready PRs.
+7. **Clear the gates before merge.** Every status check passes, including
+   `codecov/patch`, and every review thread is resolved. Cover new lines with
+   tests; never lower a coverage target or add an ignore rule. Batch fixes into
+   one push, because each push repeats CI and the reviews.
 
-1. Issue-First Requirement: Never start writing code or creating pull requests without an existing GitHub Issue.
-2. Issue Template: Issues must be created using the official Issue Forms (`01-bug-report.yml` for bugs or `02-enhancement-request.yml` for enhancements).
-3. Branch Discipline: Always create and work on a dedicated branch (`feat/<issue-id>-<description>` or `fix/<issue-id>-<description>`). NEVER commit directly to `main`.
-4. Documentation & Changelog: Update `CHANGELOG.md` under `## [Unreleased]` for any user-facing or architectural changes.
-5. Local Verification: Run all test, lint, format, and typecheck commands locally before committing. All tests must pass with zero errors and zero warnings.
-6. PR Template Completion: Always use `.github/pull_request_template.md`. Complete all fields, link the issue using `Closes #<id>` or `Fixes #<id>` when the PR fully resolves it, or `Part of #<id>` for partial work (only maintainers with write access may write `None`, for housekeeping), and check all Pre-Submission Governance boxes with real terminal output.
-7. Draft PR First: ALWAYS open pull requests as DRAFT (`gh pr create --draft`).
-8. CI Verification: Wait for CI workflows to run on the draft PR and verify that all status checks pass.
-9. Ready for Review: Only mark the PR as ready for review (`gh pr ready`) once all checks pass and all due diligence is verified.
-10. Review Clearance: Review and resolve all available review comments; Copilot Free PR review is not a required service. Ensure Codecov reports show zero errors, zero warnings, and no coverage drop.
+Read [Issue and Pull Request Governance](CONTRIBUTING.md#issue-and-pull-request-governance)
+before you open a PR, and when a PR gets a Tinkerologie-Bot report, a `conflicts`
+label, or a `stale` label.
 
 This is the repository-wide source of truth for AI coding assistants. Keep it
 short, durable, and aligned with the current source. Path-specific rules live
@@ -105,7 +116,7 @@ would fail without the fix.
 The `Makefile` and `web/package.json` list every target. Use targeted tests while
 iterating, then run the checks proportional to the change. `make test-pkg
 PKG=./internal/runner` runs one whole Go package the way CI does. Run
-`make pre-commit-run` before every commit. See `CONTRIBUTING.md` for the layer a
+`make pre-commit-run` before every push. See `CONTRIBUTING.md` for the layer a
 web test belongs in.
 
 ## Release and Deployment
@@ -141,39 +152,3 @@ changes. Use only the headings Added, Changed, Fixed, Removed and Security at
 Before using engineering skills, read the [Agent skills section in
 CLAUDE.md](CLAUDE.md#agent-skills) for issue tracker, triage label, and domain
 documentation configuration.
-
-## Issue and Pull Request Governance
-
-These rules apply to every contributor, including AI coding agents. The full org-wide rules are in
-[GOVERNANCE.md](https://github.com/tinkerologie/.github/blob/main/GOVERNANCE.md).
-
-1. **Issue first.** Open an issue with the bug or enhancement template before opening a pull
-   request. Keep the title prefix `[Bug]:` or `[Enhancement]:`, followed by a space and the title.
-   Automation applies the `bug` or `enhancement` label when it can tell the type. The labeler skips issues labeled
-   `question`, `duplicate`, `invalid`, `wontfix`, or `no-type`, and never re-adds a type label that
-   a maintainer removed.
-2. **Link the issue.** In the PR's **Related Issues** section, write `Closes #<number>` (or `Fixes`
-   or `Resolves`) when the PR completely resolves the issue; these keywords close it on merge. Use
-   `Part of #<number>` or `Related to #<number>` for partial work. The linked issue must exist; an
-   issue in another public repository (`owner/repo#123`) is fine. Only authors with write access or
-   higher (maintainers) may write `None`, for housekeeping such as CI,
-   documentation, or dependency updates; PR governance rejects `None` from everyone else.
-3. **One change at a time.** Contributors without write access can have at most 2 open, non-draft
-   pull requests here. GitHub enforces this limit, and draft pull requests do not count toward it.
-   Do not open PRs that edit the same files as another open PR, such as `CHANGELOG.md`,
-   translations, `README.md`, or generated bundles. Wait for the first to merge, rebase, then
-   continue.
-4. **Act on the Tinkerologie-Bot report.** When PR governance fails, Tinkerologie-Bot posts one comment
-   listing every problem as a numbered item. Fix each item by editing the PR description or pushing
-   the missing change; the check re-runs and the comment updates to passed.
-5. **Rebase before review.** Rebase on `main` before marking a PR ready for review.
-6. **Resolve conflicts first.** When a PR gets the `conflicts` label, rebase on `main`,
-   resolve the conflicts (keep every `CHANGELOG.md` entry under `[Unreleased]`), re-run the tests,
-   and force-push before doing any other work.
-7. **Coverage.** `codecov/patch` must pass: at least 90% of added or changed lines must be
-   covered by tests. The gate is the percentage; still, add tests for the uncovered lines the
-   Codecov PR comment lists, and explain in the PR description any line you leave uncovered. Do
-   not lower coverage targets or add coverage ignore rules to make it pass.
-8. **Stale items.** Issues and PRs with no activity for 14 days are labeled `stale` and closed 30
-   days later unless there is new activity. These labels are exempt:
-   - Stale exemptions follow the [organisation's protected-label policy](https://github.com/tinkerologie/.github/blob/main/GOVERNANCE.md#5-stale-items), including Matt Pocock workflow states. Repository-specific exemptions are in `.github/workflows/stale.yml`.

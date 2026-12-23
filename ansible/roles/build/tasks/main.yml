@@ -33,12 +33,8 @@
     # linux/amd64 binary being built two tasks below.
     - name: Run linter
       ansible.builtin.command:
-        cmd: golangci-lint run --config .golangci.yml --max-issues-per-linter 0 --max-same-issues 0 ./...
+        cmd: make lint
         chdir: "{{ playbook_dir }}/.."
-      environment:
-        CGO_ENABLED: "0"
-        GOOS: linux
-        GOARCH: amd64
       changed_when: false
 
     - name: Run unit tests

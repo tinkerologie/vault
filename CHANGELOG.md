@@ -50,6 +50,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Pin golangci-lint, gosec, govulncheck and goimports in the `Makefile`, so that `make`, the pre-commit hooks, CI and the Ansible build run the same versions. CI now runs `make security-check`, and the scan includes Linux-only files on every host ([#992](https://github.com/tinkerologie/vault/issues/992)).
+- Add `make coverage-patch`, which checks the test coverage of changed lines before a push ([#993](https://github.com/tinkerologie/vault/issues/993)).
+- Run formatting hooks on commit, and vet, build, lint and the security scan on push. Run `make pre-commit-install` again to get both ([#996](https://github.com/tinkerologie/vault/issues/996)).
+- Mark pull requests ready when local checks pass instead of after CI on the draft, and state each contributor rule once ([#995](https://github.com/tinkerologie/vault/issues/995)). Add review rules for running writers and failed refreshes ([#994](https://github.com/tinkerologie/vault/issues/994)), and local processes to the live-testing cleanup ([#997](https://github.com/tinkerologie/vault/issues/997)).
 - Give each Go package 20 minutes in the CI test step, and add `make test-pkg PKG=<package>` to run one whole package the same way ([#986](https://github.com/tinkerologie/vault/issues/986)).
 - Document live Unraid testing in `docs/agents/live-testing.md` and add `scripts/unraid-ssh`, which runs commands and opens the API tunnel over one SSH connection ([#984](https://github.com/tinkerologie/vault/issues/984)).
 - Move release and deployment guidance from `AGENTS.md` to `docs/release.md` ([#988](https://github.com/tinkerologie/vault/issues/988)), and add review rules in `CODING_STANDARDS.md` ([#983](https://github.com/tinkerologie/vault/issues/983)).
@@ -154,6 +158,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
+- Build releases and CI with Go 1.27.5, which fixes six standard-library vulnerabilities in HTTP, multipart and JSON handling that Vault's code can reach ([#999](https://github.com/tinkerologie/vault/issues/999)).
 - Resolve dangling, chained and `..`-following symlinks in `safepath.ResolveExistingPrefix` (sharing the component-by-component resolver with the Flash Drive `/boot` guard) so path-containment checks fail closed when a symlink points outside an approved root to a not-yet-created path, and open database snapshot targets with no-follow semantics (`O_NOFOLLOW` on Unix) ([#848](https://github.com/tinkerologie/vault/issues/848)).
 - Update `golang.org/x/net` to v0.64.0 and `golang.org/x/crypto` to v0.60.0, fixing GO-2026-7051 and GO-2026-7052 ([#787](https://github.com/tinkerologie/vault/issues/787)).
 - Never restore a Flash Drive Backup onto the running boot drive. The restore engine, pre-flight (`boot_drive` check), the Restore API (`409` with code `flash_boot_overwrite`), Assistant Key Restore Requests (REST and MCP) and `vault recover extract` all refuse `/boot` and any path that resolves to it, including symlinks (dangling ones too), `..` aliases and, on Linux, bind mounts of the boot device. Older Restore Points count whether Vault knows them from the Job's Flash Drive item, a plain folder item at `/boot` or `/boot/config`, the source path a classic backup recorded, or a deduplicated backup's boot-drive files, so renaming, removing or replacing the Job item does not lift the rule. Separately, no folder restore may write over `/boot`, `/boot/config` or a folder that contains them (`409` with code `boot_drive_target`), and `vault recover extract` checks each item's folder and refuses `/proc`, `/sys` and `/dev` (#797).

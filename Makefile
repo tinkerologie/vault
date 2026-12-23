@@ -10,6 +10,25 @@ HASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 # default of 10m is close to what internal/runner needs (#986).
 GO_TEST_TIMEOUT := 20m
 
+# Go tools, pinned here only (#992). make, the pre-commit hooks, CI and the
+# Ansible build all run these copies, so a check gives one answer everywhere.
+GOLANGCI_LINT_VERSION := v2.15.0
+GOSEC_VERSION := v2.31.0
+GOVULNCHECK_VERSION := v1.11.0
+GOIMPORTS_VERSION := v0.54.0
+
+# Relative, because make splits a target path that has spaces.
+TOOLS_DIR := .tools
+GOLANGCI_LINT := $(TOOLS_DIR)/golangci-lint-$(GOLANGCI_LINT_VERSION)/golangci-lint
+GOSEC := $(TOOLS_DIR)/gosec-$(GOSEC_VERSION)/gosec
+GOVULNCHECK := $(TOOLS_DIR)/govulncheck-$(GOVULNCHECK_VERSION)/govulncheck
+GOIMPORTS := $(TOOLS_DIR)/goimports-$(GOIMPORTS_VERSION)/goimports
+
+# Packages for `make lint` and `make coverage-patch`, and the branch to compare.
+LINT_PKGS := ./...
+COVERAGE_PKGS := ./internal/... ./cmd/...
+COVERAGE_BASE := origin/main
+
 LDFLAGS := -s -w \
 	-X main.version=$(VERSION) \
 	-X main.buildDate=$(DATE) \
@@ -17,7 +36,7 @@ LDFLAGS := -s -w \
 
 ANSIBLE_CMD := cd ansible && ansible-playbook -i inventory.yml ansible.yml
 
-.PHONY: all build build-local build-windows build-web test test-pkg test-third-party test-race-nfs test-short test-coverage test-ansible clean lint security-check deploy verify redeploy deps pre-commit-install pre-commit-run package docker-build docker-push
+.PHONY: all build build-local build-windows build-web test test-pkg test-third-party test-race-nfs test-short test-coverage coverage-patch coverage-patch-go coverage-patch-web test-ansible clean lint tools goimports-path security-check gosec govulncheck mod-verify deploy verify redeploy deps pre-commit-install pre-commit-run package docker-build docker-push
 
 all: test build-local
 
@@ -48,6 +67,12 @@ deps:
 internal/release/CHANGELOG.md: CHANGELOG.md
 	@mkdir -p internal/release
 	cp CHANGELOG.md internal/release/CHANGELOG.md
+
+# web/embed.go embeds web/dist, so Go cannot load the module without it. The
+# checks need any file there; build-web replaces this placeholder.
+web/dist/index.html:
+	@mkdir -p $(@D)
+	touch $@
 
 build-web:
 	cd web && npm ci && npm run build
@@ -90,6 +115,22 @@ test-coverage: internal/release/CHANGELOG.md
 	go tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report: coverage.html"
 
+# Coverage of the lines changed since COVERAGE_BASE, which codecov/patch gates
+# on (#993). Name packages in COVERAGE_PKGS for a faster estimate; it leaves
+# out changed files in packages that their tests do not use.
+# The web suite has tests that measure time, so it does not share the CPU with
+# the Go suite.
+coverage-patch:
+	@$(MAKE) coverage-patch-web
+	@$(MAKE) coverage-patch-go
+	go run ./scripts/patchcoverage -base $(COVERAGE_BASE)
+
+coverage-patch-go: internal/release/CHANGELOG.md web/dist/index.html
+	go test $(COVERAGE_PKGS) -timeout $(GO_TEST_TIMEOUT) -coverprofile=coverage.out -covermode=atomic -coverpkg=./internal/...,./cmd/...
+
+coverage-patch-web:
+	cd web && npx vitest run --coverage
+
 clean:
 	rm -rf $(BUILD_DIR)
 	rm -rf web/dist
@@ -122,31 +163,58 @@ package: release
 	sh scripts/make-package-archive.sh $(BUILD_DIR)/pkg $(BUILD_DIR)/$(BINARY)-$(VERSION).txz
 	@echo "Package created: $(BUILD_DIR)/$(BINARY)-$(VERSION).txz"
 
-lint:
-	GOOS=$(GOOS) GOARCH=$(GOARCH) golangci-lint run --config .golangci.yml --max-issues-per-linter 0 --max-same-issues 0 ./...
+# A tool runs on this host, so its build ignores the target platform.
+define install_tool
+env -u GOOS -u GOARCH GOBIN="$(CURDIR)/$(@D)" go install $(1)
+endef
+
+$(GOLANGCI_LINT):
+	$(call install_tool,github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION))
+
+$(GOSEC):
+	$(call install_tool,github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION))
+
+$(GOVULNCHECK):
+	$(call install_tool,golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION))
+
+$(GOIMPORTS):
+	$(call install_tool,golang.org/x/tools/cmd/goimports@$(GOIMPORTS_VERSION))
+
+tools: $(GOLANGCI_LINT) $(GOSEC) $(GOVULNCHECK) $(GOIMPORTS)
+
+# Prints the path for the goimports hook. The install output goes to stderr.
+goimports-path: $(GOIMPORTS)
+	@echo $(GOIMPORTS)
+
+lint: internal/release/CHANGELOG.md web/dist/index.html $(GOLANGCI_LINT)
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GOLANGCI_LINT) run --config .golangci.yml --max-issues-per-linter 0 --max-same-issues 0 $(LINT_PKGS)
 
 lint-web:
 	cd web && npm run lint
 
-security-check:
-	gosec -fmt=text -exclude-dir=vendor -exclude-dir=build -exclude-dir=third_party -exclude=G104,G106,G110,G115,G117,G204,G301,G304,G305,G306,G703 -severity=medium -confidence=medium ./...
-	@GOVULNCHECK="$$(command -v govulncheck || true)"; \
-	if [ -z "$$GOVULNCHECK" ]; then \
-		echo "Installing govulncheck..."; \
-		go install golang.org/x/vuln/cmd/govulncheck@latest; \
-		GOVULNCHECK="$$(go env GOPATH)/bin/govulncheck"; \
-	fi; \
-	"$$GOVULNCHECK" ./... && cd third_party/dnssd && "$$GOVULNCHECK" ./...
+security-check: gosec govulncheck mod-verify
+
+# Both scanners read the code for the target platform. Without GOOS they skip
+# the Linux-only files on macOS and Windows.
+gosec: internal/release/CHANGELOG.md web/dist/index.html $(GOSEC)
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GOSEC) -fmt=text -exclude-dir=vendor -exclude-dir=build -exclude-dir=third_party -exclude=G104,G106,G110,G115,G117,G204,G301,G304,G305,G306,G703 -severity=medium -confidence=medium ./...
+
+govulncheck: internal/release/CHANGELOG.md web/dist/index.html $(GOVULNCHECK)
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GOVULNCHECK) ./...
+	cd third_party/dnssd && CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) "$(CURDIR)/$(GOVULNCHECK)" ./...
+
+mod-verify:
 	go mod verify
 	cd third_party/dnssd && go mod verify
 
+# Installs the commit and the push hooks (default_install_hook_types).
 pre-commit-install:
-	@echo "Installing pre-commit hooks..."
 	pre-commit install
-	pre-commit install --hook-type commit-msg
 
+# Every hook: the fast ones that run on commit, then the ones that run on push.
 pre-commit-run:
 	pre-commit run --all-files
+	pre-commit run --all-files --hook-stage pre-push
 
 # ── Docker ────────────────────────────────────────────────────────────────────
 

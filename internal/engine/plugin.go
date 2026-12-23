@@ -554,7 +554,7 @@ func writePluginInstaller(name string, data []byte) error {
 		return err
 	}
 	defer root.Close()
-	f, err := root.OpenFile(name+".plg", os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644) // .plg is installed world-readable
+	f, err := root.OpenFile(name+".plg", os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644) // #nosec G302 -- Unraid installs .plg files world-readable
 	if err != nil {
 		return err
 	}

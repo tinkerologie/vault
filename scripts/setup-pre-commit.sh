@@ -72,22 +72,7 @@ echo -e "${GREEN}✓ Go ${GO_VERSION} found${NC}"
 echo ""
 echo "Installing Go development tools..."
 
-tools=(
-    "golang.org/x/tools/cmd/goimports@latest"
-    "github.com/golangci/golangci-lint/cmd/golangci-lint@latest"
-    "github.com/securego/gosec/v2/cmd/gosec@latest"
-    "golang.org/x/vuln/cmd/govulncheck@latest"
-)
-
-for tool in "${tools[@]}"; do
-    tool_name=$(basename "${tool%%@*}")
-    if command_exists "$tool_name"; then
-        echo -e "  ${GREEN}✓ ${tool_name} already installed${NC}"
-    else
-        echo "  → Installing ${tool_name}..."
-        go install "$tool" || echo -e "${YELLOW}Failed to install ${tool_name}, continuing...${NC}"
-    fi
-done
+make tools || { echo -e "${RED}Failed to install the Go tools${NC}"; exit 1; }
 echo -e "${GREEN}✓ Go tools installed${NC}"
 
 # Check Node.js (needed for prettier and markdownlint)
@@ -107,8 +92,7 @@ fi
 # Install pre-commit hooks
 echo ""
 echo "Installing pre-commit hooks..."
-pre-commit install || { echo -e "${RED}Failed to install pre-commit hooks${NC}"; exit 1; }
-pre-commit install --hook-type commit-msg || echo -e "${YELLOW}Failed to install commit-msg hook, continuing...${NC}"
+make pre-commit-install || { echo -e "${RED}Failed to install pre-commit hooks${NC}"; exit 1; }
 echo -e "${GREEN}✓ Pre-commit hooks installed${NC}"
 
 # Install hook dependencies
@@ -131,7 +115,7 @@ fi
 # Run smoke test
 echo ""
 echo "Running pre-commit checks on all files..."
-if pre-commit run --all-files; then
+if make pre-commit-run; then
     echo -e "${GREEN}✓ All pre-commit checks passed!${NC}"
 else
     echo -e "${YELLOW}Some checks failed. This is normal for first-time setup.${NC}"
@@ -144,7 +128,7 @@ echo -e "${GREEN}Pre-commit setup complete!${NC}"
 echo "═══════════════════════════════════════════════════════════"
 echo ""
 echo "What's next:"
-echo "  • Pre-commit will now run automatically on git commit"
+echo "  • Fast checks now run on git commit, and the Go checks on git push"
 echo "  • Run 'make pre-commit-run' to check all files manually"
 echo "  • Run 'make lint' for just linting checks"
 echo "  • Run 'make security-check' for security scans"
