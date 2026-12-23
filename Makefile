@@ -17,7 +17,8 @@ GOSEC_VERSION := v2.31.0
 GOVULNCHECK_VERSION := v1.11.0
 GOIMPORTS_VERSION := v0.54.0
 
-TOOLS_DIR := $(CURDIR)/.tools
+# Relative, because make splits a target path that has spaces.
+TOOLS_DIR := .tools
 GOLANGCI_LINT := $(TOOLS_DIR)/golangci-lint-$(GOLANGCI_LINT_VERSION)/golangci-lint
 GOSEC := $(TOOLS_DIR)/gosec-$(GOSEC_VERSION)/gosec
 GOVULNCHECK := $(TOOLS_DIR)/govulncheck-$(GOVULNCHECK_VERSION)/govulncheck
@@ -66,6 +67,12 @@ deps:
 internal/release/CHANGELOG.md: CHANGELOG.md
 	@mkdir -p internal/release
 	cp CHANGELOG.md internal/release/CHANGELOG.md
+
+# web/embed.go embeds web/dist, so Go cannot load the module without it. The
+# checks need any file there; build-web replaces this placeholder.
+web/dist/index.html:
+	@mkdir -p $(@D)
+	touch $@
 
 build-web:
 	cd web && npm ci && npm run build
@@ -118,7 +125,7 @@ coverage-patch:
 	@$(MAKE) coverage-patch-go
 	go run ./scripts/patchcoverage -base $(COVERAGE_BASE)
 
-coverage-patch-go: internal/release/CHANGELOG.md
+coverage-patch-go: internal/release/CHANGELOG.md web/dist/index.html
 	go test $(COVERAGE_PKGS) -timeout $(GO_TEST_TIMEOUT) -coverprofile=coverage.out -covermode=atomic -coverpkg=./internal/...,./cmd/...
 
 coverage-patch-web:
@@ -158,7 +165,7 @@ package: release
 
 # A tool runs on this host, so its build ignores the target platform.
 define install_tool
-env -u GOOS -u GOARCH GOBIN=$(@D) go install $(1)
+env -u GOOS -u GOARCH GOBIN="$(CURDIR)/$(@D)" go install $(1)
 endef
 
 $(GOLANGCI_LINT):
@@ -179,7 +186,7 @@ tools: $(GOLANGCI_LINT) $(GOSEC) $(GOVULNCHECK) $(GOIMPORTS)
 goimports-path: $(GOIMPORTS)
 	@echo $(GOIMPORTS)
 
-lint: internal/release/CHANGELOG.md $(GOLANGCI_LINT)
+lint: internal/release/CHANGELOG.md web/dist/index.html $(GOLANGCI_LINT)
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GOLANGCI_LINT) run --config .golangci.yml --max-issues-per-linter 0 --max-same-issues 0 $(LINT_PKGS)
 
 lint-web:
@@ -189,12 +196,12 @@ security-check: gosec govulncheck mod-verify
 
 # Both scanners read the code for the target platform. Without GOOS they skip
 # the Linux-only files on macOS and Windows.
-gosec: internal/release/CHANGELOG.md $(GOSEC)
+gosec: internal/release/CHANGELOG.md web/dist/index.html $(GOSEC)
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GOSEC) -fmt=text -exclude-dir=vendor -exclude-dir=build -exclude-dir=third_party -exclude=G104,G106,G110,G115,G117,G204,G301,G304,G305,G306,G703 -severity=medium -confidence=medium ./...
 
-govulncheck: internal/release/CHANGELOG.md $(GOVULNCHECK)
+govulncheck: internal/release/CHANGELOG.md web/dist/index.html $(GOVULNCHECK)
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GOVULNCHECK) ./...
-	cd third_party/dnssd && CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GOVULNCHECK) ./...
+	cd third_party/dnssd && CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) "$(CURDIR)/$(GOVULNCHECK)" ./...
 
 mod-verify:
 	go mod verify

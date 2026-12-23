@@ -102,7 +102,7 @@ func gitChanges(base string) (map[string][]int, error) {
 		return nil, err
 	}
 	paths := append([]string{"--"}, measuredPaths...)
-	diff, err := git(append([]string{"diff", "-U0", "--no-color", "--no-ext-diff",
+	diff, err := git(append([]string{"diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff",
 		"--src-prefix=a/", "--dst-prefix=b/", strings.TrimSpace(string(mergeBase))}, paths...)...)
 	if err != nil {
 		return nil, err

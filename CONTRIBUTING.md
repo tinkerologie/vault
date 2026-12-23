@@ -94,7 +94,7 @@ Put all fixes for one review round in one push. Each push runs CI and the review
 
 ### Prerequisites and Setup
 
-- Go 1.24 or later
+- Go, at the version in `go.mod` or later
 - Node.js (v20+) and npm (for Svelte UI in `web/`)
 - Pre-commit (`make pre-commit-install`)
 

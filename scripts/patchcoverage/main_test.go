@@ -169,17 +169,24 @@ func TestRunComparesTheWorkingTreeWithTheMergeBase(t *testing.T) {
 	}
 	write("codecov.yml", "coverage:\n  status:\n    patch:\n      default:\n        target: 60%\n")
 	write("internal/a.go", "one()\n")
+	write("internal/near.go", "a()\nkept()\nb()\n")
 	git("init", "-q", "-b", "main")
+	// Joins nearby hunks, which would count the unchanged line between them.
+	git("config", "diff.interHunkContext", "3")
 	git("add", ".")
 	git("commit", "-qm", "base")
 	git("checkout", "-qb", "work")
 	write("internal/a.go", "one()\ntwo()\n")
 	git("commit", "-qam", "change")
 	write("internal/a.go", "one()\ntwo()\nthree()\n")
+	write("internal/near.go", "a2()\nkept()\nb2()\n")
 	write("internal/new.go", "four()\n")
 	write("c.out", "mode: atomic\n"+
 		modulePrefix+"internal/a.go:1.1,2.6 2 1\n"+
 		modulePrefix+"internal/a.go:3.1,3.8 1 0\n"+
+		modulePrefix+"internal/near.go:1.1,1.5 1 1\n"+
+		modulePrefix+"internal/near.go:2.1,2.7 1 0\n"+
+		modulePrefix+"internal/near.go:3.1,3.5 1 1\n"+
 		modulePrefix+"internal/new.go:1.1,1.7 1 1\n")
 	write("lcov.info", "")
 
@@ -188,7 +195,7 @@ func TestRunComparesTheWorkingTreeWithTheMergeBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "not covered: internal/a.go:3\npatch coverage: 66.67% (2 of 3 changed lines), target 60%: pass\n"
+	want := "not covered: internal/a.go:3\npatch coverage: 80.00% (4 of 5 changed lines), target 60%: pass\n"
 	if !ok || out.String() != want {
 		t.Errorf("run = %v\n%s\nwant\n%s", ok, out.String(), want)
 	}

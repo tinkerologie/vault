@@ -153,6 +153,36 @@ func TestGoToolsArePinnedOnlyInTheMakefile(t *testing.T) {
 	}
 }
 
+// The release workflow once built with a Go version that had known
+// vulnerabilities, after the Docker image had moved on (#999).
+func TestEveryBuildUsesTheGoVersionInGoMod(t *testing.T) {
+	version := regexp.MustCompile(`(?m)^go (\d+\.\d+\.\d+)$`).FindStringSubmatch(readRepoFile(t, "go.mod"))
+	if version == nil {
+		t.Fatal("go.mod must name an exact Go version")
+	}
+	setup := regexp.MustCompile(`(?m)^\s+go-version: (.*)$`)
+	for _, name := range []string{"ci", "codeql", "docs", "release"} {
+		file := ".github/workflows/" + name + ".yml"
+		found := setup.FindAllStringSubmatch(readRepoFile(t, file), -1)
+		if len(found) == 0 {
+			t.Errorf("%s sets no go-version", file)
+		}
+		for _, m := range found {
+			if m[1] != version[1] {
+				t.Errorf("%s uses Go %s, go.mod %s", file, m[1], version[1])
+			}
+		}
+	}
+	for file, want := range map[string]string{
+		"Dockerfile":               "FROM golang:" + version[1] + "-alpine",
+		"third_party/dnssd/go.mod": "\ngo " + version[1] + "\n",
+	} {
+		if !strings.Contains(readRepoFile(t, file), want) {
+			t.Errorf("%s must contain %q", file, want)
+		}
+	}
+}
+
 // On macOS the scanners skip Linux-only files unless the target is explicit.
 func TestScannersTargetTheShippedPlatform(t *testing.T) {
 	makefile := readRepoFile(t, "Makefile")
