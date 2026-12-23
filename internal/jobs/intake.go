@@ -11,6 +11,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -298,11 +299,7 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 	}
 	i.applyEffects()
 	if i.runner != nil {
-		// The delete resolved the Job's open Anomalies (#989).
-		i.runner.Broadcast(map[string]any{
-			"type": "anomaly.bulk_resolved",
-			"data": map[string]any{"job_id": id},
-		})
+		i.runner.Broadcast(anomaly.ScopeDeletedEvent("job_id", id))
 	}
 	return DeleteOutcome{CleanupStarted: len(cleanups) > 0}, nil
 }

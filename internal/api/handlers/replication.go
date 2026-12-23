@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/replication"
@@ -450,6 +451,9 @@ func (h *ReplicationHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 	h.broadcastConfigChange()
 	h.notifyConfigChange()
+	if h.broadcaster != nil {
+		h.broadcaster.Broadcast(anomaly.ScopeDeletedEvent("replication_source_id", id))
+	}
 }
 
 // TestConnection tests connectivity to a replication target.

@@ -71,7 +71,7 @@ Cobra CLI
 
 Follow existing wiring. Do not introduce a second router, bypass the storage
 factory, duplicate runner behavior in handlers, or add speculative
-abstractions. [`docs/architecture.md`](docs/architecture.md) lists every package.
+abstractions. [`docs/architecture.md`](docs/architecture.md) lists the main packages.
 
 ## Core Constraints
 
@@ -110,7 +110,8 @@ web test belongs in.
 
 ## Release and Deployment
 
-Releasing, tagging or deploying: read [`docs/release.md`](docs/release.md).
+Releasing, tagging, deploying, or finishing a release-facing binary or UI change:
+read [`docs/release.md`](docs/release.md).
 
 **Never run `make deploy`, `make verify`, or `make redeploy` without explicit
 user approval and confirmed local deployment configuration.** Use
@@ -123,9 +124,8 @@ Do not claim deployment, live or UI verification unless that step completed.
 
 `CHANGELOG.md` is consumed by the application and release workflow. Add a
 concise entry under `## [Unreleased]` for user-visible or release-facing
-changes. Use only the headings `### Added`, `### Changed`, `### Fixed`,
-`### Removed` and `### Security`. Start each bullet with a dash and a space at
-column zero.
+changes. Use only the headings Added, Changed, Fixed, Removed and Security at
+`###` level. Start each bullet with a dash and a space at column zero.
 
 ## Git
 

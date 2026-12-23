@@ -14,6 +14,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
@@ -938,11 +939,7 @@ func (s *MCPServer) addDeleteStorageTool() {
 			return nil, nil, fmt.Errorf("deleting storage %d: %w", input.ID, err)
 		}
 		if s.runner != nil {
-			// The delete resolved the Destination's open Anomalies (#989).
-			s.runner.Broadcast(map[string]any{
-				"type": "anomaly.bulk_resolved",
-				"data": map[string]any{"destination_id": input.ID},
-			})
+			s.runner.Broadcast(anomaly.ScopeDeletedEvent("destination_id", input.ID))
 		}
 		resp := map[string]any{"message": "storage deleted"}
 		if secondaryCount > 0 {
@@ -1157,6 +1154,9 @@ func (s *MCPServer) addDeleteReplicationTool() {
 		}
 		if err := s.db.DeleteReplicationSource(input.ID); err != nil {
 			return nil, nil, fmt.Errorf("deleting replication source %d: %w", input.ID, err)
+		}
+		if s.runner != nil {
+			s.runner.Broadcast(anomaly.ScopeDeletedEvent("replication_source_id", input.ID))
 		}
 		r, _ := textResult(map[string]any{"message": "replication source deleted"})
 		return r, nil, nil

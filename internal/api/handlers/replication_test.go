@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -530,6 +531,30 @@ func TestReplicationHandlerBroadcastConfigChange_WithBroadcaster(t *testing.T) {
 	}
 	if b.messages[0]["type"] != "config_changed" {
 		t.Errorf("type = %v, want config_changed", b.messages[0]["type"])
+	}
+}
+
+// Deleting a source deletes its Jobs and resolves their open Anomalies, so
+// clients showing them must refetch (#989).
+func TestReplicationDeleteTellsClientsAnomaliesResolved(t *testing.T) {
+	t.Parallel()
+	_, database := setupReplicationTest(t)
+	id, err := database.CreateReplicationSource(db.ReplicationSource{Name: "going", Type: "vault", URL: "http://fixture.invalid", Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &mockBroadcaster{}
+	h := NewReplicationHandler(database, nil, make([]byte, 32), nil, b)
+
+	idStr := strconv.FormatInt(id, 10)
+	w := httptest.NewRecorder()
+	h.Delete(w, reqWithID(http.MethodDelete, "/api/v1/replication/"+idStr, idStr, nil))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204; body: %s", w.Code, w.Body.String())
+	}
+	last := b.messages[len(b.messages)-1]
+	if data, _ := last["data"].(map[string]any); last["type"] != "anomaly.bulk_resolved" || data["replication_source_id"] != id {
+		t.Errorf("last broadcast = %v, want anomaly.bulk_resolved for source %d", last, id)
 	}
 }
 

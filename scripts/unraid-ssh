@@ -100,7 +100,7 @@ esac
 
 # The socket lives in ~/.ssh, not /tmp, so no other local user can plant one.
 # Its name is a checksum: short enough for a socket path, and it names nothing.
-[ -d "$HOME/.ssh" ] || mkdir -m 700 "$HOME/.ssh"
+mkdir -m 700 "$HOME/.ssh" 2>/dev/null || [ -d "$HOME/.ssh" ] || die "cannot create ~/.ssh."
 id="$(printf '%s\n' "$host" "$user" "$key" "$ssh_port" | cksum | cut -d ' ' -f 1)"
 socket="$HOME/.ssh/vault-unraid-$id"
 
@@ -117,9 +117,20 @@ if [ "$mode" = close ]; then
 fi
 
 connect() {
-	rm -f "$socket" # left behind by a connection that died
+	# Only one caller may replace the socket: removing one that another caller
+	# has just opened would leave that connection running with no way to reach it.
+	lock="$socket.lock"
+	waited=0
+	until mkdir "$lock" 2>/dev/null; do
+		sleep 1
+		waited=$((waited + 1))
+		connected && return
+		[ "$waited" -lt 30 ] || die "another unraid-ssh call has been connecting for 30 seconds. If none is running, delete ~/.ssh/vault-unraid-*.lock."
+	done
 	errors="$(mktemp)"
-	trap 'rm -f "$errors"' EXIT
+	trap 'rm -f "$errors"; rmdir "$lock"' EXIT
+	connected && return
+	rm -f "$socket" # left behind by a connection that died
 	if ! mux -M -f -N -i "$key" -p "$ssh_port" \
 		-o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
 		-o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
@@ -130,10 +141,9 @@ connect() {
 			*) die "could not connect to the Unraid host. Check that it is on and that the inventory is right." ;;
 		esac
 	fi
-	rm -f "$errors"
-	trap - EXIT
 }
-connected || connect
+# A subshell, so that the lock is released on every way out.
+connected || (connect) || exit
 
 if [ "$mode" = tunnel ]; then
 	mux -O forward -L "127.0.0.1:$tunnel_port:127.0.0.1:$api_port" >/dev/null 2>&1 ||

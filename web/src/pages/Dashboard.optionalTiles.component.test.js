@@ -54,7 +54,8 @@ const samples = (...free) => ({
 })
 const persist = (...order) => localStorage.setItem(LAYOUT_KEY, JSON.stringify({ order, spans: {} }))
 
-// Long enough for a loop that costs one request per macrotask to show up.
+// Nothing signals that no further request is coming, so wait long enough for a
+// loop that costs one request per macrotask to show up.
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60))
 
 async function renderDashboard() {
@@ -188,6 +189,23 @@ describe('Dashboard optional tiles (#990)', () => {
     await settle()
     expect(screen.queryByText(title)).toBeNull()
     expect(load).toHaveBeenCalledTimes(before + 1)
+  })
+
+  it('drops retention counts that a Dashboard reload overtook', async () => {
+    persist('retention')
+    api.listJobs.mockResolvedValue([{ id: 1, name: 'Nightly', enabled: true, storage_dest_id: 1, keep_latest: 3 }])
+    let answerFirst
+    api.getRetentionPreview
+      .mockReturnValueOnce(new Promise((resolve) => { answerFirst = resolve }))
+      .mockResolvedValue({ would_delete: [1], total_restore_points: 6 })
+    await renderDashboard()
+    await vi.waitFor(() => expect(api.getRetentionPreview).toHaveBeenCalledTimes(1))
+    state.wsHandler({ type: 'config_changed' })
+    await vi.waitFor(() => expect(api.health).toHaveBeenCalledTimes(2), { timeout: 2000 })
+    await settle()
+    answerFirst({ would_delete: [], total_restore_points: 5 })
+    expect(await screen.findByText(/of 6 restore points/)).toBeTruthy()
+    expect(api.getRetentionPreview).toHaveBeenCalledTimes(2)
   })
 
   it('refreshes the retention counts when the Dashboard reloads', async () => {

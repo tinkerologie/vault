@@ -736,6 +736,7 @@
   async function loadRetention() {
     if (retentionLoading || retentionSettled) return
     retentionLoading = true
+    const reload = retentionReloads
     try {
       // Ask each policied job what its own policy would prune right now. The
       // server returns restore-point IDs (no byte sizes), so we surface counts —
@@ -745,11 +746,17 @@
           keep_latest: j.keep_latest, keep_daily: j.keep_daily, keep_weekly: j.keep_weekly,
           keep_monthly: j.keep_monthly, keep_yearly: j.keep_yearly,
         }).catch(() => null)))
+      if (reload !== retentionReloads) return
       if (results.some(r => r === null)) { retentionError = true; return }
       let prunable = 0, total = 0
       for (const r of results) { prunable += r.would_delete?.length || 0; total += r.total_restore_points || 0 }
       retentionSummary = { prunable, total }
-    } catch { retentionError = true } finally { retentionLoading = false; retentionSettled = true }
+    } catch { retentionError = reload === retentionReloads } finally {
+      retentionLoading = false
+      retentionSettled = reload === retentionReloads
+      // The Dashboard reloaded meanwhile, so these counts are already stale.
+      if (!retentionSettled) loadRetention()
+    }
   }
   function retryRetention() { retentionError = false; retentionSettled = false; loadRetention() }
 

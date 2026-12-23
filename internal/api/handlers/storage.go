@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
@@ -446,11 +447,7 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	h.notifyConfigChange()
 	h.broadcastConfigChange("jobs")
 	if h.runner != nil {
-		// The delete resolved the Destination's open Anomalies (#989).
-		h.runner.Broadcast(map[string]any{
-			"type": "anomaly.bulk_resolved",
-			"data": map[string]any{"destination_id": id},
-		})
+		h.runner.Broadcast(anomaly.ScopeDeletedEvent("destination_id", id))
 	}
 }
 

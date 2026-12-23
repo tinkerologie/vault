@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -34,7 +35,8 @@ const fixtureInventory = `all:
 // fakeSSH records each call, one argument per line, and keeps the master
 // connection's state in a file. Like ssh, its errors name the host and key.
 const fakeSSH = `#!/usr/bin/env bash
-{ printf 'CALL\n'; printf '%s\n' "$@"; } >>"$FAKE_ROOT/calls"
+record="$(printf '%s\n' CALL "$@")"
+printf '%s\n' "$record" >>"$FAKE_ROOT/calls"
 case " $* " in
 	*" -O check "*) [ -f "$FAKE_ROOT/master" ] || { echo "no master for ` + fixtureHost + `" >&2; exit 255; } ;;
 	*" -O exit "*) rm -f "$FAKE_ROOT/master" ;;
@@ -44,6 +46,7 @@ case " $* " in
 			echo "` + fixtureUser + `@` + fixtureHost + `: $FAKE_CONNECT_ERROR (` + fixtureKey + `)" >&2
 			exit 255
 		fi
+		sleep "${FAKE_CONNECT_DELAY:-0}"
 		touch "$FAKE_ROOT/master"
 		;;
 	*) echo "remote output"; exit "${FAKE_REMOTE_EXIT:-0}" ;;
@@ -157,6 +160,26 @@ func TestUnraidSSHRunsCommandsOverOneConnection(t *testing.T) {
 	}
 	if _, exit := h.run([]string{"FAKE_REMOTE_EXIT=7"}, "false"); exit != 7 {
 		t.Errorf("exit = %d, want the remote command's 7", exit)
+	}
+}
+
+// Calls that start together must share one connection, not replace each other's.
+func TestUnraidSSHConcurrentCallsShareOneConnection(t *testing.T) {
+	h := newSSHHarness(t, fixtureInventory)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if out, exit := h.run([]string{"FAKE_CONNECT_DELAY=0.3"}, "uptime"); exit != 0 {
+				t.Errorf("exit %d, output %q", exit, out)
+			}
+		})
+	}
+	wg.Wait()
+	if masters := h.masters(); len(masters) != 1 {
+		t.Errorf("opened %d connections, want 1", len(masters))
+	}
+	if locks, _ := filepath.Glob(filepath.Join(h.root, ".ssh", "*.lock")); len(locks) != 0 {
+		t.Errorf("lock left behind: %v", locks)
 	}
 }
 
