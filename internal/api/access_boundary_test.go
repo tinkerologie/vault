@@ -477,7 +477,7 @@ func TestCrossSiteCannotChangeKey(t *testing.T) {
 func TestHealthDisclosure(t *testing.T) {
 	database := testDB(t)
 	key := setTestAPIKey(t, database)
-	srv := NewServer(database, ServerConfig{Addr: ":0", Version: "1.2.3"})
+	srv := NewServer(database, ServerConfig{Addr: ":0", Version: "1.2.3", Commit: "abc1234", BuildDate: "2026.12.23"})
 	srv.SetStartupDiagnostics(&StartupDiagnostics{
 		HybridMode:      true,
 		DetectedPool:    "/mnt/secretpool",
@@ -497,8 +497,10 @@ func TestHealthDisclosure(t *testing.T) {
 		"key auth": boundaryRequest(http.MethodGet, "/api/v1/health", remotePeer, lanHost, map[string]string{"X-API-Key": key}),
 	} {
 		w := serve(srv, req)
-		if !strings.Contains(w.Body.String(), `"hybrid_mode":true`) || !strings.Contains(w.Body.String(), `"version":"1.2.3"`) {
-			t.Errorf("%s health missing detail: %s", name, w.Body)
+		for _, want := range []string{`"hybrid_mode":true`, `"version":"1.2.3"`, `"commit":"abc1234"`, `"build_date":"2026.12.23"`} {
+			if !strings.Contains(w.Body.String(), want) {
+				t.Errorf("%s health is missing %s: %s", name, want, w.Body)
+			}
 		}
 	}
 

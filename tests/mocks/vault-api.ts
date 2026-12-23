@@ -856,7 +856,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ status: 'ok', version: '2026.09.01', mode: options.replica ? 'replica' : 'daemon' }),
+        body: JSON.stringify({ status: 'ok', version: '2026.09.01', commit: 'abc1234', build_date: '2026.09.01', mode: options.replica ? 'replica' : 'daemon' }),
       });
     }
 

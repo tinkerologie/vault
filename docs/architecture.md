@@ -243,7 +243,7 @@ See [ansible/README.md](../ansible/README.md) for the full deployment workflow.
 
 ## Version
 
-Vault uses date-based versioning in the `VERSION` file with the format `YYYY.MM.PATCH`. Version is injected via ldflags at build time (`-X main.version`, `-X main.buildDate`, `-X main.commit`).
+Vault uses date-based versioning in the `VERSION` file with the format `YYYY.MM.PATCH`. Version is injected via ldflags at build time (`-X main.version`, `-X main.buildDate`, `-X main.commit`). `vault version` and `GET /api/v1/health` report all three.
 
 ## Top-navigation quick link (`Backups.page`)
 

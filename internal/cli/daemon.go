@@ -560,6 +560,8 @@ var daemonCmd = &cobra.Command{
 			TLSKey:         tlsKey,
 			ServerKey:      serverKey,
 			Version:        version,
+			Commit:         commit,
+			BuildDate:      buildDate,
 			AllowedOrigins: resolveAllowedOrigins(allowedOrigins, cfgPath),
 			IconCacheDir:   iconCacheDir,
 		}

@@ -20,6 +20,28 @@
   ignore_errors: true
   no_log: true # the request carries api_key; the summary below reports each result
 
+# Every build between releases has the same version, so the commit is what
+# proves which build is running (#985). Neither task can fail verification.
+- name: Read the local commit
+  delegate_to: localhost
+  ansible.builtin.command:
+    cmd: git rev-parse HEAD
+    chdir: "{{ playbook_dir }}"
+  register: local_commit
+  changed_when: false
+  failed_when: false
+
+- name: Report the deployed commit
+  vars:
+    deployed: "{{ (endpoint_results.results[0].json | default({}, true)).commit | default('', true) }}"
+    local: "{{ local_commit.stdout | default('', true) }}"
+  ansible.builtin.debug:
+    msg: >-
+      Deployed commit: {{ deployed or 'not reported' }}.
+      {% if not local %}The local commit is unknown, so they were not compared.
+      {% elif not deployed or not local.startswith(deployed) %}WARNING: the local commit is {{ local[:8] }}. Vault is not running this checkout's build.
+      {% else %}It matches the local commit.{% endif %}
+
 - name: Verify ping endpoint # checkov:skip=CKV2_ANSIBLE_1:Loopback (127.0.0.1) connection through an SSH tunnel — traffic is already encrypted by SSH; TLS does not apply.
   delegate_to: localhost
   ansible.builtin.uri:

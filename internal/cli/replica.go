@@ -96,6 +96,8 @@ disaster recovery.`,
 			TLSKey:         tlsKey,
 			ServerKey:      serverKey,
 			Version:        version,
+			Commit:         commit,
+			BuildDate:      buildDate,
 			ReadOnly:       true,
 			AllowedOrigins: resolveAllowedOrigins(allowedOrigins, filepath.Join(filepath.Dir(dbPath), "vault.cfg")),
 		}

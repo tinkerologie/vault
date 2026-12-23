@@ -53,7 +53,8 @@ class Run:
 
 
 class SSHKeyTests(unittest.TestCase):
-    def execute(self, role=None, scenario="success", overrides=None, removed=(), real_playbook_tags=None):
+    def execute(self, role=None, scenario="success", overrides=None, removed=(), real_playbook_tags=None,
+                deployed_commit=None, local_commit=None):
         """Run a role, or the real ansible.yml with tags, against the fakes."""
         with tempfile.TemporaryDirectory(prefix="vault-ansible-test-") as directory:
             root = Path(directory)
@@ -63,7 +64,7 @@ class SSHKeyTests(unittest.TestCase):
             key.write_text("synthetic key material\n")
             key.chmod(0o600)
             api_key = "synthetic-api-key-" + uuid.uuid4().hex
-            for program in ("sshpass", "ssh", "scp", "curl", "go", "playwright-cli"):
+            for program in ("sshpass", "ssh", "scp", "curl", "go", "git", "playwright-cli"):
                 command = root / "bin" / program
                 command.write_text(
                     f"#!{sys.executable}\n"
@@ -76,7 +77,7 @@ class SSHKeyTests(unittest.TestCase):
                     self.send_response(503 if scenario == "endpoint_failure" else 200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
-                    self.wfile.write(b"{}")
+                    self.wfile.write(json.dumps({"commit": deployed_commit} if deployed_commit else {}).encode())
 
                 def log_message(self, *args):
                     pass
@@ -136,6 +137,7 @@ class SSHKeyTests(unittest.TestCase):
             env.update(
                 VAULT_TEST_ROOT=str(root),
                 VAULT_TEST_SCENARIO=scenario,
+                VAULT_TEST_LOCAL_COMMIT=local_commit or "",
                 HOME=str(root),
                 PATH=str(root / "bin") + os.pathsep + env["PATH"],
                 ANSIBLE_CONFIG=str(root / "ansible.cfg"),
@@ -279,6 +281,20 @@ class SSHKeyTests(unittest.TestCase):
         stops = [event for event in ssh if "exit" in event["args"]]
         self.assertEqual(len(stops), 1)
         self.assert_key_only(stops[0], run.key)
+
+    def test_verify_reports_the_deployed_commit(self):
+        local = "abc1234" + "0" * 33
+        for name, deployed, checkout, want, warns in (
+            ("match", "abc1234", local, "Deployed commit: abc1234. It matches the local commit.", False),
+            ("mismatch", "fffffff", local, "Deployed commit: fffffff. WARNING: the local commit is abc12340.", True),
+            ("daemon without the field", None, local, "Deployed commit: not reported. WARNING:", True),
+            ("no git metadata", "abc1234", None, "Deployed commit: abc1234. The local commit is unknown", False),
+        ):
+            with self.subTest(name):
+                run = self.run_role("verify", deployed_commit=deployed, local_commit=checkout)
+                self.assertEqual(run.rc, 0, run.output)
+                self.assertTrue(want in run.output, run.output)
+                self.assertEqual("WARNING: the local commit" in run.output, warns, run.output)
 
     def test_api_key_is_still_sent_but_censored(self):
         # execute() asserts the key never reaches output at -vvv.

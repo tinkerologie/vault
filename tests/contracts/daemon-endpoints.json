@@ -168,6 +168,8 @@
     "GET /api/v1/health": {
       "optional_paths": ["startup"],
       "shape": {
+        "build_date": "string",
+        "commit": "string",
         "mode": "string",
         "startup": {
           "configuration": {

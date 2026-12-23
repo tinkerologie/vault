@@ -28,6 +28,11 @@ elif program == "go":
     if scenario == "included_failure":
         sys.exit("fixture MCP verification failed")
     print("MCP streamable HTTP OK: fixture")
+elif program == "git":
+    commit = os.environ.get("VAULT_TEST_LOCAL_COMMIT")
+    if not commit:
+        sys.exit("fixture: not a git repository")
+    print(commit)
 elif program not in ("scp", "playwright-cli"):
     # Includes sshpass, which the tests also assert was never run.
     sys.exit("Unexpected controller command")

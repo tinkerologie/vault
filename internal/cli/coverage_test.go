@@ -16,19 +16,32 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// root.go — SetVersion + Execute trivial setters
+// root.go — build metadata + Execute
 // ---------------------------------------------------------------------------
 
-// TestSetVersion stores a value and verifies the package-level version
-// variable reflects it.
-func TestSetVersion(t *testing.T) {
+// `vault version` and `vault --version` both print the build metadata (#985).
+func TestVersionOutput(t *testing.T) {
 	// not parallel: mutates package-level state.
-	prev := version
-	t.Cleanup(func() { version = prev })
+	prevVersion, prevCommit, prevDate := version, commit, buildDate
+	t.Cleanup(func() {
+		SetBuildInfo(prevVersion, prevCommit, prevDate)
+		rootCmd.SetArgs(nil)
+		rootCmd.SetOut(nil)
+		_ = rootCmd.Flags().Set("version", "false")
+	})
+	SetBuildInfo("2026.12.00", "abc1234", "2026.12.23")
 
-	SetVersion("v1.2.3")
-	if version != "v1.2.3" {
-		t.Errorf("version = %q, want v1.2.3", version)
+	const want = "Version:    2026.12.00\nCommit:     abc1234\nBuild date: 2026.12.23\n"
+	for _, arg := range []string{"version", "--version"} {
+		var out bytes.Buffer
+		rootCmd.SetOut(&out)
+		rootCmd.SetArgs([]string{arg})
+		if err := Execute(); err != nil {
+			t.Fatalf("vault %s: %v", arg, err)
+		}
+		if out.String() != want {
+			t.Errorf("vault %s printed %q, want %q", arg, out.String(), want)
+		}
 	}
 }
 
