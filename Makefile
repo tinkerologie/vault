@@ -111,8 +111,11 @@ test-coverage: internal/release/CHANGELOG.md
 # Coverage of the lines changed since COVERAGE_BASE, which codecov/patch gates
 # on (#993). Name packages in COVERAGE_PKGS for a faster estimate; it leaves
 # out changed files in packages that their tests do not use.
+# The web suite has tests that measure time, so it does not share the CPU with
+# the Go suite.
 coverage-patch:
-	@$(MAKE) -j2 coverage-patch-go coverage-patch-web
+	@$(MAKE) coverage-patch-web
+	@$(MAKE) coverage-patch-go
 	go run ./scripts/patchcoverage -base $(COVERAGE_BASE)
 
 coverage-patch-go: internal/release/CHANGELOG.md
