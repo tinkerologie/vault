@@ -11,6 +11,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -297,6 +298,9 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		i.runner.CleanupJobStorageAsync(id, cleanupJobName, c.dest, c.paths)
 	}
 	i.applyEffects()
+	if i.runner != nil {
+		i.runner.Broadcast(anomaly.ScopeDeletedEvent("job_id", id))
+	}
 	return DeleteOutcome{CleanupStarted: len(cleanups) > 0}, nil
 }
 

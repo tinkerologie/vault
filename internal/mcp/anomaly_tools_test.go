@@ -12,6 +12,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/runner"
+	"github.com/tinkerologie/vault/internal/testutil"
 	"github.com/tinkerologie/vault/internal/ws"
 )
 
@@ -73,6 +74,7 @@ func seedAnomaly(t *testing.T, database *db.DB, suffix string) int64 {
 		FirstSeenAt: now,
 		LastSeenAt:  now,
 	}
+	testutil.EnsureScope(t, database, "job", 1)
 	inserted, err := database.InsertOpenAnomaly(a)
 	if err != nil {
 		t.Fatalf("seeding anomaly %s: %v", suffix, err)
@@ -232,6 +234,7 @@ func TestListAnomaliesFilterBySeverity(t *testing.T) {
 
 	// Seed a critical one manually.
 	now := time.Now().UTC()
+	testutil.EnsureScope(t, database, "job", 1)
 	_, err := database.InsertOpenAnomaly(db.Anomaly{
 		Fingerprint: "fp-critical-unique",
 		Detector:    "d",
@@ -419,6 +422,7 @@ func TestGetAnomalyNonJSONDetails(t *testing.T) {
 
 	// Insert anomaly with non-JSON details.
 	now := time.Now().UTC()
+	testutil.EnsureScope(t, database, "job", 1)
 	_, err := database.InsertOpenAnomaly(db.Anomaly{
 		Fingerprint: "fp-non-json-details",
 		Detector:    "d",

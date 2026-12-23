@@ -1193,6 +1193,9 @@ var dataMigrations = []string{
 	// Drop Database Dump size history of Job Items that no longer exist
 	// (#790), so a re-added item starts a fresh baseline. Idempotent.
 	pruneOrphanDBDumpSamplesSQL,
+	// Resolve open Anomalies left behind by Jobs and Destinations deleted
+	// before their delete did so itself (#989). Idempotent.
+	resolveOrphanAnomaliesSQL,
 	// Backfill restore_points.storage_dest_id from jobs.storage_dest_id for
 	// rows created before multi-Destination fan-out (#803 / ADR 0014).
 	// Idempotent: once populated, storage_dest_id > 0 and zero rows match.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 // checkInNow is a fixed clock; schedules are daily at 02:00 local.
@@ -217,6 +218,7 @@ func TestCheckInDestinationHealth(t *testing.T) {
 
 func TestCheckInCriticalAnomalies(t *testing.T) {
 	f := newCheckInFixture(t)
+	testutil.EnsureScope(t, f.d, "job", 1)
 	insert := func(fp, severity string) {
 		t.Helper()
 		if _, err := f.d.InsertOpenAnomaly(db.Anomaly{Fingerprint: fp, Detector: "size_drift", Severity: severity,
@@ -384,6 +386,7 @@ func TestCheckInNeverSucceededJobBecomesOverdue(t *testing.T) {
 // failed drill must never make the check-in report down (#795).
 func TestCheckInIgnoresRestoreDrillFailedAnomalies(t *testing.T) {
 	f := newCheckInFixture(t)
+	testutil.EnsureScope(t, f.d, "job", 1)
 	if _, err := f.d.InsertOpenAnomaly(db.Anomaly{Fingerprint: anomaly.RestoreDrillFailedFingerprint(1, "pg"),
 		Detector: anomaly.RestoreDrillFailedName, Severity: "critical", ScopeKind: "job", ScopeID: 1,
 		Metric: "restore_drill", Summary: "x", Details: "{}", State: "open", FirstSeenAt: checkInNow, LastSeenAt: checkInNow}); err != nil {

@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Run a command on the Unraid test host over one shared SSH connection (#984).
+# Usage and rules: docs/agents/live-testing.md.
+#
+# Nothing here may print the host, the user or the key path. ssh puts them in
+# its own error messages, so those are classified, never repeated.
+set -euo pipefail
+
+usage() {
+	cat <<'USAGE'
+usage: scripts/unraid-ssh <command...>   run a command on the Unraid host
+       scripts/unraid-ssh --tunnel       open the API tunnel for live checks
+       scripts/unraid-ssh --close        close the shared connection and tunnel
+
+VAULT_INVENTORY    inventory to read (default: ansible/inventory.yml)
+VAULT_TUNNEL_PORT  local port of the API tunnel (default: 24185)
+USAGE
+}
+
+die() {
+	echo "unraid-ssh: $*" >&2
+	exit 1
+}
+
+if [ $# -eq 0 ]; then
+	usage >&2
+	exit 2
+fi
+mode=run
+case "$1" in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--tunnel | --close)
+		mode="${1#--}"
+		if [ $# -ne 1 ]; then
+			usage >&2
+			exit 2
+		fi
+		;;
+	-*)
+		usage >&2
+		exit 2
+		;;
+esac
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+inventory="${VAULT_INVENTORY:-$repo/ansible/inventory.yml}"
+[ -f "$inventory" ] || die "no inventory found. Copy ansible/inventory.yml.example to ansible/inventory.yml and fill it in, or set VAULT_INVENTORY."
+
+# setting NAME prints one plain value of the "unraid" host in the inventory.
+setting() {
+	awk -v want="$1" '
+		{ sub(/\r$/, "") }
+		/^[[:space:]]*(#|$)/ { next }
+		{ match($0, /^ */); indent = RLENGTH; line = substr($0, indent + 1) }
+		inside && indent <= host { exit }
+		!inside && line ~ /^unraid:[[:space:]]*(#.*)?$/ { inside = 1; host = indent; next }
+		inside && index(line, want ":") == 1 {
+			value = substr(line, length(want) + 2)
+			sub(/^[[:space:]]+/, "", value)
+			quote = substr(value, 1, 1)
+			if (quote == "\"" || quote == "\047") {
+				value = substr(value, 2)
+				end = index(value, quote)
+				value = end ? substr(value, 1, end - 1) : ""
+			} else {
+				sub(/[[:space:]]+#.*$/, "", value)
+				sub(/[[:space:]]+$/, "", value)
+			}
+			print value
+			exit
+		}
+	' "$inventory"
+}
+
+host="$(setting ansible_host)"
+user="$(setting ansible_user)"
+key="$(setting ansible_ssh_private_key_file)"
+ssh_port="$(setting ansible_port)"
+api_port="$(setting api_port)"
+ssh_port="${ssh_port:-22}"
+api_port="${api_port:-24085}"
+tunnel_port="${VAULT_TUNNEL_PORT:-24185}"
+
+# These reach ssh's command line, so allow plain values only. A leading dash
+# would be read as an option.
+[[ "$host" =~ ^[A-Za-z0-9:][A-Za-z0-9.:_-]*$ ]] || die "ansible_host is missing or not a plain host name or address in the inventory."
+[[ "$user" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "ansible_user is missing or not a plain user name in the inventory."
+[ -n "$key" ] || die "ansible_ssh_private_key_file is missing in the inventory."
+for port in "$ssh_port" "$api_port" "$tunnel_port"; do
+	[[ "$port" =~ ^[0-9]{1,5}$ ]] || die "ansible_port, api_port and VAULT_TUNNEL_PORT must be port numbers."
+done
+# shellcheck disable=SC2088 # the inventory holds a literal tilde
+case "$key" in
+	"~/"*) key="$HOME/${key#"~/"}" ;;
+esac
+[ -f "$key" ] || die "the file named by ansible_ssh_private_key_file does not exist on this machine."
+
+# The socket lives in ~/.ssh, not /tmp, so no other local user can plant one.
+# Its name is a checksum: short enough for a socket path, and it names nothing.
+mkdir -m 700 "$HOME/.ssh" 2>/dev/null || [ -d "$HOME/.ssh" ] || die "cannot create ~/.ssh."
+id="$(printf '%s\n' "$host" "$user" "$key" "$ssh_port" | cksum | cut -d ' ' -f 1)"
+socket="$HOME/.ssh/vault-unraid-$id"
+
+mux() { ssh -S "$socket" "$@" -l "$user" -- "$host"; }
+
+connected() { mux -O check >/dev/null 2>&1; }
+
+# Only one caller at a time may open, close or remove the socket. Removing one
+# that another caller has just opened would leave that connection running with
+# no way to reach it. Call this in a subshell, so that every way out unlocks.
+lock_socket() {
+	lock="$socket.lock"
+	waited=0
+	# noclobber makes bash itself create the file with O_EXCL. Do not use mkdir:
+	# with some Rust coreutils releases, two racing calls can both succeed.
+	until (set -o noclobber && : >"$lock") 2>/dev/null; do
+		[ "$waited" -lt 30 ] || die "another unraid-ssh call has been connecting for 30 seconds. If none is running, delete ~/.ssh/vault-unraid-*.lock."
+		sleep 1
+		waited=$((waited + 1))
+	done
+	errors=""
+	trap 'rm -f "$errors" "$lock"' EXIT
+}
+
+close() {
+	lock_socket
+	if connected; then
+		mux -O exit >/dev/null 2>&1 || die "could not close the shared connection."
+	fi
+	rm -f "$socket"
+}
+if [ "$mode" = close ]; then
+	(close)
+	exit
+fi
+
+connect() {
+	lock_socket
+	connected && return
+	errors="$(mktemp)"
+	rm -f "$socket" # left behind by a connection that died
+	if ! mux -M -f -N -i "$key" -p "$ssh_port" \
+		-o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+		-o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+		</dev/null >/dev/null 2>"$errors"; then
+		case "$(cat "$errors")" in
+			*"Permission denied"*) die "the Unraid host refused the SSH key." ;;
+			*"Host key verification failed"*) die "the Unraid host's SSH host key changed. Check why before you remove the old key from known_hosts." ;;
+			*) die "could not connect to the Unraid host. Check that it is on and that the inventory is right." ;;
+		esac
+	fi
+}
+connected || (connect) || exit
+
+if [ "$mode" = tunnel ]; then
+	mux -O forward -L "127.0.0.1:$tunnel_port:127.0.0.1:$api_port" >/dev/null 2>&1 ||
+		die "could not open the API tunnel. Local port $tunnel_port may be in use; set VAULT_TUNNEL_PORT to another one."
+	echo "Vault API: http://127.0.0.1:$tunnel_port/api/v1"
+	exit 0
+fi
+
+# If the shared connection drops now, ssh would log in again and name the host
+# in any error. ProxyCommand=false makes that attempt fail instead.
+exec ssh -S "$socket" -o ControlMaster=no -o ProxyCommand=false -l "$user" -- "$host" "$@"

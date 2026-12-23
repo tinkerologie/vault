@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 // seedAgedAnomaly inserts an anomaly in the given state last seen `age` ago.
@@ -30,6 +31,7 @@ func seedAgedAnomaly(t *testing.T, d *db.DB, severity, state string, age time.Du
 		FirstSeenAt: seen,
 		LastSeenAt:  seen,
 	}
+	testutil.EnsureScope(t, d, "job", 1)
 	if inserted, err := d.InsertOpenAnomaly(a); err != nil || !inserted {
 		t.Fatalf("insert: inserted=%v err=%v", inserted, err)
 	}

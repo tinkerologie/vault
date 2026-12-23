@@ -286,8 +286,14 @@ func (d *DB) AdoptReplicationDestination(sourceID, destID int64) (bool, error) {
 }
 
 // DeleteReplicatedJobs removes all jobs and their associated data that were
-// replicated from a given source.
+// replicated from a given source, and resolves their open Anomalies.
 func (d *DB) DeleteReplicatedJobs(sourceID int64) error {
-	_, err := d.Exec("DELETE FROM jobs WHERE source_id = ?", sourceID)
-	return err
+	err := d.deleteAndResolveAnomalies(func(tx *sql.Tx) error {
+		_, err := tx.Exec("DELETE FROM jobs WHERE source_id = ?", sourceID)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("delete replicated jobs of source %d: %w", sourceID, err)
+	}
+	return nil
 }

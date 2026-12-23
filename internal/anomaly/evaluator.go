@@ -221,6 +221,17 @@ func (e *Evaluator) broadcastAnomaly(eventType string, a Anomaly) {
 	e.broadcastData(eventType, a)
 }
 
+// ScopeDeletedEvent is the WebSocket message to send after deleting a Job, a
+// Destination or a replication source. The delete resolved its open Anomalies
+// in the database (#989), so clients that show them must refetch. scope names
+// the deleted record's id field, such as "job_id".
+func ScopeDeletedEvent(scope string, id int64) map[string]any {
+	return map[string]any{
+		"type": "anomaly.bulk_resolved",
+		"data": map[string]any{scope: id},
+	}
+}
+
 // broadcastData marshals an arbitrary event payload as {"type": eventType,
 // "data": data} and sends it to the WebSocket hub. Used for both single-anomaly
 // events and summary events (e.g. bulk acknowledge/resolve) so the latter don't

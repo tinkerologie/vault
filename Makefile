@@ -6,6 +6,10 @@ GOARCH := amd64
 DATE := $(shell date '+%Y.%m.%d')
 HASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 
+# Per-package Go test limit, the same as in .github/workflows/ci.yml. Go's own
+# default of 10m is close to what internal/runner needs (#986).
+GO_TEST_TIMEOUT := 20m
+
 LDFLAGS := -s -w \
 	-X main.version=$(VERSION) \
 	-X main.buildDate=$(DATE) \
@@ -13,7 +17,7 @@ LDFLAGS := -s -w \
 
 ANSIBLE_CMD := cd ansible && ansible-playbook -i inventory.yml ansible.yml
 
-.PHONY: all build build-local build-windows build-web test test-third-party test-race-nfs test-short test-coverage test-ansible clean lint security-check deploy verify redeploy deps pre-commit-install pre-commit-run package docker-build docker-push
+.PHONY: all build build-local build-windows build-web test test-pkg test-third-party test-race-nfs test-short test-coverage test-ansible clean lint security-check deploy verify redeploy deps pre-commit-install pre-commit-run package docker-build docker-push
 
 all: test build-local
 
@@ -57,7 +61,12 @@ build-windows: internal/release/CHANGELOG.md build-web
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY)-windows-amd64.exe ./cmd/vault/
 
 test: internal/release/CHANGELOG.md test-third-party
-	go test ./internal/... ./cmd/... ./scripts/... -v
+	go test ./internal/... ./cmd/... ./scripts/... -v -timeout $(GO_TEST_TIMEOUT)
+
+# Run one whole package the way CI does: make test-pkg PKG=./internal/runner
+test-pkg: internal/release/CHANGELOG.md
+	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/runner" >&2; exit 2; }
+	go test $(PKG) -count=1 -timeout $(GO_TEST_TIMEOUT)
 
 # Patched upstream modules under third_party/ are separate Go modules, so the
 # root ./... patterns never reach their tests (issue #498).

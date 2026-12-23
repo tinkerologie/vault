@@ -140,7 +140,7 @@ func TestCountActiveRunsOnDestination(t *testing.T) {
 func TestResolveOpenAnomalyByFingerprint(t *testing.T) {
 	d := setupTestDB(t)
 	now := time.Now()
-	if _, err := d.InsertOpenAnomaly(Anomaly{Fingerprint: "fp", Detector: "restore_drill_failed", Severity: "critical",
+	if _, err := insertAnomaly(t, d, Anomaly{Fingerprint: "fp", Detector: "restore_drill_failed", Severity: "critical",
 		ScopeKind: "job", ScopeID: 1, Metric: "m", State: "open", FirstSeenAt: now, LastSeenAt: now}); err != nil {
 		t.Fatal(err)
 	}

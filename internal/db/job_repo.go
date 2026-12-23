@@ -286,21 +286,24 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 // even when the Runner has not yet published live status.
 var ErrApprovedRestoreRunning = errors.New("an approved Restore Run is in progress")
 
+// DeleteJob deletes the Job and resolves its open Anomalies in one
+// transaction. A Job that is already gone is not an error.
 func (d *DB) DeleteJob(id int64) error {
-	result, err := d.Exec(`DELETE FROM jobs WHERE id = ? AND NOT EXISTS (
-		SELECT 1 FROM job_runs r JOIN restore_request_approvals a ON a.run_id = r.id
-		WHERE r.job_id = jobs.id AND r.status = 'running')`, id)
+	err := d.deleteAndResolveAnomalies(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM jobs WHERE id = ? AND NOT EXISTS (
+			SELECT 1 FROM job_runs r JOIN restore_request_approvals a ON a.run_id = r.id
+			WHERE r.job_id = jobs.id AND r.status = 'running')`, id); err != nil {
+			return err
+		}
+		var refused bool
+		err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?)`, id).Scan(&refused)
+		if err == nil && refused {
+			err = ErrApprovedRestoreRunning
+		}
+		return err
+	})
 	if err != nil {
-		return err
-	}
-	rows, err := result.RowsAffected()
-	if err != nil || rows != 0 {
-		return err
-	}
-	if _, err := d.GetJob(id); err == nil {
-		return ErrApprovedRestoreRunning
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
+		return fmt.Errorf("delete job %d: %w", id, err)
 	}
 	return nil
 }

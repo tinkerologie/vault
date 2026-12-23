@@ -194,7 +194,8 @@ func TestReconcileRestoreDrillsResolvesRemovedItems(t *testing.T) {
 		t.Fatal("an item still in the Job was resolved")
 	}
 	types := extractEventTypes(t, &recordingBroadcaster{msgs: hub.msgs[before:]})
-	assertEventCount(t, types, "anomaly.updated", 2)
+	// Only the removed item: deleting the Job already resolved its Anomaly (#989).
+	assertEventCount(t, types, "anomaly.updated", 1)
 
 	var nilEv *Evaluator
 	nilEv.ReconcileRestoreDrills()

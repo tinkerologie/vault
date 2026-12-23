@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import { fade, fly } from 'svelte/transition'
   import { cubicOut } from 'svelte/easing'
   import { navigate } from '../lib/router.svelte.js'
@@ -305,6 +305,7 @@
       // re-fetches instead of showing stale prunable counts until remount.
       retentionSummary = null
       retentionError = false
+      dashboardReloads++
       error = ''
       outage = false
     } catch (e) {
@@ -636,51 +637,73 @@
   }
 
   // ── Lazily-loaded data for optional tiles (default-off, so fetched only when
-  // the user adds the tile). Each guards against duplicate in-flight loads. ──
+  // the user adds the tile). Each guards against duplicate in-flight loads and
+  // records the Dashboard reload it last answered for, because an empty result is
+  // a result: asking again for it freezes the page in a loop (#990). A later
+  // reload makes the answer stale, so each tile then asks once more. ──
+  let dashboardReloads = $state(0)
   /** @type {{ points: Array<{start: string, total_bytes: number}> } | null} */
   let trendData = $state(null)
   let trendLoading = $state(false)
-  // A failed optional load says so with a Retry instead of an empty state
-  // (#681), and stops the effect below from re-requesting it in a loop.
+  // A failed optional load says so with a Retry instead of an empty state (#681).
   let trendError = $state(false)
+  let trendReload = -1
   async function loadTrend() {
-    if (trendLoading || trendData || trendError) return
+    if (trendLoading || trendReload === dashboardReloads) return
     trendLoading = true
-    try { trendData = await api.getHistoryTrend('30d') } catch { trendError = true } finally { trendLoading = false }
+    trendError = false
+    const reload = dashboardReloads
+    try { trendData = await api.getHistoryTrend('30d') } catch { trendData = null; trendError = true } finally {
+      trendLoading = false
+      trendReload = reload
+      if (reload !== dashboardReloads) loadTrend()
+    }
   }
-  function retryTrend() { trendError = false; loadTrend() }
+  function retryTrend() { trendReload = -1; loadTrend() }
 
+  const dedupDestinations = $derived(storage.filter(s => s.dedup_enabled))
   /** @type {{ ratio: number, logical: number, physical: number } | null} */
   let dedupSummary = $state(null)
   let dedupLoading = $state(false)
   let dedupError = $state(false)
+  let dedupReload = -1
   async function loadDedup() {
-    if (dedupLoading || dedupSummary || dedupError) return
+    if (dedupLoading || dedupReload === dashboardReloads) return
     dedupLoading = true
+    dedupError = false
+    const reload = dashboardReloads
     try {
-      const dests = storage.filter(s => s.dedup_enabled)
+      const dests = dedupDestinations
       const stats = await Promise.all(dests.map(d => api.dedupStats(d.id).catch(() => null)))
       // Partial figures would understate the savings, so any failure is an error.
-      if (stats.some(st => st === null)) { dedupError = true; return }
+      if (stats.some(st => st === null)) { dedupSummary = null; dedupError = true; return }
       let logical = 0, physical = 0
       for (const st of stats) { logical += st.logical_bytes || 0; physical += st.physical_bytes || 0 }
       dedupSummary = physical > 0 ? { ratio: logical / physical, logical, physical } : null
-    } catch { dedupError = true } finally { dedupLoading = false }
+    } catch { dedupError = true } finally {
+      dedupLoading = false
+      dedupReload = reload
+      if (reload !== dashboardReloads) loadDedup()
+    }
   }
-  function retryDedup() { dedupError = false; loadDedup() }
+  function retryDedup() { dedupReload = -1; loadDedup() }
 
+  const probedDestinations = $derived(storage.filter(s => s.capacity && s.capacity.total_bytes > 0))
   /** @type {{ name: string, days: number, perDay: number } | null} */
   let forecastSummary = $state(null)
   let forecastLoading = $state(false)
   let forecastError = $state(false)
+  let forecastReload = -1
   async function loadForecast() {
-    if (forecastLoading || forecastSummary || forecastError) return
+    if (forecastLoading || forecastReload === dashboardReloads) return
     forecastLoading = true
+    forecastError = false
+    const reload = dashboardReloads
     try {
-      const dests = storage.filter(s => s.capacity && s.capacity.total_bytes > 0)
+      const dests = probedDestinations
       const trajectories = await Promise.all(dests.map(d => api.getCapacityTrajectory(d.id).then(t => ({ d, t })).catch(() => null)))
       // A destination we couldn't read might be the one filling up first.
-      if (trajectories.some(entry => entry === null)) { forecastError = true; return }
+      if (trajectories.some(entry => entry === null)) { forecastSummary = null; forecastError = true; return }
       let soonest = null
       for (const entry of trajectories) {
         if (!entry) continue
@@ -695,9 +718,13 @@
         if (!soonest || daysToFull < soonest.days) soonest = { name: entry.d.name, days: Math.round(daysToFull), perDay }
       }
       forecastSummary = soonest
-    } catch { forecastError = true } finally { forecastLoading = false }
+    } catch { forecastError = true } finally {
+      forecastLoading = false
+      forecastReload = reload
+      if (reload !== dashboardReloads) loadForecast()
+    }
   }
-  function retryForecast() { forecastError = false; loadForecast() }
+  function retryForecast() { forecastReload = -1; loadForecast() }
 
   // Jobs with any Long-Term Retention policy set — these get pruned on their next
   // run, so they drive the Retention tile. keep_* come with the jobs list.
@@ -722,9 +749,12 @@
   let retentionSummary = $state(null)
   let retentionLoading = $state(false)
   let retentionError = $state(false)
+  let retentionReload = -1
   async function loadRetention() {
-    if (retentionLoading || retentionSummary || retentionError) return
+    if (retentionLoading || retentionReload === dashboardReloads) return
     retentionLoading = true
+    retentionError = false
+    const reload = dashboardReloads
     try {
       // Ask each policied job what its own policy would prune right now. The
       // server returns restore-point IDs (no byte sizes), so we surface counts —
@@ -734,13 +764,18 @@
           keep_latest: j.keep_latest, keep_daily: j.keep_daily, keep_weekly: j.keep_weekly,
           keep_monthly: j.keep_monthly, keep_yearly: j.keep_yearly,
         }).catch(() => null)))
+      if (reload !== dashboardReloads) return
       if (results.some(r => r === null)) { retentionError = true; return }
       let prunable = 0, total = 0
       for (const r of results) { prunable += r.would_delete?.length || 0; total += r.total_restore_points || 0 }
       retentionSummary = { prunable, total }
-    } catch { retentionError = true } finally { retentionLoading = false }
+    } catch { retentionError = true } finally {
+      retentionLoading = false
+      retentionReload = reload
+      if (reload !== dashboardReloads) loadRetention()
+    }
   }
-  function retryRetention() { retentionError = false; loadRetention() }
+  function retryRetention() { retentionReload = -1; loadRetention() }
 
   // Offsite replication rollup for the Replication-status tile. replicationSources
   // is already loaded; no separate fetch. No lag field exists server-side, so we
@@ -763,11 +798,22 @@
   })
 
   // Trigger the lazy loaders whenever a tile that needs their data is present.
+  // The loaders run untracked: they read and write their own loading state, and
+  // tracking it would make this effect re-run itself forever (#990). They wait
+  // for the first Dashboard load, which supplies the Jobs and Destinations.
   $effect(() => {
-    if ((layout.order.includes('sizeTrend') || layout.order.includes('calendar')) && !trendData) loadTrend()
-    if (layout.order.includes('savings') && !dedupSummary) loadDedup()
-    if (layout.order.includes('forecast') && !forecastSummary) loadForecast()
-    if (layout.order.includes('retention') && !retentionSummary && jobsWithRetention.length) loadRetention()
+    if (dashboardReloads === 0) return
+    const has = (id) => layout.order.includes(id)
+    const wantsTrend = has('sizeTrend') || has('calendar')
+    const wantsDedup = has('savings')
+    const wantsForecast = has('forecast')
+    const wantsRetention = has('retention') && jobsWithRetention.length > 0
+    untrack(() => {
+      if (wantsTrend) loadTrend()
+      if (wantsDedup) loadDedup()
+      if (wantsForecast) loadForecast()
+      if (wantsRetention) loadRetention()
+    })
   })
 
   const trendChange = $derived.by(() => {

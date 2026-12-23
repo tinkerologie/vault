@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
@@ -445,6 +446,9 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	h.broadcastConfigChange("storage")
 	h.notifyConfigChange()
 	h.broadcastConfigChange("jobs")
+	if h.runner != nil {
+		h.runner.Broadcast(anomaly.ScopeDeletedEvent("destination_id", id))
+	}
 }
 
 func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) {

@@ -6,11 +6,16 @@ import (
 	"github.com/tinkerologie/vault/internal/cli"
 )
 
-// version is set at build time via -ldflags.
-var version = "dev"
+// Set at build time via -ldflags "-X main.<name>=<value>". The linker ignores
+// a name that is not declared here (#985).
+var (
+	version   = "dev"
+	commit    = "dev"
+	buildDate = "dev"
+)
 
 func main() {
-	cli.SetVersion(version)
+	cli.SetBuildInfo(version, commit, buildDate)
 	if err := cli.Execute(); err != nil {
 		os.Exit(1)
 	}

@@ -54,14 +54,14 @@ Then open `http://127.0.0.1:24085`. Use the Unraid web UI, an SSH tunnel, or the
 
 ## Core
 
-| Method | Endpoint             | Description                                                                                                                                                   |
-| ------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/health`            | Get status, version, mode, and `startup` diagnostics. Use local access or send the API key. For an anonymous health check, use `GET /ping` at the server root |
-| GET    | `/health/summary`    | Dashboard health metrics across every job, including `recent_partial`, `recent_skipped`, `recent_cancelled`, `stale_jobs` and per-item protection             |
-| GET    | `/ws`                | WebSocket event stream                                                                                                                                        |
-| GET    | `/runner/status`     | Current backup or restore state, queued jobs, and [progress](#progress)                                                                                       |
-| GET    | `/release/changelog` | Embedded `CHANGELOG.md` parsed into version blocks (drives About modal)                                                                                       |
-| GET    | `/release/latest`    | Latest GitHub release metadata (used by the About card update badge)                                                                                          |
+| Method | Endpoint             | Description                                                                                                                                                                             |
+| ------ | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/health`            | Get status, `version`, `commit`, `build_date`, mode, and `startup` diagnostics. Use local access or send the API key. For an anonymous health check, use `GET /ping` at the server root |
+| GET    | `/health/summary`    | Dashboard health metrics across every job, including `recent_partial`, `recent_skipped`, `recent_cancelled`, `stale_jobs` and per-item protection                                       |
+| GET    | `/ws`                | WebSocket event stream                                                                                                                                                                  |
+| GET    | `/runner/status`     | Current backup or restore state, queued jobs, and [progress](#progress)                                                                                                                 |
+| GET    | `/release/changelog` | Embedded `CHANGELOG.md` parsed into version blocks (drives About modal)                                                                                                                 |
+| GET    | `/release/latest`    | Latest GitHub release metadata (used by the About card update badge)                                                                                                                    |
 
 The `recent_*` counts and `success_rate` include acknowledged backup runs. The `outstanding_failed`, `outstanding_skipped`, `outstanding_cancelled`, and `outstanding_partial` counts include only unacknowledged runs in the same per-job window. Up-to-date protection makes up 40% of the health score: the share of job items whose newest Restore Point is recent enough for the job's schedule. The remaining 60% comes from the share of successes among successful and outstanding failed, skipped, and cancelled backup runs. With no scored runs, the success component is zero.
 
@@ -1035,6 +1035,8 @@ curl -X POST http://localhost:24085/api/v1/storage/1/test
 ```bash
 curl http://localhost:24085/api/v1/health
 ```
+
+`version` is shared by every build between two releases. `commit` and `build_date` name the exact build. `vault version` prints the same three values. A build without this metadata, such as `go run`, reports `dev`.
 
 ---
 

@@ -656,9 +656,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		mode = "replica"
 	}
 	resp := map[string]any{
-		"status":  "ok",
-		"version": s.config.Version,
-		"mode":    mode,
+		"status":     "ok",
+		"version":    s.config.Version,
+		"commit":     s.config.Commit,
+		"build_date": s.config.BuildDate,
+		"mode":       mode,
 	}
 	// Surface boot-time persistence diagnostics so operators (and
 	// `make verify`) can confirm at a glance whether configuration

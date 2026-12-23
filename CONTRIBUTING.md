@@ -12,6 +12,7 @@ To maintain code quality, protect maintainer capacity, and prevent maintainer bu
 
 - Be respectful, constructive, and collaborative.
 - Zero secrets policy: Never commit passwords, tokens, API keys, private certificates, or personal data.
+- Code review: check each change against [CODING_STANDARDS.md](CODING_STANDARDS.md).
 - Anti-burnout principle: Perform full due diligence locally before opening pull requests or requesting review.
 
 ---
@@ -103,6 +104,9 @@ make build-local
 
 # Run Go unit and integration tests
 make test
+
+# Run one whole Go package the way CI does
+make test-pkg PKG=./internal/runner
 
 # Run Go linter and security audit
 make lint
