@@ -69,14 +69,9 @@ Cobra CLI
       └─ SQLite repositories
 ```
 
-Important supporting packages include `internal/anomaly`, `internal/crypto`,
-`internal/dedup`, `internal/diagnostics`, `internal/discovery`,
-`internal/replication`, `internal/release`, `internal/safepath`, and
-`internal/unraid`.
-
 Follow existing wiring. Do not introduce a second router, bypass the storage
 factory, duplicate runner behavior in handlers, or add speculative
-abstractions.
+abstractions. [`docs/architecture.md`](docs/architecture.md) lists every package.
 
 ## Core Constraints
 
@@ -90,25 +85,10 @@ abstractions.
 - Validate input at API, filesystem, storage, and restore trust boundaries.
 - Never log credentials, API keys, passphrases, cookies, private keys, or
   sensitive configuration blobs.
+- Never commit `ansible/inventory.yml`, credentials, real hostnames, or private
+  network addresses.
 - Reuse `internal/safepath` for untrusted or storage-relative paths.
 - Preserve unrelated working-tree changes.
-
-## Repository Layout
-
-```text
-cmd/vault/          CLI entry point
-internal/api/       HTTP server, middleware, routes, handlers
-internal/db/        SQLite handle, schema, repositories, snapshots
-internal/engine/    Container, VM, folder, plugin, and ZFS operations
-internal/runner/    Job execution, upload, restore, verification, dedup
-internal/storage/   Local, SFTP, SMB, NFS, WebDAV, and S3 adapters
-internal/scheduler/ Cron scheduling and maintenance jobs
-internal/ws/        WebSocket hub
-web/                Svelte 5 application and Vitest tests
-plugin/             Unraid plugin metadata, PHP pages, service script
-ansible/            Build, deployment, and live verification
-docs/               User and maintainer documentation
-```
 
 ## Search
 
@@ -122,126 +102,30 @@ would fail without the fix.
 
 ## Build and Test
 
-### Local checks
+The `Makefile` and `web/package.json` list every target. Use targeted tests while
+iterating, then run the checks proportional to the change. `make test-pkg
+PKG=./internal/runner` runs one whole Go package the way CI does. Run
+`make pre-commit-run` before every commit. See `CONTRIBUTING.md` for the layer a
+web test belongs in.
 
-```bash
-make test
-make lint
-make security-check
-make pre-commit-run
-make build-local
-```
+## Release and Deployment
 
-Web-only checks:
-
-```bash
-npm --prefix web test
-npm --prefix web run lint
-npm --prefix web run build
-```
-
-`npm --prefix web test` runs two Vitest projects: `unit` (Node, pure logic)
-and `component` (jsdom, `*.component.test.js` under `web/src/pages` and
-`web/src/components`). Target one with `npx vitest run --project <name>` from
-`web/`. See `CONTRIBUTING.md` for which layer a test belongs in.
-
-Use targeted tests while iterating, then run the checks proportional to the
-change. `make test` prepares the embedded changelog before running Go tests.
-
-### Ansible lifecycle
-
-Build without changing the Unraid host:
-
-```bash
-make build
-```
-
-After explicit user approval and confirmation of the intended deployment
-configuration:
-
-```bash
-make deploy
-make verify
-```
-
-Only for an explicitly requested clean reinstall:
-
-```bash
-make redeploy
-```
-
-- `make build` runs the Ansible build path, including lint, tests, web build,
-  and Linux/amd64 compilation.
-- `make deploy` changes the configured Unraid host and restarts Vault.
-- `make verify` runs read-only live health, API, WebSocket, and MCP checks.
-- `make redeploy` includes uninstall and can remove configured plugin state.
+Releasing, tagging or deploying: read [`docs/release.md`](docs/release.md).
 
 **Never run `make deploy`, `make verify`, or `make redeploy` without explicit
-user approval and confirmed local deployment configuration.** Prefer
-`make build deploy verify` for an approved routine release iteration.
-Use `make redeploy` only when the user explicitly wants a clean reinstall.
+user approval and confirmed local deployment configuration.** Use
+`make redeploy` only when the user explicitly wants a clean reinstall: it can
+remove configured plugin state.
 
-## Validation and Release Gate
-
-For ordinary implementation work:
-
-1. Run targeted tests for the changed behavior.
-2. Run applicable Go and web lint/tests/builds.
-3. Run `make pre-commit-run` before committing.
-
-For release-facing binary or UI changes, after user approval:
-
-1. `make build`
-2. `make deploy`
-3. `make verify`
-4. Verify affected UI flows with Playwright or browser tooling.
-5. Update `CHANGELOG.md` last.
-
-Do not claim deployment, live verification, or UI verification unless that step
-actually completed. Documentation-only changes do
-not require the live release gate.
+Do not claim deployment, live or UI verification unless that step completed.
 
 ## Changelog
 
 `CHANGELOG.md` is consumed by the application and release workflow. Add a
 concise entry under `## [Unreleased]` for user-visible or release-facing
-changes.
-
-Supported section headings:
-
-- `### Added`
-- `### Changed`
-- `### Fixed`
-- `### Removed`
-- `### Security`
-
-Bullets must start with a dash followed by a space at column zero. At release
-time, promote the section to `## [v<contents-of-VERSION>] - YYYY-MM-DD` before
-pushing the matching `v<contents-of-VERSION>` tag. For example, `VERSION` value
-`2026.07.10` uses heading `## [v2026.07.10] - 2026-07-24` and tag
-`v2026.07.10`.
-
-Before tagging, keep `plugin/vault.plg` on the previous published release.
-After the new bundle is available, the release workflow publishes its version,
-checksum, and generated `<CHANGES>` together. Missing or empty changelog notes
-fail the release before publication. Let the workflow update these manifest fields.
-
-## Deployment Paths
-
-- Binary: `/usr/local/sbin/vault`
-- Database: `/boot/config/plugins/vault/vault.db`
-- Configuration: `/boot/config/plugins/vault/vault.cfg`
-- Plugin UI/assets: `/usr/local/emhttp/plugins/vault`
-- Service script: `/etc/rc.d/rc.vault`
-- Default API port: `24085`
-
-Never commit `ansible/inventory.yml`, credentials, real hostnames, or private
-network addresses.
-
-## Versioning
-
-`VERSION` is the release version source and uses `YYYY.MM.PATCH`. Build
-metadata is injected with linker flags defined in the `Makefile`.
+changes. Use only the headings `### Added`, `### Changed`, `### Fixed`,
+`### Removed` and `### Security`. Start each bullet with a dash and a space at
+column zero.
 
 ## Git
 
