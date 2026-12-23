@@ -239,6 +239,13 @@ func openReaderPool(path string, openFn func(string) (*sql.DB, error)) (*sql.DB,
 	return readerDB, nil
 }
 
+// Open opens the primary vault.db and its dedup.db.
+//
+// In hybrid mode (ADR 0002) path is in RAM and only periodic snapshots reach
+// persistent storage: a crash loses every write since the last one. State that
+// must survive a crash goes to an fsynced file on flash or the pool, outside
+// this database; the Drill Target recovery journal
+// (engine.DrillTargetJournal) is the pattern to follow.
 func Open(path string) (*DB, error) {
 	return OpenWithOptions(path, OpenOptions{})
 }
