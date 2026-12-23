@@ -445,6 +445,13 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	h.broadcastConfigChange("storage")
 	h.notifyConfigChange()
 	h.broadcastConfigChange("jobs")
+	if h.runner != nil {
+		// The delete resolved the Destination's open Anomalies (#989).
+		h.runner.Broadcast(map[string]any{
+			"type": "anomaly.bulk_resolved",
+			"data": map[string]any{"destination_id": id},
+		})
+	}
 }
 
 func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) {

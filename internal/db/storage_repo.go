@@ -447,6 +447,9 @@ func (d *DB) deleteStorageDestination(id int64, refuseInUse bool) error {
 	if _, err := tx.Exec("DELETE FROM storage_destinations WHERE id = ?", id); err != nil {
 		return fmt.Errorf("delete storage destination: delete row: %w", err)
 	}
+	if err := resolveOrphanAnomalies(context.Background(), tx); err != nil {
+		return fmt.Errorf("delete storage destination: %w", err)
+	}
 	if err := d.deleteDedupIndexForStorage(id); err != nil {
 		return fmt.Errorf("delete storage destination: purge dedup index: %w", err)
 	}

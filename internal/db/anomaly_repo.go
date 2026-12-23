@@ -235,6 +235,25 @@ func (d *DB) ResolveDestinationAnomaliesAfterPass(r DestinationPassResolve) (int
 	return res.RowsAffected()
 }
 
+// resolveOrphanAnomaliesSQL resolves the open Anomalies whose Job or
+// Destination no longer exists. Nothing will ever score that Job or
+// Destination again, so they could not clear themselves (#989).
+const resolveOrphanAnomaliesSQL = `UPDATE anomalies
+	SET state='resolved', resolved_at=CURRENT_TIMESTAMP,
+	    ack_reason=CASE scope_kind WHEN 'job' THEN 'Job deleted' ELSE 'Destination deleted' END
+	WHERE state='open' AND (
+	      (scope_kind='job' AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=anomalies.scope_id))
+	   OR (scope_kind='destination' AND NOT EXISTS (SELECT 1 FROM storage_destinations WHERE storage_destinations.id=anomalies.scope_id)))`
+
+// resolveOrphanAnomalies runs resolveOrphanAnomaliesSQL. Every delete of a Job
+// or Destination calls it in its own transaction.
+func resolveOrphanAnomalies(ctx context.Context, q jobSQL) error {
+	if _, err := q.ExecContext(ctx, resolveOrphanAnomaliesSQL); err != nil {
+		return fmt.Errorf("resolve anomalies of deleted jobs and destinations: %w", err)
+	}
+	return nil
+}
+
 // AckAnomaly acknowledges an open anomaly row. The state transition depends
 // on the action:
 //   - "mark_expected" → state='expected'

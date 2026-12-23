@@ -668,3 +668,41 @@ func TestTooManyNotificationChannelsIsAValidationError(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// A delete resolves the Job's open Anomalies, so clients showing them must
+// refetch (#989). A refused delete resolves nothing.
+func TestDeleteTellsClientsItsAnomaliesResolved(t *testing.T) {
+	i, _, e := newIntake(t)
+	job, _, err := i.Create(validJob(), nil)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	resolved := func() (events []map[string]any) {
+		for _, msg := range e.runner.broadcasts {
+			if msg["type"] == "anomaly.bulk_resolved" {
+				events = append(events, msg)
+			}
+		}
+		return events
+	}
+
+	e.runner.status = runner.RunStatus{Active: true, JobID: job.ID, RunType: "restore"}
+	if _, err := i.Delete(job.ID, DeleteOptions{}); !errors.Is(err, ErrRestoreInProgress) {
+		t.Fatalf("Delete during restore = %v, want ErrRestoreInProgress", err)
+	}
+	if got := resolved(); len(got) != 0 {
+		t.Fatalf("refused delete broadcast %v", got)
+	}
+
+	e.runner.status = runner.RunStatus{}
+	if _, err := i.Delete(job.ID, DeleteOptions{}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	got := resolved()
+	if len(got) != 1 {
+		t.Fatalf("bulk_resolved events = %v, want one", got)
+	}
+	if data, _ := got[0]["data"].(map[string]any); data["job_id"] != job.ID {
+		t.Errorf("event data = %v, want job_id %d", got[0]["data"], job.ID)
+	}
+}

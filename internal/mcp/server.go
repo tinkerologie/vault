@@ -937,6 +937,13 @@ func (s *MCPServer) addDeleteStorageTool() {
 			}
 			return nil, nil, fmt.Errorf("deleting storage %d: %w", input.ID, err)
 		}
+		if s.runner != nil {
+			// The delete resolved the Destination's open Anomalies (#989).
+			s.runner.Broadcast(map[string]any{
+				"type": "anomaly.bulk_resolved",
+				"data": map[string]any{"destination_id": input.ID},
+			})
+		}
 		resp := map[string]any{"message": "storage deleted"}
 		if secondaryCount > 0 {
 			resp["detached_jobs"] = secondaryCount

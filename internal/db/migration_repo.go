@@ -1404,6 +1404,9 @@ func (d *DB) RemoveImportedHistory(ctx context.Context, jobID int64) (RemoveImpo
 		}
 	}
 
+	if err := resolveOrphanAnomalies(ctx, tx); err != nil {
+		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return RemoveImportedHistoryResult{}, fmt.Errorf("remove imported history: commit: %w", err)
 	}

@@ -297,6 +297,13 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		i.runner.CleanupJobStorageAsync(id, cleanupJobName, c.dest, c.paths)
 	}
 	i.applyEffects()
+	if i.runner != nil {
+		// The delete resolved the Job's open Anomalies (#989).
+		i.runner.Broadcast(map[string]any{
+			"type": "anomaly.bulk_resolved",
+			"data": map[string]any{"job_id": id},
+		})
+	}
 	return DeleteOutcome{CleanupStarted: len(cleanups) > 0}, nil
 }
 

@@ -605,7 +605,7 @@
                       <dd class="text-text tabular-nums">{fact.value}</dd>
                     {/each}
                     {#if anomaly.ack_reason}
-                      <dt class="font-medium text-text-dim">Ack reason</dt>
+                      <dt class="font-medium text-text-dim">{anomaly.state === 'resolved' ? 'Resolved because' : 'Ack reason'}</dt>
                       <dd class="text-text">{anomaly.ack_reason}</dd>
                     {/if}
                   </dl>

@@ -83,6 +83,16 @@ describe('Anomalies detail panel', () => {
     expect(await screen.findByText('Raw details copied')).toBeTruthy()
   })
 
+  it.each([
+    ['resolved', 'Job deleted', 'Resolved because'],
+    ['acknowledged', 'Known growth', 'Ack reason'],
+  ])('labels why a %s anomaly was closed (#989)', async (state, reason, label) => {
+    const { container } = await renderRows([row(1, 'size_drift', 'total_bytes', '', { state, ack_reason: reason })])
+    await fireEvent.click(screen.getByRole('button', { name: /^anomaly 1 / }))
+    const term = within(container.querySelector('#anomaly-detail-1')).getByText(label)
+    expect(term.nextElementSibling.textContent).toBe(reason)
+  })
+
   it('says when copying failed and leaves the button out without details', async () => {
     clipboard.copyText.mockResolvedValueOnce(false)
     const { container } = await renderRows([
