@@ -119,7 +119,7 @@ Fixes #
 - [ ] PR title follows Conventional Commits (e.g., `feat(ui): ...`, `fix(engine): ...`, `docs: ...`)
 - [ ] Linked the relevant GitHub issue above (only maintainers may note "None", for housekeeping)
 - [ ] Pure Go maintained (`CGO_ENABLED=0`) with SQLite WAL mode and connection pragmas respected
-- [ ] I have performed a self-review of my own code
+- [ ] I have performed a self-review of my own code against `CODING_STANDARDS.md`
 - [ ] My changes generate no new warnings
 - [ ] I have added tests that prove my fix is effective or that my feature works (if applicable)
 - [ ] New and existing tests pass locally with my changes
