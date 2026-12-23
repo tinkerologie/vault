@@ -43,7 +43,7 @@
 
     - name: Run unit tests
       ansible.builtin.command:
-        cmd: go test ./... -v
+        cmd: go test ./... -v -timeout 20m
         chdir: "{{ playbook_dir }}/.."
       changed_when: false
 

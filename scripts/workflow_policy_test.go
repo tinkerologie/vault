@@ -146,6 +146,14 @@ func TestGoTestTimeoutIsExplicitAndShared(t *testing.T) {
 	if step == nil || limit == nil || local == nil {
 		t.Fatalf("missing a timeout: CI step %v, CI job %v, Makefile %v", step, limit, local)
 	}
+	for file, want := range map[string]string{
+		"Makefile":                           "./scripts/... -v -timeout $(GO_TEST_TIMEOUT)",
+		"ansible/roles/build/tasks/main.yml": "go test ./... -v -timeout " + local[1] + "m",
+	} {
+		if !strings.Contains(readRepoFile(t, file), want) {
+			t.Errorf("%s does not run the full suite with %q", file, want)
+		}
+	}
 	if step[1] != local[1] {
 		t.Errorf("CI allows %sm per package, the Makefile %sm", step[1], local[1])
 	}

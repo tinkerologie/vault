@@ -158,6 +158,22 @@ describe('Dashboard optional tiles (#990)', () => {
     expect(await screen.findByText('3.0×', {}, { timeout: 2000 })).toBeTruthy()
   })
 
+  it('refreshes empty savings, forecast and trend tiles when the Dashboard reloads', async () => {
+    persist('savings', 'forecast', 'sizeTrend')
+    api.listStorage.mockResolvedValue([dedup(1), probed(2)])
+    api.dedupStats.mockResolvedValue({ logical_bytes: 0, physical_bytes: 0 })
+    api.getCapacityTrajectory.mockResolvedValue(samples(50 * GiB))
+    await renderDashboard()
+    expect(await screen.findByText('No deduplicated data yet')).toBeTruthy()
+    api.dedupStats.mockResolvedValue({ logical_bytes: 30, physical_bytes: 10 })
+    api.getCapacityTrajectory.mockResolvedValue(samples(60 * GiB, 50 * GiB))
+    state.wsHandler({ type: 'config_changed' })
+    expect(await screen.findByText('3.0×', {}, { timeout: 2000 })).toBeTruthy()
+    expect(await screen.findByText('until Disk 2 is full')).toBeTruthy()
+    await settle()
+    for (const load of [api.dedupStats, api.getCapacityTrajectory, api.getHistoryTrend]) expect(load).toHaveBeenCalledTimes(2)
+  })
+
   it.each([['null', null], ['an empty list', { points: [] }]])('asks for the trend once when it is %s', async (_name, payload) => {
     persist('sizeTrend', 'calendar')
     api.getHistoryTrend.mockResolvedValue(payload)

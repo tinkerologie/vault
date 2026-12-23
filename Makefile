@@ -61,7 +61,7 @@ build-windows: internal/release/CHANGELOG.md build-web
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY)-windows-amd64.exe ./cmd/vault/
 
 test: internal/release/CHANGELOG.md test-third-party
-	go test ./internal/... ./cmd/... ./scripts/... -v
+	go test ./internal/... ./cmd/... ./scripts/... -v -timeout $(GO_TEST_TIMEOUT)
 
 # Run one whole package the way CI does: make test-pkg PKG=./internal/runner
 test-pkg: internal/release/CHANGELOG.md
