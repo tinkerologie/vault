@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Update the Go, web, CI and pre-commit dependencies to their latest versions, including the SMB, S3, ZFS and VM libraries ([#1000](https://github.com/tinkerologie/vault/pull/1000)).
 - Pin golangci-lint, gosec, govulncheck and goimports in the `Makefile`, so that `make`, the pre-commit hooks, CI and the Ansible build run the same versions. CI now runs `make security-check`, and the scan includes Linux-only files on every host ([#992](https://github.com/tinkerologie/vault/issues/992)).
 - Add `make coverage-patch`, which checks the test coverage of changed lines before a push ([#993](https://github.com/tinkerologie/vault/issues/993)).
 - Run formatting hooks on commit, and vet, build, lint and the security scan on push. Run `make pre-commit-install` again to get both ([#996](https://github.com/tinkerologie/vault/issues/996)).

@@ -254,7 +254,7 @@ func (h *ZFSHandler) Backup(ctx context.Context, item BackupItem, destDir string
 	}
 
 	// Clean up old vault snapshots. Keep this run's snapshot AND the parent
-	// used for the send: a differential chain re-uses the last full's
+	// used for the send: a differential chain reuses the last full's
 	// snapshot as the -i source on every subsequent run, so destroying it
 	// here would break the next differential (issue #180).
 	keep := map[string]struct{}{fullSnapName: {}}
