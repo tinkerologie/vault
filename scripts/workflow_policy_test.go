@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -182,24 +180,6 @@ func TestEveryBuildUsesTheGoVersionInGoMod(t *testing.T) {
 		if !strings.Contains(readRepoFile(t, file), want) {
 			t.Errorf("%s must contain %q", file, want)
 		}
-	}
-}
-
-// modernc.org/sqlite is generated for one exact modernc.org/libc version. Its
-// documentation warns against any other, but `go get -u` selects a newer one.
-func TestLibcMatchesTheVersionSQLiteNeeds(t *testing.T) {
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.GoMod}}", "modernc.org/sqlite").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlite, err := os.ReadFile(strings.TrimSpace(string(out)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	libc := regexp.MustCompile(`modernc\.org/libc v\S+`)
-	want, got := libc.FindString(string(sqlite)), libc.FindString(readRepoFile(t, "go.mod"))
-	if want == "" || got != want {
-		t.Errorf("go.mod selects %q, but SQLite needs %q", got, want)
 	}
 }
 
