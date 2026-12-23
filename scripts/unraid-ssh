@@ -114,13 +114,15 @@ connected() { mux -O check >/dev/null 2>&1; }
 lock_socket() {
 	lock="$socket.lock"
 	waited=0
-	until mkdir "$lock" 2>/dev/null; do
+	# noclobber makes bash itself create the file with O_EXCL. Do not use mkdir:
+	# with some Rust coreutils releases, two racing calls can both succeed.
+	until (set -o noclobber && : >"$lock") 2>/dev/null; do
 		[ "$waited" -lt 30 ] || die "another unraid-ssh call has been connecting for 30 seconds. If none is running, delete ~/.ssh/vault-unraid-*.lock."
 		sleep 1
 		waited=$((waited + 1))
 	done
 	errors=""
-	trap 'rm -f "$errors"; rmdir "$lock"' EXIT
+	trap 'rm -f "$errors" "$lock"' EXIT
 }
 
 close() {
