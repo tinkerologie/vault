@@ -116,6 +116,11 @@ func TestEvaluateSkipsLinesWithoutCode(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("evaluate = %+v, want %+v", got, want)
 	}
+	var out strings.Builder
+	got.print(&out, 50)
+	if !strings.HasSuffix(out.String(), "target 50%: pass (1 changed files not measured)\n") {
+		t.Errorf("a pass must say that files were left out:\n%s", out.String())
+	}
 	if got.passes(51) || !got.passes(50) {
 		t.Error("50% must pass a 50% target and fail a 51% target")
 	}

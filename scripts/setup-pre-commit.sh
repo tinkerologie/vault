@@ -115,7 +115,7 @@ fi
 # Run smoke test
 echo ""
 echo "Running pre-commit checks on all files..."
-if pre-commit run --all-files; then
+if make pre-commit-run; then
     echo -e "${GREEN}✓ All pre-commit checks passed!${NC}"
 else
     echo -e "${YELLOW}Some checks failed. This is normal for first-time setup.${NC}"

@@ -189,6 +189,12 @@ func TestSlowHooksRunOnPush(t *testing.T) {
 			t.Errorf("the %s hook must run on push", id)
 		}
 	}
+	// These set stages in their own manifest, which overrides default_stages.
+	for _, id := range []string{"trailing-whitespace", "end-of-file-fixer", "check-added-large-files"} {
+		if !strings.Contains(config, "- id: "+id+"\n        stages: [pre-commit]\n") {
+			t.Errorf("the %s hook must run on commit only", id)
+		}
+	}
 	if !strings.Contains(readRepoFile(t, "Makefile"), "pre-commit run --all-files --hook-stage pre-push\n") {
 		t.Error("make pre-commit-run must include the push hooks")
 	}

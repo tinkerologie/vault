@@ -7,9 +7,9 @@
 2. **Branch.** Work on `feat/<issue-id>-<description>` or
    `fix/<issue-id>-<description>`. NEVER commit directly to `main`.
 3. **Changelog.** Update `CHANGELOG.md` for user-facing or architectural changes.
-4. **Local checks.** Run the tests, `make pre-commit-run`, and
-   `make coverage-patch` when Go or web source changed. All must pass with zero
-   errors and zero warnings.
+4. **Local checks.** Run the tests and `make pre-commit-run`. When Go or web
+   source changed, also run `make coverage-patch`; when `web/` changed, also run
+   `make lint-web`. All must pass with zero errors and zero warnings.
 5. **Rebase, then open a DRAFT PR** (`gh pr create --draft`). Complete every
    field and governance box of `.github/pull_request_template.md` with real
    terminal output. Write `Closes #<id>` when the PR fully resolves the issue,

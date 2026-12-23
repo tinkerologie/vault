@@ -129,7 +129,7 @@ make pre-commit-run
 
 The `Makefile` pins the version of each Go tool and installs it in `.tools/`. To change a version, edit only the `Makefile`.
 
-`make coverage-patch` runs the full Go and web test suites. For a faster estimate, name the packages: `make coverage-patch COVERAGE_PKGS=./internal/db`. On macOS and Windows, it cannot measure Linux-only files.
+`make coverage-patch` runs the full Go and web test suites. For a faster estimate, name the packages: `make coverage-patch COVERAGE_PKGS=./internal/db`. That estimate can leave out changed files in other packages. On macOS and Windows, the command cannot measure Linux-only files. It lists each changed file that it did not measure.
 
 ### Choosing a Web Test Layer
 

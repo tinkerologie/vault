@@ -297,7 +297,8 @@ func (r result) print(out io.Writer, target int) {
 		fmt.Fprintf(out, "not in a local report: %s\n", file)
 	}
 	if len(r.unmeasured) > 0 {
-		fmt.Fprintf(out, "CI measures Linux-only Go files. Codecov ignores web files outside the coverage include list.\n")
+		fmt.Fprintf(out, "The result leaves these files out. They have no statements, build only on another platform,\n"+
+			"belong to a package outside COVERAGE_PKGS, or are web files outside the coverage include list.\n")
 	}
 	if r.total == 0 {
 		fmt.Fprintf(out, "patch coverage: no measured lines changed\n")
@@ -306,6 +307,9 @@ func (r result) print(out io.Writer, target int) {
 	verdict := "pass"
 	if !r.passes(target) {
 		verdict = "FAIL"
+	}
+	if len(r.unmeasured) > 0 {
+		verdict += fmt.Sprintf(" (%d changed files not measured)", len(r.unmeasured))
 	}
 	fmt.Fprintf(out, "patch coverage: %.2f%% (%d of %d changed lines), target %d%%: %s\n",
 		float64(r.hit)*100/float64(r.total), r.hit, r.total, target, verdict)

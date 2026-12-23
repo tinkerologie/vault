@@ -7,6 +7,7 @@
 # module run on push, so that a commit stays fast (#996).
 
 default_install_hook_types: [pre-commit, pre-push]
+# A hook whose own manifest sets stages ignores this default and needs its own.
 default_stages: [pre-commit]
 
 default_language_version:
@@ -21,14 +22,17 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
+        stages: [pre-commit]
         exclude: '^(.*\.md|.*\.txt)$'
       - id: end-of-file-fixer
+        stages: [pre-commit]
         exclude: '^(.*\.txt)$'
       - id: check-yaml
         args: ["--unsafe"]
       - id: check-json
       - id: check-toml
       - id: check-added-large-files
+        stages: [pre-commit]
         args: ["--maxkb=1000"]
       - id: check-merge-conflict
       - id: check-case-conflict

@@ -109,7 +109,8 @@ test-coverage: internal/release/CHANGELOG.md
 	@echo "Coverage report: coverage.html"
 
 # Coverage of the lines changed since COVERAGE_BASE, which codecov/patch gates
-# on (#993). Name packages in COVERAGE_PKGS for a faster, lower estimate.
+# on (#993). Name packages in COVERAGE_PKGS for a faster estimate; it leaves
+# out changed files in packages that their tests do not use.
 coverage-patch:
 	@$(MAKE) -j2 coverage-patch-go coverage-patch-web
 	go run ./scripts/patchcoverage -base $(COVERAGE_BASE)
