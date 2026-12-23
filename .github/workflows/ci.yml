@@ -75,19 +75,10 @@ jobs:
         # Mirror the canonical idiom from Makefile:65-67.
         run: mkdir -p internal/release && cp CHANGELOG.md internal/release/CHANGELOG.md
 
-      - name: Install pinned Go linter
-        # Use checksum-verified Go modules because release asset downloads
-        # returned HTTP 504. Build once on the runner for both lint passes.
-        run: |
-          export GOBIN="$RUNNER_TEMP/vault-ci-bin"
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-          echo "$GOBIN" >> "$GITHUB_PATH"
-
       - name: Run linter
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          install-mode: none
-          args: --config .golangci.yml --max-issues-per-linter 0 --max-same-issues 0
+        # Builds the version pinned in the Makefile from checksum-verified Go
+        # modules, because release asset downloads returned HTTP 504.
+        run: make lint
 
       - name: Run Go tests with coverage
         # internal/runner needs most of Go's default 10m. Keep this below the
@@ -160,12 +151,7 @@ jobs:
       - name: Lint Windows-only code paths
         # internal/cli is linted for Linux only: its daemon wiring calls
         # Linux-only engine stubs that staticcheck flags under GOOS=windows.
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        env:
-          GOOS: windows
-        with:
-          install-mode: none
-          args: --config .golangci.yml --max-issues-per-linter 0 --max-same-issues 0 ./internal/recovery/... ./internal/fsstat/... ./internal/safepath/... ./internal/storage/...
+        run: make lint GOOS=windows LINT_PKGS="./internal/recovery/... ./internal/fsstat/... ./internal/safepath/... ./internal/storage/..."
 
       - name: Upload Windows binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -185,6 +171,28 @@ jobs:
             web/test-report.junit.xml
           if-no-files-found: ignore
           retention-days: 1
+
+  security:
+    timeout-minutes: 30
+    name: Security Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.4
+
+      - name: Create a placeholder web bundle
+        # web/embed.go embeds dist/*, so the package needs one file to load.
+        run: mkdir -p web/dist && touch web/dist/index.html
+
+      - name: Run gosec, govulncheck and go mod verify
+        run: make security-check
 
   coverage-upload:
     timeout-minutes: 30
@@ -346,6 +354,7 @@ jobs:
         'test',
         'coverage-upload',
         'format',
+        'security',
         'recovery-fixture',
         'windows',
       ]

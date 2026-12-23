@@ -121,17 +121,76 @@ func TestPLGPushRegeneratesOnNewMainWithoutRunningFetchedCode(t *testing.T) {
 	}
 }
 
-func TestCILintVersionIsPinned(t *testing.T) {
-	job := workflowJob(t, readRepoFile(t, ".github/workflows/ci.yml"), "test")
-	const install = "go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@"
-	pin := regexp.MustCompile(`(?m)` + regexp.QuoteMeta(install) + `v\d+\.\d+\.\d+$`)
-	if got := strings.Count(job, install); got != 1 || !pin.MatchString(job) {
-		t.Fatal("the test job must install one exact golangci-lint version from Go modules")
+// Two gosec versions once gave two answers for the same commit. Only the
+// Makefile may name a tool version, and every caller goes through it (#992).
+func TestGoToolsArePinnedOnlyInTheMakefile(t *testing.T) {
+	makefile := readRepoFile(t, "Makefile")
+	for _, tool := range []string{"GOLANGCI_LINT", "GOSEC", "GOVULNCHECK", "GOIMPORTS"} {
+		if !regexp.MustCompile(`(?m)^` + tool + `_VERSION := v\d+\.\d+\.\d+$`).MatchString(makefile) {
+			t.Errorf("the Makefile must pin an exact %s_VERSION", tool)
+		}
 	}
-	assertOrder(t, job, install, "golangci-lint-action@")
-	lintSteps := regexp.MustCompile(`(?m)golangci-lint-action@[0-9a-f]{40}[^\n]*\n(?:[^\n]*\n){0,3}[ \t]+install-mode: none$`)
-	if got := strings.Count(job, "golangci-lint-action@"); got != 2 || len(lintSteps.FindAllString(job, -1)) != got {
-		t.Fatal("both pinned lint actions must reuse the installed binary without downloading another copy")
+	callers := map[string][]string{
+		".github/workflows/ci.yml":           {"run: make lint\n", "run: make lint GOOS=windows ", "run: make security-check\n"},
+		".pre-commit-config.yaml":            {"entry: make lint\n", "entry: make -j3 security-check\n", "make -s goimports-path"},
+		"ansible/roles/build/tasks/main.yml": {"cmd: make lint\n"},
+		"scripts/setup-pre-commit.sh":        {"make tools "},
+	}
+	direct := regexp.MustCompile(`cmd/(golangci-lint|gosec|govulncheck|goimports)@|golangci-lint-action@|golangci-lint run|\bgosec -|\bgovulncheck \./`)
+	for file, commands := range callers {
+		text := readRepoFile(t, file)
+		for _, want := range commands {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s must run %q", file, want)
+			}
+		}
+		if found := direct.FindString(text); found != "" {
+			t.Errorf("%s bypasses the pinned tools with %q", file, found)
+		}
+	}
+	if !strings.Contains(workflowJob(t, readRepoFile(t, ".github/workflows/ci.yml"), "ci-gate"), "'security'") {
+		t.Error("CI Gate must require the security job")
+	}
+}
+
+// On macOS the scanners skip Linux-only files unless the target is explicit.
+func TestScannersTargetTheShippedPlatform(t *testing.T) {
+	makefile := readRepoFile(t, "Makefile")
+	for _, tool := range []string{"GOLANGCI_LINT", "GOSEC", "GOVULNCHECK"} {
+		runs := regexp.MustCompile(`(?m)^\t.*\$\(`+tool+`\) (run|-fmt|\./).*$`).FindAllString(makefile, -1)
+		if len(runs) == 0 {
+			t.Errorf("no recipe runs $(%s)", tool)
+		}
+		for _, run := range runs {
+			if !strings.Contains(run, "GOOS=$(GOOS) GOARCH=$(GOARCH) $("+tool+")") {
+				t.Errorf("missing target platform: %s", strings.TrimSpace(run))
+			}
+		}
+	}
+}
+
+// Commits stay fast enough to keep the hooks installed; the push runs the rest
+// (#996).
+func TestSlowHooksRunOnPush(t *testing.T) {
+	config := readRepoFile(t, ".pre-commit-config.yaml")
+	for _, want := range []string{"default_install_hook_types: [pre-commit, pre-push]\n", "default_stages: [pre-commit]\n"} {
+		if !strings.Contains(config, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	for _, id := range []string{"go-vet", "go-build", "golangci-lint", "security-check"} {
+		_, hook, found := strings.Cut(config, "- id: "+id+"\n")
+		if !found {
+			t.Errorf("no %s hook", id)
+			continue
+		}
+		hook, _, _ = strings.Cut(hook, "- id: ")
+		if !strings.Contains(hook, "stages: [pre-push]\n") {
+			t.Errorf("the %s hook must run on push", id)
+		}
+	}
+	if !strings.Contains(readRepoFile(t, "Makefile"), "pre-commit run --all-files --hook-stage pre-push\n") {
+		t.Error("make pre-commit-run must include the push hooks")
 	}
 }
 

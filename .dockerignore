@@ -24,6 +24,7 @@ scripts/
 
 # Build artifacts and binaries
 build/
+.tools/
 vault
 node_modules/
 

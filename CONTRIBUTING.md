@@ -68,22 +68,25 @@ All contributions—whether submitted by humans or AI agents—must adhere to th
 
 ### 5. Open PR as DRAFT First
 
-- Pull requests MUST be opened in Draft mode (`gh pr create --draft` or choose "Create draft pull request" in GitHub).
-- Draft PRs allow CI workflows to run in isolation without triggering premature reviewer notifications or consuming unnecessary review capacity.
-- Verify that all CI checks pass in draft mode and confirm that everything is working as expected from your end.
+- Open each pull request in Draft mode (`gh pr create --draft`, or select "Create draft pull request" in GitHub).
+- Use the draft to complete the template and to read your own diff.
 
 ### 6. Mark Ready for Review
 
-- Only after all local and draft CI checks have succeeded, convert the pull request to "Ready for Review".
-- Pull requests marked ready for review with failing checks, incomplete templates, or unverified changes will be converted back to draft or closed.
+- Mark the pull request ready when all local checks pass and the template is complete.
+- Do not wait for CI on the draft. When you mark a pull request ready, CI starts again and cancels a run in progress.
+- Greptile reviews only pull requests that are ready.
+- Maintainers can convert a pull request with an incomplete template or unverified changes back to draft.
 
 ### 7. Automated Quality Gates and Merge Criteria
 
-Before a pull request can be merged, it must satisfy all automated quality gates:
+Before a merge, a pull request must satisfy these gates:
 
-- GitHub Copilot Code Review: Must pass with no blocking feedback.
-- Codecov Coverage Reports: Must pass with zero errors, zero warnings, and no coverage regressions below the repository target.
-- Branch Ruleset Checks: All required status checks defined in the default branch ruleset must pass.
+- Status checks: All checks must pass, including CI Gate, Coverage Gate, and PR Governance.
+- Codecov: `codecov/patch` must pass. Run `make coverage-patch` before a push for a close estimate.
+- Reviews: Resolve every review thread. Copilot and Greptile reviews are optional services. If a quota stops one, a local review is sufficient.
+
+Put all fixes for one review round in one push. Each push runs CI and the reviews again.
 
 ---
 
@@ -112,12 +115,21 @@ make test-pkg PKG=./internal/runner
 make lint
 make security-check
 
+# Check the coverage of your changed lines, as codecov/patch does
+make coverage-patch
+
 # Build and test web frontend
 cd web && npm ci && npm run build && npm run lint && npm test && cd ..
 
 # Run all pre-commit hooks
 make pre-commit-run
 ```
+
+`make pre-commit-install` installs two Git hooks. Formatting and file checks run on each commit. Vet, build, lint, and the security scan run on each push.
+
+The `Makefile` pins the version of each Go tool and installs it in `.tools/`. To change a version, edit only the `Makefile`.
+
+`make coverage-patch` runs the full Go and web test suites. For a faster estimate, name the packages: `make coverage-patch COVERAGE_PKGS=./internal/db`. On macOS and Windows, it cannot measure Linux-only files.
 
 ### Choosing a Web Test Layer
 
@@ -188,7 +200,7 @@ We follow Conventional Commits:
 - No spam or back-to-back PRs: Batch related changes into a single PR.
 - AI-assisted PRs require human verification and local testing before submission.
 - All template checkboxes must be confirmed.
-- PRs must remain in Draft until verified.
+- PRs must remain in Draft until the local checks pass.
 
 ## Issue and Pull Request Governance
 
@@ -217,5 +229,4 @@ These rules apply to every contributor, including AI coding agents. The full org
    covered by tests. Add tests for uncovered lines in the Codecov comment. In the pull request description, explain each line you leave uncovered. Do not lower coverage targets or add rules to ignore uncovered lines.
 8. **Stale items.** Issues and PRs with no activity for 14 days are labeled `stale` and closed 30
    days later unless there is new activity. These labels are exempt:
-   - Issues: `pinned`, `security`, `confirmed`, `work-in-progress`, `priority: critical`, `priority: high`, `status: blocked`.
-   - Pull requests: `pinned`, `security`, `work-in-progress`.
+   - Stale exemptions follow the [organisation's protected-label policy](https://github.com/tinkerologie/.github/blob/main/GOVERNANCE.md#5-stale-items), including Matt Pocock workflow states. Repository-specific exemptions are in `.github/workflows/stale.yml`.

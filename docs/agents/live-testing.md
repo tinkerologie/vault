@@ -25,6 +25,8 @@ disposable test Jobs.
 - Before you delete something, list it and check its name.
 - Do not copy live data, names or addresses into fixtures, issues or pull
   requests.
+- Give each reproduction loop a time limit, on the host and on your computer.
+  Make it stop when one attempt hangs.
 
 ## Access
 
@@ -60,7 +62,8 @@ After the test, deploy `main` again if the host must not keep the test build.
 
 ## Clean up
 
-Remove everything the test created. Check each item:
+Remove everything the test created, on the host and on your computer. Check each
+item:
 
 - [ ] `zz` containers and their networks
 - [ ] `zz` Jobs, then `zz` Destinations
@@ -71,6 +74,9 @@ Remove everything the test created. Check each item:
 - [ ] Test binaries and temporary files on the host
 - [ ] The shared connection (`scripts/unraid-ssh --close`)
 - [ ] The copied `ansible/inventory.yml`
+- [ ] Local background processes that you started. List them (`pgrep -fl <name>`)
+      and stop them before you report that cleanup is complete.
+- [ ] Local temporary files
 
 Keep images, named volumes and build cache that the test did not create. An
 image is unused only when no container, running or stopped, uses it.

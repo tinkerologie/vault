@@ -1,5 +1,6 @@
 # Build output
 build/
+.tools/
 vault
 
 # Staging temp dirs

@@ -50,6 +50,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Pin golangci-lint, gosec, govulncheck and goimports in the `Makefile`, so that `make`, the pre-commit hooks, CI and the Ansible build run the same versions. CI now runs `make security-check`, and the scan includes Linux-only files on every host ([#992](https://github.com/tinkerologie/vault/issues/992)).
+- Add `make coverage-patch`, which checks the test coverage of changed lines before a push ([#993](https://github.com/tinkerologie/vault/issues/993)).
+- Run formatting hooks on commit, and vet, build, lint and the security scan on push. Run `make pre-commit-install` again to get both ([#996](https://github.com/tinkerologie/vault/issues/996)).
+- Mark pull requests ready when local checks pass instead of after CI on the draft, and state each contributor rule once ([#995](https://github.com/tinkerologie/vault/issues/995)). Add review rules for running writers and failed refreshes ([#994](https://github.com/tinkerologie/vault/issues/994)), and local processes to the live-testing cleanup ([#997](https://github.com/tinkerologie/vault/issues/997)).
 - Give each Go package 20 minutes in the CI test step, and add `make test-pkg PKG=<package>` to run one whole package the same way ([#986](https://github.com/tinkerologie/vault/issues/986)).
 - Document live Unraid testing in `docs/agents/live-testing.md` and add `scripts/unraid-ssh`, which runs commands and opens the API tunnel over one SSH connection ([#984](https://github.com/tinkerologie/vault/issues/984)).
 - Move release and deployment guidance from `AGENTS.md` to `docs/release.md` ([#988](https://github.com/tinkerologie/vault/issues/988)), and add review rules in `CODING_STANDARDS.md` ([#983](https://github.com/tinkerologie/vault/issues/983)).

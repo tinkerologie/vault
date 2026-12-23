@@ -165,9 +165,11 @@ make test                # Run all unit tests
 make test-short          # Run short tests only
 make test-race-nfs       # Repeat the NFS adapter tests under the race detector
 make test-coverage       # Generate coverage.out and coverage.html
+make coverage-patch      # Check the coverage of changed lines, as codecov/patch does
+make tools               # Install the pinned Go tools in .tools/
 make lint                # Run golangci-lint
 make security-check      # Run gosec, govulncheck, and go mod verify
-make pre-commit-install  # Install pre-commit hooks
+make pre-commit-install  # Install the commit and push hooks
 make pre-commit-run      # Run the full local quality gate
 make clean               # Remove build artifacts
 ```
