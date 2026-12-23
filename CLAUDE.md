@@ -21,3 +21,7 @@ before triaging issues.
 
 Single-context layout. Read `docs/agents/domain.md` before exploring
 domain concepts or architectural decisions.
+
+### Live testing
+
+Live testing on Unraid: read `docs/agents/live-testing.md`.
