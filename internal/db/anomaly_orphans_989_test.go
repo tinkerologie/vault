@@ -3,8 +3,11 @@ package db
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 // openAnomalyOn records an open anomaly for one Job or Destination.
@@ -234,6 +237,8 @@ func TestOpenResolvesOrphanedAnomalies(t *testing.T) {
 	}
 	dest := newLocalDest(t, d, "dest")
 	job := newJobOn(t, d, "job", dest)
+	testutil.EnsureScope(t, d, "job", 9001)
+	testutil.EnsureScope(t, d, "destination", 9001)
 	noJob := openAnomalyOn(t, d, "no-job", "job", 9001)
 	noDest := openAnomalyOn(t, d, "no-dest", "destination", 9001)
 	hasJob := openAnomalyOn(t, d, "has-job", "job", job)
@@ -241,6 +246,12 @@ func TestOpenResolvesOrphanedAnomalies(t *testing.T) {
 	acked := openAnomalyOn(t, d, "acked", "job", 9001)
 	if _, err := d.AckAnomaly(acked, "dismiss", "me", "known", time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	// Earlier versions deleted the row and left its anomalies open.
+	for _, del := range []string{`DELETE FROM jobs WHERE id = 9001`, `DELETE FROM storage_destinations WHERE id = 9001`} {
+		if _, err := d.Exec(del); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
@@ -257,5 +268,60 @@ func TestOpenResolvesOrphanedAnomalies(t *testing.T) {
 	wantAnomalyOpen(t, d, hasDest)
 	if a, err := d.GetAnomaly(acked); err != nil || a.State != "acknowledged" || a.AckReason != "known" {
 		t.Errorf("acknowledged anomaly = %+v, %v; want it unchanged", a, err)
+	}
+}
+
+// An evaluation can still be running when its Job or Destination is deleted.
+// What it raises afterwards must not become an open anomaly that nothing clears.
+func TestInsertOpenAnomalyRefusesADeletedScope(t *testing.T) {
+	d := setupTestDB(t)
+	dest := newLocalDest(t, d, "dest")
+	job := newJobOn(t, d, "job", dest)
+	if err := d.DeleteJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteStorageDestination(dest); err != nil {
+		t.Fatal(err)
+	}
+	for kind, id := range map[string]int64{"job": job, "destination": dest} {
+		a := makeAnomaly("late-" + kind)
+		a.ScopeKind, a.ScopeID = kind, id
+		if inserted, err := d.InsertOpenAnomaly(a); err != nil || inserted {
+			t.Errorf("deleted %s: inserted=%v err=%v; want it refused", kind, inserted, err)
+		}
+		if _, err := d.GetOpenAnomalyByFingerprint(a.Fingerprint); !errors.Is(err, ErrNotFound) {
+			t.Errorf("deleted %s: open anomaly lookup = %v, want ErrNotFound", kind, err)
+		}
+	}
+}
+
+// A delete that cannot resolve the anomalies must not delete anything.
+func TestDeletesRollBackWhenAnomaliesCannotResolve(t *testing.T) {
+	d := setupTestDB(t)
+	dest := newLocalDest(t, d, "dest")
+	job := newJobOn(t, d, "job", dest)
+	unused := newLocalDest(t, d, "unused")
+	if _, err := d.Exec(`UPDATE jobs SET source_id = 7 WHERE id = ?`, job); err != nil {
+		t.Fatal(err)
+	}
+	openAnomalyOn(t, d, "job", "job", job)
+	openAnomalyOn(t, d, "unused", "destination", unused)
+	if _, err := d.Exec(`CREATE TRIGGER refuse BEFORE UPDATE ON anomalies BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for name, del := range map[string]func() error{
+		"DeleteJob":                func() error { return d.DeleteJob(job) },
+		"DeleteReplicatedJobs":     func() error { return d.DeleteReplicatedJobs(7) },
+		"DeleteStorageDestination": func() error { return d.DeleteStorageDestination(unused) },
+	} {
+		if err := del(); err == nil || !strings.Contains(err.Error(), "refused") {
+			t.Errorf("%s = %v, want the trigger's error", name, err)
+		}
+	}
+	if _, err := d.GetJob(job); err != nil {
+		t.Errorf("the job is gone: %v", err)
+	}
+	if _, err := d.GetStorageDestination(unused); err != nil {
+		t.Errorf("the destination is gone: %v", err)
 	}
 }

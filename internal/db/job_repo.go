@@ -289,29 +289,21 @@ var ErrApprovedRestoreRunning = errors.New("an approved Restore Run is in progre
 // DeleteJob deletes the Job and resolves its open Anomalies in one
 // transaction. A Job that is already gone is not an error.
 func (d *DB) DeleteJob(id int64) error {
-	tx, err := d.Begin()
+	err := d.deleteAndResolveAnomalies(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM jobs WHERE id = ? AND NOT EXISTS (
+			SELECT 1 FROM job_runs r JOIN restore_request_approvals a ON a.run_id = r.id
+			WHERE r.job_id = jobs.id AND r.status = 'running')`, id); err != nil {
+			return err
+		}
+		var refused bool
+		err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?)`, id).Scan(&refused)
+		if err == nil && refused {
+			err = ErrApprovedRestoreRunning
+		}
+		return err
+	})
 	if err != nil {
-		return fmt.Errorf("delete job %d: begin transaction: %w", id, err)
-	}
-	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
-
-	if _, err := tx.Exec(`DELETE FROM jobs WHERE id = ? AND NOT EXISTS (
-		SELECT 1 FROM job_runs r JOIN restore_request_approvals a ON a.run_id = r.id
-		WHERE r.job_id = jobs.id AND r.status = 'running')`, id); err != nil {
 		return fmt.Errorf("delete job %d: %w", id, err)
-	}
-	var refused bool
-	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?)`, id).Scan(&refused); err != nil {
-		return fmt.Errorf("delete job %d: check that it is gone: %w", id, err)
-	}
-	if refused {
-		return ErrApprovedRestoreRunning
-	}
-	if err := resolveOrphanAnomalies(context.Background(), tx); err != nil {
-		return fmt.Errorf("delete job %d: %w", id, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("delete job %d: commit: %w", id, err)
 	}
 	return nil
 }

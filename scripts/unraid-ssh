@@ -108,28 +108,37 @@ mux() { ssh -S "$socket" "$@" -l "$user" -- "$host"; }
 
 connected() { mux -O check >/dev/null 2>&1; }
 
-if [ "$mode" = close ]; then
+# Only one caller at a time may open, close or remove the socket. Removing one
+# that another caller has just opened would leave that connection running with
+# no way to reach it. Call this in a subshell, so that every way out unlocks.
+lock_socket() {
+	lock="$socket.lock"
+	waited=0
+	until mkdir "$lock" 2>/dev/null; do
+		[ "$waited" -lt 30 ] || die "another unraid-ssh call has been connecting for 30 seconds. If none is running, delete ~/.ssh/vault-unraid-*.lock."
+		sleep 1
+		waited=$((waited + 1))
+	done
+	errors=""
+	trap 'rm -f "$errors"; rmdir "$lock"' EXIT
+}
+
+close() {
+	lock_socket
 	if connected; then
 		mux -O exit >/dev/null 2>&1 || die "could not close the shared connection."
 	fi
 	rm -f "$socket"
-	exit 0
+}
+if [ "$mode" = close ]; then
+	(close)
+	exit
 fi
 
 connect() {
-	# Only one caller may replace the socket: removing one that another caller
-	# has just opened would leave that connection running with no way to reach it.
-	lock="$socket.lock"
-	waited=0
-	until mkdir "$lock" 2>/dev/null; do
-		sleep 1
-		waited=$((waited + 1))
-		connected && return
-		[ "$waited" -lt 30 ] || die "another unraid-ssh call has been connecting for 30 seconds. If none is running, delete ~/.ssh/vault-unraid-*.lock."
-	done
-	errors="$(mktemp)"
-	trap 'rm -f "$errors"; rmdir "$lock"' EXIT
+	lock_socket
 	connected && return
+	errors="$(mktemp)"
 	rm -f "$socket" # left behind by a connection that died
 	if ! mux -M -f -N -i "$key" -p "$ssh_port" \
 		-o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
@@ -142,7 +151,6 @@ connect() {
 		esac
 	fi
 }
-# A subshell, so that the lock is released on every way out.
 connected || (connect) || exit
 
 if [ "$mode" = tunnel ]; then

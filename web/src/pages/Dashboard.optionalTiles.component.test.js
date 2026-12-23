@@ -174,6 +174,27 @@ describe('Dashboard optional tiles (#990)', () => {
     for (const load of [api.dedupStats, api.getCapacityTrajectory, api.getHistoryTrend]) expect(load).toHaveBeenCalledTimes(2)
   })
 
+  it('replaces old savings and forecast figures when a refresh fails or their Destinations are gone', async () => {
+    persist('savings', 'forecast')
+    api.listStorage.mockResolvedValue([dedup(1), probed(2)])
+    api.dedupStats.mockResolvedValue({ logical_bytes: 30, physical_bytes: 10 })
+    api.getCapacityTrajectory.mockResolvedValue(samples(60 * GiB, 50 * GiB))
+    await renderDashboard()
+    expect(await screen.findByText('3.0×')).toBeTruthy()
+    expect(await screen.findByText('until Disk 2 is full')).toBeTruthy()
+
+    api.dedupStats.mockRejectedValue(new Error('boom'))
+    api.getCapacityTrajectory.mockRejectedValue(new Error('boom'))
+    state.wsHandler({ type: 'config_changed' })
+    expect(await screen.findByText("Couldn't load dedup savings", {}, { timeout: 2000 })).toBeTruthy()
+    expect(await screen.findByText("Couldn't load the storage forecast")).toBeTruthy()
+    expect(screen.queryByText('until Disk 2 is full')).toBeNull()
+
+    api.listStorage.mockResolvedValue([plain])
+    state.wsHandler({ type: 'config_changed' })
+    expect(await screen.findByText('Not filling / not enough samples', {}, { timeout: 2000 })).toBeTruthy()
+  })
+
   it.each([['null', null], ['an empty list', { points: [] }]])('asks for the trend once when it is %s', async (_name, payload) => {
     persist('sizeTrend', 'calendar')
     api.getHistoryTrend.mockResolvedValue(payload)

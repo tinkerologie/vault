@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/testutil"
 	"github.com/tinkerologie/vault/internal/ws"
 )
 
@@ -60,6 +61,7 @@ func seedAnomaly(t *testing.T, d *db.DB) int64 {
 		FirstSeenAt: now,
 		LastSeenAt:  now,
 	}
+	testutil.EnsureScope(t, d, "job", 1)
 	inserted, err := d.InsertOpenAnomaly(a)
 	if err != nil || !inserted {
 		t.Fatalf("seedAnomaly: inserted=%v err=%v", inserted, err)
@@ -94,6 +96,7 @@ func seedAnomalyN(t *testing.T, d *db.DB, n int) []int64 {
 			FirstSeenAt: ts,
 			LastSeenAt:  ts,
 		}
+		testutil.EnsureScope(t, d, "job", 1)
 		if _, err := d.InsertOpenAnomaly(a); err != nil {
 			t.Fatalf("seedAnomalyN[%d]: %v", i, err)
 		}
@@ -416,6 +419,7 @@ func seedSameSecondAnomalies(t *testing.T, d *db.DB, n int) []int64 {
 			FirstSeenAt: ts,
 			LastSeenAt:  ts,
 		}
+		testutil.EnsureScope(t, d, "job", 1)
 		if _, err := d.InsertOpenAnomaly(a); err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}

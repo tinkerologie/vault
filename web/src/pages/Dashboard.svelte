@@ -653,7 +653,7 @@
     trendLoading = true
     trendError = false
     const reload = dashboardReloads
-    try { trendData = await api.getHistoryTrend('30d') } catch { trendError = true } finally {
+    try { trendData = await api.getHistoryTrend('30d') } catch { trendData = null; trendError = true } finally {
       trendLoading = false
       trendReload = reload
       if (reload !== dashboardReloads) loadTrend()
@@ -676,7 +676,7 @@
       const dests = dedupDestinations
       const stats = await Promise.all(dests.map(d => api.dedupStats(d.id).catch(() => null)))
       // Partial figures would understate the savings, so any failure is an error.
-      if (stats.some(st => st === null)) { dedupError = true; return }
+      if (stats.some(st => st === null)) { dedupSummary = null; dedupError = true; return }
       let logical = 0, physical = 0
       for (const st of stats) { logical += st.logical_bytes || 0; physical += st.physical_bytes || 0 }
       dedupSummary = physical > 0 ? { ratio: logical / physical, logical, physical } : null
@@ -703,7 +703,7 @@
       const dests = probedDestinations
       const trajectories = await Promise.all(dests.map(d => api.getCapacityTrajectory(d.id).then(t => ({ d, t })).catch(() => null)))
       // A destination we couldn't read might be the one filling up first.
-      if (trajectories.some(entry => entry === null)) { forecastError = true; return }
+      if (trajectories.some(entry => entry === null)) { forecastSummary = null; forecastError = true; return }
       let soonest = null
       for (const entry of trajectories) {
         if (!entry) continue
@@ -805,8 +805,8 @@
     if (dashboardReloads === 0) return
     const has = (id) => layout.order.includes(id)
     const wantsTrend = has('sizeTrend') || has('calendar')
-    const wantsDedup = has('savings') && dedupDestinations.length > 0
-    const wantsForecast = has('forecast') && probedDestinations.length > 0
+    const wantsDedup = has('savings')
+    const wantsForecast = has('forecast')
     const wantsRetention = has('retention') && jobsWithRetention.length > 0
     untrack(() => {
       if (wantsTrend) loadTrend()

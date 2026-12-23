@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -180,6 +181,29 @@ func TestUnraidSSHConcurrentCallsShareOneConnection(t *testing.T) {
 	}
 	if locks, _ := filepath.Glob(filepath.Join(h.root, ".ssh", "*.lock")); len(locks) != 0 {
 		t.Errorf("lock left behind: %v", locks)
+	}
+}
+
+// Closing while another call connects must not leave that connection running.
+func TestUnraidSSHCloseWaitsForAConnectingCall(t *testing.T) {
+	h := newSSHHarness(t, fixtureInventory)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Its command may find the connection closed again, so ignore the result.
+		h.run([]string{"FAKE_CONNECT_DELAY=1"}, "uptime")
+	}()
+	for start := time.Now(); len(h.masters()) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 20*time.Second {
+			t.Fatal("the first call never started to connect")
+		}
+	}
+	if out, exit := h.run(nil, "--close"); exit != 0 {
+		t.Errorf("--close: exit %d, output %q", exit, out)
+	}
+	<-done
+	if _, err := os.Stat(filepath.Join(h.root, "master")); !os.IsNotExist(err) {
+		t.Errorf("a connection is still open after --close: %v", err)
 	}
 }
 

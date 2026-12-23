@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -644,4 +645,26 @@ func buildTestContext(t *testing.T, ev *Evaluator, runID int64) EvalContext {
 		t.Fatalf("buildContext(%d): %v", runID, err)
 	}
 	return ec
+}
+
+// The Job is deleted while its run is being evaluated: nothing may be opened,
+// announced or refreshed for it afterwards (#989).
+func TestLifecyclePersistIgnoresADeletedJob(t *testing.T) {
+	d := openTestDB(t)
+	hub := &recordingBroadcaster{}
+	ev := newEvaluatorWithBroadcaster(d, hub, &Registry{}, NewFakeClock(time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)))
+	jobID, runID := seedJobAndRun(t, d)
+	a := makeTestAnomaly(jobID, runID, "size_bytes")
+	if err := d.DeleteJob(jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	ev.persist(a)
+
+	if _, err := d.GetOpenAnomalyByFingerprint(a.Fingerprint); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("open anomaly lookup = %v, want ErrNotFound", err)
+	}
+	if events := extractEventTypes(t, hub); len(events) != 0 {
+		t.Errorf("broadcast %v, want nothing", events)
+	}
 }

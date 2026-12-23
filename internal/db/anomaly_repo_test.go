@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 // makeAnomaly returns a minimal valid Anomaly for insertion.
@@ -27,6 +29,13 @@ func makeAnomaly(fingerprint string) Anomaly {
 	}
 }
 
+// insertAnomaly opens a after making sure that its Job or Destination exists.
+func insertAnomaly(t *testing.T, d *DB, a Anomaly) (bool, error) {
+	t.Helper()
+	testutil.EnsureScope(t, d, a.ScopeKind, a.ScopeID)
+	return d.InsertOpenAnomaly(a)
+}
+
 // TestAnomalyRepoInsertOpenIdempotent verifies that a second InsertOpenAnomaly
 // with the same fingerprint while one open row exists returns inserted=false,
 // and that after the first row is resolved a fresh insert with the same
@@ -38,7 +47,7 @@ func TestAnomalyRepoInsertOpenIdempotent(t *testing.T) {
 	a := makeAnomaly("fp-idempotent")
 
 	// First insert must succeed.
-	inserted, err := d.InsertOpenAnomaly(a)
+	inserted, err := insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("first insert error = %v", err)
 	}
@@ -47,7 +56,7 @@ func TestAnomalyRepoInsertOpenIdempotent(t *testing.T) {
 	}
 
 	// Second insert with same fingerprint while first is still open → conflict.
-	inserted2, err := d.InsertOpenAnomaly(a)
+	inserted2, err := insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("second insert (conflict) error = %v", err)
 	}
@@ -66,7 +75,7 @@ func TestAnomalyRepoInsertOpenIdempotent(t *testing.T) {
 	a2 := a
 	a2.JobRunID = &runID
 	a2.Severity = "info"
-	insertedWithRunID, err := d.InsertOpenAnomaly(a2)
+	insertedWithRunID, err := insertAnomaly(t, d, a2)
 	if err != nil {
 		t.Fatalf("insert with run ID error = %v", err)
 	}
@@ -86,7 +95,7 @@ func TestAnomalyRepoInsertOpenIdempotent(t *testing.T) {
 
 	// Now insert with the same fingerprint — should succeed.
 	a3 := makeAnomaly("fp-idempotent")
-	inserted3, err := d.InsertOpenAnomaly(a3)
+	inserted3, err := insertAnomaly(t, d, a3)
 	if err != nil {
 		t.Fatalf("insert after ack error = %v", err)
 	}
@@ -100,7 +109,7 @@ func TestAnomalyRepoInsertAndList(t *testing.T) {
 	d := setupTestDB(t)
 
 	a := makeAnomaly("fp-list-basic")
-	inserted, err := d.InsertOpenAnomaly(a)
+	inserted, err := insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -137,7 +146,7 @@ func TestAnomalyRepoGetAnomaly(t *testing.T) {
 	d := setupTestDB(t)
 
 	a := makeAnomaly("fp-get")
-	_, err := d.InsertOpenAnomaly(a)
+	_, err := insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -170,7 +179,7 @@ func TestAnomalyRepoRefreshOpenAnomaly(t *testing.T) {
 	a := makeAnomaly("fp-refresh")
 	firstExpected := 80.0
 	a.Expected = &firstExpected
-	_, err := d.InsertOpenAnomaly(a)
+	_, err := insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -239,7 +248,7 @@ func TestAnomalyRepoGetOpenAnomalyByFingerprint(t *testing.T) {
 
 	// After insert → returns the row.
 	a := makeAnomaly("fp-open-lookup")
-	_, err = d.InsertOpenAnomaly(a)
+	_, err = insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -268,7 +277,7 @@ func TestAnomalyRepoResolveAnomaliesAfterCleanRun(t *testing.T) {
 		a.ScopeID = jobID
 		a.JobRunID = &earlier
 		mutate(&a)
-		if _, err := d.InsertOpenAnomaly(a); err != nil {
+		if _, err := insertAnomaly(t, d, a); err != nil {
 			t.Fatalf("insert %s: %v", fp, err)
 		}
 	}
@@ -351,7 +360,7 @@ func TestAnomalyRepoResolveDestinationAnomaliesAfterPass(t *testing.T) {
 		a.ScopeKind = "destination"
 		a.ScopeID = destID
 		mutate(&a)
-		if _, err := d.InsertOpenAnomaly(a); err != nil {
+		if _, err := insertAnomaly(t, d, a); err != nil {
 			t.Fatalf("insert %s: %v", fp, err)
 		}
 	}
@@ -424,7 +433,7 @@ func TestAnomalyRepoAckAnomaly(t *testing.T) {
 	d := setupTestDB(t)
 
 	a := makeAnomaly("fp-ack")
-	_, err := d.InsertOpenAnomaly(a)
+	_, err := insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -484,7 +493,7 @@ func TestAnomalyRepoAckAnomalyMarkExpected(t *testing.T) {
 	d := setupTestDB(t)
 
 	a := makeAnomaly("fp-expected")
-	_, err := d.InsertOpenAnomaly(a)
+	_, err := insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -520,7 +529,7 @@ func TestAnomalyRepoBulkAckAnomalies(t *testing.T) {
 	ids := make([]int64, len(fps))
 	for i, fp := range fps {
 		a := makeAnomaly(fp)
-		_, err := d.InsertOpenAnomaly(a)
+		_, err := insertAnomaly(t, d, a)
 		if err != nil {
 			t.Fatalf("insert %s: %v", fp, err)
 		}
@@ -562,7 +571,7 @@ func TestAnomalyRepoListKeysetPagination(t *testing.T) {
 		a := makeAnomaly("fp-page-" + strconv.Itoa(i))
 		a.LastSeenAt = base.Add(time.Duration(i) * time.Minute)
 		a.FirstSeenAt = a.LastSeenAt
-		_, err := d.InsertOpenAnomaly(a)
+		_, err := insertAnomaly(t, d, a)
 		if err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}
@@ -616,7 +625,7 @@ func TestAnomalyRepoListFilters(t *testing.T) {
 		a.ScopeID = scopeID
 		a.LastSeenAt = seenAt
 		a.FirstSeenAt = seenAt
-		_, err := d.InsertOpenAnomaly(a)
+		_, err := insertAnomaly(t, d, a)
 		if err != nil {
 			t.Fatalf("insert %s: %v", fp, err)
 		}
@@ -715,7 +724,7 @@ func TestAnomalyRepoCursorRoundTrip(t *testing.T) {
 // returns an empty page rather than an error or repeated rows.
 func TestAnomalyRepoListLegacyCursorEndsList(t *testing.T) {
 	d := setupTestDB(t)
-	if _, err := d.InsertOpenAnomaly(makeAnomaly("fp-legacy")); err != nil {
+	if _, err := insertAnomaly(t, d, makeAnomaly("fp-legacy")); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	cursor := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10) + ":99"
@@ -748,7 +757,7 @@ func TestAnomalyRepoExpectedFloor(t *testing.T) {
 	// Insert an anomaly and mark it 'expected'.
 	a := makeAnomaly("fp-floor")
 	a.Observed = 50.0
-	_, err = d.InsertOpenAnomaly(a)
+	_, err = insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -764,7 +773,7 @@ func TestAnomalyRepoExpectedFloor(t *testing.T) {
 	// Now insert a second row for the same fingerprint (first is no longer open).
 	a2 := makeAnomaly("fp-floor")
 	a2.Observed = 75.0
-	_, err = d.InsertOpenAnomaly(a2)
+	_, err = insertAnomaly(t, d, a2)
 	if err != nil {
 		t.Fatalf("insert second: %v", err)
 	}
@@ -801,7 +810,7 @@ func TestAnomalyRepoMarkAnomalyNotified(t *testing.T) {
 	d := setupTestDB(t)
 
 	a := makeAnomaly("fp-notify")
-	_, err := d.InsertOpenAnomaly(a)
+	_, err := insertAnomaly(t, d, a)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -998,7 +1007,7 @@ func TestAnomalyRepoPruneOldAnomalies(t *testing.T) {
 		a.LastSeenAt = seenAt
 		a.FirstSeenAt = seenAt
 		a.JobRunID = runID
-		_, err := d.InsertOpenAnomaly(a)
+		_, err := insertAnomaly(t, d, a)
 		if err != nil {
 			t.Fatalf("insert %s: %v", fp, err)
 		}
@@ -1089,7 +1098,7 @@ func TestAnomalyRepoListOrder(t *testing.T) {
 		a := makeAnomaly(fp)
 		a.FirstSeenAt = base.Add(time.Duration(i) * time.Minute)
 		a.LastSeenAt = a.FirstSeenAt
-		if _, err := d.InsertOpenAnomaly(a); err != nil {
+		if _, err := insertAnomaly(t, d, a); err != nil {
 			t.Fatalf("insert %s: %v", fp, err)
 		}
 		row, err := d.GetOpenAnomalyByFingerprint(fp)

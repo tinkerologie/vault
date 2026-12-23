@@ -2,6 +2,7 @@ package anomaly
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 
@@ -51,6 +52,9 @@ func (e *Evaluator) persist(a Anomaly) {
 
 	// Already open — refresh and possibly escalate.
 	existing, err := e.db.GetOpenAnomalyByFingerprint(a.Fingerprint)
+	if errors.Is(err, db.ErrNotFound) {
+		return // its Job or Destination was deleted during this evaluation (#989)
+	}
 	if err != nil {
 		log.Printf("WARN anomaly: persist fetch existing %q: %v", a.Fingerprint, err)
 		return

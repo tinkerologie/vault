@@ -70,18 +70,24 @@ func scanAnomaly(scan func(...any) error) (Anomaly, error) {
 // InsertOpenAnomaly inserts a new open anomaly row.
 // The partial unique index (fingerprint WHERE state='open') prevents
 // duplicate open rows for the same fingerprint — a conflict returns
-// inserted=false with no error.
+// inserted=false with no error. So does a scope whose Job or Destination no
+// longer exists: an evaluation that began before the delete must not leave an
+// open anomaly behind after it (#989).
 func (d *DB) InsertOpenAnomaly(a Anomaly) (inserted bool, err error) {
 	res, err := d.Exec(
 		`INSERT INTO anomalies
 			(fingerprint, detector, severity, scope_kind, scope_id, metric,
 			 observed, expected, deviation, job_run_id,
 			 summary, details, state, first_seen_at, last_seen_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		 WHERE CASE ? WHEN 'job' THEN EXISTS (SELECT 1 FROM jobs WHERE id=?)
+		              WHEN 'destination' THEN EXISTS (SELECT 1 FROM storage_destinations WHERE id=?)
+		              ELSE 1 END
 		 ON CONFLICT(fingerprint) WHERE state='open' DO NOTHING`,
 		a.Fingerprint, a.Detector, a.Severity, a.ScopeKind, a.ScopeID, a.Metric,
 		a.Observed, a.Expected, a.Deviation, a.JobRunID,
 		a.Summary, a.Details, a.State, a.FirstSeenAt.UTC(), a.LastSeenAt.UTC(),
+		a.ScopeKind, a.ScopeID, a.ScopeID,
 	)
 	if err != nil {
 		return false, fmt.Errorf("insert open anomaly: %w", err)
@@ -252,6 +258,24 @@ func resolveOrphanAnomalies(ctx context.Context, q jobSQL) error {
 		return fmt.Errorf("resolve anomalies of deleted jobs and destinations: %w", err)
 	}
 	return nil
+}
+
+// deleteAndResolveAnomalies runs del and resolves the open Anomalies of the
+// Jobs it deleted, in one transaction.
+func (d *DB) deleteAndResolveAnomalies(del func(tx *sql.Tx) error) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
+
+	if err := del(tx); err != nil {
+		return err
+	}
+	if err := resolveOrphanAnomalies(context.Background(), tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // AckAnomaly acknowledges an open anomaly row. The state transition depends
