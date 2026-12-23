@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import { fade, fly } from 'svelte/transition'
   import { cubicOut } from 'svelte/easing'
   import { navigate } from '../lib/router.svelte.js'
@@ -305,6 +305,8 @@
       // re-fetches instead of showing stale prunable counts until remount.
       retentionSummary = null
       retentionError = false
+      retentionSettled = false
+      retentionReloads++
       error = ''
       outage = false
     } catch (e) {
@@ -636,48 +638,54 @@
   }
 
   // ── Lazily-loaded data for optional tiles (default-off, so fetched only when
-  // the user adds the tile). Each guards against duplicate in-flight loads. ──
+  // the user adds the tile). Each guards against duplicate in-flight loads and
+  // records that it settled, because an empty result is a result: asking again
+  // for it freezes the page in a loop (#990). ──
   /** @type {{ points: Array<{start: string, total_bytes: number}> } | null} */
   let trendData = $state(null)
   let trendLoading = $state(false)
-  // A failed optional load says so with a Retry instead of an empty state
-  // (#681), and stops the effect below from re-requesting it in a loop.
+  // A failed optional load says so with a Retry instead of an empty state (#681).
   let trendError = $state(false)
+  let trendSettled = false
   async function loadTrend() {
-    if (trendLoading || trendData || trendError) return
+    if (trendLoading || trendSettled) return
     trendLoading = true
-    try { trendData = await api.getHistoryTrend('30d') } catch { trendError = true } finally { trendLoading = false }
+    try { trendData = await api.getHistoryTrend('30d') } catch { trendError = true } finally { trendLoading = false; trendSettled = true }
   }
-  function retryTrend() { trendError = false; loadTrend() }
+  function retryTrend() { trendError = false; trendSettled = false; loadTrend() }
 
+  const dedupDestinations = $derived(storage.filter(s => s.dedup_enabled))
   /** @type {{ ratio: number, logical: number, physical: number } | null} */
   let dedupSummary = $state(null)
   let dedupLoading = $state(false)
   let dedupError = $state(false)
+  let dedupSettled = false
   async function loadDedup() {
-    if (dedupLoading || dedupSummary || dedupError) return
+    if (dedupLoading || dedupSettled) return
     dedupLoading = true
     try {
-      const dests = storage.filter(s => s.dedup_enabled)
+      const dests = dedupDestinations
       const stats = await Promise.all(dests.map(d => api.dedupStats(d.id).catch(() => null)))
       // Partial figures would understate the savings, so any failure is an error.
       if (stats.some(st => st === null)) { dedupError = true; return }
       let logical = 0, physical = 0
       for (const st of stats) { logical += st.logical_bytes || 0; physical += st.physical_bytes || 0 }
       dedupSummary = physical > 0 ? { ratio: logical / physical, logical, physical } : null
-    } catch { dedupError = true } finally { dedupLoading = false }
+    } catch { dedupError = true } finally { dedupLoading = false; dedupSettled = true }
   }
-  function retryDedup() { dedupError = false; loadDedup() }
+  function retryDedup() { dedupError = false; dedupSettled = false; loadDedup() }
 
+  const probedDestinations = $derived(storage.filter(s => s.capacity && s.capacity.total_bytes > 0))
   /** @type {{ name: string, days: number, perDay: number } | null} */
   let forecastSummary = $state(null)
   let forecastLoading = $state(false)
   let forecastError = $state(false)
+  let forecastSettled = false
   async function loadForecast() {
-    if (forecastLoading || forecastSummary || forecastError) return
+    if (forecastLoading || forecastSettled) return
     forecastLoading = true
     try {
-      const dests = storage.filter(s => s.capacity && s.capacity.total_bytes > 0)
+      const dests = probedDestinations
       const trajectories = await Promise.all(dests.map(d => api.getCapacityTrajectory(d.id).then(t => ({ d, t })).catch(() => null)))
       // A destination we couldn't read might be the one filling up first.
       if (trajectories.some(entry => entry === null)) { forecastError = true; return }
@@ -695,9 +703,9 @@
         if (!soonest || daysToFull < soonest.days) soonest = { name: entry.d.name, days: Math.round(daysToFull), perDay }
       }
       forecastSummary = soonest
-    } catch { forecastError = true } finally { forecastLoading = false }
+    } catch { forecastError = true } finally { forecastLoading = false; forecastSettled = true }
   }
-  function retryForecast() { forecastError = false; loadForecast() }
+  function retryForecast() { forecastError = false; forecastSettled = false; loadForecast() }
 
   // Jobs with any Long-Term Retention policy set — these get pruned on their next
   // run, so they drive the Retention tile. keep_* come with the jobs list.
@@ -722,8 +730,11 @@
   let retentionSummary = $state(null)
   let retentionLoading = $state(false)
   let retentionError = $state(false)
+  let retentionSettled = false
+  // Counts Dashboard reloads, each of which makes the prune counts stale.
+  let retentionReloads = $state(0)
   async function loadRetention() {
-    if (retentionLoading || retentionSummary || retentionError) return
+    if (retentionLoading || retentionSettled) return
     retentionLoading = true
     try {
       // Ask each policied job what its own policy would prune right now. The
@@ -738,9 +749,9 @@
       let prunable = 0, total = 0
       for (const r of results) { prunable += r.would_delete?.length || 0; total += r.total_restore_points || 0 }
       retentionSummary = { prunable, total }
-    } catch { retentionError = true } finally { retentionLoading = false }
+    } catch { retentionError = true } finally { retentionLoading = false; retentionSettled = true }
   }
-  function retryRetention() { retentionError = false; loadRetention() }
+  function retryRetention() { retentionError = false; retentionSettled = false; loadRetention() }
 
   // Offsite replication rollup for the Replication-status tile. replicationSources
   // is already loaded; no separate fetch. No lag field exists server-side, so we
@@ -763,11 +774,22 @@
   })
 
   // Trigger the lazy loaders whenever a tile that needs their data is present.
+  // The loaders run untracked: they read and write their own loading state, and
+  // tracking it would make this effect re-run itself forever (#990). Tiles that
+  // read Destinations wait for one to exist, so they never settle on the empty
+  // list the page starts with.
   $effect(() => {
-    if ((layout.order.includes('sizeTrend') || layout.order.includes('calendar')) && !trendData) loadTrend()
-    if (layout.order.includes('savings') && !dedupSummary) loadDedup()
-    if (layout.order.includes('forecast') && !forecastSummary) loadForecast()
-    if (layout.order.includes('retention') && !retentionSummary && jobsWithRetention.length) loadRetention()
+    const has = (id) => layout.order.includes(id)
+    const wantsTrend = has('sizeTrend') || has('calendar')
+    const wantsDedup = has('savings') && dedupDestinations.length > 0
+    const wantsForecast = has('forecast') && probedDestinations.length > 0
+    const wantsRetention = retentionReloads > 0 && has('retention') && jobsWithRetention.length > 0
+    untrack(() => {
+      if (wantsTrend) loadTrend()
+      if (wantsDedup) loadDedup()
+      if (wantsForecast) loadForecast()
+      if (wantsRetention) loadRetention()
+    })
   })
 
   const trendChange = $derived.by(() => {
