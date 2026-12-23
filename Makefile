@@ -12,7 +12,7 @@ GO_TEST_TIMEOUT := 20m
 
 # Go tools, pinned here only (#992). make, the pre-commit hooks, CI and the
 # Ansible build all run these copies, so a check gives one answer everywhere.
-GOLANGCI_LINT_VERSION := v2.15.0
+GOLANGCI_LINT_VERSION := v2.16.0
 GOSEC_VERSION := v2.31.0
 GOVULNCHECK_VERSION := v1.11.0
 GOIMPORTS_VERSION := v0.54.0

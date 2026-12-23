@@ -105,7 +105,7 @@ func TestRestoreDB_SuccessNoExistingDB(t *testing.T) {
 		t.Fatalf("copy db: %v", err)
 	}
 
-	// Pre-emptively delete the live DB file so the os.Stat(currentPath)
+	// Preemptively delete the live DB file so the os.Stat(currentPath)
 	// check fails and backupExists stays false.
 	currentPath := h.db.Path()
 	// Close h.db FIRST so we can safely remove the file. Then re-open it
