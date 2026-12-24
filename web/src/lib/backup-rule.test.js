@@ -4,12 +4,12 @@ import { backupRuleProgress } from './backup-rule.js'
 // 3-2-1 Backup Rule progress (#885). Without a chosen goal the card measures the
 // full rule, and it never reads "Met" while protection is unknown, zero, failing
 // or on unhealthy storage.
-const LOCAL = { id: 1, type: 'local' }
-const LOCAL2 = { id: 2, type: 'local' }
-const LOCAL3 = { id: 3, type: 'local' }
-const LOCAL4 = { id: 4, type: 'local' }
-const S3 = { id: 5, type: 's3' }
-const SFTP = { id: 6, type: 'sftp' }
+const LOCAL = { id: 1, type: 'local', offsite: false }
+const LOCAL2 = { id: 2, type: 'local', offsite: false }
+const LOCAL3 = { id: 3, type: 'local', offsite: false }
+const LOCAL4 = { id: 4, type: 'local', offsite: false }
+const S3 = { id: 5, type: 's3', offsite: true }
+const SFTP = { id: 6, type: 'sftp', offsite: true }
 const jobsFor = (...dests) => dests.map((d, i) => ({ id: i + 1, enabled: true, storage_dest_id: d.id }))
 const FULL = { storage: [LOCAL, S3, SFTP], jobs: jobsFor(LOCAL, S3, SFTP) }
 
@@ -33,6 +33,33 @@ describe('backupRuleProgress', () => {
   it('counts only destinations an enabled job writes to', () => {
     const jobs = [...jobsFor(LOCAL), { id: 9, enabled: false, storage_dest_id: S3.id }]
     expect(backupRuleProgress({ storage: [LOCAL, S3], jobs, protectedCount: 1 }).label).toBe('0/3 · no offsite copy')
+  })
+
+  it('counts the Secondary Destinations of an enabled job (#1019)', () => {
+    const job = { id: 1, enabled: true, storage_dest_id: LOCAL.id, secondary_destinations: [{ storage_dest_id: S3.id }] }
+    const input = { storage: [LOCAL, S3], goalSetting: 'offsite', protectedCount: 1 }
+    expect(backupRuleProgress({ ...input, jobs: [job] }).state).toBe('met')
+    expect(backupRuleProgress({ ...input, goalSetting: '', jobs: [job] }).label).toBe('2/3 · only 2 copies')
+    expect(backupRuleProgress({ ...input, jobs: [{ ...job, enabled: false }] }).metCount).toBe(0)
+  })
+
+  it('counts a Destination shared by several jobs once', () => {
+    const jobs = [LOCAL, S3].map((d, i) => ({ id: i, enabled: true, storage_dest_id: d.id, secondary_destinations: [{ storage_dest_id: SFTP.id }] }))
+    expect(backupRuleProgress({ storage: [LOCAL, S3, SFTP], jobs, protectedCount: 1 }).state).toBe('met')
+    expect(backupRuleProgress({ storage: [LOCAL, SFTP], jobs, protectedCount: 1 }).label).toBe('2/3 · only 2 copies')
+  })
+
+  it('uses the effective offsite classification, not the Destination type (#1019)', () => {
+    const nas = { id: 7, type: 'nfs', counts_as_offsite: false, offsite: false }
+    const usb = { id: 8, type: 'local', counts_as_offsite: true, offsite: true }
+    const progress = (...dests) => backupRuleProgress({ storage: dests, jobs: jobsFor(...dests), goalSetting: 'offsite', protectedCount: 1 })
+    // A NAS set to not count as offsite is an on-site copy, on a second medium.
+    expect(progress(LOCAL, nas).label).toBe('1/2 · no offsite copy')
+    expect(backupRuleProgress({ storage: [LOCAL, nas], jobs: jobsFor(LOCAL, nas), protectedCount: 1 }).label).toBe('1/3 · no offsite copy')
+    expect(progress(nas, S3).state).toBe('met')
+    // A rotated drive that counts as offsite is not also the local copy.
+    expect(progress(LOCAL, usb).state).toBe('met')
+    expect(progress(usb).label).toBe('1/2 · no local copy')
   })
 
   it('counts replication sources as an offsite network copy', () => {

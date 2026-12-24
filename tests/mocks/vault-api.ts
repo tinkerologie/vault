@@ -1619,9 +1619,6 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           stage_beside_destination: !!payload.stage_beside_destination,
           counts_as_offsite: typeof payload.counts_as_offsite === 'boolean' ? payload.counts_as_offsite : null,
           health_check_on_demand: !!payload.health_check_on_demand,
-          offsite: typeof payload.counts_as_offsite === 'boolean'
-            ? payload.counts_as_offsite
-            : ['s3', 'sftp', 'webdav', 'smb', 'nfs'].includes(payload.type),
           capacity: mockCapacity(4000000000000, 1000000000000),
         };
         storageList.push(createdStorage);

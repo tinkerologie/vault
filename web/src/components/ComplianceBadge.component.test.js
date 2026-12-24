@@ -66,7 +66,7 @@ describe('ComplianceBadge header', () => {
 // or on unhealthy storage.
 describe('ComplianceBadge progress states', () => {
   const FULL = {
-    storage: [{ id: 1, type: 'local' }, { id: 2, type: 's3' }, { id: 3, type: 'sftp' }],
+    storage: [{ id: 1, type: 'local' }, { id: 2, type: 's3', offsite: true }, { id: 3, type: 'sftp', offsite: true }],
     jobs: [1, 2, 3].map((id) => ({ id, enabled: true, storage_dest_id: id })),
   }
   const expand = async () => {
