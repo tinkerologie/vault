@@ -84,14 +84,18 @@ func writeEffectiveListing(srcPath, archivePath string, exclusions, skipped []st
 		if info.Mode()&(os.ModeSocket|os.ModeCharDevice|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			return nil
 		}
-		idx.Files = append(idx.Files, TarIndexEntry{
+		entry := TarIndexEntry{
 			Path:      slashRel,
 			Size:      info.Size(),
 			Mode:      listingMode(info),
 			ModTime:   listingModTime(info),
 			IsDir:     info.IsDir(),
 			IsSymlink: info.Mode()&os.ModeSymlink != 0,
-		})
+		}
+		if uid, gid := fileOwner(info); uid >= 0 && gid >= 0 {
+			entry.UID, entry.GID = &uid, &gid
+		}
+		idx.Files = append(idx.Files, entry)
 		if _, snap := snapshots[slashRel]; snap && !info.IsDir() {
 			idx.Files[len(idx.Files)-1].SQLiteSnapshot = true
 		}

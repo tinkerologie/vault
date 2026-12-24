@@ -624,7 +624,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		sub, snapshotted := sqlite.substitute(p)
 		if parent != nil && hasChangedSince && !snapshotted && !info.ModTime().After(changedSince) {
 			if pe, ok := parent.Files[rel]; ok && (!pe.SQLiteSnapshot || sqlite.carriedSnapshot(p)) {
-				m.Files[rel] = pe
+				m.Files[rel] = carriedEntry(pe, entry)
 				counter.addBytes(info.Size())
 				counter.addFile()
 				return nil

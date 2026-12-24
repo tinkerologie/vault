@@ -202,6 +202,17 @@ func setManifestOwner(entry *dedup.ManifestEntry, info os.FileInfo) {
 	entry.GID = &gid
 }
 
+// carriedEntry is the parent's entry for a file whose content did not change,
+// with the mode and owner of this run: a chmod or chown leaves the modification
+// time alone. An owner that now does not know keeps the parent's.
+func carriedEntry(parent, now dedup.ManifestEntry) dedup.ManifestEntry {
+	parent.Mode = now.Mode
+	if now.UID != nil && now.GID != nil {
+		parent.UID, parent.GID = now.UID, now.GID
+	}
+	return parent
+}
+
 // volumePointerEntry builds the synthetic `__vol__<destination>` manifest entry
 // that points at a volume's own sub-manifest, carrying the mount root's mode
 // and ownership. The sub-manifest describes the volume's contents but never
