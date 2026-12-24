@@ -1594,7 +1594,7 @@ func (h *JobHandler) RestorePointPreflight(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	respondJSON(w, http.StatusOK, h.runner.PreflightRestore(scope.job, scope.point, scope.opts))
+	respondJSON(w, http.StatusOK, h.runner.PreflightRestoreContext(r.Context(), scope.job, scope.point, scope.opts))
 }
 
 // RestorePointWriteTargets lists the exact host paths each selected

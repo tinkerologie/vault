@@ -1298,31 +1298,7 @@ func OpenDedupRepoWithFallback(d *db.DB, adapter storage.Adapter, destID int64, 
 // OpenDedupRepoWithFallbackContext is the context-aware form of
 // OpenDedupRepoWithFallback, propagating ctx to automatic index rebuilds.
 func OpenDedupRepoWithFallbackContext(ctx context.Context, d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
-	repo, err := dedup.OpenRepoContext(ctx, d, adapter, destID, serverKey)
-	if err == nil || !errors.Is(err, dedup.ErrServerKeyMismatch) {
-		return repo, err
-	}
-	var candidates []string
-	for _, p := range passphrases {
-		if p != "" && !slices.Contains(candidates, p) {
-			candidates = append(candidates, p)
-		}
-	}
-	if len(candidates) == 0 {
-		// Opens nothing, but tells a missing passphrase from a missing escrow.
-		candidates = []string{""}
-	}
-	var escrowErr error
-	for _, p := range candidates {
-		repo, escrowErr = dedup.OpenRepoFromEscrowContext(ctx, d, adapter, destID, p)
-		if escrowErr == nil {
-			return repo, nil
-		}
-		if !errors.Is(escrowErr, dedup.ErrPassphraseMismatch) {
-			break // another passphrase cannot help
-		}
-	}
-	return nil, fmt.Errorf("%w; backup-passphrase escrow: %w", err, escrowErr)
+	return dedup.OpenRepoWithFallbackContext(ctx, d, adapter, destID, serverKey, passphrases...)
 }
 
 // dedupOpenError explains a failed open to the person who started a restore or
