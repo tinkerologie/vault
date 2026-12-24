@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"path"
 	"strings"
 	"unicode/utf8"
 )
@@ -136,12 +136,16 @@ var ErrInvalidLinks = errors.New("manifest has an invalid symbolic link record")
 // relative path inside the item, and must not also be a file or directory, or
 // a parent of one. It does not judge targets, because what is safe depends on
 // where, and whether, the link is recreated. A manifest without links passes.
+//
+// Manifest paths are Linux paths wherever they are read (`vault recover` runs
+// on Windows), so the rules are those of package path, not of this system.
 func (m Manifest) ValidateLinks() error {
 	if len(m.Links) == 0 {
 		return nil
 	}
 	for p := range m.Links {
-		if p == "." || strings.ContainsRune(p, 0) || !filepath.IsLocal(p) || filepath.Clean(p) != p {
+		if p == "." || p == ".." || strings.HasPrefix(p, "../") || path.IsAbs(p) ||
+			strings.ContainsRune(p, 0) || path.Clean(p) != p {
 			return fmt.Errorf("%w: path %q is not inside the item", ErrInvalidLinks, p)
 		}
 		if parent, ok := m.linkAbove(p); ok {
@@ -149,7 +153,7 @@ func (m Manifest) ValidateLinks() error {
 		}
 	}
 	for p := range m.Files {
-		clean := filepath.Clean(p)
+		clean := path.Clean(p)
 		if _, ok := m.Links[clean]; ok {
 			return fmt.Errorf("%w: %q is both a link and a file or directory", ErrInvalidLinks, p)
 		}
@@ -162,7 +166,7 @@ func (m Manifest) ValidateLinks() error {
 
 // linkAbove returns the link that is a strict parent of the clean path p.
 func (m Manifest) linkAbove(p string) (string, bool) {
-	for dir := filepath.Dir(p); dir != p; p, dir = dir, filepath.Dir(dir) {
+	for dir := path.Dir(p); dir != p; p, dir = dir, path.Dir(dir) {
 		if _, ok := m.Links[dir]; ok {
 			return dir, true
 		}
