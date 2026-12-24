@@ -267,6 +267,7 @@ export const mockRestorePointContents = (item: string) => ({
   files: [
     { path: 'config/settings.xml', size: 2048, mode: '0644', modtime: '2026-10-01T02:00:00Z', is_dir: false },
     { path: 'config/database.db', size: 1048576, mode: '0644', modtime: '2026-10-01T02:00:00Z', is_dir: false },
+    { path: 'config/current.log', size: 0, mode: '0777', modtime: '2026-10-01T02:00:00Z', is_symlink: true },
   ],
 });
 

@@ -64,6 +64,18 @@ describe('FileTree (#703)', () => {
     expect(screen.getByRole('treeitem', { name: /^notes\.txt / }).getAttribute('aria-checked')).toBe('false')
   })
 
+  it('names a symbolic link in text, not by its icon or colour alone (#1009)', () => {
+    const model = createFileTreeModel([
+      { path: 'current.txt', size: 0, is_symlink: true },
+      { path: 'empty.txt', size: 0 },
+    ])
+    render(FileTree, { model })
+    const link = screen.getByRole('treeitem', { name: /^current\.txt Symbolic link$/ })
+    const file = screen.getByRole('treeitem', { name: /^empty\.txt 0 B$/ })
+    expect(link.querySelector('[data-icon="link"]')).toBeTruthy()
+    expect(file.querySelector('[data-icon="link"]')).toBeNull()
+  })
+
   it('filters and says when nothing matches', async () => {
     const { rerender } = render(FileTree, { model: files(), search: 'b.txt' })
     expect(screen.getAllByRole('treeitem').map((i) => i.title)).toEqual(['config', 'config/b.txt'])

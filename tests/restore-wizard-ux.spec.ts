@@ -63,11 +63,11 @@ test.describe('Going back keeps chosen restore points and options (#702)', () =>
     await page.locator('summary', { hasText: 'plex' }).click();
     await page.getByRole('button', { name: 'Expand all' }).click();
     await page.getByRole('treeitem', { name: /settings\.xml/ }).click();
-    await expect(page.getByText('1 of 2 files selected')).toBeVisible();
+    await expect(page.getByText('2 of 3 files selected')).toBeVisible();
 
     await page.getByRole('button', { name: 'Back to restore points' }).click();
     await dockerPoint(page).click();
-    await expect(page.getByText('1 of 2 files selected')).toBeVisible();
+    await expect(page.getByText('2 of 3 files selected')).toBeVisible();
     await expect(page.getByTestId('restore-state-notice')).toHaveCount(0);
   });
 
@@ -79,7 +79,7 @@ test.describe('Going back keeps chosen restore points and options (#702)', () =>
     await pickItems(page, /plex/i);
     await dockerPoint(page).click();
     await page.locator('summary', { hasText: 'plex' }).click();
-    await expect(page.getByText('All 2 files selected').first()).toBeVisible();
+    await expect(page.getByText('All 3 files selected').first()).toBeVisible();
     await page.getByRole('button', { name: 'Back to restore points' }).click();
     await page.getByRole('button', { name: /^Restore point .*Docker & Appdata/ }).nth(1).click();
     await expect(page.getByTestId('restore-state-notice')).toHaveText(

@@ -22,7 +22,7 @@ function splitSegments(path) {
 }
 
 /**
- * @param {Array<{ path: string, size?: number, is_dir?: boolean }> | null | undefined} files
+ * @param {Array<{ path: string, size?: number, is_dir?: boolean, is_symlink?: boolean }> | null | undefined} files
  */
 export function createFileTreeModel(files) {
   // 1. Build a nested map of the listing.
@@ -41,11 +41,12 @@ export function createFileTreeModel(files) {
       let child = node.children.get(seg)
       if (!child) {
         const dir = !last || explicitDir
-        child = { name: seg, path, isDir: dir, size: dir ? 0 : Number(f.size) || 0, children: dir ? new Map() : null }
+        child = { name: seg, path, isDir: dir, isLink: !dir && Boolean(f.is_symlink), size: dir ? 0 : Number(f.size) || 0, children: dir ? new Map() : null }
         node.children.set(seg, child)
       } else if (!last && !child.isDir) {
         // A path used both as a file and a folder: treat it as a folder.
         child.isDir = true
+        child.isLink = false
         child.children = new Map()
         child.size = 0
       }
@@ -74,6 +75,7 @@ export function createFileTreeModel(files) {
   const path = new Array(n)
   const lowerPath = new Array(n)
   const isDir = new Uint8Array(n)
+  const isLink = new Uint8Array(n)
   const size = new Float64Array(n)
   const depth = new Uint16Array(n)
   const parent = new Int32Array(n)
@@ -89,6 +91,7 @@ export function createFileTreeModel(files) {
     path[i] = node.path
     lowerPath[i] = node.path.toLowerCase()
     isDir[i] = node.isDir ? 1 : 0
+    isLink[i] = node.isLink ? 1 : 0
     size[i] = node.isDir ? 0 : node.size
     depth[i] = d
     parent[i] = p
@@ -180,6 +183,8 @@ export function createFileTreeModel(files) {
     name,
     path,
     isDir,
+    /** 1 for a symbolic link, which is a leaf like a file. */
+    isLink,
     size,
     depth,
     parent,
