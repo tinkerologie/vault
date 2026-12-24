@@ -144,6 +144,53 @@ func (f *fuseFile) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off 
 	return fuse.ReadResultData(dest[:n]), fs.OK
 }
 
+// maxLinkTarget is Linux's limit for a link target (PATH_MAX less the NUL).
+const maxLinkTarget = 4095
+
+// fuseLink shows a symbolic link with its recorded target. Vault only hands
+// the target out as text: resolving it is up to whoever reads the mount.
+type fuseLink struct {
+	fs.Inode
+	target     string
+	modTime    time.Time
+	onActivity func()
+}
+
+var _ fs.NodeGetattrer = (*fuseLink)(nil)
+var _ fs.NodeReadlinker = (*fuseLink)(nil)
+var _ fs.NodeAccesser = (*fuseLink)(nil)
+
+func (l *fuseLink) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	if l.onActivity != nil {
+		l.onActivity()
+	}
+	out.Mode = 0777 | syscall.S_IFLNK
+	out.Size = uint64(len(l.target))
+	out.Mtime = uint64(l.modTime.Unix())
+	out.Atime = out.Mtime
+	out.Ctime = out.Mtime
+	return fs.OK
+}
+
+func (l *fuseLink) Access(ctx context.Context, mask uint32) syscall.Errno {
+	if mask&2 != 0 {
+		return syscall.EROFS
+	}
+	return fs.OK
+}
+
+// Readlink fails for a target that no filesystem can hold. Only a damaged or
+// tampered backup has one, and the kernel could show a different target.
+func (l *fuseLink) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
+	if l.onActivity != nil {
+		l.onActivity()
+	}
+	if l.target == "" || len(l.target) > maxLinkTarget || strings.ContainsRune(l.target, 0) {
+		return nil, syscall.EIO
+	}
+	return []byte(l.target), fs.OK
+}
+
 func getOrCreateDir(ctx context.Context, parent *fs.Inode, dirName string, modTime time.Time, onActivity func()) *fs.Inode {
 	if ch := parent.GetChild(dirName); ch != nil {
 		return ch
@@ -188,18 +235,64 @@ func addFileToTree(ctx context.Context, parent *fs.Inode, relPath string, reader
 	curr.AddChild(fileName, ch, true)
 }
 
-// populateManifestTree maps manifest files and sub-manifests under rootDir.
+// pendingLink is a manifest link that waits until all files and directories
+// of its item are in the tree.
+type pendingLink struct {
+	root *fs.Inode // the item or volume the path is relative to
+	path string    // accepted by ValidateLinks
+	link dedup.ManifestLink
+}
+
+// addLinkToTree adds a link unless something is already at its path. In a
+// container that is another volume or file mounted over the link, and the
+// container sees the mount.
+func addLinkToTree(ctx context.Context, l pendingLink, onActivity func()) {
+	modTime := parseModTime(l.link.ModTime)
+	parts := strings.Split(l.path, "/")
+	curr := l.root
+	for _, part := range parts[:len(parts)-1] {
+		if curr = getOrCreateDir(ctx, curr, part, modTime, onActivity); !curr.IsDir() {
+			return
+		}
+	}
+	node := &fuseLink{target: l.link.Target, modTime: modTime, onActivity: onActivity}
+	ch := curr.NewPersistentInode(ctx, node, fs.StableAttr{Mode: syscall.S_IFLNK})
+	curr.AddChild(parts[len(parts)-1], ch, false)
+}
+
+// parseModTime reads a manifest time, or returns now when it has none.
+func parseModTime(recorded string) time.Time {
+	if t, err := time.Parse(time.RFC3339, recorded); err == nil && !t.IsZero() {
+		return t
+	}
+	return time.Now()
+}
+
+// populateManifestTree maps a manifest and its sub-manifests under rootDir.
+// Links come last, so nothing is ever placed below one.
 func populateManifestTree(ctx context.Context, repo *dedup.Repo, cache *ChunkCache, rootDir *fs.Inode, m dedup.Manifest, onActivity func()) error {
+	links, err := populateManifestFiles(ctx, repo, cache, rootDir, m, onActivity)
+	if err != nil {
+		return err
+	}
+	for _, l := range links {
+		addLinkToTree(ctx, l, onActivity)
+	}
+	return nil
+}
+
+// populateManifestFiles adds the files and directories of a manifest and its
+// sub-manifests, and returns their links.
+func populateManifestFiles(ctx context.Context, repo *dedup.Repo, cache *ChunkCache, rootDir *fs.Inode, m dedup.Manifest, onActivity func()) ([]pendingLink, error) {
+	if err := m.ValidateLinks(); err != nil {
+		return nil, fmt.Errorf("mount: %w", err)
+	}
+	links := make([]pendingLink, 0, len(m.Links))
+	for p, link := range m.Links {
+		links = append(links, pendingLink{root: rootDir, path: p, link: link})
+	}
 	for key, entry := range m.Files {
-		var modTime time.Time
-		if entry.ModTime != "" {
-			if t, err := time.Parse(time.RFC3339, entry.ModTime); err == nil {
-				modTime = t
-			}
-		}
-		if modTime.IsZero() {
-			modTime = time.Now()
-		}
+		modTime := parseModTime(entry.ModTime)
 
 		// Check for container volume mount points: __vol__<dest>
 		if after, ok := strings.CutPrefix(key, "__vol__"); ok {
@@ -209,11 +302,13 @@ func populateManifestTree(ctx context.Context, repo *dedup.Repo, cache *ChunkCac
 			if len(entry.Chunks) > 0 {
 				subM, err := repo.GetManifest(entry.Chunks[0])
 				if err != nil {
-					return fmt.Errorf("mount: get sub-manifest for %s: %w", dest, err)
+					return nil, fmt.Errorf("mount: get sub-manifest for %s: %w", dest, err)
 				}
-				if err := populateManifestTree(ctx, repo, cache, volDir, subM, onActivity); err != nil {
-					return err
+				subLinks, err := populateManifestFiles(ctx, repo, cache, volDir, subM, onActivity)
+				if err != nil {
+					return nil, fmt.Errorf("volume %s: %w", dest, err)
 				}
+				links = append(links, subLinks...)
 			}
 			continue
 		}
@@ -224,7 +319,7 @@ func populateManifestTree(ctx context.Context, repo *dedup.Repo, cache *ChunkCac
 			dest = strings.TrimPrefix(dest, "/")
 			reader, err := NewFileReader(repo, entry, cache)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			addFileToTree(ctx, rootDir, dest, reader, modTime, entry.Mode, onActivity)
 			continue
@@ -236,12 +331,12 @@ func populateManifestTree(ctx context.Context, repo *dedup.Repo, cache *ChunkCac
 		} else {
 			reader, err := NewFileReader(repo, entry, cache)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			addFileToTree(ctx, rootDir, key, reader, modTime, entry.Mode, onActivity)
 		}
 	}
-	return nil
+	return links, nil
 }
 
 // fuseServer is the subset of *fuse.Server this package drives. It exists only
