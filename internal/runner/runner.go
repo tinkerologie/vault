@@ -6867,9 +6867,11 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		parentStoragePath string
 	}
 	seededJobs := map[int64]bool{}
-	// createdJobItems holds, per Job this import created, the items it has
-	// (by type and name).
-	createdJobItems := map[int64]map[[2]string]bool{}
+	// importedPoints holds the Restore Points an earlier import created.
+	importedPoints := map[int64]bool{}
+	// knownItems holds, per Job that an import created and nobody has saved
+	// since, the items not to add to it (by type and name).
+	knownItems := map[int64]map[[2]string]bool{}
 	pathToRP := map[importRPKey]int64{}
 	parentByRPID := map[int64]int64{}
 	var pendingLinks []pendingImportParent
@@ -6945,27 +6947,12 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			jobIsNew = true
 		}
 
-		// Recreate JobItems so the restore wizard can list items.
-		// Only populate jobs this import created; if the job already
-		// existed locally, trust the user's current configuration. Every
-		// manifest adds its items: a cancelled run's manifest lists only
-		// the items it delivered, so the oldest may not name them all.
+		// Recreate JobItems so the restore wizard can list items. Every
+		// manifest adds its items: a cancelled run's manifest lists only the
+		// items it delivered, so the oldest may not name them all.
 		if jobIsNew {
-			createdJobItems[job.ID] = map[[2]string]bool{}
-		}
-		if have, created := createdJobItems[job.ID]; created {
-			itemRows := buildImportJobItems(b)
-			for _, item := range itemRows {
-				key := [2]string{item.ItemType, item.ItemName}
-				if have[key] {
-					continue
-				}
-				have[key] = true
-				item.JobID = job.ID
-				if _, err := r.db.AddJobItem(item); err != nil {
-					log.Printf("runner: import: failed to add item %q for job %q: %v", item.ItemName, jobName, err)
-				}
-			}
+			knownItems[job.ID] = map[[2]string]bool{}
+			r.addImportedJobItems(job, b, knownItems[job.ID])
 		}
 
 		// Seed existing restore points for this job on this destination once so
@@ -6978,7 +6965,15 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				log.Printf("runner: import: skipping %q: list restore points of job %q: %v", storagePath, jobName, listErr)
 				continue
 			}
+			var earlier []importedPoint
 			for _, erp := range existingRPs {
+				if p := importedPointFrom(erp); p.Imported {
+					earlier = append(earlier, p)
+					importedPoints[erp.ID] = true
+					if erp.ParentRestorePointID == 0 && p.ParentPath != "" {
+						pendingLinks = append(pendingLinks, pendingImportParent{rpID: erp.ID, jobID: job.ID, parentStoragePath: p.ParentPath})
+					}
+				}
 				pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
 				if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
 					pathToRP[importRPKey{jobID: job.ID, storagePath: norm}] = erp.ID
@@ -6988,8 +6983,20 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				}
 			}
 			seededJobs[job.ID] = true
+			if !jobIsNew {
+				if known, ok := r.importedJobItems(job, earlier); ok {
+					knownItems[job.ID] = known
+				}
+			}
 		}
-		if _, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
+		if known, ok := knownItems[job.ID]; ok {
+			r.addImportedJobItems(job, b, known)
+		}
+		if existing, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
+			// An import by an earlier release did not note the parent.
+			if importedPoints[existing] && parentByRPID[existing] == 0 && cand.parentStoragePath != "" && importedManifestHasClassicItems(b, importedItemManifests(b)) {
+				pendingLinks = append(pendingLinks, pendingImportParent{rpID: existing, jobID: job.ID, parentStoragePath: cand.parentStoragePath})
+			}
 			cand.outcome.succeed(ImportStatusAlreadyImported)
 			continue
 		}
@@ -7041,14 +7048,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		// restore path's resolveManifestID lookup succeeds for imported
 		// dedup restore points. Without this, the row would appear in the
 		// UI but restore would fail (chunks unreachable, IDs lost).
-		itemManifests := map[string]string{}
-		if v, ok := b["item_manifests"].(map[string]any); ok {
-			for name, raw := range v {
-				if hexID, ok := raw.(string); ok && hexID != "" {
-					itemManifests[name] = hexID
-				}
-			}
-		}
+		itemManifests := importedItemManifests(b)
 
 		// Reconnect parent links when this manifest contains at least one
 		// classic (non-dedup) item (for example classic containers, folders,
@@ -7081,6 +7081,12 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if parentID > 0 {
 			rpMeta["parent_restore_point_id"] = parentID
+		}
+		if hasClassicItems && cand.parentStoragePath != "" {
+			rpMeta[importMetaParentPath] = cand.parentStoragePath
+		}
+		if _, ok := knownItems[job.ID]; ok {
+			rpMeta[importMetaCreatedJob] = true
 		}
 		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
 			rpMeta["item_sizes"] = v
@@ -7150,8 +7156,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		cand.outcome.succeed(ImportStatusImported)
 	}
 
-	// Second pass for dependent steps whose parent was imported later in the
-	// same batch (e.g. equal timestamps with non-chronological folder names).
+	// Second pass for dependent steps whose parent was imported later, in this
+	// batch (e.g. equal timestamps with non-chronological folder names) or in
+	// another import than the step.
 	for _, pending := range pendingLinks {
 		pid, ok := pathToRP[importRPKey{jobID: pending.jobID, storagePath: pending.parentStoragePath}]
 		if !ok || pid <= 0 || pid == pending.rpID {
@@ -7187,6 +7194,20 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	}
 
 	return result, nil
+}
+
+// importedItemManifests returns the dedup manifest ID of each item that an
+// import manifest names.
+func importedItemManifests(b map[string]any) map[string]string {
+	out := map[string]string{}
+	if v, ok := b["item_manifests"].(map[string]any); ok {
+		for name, raw := range v {
+			if hexID, ok := raw.(string); ok && hexID != "" {
+				out[name] = hexID
+			}
+		}
+	}
+	return out
 }
 
 // buildImportJobItems extracts JobItem rows from an import manifest. It
