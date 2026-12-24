@@ -1924,6 +1924,7 @@
       "body": {
         "items": ["docs"]
       },
+      "optional_paths": ["checks[].code"],
       "shape": {
         "checks": [
           {

@@ -324,7 +324,8 @@ func endpointCases() []endpointCase {
 
 		// Writes whose responses the Web UI reads.
 		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight", url: "/api/v1/jobs/1/restore-points/1/preflight", body: map[string]any{"items": []string{"contract-folder"}}},
-		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight [locked repository]", url: "/api/v1/jobs/2/restore-points/4/preflight", body: map[string]any{"items": []string{"docs"}}},
+		// Only the decryptable check carries a code.
+		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight [locked repository]", url: "/api/v1/jobs/2/restore-points/4/preflight", body: map[string]any{"items": []string{"docs"}}, optional: []string{"checks[].code"}},
 		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets", url: "/api/v1/jobs/1/restore-points/1/write-targets", body: map[string]any{"items": []string{"plex"}}, optional: []string{"items[].reason"}},
 		{name: "POST /api/v1/jobs/{id}/drills [nothing to drill]", url: "/api/v1/jobs/1/drills", body: map[string]any{}, status: http.StatusUnprocessableEntity},
 		{name: "POST /api/v1/storage/test [unreachable]", url: "/api/v1/storage/test", body: map[string]any{"type": "local", "config": `{"path":"/nonexistent/contract"}`}},

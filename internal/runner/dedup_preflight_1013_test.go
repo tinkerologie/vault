@@ -210,3 +210,13 @@ func TestPreflightDoesNotShowPassphrase(t *testing.T) {
 		}
 	}
 }
+
+// Older Restore Points hold one row-level manifest and no list of items.
+func TestPreflightOlderDeduplicatedRestorePoint(t *testing.T) {
+	stubFreeSpace(t, 1<<40)
+	f := newRecovered1012(t, otherServerKey())
+	f.rp.Metadata, f.rp.ManifestID = "", bytes.Repeat([]byte{0xab}, 32)
+	if c := checkByID(f.preflight(t, ""), "decryptable"); c.Status != "fail" || c.Code != "passphrase_required" {
+		t.Errorf("decryptable = %+v, want passphrase_required", c)
+	}
+}

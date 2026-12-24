@@ -2,10 +2,12 @@ package dedup
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 // callCounter counts every storage call by operation and path.
@@ -72,5 +74,83 @@ func TestOversizedEscrowIsRefused(t *testing.T) {
 	_, err := CheckUnlock(t.Context(), r.adapter, bytes.Repeat([]byte{0x7a}, SecretSize), "pw")
 	if !errors.Is(err, ErrServerKeyMismatch) || !strings.Contains(err.Error(), "too large") {
 		t.Errorf("err = %v, want a size error", err)
+	}
+}
+
+// cancelAfterEscrow ends the request once the recovery copy was read.
+type cancelAfterEscrow struct {
+	*FakeAdapter
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterEscrow) Read(p string) (io.ReadCloser, error) {
+	rc, err := c.FakeAdapter.Read(p)
+	if p == escrowPath {
+		body, readErr := io.ReadAll(rc)
+		_ = rc.Close()
+		c.cancel()
+		return io.NopCloser(bytes.NewReader(body)), errors.Join(err, readErr)
+	}
+	return rc, err
+}
+
+// brokenEscrow fails while the recovery copy is being read.
+type brokenEscrow struct{ *FakeAdapter }
+
+func (b brokenEscrow) Read(p string) (io.ReadCloser, error) {
+	if p == escrowPath {
+		return io.NopCloser(iotest.ErrReader(errInjected)), nil
+	}
+	return b.FakeAdapter.Read(p)
+}
+
+func TestCheckUnlockStopsEarly(t *testing.T) {
+	r, _, cleanup := newTestRepo(t)
+	defer cleanup()
+	if _, err := r.EnsurePassphraseEscrow("pw"); err != nil {
+		t.Fatal(err)
+	}
+	fake := r.adapter.(*FakeAdapter)
+	otherKey := bytes.Repeat([]byte{0x7a}, SecretSize)
+
+	ended, end := context.WithCancel(t.Context())
+	end()
+	if _, err := CheckUnlock(ended, fake, otherKey, "pw"); !errors.Is(err, context.Canceled) {
+		t.Errorf("ended request: %v", err)
+	}
+	// A client that gave up costs no key derivation.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, err := CheckUnlock(ctx, cancelAfterEscrow{fake, cancel}, otherKey, "pw"); !errors.Is(err, context.Canceled) {
+		t.Errorf("request ended during the check: %v", err)
+	}
+	if _, err := CheckUnlock(t.Context(), brokenEscrow{fake}, otherKey, "pw"); !errors.Is(err, errInjected) || !errors.Is(err, ErrServerKeyMismatch) {
+		t.Errorf("unreadable recovery copy: %v", err)
+	}
+}
+
+// Only opening rebuilds the index, so only opening can fail on it.
+func TestFallbackReportsFailedIndexRebuild(t *testing.T) {
+	r, serverKey, cleanup := newTestRepo(t)
+	defer cleanup()
+	if _, err := r.EnsurePassphraseEscrow("pw"); err != nil {
+		t.Fatal(err)
+	}
+	a := &autoRebuildListErrAdapter{FakeAdapter: r.adapter.(*FakeAdapter), listErr: errInjected}
+	for _, tc := range []struct {
+		name     string
+		key      []byte
+		mismatch bool
+	}{
+		{"server key", serverKey, false},
+		{"passphrase", bytes.Repeat([]byte{0x7a}, SecretSize), true},
+	} {
+		if _, err := CheckUnlock(t.Context(), a, tc.key, "pw"); err != nil {
+			t.Errorf("%s: CheckUnlock = %v", tc.name, err)
+		}
+		_, err := OpenRepoWithFallbackContext(t.Context(), r.db, a, r.storageID, tc.key, "pw")
+		if !errors.Is(err, errInjected) || errors.Is(err, ErrServerKeyMismatch) != tc.mismatch {
+			t.Errorf("%s: open = %v", tc.name, err)
+		}
 	}
 }
