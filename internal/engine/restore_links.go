@@ -281,10 +281,8 @@ func (t *chunkedTree) restoreLinks(ctx context.Context, mounts []string) error {
 		}
 		links = append(links, pending{p, full})
 	}
-	// The order a walk of the source gives, as in a classic archive: whether a
-	// relative link is safe depends on the links created before it.
 	slices.SortFunc(links, func(a, b pending) int {
-		return slices.Compare(strings.Split(a.name, string(filepath.Separator)), strings.Split(b.name, string(filepath.Separator)))
+		return dedup.CompareLinkPaths(a.name, b.name)
 	})
 	// Old links move away first, so that they have no part in that decision.
 	// One whose replacement is refused, fails or is cancelled comes back.

@@ -21,7 +21,7 @@ func (f recovered1012) preflight(t *testing.T, passphrase string, items ...strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	return f.r.PreflightRestoreContext(t.Context(), job, f.rp, PreflightRestoreOptions{Passphrase: passphrase, Items: items})
+	return f.r.PreflightRestore(t.Context(), job, f.rp, PreflightRestoreOptions{Passphrase: passphrase, Items: items})
 }
 
 // emptyIndex1013 empties the local chunk index, as on a new server.
@@ -95,7 +95,7 @@ func TestPreflightDeduplicatedDestination(t *testing.T) {
 			before := tree1012(t, f.storageDir)
 
 			for _, items := range [][]string{nil, {"one", "two"}} {
-				res := f.r.PreflightRestoreContext(t.Context(), job, f.rp, PreflightRestoreOptions{Passphrase: tc.passphrase, Items: items})
+				res := f.r.PreflightRestore(t.Context(), job, f.rp, PreflightRestoreOptions{Passphrase: tc.passphrase, Items: items})
 				c := checkByID(res, "decryptable")
 				if c.Status != tc.status || c.Code != tc.code || !strings.Contains(c.Detail, tc.detail) {
 					t.Errorf("items %v: decryptable = %+v, want %s %q %q", items, c, tc.status, tc.code, tc.detail)
@@ -156,7 +156,7 @@ func TestPreflightMixedRestorePoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			job.Encryption = tc.encryption
-			c := checkByID(f.r.PreflightRestore(job, f.rp, PreflightRestoreOptions{Passphrase: tc.passphrase, Items: tc.items}), "decryptable")
+			c := checkByID(f.r.PreflightRestore(t.Context(), job, f.rp, PreflightRestoreOptions{Passphrase: tc.passphrase, Items: tc.items}), "decryptable")
 			if c.Status != tc.status || c.Code != tc.code {
 				t.Errorf("decryptable = %+v, want %s %q", c, tc.status, tc.code)
 			}

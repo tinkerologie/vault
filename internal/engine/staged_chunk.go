@@ -607,16 +607,11 @@ func buildManifestFromStagedTar(
 // lies below one. The parent's entry for such a path describes a file or
 // directory that a link has replaced since.
 func atOrBelowLink(links map[string]dedup.ManifestLink, rel string) bool {
-	for {
-		if _, ok := links[rel]; ok {
-			return true
-		}
-		dir := path.Dir(rel)
-		if dir == rel {
-			return false
-		}
-		rel = dir
+	if _, ok := links[rel]; ok {
+		return true
 	}
+	_, below := dedup.LinkAbove(links, rel)
+	return below
 }
 
 func chunkSingleFileFromStagedTar(ctx context.Context, root *os.Root, archiveName string, repo *dedup.Repo) (dedup.ManifestEntry, error) {

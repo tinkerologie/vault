@@ -71,13 +71,9 @@ var freeSpaceAt = func(path string) (int64, error) {
 // free space to stage the data. It performs only cheap probes (no full data
 // read) so it stays interactive. Verifying a backup's bytes end-to-end is the
 // separate, heavier VerifyRestorePoint operation.
-func (r *Runner) PreflightRestore(job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) PreflightResult {
-	return r.PreflightRestoreContext(context.Background(), job, rp, opts)
-}
-
-// PreflightRestoreContext is PreflightRestore, giving up the check of a
-// Deduplicated Destination's key when ctx ends.
-func (r *Runner) PreflightRestoreContext(ctx context.Context, job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) PreflightResult {
+//
+// The check of a Deduplicated Destination's key gives up when ctx ends.
+func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) PreflightResult {
 	var checks []PreflightCheck
 	blocked := false
 	add := func(c PreflightCheck) {

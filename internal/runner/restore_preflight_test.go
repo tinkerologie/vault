@@ -60,7 +60,7 @@ func TestPreflightRestore_AllGreen(t *testing.T) {
 
 	stubFreeSpace(t, 1<<40) // 1 TiB free
 	r := &Runner{db: d}
-	res := r.PreflightRestore(job, rp, PreflightRestoreOptions{})
+	res := r.PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{})
 
 	if !res.OK {
 		t.Fatalf("expected OK preflight, got %+v", res)
@@ -90,7 +90,7 @@ func TestPreflightRestore_MissingRestorePointFails(t *testing.T) {
 	rp := db.RestorePoint{StoragePath: "job1/gone", SizeBytes: 1000}
 
 	stubFreeSpace(t, 1<<40)
-	res := (&Runner{db: d}).PreflightRestore(job, rp, PreflightRestoreOptions{})
+	res := (&Runner{db: d}).PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{})
 
 	if res.OK {
 		t.Fatal("expected preflight to fail when restore point is missing on storage")
@@ -120,15 +120,15 @@ func TestPreflightRestore_EncryptedPassphrase(t *testing.T) {
 	r := &Runner{db: d}
 
 	// Missing passphrase -> blocking fail.
-	if res := r.PreflightRestore(job, rp, PreflightRestoreOptions{}); res.OK || checkByID(res, "decryptable").Status != "fail" {
+	if res := r.PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{}); res.OK || checkByID(res, "decryptable").Status != "fail" {
 		t.Errorf("empty passphrase: want decryptable fail, got %+v", checkByID(res, "decryptable"))
 	}
 	// Wrong passphrase -> fail.
-	if res := r.PreflightRestore(job, rp, PreflightRestoreOptions{Passphrase: "wrong"}); res.OK || checkByID(res, "decryptable").Status != "fail" {
+	if res := r.PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{Passphrase: "wrong"}); res.OK || checkByID(res, "decryptable").Status != "fail" {
 		t.Errorf("wrong passphrase: want decryptable fail, got %+v", checkByID(res, "decryptable"))
 	}
 	// Correct passphrase -> ok.
-	if res := r.PreflightRestore(job, rp, PreflightRestoreOptions{Passphrase: "correct horse"}); !res.OK || checkByID(res, "decryptable").Status != "ok" {
+	if res := r.PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{Passphrase: "correct horse"}); !res.OK || checkByID(res, "decryptable").Status != "ok" {
 		t.Errorf("correct passphrase: want decryptable ok + OK, got %+v", res)
 	}
 }
@@ -146,7 +146,7 @@ func TestPreflightRestore_LowSpaceWarns(t *testing.T) {
 	rp := db.RestorePoint{StoragePath: "j/r", SizeBytes: 10_000_000}
 
 	stubFreeSpace(t, 1000) // far less than the backup size
-	res := (&Runner{db: d}).PreflightRestore(job, rp, PreflightRestoreOptions{})
+	res := (&Runner{db: d}).PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{})
 
 	// Low space is a non-blocking warning: still OK overall, but flagged.
 	if !res.OK {
@@ -188,7 +188,7 @@ func TestPreflightRestore_UsesCacheForStaging(t *testing.T) {
 		StoragePath: ".", BackupType: "full", SizeBytes: 48 << 30,
 		Metadata: `{"item_sizes":{"vm":21152713933,"other":30386893619}}`,
 	}
-	result := (&Runner{db: d}).PreflightRestore(job, point, PreflightRestoreOptions{Items: []string{"vm"}})
+	result := (&Runner{db: d}).PreflightRestore(t.Context(), job, point, PreflightRestoreOptions{Items: []string{"vm"}})
 	check := checkByID(result, "space")
 	if check.Status != "ok" || !strings.Contains(check.Detail, cache) ||
 		!strings.Contains(check.Detail, "Estimated space for the selected items is 19.7 GiB") ||
@@ -224,7 +224,7 @@ func TestPreflightRestore_SpaceEstimates(t *testing.T) {
 		{"legacy unscoped request", "warn", "Estimated space for the whole backup is 48.0 GiB", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := r.PreflightRestore(job, point, PreflightRestoreOptions{Items: tc.items})
+			result := r.PreflightRestore(t.Context(), job, point, PreflightRestoreOptions{Items: tc.items})
 			check := checkByID(result, "space")
 			if !result.OK || check.Status != tc.status || !strings.Contains(check.Detail, tc.detail) {
 				t.Errorf("space = %+v, overall ok = %v", check, result.OK)
@@ -233,7 +233,7 @@ func TestPreflightRestore_SpaceEstimates(t *testing.T) {
 	}
 
 	point.SizeBytes = 0
-	result := r.PreflightRestore(job, point, PreflightRestoreOptions{})
+	result := r.PreflightRestore(t.Context(), job, point, PreflightRestoreOptions{})
 	if check := checkByID(result, "space"); check.Status != "skip" || !strings.Contains(check.Detail, "Estimated space for the whole backup is unknown") {
 		t.Errorf("unknown requirement = %+v", check)
 	}
@@ -297,7 +297,7 @@ func TestPreflightRestore_SeparatesDestinationAndStaging(t *testing.T) {
 		{beneathDangling, "skip", "Could not determine free space at " + dangling, false},
 		{"pool/clone", "skip", "ZFS dataset target", true},
 	} {
-		result := (&Runner{db: d}).PreflightRestore(job, point, PreflightRestoreOptions{Destination: tc.dest, DestinationIsZFS: tc.zfs})
+		result := (&Runner{db: d}).PreflightRestore(t.Context(), job, point, PreflightRestoreOptions{Destination: tc.dest, DestinationIsZFS: tc.zfs})
 		stageCheck, destinationCheck := checkByID(result, "space"), checkByID(result, "destination_space")
 		if !result.OK || stageCheck.Status != "ok" || !strings.Contains(stageCheck.Detail, "Earlier Backup Chain steps") {
 			t.Errorf("staging = %+v, overall ok = %v", stageCheck, result.OK)
@@ -330,7 +330,7 @@ func TestPreflightRestore_ArchiveExpansionAndSharedSpace(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The test Job supplies a folder item type just as the HTTP handler does.
-			result := r.PreflightRestore(job, point, PreflightRestoreOptions{Items: []string{"data"}, Destination: tc.dest, ItemTypes: map[string]string{"data": "folder"}})
+			result := r.PreflightRestore(t.Context(), job, point, PreflightRestoreOptions{Items: []string{"data"}, Destination: tc.dest, ItemTypes: map[string]string{"data": "folder"}})
 			check := checkByID(result, tc.check)
 			if !result.OK || check.Status != tc.status || !strings.Contains(check.Detail, tc.detail) {
 				t.Errorf("check = %+v, overall ok = %v", check, result.OK)
@@ -339,7 +339,7 @@ func TestPreflightRestore_ArchiveExpansionAndSharedSpace(t *testing.T) {
 	}
 
 	point.Metadata = `{"item_sizes":{"data":21474836480},"item_manifests":{"data":"0000000000000000000000000000000000000000000000000000000000000001"}}`
-	result := r.PreflightRestore(job, point, PreflightRestoreOptions{Items: []string{"data"}, Destination: destination, ItemTypes: map[string]string{"data": "folder"}})
+	result := r.PreflightRestore(t.Context(), job, point, PreflightRestoreOptions{Items: []string{"data"}, Destination: destination, ItemTypes: map[string]string{"data": "folder"}})
 	if check := checkByID(result, "destination_space"); check.Status != "ok" ||
 		!strings.Contains(check.Detail, "Estimated space for the selected items is 20.0 GiB") {
 		t.Errorf("direct dedup restore should check one copy of the data: %+v", check)
@@ -347,7 +347,7 @@ func TestPreflightRestore_ArchiveExpansionAndSharedSpace(t *testing.T) {
 
 	stubFreeSpace(t, 150<<30)
 	point.Metadata = `{"item_sizes":{"vm":10737418240,"data":107374182400},"item_manifests":{"data":"0000000000000000000000000000000000000000000000000000000000000001"}}`
-	result = r.PreflightRestore(job, point, PreflightRestoreOptions{
+	result = r.PreflightRestore(t.Context(), job, point, PreflightRestoreOptions{
 		Items: []string{"vm", "data"}, Destination: destination, ItemTypes: map[string]string{"vm": "vm", "data": "folder"},
 	})
 	if check := checkByID(result, "space"); check.Status != "ok" ||

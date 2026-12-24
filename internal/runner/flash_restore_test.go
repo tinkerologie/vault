@@ -257,13 +257,13 @@ func TestPreflightBlocksFlashBootOverwrite(t *testing.T) {
 		{Items: []string{"Flash Drive"}},
 		{Items: []string{"Flash Drive"}, Destination: "/boot/config"},
 	} {
-		res := f.r.PreflightRestore(job, f.point, opts)
+		res := f.r.PreflightRestore(t.Context(), job, f.point, opts)
 		c, ok := find(res)
 		if !ok || c.Status != "fail" || res.OK || !strings.Contains(c.Detail, "boot drive") {
 			t.Errorf("%+v: check=%+v ok=%v result.OK=%v", opts, c, ok, res.OK)
 		}
 	}
-	res := f.r.PreflightRestore(job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, Destination: t.TempDir()})
+	res := f.r.PreflightRestore(t.Context(), job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, Destination: t.TempDir()})
 	if c, ok := find(res); !ok || c.Status != "ok" {
 		t.Errorf("staging destination: %+v %v", c, ok)
 	}
@@ -271,7 +271,7 @@ func TestPreflightBlocksFlashBootOverwrite(t *testing.T) {
 	// A selection without a Flash Drive Backup gets no boot-drive check.
 	other := f.point
 	other.Metadata = `{"item_types":{"x":"container"},"item_sizes":{"x":1}}`
-	if c, ok := find(f.r.PreflightRestore(job, other, PreflightRestoreOptions{})); ok {
+	if c, ok := find(f.r.PreflightRestore(t.Context(), job, other, PreflightRestoreOptions{})); ok {
 		t.Errorf("non-flash selection got %+v", c)
 	}
 }
@@ -332,7 +332,7 @@ func TestFlashChecksReportADatabaseFailure(t *testing.T) {
 	if err := f.r.checkApprovedFlashTarget(plan, FolderRestoreWork{Target: engineTarget(t.TempDir(), false)}); err == nil {
 		t.Error("checkApprovedFlashTarget with a closed database succeeded")
 	}
-	res := f.r.PreflightRestore(job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, Destination: t.TempDir()})
+	res := f.r.PreflightRestore(t.Context(), job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, Destination: t.TempDir()})
 	failed := false
 	for _, c := range res.Checks {
 		failed = failed || (c.ID == "boot_drive" && c.Status == "fail")

@@ -151,10 +151,8 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, entry func(s
 			}
 		}
 	}
-	// The order a walk of the source gives, as in a classic archive: whether a
-	// link is safe to recreate can depend on the links created before it.
 	slices.SortStableFunc(links, func(a, b pendingLink) int {
-		return slices.Compare(strings.Split(a.path, "/"), strings.Split(b.path, "/"))
+		return dedup.CompareLinkPaths(a.path, b.path)
 	})
 	for _, l := range links {
 		if err := link(l.path, l.link); err != nil {

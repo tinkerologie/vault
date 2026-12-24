@@ -653,7 +653,7 @@ func TestRunner_CatalogueRestoreAndPreflightFailFastOnUnsupportedImageFormat(t *
 			{"chain ancestor unsupported", rpChild, PreflightRestoreOptions{Items: []string{"web"}}},
 			{"malformed metadata", rpMalformed, PreflightRestoreOptions{}},
 		} {
-			res := r.PreflightRestore(job, tc.rp, tc.opts)
+			res := r.PreflightRestore(t.Context(), job, tc.rp, tc.opts)
 			if res.OK {
 				t.Errorf("%s: PreflightRestore OK = true, want false; checks=%+v", tc.name, res.Checks)
 			}
@@ -668,16 +668,16 @@ func TestRunner_CatalogueRestoreAndPreflightFailFastOnUnsupportedImageFormat(t *
 			}
 		}
 
-		okRes := r.PreflightRestore(job, rpSupported, PreflightRestoreOptions{Items: []string{"web"}})
+		okRes := r.PreflightRestore(t.Context(), job, rpSupported, PreflightRestoreOptions{Items: []string{"web"}})
 		if !okRes.OK {
 			t.Errorf("supported digest RP PreflightRestore OK = false, checks=%+v", okRes.Checks)
 		}
-		wholeOKRes := r.PreflightRestore(job, rpSupported, PreflightRestoreOptions{})
+		wholeOKRes := r.PreflightRestore(t.Context(), job, rpSupported, PreflightRestoreOptions{})
 		if !wholeOKRes.OK {
 			t.Errorf("supported digest RP whole-point PreflightRestore OK = false, checks=%+v", wholeOKRes.Checks)
 		}
 		// Unrelated item on a mixed RP with an unsupported container should not be blocked.
-		otherRes := r.PreflightRestore(job, rpUnsupported, PreflightRestoreOptions{Items: []string{"other-folder"}})
+		otherRes := r.PreflightRestore(t.Context(), job, rpUnsupported, PreflightRestoreOptions{Items: []string{"other-folder"}})
 		if !otherRes.OK {
 			t.Errorf("unrelated item on mixed RP PreflightRestore OK = false, checks=%+v", otherRes.Checks)
 		}
