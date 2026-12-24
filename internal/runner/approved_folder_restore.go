@@ -252,6 +252,9 @@ func (r *Runner) stageApprovedFolderChunks(ctx context.Context, plan ApprovedRes
 	if err != nil {
 		return nil, approvedRestoreStorageError(ctx, err)
 	}
+	if err := manifest.ValidateLinks(); err != nil {
+		return nil, changedApprovedRestore(err)
+	}
 	cache, err := os.CreateTemp(stage, "chunks-")
 	if err != nil {
 		return nil, err

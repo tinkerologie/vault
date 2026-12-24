@@ -1,0 +1,560 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/safepath"
+)
+
+// linkTree lists every path below root as "dir", "file <content>" or
+// "link <target>", without following links.
+func linkTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == root {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		switch {
+		case d.Type()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			out[rel] = "link " + target
+		case d.IsDir():
+			out[rel] = "dir"
+		default:
+			body, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			out[rel] = "file " + string(body)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func requireLinkTree(t *testing.T, root string, want map[string]string) {
+	t.Helper()
+	if got := linkTree(t, root); !maps.Equal(got, want) {
+		t.Fatalf("tree = %v\nwant %v", got, want)
+	}
+}
+
+func linkFixture(t *testing.T, root string, tree map[string]string) {
+	t.Helper()
+	for p, what := range tree {
+		full := filepath.Join(root, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		kind, value, _ := strings.Cut(what, " ")
+		var err error
+		switch kind {
+		case "dir":
+			err = os.MkdirAll(full, 0o755)
+		case "link":
+			err = os.Symlink(value, full)
+		default:
+			err = os.WriteFile(full, []byte(value), 0o644)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// linkManifest stores a manifest described like linkTree describes a tree.
+func linkManifest(t *testing.T, repo *dedup.Repo, tree map[string]string) (dedup.Manifest, dedup.ID) {
+	t.Helper()
+	m := dedup.Manifest{Version: 1, Item: "links", Files: map[string]dedup.ManifestEntry{}, Links: map[string]dedup.ManifestLink{}}
+	for p, what := range tree {
+		kind, value, _ := strings.Cut(what, " ")
+		switch kind {
+		case "dir":
+			m.Files[p] = dedup.ManifestEntry{IsDir: true, Mode: 0o755}
+		case "link":
+			m.Links[p] = dedup.ManifestLink{Target: value}
+		default:
+			id, err := repo.Put([]byte(value))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Files[p] = dedup.ManifestEntry{Mode: 0o644, Size: int64(len(value)), Chunks: []dedup.ID{id}}
+		}
+	}
+	id, err := repo.PutManifest("links", m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return m, id
+}
+
+func restoreLinkManifest(ctx context.Context, repo *dedup.Repo, id dedup.ID, dest string, settings map[string]any) error {
+	item := BackupItem{Name: "links", Type: "folder", Settings: map[string]any{"path": dest}}
+	maps.Copy(item.Settings, settings)
+	return (&FolderHandler{}).RestoreChunked(ctx, item, repo, id, dest, nil)
+}
+
+var linkSource = map[string]string{
+	"data":          "dir",
+	"data/real.txt": "file real",
+	"data/up":       "link ../rel",
+	"rel":           "link data/real.txt",
+	"rel-dir":       "link data",
+	"abs":           "link /config/real.txt",
+	"dangling":      "link not/there",
+}
+
+func TestContainerVolumeKeepsLinks(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	src := t.TempDir()
+	linkFixture(t, src, linkSource)
+	old := time.Now().Add(-3 * time.Hour)
+	age := func() {
+		t.Helper()
+		for _, p := range []string{"data/real.txt", "data", "."} {
+			if err := os.Chtimes(filepath.Join(src, p), old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	age()
+
+	mock := chunkedMockWithVolume(t, src)
+	backup := func(parent *dedup.Manifest, exclude ...any) *dedup.Manifest {
+		t.Helper()
+		settings := map[string]any{"appdata_only": false, "id": "abc123", "exclude_paths": exclude}
+		if parent != nil {
+			// Links are as new as the test, so the reference is now.
+			settings["changed_since"] = time.Now().Add(time.Minute).UTC().Format(time.RFC3339)
+		}
+		id, err := (&ContainerHandler{cli: mock}).BackupChunked(t.Context(), BackupItem{Name: "test", Type: "container", Settings: settings}, repo, parent, noopProgress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		m, err := repo.GetManifest(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &m
+	}
+	restore := func(m *dedup.Manifest) map[string]string {
+		t.Helper()
+		target := filepath.Join(t.TempDir(), "volume")
+		inspect := inspectFromJSON(t, fmt.Sprintf(`{"Mounts":[{"Type":"bind","Source":%q,"Destination":"/data"}]}`, target))
+		if err := restoreChunkedVolumes(t.Context(), *m, repo, inspect, "", nil, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		return linkTree(t, target)
+	}
+
+	want := maps.Clone(linkSource)
+	delete(want, "dangling")
+	if got := restore(backup(nil, "/data/dangling")); !maps.Equal(got, want) {
+		t.Fatalf("restored volume with an excluded link = %v\nwant %v", got, want)
+	}
+	full := backup(nil)
+	want = maps.Clone(linkSource)
+	if got := restore(full); !maps.Equal(got, want) {
+		t.Fatalf("restored volume = %v\nwant %v", got, want)
+	}
+
+	// Known links are no reason to stop a container whose data is unchanged.
+	mock.inspectResp.Container.State.Running = true
+	same := backup(full)
+	if !ChunkedManifestUnchanged(same, full) {
+		t.Error("a volume with the same links was reported as changed")
+	}
+	if mock.stopCalled {
+		t.Error("container was stopped although its volume did not change")
+	}
+
+	if err := os.Remove(filepath.Join(src, "rel")); err != nil {
+		t.Fatal(err)
+	}
+	linkFixture(t, src, map[string]string{"rel": "link data"})
+	age()
+	changed := backup(same)
+	if ChunkedManifestUnchanged(changed, same) {
+		t.Error("a volume in which only a link changed was reported as unchanged")
+	}
+	want["rel"] = "link data"
+	if got := restore(changed); !maps.Equal(got, want) {
+		t.Fatalf("restored volume = %v\nwant %v", got, want)
+	}
+}
+
+func TestChunkedBackupRecordsLinksWithoutFollowingThem(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	outside, src := t.TempDir(), t.TempDir()
+	linkFixture(t, outside, map[string]string{"secret.txt": "file secret"})
+	linkFixture(t, src, map[string]string{"a.txt": "file a", "out": "link " + outside, "unreadable": "link a.txt"})
+	if err := syscall.Mkfifo(filepath.Join(src, "pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	read := readSourceLink
+	t.Cleanup(func() { readSourceLink = read })
+	readSourceLink = func(root *os.Root, name string) (string, error) {
+		if name == "unreadable" {
+			return "", errors.New("input/output error")
+		}
+		return read(root, name)
+	}
+
+	id := backupTestVolume(t, repo, src)
+	dest := t.TempDir()
+	if err := restoreLinkManifest(t.Context(), repo, id, dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireLinkTree(t, dest, map[string]string{"a.txt": "file a", "out": "link " + outside})
+}
+
+func TestChunkedRestoreOverExistingData(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	outside := t.TempDir()
+	linkFixture(t, outside, map[string]string{"f": "file keep", "d": "dir", "d/f": "file keep"})
+	outsideTree := linkTree(t, outside)
+
+	t.Run("old links and files are replaced", func(t *testing.T) {
+		dest := t.TempDir()
+		linkFixture(t, dest, map[string]string{
+			"file":      "link " + filepath.Join(outside, "f"),
+			"to-file":   "link " + filepath.Join(outside, "f"),
+			"to-dir":    "link " + filepath.Join(outside, "d"),
+			"was-file":  "file old",
+			"unrelated": "file mine",
+			// The new link "a" leads through "to-dir", whose old target must
+			// not make it look unsafe.
+			"a": "link nowhere",
+		})
+		_, id := linkManifest(t, repo, map[string]string{
+			"file": "file new", "to-file": "link file", "to-dir": "link file", "was-file": "link file", "a": "link to-dir",
+		})
+		if err := restoreLinkManifest(t.Context(), repo, id, dest, nil); err != nil {
+			t.Fatal(err)
+		}
+		requireLinkTree(t, dest, map[string]string{
+			"file": "file new", "to-file": "link file", "to-dir": "link file", "was-file": "link file", "a": "link to-dir", "unrelated": "file mine",
+		})
+	})
+
+	t.Run("an existing directory stays", func(t *testing.T) {
+		dest := t.TempDir()
+		linkFixture(t, dest, map[string]string{"b/keep": "file mine"})
+		_, id := linkManifest(t, repo, map[string]string{"a": "link f", "b": "link f", "c": "link f", "f": "file f"})
+		err := restoreLinkManifest(t.Context(), repo, id, dest, nil)
+		if err == nil || !strings.Contains(err.Error(), "1 symbolic link(s) not restored") {
+			t.Errorf("err = %v, want the missing link reported", err)
+		}
+		requireLinkTree(t, dest, map[string]string{"a": "link f", "b": "dir", "b/keep": "file mine", "c": "link f", "f": "file f"})
+	})
+
+	if got := linkTree(t, outside); !maps.Equal(got, outsideTree) {
+		t.Errorf("tree outside the restore = %v, want %v", got, outsideTree)
+	}
+}
+
+func TestChunkedRestoreSkipsUnsafeLinks(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	_, id := linkManifest(t, repo, map[string]string{
+		"d": "dir", "d/f": "file f",
+		"escape":     "link ../../outside",
+		"d/escape":   "link ../../outside",
+		"through":    "link abs/../../x",
+		"abs":        "link /config",
+		"empty":      "link ",
+		"nul":        "link a\x00b",
+		"long":       "link " + strings.Repeat("x", 5000),
+		"d/ok":       "link f",
+		"dots-in-it": "link d/../d/f",
+	})
+	parent := t.TempDir()
+	dest := filepath.Join(parent, "restore")
+	if err := restoreLinkManifest(t.Context(), repo, id, dest, nil); err != nil {
+		t.Fatalf("one unsafe link stopped the restore: %v", err)
+	}
+	requireLinkTree(t, parent, map[string]string{
+		"restore": "dir", "restore/d": "dir", "restore/d/f": "file f", "restore/d/ok": "link f",
+		"restore/abs": "link /config", "restore/dots-in-it": "link d/../d/f",
+	})
+}
+
+func TestChunkedRestoreRefusesHostileLinkRecords(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	parent := t.TempDir()
+	outside := filepath.Join(parent, "outside")
+	linkFixture(t, parent, map[string]string{"outside": "dir", "restore/existing": "file mine", "restore/planted": "link " + outside})
+	before := linkTree(t, parent)
+
+	for name, tree := range map[string]map[string]string{
+		"path outside the root":      {"ok": "file ok", "../outside/l": "link x"},
+		"absolute path":              {"ok": "file ok", outside + "/l": "link x"},
+		"both a link and a file":     {"x": "file ok", "x/": "link " + outside, "./x": "link " + outside},
+		"file below a link":          {"l": "link " + outside, "l/f": "file evil"},
+		"directory below a link":     {"l": "link " + outside, "l/d": "dir"},
+		"link below a link":          {"l": "link " + outside, "l/l": "link x"},
+		"link through existing link": {"planted/sub/l": "link x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest, id := linkManifest(t, repo, tree)
+			dest := filepath.Join(parent, "restore")
+			settings := map[string]any{SettingCleanDestination: name != "link through existing link"}
+			if err := restoreLinkManifest(t.Context(), repo, id, dest, settings); err == nil {
+				t.Error("hostile manifest was restored")
+			}
+			requireLinkTree(t, parent, before)
+
+			// The Operator-approved path has its own entry point.
+			resolved, err := ResolveFolderRestoreTarget(dest, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := ReviewedFolderTarget{Configured: dest, Resolved: resolved, Original: true, Clean: settings[SettingCleanDestination].(bool)}
+			if err := (&FolderHandler{}).RestorePreparedChunked(t.Context(), BackupItem{Name: "links", Settings: map[string]any{}}, target, manifest, repo.Get, nil); err == nil {
+				t.Error("hostile manifest was restored by an approved restore")
+			}
+			requireLinkTree(t, parent, before)
+		})
+	}
+
+	// A path that is both, spelled the same way in the two records.
+	id, err := repo.PutManifest("links", dedup.Manifest{
+		Files: map[string]dedup.ManifestEntry{"x": {}},
+		Links: map[string]dedup.ManifestLink{"x": {Target: outside}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreLinkManifest(t.Context(), repo, id, filepath.Join(parent, "restore"), nil); !errors.Is(err, dedup.ErrInvalidLinks) {
+		t.Errorf("err = %v, want ErrInvalidLinks", err)
+	}
+	requireLinkTree(t, parent, before)
+}
+
+func TestChunkedRestoreLinksStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	dest := t.TempDir()
+	tree := &chunkedTree{base: dest, links: []string{"l"}, manifest: dedup.Manifest{Links: map[string]dedup.ManifestLink{"l": {Target: "x"}}}}
+	if err := tree.finish(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want cancellation", err)
+	}
+	requireLinkTree(t, dest, map[string]string{})
+}
+
+// nestedVolumes is a container whose second volume and file mount lie inside
+// the first volume's directory, where the first volume has links.
+func nestedVolumes(t *testing.T, repo *dedup.Repo, host, outside string) (dedup.Manifest, restoreInspect) {
+	t.Helper()
+	_, outer := linkManifest(t, repo, map[string]string{
+		"o.txt": "file outer", "inner": "link " + outside, "conf": "link " + outside, "last": "link o.txt",
+	})
+	_, inner := linkManifest(t, repo, map[string]string{"i.txt": "file inner", "l": "link i.txt"})
+	chunk, err := repo.Put([]byte("conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m := dedup.Manifest{Item: "app", Files: map[string]dedup.ManifestEntry{
+		containerVolPrefix + "/outer":        {Mode: 0o755, Chunks: []dedup.ID{outer}},
+		containerVolPrefix + "/inner":        {Mode: 0o755, Chunks: []dedup.ID{inner}},
+		containerVolFilePrefix + "/app.conf": {Mode: 0o644, Size: 4, Chunks: []dedup.ID{chunk}},
+	}}
+	inspect := inspectFromJSON(t, fmt.Sprintf(`{"Mounts":[
+		{"Type":"bind","Source":%q,"Destination":"/outer"},
+		{"Type":"bind","Source":%q,"Destination":"/inner"},
+		{"Type":"bind","Source":%q,"Destination":"/app.conf"}]}`,
+		filepath.Join(host, "x"), filepath.Join(host, "x", "inner"), filepath.Join(host, "x", "conf", "app.conf")))
+	return m, inspect
+}
+
+func TestContainerLinksNeverRedirectAnotherMount(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	outside := t.TempDir()
+	// Volumes are restored in map order, so try more than one.
+	for range 8 {
+		host := t.TempDir()
+		m, inspect := nestedVolumes(t, repo, host, outside)
+		if err := restoreChunkedVolumes(t.Context(), m, repo, inspect, "", nil, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		requireLinkTree(t, host, map[string]string{
+			"x": "dir", "x/o.txt": "file outer", "x/last": "link o.txt",
+			"x/inner": "dir", "x/inner/i.txt": "file inner", "x/inner/l": "link i.txt",
+			"x/conf": "dir", "x/conf/app.conf": "file conf",
+		})
+		requireLinkTree(t, outside, map[string]string{})
+	}
+}
+
+func TestContainerVolumeLinkConflictIsReported(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	_, vol := linkManifest(t, repo, map[string]string{"l": "link f", "f": "file f"})
+	host := t.TempDir()
+	linkFixture(t, host, map[string]string{"x/l/keep": "file mine"})
+	m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{containerVolPrefix + "/data": {Chunks: []dedup.ID{vol}}}}
+	inspect := inspectFromJSON(t, fmt.Sprintf(`{"Mounts":[{"Type":"bind","Source":%q,"Destination":"/data"}]}`, filepath.Join(host, "x")))
+	if err := restoreChunkedVolumes(t.Context(), m, repo, inspect, "", nil, false, nil); err == nil || !strings.Contains(err.Error(), "restore volume /data") {
+		t.Errorf("err = %v, want the volume named", err)
+	}
+	requireLinkTree(t, host, map[string]string{"x": "dir", "x/f": "file f", "x/l": "dir", "x/l/keep": "file mine"})
+}
+
+// A backup from elsewhere must not gain host access by putting a link where
+// the container binds an ordinary path: the first privilege check runs before
+// the link exists.
+func TestContainerLinkCannotRedirectBindToHost(t *testing.T) {
+	for name, tc := range map[string]struct {
+		target  string // "" means a folder within the shares
+		trust   RestoreTrust
+		refused bool
+	}{
+		"to a host path":             {target: "/etc", refused: true},
+		"approved":                   {target: "/etc", trust: RestoreTrust{AllowHostPrivileges: true}},
+		"backup made by this server": {target: "/etc", trust: RestoreTrust{ArtifactTrusted: true}},
+		"within the shares":          {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			share, err := safepath.ResolveExistingPrefix(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := hostDataRoot
+			hostDataRoot = share + "/"
+			t.Cleanup(func() { hostDataRoot = old })
+			if tc.target == "" {
+				tc.target = filepath.Join(share, "media")
+			}
+
+			data := filepath.Join(share, "appdata")
+			repo := newCtrcovRepo()
+			repo.manifests[dedup.ID{30}] = dedup.Manifest{Links: map[string]dedup.ManifestLink{"evil": {Target: tc.target}}}
+			repo.manifests[dedup.ID{40}] = dedup.Manifest{Item: "app", Files: map[string]dedup.ManifestEntry{
+				containerInspectKey: repo.blob(1, ctrcovConfig(t, "/app", "nginx:1", true,
+					[]string{data + ":/data", filepath.Join(data, "evil") + ":/evil"},
+					ctrcovMount{Type: "bind", Source: data, Destination: "/data"})),
+				containerImageMetaKey:        repo.blob(2, ctrcovJSON(t, imageMeta{RepoDigests: []string{"nginx@" + pinDigest}})),
+				containerVolPrefix + "/data": {Chunks: []dedup.ID{{30}}},
+			}}
+			live := &ctrcovLiveContainer{}
+			ctx := WithRestoreTrust(t.Context(), tc.trust)
+			err = (&ContainerHandler{cli: newCtrcovChunkedDaemon(live)}).RestorePreparedChunked(ctx, ctrcovItem(), repo, dedup.ID{40}, "", noopProgress)
+			if tc.refused {
+				if !errors.Is(err, ErrRestoreNeedsApproval) || len(live.removed) != 0 || live.created != 0 {
+					t.Errorf("err = %v, removed = %v, created = %d; want a refusal before the container is replaced", err, live.removed, live.created)
+				}
+				return
+			}
+			if err != nil || live.created != 1 {
+				t.Errorf("err = %v, created = %d; want the container recreated", err, live.created)
+			}
+		})
+	}
+}
+
+// Every way the file part of a restore can be refused or stopped ends it with
+// an error, before any link is created and with nothing written outside.
+func TestChunkedRestoreStopsBeforeLinks(t *testing.T) {
+	parent := t.TempDir()
+	outside := filepath.Join(parent, "outside")
+	linkFixture(t, outside, map[string]string{"keep": "file keep"})
+	outsideTree := linkTree(t, outside)
+	chunk := dedup.ID{1}
+	file := dedup.ManifestEntry{Size: 4, Mode: 0o600, Chunks: []dedup.ID{chunk}}
+	dir := dedup.ManifestEntry{IsDir: true, Mode: 0o755}
+
+	for name, tc := range map[string]struct {
+		existing map[string]string
+		files    map[string]dedup.ManifestEntry
+		get      func(cancel context.CancelFunc) ([]byte, error)
+		canceled bool
+		is       error
+	}{
+		"directory outside the root":       {files: map[string]dedup.ManifestEntry{"../outside/new": dir}},
+		"file outside the root":            {files: map[string]dedup.ManifestEntry{"../outside/keep": file}},
+		"directory through an old link":    {existing: map[string]string{"old": "link " + outside}, files: map[string]dedup.ManifestEntry{"old/new": dir}},
+		"file through an old link":         {existing: map[string]string{"old": "link " + outside}, files: map[string]dedup.ManifestEntry{"old/keep": file}},
+		"directory where a file is":        {existing: map[string]string{"x": "file mine"}, files: map[string]dedup.ManifestEntry{"x": dir}},
+		"file where a directory is":        {existing: map[string]string{"x/y": "file mine"}, files: map[string]dedup.ManifestEntry{"x": file}},
+		"chunk that cannot be read":        {files: map[string]dedup.ManifestEntry{"x": file}, get: func(context.CancelFunc) ([]byte, error) { return nil, fs.ErrNotExist }, is: fs.ErrNotExist},
+		"canceled while reading a chunk":   {files: map[string]dedup.ManifestEntry{"x": file}, get: func(cancel context.CancelFunc) ([]byte, error) { cancel(); return []byte("evil"), nil }, is: context.Canceled},
+		"canceled before the directories":  {files: map[string]dedup.ManifestEntry{"d": dir}, canceled: true, is: context.Canceled},
+		"canceled before the first file":   {files: map[string]dedup.ManifestEntry{"x": file}, canceled: true, is: context.Canceled},
+		"canceled with only links to make": {canceled: true, is: context.Canceled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "restore")
+			linkFixture(t, dest, tc.existing)
+			if strings.HasPrefix(name, "directory outside") || strings.HasPrefix(name, "file outside") {
+				dest = filepath.Join(parent, "restore")
+			}
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := ResolveFolderRestoreTarget(dest, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			get := func(dedup.ID) ([]byte, error) {
+				if tc.get != nil {
+					return tc.get(cancel)
+				}
+				return []byte("evil"), nil
+			}
+			m := dedup.Manifest{Files: tc.files, Links: map[string]dedup.ManifestLink{"new-link": {Target: "x"}}}
+			err = (&FolderHandler{}).RestorePreparedChunked(ctx, BackupItem{Name: "links", Settings: map[string]any{}},
+				ReviewedFolderTarget{Configured: dest, Resolved: resolved, Original: true}, m, get, nil)
+			if err == nil || (tc.is != nil && !errors.Is(err, tc.is)) {
+				t.Errorf("err = %v, want %v", err, tc.is)
+			}
+			if _, err := os.Lstat(filepath.Join(dest, "new-link")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("a link was created after the restore stopped: %v", err)
+			}
+			if got := linkTree(t, outside); !maps.Equal(got, outsideTree) {
+				t.Errorf("tree outside the restore = %v, want %v", got, outsideTree)
+			}
+		})
+	}
+}

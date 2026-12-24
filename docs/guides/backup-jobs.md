@@ -561,6 +561,7 @@ Each destination uses a 32-byte secret to set the chunk boundaries. This prevent
 Operational notes:
 
 - Each backup writes a per-item manifest into the dedup repo. The `manifest_id` (or `item_manifests` map for multi-item jobs) is stored on the restore point so restores can resolve chunks.
+- Symbolic links are backed up as links and are not followed. Restore Points from Vault 2026.12.00 and earlier have no links; run a new backup to capture them.
 - The Storage card shows live dedup stats (chunks, packs, logical/physical bytes, dedup ratio).
 - `vault dedup gc --dest <id>` and `POST /api/v1/storage/{id}/gc` start garbage collection. Vault reads the manifest of each live restore point and marks its chunks. Vault deletes packs with no marked chunks. If compaction is on, Vault can move the marked chunks to new packs. It deletes the old pack only after it moves all marked chunks. If Vault cannot read a manifest or its metadata, it stops before it deletes data. Repair or delete the affected restore point before you retry. If the Vault service runs, use the API or the Storage page.
 - `vault dedup repair --dest <id>` rebuilds the SQLite index for chunks and packs from the `*.idx` files on storage. Use this command if the local database is lost or damaged and the destination is available. Stop Vault before you run the command.

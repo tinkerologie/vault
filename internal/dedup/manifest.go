@@ -1,6 +1,13 @@
 package dedup
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+)
 
 // ManifestVersion bumps on incompatible manifest schema change. Consumers
 // must refuse manifests with a Version higher than the constant they were
@@ -21,6 +28,14 @@ type Manifest struct {
 	// never materialises it into the tree. Its chunks are still reachable for
 	// GC and deep verify (see RunGC and WalkManifestClosure).
 	Installer *ManifestEntry `json:"installer,omitempty"`
+	// Links holds the item's symbolic links, keyed like Files by the path
+	// relative to the source root. It is absent when the item has none, and
+	// in every manifest written before links were recorded. A link must never
+	// be put in Files: a release that does not know this record would restore
+	// it as an empty regular file (ADR 0020). Links own no chunks. Every
+	// writer records the links of its own run; none are carried forward from
+	// a parent. Call ValidateLinks before using them.
+	Links map[string]ManifestLink `json:"links,omitempty"`
 }
 
 // ManifestEntry is one path's metadata + chunks. For directories, Chunks is
@@ -61,6 +76,98 @@ func (e ManifestEntry) Owner() (uid, gid int) {
 		gid = *e.GID
 	}
 	return uid, gid
+}
+
+// ManifestLink is one symbolic link. Target is exactly what readlink(2)
+// returned and is untrusted: it may be absolute, dangling, or lead anywhere.
+// A target that is not valid UTF-8 survives the JSON encoding unchanged.
+type ManifestLink struct {
+	Target  string
+	ModTime string // RFC3339
+	// Numeric owner of the link itself, nil when unknown, as in ManifestEntry.
+	UID *int
+	GID *int
+}
+
+// Owner returns the link's recorded numeric owner, or (-1, -1) when it has
+// none, like ManifestEntry.Owner.
+func (l ManifestLink) Owner() (uid, gid int) {
+	return ManifestEntry{UID: l.UID, GID: l.GID}.Owner()
+}
+
+// manifestLinkJSON is the stored form of a ManifestLink. JSON strings cannot
+// hold arbitrary bytes, so a target that is not valid UTF-8 is also stored in
+// target_raw, which then wins over the readable approximation in target.
+type manifestLinkJSON struct {
+	Target    string `json:"target"`
+	TargetRaw []byte `json:"target_raw,omitempty"`
+	ModTime   string `json:"modtime,omitempty"`
+	UID       *int   `json:"uid,omitempty"`
+	GID       *int   `json:"gid,omitempty"`
+}
+
+// MarshalJSON implements json.Marshaler.
+func (l ManifestLink) MarshalJSON() ([]byte, error) {
+	stored := manifestLinkJSON{Target: l.Target, ModTime: l.ModTime, UID: l.UID, GID: l.GID}
+	if !utf8.ValidString(l.Target) {
+		stored.TargetRaw = []byte(l.Target)
+	}
+	return json.Marshal(stored)
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (l *ManifestLink) UnmarshalJSON(b []byte) error {
+	var stored manifestLinkJSON
+	if err := json.Unmarshal(b, &stored); err != nil {
+		return err
+	}
+	*l = ManifestLink{Target: stored.Target, ModTime: stored.ModTime, UID: stored.UID, GID: stored.GID}
+	if len(stored.TargetRaw) > 0 {
+		l.Target = string(stored.TargetRaw)
+	}
+	return nil
+}
+
+// ErrInvalidLinks reports a link record that no Vault backup writes, so the
+// manifest is damaged or was tampered with.
+var ErrInvalidLinks = errors.New("manifest has an invalid symbolic link record")
+
+// ValidateLinks checks the paths in the link record: each must be a clean
+// relative path inside the item, and must not also be a file or directory, or
+// a parent of one. It does not judge targets, because what is safe depends on
+// where, and whether, the link is recreated. A manifest without links passes.
+func (m Manifest) ValidateLinks() error {
+	if len(m.Links) == 0 {
+		return nil
+	}
+	for p := range m.Links {
+		if p == "." || strings.ContainsRune(p, 0) || !filepath.IsLocal(p) || filepath.Clean(p) != p {
+			return fmt.Errorf("%w: path %q is not inside the item", ErrInvalidLinks, p)
+		}
+		if parent, ok := m.linkAbove(p); ok {
+			return fmt.Errorf("%w: link %q is below link %q", ErrInvalidLinks, p, parent)
+		}
+	}
+	for p := range m.Files {
+		clean := filepath.Clean(p)
+		if _, ok := m.Links[clean]; ok {
+			return fmt.Errorf("%w: %q is both a link and a file or directory", ErrInvalidLinks, p)
+		}
+		if parent, ok := m.linkAbove(clean); ok {
+			return fmt.Errorf("%w: %q is below link %q", ErrInvalidLinks, p, parent)
+		}
+	}
+	return nil
+}
+
+// linkAbove returns the link that is a strict parent of the clean path p.
+func (m Manifest) linkAbove(p string) (string, bool) {
+	for dir := filepath.Dir(p); dir != p; p, dir = dir, filepath.Dir(dir) {
+		if _, ok := m.Links[dir]; ok {
+			return dir, true
+		}
+	}
+	return "", false
 }
 
 // EncodeJSON returns the canonical JSON form. Stored as a chunk via

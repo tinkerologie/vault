@@ -173,6 +173,9 @@ func resolveWithinBase(destDir, target string) error {
 	return nil
 }
 
+// maxLinkTarget is Linux's limit for a link target (PATH_MAX less the NUL).
+const maxLinkTarget = 4095
+
 // resolveSymlinkTarget validates that a symlink's effective destination stays
 // within destDir after resolving any previously-extracted symlinks.
 //
@@ -189,6 +192,9 @@ func resolveWithinBase(destDir, target string) error {
 // parent chain on disk, so a later entry addressed via an absolute link lands
 // outside destDir and is rejected there. The link itself is inert on the host.
 func resolveSymlinkTarget(destDir, symlinkPath, linkTarget string) error {
+	if linkTarget == "" || len(linkTarget) > maxLinkTarget || strings.ContainsRune(linkTarget, 0) {
+		return fmt.Errorf("symlink %s has no usable target", symlinkPath)
+	}
 	resolvedDest, err := evalExistingPrefix(destDir)
 	if err != nil {
 		return fmt.Errorf("resolving dest dir: %w", err)
