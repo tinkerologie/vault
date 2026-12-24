@@ -39,6 +39,12 @@ describe('RestoreDrillLimits', () => {
     expect(screen.getByRole('status').textContent).toBe('Restore Drill limits saved')
   })
 
+  it('keeps Save secondary, so Disaster Recovery has one primary action (#1019)', () => {
+    render(RestoreDrillLimits, {})
+    expect(save().classList.contains('btn-secondary')).toBe(true)
+    expect(save().className).not.toMatch(/\bbg-vault\b|btn-primary/)
+  })
+
   it('refuses values out of bounds', async () => {
     render(RestoreDrillLimits, {})
     for (const v of ['255', '8193', '']) {

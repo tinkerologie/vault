@@ -106,7 +106,7 @@
     </label>
     {#if !readOnly}
       <button type="button" onclick={save} disabled={saving || !dirty || !valid}
-        class="px-3 py-2 max-lg:min-h-11 bg-vault text-on-vault text-sm rounded-lg hover:bg-vault-dark disabled:opacity-50 transition-colors flex items-center gap-2">
+        class="btn btn-secondary max-lg:min-h-11 flex items-center gap-2">
         {#if saving}<InlineSpinner />{/if}
         Save
       </button>
