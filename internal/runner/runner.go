@@ -3537,8 +3537,10 @@ func (r *Runner) restoreItem(ctx context.Context, restorePoint db.RestorePoint, 
 // the error that ended the restore before then, so a caller that cannot
 // approve anything hears about a refusal straight away instead of being told
 // the restore started (#601). A refusal names the Vault UI step that approves
-// it. ctx bounds only the wait: the restore carries on without it, and its
-// later failures are logged.
+// it. ctx bounds only the wait: the restore carries on without it. A failure
+// after that is recorded as a failed Restore Run, because the caller no longer
+// hears it. That includes the one refusal that can still follow: a link in the
+// backup that leads a bind mount to a host path (engine.ApprovalsSettled).
 //
 // It refuses straight away with ErrRunnerBusy while a backup, restore or
 // maintenance task holds the runner (#611), and holds the runner itself until
@@ -3550,8 +3552,35 @@ func (r *Runner) StartRestoreItem(ctx context.Context, restorePoint db.RestorePo
 	}
 	return startUntilApprovalsSettled(ctx, itemName, func(restoreCtx context.Context) error {
 		defer release()
-		return r.untrackedRestore(restoreCtx, restorePoint, itemName, itemType, destination, passphrase, opts...)
+		var settled atomic.Bool
+		itemCtx := engine.WithApprovalsSettled(restoreCtx, func() {
+			settled.Store(true)
+			engine.ApprovalsSettled(restoreCtx)
+		})
+		err := r.untrackedRestore(itemCtx, restorePoint, itemName, itemType, destination, passphrase, opts...)
+		if err != nil && (settled.Load() || ctx.Err() != nil) {
+			r.recordLateRestoreFailure(restorePoint, itemName, itemType, err)
+		}
+		return err
 	})
+}
+
+// recordLateRestoreFailure puts the failure of an untracked restore that its
+// caller was told had started in the run history.
+func (r *Runner) recordLateRestoreFailure(restorePoint db.RestorePoint, itemName, itemType string, cause error) {
+	run := db.JobRun{JobID: restorePoint.JobID, Status: "running", BackupType: restorePoint.BackupType, RunType: "restore", ItemsTotal: 1}
+	var err error
+	if run.ID, err = r.db.CreateJobRun(run); err != nil {
+		log.Printf("runner: failed to record the restore of %s: %v", itemName, err)
+		return
+	}
+	result, _ := json.Marshal([]map[string]any{{"name": itemName, "type": itemType, "status": "failed", "error": cause.Error()}})
+	run.Status, run.ItemsFailed, run.Log = "failed", 1, string(result)
+	if err := r.db.UpdateJobRun(run); err != nil {
+		log.Printf("runner: failed to record the restore of %s: %v", itemName, err)
+	}
+	r.runLog(run.ID, runLogLevelError, fmt.Sprintf("Restore failed: %s (%s): %v", itemName, itemType, cause),
+		map[string]any{"item_name": itemName, "item_type": itemType, "error": cause.Error()})
 }
 
 // startUntilApprovalsSettled runs restore in the background and waits until

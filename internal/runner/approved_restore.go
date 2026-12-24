@@ -169,6 +169,8 @@ func approvedRestoreOperatorDiagnostic(err error) string {
 		return "A required restore file is missing."
 	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, tar.ErrHeader):
 		return "A required restore archive is incomplete or invalid."
+	case errors.Is(err, engine.ErrRestoreNeedsApproval):
+		return "The container needs host-level access or another image, which a Restore Request cannot grant. Its volumes may already be restored. Use the Restore wizard to review and allow it."
 	case errors.Is(err, ErrRestorePassphrase):
 		return "The selected backup did not accept the Backup Passphrase."
 	default:

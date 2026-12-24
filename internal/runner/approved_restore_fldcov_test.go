@@ -36,6 +36,7 @@ func TestApprovedRestoreFailureClassification(t *testing.T) {
 		io.ErrUnexpectedEOF:                   "incomplete or invalid",
 		tar.ErrHeader:                         "incomplete or invalid",
 		ErrRestorePassphrase:                  "Backup Passphrase",
+		engine.ErrRestoreNeedsApproval:        "Use the Restore wizard",
 	} {
 		if got := approvedRestoreOperatorDiagnostic(fmt.Errorf("/private/fixture/path: %w", err)); !strings.Contains(got, want) || strings.Contains(got, "/private") {
 			t.Fatalf("%v: diagnostic %q", err, got)

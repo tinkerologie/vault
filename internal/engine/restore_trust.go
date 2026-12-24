@@ -202,16 +202,19 @@ func enforceStructuredBindPrivileges(ctx context.Context, item BackupItem, mount
 
 type approvalsSettledKey struct{}
 
-// WithApprovalsSettled registers fn to be told when a restore is past every
-// check that could refuse it for want of a person's approval, so a caller that
-// cannot approve anything, such as MCP, can wait for that point and report a
-// refusal instead of "started" (#601). fn may be called more than once.
+// WithApprovalsSettled registers fn to be told when a restore is past the
+// checks that refuse it for want of a person's approval before it changes
+// anything, so a caller that cannot approve anything, such as MCP, can wait for
+// that point and report a refusal instead of "started" (#601). fn may be called
+// more than once.
 func WithApprovalsSettled(ctx context.Context, fn func()) context.Context {
 	return context.WithValue(ctx, approvalsSettledKey{}, fn)
 }
 
 // ApprovalsSettled tells the function registered on ctx, if any, that the
-// restore can no longer be refused for want of approval.
+// restore is past those checks. One refusal can still follow, once the volumes
+// are restored: enforceBindsAfterLinks. The caller must record a failure that
+// comes after this call where a person sees it.
 func ApprovalsSettled(ctx context.Context) {
 	if fn, _ := ctx.Value(approvalsSettledKey{}).(func()); fn != nil {
 		fn()
