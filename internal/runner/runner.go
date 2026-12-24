@@ -6791,6 +6791,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		parentStoragePath string
 	}
 	alreadyImported := r.importedPathLookup(storageDestID)
+	chains := &importChains{unseal: unsealImportManifest}
 	candidates := make([]importCandidate, 0, len(backups))
 	for i, b := range backups {
 		outcome := &result.Outcomes[i]
@@ -6821,6 +6822,8 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 			continue
 		}
+		chains.adapter = adapter
+		chains.note(validPath, manifest)
 		// A locked placeholder carries no details: use the decrypted manifest.
 		if isEnc, _ := b["encrypted"].(bool); isEnc && sealed {
 			b = manifest
@@ -6906,6 +6909,14 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			runTime:           runTime,
 			parentStoragePath: parentStoragePath,
 		})
+	}
+
+	// Vault up to v2026.12.00 did not name the parent (#1018).
+	for i := range candidates {
+		cand := &candidates[i]
+		if _, named := cand.manifest["parent_storage_path"]; !named && cand.backupType != "full" {
+			cand.parentStoragePath = chains.parentOf(cand.storagePath)
+		}
 	}
 
 	// Process manifests oldest-first, preferring "full" ahead of dependent
@@ -7046,8 +7057,14 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				if p := importedPointFrom(erp); p.Imported {
 					earlier = append(earlier, p)
 					importedPoints[erp.ID] = true
-					if erp.ParentRestorePointID == 0 && p.ParentPath != "" {
-						pendingLinks = append(pendingLinks, pendingImportParent{rpID: erp.ID, jobID: job.ID, parentStoragePath: p.ParentPath})
+					parentPath := p.ParentPath
+					if erp.ParentRestorePointID == 0 && parentPath == "" && erp.BackupType != "full" {
+						if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
+							parentPath = chains.parentOf(norm)
+						}
+					}
+					if erp.ParentRestorePointID == 0 && parentPath != "" {
+						pendingLinks = append(pendingLinks, pendingImportParent{rpID: erp.ID, jobID: job.ID, parentStoragePath: parentPath})
 					}
 				}
 				pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
@@ -7238,6 +7255,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	for _, pending := range pendingLinks {
 		pid, ok := pathToRP[importRPKey{jobID: pending.jobID, storagePath: pending.parentStoragePath}]
 		if !ok || pid <= 0 || pid == pending.rpID {
+			log.Printf("runner: import: restore point %d stays without its parent %q, which is not imported", pending.rpID, pending.parentStoragePath)
 			continue
 		}
 		cyclic := false

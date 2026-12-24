@@ -579,6 +579,8 @@ The scan also lists each backup that it found but cannot import, with the reason
 
 If Vault cannot import some backups, the dialog stays open and lists each one with the reason. Only those backups stay selected. Correct the passphrase or the storage, then import again. You do not need to scan again.
 
+Incremental and differential backups from Vault 2026.12.00 and earlier do not name the backup they depend on. Vault finds it from the dates of the other backups in the Job folder. If that backup is not imported, or if Vault cannot read a backup that could be the one, Vault does not guess: you cannot restore the dependent backup until you import the missing one. The Vault log names the backup. To repair a Backup Chain that an earlier import left incomplete, import its backups again. Vault cannot detect a backup that was deleted from the middle of such a chain.
+
 ---
 
 ## Job Queue & Queue Management

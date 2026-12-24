@@ -3,6 +3,11 @@ package runner
 import (
 	"fmt"
 	"log"
+	"math"
+	"path"
+	"regexp"
+	"strconv"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -63,4 +68,30 @@ func uniqueRunPath(dest db.StorageDestination, basePath string, runID int64) str
 
 	log.Printf("runner: %s already has %d run folders for this timestamp — using %s", dest.Name, maxRunPathAttempts, fallback)
 	return fallback
+}
+
+// runFolder matches the names Vault gives run folders: "2006-01-02_150405",
+// after "<run id>_" for backups made before issue #319, and before "-<n>" or
+// "-r<run id>" when another run had the same second.
+var runFolder = regexp.MustCompile(`(\d{4}-\d{2}-\d{2}_\d{6})(?:-(r?)(\d+))?$`)
+
+// RunFolderOrder parses the time from a run folder name, which is in
+// server-local time, and the place of the run among those of the same second.
+// "-r<run id>" goes last: its real place is unknown.
+func RunFolderOrder(storagePath string) (time.Time, int, bool) {
+	m := runFolder.FindStringSubmatch(path.Base(storagePath))
+	if m == nil {
+		return time.Time{}, 0, false
+	}
+	t, err := time.ParseInLocation("2006-01-02_150405", m[1], time.Local)
+	if err != nil {
+		return time.Time{}, 0, false
+	}
+	place := 1
+	if m[2] != "" {
+		place = math.MaxInt
+	} else if n, err := strconv.Atoi(m[3]); err == nil {
+		place = n
+	}
+	return t, place, true
 }

@@ -3,12 +3,9 @@ package recovery
 import (
 	"encoding/hex"
 	"fmt"
-	"math"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -156,36 +153,11 @@ func pointFromManifest(m map[string]any) Point {
 	return p
 }
 
-// runFolder matches the names Vault gives run folders: "2006-01-02_150405",
-// after "<run id>_" for backups made before issue #319, and before "-<n>" or
-// "-r<run id>" when another run had the same second.
-var runFolder = regexp.MustCompile(`(\d{4}-\d{2}-\d{2}_\d{6})(?:-(r?)(\d+))?$`)
-
 // runFolderTime parses the time from a run folder name. The name is in
 // server-local time, which is close enough for ordering.
 func runFolderTime(storagePath string) (time.Time, bool) {
-	t, _, ok := runFolderOrder(storagePath)
+	t, _, ok := runner.RunFolderOrder(storagePath)
 	return t, ok
-}
-
-// runFolderOrder also returns the place of the run among those of the same
-// second. "-r<run id>" goes last: its real place is unknown.
-func runFolderOrder(storagePath string) (time.Time, int, bool) {
-	m := runFolder.FindStringSubmatch(path.Base(storagePath))
-	if m == nil {
-		return time.Time{}, 0, false
-	}
-	t, err := time.ParseInLocation("2006-01-02_150405", m[1], time.Local)
-	if err != nil {
-		return time.Time{}, 0, false
-	}
-	place := 1
-	if m[2] != "" {
-		place = math.MaxInt
-	} else if n, err := strconv.Atoi(m[3]); err == nil {
-		place = n
-	}
-	return t, place, true
 }
 
 func str(v any) string {
@@ -230,7 +202,7 @@ func (s *Session) FindPoint(ref string) (Point, error) {
 		)
 		if newest != nil {
 			var dated bool
-			if latest, place, dated = runFolderOrder(newest.StoragePath); !dated {
+			if latest, place, dated = runner.RunFolderOrder(newest.StoragePath); !dated {
 				latest = newest.CreatedAt
 			}
 		}
@@ -241,7 +213,7 @@ func (s *Session) FindPoint(ref string) (Point, error) {
 			if s.isJobDir(job, b.StoragePath) { // the whole Job folder
 				return Point{}, fmt.Errorf("the backups of job %q cannot be read: %s", job, b.Message)
 			}
-			if t, n, dated := runFolderOrder(b.StoragePath); dated && (t.After(latest) || t.Equal(latest) && n >= place) {
+			if t, n, dated := runner.RunFolderOrder(b.StoragePath); dated && (t.After(latest) || t.Equal(latest) && n >= place) {
 				return Point{}, fmt.Errorf("the newest backup of job %q, %s, cannot be used: %s To use an older backup, name it (run `vault recover list`)", job, b.StoragePath, b.Message)
 			}
 		}
