@@ -459,7 +459,7 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
 
     release();
     await expect(page.getByRole('treeitem', { name: /^config / })).toBeVisible();
-    await expect(page.getByText('All 2 files selected').first()).toBeVisible();
+    await expect(page.getByText('All 3 files selected').first()).toBeVisible();
   });
 
   test('a timed-out listing offers Retry instead of a whole-archive fallback', async ({ page }) => {
@@ -489,7 +489,7 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
     await page.getByRole('treeitem', { name: /^config / }).click();
     await page.getByRole('treeitem', { name: /^database\.db / }).click();
     await expect(page.getByRole('treeitem', { name: /^database\.db / })).toHaveAttribute('aria-checked', 'false');
-    await expect(page.getByText('Partial restore: restoring 1 of 2 selected files.')).toBeVisible();
+    await expect(page.getByText('Partial restore: restoring 2 of 3 selected files.')).toBeVisible();
 
     const restoreRequests: unknown[] = [];
     page.on('request', req => {
@@ -504,8 +504,25 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
     await expect.poll(() => restoreRequests.length).toBe(1);
     expect(restoreRequests[0]).toMatchObject({
       items: ['plex'],
-      file_paths: { plex: ['config/settings.xml'] },
+      file_paths: { plex: ['config/current.log', 'config/settings.xml'] },
     });
+  });
+
+  test('a symbolic link is named as one and can be the only thing restored (#1009)', async ({ page }) => {
+    const summary = await openPlexPlan(page);
+    await summary.click();
+    await page.getByRole('button', { name: 'Deselect all' }).click();
+    await page.getByRole('treeitem', { name: /^config / }).click();
+    const link = page.getByRole('treeitem', { name: 'current.log Symbolic link' });
+    await expect(link.getByText('Symbolic link')).toBeVisible();
+    await link.click();
+    await expect(page.getByText('Partial restore: restoring 1 of 3 selected files.')).toBeVisible();
+
+    const restoreRequest = page.waitForRequest(req => req.url().endsWith('/jobs/1/restore') && req.method() === 'POST');
+    await page.getByRole('button', { name: /Run checks/i }).click();
+    await expect(page.getByLabel('passed').first()).toBeVisible();
+    await page.getByRole('button', { name: /^Start Restore/i }).click();
+    expect((await restoreRequest).postDataJSON()).toMatchObject({ items: ['plex'], file_paths: { plex: ['config/current.log'] } });
   });
 
   test('a failed listing blocks restore until the user retries or picks the whole item', async ({ page }) => {

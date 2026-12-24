@@ -34,6 +34,27 @@ import (
 // requires a second fetch per volume.
 type subManifestFunc func(dedup.ID) (dedup.Manifest, error)
 
+// validatedManifests refuses a manifest whose link record a restore would
+// refuse, so the picker never offers what cannot be restored.
+func validatedManifests(get func(dedup.ID) (dedup.Manifest, error)) subManifestFunc {
+	return func(id dedup.ID) (dedup.Manifest, error) {
+		m, err := get(id)
+		if err != nil {
+			return dedup.Manifest{}, err
+		}
+		if err := m.ValidateLinks(); err != nil {
+			return dedup.Manifest{}, err
+		}
+		return m, nil
+	}
+}
+
+// linkIndexEntry lists a symbolic link the way a classic archive's index does.
+// The target is untrusted and is left out.
+func linkIndexEntry(p string, l dedup.ManifestLink) engine.TarIndexEntry {
+	return engine.TarIndexEntry{Path: p, Mode: "0777", ModTime: l.ModTime, IsSymlink: true}
+}
+
 // dedupManifestToTarIndex synthesizes a TarIndex-shaped response from a
 // dedup manifest so the restore wizard's file picker can render dedup
 // restore points using the same UI as classic tar-backed restore points.
@@ -64,7 +85,7 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 	idx := engine.TarIndex{
 		Version: 1,
 		Archive: itemName,
-		Files:   make([]engine.TarIndexEntry, 0, len(m.Files)),
+		Files:   make([]engine.TarIndexEntry, 0, len(m.Files)+len(m.Links)),
 	}
 	for p, e := range m.Files {
 		if isContainer && engine.IsSyntheticContainerKey(p) {
@@ -97,6 +118,12 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 			IsDir:   e.IsDir,
 		})
 	}
+	// A container's links are in its volumes' sub-manifests.
+	if !isContainer {
+		for p, l := range m.Links {
+			idx.Files = append(idx.Files, linkIndexEntry(p, l))
+		}
+	}
 	sort.Slice(idx.Files, func(i, j int) bool { return idx.Files[i].Path < idx.Files[j].Path })
 	return idx
 }
@@ -114,7 +141,7 @@ func expandVolumeEntry(dest string, e dedup.ManifestEntry, getSub subManifestFun
 		log.Printf("api: restore contents: volume %s sub-manifest unreadable, omitting from picker: %v", dest, err)
 		return nil
 	}
-	out := make([]engine.TarIndexEntry, 0, len(sub.Files))
+	out := make([]engine.TarIndexEntry, 0, len(sub.Files)+len(sub.Links))
 	for p, se := range sub.Files {
 		out = append(out, engine.TarIndexEntry{
 			Path:    path.Join(dest, p),
@@ -123,6 +150,9 @@ func expandVolumeEntry(dest string, e dedup.ManifestEntry, getSub subManifestFun
 			ModTime: se.ModTime,
 			IsDir:   se.IsDir,
 		})
+	}
+	for p, l := range sub.Links {
+		out = append(out, linkIndexEntry(path.Join(dest, p), l))
 	}
 	return out
 }
@@ -701,12 +731,13 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 			return
 		}
 		defer closeSession()
-		manifest, err := getManifest(mID)
+		getValid := validatedManifests(getManifest)
+		manifest, err := getValid(mID)
 		if err != nil {
 			respondInternalError(w, err)
 			return
 		}
-		respondJSON(w, http.StatusOK, dedupManifestToTarIndex(itemName, itemType, manifest, subManifestFunc(getManifest)))
+		respondJSON(w, http.StatusOK, dedupManifestToTarIndex(itemName, itemType, manifest, getValid))
 		return
 	}
 
@@ -915,11 +946,12 @@ func (h *JobHandler) itemIndexForPoint(ctx context.Context, getAdapter func() (s
 			return engine.TarIndex{}, err
 		}
 		defer closeSession()
-		manifest, err := getManifest(mID)
+		getValid := validatedManifests(getManifest)
+		manifest, err := getValid(mID)
 		if err != nil {
 			return engine.TarIndex{}, err
 		}
-		return dedupManifestToTarIndex(itemName, itemType, manifest, subManifestFunc(getManifest)), nil
+		return dedupManifestToTarIndex(itemName, itemType, manifest, getValid), nil
 	}
 
 	adapter, err := getAdapter()
