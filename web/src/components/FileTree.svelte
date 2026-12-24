@@ -210,6 +210,8 @@
 
             {#if model.isDir[i]}
               <svg aria-hidden="true" class="w-4 h-4 text-text-muted shrink-0" fill="currentColor" viewBox="0 0 20 20"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/></svg>
+            {:else if model.isLink[i]}
+              <svg aria-hidden="true" data-icon="link" class="w-4 h-4 text-text-muted shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.link} /></svg>
             {:else}
               <svg aria-hidden="true" class="w-4 h-4 text-text-muted shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" /></svg>
             {/if}
@@ -218,6 +220,8 @@
             <span class="text-text-dim shrink-0 tabular-nums">
               {#if expandable}
                 {model.leafCount(i).toLocaleString()} file{model.leafCount(i) === 1 ? '' : 's'}{#if model.size[i] > 0} · {formatBytes(model.size[i])}{/if}
+              {:else if model.isLink[i]}
+                Symbolic link
               {:else}
                 {formatBytes(model.size[i])}
               {/if}

@@ -1920,6 +1920,26 @@
       "status": 200,
       "url": "/api/v1/jobs/1/restore-points/1/preflight"
     },
+    "POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight [locked repository]": {
+      "body": {
+        "items": ["docs"]
+      },
+      "optional_paths": ["checks[].code"],
+      "shape": {
+        "checks": [
+          {
+            "code": "string",
+            "detail": "string",
+            "id": "string",
+            "label": "string",
+            "status": "string"
+          }
+        ],
+        "ok": "boolean"
+      },
+      "status": 200,
+      "url": "/api/v1/jobs/2/restore-points/4/preflight"
+    },
     "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets": {
       "body": {
         "items": ["plex"]
@@ -1938,6 +1958,24 @@
       },
       "status": 200,
       "url": "/api/v1/jobs/1/restore-points/1/write-targets"
+    },
+    "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets [locked repository]": {
+      "body": {
+        "items": ["plex"]
+      },
+      "shape": {
+        "items": [
+          {
+            "name": "string",
+            "reason": "string",
+            "status": "string",
+            "type": "string",
+            "write_targets": []
+          }
+        ]
+      },
+      "status": 200,
+      "url": "/api/v1/jobs/2/restore-points/4/write-targets"
     },
     "POST /api/v1/runs/ack": {
       "body": {
@@ -1962,6 +2000,31 @@
       },
       "status": 200,
       "url": "/api/v1/storage/test"
+    },
+    "POST /api/v1/storage/{id}/import": {
+      "body": {
+        "backups": [
+          {
+            "job_name": "contract-job",
+            "storage_path": "contract-job"
+          }
+        ]
+      },
+      "shape": {
+        "already_imported": "number",
+        "imported": "number",
+        "not_imported": [
+          {
+            "job_name": "string",
+            "message": "string",
+            "reason": "string",
+            "storage_path": "string"
+          }
+        ],
+        "total": "number"
+      },
+      "status": 200,
+      "url": "/api/v1/storage/1/import"
     },
     "PUT /api/v1/jobs/{id}": {
       "body": {

@@ -201,8 +201,8 @@ func TestManager_MiskeyedRepoUsesEscrow(t *testing.T) {
 	mgr := NewManager(d, ws.NewHub(), bytes.Repeat([]byte{0xbb}, dedup.SecretSize))
 
 	_, err = mgr.MountRestorePoint(context.Background(), jobID, rpID)
-	if err == nil || !strings.Contains(err.Error(), dedup.KeyMismatchHint) {
-		t.Fatalf("no passphrase: %v, want the key-mismatch guidance", err)
+	if err == nil || !strings.Contains(err.Error(), "Enter the Backup Passphrase") {
+		t.Fatalf("no passphrase: %v, want what opens it", err)
 	}
 
 	_ = d.SetSetting("encryption_passphrase", "pw")

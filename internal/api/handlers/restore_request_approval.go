@@ -46,6 +46,9 @@ func (h *RestoreRequestHandler) Approve(w http.ResponseWriter, r *http.Request) 
 	case errors.Is(err, runner.ErrRestorePassphrase):
 		respondError(w, http.StatusBadRequest, runner.ErrRestorePassphrase.Error())
 		return
+	case errors.Is(err, runner.ErrRestoreNoRecoveryCopy):
+		respondError(w, http.StatusFailedDependency, runner.ErrRestoreNoRecoveryCopy.Error())
+		return
 	case errors.Is(err, restorerequest.ErrReviewDigest):
 		respondError(w, http.StatusConflict, restorerequest.ErrReviewDigest.Error())
 		return

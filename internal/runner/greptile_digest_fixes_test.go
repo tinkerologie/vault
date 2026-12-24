@@ -151,7 +151,7 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 			return 1
 		})
 
-		imported, iErr := dstRunner.ImportBackups(dstDestID, manifests)
+		imported, iErr := importCount(dstRunner, dstDestID, manifests)
 		if iErr != nil || imported != 2 {
 			t.Fatalf("ImportBackups = %d, err = %v (want 2)", imported, iErr)
 		}
@@ -180,7 +180,7 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 		}
 
 		// Preflight on the connected imported incremental must pass.
-		pf := dstRunner.PreflightRestore(dstJob, importedInc, PreflightRestoreOptions{Items: []string{"app"}})
+		pf := dstRunner.PreflightRestore(t.Context(), dstJob, importedInc, PreflightRestoreOptions{Items: []string{"app"}})
 		if !pf.OK {
 			t.Fatalf("PreflightRestore(connected imported inc) OK = false: %+v", pf.Checks)
 		}
@@ -240,7 +240,7 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 		if len(onlyInc) != 1 {
 			t.Fatalf("expected 1 incremental manifest, got %d", len(onlyInc))
 		}
-		imported, iErr := orphanRunner.ImportBackups(orphanDestID, onlyInc)
+		imported, iErr := importCount(orphanRunner, orphanDestID, onlyInc)
 		if iErr != nil || imported != 1 {
 			t.Fatalf("ImportBackups(only inc) = %d, err = %v", imported, iErr)
 		}
@@ -258,7 +258,7 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 		}
 
 		// Preflight must fail with a blocking chain check.
-		pf := orphanRunner.PreflightRestore(orphanJob, orphanRP, PreflightRestoreOptions{Items: []string{"app"}})
+		pf := orphanRunner.PreflightRestore(t.Context(), orphanJob, orphanRP, PreflightRestoreOptions{Items: []string{"app"}})
 		if pf.OK {
 			t.Fatalf("PreflightRestore(disconnected inc) OK = true, want false; checks=%+v", pf.Checks)
 		}
@@ -270,7 +270,7 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 		// Preflight must also fail when ParentRestorePointID references a missing parent row.
 		brokenParentRP := orphanRP
 		brokenParentRP.ParentRestorePointID = 999999
-		pfBroken := orphanRunner.PreflightRestore(orphanJob, brokenParentRP, PreflightRestoreOptions{Items: []string{"app"}})
+		pfBroken := orphanRunner.PreflightRestore(t.Context(), orphanJob, brokenParentRP, PreflightRestoreOptions{Items: []string{"app"}})
 		if pfBroken.OK || checkByID(pfBroken, "chain").Status != "fail" {
 			t.Fatalf("PreflightRestore(broken parent) = %+v, want failing chain check", pfBroken)
 		}
@@ -372,7 +372,7 @@ func TestImportBackups_OutOfOrderMultiStepAndCycleGuard(t *testing.T) {
 		"size_bytes":          25,
 	})
 
-	imported, err := r.ImportBackups(destID, []map[string]any{mInc2, mInc1, mFull})
+	imported, err := importCount(r, destID, []map[string]any{mInc2, mInc1, mFull})
 	if err != nil || imported != 3 {
 		t.Fatalf("ImportBackups = %d, err = %v (want 3)", imported, err)
 	}
@@ -417,7 +417,7 @@ func TestImportBackups_OutOfOrderMultiStepAndCycleGuard(t *testing.T) {
 		"created_at":          sameTime,
 		"items_done":          1,
 	})
-	if n, err := r.ImportBackups(destID, []map[string]any{cA, cB}); err != nil || n != 2 {
+	if n, err := importCount(r, destID, []map[string]any{cA, cB}); err != nil || n != 2 {
 		t.Fatalf("ImportBackups(cycle) = %d, err = %v", n, err)
 	}
 	cJob, err := d.GetJobByName("cyclejob")
@@ -662,7 +662,7 @@ func TestImportBackups_DedupAndMixedVMChainApproval(t *testing.T) {
 		},
 	}
 	writeManifests(dedupOnlyBackups)
-	if imported, err := r.ImportBackups(destID, dedupOnlyBackups, ""); err != nil || imported != 2 {
+	if imported, err := importCount(r, destID, dedupOnlyBackups, ""); err != nil || imported != 2 {
 		t.Fatalf("ImportBackups(dedup-only) = (%d, %v), want (2, nil)", imported, err)
 	}
 	job, err := d.GetJobByName("dedup-import-job")
@@ -728,7 +728,7 @@ func TestImportBackups_DedupAndMixedVMChainApproval(t *testing.T) {
 		},
 	}
 	writeManifests(mixedBackups)
-	if imported, err := r.ImportBackups(destID, mixedBackups, ""); err != nil || imported != 2 {
+	if imported, err := importCount(r, destID, mixedBackups, ""); err != nil || imported != 2 {
 		t.Fatalf("ImportBackups(mixed) = (%d, %v), want (2, nil)", imported, err)
 	}
 	mixedJob, err := d.GetJobByName("mixed-vm-dedup-job")

@@ -15,6 +15,7 @@
   import CapacityTrend from '../components/CapacityTrend.svelte'
   import StorageForm from '../components/StorageForm.svelte'
   import PasswordInput from '../components/PasswordInput.svelte'
+  import InlineNotice from '../components/InlineNotice.svelte'
   import TypedConfirmField from '../components/TypedConfirmField.svelte'
   import { dedupSummary } from '../lib/dedupSummary.js'
   import { createDialogHistory, guardUnload } from '../lib/unsaved.js'
@@ -116,11 +117,12 @@
   let restoringDB = $state(false)
   let replaceDBSummary = $derived(confirmReplaceDB ? replaceDatabaseSummary(confirmReplaceDB) : { source: [], consequences: [] })
   let importing = $state(false)
+  // The last import's result while something was left out (#1014).
+  let importResult = $state(null)
+  // Set once an import finds a locked backup the scan did not flag.
+  let importFoundLocked = $state(false)
 
-  let needsPassphrase = $derived(scannedBackups.some(b => b.encrypted && b.key === 'age'))
-  let hasLockedSelected = $derived(
-    [...selectedBackups].some(idx => scannedBackups[idx]?.encrypted && !importPassphrase)
-  )
+  let needsPassphrase = $derived(importFoundLocked || scannedBackups.some(b => b.encrypted))
 
   // Per-destination dedup stats, polled every 30s for dedup-enabled
   // destinations. Keyed by destination ID. cleanupBusy / verifyBusy track
@@ -458,6 +460,8 @@
     importBasePath = ''
     importPassphrase = ''
     scannedBackups = []
+    importResult = null
+    importFoundLocked = false
     appdataNotice = { required: false, setsFound: 0, migrationUrl: '/migration' }
     selectedBackups = new SvelteSet()
     vaultDBInfo = null
@@ -467,6 +471,8 @@
 
   async function scanStorage() {
     scanning = true
+    importResult = null
+    importFoundLocked = false
     try {
       const results = await api.scanStorage(importStorageId, importBasePath, importPassphrase)
       scannedBackups = results?.backups || []
@@ -500,13 +506,30 @@
     }
   }
 
+  function importSummary({ imported, total, already_imported: already = 0 }) {
+    const had = already > 0 ? `${already} already imported` : ''
+    if (imported === 0 && had) return `Nothing new to import: ${had}`
+    return `Imported ${imported} of ${total} backup${total !== 1 ? 's' : ''}${had ? `, ${had}` : ''}`
+  }
+
   async function doImport() {
     importing = true
+    // Removing the old result first makes a repeated one announce again.
+    importResult = null
     try {
       const backups = scannedBackups.filter((_b, i) => selectedBackups.has(i))
       const result = await api.importBackups(importStorageId, backups, importPassphrase)
-      showToast(`Imported ${result.imported} of ${result.total} backups`, 'success')
-      showImport = false
+      const notImported = result.not_imported ?? []
+      if (notImported.length === 0) {
+        showToast(importSummary(result), 'success')
+        showImport = false
+        return
+      }
+      importResult = { ...result, not_imported: notImported }
+      if (notImported.some(b => b.reason === 'locked')) importFoundLocked = true
+      // Leave only the missing backups selected, ready for another try.
+      const missing = new Set(notImported.map(b => b.storage_path))
+      selectedBackups = new SvelteSet(scannedBackups.flatMap((b, i) => (missing.has(b.storage_path) ? [i] : [])))
     } catch (e) {
       showToast(`Import failed: ${e.message}`, 'error')
     } finally {
@@ -1161,9 +1184,9 @@
             <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.lock}/>
             </svg>
-            <span>One or more backups are encrypted. Enter the passphrase to unlock manifest details and import.</span>
+            <span>One or more backups are encrypted. Enter the Backup Passphrase to unlock manifest details and import.</span>
           </div>
-          <label for="import-passphrase" class="sr-only">Encryption passphrase</label>
+          <label for="import-passphrase" class="sr-only">Backup Passphrase</label>
           <div class="flex gap-2">
             <div class="flex-1 min-w-0">
               <PasswordInput
@@ -1250,6 +1273,27 @@
         </details>
       {/if}
 
+      {#if importResult}
+        {@const left = importResult.not_imported}
+        <div class="space-y-2" data-import-result>
+          <InlineNotice tone={importResult.imported > 0 ? 'warning' : 'danger'} role="alert">
+            {#if importResult.imported === 0}No backups were imported.{/if}
+            {left.length} of {importResult.total} backup{importResult.total !== 1 ? 's' : ''} {left.length !== 1 ? 'were' : 'was'} not imported.
+            {#if importResult.imported > 0}{importResult.imported} imported.{/if}
+            {#if importResult.already_imported > 0}{importResult.already_imported} already imported.{/if}
+          </InlineNotice>
+          <ul aria-label="Backups not imported" class="max-h-48 overflow-y-auto divide-y divide-border border border-border rounded-lg">
+            {#each left as backup, i (i)}
+              <li class="px-3 py-2 text-xs">
+                <p class="font-medium text-text break-words">{backup.job_name || 'Unknown Job'}</p>
+                <p class="text-text-dim font-mono break-all">{backup.storage_path}</p>
+                <p class="text-text-muted mt-0.5">{backup.message}</p>
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+
       <div class="flex justify-end gap-3 pt-4 border-t border-border">
         <button type="button" onclick={() => showImport = false}
           class="px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
@@ -1258,8 +1302,7 @@
         <button
           type="button"
           onclick={doImport}
-          disabled={selectedBackups.size === 0 || importing || hasLockedSelected}
-          title={hasLockedSelected ? 'Please unlock encrypted backups before importing' : ''}
+          disabled={selectedBackups.size === 0 || importing}
           class="px-4 py-2 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
         >
           {#if importing}Importing...{:else}Import {selectedBackups.size} Backup{selectedBackups.size !== 1 ? 's' : ''}{/if}

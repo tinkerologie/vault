@@ -814,7 +814,7 @@ func (h *StorageHandler) Import(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	imported, err := h.runner.ImportBackups(id, req.Backups, req.Passphrase)
+	result, err := h.runner.ImportBackups(id, req.Backups, req.Passphrase)
 	if err != nil {
 		if errors.Is(err, runner.ErrAppdataMigrationRequired) {
 			respondError(w, http.StatusBadRequest, err.Error())
@@ -825,8 +825,10 @@ func (h *StorageHandler) Import(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{
-		"imported": imported,
-		"total":    len(req.Backups),
+		"imported":         result.Count(runner.ImportStatusImported),
+		"total":            len(req.Backups),
+		"already_imported": result.Count(runner.ImportStatusAlreadyImported),
+		"not_imported":     result.NotImported(),
 	})
 }
 
@@ -1461,6 +1463,9 @@ func (h *StorageHandler) GetDedupStats(w http.ResponseWriter, r *http.Request) {
 	}
 	stats, err := h.runner.GetDedupStatsContext(r.Context(), dest)
 	if err != nil {
+		if respondDedupLocked(w, err) {
+			return
+		}
 		respondInternalError(w, err)
 		return
 	}

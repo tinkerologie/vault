@@ -44,7 +44,7 @@ func TestWalkDedupContainer(t *testing.T) {
 		"settings.yml":  {Size: 3, Chunks: chunk("abc")},
 		"cache":         {IsDir: true, Mode: 0o755},
 		"cache/blob.db": {Size: 4, Chunks: chunk("blob")},
-	}})
+	}, Links: map[string]dedup.ManifestLink{"cache/latest": {Target: "blob.db"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,9 +60,12 @@ func TestWalkDedupContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var got []string
+	var got, gotLinks []string
 	if err := walkDedup(repo, "container", m, func(p string, _ dedup.ManifestEntry) error {
 		got = append(got, p)
+		return nil
+	}, func(p string, l dedup.ManifestLink) error {
+		gotLinks = append(gotLinks, p+" -> "+l.Target)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -80,13 +83,16 @@ func TestWalkDedupContainer(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("walkDedup paths =\n%v\nwant\n%v", got, want)
 	}
+	if want := []string{"config/cache/latest -> blob.db"}; !reflect.DeepEqual(gotLinks, want) {
+		t.Fatalf("walkDedup links = %v, want %v", gotLinks, want)
+	}
 
 	// The same keys in a folder manifest are ordinary file names.
 	var folder []string
 	_ = walkDedup(repo, "folder", dedup.Manifest{Files: map[string]dedup.ManifestEntry{"__inspect": {}}}, func(p string, _ dedup.ManifestEntry) error {
 		folder = append(folder, p)
 		return nil
-	})
+	}, nil)
 	if !reflect.DeepEqual(folder, []string{"__inspect"}) {
 		t.Fatalf("folder walk = %v, want the key passed through", folder)
 	}

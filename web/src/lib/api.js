@@ -287,7 +287,8 @@ export const api = {
   },
   restoreJob: (id, data) => request('POST', `/jobs/${id}/restore`, data),
   // preflightRestore runs cheap pre-restore checks (storage reachable, backup
-  // present, decryptable, free space) and returns { ok, checks:[{id,label,status,detail}] }.
+  // present, decryptable, free space) and returns { ok, checks:[{id,label,status,detail,code?}] }.
+  // code says why a locked Deduplicated Destination does not open (#1013).
   preflightRestore: (jobId, rpId, data) =>
     request('POST', `/jobs/${jobId}/restore-points/${rpId}/preflight`, data),
   // restoreWriteTargets takes the pre-flight's body and returns

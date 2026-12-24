@@ -142,7 +142,7 @@ func TestPreflightFlagsAWholePointRestoreOfAnOlderFlashPoint(t *testing.T) {
 	if _, known := point.BackedUpItems(); known {
 		t.Fatal("fixture point still lists its items")
 	}
-	res := f.r.PreflightRestore(job, point, PreflightRestoreOptions{})
+	res := f.r.PreflightRestore(t.Context(), job, point, PreflightRestoreOptions{})
 	failed := false
 	for _, c := range res.Checks {
 		failed = failed || (c.ID == "boot_drive" && c.Status == "fail")
@@ -152,7 +152,7 @@ func TestPreflightFlagsAWholePointRestoreOfAnOlderFlashPoint(t *testing.T) {
 	}
 	// A caller-supplied type cannot talk the check out of a recorded folder.
 	f.point.Metadata = `{"item_types":{"Flash Drive":"folder"},"item_sizes":{"Flash Drive":1}}`
-	res = f.r.PreflightRestore(job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, ItemTypes: map[string]string{"Flash Drive": "container"}})
+	res = f.r.PreflightRestore(t.Context(), job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, ItemTypes: map[string]string{"Flash Drive": "container"}})
 	failed = false
 	for _, c := range res.Checks {
 		failed = failed || (c.ID == "boot_drive" && c.Status == "fail")
@@ -164,7 +164,7 @@ func TestPreflightFlagsAWholePointRestoreOfAnOlderFlashPoint(t *testing.T) {
 	if err := f.db.UpdateJobItemSettings(f.itemID, `{"path":"/mnt/user/x"}`); err != nil {
 		t.Fatal(err)
 	}
-	res = f.r.PreflightRestore(job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, Destination: "/boot/config"})
+	res = f.r.PreflightRestore(t.Context(), job, f.point, PreflightRestoreOptions{Items: []string{"Flash Drive"}, Destination: "/boot/config"})
 	failed = false
 	for _, c := range res.Checks {
 		failed = failed || (c.ID == "boot_drive" && c.Status == "fail")

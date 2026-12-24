@@ -181,6 +181,16 @@ func enforceRestorePrivileges(ctx context.Context, item BackupItem, ri restoreIn
 	return fmt.Errorf("%w: restoring %s would grant host access from a backup this server cannot vouch for (imported or replicated): %s; nothing was changed. Review these settings, then restart the restore with \"Allow host-level access\" enabled (API: allow_host_privileges)", ErrRestoreNeedsApproval, item.Name, summary)
 }
 
+// enforceBindsAfterLinks repeats enforceRestorePrivileges once the volumes are
+// restored. Docker follows links, and the first check ran before the backup's
+// own links existed: one of them can now lead an ordinary bind to a host path.
+func enforceBindsAfterLinks(ctx context.Context, item BackupItem, inspect restoreInspect) error {
+	if enforceRestorePrivileges(ctx, item, inspect) == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: a symbolic link in the backup of %s leads one of its bind mounts to a host path. The volumes were restored, but the container was not replaced. Review the link, then restart the restore with \"Allow host-level access\" enabled (API: allow_host_privileges)", ErrRestoreNeedsApproval, item.Name)
+}
+
 func enforceStructuredBindPrivileges(ctx context.Context, item BackupItem, mounts []mounttypes.Mount) error {
 	if len(mounts) == 0 {
 		return nil
@@ -192,16 +202,19 @@ func enforceStructuredBindPrivileges(ctx context.Context, item BackupItem, mount
 
 type approvalsSettledKey struct{}
 
-// WithApprovalsSettled registers fn to be told when a restore is past every
-// check that could refuse it for want of a person's approval, so a caller that
-// cannot approve anything, such as MCP, can wait for that point and report a
-// refusal instead of "started" (#601). fn may be called more than once.
+// WithApprovalsSettled registers fn to be told when a restore is past the
+// checks that refuse it for want of a person's approval before it changes
+// anything, so a caller that cannot approve anything, such as MCP, can wait for
+// that point and report a refusal instead of "started" (#601). fn may be called
+// more than once.
 func WithApprovalsSettled(ctx context.Context, fn func()) context.Context {
 	return context.WithValue(ctx, approvalsSettledKey{}, fn)
 }
 
 // ApprovalsSettled tells the function registered on ctx, if any, that the
-// restore can no longer be refused for want of approval.
+// restore is past those checks. One refusal can still follow, once the volumes
+// are restored: enforceBindsAfterLinks. The caller must record a failure that
+// comes after this call where a person sees it.
 func ApprovalsSettled(ctx context.Context) {
 	if fn, _ := ctx.Value(approvalsSettledKey{}).(func()); fn != nil {
 		fn()

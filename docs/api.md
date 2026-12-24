@@ -159,7 +159,7 @@ Standard Jobs may also attach optional `secondary_destinations` alongside the Pr
 | GET    | `/jobs/{id}/restore-points`                        | Restore points with chain-health annotations (returns `[]` when empty)                                                                                                                                                                                                             |
 | GET    | `/jobs/{id}/retention-preview`                     | Preview which restore points the configured retention policy would prune                                                                                                                                                                                                           |
 | DELETE | `/jobs/{id}/restore-points/{rpid}`                 | Delete a specific restore point and its files                                                                                                                                                                                                                                      |
-| GET    | `/jobs/{id}/restore-points/{rpid}/contents?item=…` | List files inside a restore point (works for classic and dedup restore points)                                                                                                                                                                                                     |
+| GET    | `/jobs/{id}/restore-points/{rpid}/contents?item=…` | List files inside a restore point (works for classic and dedup restore points). Symbolic links have `is_symlink: true`                                                                                                                                                             |
 | POST   | `/jobs/{id}/restore-points/{rpid}/preflight`       | Check a restore before starting                                                                                                                                                                                                                                                    |
 | POST   | `/jobs/{id}/restore-points/{rpid}/write-targets`   | List the exact host paths the selected container and VM restores write                                                                                                                                                                                                             |
 | POST   | `/jobs/{id}/restore-points/{rpid}/verify`          | Start SHA-256 verification of a restore point                                                                                                                                                                                                                                      |
@@ -305,6 +305,20 @@ and the copy of each item that uses staging. For selected classic archive items,
 expansion, so sufficient recorded space alone leaves the capacity check skipped.
 A space warning is advisory and leaves `ok` true when the other checks pass.
 
+For deduplicated Backup Items, the `decryptable` check says whether the Server
+Key, the supplied `passphrase` or the saved Backup Passphrase opens the
+Destination, whatever the Job's encryption setting. It does not rebuild the
+chunk index and does not change the repository. When none of them opens it, the
+check has the status `fail` and a `code`. Use `code`, not the `detail` text:
+
+| `code`                | Meaning                                                                  |
+| --------------------- | ------------------------------------------------------------------------ |
+| `passphrase_required` | Enter the Backup Passphrase. None was supplied or saved.                 |
+| `passphrase_wrong`    | The supplied or saved Backup Passphrase is wrong. Enter a different one. |
+| `no_recovery_copy`    | No Backup Passphrase can open it. Only the original `vault.key` can.     |
+
+`code` is absent in every other case, for example when storage cannot be read.
+
 Write targets accept the same body as preflight and validate it the same way.
 The response has an `items` array with one entry per selected container or
 VM. Each entry lists the exact host paths that restore writes. Vault resolves
@@ -312,7 +326,8 @@ them from the Restore Point with the same review a Restore Request uses. A
 custom `destination` remaps them the way the restore does. Folder, plugin and
 ZFS items are left out, so `items` is empty when no container or VM is
 selected. The Restore wizard sends this request beside the preflight, so a
-slow review never delays the checks.
+slow review never delays the checks. For deduplicated items Vault also tries
+the saved Backup Passphrase, as the restore does.
 
 ```json
 {
@@ -368,6 +383,7 @@ slow review never delays the checks.
 - `status` is `unavailable` when the paths could not be resolved before the
   restore. `write_targets` is then empty and `reason` is one of
   `backup_metadata_locked` or `passphrase_required` (supply `passphrase`),
+  `no_recovery_copy` (no passphrase helps, only the original `vault.key`),
   `vm_host_unavailable`, `storage_unavailable`, `destination_disallowed`,
   `not_in_restore_point`, `invalid_selection`, `unsupported_item_type`,
   `unresolved`, `busy`, `cancelled`, `too_many_items`, or a Restore Request
@@ -400,7 +416,7 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 | GET    | `/storage/{id}/dedup-stats`    | Dedup repo statistics (chunks, packs, logical/physical bytes, dedup ratio)                                                                                                                                                                                                                                                                                                             |
 | POST   | `/storage/{id}/gc`             | Run mark-and-sweep GC on the destination's dedup repo                                                                                                                                                                                                                                                                                                                                  |
 | POST   | `/storage/{id}/scan`           | Scan storage for importable backups. Send `passphrase` in the JSON body. Vault returns `400` if the query string contains it                                                                                                                                                                                                                                                           |
-| POST   | `/storage/{id}/import`         | Import backups discovered during scan (preserves dedup manifest IDs)                                                                                                                                                                                                                                                                                                                   |
+| POST   | `/storage/{id}/import`         | Import backups discovered during scan (preserves dedup manifest IDs) — see [Import results](#import-results-storageidimport)                                                                                                                                                                                                                                                           |
 | GET    | `/storage/{id}/db-backups`     | List Vault database backups found under `_vault/` on the destination (newest first)                                                                                                                                                                                                                                                                                                    |
 | POST   | `/storage/{id}/restore-db`     | Restore the Vault database from a `_vault/` backup — see body fields below                                                                                                                                                                                                                                                                                                             |
 | POST   | `/storage/dedup-keys/rewrap`   | After a recovery, re-seal dedup destinations with this server's key using the backup passphrase — see below                                                                                                                                                                                                                                                                            |
@@ -894,6 +910,39 @@ Restoring a database preserves the configured API Key and the current Assistant 
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
+### Import results (`/storage/{id}/import`)
+
+Send the entries from `/storage/{id}/scan` as `backups`, with an optional `passphrase`. The status is `200` when Vault processed the request, also when it imported nothing. `imported`, `already_imported` and the length of `not_imported` add up to `total`, the number of backups you sent.
+
+```json
+{
+  "imported": 1,
+  "total": 3,
+  "already_imported": 1,
+  "not_imported": [
+    {
+      "storage_path": "docs/2026-12-01_020000",
+      "job_name": "docs",
+      "reason": "locked",
+      "message": "This backup is locked. Enter the Backup Passphrase it was made with."
+    }
+  ]
+}
+```
+
+`job_name` is empty when Vault does not know it. `message` is text for people and can change; use `reason` in scripts:
+
+| `reason`             | Meaning                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `locked`             | No passphrase, or one that does not open the backup. The message says if only the original `vault.key` can open it |
+| `unsupported_format` | A newer Vault made the backup, or it uses a format this version does not support                                   |
+| `not_vault_backup`   | The path holds no valid Vault backup, or the backup does not belong to that Job folder                             |
+| `job_conflict`       | A Job with that name already exists and uses another Destination                                                   |
+| `storage_unreadable` | Vault could not read the Destination, or could not open its deduplicated repository                                |
+| `internal_error`     | Vault could not save the records. The Vault log has the details                                                    |
+
+If the list contains an AppData Backup archive, Vault refuses the whole request with `400`. Use the [guided migration](#appdata-backup-guided-migration).
+
 ### Unlocking dedup destinations (`dedup-keys/rewrap`)
 
 Vault protects deduplicated destinations with the server's `vault.key`. After recovery to a server with a different key, send `{"passphrase": "…"}` to `POST /storage/dedup-keys/rewrap`.
@@ -909,7 +958,16 @@ An empty passphrase returns status without changes. The response is
 
 While a destination is still sealed with another key, browsing its restore
 points (`GET /jobs/{id}/restore-points/{rpid}/contents`) returns
-**424** with `{"code": "dedup_key_mismatch", "error": "…"}`.
+**424** with `{"code": "dedup_key_mismatch", "error": "…"}`. The error says what can open it.
+If the storage fails while Vault reads the recovery copy of the key, the answer is **503** without a code.
+
+You can still restore or verify a deduplicated restore point from such a
+destination. Send the Backup Passphrase as `passphrase` to
+`POST /jobs/{id}/restore` or `POST /jobs/{id}/restore-points/{rpid}/verify`.
+Vault tries its own key, then this passphrase, then the saved one, and does not
+change the destination's keys. If none opens the destination, the run fails and
+its error says whether the passphrase is wrong, a passphrase is needed, or the
+destination has no recovery copy and needs the original `vault.key`.
 
 ### Restore Requests
 
@@ -943,7 +1001,7 @@ Backup, so Vault also returns `400` for a `destination` on the boot drive. A req
 folder carries the warning `flash_start_array_disabled`: Vault always sets
 `startArray="no"` in the extracted `config/disk.cfg`.
 
-Vault returns `400` for invalid inputs or an item known to be absent, `403` for insufficient permission, and `404` for unknown or non-owned requests. A database maintenance conflict returns `409`. A committed change with a failed hybrid flash flush includes `persistence_warning`. Assistant responses omit resolved paths, raw point metadata, credentials, and internal source identifiers. The operator review includes the resolved target path. Enter any required Backup Passphrase in Vault. Use the manual Restore wizard for selected-file restores and explicit container overrides.
+Vault returns `400` for invalid inputs or an item known to be absent, `403` for insufficient permission, and `404` for unknown or non-owned requests. A database maintenance conflict returns `409`. An approval returns `424` when no Backup Passphrase can open the Deduplicated Destination, and a Docker container request then has the reason `no_recovery_copy`. A committed change with a failed hybrid flash flush includes `persistence_warning`. Assistant responses omit resolved paths, raw point metadata, credentials, and internal source identifiers. The operator review includes the resolved target path. Enter any required Backup Passphrase in Vault. Use the manual Restore wizard for selected-file restores and explicit container overrides.
 
 An approved request includes a stable `run_id` and a `run` summary with status, item counts, live progress when available, and readiness checks. Folder application health is `unchecked`. The operator view also shows the verified approval time and Unraid account name when present. A busy Runner leaves the request pending. A change to the reviewed source or write effects invalidates the request. A repeated approval returns the existing Restore Run. After a restart, an unfinished run is marked interrupted. Prepare a new request to retry.
 

@@ -366,14 +366,14 @@ func TestImportKeepsBackupWithItsOwnJob(t *testing.T) {
 		"renamed":    {"job_name": "victim", "storage_path": "real/run"},
 		"other dest": {"job_name": "elsewhere", "storage_path": "elsewhere/run"},
 	} {
-		if n, err := r.ImportBackups(dest.ID, []map[string]any{entry}); err != nil || n != 0 {
+		if n, err := importCount(r, dest.ID, []map[string]any{entry}); err != nil || n != 0 {
 			t.Errorf("%s: imported %d, %v", name, n, err)
 		}
 	}
 	if rps, _ := database.ListRestorePoints(victim); len(rps) != 0 {
 		t.Fatalf("victim gained %d restore point(s)", len(rps))
 	}
-	n, err := r.ImportBackups(dest.ID, []map[string]any{{"job_name": "real", "storage_path": "real/run"}})
+	n, err := importCount(r, dest.ID, []map[string]any{{"job_name": "real", "storage_path": "real/run"}})
 	if err != nil || n != 1 {
 		t.Fatalf("own job import = %d, %v", n, err)
 	}

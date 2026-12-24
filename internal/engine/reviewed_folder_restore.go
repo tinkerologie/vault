@@ -143,6 +143,9 @@ func (h *FolderHandler) RestorePreparedChunked(ctx context.Context, item BackupI
 	if err := refuseBootDriveChunked(item, manifest, target.Resolved); err != nil {
 		return err
 	}
+	if err := manifest.ValidateLinks(); err != nil {
+		return err
+	}
 	if err := createReviewedFolder(target.Resolved); err != nil {
 		return err
 	}
@@ -151,5 +154,9 @@ func (h *FolderHandler) RestorePreparedChunked(ctx context.Context, item BackupI
 			return err
 		}
 	}
-	return h.restoreChunkedEntries(ctx, item, manifest, get, target.Resolved, progress)
+	tree, err := h.restoreChunkedEntries(ctx, item, manifest, get, target.Resolved, progress)
+	if err != nil {
+		return err
+	}
+	return tree.finish(ctx)
 }

@@ -16,7 +16,7 @@
     sortRestorePointsForDisplay,
     collectRestorePointDestinations,
   } from '../lib/multi-dest.js'
-  import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint } from '../lib/restore-wizard-state.js'
+  import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint, itemsAreDeduplicated, repositoryLockAfter } from '../lib/restore-wizard-state.js'
   import { formatDate, formatTime, formatBytes, relTime, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
   import { createFileTreeModel } from '../lib/file-tree-model.js'
   import PathBrowser from './PathBrowser.svelte'
@@ -80,14 +80,17 @@
     allowUnpinnedImage: false,
     acknowledgeContainerRemap: false,
     passphrase: '',
-    // The passphrase the write-targets lookup may send: set when the field
-    // loses focus, on Enter or when the checks run, never while typing (#926).
-    pathsPassphrase: '',
+    // The passphrase as last entered: set when the field loses focus, on Enter
+    // or when the checks run, never while typing (#926). The write-targets
+    // lookup sends it, and the checks run again when it changes (#1013).
+    committedPassphrase: '',
     // Flash Drive Backups (#797): startArray="no" in the extracted disk.cfg.
     disableAutostart: true,
     preflightResult: null,
     preflightRequestId: 0,
     preflightSig: '',
+    // Whether the Deduplicated Destination is locked, from the last checks (#1013).
+    repositoryLock: '',
     // The exact container and VM host paths (#716), fetched on entering
     // step 3 and whenever the request scope changes (#926):
     // { requestId, key, status: 'loading' | 'done' | 'failed', items }.
@@ -392,16 +395,37 @@
     return unit.items.some(item => item.type === 'container' || item.type === 'vm')
   }
 
+  // Encrypted classic items cannot be restored without the passphrase. For
+  // deduplicated items the pre-flight checks decide (#1013).
+  function unitRequiresPassphrase(unit) {
+    return unit.point?.encryption === 'age' && !itemsAreDeduplicated(unit.point, unitItemNames(unit))
+  }
+
+  function unitOffersPassphrase(unit) {
+    const lock = getUnitSettings(unit.jobId).repositoryLock
+    if (lock === 'no_recovery_copy') return unitRequiresPassphrase(unit)
+    return lock === 'passphrase' || unit.point?.encryption === 'age'
+  }
+
   // An encrypted Restore Point needs the Backup Passphrase before its
   // container and VM configuration can be read (#926).
   function unitNeedsPassphraseForPaths(unit) {
-    return unit.point?.encryption === 'age' && !getUnitSettings(unit.jobId).pathsPassphrase
+    return unitRequiresPassphrase(unit) && !getUnitSettings(unit.jobId).committedPassphrase
   }
 
   // Lets the write-targets lookup send the passphrase as typed so far.
   function commitPassphrase(jobId) {
     const s = getUnitSettings(jobId)
-    if (s.pathsPassphrase !== s.passphrase) updateUnitSetting(jobId, { pathsPassphrase: s.passphrase })
+    if (s.committedPassphrase !== s.passphrase) updateUnitSetting(jobId, { committedPassphrase: s.passphrase })
+  }
+
+  // Leaving the field or pressing Enter runs checks that already ran again when
+  // the passphrase changed. Typing never does: each check reads storage.
+  function passphraseEntered(unit) {
+    const s = getUnitSettings(unit.jobId)
+    const changed = s.committedPassphrase !== s.passphrase
+    commitPassphrase(unit.jobId)
+    if (changed && s.preflightSig && (s.passphrase || !unitRequiresPassphrase(unit))) void runPreflight(unit)
   }
 
   // The write-targets request for a unit, or null when none is needed or
@@ -411,7 +435,7 @@
     if (!unit?.point || !unitHasServerPaths(unit) || unitNeedsPassphraseForPaths(unit)) return null
     const payload = unitScopePayload(unit)
     delete payload.passphrase
-    const committed = getUnitSettings(unit.jobId).pathsPassphrase
+    const committed = getUnitSettings(unit.jobId).committedPassphrase
     if (committed) payload.passphrase = committed
     return { payload, key: JSON.stringify([unit.point.id, payload]) }
   }
@@ -444,7 +468,8 @@
       result = { ok: false, checks: [{ id: 'error', label: 'Pre-flight could not run', status: 'fail', detail: e.message || 'request failed' }] }
     }
     if (!destroyed && unitSettings.get(unit.jobId)?.preflightRequestId === requestId) {
-      updateUnitSetting(unit.jobId, { preflightResult: result, preflightRequestId: 0 })
+      const repositoryLock = repositoryLockAfter(result, getUnitSettings(unit.jobId).repositoryLock)
+      updateUnitSetting(unit.jobId, { preflightResult: result, preflightRequestId: 0, repositoryLock })
     }
   }
 
@@ -1021,9 +1046,9 @@
       }
     }
     const s = unitSettings.get(jobId)
-    if (s?.preflightResult || s?.preflightSig) {
+    if (s?.preflightResult || s?.preflightSig || s?.repositoryLock) {
       hadState = true
-      updateUnitSetting(jobId, { preflightResult: null, preflightSig: '', preflightRequestId: 0 })
+      updateUnitSetting(jobId, { preflightResult: null, preflightSig: '', preflightRequestId: 0, repositoryLock: '' })
     }
     stateNotice = hadState
       ? `Changing the restore point for ${jobNameFor(jobId)} reset its file selection and pre-flight checks.`
@@ -1174,7 +1199,7 @@
     const s = getUnitSettings(unit.jobId)
     const hasContainer = unit.items.some(i => i.type === 'container')
     if (hasContainer && s.showDestOverride && !s.acknowledgeContainerRemap) return true
-    if (unit.point?.encryption === 'age' && !s.passphrase) return true
+    if (unitRequiresPassphrase(unit) && !s.passphrase) return true
     // A removed folder or ZFS item has no recorded original location (#669).
     if (unitMustChooseDestination(unit) && !(s.showDestOverride && s.restoreDestination.trim())) return true
     return false
@@ -1962,7 +1987,7 @@
       {@const hasPartial = unitHasPartialSelection(unit)}
       {@const unitEmpty = unitHasEmptySelection(unit)}
       {@const unitPendingList = unitHasPendingFileList(unit)}
-      {@const needsAgePassphrase = unit.point?.encryption === 'age'}
+      {@const requiresPassphrase = unitRequiresPassphrase(unit)}
       {@const isBroken = unit.point?.chain_status === 'broken'}
       {@const fresh = isUnitPreflightFresh(unit)}
       {@const checking = isUnitPreflightRunning(unit)}
@@ -2247,20 +2272,28 @@
           </div>
         {/if}
 
-        <!-- Passphrase if age encrypted -->
-        {#if needsAgePassphrase}
+        <!-- Passphrase if age encrypted, or the Deduplicated Destination is locked (#1013) -->
+        {#if unitOffersPassphrase(unit)}
           <div>
-            <label for="rw_passphrase_{unit.jobId}" class="block text-sm font-medium text-text-muted mb-2">Encryption Passphrase ({unit.jobName})</label>
+            <label for="rw_passphrase_{unit.jobId}" class="block text-sm font-medium text-text-muted mb-2">Backup Passphrase ({unit.jobName})</label>
             <div class="w-full sm:w-96">
               <PasswordInput id="rw_passphrase_{unit.jobId}" value={s.passphrase}
                 toggleLabel="Show passphrase"
                 oninput={(e) => updateUnitSetting(unit.jobId, { passphrase: e.target.value })}
-                onblur={() => commitPassphrase(unit.jobId)}
-                onkeydown={(e) => { if (e.key === 'Enter') commitPassphrase(unit.jobId) }}
-                placeholder="Enter passphrase used to encrypt this backup"
+                onblur={() => passphraseEntered(unit)}
+                onkeydown={(e) => { if (e.key === 'Enter') passphraseEntered(unit) }}
+                placeholder={requiresPassphrase ? 'Enter the Backup Passphrase this backup was encrypted with' : 'Enter the Backup Passphrase'}
                 class="w-full px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault" />
             </div>
-            <p class="text-xs text-text-dim mt-1">This backup uses age encryption. A passphrase is required to decrypt.</p>
+            <p class="text-xs text-text-dim mt-1">
+              {#if requiresPassphrase}
+                This backup is encrypted. Its Backup Passphrase is required.
+              {:else if s.repositoryLock}
+                Another Server Key made this Deduplicated Destination. Enter the Backup Passphrase that was set when its backups ran.
+              {:else}
+                Needed only when this server's key does not open the Deduplicated Destination. The checks below tell you.
+              {/if}
+            </p>
           </div>
         {/if}
 
@@ -2386,7 +2419,7 @@
               <p class="text-sm font-medium text-text">Pre-flight checks ({unit.jobName})</p>
               <p class="text-xs text-text-dim mt-0.5">Confirm backup can be restored before starting.</p>
             </div>
-            <button type="button" onclick={() => runPreflight(unit)} disabled={checking || (needsAgePassphrase && !s.passphrase)}
+            <button type="button" onclick={() => runPreflight(unit)} disabled={checking || (requiresPassphrase && !s.passphrase)}
               class="text-xs px-3 py-1.5 rounded-lg border border-border text-text-muted hover:text-text hover:border-vault/40 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer inline-flex items-center gap-1.5 shrink-0">
               {#if checking}
                 <InlineSpinner size="xs" />

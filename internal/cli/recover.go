@@ -117,7 +117,8 @@ rename is printed and recorded in ` + recoverReportName + `.
 
 Relative symbolic links that stay inside the item are recreated on Linux and
 macOS; Windows skips all links. Absolute links, device files and file
-ownership are never recreated. With --raw, each step of an incremental or
+ownership are never recreated. Links that are not recreated are listed with
+the reason, for classic and deduplicated backups alike. With --raw, each step of an incremental or
 differential chain is copied into its own folder.`,
 		Args: cobra.NoArgs,
 		RunE: safeRecoverErrors(runRecoverExtract),
@@ -306,17 +307,26 @@ func runRecoverContents(cmd *cobra.Command, _ []string) error {
 		return writeJSON(out, entries)
 	}
 	var total int64
-	files := 0
+	files, links := 0, 0
 	for _, e := range entries {
 		if e.IsDir {
 			fmt.Fprintf(out, "%12s  %s/\n", "", format.Terminal(e.Path))
+			continue
+		}
+		if e.IsSymlink {
+			links++
+			fmt.Fprintf(out, "%12s  %s\n", "link", format.Terminal(e.Path))
 			continue
 		}
 		files++
 		total += e.Size
 		fmt.Fprintf(out, "%12s  %s\n", format.Bytes(float64(e.Size)), format.Terminal(e.Path))
 	}
-	fmt.Fprintf(cmd.ErrOrStderr(), "\n%d files, %s\n", files, format.Bytes(float64(total)))
+	linkCount := ""
+	if links > 0 {
+		linkCount = fmt.Sprintf(", %d links", links)
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "\n%d files, %s%s\n", files, format.Bytes(float64(total)), linkCount)
 	return nil
 }
 

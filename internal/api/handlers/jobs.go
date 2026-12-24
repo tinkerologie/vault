@@ -34,6 +34,27 @@ import (
 // requires a second fetch per volume.
 type subManifestFunc func(dedup.ID) (dedup.Manifest, error)
 
+// validatedManifests refuses a manifest whose link record a restore would
+// refuse, so the picker never offers what cannot be restored.
+func validatedManifests(get func(dedup.ID) (dedup.Manifest, error)) subManifestFunc {
+	return func(id dedup.ID) (dedup.Manifest, error) {
+		m, err := get(id)
+		if err != nil {
+			return dedup.Manifest{}, err
+		}
+		if err := m.ValidateLinks(); err != nil {
+			return dedup.Manifest{}, err
+		}
+		return m, nil
+	}
+}
+
+// linkIndexEntry lists a symbolic link the way a classic archive's index does.
+// The target is untrusted and is left out.
+func linkIndexEntry(p string, l dedup.ManifestLink) engine.TarIndexEntry {
+	return engine.TarIndexEntry{Path: p, Mode: "0777", ModTime: l.ModTime, IsSymlink: true}
+}
+
 // dedupManifestToTarIndex synthesizes a TarIndex-shaped response from a
 // dedup manifest so the restore wizard's file picker can render dedup
 // restore points using the same UI as classic tar-backed restore points.
@@ -64,7 +85,17 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 	idx := engine.TarIndex{
 		Version: 1,
 		Archive: itemName,
-		Files:   make([]engine.TarIndexEntry, 0, len(m.Files)),
+		Files:   make([]engine.TarIndexEntry, 0, len(m.Files)+len(m.Links)),
+	}
+	var mounts []string
+	if isContainer {
+		for p, e := range m.Files {
+			if dest, ok := engine.ContainerVolumeDest(p); ok && !engine.IsSkippedVolumeEntry(e) {
+				mounts = append(mounts, dest)
+			} else if dest, ok := engine.ContainerVolumeFileDest(p); ok {
+				mounts = append(mounts, dest)
+			}
+		}
 	}
 	for p, e := range m.Files {
 		if isContainer && engine.IsSyntheticContainerKey(p) {
@@ -86,7 +117,7 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 			if engine.IsSkippedVolumeEntry(e) || getSub == nil {
 				continue
 			}
-			idx.Files = append(idx.Files, expandVolumeEntry(dest, e, getSub)...)
+			idx.Files = append(idx.Files, expandVolumeEntry(dest, e, mounts, getSub)...)
 			continue
 		}
 		idx.Files = append(idx.Files, engine.TarIndexEntry{
@@ -96,6 +127,12 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 			ModTime: e.ModTime,
 			IsDir:   e.IsDir,
 		})
+	}
+	// A container's links are in its volumes' sub-manifests.
+	if !isContainer {
+		for p, l := range m.Links {
+			idx.Files = append(idx.Files, linkIndexEntry(p, l))
+		}
 	}
 	sort.Slice(idx.Files, func(i, j int) bool { return idx.Files[i].Path < idx.Files[j].Path })
 	return idx
@@ -108,13 +145,16 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 // A volume whose sub-manifest cannot be read yields no entries: showing nothing
 // is better than showing a pointer entry whose size describes the manifest
 // rather than the volume.
-func expandVolumeEntry(dest string, e dedup.ManifestEntry, getSub subManifestFunc) []engine.TarIndexEntry {
+//
+// A link that a deeper one of mounts covers is left out: picking its path
+// restores that mount's data instead.
+func expandVolumeEntry(dest string, e dedup.ManifestEntry, mounts []string, getSub subManifestFunc) []engine.TarIndexEntry {
 	sub, err := getSub(e.Chunks[0])
 	if err != nil {
 		log.Printf("api: restore contents: volume %s sub-manifest unreadable, omitting from picker: %v", dest, err)
 		return nil
 	}
-	out := make([]engine.TarIndexEntry, 0, len(sub.Files))
+	out := make([]engine.TarIndexEntry, 0, len(sub.Files)+len(sub.Links))
 	for p, se := range sub.Files {
 		out = append(out, engine.TarIndexEntry{
 			Path:    path.Join(dest, p),
@@ -123,6 +163,11 @@ func expandVolumeEntry(dest string, e dedup.ManifestEntry, getSub subManifestFun
 			ModTime: se.ModTime,
 			IsDir:   se.IsDir,
 		})
+	}
+	for p, l := range sub.Links {
+		if full := path.Join(dest, p); engine.ContainerVolumeOwns(dest, full, mounts) {
+			out = append(out, linkIndexEntry(full, l))
+		}
 	}
 	return out
 }
@@ -693,20 +738,20 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 		// sub-manifest it points at.
 		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(r.Context(), dest)
 		if err != nil {
-			if errors.Is(err, dedup.ErrServerKeyMismatch) {
-				respondDedupKeyMismatch(w)
+			if respondDedupLocked(w, err) {
 				return
 			}
 			respondInternalError(w, err)
 			return
 		}
 		defer closeSession()
-		manifest, err := getManifest(mID)
+		getValid := validatedManifests(getManifest)
+		manifest, err := getValid(mID)
 		if err != nil {
 			respondInternalError(w, err)
 			return
 		}
-		respondJSON(w, http.StatusOK, dedupManifestToTarIndex(itemName, itemType, manifest, subManifestFunc(getManifest)))
+		respondJSON(w, http.StatusOK, dedupManifestToTarIndex(itemName, itemType, manifest, getValid))
 		return
 	}
 
@@ -753,13 +798,24 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 // server's vault.key cannot open (#451), so clients need not match text.
 const dedupKeyMismatchCode = "dedup_key_mismatch"
 
-// respondDedupKeyMismatch answers 424 Failed Dependency: the request is fine,
-// but it depends on the original vault.key or the backup passphrase.
-func respondDedupKeyMismatch(w http.ResponseWriter) {
-	respondJSON(w, http.StatusFailedDependency, map[string]string{
-		"error": dedup.KeyMismatchHint,
-		"code":  dedupKeyMismatchCode,
-	})
+// respondDedupLocked answers err when no key opened a dedup destination, and
+// reports whether it did. The request is fine but depends on the original
+// vault.key or a backup passphrase (424), or on storage that failed (503; 502
+// would tell the UI that the daemon is down).
+func respondDedupLocked(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, dedup.ErrServerKeyMismatch):
+		respondJSON(w, http.StatusFailedDependency, map[string]string{
+			"error": dedup.UnlockHint(err),
+			"code":  dedupKeyMismatchCode,
+		})
+	case errors.Is(err, dedup.ErrEscrowUnreadable):
+		log.Printf("api: open dedup destination: %v", err)
+		respondError(w, http.StatusServiceUnavailable, dedup.UnlockHint(err))
+	default:
+		return false
+	}
+	return true
 }
 
 // errIndexEncryptedNoPassphrase marks a chain-step index that cannot be read
@@ -812,8 +868,7 @@ func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.Resp
 				respondError(w, http.StatusFailedDependency, errIndexEncryptedNoPassphrase.Error())
 				return
 			}
-			if errors.Is(err, dedup.ErrServerKeyMismatch) {
-				respondDedupKeyMismatch(w)
+			if respondDedupLocked(w, err) {
 				return
 			}
 			log.Printf("api: restore point %d: chain step %d index unavailable: %v", chain[len(chain)-1].ID, step.ID, err) // #nosec G706 //nolint:gosec // IDs are validated int64s, err is from an admin-configured adapter
@@ -915,11 +970,12 @@ func (h *JobHandler) itemIndexForPoint(ctx context.Context, getAdapter func() (s
 			return engine.TarIndex{}, err
 		}
 		defer closeSession()
-		manifest, err := getManifest(mID)
+		getValid := validatedManifests(getManifest)
+		manifest, err := getValid(mID)
 		if err != nil {
 			return engine.TarIndex{}, err
 		}
-		return dedupManifestToTarIndex(itemName, itemType, manifest, subManifestFunc(getManifest)), nil
+		return dedupManifestToTarIndex(itemName, itemType, manifest, getValid), nil
 	}
 
 	adapter, err := getAdapter()
@@ -1046,6 +1102,12 @@ func (h *JobHandler) containerVolumeIndex(adapter storage.Adapter, itemPrefix, i
 	}
 
 	complete := true
+	mounts := make([]string, 0, len(volumes))
+	for _, v := range volumes {
+		if v.Destination != "" {
+			mounts = append(mounts, v.Destination)
+		}
+	}
 	files := make([]engine.TarIndexEntry, 0, len(volumes))
 	for _, v := range volumes {
 		if !v.BackedUp || v.Archive == "" || v.Destination == "" {
@@ -1078,6 +1140,9 @@ func (h *JobHandler) containerVolumeIndex(adapter storage.Adapter, itemPrefix, i
 		}
 		for _, f := range volIdx.Files {
 			f.Path = engine.ContainerVolumePath(v.Destination, f.Path)
+			if f.IsSymlink && !engine.ContainerVolumeOwns(v.Destination, f.Path, mounts) {
+				continue // a deeper mount covers this link, and a pick restores that
+			}
 			files = append(files, f)
 		}
 	}
@@ -1594,7 +1659,7 @@ func (h *JobHandler) RestorePointPreflight(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	respondJSON(w, http.StatusOK, h.runner.PreflightRestore(scope.job, scope.point, scope.opts))
+	respondJSON(w, http.StatusOK, h.runner.PreflightRestore(r.Context(), scope.job, scope.point, scope.opts))
 }
 
 // RestorePointWriteTargets lists the exact host paths each selected

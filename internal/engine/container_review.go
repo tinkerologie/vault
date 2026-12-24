@@ -148,7 +148,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 				}
 			}
 			if restorableVolume(mount.Type, mount.Name) &&
-				(!found || entry.BackedUp || entry.SkipReason == "" || entry.SkipReason == skipReasonUnchanged) {
+				(!found || entry.BackedUp || entry.SkipReason == "" || entry.SkipReason == SkipReasonUnchanged) {
 				return "", errors.New("required container volume archive is missing")
 			}
 			return "configuration_only", nil

@@ -25,6 +25,18 @@ func (d *DB) CreateJob(job Job) (int64, error) {
 	return insertJob(context.Background(), d, job)
 }
 
+// MarkJobUnsaved notes that a program created a Job and nobody has saved it.
+// The note is an update time just before the creation time: every save sets the
+// update time to the current time, so it always clears the note. Comparing for
+// equality would miss a save within the same second.
+func (d *DB) MarkJobUnsaved(id int64) error {
+	_, err := d.Exec(`UPDATE jobs SET updated_at = datetime(created_at, '-1 second') WHERE id = ?`, id)
+	return err
+}
+
+// Unsaved reports whether nobody has saved the Job since MarkJobUnsaved.
+func (j Job) Unsaved() bool { return j.UpdatedAt.Equal(j.CreatedAt.Add(-time.Second)) }
+
 func normalizeJobKind(kind string) string {
 	if strings.TrimSpace(kind) == "" {
 		return JobKindStandard

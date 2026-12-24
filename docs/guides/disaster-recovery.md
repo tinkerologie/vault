@@ -419,6 +419,8 @@ On Windows, Vault changes names that Windows cannot store.
 
 The report lists all name changes. Vault does not recreate symbolic links on Windows. On Linux and macOS, Vault recreates relative links if their targets stay inside the item. Vault does not recreate absolute links, device files, or file ownership.
 
+These rules are the same for classic and deduplicated backups. The report names each link that Vault does not recreate, with its target and the reason. Deduplicated backups made by 2026.12.00 or earlier contain no links, so the report cannot name them.
+
 On Linux or macOS, use `--safe-names on` to apply the Windows naming rules. On Windows, Vault always applies these rules.
 
 To recover on a replacement server, use the [wizard](#recovering-with-the-wizard) to recover the Vault database. Then use **Restore** to recover containers, VMs, and folders.

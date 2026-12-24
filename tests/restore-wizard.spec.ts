@@ -122,6 +122,26 @@ test.describe('Restore Run outcomes (#654)', () => {
   });
 });
 
+test('a locked Deduplicated Destination asks for the Backup Passphrase (#1013)', async ({ page }) => {
+  await setupVaultMockApi(page, { lockedRepository: { passphrase: 'opens-it' } });
+  await page.goto('/#/restore');
+  await page.getByRole('button', { name: /home-assistant/i }).click();
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await page.getByRole('button', { name: /VM Backups/i }).first().click();
+  const field = page.getByLabel(/^Backup Passphrase \(/);
+  const start = page.getByRole('button', { name: 'Start Restore', exact: true });
+  await expect(field).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Run checks', exact: true }).click();
+  await field.fill('not-this-one');
+  await field.press('Enter');
+  await expect(page.getByText(/the Backup Passphrase is wrong/)).toBeVisible();
+  await expect(start).toBeDisabled();
+  await field.fill('opens-it');
+  await field.press('Enter');
+  await expect(start).toBeEnabled();
+});
+
 test.describe('Scoped restore preflight (#655)', () => {
   const job1Preflight = '**/jobs/1/restore-points/*/preflight';
   const job2Preflight = '**/jobs/2/restore-points/*/preflight';
@@ -459,7 +479,7 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
 
     release();
     await expect(page.getByRole('treeitem', { name: /^config / })).toBeVisible();
-    await expect(page.getByText('All 2 files selected').first()).toBeVisible();
+    await expect(page.getByText('All 3 files selected').first()).toBeVisible();
   });
 
   test('a timed-out listing offers Retry instead of a whole-archive fallback', async ({ page }) => {
@@ -489,7 +509,7 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
     await page.getByRole('treeitem', { name: /^config / }).click();
     await page.getByRole('treeitem', { name: /^database\.db / }).click();
     await expect(page.getByRole('treeitem', { name: /^database\.db / })).toHaveAttribute('aria-checked', 'false');
-    await expect(page.getByText('Partial restore: restoring 1 of 2 selected files.')).toBeVisible();
+    await expect(page.getByText('Partial restore: restoring 2 of 3 selected files.')).toBeVisible();
 
     const restoreRequests: unknown[] = [];
     page.on('request', req => {
@@ -504,8 +524,25 @@ test.describe('Restore Wizard partial-restore file picker (#449)', () => {
     await expect.poll(() => restoreRequests.length).toBe(1);
     expect(restoreRequests[0]).toMatchObject({
       items: ['plex'],
-      file_paths: { plex: ['config/settings.xml'] },
+      file_paths: { plex: ['config/current.log', 'config/settings.xml'] },
     });
+  });
+
+  test('a symbolic link is named as one and can be the only thing restored (#1009)', async ({ page }) => {
+    const summary = await openPlexPlan(page);
+    await summary.click();
+    await page.getByRole('button', { name: 'Deselect all' }).click();
+    await page.getByRole('treeitem', { name: /^config / }).click();
+    const link = page.getByRole('treeitem', { name: 'current.log Symbolic link' });
+    await expect(link.getByText('Symbolic link')).toBeVisible();
+    await link.click();
+    await expect(page.getByText('Partial restore: restoring 1 of 3 selected files.')).toBeVisible();
+
+    const restoreRequest = page.waitForRequest(req => req.url().endsWith('/jobs/1/restore') && req.method() === 'POST');
+    await page.getByRole('button', { name: /Run checks/i }).click();
+    await expect(page.getByLabel('passed').first()).toBeVisible();
+    await page.getByRole('button', { name: /^Start Restore/i }).click();
+    expect((await restoreRequest).postDataJSON()).toMatchObject({ items: ['plex'], file_paths: { plex: ['config/current.log'] } });
   });
 
   test('a failed listing blocks restore until the user retries or picks the whole item', async ({ page }) => {

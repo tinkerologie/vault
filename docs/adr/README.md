@@ -41,3 +41,5 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 - [0018: Opt-in Digest-Only Container Backups for classic Destinations](0018-classic-digest-only-container-images.md)
 
 - [0019: One Backup Run pipeline with Stop Unit capture](0019-one-backup-run-pipeline-with-stop-unit-capture.md) (amends 0014)
+
+- [0020: Symbolic links as an additive record in the dedup manifest](0020-symbolic-links-as-an-additive-manifest-record.md)

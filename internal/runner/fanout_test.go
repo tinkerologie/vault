@@ -192,7 +192,7 @@ func TestMultiDestFanoutMixedModesAndRestore(t *testing.T) {
 			for _, rp := range rps {
 				// PreflightRestore succeeds against each RP's own destination.
 				job, _ := d.GetJob(jobID)
-				pf := r.PreflightRestore(job, rp, PreflightRestoreOptions{Items: []string{"docs"}, ItemTypes: map[string]string{"docs": "folder"}})
+				pf := r.PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{Items: []string{"docs"}, ItemTypes: map[string]string{"docs": "folder"}})
 				if !pf.OK {
 					t.Fatalf("PreflightRestore failed for RP %d (dest %d): %+v", rp.ID, rp.StorageDestID, pf.Checks)
 				}

@@ -177,6 +177,7 @@ type extractor struct {
 	written  map[string]string // display path -> local file path
 	sizes    map[string]int64  // display path -> bytes written
 	fromTree map[string]bool   // display paths unpacked from a tree archive
+	links    map[string]string // display path -> path below root of each link it created
 	dirTimes map[string]dirMeta
 	checked  map[string]bool // local dirs verified to have no symlink in their path
 }
@@ -526,6 +527,11 @@ func (s *Session) extractDedup(x *extractor, repo *dedup.Repo, id dedup.ID, item
 			return fmt.Errorf("%s: rebuilt %d bytes, backup recorded %d", display, n, e.Size)
 		}
 		return nil
+	}, func(display string, l dedup.ManifestLink) error {
+		if x.wanted(display) {
+			x.recreateLink(display, l.Target)
+		}
+		return x.ctx.Err()
 	})
 }
 
@@ -659,6 +665,9 @@ func (x *extractor) untar(r io.Reader, tree treeArchive) error {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA: //nolint:staticcheck // TypeRegA appears in archives written by old tar versions
+			if err := x.removeOwnLink(display); err != nil {
+				return err
+			}
 			if _, err := x.writeFile(display, tr, mode, hdr.ModTime); err != nil {
 				return err
 			}
@@ -678,12 +687,34 @@ func (x *extractor) untar(r io.Reader, tree treeArchive) error {
 				x.fromTree[display] = true
 			}
 		case tar.TypeSymlink:
-			if reason := x.symlink(display, hdr.Linkname); reason != "" {
-				x.skip(display, "symbolic link to "+hdr.Linkname+": "+reason)
-			}
+			x.recreateLink(display, hdr.Linkname)
 		default:
 			x.skip(display, fmt.Sprintf("special file (tar type %q) not recreated", hdr.Typeflag))
 		}
+	}
+}
+
+// removeOwnLink removes the link an earlier chain step recreated at display, so
+// the file that replaced it can be written. Any other link is left alone, and
+// writeFile refuses it.
+func (x *extractor) removeOwnLink(display string) error {
+	rel, ok := x.links[display]
+	if !ok {
+		return nil
+	}
+	delete(x.links, display)
+	info, err := x.handle.Lstat(rel)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return nil
+	}
+	return x.handle.Remove(rel)
+}
+
+// recreateLink applies the link rules to one backed-up symbolic link, classic
+// or deduplicated, and reports the link when it is not recreated.
+func (x *extractor) recreateLink(display, linkname string) {
+	if reason := x.symlink(display, linkname); reason != "" {
+		x.skip(display, "symbolic link to "+linkname+": "+reason)
 	}
 }
 
@@ -754,6 +785,10 @@ func (x *extractor) symlink(display, linkname string) string {
 	if err := x.handle.Symlink(filepath.FromSlash(linkname), rel); err != nil {
 		return err.Error()
 	}
+	if x.links == nil {
+		x.links = map[string]string{}
+	}
+	x.links[display] = rel
 	return ""
 }
 

@@ -14,9 +14,11 @@ import (
 
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/migration"
+	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/testutil"
 )
 
@@ -184,6 +186,26 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 	must("ignored item", err)
 	_, err = d.CreateAssistantKey(ctx, "contract-assistant", strings.Repeat("a", 64))
 	must("assistant key", err)
+
+	// A Restore Point on a Deduplicated Destination another server made, with
+	// no recovery copy of its key: pre-flight reports why it is locked (#1013).
+	lockedCfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
+	lockedID, err := d.CreateStorageDestination(db.StorageDestination{Name: "contract-locked", Type: "local", Config: string(lockedCfg), DedupEnabled: true})
+	must("locked destination", err)
+	lockedAdapter, err := storage.NewAdapter("local", string(lockedCfg))
+	must("locked adapter", err)
+	_, err = dedup.InitRepo(d, lockedAdapter, lockedID, bytes.Repeat([]byte{0x42}, dedup.SecretSize))
+	must("locked repository", err)
+	lockedJob, err := d.CreateJob(db.Job{Name: "contract-locked", StorageDestID: lockedID})
+	must("locked job", err)
+	lockedRun, err := d.CreateJobRun(db.JobRun{JobID: lockedJob, Status: "running", BackupType: "full", RunType: "backup"})
+	must("locked run", err)
+	must("finish locked run", d.UpdateJobRun(db.JobRun{ID: lockedRun, Status: "success", ItemsDone: 1, SizeBytes: 1 << 20}))
+	_, err = d.CreateRestorePoint(db.RestorePoint{
+		JobRunID: lockedRun, JobID: lockedJob, StorageDestID: lockedID, BackupType: "full", StoragePath: "contract-locked/run",
+		Metadata: `{"item_sizes":{"docs":1024,"plex":1024},"item_types":{"docs":"folder","plex":"container"},"item_manifests":{"docs":"` + strings.Repeat("ab", 32) + `","plex":"` + strings.Repeat("cd", 32) + `"}}`, SizeBytes: 1 << 20,
+	})
+	must("locked restore point", err)
 }
 
 // Fields the daemon leaves out when empty (omitempty), so the mock may too.
@@ -302,9 +324,13 @@ func endpointCases() []endpointCase {
 
 		// Writes whose responses the Web UI reads.
 		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight", url: "/api/v1/jobs/1/restore-points/1/preflight", body: map[string]any{"items": []string{"contract-folder"}}},
+		// Only the decryptable check carries a code.
+		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight [locked repository]", url: "/api/v1/jobs/2/restore-points/4/preflight", body: map[string]any{"items": []string{"docs"}}, optional: []string{"checks[].code"}},
 		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets", url: "/api/v1/jobs/1/restore-points/1/write-targets", body: map[string]any{"items": []string{"plex"}}, optional: []string{"items[].reason"}},
+		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets [locked repository]", url: "/api/v1/jobs/2/restore-points/4/write-targets", body: map[string]any{"items": []string{"plex"}}},
 		{name: "POST /api/v1/jobs/{id}/drills [nothing to drill]", url: "/api/v1/jobs/1/drills", body: map[string]any{}, status: http.StatusUnprocessableEntity},
 		{name: "POST /api/v1/storage/test [unreachable]", url: "/api/v1/storage/test", body: map[string]any{"type": "local", "config": `{"path":"/nonexistent/contract"}`}},
+		{name: "POST /api/v1/storage/{id}/import", url: "/api/v1/storage/1/import", body: map[string]any{"backups": []map[string]any{{"job_name": "contract-job", "storage_path": "contract-job"}}}},
 		{name: "POST /api/v1/runs/ack", url: "/api/v1/runs/ack", body: map[string]any{"ids": []int{2}, "reason": "contract"}},
 		{name: "POST /api/v1/anomalies/{id}/ack", url: "/api/v1/anomalies/1/ack", body: map[string]any{"action": "dismiss", "reason": "contract"}, optional: anomalyOptional},
 		{name: "POST /api/v1/ignored-items/", url: "/api/v1/ignored-items", body: map[string]any{"item_type": "container", "item_name": "contract-new"}, status: http.StatusCreated},

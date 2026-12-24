@@ -25,7 +25,19 @@ type PreflightCheck struct {
 	Label  string `json:"label"`
 	Status string `json:"status"` // "ok" | "fail" | "warn" | "skip"
 	Detail string `json:"detail,omitempty"`
+	// Code tells a client why the "decryptable" check failed for a
+	// Deduplicated Destination: one of the Preflight* constants. The Detail
+	// text can change, these values cannot.
+	Code string `json:"code,omitempty"`
 }
+
+// Why the "decryptable" check failed for a Deduplicated Destination that this
+// server's key does not open.
+const (
+	PreflightPassphraseRequired = "passphrase_required" // the Backup Passphrase is needed and none is available
+	PreflightPassphraseWrong    = "passphrase_wrong"    // the supplied or saved passphrase does not open it
+	PreflightNoRecoveryCopy     = "no_recovery_copy"    // no passphrase can open it, only the original vault.key
+)
 
 // PreflightResult is the outcome of validating a restore before it runs. OK is
 // true when no blocking check failed (warnings and skips do not block).
@@ -59,7 +71,9 @@ var freeSpaceAt = func(path string) (int64, error) {
 // free space to stage the data. It performs only cheap probes (no full data
 // read) so it stays interactive. Verifying a backup's bytes end-to-end is the
 // separate, heavier VerifyRestorePoint operation.
-func (r *Runner) PreflightRestore(job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) PreflightResult {
+//
+// The check of a Deduplicated Destination's key gives up when ctx ends.
+func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) PreflightResult {
 	var checks []PreflightCheck
 	blocked := false
 	add := func(c PreflightCheck) {
@@ -98,7 +112,7 @@ func (r *Runner) PreflightRestore(job db.Job, rp db.RestorePoint, opts Preflight
 	add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "ok", Detail: dest.Name})
 
 	add(checkRestorePointPresent(adapter, dest, rp))
-	add(r.checkDecryptable(job, opts.Passphrase))
+	add(r.checkRestorable(ctx, adapter, job, rp, opts))
 
 	requirement := estimateRestoreSize(rp, opts.Items)
 	stagingItems, staged, archiveSizes := preflightStagingNeeds(rp, opts)
@@ -179,6 +193,74 @@ func checkRestorePointPresent(adapter storage.Adapter, dest db.StorageDestinatio
 	}
 	c.Status, c.Detail = "ok", fmt.Sprintf("%d file%s", len(files), plural(len(files)))
 	return c
+}
+
+// checkRestorable is the "decryptable" check for the selected items.
+// Deduplicated items need the repository's key, whatever the Job's encryption
+// setting; classic items need the passphrase their archives were encrypted
+// with.
+func (r *Runner) checkRestorable(ctx context.Context, adapter storage.Adapter, job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) PreflightCheck {
+	deduplicated, classic := selectedStorageKinds(rp, opts.Items)
+	if !deduplicated {
+		return r.checkDecryptable(job, opts.Passphrase)
+	}
+	c := r.checkRepositoryKey(ctx, adapter, opts.Passphrase)
+	if c.Status == "ok" && classic {
+		if archives := r.checkDecryptable(job, opts.Passphrase); archives.Status != "skip" {
+			return archives
+		}
+	}
+	return c
+}
+
+// checkRepositoryKey tries the keys a restore would try, in the same order,
+// without rebuilding the chunk index or writing anything.
+func (r *Runner) checkRepositoryKey(ctx context.Context, adapter storage.Adapter, passphrase string) PreflightCheck {
+	c := PreflightCheck{ID: "decryptable", Label: "Decryptable", Status: "fail"}
+	byPassphrase, err := dedup.CheckUnlock(ctx, adapter, r.serverKey, passphrase, r.resolvePassphrase())
+	switch {
+	case err == nil && byPassphrase:
+		c.Status, c.Detail = "ok", "the Backup Passphrase opens the deduplicated storage"
+	case err == nil:
+		c.Status, c.Detail = "ok", "this server's key opens the deduplicated storage"
+	case errors.Is(err, dedup.ErrPassphraseRequired):
+		c.Code = PreflightPassphraseRequired
+	case errors.Is(err, dedup.ErrPassphraseMismatch):
+		c.Code = PreflightPassphraseWrong
+	case errors.Is(err, dedup.ErrNoPassphraseEscrow):
+		c.Code = PreflightNoRecoveryCopy
+	}
+	if err != nil {
+		if c.Detail = dedup.UnlockHint(err); c.Detail == "" {
+			c.Detail = fmt.Sprintf("could not open the deduplicated storage: %v", err)
+		}
+	}
+	return c
+}
+
+// selectedStorageKinds reports whether the selected items, or every item when
+// none is named, include deduplicated and classic ones. A Restore Point can
+// mix them.
+func selectedStorageKinds(rp db.RestorePoint, names []string) (deduplicated, classic bool) {
+	if len(names) == 0 {
+		members, _ := rp.BackedUpItems()
+		for name := range members {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		_, staged, _ := preflightStagingNeeds(rp, PreflightRestoreOptions{})
+		return !staged, staged
+	}
+	for _, name := range names {
+		// Unreadable manifest metadata still means a deduplicated item.
+		if _, found, err := lookupItemManifest(rp, name); found || err != nil {
+			deduplicated = true
+		} else {
+			classic = true
+		}
+	}
+	return deduplicated, classic
 }
 
 // checkDecryptable verifies the supplied passphrase against the configured

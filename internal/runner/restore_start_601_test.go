@@ -159,3 +159,47 @@ func TestStartRestoreItem_TrustedClassicDigestOnlyReturnsNeedsApproval(t *testin
 		t.Fatalf("StartRestoreItem err = %v, want engine.ErrRestoreNeedsApproval", err)
 	}
 }
+
+// A restore can still be refused after its caller was told that it started: a
+// link in the backup can lead a bind mount to a host path (#1006). The person
+// finds that in the run history, and an early refusal only in the answer.
+func TestStartRestoreItemRecordsLateRefusal(t *testing.T) {
+	for _, late := range []bool{true, false} {
+		t.Run(fmt.Sprintf("late=%v", late), func(t *testing.T) {
+			fx := newCtrcovRunnerFixture(t)
+			rp := fx.point(t, "refused", `{"item_types":{"app":"container"}}`, 0, nil).Point
+			refusal := fmt.Errorf("%w: a symbolic link leads a bind mount to a host path", engine.ErrRestoreNeedsApproval)
+			fx.r.untrackedRestoreFn = func(ctx context.Context, _ db.RestorePoint, _, _, _, _ string, _ ...RestoreItemOptions) error {
+				if late {
+					engine.ApprovalsSettled(ctx)
+				}
+				return refusal
+			}
+			if err := fx.r.StartRestoreItem(t.Context(), rp, "app", "container", "", ""); (err == nil) != late {
+				t.Fatalf("err = %v", err)
+			}
+			if err := fx.r.Drain(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			runs, err := fx.d.GetJobRuns(fx.job.ID, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var restores []db.JobRun
+			for _, run := range runs {
+				if run.RunType == "restore" {
+					restores = append(restores, run)
+				}
+			}
+			if !late {
+				if len(restores) != 0 {
+					t.Fatalf("an answered refusal was also recorded: %+v", restores)
+				}
+				return
+			}
+			if len(restores) != 1 || restores[0].Status != "failed" || restores[0].ItemsFailed != 1 || !strings.Contains(restores[0].Log, "leads a bind mount to a host path") {
+				t.Fatalf("restore runs = %+v, want one failed run with the refusal", restores)
+			}
+		})
+	}
+}

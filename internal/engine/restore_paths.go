@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
 
@@ -189,6 +190,9 @@ func resolveWithinBase(destDir, target string) error {
 // parent chain on disk, so a later entry addressed via an absolute link lands
 // outside destDir and is rejected there. The link itself is inert on the host.
 func resolveSymlinkTarget(destDir, symlinkPath, linkTarget string) error {
+	if !dedup.UsableLinkTarget(linkTarget) {
+		return fmt.Errorf("symlink %s has no usable target", symlinkPath)
+	}
 	resolvedDest, err := evalExistingPrefix(destDir)
 	if err != nil {
 		return fmt.Errorf("resolving dest dir: %w", err)

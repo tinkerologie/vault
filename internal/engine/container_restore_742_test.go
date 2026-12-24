@@ -89,7 +89,7 @@ func TestReviewClassicChainDeliberateSkipIsConfigurationOnly742(t *testing.T) {
 		want   string
 	}{
 		{"non-appdata path", "configuration_only"},
-		{skipReasonUnchanged, "merge"},
+		{SkipReasonUnchanged, "merge"},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			diff := ContainerBackupMetadata{
@@ -115,7 +115,7 @@ func TestDeliberatelySkippedMatchesDestination742(t *testing.T) {
 	manifest := []volumeManifestEntry{
 		{Index: 0, Source: "/mnt/cache/appdata/app", Destination: "/cache", BackedUp: false, SkipReason: "matches exclusion pattern"},
 		{Index: 1, Source: "/mnt/cache/appdata/app", Destination: "/config", BackedUp: true, Archive: "volume_x.tar"},
-		{Index: 2, Source: "/mnt/user/data", Destination: "/data", BackedUp: false, SkipReason: skipReasonUnchanged},
+		{Index: 2, Source: "/mnt/user/data", Destination: "/data", BackedUp: false, SkipReason: SkipReasonUnchanged},
 		{Index: 3, Source: "/mnt/user/old", BackedUp: false, SkipReason: "non-appdata path"},
 	}
 	for _, tc := range []struct {

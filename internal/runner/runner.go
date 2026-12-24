@@ -1283,44 +1283,18 @@ func (r *Runner) openDedupRepoContext(ctx context.Context, adapter storage.Adapt
 	return dedup.InitRepo(r.db, adapter, dest.ID, r.serverKey)
 }
 
-// OpenDedupRepoWithFallback opens an existing dedup repository with serverKey
-// and, when that key does not match, through the repository's passphrase
-// escrow with each non-empty passphrase in turn (issue #451). It never
-// writes: making the new key work permanently is RewrapDedupKeys' job. A
-// failure keeps dedup.ErrServerKeyMismatch in its chain, plus the escrow
-// error when a passphrase was tried.
-func OpenDedupRepoWithFallback(d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
-	return OpenDedupRepoWithFallbackContext(context.Background(), d, adapter, destID, serverKey, passphrases...)
+// dedupOpenError explains a failed open to the person who started a restore or
+// a Verification, keeping the cause in the chain.
+func dedupOpenError(err error) error {
+	if hint := dedup.UnlockHint(err); hint != "" {
+		return fmt.Errorf("open dedup repo: %s: %w", hint, err)
+	}
+	return fmt.Errorf("open dedup repo: %w", err)
 }
 
-// OpenDedupRepoWithFallbackContext is the context-aware form of
-// OpenDedupRepoWithFallback, propagating ctx to automatic index rebuilds.
-func OpenDedupRepoWithFallbackContext(ctx context.Context, d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
-	repo, err := dedup.OpenRepoContext(ctx, d, adapter, destID, serverKey)
-	if err == nil || !errors.Is(err, dedup.ErrServerKeyMismatch) {
-		return repo, err
-	}
-	var lastErr error
-	seen := map[string]bool{}
-	for _, p := range passphrases {
-		if p == "" || seen[p] {
-			continue
-		}
-		seen[p] = true
-		escrowed, perr := dedup.OpenRepoFromEscrowContext(ctx, d, adapter, destID, p)
-		if perr == nil {
-			return escrowed, nil
-		}
-		lastErr = perr
-	}
-	if lastErr != nil {
-		return nil, fmt.Errorf("%w; backup-passphrase escrow: %w", err, lastErr)
-	}
-	return nil, err
-}
-
-// openExistingDedupRepo is OpenDedupRepoWithFallback with this runner's
-// server key, trying the supplied passphrases and then the configured one.
+// openExistingDedupRepo is dedup.OpenRepoWithFallbackContext with this
+// runner's server key, trying the supplied passphrases and then the configured
+// one.
 func (r *Runner) openExistingDedupRepo(adapter storage.Adapter, dest db.StorageDestination, passphrases ...string) (*dedup.Repo, error) {
 	return r.openExistingDedupRepoContext(context.Background(), adapter, dest, passphrases...)
 }
@@ -1328,7 +1302,7 @@ func (r *Runner) openExistingDedupRepo(adapter storage.Adapter, dest db.StorageD
 func (r *Runner) openExistingDedupRepoContext(ctx context.Context, adapter storage.Adapter, dest db.StorageDestination, passphrases ...string) (*dedup.Repo, error) {
 	// A fresh slice: appending to passphrases could write into a caller's
 	// backing array.
-	return OpenDedupRepoWithFallbackContext(ctx, r.db, adapter, dest.ID, r.serverKey, slices.Concat(passphrases, []string{r.resolvePassphrase()})...)
+	return dedup.OpenRepoWithFallbackContext(ctx, r.db, adapter, dest.ID, r.serverKey, slices.Concat(passphrases, []string{r.resolvePassphrase()})...)
 }
 
 // DedupKeyResult reports what RewrapDedupKeys did for one destination.
@@ -1398,7 +1372,7 @@ func (r *Runner) rewrapDedupKey(ctx context.Context, dest db.StorageDestination,
 	case !errors.Is(err, dedup.ErrServerKeyMismatch):
 		return "error", err
 	case passphrase == "":
-		return "locked_needs_passphrase", errors.New("enter the backup passphrase to unlock this destination")
+		return "locked_needs_passphrase", errors.New(dedup.UnlockHint(dedup.ErrPassphraseRequired))
 	}
 	err = dedup.RewrapMaster(adapter, r.serverKey, passphrase, time.Now())
 	switch {
@@ -1406,9 +1380,12 @@ func (r *Runner) rewrapDedupKey(ctx context.Context, dest db.StorageDestination,
 		log.Printf("runner: dedup: destination %q re-sealed with this server's vault.key", dest.Name)
 		return "rewrapped", nil
 	case errors.Is(err, dedup.ErrNoPassphraseEscrow):
-		return "locked_no_escrow", errors.New(strings.TrimSuffix(dedup.KeyMismatchHint, "."))
+		return "locked_no_escrow", errors.New(dedup.UnlockHint(err))
 	case errors.Is(err, dedup.ErrPassphraseMismatch):
-		return "locked_wrong_passphrase", errors.New("the backup passphrase does not open this destination's escrow")
+		return "locked_wrong_passphrase", errors.New(dedup.UnlockHint(err))
+	case errors.Is(err, dedup.ErrEscrowUnreadable):
+		log.Printf("runner: dedup: re-seal destination %q: %v", dest.Name, err)
+		return "error", errors.New(dedup.UnlockHint(err))
 	default:
 		return "error", err
 	}
@@ -3560,8 +3537,10 @@ func (r *Runner) restoreItem(ctx context.Context, restorePoint db.RestorePoint, 
 // the error that ended the restore before then, so a caller that cannot
 // approve anything hears about a refusal straight away instead of being told
 // the restore started (#601). A refusal names the Vault UI step that approves
-// it. ctx bounds only the wait: the restore carries on without it, and its
-// later failures are logged.
+// it. ctx bounds only the wait: the restore carries on without it. A failure
+// after that is recorded as a failed Restore Run, because the caller no longer
+// hears it. That includes the one refusal that can still follow: a link in the
+// backup that leads a bind mount to a host path (engine.ApprovalsSettled).
 //
 // It refuses straight away with ErrRunnerBusy while a backup, restore or
 // maintenance task holds the runner (#611), and holds the runner itself until
@@ -3573,8 +3552,35 @@ func (r *Runner) StartRestoreItem(ctx context.Context, restorePoint db.RestorePo
 	}
 	return startUntilApprovalsSettled(ctx, itemName, func(restoreCtx context.Context) error {
 		defer release()
-		return r.untrackedRestore(restoreCtx, restorePoint, itemName, itemType, destination, passphrase, opts...)
+		var settled atomic.Bool
+		itemCtx := engine.WithApprovalsSettled(restoreCtx, func() {
+			settled.Store(true)
+			engine.ApprovalsSettled(restoreCtx)
+		})
+		err := r.untrackedRestore(itemCtx, restorePoint, itemName, itemType, destination, passphrase, opts...)
+		if err != nil && (settled.Load() || ctx.Err() != nil) {
+			r.recordLateRestoreFailure(restorePoint, itemName, itemType, err)
+		}
+		return err
 	})
+}
+
+// recordLateRestoreFailure puts the failure of an untracked restore that its
+// caller was told had started in the run history.
+func (r *Runner) recordLateRestoreFailure(restorePoint db.RestorePoint, itemName, itemType string, cause error) {
+	run := db.JobRun{JobID: restorePoint.JobID, Status: "running", BackupType: restorePoint.BackupType, RunType: "restore", ItemsTotal: 1}
+	var err error
+	if run.ID, err = r.db.CreateJobRun(run); err != nil {
+		log.Printf("runner: failed to record the restore of %s: %v", itemName, err)
+		return
+	}
+	result, _ := json.Marshal([]map[string]any{{"name": itemName, "type": itemType, "status": "failed", "error": cause.Error()}})
+	run.Status, run.ItemsFailed, run.Log = "failed", 1, string(result)
+	if err := r.db.UpdateJobRun(run); err != nil {
+		log.Printf("runner: failed to record the restore of %s: %v", itemName, err)
+	}
+	r.runLog(run.ID, runLogLevelError, fmt.Sprintf("Restore failed: %s (%s): %v", itemName, itemType, cause),
+		map[string]any{"item_name": itemName, "item_type": itemType, "error": cause.Error()})
 }
 
 // startUntilApprovalsSettled runs restore in the background and waits until
@@ -3896,14 +3902,19 @@ func pruneRestoreWrites(root *os.Root, pointID int64, listing engine.TarIndex, i
 			continue
 		}
 		// Sidecars alone cannot authorize deletion. Match the regular file
-		// this replay wrote, even when extraction preserved an old mtime.
+		// or link this replay wrote, even when extraction preserved an old
+		// mtime. An index gives size 0 for a link, so its own time is matched
+		// instead. Lstat and Remove never follow one.
 		restored := writes[rel]
 		if restored == nil {
 			continue
 		}
 		info, statErr := root.Lstat(rel)
-		if statErr != nil || !info.Mode().IsRegular() ||
-			!os.SameFile(restored, info) || info.Size() != we.size {
+		if statErr != nil || !os.SameFile(restored, info) || info.Mode().Type() != restored.Mode().Type() {
+			continue
+		}
+		isLink := info.Mode()&os.ModeSymlink != 0
+		if isLink && !info.ModTime().Equal(restored.ModTime()) || !isLink && (!info.Mode().IsRegular() || info.Size() != we.size) {
 			continue
 		}
 		if err := root.Remove(rel); err == nil {
@@ -4317,6 +4328,9 @@ func (r closeChainReader) Close() error {
 // changed_since to degrade to a full archive (see applyClassicDiffListing) —
 // never a partial map that would leave the unresolved volume on mtime-only
 // filtering.
+//
+// A volume the parent left out as unchanged has its listing in the earlier
+// step that last archived it, so that one is used.
 func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db.StorageDestination, itemName, passphrase string) (map[string][]string, map[string]string) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
@@ -4327,10 +4341,40 @@ func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db
 }
 
 func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string) (map[string][]string, map[string]string) {
+	out, resolved, unchanged := r.readVolumeListingPaths(adapter, parentRP, itemName, passphrase, nil)
+	if len(out) == 0 && len(unchanged) == 0 {
+		return nil, nil
+	}
+	for step := *parentRP; len(unchanged) > 0; {
+		// Parents are always older, so a lower ID also ends a damaged chain.
+		id := step.ParentRestorePointID
+		if id <= 0 || id >= step.ID {
+			return nil, nil
+		}
+		var err error
+		if step, err = r.db.GetRestorePoint(id); err != nil {
+			return nil, nil
+		}
+		var paths map[string][]string
+		var sources map[string]string
+		if paths, sources, unchanged = r.readVolumeListingPaths(adapter, &step, itemName, passphrase, unchanged); paths == nil {
+			return nil, nil
+		}
+		maps.Copy(out, paths)
+		maps.Copy(resolved, sources)
+	}
+	return out, resolved
+}
+
+// readVolumeListingPaths reads the volume listings one restore point holds,
+// keyed by mount source. With wanted set it reads only those volumes and each
+// must be accounted for. It also returns the volumes the point left out as
+// unchanged. A nil first result means a listing is missing or unreadable.
+func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string, wanted map[string]bool) (map[string][]string, map[string]string, map[string]bool) {
 	itemPrefix := path.Join(parentRP.StoragePath, itemName)
 	entries, err := adapter.List(itemPrefix)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// Index files by base name so the manifest's archive names resolve to
@@ -4384,7 +4428,7 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 	// correlation key — the volume_N index can shift when mounts are reordered.
 	manifestRC, ok := openSidecar("volumes.json")
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var vols []struct {
 		Source string `json:"source"`
@@ -4394,18 +4438,33 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 		// that resolves to itself.
 		ResolvedSource string `json:"resolved_source,omitempty"`
 		Archive        string `json:"archive,omitempty"`
+		IsFile         bool   `json:"is_file,omitempty"`
+		SkipReason     string `json:"skip_reason,omitempty"`
 	}
 	decodeErr := bounded.DecodeJSON(manifestRC, bounded.ManifestBytes, &vols)
 	_ = manifestRC.Close()
 	if decodeErr != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	out := make(map[string][]string)
 	resolved := make(map[string]string)
+	unchanged := make(map[string]bool)
+	found := make(map[string]bool)
 	for _, v := range vols {
-		if v.Archive == "" {
+		if wanted != nil && !wanted[v.Source] {
 			continue
+		}
+		if v.Archive == "" {
+			if v.SkipReason == engine.SkipReasonUnchanged {
+				unchanged[v.Source] = true
+				found[v.Source] = true
+			}
+			continue
+		}
+		found[v.Source] = true
+		if wanted != nil && v.IsFile {
+			continue // a single file has no listing and needs none
 		}
 		listingRC, ok := openSidecar(v.Archive + engine.ListingSuffix)
 		if !ok {
@@ -4414,22 +4473,22 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 			// filtering in the engine — silently dropping a NEW
 			// stale-mtime file. Returning nil makes the caller clear
 			// changed_since and degrade to a full archive instead.
-			return nil, nil
+			return nil, nil, nil
 		}
 		idx, err := engine.ReadTarIndex(listingRC)
 		_ = listingRC.Close()
 		if err != nil {
-			return nil, nil
+			return nil, nil, nil
 		}
 		out[v.Source] = engine.ListingPaths(idx)
 		if v.ResolvedSource != "" {
 			resolved[v.Source] = v.ResolvedSource
 		}
 	}
-	if len(out) == 0 {
-		return nil, nil
+	if len(found) < len(wanted) {
+		return nil, nil, nil
 	}
-	return out, resolved
+	return out, resolved, unchanged
 }
 
 // classicDiffListingType reports whether an item type participates in the
@@ -4702,7 +4761,7 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 		return err
 	}
 	if chunked {
-		return r.restoreSinglePointChunked(ctx, restorePoint, manifestID, itemName, itemType, destination, filePaths, cleanDestination, reporter)
+		return r.restoreSinglePointChunked(ctx, restorePoint, manifestID, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 	}
 
 	tmpDir, cleanup, err := r.createRestoreStage(ctx)
@@ -4796,8 +4855,9 @@ func lookupItemManifest(rp db.RestorePoint, itemName string) (dedup.ID, bool, er
 // implement engine.ChunkedHandler — otherwise it's a corrupted RP where a
 // manifest_id was persisted for a handler that can't chunk), and invokes
 // RestoreChunked. destPath is passed through to the handler so it can write
-// directly to the target — no local staging required.
-func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoint, manifestID dedup.ID, itemName, itemType, destination string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
+// directly to the target — no local staging required. passphrase is the one
+// supplied for this restore; it is tried when the Server Key does not match.
+func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoint, manifestID dedup.ID, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
 	job, err := r.db.GetJob(rp.JobID)
 	if err != nil {
 		return fmt.Errorf("getting job: %w", err)
@@ -4813,13 +4873,9 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	defer storage.CloseAdapter(adapter)
 
 	openRepo := r.beginPhase(reporter.RunID, itemName, "open repository")
-	repo, err := r.openDedupRepoContext(ctx, adapter, dest)
+	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest, passphrase)
 	if err != nil {
-		if errors.Is(err, dedup.ErrServerKeyMismatch) {
-			err = fmt.Errorf("open dedup repo: %s: %w", dedup.KeyMismatchHint, err)
-		} else {
-			err = fmt.Errorf("open dedup repo: %w", err)
-		}
+		err = dedupOpenError(err)
 		openRepo.end(err, nil)
 		return err
 	}
@@ -6416,7 +6472,7 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 	)
 	openDedup := func() (*dedup.Repo, error) {
 		if !dedupDone {
-			dedupRepo, dedupErr = OpenDedupRepoWithFallbackContext(ctx, d, adapter, destID, serverKey, pass)
+			dedupRepo, dedupErr = dedup.OpenRepoWithFallbackContext(ctx, d, adapter, destID, serverKey, pass)
 			dedupDone = true
 		}
 		return dedupRepo, dedupErr
@@ -6494,8 +6550,8 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 									log.Printf("runner: scan: failed to decrypt dedup manifest %s: %v", manifestPath, decErr2)
 								}
 							}
-						} else if errors.Is(openErr, dedup.ErrServerKeyMismatch) {
-							log.Printf("runner: scan: cannot read dedup manifest %s: %s", manifestPath, dedup.KeyMismatchHint)
+						} else if hint := dedup.UnlockHint(openErr); hint != "" {
+							log.Printf("runner: scan: cannot read dedup manifest %s: %s", manifestPath, hint)
 						} else {
 							log.Printf("runner: scan: failed to open dedup repo for %s: %v", manifestPath, openErr)
 						}
@@ -6598,7 +6654,9 @@ func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath str
 // (JobItems) so the restore wizard can list snapshots immediately.
 // Optional passphrase allows decrypting age-encrypted manifests if encrypted
 // placeholders are passed (issue #325).
-func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, passphrase ...string) (int, error) {
+// The result has one outcome per submitted backup (#1014). An error means the
+// request was refused and nothing was imported.
+func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, passphrase ...string) (ImportResult, error) {
 	// Refuse any AppData Backup archives up front (#765): they must go through
 	// the guided migration workflow (/api/v1/migrations/appdata) rather than
 	// the incompatible native-container importer.
@@ -6606,7 +6664,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		source, _ := b["source"].(string)
 		rawPath, _ := b["storage_path"].(string)
 		if strings.EqualFold(strings.TrimSpace(source), "appdata.backup") || isAppdataArchivePath(rawPath) {
-			return 0, fmt.Errorf("%w: %s", ErrAppdataMigrationRequired, rawPath)
+			return ImportResult{}, fmt.Errorf("%w: %s", ErrAppdataMigrationRequired, rawPath)
 		}
 	}
 
@@ -6661,8 +6719,8 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			return nil, err
 		}
 		importRepo, importRepoErr = r.openExistingDedupRepo(adapter, importDest, pass)
-		if errors.Is(importRepoErr, dedup.ErrServerKeyMismatch) {
-			log.Printf("runner: import: %s", dedup.KeyMismatchHint)
+		if hint := dedup.UnlockHint(importRepoErr); hint != "" {
+			log.Printf("runner: import: %s", hint)
 		}
 		return importRepo, importRepoErr
 	}
@@ -6671,7 +6729,10 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		return unsealManifest(env, openDedup, pass)
 	}
 
+	result := newImportResult(backups)
+
 	type importCandidate struct {
+		outcome           *ImportOutcome
 		manifest          map[string]any
 		jobName           string
 		storagePath       string
@@ -6682,60 +6743,41 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		runTime           time.Time
 		parentStoragePath string
 	}
+	alreadyImported := r.importedPathLookup(storageDestID)
 	candidates := make([]importCandidate, 0, len(backups))
-	for _, b := range backups {
+	for i, b := range backups {
+		outcome := &result.Outcomes[i]
 		// An imported row later authorises retention and job deletion to
 		// recursively delete its storage path, so the client-supplied path
 		// must have the managed <job>/<run> shape and hold a manifest.json on
 		// this destination (#514).
 		rawPath, _ := b["storage_path"].(string)
-		if rawPath == "" {
-			continue
-		}
 		validPath, err := safepath.NormalizeRestorePointPath(rawPath)
 		if err != nil {
 			log.Printf("runner: import: skipping %q: %v", rawPath, err)
+			outcome.failManifest(errManifestInvalid, false)
 			continue
 		}
 		adapter, err := openAdapter()
 		if err != nil {
 			log.Printf("runner: import: destination %d unavailable: %v", storageDestID, err)
+			outcome.failManifest(errManifestUnreadable, false)
 			continue
 		}
-		if err := checkImportPathOwned(adapter, b, validPath, unsealImportManifest); err != nil {
+		manifest, sealed, err := checkImportPathOwned(adapter, b, validPath, unsealImportManifest)
+		if err != nil {
 			log.Printf("runner: import: skipping %q: %v", rawPath, err)
+			outcome.failManifest(err, pass != "")
+			// Locked or not, a backup that Vault has is not missing.
+			if errors.Is(err, errManifestLocked) && alreadyImported(validPath) {
+				outcome.succeed(ImportStatusAlreadyImported)
+			}
 			continue
 		}
-
-		if isEnc, _ := b["encrypted"].(bool); isEnc {
-			storagePath := validPath
-			manifestPath := storagePath + "/manifest.json"
-			rc, err := adapter.Read(manifestPath)
-			if err != nil {
-				log.Printf("runner: import: failed to read manifest %s: %v", manifestPath, err)
-				continue
-			}
-			data, err := bounded.ReadAll(rc, bounded.ManifestBytes)
-			_ = rc.Close()
-			if err != nil {
-				log.Printf("runner: import: failed to read %s: %v", manifestPath, err)
-				continue
-			}
-
-			if isEnv, env := detectManifestEnvelope(data); isEnv {
-				plaintext, unsealErr := unsealImportManifest(env)
-				if unsealErr != nil {
-					log.Printf("runner: import: cannot decrypt encrypted backup %s: %v", storagePath, unsealErr)
-					continue
-				}
-				var decryptedManifest map[string]any
-				if err := json.Unmarshal(plaintext, &decryptedManifest); err != nil {
-					log.Printf("runner: import: invalid decrypted manifest %s: %v", manifestPath, err)
-					continue
-				}
-				decryptedManifest["storage_path"] = storagePath
-				b = decryptedManifest
-			}
+		// A locked placeholder carries no details: use the decrypted manifest.
+		if isEnc, _ := b["encrypted"].(bool); isEnc && sealed {
+			b = manifest
+			outcome.JobName, _ = b["job_name"].(string)
 		}
 
 		jobName, _ := b["job_name"].(string)
@@ -6745,15 +6787,19 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		compression, _ := b["compression"].(string)
 		encryption, _ := b["encryption"].(string)
 
-		if jobName == "" || storagePath == "" {
+		if jobName == "" {
+			log.Printf("runner: import: skipping %q: the entry has no job name", storagePath)
+			outcome.failManifest(errManifestInvalid, false)
 			continue
 		}
 		if v, tooNew := manifestVersionTooNew(b); tooNew {
 			log.Printf("runner: import: skipping %q (%s): manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", jobName, storagePath, v, manifestVersionCurrent)
+			outcome.failUnsupported()
 			continue
 		}
 		if err := manifestUnsupportedImageFormat(b); err != nil {
 			log.Printf("runner: import: skipping %q (%s): %v", jobName, storagePath, err)
+			outcome.failUnsupported()
 			continue
 		}
 		if backupType == "" {
@@ -6765,6 +6811,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		// an existing job must live on this destination.
 		if source, _ := b["source"].(string); source != "appdata.backup" && !jobNameMatchesDir(jobName, path.Dir(storagePath)) {
 			log.Printf("runner: import: skipping %q: job name %q does not match its directory", storagePath, jobName)
+			outcome.failManifest(errManifestInvalid, false)
 			continue
 		}
 
@@ -6801,6 +6848,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 
 		candidates = append(candidates, importCandidate{
+			outcome:           outcome,
 			manifest:          b,
 			jobName:           jobName,
 			storagePath:       storagePath,
@@ -6844,13 +6892,14 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		parentStoragePath string
 	}
 	seededJobs := map[int64]bool{}
-	// createdJobItems holds, per Job this import created, the items it has
-	// (by type and name).
-	createdJobItems := map[int64]map[[2]string]bool{}
+	// importedPoints holds the Restore Points an earlier import created.
+	importedPoints := map[int64]bool{}
+	// knownItems holds, per Job that an import created and nobody has saved
+	// since, the items not to add to it (by type and name).
+	knownItems := map[int64]map[[2]string]bool{}
 	pathToRP := map[importRPKey]int64{}
 	parentByRPID := map[int64]int64{}
 	var pendingLinks []pendingImportParent
-	imported := 0
 
 	for _, cand := range candidates {
 		b := cand.manifest
@@ -6865,6 +6914,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		job, err := r.db.GetJobByName(jobName)
 		if err == nil && !job.UsesStorageDestination(storageDestID) {
 			log.Printf("runner: import: skipping %q: job %q uses another destination", storagePath, jobName)
+			cand.outcome.fail(ImportReasonJobConflict, "A Job with this name already exists and uses another Destination. Rename that Job, then import again.")
 			continue
 		}
 		jobIsNew := false
@@ -6919,50 +6969,64 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				log.Printf("runner: import: failed to create job %q: %v", jobName, err)
 				continue
 			}
+			if err := r.db.MarkJobUnsaved(job.ID); err != nil {
+				// Later imports then add no items to it.
+				log.Printf("runner: import: failed to mark job %q as unsaved: %v", jobName, err)
+			}
 			jobIsNew = true
 		}
 
-		// Recreate JobItems so the restore wizard can list items.
-		// Only populate jobs this import created; if the job already
-		// existed locally, trust the user's current configuration. Every
-		// manifest adds its items: a cancelled run's manifest lists only
-		// the items it delivered, so the oldest may not name them all.
+		// Recreate JobItems so the restore wizard can list items. Every
+		// manifest adds its items: a cancelled run's manifest lists only the
+		// items it delivered, so the oldest may not name them all.
 		if jobIsNew {
-			createdJobItems[job.ID] = map[[2]string]bool{}
-		}
-		if have, created := createdJobItems[job.ID]; created {
-			itemRows := buildImportJobItems(b)
-			for _, item := range itemRows {
-				key := [2]string{item.ItemType, item.ItemName}
-				if have[key] {
-					continue
-				}
-				have[key] = true
-				item.JobID = job.ID
-				if _, err := r.db.AddJobItem(item); err != nil {
-					log.Printf("runner: import: failed to add item %q for job %q: %v", item.ItemName, jobName, err)
-				}
-			}
+			knownItems[job.ID] = map[[2]string]bool{}
+			r.addImportedJobItems(job, b, knownItems[job.ID])
 		}
 
 		// Seed existing restore points for this job on this destination once so
 		// duplicate checks and parent-chain linking see both pre-existing and
 		// newly-imported rows.
 		if !seededJobs[job.ID] {
-			if existingRPs, listErr := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID); listErr == nil {
-				for _, erp := range existingRPs {
-					pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
-					if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
-						pathToRP[importRPKey{jobID: job.ID, storagePath: norm}] = erp.ID
+			existingRPs, listErr := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID)
+			if listErr != nil {
+				// Without them, a backup Vault already has would be imported twice.
+				log.Printf("runner: import: skipping %q: list restore points of job %q: %v", storagePath, jobName, listErr)
+				continue
+			}
+			var earlier []importedPoint
+			for _, erp := range existingRPs {
+				if p := importedPointFrom(erp); p.Imported {
+					earlier = append(earlier, p)
+					importedPoints[erp.ID] = true
+					if erp.ParentRestorePointID == 0 && p.ParentPath != "" {
+						pendingLinks = append(pendingLinks, pendingImportParent{rpID: erp.ID, jobID: job.ID, parentStoragePath: p.ParentPath})
 					}
-					if erp.ParentRestorePointID > 0 {
-						parentByRPID[erp.ID] = erp.ParentRestorePointID
-					}
+				}
+				pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
+				if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
+					pathToRP[importRPKey{jobID: job.ID, storagePath: norm}] = erp.ID
+				}
+				if erp.ParentRestorePointID > 0 {
+					parentByRPID[erp.ID] = erp.ParentRestorePointID
 				}
 			}
 			seededJobs[job.ID] = true
+			if !jobIsNew {
+				if known, ok := r.importedJobItems(job, earlier); ok {
+					knownItems[job.ID] = known
+				}
+			}
 		}
-		if _, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
+		if known, ok := knownItems[job.ID]; ok {
+			r.addImportedJobItems(job, b, known)
+		}
+		if existing, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
+			// An import by an earlier release did not note the parent.
+			if importedPoints[existing] && parentByRPID[existing] == 0 && cand.parentStoragePath != "" && importedManifestHasClassicItems(b, importedItemManifests(b)) {
+				pendingLinks = append(pendingLinks, pendingImportParent{rpID: existing, jobID: job.ID, parentStoragePath: cand.parentStoragePath})
+			}
+			cand.outcome.succeed(ImportStatusAlreadyImported)
 			continue
 		}
 
@@ -7013,14 +7077,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		// restore path's resolveManifestID lookup succeeds for imported
 		// dedup restore points. Without this, the row would appear in the
 		// UI but restore would fail (chunks unreachable, IDs lost).
-		itemManifests := map[string]string{}
-		if v, ok := b["item_manifests"].(map[string]any); ok {
-			for name, raw := range v {
-				if hexID, ok := raw.(string); ok && hexID != "" {
-					itemManifests[name] = hexID
-				}
-			}
-		}
+		itemManifests := importedItemManifests(b)
 
 		// Reconnect parent links when this manifest contains at least one
 		// classic (non-dedup) item (for example classic containers, folders,
@@ -7053,6 +7110,12 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if parentID > 0 {
 			rpMeta["parent_restore_point_id"] = parentID
+		}
+		if hasClassicItems && cand.parentStoragePath != "" {
+			rpMeta[importMetaParentPath] = cand.parentStoragePath
+		}
+		if _, ok := knownItems[job.ID]; ok {
+			rpMeta[importMetaCreatedJob] = true
 		}
 		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
 			rpMeta["item_sizes"] = v
@@ -7119,11 +7182,12 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			})
 		}
 
-		imported++
+		cand.outcome.succeed(ImportStatusImported)
 	}
 
-	// Second pass for dependent steps whose parent was imported later in the
-	// same batch (e.g. equal timestamps with non-chronological folder names).
+	// Second pass for dependent steps whose parent was imported later, in this
+	// batch (e.g. equal timestamps with non-chronological folder names) or in
+	// another import than the step.
 	for _, pending := range pendingLinks {
 		pid, ok := pathToRP[importRPKey{jobID: pending.jobID, storagePath: pending.parentStoragePath}]
 		if !ok || pid <= 0 || pid == pending.rpID {
@@ -7148,7 +7212,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		parentByRPID[pending.rpID] = pid
 	}
 
-	if imported > 0 {
+	if imported := result.Count(ImportStatusImported); imported > 0 {
 		// Notify connected clients so the History and Restore pages
 		// refresh after a successful import without requiring a manual
 		// page reload.
@@ -7158,7 +7222,21 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		})
 	}
 
-	return imported, nil
+	return result, nil
+}
+
+// importedItemManifests returns the dedup manifest ID of each item that an
+// import manifest names.
+func importedItemManifests(b map[string]any) map[string]string {
+	out := map[string]string{}
+	if v, ok := b["item_manifests"].(map[string]any); ok {
+		for name, raw := range v {
+			if hexID, ok := raw.(string); ok && hexID != "" {
+				out[name] = hexID
+			}
+		}
+	}
+	return out
 }
 
 // buildImportJobItems extracts JobItem rows from an import manifest. It

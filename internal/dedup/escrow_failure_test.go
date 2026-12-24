@@ -65,7 +65,7 @@ func TestEscrowStorageFailures(t *testing.T) {
 	defer cleanup()
 
 	fa.failRead[escrowPath] = true
-	if _, err := OpenRepoFromEscrow(r.db, fa, r.storageID, "pw"); !errors.Is(err, errInjected) {
+	if _, err := openFromEscrow(t.Context(), r.db, fa, r.storageID, "pw"); !errors.Is(err, errInjected) {
 		t.Fatalf("read failure: %v", err)
 	}
 	fa.failRead = map[string]bool{}
@@ -78,7 +78,7 @@ func TestEscrowStorageFailures(t *testing.T) {
 
 	// Not an age file at all.
 	_ = fa.FakeAdapter.Write(escrowPath, strings.NewReader("garbage"))
-	if _, err := OpenRepoFromEscrow(r.db, fa, r.storageID, "pw"); err == nil || errors.Is(err, ErrPassphraseMismatch) {
+	if _, err := openFromEscrow(t.Context(), r.db, fa, r.storageID, "pw"); err == nil || errors.Is(err, ErrPassphraseMismatch) {
 		t.Fatalf("garbage escrow: %v, want an open error", err)
 	}
 	// Valid age, but not an escrow payload.
@@ -86,12 +86,12 @@ func TestEscrowStorageFailures(t *testing.T) {
 	sealed, _ := io.ReadAll(enc)
 	_ = enc.Close()
 	_ = fa.FakeAdapter.Write(escrowPath, bytes.NewReader(sealed))
-	if _, err := OpenRepoFromEscrow(r.db, fa, r.storageID, "pw"); err == nil || !strings.Contains(err.Error(), "decode escrow") {
+	if _, err := openFromEscrow(t.Context(), r.db, fa, r.storageID, "pw"); err == nil || !strings.Contains(err.Error(), "decode escrow") {
 		t.Fatalf("non-payload escrow: %v", err)
 	}
 	// An unreadable header is reported, not mistaken for a missing escrow.
 	fa.failRead[repoConfigPath] = true
-	if _, err := OpenRepoFromEscrow(r.db, fa, r.storageID, "pw"); !errors.Is(err, errInjected) {
+	if _, err := openFromEscrow(t.Context(), r.db, fa, r.storageID, "pw"); !errors.Is(err, errInjected) {
 		t.Fatalf("header read failure: %v", err)
 	}
 }

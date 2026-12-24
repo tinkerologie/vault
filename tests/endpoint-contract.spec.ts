@@ -74,6 +74,8 @@ const MOCK_SETUP: Record<string, { options?: VaultMockOptions; url?: string }> =
   'GET /api/v1/replication/{id}': { options: { replicationSources: [mockReplicationSource()] } },
   'GET /api/v1/restore-requests': { options: { restoreRequestFixtures: true } },
   'GET /api/v1/restore-requests/{id}': { options: { restoreRequestFixtures: true }, url: '/api/v1/restore-requests/review-replace' },
+  'POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight [locked repository]': { options: { lockedRepository: {} } },
+  'POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets [locked repository]': { options: { lockedRepository: {} } },
   // The default history fixture's runs are 901 to 903.
   'GET /api/v1/runs/{runId}': { url: '/api/v1/runs/901' },
 };
@@ -195,4 +197,18 @@ test('a job keeps the Destinations holding its Restore Points and its advisories
   const ep = endpoints['GET /api/v1/jobs/{id}'];
   expect(diffValue(ep.shape, detail, ep.map_paths ?? {}, ep.optional_paths ?? [])).toEqual([]);
   expect(daemonJobDetail({ id: 1, name: 'Fresh', items: [] }, { restore_point_destinations: [], advisories: [] })).not.toHaveProperty('advisories');
+});
+
+test('the mock imports a locked backup only with its passphrase, and once', async ({ page }) => {
+  await setupVaultMockApi(page, { lockedRepository: { passphrase: 'opens-it' } });
+  await page.goto('/#/');
+  const importWith = (passphrase: string) => page.evaluate(async (pass) => {
+    const backups = [{ job_name: 'docs', storage_path: 'docs/1', encrypted: true }];
+    const res = await fetch('/api/v1/storage/1/import', { method: 'POST', body: JSON.stringify({ backups, passphrase: pass }) });
+    return res.json();
+  }, passphrase);
+  expect(await importWith('')).toMatchObject({ imported: 0, not_imported: [{ reason: 'locked', message: expect.stringContaining('Enter the Backup Passphrase') }] });
+  expect(await importWith('not-this-one')).toMatchObject({ imported: 0, not_imported: [{ reason: 'locked', message: expect.stringContaining('does not open') }] });
+  expect(await importWith('opens-it')).toMatchObject({ imported: 1, already_imported: 0, not_imported: [] });
+  expect(await importWith('opens-it')).toMatchObject({ imported: 0, already_imported: 1, not_imported: [] });
 });

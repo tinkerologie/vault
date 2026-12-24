@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/crypto"
-	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -37,8 +36,10 @@ const escrowPath = RepoRoot + "/master.escrow.age"
 // escrowVersion is the payload format inside the age envelope.
 const escrowVersion = 1
 
+const madeElsewhere = "This Deduplicated Destination was made with a different Server Key"
+
 // KeyMismatchHint is the user-facing explanation for ErrServerKeyMismatch.
-const KeyMismatchHint = "This dedup destination was sealed with a different vault.key. Restore the original vault.key, or restore the database from the Disaster Recovery wizard with your Backup Passphrase."
+const KeyMismatchHint = madeElsewhere + ". Restore the original vault.key, or restore the database from the Disaster Recovery wizard with your Backup Passphrase."
 
 var (
 	// ErrServerKeyMismatch means the supplied server key cannot unseal the
@@ -50,7 +51,33 @@ var (
 	ErrNoPassphraseEscrow = errors.New("dedup: repository has no backup-passphrase escrow")
 	// ErrPassphraseMismatch means the passphrase does not open the escrow.
 	ErrPassphraseMismatch = errors.New("dedup: backup passphrase does not open this repository's escrow")
+	// ErrPassphraseRequired means the repository has an escrow, but no
+	// passphrase was given to open it with.
+	ErrPassphraseRequired = errors.New("dedup: a backup passphrase is required to open this repository's escrow")
+	// ErrEscrowUnreadable means the storage failed while the escrow was read,
+	// which says nothing about whether any key fits.
+	ErrEscrowUnreadable = errors.New("dedup: could not read the repository's escrow")
 )
+
+// UnlockHint explains to a person why neither the server key nor a backup
+// passphrase opened a repository, and what to do. It returns "" when err is
+// about something else.
+func UnlockHint(err error) string {
+	switch {
+	case errors.Is(err, ErrPassphraseRequired):
+		return madeElsewhere + ". Enter the Backup Passphrase that was set when its backups ran, or restore the original vault.key."
+	case errors.Is(err, ErrPassphraseMismatch):
+		return madeElsewhere + ", and the Backup Passphrase is wrong. Enter the one that was set when its backups ran, or restore the original vault.key."
+	case errors.Is(err, ErrNoPassphraseEscrow):
+		return madeElsewhere + " and has no recovery copy of its key, so a Backup Passphrase cannot open it. Restore the original vault.key."
+	case errors.Is(err, ErrEscrowUnreadable):
+		return madeElsewhere + ", and Vault could not read the recovery copy of its key. Check that the storage is available, then try again."
+	case errors.Is(err, ErrServerKeyMismatch):
+		return KeyMismatchHint
+	default:
+		return ""
+	}
+}
 
 // escrowPayload is what the age envelope protects. The repository UUID binds
 // an escrow to its own repository: age authenticates the payload, so a copy
@@ -62,25 +89,55 @@ type escrowPayload struct {
 }
 
 // readEscrow returns the master key held in the escrow. It fails with
-// ErrNoPassphraseEscrow when there is none and ErrPassphraseMismatch when
-// passphrase does not open it (or it belongs to another repository).
+// ErrNoPassphraseEscrow when there is none, ErrPassphraseRequired when
+// passphrase is empty and ErrPassphraseMismatch when passphrase does not open
+// it (or it belongs to another repository).
 func readEscrow(a storage.Adapter, repoUUID, passphrase string) ([]byte, error) {
 	return readEscrowContext(context.Background(), a, repoUUID, passphrase)
 }
 
 func readEscrowContext(ctx context.Context, a storage.Adapter, repoUUID, passphrase string) ([]byte, error) {
-	if passphrase == "" {
-		return nil, ErrNoPassphraseEscrow
+	sealed, err := fetchEscrow(ctx, a)
+	if err != nil {
+		return nil, err
 	}
+	return openEscrow(sealed, repoUUID, passphrase)
+}
+
+// maxEscrowBytes bounds how much of an escrow is read. A real one is well
+// under 1 KiB.
+const maxEscrowBytes = 64 << 10
+
+// maxEscrowWorkFactor bounds the scrypt cost that an escrow may ask for. Every
+// Vault release has written age's default of 18, about a second and 256 MiB.
+const maxEscrowWorkFactor = 19
+
+// fetchEscrow reads the sealed escrow, so several passphrases can be tried on
+// one storage read.
+func fetchEscrow(ctx context.Context, a storage.Adapter) ([]byte, error) {
 	rc, err := storage.ReadContext(ctx, a, escrowPath)
 	if err != nil {
 		if storage.IsNotExist(err) {
 			return nil, ErrNoPassphraseEscrow
 		}
-		return nil, fmt.Errorf("dedup: read escrow: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrEscrowUnreadable, err)
 	}
 	defer rc.Close()
-	plain, err := crypto.DecryptReader(passphrase, rc)
+	sealed, err := io.ReadAll(io.LimitReader(rc, maxEscrowBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrEscrowUnreadable, err)
+	}
+	if len(sealed) > maxEscrowBytes {
+		return nil, errors.New("dedup: read escrow: file is too large")
+	}
+	return sealed, nil
+}
+
+func openEscrow(sealed []byte, repoUUID, passphrase string) ([]byte, error) {
+	if passphrase == "" {
+		return nil, ErrPassphraseRequired
+	}
+	plain, err := crypto.DecryptReaderMaxWork(passphrase, bytes.NewReader(sealed), maxEscrowWorkFactor)
 	if err != nil {
 		if crypto.IsWrongPassphrase(err) {
 			return nil, ErrPassphraseMismatch
@@ -129,35 +186,6 @@ func (r *Repo) EnsurePassphraseEscrow(passphrase string) (bool, error) {
 		return false, fmt.Errorf("dedup: write escrow: %w", err)
 	}
 	return true, nil
-}
-
-// OpenRepoFromEscrow opens a repository through its passphrase escrow
-// instead of the server key. Nothing is written: use it to read when
-// vault.key is gone, and RewrapMaster to fix the repository for good.
-func OpenRepoFromEscrow(d *db.DB, a storage.Adapter, storageID int64, passphrase string) (*Repo, error) {
-	return OpenRepoFromEscrowContext(context.Background(), d, a, storageID, passphrase)
-}
-
-// OpenRepoFromEscrowContext opens a repository through its passphrase escrow
-// honoring ctx cancellation during automatic index rebuilds.
-func OpenRepoFromEscrowContext(ctx context.Context, d *db.DB, a storage.Adapter, storageID int64, passphrase string) (*Repo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cfg, _, err := readRepoConfigContext(ctx, a)
-	if err != nil {
-		return nil, err
-	}
-	master, err := readEscrowContext(ctx, a, cfg.UUID, passphrase)
-	if err != nil {
-		return nil, err
-	}
-	r := buildRepo(d, a, storageID, master, cfg.UUID)
-	r.viaEscrow = true
-	if err := ensureIndexPopulated(ctx, r); err != nil {
-		return nil, err
-	}
-	return r, nil
 }
 
 // UnlockedByPassphrase reports whether the repository was opened through the

@@ -2,13 +2,24 @@ package dedup
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/storage"
 )
+
+// openFromEscrow opens a repository on a server whose key does not fit, so only
+// the escrow can.
+func openFromEscrow(ctx context.Context, d *db.DB, a storage.Adapter, storageID int64, passphrase string) (*Repo, error) {
+	return OpenRepoWithFallbackContext(ctx, d, a, storageID, bytes.Repeat([]byte{0x7a}, SecretSize), passphrase)
+}
 
 func readFile(t *testing.T, r *Repo, p string) []byte {
 	t.Helper()
@@ -35,7 +46,7 @@ func TestEscrowRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, "pw"); !errors.Is(err, ErrNoPassphraseEscrow) {
+	if _, err := openFromEscrow(t.Context(), r.db, r.adapter, r.storageID, "pw"); !errors.Is(err, ErrNoPassphraseEscrow) {
 		t.Fatalf("before escrow: %v, want ErrNoPassphraseEscrow", err)
 	}
 	wrote, err := r.EnsurePassphraseEscrow("pw")
@@ -49,7 +60,7 @@ func TestEscrowRoundTrip(t *testing.T) {
 		t.Fatalf("second EnsurePassphraseEscrow = %v, %v; want no write", wrote, err)
 	}
 
-	opened, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, "pw")
+	opened, err := openFromEscrow(t.Context(), r.db, r.adapter, r.storageID, "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,11 +70,11 @@ func TestEscrowRoundTrip(t *testing.T) {
 	if got, err := opened.Get(id); err != nil || string(got) != "hello" {
 		t.Fatalf("Get through escrow = %q, %v", got, err)
 	}
-	if _, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, "wrong"); !errors.Is(err, ErrPassphraseMismatch) {
+	if _, err := openFromEscrow(t.Context(), r.db, r.adapter, r.storageID, "wrong"); !errors.Is(err, ErrPassphraseMismatch) {
 		t.Fatalf("wrong passphrase: %v, want ErrPassphraseMismatch", err)
 	}
-	if _, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, ""); !errors.Is(err, ErrNoPassphraseEscrow) {
-		t.Fatalf("empty passphrase: %v", err)
+	if _, err := openFromEscrow(t.Context(), r.db, r.adapter, r.storageID, ""); !errors.Is(err, ErrPassphraseRequired) {
+		t.Fatalf("empty passphrase: %v, want ErrPassphraseRequired", err)
 	}
 	if _, err := r.EnsurePassphraseEscrow(""); err == nil {
 		t.Fatal("empty passphrase accepted for escrow")
@@ -73,7 +84,7 @@ func TestEscrowRoundTrip(t *testing.T) {
 	if wrote, err := r.EnsurePassphraseEscrow("new"); err != nil || !wrote {
 		t.Fatalf("passphrase change = %v, %v", wrote, err)
 	}
-	if _, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, "pw"); !errors.Is(err, ErrPassphraseMismatch) {
+	if _, err := openFromEscrow(t.Context(), r.db, r.adapter, r.storageID, "pw"); !errors.Is(err, ErrPassphraseMismatch) {
 		t.Fatalf("old passphrase after change: %v", err)
 	}
 }
@@ -91,14 +102,14 @@ func TestEscrowFromAnotherRepositoryIsRejected(t *testing.T) {
 	if err := b.adapter.Write(escrowPath, bytes.NewReader(readFile(t, a, escrowPath))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenRepoFromEscrow(b.db, b.adapter, b.storageID, "pw"); !errors.Is(err, ErrPassphraseMismatch) {
+	if _, err := openFromEscrow(t.Context(), b.db, b.adapter, b.storageID, "pw"); !errors.Is(err, ErrPassphraseMismatch) {
 		t.Fatalf("foreign escrow: %v, want ErrPassphraseMismatch", err)
 	}
 	// Ensure replaces the foreign copy with this repository's own.
 	if wrote, err := b.EnsurePassphraseEscrow("pw"); err != nil || !wrote {
 		t.Fatalf("Ensure over a foreign escrow = %v, %v", wrote, err)
 	}
-	if _, err := OpenRepoFromEscrow(b.db, b.adapter, b.storageID, "pw"); err != nil {
+	if _, err := openFromEscrow(t.Context(), b.db, b.adapter, b.storageID, "pw"); err != nil {
 		t.Fatalf("own escrow after replace: %v", err)
 	}
 }
@@ -143,7 +154,7 @@ func TestRewrapMasterAfterServerKeyLoss(t *testing.T) {
 		t.Fatalf("header copies after rewrap = %v, %v", backups, err)
 	}
 	// The escrow keeps working after the rewrap.
-	if _, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, "pw"); err != nil {
+	if _, err := openFromEscrow(t.Context(), r.db, r.adapter, r.storageID, "pw"); err != nil {
 		t.Fatalf("escrow after rewrap: %v", err)
 	}
 }
@@ -177,5 +188,23 @@ func TestOpenRepoUnsupportedVersionValidHeader(t *testing.T) {
 	_ = r.adapter.Write(repoConfigPath, bytes.NewReader(body))
 	if _, err := OpenRepo(r.db, r.adapter, r.storageID, key); err == nil || !strings.Contains(err.Error(), "unsupported repo version 2") {
 		t.Fatalf("OpenRepo = %v, want the unsupported-version error", err)
+	}
+}
+
+// A recovery copy that cannot be read is none of the three known cases, so the
+// general advice applies; other errors get no advice about keys.
+func TestUnlockHintFallsBackToGeneralAdvice(t *testing.T) {
+	damaged := fmt.Errorf("%w; escrow: %w", ErrServerKeyMismatch, errors.New("damaged"))
+	if got := UnlockHint(damaged); got != KeyMismatchHint {
+		t.Errorf("UnlockHint(%v) = %q, want the general advice", damaged, got)
+	}
+	if got := UnlockHint(errors.New("storage is offline")); got != "" {
+		t.Errorf("UnlockHint of an unrelated error = %q, want none", got)
+	}
+	// A re-seal reads only the recovery copy, so its errors lack the mismatch.
+	for _, err := range []error{ErrPassphraseRequired, ErrPassphraseMismatch, ErrNoPassphraseEscrow} {
+		if got := UnlockHint(err); !strings.Contains(got, "different Server Key") || got == KeyMismatchHint {
+			t.Errorf("UnlockHint(%v) = %q, want its own advice", err, got)
+		}
 	}
 }

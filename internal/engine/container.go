@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -272,9 +273,9 @@ func resolveVolumeArchive(sourceDir, manifestArchive, source string, legacyIndex
 	return "", lastErr
 }
 
-// skipReasonUnchanged marks a differential's volume that was not archived
-// because nothing in it changed: its data lives in an earlier step.
-const skipReasonUnchanged = "unchanged since reference"
+// SkipReasonUnchanged marks a differential's volume that was not archived
+// because nothing in it changed: its data and listing live in an earlier step.
+const SkipReasonUnchanged = "unchanged since reference"
 
 // deliberatelySkipped reports whether the restore point recorded the mount at
 // source -> destination as skipped on purpose — non-appdata, a protected
@@ -290,7 +291,7 @@ func deliberatelySkipped(manifest []volumeManifestEntry, source, destination str
 	dest := filepath.Clean(destination)
 	for _, me := range manifest {
 		if me.Source == source && me.Destination != "" && filepath.Clean(me.Destination) == dest {
-			return !me.BackedUp && me.SkipReason != "" && me.SkipReason != skipReasonUnchanged
+			return !me.BackedUp && me.SkipReason != "" && me.SkipReason != SkipReasonUnchanged
 		}
 	}
 	return false
@@ -1246,6 +1247,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// — docker save is daemon-side and the template is a file copy; both are
 	// safe on a running container.
 	needsStop := wasRunning && !noStop
+	volLinks := newVolumeLinkCollector(item, exclusions)
 	var volChanges map[string]bool
 	// A container that copies data out while running (Database Dump) is
 	// never skipped as unchanged: see liveCopyBeforeStop.
@@ -1260,7 +1262,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// via pathChangedSince.
 		var anyChanged bool
 		var err error
-		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, prevResolvedBySource)
+		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, prevResolvedBySource, volLinks)
 		if err != nil {
 			return nil, err
 		}
@@ -1581,7 +1583,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				changed, cached := volChanges[mount.Source]
 				if !cached {
 					var err error
-					changed, err = pathChangedSinceWithPrev(ctx, readSource, changedSince, prevBySource[mount.Source])
+					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, changedSince, prevBySource[mount.Source])
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mount.Source, err)
 					}
@@ -1601,8 +1603,9 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				}
 				if !changed {
 					entry.BackedUp = false
-					entry.SkipReason = skipReasonUnchanged
+					entry.SkipReason = SkipReasonUnchanged
 					manifest = append(manifest, entry)
+					volLinks.record(result, mount.Destination)
 					continue
 				}
 			}
@@ -1779,11 +1782,13 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 // listing is treated as NEW (and therefore changed) even when its mtime
 // predates changedSince (issue #320). A nil map degrades to mtime-only.
 //
+// links, which can be nil, notes the symbolic links of the unchanged volumes.
+//
 // Callers use this to decide whether a differential run needs to stop the
 // container at all: when no volume changed, the in-loop per-volume
 // pathChangedSince checks skip every volume anyway, so the stop/restart
 // cycle would be pure downtime with no consistency benefit.
-func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, exclusions []string, includedMounts []string, appdataOnly bool, effectivePrefixes []string, changedSince time.Time, prevBySource map[string]map[string]struct{}, prevResolvedBySource map[string]string) (map[string]bool, bool, error) {
+func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, exclusions []string, includedMounts []string, appdataOnly bool, effectivePrefixes []string, changedSince time.Time, prevBySource map[string]map[string]struct{}, prevResolvedBySource map[string]string, links *volumeLinkCollector) (map[string]bool, bool, error) {
 	changes := make(map[string]bool)
 	anyChanged := false
 	for _, mnt := range mounts {
@@ -1816,7 +1821,7 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 		changed := true
 		if reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
 			var err error
-			changed, err = pathChangedSinceWithPrev(ctx, resolved, changedSince, prevBySource[mnt.Source])
+			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevBySource[mnt.Source])
 			if err != nil {
 				return nil, false, fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
 			}
@@ -1861,9 +1866,13 @@ func chunkedPrevBySource(parent *dedup.Manifest, mounts []container.MountPoint, 
 			out[mnt.Source] = map[string]struct{}{}
 			continue
 		}
-		set := make(map[string]struct{}, len(sub.Files))
+		set := make(map[string]struct{}, len(sub.Files)+len(sub.Links))
 		for p := range sub.Files {
 			set[p] = struct{}{}
+		}
+		for p := range sub.Links {
+			set[p] = struct{}{}
+			set[symlinkListingMark+p] = struct{}{}
 		}
 		out[mnt.Source] = set
 	}
@@ -2115,6 +2124,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		}
 	}
 
+	ctx = withMountTargets(ctx, restoreDest, inspect.mountInfos())
 	// One counter for every volume extracted (#456).
 	ctx, _ = ensureItemProgress(ctx, item.Name, PhaseProcessing, nil)
 	for i, mount := range inspect.Mounts {
@@ -2234,6 +2244,9 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		}
 		progress(item.Name, 100, "isolated drill restore complete")
 		return nil
+	}
+	if err := enforceBindsAfterLinks(ctx, item, inspect); err != nil {
+		return err
 	}
 	if hasImageRef {
 		containerID, err := h.recreateAndStartContainerID(ctx, item, inspect, restoreDest, sourceDir, progress)
@@ -3035,7 +3048,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		prevBySource := chunkedPrevBySource(parent, inspect.Mounts, repo)
 		// The chunked parent records no symlink resolution, so there is
 		// nothing to compare against and the listing is used as-is.
-		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, nil)
+		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, nil, nil)
 		if err != nil {
 			return dedup.ID{}, err
 		}
@@ -3449,6 +3462,11 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 		}
 		return nil
 	}
+	if !isolatedDrill {
+		if err := enforceBindsAfterLinks(ctx, item, inspect); err != nil {
+			return err
+		}
+	}
 	if isolatedDrill {
 		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(RestoreScratch(ctx), repo, m)
 		if err != nil {
@@ -3510,12 +3528,26 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 // (mirroring classic Restore and recreateAndStartContainer's bind rewrite).
 // The function needs no Docker client — it delegates file extraction to
 // FolderHandler.RestoreChunked — making it testable without a Docker mock.
+//
+// Mounts can nest, so the links of every volume are created only after the
+// data of all volumes and file mounts is written: a link restored in one
+// volume can then never redirect another one's data.
 func restoreChunkedVolumes(ctx context.Context, m dedup.Manifest, repo ContainerRestoreRepository, inspect restoreInspect, restoreDest string, selection []string, clean bool, progress ProgressFunc) error {
+	var restored restoredChunkedVolumes
+	err := restoreChunkedVolumeContents(ctx, m, repo, inspect, restoreDest, selection, clean, progress, &restored)
+	// Also after a failure, so the volumes that did come back are complete.
+	return errors.Join(err, restored.finish(ctx))
+}
+
+// restoreChunkedVolumeContents writes the data of every volume and file mount
+// and notes in restored what is left to finish.
+func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo ContainerRestoreRepository, inspect restoreInspect, restoreDest string, selection []string, clean bool, progress ProgressFunc, restored *restoredChunkedVolumes) error {
 	// One counter for every volume, under the container's name (#456).
 	ctx, _ = ensureItemProgress(ctx, m.Item, PhaseProcessing, nil)
 	if err := checkVolumeTargetCollisions(restoreDest, inspect.mountInfos()); err != nil {
 		return err
 	}
+	ctx = withMountTargets(ctx, restoreDest, inspect.mountInfos())
 	fh := &FolderHandler{}
 	mountByDest := map[string]mountInfo{}
 	for _, mnt := range inspect.Mounts {
@@ -3597,11 +3629,12 @@ func restoreChunkedVolumes(ctx context.Context, m dedup.Manifest, repo Container
 		// RestoreChunked owns the clearing, and declines it for a partial
 		// restore (issue #321).
 		proxy.Settings[SettingCleanDestination] = clean
-		if err := fh.restoreChunkedTree(ctx, proxy, repo, v.Chunks[0], src, progress); err != nil {
+		tree, err := fh.restoreChunkedTreeContent(ctx, proxy, repo, v.Chunks[0], src, progress)
+		if err != nil {
 			return fmt.Errorf("restore volume %s: %w", dest, err)
 		}
-		rootUID, rootGID := v.Owner()
-		applyVolumeRootMeta(src, v.Mode, rootUID, rootGID)
+		restored.volumes = append(restored.volumes, restoredChunkedVolume{dest: dest, target: src, root: v, tree: tree})
+		restored.targets = append(restored.targets, src)
 		if len(volIncludes) == 0 {
 			inspect.restored.add(dest)
 		}
@@ -3650,6 +3683,9 @@ func restoreChunkedVolumes(ctx context.Context, m dedup.Manifest, repo Container
 		}
 		if err := restoreChunkedVolumeFile(ctx, repo, v, target); err != nil {
 			return fmt.Errorf("restore volume file %s: %w", dest, err)
+		}
+		if resolved, err := normalizeRestorePath(target); err == nil {
+			restored.targets = append(restored.targets, resolved)
 		}
 		inspect.restored.add(dest)
 		fileCounter := itemProgressFrom(ctx)
@@ -4388,10 +4424,11 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 			if prevPaths == nil {
 				return nil
 			}
-			if _, exists := prevPaths[rel]; exists {
+			if parentHolds(prevPaths, rel, info) {
 				return nil
 			}
-			// Fall through and archive the new file.
+			// Fall through and archive the new file, or the one that took
+			// the place of a link.
 		}
 
 		header, err := tar.FileInfoHeader(info, "")
@@ -4513,7 +4550,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			// archive says, because the entries beneath it still have to be
 			// written; the recorded mode is applied in the deferred pass
 			// below, once nothing more will be written inside.
-			if err := mkdirRestored(target, safeFileMode(header.Mode)); err != nil {
+			if err := mkdirOverLink(ctx, cleanDest, target, safeFileMode(header.Mode), len(include) > 0); err != nil {
 				return fmt.Errorf("creating directory %s: %w", target, err)
 			}
 			dirs = append(dirs, dirRestoreMeta{
@@ -4533,31 +4570,30 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := mkdirRestored(filepath.Dir(target), 0750); err != nil {
 				return fmt.Errorf("creating parent dir for %s: %w", target, err)
 			}
-			f, err := openRestoreDestination(target, target, safeFileMode(header.Mode))
+			// The file replaces a link an earlier chain step, or the existing
+			// data, has at this path.
+			err := writeOverLink(cleanDest, target, safeFileMode(header.Mode), func(f *os.File) error {
+				hw := sqliteGuard.writer(f)
+				n, err := contextCopy(ctx, hw, io.LimitReader(tr, header.Size))
+				if err != nil {
+					return fmt.Errorf("writing file %s: %w", target, err)
+				}
+				if n != header.Size {
+					return fmt.Errorf("writing file %s: expected %d bytes, wrote %d", target, header.Size, n)
+				}
+				if writes != nil {
+					// Read identity from the descriptor that received the data.
+					writes[header.Name], _ = f.Stat()
+				}
+				if rel, relErr := filepath.Rel(cleanDest, target); relErr == nil {
+					sqliteGuard.note(rel, hw)
+				}
+				return nil
+			})
 			if err != nil {
 				return err
 			}
-			hw := sqliteGuard.writer(f)
-			n, err := contextCopy(ctx, hw, io.LimitReader(tr, header.Size))
-			if err != nil {
-				_ = f.Close()
-				return fmt.Errorf("writing file %s: %w", target, err)
-			}
-			if n != header.Size {
-				_ = f.Close()
-				return fmt.Errorf("writing file %s: expected %d bytes, wrote %d", target, header.Size, n)
-			}
-			if writes != nil {
-				// Read identity from the descriptor that received the data.
-				writes[header.Name], _ = f.Stat()
-			}
-			if err := f.Close(); err != nil {
-				return fmt.Errorf("closing file %s: %w", target, err)
-			}
-			if rel, relErr := filepath.Rel(cleanDest, target); relErr == nil {
-				sqliteGuard.note(rel, hw)
-			}
-			RestoreTallyFrom(ctx).Add(n)
+			RestoreTallyFrom(ctx).Add(header.Size)
 			itemProgressFrom(ctx).addFile()
 			// OpenFile only applies its mode when it creates the file, and
 			// even then the daemon's umask masks it, so a restore over an
@@ -4565,35 +4601,13 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			fileMode := safeFileMode(header.Mode)
 			applyRestoredMeta(cleanDest, target, restoredMeta{mode: &fileMode, uid: header.Uid, gid: header.Gid, modTime: header.ModTime})
 		case tar.TypeSymlink:
-			// Relative targets must resolve within destDir after following
-			// existing symlinks; absolute targets are container-internal and
-			// are recreated as-is (see resolveSymlinkTarget).
-			//
-			// A link that fails the check is skipped, not fatal. Refusing to
-			// create it is the whole of the safety property — nothing is
-			// written outside destDir either way — whereas aborting throws
-			// away the entire restore over one entry, which is the failure
-			// this changed: a relative link that resolves through a
-			// (legitimate) absolute one lands outside and would otherwise
-			// kill the run.
-			if err := resolveSymlinkTarget(destDir, target, header.Linkname); err != nil {
-				log.Printf("engine: restore: skipping unsafe symlink %s -> %s: %v", header.Name, header.Linkname, err)
-				continue
+			created, err := restoreSymlink(cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid)
+			if err != nil {
+				return err
 			}
-			if !restorePathSafe(target) || strings.Contains(target, "../") || strings.Contains(target, "..\\") {
-				log.Printf("engine: restore: skipping symlink with suspicious target %q", target)
-				continue
+			if created && writes != nil {
+				writes[header.Name], _ = os.Lstat(target)
 			}
-			if err := mkdirRestored(filepath.Dir(target), 0750); err != nil {
-				return fmt.Errorf("creating parent dir for %s: %w", target, err)
-			}
-			removeExistingNonDir(target) // overwrite semantics for links (#175)
-			if err := symlinkPinned(cleanDest, header.Linkname, target); err != nil {
-				return fmt.Errorf("creating symlink %s -> %s: %w", target, header.Linkname, err)
-			}
-			// Lchown, so the link itself is chowned and not whatever it
-			// points at — which may be outside the restore entirely.
-			applyRestoredMeta(cleanDest, target, restoredMeta{uid: header.Uid, gid: header.Gid})
 		case tar.TypeLink:
 			linkTarget, err := joinArchiveTarget(destDir, header.Linkname)
 			if err != nil {
@@ -4611,8 +4625,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := mkdirRestored(filepath.Dir(target), 0750); err != nil {
 				return fmt.Errorf("creating parent dir for %s: %w", target, err)
 			}
-			removeExistingNonDir(target) // overwrite semantics for links (#175)
-			if err := os.Link(linkTarget, target); err != nil {
+			if err := hardLinkOver(linkTarget, target); err != nil {
 				return fmt.Errorf("creating hard link %s -> %s: %w", target, linkTarget, err)
 			}
 			if writes != nil {
@@ -4638,32 +4651,6 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 		applyRestoredMeta(cleanDest, d.path, restoredMeta{mode: &dirMode, uid: d.uid, gid: d.gid, modTime: d.modTime})
 	}
 	return nil
-}
-
-// symlinkPinned creates a symlink at target through a handle pinned to its
-// parent, after checking the parent still resolves inside base.
-func symlinkPinned(base, linkname, target string) error {
-	root, name, err := pinRestoredParent(base, target)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return root.Symlink(linkname, name)
-}
-
-// removeExistingNonDir removes an existing file or link at target so a
-// symlink/hardlink tar entry can be recreated over it — regular files
-// already get overwrite semantics via O_TRUNC, but os.Symlink/os.Link fail
-// with EEXIST, which aborted restores over an existing installation at the
-// first pre-existing link (issue #175). Directories are never removed: a
-// dir-vs-link conflict is surfaced by the subsequent create call instead.
-func removeExistingNonDir(target string) {
-	if !restorePathSafe(target) || strings.Contains(target, "../") || strings.Contains(target, "..\\") {
-		return
-	}
-	if fi, err := os.Lstat(target); err == nil && !fi.IsDir() {
-		_ = os.Remove(target)
-	}
 }
 
 // StopContainers stops the given container IDs in order. It returns the IDs
