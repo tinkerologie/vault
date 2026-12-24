@@ -925,6 +925,9 @@ func TestFolderHandler_RestoreChunked_RejectsSymlinkTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
 
 	item := BackupItem{Name: "test", Type: "folder", Settings: map[string]any{"path": dst}}
 	if err := h.RestoreChunked(ctx, item, r, mid, dst, nil); err == nil {
@@ -954,8 +957,19 @@ func TestFolderHandler_RestoreChunked_RejectsSymlinkTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := h.RestoreChunked(ctx, item, r, midFile, dst, nil); err == nil {
-		t.Error("expected error when restoring file through pre-existing symlink")
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The link itself is replaced; what it points at is not touched.
+	if err := h.RestoreChunked(ctx, item, r, midFile, dst, nil); err != nil {
+		t.Errorf("restoring a file over an old symlink: %v", err)
+	}
+	if info, err := os.Lstat(fileLink); err != nil || !info.Mode().IsRegular() {
+		t.Errorf("symlink_file.txt = %v, %v; want a regular file", info, err)
+	}
+	if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "preserve" {
+		t.Errorf("file outside the restore = %q, %v; want it untouched", got, err)
 	}
 
 	// Pre-existing symlink as an empty directory target
@@ -971,13 +985,16 @@ func TestFolderHandler_RestoreChunked_RejectsSymlinkTarget(t *testing.T) {
 	mDir := dedup.Manifest{
 		Files: map[string]dedup.ManifestEntry{
 			"symlink_dir": {
-				Mode:   uint32(os.ModeDir | 0o755),
-				Chunks: []dedup.ID{},
+				Mode:  0o755,
+				IsDir: true,
 			},
 		},
 	}
 	midDir, err := r.PutManifest("test", mDir)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1017,6 +1034,9 @@ func TestFolderHandler_RestoreChunked_RejectsDirectorySymlinkTarget(t *testing.T
 	}
 	mid, err := r.PutManifest("test", m)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(); err != nil {
 		t.Fatal(err)
 	}
 

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"maps"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -91,6 +92,9 @@ func IsSkippedVolumeEntry(e dedup.ManifestEntry) bool {
 // Files (see PluginHandler.BackupChunked), so comparing Files alone would call
 // a plugin unchanged when only its installer had been replaced.
 //
+// Manifest.Links is compared by path and target, so a run in which only a link
+// changed is not unchanged. A volume's links are part of its sub-manifest ID.
+//
 // A nil parent means there is nothing to compare against (a full backup, or
 // the first run of a chain), which is never "unchanged".
 func ChunkedManifestUnchanged(current, parent *dedup.Manifest) bool {
@@ -98,6 +102,9 @@ func ChunkedManifestUnchanged(current, parent *dedup.Manifest) bool {
 		return false
 	}
 	if !sameManifestEntry(current.Installer, parent.Installer) {
+		return false
+	}
+	if !maps.EqualFunc(current.Links, parent.Links, func(a, b dedup.ManifestLink) bool { return a.Target == b.Target }) {
 		return false
 	}
 	comparable := func(m *dedup.Manifest) map[string][]dedup.ID {

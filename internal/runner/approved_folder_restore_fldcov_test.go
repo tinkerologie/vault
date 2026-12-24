@@ -488,6 +488,7 @@ func TestStageApprovedFolderChunksRefusesChangedManifests(t *testing.T) {
 		"escape":   {Files: map[string]dedup.ManifestEntry{"../outside.txt": {Mode: 0o600, Size: 5, Chunks: []dedup.ID{chunk}}}},
 		"size":     {Files: map[string]dedup.ManifestEntry{"short.txt": {Mode: 0o600, Size: 99, Chunks: []dedup.ID{chunk}}}},
 		"missing":  {Files: map[string]dedup.ManifestEntry{"gone.txt": {Mode: 0o600, Size: 5, Chunks: []dedup.ID{{9, 9, 9}}}}},
+		"links":    {Links: map[string]dedup.ManifestLink{"../outside": {Target: "x"}}},
 		"complete": {Files: map[string]dedup.ManifestEntry{"a.txt": {Mode: 0o600, Size: 5, Chunks: []dedup.ID{chunk}}, "b.txt": {Mode: 0o600, Size: 10, Chunks: []dedup.ID{chunk, chunk}}, "dir": {Mode: 0o700, IsDir: true}}},
 	}
 	ids := make(map[string]dedup.ID, len(manifests))
@@ -508,7 +509,7 @@ func TestStageApprovedFolderChunksRefusesChangedManifests(t *testing.T) {
 	if _, err := stage(t.Context(), dedup.ID{4, 4}); !errors.Is(err, ErrReviewedRestoreChanged) {
 		t.Fatalf("missing manifest: %v", err)
 	}
-	for _, name := range []string{"escape", "size", "missing"} {
+	for _, name := range []string{"escape", "size", "missing", "links"} {
 		if _, err := stage(t.Context(), ids[name]); !errors.Is(err, ErrReviewedRestoreChanged) {
 			t.Fatalf("%s manifest: %v", name, err)
 		}
