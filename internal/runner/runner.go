@@ -3887,14 +3887,19 @@ func pruneRestoreWrites(root *os.Root, pointID int64, listing engine.TarIndex, i
 			continue
 		}
 		// Sidecars alone cannot authorize deletion. Match the regular file
-		// this replay wrote, even when extraction preserved an old mtime.
+		// or link this replay wrote, even when extraction preserved an old
+		// mtime. An index gives size 0 for a link, so its own time is matched
+		// instead. Lstat and Remove never follow one.
 		restored := writes[rel]
 		if restored == nil {
 			continue
 		}
 		info, statErr := root.Lstat(rel)
-		if statErr != nil || !info.Mode().IsRegular() ||
-			!os.SameFile(restored, info) || info.Size() != we.size {
+		if statErr != nil || !os.SameFile(restored, info) || info.Mode().Type() != restored.Mode().Type() {
+			continue
+		}
+		isLink := info.Mode()&os.ModeSymlink != 0
+		if isLink && !info.ModTime().Equal(restored.ModTime()) || !isLink && (!info.Mode().IsRegular() || info.Size() != we.size) {
 			continue
 		}
 		if err := root.Remove(rel); err == nil {
