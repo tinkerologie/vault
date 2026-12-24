@@ -1,0 +1,57 @@
+//go:build unix
+
+package runner
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// A link that a later run no longer had stays gone after a classic chain is
+// restored, as a deleted file does. Links the chain did not make are kept.
+func TestClassicChainDropsDeletedLinks(t *testing.T) {
+	for _, chain := range []string{"incremental", "differential"} {
+		t.Run(chain, func(t *testing.T) {
+			j := newLinkJob(t, chain)
+			if _, err := j.d.Exec("UPDATE storage_destinations SET dedup_enabled = 0"); err != nil {
+				t.Fatal(err)
+			}
+			at := func(name string) string { return filepath.Join(j.src, name) }
+			mustWrite(t, at("a.txt"), "a")
+			mustWrite(t, at("gone.txt"), "gone")
+			mustWrite(t, at("dir/keep.txt"), "keep")
+			mustSymlink(t, "a.txt", at("kept"))
+			mustSymlink(t, "a.txt", at("to-file"))
+			mustSymlink(t, "dir", at("to-dir"))
+			mustSymlink(t, "not/there", at("dangling"))
+			mustSymlink(t, "../../outside", at("refused"))
+			j.backup(t)
+			mustWrite(t, at("b.txt"), "b")
+			j.backup(t)
+			for _, p := range []string{"gone.txt", "to-file", "to-dir", "dangling", "refused"} {
+				mustRemove(t, at(p))
+			}
+			rp, _ := j.backup(t)
+			if rp.BackupType != chain {
+				t.Fatalf("backup type = %q, want %q", rp.BackupType, chain)
+			}
+
+			out := t.TempDir()
+			mustSymlink(t, "dir", filepath.Join(out, "mine"))
+			// The backup has this very link, but it is refused, so the restore
+			// did not make the one that is here.
+			mustSymlink(t, "../../outside", filepath.Join(out, "refused"))
+			if err := j.restore(t, rp, out); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{"mine", "refused"} {
+				if _, err := os.Lstat(filepath.Join(out, p)); err != nil {
+					t.Errorf("a link the restore did not make is gone: %v", err)
+				}
+				mustRemove(t, filepath.Join(out, p))
+			}
+			requireSameTree(t, "restored", treeOf(t, out), treeOf(t, j.src))
+		})
+	}
+}

@@ -104,7 +104,7 @@ type Repo struct {
 	storageID int64
 	uuid      string // repository identity, binds the passphrase escrow
 	// viaEscrow is set when the master key came from the passphrase escrow
-	// because the server key did not match (OpenRepoFromEscrow).
+	// because the server key did not match (OpenRepoWithFallbackContext).
 	viaEscrow bool
 
 	master       []byte

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 )
 
@@ -19,6 +20,8 @@ var (
 	ErrReviewedRestoreChanged     = errors.New("reviewed Restore Request operation changed")
 	ErrApprovedStorageUnavailable = errors.New("could not check the backup storage; try approval again when it is available")
 	ErrRestorePassphrase          = errors.New("enter the correct Backup Passphrase for this Restore Point")
+	// ErrRestoreNoRecoveryCopy means that asking for a passphrase is useless.
+	ErrRestoreNoRecoveryCopy = errors.New("no Backup Passphrase can open this Deduplicated Destination, because it has no recovery copy of its key; only the original vault.key can")
 )
 
 // ApprovedRestore carries one already claimed run. The review service supplies
@@ -135,6 +138,19 @@ func approvedRestoreFailure(err error) string {
 	}
 }
 
+// approvedUnlockError maps a failed open of a dedup repository to the fixed
+// errors a reviewed restore reports.
+func approvedUnlockError(err error) error {
+	switch {
+	case errors.Is(err, dedup.ErrNoPassphraseEscrow):
+		return ErrRestoreNoRecoveryCopy
+	case errors.Is(err, dedup.ErrPassphraseRequired), errors.Is(err, dedup.ErrPassphraseMismatch):
+		return ErrRestorePassphrase
+	default:
+		return ErrApprovedStorageUnavailable
+	}
+}
+
 func changedApprovedRestore(err error) error {
 	return fmt.Errorf("%w: %w", ErrReviewedRestoreChanged, err)
 }
@@ -153,6 +169,8 @@ func approvedRestoreOperatorDiagnostic(err error) string {
 		return "A required restore file is missing."
 	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, tar.ErrHeader):
 		return "A required restore archive is incomplete or invalid."
+	case errors.Is(err, engine.ErrRestoreNeedsApproval):
+		return "The container needs host-level access or another image, which a Restore Request cannot grant. Its volumes may already be restored. Use the Restore wizard to review and allow it."
 	case errors.Is(err, ErrRestorePassphrase):
 		return "The selected backup did not accept the Backup Passphrase."
 	default:

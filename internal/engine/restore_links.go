@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -41,64 +43,200 @@ func newManifestLink(target string, modTime time.Time, uid, gid int) dedup.Manif
 // the whole of the safety property — nothing is written outside base either
 // way — whereas aborting throws away the entire restore over one entry: a
 // relative link that resolves through a (legitimate) absolute one lands
-// outside and would otherwise kill the run.
-func restoreSymlink(base, target, name, linkname string, uid, gid int) error {
+// outside and would otherwise kill the run. created is false for such a link.
+func restoreSymlink(base, target, name, linkname string, uid, gid int) (created bool, err error) {
 	if err := resolveSymlinkTarget(base, target, linkname); err != nil {
 		log.Printf("engine: restore: skipping unsafe symlink %q -> %q: %v", name, linkname, err)
-		return nil
+		return false, nil
 	}
 	if !restorePathSafe(target) || strings.Contains(target, "../") || strings.Contains(target, "..\\") {
 		log.Printf("engine: restore: skipping symlink with suspicious target %q", target)
-		return nil
+		return false, nil
 	}
 	if err := mkdirRestored(filepath.Dir(target), 0o750); err != nil {
-		return fmt.Errorf("creating parent dir for %s: %w", target, err)
+		return false, fmt.Errorf("creating parent dir for %s: %w", target, err)
 	}
 	if err := symlinkPinned(base, linkname, target); err != nil {
-		return fmt.Errorf("creating symlink %s -> %s: %w", target, linkname, err)
+		return false, fmt.Errorf("creating symlink %s -> %s: %w", target, linkname, err)
 	}
 	// Lchown, so the link itself is chowned and not whatever it points at —
 	// which may be outside the restore entirely.
 	applyRestoredMeta(base, target, restoredMeta{uid: uid, gid: gid})
-	return nil
+	return true, nil
 }
 
 // symlinkPinned creates a symlink at target through a handle pinned to its
 // parent, after checking the parent still resolves inside base. An existing
-// file or link there is replaced (#175). A directory is never removed: the
-// create call then reports the conflict.
+// file or link there is replaced (#175), and stays when the new link cannot be
+// made. A directory is never removed.
 func symlinkPinned(base, linkname, target string) error {
 	root, name, err := pinRestoredParent(base, target)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	if info, err := root.Lstat(name); err == nil && !info.IsDir() {
-		if err := root.Remove(name); err != nil {
-			return err
-		}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return root.Symlink(linkname, name)
 	}
-	return root.Symlink(linkname, name)
+	if info.IsDir() {
+		return fmt.Errorf("a directory is in its place: %w", fs.ErrExist)
+	}
+	temp := restoreTempName()
+	if err := root.Symlink(linkname, temp); err != nil {
+		return err
+	}
+	if err := root.Rename(temp, name); err != nil {
+		_ = root.Remove(temp)
+		return err
+	}
+	return nil
 }
 
-// removeExistingLink unlinks target when it is a symbolic link, through a
-// handle pinned to its parent inside base. It is best-effort: a link that
-// stays is refused, not followed, by the write that comes next.
-func removeExistingLink(base, target string) {
+// restoreTempName names an entry that exists only while a link is replaced.
+func restoreTempName() string { return ".vault-restore-" + rand.Text() }
+
+// setLinkAside renames the symbolic link at target, through a handle pinned to
+// its parent inside base, and returns its new name for settleLink. It returns
+// "" when there is no link or it cannot be moved. That is not an error: a link
+// that stays is refused, not followed, by the write that comes next.
+func setLinkAside(base, target string) string {
 	if !restorePathSafe(target) || strings.Contains(target, "../") || strings.Contains(target, "..\\") {
-		return
+		return ""
 	}
 	if info, err := os.Lstat(target); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return
+		return ""
 	}
 	root, name, err := pinRestoredParent(base, target)
 	if err != nil {
-		return
+		return ""
 	}
 	defer root.Close()
-	if info, err := root.Lstat(name); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		_ = root.Remove(name)
+	if info, err := root.Lstat(name); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return ""
 	}
+	aside := restoreTempName()
+	if root.Rename(name, aside) != nil {
+		return ""
+	}
+	return aside
+}
+
+// settleLink ends a replacement: it deletes the link that setLinkAside moved
+// away from target, or puts it back when nothing has taken its place.
+func settleLink(base, target, aside string) {
+	if aside == "" {
+		return
+	}
+	root, name, err := pinRestoredParent(base, target)
+	if err == nil {
+		defer root.Close()
+		if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
+			err = root.Rename(aside, name)
+		} else {
+			err = root.Remove(aside)
+		}
+	}
+	if err != nil {
+		log.Printf("engine: restore: the old symlink %q is now named %q: %v", target, aside, err)
+	}
+}
+
+// replaceLink runs create, which makes a file or directory at target, with a
+// link that is there out of the way.
+func replaceLink(base, target string, create func() error) error {
+	aside := setLinkAside(base, target)
+	defer settleLink(base, target, aside)
+	return create()
+}
+
+// openReplacingLink is openRestoreDestination for a file inside base that
+// replaces a link at its path instead of refusing it.
+func openReplacingLink(base, target string, mode os.FileMode) (out *os.File, err error) {
+	err = replaceLink(base, target, func() error {
+		out, err = openRestoreDestination(target, target, mode)
+		return err
+	})
+	return out, err
+}
+
+// hardLinkOver makes target a hard link to source. A file or link at target is
+// replaced (#175), and stays when the new link cannot be made. A directory is
+// never removed. The caller has checked that both paths stay inside the restore.
+func hardLinkOver(source, target string) error {
+	for _, p := range []string{source, target} {
+		if !restorePathSafe(p) || strings.Contains(p, "../") || strings.Contains(p, "..\\") {
+			return fmt.Errorf("refusing suspicious path %q", p)
+		}
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return os.Link(source, target)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("a directory is in its place: %w", fs.ErrExist)
+	}
+	temp := filepath.Join(filepath.Dir(target), restoreTempName())
+	if err := os.Link(source, temp); err != nil {
+		return err
+	}
+	err = os.Rename(temp, target)
+	// Also after a rename: it does nothing when both already are the same file.
+	_ = os.Remove(temp)
+	return err
+}
+
+// mkdirOverLink is mkdirRestored for a directory entry of a backup restored to
+// base. In a full restore the directory replaces a link at its path; what the
+// link leads to is not touched. A partial restore refuses, and so does a
+// container restore in which another mount's data goes through the link.
+func mkdirOverLink(ctx context.Context, base, target string, mode os.FileMode, partial bool) error {
+	info, err := os.Lstat(target)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 || target == base {
+		return mkdirRestored(target, mode)
+	}
+	if partial {
+		return fmt.Errorf("refusing to replace the symbolic link at %s with a directory: this is a partial restore, so the rest of the directory would be missing. Restore the whole item, or remove the link first", target)
+	}
+	if mount, ok := mountThroughLink(ctx, target); ok {
+		return fmt.Errorf("refusing to replace the symbolic link at %s with a directory: another mount of the container, %s, is reached through it. Remove the link first", target, mount)
+	}
+	return replaceLink(base, target, func() error { return mkdirRestored(target, mode) })
+}
+
+type mountTargetsKey struct{}
+
+// withMountTargets tells the restore of one volume where the mounts of its
+// container are restored, as configured and with links not resolved.
+func withMountTargets(ctx context.Context, restoreDest string, mounts []mountInfo) context.Context {
+	var targets []string
+	for _, m := range mounts {
+		if target, err := volumeRestoreTarget(restoreDest, m.Type, m.Name, m.Source); err == nil && filepath.IsAbs(target) {
+			targets = append(targets, filepath.Clean(target))
+		}
+	}
+	return context.WithValue(ctx, mountTargetsKey{}, targets)
+}
+
+// mountThroughLink returns a mount target whose path leads through link.
+func mountThroughLink(ctx context.Context, link string) (string, bool) {
+	at := func(p string) string {
+		dir, err := evalExistingPrefix(filepath.Dir(p))
+		if err != nil {
+			return ""
+		}
+		return filepath.Join(dir, filepath.Base(p))
+	}
+	where := at(link)
+	targets, _ := ctx.Value(mountTargetsKey{}).([]string)
+	for _, target := range targets {
+		for p := target; p != filepath.Dir(p); p = filepath.Dir(p) {
+			if at(p) == where {
+				return target, true
+			}
+		}
+	}
+	return "", false
 }
 
 type chunkedDirMeta struct {
@@ -143,17 +281,22 @@ func (t *chunkedTree) restoreLinks(ctx context.Context, mounts []string) error {
 		}
 		links = append(links, pending{p, full})
 	}
-	// The order a walk of the source gives, as in a classic archive: whether a
-	// relative link is safe depends on the links created before it.
 	slices.SortFunc(links, func(a, b pending) int {
-		return slices.Compare(strings.Split(a.name, string(filepath.Separator)), strings.Split(b.name, string(filepath.Separator)))
+		return dedup.CompareLinkPaths(a.name, b.name)
 	})
-	// Old links go first, so that they have no part in that decision.
-	for _, l := range links {
+	// Old links move away first, so that they have no part in that decision.
+	// One whose replacement is refused, fails or is cancelled comes back.
+	aside := make([]string, len(links))
+	defer func() {
+		for i, l := range links {
+			settleLink(t.base, l.full, aside[i])
+		}
+	}()
+	for i, l := range links {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		removeExistingLink(t.base, l.full)
+		aside[i] = setLinkAside(t.base, l.full)
 	}
 	var first error
 	failed := 0
@@ -165,7 +308,7 @@ func (t *chunkedTree) restoreLinks(ctx context.Context, mounts []string) error {
 		uid, gid := link.Owner()
 		err := resolveWithinBase(t.base, l.full)
 		if err == nil {
-			err = restoreSymlink(t.base, l.full, l.name, link.Target, uid, gid)
+			_, err = restoreSymlink(t.base, l.full, l.name, link.Target, uid, gid)
 		}
 		if err != nil {
 			log.Printf("engine: restore: symlink %q not restored: %v", l.name, err)

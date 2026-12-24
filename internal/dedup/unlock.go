@@ -37,6 +37,12 @@ func unlock(ctx context.Context, a storage.Adapter, serverKey []byte, passphrase
 	mismatch := fmt.Errorf("dedup: unseal master (wrong serverKey?): %w: %w", ErrServerKeyMismatch, err)
 
 	sealed, escrowErr := fetchEscrow(ctx, a)
+	if err := ctx.Err(); err != nil {
+		return unlocked{}, err
+	}
+	if errors.Is(escrowErr, ErrEscrowUnreadable) {
+		return unlocked{}, escrowErr
+	}
 	if escrowErr == nil {
 		escrowErr = ErrPassphraseRequired
 		var tried []string
@@ -56,11 +62,7 @@ func unlock(ctx context.Context, a storage.Adapter, serverKey []byte, passphrase
 			}
 		}
 	}
-	return unlocked{}, escrowFailure(mismatch, escrowErr)
-}
-
-func escrowFailure(mismatch, err error) error {
-	return fmt.Errorf("%w; backup-passphrase escrow: %w", mismatch, err)
+	return unlocked{}, fmt.Errorf("%w; backup-passphrase escrow: %w", mismatch, escrowErr)
 }
 
 // OpenRepoWithFallbackContext opens an existing repository with serverKey, or
@@ -68,7 +70,8 @@ func escrowFailure(mismatch, err error) error {
 // It never writes to storage. When no key opens it, the error matches
 // ErrServerKeyMismatch and exactly one of ErrPassphraseRequired,
 // ErrPassphraseMismatch and ErrNoPassphraseEscrow, or none of the three when
-// the escrow could not be read or the index rebuild failed.
+// the escrow is damaged. Storage that fails is not a mismatch: the error then
+// matches ErrEscrowUnreadable, or is the cause of the failed index rebuild.
 func OpenRepoWithFallbackContext(ctx context.Context, d *db.DB, a storage.Adapter, storageID int64, serverKey []byte, passphrases ...string) (*Repo, error) {
 	u, err := unlock(ctx, a, serverKey, passphrases)
 	if err != nil {
@@ -77,9 +80,6 @@ func OpenRepoWithFallbackContext(ctx context.Context, d *db.DB, a storage.Adapte
 	r := buildRepo(d, a, storageID, u.master, u.uuid)
 	r.viaEscrow = u.viaEscrow
 	if err := ensureIndexPopulated(ctx, r); err != nil {
-		if u.viaEscrow {
-			err = escrowFailure(ErrServerKeyMismatch, err)
-		}
 		return nil, err
 	}
 	return r, nil

@@ -94,14 +94,14 @@ func TestDedupBackupEscrowsUnderBackupPassphrase(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(storageDir, "_vault", "master.escrow.age")); err != nil {
 		t.Fatalf("backup did not write the escrow: %v", err)
 	}
-	if _, err := dedup.OpenRepoFromEscrow(database, adapterFor(t, dest), dest.ID, "first"); err != nil {
+	if _, err := dedup.OpenRepoWithFallbackContext(t.Context(), database, adapterFor(t, dest), dest.ID, otherServerKey(), "first"); err != nil {
 		t.Fatalf("escrow does not open with the backup passphrase: %v", err)
 	}
 
 	// A passphrase change is picked up by the next backup.
 	_ = database.SetSetting("encryption_passphrase", "second")
 	r.RunJob(jobID)
-	if _, err := dedup.OpenRepoFromEscrow(database, adapterFor(t, dest), dest.ID, "second"); err != nil {
+	if _, err := dedup.OpenRepoWithFallbackContext(t.Context(), database, adapterFor(t, dest), dest.ID, otherServerKey(), "second"); err != nil {
 		t.Fatalf("escrow not updated after a passphrase change: %v", err)
 	}
 
@@ -161,6 +161,11 @@ func TestRewrapDedupKeys(t *testing.T) {
 	results, _ = recovered.RewrapDedupKeys("wrong")
 	if got := statuses(results); got[escrowed.ID] != "locked_wrong_passphrase" || got[bare.ID] != "locked_no_escrow" {
 		t.Fatalf("wrong passphrase: %+v", results)
+	}
+	for _, res := range results {
+		if want := map[string]string{"locked_wrong_passphrase": "Backup Passphrase is wrong", "locked_no_escrow": "has no recovery copy"}[res.Status]; !strings.Contains(res.Error, want) {
+			t.Errorf("%s: %q, want %q", res.Status, res.Error, want)
+		}
 	}
 	results, _ = recovered.RewrapDedupKeys("pw")
 	got := statuses(results)
@@ -357,7 +362,7 @@ func TestDedupKeyMismatchPaths(t *testing.T) {
 	other := runnerWithKey(database, otherServerKey())
 
 	// Wrong passphrase: both causes stay in the chain.
-	_, err = OpenDedupRepoWithFallback(database, adapterFor(t, dest), dest.ID, otherServerKey(), "wrong")
+	_, err = dedup.OpenRepoWithFallbackContext(t.Context(), database, adapterFor(t, dest), dest.ID, otherServerKey(), "wrong")
 	if !errors.Is(err, dedup.ErrServerKeyMismatch) || !errors.Is(err, dedup.ErrPassphraseMismatch) {
 		t.Fatalf("wrong passphrase: %v", err)
 	}
@@ -365,7 +370,7 @@ func TestDedupKeyMismatchPaths(t *testing.T) {
 	// Restore on the mismatched key explains what to do.
 	rps, _ := database.ListRestorePoints(jobID)
 	err = other.RestoreItem(rps[0], "src", "folder", t.TempDir(), "")
-	if err == nil || !strings.Contains(err.Error(), "different vault.key") {
+	if err == nil || !strings.Contains(err.Error(), "different Server Key") {
 		t.Fatalf("restore: %v, want the key-mismatch guidance", err)
 	}
 

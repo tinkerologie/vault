@@ -998,12 +998,18 @@ func TestFolderHandler_RestoreChunked_RejectsSymlinkTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := h.RestoreChunked(ctx, item, r, midDir, dst, nil); err == nil {
-		t.Error("expected error when restoring directory through pre-existing symlink")
+	if err := h.RestoreChunked(ctx, item, r, midDir, dst, nil); err != nil {
+		t.Errorf("restoring a directory over an old symlink: %v", err)
+	}
+	if info, err := os.Lstat(dirLink); err != nil || !info.IsDir() {
+		t.Errorf("symlink_dir = %v, %v; want a directory", info, err)
+	}
+	if _, err := os.Stat(outsideDir); err != nil {
+		t.Errorf("directory outside the restore: %v; want it untouched", err)
 	}
 }
 
-func TestFolderHandler_RestoreChunked_RejectsDirectorySymlinkTarget(t *testing.T) {
+func TestFolderHandler_RestoreChunked_DoesNotFollowDirectorySymlinkTarget(t *testing.T) {
 	r, _, cleanup := dedup.NewTestRepoForEngine(t)
 	defer cleanup()
 
@@ -1041,8 +1047,11 @@ func TestFolderHandler_RestoreChunked_RejectsDirectorySymlinkTarget(t *testing.T
 	}
 
 	item := BackupItem{Name: "test", Type: "folder", Settings: map[string]any{"path": dst}}
-	if err := h.RestoreChunked(ctx, item, r, mid, dst, nil); err == nil {
-		t.Fatal("expected error when restoring directory through pre-existing symlink")
+	if err := h.RestoreChunked(ctx, item, r, mid, dst, nil); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(linkPath); err != nil || !info.IsDir() {
+		t.Errorf("the directory did not replace the symlink: %v, %v", info, err)
 	}
 
 	if got := modeOf(t, outside); got != 0o700 {

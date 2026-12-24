@@ -458,10 +458,10 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 
 	// Server key first; when it does not match (a recovered server), the
 	// configured backup passphrase opens the repository through its escrow.
-	repo, err := runner.OpenDedupRepoWithFallbackContext(ctx, m.db, adapter, dest.ID, m.serverKey, runner.ResolvePassphraseFrom(m.db, m.serverKey))
+	repo, err := dedup.OpenRepoWithFallbackContext(ctx, m.db, adapter, dest.ID, m.serverKey, runner.ResolvePassphraseFrom(m.db, m.serverKey))
 	if err != nil {
-		if errors.Is(err, dedup.ErrServerKeyMismatch) {
-			return nil, fmt.Errorf("mount: open dedup repo: %s: %w", dedup.KeyMismatchHint, err)
+		if hint := dedup.UnlockHint(err); hint != "" {
+			return nil, fmt.Errorf("mount: open dedup repo: %s: %w", hint, err)
 		}
 		return nil, fmt.Errorf("mount: open dedup repo: %w", err)
 	}

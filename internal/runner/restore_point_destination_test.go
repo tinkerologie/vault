@@ -61,7 +61,7 @@ func TestRestorePointKeepsItsDestinationAfterPrimaryChange(t *testing.T) {
 
 	// Restore preflight reaches A and finds the backup there.
 	stubFreeSpace(t, 1<<40)
-	res := f.r.PreflightRestore(job, rp, PreflightRestoreOptions{})
+	res := f.r.PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{})
 	destAName := ""
 	if dest, err := f.d.GetStorageDestination(destA); err == nil {
 		destAName = dest.Name

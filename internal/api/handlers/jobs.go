@@ -723,8 +723,7 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 		// sub-manifest it points at.
 		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(r.Context(), dest)
 		if err != nil {
-			if errors.Is(err, dedup.ErrServerKeyMismatch) {
-				respondDedupKeyMismatch(w)
+			if respondDedupLocked(w, err) {
 				return
 			}
 			respondInternalError(w, err)
@@ -784,13 +783,24 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 // server's vault.key cannot open (#451), so clients need not match text.
 const dedupKeyMismatchCode = "dedup_key_mismatch"
 
-// respondDedupKeyMismatch answers 424 Failed Dependency: the request is fine,
-// but it depends on the original vault.key or the backup passphrase.
-func respondDedupKeyMismatch(w http.ResponseWriter) {
-	respondJSON(w, http.StatusFailedDependency, map[string]string{
-		"error": dedup.KeyMismatchHint,
-		"code":  dedupKeyMismatchCode,
-	})
+// respondDedupLocked answers err when no key opened a dedup destination, and
+// reports whether it did. The request is fine but depends on the original
+// vault.key or a backup passphrase (424), or on storage that failed (503; 502
+// would tell the UI that the daemon is down).
+func respondDedupLocked(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, dedup.ErrServerKeyMismatch):
+		respondJSON(w, http.StatusFailedDependency, map[string]string{
+			"error": dedup.UnlockHint(err),
+			"code":  dedupKeyMismatchCode,
+		})
+	case errors.Is(err, dedup.ErrEscrowUnreadable):
+		log.Printf("api: open dedup destination: %v", err)
+		respondError(w, http.StatusServiceUnavailable, dedup.UnlockHint(err))
+	default:
+		return false
+	}
+	return true
 }
 
 // errIndexEncryptedNoPassphrase marks a chain-step index that cannot be read
@@ -843,8 +853,7 @@ func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.Resp
 				respondError(w, http.StatusFailedDependency, errIndexEncryptedNoPassphrase.Error())
 				return
 			}
-			if errors.Is(err, dedup.ErrServerKeyMismatch) {
-				respondDedupKeyMismatch(w)
+			if respondDedupLocked(w, err) {
 				return
 			}
 			log.Printf("api: restore point %d: chain step %d index unavailable: %v", chain[len(chain)-1].ID, step.ID, err) // #nosec G706 //nolint:gosec // IDs are validated int64s, err is from an admin-configured adapter
@@ -1626,7 +1635,7 @@ func (h *JobHandler) RestorePointPreflight(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	respondJSON(w, http.StatusOK, h.runner.PreflightRestoreContext(r.Context(), scope.job, scope.point, scope.opts))
+	respondJSON(w, http.StatusOK, h.runner.PreflightRestore(r.Context(), scope.job, scope.point, scope.opts))
 }
 
 // RestorePointWriteTargets lists the exact host paths each selected

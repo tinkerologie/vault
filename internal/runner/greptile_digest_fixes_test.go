@@ -180,7 +180,7 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 		}
 
 		// Preflight on the connected imported incremental must pass.
-		pf := dstRunner.PreflightRestore(dstJob, importedInc, PreflightRestoreOptions{Items: []string{"app"}})
+		pf := dstRunner.PreflightRestore(t.Context(), dstJob, importedInc, PreflightRestoreOptions{Items: []string{"app"}})
 		if !pf.OK {
 			t.Fatalf("PreflightRestore(connected imported inc) OK = false: %+v", pf.Checks)
 		}
@@ -258,7 +258,7 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 		}
 
 		// Preflight must fail with a blocking chain check.
-		pf := orphanRunner.PreflightRestore(orphanJob, orphanRP, PreflightRestoreOptions{Items: []string{"app"}})
+		pf := orphanRunner.PreflightRestore(t.Context(), orphanJob, orphanRP, PreflightRestoreOptions{Items: []string{"app"}})
 		if pf.OK {
 			t.Fatalf("PreflightRestore(disconnected inc) OK = true, want false; checks=%+v", pf.Checks)
 		}
@@ -270,7 +270,7 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 		// Preflight must also fail when ParentRestorePointID references a missing parent row.
 		brokenParentRP := orphanRP
 		brokenParentRP.ParentRestorePointID = 999999
-		pfBroken := orphanRunner.PreflightRestore(orphanJob, brokenParentRP, PreflightRestoreOptions{Items: []string{"app"}})
+		pfBroken := orphanRunner.PreflightRestore(t.Context(), orphanJob, brokenParentRP, PreflightRestoreOptions{Items: []string{"app"}})
 		if pfBroken.OK || checkByID(pfBroken, "chain").Status != "fail" {
 			t.Fatalf("PreflightRestore(broken parent) = %+v, want failing chain check", pfBroken)
 		}

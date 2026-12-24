@@ -820,13 +820,6 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		if err := resolveWithinBase(destPath, full); err != nil {
 			return nil, fmt.Errorf("restore mkdir %s: %w", d, err)
 		}
-		if info, err := os.Lstat(full); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("refusing to restore directory %s through symlink at %s", d, full)
-			}
-		} else if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("restore mkdir %s: %w", d, err)
-		}
 		mode := os.FileMode(m.Files[d].Mode)
 		if mode == 0 {
 			mode = 0o755
@@ -834,7 +827,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		// Writable by the daemon while the restore runs whatever the recorded
 		// mode is — the files inside still have to be written. The real mode
 		// is applied in the deferred pass at the end.
-		if err := mkdirRestored(full, mode); err != nil {
+		if err := mkdirOverLink(ctx, cleanDest, full, mode, len(includePaths) > 0); err != nil {
 			return nil, fmt.Errorf("restore mkdir %s: %w", d, err)
 		}
 		uid, gid := m.Files[d].Owner()
@@ -872,12 +865,11 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		}
 		// A link left at this path is replaced by the file. It is never
 		// written through: openRestoreDestination refuses to follow one.
-		removeExistingLink(cleanDest, full)
 		mode := os.FileMode(e.Mode)
 		if mode == 0 {
 			mode = 0o644
 		}
-		out, err := openRestoreDestination(full, full, mode)
+		out, err := openReplacingLink(cleanDest, full, mode)
 		if err != nil {
 			return nil, fmt.Errorf("restore %s: %w", fp, err)
 		}

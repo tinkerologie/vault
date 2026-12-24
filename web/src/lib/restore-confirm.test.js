@@ -69,6 +69,9 @@ describe('restoreTargetFor with server write targets (#716)', () => {
     const locked = { status: 'unavailable', reason: 'backup_metadata_locked', write_targets: [] }
     expect(restoreTargetFor({ type: 'container', name: 'plex' }, '', locked).unresolved)
       .toBe('Enter the Backup Passphrase to see the exact host paths.')
+    const noCopy = { status: 'unavailable', reason: 'no_recovery_copy', write_targets: [] }
+    expect(restoreTargetFor({ type: 'container', name: 'plex' }, '', noCopy).unresolved)
+      .toBe('Exact paths could not be checked: only the original vault.key opens this Destination.')
     const other = { status: 'unavailable', reason: 'chain_unconfirmed', write_targets: [] }
     expect(restoreTargetFor({ type: 'container', name: 'plex' }, '', other).unresolved)
       .toBe('Exact paths could not be checked before the restore.')

@@ -359,68 +359,71 @@ func chunkStagedContainer(
 	return manifestID, nil
 }
 
-// recordUnchangedVolumeLinks notes the links of a volume that a classic capture
-// leaves out as unchanged. No archive holds them, and the parent manifest of a
-// Deduplicated Destination may predate the link record.
-func recordUnchangedVolumeLinks(ctx context.Context, item BackupItem, result *BackupResult, destination, source string, exclusions []string) error {
+// volumeLinkCollector notes the links of the volumes that a classic container
+// capture leaves out as unchanged, keyed by their path in the container. No
+// archive holds them, and the parent manifest of a Deduplicated Destination may
+// predate the link record. It reads them in the walk that decides whether a
+// volume changed, so that no volume is walked again while its container is
+// stopped. A nil collector notes nothing.
+type volumeLinkCollector struct {
+	exclusions []string
+	links      map[string]map[string]dedup.ManifestLink
+}
+
+func newVolumeLinkCollector(item BackupItem, exclusions []string) *volumeLinkCollector {
 	if wanted, _ := item.Settings[SettingUnchangedVolumeLinks].(bool); !wanted {
 		return nil
 	}
-	if info, err := os.Lstat(source); err != nil || !info.IsDir() {
-		return nil
-	}
-	links, err := sourceLinks(ctx, source, mapExclusionsToVolume(exclusions, destination))
-	if err != nil {
-		return fmt.Errorf("reading symbolic links of volume %s: %w", destination, err)
-	}
-	if result.VolumeLinks == nil {
-		result.VolumeLinks = map[string]map[string]dedup.ManifestLink{}
-	}
-	result.VolumeLinks[destination] = links
-	return nil
+	return &volumeLinkCollector{exclusions: exclusions, links: map[string]map[string]dedup.ManifestLink{}}
 }
 
-// sourceLinks reads every link below dir that is not excluded, under the rules
-// of the archive walk: links are not followed, and an unreadable path is
-// logged and skipped.
-func sourceLinks(ctx context.Context, dir string, exclusions []string) (map[string]dedup.ManifestLink, error) {
-	root, err := os.OpenRoot(dir)
+// pathChanged is pathChangedSinceWithPrev for the volume at destination, whose
+// files are at source. Links follow the rules of the archive walk: they are not
+// followed, and an excluded or unreadable one is left out.
+func (c *volumeLinkCollector) pathChanged(ctx context.Context, destination, source string, changedSince time.Time, prevPaths map[string]struct{}) (bool, error) {
+	if c == nil {
+		return pathChangedSinceWithPrev(ctx, source, changedSince, prevPaths)
+	}
+	root, err := os.OpenRoot(source)
 	if err != nil {
-		return nil, err
+		// A file mount has no links. The walk reports anything else.
+		return pathChangedSinceWithPrev(ctx, source, changedSince, prevPaths)
 	}
 	defer root.Close()
+	exclusions := mapExclusionsToVolume(c.exclusions, destination)
 	links := map[string]dedup.ManifestLink{}
-	err = filepath.Walk(dir, func(p string, info os.FileInfo, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			log.Printf("engine: skipping inaccessible path %s: %v", p, walkErr)
-			return nil
-		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
-		}
-		if shouldExcludePath(rel, exclusions) {
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	changed, err := walkChangedSince(ctx, source, changedSince, prevPaths, func(rel string, info os.FileInfo) {
 		if info.Mode()&os.ModeSymlink == 0 {
-			return nil
+			return
+		}
+		for p := rel; p != "."; p = filepath.Dir(p) {
+			if shouldExcludePath(p, exclusions) {
+				return
+			}
 		}
 		target, err := readSourceLink(root, rel)
 		if err != nil {
 			log.Printf("engine: skipping unreadable symlink %s: %v", rel, err)
-			return nil
+			return
 		}
 		uid, gid := fileOwner(info)
 		links[filepath.ToSlash(rel)] = newManifestLink(target, info.ModTime(), uid, gid)
-		return nil
 	})
-	return links, err
+	if err == nil && !changed {
+		c.links[destination] = links
+	}
+	return changed, err
+}
+
+// record adds the links of the unchanged volume at destination to result.
+func (c *volumeLinkCollector) record(result *BackupResult, destination string) {
+	if c == nil || c.links[destination] == nil {
+		return
+	}
+	if result.VolumeLinks == nil {
+		result.VolumeLinks = map[string]map[string]dedup.ManifestLink{}
+	}
+	result.VolumeLinks[destination] = c.links[destination]
 }
 
 // carryVolumeWithLinks returns the sub-manifest for an unchanged volume: the
@@ -604,16 +607,11 @@ func buildManifestFromStagedTar(
 // lies below one. The parent's entry for such a path describes a file or
 // directory that a link has replaced since.
 func atOrBelowLink(links map[string]dedup.ManifestLink, rel string) bool {
-	for {
-		if _, ok := links[rel]; ok {
-			return true
-		}
-		dir := path.Dir(rel)
-		if dir == rel {
-			return false
-		}
-		rel = dir
+	if _, ok := links[rel]; ok {
+		return true
 	}
+	_, below := dedup.LinkAbove(links, rel)
+	return below
 }
 
 func chunkSingleFileFromStagedTar(ctx context.Context, root *os.Root, archiveName string, repo *dedup.Repo) (dedup.ManifestEntry, error) {

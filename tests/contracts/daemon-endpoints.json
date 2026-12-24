@@ -1959,6 +1959,24 @@
       "status": 200,
       "url": "/api/v1/jobs/1/restore-points/1/write-targets"
     },
+    "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets [locked repository]": {
+      "body": {
+        "items": ["plex"]
+      },
+      "shape": {
+        "items": [
+          {
+            "name": "string",
+            "reason": "string",
+            "status": "string",
+            "type": "string",
+            "write_targets": []
+          }
+        ]
+      },
+      "status": 200,
+      "url": "/api/v1/jobs/2/restore-points/4/write-targets"
+    },
     "POST /api/v1/runs/ack": {
       "body": {
         "ids": [2],

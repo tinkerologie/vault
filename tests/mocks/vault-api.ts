@@ -345,13 +345,10 @@ export function createMockHistoryRuns(count: number, from = Date.UTC(2026, 9, 30
   });
 }
 
-/**
- * Intercepts Vault API endpoints to provide deterministic, hermetic responses for Playwright tests.
- */
 /** The daemon's check of a repository this server's key does not open (dedup.UnlockHint). */
 function mockRepositoryKeyCheck(passphrase: string | undefined, supplied: string) {
   const check = { id: 'decryptable', label: 'Decryptable' };
-  const sealed = 'This dedup destination was sealed with a different vault.key';
+  const sealed = 'This Deduplicated Destination was made with a different Server Key';
   if (passphrase === undefined) {
     return { ...check, status: 'fail', code: 'no_recovery_copy', detail: `${sealed} and has no recovery copy of its key, so a Backup Passphrase cannot open it. Restore the original vault.key.` };
   }
@@ -402,8 +399,9 @@ export interface VaultMockOptions {
   runLogs?: Record<number, MockRunLogEntry[]>;
   /**
    * Serve every Restore Point from a Deduplicated Destination that another
-   * server made. Pre-flight then passes only with `passphrase`; without one the
-   * Destination has no recovery copy, so no passphrase opens it (#1013).
+   * server made. Pre-flight, write targets and the import of an encrypted
+   * backup then pass only with `passphrase`; without one the Destination has
+   * no recovery copy, so no passphrase opens it (#1013).
    */
   lockedRepository?: { passphrase?: string };
   /** Mount sessions served by GET /mounts and GET /mounts/{id}; defaults to none. */
@@ -635,9 +633,13 @@ const MOCK_ICON_PNG = Buffer.from(
   'base64',
 );
 
+/**
+ * Intercepts Vault API endpoints to provide deterministic, hermetic responses for Playwright tests.
+ */
 export async function setupVaultMockApi(page: Page, options: VaultMockOptions = {}) {
   // Local state per page session
   let jobsList = options.jobs ?? createInitialMockJobs();
+  const importedPaths = new Set<string>();
   let drillTargets: MockDrillTarget[] = (options.drillTargets ?? []).map((t) => ({ ...t }));
   let nextDrillTargetId = drillTargets.reduce((max, t) => Math.max(max, t.id), 0) + 1;
   // The containers GET /containers discovers, as Docker would describe them
@@ -937,9 +939,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     // Restore write targets: each selected container's and VM's exact host
     // paths (#716), remapped under a custom destination.
     if (/\/restore-points\/\d+\/write-targets$/.test(path)) {
-      let selection: { items?: string[]; destination?: string } = {};
+      let selection: { items?: string[]; destination?: string; passphrase?: string } = {};
       try { selection = request.postDataJSON() || {}; } catch { /* empty body */ }
-      const items = (selection.items || []).map(name => mockWriteTargets(name, selection.destination || '')).filter(Boolean);
+      const check = options.lockedRepository && mockRepositoryKeyCheck(options.lockedRepository.passphrase, selection.passphrase || '');
+      const reason = check && { no_recovery_copy: 'no_recovery_copy', passphrase_required: 'backup_metadata_locked', passphrase_wrong: 'passphrase_required' }[check.code ?? ''];
+      const items = (selection.items || []).map(name => mockWriteTargets(name, selection.destination || '')).filter(item => item !== null)
+        .map(item => reason ? { ...item, status: 'unavailable', reason, write_targets: [] } : item);
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items }) });
     }
 
@@ -1458,8 +1463,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     }
 
     // An import (#1014): a locked backup needs a passphrase, a path that is not
-    // <job>/<run> holds no Vault backup, and the rest are imported. The mock
-    // keeps no history, so nothing is ever already imported.
+    // <job>/<run> holds no Vault backup, and the rest are imported once.
+    // With lockedRepository, only its passphrase opens an encrypted one.
     const storageImportMatch = path.match(/\/storage\/(\d+)\/import$/);
     if (storageImportMatch && method === 'POST') {
       if (!storageList.some((d) => d.id === Number(storageImportMatch[1]))) {
@@ -1467,18 +1472,31 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       }
       const payload = (request.postDataJSON() ?? {}) as { backups?: Record<string, unknown>[]; passphrase?: string };
       const backups = payload.backups ?? [];
+      let alreadyImported = 0;
       const notImported = backups.flatMap((b) => {
         const entry = { storage_path: String(b.storage_path ?? ''), job_name: String(b.job_name ?? '') };
         if (!/^[^/]+\/[^/]+$/.test(entry.storage_path)) {
           return [{ ...entry, reason: 'not_vault_backup', message: 'There is no valid Vault backup at this path.' }];
         }
+        if (importedPaths.has(entry.storage_path)) {
+          alreadyImported += 1;
+          return [];
+        }
+        const locked = options.lockedRepository;
+        if (b.encrypted && locked && locked.passphrase === undefined) {
+          return [{ ...entry, reason: 'locked', message: 'This backup is locked, and its Destination has no recovery copy of the key. Only the original vault.key can open it.' }];
+        }
         if (b.encrypted && !payload.passphrase) {
           return [{ ...entry, reason: 'locked', message: 'This backup is locked. Enter the Backup Passphrase it was made with.' }];
         }
+        if (b.encrypted && locked && payload.passphrase !== locked.passphrase) {
+          return [{ ...entry, reason: 'locked', message: 'The Backup Passphrase does not open this backup. Enter the one it was made with.' }];
+        }
+        importedPaths.add(entry.storage_path);
         return [];
       });
       return route.fulfill({
-        json: { imported: backups.length - notImported.length, total: backups.length, already_imported: 0, not_imported: notImported },
+        json: { imported: backups.length - notImported.length - alreadyImported, total: backups.length, already_imported: alreadyImported, not_imported: notImported },
       });
     }
 

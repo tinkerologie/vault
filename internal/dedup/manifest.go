@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -148,7 +149,7 @@ func (m Manifest) ValidateLinks() error {
 			strings.ContainsRune(p, 0) || path.Clean(p) != p {
 			return fmt.Errorf("%w: path %q is not inside the item", ErrInvalidLinks, p)
 		}
-		if parent, ok := m.linkAbove(p); ok {
+		if parent, ok := LinkAbove(m.Links, p); ok {
 			return fmt.Errorf("%w: link %q is below link %q", ErrInvalidLinks, p, parent)
 		}
 	}
@@ -157,21 +158,38 @@ func (m Manifest) ValidateLinks() error {
 		if _, ok := m.Links[clean]; ok {
 			return fmt.Errorf("%w: %q is both a link and a file or directory", ErrInvalidLinks, p)
 		}
-		if parent, ok := m.linkAbove(clean); ok {
+		if parent, ok := LinkAbove(m.Links, clean); ok {
 			return fmt.Errorf("%w: %q is below link %q", ErrInvalidLinks, p, parent)
 		}
 	}
 	return nil
 }
 
-// linkAbove returns the link that is a strict parent of the clean path p.
-func (m Manifest) linkAbove(p string) (string, bool) {
+// LinkAbove returns the one of links that is a strict parent of the clean path
+// p.
+func LinkAbove(links map[string]ManifestLink, p string) (string, bool) {
 	for dir := path.Dir(p); dir != p; p, dir = dir, path.Dir(dir) {
-		if _, ok := m.Links[dir]; ok {
+		if _, ok := links[dir]; ok {
 			return dir, true
 		}
 	}
 	return "", false
+}
+
+// CompareLinkPaths orders manifest paths as a walk of the source does, which is
+// the order of links in a classic archive. Links must be recreated in it:
+// whether one is safe can depend on the links created before it.
+func CompareLinkPaths(a, b string) int {
+	return slices.Compare(strings.Split(a, "/"), strings.Split(b, "/"))
+}
+
+// maxLinkTarget is Linux's limit for a link target (PATH_MAX less the NUL).
+const maxLinkTarget = 4095
+
+// UsableLinkTarget reports whether a filesystem can hold target. Only a damaged
+// or tampered backup has one that it cannot.
+func UsableLinkTarget(target string) bool {
+	return target != "" && len(target) <= maxLinkTarget && !strings.ContainsRune(target, 0)
 }
 
 // EncodeJSON returns the canonical JSON form. Stored as a chunk via

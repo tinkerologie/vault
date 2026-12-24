@@ -180,6 +180,7 @@
     required_backup_data_staged: 'Required backup data staged',
     folder_restore_completed: 'Folder Restore completed',
     backup_metadata_locked: 'Enter the Backup Passphrase to review the saved configuration.',
+    no_recovery_copy: 'Another Server Key made this Deduplicated Destination, and it has no recovery copy of its key. No Backup Passphrase can open it: restore the original vault.key.',
     item_type_unconfirmed: 'The selected Restore Point does not confirm this Backup Item type.',
     required_item_type_unconfirmed: 'A required Backup Chain step does not confirm this Backup Item type.',
     container_metadata_unusable: 'Vault could not read the saved Docker configuration or resolve its volume locations.',

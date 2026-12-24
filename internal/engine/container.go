@@ -1247,6 +1247,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// — docker save is daemon-side and the template is a file copy; both are
 	// safe on a running container.
 	needsStop := wasRunning && !noStop
+	volLinks := newVolumeLinkCollector(item, exclusions)
 	var volChanges map[string]bool
 	// A container that copies data out while running (Database Dump) is
 	// never skipped as unchanged: see liveCopyBeforeStop.
@@ -1261,7 +1262,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// via pathChangedSince.
 		var anyChanged bool
 		var err error
-		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, prevResolvedBySource)
+		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, prevResolvedBySource, volLinks)
 		if err != nil {
 			return nil, err
 		}
@@ -1582,7 +1583,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				changed, cached := volChanges[mount.Source]
 				if !cached {
 					var err error
-					changed, err = pathChangedSinceWithPrev(ctx, readSource, changedSince, prevBySource[mount.Source])
+					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, changedSince, prevBySource[mount.Source])
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mount.Source, err)
 					}
@@ -1604,9 +1605,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					entry.BackedUp = false
 					entry.SkipReason = SkipReasonUnchanged
 					manifest = append(manifest, entry)
-					if err := recordUnchangedVolumeLinks(ctx, item, result, mount.Destination, readSource, exclusions); err != nil {
-						return err
-					}
+					volLinks.record(result, mount.Destination)
 					continue
 				}
 			}
@@ -1783,11 +1782,13 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 // listing is treated as NEW (and therefore changed) even when its mtime
 // predates changedSince (issue #320). A nil map degrades to mtime-only.
 //
+// links, which can be nil, notes the symbolic links of the unchanged volumes.
+//
 // Callers use this to decide whether a differential run needs to stop the
 // container at all: when no volume changed, the in-loop per-volume
 // pathChangedSince checks skip every volume anyway, so the stop/restart
 // cycle would be pure downtime with no consistency benefit.
-func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, exclusions []string, includedMounts []string, appdataOnly bool, effectivePrefixes []string, changedSince time.Time, prevBySource map[string]map[string]struct{}, prevResolvedBySource map[string]string) (map[string]bool, bool, error) {
+func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, exclusions []string, includedMounts []string, appdataOnly bool, effectivePrefixes []string, changedSince time.Time, prevBySource map[string]map[string]struct{}, prevResolvedBySource map[string]string, links *volumeLinkCollector) (map[string]bool, bool, error) {
 	changes := make(map[string]bool)
 	anyChanged := false
 	for _, mnt := range mounts {
@@ -1820,7 +1821,7 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 		changed := true
 		if reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
 			var err error
-			changed, err = pathChangedSinceWithPrev(ctx, resolved, changedSince, prevBySource[mnt.Source])
+			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevBySource[mnt.Source])
 			if err != nil {
 				return nil, false, fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
 			}
@@ -2123,6 +2124,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		}
 	}
 
+	ctx = withMountTargets(ctx, restoreDest, inspect.mountInfos())
 	// One counter for every volume extracted (#456).
 	ctx, _ = ensureItemProgress(ctx, item.Name, PhaseProcessing, nil)
 	for i, mount := range inspect.Mounts {
@@ -3046,7 +3048,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		prevBySource := chunkedPrevBySource(parent, inspect.Mounts, repo)
 		// The chunked parent records no symlink resolution, so there is
 		// nothing to compare against and the listing is used as-is.
-		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, nil)
+		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, nil, nil)
 		if err != nil {
 			return dedup.ID{}, err
 		}
@@ -3545,6 +3547,7 @@ func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo Co
 	if err := checkVolumeTargetCollisions(restoreDest, inspect.mountInfos()); err != nil {
 		return err
 	}
+	ctx = withMountTargets(ctx, restoreDest, inspect.mountInfos())
 	fh := &FolderHandler{}
 	mountByDest := map[string]mountInfo{}
 	for _, mnt := range inspect.Mounts {
@@ -4547,7 +4550,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			// archive says, because the entries beneath it still have to be
 			// written; the recorded mode is applied in the deferred pass
 			// below, once nothing more will be written inside.
-			if err := mkdirRestored(target, safeFileMode(header.Mode)); err != nil {
+			if err := mkdirOverLink(ctx, cleanDest, target, safeFileMode(header.Mode), len(include) > 0); err != nil {
 				return fmt.Errorf("creating directory %s: %w", target, err)
 			}
 			dirs = append(dirs, dirRestoreMeta{
@@ -4569,8 +4572,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			}
 			// The file replaces a link an earlier chain step, or the existing
 			// data, has at this path. It is never written through.
-			removeExistingLink(cleanDest, target)
-			f, err := openRestoreDestination(target, target, safeFileMode(header.Mode))
+			f, err := openReplacingLink(cleanDest, target, safeFileMode(header.Mode))
 			if err != nil {
 				return err
 			}
@@ -4602,8 +4604,12 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			fileMode := safeFileMode(header.Mode)
 			applyRestoredMeta(cleanDest, target, restoredMeta{mode: &fileMode, uid: header.Uid, gid: header.Gid, modTime: header.ModTime})
 		case tar.TypeSymlink:
-			if err := restoreSymlink(cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid); err != nil {
+			created, err := restoreSymlink(cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid)
+			if err != nil {
 				return err
+			}
+			if created && writes != nil {
+				writes[header.Name], _ = os.Lstat(target)
 			}
 		case tar.TypeLink:
 			linkTarget, err := joinArchiveTarget(destDir, header.Linkname)
@@ -4622,8 +4628,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := mkdirRestored(filepath.Dir(target), 0750); err != nil {
 				return fmt.Errorf("creating parent dir for %s: %w", target, err)
 			}
-			removeExistingNonDir(target) // overwrite semantics for links (#175)
-			if err := os.Link(linkTarget, target); err != nil {
+			if err := hardLinkOver(linkTarget, target); err != nil {
 				return fmt.Errorf("creating hard link %s -> %s: %w", target, linkTarget, err)
 			}
 			if writes != nil {
@@ -4649,21 +4654,6 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 		applyRestoredMeta(cleanDest, d.path, restoredMeta{mode: &dirMode, uid: d.uid, gid: d.gid, modTime: d.modTime})
 	}
 	return nil
-}
-
-// removeExistingNonDir removes an existing file or link at target so a
-// hardlink tar entry can be recreated over it — regular files already get
-// overwrite semantics via O_TRUNC, but os.Link fails
-// with EEXIST, which aborted restores over an existing installation at the
-// first pre-existing link (issue #175). Directories are never removed: a
-// dir-vs-link conflict is surfaced by the subsequent create call instead.
-func removeExistingNonDir(target string) {
-	if !restorePathSafe(target) || strings.Contains(target, "../") || strings.Contains(target, "..\\") {
-		return
-	}
-	if fi, err := os.Lstat(target); err == nil && !fi.IsDir() {
-		_ = os.Remove(target)
-	}
 }
 
 // StopContainers stops the given container IDs in order. It returns the IDs

@@ -12,6 +12,13 @@ import (
 // that yields the decrypted plaintext. The caller must close the returned
 // ReadCloser when done.
 func DecryptReader(passphrase string, src io.Reader) (io.ReadCloser, error) {
+	return DecryptReaderMaxWork(passphrase, src, 0)
+}
+
+// DecryptReaderMaxWork is DecryptReader for a file that a stranger may have
+// written: it refuses a scrypt work factor above maxLogN before spending the
+// time and memory it asks for. Zero keeps age's own limit.
+func DecryptReaderMaxWork(passphrase string, src io.Reader, maxLogN int) (io.ReadCloser, error) {
 	if passphrase == "" {
 		return nil, fmt.Errorf("decryption passphrase must not be empty")
 	}
@@ -19,6 +26,10 @@ func DecryptReader(passphrase string, src io.Reader) (io.ReadCloser, error) {
 	identity, err := age.NewScryptIdentity(passphrase)
 	if err != nil {
 		return nil, fmt.Errorf("creating scrypt identity: %w", err)
+	}
+
+	if maxLogN > 0 {
+		identity.SetMaxWorkFactor(maxLogN)
 	}
 
 	r, err := age.Decrypt(src, identity)

@@ -26,18 +26,12 @@ func TestRestoreSecurity_UntarGuards(t *testing.T) {
 		t.Fatal("untarDirectoryFiltered accepted suspicious destination directory")
 	}
 
-	// removeExistingNonDir rejects suspicious target path
-	removeExistingNonDir("../suspicious")
-	removeExistingNonDir("..\\suspicious")
-
-	// removeExistingNonDir removes real file
+	// hardLinkOver rejects suspicious paths
 	f := filepath.Join(t.TempDir(), "file.txt")
-	if err := os.WriteFile(f, []byte("test"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	removeExistingNonDir(f)
-	if _, err := os.Stat(f); err == nil {
-		t.Fatal("removeExistingNonDir failed to remove real file")
+	for _, p := range []string{"../suspicious", "..\\suspicious"} {
+		if hardLinkOver(f, p) == nil || hardLinkOver(p, f) == nil {
+			t.Fatalf("hardLinkOver accepted %q", p)
+		}
 	}
 }
 

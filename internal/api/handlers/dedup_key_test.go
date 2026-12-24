@@ -5,8 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -134,24 +137,63 @@ func TestRewrapDedupKeysEndpoint(t *testing.T) {
 	}
 }
 
-// TestRestorePointContentsDedupKeyMismatch checks browsing a destination
-// sealed with another server's key returns 424 with a stable code and the
-// recovery guidance, not a generic 500.
-func TestRestorePointContentsDedupKeyMismatch(t *testing.T) {
+// TestRestorePointContentsLockedDestination checks browsing a destination of
+// another server answers with what can open it and a stable code, and that a
+// storage failure is not reported as a wrong key.
+func TestRestorePointContentsLockedDestination(t *testing.T) {
 	t.Parallel()
-	h, d := newJobHandlerDB(t)
-	dest := foreignDedupDest(t, d, "")
-	var id dedup.ID
-	jobID, rpID := seedDedupRestorePoint(t, d, dest, "plex", "container", hex.EncodeToString(id[:]))
+	for _, tc := range []struct {
+		name, escrow, saved, message, code string
+		breakEscrow                        bool
+		status                             int
+	}{
+		{name: "no recovery copy", message: "has no recovery copy", code: dedupKeyMismatchCode, status: http.StatusFailedDependency},
+		{name: "no saved passphrase", escrow: "pw", message: "Enter the Backup Passphrase", code: dedupKeyMismatchCode, status: http.StatusFailedDependency},
+		{name: "wrong saved passphrase", escrow: "pw", saved: "other", message: "Backup Passphrase is wrong", code: dedupKeyMismatchCode, status: http.StatusFailedDependency},
+		{name: "unreadable recovery copy", escrow: "pw", saved: "pw", breakEscrow: true, message: "could not read the recovery copy", status: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, d := newJobHandlerDB(t)
+			dest := foreignDedupDest(t, d, tc.escrow)
+			_ = d.SetSetting("encryption_passphrase", tc.saved)
+			if tc.breakEscrow {
+				// A directory at its path exists but cannot be read.
+				var cfg struct {
+					Path string `json:"path"`
+				}
+				if err := json.Unmarshal([]byte(dest.Config), &cfg); err != nil {
+					t.Fatal(err)
+				}
+				escrow := filepath.Join(cfg.Path, "_vault", "master.escrow.age")
+				if err := errors.Join(os.Remove(escrow), os.Mkdir(escrow, 0o700)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var id dedup.ID
+			jobID, rpID := seedDedupRestorePoint(t, d, dest, "flash", "folder", hex.EncodeToString(id[:]))
+			check := func(source string, w *httptest.ResponseRecorder) {
+				t.Helper()
+				var body map[string]string
+				_ = json.Unmarshal(w.Body.Bytes(), &body)
+				if w.Code != tc.status || body["code"] != tc.code || !strings.Contains(body["error"], tc.message) {
+					t.Errorf("%s: status %d, body %v; want %d, code %q and %q", source, w.Code, body, tc.status, tc.code, tc.message)
+				}
+			}
+			check("contents", browseContents(t, h, jobID, rpID, "flash"))
 
-	w := browseContents(t, h, jobID, rpID, "plex")
-	if w.Code != http.StatusFailedDependency {
-		t.Fatalf("status = %d, want 424; body %s", w.Code, w.Body.String())
-	}
-	var body map[string]string
-	_ = json.Unmarshal(w.Body.Bytes(), &body)
-	if body["code"] != dedupKeyMismatchCode || !strings.Contains(body["error"], "vault.key") {
-		t.Fatalf("body = %v", body)
+			items, err := d.GetJobItems(jobID)
+			if err != nil || len(items) != 1 {
+				t.Fatalf("items = %v, %v", items, err)
+			}
+			if err := d.UpdateJobItemSettings(items[0].ID, `{"path":"/boot","preset":"flash"}`); err != nil {
+				t.Fatal(err)
+			}
+			req := withURLParam(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`)), "id", fmt.Sprint(rpID))
+			w := httptest.NewRecorder()
+			NewFlashExportHandler(d, h.runner).FlashZIP(w, req)
+			check("flash export", w)
+		})
 	}
 }
 

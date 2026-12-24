@@ -308,6 +308,200 @@ func TestChunkedRestoreSkipsUnsafeLinks(t *testing.T) {
 	})
 }
 
+// A link that is not replaced, for whatever reason, is left as it was.
+func TestRestoreKeepsOldLinkItCannotReplace(t *testing.T) {
+	before := map[string]string{
+		"f": "file f", "conf": "link ../shared/c", "abs": "link /shared", "via": "link abs/c", "ok": "link f",
+	}
+
+	t.Run("refused", func(t *testing.T) {
+		repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+		defer cleanup()
+		dest := t.TempDir()
+		linkFixture(t, dest, before)
+		oldTime, err := os.Lstat(filepath.Join(dest, "conf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		backup := maps.Clone(before)
+		backup["ok"] = "link ./f"
+		_, id := linkManifest(t, repo, backup)
+		if err := restoreLinkManifest(t.Context(), repo, id, dest, nil); err != nil {
+			t.Fatal(err)
+		}
+		requireLinkTree(t, dest, backup)
+		if got, err := os.Lstat(filepath.Join(dest, "conf")); err != nil || !got.ModTime().Equal(oldTime.ModTime()) {
+			t.Errorf("the refused link was changed: %v, %v", got, err)
+		}
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		dest := t.TempDir()
+		linkFixture(t, dest, before)
+		tree := &chunkedTree{base: dest, manifest: dedup.Manifest{Links: map[string]dedup.ManifestLink{}}}
+		for _, p := range []string{"abs", "conf", "ok", "via"} {
+			tree.links = append(tree.links, p)
+			tree.manifest.Links[p] = dedup.ManifestLink{Target: "f"}
+		}
+		for calls := range 2 * len(tree.links) {
+			// Cancelled at each check of the two passes in turn.
+			err := tree.finish(&cancelAfter{Context: t.Context(), calls: calls})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled at check %d: err = %v", calls, err)
+			}
+			got := linkTree(t, dest)
+			for p, old := range before {
+				if got[p] != old && got[p] != "link f" {
+					t.Errorf("cancelled at check %d: %s = %q, want the old or the new link", calls, p, got[p])
+				}
+			}
+			if len(got) != len(before) {
+				t.Errorf("cancelled at check %d: tree = %v", calls, got)
+			}
+		}
+	})
+
+	for _, kind := range []string{"link", "file"} {
+		t.Run("failed over a "+kind, func(t *testing.T) {
+			dest := t.TempDir()
+			linkFixture(t, dest, map[string]string{"x": kind + " old"})
+			// Too long for one path component on some systems and for a link on
+			// all: the create call fails after every check has passed.
+			if err := symlinkPinned(dest, strings.Repeat("x/", 9000), filepath.Join(dest, "x")); err == nil {
+				t.Fatal("a link with an impossible target was created")
+			}
+			requireLinkTree(t, dest, map[string]string{"x": kind + " old"})
+		})
+	}
+}
+
+func TestHardLinkOver(t *testing.T) {
+	for name, tc := range map[string]struct {
+		source  string
+		wantErr bool
+		want    map[string]string
+	}{
+		"replaces a link":            {source: "f", want: map[string]string{"f": "file f", "x": "file f"}},
+		"keeps a link when it fails": {source: "missing", wantErr: true, want: map[string]string{"f": "file f", "x": "link old"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			linkFixture(t, dir, map[string]string{"f": "file f", "x": "link old"})
+			// The second time, a replaced target already is the same file.
+			for range 2 {
+				if err := hardLinkOver(filepath.Join(dir, tc.source), filepath.Join(dir, "x")); (err != nil) != tc.wantErr {
+					t.Fatalf("err = %v", err)
+				}
+				requireLinkTree(t, dir, tc.want)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	linkFixture(t, dir, map[string]string{"f": "file f", "d/keep": "file keep"})
+	if err := hardLinkOver(filepath.Join(dir, "f"), filepath.Join(dir, "d")); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("err = %v, want the directory in the way reported", err)
+	}
+	if err := hardLinkOver(filepath.Join(dir, "f"), filepath.Join(dir, "new")); err != nil {
+		t.Error(err)
+	}
+	requireLinkTree(t, dir, map[string]string{"f": "file f", "new": "file f", "d": "dir", "d/keep": "file keep"})
+}
+
+// Another mount's data is reached through the old link. A directory in its
+// place would hide that data from the container.
+func TestDirectoryDoesNotReplaceLinkToAnotherMount(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	_, outer := linkManifest(t, repo, map[string]string{"inner": "dir"})
+	_, inner := linkManifest(t, repo, map[string]string{"i.txt": "file inner"})
+	m := dedup.Manifest{Item: "app", Files: map[string]dedup.ManifestEntry{
+		containerVolPrefix + "/outer": {Mode: 0o755, Chunks: []dedup.ID{outer}},
+		containerVolPrefix + "/inner": {Mode: 0o755, Chunks: []dedup.ID{inner}},
+	}}
+	// Volumes are restored in map order, so try more than one.
+	for range 8 {
+		host, moved := t.TempDir(), t.TempDir()
+		linkFixture(t, host, map[string]string{"x/inner": "link " + moved})
+		inspect := inspectFromJSON(t, fmt.Sprintf(`{"Mounts":[
+			{"Type":"bind","Source":%q,"Destination":"/outer"},
+			{"Type":"bind","Source":%q,"Destination":"/inner"}]}`, filepath.Join(host, "x"), filepath.Join(host, "x", "inner")))
+		err := restoreChunkedVolumes(t.Context(), m, repo, inspect, "", nil, false, nil)
+		if err == nil || !strings.Contains(err.Error(), "another mount") {
+			t.Fatalf("err = %v, want a refusal that names the mount", err)
+		}
+		requireLinkTree(t, host, map[string]string{"x": "dir", "x/inner": "link " + moved})
+	}
+}
+
+// cancelAfter reports cancellation from the calls+1st check on.
+type cancelAfter struct {
+	context.Context
+	calls int
+}
+
+func (c *cancelAfter) Err() error {
+	if c.calls--; c.calls < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A directory in the backup replaces an old link in a full restore, and never
+// touches what the link leads to. A partial restore refuses: the rest of the
+// directory would be missing.
+func TestRestoreDirectoryOverOldLink(t *testing.T) {
+	want := map[string]string{"data": "dir", "data/sub": "dir", "data/sub/f": "file new", "other": "file other"}
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	_, id := linkManifest(t, repo, want)
+	source := t.TempDir()
+	linkFixture(t, source, want)
+	archive := filepath.Join(t.TempDir(), "a.tar")
+	if err := tarDirectory(t.Context(), source, archive, nil, CompressionNone); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, restore := range map[string]func(dest string, include []string) error{
+		"dedup": func(dest string, include []string) error {
+			return restoreLinkManifest(t.Context(), repo, id, dest, map[string]any{"restore_file_paths": include})
+		},
+		"classic": func(dest string, include []string) error {
+			return untarDirectoryFiltered(t.Context(), archive, dest, include)
+		},
+	} {
+		for _, partial := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/partial=%v", name, partial), func(t *testing.T) {
+				outside, dest := t.TempDir(), t.TempDir()
+				linkFixture(t, outside, map[string]string{"sub/f": "file keep"})
+				outsideTree := linkTree(t, outside)
+				linkFixture(t, dest, map[string]string{"data": "link " + outside, "mine": "file mine"})
+				var include []string
+				if partial {
+					include = []string{"data/sub/f"}
+				}
+				err := restore(dest, include)
+				if partial {
+					if err == nil || !strings.Contains(err.Error(), "partial restore") {
+						t.Errorf("err = %v, want a refusal that says why", err)
+					}
+					requireLinkTree(t, dest, map[string]string{"data": "link " + outside, "mine": "file mine"})
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					full := maps.Clone(want)
+					full["mine"] = "file mine"
+					requireLinkTree(t, dest, full)
+				}
+				if got := linkTree(t, outside); !maps.Equal(got, outsideTree) {
+					t.Errorf("tree the link leads to = %v, want %v", got, outsideTree)
+				}
+			})
+		}
+	}
+}
+
 func TestChunkedRestoreRefusesHostileLinkRecords(t *testing.T) {
 	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
 	defer cleanup()

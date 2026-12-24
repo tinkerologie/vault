@@ -144,9 +144,6 @@ func (f *fuseFile) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off 
 	return fuse.ReadResultData(dest[:n]), fs.OK
 }
 
-// maxLinkTarget is Linux's limit for a link target (PATH_MAX less the NUL).
-const maxLinkTarget = 4095
-
 // fuseLink shows a symbolic link with its recorded target. Vault only hands
 // the target out as text: resolving it is up to whoever reads the mount.
 type fuseLink struct {
@@ -179,13 +176,13 @@ func (l *fuseLink) Access(ctx context.Context, mask uint32) syscall.Errno {
 	return fs.OK
 }
 
-// Readlink fails for a target that no filesystem can hold. Only a damaged or
-// tampered backup has one, and the kernel could show a different target.
+// Readlink fails for a target that no filesystem can hold, because the kernel
+// could show a different one.
 func (l *fuseLink) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	if l.onActivity != nil {
 		l.onActivity()
 	}
-	if l.target == "" || len(l.target) > maxLinkTarget || strings.ContainsRune(l.target, 0) {
+	if !dedup.UsableLinkTarget(l.target) {
 		return nil, syscall.EIO
 	}
 	return []byte(l.target), fs.OK

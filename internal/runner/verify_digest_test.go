@@ -421,7 +421,7 @@ func TestRunVerify_ClassicDigestOnlyDetectsFailures(t *testing.T) {
 			nil,
 		)
 		rp.Metadata = `{"item_sizes":{"app":64},"item_types":{"app":"container"},"item_image_formats":["oci-v2"]}`
-		res := fx.r.PreflightRestore(fx.job, rp, PreflightRestoreOptions{Items: []string{"app"}})
+		res := fx.r.PreflightRestore(t.Context(), fx.job, rp, PreflightRestoreOptions{Items: []string{"app"}})
 		if res.OK {
 			t.Fatalf("PreflightRestore succeeded for malformed item_image_formats array: %+v", res)
 		}

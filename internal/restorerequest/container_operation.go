@@ -31,6 +31,9 @@ func (op *Operation) captureContainer(ctx context.Context, r *runner.Runner, pas
 	}
 	work, err := r.ReviewContainerRestore(ctx, op.plan, op.Input.Destination, passphrase, op.WriteMode == "replace")
 	switch {
+	case errors.Is(err, runner.ErrRestoreNoRecoveryCopy):
+		op.Reasons = append(op.Reasons, runner.PreflightNoRecoveryCopy)
+		return nil
 	case errors.Is(err, runner.ErrRestorePassphrase), errors.Is(err, runner.ErrRunnerBusy),
 		errors.Is(err, runner.ErrApprovedStorageUnavailable), errors.Is(err, runner.ErrReviewedRestoreChanged):
 		return err

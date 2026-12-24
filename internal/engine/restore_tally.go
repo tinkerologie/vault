@@ -56,7 +56,7 @@ func RestoreTallyFrom(ctx context.Context) *RestoreTally {
 type restoreWritesKey struct{}
 
 // WithRestoreWrites lets sequential tar extracts record the identity of each
-// file they write, keyed by archive path, for incremental chain pruning.
+// file and symbolic link they write, keyed by archive path, for incremental chain pruning.
 func WithRestoreWrites(ctx context.Context, writes map[string]os.FileInfo) context.Context {
 	return context.WithValue(ctx, restoreWritesKey{}, writes)
 }

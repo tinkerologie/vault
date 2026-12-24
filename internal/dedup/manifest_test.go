@@ -2,6 +2,8 @@ package dedup
 
 import (
 	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -62,5 +64,20 @@ func TestIsSegmentedManifest(t *testing.T) {
 				t.Fatalf("isSegmentedManifest(%s) = %v, want %v", c.name, got, c.want)
 			}
 		})
+	}
+}
+
+func TestLinkPathsAndTargets(t *testing.T) {
+	paths := []string{"a-b", "a/z", "a", "a/b/c"}
+	slices.SortFunc(paths, CompareLinkPaths)
+	if want := []string{"a", "a/b/c", "a/z", "a-b"}; !slices.Equal(paths, want) {
+		t.Errorf("order = %v, want the walk order %v", paths, want)
+	}
+	for target, want := range map[string]bool{
+		"../x": true, strings.Repeat("a", 4095): true, strings.Repeat("a", 4096): false, "": false, "a\x00b": false,
+	} {
+		if got := UsableLinkTarget(target); got != want {
+			t.Errorf("UsableLinkTarget(%d bytes) = %v", len(target), got)
+		}
 	}
 }
