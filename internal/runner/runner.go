@@ -1287,9 +1287,10 @@ func (r *Runner) openDedupRepoContext(ctx context.Context, adapter storage.Adapt
 // and, when that key does not match, through the repository's passphrase
 // escrow with each non-empty passphrase in turn (issue #451). It never
 // writes: making the new key work permanently is RewrapDedupKeys' job. When
-// neither opens it, the error matches dedup.ErrServerKeyMismatch and, unless
-// the escrow could not be read, exactly one of dedup.ErrPassphraseRequired,
-// dedup.ErrPassphraseMismatch and dedup.ErrNoPassphraseEscrow.
+// neither opens it, the error matches dedup.ErrServerKeyMismatch and exactly
+// one of dedup.ErrPassphraseRequired, dedup.ErrPassphraseMismatch and
+// dedup.ErrNoPassphraseEscrow, or none of the three when the escrow could not
+// be read or the index rebuild failed.
 func OpenDedupRepoWithFallback(d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
 	return OpenDedupRepoWithFallbackContext(context.Background(), d, adapter, destID, serverKey, passphrases...)
 }
