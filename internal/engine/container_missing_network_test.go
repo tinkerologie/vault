@@ -65,7 +65,7 @@ func TestRestoreWarnsAboutMissingNetwork(t *testing.T) {
 				if tc.network != "" {
 					networks = `"` + tc.network + `":{}`
 				}
-				inspect := `{"Name":"/fixture","Config":{"Image":"fixture:1"},"State":{"Running":` + state + `},"HostConfig":{"NetworkMode":"` + tc.mode + `"},"NetworkSettings":{"Networks":{` + networks + `}}}`
+				inspect := `{"Name":"/fixture","Config":{"Image":"fixture:1","Hostname":"0123456789ab","Domainname":"lan","ExposedPorts":{"80/tcp":{}}},"State":{"Running":` + state + `},"HostConfig":{"NetworkMode":"` + tc.mode + `"},"NetworkSettings":{"Networks":{` + networks + `}}}`
 				fake, recorded := newRestoreDaemon458()
 				h := &ContainerHandler{cli: &networkDocker{fakeDocker458: fake, networks: []string{"bridge", "lan"}, netErr: tc.netErr, listErr: tc.listErr}}
 				warnings := &RestoreWarnings{}
@@ -73,6 +73,11 @@ func TestRestoreWarnsAboutMissingNetwork(t *testing.T) {
 				restoreNetworkFixture(ctx, t, h, format, inspect)
 				if len(recorded.created) != 1 {
 					t.Fatalf("created %d containers, want 1", len(recorded.created))
+				}
+				// Docker refuses these three for a shared container network.
+				cfg, shared := recorded.created[0].Config, strings.HasPrefix(tc.mode, "container:")
+				if (cfg.Hostname == "") != shared || (cfg.Domainname == "") != shared || (len(cfg.ExposedPorts) == 0) != shared {
+					t.Errorf("mode %s: created with %q, %q and ports %v", tc.mode, cfg.Hostname, cfg.Domainname, cfg.ExposedPorts)
 				}
 				got := warnings.List()
 				if tc.want == "" && len(got) != 0 || tc.want != "" && (len(got) != 1 || !strings.Contains(got[0], tc.want)) {

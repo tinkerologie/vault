@@ -2512,6 +2512,11 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 		WorkingDir:   inspect.Config.WorkingDir,
 		ExposedPorts: exposedPorts,
 	}
+	// Docker reports a host name and the image's ports for a container that
+	// shares another container's network, but refuses to create one with them.
+	if container.NetworkMode(inspect.HostConfig.NetworkMode).IsContainer() {
+		containerConfig.Hostname, containerConfig.Domainname, containerConfig.ExposedPorts = "", "", nil
+	}
 
 	// Build host config.
 	binds, templateRewrites, err := containerRestoreBinds(inspect.HostConfig.Binds, restoreDest)
