@@ -1515,7 +1515,7 @@ func (r *Runner) markMissingDedupParentsOn(ctx context.Context, runID int64, t *
 // buildFanoutProbeItem constructs the BackupItem passed to container stop/skip
 // probes. When the earliest healthy destination is deduplicated, changed_since
 // is omitted because Phase 1 takes a full capture for classic+dedup fan-out,
-// unless that Destination is the only one, which carries forward (#957).
+// unless the run streams into that Destination, which carries forward (#957).
 func buildFanoutProbeItem(
 	job db.Job,
 	item db.JobItem,
@@ -1535,7 +1535,7 @@ func buildFanoutProbeItem(
 	if resolved, ok := resolvedIDs[item.ItemName]; ok {
 		bi.Settings["id"] = resolved
 	}
-	if earliest, needFull := selectFanoutEarliestParent(healthy, item); !needFull && earliest != nil && (!earliest.dest.DedupEnabled || len(healthy) == 1) {
+	if earliest, needFull := selectFanoutEarliestParent(healthy, item); !needFull && earliest != nil && (!earliest.dest.DedupEnabled || streamingTarget(job, healthy) != nil) {
 		bi.Settings["changed_since"] = earliest.bt.ParentRP.CreatedAt.Format(time.RFC3339)
 	}
 	return bi
