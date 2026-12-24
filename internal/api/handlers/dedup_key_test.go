@@ -138,7 +138,7 @@ func TestRewrapDedupKeysEndpoint(t *testing.T) {
 }
 
 // TestRestorePointContentsLockedDestination checks browsing a destination of
-// another server answers with what can open it and a stable code, and that a
+// another server, or asking for its statistics or a flash export, answers with what can open it and a stable code, and that a
 // storage failure is not reported as a wrong key.
 func TestRestorePointContentsLockedDestination(t *testing.T) {
 	t.Parallel()
@@ -181,6 +181,9 @@ func TestRestorePointContentsLockedDestination(t *testing.T) {
 				}
 			}
 			check("contents", browseContents(t, h, jobID, rpID, "flash"))
+			stats := httptest.NewRecorder()
+			(&StorageHandler{db: d, runner: h.runner}).GetDedupStats(stats, withURLParam(httptest.NewRequest(http.MethodGet, "/", http.NoBody), "id", fmt.Sprint(dest.ID)))
+			check("statistics", stats)
 
 			items, err := d.GetJobItems(jobID)
 			if err != nil || len(items) != 1 {

@@ -1463,6 +1463,9 @@ func (h *StorageHandler) GetDedupStats(w http.ResponseWriter, r *http.Request) {
 	}
 	stats, err := h.runner.GetDedupStatsContext(r.Context(), dest)
 	if err != nil {
+		if respondDedupLocked(w, err) {
+			return
+		}
 		respondInternalError(w, err)
 		return
 	}
