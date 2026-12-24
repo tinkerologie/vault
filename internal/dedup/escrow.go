@@ -92,6 +92,20 @@ func readEscrow(a storage.Adapter, repoUUID, passphrase string) ([]byte, error) 
 }
 
 func readEscrowContext(ctx context.Context, a storage.Adapter, repoUUID, passphrase string) ([]byte, error) {
+	sealed, err := fetchEscrow(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	return openEscrow(sealed, repoUUID, passphrase)
+}
+
+// maxEscrowBytes bounds how much of an escrow is read. A real one is well
+// under 1 KiB.
+const maxEscrowBytes = 64 << 10
+
+// fetchEscrow reads the sealed escrow, so several passphrases can be tried on
+// one storage read.
+func fetchEscrow(ctx context.Context, a storage.Adapter) ([]byte, error) {
 	rc, err := storage.ReadContext(ctx, a, escrowPath)
 	if err != nil {
 		if storage.IsNotExist(err) {
@@ -100,10 +114,21 @@ func readEscrowContext(ctx context.Context, a storage.Adapter, repoUUID, passphr
 		return nil, fmt.Errorf("dedup: read escrow: %w", err)
 	}
 	defer rc.Close()
+	sealed, err := io.ReadAll(io.LimitReader(rc, maxEscrowBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("dedup: read escrow: %w", err)
+	}
+	if len(sealed) > maxEscrowBytes {
+		return nil, errors.New("dedup: read escrow: file is too large")
+	}
+	return sealed, nil
+}
+
+func openEscrow(sealed []byte, repoUUID, passphrase string) ([]byte, error) {
 	if passphrase == "" {
 		return nil, ErrPassphraseRequired
 	}
-	plain, err := crypto.DecryptReader(passphrase, rc)
+	plain, err := crypto.DecryptReader(passphrase, bytes.NewReader(sealed))
 	if err != nil {
 		if crypto.IsWrongPassphrase(err) {
 			return nil, ErrPassphraseMismatch

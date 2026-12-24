@@ -74,6 +74,7 @@ const MOCK_SETUP: Record<string, { options?: VaultMockOptions; url?: string }> =
   'GET /api/v1/replication/{id}': { options: { replicationSources: [mockReplicationSource()] } },
   'GET /api/v1/restore-requests': { options: { restoreRequestFixtures: true } },
   'GET /api/v1/restore-requests/{id}': { options: { restoreRequestFixtures: true }, url: '/api/v1/restore-requests/review-replace' },
+  'POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight [locked repository]': { options: { lockedRepository: {} } },
   // The default history fixture's runs are 901 to 903.
   'GET /api/v1/runs/{runId}': { url: '/api/v1/runs/901' },
 };

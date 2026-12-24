@@ -122,6 +122,26 @@ test.describe('Restore Run outcomes (#654)', () => {
   });
 });
 
+test('a locked Deduplicated Destination asks for the Backup Passphrase (#1013)', async ({ page }) => {
+  await setupVaultMockApi(page, { lockedRepository: { passphrase: 'opens-it' } });
+  await page.goto('/#/restore');
+  await page.getByRole('button', { name: /home-assistant/i }).click();
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await page.getByRole('button', { name: /VM Backups/i }).first().click();
+  const field = page.getByLabel(/^Backup Passphrase \(/);
+  const start = page.getByRole('button', { name: 'Start Restore', exact: true });
+  await expect(field).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Run checks', exact: true }).click();
+  await field.fill('not-this-one');
+  await field.press('Enter');
+  await expect(page.getByText(/the Backup Passphrase is wrong/)).toBeVisible();
+  await expect(start).toBeDisabled();
+  await field.fill('opens-it');
+  await field.press('Enter');
+  await expect(start).toBeEnabled();
+});
+
 test.describe('Scoped restore preflight (#655)', () => {
   const job1Preflight = '**/jobs/1/restore-points/*/preflight';
   const job2Preflight = '**/jobs/2/restore-points/*/preflight';

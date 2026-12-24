@@ -155,3 +155,37 @@ export function pointKey(point) {
 export function pickerMatchesPoint(entry, point) {
   return !!entry?.model && !!point && entry.pointKey === pointKey(point)
 }
+
+/**
+ * Whether a Restore Point holds every named item as deduplicated data, so its
+ * repository's key opens them and not the passphrase of the Job (#1013).
+ * @param {{ manifest_id?: any, metadata?: any } | null | undefined} point
+ * @param {string[]} names
+ */
+export function itemsAreDeduplicated(point, names) {
+  if (!point || names.length === 0) return false
+  let manifests
+  try {
+    manifests = (typeof point.metadata === 'string' ? JSON.parse(point.metadata) : point.metadata)?.item_manifests
+  } catch {
+    return false
+  }
+  return manifests ? names.every((name) => !!manifests[name]) : !!point.manifest_id
+}
+
+/**
+ * What the latest pre-flight says about opening a Deduplicated Destination:
+ * 'passphrase' when a Backup Passphrase opens it, 'no_recovery_copy' when none
+ * can, '' when it is not locked. 'passphrase' stays after a check that passes,
+ * so the passphrase can still be changed, and a pre-flight that did not get as
+ * far as this check changes nothing.
+ * @param {{ checks?: { id: string, status: string, code?: string }[] } | null | undefined} result
+ * @param {string} current
+ */
+export function repositoryLockAfter(result, current) {
+  const check = result?.checks?.find((c) => c.id === 'decryptable')
+  if (!check) return current
+  if (check.code === 'passphrase_required' || check.code === 'passphrase_wrong') return 'passphrase'
+  if (check.code === 'no_recovery_copy') return 'no_recovery_copy'
+  return current === 'passphrase' ? current : ''
+}
