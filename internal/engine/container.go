@@ -4610,7 +4610,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			fileMode := safeFileMode(header.Mode)
 			applyRestoredMeta(cleanDest, target, restoredMeta{mode: &fileMode, uid: header.Uid, gid: header.Gid, modTime: header.ModTime})
 		case tar.TypeSymlink:
-			created, err := restoreSymlink(cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid)
+			created, err := restoreSymlink(ctx, cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid)
 			if err != nil {
 				return err
 			}

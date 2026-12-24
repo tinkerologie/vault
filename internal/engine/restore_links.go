@@ -43,14 +43,17 @@ func newManifestLink(target string, modTime time.Time, uid, gid int) dedup.Manif
 // the whole of the safety property — nothing is written outside base either
 // way — whereas aborting throws away the entire restore over one entry: a
 // relative link that resolves through a (legitimate) absolute one lands
-// outside and would otherwise kill the run. created is false for such a link.
-func restoreSymlink(base, target, name, linkname string, uid, gid int) (created bool, err error) {
+// outside and would otherwise kill the run. created is false for such a link,
+// and the item's restore warnings name it.
+func restoreSymlink(ctx context.Context, base, target, name, linkname string, uid, gid int) (created bool, err error) {
 	if err := resolveSymlinkTarget(base, target, linkname); err != nil {
 		log.Printf("engine: restore: skipping unsafe symlink %q -> %q: %v", name, linkname, err)
+		RestoreWarningsFrom(ctx).linkSkipped(target, name)
 		return false, nil
 	}
 	if !restorePathSafe(target) || strings.Contains(target, "../") || strings.Contains(target, "..\\") {
 		log.Printf("engine: restore: skipping symlink with suspicious target %q", target)
+		RestoreWarningsFrom(ctx).linkSkipped(target, name)
 		return false, nil
 	}
 	if err := mkdirRestored(filepath.Dir(target), 0o750); err != nil {
@@ -62,6 +65,7 @@ func restoreSymlink(base, target, name, linkname string, uid, gid int) (created 
 	// Lchown, so the link itself is chowned and not whatever it points at —
 	// which may be outside the restore entirely.
 	applyRestoredMeta(base, target, restoredMeta{uid: uid, gid: gid})
+	RestoreWarningsFrom(ctx).linkRestored(target)
 	return true, nil
 }
 
@@ -320,7 +324,7 @@ func (t *chunkedTree) restoreLinks(ctx context.Context, mounts []string) error {
 		uid, gid := link.Owner()
 		err := resolveWithinBase(t.base, l.full)
 		if err == nil {
-			_, err = restoreSymlink(t.base, l.full, l.name, link.Target, uid, gid)
+			_, err = restoreSymlink(ctx, t.base, l.full, l.name, link.Target, uid, gid)
 		}
 		if err != nil {
 			log.Printf("engine: restore: symlink %q not restored: %v", l.name, err)
