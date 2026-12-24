@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { failedRestoreItemNames, gatherRestorableItems, jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint } from './restore-wizard-state.js'
+import { failedRestoreItemNames, gatherRestorableItems, jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint, itemsAreDeduplicated, repositoryLockAfter } from './restore-wizard-state.js'
 
 describe('gatherRestorableItems (#669)', () => {
   const jobs = [
@@ -151,5 +151,29 @@ describe('picker file lists follow their restore point', () => {
     expect(pickerMatchesPoint(entry, { jobId: 2, id: 8 })).toBe(false)
     expect(pickerMatchesPoint(entry, null)).toBe(false)
     expect(pickerMatchesPoint({ model: null }, { jobId: 1, id: 5 })).toBe(false)
+  })
+})
+
+describe('deduplicated items and locked repositories (#1013)', () => {
+  const metadata = JSON.stringify({ item_manifests: { a: 'ab', b: '' } })
+
+  it('needs a manifest for every named item', () => {
+    expect(itemsAreDeduplicated({ metadata }, ['a'])).toBe(true)
+    expect(itemsAreDeduplicated({ metadata, manifest_id: 'ab' }, ['a', 'b'])).toBe(false)
+    expect(itemsAreDeduplicated({ metadata: { item_manifests: { a: 'ab' } } }, ['a'])).toBe(true)
+    expect(itemsAreDeduplicated({ manifest_id: 'ab' }, ['a'])).toBe(true)
+    expect(itemsAreDeduplicated({ metadata: '{' }, ['a'])).toBe(false)
+    expect(itemsAreDeduplicated({ metadata }, [])).toBe(false)
+    expect(itemsAreDeduplicated(null, ['a'])).toBe(false)
+  })
+
+  it('reads the lock from the code, not from the text', () => {
+    const result = (status, code) => ({ checks: [{ id: 'decryptable', status, code }] })
+    expect(repositoryLockAfter(result('fail', 'passphrase_required'), '')).toBe('passphrase')
+    expect(repositoryLockAfter(result('fail', 'passphrase_wrong'), '')).toBe('passphrase')
+    expect(repositoryLockAfter(result('fail', 'no_recovery_copy'), 'passphrase')).toBe('no_recovery_copy')
+    expect(repositoryLockAfter(result('ok'), 'passphrase')).toBe('passphrase')
+    expect(repositoryLockAfter(result('ok'), 'no_recovery_copy')).toBe('')
+    expect(repositoryLockAfter({ checks: [{ id: 'error', status: 'fail' }] }, 'passphrase')).toBe('passphrase')
   })
 })

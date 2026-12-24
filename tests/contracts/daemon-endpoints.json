@@ -1920,6 +1920,25 @@
       "status": 200,
       "url": "/api/v1/jobs/1/restore-points/1/preflight"
     },
+    "POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight [locked repository]": {
+      "body": {
+        "items": ["docs"]
+      },
+      "shape": {
+        "checks": [
+          {
+            "code": "string",
+            "detail": "string",
+            "id": "string",
+            "label": "string",
+            "status": "string"
+          }
+        ],
+        "ok": "boolean"
+      },
+      "status": 200,
+      "url": "/api/v1/jobs/2/restore-points/4/preflight"
+    },
     "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets": {
       "body": {
         "items": ["plex"]
