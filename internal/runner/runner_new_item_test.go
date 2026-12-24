@@ -427,7 +427,7 @@ func TestPruneChainResurrectedSkipsHistoricalSteps(t *testing.T) {
 	destDir := t.TempDir()
 
 	// Should execute smoothly and skip step 1.
-	r.pruneChainResurrected([]db.RestorePoint{baseRP, childRP}, "new-item", destDir, "", nil)
+	r.pruneChainResurrected(t.Context(), []db.RestorePoint{baseRP, childRP}, "new-item", destDir, "", nil)
 }
 
 // TestRestoreMergedChainGenericSkipsHistoricalSteps verifies that restoreMergedChain
@@ -622,7 +622,7 @@ func TestPruneChainResurrected_PluginDestinationResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.pruneChainResurrected([]db.RestorePoint{baseRP, childRP}, "test-plugin", "", "", map[string]os.FileInfo{
+	r.pruneChainResurrected(t.Context(), []db.RestorePoint{baseRP, childRP}, "test-plugin", "", "", map[string]os.FileInfo{
 		"resurrected.conf": restored,
 	})
 

@@ -140,18 +140,22 @@ func (c *importChains) infer(storagePath string) (string, error) {
 	return parent.path, nil
 }
 
+// clockSlack is how far apart two run folder names must be to tell which backup
+// came first. The names are in the local time of the server that wrote them,
+// which goes back by up to two hours when daylight saving time ends.
+const clockSlack = 3 * time.Hour
+
 // mayLieBetween reports whether the unreadable run folder u can be a backup
-// made after parent and before child. Only the folder names can tell; they are
-// all in the local time of the server that wrote them.
+// made after parent and before child. Only the folder names can tell.
 func mayLieBetween(u, parent, child string) bool {
 	at, _, dated := RunFolderOrder(u)
 	if !dated {
 		return true
 	}
-	if t, _, ok := RunFolderOrder(parent); ok && at.Before(t) {
+	if t, _, ok := RunFolderOrder(parent); ok && at.Before(t.Add(-clockSlack)) {
 		return false
 	}
-	if t, _, ok := RunFolderOrder(child); ok && at.After(t) {
+	if t, _, ok := RunFolderOrder(child); ok && at.After(t.Add(clockSlack)) {
 		return false
 	}
 	return true

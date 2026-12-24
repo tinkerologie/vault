@@ -4562,6 +4562,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := mkdirOverLink(ctx, cleanDest, target, safeFileMode(header.Mode), len(include) > 0); err != nil {
 				return fmt.Errorf("creating directory %s: %w", target, err)
 			}
+			RestoreWarningsFrom(ctx).pathRestored(target)
 			dirs = append(dirs, dirRestoreMeta{
 				path:    target,
 				mode:    safeFileMode(header.Mode),
@@ -4602,6 +4603,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err != nil {
 				return err
 			}
+			RestoreWarningsFrom(ctx).pathRestored(target)
 			RestoreTallyFrom(ctx).Add(header.Size)
 			itemProgressFrom(ctx).addFile()
 			// OpenFile only applies its mode when it creates the file, and
@@ -4637,6 +4639,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := hardLinkOver(linkTarget, target); err != nil {
 				return fmt.Errorf("creating hard link %s -> %s: %w", target, linkTarget, err)
 			}
+			RestoreWarningsFrom(ctx).pathRestored(target)
 			if writes != nil {
 				writes[header.Name], _ = os.Lstat(target)
 			}

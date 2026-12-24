@@ -88,6 +88,57 @@ func TestRestoreWarnsOnceAboutLinksLeftOut(t *testing.T) {
 	})
 }
 
+// A left-out link that a later step replaced or no longer has is not reported.
+func TestContainerChainMergeForgetsLinksThatAreGone(t *testing.T) {
+	src := t.TempDir()
+	step := func() string {
+		archive := filepath.Join(t.TempDir(), "volume_0.tar")
+		if err := tarDirectory(t.Context(), src, archive, nil, CompressionNone); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteEffectiveListing(src, archive, nil); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Dir(archive)
+	}
+	linkFixture(t, src, escapingLinks)
+	steps := []string{step()}
+	for _, name := range []string{"a", "b", "c", "d"} {
+		if err := os.Remove(filepath.Join(src, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkFixture(t, src, map[string]string{"a": "file now a file", "b": "dir"})
+	steps = append(steps, step())
+
+	w := &RestoreWarnings{}
+	if err := MergeContainerChainStaging(WithRestoreWarnings(t.Context(), w), steps, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	requireSkippedLinksWarning(t, w, "1 symbolic link,", `"sub/e"`)
+}
+
+// Without a listing, a file or directory at the path still settles it.
+func TestExtractedEntriesSettleSkippedLinks(t *testing.T) {
+	src, dest := t.TempDir(), t.TempDir()
+	linkFixture(t, src, map[string]string{"a": "file a", "b": "dir"})
+	if err := os.Link(filepath.Join(src, "a"), filepath.Join(src, "c")); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "data.tar")
+	if err := tarDirectory(t.Context(), src, archive, nil, CompressionNone); err != nil {
+		t.Fatal(err)
+	}
+	w := &RestoreWarnings{}
+	for _, name := range []string{"a", "b", "c", "other"} {
+		w.linkSkipped(filepath.Join(dest, name), name)
+	}
+	if err := untarDirectoryFiltered(WithRestoreWarnings(t.Context(), w), archive, dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireSkippedLinksWarning(t, w, "1 symbolic link,", `"other"`)
+}
+
 // A link that a later step of the chain restores is not reported.
 func TestRestoreWarningsForgetALinkRestoredLater(t *testing.T) {
 	base := t.TempDir()

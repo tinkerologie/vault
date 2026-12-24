@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,7 +35,7 @@ func (w *RestoreWarnings) add(message string) {
 }
 
 // linkSkipped records that the link at target, called name in the backup, was
-// left out. A later step of a backup chain can still restore it.
+// left out. A later step of a backup chain can still settle that path.
 func (w *RestoreWarnings) linkSkipped(target, name string) {
 	if w == nil {
 		return
@@ -46,13 +48,40 @@ func (w *RestoreWarnings) linkSkipped(target, name string) {
 	w.skippedLinks[target] = name
 }
 
-func (w *RestoreWarnings) linkRestored(target string) {
+// pathRestored records that target holds what the backup has there, so a link
+// that an earlier step of a chain left out is of no interest any more.
+func (w *RestoreWarnings) pathRestored(target string) {
 	if w == nil {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.skippedLinks, target)
+}
+
+// KeepListedLinks forgets the left-out links that listing, the content of the
+// selected Restore Point, does not have: they were deleted during the chain.
+// dir limits this to the links extracted below it; "" means all of them.
+func (w *RestoreWarnings) KeepListedLinks(dir string, listing TarIndex) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.skippedLinks) == 0 {
+		return
+	}
+	listed := make(map[string]struct{}, len(listing.Files))
+	for _, f := range listing.Files {
+		listed[f.Path] = struct{}{}
+	}
+	maps.DeleteFunc(w.skippedLinks, func(target, name string) bool {
+		if dir != "" && !strings.HasPrefix(target, filepath.Clean(dir)+string(filepath.Separator)) {
+			return false
+		}
+		_, ok := listed[name]
+		return !ok
+	})
 }
 
 // skippedLinksWarning sums up the links left out, or returns "". It gives

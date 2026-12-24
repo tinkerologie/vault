@@ -65,7 +65,7 @@ func restoreSymlink(ctx context.Context, base, target, name, linkname string, ui
 	// Lchown, so the link itself is chowned and not whatever it points at —
 	// which may be outside the restore entirely.
 	applyRestoredMeta(base, target, restoredMeta{uid: uid, gid: gid})
-	RestoreWarningsFrom(ctx).linkRestored(target)
+	RestoreWarningsFrom(ctx).pathRestored(target)
 	return true, nil
 }
 

@@ -303,6 +303,29 @@ func TestImportNeverLinksOlderBackupsOverAGap(t *testing.T) {
 	}
 }
 
+// The local clock goes back when daylight saving time ends, so a run folder
+// named up to two hours before the full can hold a step made after it.
+func TestImportDoesNotTrustFolderNamesAroundAClockChange(t *testing.T) {
+	c := newOldChain(t, "incremental", false)
+	unreadable := filepath.Join(c.dir, "old/2026-04-01_012000")
+	if err := os.MkdirAll(unreadable, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unreadable, "data.tar"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.importAll("")
+	c.wantParents("", "", oldChainPaths[1])
+	c.wantRestoreRefused()
+
+	if err := os.Rename(unreadable, filepath.Join(c.dir, "old/2026-03-31_212000")); err != nil {
+		t.Fatal(err)
+	}
+	c.importAll("")
+	c.wantParents("", oldChainPaths[0], oldChainPaths[1])
+	c.wantRestored()
+}
+
 // For a differential only a missing full is a gap.
 func TestImportLinksOlderDifferentialToItsFull(t *testing.T) {
 	full, second, last := oldChainPaths[0], oldChainPaths[1], oldChainPaths[2]

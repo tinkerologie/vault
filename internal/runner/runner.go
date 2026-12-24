@@ -3782,7 +3782,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		// restores only — a partial file-picker restore writes nothing
 		// prunable.
 		if writes != nil {
-			r.pruneChainResurrected(chain, itemName, destination, passphrase, writes)
+			r.pruneChainResurrected(ctx, chain, itemName, destination, passphrase, writes)
 		}
 		return nil
 	}
@@ -3795,7 +3795,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 // (deleted or newly excluded after the base full — issue #231). Best-effort:
 // without a listing (pre-listing backups) or without every step's tar index
 // the prune is skipped, preserving the old overlay behaviour.
-func (r *Runner) pruneChainResurrected(chain []db.RestorePoint, itemName, destination, passphrase string, writes map[string]os.FileInfo) {
+func (r *Runner) pruneChainResurrected(ctx context.Context, chain []db.RestorePoint, itemName, destination, passphrase string, writes map[string]os.FileInfo) {
 	newest := chain[len(chain)-1]
 
 	job, err := r.db.GetJob(newest.JobID)
@@ -3817,6 +3817,7 @@ func (r *Runner) pruneChainResurrected(chain []db.RestorePoint, itemName, destin
 		log.Printf("runner: restore point %d has no effective listing — skipping chain prune", newest.ID)
 		return
 	}
+	engine.RestoreWarningsFrom(ctx).KeepListedLinks("", listing)
 
 	indexes := make([]engine.TarIndex, 0, len(chain)-1)
 	for _, step := range chain[:len(chain)-1] {

@@ -123,7 +123,7 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 		if err := work.Target.Check(); err != nil {
 			return ErrReviewedRestoreChanged
 		}
-		pruneStagedFolder(plan.Point.ID, work.Target.Resolved, steps, writes)
+		pruneStagedFolder(ctx, plan.Point.ID, work.Target.Resolved, steps, writes)
 	}
 	if flashRoot != nil {
 		res, err := flash.DisableArrayAutostartInRoot(flashRoot)
@@ -171,11 +171,12 @@ type preparedFolderStep struct {
 	chunks *preparedFolderChunks
 }
 
-func pruneStagedFolder(pointID int64, target string, steps []preparedFolderStep, writes map[string]os.FileInfo) {
+func pruneStagedFolder(ctx context.Context, pointID int64, target string, steps []preparedFolderStep, writes map[string]os.FileInfo) {
 	listing, ok := stagedFolderIndex(steps[len(steps)-1].dir, engine.ListingSuffix)
 	if !ok {
 		return
 	}
+	engine.RestoreWarningsFrom(ctx).KeepListedLinks("", listing)
 	indexes := make([]engine.TarIndex, 0, len(steps)-1)
 	for _, step := range steps[:len(steps)-1] {
 		index, ok := stagedFolderIndex(step.dir, engine.IndexSuffix)
