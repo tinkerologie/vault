@@ -566,7 +566,9 @@ Operational notes:
 - `vault dedup repair --dest <id>` rebuilds the SQLite index for chunks and packs from the `*.idx` files on storage. Use this command if the local database is lost or damaged and the destination is available. Stop Vault before you run the command.
 - Vault can use destinations with and without deduplication. Set the option when you add a destination. You cannot change the option later.
 
-On **Storage**, click **Import** on the destination. Click **Scan** in **Import Backups**. The `manifest.json` files contain deduplication manifest IDs for each item. Vault uses AES-256-GCM for manifests on deduplicated destinations. Vault uses age for manifests from jobs with age encryption. If Vault finds an age-encrypted manifest, enter the Backup Passphrase to import the metadata.
+On **Storage**, click **Import** on the destination. Click **Scan** in **Import Backups**. The `manifest.json` files contain deduplication manifest IDs for each item. Vault uses AES-256-GCM for manifests on deduplicated destinations. Vault uses age for manifests from jobs with age encryption. If Vault finds a manifest it cannot open, enter the Backup Passphrase to import the metadata.
+
+If Vault cannot import some backups, the dialog stays open and lists each one with the reason. Only those backups stay selected. Correct the passphrase or the storage, then import again. You do not need to scan again.
 
 ---
 

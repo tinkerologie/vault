@@ -306,7 +306,7 @@ func TestReclaimDedupAfterJobDeleteFailuresB458(t *testing.T) {
 func TestImportBackupsCreateJobFailureB458(t *testing.T) {
 	r, _, _ := setupTestRunner(t)
 	// A destination id with no row violates the jobs foreign key.
-	n, err := r.ImportBackups(55555, []map[string]any{{"job_name": "orphan-import", "storage_path": "a/b"}})
+	n, err := importCount(r, 55555, []map[string]any{{"job_name": "orphan-import", "storage_path": "a/b"}})
 	if err != nil {
 		t.Fatalf("ImportBackups: %v", err)
 	}

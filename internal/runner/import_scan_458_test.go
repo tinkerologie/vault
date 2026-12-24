@@ -172,7 +172,7 @@ func TestImportBackupsMetadataBranchesB458(t *testing.T) {
 		{"job_name": "", "storage_path": "x/z"},
 	}
 	seedImportManifests(t, storageDir, backups)
-	n, err := r.ImportBackups(dest.ID, backups)
+	n, err := importCount(r, dest.ID, backups)
 	if err != nil {
 		t.Fatalf("ImportBackups: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestImportBackupsEncryptedPlaceholdersB458(t *testing.T) {
 		{"encrypted": true, "storage_path": "enc/missing"},
 		{"encrypted": true, "storage_path": "enc/r4", "job_name": "enc"},
 	}
-	n, err := r.ImportBackups(dest.ID, backups, "wrong-pass")
+	n, err := importCount(r, dest.ID, backups, "wrong-pass")
 	if err != nil {
 		t.Fatalf("ImportBackups: %v", err)
 	}
@@ -233,12 +233,12 @@ func TestImportBackupsEncryptedPlaceholdersB458(t *testing.T) {
 	}
 
 	// Unknown destination and a destination whose adapter cannot be built.
-	if n, _ := r.ImportBackups(987654, []map[string]any{{"encrypted": true, "storage_path": "enc/r1"}}); n != 0 {
+	if n, _ := importCount(r, 987654, []map[string]any{{"encrypted": true, "storage_path": "enc/r1"}}); n != 0 {
 		t.Fatalf("unknown destination imported %d", n)
 	}
 	badID, err := d.CreateStorageDestination(db.StorageDestination{Name: "bad", Type: "bogus-type", Config: "{}"})
 	if err == nil {
-		if n, _ := r.ImportBackups(badID, []map[string]any{{"encrypted": true, "storage_path": "enc/r1"}}); n != 0 {
+		if n, _ := importCount(r, badID, []map[string]any{{"encrypted": true, "storage_path": "enc/r1"}}); n != 0 {
 			t.Fatalf("bogus adapter imported %d", n)
 		}
 	}
@@ -254,7 +254,7 @@ func TestImportBackupsDecryptedInvalidJSONB458(t *testing.T) {
 	}
 	env, _ := encodeManifestEnvelope("age", "age", raw)
 	b458WriteFile(t, filepath.Join(storageDir, "bad", "r1", "manifest.json"), string(env))
-	n, err := r.ImportBackups(dest.ID, []map[string]any{{"encrypted": true, "storage_path": "bad/r1"}}, "pw")
+	n, err := importCount(r, dest.ID, []map[string]any{{"encrypted": true, "storage_path": "bad/r1"}}, "pw")
 	if err != nil || n != 0 {
 		t.Fatalf("invalid decrypted manifest: n=%d err=%v", n, err)
 	}
