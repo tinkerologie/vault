@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -62,8 +63,8 @@ func TestEscrowRoundTrip(t *testing.T) {
 	if _, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, "wrong"); !errors.Is(err, ErrPassphraseMismatch) {
 		t.Fatalf("wrong passphrase: %v, want ErrPassphraseMismatch", err)
 	}
-	if _, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, ""); !errors.Is(err, ErrNoPassphraseEscrow) {
-		t.Fatalf("empty passphrase: %v", err)
+	if _, err := OpenRepoFromEscrow(r.db, r.adapter, r.storageID, ""); !errors.Is(err, ErrPassphraseRequired) {
+		t.Fatalf("empty passphrase: %v, want ErrPassphraseRequired", err)
 	}
 	if _, err := r.EnsurePassphraseEscrow(""); err == nil {
 		t.Fatal("empty passphrase accepted for escrow")
@@ -177,5 +178,17 @@ func TestOpenRepoUnsupportedVersionValidHeader(t *testing.T) {
 	_ = r.adapter.Write(repoConfigPath, bytes.NewReader(body))
 	if _, err := OpenRepo(r.db, r.adapter, r.storageID, key); err == nil || !strings.Contains(err.Error(), "unsupported repo version 2") {
 		t.Fatalf("OpenRepo = %v, want the unsupported-version error", err)
+	}
+}
+
+// A recovery copy that cannot be read is none of the three known cases, so the
+// general advice applies; other errors get no advice about keys.
+func TestUnlockHintFallsBackToGeneralAdvice(t *testing.T) {
+	damaged := fmt.Errorf("%w; escrow: %w", ErrServerKeyMismatch, errors.New("damaged"))
+	if got := UnlockHint(damaged); got != KeyMismatchHint {
+		t.Errorf("UnlockHint(%v) = %q, want the general advice", damaged, got)
+	}
+	if got := UnlockHint(errors.New("storage is offline")); got != "" {
+		t.Errorf("UnlockHint of an unrelated error = %q, want none", got)
 	}
 }

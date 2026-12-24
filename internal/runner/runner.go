@@ -1286,9 +1286,10 @@ func (r *Runner) openDedupRepoContext(ctx context.Context, adapter storage.Adapt
 // OpenDedupRepoWithFallback opens an existing dedup repository with serverKey
 // and, when that key does not match, through the repository's passphrase
 // escrow with each non-empty passphrase in turn (issue #451). It never
-// writes: making the new key work permanently is RewrapDedupKeys' job. A
-// failure keeps dedup.ErrServerKeyMismatch in its chain, plus the escrow
-// error when a passphrase was tried.
+// writes: making the new key work permanently is RewrapDedupKeys' job. When
+// neither opens it, the error matches dedup.ErrServerKeyMismatch and, unless
+// the escrow could not be read, exactly one of dedup.ErrPassphraseRequired,
+// dedup.ErrPassphraseMismatch and dedup.ErrNoPassphraseEscrow.
 func OpenDedupRepoWithFallback(d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
 	return OpenDedupRepoWithFallbackContext(context.Background(), d, adapter, destID, serverKey, passphrases...)
 }
@@ -1300,23 +1301,36 @@ func OpenDedupRepoWithFallbackContext(ctx context.Context, d *db.DB, adapter sto
 	if err == nil || !errors.Is(err, dedup.ErrServerKeyMismatch) {
 		return repo, err
 	}
-	var lastErr error
-	seen := map[string]bool{}
+	var candidates []string
 	for _, p := range passphrases {
-		if p == "" || seen[p] {
-			continue
+		if p != "" && !slices.Contains(candidates, p) {
+			candidates = append(candidates, p)
 		}
-		seen[p] = true
-		escrowed, perr := dedup.OpenRepoFromEscrowContext(ctx, d, adapter, destID, p)
-		if perr == nil {
-			return escrowed, nil
+	}
+	if len(candidates) == 0 {
+		// Opens nothing, but tells a missing passphrase from a missing escrow.
+		candidates = []string{""}
+	}
+	var escrowErr error
+	for _, p := range candidates {
+		repo, escrowErr = dedup.OpenRepoFromEscrowContext(ctx, d, adapter, destID, p)
+		if escrowErr == nil {
+			return repo, nil
 		}
-		lastErr = perr
+		if !errors.Is(escrowErr, dedup.ErrPassphraseMismatch) {
+			break // another passphrase cannot help
+		}
 	}
-	if lastErr != nil {
-		return nil, fmt.Errorf("%w; backup-passphrase escrow: %w", err, lastErr)
+	return nil, fmt.Errorf("%w; backup-passphrase escrow: %w", err, escrowErr)
+}
+
+// dedupOpenError explains a failed open to the person who started a restore or
+// a Verification, keeping the cause in the chain.
+func dedupOpenError(err error) error {
+	if hint := dedup.UnlockHint(err); hint != "" {
+		return fmt.Errorf("open dedup repo: %s: %w", hint, err)
 	}
-	return nil, err
+	return fmt.Errorf("open dedup repo: %w", err)
 }
 
 // openExistingDedupRepo is OpenDedupRepoWithFallback with this runner's
@@ -4702,7 +4716,7 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 		return err
 	}
 	if chunked {
-		return r.restoreSinglePointChunked(ctx, restorePoint, manifestID, itemName, itemType, destination, filePaths, cleanDestination, reporter)
+		return r.restoreSinglePointChunked(ctx, restorePoint, manifestID, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
 	}
 
 	tmpDir, cleanup, err := r.createRestoreStage(ctx)
@@ -4796,8 +4810,9 @@ func lookupItemManifest(rp db.RestorePoint, itemName string) (dedup.ID, bool, er
 // implement engine.ChunkedHandler — otherwise it's a corrupted RP where a
 // manifest_id was persisted for a handler that can't chunk), and invokes
 // RestoreChunked. destPath is passed through to the handler so it can write
-// directly to the target — no local staging required.
-func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoint, manifestID dedup.ID, itemName, itemType, destination string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
+// directly to the target — no local staging required. passphrase is the one
+// supplied for this restore; it is tried when the Server Key does not match.
+func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoint, manifestID dedup.ID, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
 	job, err := r.db.GetJob(rp.JobID)
 	if err != nil {
 		return fmt.Errorf("getting job: %w", err)
@@ -4813,13 +4828,9 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	defer storage.CloseAdapter(adapter)
 
 	openRepo := r.beginPhase(reporter.RunID, itemName, "open repository")
-	repo, err := r.openDedupRepoContext(ctx, adapter, dest)
+	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest, passphrase)
 	if err != nil {
-		if errors.Is(err, dedup.ErrServerKeyMismatch) {
-			err = fmt.Errorf("open dedup repo: %s: %w", dedup.KeyMismatchHint, err)
-		} else {
-			err = fmt.Errorf("open dedup repo: %w", err)
-		}
+		err = dedupOpenError(err)
 		openRepo.end(err, nil)
 		return err
 	}

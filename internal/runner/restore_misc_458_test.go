@@ -54,7 +54,7 @@ func TestRestoreSinglePointChunkedBogusAdapterC458(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep := restoreProgressReporter{ItemName: "x", ItemType: "folder", ItemsTotal: 1}
-	err = r.restoreSinglePointChunked(context.Background(), db.RestorePoint{JobID: jobID}, [32]byte{1}, "x", "folder", t.TempDir(), nil, false, rep)
+	err = r.restoreSinglePointChunked(context.Background(), db.RestorePoint{JobID: jobID}, [32]byte{1}, "x", "folder", t.TempDir(), "", nil, false, rep)
 	if err == nil || !strings.Contains(err.Error(), "creating storage adapter") {
 		t.Fatalf("bogus adapter: %v", err)
 	}

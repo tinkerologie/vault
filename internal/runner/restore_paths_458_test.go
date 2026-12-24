@@ -274,24 +274,24 @@ func TestRestoreSinglePointChunkedBranchesC458(t *testing.T) {
 	// Missing job.
 	ghost := rp
 	ghost.JobID = 999
-	if err := r.restoreSinglePointChunked(context.Background(), ghost, mid, "src", "folder", t.TempDir(), nil, false, rep); err == nil {
+	if err := r.restoreSinglePointChunked(context.Background(), ghost, mid, "src", "folder", t.TempDir(), "", nil, false, rep); err == nil {
 		t.Fatal("missing job should fail")
 	}
 
 	// Unknown handler type.
-	if err := r.restoreSinglePointChunked(context.Background(), rp, mid, "src", "bogus-type", t.TempDir(), nil, false, rep); err == nil {
+	if err := r.restoreSinglePointChunked(context.Background(), rp, mid, "src", "bogus-type", t.TempDir(), "", nil, false, rep); err == nil {
 		t.Fatal("unknown type should fail")
 	}
 
 	// Partial restore into an explicit destination.
 	out := t.TempDir()
-	if err := r.restoreSinglePointChunked(context.Background(), rp, mid, "src", "folder", out, []string{"a.txt"}, false, rep); err != nil {
+	if err := r.restoreSinglePointChunked(context.Background(), rp, mid, "src", "folder", out, "", []string{"a.txt"}, false, rep); err != nil {
 		t.Fatalf("partial restore: %v", err)
 	}
 
 	// Empty destination: the folder's original path is resolved from the
 	// job item and the restore writes back there.
-	if err := r.restoreSinglePointChunked(context.Background(), rp, mid, "src", "folder", "", nil, false, rep); err != nil {
+	if err := r.restoreSinglePointChunked(context.Background(), rp, mid, "src", "folder", "", "", nil, false, rep); err != nil {
 		t.Fatalf("restore to original path: %v", err)
 	}
 
@@ -299,7 +299,7 @@ func TestRestoreSinglePointChunkedBranchesC458(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(storageDir, "_vault", "repo.json"), []byte("{garbage"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.restoreSinglePointChunked(context.Background(), rp, mid, "src", "folder", t.TempDir(), nil, false, rep); err == nil || !strings.Contains(err.Error(), "open dedup repo") {
+	if err := r.restoreSinglePointChunked(context.Background(), rp, mid, "src", "folder", t.TempDir(), "", nil, false, rep); err == nil || !strings.Contains(err.Error(), "open dedup repo") {
 		t.Fatalf("missing repo: %v", err)
 	}
 }
