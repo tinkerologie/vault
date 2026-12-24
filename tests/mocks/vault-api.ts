@@ -345,13 +345,10 @@ export function createMockHistoryRuns(count: number, from = Date.UTC(2026, 9, 30
   });
 }
 
-/**
- * Intercepts Vault API endpoints to provide deterministic, hermetic responses for Playwright tests.
- */
 /** The daemon's check of a repository this server's key does not open (dedup.UnlockHint). */
 function mockRepositoryKeyCheck(passphrase: string | undefined, supplied: string) {
   const check = { id: 'decryptable', label: 'Decryptable' };
-  const sealed = 'This dedup destination was sealed with a different vault.key';
+  const sealed = 'This Deduplicated Destination was made with a different Server Key';
   if (passphrase === undefined) {
     return { ...check, status: 'fail', code: 'no_recovery_copy', detail: `${sealed} and has no recovery copy of its key, so a Backup Passphrase cannot open it. Restore the original vault.key.` };
   }
@@ -635,6 +632,9 @@ const MOCK_ICON_PNG = Buffer.from(
   'base64',
 );
 
+/**
+ * Intercepts Vault API endpoints to provide deterministic, hermetic responses for Playwright tests.
+ */
 export async function setupVaultMockApi(page: Page, options: VaultMockOptions = {}) {
   // Local state per page session
   let jobsList = options.jobs ?? createInitialMockJobs();

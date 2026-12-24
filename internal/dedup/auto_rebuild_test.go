@@ -165,7 +165,7 @@ func TestOpenRepo_AutoRebuildOnEmptyCacheAndSkipsWhenPopulated(t *testing.T) {
 		t.Errorf("second OpenRepo listed index %d times, want 0", counting.listHits.Load())
 	}
 
-	// OpenRepoFromEscrow also triggers auto-rebuild on an empty dedup.db.
+	// OpenRepoWithFallbackContext also triggers auto-rebuild on an empty dedup.db.
 	dir3 := t.TempDir()
 	d3, err := db.OpenWithOptions(filepath.Join(dir3, "vault.db"), db.OpenOptions{
 		DedupPath: filepath.Join(dir3, "pool", "dedup.db"),
@@ -178,12 +178,12 @@ func TestOpenRepo_AutoRebuildOnEmptyCacheAndSkipsWhenPopulated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	escrowed, err := OpenRepoFromEscrow(d3, adapter, dest3ID, "secret-pass")
+	escrowed, err := openFromEscrow(t.Context(), d3, adapter, dest3ID, "secret-pass")
 	if err != nil {
-		t.Fatalf("OpenRepoFromEscrow auto-rebuild: %v", err)
+		t.Fatalf("OpenRepoWithFallbackContext auto-rebuild: %v", err)
 	}
 	if !escrowed.Has(id2) {
-		t.Fatal("OpenRepoFromEscrow did not auto-rebuild chunks")
+		t.Fatal("OpenRepoWithFallbackContext did not auto-rebuild chunks")
 	}
 }
 
@@ -418,14 +418,14 @@ func TestOpenRepoWithoutAutoRebuild_SkipsIndexListing(t *testing.T) {
 		t.Error("expected empty dedup.db without auto-rebuild to report Has(id1) == false")
 	}
 
-	// OpenRepoFromEscrow propagates ensureIndexPopulated errors cleanly (e.g. WithoutDedup).
+	// OpenRepoWithFallbackContext propagates ensureIndexPopulated errors cleanly (e.g. WithoutDedup).
 	noDedup, err := db.OpenWithoutDedup(filepath.Join(dir2, "no-dedup.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer noDedup.Close()
-	if _, err := OpenRepoFromEscrow(noDedup, adapter, dest2ID, "test-pass"); !errors.Is(err, db.ErrDedupDBNotConfigured) {
-		t.Errorf("OpenRepoFromEscrow err = %v, want ErrDedupDBNotConfigured", err)
+	if _, err := openFromEscrow(t.Context(), noDedup, adapter, dest2ID, "test-pass"); !errors.Is(err, db.ErrDedupDBNotConfigured) {
+		t.Errorf("OpenRepoWithFallbackContext err = %v, want ErrDedupDBNotConfigured", err)
 	}
 }
 
@@ -473,7 +473,7 @@ func TestOpenRepoContext_CancellationAndConcurrentPackRace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Pre-cancelled context aborts OpenRepoContext and OpenRepoFromEscrowContext cleanly.
+	// 1. Pre-cancelled context aborts OpenRepoContext and OpenRepoWithFallbackContext cleanly.
 	if err := d.DropDedupState(destID); err != nil {
 		t.Fatal(err)
 	}
@@ -482,8 +482,8 @@ func TestOpenRepoContext_CancellationAndConcurrentPackRace(t *testing.T) {
 	if _, err := OpenRepoContext(preCtx, d, adapter, destID, sk); !errors.Is(err, context.Canceled) {
 		t.Errorf("pre-cancelled OpenRepoContext err = %v, want context.Canceled", err)
 	}
-	if _, err := OpenRepoFromEscrowContext(preCtx, d, adapter, destID, "test-pass"); !errors.Is(err, context.Canceled) {
-		t.Errorf("pre-cancelled OpenRepoFromEscrowContext err = %v, want context.Canceled", err)
+	if _, err := openFromEscrow(preCtx, d, adapter, destID, "test-pass"); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-cancelled OpenRepoWithFallbackContext err = %v, want context.Canceled", err)
 	}
 
 	// 2. Mid-replay cancellation during blob read aborts and leaves dedup.db empty.
@@ -778,7 +778,7 @@ func TestDedupContext_CancelsBlockedStorageReadAndList(t *testing.T) {
 		t.Errorf("OpenRepoContext blocked ReadContext(repo.json) = %v, want context.Canceled", err)
 	}
 
-	// 3. OpenRepoFromEscrowContext cancels while ReadContext(master.escrow.age) blocks.
+	// 3. OpenRepoWithFallbackContext cancels while ReadContext(master.escrow.age) blocks.
 	ctxEsc, cancelEsc := context.WithCancel(t.Context())
 	blkEsc := &blockingContextAdapter{
 		Adapter: adapter,
@@ -791,8 +791,8 @@ func TestDedupContext_CancelsBlockedStorageReadAndList(t *testing.T) {
 			return storage.ReadContext(ctx, adapter, path)
 		},
 	}
-	if _, err := OpenRepoFromEscrowContext(ctxEsc, d, blkEsc, destID, "pw"); !errors.Is(err, context.Canceled) {
-		t.Errorf("OpenRepoFromEscrowContext blocked ReadContext(escrow) = %v, want context.Canceled", err)
+	if _, err := openFromEscrow(ctxEsc, d, blkEsc, destID, "pw"); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenRepoWithFallbackContext blocked ReadContext(escrow) = %v, want context.Canceled", err)
 	}
 
 	// 4. RebuildFromStorageContext cancels while ReadContext(index blob) blocks.

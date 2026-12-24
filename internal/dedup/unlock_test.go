@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"filippo.io/age"
 )
 
 // callCounter counts every storage call by operation and path.
@@ -77,6 +79,38 @@ func TestOversizedEscrowIsRefused(t *testing.T) {
 	}
 }
 
+// Whoever can write to the Destination chooses the scrypt work factor of its
+// recovery copy, and each step doubles the memory and time it takes to open.
+func TestEscrowWorkFactorIsCapped(t *testing.T) {
+	r, _, cleanup := newTestRepo(t)
+	defer cleanup()
+	recipient, err := age.NewScryptRecipient("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient.SetWorkFactor(10)
+	var sealed bytes.Buffer
+	w, err := age.Encrypt(&sealed, recipient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Only the number in the header changes: it is refused before any work.
+	costly := strings.Replace(sealed.String(), " 10\n", " 20\n", 1)
+	if costly == sealed.String() {
+		t.Fatal("no work factor in the header")
+	}
+	if err := r.adapter.Write(escrowPath, strings.NewReader(costly)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = CheckUnlock(t.Context(), r.adapter, bytes.Repeat([]byte{0x7a}, SecretSize), "pw")
+	if !errors.Is(err, ErrServerKeyMismatch) || !strings.Contains(err.Error(), "work factor too large") {
+		t.Errorf("err = %v, want the work factor refused", err)
+	}
+}
+
 // cancelAfterEscrow ends the request once the recovery copy was read.
 type cancelAfterEscrow struct {
 	*FakeAdapter
@@ -124,8 +158,13 @@ func TestCheckUnlockStopsEarly(t *testing.T) {
 	if _, err := CheckUnlock(ctx, cancelAfterEscrow{fake, cancel}, otherKey, "pw"); !errors.Is(err, context.Canceled) {
 		t.Errorf("request ended during the check: %v", err)
 	}
-	if _, err := CheckUnlock(t.Context(), brokenEscrow{fake}, otherKey, "pw"); !errors.Is(err, errInjected) || !errors.Is(err, ErrServerKeyMismatch) {
+	// Storage that fails says nothing about the keys.
+	_, err := CheckUnlock(t.Context(), brokenEscrow{fake}, otherKey, "pw")
+	if !errors.Is(err, errInjected) || !errors.Is(err, ErrEscrowUnreadable) || errors.Is(err, ErrServerKeyMismatch) {
 		t.Errorf("unreadable recovery copy: %v", err)
+	}
+	if hint := UnlockHint(err); !strings.Contains(hint, "could not read the recovery copy") {
+		t.Errorf("hint = %q, want the storage named", hint)
 	}
 }
 
@@ -138,18 +177,17 @@ func TestFallbackReportsFailedIndexRebuild(t *testing.T) {
 	}
 	a := &autoRebuildListErrAdapter{FakeAdapter: r.adapter.(*FakeAdapter), listErr: errInjected}
 	for _, tc := range []struct {
-		name     string
-		key      []byte
-		mismatch bool
+		name string
+		key  []byte
 	}{
-		{"server key", serverKey, false},
-		{"passphrase", bytes.Repeat([]byte{0x7a}, SecretSize), true},
+		{"server key", serverKey},
+		{"passphrase", bytes.Repeat([]byte{0x7a}, SecretSize)},
 	} {
 		if _, err := CheckUnlock(t.Context(), a, tc.key, "pw"); err != nil {
 			t.Errorf("%s: CheckUnlock = %v", tc.name, err)
 		}
 		_, err := OpenRepoWithFallbackContext(t.Context(), r.db, a, r.storageID, tc.key, "pw")
-		if !errors.Is(err, errInjected) || errors.Is(err, ErrServerKeyMismatch) != tc.mismatch {
+		if !errors.Is(err, errInjected) || errors.Is(err, ErrServerKeyMismatch) {
 			t.Errorf("%s: open = %v", tc.name, err)
 		}
 	}

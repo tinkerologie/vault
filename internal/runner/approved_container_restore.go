@@ -71,10 +71,10 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 		return ContainerRestoreWork{}, fmt.Errorf("reading container item manifest: %w", err)
 	}
 	if chunked {
-		repo, err := OpenDedupRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey)
+		repo, err := dedup.OpenRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey)
 		if errors.Is(err, dedup.ErrServerKeyMismatch) {
 			work.NeedsPassphrase = true
-			repo, err = OpenDedupRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
+			repo, err = dedup.OpenRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
 		}
 		if errors.Is(err, dedup.ErrServerKeyMismatch) {
 			return work, ErrRestorePassphrase
@@ -307,7 +307,7 @@ func (r *Runner) stageApprovedContainerChunks(ctx context.Context, plan Approved
 	defer storage.CloseAdapter(adapter)
 	stop := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
 	defer stop()
-	repo, err := OpenDedupRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
+	repo, err := dedup.OpenRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
 	if err != nil {
 		return nil, approvedRestoreStorageError(ctx, err)
 	}

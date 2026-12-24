@@ -956,7 +956,8 @@ An empty passphrase returns status without changes. The response is
 
 While a destination is still sealed with another key, browsing its restore
 points (`GET /jobs/{id}/restore-points/{rpid}/contents`) returns
-**424** with `{"code": "dedup_key_mismatch", "error": "…"}`.
+**424** with `{"code": "dedup_key_mismatch", "error": "…"}`. The error says what can open it.
+If the storage fails while Vault reads the recovery copy of the key, the answer is **503** without a code.
 
 You can still restore or verify a deduplicated restore point from such a
 destination. Send the Backup Passphrase as `passphrase` to

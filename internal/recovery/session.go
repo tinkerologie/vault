@@ -17,7 +17,6 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
-	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -126,9 +125,8 @@ func (s *Session) dedupRepoContext(ctx context.Context) (*dedup.Repo, error) {
 	}
 	// The server key first; without it (or with another server's key) the
 	// backup passphrase opens the repository through its escrow (#451).
-	// OpenRepo / OpenRepoFromEscrow automatically rebuilds the empty scratch
-	// dedup.db from _vault/index/ on storage.
-	repo, err := runner.OpenDedupRepoWithFallbackContext(ctx, s.db, s.adapter, s.destID, s.serverKey, s.passphrase)
+	// Opening rebuilds the empty scratch dedup.db from _vault/index/ on storage.
+	repo, err := dedup.OpenRepoWithFallbackContext(ctx, s.db, s.adapter, s.destID, s.serverKey, s.passphrase)
 	if err != nil {
 		return nil, fmt.Errorf("open dedup repository: pass --key with the vault.key from the server that made these backups, or the backup passphrase that was set when they ran: %w", err)
 	}

@@ -1283,24 +1283,6 @@ func (r *Runner) openDedupRepoContext(ctx context.Context, adapter storage.Adapt
 	return dedup.InitRepo(r.db, adapter, dest.ID, r.serverKey)
 }
 
-// OpenDedupRepoWithFallback opens an existing dedup repository with serverKey
-// and, when that key does not match, through the repository's passphrase
-// escrow with each non-empty passphrase in turn (issue #451). It never
-// writes: making the new key work permanently is RewrapDedupKeys' job. When
-// neither opens it, the error matches dedup.ErrServerKeyMismatch and exactly
-// one of dedup.ErrPassphraseRequired, dedup.ErrPassphraseMismatch and
-// dedup.ErrNoPassphraseEscrow, or none of the three when the escrow could not
-// be read or the index rebuild failed.
-func OpenDedupRepoWithFallback(d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
-	return OpenDedupRepoWithFallbackContext(context.Background(), d, adapter, destID, serverKey, passphrases...)
-}
-
-// OpenDedupRepoWithFallbackContext is the context-aware form of
-// OpenDedupRepoWithFallback, propagating ctx to automatic index rebuilds.
-func OpenDedupRepoWithFallbackContext(ctx context.Context, d *db.DB, adapter storage.Adapter, destID int64, serverKey []byte, passphrases ...string) (*dedup.Repo, error) {
-	return dedup.OpenRepoWithFallbackContext(ctx, d, adapter, destID, serverKey, passphrases...)
-}
-
 // dedupOpenError explains a failed open to the person who started a restore or
 // a Verification, keeping the cause in the chain.
 func dedupOpenError(err error) error {
@@ -1310,8 +1292,9 @@ func dedupOpenError(err error) error {
 	return fmt.Errorf("open dedup repo: %w", err)
 }
 
-// openExistingDedupRepo is OpenDedupRepoWithFallback with this runner's
-// server key, trying the supplied passphrases and then the configured one.
+// openExistingDedupRepo is dedup.OpenRepoWithFallbackContext with this
+// runner's server key, trying the supplied passphrases and then the configured
+// one.
 func (r *Runner) openExistingDedupRepo(adapter storage.Adapter, dest db.StorageDestination, passphrases ...string) (*dedup.Repo, error) {
 	return r.openExistingDedupRepoContext(context.Background(), adapter, dest, passphrases...)
 }
@@ -1319,7 +1302,7 @@ func (r *Runner) openExistingDedupRepo(adapter storage.Adapter, dest db.StorageD
 func (r *Runner) openExistingDedupRepoContext(ctx context.Context, adapter storage.Adapter, dest db.StorageDestination, passphrases ...string) (*dedup.Repo, error) {
 	// A fresh slice: appending to passphrases could write into a caller's
 	// backing array.
-	return OpenDedupRepoWithFallbackContext(ctx, r.db, adapter, dest.ID, r.serverKey, slices.Concat(passphrases, []string{r.resolvePassphrase()})...)
+	return dedup.OpenRepoWithFallbackContext(ctx, r.db, adapter, dest.ID, r.serverKey, slices.Concat(passphrases, []string{r.resolvePassphrase()})...)
 }
 
 // DedupKeyResult reports what RewrapDedupKeys did for one destination.
@@ -1389,7 +1372,7 @@ func (r *Runner) rewrapDedupKey(ctx context.Context, dest db.StorageDestination,
 	case !errors.Is(err, dedup.ErrServerKeyMismatch):
 		return "error", err
 	case passphrase == "":
-		return "locked_needs_passphrase", errors.New("enter the backup passphrase to unlock this destination")
+		return "locked_needs_passphrase", errors.New(dedup.UnlockHint(dedup.ErrPassphraseRequired))
 	}
 	err = dedup.RewrapMaster(adapter, r.serverKey, passphrase, time.Now())
 	switch {
@@ -1397,9 +1380,12 @@ func (r *Runner) rewrapDedupKey(ctx context.Context, dest db.StorageDestination,
 		log.Printf("runner: dedup: destination %q re-sealed with this server's vault.key", dest.Name)
 		return "rewrapped", nil
 	case errors.Is(err, dedup.ErrNoPassphraseEscrow):
-		return "locked_no_escrow", errors.New(strings.TrimSuffix(dedup.KeyMismatchHint, "."))
+		return "locked_no_escrow", errors.New(dedup.UnlockHint(err))
 	case errors.Is(err, dedup.ErrPassphraseMismatch):
-		return "locked_wrong_passphrase", errors.New("the backup passphrase does not open this destination's escrow")
+		return "locked_wrong_passphrase", errors.New(dedup.UnlockHint(err))
+	case errors.Is(err, dedup.ErrEscrowUnreadable):
+		log.Printf("runner: dedup: re-seal destination %q: %v", dest.Name, err)
+		return "error", errors.New(dedup.UnlockHint(err))
 	default:
 		return "error", err
 	}
@@ -6457,7 +6443,7 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 	)
 	openDedup := func() (*dedup.Repo, error) {
 		if !dedupDone {
-			dedupRepo, dedupErr = OpenDedupRepoWithFallbackContext(ctx, d, adapter, destID, serverKey, pass)
+			dedupRepo, dedupErr = dedup.OpenRepoWithFallbackContext(ctx, d, adapter, destID, serverKey, pass)
 			dedupDone = true
 		}
 		return dedupRepo, dedupErr
@@ -6535,8 +6521,8 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 									log.Printf("runner: scan: failed to decrypt dedup manifest %s: %v", manifestPath, decErr2)
 								}
 							}
-						} else if errors.Is(openErr, dedup.ErrServerKeyMismatch) {
-							log.Printf("runner: scan: cannot read dedup manifest %s: %s", manifestPath, dedup.KeyMismatchHint)
+						} else if hint := dedup.UnlockHint(openErr); hint != "" {
+							log.Printf("runner: scan: cannot read dedup manifest %s: %s", manifestPath, hint)
 						} else {
 							log.Printf("runner: scan: failed to open dedup repo for %s: %v", manifestPath, openErr)
 						}
@@ -6704,8 +6690,8 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			return nil, err
 		}
 		importRepo, importRepoErr = r.openExistingDedupRepo(adapter, importDest, pass)
-		if errors.Is(importRepoErr, dedup.ErrServerKeyMismatch) {
-			log.Printf("runner: import: %s", dedup.KeyMismatchHint)
+		if hint := dedup.UnlockHint(importRepoErr); hint != "" {
+			log.Printf("runner: import: %s", hint)
 		}
 		return importRepo, importRepoErr
 	}

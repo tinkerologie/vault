@@ -127,7 +127,7 @@ func (r *Runner) probeApprovedRestorePassphrase(ctx context.Context, plan Approv
 	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
 	defer stopOnCancel()
 	if chunked {
-		_, err := OpenDedupRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
+		_, err := dedup.OpenRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
 		if errors.Is(err, dedup.ErrPassphraseMismatch) || (passphrase == "" && errors.Is(err, dedup.ErrServerKeyMismatch)) {
 			return ErrRestorePassphrase
 		}
