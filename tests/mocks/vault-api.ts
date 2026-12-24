@@ -348,6 +348,22 @@ export function createMockHistoryRuns(count: number, from = Date.UTC(2026, 9, 30
 /**
  * Intercepts Vault API endpoints to provide deterministic, hermetic responses for Playwright tests.
  */
+/** The daemon's check of a repository this server's key does not open (dedup.UnlockHint). */
+function mockRepositoryKeyCheck(passphrase: string | undefined, supplied: string) {
+  const check = { id: 'decryptable', label: 'Decryptable' };
+  const sealed = 'This dedup destination was sealed with a different vault.key';
+  if (passphrase === undefined) {
+    return { ...check, status: 'fail', code: 'no_recovery_copy', detail: `${sealed} and has no recovery copy of its key, so a Backup Passphrase cannot open it. Restore the original vault.key.` };
+  }
+  if (!supplied) {
+    return { ...check, status: 'fail', code: 'passphrase_required', detail: `${sealed}. Enter the Backup Passphrase that was set when its backups ran, or restore the original vault.key.` };
+  }
+  if (supplied !== passphrase) {
+    return { ...check, status: 'fail', code: 'passphrase_wrong', detail: `${sealed}, and the Backup Passphrase is wrong. Enter the one that was set when its backups ran, or restore the original vault.key.` };
+  }
+  return { ...check, status: 'ok', detail: 'the Backup Passphrase opens the deduplicated storage' };
+}
+
 export interface VaultMockOptions {
   restoreRequestFixtures?: boolean;
   restoreRequestRun?: () => Record<string, unknown>;
@@ -384,6 +400,12 @@ export interface VaultMockOptions {
   activity?: MockActivityEntry[];
   /** Run-log lines by run id for GET /runs/{id}/logs; pairs with `activity`. */
   runLogs?: Record<number, MockRunLogEntry[]>;
+  /**
+   * Serve every Restore Point from a Deduplicated Destination that another
+   * server made. Pre-flight then passes only with `passphrase`; without one the
+   * Destination has no recovery copy, so no passphrase opens it (#1013).
+   */
+  lockedRepository?: { passphrase?: string };
   /** Mount sessions served by GET /mounts and GET /mounts/{id}; defaults to none. */
   mounts?: Record<string, unknown>[];
   /** Restore Drill runs served by GET /jobs/{id}/drills and GET /jobs/{id}/drills/{drid}; defaults to none. */
@@ -923,15 +945,20 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
 
     // Restore Preflight: the checks only.
     if (path.includes('/preflight')) {
+      let supplied = '';
+      try { supplied = request.postDataJSON()?.passphrase || ''; } catch { /* empty body */ }
+      const decryptable = options.lockedRepository
+        ? mockRepositoryKeyCheck(options.lockedRepository.passphrase, supplied)
+        : { id: 'decryptable', label: 'Decryptable', status: 'skip', detail: 'backup is not encrypted' };
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          ok: true,
+          ok: decryptable.status !== 'fail',
           checks: [
             { id: 'reachable', label: 'Storage reachable', status: 'ok', detail: 'Main Storage' },
             { id: 'present', label: 'Backup present on storage', status: 'ok', detail: '1 file' },
-            { id: 'decryptable', label: 'Decryptable', status: 'skip', detail: 'backup is not encrypted' },
+            decryptable,
             { id: 'space', label: 'Restore staging space', status: 'ok', detail: '40.0 GiB free at /mnt/cache (cache). Estimated space for the selected items is 20.0 GiB.' },
           ],
         }),

@@ -305,6 +305,20 @@ and the copy of each item that uses staging. For selected classic archive items,
 expansion, so sufficient recorded space alone leaves the capacity check skipped.
 A space warning is advisory and leaves `ok` true when the other checks pass.
 
+For deduplicated Backup Items, the `decryptable` check says whether the Server
+Key, the supplied `passphrase` or the saved Backup Passphrase opens the
+Destination, whatever the Job's encryption setting. It does not rebuild the
+chunk index and does not change the repository. When none of them opens it, the
+check has the status `fail` and a `code`. Use `code`, not the `detail` text:
+
+| `code`                | Meaning                                                                  |
+| --------------------- | ------------------------------------------------------------------------ |
+| `passphrase_required` | Enter the Backup Passphrase. None was supplied or saved.                 |
+| `passphrase_wrong`    | The supplied or saved Backup Passphrase is wrong. Enter a different one. |
+| `no_recovery_copy`    | No Backup Passphrase can open it. Only the original `vault.key` can.     |
+
+`code` is absent in every other case, for example when storage cannot be read.
+
 Write targets accept the same body as preflight and validate it the same way.
 The response has an `items` array with one entry per selected container or
 VM. Each entry lists the exact host paths that restore writes. Vault resolves
