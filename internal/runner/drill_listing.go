@@ -196,12 +196,21 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 
 // drillManifestFiles lists a deduplicated item's manifest. For a container,
 // synthetic keys and skipped volumes are left out and every backed-up volume
-// is expanded from its sub-manifest, which must be readable.
+// is expanded from its sub-manifest, which must be readable. Links are marked,
+// so a drill never takes one for a database.
 func drillManifestFiles(itemType string, m dedup.Manifest, getManifest func(dedup.ID) (dedup.Manifest, error)) ([]engine.TarIndexEntry, error) {
 	entry := func(p string, e dedup.ManifestEntry) engine.TarIndexEntry {
 		return engine.TarIndexEntry{Path: p, Size: e.Size, IsDir: e.IsDir, IsSymlink: os.FileMode(e.Mode)&os.ModeSymlink != 0 || e.Mode&0o170000 == 0o120000, SQLiteSnapshot: e.SQLiteSnapshot}
 	}
+	if err := m.ValidateLinks(); err != nil {
+		return nil, fmt.Errorf("reading the item's manifest: %w", err)
+	}
 	var out []engine.TarIndexEntry
+	if itemType != "container" { // a container's links are in its volumes
+		for p := range m.Links {
+			out = append(out, engine.TarIndexEntry{Path: p, IsSymlink: true})
+		}
+	}
 	for p, e := range m.Files {
 		if itemType != "container" {
 			out = append(out, entry(p, e))
@@ -221,6 +230,12 @@ func drillManifestFiles(itemType string, m dedup.Manifest, getManifest func(dedu
 		sub, err := getManifest(e.Chunks[0])
 		if err != nil {
 			return nil, fmt.Errorf("volume %s: %w: %w", dest, errDrillListingIncomplete, err)
+		}
+		if err := sub.ValidateLinks(); err != nil {
+			return nil, fmt.Errorf("volume %s: %w", dest, err)
+		}
+		for sp := range sub.Links {
+			out = append(out, engine.TarIndexEntry{Path: path.Join(dest, sp), IsSymlink: true})
 		}
 		for sp, se := range sub.Files {
 			out = append(out, entry(path.Join(dest, sp), se))
