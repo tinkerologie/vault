@@ -586,14 +586,39 @@ func TestPrepareVolumeStopsOnCancellation(t *testing.T) {
 	}
 }
 
-func TestPrepareVolumeWarnsWhenTooManyDatabases(t *testing.T) {
-	fx := newSQLiteFixture(t)
+// A database left over past either limit is archived as its raw files, so the
+// run must be a Partial Backup like for any other database not copied.
+func TestPrepareVolumeFailsWhenDatabasesAreLeftOver(t *testing.T) {
+	for name, spend := range map[string]func(*sqliteItemSnapshots){
+		"databases":  func(sq *sqliteItemSnapshots) { sq.found = sqliteMaxDatabasesPerItem },
+		"candidates": func(sq *sqliteItemSnapshots) { sq.sniffed = sqliteMaxCandidatesPerItem },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newSQLiteFixture(t)
+			sq := newSQLiteItemSnapshots("app", t.TempDir())
+			spend(sq)
+			_, release := sq.prepareVolume(context.Background(), sqliteVolume{Root: fx.root, Label: "/config"})
+			release()
+			rep, ok := sq.report()
+			if !ok || !rep.Failed() || rep.Meta.Validated || len(rep.Warnings) != 0 ||
+				!strings.Contains(rep.Failure, "/config") || !strings.Contains(rep.Failure, "raw files") {
+				t.Fatalf("report = %+v", rep)
+			}
+		})
+	}
+}
+
+// A file that only has a database's name leaves nothing over.
+func TestPrepareVolumeAtTheDatabaseLimitIgnoresOtherFiles(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "thumbs.db"), []byte("not SQLite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	sq := newSQLiteItemSnapshots("app", t.TempDir())
 	sq.found = sqliteMaxDatabasesPerItem
-	_, release := sq.prepareVolume(context.Background(), sqliteVolume{Root: fx.root, Label: "/config"})
+	_, release := sq.prepareVolume(context.Background(), sqliteVolume{Root: root, Label: "/config"})
 	release()
-	rep, ok := sq.report()
-	if !ok || len(rep.Warnings) != 1 || !strings.Contains(rep.Warnings[0], "raw files") {
+	if rep, ok := sq.report(); ok {
 		t.Fatalf("report = %+v", rep)
 	}
 }
