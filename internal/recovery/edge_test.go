@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/bounded"
 )
@@ -249,6 +250,45 @@ func TestExtractChainWithoutListingWarns(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(notes, "\n"), "no file listing") {
 		t.Fatalf("notes = %q, want the missing-listing note", notes)
+	}
+}
+
+// A file that took the place of a link in a later run replaces the link an
+// earlier run brought back. A link that was in the folder before is refused.
+func TestExtractChainReplacesOwnLinkWithFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links are never recreated on Windows")
+	}
+	root, dest := t.TempDir(), t.TempDir()
+	item := Item{Name: "src", Type: "folder"}
+	target := tarEntry{name: "a.txt", body: "a", typ: tar.TypeReg}
+	writeClassicRun(t, root, "Job", "2026-10-01_020000", "full", "2026-10-01T02:00:00Z", item, map[string]string{
+		"data.tar": buildTar(t, []tarEntry{target, {name: "swap", link: "a.txt", typ: tar.TypeSymlink}}),
+	})
+	writeClassicRun(t, root, "Job", "2026-10-02_020000", "incremental", "2026-10-02T02:00:00Z", item, map[string]string{
+		"data.tar": buildTar(t, []tarEntry{{name: "swap", body: "now a file", typ: tar.TypeReg}}),
+	})
+	s := openFixture(t, root)
+	p, err := s.FindPoint("Job/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s.Extract(t.Context(), p, ExtractOptions{Dest: dest})
+	if err != nil || rep.Failed() {
+		t.Fatalf("Extract: %+v, %v", rep, err)
+	}
+	for name, want := range map[string]string{"swap": "now a file", "a.txt": "a"} {
+		if got, err := os.ReadFile(filepath.Join(rep.Items[0].Dir, name)); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+
+	x := newTestExtractor(t)
+	if err := os.Symlink("elsewhere", filepath.Join(x.root, "mine")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.writeFile("mine", strings.NewReader("x"), 0o644, time.Time{}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("over a link that was there before: %v", err)
 	}
 }
 

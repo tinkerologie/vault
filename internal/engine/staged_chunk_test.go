@@ -438,8 +438,8 @@ func TestChunkStagedItemSQLiteSnapshotAndCarryForward(t *testing.T) {
 	}
 	vols2, _ := json.Marshal([]volumeManifestEntry{
 		{Source: "/data1", Destination: "/data1", BackedUp: true, Archive: vol1Arch},
-		{Source: "/data2", Destination: "/data2", BackedUp: false, SkipReason: skipReasonUnchanged},
-		{Source: "/one.conf", Destination: "/one.conf", BackedUp: false, IsFile: true, SkipReason: skipReasonUnchanged},
+		{Source: "/data2", Destination: "/data2", BackedUp: false, SkipReason: SkipReasonUnchanged},
+		{Source: "/one.conf", Destination: "/one.conf", BackedUp: false, IsFile: true, SkipReason: SkipReasonUnchanged},
 	})
 	if err := os.WriteFile(filepath.Join(stage2, "volumes.json"), vols2, 0o600); err != nil {
 		t.Fatal(err)

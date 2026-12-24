@@ -293,7 +293,7 @@ func chunkStagedContainer(
 		if !vol.BackedUp {
 			// When an incremental capture skipped an unchanged volume, carry
 			// forward the parent's volume sub-manifest if one exists.
-			if vol.SkipReason == skipReasonUnchanged && parent != nil {
+			if vol.SkipReason == SkipReasonUnchanged && parent != nil {
 				if prev, ok := parent.Files[key]; ok && len(prev.Chunks) > 0 {
 					if links, ok := volumeLinks[vol.Destination]; ok {
 						id, lErr := carryVolumeWithLinks(repo, prev.Chunks[0], links)
